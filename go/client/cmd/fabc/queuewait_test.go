@@ -20,13 +20,13 @@ func TestQueuedWaitReportsNativeUpdatesAndTerminalDeparture(t *testing.T) {
 			t.Errorf("wait revision %d: %v", waits, fields["seen_revision"])
 		}
 		if waits > 2 {
-			return map[string]any{"ok": true, "job": fabdtest.Job("SUCCEEDED", map[string]any{"revision": 3, "queue": nil})}
+			return map[string]any{"ok": true, "job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"], "revision": 3, "queue": nil})}
 		}
 		detail := reason
 		if waits == 2 {
 			detail += "; d is interactive"
 		}
-		return map[string]any{"ok": true, "job": fabdtest.Job("ACCEPTED", map[string]any{
+		return map[string]any{"ok": true, "job": fabdtest.Job("ACCEPTED", map[string]any{"job_id": fields["job"],
 			"revision": waits, "terminal": false, "reason": detail,
 			"queue": map[string]any{"waited_s": 100, "next_attempt_at": 230, "placement_eta_s": nil}})}
 	})

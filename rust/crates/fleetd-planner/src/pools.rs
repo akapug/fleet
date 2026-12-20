@@ -492,27 +492,28 @@ fn read_publication_doc(path: &Path, max_bytes: u64) -> Result<Arc<Value>, Strin
 }
 
 pub(crate) fn read_publication(path: &Path, now: f64, max_bytes: u64, vendor_max_age: f64, reader: Option<&crate::rooms::ReaderSays>)
-                 -> Result<(Vec<Pool>, Option<String>), String> {
+                 -> Result<(Vec<Pool>, Result<f64, String>), String> {
     let doc = read_publication_doc(path, max_bytes)?;
-    let stale = match (num(&doc["ts"]), num(&doc["fresh_until"])) {
-        (Some(_), Some(fresh)) if now <= fresh => None,
-        (Some(ts), _) => Some(format!("the capacity record is {} old, past its fresh_until", span(now - ts))),
-        _ => Some("the capacity record names no ts or fresh_until".into()),
+    let fresh_until = match (num(&doc["ts"]), num(&doc["fresh_until"])) {
+        (Some(_), Some(fresh)) if now <= fresh => Ok(fresh),
+        (Some(ts), _) => Err(format!("the capacity record is {} old, past its fresh_until", span(now - ts))),
+        _ => Err("the capacity record names no ts or fresh_until".into()),
     };
+    let stale = fresh_until.as_ref().err();
     let pools = doc["pools"].as_array().ok_or("the capacity record holds no pools list")?;
     let rows = pools
         .iter()
         .map(|p| {
             if is_vendor_slot(p) {
                 let prov = p.get("provider").and_then(Value::as_str).unwrap_or("vendor");
-                let vp = vendor_pool(prov, now, p, num(&p["age_s"]), vendor_max_age, stale.as_deref());
-                Pool::longtail(&vp, now, stale.as_ref(), reader)
+                let vp = vendor_pool(prov, now, p, num(&p["age_s"]), vendor_max_age, stale.map(String::as_str));
+                Pool::longtail(&vp, now, stale, reader)
             } else {
-                Pool::of(p, now, stale.as_ref(), reader)
+                Pool::of(p, now, stale, reader)
             }
         })
         .collect();
-    Ok((rows, stale))
+    Ok((rows, fresh_until))
 }
 
 pub(crate) fn vendor_pools(record: Option<&Value>, read_why: Option<String>, now: f64, max_age: f64) -> (Vec<Value>, Option<String>) {
@@ -630,7 +631,7 @@ fn merge_builtin(builtin: Vec<Pool>, external: Vec<Pool>, why: &mut Vec<String>)
             None => out.push(p),
         }
     }
-    out.extend(by_name.into_values());
+    out.extend(by_name.into_values()); // BTreeMap iterates name-sorted
     out
 }
 
@@ -643,7 +644,7 @@ fn merge_layers(pane: Vec<Value>, vendor: Vec<Value>, stated: Vec<Value>, now: f
         for r in base {
             match text(&r["name"]).and_then(|n| later.remove(&n)) { Some(v) => merged.push(v), None => merged.push(r) }
         }
-        merged.extend(later.into_values());
+        merged.extend(later.into_values()); // BTreeMap iterates name-sorted
         base = merged;
     }
     base.iter().filter_map(|r| from_room(r, now)).collect()
@@ -669,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_meter_pool_walks_its_forecast_as_prior_does() {
+    fn a_single_meter_pool_walks_its_forecast() {
         let now = 1_000_000.0;
         let meter = json!({"name": "acct1", "family": "anthropic", "state": "AHEAD", "quota_known": true, "accounts": 1,
                            "capacity_pct": 100.0, "remaining_pct": 2.0, "next_reset_at": now + 10.0 * HOUR,

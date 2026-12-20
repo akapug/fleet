@@ -7,17 +7,20 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// What one answer rests on: a directory (any entry of it changing), or one entry of a directory.
+/// What one answer rests on: a directory (any entry of it changing), one entry of a directory, or the
+/// non-branch/non-remote sections of `<common>/config` (watching `<common>/config` via inotify and hashing only
+/// sections outside `[branch ...]` and `[remote ...]` when `config` changes, failing closed on parse/include errors).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Dep {
     Dir(PathBuf),
     Entry(PathBuf, OsString),
+    ConfigNonBranchRemote(PathBuf),
 }
 
 impl Dep {
     fn dir(&self) -> &Path {
         match self {
-            Dep::Dir(d) | Dep::Entry(d, _) => d,
+            Dep::Dir(d) | Dep::Entry(d, _) | Dep::ConfigNonBranchRemote(d) => d,
         }
     }
 }
@@ -69,6 +72,15 @@ struct Refusal {
     retry_above: Option<usize>,
 }
 
+/// Content-filtered generation for `<common>/config` outside `[branch ...]` and `[remote ...]`.
+/// Re-hashed ONLY when inotify reports an event on `(common, "config")`; fails closed (bumps `core_gen`)
+/// whenever the file cannot be read, exceeds `file_bytes`, fails config parsing, or has `include.*`/`includeIf.*`.
+struct ConfigCore {
+    entry_gen: u64,
+    digest: Option<[u8; 32]>,
+    core_gen: u64,
+}
+
 pub struct Kept {
     waiter: Option<Waiter>,
     bounds: Bounds,
@@ -77,6 +89,8 @@ pub struct Kept {
     dirs: HashMap<PathBuf, u64>,
     entries: HashMap<(PathBuf, OsString), u64>,
     selves: HashMap<PathBuf, u64>,
+    /// Bounded by `claims` (removed when `common` has 0 remaining claims and cleared on `forget()`).
+    config_core: HashMap<PathBuf, ConfigCore>,
     epoch: u64,
     /// Answer references, not live occupancy: `IN_IGNORED` can end a watch before its last answer is dropped.
     claims: HashMap<PathBuf, Claim>,
@@ -97,6 +111,7 @@ impl Kept {
             dirs: HashMap::new(),
             entries: HashMap::new(),
             selves: HashMap::new(),
+            config_core: HashMap::new(),
             epoch: 0,
             claims: HashMap::new(),
             refused: HashMap::new(),
@@ -123,6 +138,7 @@ impl Kept {
                 }
             };
             if signals.is_empty() {
+                self.refresh_config_core();
                 return;
             }
             for signal in signals {
@@ -144,6 +160,46 @@ impl Kept {
         }
     }
 
+    /// Re-hash `<common>/config` outside `[branch ...]` and `[remote ...]` ONLY for common dirs whose `config`
+    /// entry saw an inotify event since last check.
+    fn refresh_config_core(&mut self) {
+        let cap = self.bounds.file_bytes;
+        for (common, state) in &mut self.config_core {
+            let cur = self
+                .entries
+                .get(&(common.clone(), OsString::from("config")))
+                .copied()
+                .unwrap_or(0);
+            if cur == state.entry_gen {
+                continue;
+            }
+            let next = config_non_branch_remote_digest(common, cap);
+            if next.is_none() || next != state.digest {
+                state.core_gen = state.core_gen.wrapping_add(1);
+            }
+            state.digest = next;
+            state.entry_gen = cur;
+        }
+    }
+
+    /// Ensure `config_core` has a baseline digest for every `Dep::ConfigNonBranchRemote` in `deps`.
+    fn prime_config_core(&mut self, deps: &[Dep]) {
+        let cap = self.bounds.file_bytes;
+        for dep in deps {
+            let Dep::ConfigNonBranchRemote(common) = dep else { continue };
+            let cur = self
+                .entries
+                .get(&(common.clone(), OsString::from("config")))
+                .copied()
+                .unwrap_or(0);
+            self.config_core.entry(common.clone()).or_insert_with(|| ConfigCore {
+                entry_gen: cur,
+                digest: config_non_branch_remote_digest(common, cap),
+                core_gen: 0,
+            });
+        }
+    }
+
     /// Events were lost: every answer goes, and every watch with it, so the next read of each path arms it afresh at the
     /// inode it names then.
     fn forget(&mut self) {
@@ -154,6 +210,7 @@ impl Kept {
             }
         }
         self.claims.clear();
+        self.config_core.clear();
         self.refused.clear();
         self.held.clear();
         self.order.clear();
@@ -164,6 +221,7 @@ impl Kept {
         let own = match dep {
             Dep::Dir(d) => self.dirs.get(d).copied().unwrap_or(0),
             Dep::Entry(d, n) => self.entries.get(&(d.clone(), n.clone())).copied().unwrap_or(0),
+            Dep::ConfigNonBranchRemote(d) => self.config_core.get(d).map_or(0, |c| c.core_gen),
         };
         (own, self.selves.get(dep.dir()).copied().unwrap_or(0))
     }
@@ -215,6 +273,7 @@ impl Kept {
             claim.users -= 1;
             if claim.users == 0 {
                 self.claims.remove(dir);
+                self.config_core.remove(dir);
                 if let Some(waiter) = self.waiter.as_mut() {
                     waiter.unwatch_dir(dir);
                 }
@@ -296,6 +355,9 @@ impl Kept {
             }
         }
         let claim = self.prepare(&key, deps);
+        if let Some((deps, _)) = &claim {
+            self.prime_config_core(deps);
+        }
         let before = claim.as_ref().map_or_else(Vec::new, |(deps, _)| {
             deps.iter().map(|d| {
                 let (own, me) = self.gens(d);
@@ -347,7 +409,7 @@ fn anchors(deps: &[Dep]) -> Vec<PathBuf> {
         .iter()
         .filter_map(|d| match d {
             Dep::Dir(p) => Some(p.as_path()),
-            Dep::Entry(..) => None,
+            Dep::Entry(..) | Dep::ConfigNonBranchRemote(..) => None,
         })
         .collect();
     let mut out: Vec<PathBuf> = deps
@@ -361,10 +423,58 @@ fn anchors(deps: &[Dep]) -> Vec<PathBuf> {
     out
 }
 
-/// The directories a repository read rests on: the common dir's top, info/, worktrees/ and each of its rooms' gitdirs,
-/// and every directory under refs/ and logs/. None when the directory count passes `limit`.
+/// SHA-256 of `<common>/config` entries outside `[branch ...]` and `[remote ...]`.
+/// Returns `None` (fail-closed) when `cap == 0`, the file cannot be read or exceeds `cap`, fails config parsing,
+/// or declares `include.*`/`includeIf.*`.
+fn config_non_branch_remote_digest(common: &Path, cap: usize) -> Option<[u8; 32]> {
+    if cap == 0 {
+        return None;
+    }
+    let path = common.join("config");
+    let (bytes, truncated) = match fleetd_infra::fs::read_no_follow(&path, cap as u64, false) {
+        Ok(pair) => pair,
+        Err(_) => return None,
+    };
+    if truncated {
+        return None;
+    }
+    let body = String::from_utf8(bytes).ok()?;
+    let entries = crate::gitfiles::parse_config(&body)?;
+    let mut h = fleetd_infra::crypto::Sha256Running::new();
+    for (key, value) in &entries {
+        if key.starts_with("include.") || key.starts_with("includeif.") {
+            return None;
+        }
+        if key.starts_with("branch.") || key.starts_with("remote.") {
+            continue;
+        }
+        h.update(key.as_bytes());
+        h.update(b"=");
+        match value {
+            Some(v) => {
+                h.update(b"1:");
+                h.update(v.as_bytes());
+            }
+            None => h.update(b"0"),
+        }
+        h.update(b"\0");
+    }
+    let hex = h.hexdigest();
+    let raw = fleetd_infra::crypto::hex_decode_lower(&hex)?;
+    <[u8; 32]>::try_from(raw.as_slice()).ok()
+}
+
+/// The directories and metadata entries a repository read rests on: the common dir's metadata entries (HEAD, config,
+/// packed-refs, commondir, shallow, grafts — never its index/FETCH_HEAD), info/, worktrees/ and each room's metadata
+/// entries (gitdir, HEAD, locked, commondir, config.worktree — never its index/COMMIT_EDITMSG), and every directory
+/// under refs/ and logs/. None when the directory count passes `limit`.
 pub fn repo_deps(common: &Path, limit: usize) -> Option<Vec<Dep>> {
-    let mut out = vec![Dep::Dir(common.to_path_buf())];
+    // Watch the names even when the directories don't exist yet. Adding the first detached
+    // worktree creates worktrees/ without changing a ref, the common HEAD or its reflog.
+    let mut out: Vec<_> = [
+        "HEAD", "config", "config.worktree", "packed-refs", "commondir", "shallow", "grafts",
+        "info", "worktrees", "refs", "logs",
+    ].into_iter().map(|name| Dep::Entry(common.to_path_buf(), name.into())).collect();
     for sub in ["info", "worktrees"] {
         let dir = common.join(sub);
         if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
@@ -374,17 +484,107 @@ pub fn repo_deps(common: &Path, limit: usize) -> Option<Vec<Dep>> {
     if let Ok(rooms) = std::fs::read_dir(common.join("worktrees")) {
         for room in rooms.flatten() {
             if room.file_type().is_ok_and(|t| t.is_dir()) {
-                out.push(Dep::Dir(room.path()));
+                let wt = room.path();
+                for name in ["gitdir", "HEAD", "locked", "commondir", "config.worktree"] {
+                    out.push(Dep::Entry(wt.clone(), name.into()));
+                }
             }
         }
     }
-    for sub in ["refs", "logs"] {
-        tree(&common.join(sub), &mut out, limit)?;
+    let mut unique_dirs: usize = out.iter().map(Dep::dir).collect::<std::collections::HashSet<_>>().len();
+    if unique_dirs > limit {
+        return None;
     }
-    (out.len() <= limit).then_some(out)
+    for sub in ["refs", "logs"] {
+        let mut sub_out = Vec::new();
+        tree(&common.join(sub), &mut sub_out, limit - unique_dirs)?;
+        unique_dirs += sub_out.len();
+        out.extend(sub_out);
+    }
+    Some(out)
 }
 
-/// The dependencies of one room's status: its own tree and what its HEAD rests on (`head_deps`).
+/// Dependencies for pure commit-SHA immutable graph/diff queries (objects never mutate; only shallow/grafts/replace
+/// or non-branch/remote config can alter them, bounded by `work.git_kept_s`).
+pub fn object_deps(common: &Path) -> Vec<Dep> {
+    let mut out = vec![
+        Dep::Entry(common.to_path_buf(), "shallow".into()),
+        Dep::ConfigNonBranchRemote(common.to_path_buf()),
+    ];
+    let info = common.join("info");
+    if std::fs::symlink_metadata(&info).is_ok_and(|m| m.is_dir()) {
+        out.push(Dep::Entry(info, "grafts".into()));
+    }
+    let replace = common.join("refs/replace");
+    if std::fs::symlink_metadata(&replace).is_ok_and(|m| m.is_dir()) {
+        out.push(Dep::Dir(replace));
+    } else {
+        let refs = common.join("refs");
+        if std::fs::symlink_metadata(&refs).is_ok_and(|m| m.is_dir()) {
+            out.push(Dep::Entry(refs, "replace".into()));
+        }
+    }
+    out
+}
+
+/// Dependencies for config/remote reads (`config --local`, `remote`).
+pub fn config_deps(common: &Path, gitdir: Option<&Path>) -> Vec<Dep> {
+    let mut out = vec![Dep::Entry(common.to_path_buf(), "config".into())];
+    match gitdir {
+        Some(g) if g != common && std::fs::symlink_metadata(g).is_ok_and(|m| m.is_dir()) => {
+            out.push(Dep::Entry(g.to_path_buf(), "config.worktree".into()));
+        }
+        _ => out.push(Dep::Entry(common.to_path_buf(), "config.worktree".into())),
+    }
+    out
+}
+
+/// Dependencies for ref-resolution reads (`for-each-ref`, `rev-parse refs/...`, `show-ref`, `symbolic-ref`).
+pub fn refs_deps(common: &Path, limit: usize) -> Option<Vec<Dep>> {
+    let mut out = vec![
+        Dep::Entry(common.to_path_buf(), "HEAD".into()),
+        Dep::Entry(common.to_path_buf(), "packed-refs".into()),
+    ];
+    tree(&common.join("refs"), &mut out, limit)?;
+    let unique_dirs = out.iter().map(Dep::dir).collect::<std::collections::HashSet<_>>().len();
+    (unique_dirs <= limit).then_some(out)
+}
+
+/// Dependencies for `reflog show <branch>`: watches only that branch's reflog entry under `<common>/logs/` (or the
+/// nearest existing ancestor directory under `<common>/logs/`). Returns empty when `branch` is not safely confined.
+pub fn reflog_deps(common: &Path, branch: &str) -> Vec<Dep> {
+    let rel_str = if branch.starts_with("refs/") {
+        branch.to_owned()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    let rel = Path::new(&rel_str);
+    let confined = !branch.is_empty()
+        && !branch.starts_with('/')
+        && !branch.contains(['\\', '\0'])
+        && rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !confined {
+        return Vec::new();
+    }
+    let logs = common.join("logs");
+    let target = logs.join(rel);
+    if let (Some(dir), Some(entry)) = (target.parent(), target.file_name()) {
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return vec![Dep::Entry(dir.to_path_buf(), entry.to_os_string())];
+        }
+        if let Some(near) = dir
+            .ancestors()
+            .find(|a| a.starts_with(&logs) && std::fs::symlink_metadata(a).is_ok_and(|m| m.is_dir()))
+        {
+            return vec![Dep::Dir(near.to_path_buf())];
+        }
+    }
+    vec![Dep::Entry(common.to_path_buf(), "logs".into())]
+}
+
+/// The dependencies of one room's status: its own tree and what its HEAD rests on (`head_deps`). Narrowed to config
+/// sections outside `[branch ...]` and `[remote ...]` (`Dep::ConfigNonBranchRemote`), so a lane claim/release re-runs
+/// no room status while any core/status/include config edit invalidates fail-closed. None for a room with submodules.
 pub fn room_deps(common: &Path, gitdir: &Path, room: &Path, limit: usize) -> Option<Vec<Dep>> {
     if room.join(".gitmodules").exists() {
         return None;
@@ -394,13 +594,13 @@ pub fn room_deps(common: &Path, gitdir: &Path, room: &Path, limit: usize) -> Opt
     (out.len() <= limit).then_some(out)
 }
 
-/// What a read of a room's commit (not its files) rests on: its gitdir, the common config, packed-refs and info/, and
-/// the loose ref its HEAD names. A commit's own content never changes, so its working tree is no dependency.
+/// What a read of a room's commit (not its files) rests on: its gitdir, the non-branch/non-remote common config,
+/// `info/`, the loose ref its HEAD names, and `packed-refs` only when that loose ref is absent (git always resolves a
+/// regular loose ref before `packed-refs`, and deleting/packing the loose ref fires an event on its entry).
 pub fn head_deps(common: &Path, gitdir: &Path) -> Vec<Dep> {
     let mut out = vec![
         Dep::Dir(gitdir.to_path_buf()),
-        Dep::Entry(common.to_path_buf(), "config".into()),
-        Dep::Entry(common.to_path_buf(), "packed-refs".into()),
+        Dep::ConfigNonBranchRemote(common.to_path_buf()),
     ];
     if std::fs::symlink_metadata(common.join("info")).is_ok_and(|m| m.is_dir()) {
         out.push(Dep::Dir(common.join("info")));
@@ -409,6 +609,7 @@ pub fn head_deps(common: &Path, gitdir: &Path) -> Vec<Dep> {
         .ok()
         .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
         .and_then(|head| head.trim().strip_prefix("ref: ").map(str::to_owned));
+    let mut loose_ref_present = false;
     if let Some(name) = ref_name {
         let rel = Path::new(&name);
         let confined = !name.is_empty()
@@ -421,6 +622,9 @@ pub fn head_deps(common: &Path, gitdir: &Path) -> Vec<Dep> {
             let path = common.join(rel);
             if let (Some(dir), Some(entry)) = (path.parent(), path.file_name()) {
                 if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                        loose_ref_present = true;
+                    }
                     out.push(Dep::Entry(dir.to_path_buf(), entry.to_os_string()));
                 } else if let Some(near) = dir.ancestors().find(|a| {
                     a.starts_with(common)
@@ -432,6 +636,9 @@ pub fn head_deps(common: &Path, gitdir: &Path) -> Vec<Dep> {
                 }
             }
         }
+    }
+    if !loose_ref_present {
+        out.push(Dep::Entry(common.to_path_buf(), "packed-refs".into()));
     }
     out
 }
@@ -501,6 +708,23 @@ mod tests {
         std::fs::write(at.join("a/f.txt"), "one\n").unwrap();
         sh(at, &["add", "a/f.txt"]);
         sh(at, &["commit", "-qm", "one"]);
+    }
+
+    #[test]
+    fn warm_read_sees_first_detached_worktree() {
+        let t = scratch("first-detached");
+        let root = t.join("repo");
+        repo(&root);
+        let room = t.join("room");
+        let common = root.join(".git");
+        let mut kept = kept();
+        let git = Git { timeout: Duration::from_secs(30) };
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        let mut list = || kept.run(&git, &root, &args, || repo_deps(&common, 100).unwrap(), RAW).out;
+        assert_eq!(list().matches("worktree ").count(), 1);
+        sh(&root, &["worktree", "add", "-q", "--detach", room.to_str().unwrap()]);
+        assert_eq!(list(), git.call(&root, &args, RAW).out);
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     const STATUS: [&str; 4] = ["status", "--porcelain=v2", "-z", "--untracked-files=all"];
@@ -833,6 +1057,72 @@ mod tests {
         std::fs::write(refs.join("heads/main"), format!("{second}\n")).unwrap();
         std::fs::write(refs.join("heads/lane/x"), format!("{second}\n")).unwrap();
         assert!(!status(&mut kept, &room).is_empty(), "the room's HEAD moved with the new refs tree");
+    }
+
+    #[test]
+    fn branch_and_remote_config_writes_do_not_invalidate_room_status_but_core_changes_do() {
+        let t = scratch("cfg-narrow");
+        let root = t.join("repo");
+        repo(&root);
+        let room = t.join("room");
+        sh(&root, &["worktree", "add", "-q", "-b", "lane/x", room.to_str().unwrap()]);
+        let mut kept = kept();
+        assert_eq!(status(&mut kept, &room), "");
+        assert_eq!(rerun(&mut kept, &room), 0, "warm room status hits cache");
+
+        // Writing a branch lease or remote entry to .git/config must NOT invalidate room status.
+        sh(&root, &["config", "--local", "branch.lane/other.fabLeaseHolder", "seat-a"]);
+        sh(&root, &["config", "--local", "remote.extra.url", "https://example.invalid/x.git"]);
+        assert_eq!(
+            rerun(&mut kept, &room),
+            0,
+            "branch/remote config writes must not re-run room git status"
+        );
+
+        // Changing a non-branch/non-remote config key (e.g. core.*) MUST invalidate room status fail-closed.
+        sh(&root, &["config", "--local", "core.autocrlf", "input"]);
+        assert_eq!(
+            rerun(&mut kept, &room),
+            1,
+            "core.* config change must invalidate cached room status"
+        );
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn packed_refs_write_does_not_invalidate_room_status_with_loose_head_ref() {
+        let t = scratch("packed-loose");
+        let root = t.join("repo");
+        repo(&root);
+        let room = t.join("room");
+        sh(&root, &["worktree", "add", "-q", "-b", "lane/loose", room.to_str().unwrap()]);
+        assert!(root.join(".git/refs/heads/lane/loose").is_file(), "lane/loose must be a loose ref");
+
+        let mut kept = kept();
+        assert_eq!(status(&mut kept, &room), "");
+        assert_eq!(rerun(&mut kept, &room), 0);
+
+        let sha = sh(&root, &["rev-parse", "HEAD"]);
+        std::fs::write(
+            root.join(".git/packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled sorted \n{sha} refs/heads/unrelated\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            rerun(&mut kept, &room),
+            0,
+            "packed-refs write must not invalidate room status whose HEAD resolves to a loose ref"
+        );
+
+        // Packing refs (deleting the loose ref) MUST invalidate so subsequent updates are observed.
+        sh(&root, &["pack-refs", "--all"]);
+        assert!(!root.join(".git/refs/heads/lane/loose").exists());
+        assert_eq!(
+            rerun(&mut kept, &room),
+            1,
+            "deleting/packing the loose ref must invalidate room status"
+        );
+        let _ = std::fs::remove_dir_all(&t);
     }
 }
 

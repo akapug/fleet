@@ -6,7 +6,7 @@ import "testing"
 // read only for a --seat word before `--` that is a seat name.
 func TestLaunchSeatReadsOnlyTheSeatWordBeforeTheDoubleDash(t *testing.T) {
 	cases := map[string][]string{
-		"example-seat": {"--seat", "example-seat", "--", "--model", "m"},
+		"lead-seat": {"--seat", "lead-seat", "--", "--model", "m"},
 		"s.1":         {"--cwd", "/x", "--seat=s.1"},
 		"":            {"--", "--seat", "after-dash"},
 	}

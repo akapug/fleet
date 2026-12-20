@@ -22,6 +22,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -42,6 +43,52 @@ const GATE_EVENTS: [&str; 2] = ["PreToolUse", "Stop"];
 const MEASURED: &str = ".measured";
 /// The most event names the writer keeps a rename reading for; past it the readings are read again.
 const RENAMES_MAX: usize = 256;
+/// File identity and modification stamp: `(dev, ino, len, mtime_ns, ctime_ns)`.
+type FileStamp = (u64, u64, u64, i64, i64);
+/// Settled stamp of a proven-absent path: inode 0 never matches a real file.
+const ABSENT_STAMP: FileStamp = (0, 0, 0, 0, 0);
+/// Nanoseconds per second for filesystem timestamp conversion.
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+/// Racy-write settle window in nanoseconds (2 s): a stat younger than this is never cached
+/// so two writes inside one timestamp tick cannot serve a stale reading.
+const STAT_RACY_NS: i64 = 2_000_000_000;
+/// Maximum entries kept in the process-incarnation proof cache (`proved`).
+const PROVED_CACHE_MAX: usize = 256;
+/// Maximum entries kept in the per-writer agy parent-transcript resolution cache.
+const AGY_PARENTS_MAX: usize = 256;
+/// Maximum entries kept in the settled idle-zero subagent count cache (`Wired::count`).
+const IDLE_COUNT_CACHE_MAX: usize = 256;
+
+fn settled_stamp_from_meta(st: &std::fs::Metadata) -> Option<FileStamp> {
+    let now = fleetd_infra::time::unix_now_ns()?;
+    let mtime_ns = st.mtime().checked_mul(NANOS_PER_SEC)?.checked_add(st.mtime_nsec())?;
+    let ctime_ns = st.ctime().checked_mul(NANOS_PER_SEC)?.checked_add(st.ctime_nsec())?;
+    let latest = mtime_ns.max(ctime_ns);
+    (now - i128::from(latest) > i128::from(STAT_RACY_NS))
+        .then_some((st.dev(), st.ino(), st.size(), mtime_ns, ctime_ns))
+}
+
+fn settled_file_or_absent(path: &Path) -> Option<FileStamp> {
+    match std::fs::symlink_metadata(path) {
+        Ok(st) if st.file_type().is_file() => settled_stamp_from_meta(&st),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(ABSENT_STAMP),
+        _ => None,
+    }
+}
+
+fn settled_dir_or_absent(path: &Path) -> Option<FileStamp> {
+    match std::fs::symlink_metadata(path) {
+        Ok(st) if st.file_type().is_dir() => settled_stamp_from_meta(&st),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(ABSENT_STAMP),
+        _ => None,
+    }
+}
+
+fn devin_wal_path(store: &Path) -> PathBuf {
+    let mut os = store.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
 
 /// A harness process: its pid and its start ticks (/proc/<pid>/stat field 22).
 pub type Harness = (i64, String);
@@ -120,6 +167,26 @@ pub trait Readers: Send + Sync {
     }
 }
 
+/// Settled Devin store count cached per seat while both `sessions.db` and `sessions.db-wal` remain unchanged.
+struct DevinCache {
+    store: PathBuf,
+    worktree: String,
+    since_bits: u64,
+    db_stamp: FileStamp,
+    wal_stamp: FileStamp,
+    running: i64,
+    census_payload: Option<Value>,
+}
+
+/// Cached agy parent-transcript resolution keyed by normalized child/root transcript path.
+struct CachedAgyParent {
+    dev: u64,
+    ino: u64,
+    stamp: Option<FileStamp>,
+    root: String,
+    is_child: bool,
+}
+
 #[derive(Default)]
 struct Seat {
     payload: Option<Map<String, Value>>,
@@ -140,6 +207,8 @@ struct Seat {
     agy: Option<Harness>,
     /// A Devin seat's (store, worktree); Some(None): not a Devin seat; None: its record not read yet.
     devin: Option<Option<(PathBuf, Option<String>)>>,
+    /// Settled Devin count cache keyed by store/WAL stat stamps.
+    devin_cache: Option<DevinCache>,
 }
 
 impl Seat {
@@ -186,6 +255,10 @@ pub struct SeatLive<R: Readers> {
     seats: Mutex<BTreeMap<String, Seat>>,
     /// Each event name no register record holds, with the seat the rename lineage says it is now and when that was read.
     renames: Mutex<BTreeMap<String, (f64, Option<String>)>>,
+    /// Bounded agy transcript -> `(root, is_child)` cache validated by `(dev, ino)` and settled stamp.
+    agy_parents: Mutex<BTreeMap<String, CachedAgyParent>>,
+    /// Census rows read by the most recent `adopt()` call so `tick()` reuses them in the same pass.
+    last_adopt_rows: Mutex<Option<BTreeMap<String, Vec<Value>>>>,
 }
 
 fn guard_of(err: &str) -> String {
@@ -251,7 +324,52 @@ fn session_id_ok(session: &str) -> bool {
 
 impl<R: Readers> SeatLive<R> {
     pub fn new(readers: R) -> SeatLive<R> {
-        SeatLive { readers, seats: Mutex::new(BTreeMap::new()), renames: Mutex::new(BTreeMap::new()) }
+        SeatLive {
+            readers,
+            seats: Mutex::new(BTreeMap::new()),
+            renames: Mutex::new(BTreeMap::new()),
+            agy_parents: Mutex::new(BTreeMap::new()),
+            last_adopt_rows: Mutex::new(None),
+        }
+    }
+
+    fn resolve_agy_parent(&self, tpath: &str, hint: Option<&str>) -> (String, bool) {
+        let own = crate::census::agy_transcript_of(tpath).unwrap_or_else(|| tpath.to_owned());
+        let norm_own = crate::census::normpath(&own);
+        let meta = std::fs::symlink_metadata(&norm_own).ok().filter(|st| st.file_type().is_file());
+        let settled = meta.as_ref().and_then(settled_stamp_from_meta);
+        if let Some(ref st) = meta {
+            let held = self.agy_parents.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = held.get(&norm_own) {
+                if entry.dev == st.dev()
+                    && entry.ino == st.ino()
+                    && (entry.is_child || (settled.is_some() && entry.stamp == settled))
+                {
+                    return (entry.root.clone(), entry.is_child);
+                }
+            }
+        }
+        let root = crate::census::agy_parent_transcript(tpath, hint).unwrap_or_else(|| tpath.to_owned());
+        let is_child = crate::census::normpath(&root) != norm_own;
+        if let Some(st) = meta {
+            if is_child || settled.is_some() {
+                let mut held = self.agy_parents.lock().unwrap_or_else(|p| p.into_inner());
+                if held.len() >= AGY_PARENTS_MAX && !held.contains_key(&norm_own) {
+                    held.clear();
+                }
+                held.insert(
+                    norm_own,
+                    CachedAgyParent {
+                        dev: st.dev(),
+                        ino: st.ino(),
+                        stamp: settled,
+                        root: root.clone(),
+                        is_child,
+                    },
+                );
+            }
+        }
+        (root, is_child)
     }
 
     /// The seat an event's name counts: the name itself while a register record holds it; else, for a seat renamed while
@@ -300,9 +418,8 @@ impl<R: Readers> SeatLive<R> {
             p.insert("transcript_path".into(), json!(tpath));
             let identity = if agy_path {
                 let hint = rec.payload.as_ref().and_then(|p| p.get("transcript_path")?.as_str().map(str::to_owned));
-                let root = crate::census::agy_parent_transcript(tpath, hint.as_deref()).unwrap_or_else(|| tpath.to_owned());
-                let own = crate::census::agy_transcript_of(tpath).unwrap_or_else(|| tpath.to_owned());
-                agy_child = crate::census::normpath(&root) != crate::census::normpath(&own);
+                let (root, is_child) = self.resolve_agy_parent(tpath, hint.as_deref());
+                agy_child = is_child;
                 if let Some(cid) = crate::census::agy_conversation_id(&root) {
                     p.insert("session_id".into(), json!(cid));
                 }
@@ -430,22 +547,69 @@ impl<R: Readers> SeatLive<R> {
     }
 
     fn recount(&self, seat: &str, rec: &mut Seat, now: f64) {
+        self.recount_with_rows(seat, rec, now, &mut None);
+    }
+
+    fn recount_with_rows(
+        &self,
+        seat: &str,
+        rec: &mut Seat,
+        now: f64,
+        tick_rows: &mut Option<BTreeMap<String, Vec<Value>>>,
+    ) {
         // Only a count that was asked starts the retry clock: a seat whose first event named no transcript is not held off.
         if rec.payload.is_some() || rec.is_devin() || rec.own_unread() {
             rec.tried = now;
         }
         if let Some(Some((store, worktree))) = rec.devin.clone() {
             // A Devin seat's lanes are its store's, bound to its one live process's start and its own worktree.
-            let since = rec.harness.as_ref().and_then(|h| self.devin_since(seat, h));
+            let since = rec.harness.as_ref().and_then(|h| self.devin_since_with_rows(seat, h, tick_rows));
             let worktree = worktree.as_deref().filter(|w| w.starts_with('/'));
             let (Some(since), Some(worktree)) = (since, worktree) else {
+                rec.devin_cache = None;
                 (rec.running, rec.census_payload) = (None, None);
                 return;
             };
+            let since_bits = if since == 0.0 { 0.0_f64.to_bits() } else { since.to_bits() };
+            let wal = devin_wal_path(&store);
+            let before = settled_file_or_absent(&store).zip(settled_file_or_absent(&wal));
+            let hit = before.and_then(|(db_s, wal_s)| {
+                let cached = rec.devin_cache.as_ref()?;
+                (cached.store == store
+                    && cached.worktree == worktree
+                    && cached.since_bits == since_bits
+                    && cached.db_stamp == db_s
+                    && cached.wal_stamp == wal_s)
+                    .then(|| (cached.running, cached.census_payload.clone()))
+            });
+            if let Some((running, census_payload)) = hit {
+                rec.running = Some(running);
+                rec.census_payload = census_payload;
+                return;
+            }
             let state_dir = self.readers.state_dir();
             let (agents, session, _why) = crate::devin::running(&store, Some(worktree), Some(since), Some(&state_dir));
-            rec.running = agents.map(|a| a.len() as i64);
-            rec.census_payload = session.map(|s| json!({"session_id": format!("devin:{s}"), "store": store.to_string_lossy()}));
+            let running = agents.map(|a| a.len() as i64);
+            let census_payload = session.map(|s| json!({"session_id": format!("devin:{s}"), "store": store.to_string_lossy()}));
+            rec.running = running;
+            rec.census_payload = census_payload.clone();
+            if let (Some(count), Some((db_s, wal_s))) = (running, before) {
+                let still_settled = settled_file_or_absent(&store) == Some(db_s)
+                    && settled_file_or_absent(&wal) == Some(wal_s);
+                if still_settled {
+                    rec.devin_cache = Some(DevinCache {
+                        store,
+                        worktree: worktree.to_owned(),
+                        since_bits,
+                        db_stamp: db_s,
+                        wal_stamp: wal_s,
+                        running: count,
+                        census_payload,
+                    });
+                    return;
+                }
+            }
+            rec.devin_cache = None;
             return;
         }
         rec.running = if rec.own_unread() { None } else { rec.payload.as_ref().and_then(|p| self.readers.count(p, now)) };
@@ -453,8 +617,13 @@ impl<R: Readers> SeatLive<R> {
 
     /// Check both identities after reading the ancestry and epoch: either PID may have been reused since the hook or
     /// census. A stale main row contradicts the binding; it must not be filtered out into the no-census fallback.
-    fn devin_since(&self, seat: &str, harness: &Harness) -> Option<f64> {
-        let census = self.readers.rows();
+    fn devin_since_with_rows(
+        &self,
+        seat: &str,
+        harness: &Harness,
+        tick_rows: &mut Option<BTreeMap<String, Vec<Value>>>,
+    ) -> Option<f64> {
+        let census = tick_rows.get_or_insert_with(|| self.readers.rows());
         let rows = census.get(seat).map(Vec::as_slice).unwrap_or_default();
         let pids = rows.iter().filter_map(|r| r["pid"].as_i64().filter(|p| *p > 0)).collect();
         let main = self.census_main(harness.0, &pids)?;
@@ -551,9 +720,12 @@ impl<R: Readers> SeatLive<R> {
 
     pub fn tick(&self, due_only: bool) -> (u32, u32) {
         let now = self.readers.now();
-        if !due_only {
-            self.adopt();
-        }
+        let mut tick_rows = if !due_only {
+            let _ = self.adopt();
+            self.last_adopt_rows.lock().unwrap_or_else(|p| p.into_inner()).take()
+        } else {
+            None
+        };
         let mut seats = self.seats.lock().unwrap_or_else(|p| p.into_inner());
         let names: Vec<String> = seats
             .iter()
@@ -575,7 +747,7 @@ impl<R: Readers> SeatLive<R> {
             if !due_only && rec.agy.is_some() && rec.agy == rec.harness {
                 moved = self.bind_own(rec, true);
             }
-            self.recount(&seat, rec, now);
+            self.recount_with_rows(&seat, rec, now, &mut tick_rows);
             while rec.recounts.front().is_some_and(|t| *t <= now) {
                 rec.recounts.pop_front();
             }
@@ -619,6 +791,7 @@ impl<R: Readers> SeatLive<R> {
             seats.insert(seat.clone(), rec);
             out.push(seat);
         }
+        *self.last_adopt_rows.lock().unwrap_or_else(|p| p.into_inner()) = Some(census);
         out
     }
 
@@ -763,7 +936,9 @@ impl Readers for Wired {
         })
     }
     fn count(&self, payload: &Map<String, Value>, _now: f64) -> Option<i64> {
-        self.resident.live_count(&Value::Object(payload.clone()))
+        wired_count_cached(idle_count_cache(), &self.root, payload, || {
+            self.resident.live_count(&Value::Object(payload.clone()))
+        })
     }
     fn start_of(&self, pid: i64) -> Option<String> {
         start_ticks(pid)
@@ -823,23 +998,134 @@ pub fn harness_of(hook_pid: i32) -> Option<Harness> {
     Some((i64::from(parent), start.to_string()))
 }
 
-pub fn proved(harness: Option<&Harness>, vendored: &BTreeSet<String>) -> Option<Harness> {
-    use fleetd_seats::census::{classify, Kind, ProcFs};
+/// Settled stat stamps for all files/dirs observed for one idle-zero count.
+#[derive(PartialEq, Eq)]
+struct IdleStamps(Vec<(PathBuf, FileStamp)>);
+
+/// Bounded cache of settled idle-zero subagent counts keyed by `(state_root, transcript_path)`.
+/// Only `Some(0)` is cached: when zero children and zero live background shells exist and every watched
+/// transcript, subagent directory, and settings file stays at the same settled stat stamp, no child can appear.
+type IdleCountCache = Mutex<BTreeMap<(PathBuf, PathBuf), IdleStamps>>;
+
+fn idle_count_cache() -> &'static IdleCountCache {
+    static CACHE: OnceLock<IdleCountCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn idle_count_stamps(root: &Path, payload: &Map<String, Value>) -> Option<(PathBuf, IdleStamps)> {
+    let tpath = payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let settings_path = root.join("settings.json");
+    let settings_stamp = settled_file_or_absent(&settings_path)?;
+    let transcript = PathBuf::from(tpath);
+    let transcript_stamp = settled_file_or_absent(&transcript).filter(|s| *s != ABSENT_STAMP)?;
+    let mut stamps = vec![(settings_path, settings_stamp), (transcript.clone(), transcript_stamp)];
+    if crate::census::is_agy_transcript(tpath) {
+        let sub_dir = transcript.parent()?.parent()?.join("subagents");
+        let sub_stamp = settled_dir_or_absent(&sub_dir)?;
+        stamps.push((sub_dir, sub_stamp));
+    } else {
+        let sess = crate::census::session_dir(&Value::Object(payload.clone()))?;
+        let sub_dir = sess.join("subagents");
+        let wf_dir = sub_dir.join("workflows");
+        let sub_stamp = settled_dir_or_absent(&sub_dir)?;
+        let wf_stamp = settled_dir_or_absent(&wf_dir)?;
+        stamps.push((sub_dir, sub_stamp));
+        stamps.push((wf_dir, wf_stamp));
+    }
+    Some((transcript, IdleStamps(stamps)))
+}
+
+fn wired_count_cached(
+    cache: &IdleCountCache,
+    root: &Path,
+    payload: &Map<String, Value>,
+    fetch: impl FnOnce() -> Option<i64>,
+) -> Option<i64> {
+    let before = idle_count_stamps(root, payload);
+    if let Some((ref transcript, ref stamps)) = before {
+        let key = (root.to_path_buf(), transcript.clone());
+        let hit = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) == Some(stamps);
+        if hit {
+            return Some(0);
+        }
+    }
+    let got = fetch();
+    if let Some((transcript, stamps)) = before {
+        let key = (root.to_path_buf(), transcript);
+        if got == Some(0) && idle_count_stamps(root, payload).as_ref().is_some_and(|(_, after)| after == &stamps) {
+            let mut held = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if held.len() >= IDLE_COUNT_CACHE_MAX && !held.contains_key(&key) {
+                held.clear();
+            }
+            held.insert(key, stamps);
+        } else {
+            cache.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        }
+    } else if let Some(tpath) = payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).remove(&(root.to_path_buf(), PathBuf::from(tpath)));
+    }
+    got
+}
+
+struct ProvedEntry {
+    comm: String,
+    vendored: BTreeSet<String>,
+    ok: bool,
+}
+
+type ProvedCache = Mutex<BTreeMap<(i32, String), ProvedEntry>>;
+
+fn proved_cache() -> &'static ProvedCache {
+    static CACHE: OnceLock<ProvedCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn proved_with_cache<P: fleetd_seats::census::ProcFs>(
+    proc: &P,
+    cache: &ProvedCache,
+    harness: Option<&Harness>,
+    vendored: &BTreeSet<String>,
+) -> Option<Harness> {
+    use fleetd_seats::census::{classify, Kind};
     let (pid, start) = harness?;
     let pid32 = i32::try_from(*pid).ok().filter(|p| *p > 1)?;
-    let proc = fleetd_seats::census::RealProc::default();
-    let st = proc.stat(pid32).ok().flatten()?;
-    if st.starttime.to_string() != *start {
+    let key = (pid32, start.clone());
+    let Some(st) = proc.stat(pid32).ok().flatten() else {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
         return None;
+    };
+    if st.starttime.to_string() != *start {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        return None;
+    }
+    {
+        let held = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = held.get(&key) {
+            if entry.comm == st.comm && entry.vendored == *vendored {
+                return entry.ok.then(|| (*pid, start.clone()));
+            }
+        }
     }
     let exe = proc.link(pid32, "exe").ok();
     let argv0 = proc.file(pid32, "cmdline").ok().and_then(|raw| {
         raw.split(|b| *b == 0).next().filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned())
     });
-    match classify(&st.comm, exe.as_deref(), argv0.as_deref(), vendored) {
-        Kind::Anthropic | Kind::Codex | Kind::Vendor => Some((*pid, start.clone())),
-        Kind::Other | Kind::Unread => None,
+    let ok = matches!(
+        classify(&st.comm, exe.as_deref(), argv0.as_deref(), vendored),
+        Kind::Anthropic | Kind::Codex | Kind::Vendor
+    );
+    {
+        let mut held = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if held.len() >= PROVED_CACHE_MAX && !held.contains_key(&key) {
+            held.clear();
+        }
+        held.insert(key, ProvedEntry { comm: st.comm, vendored: vendored.clone(), ok });
     }
+    ok.then(|| (*pid, start.clone()))
+}
+
+pub fn proved(harness: Option<&Harness>, vendored: &BTreeSet<String>) -> Option<Harness> {
+    proved_with_cache(&fleetd_seats::census::RealProc::default(), proved_cache(), harness, vendored)
 }
 
 /// Bounded hand-over queue for `Clock::note`: full queues drop notes rather than growing unboundedly (healed on next tick).
@@ -1110,27 +1396,54 @@ mod tests {
     }
 
     #[test]
-    fn prior_dc75601a838c_the_clock_arms_and_a_note_lands_its_memo() {
-        let dir = std::env::temp_dir().join(format!("g5-dc75601a838c-{}", std::process::id()));
+    fn dc75601a838c_the_clock_arms_and_a_note_lands_its_memo() {
+        let dir = std::env::temp_dir().join(format!("fleet-dc75601a838c-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let memo = memo_path(&dir, "seat-a");
+        let (done_tx, done_rx) = mpsc::channel();
+        struct NotifyOnMemo {
+            inner: FakeReaders,
+            memo: PathBuf,
+            done: Mutex<Option<mpsc::Sender<()>>>,
+        }
+        impl Readers for NotifyOnMemo {
+            fn now(&self) -> f64 {
+                if self.memo.exists() {
+                    if let Some(tx) = self.done.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+                self.inner.now()
+            }
+            fn number(&self, key: &str) -> f64 { self.inner.number(key) }
+            fn state_dir(&self) -> PathBuf { self.inner.state_dir() }
+            fn limit(&self, seat: &str) -> Result<Option<i64>, Unread> { self.inner.limit(seat) }
+            fn project(&self, seat: &str) -> Value { self.inner.project(seat) }
+            fn provider(&self, seat: &str) -> Value { self.inner.provider(seat) }
+            fn count(&self, payload: &Map<String, Value>, now: f64) -> Option<i64> { self.inner.count(payload, now) }
+            fn start_of(&self, pid: i64) -> Option<String> { self.inner.start_of(pid) }
+            fn members(&self) -> Result<BTreeMap<String, Value>, String> { self.inner.members() }
+            fn rows(&self) -> BTreeMap<String, Vec<Value>> { self.inner.rows() }
+        }
         let state = Arc::new(FakeState {
             now: Mutex::new(1000.0),
             dir: dir.clone(),
             log: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
         });
-        let clock = Clock::start_with(SeatLive::new(FakeReaders(Arc::clone(&state))), 4, |h, _| h.cloned());
+        let readers = NotifyOnMemo {
+            inner: FakeReaders(Arc::clone(&state)),
+            memo: memo.clone(),
+            done: Mutex::new(Some(done_tx)),
+        };
+        let clock = Clock::start_with(SeatLive::new(readers), 4, |h, _| h.cloned());
         clock.note(fake_note("seat-a", "SessionStart"));
-        let memo = memo_path(&dir, "seat-a");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !memo.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("the armed clock's note must land its memo");
         clock.stop();
         let doc: Value = std::fs::read_to_string(&memo)
             .ok()
             .and_then(|t| fleetd_infra::json::decode::<Value>(t.as_bytes()).ok())
-            .expect("the armed clock's note must land its memo (prior dc75601a838c: the arm raised AttributeError instead)");
+            .expect("the armed clock's note must land its memo");
         assert_eq!(doc["seat"], json!("seat-a"), "{doc}");
         assert_eq!(doc["running"], json!(1), "{doc}");
         assert_eq!(doc["effective"], json!(4), "{doc}");
@@ -1494,5 +1807,203 @@ mod devin_acp_tests {
         live.note(&hook(12));
         assert!(!memo.exists(), "a process the census does not prove the seat's must not carry its count");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn devin_recount_cache_skips_unchanged_store_and_invalidates_on_db_write() {
+        let (readers, memo) = acp("cache-hit", &[(11, 10), (10, 1)]);
+        let dir = readers.dir.clone();
+        let db_path = dir.join("data/devin/cli/sessions.db");
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let live = SeatLive::new(readers);
+        live.note(&hook(11));
+        let doc1: Value = serde_json::from_slice(&std::fs::read(&memo).unwrap()).unwrap();
+        assert_eq!(doc1["running"], json!(1), "cold recount reads one running subagent: {doc1}");
+
+        // Warm tick with unchanged DB + WAL hits devin_cache and avoids re-reading SQLite pages.
+        let r0 = fleetd_infra::proc::thread_read_bytes();
+        let (stamped, dropped) = live.tick(false);
+        let r1 = fleetd_infra::proc::thread_read_bytes();
+        assert_eq!((stamped, dropped), (1, 0));
+        if let (Some(a), Some(b)) = (r0, r1) {
+            assert!(b.saturating_sub(a) < 4096, "warm devin tick must not re-read SQLite DB (delta {})", b.saturating_sub(a));
+        }
+
+        // Updating sessions.db (with a padded payload so file size strictly grows even inside one coarse mtime tick)
+        // invalidates devin_cache immediately on the next recount.
+        let con = rusqlite::Connection::open(&db_path).unwrap();
+        let completed = json!({
+            "role": "tool",
+            "content": "Subagent agent_id=a1 completed",
+            "pad": "z".repeat(8192),
+        })
+        .to_string();
+        con.execute(
+            "insert into message_nodes (session_id, node_id, chat_message) values ('s1', 2, ?1)",
+            [completed],
+        )
+        .unwrap();
+        drop(con);
+        live.note(&hook(11));
+        let doc2: Value = serde_json::from_slice(&std::fs::read(&memo).unwrap()).unwrap();
+        assert_eq!(doc2["running"], json!(0), "DB update must invalidate devin_cache and report 0 running: {doc2}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod cache_perf_tests {
+    use super::*;
+    use fleetd_seats::census::{FdKind, ProcFs, Stat};
+    use std::io;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingProc {
+        stat_val: Mutex<Option<Stat>>,
+        exe: Mutex<String>,
+        cmdline: Mutex<Vec<u8>>,
+        stat_calls: AtomicUsize,
+        exe_calls: AtomicUsize,
+        cmdline_calls: AtomicUsize,
+    }
+
+    impl ProcFs for CountingProc {
+        fn list(&self) -> io::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn stat(&self, _pid: i32) -> io::Result<Option<Stat>> {
+            self.stat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.stat_val.lock().unwrap().clone())
+        }
+        fn link(&self, _pid: i32, _name: &str) -> io::Result<String> {
+            self.exe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.exe.lock().unwrap().clone())
+        }
+        fn file(&self, _pid: i32, _name: &str) -> io::Result<Vec<u8>> {
+            self.cmdline_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.cmdline.lock().unwrap().clone())
+        }
+        fn fd_kind(&self, _pid: i32, _fd: u32) -> io::Result<FdKind> {
+            Ok(FdKind::Other)
+        }
+        fn exists(&self, _pid: i32) -> bool {
+            self.stat_val.lock().unwrap().is_some()
+        }
+        fn owned(&self, _pid: i32) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn proved_cache_skips_exe_and_cmdline_reads_and_invalidates_on_change_or_exit() {
+        let proc = CountingProc {
+            stat_val: Mutex::new(Some(Stat { comm: "claude".into(), ppid: 1, starttime: 500, session: 42 })),
+            exe: Mutex::new("/opt/claude/bin/claude".into()),
+            cmdline: Mutex::new(b"/opt/claude/bin/claude\0--seat\0seat-a\0".to_vec()),
+            stat_calls: AtomicUsize::new(0),
+            exe_calls: AtomicUsize::new(0),
+            cmdline_calls: AtomicUsize::new(0),
+        };
+        let cache = ProvedCache::default();
+        let harness = (42i64, "500".to_owned());
+        let vendored = BTreeSet::new();
+
+        // Cold call reads stat + exe + cmdline.
+        assert_eq!(proved_with_cache(&proc, &cache, Some(&harness), &vendored), Some(harness.clone()));
+        assert_eq!(proc.exe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(proc.cmdline_calls.load(Ordering::SeqCst), 1);
+
+        // Repeated calls with same (pid, start, comm, vendored) skip exe and cmdline completely.
+        for _ in 0..5 {
+            assert_eq!(proved_with_cache(&proc, &cache, Some(&harness), &vendored), Some(harness.clone()));
+        }
+        assert_eq!(proc.exe_calls.load(Ordering::SeqCst), 1, "warm calls must not re-read exe");
+        assert_eq!(proc.cmdline_calls.load(Ordering::SeqCst), 1, "warm calls must not re-read cmdline");
+
+        // Changing comm (e.g. execve) invalidates immediately and reclassifies.
+        proc.stat_val.lock().unwrap().as_mut().unwrap().comm = "bash".into();
+        *proc.exe.lock().unwrap() = "/bin/bash".into();
+        *proc.cmdline.lock().unwrap() = b"/bin/bash\0".to_vec();
+        assert_eq!(proved_with_cache(&proc, &cache, Some(&harness), &vendored), None);
+        assert_eq!(proc.cmdline_calls.load(Ordering::SeqCst), 2, "comm change must invalidate cache");
+
+        // Adding a vendored comm invalidates immediately.
+        let mut with_vendor = BTreeSet::new();
+        with_vendor.insert("bash".to_owned());
+        assert_eq!(proved_with_cache(&proc, &cache, Some(&harness), &with_vendor), Some(harness.clone()));
+        assert_eq!(proc.cmdline_calls.load(Ordering::SeqCst), 3, "vendored change must invalidate cache");
+
+        // Process exit immediately returns None without reading exe/cmdline.
+        *proc.stat_val.lock().unwrap() = None;
+        assert_eq!(proved_with_cache(&proc, &cache, Some(&harness), &with_vendor), None);
+        assert_eq!(proc.cmdline_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn wired_idle_count_cache_skips_recount_and_invalidates_on_append_subagent_and_rotation() {
+        let dir = std::env::temp_dir().join(format!("seatlive-idle-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sess_dir = dir.join("sess-1");
+        let sub_dir = sess_dir.join("subagents");
+        let transcript = dir.join("sess-1.jsonl");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::write(&transcript, b"{\"type\":\"user\"}\n").unwrap();
+
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let mut payload = Map::new();
+        payload.insert("session_id".into(), json!("sess-1"));
+        payload.insert("transcript_path".into(), json!(transcript.to_string_lossy()));
+
+        let cache = IdleCountCache::default();
+        let calls = AtomicUsize::new(0);
+        let fetch_zero = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(0)
+        };
+
+        // Cold count calls fetch once and populates cache (with subagents dir absent).
+        assert_eq!(wired_count_cached(&cache, &dir, &payload, fetch_zero), Some(0));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Repeated calls with unchanged settled files skip fetch completely.
+        for _ in 0..4 {
+            assert_eq!(wired_count_cached(&cache, &dir, &payload, fetch_zero), Some(0));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "unchanged idle session must hit cache");
+
+        // Appending to the parent transcript invalidates immediately.
+        std::fs::write(&transcript, b"{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n").unwrap();
+        assert_eq!(wired_count_cached(&cache, &dir, &payload, fetch_zero), Some(0));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "transcript append must invalidate cache");
+
+        // Creating the subagents directory and a subagent transcript changes ABSENT_STAMP -> real dir inode and invalidates.
+        assert_eq!(wired_count_cached(&cache, &dir, &payload, fetch_zero), Some(0));
+        let before_sub = calls.load(Ordering::SeqCst);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("agent-1.jsonl"), b"{\"type\":\"assistant\"}\n").unwrap();
+        assert_eq!(wired_count_cached(&cache, &dir, &payload, fetch_zero), Some(0));
+        assert_eq!(calls.load(Ordering::SeqCst), before_sub + 1, "new subagent dir/file must invalidate cache");
+
+        // Rotating (replacing inode of) the transcript invalidates immediately.
+        let _ = wired_count_cached(&cache, &dir, &payload, fetch_zero);
+        let before_rot = calls.load(Ordering::SeqCst);
+        let tmp = dir.join("sess-1.jsonl.new");
+        std::fs::write(&tmp, b"{\"type\":\"user\",\"rotated\":true}\n").unwrap();
+        std::fs::rename(&tmp, &transcript).unwrap();
+        assert_eq!(wired_count_cached(&cache, &dir, &payload, fetch_zero), Some(0));
+        assert_eq!(calls.load(Ordering::SeqCst), before_rot + 1, "transcript rotation must invalidate cache");
+
+        // A non-zero running count is never cached so live subagents/shells are always recounted.
+        let nonzero_cache = IdleCountCache::default();
+        let before_nonzero = calls.load(Ordering::SeqCst);
+        let fetch_one = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(1)
+        };
+        assert_eq!(wired_count_cached(&nonzero_cache, &dir, &payload, fetch_one), Some(1));
+        assert_eq!(wired_count_cached(&nonzero_cache, &dir, &payload, fetch_one), Some(1));
+        assert_eq!(calls.load(Ordering::SeqCst), before_nonzero + 2, "non-zero count must never be cached");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

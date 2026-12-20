@@ -871,16 +871,21 @@ pub fn compact_due_with_policy(
     let elapsed = now_instant.saturating_duration_since(last_at);
     let grown = len.saturating_sub(wm.compacted_bytes);
 
-    // Growth trigger: >= policy.min_bytes of new/droppable bytes since the last compaction,
-    // rate-limited by policy.min_interval unless runaway burst growth exceeds the safety cap.
-    if grown >= policy.min_bytes {
-        if elapsed >= policy.min_interval {
-            return true;
-        }
-        let burst_cap = wm.compacted_bytes.saturating_mul(2).max(policy.burst_bytes);
-        if grown >= burst_cap {
-            return true;
-        }
+    // Growth trigger: wait until newly appended bytes reach at least half the last compacted
+    // retained baseline (floored at policy.min_bytes, capped at policy.burst_bytes), rate-limited
+    // by policy.min_interval unless runaway burst growth exceeds the safety cap. This keeps
+    // compaction write amplification bounded on multi-MiB retained journals instead of rewriting
+    // the full retained set every policy.min_bytes (256 KiB) of new appends.
+    let growth_threshold = policy
+        .min_bytes
+        .max(wm.compacted_bytes / 2)
+        .min(policy.burst_bytes);
+    if grown >= growth_threshold && elapsed >= policy.min_interval {
+        return true;
+    }
+    let burst_cap = wm.compacted_bytes.saturating_mul(2).max(policy.burst_bytes);
+    if grown >= burst_cap {
+        return true;
     }
 
     // Periodic retention sweep: once policy.max_interval has elapsed and at least one retained
@@ -1232,6 +1237,59 @@ mod tests {
         std::fs::write(&file, vec![b'a'; 8 * 1024]).unwrap();
         assert!(!compact_due_with_policy(&dir, &wm, retain_s, &policy, t0 + Duration::from_secs(24), e0 + 24.0));
         assert!(compact_due_with_policy(&dir, &wm, retain_s, &policy, t0 + Duration::from_secs(25), e0 + 25.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_due_scales_growth_threshold_with_large_retained_watermark() {
+        let dir = std::env::temp_dir().join(format!("afterfx-scale-wm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = path(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let t0 = Instant::now();
+        let e0 = 80_000.0;
+        let retain_s = 3600.0;
+
+        // With a 2 MiB retained watermark (live-hub steady state), growth_threshold = max(256 KiB, 1 MiB) = 1 MiB.
+        let base_bytes = 2 * 1024 * 1024u64;
+        let wm = CompactWatermark {
+            compacted_bytes: base_bytes,
+            compacted_at: Some(t0),
+            compacted_at_epoch: Some(e0),
+            oldest_terminal_at: Some(e0 - 100.0),
+            compacted_mtime: None,
+        };
+
+        // +256 KiB and +512 KiB grown must NOT trigger compaction even past COMPACT_MIN_INTERVAL.
+        for delta in [COMPACT_MIN_BYTES, 512 * 1024] {
+            std::fs::write(&file, vec![b'a'; (base_bytes + delta) as usize]).unwrap();
+            assert!(
+                !compact_due(&dir, &wm, retain_s, t0 + COMPACT_MIN_INTERVAL, e0 + 60.0),
+                "2 MiB journal must not rewrite after only {delta} B growth"
+            );
+        }
+
+        // At +1 MiB (half of 2 MiB watermark): waits for COMPACT_MIN_INTERVAL, then fires.
+        std::fs::write(&file, vec![b'a'; (base_bytes + base_bytes / 2) as usize]).unwrap();
+        assert!(!compact_due(&dir, &wm, retain_s, t0 + Duration::from_secs(10), e0 + 10.0));
+        assert!(compact_due(&dir, &wm, retain_s, t0 + COMPACT_MIN_INTERVAL, e0 + 60.0));
+
+        // On a very large (20 MiB) watermark, growth_threshold caps at COMPACT_BURST_BYTES (8 MiB).
+        let huge_base = 20 * 1024 * 1024u64;
+        let huge_wm = CompactWatermark {
+            compacted_bytes: huge_base,
+            compacted_at: Some(t0),
+            compacted_at_epoch: Some(e0),
+            oldest_terminal_at: Some(e0 - 100.0),
+            compacted_mtime: None,
+        };
+        let f = std::fs::File::create(&file).unwrap();
+        f.set_len(huge_base + COMPACT_BURST_BYTES - 1).unwrap();
+        assert!(!compact_due(&dir, &huge_wm, retain_s, t0 + COMPACT_MIN_INTERVAL, e0 + 60.0));
+        f.set_len(huge_base + COMPACT_BURST_BYTES).unwrap();
+        assert!(compact_due(&dir, &huge_wm, retain_s, t0 + COMPACT_MIN_INTERVAL, e0 + 60.0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

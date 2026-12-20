@@ -17,7 +17,7 @@ const TAG: &str = "[fab trailer]";
 /// The owner's attribution settings the rung reads: (marks, models, mode), the words casefolded.
 pub fn settings(global: &Path) -> (Vec<String>, Vec<String>, String) {
     let fab_home = fleetd_infra::fabhome::for_global(global);
-    let fleet = Product::fleet(global, Some(&fab_home), Catalog::shipped_fleet());
+    let fleet = Product::fleet(global, Some(&fab_home), Catalog::shipped_fleet_arc());
     let words = |key: &str| -> Vec<String> {
         match fleet.lookup(key, None) {
             Some((fleetd_infra::pyjson::PyJson::Array(items), _)) => items.iter().filter_map(|w| w.as_str().map(py_casefold)).collect(),

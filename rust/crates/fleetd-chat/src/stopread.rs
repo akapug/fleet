@@ -7,10 +7,10 @@ use crate::names::canonical;
 use crate::needs_act;
 use crate::pending;
 use crate::render::{ack_ids, Row};
-use crate::statkey::{self, Stamp};
+use crate::statkey::{self, Lru, Stamp};
 use crate::store::{dm_room, seat_key, slug, ChatStore, DM_PREFIX};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -98,42 +98,78 @@ struct SeenStamp {
 }
 
 struct SeenEntry {
-    tick: u64,
     stamp: SeenStamp,
     rows: Vec<Row>,
 }
 
 #[derive(Default)]
 struct SeenMemo {
-    tick: u64,
-    entries: HashMap<SeenKey, SeenEntry>,
+    lru: Lru<SeenKey, SeenEntry>,
 }
 
 impl SeenMemo {
     fn get(&mut self, key: &SeenKey, stamp: &SeenStamp) -> Option<Vec<Row>> {
-        let entry = self.entries.get_mut(key)?;
+        let entry = self.lru.get_mut(key)?;
         if &entry.stamp != stamp {
             return None;
         }
-        self.tick = self.tick.wrapping_add(1);
-        entry.tick = self.tick;
         Some(entry.rows.clone())
     }
 
     fn insert(&mut self, key: SeenKey, stamp: SeenStamp, rows: Vec<Row>) {
-        if !self.entries.contains_key(&key) && self.entries.len() >= SEEN_MEMO_MAX {
-            if let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
-                self.entries.remove(&oldest);
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.entries.insert(key, SeenEntry { tick: self.tick, stamp, rows });
+        self.lru.insert(key, SeenEntry { stamp, rows }, SEEN_MEMO_MAX);
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use fleetd_infra::heap::HeapSize;
+        self.lru
+            .values()
+            .map(|e| {
+                e.rows
+                    .iter()
+                    .map(|r| fleetd_infra::heap::json_object_bytes_unsampled(r) as usize)
+                    .sum::<usize>()
+                    + e.stamp.names.heap_bytes()
+                    + std::mem::size_of::<SeenEntry>()
+            })
+            .sum::<usize>()
+            .saturating_add(self.lru.len() * std::mem::size_of::<(SeenKey, u64)>())
     }
 }
 
 fn seen_memo() -> &'static Mutex<SeenMemo> {
     static MEMO: OnceLock<Mutex<SeenMemo>> = OnceLock::new();
     MEMO.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn clear_seen_memo_for_rooms(store: &ChatStore, rooms: &[&str], seat: &str, session: &str) {
+    let settings_root = fleetd_infra::fs::effective_settings_root(store.settings_root()).to_path_buf();
+    if let Ok(mut memo) = seen_memo().lock() {
+        for room in rooms {
+            let key: SeenKey = (
+                store.chat_dir.clone(),
+                settings_root.clone(),
+                (*room).to_string(),
+                seat.to_string(),
+                session.to_string(),
+            );
+            memo.lru.remove(&key);
+        }
+    }
+}
+
+/// Process-wide settled per-room Stop memo, bounded by `SEEN_MEMO_MAX` via `statkey::Lru`.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    vec![fleetd_infra::heap::Reading::new(
+        "chat.stopread.seen_memo",
+        "stopread.rs:MEMO",
+        "SEEN_MEMO_MAX",
+    )
+    .bound(SEEN_MEMO_MAX)
+    .read(seen_memo(), |r, held| {
+        r.entries(held.lru.len()).bytes(held.heap_bytes() as u64)
+    })]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -249,10 +285,11 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
     };
     let settings = store.settings();
     let law = needs_act::Law::of(&settings);
-    let sc = delivery::seat_scope(store, seat);
     let now = crate::readop::now_epoch();
+    let (roster, failed) = crate::roster::roster_checked_shared(store);
+    let sc = delivery::seat_scope_from_roster(&roster, seat, now);
     let mut names = deliverable::seat_names(seat, &sc);
-    for alias in crate::roster::seat_all_aliases(store, seat, now) {
+    for alias in crate::roster::seat_all_aliases_with_roster(store, &roster, failed, seat, now) {
         if !alias.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(&alias)) {
             names.push(alias);
         }
@@ -275,7 +312,6 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => unread.push(format!("room {lane}: {e}")),
     }
-    let (roster, failed) = crate::roster::roster_checked_shared(store);
     if failed {
         unread.push("the roster".to_string());
     }
@@ -319,7 +355,7 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         let held: Vec<Row> = if rows.is_empty() {
             Vec::new()
         } else {
-            let (acts, fault) = pending::ack_acts(store, &room);
+            let (acts, fault) = pending::ack_acts_shared(store, &room);
             let mut done: BTreeMap<String, String> = BTreeMap::new();
             if fault.is_none() {
                 for act in acts.iter().chain(rows.iter().filter(|r| crate::render::truthy(r.get("ack")))) {
@@ -420,6 +456,426 @@ mod failopen_hardening_tests {
         assert!(
             got.unread.iter().any(|u| u.contains(&lane)),
             "pending must report dangling DM lane symlink {lane} in unread, got {got:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod incremental_parity_tests {
+    use super::*;
+    use crate::cursor::Anchor;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let suffix = fleetd_infra::crypto::hex_encode(
+                &fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0x55; 6]),
+            );
+            let dir = std::env::temp_dir().join(format!("fleet-stopread-inc-{tag}-{suffix}"));
+            fs::create_dir_all(dir.join("chat")).unwrap();
+            fs::create_dir_all(dir.join("global")).unwrap();
+            Self(dir)
+        }
+
+        fn store(&self) -> ChatStore {
+            let store = ChatStore::new(self.0.join("chat"), self.0.join("global"));
+            store.ensure_dirs().unwrap();
+            store
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rchar() -> u64 {
+        let io = fs::read_to_string("/proc/thread-self/io").expect("/proc/thread-self/io");
+        io.lines()
+            .find_map(|l| l.strip_prefix("rchar:"))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("rchar line")
+    }
+
+    fn write_eof_cursor(store: &ChatStore, room: &str, seat: &str, session: &str) {
+        let path = store.room_path(room);
+        let st = fs::metadata(&path).unwrap();
+        let state = cursor::state(st.dev(), st.ino(), st.size(), None, None, false, 0, Anchor::Start);
+        let cp = cursor::cursor_path(store, room, seat, Some(session), false);
+        if let Some(p) = cp.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(&cp, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    fn append_line(path: &std::path::Path, row: &Value) {
+        let mut fh = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        writeln!(fh, "{row}").unwrap();
+    }
+
+    fn append_noise(path: &std::path::Path, room: &str, count: usize, pad_len: usize, base_id: u64) {
+        let mut fh = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        let pad = "n".repeat(pad_len);
+        for i in 0..count {
+            let row = json!({
+                "id": format!("{:012x}", base_id + i as u64),
+                "ts": "2026-12-18T10:00:00Z",
+                "from": "bob",
+                "text": format!("@charlie chatter-{room}-{i} {pad}"),
+            });
+            writeln!(fh, "{row}").unwrap();
+        }
+    }
+
+    fn cold_pending(store: &ChatStore, rooms: &[&str], seat: &str, session: &str, primary: &str) -> Pending {
+        let paths: Vec<PathBuf> = rooms.iter().map(|r| store.room_path(r)).collect();
+        delivery::clear_room_tails_for_paths(&paths);
+        clear_seen_memo_for_rooms(store, rooms, seat, session);
+        pending(store, seat, Some(session), primary)
+    }
+
+    fn big_roster_json() -> String {
+        let mut map = serde_json::Map::new();
+        let pad = "r".repeat(1_600);
+        for i in 0..60 {
+            let name = if i == 0 {
+                "alice".to_string()
+            } else if i == 1 {
+                "bob".to_string()
+            } else {
+                format!("seat-{i:02}")
+            };
+            map.insert(
+                name,
+                json!({
+                    "session": format!("sess-{i:02}"),
+                    "sessions": [format!("sess-{i:02}")],
+                    "home_room": "main",
+                    "note": pad,
+                }),
+            );
+        }
+        serde_json::to_string(&Value::Object(map)).unwrap()
+    }
+
+    #[test]
+    fn unchanged_room_settled_and_racy_matches_cold_scan() {
+        let scratch = Scratch::new("unchanged");
+        let store = scratch.store();
+        fs::write(scratch.0.join("global").join("settings.json"), "{}").unwrap();
+        fs::write(
+            scratch.0.join("chat").join(".roster.json"),
+            r#"{"alice":{"home_room":"alpha"},"bob":{},"charlie":{}}"#,
+        )
+        .unwrap();
+
+        let alpha = store.room_path("alpha");
+        append_noise(&alpha, "alpha", 1, 32, 0x1000);
+        write_eof_cursor(&store, "alpha", "alice", "sess-a");
+        append_noise(&alpha, "alpha", 120, 1_500, 0x2000);
+        append_line(
+            &alpha,
+            &json!({
+                "id": "aa0000000001",
+                "ts": "2026-12-18T10:01:00Z",
+                "from": "bob",
+                "text": "@alice [ACT] hold on unchanged room",
+            }),
+        );
+
+        // Inside statkey::RACY_NS: warm repeat must match cold scan while avoiding full re-read.
+        let first_racy = pending(&store, "alice", Some("sess-a"), "alpha");
+        let b0 = rchar();
+        let second_racy = pending(&store, "alice", Some("sess-a"), "alpha");
+        let racy_read_bytes = rchar() - b0;
+        let cold_racy = cold_pending(&store, &["alpha"], "alice", "sess-a", "alpha");
+        assert_eq!(first_racy, cold_racy);
+        assert_eq!(second_racy, cold_racy);
+        assert!(
+            racy_read_bytes < 32_768,
+            "racy unchanged repeat read {racy_read_bytes} bytes (expected < 32 KB; uncached room is ~200 KB)"
+        );
+
+        // Past statkey::RACY_NS: settled memo and settled room tail must also match cold scan.
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let settled_warm = pending(&store, "alice", Some("sess-a"), "alpha");
+        let settled_repeat = pending(&store, "alice", Some("sess-a"), "alpha");
+        let settled_cold = cold_pending(&store, &["alpha"], "alice", "sess-a", "alpha");
+        assert_eq!(settled_warm, settled_cold);
+        assert_eq!(settled_repeat, settled_cold);
+    }
+
+    #[test]
+    fn appended_rows_read_incremental_delta_only_and_match_cold_scan() {
+        let scratch = Scratch::new("append-delta");
+        let store = scratch.store();
+        fs::write(scratch.0.join("global").join("settings.json"), "{}").unwrap();
+        fs::write(
+            scratch.0.join("chat").join(".roster.json"),
+            r#"{"alice":{"home_room":"work"},"bob":{},"charlie":{}}"#,
+        )
+        .unwrap();
+
+        let room_path = store.room_path("work");
+        append_noise(&room_path, "work", 1, 32, 0x3000);
+        write_eof_cursor(&store, "work", "alice", "sess-inc");
+        append_noise(&room_path, "work", 200, 1_500, 0x4000);
+        let size_before = fs::metadata(&room_path).unwrap().size();
+        assert!(size_before > 300_000, "fixture must exceed 300 KB, got {size_before}");
+
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let warm = pending(&store, "alice", Some("sess-inc"), "work");
+        assert!(warm.rows.is_empty());
+
+        // Append one holding row (~120 bytes): incremental tail cache must read only the delta + small probe.
+        append_line(
+            &room_path,
+            &json!({
+                "id": "bb0000000001",
+                "ts": "2026-12-18T10:05:00Z",
+                "from": "bob",
+                "text": "@alice [ACT] incremental delta row 1",
+            }),
+        );
+        let b0 = rchar();
+        let after_one = pending(&store, "alice", Some("sess-inc"), "work");
+        let delta_one = rchar() - b0;
+        let cold_one = cold_pending(&store, &["work"], "alice", "sess-inc", "work");
+        assert_eq!(after_one, cold_one);
+        assert_eq!(after_one.rows.len(), 1);
+        assert_eq!(after_one.rows[0].1.get("id").and_then(Value::as_str), Some("bb0000000001"));
+        assert!(
+            delta_one < 32_768,
+            "1-row append on {size_before}B room read {delta_one} bytes (expected < 32 KB incremental delta)"
+        );
+
+        // Append a second row on top of the already-extended tail cache (still inside RACY_NS).
+        append_line(
+            &room_path,
+            &json!({
+                "id": "bb0000000002",
+                "ts": "2026-12-18T10:06:00Z",
+                "from": "bob",
+                "text": "@alice [ACT] incremental delta row 2",
+            }),
+        );
+        let b1 = rchar();
+        let after_two = pending(&store, "alice", Some("sess-inc"), "work");
+        let delta_two = rchar() - b1;
+        let cold_two = cold_pending(&store, &["work"], "alice", "sess-inc", "work");
+        assert_eq!(after_two, cold_two);
+        assert_eq!(after_two.rows.len(), 2);
+        assert!(
+            delta_two < 32_768,
+            "2nd 1-row append on {size_before}B room read {delta_two} bytes (expected < 32 KB incremental delta)"
+        );
+    }
+
+    #[test]
+    fn truncated_rewritten_and_rotated_rooms_reload_full_and_match_cold_scan() {
+        let scratch = Scratch::new("truncate-rewrite-rotate");
+        let store = scratch.store();
+        fs::write(scratch.0.join("global").join("settings.json"), "{}").unwrap();
+        fs::write(
+            scratch.0.join("chat").join(".roster.json"),
+            r#"{"alice":{"home_room":"rot"},"bob":{},"charlie":{}}"#,
+        )
+        .unwrap();
+
+        let room_path = store.room_path("rot");
+        let seed_line = serde_json::to_string(&json!({
+            "id": "cc0000000000",
+            "ts": "2026-12-18T10:00:00Z",
+            "from": "bob",
+            "text": "@charlie seed",
+        }))
+        .unwrap();
+        fs::write(&room_path, format!("{seed_line}\n")).unwrap();
+        write_eof_cursor(&store, "rot", "alice", "sess-rot");
+        let row_a = serde_json::to_string(&json!({
+            "id": "cc0000000001",
+            "ts": "2026-12-18T10:01:00Z",
+            "from": "bob",
+            "text": "@alice [ACT] first-version-payload-xxxx",
+        }))
+        .unwrap();
+        let row_b = serde_json::to_string(&json!({
+            "id": "cc0000000002",
+            "ts": "2026-12-18T10:02:00Z",
+            "from": "bob",
+            "text": "@alice [ACT] extra-row-before-truncation",
+        }))
+        .unwrap();
+        append_line(&room_path, &serde_json::from_str::<Value>(&row_a).unwrap());
+        append_line(&room_path, &serde_json::from_str::<Value>(&row_b).unwrap());
+
+        // Populate warm cache.
+        let initial = pending(&store, "alice", Some("sess-rot"), "rot");
+        assert_eq!(initial.rows.len(), 2);
+
+        // 1. Same-inode truncation (shorter file): must invalidate tail cache and reload cleanly.
+        fs::write(&room_path, format!("{seed_line}\n{row_a}\n")).unwrap();
+        let after_trunc = pending(&store, "alice", Some("sess-rot"), "rot");
+        let cold_trunc = cold_pending(&store, &["rot"], "alice", "sess-rot", "rot");
+        assert_eq!(after_trunc, cold_trunc);
+        assert_eq!(after_trunc.rows.len(), 1);
+        assert_eq!(after_trunc.rows[0].1.get("id").and_then(Value::as_str), Some("cc0000000001"));
+
+        // 2. Same-inode, same-size rewrite with different content: probe/timestamp must invalidate.
+        let row_a_same_len = serde_json::to_string(&json!({
+            "id": "cc0000000009",
+            "ts": "2026-12-18T10:01:00Z",
+            "from": "bob",
+            "text": "@alice [ACT] other-version-payload-yyyy",
+        }))
+        .unwrap();
+        assert_eq!(row_a.len(), row_a_same_len.len());
+        fs::write(&room_path, format!("{seed_line}\n{row_a_same_len}\n")).unwrap();
+        let after_rewrite = pending(&store, "alice", Some("sess-rot"), "rot");
+        let cold_rewrite = cold_pending(&store, &["rot"], "alice", "sess-rot", "rot");
+        assert_eq!(after_rewrite, cold_rewrite);
+        assert_eq!(after_rewrite.rows.len(), 1);
+        assert_eq!(after_rewrite.rows[0].1.get("id").and_then(Value::as_str), Some("cc0000000009"));
+
+        // 3. Atomic rotation (new inode via rename): must invalidate and reload cleanly.
+        let tmp = scratch.0.join("rot.new");
+        let rotated_row = json!({
+            "id": "cc00000000aa",
+            "ts": "2026-12-18T10:09:00Z",
+            "from": "bob",
+            "text": "@alice [ACT] after atomic rotation",
+        });
+        fs::write(&tmp, format!("{rotated_row}\n")).unwrap();
+        fs::rename(&tmp, &room_path).unwrap();
+        let after_rotate = pending(&store, "alice", Some("sess-rot"), "rot");
+        let cold_rotate = cold_pending(&store, &["rot"], "alice", "sess-rot", "rot");
+        assert_eq!(after_rotate, cold_rotate);
+        assert_eq!(after_rotate.rows.len(), 1);
+        assert_eq!(after_rotate.rows[0].1.get("id").and_then(Value::as_str), Some("cc00000000aa"));
+    }
+
+    #[test]
+    fn acked_and_unacked_acts_parity_with_zero_ack_acts_clones() {
+        let scratch = Scratch::new("ack-parity");
+        let store = scratch.store();
+        fs::write(scratch.0.join("global").join("settings.json"), "{}").unwrap();
+        fs::write(
+            scratch.0.join("chat").join(".roster.json"),
+            r#"{"alice":{"home_room":"acks"},"bob":{}}"#,
+        )
+        .unwrap();
+
+        let room_path = store.room_path("acks");
+        append_noise(&room_path, "acks", 1, 16, 0x5000);
+        write_eof_cursor(&store, "acks", "alice", "sess-ack");
+        for (id, body) in [
+            ("dd0000000001", "@alice [ACT] row cleared by ledger done"),
+            ("dd0000000002", "@alice [ACT] row cleared by ledger blocked"),
+            ("dd0000000003", "@alice [ACT] row stays pending"),
+            ("dd0000000004", "@alice [ACT] row cleared by inline ack"),
+        ] {
+            append_line(
+                &room_path,
+                &json!({"id": id, "ts": "2026-12-18T10:00:00Z", "from": "bob", "text": body}),
+            );
+        }
+        append_line(
+            &room_path,
+            &json!({
+                "id": "dd00000000ff",
+                "ts": "2026-12-18T10:01:00Z",
+                "from": "alice",
+                "session": cursor::sid8(Some("sess-ack")).unwrap(),
+                "ack": "dd0000000004",
+                "ackstate": "done",
+                "text": "done",
+            }),
+        );
+        let ack_path = store.ack_path("acks");
+        if let Some(p) = ack_path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        append_line(
+            &ack_path,
+            &json!({"row": "dd0000000001", "seat": "alice", "state": "done", "ts": "2026-12-18T10:02:00Z"}),
+        );
+        append_line(
+            &ack_path,
+            &json!({"row": "dd0000000002", "seat": "alice", "state": "blocked", "ts": "2026-12-18T10:02:01Z"}),
+        );
+
+        crate::pending::ACK_ACTS_CLONES.with(|c| c.set(0));
+        let warm = pending(&store, "alice", Some("sess-ack"), "acks");
+        let clones_warm = crate::pending::ACK_ACTS_CLONES.with(|c| c.get());
+        let cold = cold_pending(&store, &["acks"], "alice", "sess-ack", "acks");
+        let clones_total = crate::pending::ACK_ACTS_CLONES.with(|c| c.get());
+
+        assert_eq!(clones_warm, 0, "stopread::pending must use ack_acts_shared without cloning Vec<Row>");
+        assert_eq!(clones_total, 0, "cold stopread::pending must also use ack_acts_shared without cloning Vec<Row>");
+        assert_eq!(warm, cold);
+        let ids: Vec<&str> = warm
+            .rows
+            .iter()
+            .filter_map(|(_, r)| r.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["dd0000000003"]);
+    }
+
+    #[test]
+    fn repeated_stops_across_multi_room_appends_cut_read_bytes() {
+        let scratch = Scratch::new("multi-room-rchar");
+        let store = scratch.store();
+        fs::write(scratch.0.join("global").join("settings.json"), "{}").unwrap();
+        fs::write(scratch.0.join("chat").join(".roster.json"), big_roster_json()).unwrap();
+
+        // 4 dirty rooms x ~320 KB each (~1.28 MB total), deliberately exceeding the old 1 MiB tail cache cap.
+        let room_names = ["room-a", "room-b", "room-c", "room-d"];
+        let mut total_room_bytes = 0u64;
+        for (idx, room) in room_names.iter().enumerate() {
+            let p = store.room_path(room);
+            append_noise(&p, room, 1, 32, 0x6000 + (idx as u64) * 1000);
+            write_eof_cursor(&store, room, "alice", "sess-multi");
+            append_noise(&p, room, 200, 1_500, 0x7000 + (idx as u64) * 1000);
+            total_room_bytes += fs::metadata(&p).unwrap().size();
+        }
+        assert!(
+            total_room_bytes > 1_200_000,
+            "4-room fixture must exceed old 1 MiB cap, got {total_room_bytes}"
+        );
+
+        // Settle initial roster + settings + rooms, then warm once.
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let initial = pending(&store, "alice", Some("sess-multi"), "room-a");
+        assert!(initial.rows.is_empty());
+
+        // 5 repeated Stop calls with a fresh 1-row append to each room between calls (forces SeenMemo miss every round).
+        let b0 = rchar();
+        for round in 0..5u64 {
+            for (idx, room) in room_names.iter().enumerate() {
+                append_line(
+                    &store.room_path(room),
+                    &json!({
+                        "id": format!("ee{:04x}{:06x}", idx, round),
+                        "ts": "2026-12-18T10:10:00Z",
+                        "from": "bob",
+                        "text": format!("@charlie append round {round} in {room}"),
+                    }),
+                );
+            }
+            let got = pending(&store, "alice", Some("sess-multi"), "room-a");
+            assert!(got.rows.is_empty());
+        }
+        let delta = rchar() - b0;
+        // Without incremental room_tails + 8 MiB LRU, 5 rounds x 1.28 MB = > 6.4 MB read!
+        assert!(
+            delta < 256_000,
+            "5 Stop rounds with 1-row appends across 4 rooms ({total_room_bytes}B total) read {delta} bytes (expected < 256 KB; uncached > 6.4 MB)"
         );
     }
 }

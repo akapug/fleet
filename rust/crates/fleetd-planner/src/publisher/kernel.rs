@@ -79,7 +79,7 @@ pub fn sized(members: &[Value], weights: &BTreeMap<String, f64>) -> (BTreeMap<St
     for m in members {
         let (p, st) = (plan(m), state(m));
         let mut size = n(&m["capacity_weight"]);
-        if (mixed || p.is_none() && !named.is_empty()) && st == "baseline" && m["weight_source"] != "measured" {
+        if (mixed || p.is_none() && !named.is_empty()) && st == "baseline" && !crate::codexbudget::own_weight(m) {
             size = None;
         }
         if size.is_none() && (st == "active" || p.is_none() && !named.is_empty()) {
@@ -96,7 +96,7 @@ pub fn sized(members: &[Value], weights: &BTreeMap<String, f64>) -> (BTreeMap<St
             None => {}
         }
     }
-    let mut measured: Vec<f64> = members.iter().filter(|m| m["weight_source"] == "measured")
+    let mut measured: Vec<f64> = members.iter().filter(|m| crate::codexbudget::own_weight(m))
         .filter_map(|m| out.get(&key(m)).copied()).collect();
     measured.sort_by(f64::total_cmp);
     let median = match measured.len() {
@@ -318,7 +318,7 @@ pub fn forecast(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: Option<f64>, 
     out["dry"] = json!(if dry.is_some() { "at" } else if last.is_some() { "none" } else { "unknown" });
     let Some(last) = last else {
         out["known"] = json!(false);
-        out["why"] = json!("no member's reset time read: the walk has no horizon");
+        out["why"] = json!(no_horizon(&ordered));
         return out;
     };
     let added: f64 = steps.iter().filter_map(|s| n(&s["add_pct"])).sum();
@@ -330,6 +330,19 @@ pub fn forecast(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: Option<f64>, 
     out["break_even_pct_per_h"] = json!(round(lo, 3));
     out["why"] = Value::Null;
     out
+}
+
+/// Why the reset walk has no horizon: no member's reading dates a reset. A member whose meter's catalog row dates
+/// its reset by a rule, never a time (`reset_rule`: Devin's free limit, dated only by the refusal line), says that
+/// its reading's `reset_at` is null and which rule would date it, in place of the bare unknown.
+fn no_horizon(rows: &[Row]) -> String {
+    let ruled: Vec<String> = rows.iter().filter_map(|(m, _)| m["reset_rule"].as_str().filter(|r| !r.is_empty())
+        .map(|rule| format!("{} reads reset_at null, and its meter dates a reset only by its rule: {rule}", text(&m["label"]))))
+        .collect();
+    if ruled.is_empty() {
+        return "no member's reset time read: the walk has no horizon".into();
+    }
+    format!("no member's reset time read ({}): the walk has no horizon", ruled.join("; "))
 }
 
 fn sustainable(cfg: &Cfg, rows: &[Row], sizes: &BTreeMap<String, f64>, now: f64, at: f64, reserve: f64) -> (f64, f64) {
@@ -746,13 +759,14 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
     out["earned_weekly_resets_by_member"] = json!(earned);
     let count = members.len();
     out["normalised"] = json!(sizes.values().any(|w| *w != 1.0));
-    // The weight basis beside the sizes, so a reader weighting by member (modes.rs promised resets) can say which size
-    // was MEASURED (tokens-per-percent, weight_source "measured") and which is sized()'s measured-median ESTIMATE.
-    let mut weight_measured: Vec<String> = members.iter().filter(|m| m["weight_source"] == "measured").map(key)
-        .filter(|k| sizes.contains_key(k)).collect();
+    // Measured means the member's own calibration, not a median estimate. Identify older measurements by age.
+    let mut weight_measured: Vec<String> = members.iter().filter(|m| crate::codexbudget::own_weight(m)).map(key).collect();
+    let carried: Map<_, _> = members.iter().filter(|m| m["weight_source"] == "carried")
+        .map(|m| (key(m), m["weight_carried_age_s"].clone())).collect();
     weight_measured.sort();
     out["unit_basis"] = json!({"window_h": hours, "sizes": sizes.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         "measured": weight_measured, "estimated": estimated});
+    if !carried.is_empty() { out["unit_basis"]["carried_age_s"] = Value::Object(carried); }
     // login digest -> member key: capacity.promised_resets names the account by its login (an email), hashed by
     // credhomes::login_digest; unit_basis keys are the opaque member keys, and the raw login is never published.
     out["member_logins"] = json!(members.iter().filter_map(|m| m["login_digest"].as_str().filter(|l| !l.is_empty())
@@ -1205,6 +1219,44 @@ mod hardening_tests {
         assert_eq!(earned_weekly_resets(&on, "codex", &members, 168.0, now), BTreeMap::from([("m-held".to_owned(), 1)]),
                    "only the eligible credit counts, by its holder");
         assert!(earned_weekly_resets(&on, "anthropic", &members, 168.0, now).is_empty(), "codex only");
+    }
+
+    #[test]
+    fn codex_adapter_preserves_carried_weight_and_age() {
+        use crate::publisher::{adapters, CodexFacts, Facts};
+        let mut cfg = Cfg::of(&crate::settings::Settings::empty());
+        cfg.account_classes = vec!["team".into(), "pro".into()];
+        let row = |key: &str, plan: &str, tokens: f64| json!({
+            "member": key, "account": key, "plan": plan, "plan_proven": true,
+            "plan_member": format!("codex:{key}"), "effective_plan": {"state": "baseline", "class": plan},
+            "tokens_per_pct": tokens, "weight_source": "carried", "weight_carried_age_s": 7200.0});
+        let old = row("aaaaaaaaaaaaaaaa", "team", 25.0);
+        let mut fresh = row("bbbbbbbbbbbbbbbb", "pro", 100.0);
+        fresh["weight_source"] = json!("measured");
+        fresh.as_object_mut().unwrap().remove("weight_carried_age_s");
+        let mut authored = row("cccccccccccccccc", "pro", 50.0);
+        authored["effective_plan"] = json!({"state": "active", "class": "pro", "capacity_weight": 0.75});
+        let mut facts = Facts {
+            codex: Some(CodexFacts { reading: json!({"accounts": [old, fresh, authored]}), rows: vec![],
+                lines: vec![], orca: BTreeMap::new(), error: None }),
+            policies: Ok(()), policy: json!({}), money: None, money_rows: vec![], orca: None, longtail_rows: vec![],
+            series: BTreeMap::new(), stated: vec![], devin_meters: vec![], claude: None, agy: None,
+        };
+        let now = 1_000_000.0;
+        let (members, why) = adapters::codex(&cfg, &mut facts, now);
+        assert_eq!(members[0]["weight_source"], "carried");
+        assert_eq!(members[0]["weight_carried_age_s"], 7200.0);
+        assert_eq!(members[1]["weight_source"], "measured");
+        assert_eq!(members[2]["weight_source"], "authored");
+        assert!(members[1..].iter().all(|m| m.get("weight_carried_age_s").is_none()));
+        let args = PoolArgs { name: "codex pool".into(), family: "codex", hours: 168.0, why,
+            horizon: None, prior: None, scope: SHARED, pool_id: "codex pool".into(), owner_resets: None };
+        let pool = pool_pace(&cfg, args, &members, now);
+        let basis = &pool["unit_basis"];
+        assert_eq!(basis["sizes"], json!([["aaaaaaaaaaaaaaaa", 0.25], ["bbbbbbbbbbbbbbbb", 1.0], ["cccccccccccccccc", 0.75]]));
+        assert_eq!(basis["measured"], json!(["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]));
+        assert_eq!(basis["estimated"], json!([]));
+        assert_eq!(basis["carried_age_s"], json!({"aaaaaaaaaaaaaaaa": 7200.0}));
     }
 
     /// fleet-seats-expert privacy finding on the promised-reset weighting: member_logins keys are the login's

@@ -6,16 +6,20 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Default 16 in-place console write routes (`fleetd/defaults.d/console.json` `console.write_routes`).
+/// Default 20 in-place console write routes (`fleetd/defaults.d/console.json` `console.write_routes`).
 pub const DEFAULT_WRITE_ROUTES: &[&str] = &[
     "/api/owner/chat",
+    "/api/owner/chat/open",
     "/api/owner/chat/read",
     "/api/owner/dm",
+    "/api/owner/meld/open",
     "/api/owner/react",
     "/api/owner/reply",
     "/api/owner/models",
     "/api/owner/toggle",
     "/api/owner/actuators",
+    "/api/owner/voice/tts",
+    "/api/owner/voice/stt",
     "/api/decisions/verdict",
     "/api/decisions/comment",
     "/api/decisions/deliver",
@@ -129,11 +133,11 @@ impl Default for PageBudgets {
     fn default() -> Self {
         Self {
             bytes: btree(&[
-                ("*", 65_536), ("chat", 98_304), ("seats", 81_920), ("utilization", 131_072), ("features", 131_072),
+                ("*", 65_536), ("chat", 114_688), ("seats", 81_920), ("utilization", 131_072), ("features", 131_072),
                 ("whispers", 524_288), ("sensors", 98_304), ("roster", 262_144),
             ]),
             script_bytes: btree(&[
-                ("*", 3_072), ("home", 12_288), ("chat", 12_288), ("on-you", 8_192), ("models", 9_216),
+                ("*", 3_072), ("home", 12_288), ("chat", 16_384), ("on-you", 8_192), ("models", 9_216),
                 ("sensors", 4_608), ("signing", 4_096), ("experts", 6_144), ("actuators", 6_144),
             ]),
             linked: btree(&[("*", 0)]),
@@ -170,6 +174,14 @@ settings_struct! {
         tailnet_bind: String = String::new(),
         tailnet_peers: BTreeSet<IpAddr> = BTreeSet::new(),
         tailnet_retry_s: u64 = 30,
+        tls: bool = false,
+        /// The PEM certificate chain the TLS listener serves, read when `tls` is on.
+        tls_cert: String = String::new(),
+        /// The PEM private key matching `tls_cert`, read when `tls` is on.
+        tls_key: String = String::new(),
+        /// The explicit unprivileged port the tailnet TLS door serves (settled design: 7443). Host and
+        /// Origin on that door must carry exactly this port. `0` admits nothing.
+        tls_port: u16 = 7443,
         window_ttl_s: u64 = 43_200,
         window_request_s: u64 = 120,
         write_routes: BTreeSet<String> = owned(DEFAULT_WRITE_ROUTES),
@@ -283,6 +295,9 @@ settings_struct! {
         /// `console.owner_ask_label`: the label that marks a task row as one of the owner's asks, read from the records.
         /// The code holds no owner's name: this installation sets it to its own label in its config.
         owner_ask_label: String = "owner-ask".into(),
+        /// `console.owner_wait_phrases`: the words in a task row's next step, note or last clock move that say the owner must act
+        /// (`{owner}` is his name). A row that says one reads "waiting on you" on /on-you and sorts first.
+        owner_wait_phrases: Vec<String> = owned(fleetd_infra::owner_wait::DEFAULT_PHRASES),
         /// `clock.zone`: the owner's clock, an IANA zone name (zoneinfo). Owner-facing times render in it, so the owner
         /// never does UTC math. The same key the morning report, the burn reset clock and the intent log read.
         clock_zone: String = "America/Los_Angeles".into(),
@@ -491,8 +506,9 @@ impl ConsoleSettings {
             "signing" => self.signing_ttl_s,
             "plan" | "big-asks" => self.plan_ttl_s,
             "map" => self.map_ttl_s,
-            "loop" => self.loop_ttl_s,
-            "whispers" => self.refresh_s as f64,
+            "loop" | "trace" => self.loop_ttl_s,
+            "whispers" | "sensors" | "progress" | "activity" | "pulse" => self.refresh_s as f64,
+            k if k == crate::console_board::ALIAS_PAGE.key => self.refresh_s as f64,
             _ => 0.0,
         }
     }
@@ -529,6 +545,10 @@ impl ConsoleSettings {
         if let Some(arr) = map.get("console.tailnet_peers").and_then(Value::as_array) {
             self.tailnet_peers = arr.iter().filter_map(parse_tailnet_peer).collect();
         }
+        ov_bool(map, "console.tls", &mut self.tls);
+        if let Some(v) = map.get("console.tls_cert").and_then(Value::as_str) { self.tls_cert = v.trim().to_owned(); }
+        if let Some(v) = map.get("console.tls_key").and_then(Value::as_str) { self.tls_key = v.trim().to_owned(); }
+        ov_u16(map, "console.tls_port", &mut self.tls_port);
         if let Some(arr) = map.get("console.write_routes").and_then(Value::as_array) {
             self.write_routes = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
         }
@@ -589,6 +609,7 @@ impl ConsoleSettings {
             self.timezone = v.to_owned();
         }
         ov_text(map, "console.owner_ask_label", &mut self.owner_ask_label);
+        ov_words(map, "console.owner_wait_phrases", &mut self.owner_wait_phrases);
         // `clock.zone` is the owner's clock for every owner-facing time (the morning report, the burn clock, the intent
         // log all read it). The console reads the same key so its times are in the owner's zone, not UTC.
         if let Some(v) = nonempty_str(map, "clock.zone") { self.clock_zone = v.to_owned(); }
@@ -715,6 +736,44 @@ mod tests {
         assert_eq!(kept.render_worker, "off");
         assert_eq!(kept.user_mode, "vibecoder");
         assert_eq!(kept.default_port, 7433);
+    }
+
+    #[test]
+    fn sensors_page_uses_refresh_ttl_and_gauge_hold() {
+        let settings = ConsoleSettings::default();
+        assert_eq!(settings.page_ttl_s("sensors"), settings.refresh_s as f64);
+        assert!(settings.page_ttl_s("sensors") > 0.0);
+        assert!(settings.effective_ttl_s("sensors", true) >= settings.gauge_refresh_after_s);
+    }
+
+    #[test]
+    fn pulse_page_uses_refresh_ttl_and_gauge_hold() {
+        let settings = ConsoleSettings::default();
+        assert_eq!(settings.page_ttl_s("pulse"), settings.refresh_s as f64);
+        assert!(settings.page_ttl_s("pulse") > 0.0);
+        assert!(settings.effective_ttl_s("pulse", true) >= settings.gauge_refresh_after_s);
+    }
+
+    #[test]
+    fn trace_page_uses_loop_ttl_and_gauge_hold() {
+        let settings = ConsoleSettings::default();
+        assert_eq!(settings.page_ttl_s("trace"), settings.loop_ttl_s);
+        assert!(settings.page_ttl_s("trace") > 0.0);
+        assert!(settings.effective_ttl_s("trace", true) >= settings.gauge_refresh_after_s);
+    }
+
+    #[test]
+    fn activity_and_progress_pages_use_refresh_ttl_and_gauge_hold() {
+        let settings = ConsoleSettings::default();
+        for key in ["activity", "progress", crate::console_board::ALIAS_PAGE.key] {
+            assert_eq!(settings.page_ttl_s(key), settings.refresh_s as f64, "{key}");
+            assert!(settings.page_ttl_s(key) > 0.0, "{key}");
+            assert_eq!(
+                settings.effective_ttl_s(key, true),
+                settings.gauge_refresh_after_s,
+                "{key} gauge hold"
+            );
+        }
     }
 }
 

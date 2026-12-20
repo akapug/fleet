@@ -68,7 +68,7 @@ impl World {
     /// and `money` (when given) the money readers' snapshot.
     fn new(pane: &str, money: Option<Value>) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("current-devin-wall-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("fleetd-devin-wall-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state = global.join("front");
@@ -283,7 +283,7 @@ fn wall_park_posts_one_fyi_notice_to_project_room_per_episode() {
             sink.lock().unwrap().push((room.to_owned(), text.to_owned(), key.to_owned()));
             Ok(())
         }));
-        world.duty.register().update_map(SEAT, |r| { r.insert("project".into(), json!("fleet-main")); true }).unwrap();
+        world.duty.register().update_map(SEAT, |r| { r.insert("project".into(), json!("fleet")); true }).unwrap();
 
         // Tick 1: seat parks and posts ONE [FYI] row to its project room.
         let lines = world.pass(now);
@@ -292,7 +292,7 @@ fn wall_park_posts_one_fyi_notice_to_project_room_per_episode() {
         let ep_id = park["id"].as_str().expect("episode id").to_owned();
         let rows = posted.lock().unwrap().clone();
         assert_eq!(rows.len(), 1, "{tag}: expected exactly one project-room notice on park: {rows:?} {lines:?}");
-        assert_eq!(rows[0].0, "fleet-main", "{tag}: must post to the seat's project room: {rows:?}");
+        assert_eq!(rows[0].0, "fleet", "{tag}: must post to the seat's project room: {rows:?}");
         assert!(rows[0].1.starts_with("[FYI] "), "{tag}: must be an [FYI] row: {rows:?}");
         assert!(rows[0].1.contains(SEAT), "{tag}: must name the seat: {rows:?}");
         let reset_hm = crate::health::clock_hm(reset);

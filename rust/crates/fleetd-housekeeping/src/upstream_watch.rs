@@ -19,7 +19,7 @@ use crate::settings::Settings;
 use crate::CommandOutput;
 
 pub const VERB_USAGE: &str =
-    "usage: fleet upstream-watch [run] [--dry-run] [--json] [--only claude] [--scheduled]";
+    "usage: fleet upstream-watch [run] [--dry-run] [--json] [--only claude|dependencies] [--scheduled]";
 pub const SENDER: &str = "upstream-watch";
 pub const TITLE: &str = "Claude Code upstream watch";
 
@@ -882,19 +882,35 @@ where
     let scheduled = words.contains(&"--scheduled");
 
     let rows: Vec<ReportRow> = if only == Some("dependencies") {
-        // Local dependency-release watch reads local tag files / installed versions (no external telemetry),
-        // so it runs even when `seats.do_not_track` is true.
-        crate::upgrades::run_dependencies_pass(fleet_global, dry_run, now_s, poster)
-    } else if scheduled && settings.do_not_track {
-        vec![ReportRow {
-            watch: None,
-            day: None,
-            outcome: "do_not_track".into(),
-            why: Some(DO_NOT_TRACK_WHY.into()),
-            ..ReportRow::base(String::new())
-        }]
+        // Dependency-release watch reads local override tags and structured `release_source` probes
+        // (credential-free bounded HTTP), decoupled from `seats.do_not_track`.
+        crate::upgrades::run_dependencies_pass(fleet_global, dry_run, now_s, &http_get, &poster)
     } else {
-        vec![run_claude_pass(fleet_global, settings, dry_run, now_s, http_get, poster)]
+        let mut out = if scheduled && settings.do_not_track {
+            vec![ReportRow {
+                watch: None,
+                day: None,
+                outcome: "do_not_track".into(),
+                why: Some(DO_NOT_TRACK_WHY.into()),
+                ..ReportRow::base(String::new())
+            }]
+        } else {
+            vec![run_claude_pass(fleet_global, settings, dry_run, now_s, &http_get, &poster)]
+        };
+        // When no --only filter is given (including the daily fleet-upstream-watch timer), also run the
+        // dependency-release pass (decoupled from seats.do_not_track), appending actionable/error rows
+        // while keeping quiet runs silent.
+        if only.is_none() {
+            let dep_rows = crate::upgrades::run_dependencies_pass(
+                fleet_global,
+                dry_run,
+                now_s,
+                &http_get,
+                &poster,
+            );
+            out.extend(dep_rows.into_iter().filter(|r| r.outcome != "verified_idle"));
+        }
+        out
     };
 
     let bad = rows.iter().any(ReportRow::is_bad_outcome);
@@ -924,7 +940,7 @@ where
     }
 }
 
-pub const TICK_USAGE: &str = "usage: fleetd tick upstream_watch run [--state-root DIR] [--dry-run] [--json] [--only claude] [--scheduled]";
+pub const TICK_USAGE: &str = "usage: fleetd tick upstream_watch run [--state-root DIR] [--dry-run] [--json] [--only claude|dependencies] [--scheduled]";
 const SCHEDULED_ENV: &str = "FLEETD_SCHEDULED";
 const SCHEDULED_UNIT: &str = "fleet-upstream-watch";
 

@@ -300,6 +300,8 @@ pub struct MainState {
     /// Quiet-main liveness heartbeat `(judged_sha, checked_at)` recorded when the keeper confirms main has not moved
     /// past the judged tip. Stored beside `published`/`history` so heartbeat ticks do not append synthetic transitions.
     pub checked_at: Option<(String, f64)>,
+    /// Current publication graded without the newer main tip masking it. Only retained while main is ahead.
+    pub unmasked: Option<JudgedRow>,
 }
 
 impl MainState {
@@ -334,7 +336,12 @@ pub fn main_apply(state: &mut MainState, ev_at: f64, retain_s: f64, row: JudgedR
 }
 
 pub fn main_green(state: &MainState) -> Option<&JudgedRow> {
-    state.published.last().filter(|l| !l.gap && l.red == 0 && l.unread == 0 && l.provenance.as_deref() != Some("incremental"))
+    state.published.last().filter(|l| green(l))
+}
+
+/// Whether one row reads a whole-suite green: no gap, no red, nothing unread, not incremental.
+pub fn green(row: &JudgedRow) -> bool {
+    !row.gap && row.red == 0 && row.unread == 0 && row.provenance.as_deref() != Some("incremental")
 }
 
 pub fn main_unknown_run(state: &MainState) -> Option<(f64, Option<String>, Option<String>)> {
@@ -352,8 +359,12 @@ pub fn main_unknown_run(state: &MainState) -> Option<(f64, Option<String>, Optio
 }
 
 pub fn main_red_run(state: &MainState) -> Option<(f64, Option<String>)> {
-    let last = state.published.last().filter(|l| l.red != 0)?;
-    Some((last.run_since.unwrap_or(last.at), last.run_tip.clone().or_else(|| last.tip.clone())))
+    red_run(state.published.last()?)
+}
+
+/// (since, first red tip) of one red row, or None when it reads no red.
+pub fn red_run(row: &JudgedRow) -> Option<(f64, Option<String>)> {
+    (row.red != 0).then(|| (row.run_since.unwrap_or(row.at), row.run_tip.clone().or_else(|| row.tip.clone())))
 }
 
 pub fn lands_past(lands: Option<&LandsState>, row: &JudgedRow) -> Result<usize, String> {

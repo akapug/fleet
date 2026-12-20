@@ -11,7 +11,6 @@
       "needs": [],
       "settings": [
         "fleetd",
-        "cli.python_bridge",
         "settings",
         "argv",
         "freetext",
@@ -463,10 +462,8 @@
         "fleetd"
       ],
       "settings": [
-        "w0",
         "w0control",
-        "w0plan",
-        "w0round"
+        "w0plan"
       ],
       "routes": [
         "fleet w0 validate",
@@ -647,7 +644,6 @@
       ],
       "settings": [
         "slicelimits",
-        "seatlimits",
         "tierguard",
         "servicetier",
         "fabunits",
@@ -713,7 +709,6 @@
         "work.git_watch_max",
         "vcs",
         "identity_guard",
-        "devtool_guard",
         "private_names",
         "retired_word",
         "hardcode"
@@ -1007,7 +1002,6 @@
         "push.rerun_after_merge",
         "land.red_fix_window_min",
         "land.red_curing_extension_min",
-        "land.export_check_concurrency",
         "push.tests_",
         "push.fix_",
         "push.plain_tests",
@@ -1023,28 +1017,19 @@
         "push.lease_fence",
         "push.lane_base",
         "push.gate_priority",
-        "land.fast.python",
         "land.fast.fab_cancel_wait_s",
-        "land.push_verdict_note_chars",
         "shared_history.catch_up_timeout_s",
         "pushhook.freeze_hooks_dir",
-        "pushhook.census_repoint",
         "keeper_lag",
         "land.fast.trunk_move_retries",
-        "land.fast.note_max_chars",
         "land.fast.conflict_delivery",
-        "land.fast.read_notify",
-        "land.fast.lander_seat",
         "land.run.",
         "land.git.",
         "land.station.",
         "land.ticket.",
-        "land.row.",
         "land.read.",
-        "land.retry_caused_when_main_touches",
         "land.held_refs",
         "land.bnw_lease",
-        "land.push_land_paths_max",
         "tasks.trunk_keeper.",
         "gate.",
         "land.phases.",
@@ -1835,9 +1820,7 @@
       "needs": [
         "fleetd"
       ],
-      "settings": [
-        "removal_witness"
-      ],
+      "settings": [],
       "routes": [
         "fleet toy witness"
       ]

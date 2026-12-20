@@ -1,9 +1,5 @@
 package main
 
-// A Cursor seat runs fleetc under Cursor's own event names and payload shape (fleetd/hooks/cursor.py). fleetd maps them at
-// its intake; on a NO ANSWER the client has to do the same before it checks the always-hold denials, or a hold keyed on
-// "PreToolUse" never matches Cursor's "preToolUse" and a Cursor call runs where a Claude call is refused. The tables are
-// fleetd/hooks/cursor.py's EVENTS and TOOLS, kept equal by tests/fleetd/test_cursor_hooks.py.
 
 import (
 	"encoding/json"
@@ -12,7 +8,6 @@ import (
 	"strings"
 )
 
-// cursorEvents is fleetd/hooks/cursor.py's EVENTS: Cursor's event name -> the fleet event it means.
 var cursorEvents = map[string]string{
 	"preToolUse":         "PreToolUse",
 	"postToolUse":        "PostToolUse",
@@ -24,25 +19,27 @@ var cursorEvents = map[string]string{
 	"subagentStop":       "SubagentStop",
 }
 
-// cursorTools is fleetd/hooks/cursor.py's TOOLS: Cursor's tool name -> the name the holds read. Absent is the same in both.
 var cursorTools = map[string]string{
 	"Shell": "Bash",
 }
 
-// agyTools and devinTools are fleetd/hooks/agy.py's and devin.py's TOOLS: the CLI's shell tool -> the name the holds read.
-var agyTools = map[string]string{"run_command": "Bash"}
+var agyTools = map[string]string{"run_command": "Bash", "invoke_subagent": "Agent", "send_message": "SendMessage"}
 var devinTools = map[string]string{"exec": "Bash"}
+var opencodeTools = map[string]string{"shell": "Bash", "bash": "Bash"}
 
-// asVendorCall is the event and payload a hold reads for an agy or Devin seat's call, whose hook line names its event
-// "agy:<Event>" / "devin:<Event>" (fleetd/seathooks.py): agy's toolCall {name, args.CommandLine} becomes tool_name and
-// tool_input.command as agy.request shapes it, and Devin's exec tool is Bash. ok is false for any other event.
+// asVendorCall is the event and payload a hold reads for an agy, Devin or OpenCode seat's call, whose hook line names its
+// event "agy:<Event>" / "devin:<Event>" / "opencode:<Event>" (fleetd-seats seathooks.rs): agy's toolCall {name, args.CommandLine} becomes tool_name and
+// tool_input.command as agy.request shapes it, and Devin's exec and OpenCode's shell are Bash. ok is false for any other event.
 func asVendorCall(event string, payload []byte) (string, []byte, bool) {
 	var prefix string
+	tools := devinTools
 	switch {
 	case strings.HasPrefix(event, "agy:"):
 		prefix = "agy:"
 	case strings.HasPrefix(event, "devin:"):
 		prefix = "devin:"
+	case strings.HasPrefix(event, "opencode:"):
+		prefix, tools = "opencode:", opencodeTools
 	default:
 		return event, payload, false
 	}
@@ -70,7 +67,7 @@ func asVendorCall(event string, payload []byte) (string, []byte, bool) {
 			call["tool_name"], call["tool_input"] = name, input
 		}
 	} else if tool, ok := call["tool_name"].(string); ok {
-		if mapped, ok := devinTools[tool]; ok {
+		if mapped, ok := tools[tool]; ok {
 			call["tool_name"] = mapped
 		}
 	}
@@ -82,7 +79,7 @@ func asVendorCall(event string, payload []byte) (string, []byte, bool) {
 }
 
 // asFleetCall is the event and payload a hold reads for this call: a Cursor-named event comes back as the fleet event it
-// means, its tool name mapped and a JSON-string tool_input decoded, as cursor.request shapes it; an agy or Devin event as
+// means, its tool name mapped and a JSON-string tool_input decoded, as cursor.request shapes it; an agy, Devin or OpenCode event as
 // asVendorCall shapes it; any other call is as given.
 func asFleetCall(event string, payload []byte) (string, []byte) {
 	if fleet, out, ok := asVendorCall(event, payload); ok {
@@ -123,20 +120,42 @@ func claudeHarness() bool {
 	return os.Getenv("CLAUDE_CODE_SESSION_ID") != "" || os.Getenv("CLAUDECODE") != ""
 }
 
+func agyNeutral(event string) (answer string, ok bool) {
+	switch {
+	case event == "agy:PreToolUse":
+		return `{"decision": "ask"}`, true
+	case event == "agy:Stop":
+		return `{"decision": ""}`, true
+	case strings.HasPrefix(event, "agy:"):
+		return "{}", true
+	}
+	return "", false
+}
+
+// exitMiss ends a call that got no answer: the non-blocking exit 1, except on an agy event, which reads any
+// nonzero exit as a deny: there it is the event's neutral answer and exit 0.
+func exitMiss(event string) {
+	if answer, ok := agyNeutral(event); ok {
+		fmt.Println(answer)
+		os.Exit(0)
+	}
+	os.Exit(1)
+}
+
 // refuse is the exit 2 a held or blocked miss makes, why on stderr. A Cursor event also gets the answer fleetd's own
 // cursor.answer gives a refusal on it (permission deny with user/agent_message on preToolUse, a followup_message on stop),
 // so the call is refused whichever channel Cursor reads.
 func refuse(event, why string) {
-	// A Claude Code PreToolUse refusal is its JSON deny decision, exit 0: there exit 2 reads as "hook error: [<this whole hook
-	// command>]: <why>", the reason behind about 900 characters of shell that a code-mode summary cuts off (meta 12-02). The
-	// front answers its own refusals the same way (judge.refusal); fleetd is down on this path, so the harness is read here.
+	// A Claude Code PreToolUse refusal is its JSON deny decision, exit 0: there exit 2 reads as "hook error: [<this
+	// whole hook command>]: <why>", the reason behind about 900 characters of shell that a code-mode summary cuts off.
+	// The front answers its own refusals the same way (judge.refusal); fleetd is down on this path, so the harness is
+	// read here.
 	if event == "PreToolUse" && claudeHarness() {
 		answer, _ := json.Marshal(map[string]map[string]string{"hookSpecificOutput": {
 			"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": strings.TrimSpace(why)}})
 		fmt.Println(string(answer))
 		os.Exit(0)
 	}
-	// agy reads a failed hook as a deny already; its own shape says why in the agent's words, with exit 0 (fleetd/hooks/agy.py).
 	switch event {
 	case "agy:PreToolUse":
 		answer, _ := json.Marshal(map[string]string{"decision": "deny", "reason": strings.TrimSpace(why)})

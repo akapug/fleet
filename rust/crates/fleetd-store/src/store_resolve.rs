@@ -53,7 +53,7 @@ struct HeldCensus {
 fn read_prompt_census(path: &Path) -> Option<Census> {
     let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
-        Err(_) => return None,
+        Err(_) => return None, // fail-open-allow: prompt census treats missing/unreadable census as empty
     };
     let Ok(raw) = serde_json::from_slice::<RawCensus>(&bytes) else {
         return None;

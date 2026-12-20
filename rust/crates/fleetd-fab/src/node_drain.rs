@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn a_drain_fences_its_own_holder_and_lets_only_its_canary_through() {
         let plain = hold("alice", None, None);
-        assert!(fences(&plain, None, 10), "a plain fab maint hold fences its holder's own jobs too (prior admission_held)");
+        assert!(fences(&plain, None, 10), "a plain fab maint hold fences its holder's own jobs too (admission_held)");
         assert!(fences(&plain, Some("d1-aa"), 10), "a plain hold lets no canary through");
         let drain = hold("alice", Some("d1-aa"), None);
         assert!(fences(&drain, None, 10), "a drain fences its holder's own strict pins too");

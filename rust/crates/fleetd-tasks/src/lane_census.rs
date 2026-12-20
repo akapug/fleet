@@ -1896,12 +1896,24 @@ fn judge(row: &mut Value, now: f64, k: &Knobs) {
 }
 
 fn trunk_of(git: &crate::git::Git, common: &Path) -> Option<String> {
-    let has = |args: &[&str]| git.call(common, args, crate::git::How { read: true, ..Default::default() }).ok();
-    if has(&["rev-parse", "--verify", "-q", "refs/heads/main"]) {
-        return Some("refs/heads/main".into());
-    }
-    for r in ["refs/remotes/origin/main", "refs/heads/master", "refs/remotes/origin/master"] {
-        if has(&["rev-parse", "--verify", "-q", r]) {
+    let refs = [
+        "refs/heads/main",
+        "refs/remotes/origin/main",
+        "refs/heads/master",
+        "refs/remotes/origin/master",
+    ];
+    let has_override = crate::git::has_git_bin_override();
+    let has = |r: &str| {
+        if !has_override
+            && fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(common, r).is_some()
+        {
+            return true;
+        }
+        git.call(common, &["rev-parse", "--verify", "-q", r], crate::git::How { read: true, ..Default::default() })
+            .ok()
+    };
+    for r in refs {
+        if has(r) {
             return Some(r.into());
         }
     }
@@ -1909,12 +1921,24 @@ fn trunk_of(git: &crate::git::Git, common: &Path) -> Option<String> {
 }
 
 fn is_ancestor(git: &crate::git::Git, common: &Path, tip: &str, trunk: &str) -> Option<bool> {
-    let ran = git.call(common, &["merge-base", "--is-ancestor", tip, trunk], crate::git::How { read: true, ..Default::default() });
-    match ran.code {
-        0 => Some(true),
-        1 => Some(false),
-        _ => None,
+    let run = || {
+        let ran = git.call(
+            common,
+            &["merge-base", "--is-ancestor", tip, trunk],
+            crate::git::How { read: true, ..Default::default() },
+        );
+        match ran.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(()),
+        }
+    };
+    if crate::git::has_git_bin_override() {
+        return run().ok();
     }
+    let tip_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(common, tip).unwrap_or_default();
+    let trunk_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(common, trunk).unwrap_or_default();
+    fleetd_infra::revlist_cache::is_ancestor(common, &tip_sha, &trunk_sha, run).ok()
 }
 
 /// How many commits `trunk` has that `tip` lacks (`rev-list --left-right --count trunk...tip`, the left number): what a
@@ -2373,7 +2397,7 @@ mod tests {
     }
 
     #[test]
-    fn light_read_matches_prior_seat_rows() {
+    fn light_read_projects_seat_rows() {
         const NOW: i64 = 1_700_000_000;
         let dir = std::env::temp_dir().join(format!("census-tooth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

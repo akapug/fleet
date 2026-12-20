@@ -10,7 +10,7 @@ use super::{Conf, Held, Where, SOURCE};
 use crate::land::ports::RoomPost;
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::{epoch_ts, Zone};
-use handoff::{sweep_key, Git, Handoff};
+use handoff::{sweep_key, Git, Handoff, VerifiedIdle};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::secs;
 use fleetd_bones::Mounter;
@@ -20,7 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const MAIN_STEPS: &str = "timer:kernel:sub:main-steps";
@@ -196,59 +196,377 @@ pub fn pushed_line(line: &str) -> Option<(String, String)> {
     Some((tip.to_owned(), head.to_owned()))
 }
 
-/// One transcript's `RESULT pushed` lines when its header names one of `dests`, read from its last `file_bytes`.
-fn transcript_pushes(f: File, size: u64, file_bytes: u64, dests: &BTreeSet<String>) -> Vec<(String, String)> {
-    let mut r = BufReader::new(f);
-    let mut start = None;
+/// Bounds on the incremental land driver transcript cache (`TRANSCRIPT_CACHE`).
+const TRANSCRIPT_CACHE_MAX_ENTRIES: usize = 512;
+/// Trailing bytes before `offset` verified on incremental appends to catch in-place rewrites on the same inode.
+const TRANSCRIPT_MARK_BYTES: usize = 64;
+/// Racy-clean settle window (2 s): stats younger than this re-verify before skipping disk reads.
+const TRANSCRIPT_RACY_NS: i128 = 2_000_000_000;
+/// SI invariant: nanoseconds per second for converting POSIX `(sec, nsec)` metadata to `i128` timestamps.
+const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HeaderState {
+    /// Incomplete header (EOF before a non-header line and < HEADER_LINES): re-check when file grows.
+    Pending,
+    /// Permanently invalid header (non-header line or HEADER_LINES reached with no `land: driver`).
+    Invalid,
+    /// Valid header naming `dest`, ending at byte offset `pos`.
+    Dest { dest: String, pos: u64 },
+}
+
+#[derive(Clone)]
+struct TranscriptEntry {
+    tick: u64,
+    dev: u64,
+    ino: u64,
+    last_size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    header: HeaderState,
+    /// Earliest byte offset covered by `pushes` (`None` if body has not been scanned yet).
+    covered_from: Option<u64>,
+    /// Byte offset right after the last complete `\n`-terminated line consumed (always a line boundary).
+    offset: u64,
+    /// Exact `min(offset, TRANSCRIPT_MARK_BYTES)` bytes ending at `offset`.
+    tail_mark: Vec<u8>,
+    /// Parsed `(line_start_offset, admitted_tip, train_head)` in `[covered_from, offset)`.
+    pushes: Vec<(u64, String, String)>,
+}
+
+#[derive(Default)]
+struct TranscriptCache {
+    tick: u64,
+    entries: BTreeMap<PathBuf, TranscriptEntry>,
+}
+
+impl TranscriptCache {
+    fn get_cloned(&mut self, path: &Path) -> Option<TranscriptEntry> {
+        let entry = self.entries.get_mut(path)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        Some(entry.clone())
+    }
+
+    fn put(&mut self, path: PathBuf, mut entry: TranscriptEntry) {
+        if !self.entries.contains_key(&path) {
+            while self.entries.len() >= TRANSCRIPT_CACHE_MAX_ENTRIES {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.tick)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        self.entries.insert(path, entry);
+    }
+}
+
+static TRANSCRIPT_CACHE: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
+
+fn transcript_cache() -> &'static Mutex<TranscriptCache> {
+    TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(TranscriptCache::default()))
+}
+
+fn meta_times(m: &fs::Metadata) -> (i128, i128, bool) {
+    let mtime_ns = i128::from(m.mtime()) * NANOS_PER_SEC + i128::from(m.mtime_nsec());
+    let ctime_ns = i128::from(m.ctime()) * NANOS_PER_SEC + i128::from(m.ctime_nsec());
+    let now_ns = fleetd_infra::time::unix_now_ns();
+    let settled = now_ns.is_some_and(|now| now - mtime_ns.max(ctime_ns) >= TRANSCRIPT_RACY_NS);
+    (mtime_ns, ctime_ns, settled)
+}
+
+fn parse_transcript_header(file: &mut File) -> (HeaderState, u64) {
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return (HeaderState::Pending, 0);
+    }
+    let mut r = BufReader::new(file);
     let mut pos = 0u64;
     for _ in 0..HEADER_LINES {
         let mut line = String::new();
-        if (&mut r).take(HEADER_LINE_BYTES).read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        let n = (&mut r).take(HEADER_LINE_BYTES).read_line(&mut line).unwrap_or(0);
+        if n == 0 {
+            return (HeaderState::Pending, pos);
         }
-        pos += line.len() as u64;
-        let dest = line.strip_prefix("land: driver ").and_then(|t| t.strip_suffix('\n')).and_then(|t| {
-            let (n, d) = t.split_once(" for ")?;
-            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| d.to_owned())
-        });
-        if dest.is_some() {
-            start = dest;
-            break;
+        pos += n as u64;
+        let dest = line
+            .strip_prefix("land: driver ")
+            .and_then(|t| t.strip_suffix('\n'))
+            .and_then(|t| {
+                let (num, d) = t.split_once(" for ")?;
+                (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then(|| d.to_owned())
+            });
+        if let Some(dest) = dest {
+            return (HeaderState::Dest { dest, pos }, pos);
         }
-        if !(line.starts_with("land: ") || line.starts_with("land-lock-adopt: ")) || !line.ends_with('\n') {
-            break;
+        if !line.ends_with('\n') {
+            let state = if (n as u64) >= HEADER_LINE_BYTES {
+                HeaderState::Invalid
+            } else {
+                HeaderState::Pending
+            };
+            return (state, pos);
+        }
+        if !(line.starts_with("land: ") || line.starts_with("land-lock-adopt: ")) {
+            return (HeaderState::Invalid, pos);
         }
     }
-    let Some(dest) = start else { return Vec::new() };
-    if !dests.contains(&dest) {
-        return Vec::new();
+    (HeaderState::Invalid, pos)
+}
+
+fn read_mark(file: &mut File, at: u64) -> Option<(Vec<u8>, u64)> {
+    let len = at.min(TRANSCRIPT_MARK_BYTES as u64);
+    if len == 0 {
+        return Some((Vec::new(), 0));
     }
-    let offset = pos.max(size.saturating_sub(file_bytes));
-    let mut f = r.into_inner();
+    file.seek(SeekFrom::Start(at - len)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some((buf, len))
+}
+
+/// Parse complete `\n`-terminated `RESULT pushed` lines from `data` (starting at file offset `base_offset`).
+/// When `skip_first` is true, the first `\n`-terminated segment (tail of a partial line) is skipped.
+/// Returns `(parsed_pushes, consumed_bytes)` where `consumed_bytes` is right after the last `\n` (0 if none).
+fn parse_complete_lines(
+    data: &[u8],
+    base_offset: u64,
+    skip_first: bool,
+) -> (Vec<(u64, String, String)>, usize) {
+    const PUSH_PREFIX: &[u8] = b"land: RESULT pushed ";
+    let Some(last_nl) = data.iter().rposition(|&b| b == b'\n') else {
+        return (Vec::new(), 0);
+    };
+    let consumed = last_nl + 1;
+    let mut start = 0usize;
+    if skip_first {
+        let Some(first_nl) = data[..consumed].iter().position(|&b| b == b'\n') else {
+            return (Vec::new(), 0);
+        };
+        start = first_nl + 1;
+    }
+    let mut pushes = Vec::new();
+    while start < consumed {
+        let rel_nl = data[start..consumed]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(consumed - start);
+        let line_bytes = &data[start..start + rel_nl];
+        if line_bytes.starts_with(PUSH_PREFIX) {
+            let line = String::from_utf8_lossy(line_bytes);
+            if let Some((tip, head)) = pushed_line(&line) {
+                pushes.push((base_offset + start as u64, tip, head));
+            }
+        }
+        start += rel_nl + 1;
+    }
+    (pushes, consumed)
+}
+
+fn filter_pushes(pushes: &[(u64, String, String)], want_start: u64) -> Vec<(String, String)> {
+    pushes
+        .iter()
+        .filter(|(line_start, _, _)| *line_start >= want_start)
+        .map(|(_, tip, head)| (tip.clone(), head.clone()))
+        .collect()
+}
+
+/// Read one transcript's `RESULT pushed` lines incrementally via `cache`: seeks to the previous line-boundary
+/// offset on append-only logs (verifying the boundary mark to detect in-place rewrites) and resets cleanly on
+/// inode change or truncation. Returns `(pushes, bytes_read)`.
+fn read_transcript_cached(
+    cache: &Mutex<TranscriptCache>,
+    path: &Path,
+    mut file: File,
+    meta: &fs::Metadata,
+    file_bytes: u64,
+    dests: &BTreeSet<String>,
+) -> (Vec<(String, String)>, u64) {
+    let dev = meta.dev();
+    let ino = meta.ino();
+    let size = meta.len();
+    let (mtime_ns, ctime_ns, settled) = meta_times(meta);
+    let mut bytes_read = 0u64;
+
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_cloned(path)
+        .filter(|e| e.dev == dev && e.ino == ino && size >= e.last_size && size >= e.offset);
+
+    if let Some(mut entry) = cached {
+        let unchanged = size == entry.last_size && mtime_ns == entry.mtime_ns && ctime_ns == entry.ctime_ns;
+        if settled && unchanged {
+            match &entry.header {
+                HeaderState::Pending | HeaderState::Invalid => return (Vec::new(), 0),
+                HeaderState::Dest { dest, pos } => {
+                    if !dests.contains(dest.as_str()) {
+                        return (Vec::new(), 0);
+                    }
+                    let want_start = (*pos).max(size.saturating_sub(file_bytes));
+                    if entry.covered_from.is_some_and(|from| from <= want_start) {
+                        return (filter_pushes(&entry.pushes, want_start), 0);
+                    }
+                }
+            }
+        }
+        if let HeaderState::Dest { dest, pos } = entry.header.clone() {
+            let want_start = pos.max(size.saturating_sub(file_bytes));
+            if dests.contains(dest.as_str())
+                && entry.covered_from.is_some_and(|from| from <= want_start)
+                && entry.offset >= want_start
+            {
+                let mark_len = entry.tail_mark.len() as u64;
+                let read_from = entry.offset.saturating_sub(mark_len);
+                let want_len = (entry.offset - read_from).saturating_add(size - entry.offset);
+                let mut buf = Vec::new();
+                if file.seek(SeekFrom::Start(read_from)).is_ok()
+                    && (&mut file).take(want_len).read_to_end(&mut buf).is_ok()
+                {
+                    bytes_read += buf.len() as u64;
+                    if buf.len() >= entry.tail_mark.len() && &buf[..entry.tail_mark.len()] == entry.tail_mark.as_slice() {
+                        let delta = &buf[entry.tail_mark.len()..];
+                        let (new_pushes, consumed) = parse_complete_lines(delta, entry.offset, false);
+                        if consumed > 0 {
+                            entry.pushes.extend(new_pushes);
+                            entry.offset += consumed as u64;
+                            let mark_end = entry.tail_mark.len() + consumed;
+                            let mark_start = mark_end.saturating_sub(TRANSCRIPT_MARK_BYTES);
+                            entry.tail_mark = buf[mark_start..mark_end].to_vec();
+                        }
+                        entry.pushes.retain(|(line_start, _, _)| *line_start >= want_start);
+                        entry.covered_from = Some(want_start);
+                        entry.last_size = size;
+                        entry.mtime_ns = mtime_ns;
+                        entry.ctime_ns = ctime_ns;
+                        let out = filter_pushes(&entry.pushes, want_start);
+                        cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .put(path.to_path_buf(), entry);
+                        return (out, bytes_read);
+                    }
+                }
+            }
+        }
+    }
+
+    let (header, header_bytes) = parse_transcript_header(&mut file);
+    bytes_read += header_bytes;
+    let HeaderState::Dest { ref dest, pos } = header else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).put(
+            path.to_path_buf(),
+            TranscriptEntry {
+                tick: 0,
+                dev,
+                ino,
+                last_size: size,
+                mtime_ns,
+                ctime_ns,
+                header,
+                covered_from: None,
+                offset: 0,
+                tail_mark: Vec::new(),
+                pushes: Vec::new(),
+            },
+        );
+        return (Vec::new(), bytes_read);
+    };
+    if !dests.contains(dest.as_str()) {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).put(
+            path.to_path_buf(),
+            TranscriptEntry {
+                tick: 0,
+                dev,
+                ino,
+                last_size: size,
+                mtime_ns,
+                ctime_ns,
+                header,
+                covered_from: None,
+                offset: pos,
+                tail_mark: Vec::new(),
+                pushes: Vec::new(),
+            },
+        );
+        return (Vec::new(), bytes_read);
+    }
+    let want_start = pos.max(size.saturating_sub(file_bytes));
     let mut partial = false;
-    if offset > pos {
+    if want_start > pos {
         let mut b = [0u8; 1];
-        if f.seek(SeekFrom::Start(offset - 1)).is_err() || f.read_exact(&mut b).is_err() {
-            return Vec::new();
+        if file.seek(SeekFrom::Start(want_start - 1)).is_err() || file.read_exact(&mut b).is_err() {
+            return (Vec::new(), bytes_read);
         }
+        bytes_read += 1;
         partial = b[0] != b'\n';
-    } else if f.seek(SeekFrom::Start(offset)).is_err() {
-        return Vec::new();
+    } else if file.seek(SeekFrom::Start(want_start)).is_err() {
+        return (Vec::new(), bytes_read);
     }
     let mut data = Vec::new();
-    if f.take(size.saturating_sub(offset)).read_to_end(&mut data).is_err() {
-        return Vec::new();
+    if (&mut file).take(size.saturating_sub(want_start)).read_to_end(&mut data).is_err() {
+        return (Vec::new(), bytes_read);
     }
-    let text = String::from_utf8_lossy(&data);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    lines.pop(); // the last piece has no newline yet: a line still being written
-    lines.into_iter().skip(usize::from(partial)).filter_map(pushed_line).collect()
+    bytes_read += data.len() as u64;
+    let (pushes, consumed) = parse_complete_lines(&data, want_start, partial);
+    let (covered_from, offset, tail_mark) = if consumed > 0 {
+        let new_offset = want_start + consumed as u64;
+        let mark = if consumed >= TRANSCRIPT_MARK_BYTES {
+            data[consumed - TRANSCRIPT_MARK_BYTES..consumed].to_vec()
+        } else {
+            read_mark(&mut file, new_offset)
+                .map(|(m, n)| {
+                    bytes_read += n;
+                    m
+                })
+                .unwrap_or_default()
+        };
+        (Some(want_start), new_offset, mark)
+    } else if !partial {
+        let mark = read_mark(&mut file, want_start)
+            .map(|(m, n)| {
+                bytes_read += n;
+                m
+            })
+            .unwrap_or_default();
+        (Some(want_start), want_start, mark)
+    } else {
+        (None, pos, Vec::new())
+    };
+    if size >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&file);
+    }
+    let out = filter_pushes(&pushes, want_start);
+    cache.lock().unwrap_or_else(|e| e.into_inner()).put(
+        path.to_path_buf(),
+        TranscriptEntry {
+            tick: 0,
+            dev,
+            ino,
+            last_size: size,
+            mtime_ns,
+            ctime_ns,
+            header,
+            covered_from,
+            offset,
+            tail_mark,
+            pushes,
+        },
+    );
+    (out, bytes_read)
 }
 
 /// Every (admitted tip, train head) a trusted driver transcript in `queues` names, from transcripts touched at or after
 /// `since` (newest first, within `main_watch.log_scan_bytes`). Positive hints only: no file proves a step was not landed.
 pub fn driver_pushes(queues: &[PathBuf], dests: &BTreeSet<String>, since: f64, file_bytes: u64, scan_bytes: u64) -> Vec<(String, String)> {
     let me = me();
+    let cache = transcript_cache();
     let mut out = Vec::new();
     for queue in queues {
         let dir = queue.join("logs");
@@ -282,7 +600,8 @@ pub fn driver_pushes(queues: &[PathBuf], dests: &BTreeSet<String>, since: f64, f
                 continue;
             }
             budget -= read;
-            out.extend(transcript_pushes(file, m.len(), file_bytes, dests));
+            let (pushes, _) = read_transcript_cached(cache, &path, file, &m, file_bytes, dests);
+            out.extend(pushes);
         }
     }
     out
@@ -502,6 +821,7 @@ struct Sub {
     conf: Conf,
     room: Option<Arc<dyn RoomPost>>,
     seen: Option<(String, f64)>,
+    idle: Option<VerifiedIdle>,
 }
 
 impl Sub {
@@ -519,7 +839,16 @@ impl Sub {
         let uid = fleetd_infra::peer::effective_uid();
         let source = crate::land::lander::common_gitdir(&w.repo).ok_or("main-steps: no measured git directory")?
             .canonicalize().map_err(|e| format!("main-steps: measured git directory: {e}"))?;
+        if self
+            .idle
+            .as_ref()
+            .is_some_and(|cached| Handoff::verify_idle(cached, dir, &source, &w.trunk_ref, tip, uid))
+        {
+            return Ok(Outcome::Unchanged);
+        }
+        self.idle = None;
         let commands = Git::new(bound(&self.conf), ctx.job_budget_until);
+        let before_origin = Handoff::source_config_stamp(&source);
         let origin = commands.origin(&source, &w.trunk_ref)?;
         let mut state = Handoff::open(dir, &commands, &origin, uid)?;
         let mut moved = state.mirror(&commands, &source, tip)?;
@@ -536,6 +865,7 @@ impl Sub {
         }
         let idle = if moved { Outcome::Changed } else { Outcome::Unchanged };
         if tip == state.cursor {
+            self.idle = Handoff::capture_idle(dir, &source, &w.trunk_ref, tip, uid, before_origin);
             return Ok(idle);
         }
         if self.seen.as_ref().map(|s| s.0.as_str()) != Some(tip) {
@@ -574,6 +904,7 @@ impl Sub {
         let summary = serde_json::from_str(&pyjson::dumps(&summary)).map_err(|_| "main-steps: cannot encode summary event")?;
         ctx.emit("main.steps", &pending.key, summary);
         self.deliver(&mut state, &pending, ctx)?;
+        self.idle = Handoff::capture_idle(dir, &source, &w.trunk_ref, tip, uid, before_origin);
         Ok(Outcome::Changed)
     }
 }
@@ -597,7 +928,7 @@ impl Body for Sub {
 }
 
 pub(super) fn mount(m: &Mounter, land: &Held, conf: &Conf, room: Option<Arc<dyn RoomPost>>) -> Result<(), String> {
-    let body = Sub { land: Arc::clone(land), conf: conf.clone(), room, seen: None };
+    let body = Sub { land: Arc::clone(land), conf: conf.clone(), room, seen: None, idle: None };
     m.mount(MAIN_STEPS, Mount {
         inputs: vec![Input::Job(SOURCE.into())],
         due_in: None,
@@ -605,4 +936,315 @@ pub(super) fn mount(m: &Mounter, land: &Held, conf: &Conf, room: Option<Arc<dyn 
         doc: "each new main step read for land evidence; a step without it that touches main_watch.seat_paths tells that seat".into(),
         body: Box::new(body),
     })
+}
+
+#[cfg(test)]
+mod transcript_cache_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn incremental_transcript_cache_seeks_on_append_and_resets_on_rotation_or_truncation() {
+        let root = std::env::temp_dir().join(format!("g5-mainsteps-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+
+        let origin = "https://github.com/example/fleet-repo.git";
+        let dests = destinations(origin);
+        let log_path = logs.join("driver.1-2-3.42.log");
+        let (t1, h1) = ("1".repeat(40), "a".repeat(40));
+        let (t2, h2) = ("2".repeat(40), "b".repeat(40));
+        let (t3, h3) = ("3".repeat(40), "c".repeat(40));
+        let (t4, h4) = ("4".repeat(40), "d".repeat(40));
+        let (t5, h5) = ("5".repeat(40), "e".repeat(40));
+        let (t6, h6) = ("6".repeat(40), "f".repeat(40));
+
+        // 1. Initial multi-KB log with push #1 and a trailing partial line for push #2 (no trailing '\n').
+        let mut initial = format!("land: driver 42 for {origin}\n");
+        for i in 0..200usize {
+            initial.push_str(&format!("build step {i:03}: {}\n", "z".repeat(80)));
+        }
+        initial.push_str(&format!("land: RESULT pushed {t1} {h1}\n"));
+        initial.push_str(&format!("land: RESULT pushed {t2} {h2}"));
+        fs::write(&log_path, &initial).unwrap();
+
+        let cache = Mutex::new(TranscriptCache::default());
+        let read_once = |p: &Path, fb: u64| -> (Vec<(String, String)>, u64) {
+            let f = fleetd_infra::fs::open_no_follow(p, OpenOptions::new().read(true), true).unwrap();
+            let m = f.metadata().unwrap();
+            read_transcript_cached(&cache, p, f, &m, fb, &dests)
+        };
+
+        let (got1, bytes1) = read_once(&log_path, 1 << 20);
+        assert_eq!(got1, vec![(t1.clone(), h1.clone())]);
+        assert!(bytes1 >= 16_000, "cold scan should read the whole log: {bytes1}");
+
+        // 2. Append newline finishing push #2 plus push #3: must seek to prior offset, not re-read from byte 0.
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            write!(f, "\nland: RESULT pushed {t3} {h3}\n").unwrap();
+        }
+        let (got2, bytes2) = read_once(&log_path, 1 << 20);
+        assert_eq!(
+            got2,
+            vec![(t1.clone(), h1.clone()), (t2.clone(), h2.clone()), (t3.clone(), h3.clone())]
+        );
+        assert!(
+            bytes2 < 1024,
+            "incremental append must seek to previous offset (read {bytes2} bytes instead of ~{bytes1})"
+        );
+
+        // 3. Log rotation (unlink + recreate with new inode) resets cleanly.
+        fs::remove_file(&log_path).unwrap();
+        fs::write(
+            &log_path,
+            format!(
+                "land: driver 42 for {origin}\n{}\nland: RESULT pushed {t4} {h4}\n",
+                "r".repeat(200)
+            ),
+        )
+        .unwrap();
+        let (got3, _) = read_once(&log_path, 1 << 20);
+        assert_eq!(got3, vec![(t4.clone(), h4.clone())], "rotated inode must drop old pushes");
+
+        // 4. Truncation on same inode resets cleanly.
+        {
+            let mut f = OpenOptions::new().write(true).truncate(true).open(&log_path).unwrap();
+            write!(f, "land: driver 7 for {origin}\nland: RESULT pushed {t5} {h5}\n").unwrap();
+        }
+        let (got4, _) = read_once(&log_path, 1 << 20);
+        assert_eq!(got4, vec![(t5.clone(), h5.clone())], "truncated file must drop old pushes");
+
+        // 5. In-place overwrite with larger content on same inode resets via tail_mark mismatch.
+        {
+            let mut f = OpenOptions::new().write(true).truncate(true).open(&log_path).unwrap();
+            write!(
+                f,
+                "land: driver 7 for {origin}\n{}\nland: RESULT pushed {t6} {h6}\n",
+                "w".repeat(400)
+            )
+            .unwrap();
+        }
+        let (got5, _) = read_once(&log_path, 1 << 20);
+        assert_eq!(got5, vec![(t6.clone(), h6.clone())], "in-place rewrite must reset via boundary mark");
+        assert_eq!(
+            driver_pushes(std::slice::from_ref(&root), &dests, 0.0, 1 << 20, 1 << 24),
+            vec![(t6, h6)],
+            "public driver_pushes must serve through the global incremental cache"
+        );
+
+        // 6. Cache stays strictly bounded at TRANSCRIPT_CACHE_MAX_ENTRIES.
+        {
+            let mut guard = cache.lock().unwrap();
+            for i in 0..(TRANSCRIPT_CACHE_MAX_ENTRIES + 32) {
+                guard.put(
+                    logs.join(format!("driver.1-1-{i}.99.log")),
+                    TranscriptEntry {
+                        tick: 0,
+                        dev: 1,
+                        ino: i as u64,
+                        last_size: 10,
+                        mtime_ns: 0,
+                        ctime_ns: 0,
+                        header: HeaderState::Invalid,
+                        covered_from: None,
+                        offset: 0,
+                        tail_mark: Vec::new(),
+                        pushes: Vec::new(),
+                    },
+                );
+            }
+            assert_eq!(guard.entries.len(), TRANSCRIPT_CACHE_MAX_ENTRIES);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settled_idle_pass_skips_redundant_handoff_git_subprocesses_and_invalidates_on_change() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("g5-mainsteps-idle-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = root.join("repo");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let origin = "https://github.com/example/fleet-repo.git";
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["remote", "add", "origin", origin]);
+        fs::write(repo.join("README"), "base\n").unwrap();
+        run_git(&repo, &["add", "README"]);
+        run_git(&repo, &["commit", "-q", "-m", "base"]);
+        let base = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(&repo, &["update-ref", "refs/remotes/origin/main", &base]);
+
+        // Predecessor-shaped private state dir, lock, cursor.json, and bare cache.git.
+        let lock_path = state_dir.join("lock");
+        OpenOptions::new().create_new(true).write(true).mode(0o600).open(&lock_path).unwrap();
+        let scope = fleetd_infra::crypto::sha256_hex(format!(r#"["{origin}", "refs/heads/main"]"#).as_bytes());
+        let cursor_path = state_dir.join("cursor.json");
+        let cursor_body = format!("{}\n", json!({"version": 1, "scope": scope, "commit": base}));
+        OpenOptions::new().create_new(true).write(true).mode(0o600).open(&cursor_path).unwrap().write_all(cursor_body.as_bytes()).unwrap();
+        let cache = state_dir.join("cache.git");
+        run_git(&root, &["clone", "--bare", "-q", repo.to_str().unwrap(), cache.to_str().unwrap()]);
+        run_git(&cache, &["remote", "set-url", "origin", origin]);
+        run_git(&cache, &["update-ref", handoff::FETCHED, &base]);
+
+        // Shift the test-only idle clock past the 2s racy-clean settle window without sleeping.
+        let _clock_shift = handoff::shift_idle_clock_ns(10_000_000_000);
+
+        let w = Where {
+            repo: repo.clone(),
+            trunk_ref: "refs/remotes/origin/main".into(),
+            keeper_record: root.join("keeper.json"),
+            land_runs: root.join("land_runs.jsonl"),
+            reflog: repo.join(".git/logs/refs/remotes/origin/main"),
+        };
+        let land = Arc::new(Mutex::new(crate::watch::Land {
+            where_: Some(w),
+            current_tip: Some(base.clone()),
+            ..crate::watch::Land::default()
+        }));
+        let mut conf = Conf::read(&|_| None);
+        conf.main_watch_handover_dir = Some(state_dir.display().to_string());
+        let observed_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_c = Arc::clone(&observed_calls);
+        let (tx, rx) = std::sync::mpsc::channel::<Outcome>();
+        let replacement = root.join("replacement.config");
+        struct CountedSub {
+            inner: Sub,
+            replacement: PathBuf,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            tx: std::sync::mpsc::Sender<Outcome>,
+        }
+        impl Body for CountedSub {
+            fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+                handoff::TEST_CONFIG_AFTER_ORIGIN.with(|slot| {
+                    slot.set(self.replacement.exists().then(|| self.replacement.clone()));
+                });
+                let before = handoff::TEST_HANDOFF_GIT_CALLS.with(std::cell::Cell::get);
+                let out = self.inner.run(ctx);
+                let after = handoff::TEST_HANDOFF_GIT_CALLS.with(std::cell::Cell::get);
+                self.calls
+                    .fetch_add(after.saturating_sub(before), std::sync::atomic::Ordering::SeqCst);
+                let _ = self.tx.send(out.clone());
+                out
+            }
+        }
+        let bones = fleetd_bones::Bones::start_in(&root, &|_| None).unwrap();
+        bones
+            .mount(
+                MAIN_STEPS,
+                Mount {
+                    inputs: Vec::new(),
+                    due_in: None,
+                    at_start: false,
+                    doc: "test main-steps idle cache".into(),
+                    body: Box::new(CountedSub {
+                        inner: Sub {
+                            land: Arc::clone(&land),
+                            conf,
+                            room: None,
+                            seen: None,
+                            idle: None,
+                        },
+                        replacement: replacement.clone(),
+                        calls: observed_c,
+                        tx,
+                    }),
+                },
+            )
+            .unwrap();
+        let ask = || -> Outcome {
+            bones.ask(MAIN_STEPS).unwrap();
+            rx.recv_timeout(Duration::from_secs(15)).expect("job ran")
+        };
+        let total_calls = || observed_calls.load(std::sync::atomic::Ordering::SeqCst);
+
+        let c0 = total_calls();
+        assert_eq!(ask(), Outcome::Unchanged);
+        let c1 = total_calls();
+        assert!(c1 - c0 >= 8, "cold settled pass must perform full git verification (ran {} calls)", c1 - c0);
+
+        for _ in 0..5 {
+            assert_eq!(ask(), Outcome::Unchanged);
+        }
+        let c2 = total_calls();
+        assert_eq!(
+            c2, c1,
+            "5 unchanged settled passes must spawn 0 git subprocesses (spawned {} calls)",
+            c2 - c1
+        );
+
+        // Creating a corrupt pending.json must invalidate the idle cache and fail closed.
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(state_dir.join("pending.json"))
+            .unwrap()
+            .write_all(b"{bad")
+            .unwrap();
+        assert!(
+            matches!(ask(), Outcome::Failed(_)),
+            "adding pending.json must invalidate idle cache and fail closed"
+        );
+        fs::remove_file(state_dir.join("pending.json")).unwrap();
+
+        // The failed pass cleared idle. Replace config after Git reads the old URL on retry.
+        let other = "https://github.com/example/different-repo.git";
+        let config = fs::read_to_string(repo.join(".git/config")).unwrap();
+        fs::write(&replacement, config.replace(origin, other)).unwrap();
+        assert_eq!(ask(), Outcome::Unchanged);
+        assert_eq!(run_git(&repo, &["remote", "get-url", "origin"]), other);
+        let raced = total_calls();
+        let next = ask();
+        assert!(
+            matches!(&next, Outcome::Failed(reason) if reason.contains("watched origin changed")),
+            "idle reused validation across origin replacement: {next:?}, {} git calls",
+            total_calls() - raced
+        );
+        assert!(total_calls() > raced);
+        run_git(&repo, &["remote", "set-url", "origin", origin]);
+        assert_eq!(ask(), Outcome::Unchanged);
+        let c3 = total_calls();
+        assert_eq!(ask(), Outcome::Unchanged);
+        assert_eq!(total_calls(), c3, "re-settled pass must return to 0 git spawns");
+
+        // Tampering with cursor.json (invalid scope) must invalidate and fail closed.
+        let bad_cursor = format!("{}\n", json!({"version": 1, "scope": "wrong", "commit": base}));
+        fleetd_infra::fs::replace_atomic(
+            &cursor_path,
+            bad_cursor.as_bytes(),
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        )
+        .unwrap();
+        assert!(
+            matches!(ask(), Outcome::Failed(_)),
+            "tampered cursor.json must invalidate idle cache and fail closed"
+        );
+
+        bones.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

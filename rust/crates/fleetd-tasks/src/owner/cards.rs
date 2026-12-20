@@ -361,13 +361,17 @@ fn indented(v: Option<&Value>, pad: &str) -> String {
 }
 
 fn fmt_grant(g: &Row) -> String {
-    format!(
+    let base = format!(
         "{} {} {}{}",
         py(g.get("kind")),
         py(g.get("action")),
         py(g.get("key")),
         g.get("value").map_or(String::new(), |v| format!(" {}", pyrepr(Some(v))))
-    )
+    );
+    match (g.get("op").and_then(Value::as_str), g.get("word").and_then(Value::as_str)) {
+        (Some(op), Some(word)) => format!("{base} ({op} {})", pyrepr(Some(&Value::String(word.to_owned())))),
+        _ => base,
+    }
 }
 
 fn fmt_option(o: &Row, pad: &str, with_grant: bool) -> String {

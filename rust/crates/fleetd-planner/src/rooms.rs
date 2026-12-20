@@ -110,6 +110,13 @@ pub fn room(p: &Value, now: f64, expired: Option<&str>, reader: Option<&ReaderSa
     if let Some(drawn) = p.get("drawn_by").filter(|d| d.is_array()) {
         out.insert("drawn_by".into(), drawn.clone());
     }
+    if let Some(until) = p.get("walled_until").filter(|u| u.is_number()) {
+        out.insert("walled_until".into(), until.clone());
+    }
+    if let Some(meter) = p.get("meter").filter(|m| m.is_string()) {
+        out.insert("meter".into(), meter.clone());
+        out.insert("meter_models".into(), p.get("meter_models").cloned().unwrap_or_else(|| json!([])));
+    }
     if let Some(best) = p.get("best_account").filter(|b| b.is_string()) {
         out.insert("best_account".into(), best.clone());
     }
@@ -124,6 +131,12 @@ pub fn room(p: &Value, now: f64, expired: Option<&str>, reader: Option<&ReaderSa
     // The login -> member-key map promised-reset weighting resolves owner-named accounts through (kernel.rs pool_pace).
     if p["member_logins"].is_object() {
         out.insert("member_logins".into(), p["member_logins"].clone());
+    }
+    // The dated reset walk (kernel.rs `forecast`): what each account still holds when it refills at the measured pace, the
+    // waste the modes read (modes.rs soonest_waste, refill_waste). The weekly account meters' pool carries the same walk
+    // (modes.rs weekly_budget); without it every record pool's waste read None and only that one pool's was ever said.
+    if p["reset_walk"].is_object() {
+        out.insert("reset_walk".into(), p["reset_walk"].clone());
     }
     out.insert("account_rows".into(), Value::Array(account_rows(p, now)));
     for k in ["failover_order", "failover_basis"] {
@@ -740,6 +753,12 @@ fn meter_text(m: &Value, row: &Value, now: f64) -> Option<String> {
     Some(format!("{kind} {floor}{}% used, {reset}{age_said}", g(used)))
 }
 
+/// An account row's reset when its reading dates none: its meter's catalog rule (`reset undated: hourly window, dated by
+/// ...`), else `reset UNKNOWN`.
+fn undated(r: &Value) -> String {
+    r["reset_rule"].as_str().map_or_else(|| "reset UNKNOWN".into(), |rule| format!("reset undated: {rule}"))
+}
+
 fn lasts_text(r: &Value, fig: &Value, now: f64) -> String {
     let word = fig["dry"]["window"].as_str().map(str::to_owned).or_else(|| {
         r["pace"].as_array().and_then(|p| p.last()).and_then(|p| p["window"].as_str()).map(str::to_owned)
@@ -762,7 +781,7 @@ fn lasts_text(r: &Value, fig: &Value, now: f64) -> String {
     let said = format!("at its {word} pace ({rate:.2}%/h{})", if p["floor"] == true { ", a floor" } else { "" });
     let reset = num(&r["next_reset_at"]);
     if reset.is_none() && rate <= 0.0 {
-        return format!("lasts UNKNOWN (reset UNKNOWN; not drawn {said})");
+        return format!("lasts UNKNOWN ({}; not drawn {said})", undated(r));
     }
     let left = num(&r["left_pct"]).unwrap_or(0.0);
     if rate <= 0.0 || reset.is_some_and(|reset| now + left / rate * HOUR >= reset) {
@@ -803,7 +822,7 @@ fn row_text(r: &Value, fig: &Value, now: f64, sized: bool) -> String {
         let upper = r["bound"] == "upper";
         lead = format!("{head} {}{}% left", if upper { "≤" } else { "" }, num(&r["left_pct"]).map_or("None".into(), g));
         facts.push(format!("{}{}% used, {}", if upper { "≥" } else { "" }, num(&r["used_pct"]).map_or("None".into(), g),
-                           nxt.map_or_else(|| "reset UNKNOWN".into(), |n| format!("resets {}, {}", when(n), in_(n, now)))));
+                           nxt.map_or_else(|| undated(r), |n| format!("resets {}, {}", when(n), in_(n, now)))));
         facts.extend(r["meters"].as_array().into_iter().flatten().filter_map(|m| meter_text(m, r, now)));
         if r["excluded"].is_null() && r["takeable"] != false {
             facts.push(lasts_text(r, fig, now));
@@ -924,7 +943,9 @@ pub fn fold_text(fig: &Value, now: f64) -> String {
     let paces: Vec<String> = fig["pace"].as_array().into_iter().flatten()
         .map(|p| pace_text(p, &fig["ledger"][p["window"].as_str().unwrap_or_default()])).collect();
     parts.push(if paces.is_empty() { "pace UNKNOWN (no window set)".into() } else { format!("pace {}", paces.join(", ")) });
+    let rule = fig["accounts"].as_array().into_iter().flatten().find_map(|r| r["reset_rule"].as_str());
     match fig["next_reset"].as_object() {
+        None if rule.is_some() => parts.push(format!("next pool reset undated: {}", rule.unwrap_or_default())),
         None => parts.push("next pool reset UNKNOWN (no account at least the refill floor used resets ahead)".into()),
         Some(nxt) => {
             let at = nxt.get("at").and_then(num).unwrap_or(now);

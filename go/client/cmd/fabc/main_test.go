@@ -219,7 +219,6 @@ func TestTestResources(t *testing.T) {
 	}
 }
 
-// TestCoresRange holds the --cores MIN:MAX spelling to fabd/client.py cores_range.
 func TestCoresRange(t *testing.T) {
 	for word, want := range map[string][2]any{"12": {0, "12"}, "2:12": {2, "12"}, "": {0, ""}, "auto": {0, "auto"}} {
 		least, most, err := coresRange(word)
@@ -374,8 +373,6 @@ func TestRunJobVerbs(t *testing.T) {
 	}
 }
 
-// TestJobListRunningAsksLiveAndRefusesOtherWords: 11-21, `fab job list --running` was dropped unread, so cancelled and
-// finished jobs read as the running list.
 func TestJobListRunningAsksLiveAndRefusesOtherWords(t *testing.T) {
 	c := &canned{t: t, jobID: "job_1", project: "proj_env"}
 	s := setupEnv(t, c.handle)
@@ -401,7 +398,6 @@ func TestJobListRunningAsksLiveAndRefusesOtherWords(t *testing.T) {
 	}
 }
 
-// TestResizeFields holds `fab job resize`'s flags to fabd/client.py's resize branch: one or both, --wall-min in minutes.
 func TestResizeFields(t *testing.T) {
 	for _, bad := range [][]string{{}, {"--cores", "0"}, {"--cores", "x"}, {"--wall-min", "0"}, {"--wall-min", "-3"},
 		{"--wall-min", "nan"}, {"--wall-min", "inf"}, {"--wall-min", "x"}, {"--wall-min"}} {
@@ -471,10 +467,10 @@ func TestRunJobWaitNonTerminalLoops(t *testing.T) {
 		if op == "job.wait" {
 			if n == 1 {
 				return map[string]any{"ok": true, "job": fabdtest.Job("RUNNING",
-					map[string]any{"terminal": false, "revision": 2})}
+					map[string]any{"job_id": fields["job"], "terminal": false, "revision": 2})}
 			}
 			return map[string]any{"ok": true, "job": fabdtest.Job("SUCCEEDED",
-				map[string]any{"revision": 3})}
+				map[string]any{"job_id": fields["job"], "revision": 3})}
 		}
 		return map[string]any{"ok": true}
 	})
@@ -705,9 +701,9 @@ func TestPositionalArgsWithoutSeparatorHintDashDash(t *testing.T) {
 		want        string
 	}{
 		{
-			[]string{"tests/fleetd/test_foo.py"},
+			[]string{"tests/sample/test_foo.py"},
 			"TEST",
-			"fab: unknown argument(s): tests/fleetd/test_foo.py (pass commands after `--`, e.g. `-- python3.14 -m tests tests.fleetd.test_foo`)",
+			"fab: unknown argument(s): tests/sample/test_foo.py (pass commands after `--`, e.g. `-- python3.14 -m tests tests.sample.test_foo`)",
 		},
 		{
 			[]string{"python3.14", "-m", "tests", "tests.fleetd.test_foo"},
@@ -1052,8 +1048,6 @@ func TestRunMaintRefusesWhatItCannot(t *testing.T) {
 	}
 }
 
-// `fab book HOST --mem-gb N` (task/12502): a whole number of GiB from 1 rides node.book as mem_gb; anything else is
-// refused before any call. The node's RAM is fabd's to judge. The list and capacity name the booked memory and holder.
 func TestBookMemGb(t *testing.T) {
 	var sets []map[string]any
 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
@@ -1068,8 +1062,8 @@ func TestBookMemGb(t *testing.T) {
 				"book": map[string]any{"holder": "lab-server", "id": "b1", "state": "ACTIVE", "prio": 0, "cores": 8, "mem_gb": 120}}}}
 		case "capacity.read":
 			return map[string]any{"ok": true, "queued": []any{}, "nodes": []any{map[string]any{
-				"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8, "slots": 2},
-				"running": map[string]any{"jobs": 0, "cores": 0}, "slots": 2, "reserve_cores": 0, "budget_cores": 32,
+				"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8},
+				"running": map[string]any{"jobs": 0, "cores": 0}, "reserve_cores": 0, "budget_cores": 32,
 				"booked_mem_gb": 120, "booked_mem_holder": "lab-server"}}}
 		}
 		return map[string]any{"ok": true}
@@ -1097,7 +1091,7 @@ func TestBookMemGb(t *testing.T) {
 	}
 }
 
-// A whole-node booking names why (`--whole WHY`, owner 2026-11-24): the flag rides node.book as whole; fabd judges it.
+// A whole-node booking names why: the flag rides node.book as whole; fabd judges it.
 func TestBookWholeRidesNodeBook(t *testing.T) {
 	var sets []map[string]any
 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
@@ -1116,9 +1110,6 @@ func TestBookWholeRidesNodeBook(t *testing.T) {
 	}
 }
 
-// A `set -e` window controller relies on every refused `fab maint` exiting nonzero (task/12338): a refusal that returned 0
-// would let it run the next hold command as if this one stood. Each refusal here says why on stderr, exits nonzero through
-// run (what main hands os.Exit), and asks fabd for no hold or maintenance write.
 func TestRunMaintRefusalExitsNonzeroAndHoldsNothing(t *testing.T) {
 	s := setupEnv(t, func(string, map[string]any) map[string]any { return map[string]any{"ok": true} })
 	for _, tc := range []struct {
@@ -1406,11 +1397,10 @@ func TestPublishArtifactsNeverReplacesOtherBytes(t *testing.T) {
 	}
 }
 
-// The 11-07 ClockDAG incident: a routed `fab test` whose job exited 1 printed no `fab: exit=N  LOG: NODE:PATH  id=JOB` line,
-// and the old release's landfast, which binds a command's exit to that line alone, read both declared runs UNKNOWN. The
-// client names the job's own exit on that line, after the log and on a line of its own, and names none for a job without one.
+// The client names the job's own exit on that line, after the log and on a line of its own, and names none for a
+// job without one.
 func TestRunTestPrintsTheRunnersExitFooter(t *testing.T) {
-	oldExit := regexp.MustCompile(`(?m)^fab: exit=(-?\d+)\s+LOG: `) // release 7292517983b3 fab/landfast.py:9069
+	oldExit := regexp.MustCompile(`(?m)^fab: exit=(-?\d+)\s+LOG: `)
 	oldJob := regexp.MustCompile(`(?m)^fab: exit=-?\d+\s+LOG: ([A-Za-z0-9][A-Za-z0-9._-]*:\S+)\s+id=([A-Za-z0-9][A-Za-z0-9._-]*)\s*$`)
 	for _, tc := range []struct {
 		name, state, log string
@@ -1458,10 +1448,6 @@ func TestRunTestPrintsTheRunnersExitFooter(t *testing.T) {
 	}
 }
 
-// Under the front's hop (FABD_DIALECT=runner, FABD_EXIT_UNKNOWN=90) the client says each line the old release's readers
-// parse, read here with their own regexes (release 7292517983b3): the launch banner and `fab-run: ID sha=` (landfast
-// _ARMS_STARTED and node_of, autoland FAB_BANNER), the admission line (_grant_of), the exit footer, and for a job whose
-// result it could not read, the old LOST_EXIT 90 on that footer and as its exit.
 func TestRunTestSpeaksTheRunnersLinesUnderTheHop(t *testing.T) {
 	banner := regexp.MustCompile(`(?m)^fab: id=([A-Za-z0-9][A-Za-z0-9._-]{0,191})  LOG: ([A-Za-z0-9][A-Za-z0-9._-]{0,191}):~/fab/logs/([^ ]+)\.log`)
 	nodeOf := regexp.MustCompile(`\bLOG: ([A-Za-z0-9][A-Za-z0-9._-]*):~/fab/logs/`)
@@ -1583,12 +1569,12 @@ func TestCapacityPrintsMeasuredSpeed(t *testing.T) {
 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
 		if op == "capacity.read" {
 			return map[string]any{"ok": true, "queued": []any{}, "nodes": []any{
-				map[string]any{"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8, "slots": 2},
-					"running": map[string]any{"jobs": 0, "cores": 0}, "slots": 2, "reserve_cores": 0, "budget_cores": 34,
+				map[string]any{"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8},
+					"running": map[string]any{"jobs": 0, "cores": 0}, "reserve_cores": 0, "budget_cores": 34,
 					"measured_speed": map[string]any{"declared": 0.35, "speed": 0.1109, "factor": 0.3169, "comparisons": 3,
 						"weight": 1.5}},
-				map[string]any{"host": "node-b", "state": "UP", "free": map[string]any{"cores": 8, "slots": 2},
-					"running": map[string]any{"jobs": 0, "cores": 0}, "slots": 2, "reserve_cores": 0, "budget_cores": 44,
+				map[string]any{"host": "node-b", "state": "UP", "free": map[string]any{"cores": 8},
+					"running": map[string]any{"jobs": 0, "cores": 0}, "reserve_cores": 0, "budget_cores": 44,
 					"measured_speed": nil}}}
 		}
 		return map[string]any{"ok": true}

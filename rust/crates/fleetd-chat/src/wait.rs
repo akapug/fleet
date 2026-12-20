@@ -721,9 +721,9 @@ impl WakePlane {
     pub fn rung(&self, store: &ChatStore, seat: &str, ring: &str) -> Result<usize> {
         let seat_lower = seat.trim().to_lowercase();
         let pending = {
-            let mut guard = self.state.lock().map_err(|_| ChatError::UnknownStorage("wake plane lock poisoned".into()))?;
+            let guard = self.state.lock().map_err(|_| ChatError::UnknownStorage("wake plane lock poisoned".into()))?;
             match guard.rings.get(ring) {
-                Some(entry) if entry.seat_lower == seat_lower => guard.rings.remove(ring),
+                Some(entry) if entry.seat_lower == seat_lower => Some(entry.clone()),
                 Some(_) => return Err(ChatError::Unauthorized(format!("ring {ring} belongs to another seat"))),
                 None if guard.evicted.iter().any(|(id, who)| id == ring && *who == seat_lower) => {
                     return Err(ChatError::NotFound(format!(
@@ -734,11 +734,19 @@ impl WakePlane {
                 None => None,
             }
         };
-        // The plane's own copy is gone after a front restart; the ring kept on disk at its offer stands in (ringkeep.rs).
-        let kept = crate::ringkeep::take(store, &seat_lower, ring)
-            .and_then(|v| serde_json::from_value::<PendingRing>(v).ok())
-            .filter(|r| r.seat_lower == seat_lower);
-        let Some(entry) = pending.or(kept) else { return Ok(0); };
+        // The plane's own copy is gone after a front restart; peek the ring kept on disk without removing it
+        // yet so an unplanned stop (SIGKILL/OOM) before commit_offered_wake finishes still leaves the ring on
+        // disk for the client's retried chat.rung on the next front (ringkeep.rs).
+        let entry = match pending {
+            Some(entry) => entry,
+            None => match crate::ringkeep::peek(store, &seat_lower, ring)
+                .and_then(|v| serde_json::from_value::<PendingRing>(v).ok())
+                .filter(|r| r.seat_lower == seat_lower)
+            {
+                Some(entry) => entry,
+                None => return Ok(0),
+            },
+        };
         // A delegate of this session (a subagent or a Workflow agent) ran a chat call inside the mark, so this confirmation
         // may be the delegate's (delivery::delegate_marked). The wake cursor still moves: it only says "do not ring this
         // again" and records no delivery, and the seat's own --follow beacon shares the session, so holding it re-rang the
@@ -753,33 +761,41 @@ impl WakePlane {
             }
         }
         // Both the bell and the whole-body receipt count as evidence for the parent.
-        if marked {
-            return Ok(1);
-        }
-        if let Some(bell) = entry.bell.as_deref() {
-            crate::look::rung(store, seat, bell, crate::look::epoch_now())?;
-        }
-        if !entry.delivered.is_empty() {
-            let roster_sid: Option<String> = if entry.session.as_deref().is_none_or(str::is_empty) {
-                let rows = crate::roster::load_roster_shared(store);
-                crate::roster::seat_row(seat, &rows)
-                    .and_then(|r| r.get("session").and_then(Value::as_str))
+        if !marked {
+            if let Some(bell) = entry.bell.as_deref() {
+                crate::look::rung(store, seat, bell, crate::look::epoch_now())?;
+            }
+            if !entry.delivered.is_empty() {
+                let roster_sid: Option<String> = if entry.session.as_deref().is_none_or(str::is_empty) {
+                    let rows = crate::roster::load_roster_shared(store);
+                    crate::roster::seat_row(seat, &rows)
+                        .and_then(|r| r.get("session").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+                let sess = entry
+                    .session
+                    .as_deref()
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            } else {
-                None
-            };
-            let sess = entry
-                .session
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(roster_sid.as_deref());
-            crate::delivery::record_room_deliveries(store, seat, sess, &entry.delivered, "wait");
+                    .or(roster_sid.as_deref());
+                crate::delivery::record_room_deliveries(store, seat, sess, &entry.delivered, "wait");
+            }
+            for (room, ids) in &entry.whole {
+                crate::delivery::record_whole(store, room, seat, ids).map_err(ChatError::UnknownStorage)?;
+            }
         }
-        for (room, ids) in &entry.whole {
-            crate::delivery::record_whole(store, room, seat, ids).map_err(ChatError::UnknownStorage)?;
-        }
-        Ok(1)
+        // Remove from memory and disk only after wake cursors, doorbell, and whole-body receipts have committed.
+        let removed_mem = {
+            let mut guard = self.state.lock().map_err(|_| ChatError::UnknownStorage("wake plane lock poisoned".into()))?;
+            match guard.rings.get(ring) {
+                Some(e) if e.seat_lower == seat_lower => guard.rings.remove(ring).is_some(),
+                _ => false,
+            }
+        };
+        let removed_disk = crate::ringkeep::take(store, &seat_lower, ring).is_some();
+        Ok(usize::from(removed_mem || removed_disk))
     }
 
     pub(crate) fn carries_token(&self, token: Option<&str>) -> bool {
@@ -841,7 +857,8 @@ impl WakePlane {
             (id, mark)
         };
 
-        let result = self.wait_loop(store, req, &seat_lower, waiter_id, mark, end, watch, fence, cutoff);
+        let result = self.wait_loop(store, req, &seat_lower, waiter_id, mark, end, watch, fence, cutoff,
+            || aliases_for(store, &req.seat));
         if let Ok(mut guard) = self.state.lock() {
             guard.waiters.remove(&waiter_id);
             if !guard.waiters.values().any(|w| w.seat_lower == seat_lower) {
@@ -867,15 +884,14 @@ impl WakePlane {
         watch: Option<&crate::wake::RoomWatch>,
         fence: Option<&WaitFence<'_>>,
         cutoff: Instant,
+        mut read_names: impl FnMut() -> BTreeSet<String>,
     ) -> std::result::Result<WaitOutcome, Refusal> {
-        let my_names = aliases_for(store, &req.seat);
         let max_rows = (!req.follow).then(|| store.settings().usize("chat.wait_max_rows"));
         let scan_cutoff = fence.map(|_| cutoff);
         let mut base_token = req.token.clone();
         let mut armed_pass = req.token.is_none();
         let mut final_pass = false;
         let mut final_guard = None;
-        let names_vec: Vec<String> = my_names.iter().cloned().collect();
         let held_key: HeldKey = (seat_lower.to_string(), req.session.clone(), req.ambient);
         let (mut catch_up, mut held_rooms) = self.state.lock().map(|g| (
             g.rooms_since_token(&self.instance, req.token.as_deref()).is_none(),
@@ -885,6 +901,11 @@ impl WakePlane {
         let mut once = req.pid.filter(|&pid| pid > 0 && !req.follow).zip(req.start);
 
         loop {
+            // The seat's names, read each pass (the alias map is held per roster, renames and lineage stat): a rename while
+            // this wait is parked (a `--follow` armed under the old name) adds the new name, so a row to it rings this waiter
+            // without a re-arm. Read once at the arm, a renamed seat's follower stayed deaf to its new name.
+            let my_names = read_names();
+            let names_vec: Vec<String> = my_names.iter().cloned().collect();
             // Acquire before the final watch drain and scan, never while the waiter is parked. Keep it
             // across a retry of that look, so its negative answer and any offered ring use the same binding.
             if let Some(fence) = fence.filter(|_| final_guard.is_none() && Instant::now() >= end) {
@@ -950,6 +971,19 @@ impl WakePlane {
                     ChatError::Io(e) if scan_cutoff.is_some() && e.kind() == std::io::ErrorKind::TimedOut => session_busy(),
                     err => map_err(err),
                 })?;
+                // The scan judged its rows by the names read at the top of this pass, and its progress passes every row it
+                // judged not addressed. A rename landing between that read and the scan (the new name's row written right
+                // after it) would be passed for good under the old names alone, so a pass whose names changed under it
+                // keeps nothing it found and looks again with the new names.
+                if read_names() != my_names {
+                    // A follow has no fence cutoff. At the end of its hold, carry the incomplete
+                    // scan to the next call instead of retrying past the deadline under churn.
+                    if fence.is_none() && Instant::now() >= end {
+                        return Ok(WaitOutcome::empty(format!("{tok}:more"), self.instance.clone(), false, None, true));
+                    }
+                    armed_pass = is_arm;
+                    continue;
+                }
                 if let Ok(mut guard) = self.state.lock() {
                     let rooms = guard.blind.entry(seat_lower.to_string()).or_default();
                     if scan.full { rooms.retain(|r| scan.blind.contains_key(r)); }
@@ -1829,6 +1863,36 @@ impl WakePlane {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rename_during_final_follow_scan_times_out_without_skipping_the_row() {
+        let dir = std::env::temp_dir().join(format!("fleetd-rename-follow-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+        crate::roster::join(&store, "alice", "main").unwrap();
+        let plane = WakePlane::new();
+        let mut req = WaitRequest {
+            seat: "alice".into(), session: None, primary: "main".into(), ambient: false, follow: true,
+            kind: Some("follow".into()), token: None, release: None, hold_ms: 0, pid: None, start: None, rings_max: 64,
+        };
+        plane.state.lock().unwrap().record_arm(req.seat.clone(), req.kind.clone(), 1, crate::readop::now_epoch_f64());
+        let row = json!({"id":"aaaa00000001", "ts":"2026-12-19T05:20:00Z", "from":"lead",
+            "addressees":[{"canonical":"bob", "raw":"bob"}], "text":"@bob your row"});
+        fs::write(store.room_path("main"), format!("{row}\n")).unwrap();
+        let end = Instant::now();
+        let mut reads = 0;
+        let out = plane.wait_loop(&store, &req, "alice", 1, 1, end, None, None, end, || {
+            reads += 1;
+            assert!(reads <= 2, "a changing alias set restarted an expired follow scan");
+            if reads == 2 { crate::roster::rename(&store, "alice", "bob").unwrap(); }
+            aliases_for(&store, "alice")
+        }).unwrap();
+        assert!(out.timed_out && out.rows.is_empty() && out.token.ends_with(":more"), "{out:?}");
+        req.token = Some(out.token);
+        let next = plane.wait(&store, &req, Instant::now() + Duration::from_secs(5), None).unwrap();
+        assert_eq!(next.rows.len(), 1, "the next wait must still see the row: {next:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn only_confirmed_ring_bodies_count_not_follow_pulls_holds_or_crops() {

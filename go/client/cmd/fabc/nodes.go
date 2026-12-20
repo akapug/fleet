@@ -36,6 +36,7 @@ const helpText = `fab: run a test or any command on a node, in a git checkout's 
   fab status|tail|capacity|config|whoami
   fab maint [HOST [set] HOURS [reason] | HOST clear | clear HOST] [--if-reason-prefix P]
   fab maint reboot [HOST --when-idle [--reason R] | HOST cancel]
+  fab node drain|maintain|return|status NODE   take a node out of fab for hardware work and put it back (fab node --help)
                           each node's reboot state; a reboot when the node is idle and its window, booking and lock allow
   fab book [list [--hosts]] | HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME]
            | HOST --hours N --whole WHY [--start now|drained] ... | HOST end | HOST touch --why TEXT
@@ -70,14 +71,16 @@ const jobFlags = `job flags:
   --role ROLE --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host
   --volume NAME                       a node data volume the inventory declares, bound at its path; repeatable;
                                       FAB_VOLUME_<NAME> names it; a read-write one needs the job.volumes_rw grant
-  --host NODE [--fallback|--strict WHY]   a preference: past node.pin_patience_s (60 s) on a full node it runs on the
-                                      best node that fits and the client says where and why (FAB_EXCLUDE_HOSTS the
-                                      same); a site with node.pin_fallback queue holds the pin, and --fallback lets it
-                                      move there; --strict WHY makes a pin or exclusion hard, WHY recorded: node-only
-                                      fault reproduction, hardware A/B; fab NODE VERB is that hard pin
+  --host NODE [--strict WHY]          a PREFERENCE, NOT A PIN: past node.pin_patience_s (60 s) on a full node it runs
+                                      on the best node that fits, and the job's placement_note says "ran on X, not
+                                      NODE" (FAB_EXCLUDE_HOSTS the same); a recipe that needs NODE (a node cache,
+                                      timing, hardware A/B) says --strict WHY or fab NODE VERB, the hard pin, WHY
+                                      recorded; fab NODE VERB --fallback is this preference
   --compiler-use none|rust --isolated-home --open-home --isolated-toolchain POLICY
+  --isolated-network none             no network of its own (private network and pid namespaces), whatever the
+                                      node's job.sandbox_network; the job reads FAB_JOB_NETWORK and FAB_JOB_PID
   --isolated-limits BYTES TASKS CPU_PERCENT   finite native job-unit limits
-  --isolated-sockets helm-unittest-v1         historical source-owned FOURarg socket handoff
+  --isolated-sockets fleet-unittest-v1         historical source-owned FOURarg socket handoff
   --hub-port PORT                            attached caller-loopback forwarding; repeatable, no --detach
   --gate-authority HOST --gate-request-key SHA256 --gate-expected-tree TREE --gate-identity-json JSON
   --gate-queue-s S --gate-execution-s S --gate-label TEXT --gate-class ordinary|shadow|land-authority
@@ -228,14 +231,11 @@ func cmdPin(word string, argv []string) int {
 	return cmdTest(append(pinned, rest...), kind)
 }
 
-// nodeVerbWhy is the WHY a `fab NODE VERB` pin records: the node was named as the verb, so it is the node asked for.
-// fabd/routewrap.py host_form sends the same words for the same form.
 const nodeVerbWhy = "named node in the verb"
 
-// nodeVerbPin is the placement `fab NODE VERB` asks: a hard pin (--strict), so a job aimed at NODE waits for it and
-// follow prints the placer's reason, never runs elsewhere past node.pin_patience_s as a --host preference does
-// (11-21: `fab NODE run` ran on another node while NODE was booked). The caller's own --strict WHY stands, and its
-// --fallback keeps the movable preference it asks for.
+// nodeVerbPin is the placement `fab NODE VERB` asks: a hard pin (--strict), so a job aimed at NODE waits for it
+// and follow prints the placer's reason, never runs elsewhere past node.pin_patience_s as a --host preference
+// does. The caller's own --strict WHY stands, and its --fallback keeps the movable preference it asks for.
 func nodeVerbPin(word string, rest []string) []string {
 	flags := rest
 	if i := slices.Index(rest, "--"); i >= 0 {
@@ -289,7 +289,17 @@ func cmdMaint(argv []string) int {
 			if reason == "" {
 				reason = "(none)"
 			}
-			fmt.Printf("MAINT %-10s expires in %s  reason: %s\n", fabd.Str(row["node"]), hoursLeft(fabd.NumInt(row["until"]), moment), reason)
+			const maintNoEnd int64 = 253_402_300_799 // node_drain::NO_END_S
+			expiry := "unknown"
+			value, present := row["until"]
+			until := fabd.NumInt(value)
+			switch {
+			case (present && value == nil) || until == maintNoEnd:
+				expiry = "indefinite"
+			case until > 0 && moment > 0:
+				expiry = hoursLeft(until, moment)
+			}
+			fmt.Printf("MAINT %-10s expires in %s  reason: %s\n", fabd.Str(row["node"]), expiry, reason)
 		}
 		if len(holds) == 0 {
 			fmt.Println("no nodes under maintenance")
@@ -362,13 +372,12 @@ func cmdMaint(argv []string) int {
 	}
 	fmt.Printf("maintenance set: %s for %dh (until %s)\n", host, hours, time.Unix(fabd.NumInt(reply["until"]), 0).Format("Mon Jan  2 03:04:05 PM MST 2006"))
 	fmt.Println("scope: fabd's placement: new jobs go elsewhere, one pinned here waits, a running job stays")
-	fmt.Printf("until its run starts it yields to land work stalled behind it; mark the start: fab maint started %s\n", host)
+	fmt.Printf("mark the start when its run begins: fab maint started %s\n", host)
 	return 0
 }
 
 const rebootUse = "usage: fab maint reboot [HOST --when-idle [--reason R] | HOST cancel]"
 
-// rebootLines is each node's `fab maint reboot` state, one line each (fabd/maint_reboot.py; fabd/client.py prints the same).
 func rebootLines(binding *fabd.Binding) ([]string, error) {
 	reply, err := fabd.CallRetrying(binding, proto.Request{Op: "node.reboot", Fields: map[string]any{"action": "status"}}, "")
 	if err != nil {
@@ -489,7 +498,7 @@ func bookList(binding *fabd.Binding, argv []string, use string) int {
 }
 
 func cmdBook(argv []string) int {
-	const use = "usage: fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] | fab book HOST --hours N --whole WHY [--start now|drained] ... | fab book HOST end | fab book HOST started | fab book HOST touch --why TEXT | fab book [list [--hosts]]"
+	const use = "usage: fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started] | fab book HOST --hours N --whole WHY [--start now|drained] [--started] ... | fab book HOST end | fab book HOST started | fab book HOST touch --why TEXT | fab book [list [--hosts]]"
 	binding, err := nodeBinding(&argv)
 	if err != nil {
 		return die(err.Error())
@@ -520,8 +529,8 @@ func cmdBook(argv []string) int {
 		return 0
 	}
 	if len(argv) > 1 && argv[1] == "started" {
-		// The booked run now uses the node: an unstarted booking yields to land work stalled behind it
-		// (placement.hold_yield_land_stall_s); a started one never does.
+		// The booked run now uses the node: an unstarted booking that shows no work on the node is released
+		// after placement_health.hold_without_work_grace_s; a started one never is.
 		if len(argv) != 2 {
 			return die("fab book: started takes nothing after it (" + use + ")")
 		}
@@ -531,7 +540,7 @@ func cmdBook(argv []string) int {
 			return bookErr(err)
 		}
 		book, _ := reply["book"].(map[string]any)
-		fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; it no longer yields to waiting land work\n", fabd.Str(book["holder"]), host, fabd.Str(book["id"]))
+		fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; fab no longer releases it as a hold without work\n", fabd.Str(book["holder"]), host, fabd.Str(book["id"]))
 		return 0
 	}
 	if len(argv) > 1 && argv[1] == "touch" {
@@ -574,6 +583,18 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 			fields[name] = value
 		}
 	}
+	// --started: the run begins with the booking (work outside fab, over ssh): fabd marks it started at creation, so
+	// placement_health's hold_without_work never releases it and no second "fab book HOST started" is needed.
+	started := false
+	for i, word := range rest {
+		if word == "--started" {
+			started, rest = true, append(append([]string{}, rest[:i]...), rest[i+1:]...)
+			break
+		}
+	}
+	if started {
+		fields["started"] = true
+	}
 	if len(rest) > 0 {
 		return die("fab book: one node at a time, no other words (" + use + ")")
 	}
@@ -597,7 +618,6 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 		fields["cores"] = cores
 	}
 	if memText != "" {
-		// A memory booking (task/12502): fabd judges it against the node's inventory RAM.
 		gb, merr := strconv.Atoi(memText)
 		if merr != nil || gb < 1 {
 			return die("fab book: --mem-gb must be a whole number of GiB from 1 (got '" + memText + "')")
@@ -611,6 +631,9 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 	book, _ := reply["book"].(map[string]any)
 	state := fabd.Str(book["state"])
 	fmt.Printf("fab book: %s booked for %s, %dh at prio %d (book=%s), %s\n", host, fabd.Str(book["holder"]), hours, prio, fabd.Str(book["id"]), state)
+	if started {
+		fmt.Printf("  marked started: fab never releases it as a hold without work\n")
+	}
 	cores, gb := fabd.NumInt(book["cores"]), fabd.NumInt(book["mem_gb"])
 	if cores > 0 {
 		fmt.Printf("  %d cores of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
@@ -629,7 +652,9 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 		return 0
 	}
 	fmt.Printf("  new placement on %s is refused from now on (DRAINING and ACTIVE both block it)\n", host)
-	fmt.Printf("  until its run starts it yields to land work stalled behind it; mark the start: fab book %s started\n", host)
+	if !started {
+		fmt.Printf("  until its run starts, fab warns its holder and maker when the node shows no work for it, then releases it; mark the start: fab book %s started (or book with --started)\n", host)
+	}
 	jobs, _ := reply["jobs"].([]any)
 	if len(jobs) == 0 {
 		fmt.Printf("  running on %s now: no fab job\n", host)

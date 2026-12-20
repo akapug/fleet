@@ -38,13 +38,9 @@ pub fn withdrawn_path(record: &Path) -> PathBuf {
     beside(record, "withdrawn")
 }
 
-/// The one owner prompt behind a record row: its session, its stamp and its words. Two rows with one key are one
-/// directive: the backfill mints no second row for a key the record holds, and the directive reader counts a close
-/// of either as a close of both. `None` when the row names no session or stamp, where no two rows can be proven one
-/// prompt.
-pub fn twin_key(session: Option<&str>, at: &str, words: &str) -> Option<String> {
-    let session = session.filter(|s| !s.is_empty())?;
-    (!at.is_empty()).then(|| format!("{session}\u{0}{at}\u{0}{words}"))
+/// The one owner prompt behind a record row: its stamp and its words.
+pub fn twin_key(at: &str, words: &str) -> Option<String> {
+    (!at.is_empty()).then(|| format!("{at}\u{0}{words}"))
 }
 
 #[cfg(test)]
@@ -53,13 +49,12 @@ mod tests {
 
     #[test]
     fn one_prompt_written_twice_has_one_twin_key() {
-        let a = twin_key(Some("0fdaef03"), "2026-12-12T04:26:02.157Z", "please check. savant seat proxy");
-        assert_eq!(a, twin_key(Some("0fdaef03"), "2026-12-12T04:26:02.157Z", "please check. savant seat proxy"));
-        assert_ne!(a, twin_key(Some("0fdaef03"), "2026-12-12T04:26:02.158Z", "please check. savant seat proxy"));
-        assert_ne!(a, twin_key(Some("other"), "2026-12-12T04:26:02.157Z", "please check. savant seat proxy"));
-        assert_eq!(twin_key(None, "2026-12-12T04:26:02.157Z", "x"), None, "no session proves no twin");
-        assert_eq!(twin_key(Some(""), "2026-12-12T04:26:02.157Z", "x"), None);
-        assert_eq!(twin_key(Some("s"), "", "x"), None, "no stamp proves no twin");
+        let a = twin_key("2026-12-12T04:26:02.157Z", "please check the made-up proxy");
+        assert!(a.is_some());
+        assert_eq!(a, twin_key("2026-12-12T04:26:02.157Z", "please check the made-up proxy"), "the same stamp and words");
+        assert_ne!(a, twin_key("2026-12-12T04:26:02.158Z", "please check the made-up proxy"), "another millisecond");
+        assert_ne!(a, twin_key("2026-12-12T04:26:02.157Z", "please check the made-up proxy!"), "other words");
+        assert_eq!(twin_key("", "x"), None, "no stamp proves no twin");
     }
 
     #[test]

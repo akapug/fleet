@@ -697,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn help_bad_args_and_exec_spec_match_prior() {
+    fn help_bad_args_and_exec_spec_dispatch() {
         let duty = Interview::new(Path::new("/tmp/g")).with_exe(PathBuf::from("/usr/local/bin/fleetd"));
         let mut req = Map::new();
         req.insert("cwd".into(), json!("/work"));

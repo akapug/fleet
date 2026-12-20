@@ -1067,13 +1067,13 @@ mod hot25_round4_tests {
     }
 
     #[test]
-    fn r6_pinned_source_drops_non_pinned_rows_and_rebuilds_incrementally() {
+    fn r6_pinned_source_drops_non_pinned_rows_and_refreshes_incrementally() {
         // mallinfo2 counts every thread's heap, and libtest runs this binary's other tests beside this one, so what they
         // hold lands between the two reads. The reading is taken in a child run of this test alone, on one test thread,
         // where nothing else allocates (the fleetd-fab thread-births check's cure, bb_d3_hotfixes.rs).
         const ALONE: &str = "FLEETD_HOOKS_R6_ALONE";
         if std::env::var_os(ALONE).is_none() {
-            let name = "pinnedlane::hot25_round4_tests::r6_pinned_source_drops_non_pinned_rows_and_rebuilds_incrementally";
+            let name = "pinnedlane::hot25_round4_tests::r6_pinned_source_drops_non_pinned_rows_and_refreshes_incrementally";
             let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([name, "--exact", "--test-threads=1", "--nocapture"])
                 .env(ALONE, "1")

@@ -134,6 +134,12 @@ impl Tasks {
         let room = room_of(&row, id);
         let at = now();
 
+        if let Some(truth) = crate::duetruth::of(&row, at, None) {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("due_truth".into(), truth);
+            }
+        }
+
         let wrote = match legacy_ctx {
             None => self.stamp(id, "landed", rec, by)?.1,
             Some((st, rows)) => {

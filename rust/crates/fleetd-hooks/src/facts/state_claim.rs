@@ -73,9 +73,10 @@ fn read_state(
         "landed" => read_landed(ctx, subject, &paths, read_deadline),
         "assigned" => read_assigned(ctx, subject, object),
         "exists" => read_exists(ctx, subject, Some(read_deadline)),
+        "stuck" => read_stuck(ctx, subject),
         other => {
             return Err(format!(
-                "state.read.read must be live|landed|assigned|exists, not {other:?}"
+                "state.read.read must be live|landed|assigned|exists|stuck, not {other:?}"
             ))
         }
     }?;
@@ -196,33 +197,242 @@ fn sha_like(subject: &str) -> bool {
     (7..=40).contains(&subject.len()) && subject.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(test)]
+thread_local! {
+    static STATE_CLAIM_GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Discovery and ancestry share the act's deadline, including across checkouts.
 fn git_before(git_bin: Option<&Path>, at: &str, args: &[&str], deadline: Instant) -> GitRun {
     let secs = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
     if secs <= 0.0 { return GitRun::OutOfTime; }
+    #[cfg(test)]
+    STATE_CLAIM_GIT_CALLS.with(|c| c.set(c.get() + 1));
     run_git_bounded_ex_with(git_bin, at, args, secs)
+}
+
+const REMOTE_CONFIG_CACHE_CAP: usize = 64;
+const REMOTE_CONFIG_MAX_BYTES: u64 = 256 << 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfigStat {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl ConfigStat {
+    fn from_meta(m: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ParsedRemotes {
+    remotes: Vec<String>,
+    branch_main_remote: Option<String>,
+}
+
+#[derive(Default)]
+struct RemoteConfigCache {
+    seq: u64,
+    entries: std::collections::HashMap<PathBuf, (u64, ConfigStat, Option<ParsedRemotes>)>,
+}
+
+static REMOTE_CONFIG_CACHE: OnceLock<Mutex<RemoteConfigCache>> = OnceLock::new();
+
+fn remote_config_cache() -> &'static Mutex<RemoteConfigCache> {
+    REMOTE_CONFIG_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "hooks.state_claim.remote_config_cache",
+                "facts/state_claim.rs:REMOTE_CONFIG_CACHE",
+                "stat-keyed git config remote and branch.main.remote cache",
+            )
+            .bound(REMOTE_CONFIG_CACHE_CAP);
+            let Some(held) = REMOTE_CONFIG_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(RemoteConfigCache::default())
+    })
+}
+
+/// Fail-closed parser for simple `[remote "<name>"]` and `[branch "main"] remote = <name>` entries in
+/// `<common>/config`. Returns `None` on `[include*]`, quoted/escaped values, or unusual syntax so the caller
+/// falls back to `git remote` + `git config`.
+fn parse_simple_git_remotes(text: &str) -> Option<ParsedRemotes> {
+    let mut remotes: Vec<String> = Vec::new();
+    let mut branch_main_remote: Option<String> = None;
+    let mut in_branch_main = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_branch_main = false;
+            let end = line.find(']')?;
+            // Decline trailing config key on the same line as a section header.
+            if !line[end + 1..].trim().is_empty() && !line[end + 1..].trim().starts_with(['#', ';']) {
+                return None;
+            }
+            let inner = line[1..end].trim();
+            let low = inner.to_ascii_lowercase();
+            if low == "include" || low.starts_with("include ") || low.starts_with("includeif") {
+                return None;
+            }
+            if let Some((sec, rest)) = inner.split_once(char::is_whitespace) {
+                let sec_low = sec.to_ascii_lowercase();
+                let rest = rest.trim();
+                let sub = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+                if sub.contains('\\') || sub.contains('"') {
+                    return None;
+                }
+                if sec_low == "remote" {
+                    if !sub.is_empty() && !remotes.iter().any(|r| r == sub) {
+                        remotes.push(sub.to_owned());
+                    }
+                } else if sec_low == "branch" && sub == "main" {
+                    in_branch_main = true;
+                }
+            }
+            continue;
+        }
+        if in_branch_main {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            if k.trim().eq_ignore_ascii_case("remote") {
+                if v.contains('"') || v.contains('\\') {
+                    return None;
+                }
+                let val = v.split(['#', ';']).next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return None;
+                }
+                branch_main_remote = Some(val.to_owned());
+            }
+        }
+    }
+    Some(ParsedRemotes { remotes, branch_main_remote })
+}
+
+fn read_remotes_no_spawn(at: &str) -> Option<ParsedRemotes> {
+    use std::io::Read as _;
+    let (_, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(at))?;
+    let cfg_path = common.join("config");
+    let meta = fs::symlink_metadata(&cfg_path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > REMOTE_CONFIG_MAX_BYTES {
+        return None;
+    }
+    let stamp = ConfigStat::from_meta(&meta);
+    {
+        let mut cache = remote_config_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if cache.entries.get(&common).is_some_and(|(_, st, _)| *st == stamp) {
+            cache.seq = cache.seq.wrapping_add(1);
+            let seq = cache.seq;
+            if let Some(entry) = cache.entries.get_mut(&common) {
+                entry.0 = seq;
+                return entry.2.clone();
+            }
+        }
+    }
+    // fail-open-allow: unreadable git config declines zero-spawn remote cache and falls through to git
+    let file = fleetd_infra::fs::open_no_follow(&cfg_path, fs::OpenOptions::new().read(true), true).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > REMOTE_CONFIG_MAX_BYTES {
+        return None;
+    }
+    let fstamp = ConfigStat::from_meta(&fmeta);
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
+    // fail-open-allow: failed git config read declines zero-spawn remote cache and falls through to git
+    file.take(REMOTE_CONFIG_MAX_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > REMOTE_CONFIG_MAX_BYTES {
+        return None;
+    }
+    let parsed = std::str::from_utf8(&buf).ok().and_then(parse_simple_git_remotes);
+    let mut cache = remote_config_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if !cache.entries.contains_key(&common) && cache.entries.len() >= REMOTE_CONFIG_CACHE_CAP {
+        if let Some(oldest) = cache.entries.iter().min_by_key(|(_, (s, _, _))| *s).map(|(k, _)| k.clone()) {
+            cache.entries.remove(&oldest);
+        }
+    }
+    cache.seq = cache.seq.wrapping_add(1);
+    let seq = cache.seq;
+    cache.entries.insert(common, (seq, fstamp, parsed.clone()));
+    parsed
 }
 
 /// A tracking ref can outlive its remote. Use the sole configured remote, or main's fetch remote
 /// (Git defaults to origin) when there are several. Never guess among forks or fall back to local main.
 fn main_tip(git_bin: Option<&Path>, at: &str, deadline: Instant) -> Option<(String, String)> {
-    let GitRun::Exited(0, names) = git_before(git_bin, at, &["remote"], deadline) else { return None };
-    let mut remotes = names.lines();
-    let first = remotes.next()?;
-    let remote = if remotes.next().is_none() {
-        first.to_owned()
+    let remote = if git_bin.is_none() {
+        if let Some(cfg) = read_remotes_no_spawn(at) {
+            match cfg.remotes.as_slice() {
+                [] => return None,
+                [sole] => sole.clone(),
+                many => {
+                    let preferred = cfg.branch_main_remote.unwrap_or_else(|| "origin".to_owned());
+                    if !many.iter().any(|name| name == &preferred) {
+                        return None;
+                    }
+                    preferred
+                }
+            }
+        } else {
+            let GitRun::Exited(0, names) = git_before(git_bin, at, &["remote"], deadline) else { return None };
+            let mut remotes = names.lines();
+            let first = remotes.next()?;
+            if remotes.next().is_none() {
+                first.to_owned()
+            } else {
+                let preferred = match git_before(git_bin, at, &["config", "--get", "branch.main.remote"], deadline) {
+                    GitRun::Exited(0, name) => name.trim_end().to_owned(),
+                    GitRun::Exited(1, _) => "origin".to_owned(),
+                    _ => return None,
+                };
+                if !names.lines().any(|name| name == preferred) { return None; }
+                preferred
+            }
+        }
     } else {
-        let preferred = match git_before(git_bin, at, &["config", "--get", "branch.main.remote"], deadline) {
-            GitRun::Exited(0, name) => name.trim_end().to_owned(),
-            GitRun::Exited(1, _) => "origin".to_owned(),
-            _ => return None,
-        };
-        if !names.lines().any(|name| name == preferred) { return None; }
-        preferred
+        let GitRun::Exited(0, names) = git_before(git_bin, at, &["remote"], deadline) else { return None };
+        let mut remotes = names.lines();
+        let first = remotes.next()?;
+        if remotes.next().is_none() {
+            first.to_owned()
+        } else {
+            let preferred = match git_before(git_bin, at, &["config", "--get", "branch.main.remote"], deadline) {
+                GitRun::Exited(0, name) => name.trim_end().to_owned(),
+                GitRun::Exited(1, _) => "origin".to_owned(),
+                _ => return None,
+            };
+            if !names.lines().any(|name| name == preferred) { return None; }
+            preferred
+        }
     };
     // Pin the exact tracking ref: a tag or local branch named <remote>/main must not answer.
     let label = format!("{remote}/main");
     let full = format!("refs/remotes/{label}");
+    if git_bin.is_none() {
+        if let Some(oid) = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(Path::new(at), &full) {
+            return Some((oid, label));
+        }
+    }
     let GitRun::Exited(0, oid) = git_before(git_bin, at, &["show-ref", "--verify", "--hash", &full], deadline) else { return None };
     Some((oid.trim().to_owned(), label))
 }
@@ -298,11 +508,28 @@ fn ancestor_holds_in(ctx: &LiveFactContext, places: &[String], subject: &str, re
             None => main_tip(git_bin, at, deadline),
         };
         let Some((oid, rev)) = target else { continue };
-        let (hit, tag) = match git_before(git_bin, at, &["merge-base", "--is-ancestor", subject, &oid], deadline) {
-            GitRun::Exited(0, _) => (Some(true), "an ancestor"),
-            GitRun::Exited(1, _) => (Some(false), "not an ancestor"),
-            GitRun::OutOfTime => return holds(None, "not read in time".into()),
-            _ => continue,
+        let anc_res = if git_bin.is_none() {
+            fleetd_infra::revlist_cache::is_ancestor(Path::new(at), subject, &oid, || {
+                match git_before(git_bin, at, &["merge-base", "--is-ancestor", subject, &oid], deadline) {
+                    GitRun::Exited(0, _) => Ok(true),
+                    GitRun::Exited(1, _) => Ok(false),
+                    GitRun::OutOfTime => Err(true),
+                    _ => Err(false),
+                }
+            })
+        } else {
+            match git_before(git_bin, at, &["merge-base", "--is-ancestor", subject, &oid], deadline) {
+                GitRun::Exited(0, _) => Ok(true),
+                GitRun::Exited(1, _) => Ok(false),
+                GitRun::OutOfTime => Err(true),
+                _ => Err(false),
+            }
+        };
+        let (hit, tag) = match anc_res {
+            Ok(true) => (Some(true), "an ancestor"),
+            Ok(false) => (Some(false), "not an ancestor"),
+            Err(true) => return holds(None, "not read in time".into()),
+            Err(false) => continue,
         };
         let place = if cwd.as_deref() == Some(at.as_str()) { String::new() } else { format!(" (in {at})") };
         return holds(hit, format!("git merge-base --is-ancestor {subject} {rev}: {tag}{place}"));
@@ -371,7 +598,7 @@ fn live_release(ctx: &LiveFactContext) -> Option<LiveRelease> {
 
 /// The physical package of this executable, not the release selected by the caller or a follow pointer.
 /// As in the front's phase.rs, packaged executables are under `<estate>/{releases,releases-staging}/<sha>/bin/`.
-fn running_release_root() -> Option<PathBuf> {
+pub(crate) fn running_release_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().and_then(fs::canonicalize).ok()?;
     let bin = exe.parent()?;
     let root = bin.parent()?;
@@ -429,6 +656,87 @@ fn read_assigned(ctx: &LiveFactContext, subject: &str, object: Option<&str>) -> 
         Ok(None) => Ok(holds(Some(false), format!("task ledger: no record {subject}"))),
         Err(why) => Ok(holds(None, format!("task ledger unreadable: {why}"))),
     }
+}
+
+/// The upper bound on the seat-facts file one `stuck` read reads (the publisher bounds it at 8 MiB; a seat's own row is
+/// a fraction of that, and a reader that cannot bound what it reads is no reader).
+const SEAT_FACTS_MAX_BYTES: u64 = 8 << 20;
+
+/// The verdict age a verdict stamp in the FUTURE reads as (seconds). A stamp ahead of this process's clock is a clock
+/// disagreement between the publisher's host and this one, not a fresh verdict: the publisher's own writer already
+/// clamps `at` at 0 (`usagefold.rs` `write_seat_facts` reads `at.max(0.0)`), so a stamp below 0 never reaches here,
+/// and a stamp above `now` is the only negative age a subtraction can produce. Clamping to 0 keeps that disagreement
+/// from reading as an infinitely fresh verdict; the reading stays the word's own, since the seat did publish one.
+const VERDICT_AGE_FLOOR_S: f64 = 0.0;
+
+fn read_stuck(ctx: &LiveFactContext, subject: &str) -> Result<Value, String> {
+    let fresh_s = ctx
+        .settings
+        .get("state_claim.stuck_fresh_s")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(600.0);
+    let path = ctx.global_dir.join(".state/rulehost/seat-facts.json");
+    let bytes = match fleetd_infra::fs::read_no_follow(&path, SEAT_FACTS_MAX_BYTES, false) {
+        Ok((bytes, _)) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(holds(None, format!("seat-facts.json is absent: the seats duty's last verdict is unread, so {subject} is unchecked")))
+        }
+        Err(err) => return Ok(holds(None, format!("seat-facts.json unreadable: {err}, so {subject} is unchecked"))),
+    };
+    let doc: Value = match fleetd_infra::json::decode(&bytes) {
+        Ok(doc) => doc,
+        Err(err) => return Ok(holds(None, format!("seat-facts.json invalid JSON: {err}, so {subject} is unchecked"))),
+    };
+    let seat = doc
+        .get("seats")
+        .and_then(Value::as_object)
+        .and_then(|seats| seats.get(subject));
+    let Some(seat) = seat else {
+        return Ok(holds(None, format!("seat-facts.json holds no seat {subject}, so its last verdict is unread")));
+    };
+    let word = seat
+        .get("live")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|w| !w.is_empty());
+    let Some(word) = word else {
+        return Ok(holds(None, format!("seat-facts.json gives {subject} no live verdict word, so its last verdict is unread")));
+    };
+    let at = doc.get("at").and_then(Value::as_f64).filter(|v| v.is_finite());
+    let age = at.map(|at| (ctx.now_epoch - at).max(VERDICT_AGE_FLOOR_S));
+    match age {
+        Some(age) if age > fresh_s => Ok(holds(
+            None,
+            format!(
+                "the seats duty's last verdict for {subject} ({word}) is {age:.0} s old, past state_claim.stuck_fresh_s {fresh_s:.0} s: unchecked"
+            ),
+        )),
+        // The duty's own `Unknown` says it could not read the seat: no verdict either way, so the claim is unchecked
+        // rather than guessed at — the same "rather than guessing" the staleness leg above already applies.
+        Some(age) if word.eq_ignore_ascii_case(fleetd_seats::state::UNKNOWN) => Ok(holds(
+            None,
+            format!("the seats duty's last verdict for {subject} reads Unknown: it could not read the seat, so the claim is unchecked ({:.0} s old)", age),
+        )),
+        Some(age) => Ok(holds(
+            Some(stuck_word_holds(word)),
+            format!(
+                "the seats duty's last computed verdict for {subject} reads {word} (seat-facts.json, {:.0} s old)",
+                age
+            ),
+        )),
+        None => Ok(holds(None, format!("seat-facts.json carries no `at` stamp, so {subject}'s last verdict is unchecked"))),
+    }
+}
+
+/// Does a seats duty verdict word hold a "X is stuck" claim? Only a verdict that says the seat is WORKING reads the
+/// claim's contrary: the duty computed a seat that is moving, so "stuck" is false and the rung refuses it. Every
+/// other fresh verdict leaves the claim standing — `Stuck` itself confirms it, and a walled, idle, frozen, paused,
+/// cut-off, asleep, gone or crashed state does not contradict it: this rung refuses only what the system reads
+/// otherwise, and none of those words says the seat is working. (`Unknown` never reaches here: the caller reads it
+/// UNREAD above.)
+fn stuck_word_holds(word: &str) -> bool {
+    !word.eq_ignore_ascii_case(fleetd_seats::state::WORKING)
 }
 
 /// Which of the selected release's tables names `subject`: rules (`rules/*.ts`), facts (`rules/host.d.ts`, for
@@ -1163,5 +1471,67 @@ mod tests {
             assert!(delta < (1 << 20), "unbound RECORD_CACHE warm reads read {delta} bytes (expected <1 MiB)");
         }
         let _ = fs::remove_dir_all(fixture);
+    }
+
+    #[test]
+    fn part13q_state_claim_main_tip_and_ancestor_cache_avoid_repeated_git_spawns() {
+        let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = std::env::temp_dir().join(format!("fleet-stateclaim-p13q-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&fixture);
+        let repo = fixture.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"])
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["remote", "add", "origin", "https://example.invalid/demo.git"]);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "c1"]);
+        let c1 = run(&["rev-parse", "HEAD"]);
+        fs::write(repo.join("b.txt"), "b\n").unwrap();
+        run(&["add", "b.txt"]);
+        run(&["commit", "-q", "-m", "c2"]);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let payload = serde_json::Map::new();
+        let scalars = super::super::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &payload, Some("seat-x"));
+        let ctx = LiveFactContext::new(
+            fixture.join("global"),
+            fixture.join("state"),
+            scalars,
+            payload,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            super::super::FactCaps::default(),
+            None,
+        );
+        let places = vec![repo.to_string_lossy().into_owned()];
+        let dl = || Instant::now() + std::time::Duration::from_secs(5);
+
+        let g0 = STATE_CLAIM_GIT_CALLS.with(std::cell::Cell::get);
+        let first = ancestor_holds_in(&ctx, &places, &c1, None, dl());
+        let g1 = STATE_CLAIM_GIT_CALLS.with(std::cell::Cell::get);
+        let second = ancestor_holds_in(&ctx, &places, &c1, None, dl());
+        let g2 = STATE_CLAIM_GIT_CALLS.with(std::cell::Cell::get);
+
+        assert_eq!(first["holds"], json!(true), "{first}");
+        assert_eq!(second["holds"], json!(true), "{second}");
+        assert_eq!(g1 - g0, 1, "cold ancestor check must resolve main_tip without git and spawn only 1 merge-base");
+        assert_eq!(g2 - g1, 0, "warm ancestor check must spawn 0 git processes");
+        assert!(
+            fleetd_infra::heap::registered()
+                .iter()
+                .any(|r| r.owner == "hooks.state_claim.remote_config_cache"),
+            "remote_config_cache must register with heap census"
+        );
+        let _ = fs::remove_dir_all(&fixture);
     }
 }

@@ -362,7 +362,7 @@ pub(crate) fn predictions(
             .unwrap_or(0);
         let mut opts = OpenOptions::new();
         opts.read(true);
-        let raw = match open_no_follow(Path::new(&transcript), &mut opts, true).and_then(|mut f| {
+        let (raw, file_len) = match open_no_follow(Path::new(&transcript), &mut opts, true).and_then(|mut f| {
             let len = f.metadata()?.len();
             if len < start {
                 return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "transcript shortened"));
@@ -370,9 +370,9 @@ pub(crate) fn predictions(
             f.seek(SeekFrom::Start(start))?;
             let mut buf = Vec::new();
             f.take(cap as u64 + 1).read_to_end(&mut buf)?;
-            Ok(buf)
+            Ok((buf, len))
         }) {
-            Ok(buf) => buf,
+            Ok(pair) => pair,
             Err(_) => {
                 for tip in &tips {
                     emit(tip, "UNKNOWN: transcript unreadable or shortened", None);
@@ -412,7 +412,13 @@ pub(crate) fn predictions(
             } else if broken.is_some() {
                 emit(tip, "UNKNOWN: malformed transcript evidence", None);
             } else if over && offset < start.saturating_add(cap as u64) {
-                emit(tip, "UNKNOWN: next-ask evidence exceeds the transcript byte budget", None);
+                emit(
+                    tip,
+                    &format!(
+                        "UNKNOWN: next-ask evidence in {transcript} ({file_len} bytes) exceeds the {cap}-byte transcript budget"
+                    ),
+                    None,
+                );
             } else if tip_session != Some(session) {
                 emit(tip, "UNKNOWN: session changed before the next owner ask was observed", None);
             }
@@ -613,5 +619,61 @@ pub(crate) fn settle_after(global_dir: &Path, settings: &Settings, args: &Value)
     }
     if let Some(trace) = args.get("trace").filter(|v| v.is_object()) {
         append_trace(log, trace);
+    }
+}
+
+#[cfg(test)]
+mod overcap_tests {
+    use super::*;
+
+    #[test]
+    fn predictions_over_budget_answers_unknown_naming_file_and_size() {
+        let dir = std::env::temp_dir().join(format!("t13639-ghosttip-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("sess-over.jsonl");
+        let pad = "a".repeat(2500);
+        let filler = json!({"type": "assistant", "sessionId": "sess-1", "text": pad});
+        // Two valid lines totaling > 4096 bytes (next_max_bytes clamps the floor to 4096).
+        let body = format!("{filler}\n{filler}\n");
+        let body_len = body.len();
+        std::fs::write(&transcript, &body).unwrap();
+        let log = dir.join("ghosttip.jsonl");
+        let tip = json!({
+            "kind": "tip",
+            "ts": 100.0,
+            "seat": "seat-a",
+            "session": "sess-1",
+            "text": "check status",
+            "transcript": transcript.to_string_lossy(),
+            "offset": 0,
+        });
+        append_jsonl(&log, &tip);
+
+        let settings = BTreeMap::from([("away.ghost_tip_next_max_bytes".into(), json!(4096))]);
+        predictions(&dir, "seat-a", "sess-1", &log, 120.0, &settings);
+
+        let raw = fleetd_infra::fs::read_regular(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let rows: Vec<Value> = String::from_utf8_lossy(&raw)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        let pred = rows
+            .iter()
+            .find(|r| r.get("kind").and_then(Value::as_str) == Some("prediction"))
+            .expect("expected prediction row");
+        let why = pred.get("why").and_then(Value::as_str).unwrap_or("");
+        assert!(why.starts_with("UNKNOWN:"), "must answer UNKNOWN: {why}");
+        assert!(
+            why.contains(&transcript.display().to_string()),
+            "must name transcript path {}: {why}",
+            transcript.display()
+        );
+        assert!(
+            why.contains(&body_len.to_string()),
+            "must name transcript byte size {body_len}: {why}"
+        );
+        assert!(why.contains("4096-byte"), "must name the 4096-byte budget: {why}");
     }
 }

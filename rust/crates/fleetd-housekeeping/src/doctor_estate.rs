@@ -379,7 +379,7 @@ pub const PTRACE_UNITS_KEY: &str = "hub_cost.ptrace_protected_units";
 /// table the hooks read), or none when it does not read as a list of words.
 pub fn ptrace_protected_units(fleet_global: &Path) -> Vec<String> {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
-    Product::fleet(fleet_global, None, Catalog::shipped_fleet())
+    Product::fleet(fleet_global, None, Catalog::shipped_fleet_arc())
         .lookup(PTRACE_UNITS_KEY, None)
         .and_then(|(v, _)| serde_json::from_str::<Value>(&fleetd_infra::pyjson::dumps(&v)).ok())
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
@@ -1174,12 +1174,12 @@ mod tests {
     fn a_protected_unit_name_nothing_runs_under_is_reported_stale() {
         let mut units = BTreeMap::new();
         let live = |a: &str, s: &str| ("loaded".to_string(), a.to_string(), s.to_string());
-        units.insert("fleet-fleetd-current.service".to_string(), live("active", "running"));
+        units.insert("fleet-front.service".to_string(), live("active", "running"));
         units.insert("fleet-release-follow.service".to_string(), live("activating", "start"));
         units.insert("legacy-worker.service".to_string(), live("inactive", "dead"));
         let units: Units = Ok(units);
         let names: Vec<String> =
-            ["fleet-fleetd-current", "fleet-release-follow.service", "legacy-worker.service", "legacy-resident.service"]
+            ["fleet-front", "fleet-release-follow.service", "legacy-worker.service", "legacy-resident.service"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
@@ -1198,7 +1198,7 @@ mod tests {
         // One protected unit loaded and running, the rest not made: the estate HAS made units, so an absent name
         // there is stale exactly as it always was.
         let mut one = BTreeMap::new();
-        one.insert("fleet-fleetd-current.service".to_string(), live("active", "running"));
+        one.insert("fleet-front.service".to_string(), live("active", "running"));
         let one: Units = Ok(one);
         let mixed = check_ptrace_names(&names, &one);
         assert_eq!(mixed.verdict, FAULT);

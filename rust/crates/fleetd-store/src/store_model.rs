@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The 6 type directories a fleet store root nests (`adopted` roots are flat).
@@ -363,7 +363,7 @@ impl StoreEntry {
     }
 
     /// Authored owner wins over storage location. `*` is the every-project sentinel.
-    pub(crate) fn project_owner(&self) -> &str {
+    pub fn project_owner(&self) -> &str {
         if let Some(own) = self.explicit_project() {
             return own;
         }
@@ -703,14 +703,25 @@ pub fn scoped_roots_in_release(state_root: &Path, environ: &BTreeMap<String, Str
     // 3. Fleet-global root (the state_root itself).
     roots.push(StoreRoot::new("fleet-global", "global", state_root.to_path_buf()));
     // 4. Project roots (if project is specified).
-    if let Some(proj) = project.filter(|p| crate::store_scope::valid_project(p)) {
-        let scope = format!("project:{proj}");
+    if let Some(proj) = project {
+        roots.extend(project_roots(state_root, proj));
+    }
+    roots
+}
+
+/// Project-specific store roots appended after the shared global roots by [`scoped_roots`].
+/// Separating them lets callers sweeping all registered projects resolve the shared roots once per
+/// round instead of once per project.
+pub fn project_roots(state_root: &Path, project: &str) -> Vec<StoreRoot> {
+    let mut roots = Vec::new();
+    if crate::store_scope::valid_project(project) {
+        let scope = format!("project:{project}");
         if let Some(fleet_home) = state_root.parent() {
-            let proj_adopted = fleet_home.join(proj).join("adopted");
+            let proj_adopted = fleet_home.join(project).join("adopted");
             if proj_adopted.is_dir() {
                 roots.push(StoreRoot::new("adopted-project", scope.clone(), proj_adopted));
             }
-            roots.push(StoreRoot::new("project", scope, fleet_home.join(proj)));
+            roots.push(StoreRoot::new("project", scope, fleet_home.join(project)));
         }
     }
     roots
@@ -985,8 +996,41 @@ impl RootWalkState {
 }
 
 fn walk_root(root: &StoreRoot) -> (Vec<FileSig>, Vec<UnreadInput>) {
+    // Non-adopted roots only look under `SCAN_SUBDIRS` of `root.dir`; if `root.dir` itself does
+    // not exist, none of its subdirs can exist and `walk_dirs` would return empty with zero unread.
+    if !matches!(root.name, "adopted" | "adopted-project") {
+        if let Err(e) = fs::metadata(&root.dir) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return (Vec::new(), Vec::new());
+            }
+        }
+    }
     let dirs = root.dirs();
-    let present: BTreeSet<PathBuf> = dirs.iter().filter(|d| d.is_dir()).cloned().collect();
+    let mut present = BTreeSet::new();
+    let mut any_non_notfound = false;
+    for d in &dirs {
+        match fs::metadata(d) {
+            Ok(m) if m.is_dir() => {
+                present.insert(d.clone());
+                any_non_notfound = true;
+            }
+            Ok(_) => {
+                // Exists as a non-directory: let `walk_dirs` record the unread error.
+                any_non_notfound = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                // Permission or other metadata error: let `walk_dirs` record the unread error.
+                any_non_notfound = true;
+            }
+        }
+    }
+    if !any_non_notfound {
+        // Every scanned subdir is absent (`NotFound`): do not occupy a slot in `WALKS`, which
+        // otherwise lets ~280 empty registered project roots evict the shared global roots past
+        // `ROOT_WALK_CACHE_MAX` (256) on every door-index round.
+        return (Vec::new(), Vec::new());
+    }
     enum Plan {
         Hit(Vec<FileSig>, Vec<UnreadInput>),
         Walk { armed: bool },
@@ -1660,11 +1704,26 @@ pub fn rows_of(
     read.rows
 }
 
-/// Convenience loader for all merged rows of `(state_root, project)` at `now`.
-pub fn load_all_rows(state_root: &Path, project: Option<&str>, now: f64) -> Vec<StoreEntry> {
+/// Shared-entry loader for all merged rows of `(state_root, project)` at `now`, reusing settled
+/// parsed entries from `store_jit::PARSED_FILES` so steady-state callers (`map_index`, `reflex`,
+/// `store_*`) incur zero disk reads and zero deep entry clones.
+pub fn load_all_rows_shared(
+    state_root: &Path,
+    project: Option<&str>,
+    now: f64,
+) -> Vec<Arc<StoreEntry>> {
     let roots = scoped_roots(state_root, &BTreeMap::new(), project);
     let files = scoped_files(&roots);
-    rows_of(&roots, &files, false, now)
+    let racy = crate::store_jit::racy_s(state_root);
+    rows_of_read_shared(state_root, &roots, &files, racy, now).rows
+}
+
+/// Convenience loader for all merged rows of `(state_root, project)` at `now`.
+pub fn load_all_rows(state_root: &Path, project: Option<&str>, now: f64) -> Vec<StoreEntry> {
+    load_all_rows_shared(state_root, project, now)
+        .into_iter()
+        .map(Arc::unwrap_or_clone)
+        .collect()
 }
 
 /// Errors returned by CAS atomic store writes.
@@ -1952,7 +2011,7 @@ mod tests {
     #[test]
     fn r6_codex_6378_mismatched_descriptor_does_not_poison_parsed_file_cache() {
         let base = std::env::temp_dir().join(format!(
-            "current-store-model-r6-6378-{}-{}",
+            "fleet-store-model-r6-6378-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2068,7 +2127,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let base = std::env::temp_dir().join(format!(
-            "current-store-cas-sym-{}-{}",
+            "fleet-store-cas-sym-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
@@ -2144,7 +2203,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let base = std::env::temp_dir().join(format!(
-            "current-store-notes-corrupt-{}-{}",
+            "fleet-store-notes-corrupt-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
@@ -2193,7 +2252,7 @@ mod tests {
     #[test]
     fn resident_root_walk_state_unwatches_dropped_and_evicted_dirs() {
         let base = std::env::temp_dir().join(format!(
-            "current-store-model-watch-bound-{}",
+            "fleet-store-model-watch-bound-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -2251,5 +2310,145 @@ mod tests {
             watch_count <= 256,
             "RootWalkState kernel inotify watches leaked past 256 cap: {watch_count}"
         );
+    }
+
+    #[test]
+    fn absent_project_roots_do_not_evict_cached_shared_roots() {
+        if Waiter::new(4096).is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "store-model-absent-roots-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let global = base.join("_global");
+        fs::create_dir_all(global.join("premises")).unwrap();
+        fs::write(
+            global.join("premises").join("prior-one.md"),
+            "---\nname: prior-one\nmetadata:\n  type: prior\n  id: one\n  statement: holds.\n  status: live\n---\n",
+        )
+        .unwrap();
+        let global_root = StoreRoot::new("fleet-global", "global", global.clone());
+        let global_dirs = global_root.dirs();
+
+        let (files_before, unread_before) = scoped_walk(std::slice::from_ref(&global_root));
+        assert_eq!(files_before.len(), 1);
+        assert!(unread_before.is_empty());
+        let deriv_before = root_walk_oracle::root_walk_derivations()
+            .get(&global_dirs)
+            .copied()
+            .unwrap_or(0);
+
+        // Sweep 300 registered projects with no store subdirs (half with existing project dirs,
+        // half absent): none may occupy `WALKS` or evict the cached global root.
+        for i in 0..300usize {
+            let proj = format!("empty-proj-{i}");
+            if i < 150 {
+                fs::create_dir_all(base.join(&proj)).unwrap();
+            }
+            let proj_roots = project_roots(&global, &proj);
+            let (extra, unread) = scoped_walk(&proj_roots);
+            assert!(extra.is_empty());
+            assert!(unread.is_empty());
+        }
+
+        let (files_after, unread_after) = scoped_walk(std::slice::from_ref(&global_root));
+        assert_eq!(files_after.len(), 1);
+        assert!(unread_after.is_empty());
+        let deriv_after = root_walk_oracle::root_walk_derivations()
+            .get(&global_dirs)
+            .copied()
+            .unwrap_or(0);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(
+            deriv_after, deriv_before,
+            "absent project roots must not evict cached shared global root"
+        );
+    }
+
+    fn thread_rchar() -> u64 {
+        let raw = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("rchar:") {
+                if let Ok(v) = rest.trim().parse::<u64>() {
+                    return v;
+                }
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn load_all_rows_reuses_store_jit_cache_and_reloads_on_edit_and_delete() {
+        use std::fs::FileTimes;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "store-model-load-all-rchar-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let prem_dir = base.join("premises");
+        fs::create_dir_all(&prem_dir).unwrap();
+
+        // 100 settled premise files (~12 KB each = ~1.2 MB total) to mirror live _global/premises.
+        let past = SystemTime::now() - Duration::from_secs(30);
+        let pad = "x".repeat(12_000);
+        for i in 0..100usize {
+            let p = prem_dir.join(format!("prem-item-{i:03}.md"));
+            let body = format!(
+                "---\nname: prem-item-{i:03}\nmetadata:\n  type: premise\n  id: item-{i:03}\n  statement: statement-{i:03}\n  status: live\n---\n{pad}\n"
+            );
+            fs::write(&p, body).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(past))
+                .unwrap();
+        }
+
+        let now = crate::time::now();
+        // Cold load populates store_jit::PARSED_FILES.
+        let cold = load_all_rows(&base, None, now);
+        assert_eq!(cold.len(), 100);
+
+        // 5 warm load_all_rows calls must hit store_jit::PARSED_FILES (< 256 KB), not re-read ~6 MB.
+        let b0 = thread_rchar();
+        for _ in 0..5 {
+            let warm = load_all_rows(&base, None, now);
+            assert_eq!(warm.len(), 100);
+        }
+        let warm_rchar = thread_rchar().saturating_sub(b0);
+        assert!(
+            warm_rchar < 256_000,
+            "5 warm load_all_rows calls must reuse store_jit cache (< 256 KB), got {warm_rchar} B"
+        );
+
+        // Editing one premise file invalidates immediately.
+        let edited = prem_dir.join("prem-item-000.md");
+        fs::write(
+            &edited,
+            format!(
+                "---\nname: prem-item-000\nmetadata:\n  type: premise\n  id: item-000\n  statement: updated-statement-000\n  status: live\n---\n{pad}\n"
+            ),
+        )
+        .unwrap();
+        let after_edit = load_all_rows(&base, None, now);
+        let got0 = after_edit
+            .iter()
+            .find(|e| e.slug == "item-000")
+            .expect("item-000 present");
+        assert_eq!(got0.statement, "updated-statement-000");
+
+        // Deleting one premise file removes it on the next load.
+        fs::remove_file(&edited).unwrap();
+        let after_del = load_all_rows(&base, None, now);
+        assert_eq!(after_del.len(), 99);
+        assert!(!after_del.iter().any(|e| e.slug == "item-000"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -301,8 +301,22 @@ pub fn owning_home(row: &Value) -> Option<PathBuf> {
 pub fn named_home(row: &Value, home: Option<&Path>) -> Option<PathBuf> {
     let (_, default, _) = home_words(row.get("harness").and_then(Value::as_str)?)?;
     let real = std::fs::canonicalize(home?).unwrap_or_else(|_| home.unwrap_or(Path::new("")).to_path_buf());
+    (!is_user_default(&real, default)?).then_some(real)
+}
+
+/// Whether `real` is the user's own default home (`$HOME/<default>`); None when HOME is unset.
+fn is_user_default(real: &Path, default: &str) -> Option<bool> {
     let user = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?).join(default);
-    (real != std::fs::canonicalize(&user).unwrap_or(user)).then_some(real)
+    Some(*real == std::fs::canonicalize(&user).unwrap_or(user))
+}
+
+pub fn pin_claude_home(cmd: &mut Command, home: &str) {
+    let real = std::fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home));
+    if is_user_default(&real, ".claude") == Some(true) {
+        ENV_PAIR.iter().for_each(|name| { cmd.env_remove(name); });
+    } else {
+        ENV_PAIR.iter().for_each(|name| { cmd.env(name, home); });
+    }
 }
 
 /// The `env` words a resume line carries for its owning home: the named home pinned, or for the default home whatever

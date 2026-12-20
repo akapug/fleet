@@ -160,22 +160,97 @@ fn is_lead(members: &[TeamMember], want: &str) -> bool {
     members.iter().any(|m| m.role == "lead" && py_casefold(&m.seat) == want)
 }
 
-pub fn leads(registry: Option<&Registry>, seat: &str, lookup: &dyn Fn(&str) -> LookupResult) -> BTreeSet<String> {
+fn leads_from(all_teams: &[(String, Vec<TeamMember>)], seat: &str) -> BTreeSet<String> {
     if seat.is_empty() { return BTreeSet::new(); }
     let want = py_casefold(seat);
-    teams(registry, lookup).into_iter().filter(|(_, m)| is_lead(m, &want)).map(|(k, _)| k).collect()
+    all_teams.iter().filter(|(_, m)| is_lead(m, &want)).map(|(k, _)| k.clone()).collect()
+}
+
+fn roster_from(all_teams: &[(String, Vec<TeamMember>)], seat: &str) -> BTreeSet<String> {
+    if seat.is_empty() { return BTreeSet::new(); }
+    let want = py_casefold(seat);
+    all_teams.iter().filter(|(_, m)| is_lead(m, &want)).flat_map(|(_, m)| roster(m)).collect()
+}
+
+fn memberships_from(all_teams: &[(String, Vec<TeamMember>)], seat: &str) -> BTreeSet<String> {
+    if seat.is_empty() { return BTreeSet::new(); }
+    let want = py_casefold(seat);
+    all_teams.iter().filter(|(_, m)| roster(m).contains(&want)).map(|(k, _)| k.clone()).collect()
+}
+
+type TeamsList = Vec<(String, Vec<TeamMember>)>;
+type TeamsCacheEntry = (Option<usize>, std::sync::Arc<TeamsList>);
+
+thread_local! {
+    /// Single-pass memo of `(registry_ptr, all_teams)` active only while a top-level
+    /// `Scope::from_fold` or `write_scope` evaluates on this thread; restored on drop.
+    static ACTIVE_TEAMS: std::cell::RefCell<Option<TeamsCacheEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn reg_ptr_key(registry: Option<&Registry>) -> Option<usize> {
+    registry.map(|r| std::ptr::from_ref(r) as usize)
+}
+
+struct TeamsGuard {
+    prev: Option<Option<TeamsCacheEntry>>,
+}
+
+impl TeamsGuard {
+    fn enter(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> LookupResult) -> Self {
+        let key = reg_ptr_key(registry);
+        let already = ACTIVE_TEAMS.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|(k, _)| *k == key)
+        });
+        if already {
+            return Self { prev: None };
+        }
+        let all = std::sync::Arc::new(teams(registry, lookup));
+        let old = ACTIVE_TEAMS.with(|slot| slot.borrow_mut().replace((key, all)));
+        Self { prev: Some(old) }
+    }
+}
+
+impl Drop for TeamsGuard {
+    fn drop(&mut self) {
+        if let Some(old) = self.prev.take() {
+            ACTIVE_TEAMS.with(|slot| *slot.borrow_mut() = old);
+        }
+    }
+}
+
+fn with_teams<T>(
+    registry: Option<&Registry>,
+    lookup: &dyn Fn(&str) -> LookupResult,
+    f: impl FnOnce(&[(String, Vec<TeamMember>)]) -> T,
+) -> T {
+    let key = reg_ptr_key(registry);
+    let cached = ACTIVE_TEAMS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| std::sync::Arc::clone(v))
+    });
+    if let Some(all) = cached {
+        return f(&all);
+    }
+    let all = teams(registry, lookup);
+    f(&all)
+}
+
+pub fn leads(registry: Option<&Registry>, seat: &str, lookup: &dyn Fn(&str) -> LookupResult) -> BTreeSet<String> {
+    if seat.is_empty() { return BTreeSet::new(); }
+    with_teams(registry, lookup, |all_teams| leads_from(all_teams, seat))
 }
 
 pub fn roster_for(registry: Option<&Registry>, seat: &str, lookup: &dyn Fn(&str) -> LookupResult) -> BTreeSet<String> {
     if seat.is_empty() { return BTreeSet::new(); }
-    let want = py_casefold(seat);
-    teams(registry, lookup).into_iter().filter(|(_, m)| is_lead(m, &want)).flat_map(|(_, m)| roster(&m)).collect()
+    with_teams(registry, lookup, |all_teams| roster_from(all_teams, seat))
 }
 
 pub fn memberships(registry: Option<&Registry>, seat: &str, lookup: &dyn Fn(&str) -> LookupResult) -> BTreeSet<String> {
     if seat.is_empty() { return BTreeSet::new(); }
-    let want = py_casefold(seat);
-    teams(registry, lookup).into_iter().filter(|(_, m)| roster(m).contains(&want)).map(|(k, _)| k).collect()
+    with_teams(registry, lookup, |all_teams| memberships_from(all_teams, seat))
 }
 
 pub fn write_scope(
@@ -186,6 +261,10 @@ pub fn write_scope(
     project: Option<&str>,
     key: Option<&str>,
 ) -> (bool, BTreeSet<String>) {
+    if seat.is_empty() {
+        return (false, BTreeSet::new());
+    }
+    let _teams_guard = TeamsGuard::enter(registry, lookup);
     let led = leads(registry, seat, lookup);
     let joined = if member_policy(lookup) { memberships(registry, seat, lookup) } else { BTreeSet::new() };
     if product == "fab" {
@@ -197,9 +276,13 @@ pub fn write_scope(
     (!led.is_empty() || !joined.is_empty(), if !led.is_empty() { roster_for(registry, seat, lookup) } else { BTreeSet::new() })
 }
 
-pub fn shared_names(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> LookupResult, catalog_path: &Path) -> Option<BTreeSet<String>> {
+fn shared_names_from(
+    all_teams: &[(String, Vec<TeamMember>)],
+    lookup: &dyn Fn(&str) -> LookupResult,
+    catalog_path: &Path,
+) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::from(["pool".to_string()]);
-    names.extend(teams(registry, lookup).into_iter().flat_map(|(_, m)| m.into_iter().map(|x| py_casefold(&x.family))));
+    names.extend(all_teams.iter().flat_map(|(_, m)| m.iter().map(|x| py_casefold(&x.family))));
     let pairs_res = lookup("capacity.provider_families");
     let pairs = pairs_res.policy_value().and_then(val::as_list)?;
     let families = match fleetd_infra::fs::read_regular(catalog_path) {
@@ -219,6 +302,10 @@ pub fn shared_names(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> Lookup
         }
     }
     Some(names)
+}
+
+pub fn shared_names(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> LookupResult, catalog_path: &Path) -> Option<BTreeSet<String>> {
+    with_teams(registry, lookup, |all_teams| shared_names_from(all_teams, lookup, catalog_path))
 }
 
 pub fn allowed_names(seat: &str, roster_seats: &BTreeSet<String>, shared: Option<&BTreeSet<String>>) -> BTreeSet<String> {
@@ -300,14 +387,28 @@ impl Scope {
             |f| f.state_root.join("registry-authored.json"),
         ));
         let registry = Registry::new(&reg_path, &auth_path).ok();
-        let lookup = |k: &str| lookup_from_product(fleet, k);
+        let lookup_cache: std::cell::RefCell<std::collections::HashMap<String, LookupResult>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        let lookup = |k: &str| {
+            if let Some(hit) = lookup_cache.borrow().get(k) {
+                return hit.clone();
+            }
+            let val = lookup_from_product(fleet, k);
+            lookup_cache.borrow_mut().insert(k.to_string(), val.clone());
+            val
+        };
+        let _teams_guard = TeamsGuard::enter(registry.as_ref(), &lookup);
         let (fleet_allowed, roster_seats) = write_scope(registry.as_ref(), seat, &lookup, "fleet", None, Some(BY_FAMILY));
         let led = leads(registry.as_ref(), seat, &lookup);
         let joined = if member_policy(&lookup) { memberships(registry.as_ref(), seat, &lookup) } else { BTreeSet::new() };
         let projects: BTreeSet<String> = led.union(&joined).cloned().collect();
-        let cat_path = fleet.own_path.parent().unwrap_or(&fleet.state_root).join("seat-catalog.json");
-        let shared = shared_names(registry.as_ref(), &lookup, &cat_path);
-        let allowed = if fleet_allowed { allowed_names(seat, &roster_seats, shared.as_ref()) } else { BTreeSet::new() };
+        let allowed = if fleet_allowed {
+            let cat_path = fleet.own_path.parent().unwrap_or(&fleet.state_root).join("seat-catalog.json");
+            let shared = shared_names(registry.as_ref(), &lookup, &cat_path);
+            allowed_names(seat, &roster_seats, shared.as_ref())
+        } else {
+            BTreeSet::new()
+        };
         Self { seat: seat.to_string(), allowed_names: allowed, fleet_allowed, projects }
     }
 
@@ -477,6 +578,35 @@ mod tests {
         }
         let r: BTreeSet<String> = ["peer".to_string()].into_iter().collect();
         assert!(allowed_names("lead", &r, None).is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_scope_reads_teams_and_policy_once_per_call() {
+        let tmp = std::env::temp_dir().join(format!("g5-scoped-single-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let reg_p = tmp.join("registry.json");
+        let auth_p = tmp.join("registry-authored.json");
+        std::fs::write(&reg_p, br#"{"version":1,"projects":{"proj":{"name":"proj","path":"/x/proj"}}}"#).unwrap();
+        std::fs::write(
+            &auth_p,
+            br#"{"version":1,"projects":{"proj":{"path":"/x/proj","team":{"v":1,"members":[{"seat":"lead-a","family":"f1","role":"lead"},{"seat":"peer-b","family":"f2","role":"builder"}],"shares":{"f1":50,"f2":50}}}}}"#,
+        )
+        .unwrap();
+        let reg = Registry::new(&reg_p, &auth_p).unwrap();
+        let share_min_calls = RefCell::new(0usize);
+        let lookup = |k: &str| {
+            if k == "project_state.share_min" {
+                *share_min_calls.borrow_mut() += 1;
+            }
+            default_policy_lookup(k)
+        };
+        let (allowed, roster_seats) = write_scope(Some(&reg), "lead-a", &lookup, "fleet", None, Some(BY_FAMILY));
+        assert!(allowed);
+        assert!(roster_seats.contains("lead-a"));
+        assert!(roster_seats.contains("peer-b"));
+        assert_eq!(*share_min_calls.borrow(), 1, "write_scope must fold teams once instead of 3x");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

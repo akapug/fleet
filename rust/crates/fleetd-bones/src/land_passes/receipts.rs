@@ -2,7 +2,7 @@
 use super::{is_sha40, is_sha64};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
-use fleetd_infra::json::{decode, encode_compact_sorted};
+use fleetd_infra::json::{decode_strict, encode_compact_sorted};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -226,7 +226,7 @@ pub fn read_store_envelope_full(
 ) -> Result<(Value, String), String> {
     let (raw, _) = read_no_follow(path, MAX_RECEIPT_BYTES, false)
         .map_err(|e| format!("unreadable stored receipt {}: {e}", path.display()))?;
-    let env: Value = decode(&raw)
+    let env: Value = decode_strict(&raw)
         .map_err(|e| format!("unreadable stored receipt {}: {e}", path.display()))?;
     let Some(obj) = env.as_object() else {
         return Err(format!("stored receipt {} is not an object", path.display()));
@@ -406,7 +406,8 @@ where
         let Ok((raw, _)) = read_no_follow(&entry.path(), MAX_RECEIPT_BYTES, false) else {
             continue;
         };
-        let Ok(rec) = decode::<Value>(&raw) else {
+        // Audit 14: equivalence records decode strictly; a duplicate member skips the candidate.
+        let Ok(rec) = decode_strict(&raw) else {
             continue;
         };
         let Some(obj) = rec.as_object() else { continue };
@@ -607,5 +608,191 @@ mod hardening_w2_tests {
         let (payload, from, _) = find_carried_receipt(&dir, &lookup, |_, _| Some(digests.clone()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(payload.is_none() && from.is_none(), "symlinked equivalence record must be ignored");
+    }
+}
+
+#[cfg(test)]
+mod audit14_strict_json_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "audit14-receipts-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn audit14_read_store_envelope_full_rejects_duplicate_json_keys() {
+        let tmp = Scratch::new("envelope-dup");
+        let sha = "a".repeat(40);
+        let decoy_sha = "b".repeat(40);
+        let opts = ReceiptWriteOpts {
+            producer: "test",
+            written_at: Some("2026-12-10T00:00:00Z"),
+            method_sha256: None,
+            runner: None,
+            command: None,
+            input_digests: None,
+        };
+        let valid_path = write_receipt(
+            tmp.path(),
+            &sha,
+            "gate",
+            &json!({"verdict": "PASS"}),
+            &opts,
+        )
+        .unwrap();
+        assert!(
+            read_store_envelope_full(&valid_path, &sha, Some("gate"), None).is_ok(),
+            "positive control: clean stored receipt must load"
+        );
+
+        let valid_json = std::fs::read_to_string(&valid_path).unwrap();
+        assert!(valid_json.starts_with('{'));
+
+        // Case A: top-level duplicate `candidate_sha` (last-key-wins hides the decoy SHA).
+        let dup_top = tmp.path().join("dup-top.json");
+        let decoy_q = serde_json::to_string(&decoy_sha).unwrap();
+        let tampered_top = ["{\"candidate_sha\":", &decoy_q, ",", &valid_json[1..]].concat();
+        std::fs::write(&dup_top, tampered_top).unwrap();
+        let res_top = read_store_envelope_full(&dup_top, &sha, Some("gate"), None);
+        assert!(
+            res_top.is_err(),
+            "read_store_envelope_full must reject top-level duplicate JSON keys, got {res_top:?}"
+        );
+
+        // Case B: nested duplicate `verdict` inside `payload` (post-decode `payload_sha256` still matches!).
+        let needle = r#""payload":{"verdict":"PASS"}"#;
+        assert!(valid_json.contains(needle), "expected canonical payload in {valid_json}");
+        let dup_nested = tmp.path().join("dup-nested.json");
+        let tampered_nested = valid_json.replacen(
+            needle,
+            r#""payload":{"verdict":"FAIL","verdict":"PASS"}"#,
+            1,
+        );
+        std::fs::write(&dup_nested, tampered_nested).unwrap();
+        let res_nested = read_store_envelope_full(&dup_nested, &sha, Some("gate"), None);
+        assert!(
+            res_nested.is_err(),
+            "read_store_envelope_full must reject nested duplicate JSON keys in payload, got {res_nested:?}"
+        );
+    }
+
+    #[test]
+    fn audit14_find_carried_receipt_rejects_duplicate_json_keys_in_equivalence_record() {
+        let tmp = Scratch::new("equiv-dup");
+        let orig_sha = "1".repeat(40);
+        let dest_sha = "2".repeat(40);
+        let method = "m".repeat(64);
+        let cmd = json!(["cargo", "test"]);
+        let good_digest = "3".repeat(64);
+        let bad_digest = "4".repeat(64);
+        let mut digests = BTreeMap::new();
+        digests.insert("src/lib.rs".to_string(), good_digest.clone());
+        let opts = ReceiptWriteOpts {
+            producer: "test",
+            written_at: Some("2026-12-10T00:00:00Z"),
+            method_sha256: Some(&method),
+            runner: Some("fab"),
+            command: Some(&cmd),
+            input_digests: Some(&digests),
+        };
+        write_receipt(
+            tmp.path(),
+            &orig_sha,
+            "gate",
+            &json!({"verdict": "PASS"}),
+            &opts,
+        )
+        .unwrap();
+        let spec = EquivWriteSpec {
+            candidate_sha: &orig_sha,
+            schema: "gate",
+            runner: "fab",
+            command: &cmd,
+            method_sha256: &method,
+            input_digests: &digests,
+            original_envelope_sha256: None,
+            verdict: "PASS",
+            written_at: Some("2026-12-10T00:00:00Z"),
+        };
+        let equiv_path = write_equivalence_record(tmp.path(), &spec).unwrap();
+        let req_inputs = vec!["src/lib.rs".to_string()];
+        let lookup = CarryLookup {
+            candidate_sha: &dest_sha,
+            schema: "gate",
+            expected_method_sha256: &method,
+            expected_runner: "fab",
+            expected_command: &cmd,
+            required_inputs: &req_inputs,
+        };
+
+        // Positive control: clean equivalence record carries cleanly.
+        let (ok_payload, ok_from, ok_refusal) =
+            find_carried_receipt(tmp.path(), &lookup, |_, _| Some(digests.clone()));
+        assert!(
+            ok_payload.is_some() && ok_from.as_deref() == Some(orig_sha.as_str()) && ok_refusal.is_none(),
+            "positive control: clean equivalence record must carry"
+        );
+
+        let clean_equiv = std::fs::read_to_string(&equiv_path).unwrap();
+        assert!(clean_equiv.starts_with('{'));
+
+        // Case A: top-level duplicate `verdict` (`"FAIL"` shadowed by later `"PASS"`).
+        let tampered_top = ["{\"verdict\":\"FAIL\",", &clean_equiv[1..]].concat();
+        std::fs::write(&equiv_path, tampered_top).unwrap();
+        let (p_top, f_top, _) =
+            find_carried_receipt(tmp.path(), &lookup, |_, _| Some(digests.clone()));
+        assert!(
+            p_top.is_none() && f_top.is_none(),
+            "find_carried_receipt must reject equivalence record with top-level duplicate verdict, got ({p_top:?}, {f_top:?})"
+        );
+
+        // Case B: nested duplicate key inside `input_digests`.
+        let good_q = serde_json::to_string(&good_digest).unwrap();
+        let bad_q = serde_json::to_string(&bad_digest).unwrap();
+        let digest_needle = ["\"input_digests\":{\"src/lib.rs\":", &good_q, "}"].concat();
+        assert!(
+            clean_equiv.contains(&digest_needle),
+            "expected canonical input_digests in {clean_equiv}"
+        );
+        let digest_dup = [
+            "\"input_digests\":{\"src/lib.rs\":",
+            &bad_q,
+            ",\"src/lib.rs\":",
+            &good_q,
+            "}",
+        ]
+        .concat();
+        let tampered_nested = clean_equiv.replacen(&digest_needle, &digest_dup, 1);
+        std::fs::write(&equiv_path, tampered_nested).unwrap();
+        let (p_nested, f_nested, _) =
+            find_carried_receipt(tmp.path(), &lookup, |_, _| Some(digests.clone()));
+        assert!(
+            p_nested.is_none() && f_nested.is_none(),
+            "find_carried_receipt must reject equivalence record with duplicate input_digests key, got ({p_nested:?}, {f_nested:?})"
+        );
     }
 }

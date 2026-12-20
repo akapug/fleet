@@ -205,45 +205,99 @@ fn publish(seam: &ChatSeam, call: &Boundary<'_>, quiet: Option<(&str, f64)>) -> 
 }
 
 
-fn room_name_ok(room: &[u8]) -> bool {
-    !room.is_empty() && room.len() <= 60 && room.first() != Some(&b'-') && room.last() != Some(&b'-')
-        && room.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+fn room_name_ok_parts(is_dm: bool, stem: &[u8]) -> bool {
+    let total = if is_dm { 3 + stem.len() } else { stem.len() };
+    !stem.is_empty()
+        && total <= 60
+        && (is_dm || stem.first() != Some(&b'-'))
+        && stem.last() != Some(&b'-')
+        && stem.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-fn scan_heads(chat_dir: &Path) -> Option<(String, RoomStamps, bool)> {
-    let (mut linked, mut lines, mut stamps) = (false, Vec::<Vec<u8>>::new(), BTreeMap::new());
-    for (sub, prefix) in [("", &b""[..]), ("dm/", &b"dm-"[..])] {
-        let dir = if sub.is_empty() { chat_dir.to_path_buf() } else { chat_dir.join("dm") };
+fn entry_key(is_dm: bool, name: &[u8]) -> Vec<u8> {
+    let sub: &[u8] = if is_dm { b"dm/" } else { b"" };
+    let mut key = Vec::with_capacity(2 + sub.len() + name.len());
+    key.extend_from_slice(b"F ");
+    key.extend_from_slice(sub);
+    key.extend_from_slice(name);
+    key
+}
+
+fn room_slug(is_dm: bool, stem: &[u8]) -> String {
+    if is_dm {
+        let mut s = String::with_capacity(3 + stem.len());
+        s.push_str("dm-");
+        s.push_str(&String::from_utf8_lossy(stem));
+        s
+    } else {
+        String::from_utf8_lossy(stem).into_owned()
+    }
+}
+
+fn format_head_line(key: &[u8], stamp: Option<(u64, u64, u64)>) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut line = Vec::with_capacity(key.len() + 40);
+    line.extend_from_slice(key);
+    if let Some((dev, ino, size)) = stamp {
+        let _ = writeln!(&mut line, " {dev} {ino} {size}");
+    } else {
+        line.extend_from_slice(b" -\n");
+    }
+    line
+}
+
+fn digest_entries(entries: &BTreeMap<Vec<u8>, Vec<u8>>, total_line_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(total_line_bytes);
+    for line in entries.values() {
+        buf.extend_from_slice(line);
+    }
+    fleetd_infra::crypto::sha256_hex(&buf)
+}
+
+struct ScannedHeads {
+    digest: String,
+    entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    total_line_bytes: usize,
+    stamps: RoomStamps,
+    linked: bool,
+}
+
+fn scan_heads_entries(chat_dir: &Path) -> Option<ScannedHeads> {
+    let (mut linked, mut entries, mut total_line_bytes, mut stamps) =
+        (false, BTreeMap::<Vec<u8>, Vec<u8>>::new(), 0usize, BTreeMap::new());
+    for is_dm in [false, true] {
+        let dir = if is_dm { chat_dir.join("dm") } else { chat_dir.to_path_buf() };
         let listing = match fs::read_dir(&dir) {
             Ok(l) => l,
-            Err(e) if !sub.is_empty() && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if is_dm && e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
         for item in listing {
             let item = item.ok()?;
-            let name = item.file_name().as_bytes().to_vec();
-            let Some(stem) = name.strip_suffix(b".jsonl") else { continue };
-            let full = [prefix, stem].concat();
-            if !room_name_ok(&full) { continue; }
-            let room = String::from_utf8_lossy(&full).into_owned();
-            let mut line = [format!("F {sub}").as_bytes(), &name].concat();
+            let os_name = item.file_name();
+            let raw = os_name.as_bytes();
+            let Some(stem) = raw.strip_suffix(b".jsonl") else { continue };
+            if !room_name_ok_parts(is_dm, stem) { continue; }
+            let key = entry_key(is_dm, raw);
+            let room = room_slug(is_dm, stem);
             linked |= item.file_type().map_or(true, |t| t.is_symlink());
-            match fs::metadata(dir.join(std::ffi::OsStr::from_bytes(&name))) {
-                Ok(st) => {
-                    line.extend_from_slice(format!(" {} {} {}\n", st.dev(), st.ino(), st.size()).as_bytes());
-                    stamps.insert(room, Some((st.dev(), st.ino(), st.size())));
-                }
-                Err(_) => {
-                    line.extend_from_slice(b" -\n");
-                    stamps.insert(room, None);
-                }
-            }
-            lines.push(line);
+            let stamp = fs::metadata(dir.join(&os_name)).ok().map(|st| (st.dev(), st.ino(), st.size()));
+            let line = format_head_line(&key, stamp);
+            total_line_bytes += line.len();
+            stamps.insert(room, stamp);
+            entries.insert(key, line);
         }
     }
-    lines.sort();
-    Some((fleetd_infra::crypto::sha256_hex(&lines.concat()), stamps, linked))
+    let digest = digest_entries(&entries, total_line_bytes);
+    Some(ScannedHeads { digest, entries, total_line_bytes, stamps, linked })
 }
+
+fn scan_heads(chat_dir: &Path) -> Option<(String, RoomStamps, bool)> {
+    scan_heads_entries(chat_dir).map(|s| (s.digest, s.stamps, s.linked))
+}
+
+/// Above this many queued single-file signals in one drain, fall back to a full directory scan so `dirty_files` stays bounded.
+const MAX_INCREMENTAL_FILES: usize = 64;
 
 struct ChatWatch {
     waiter: Waiter,
@@ -251,9 +305,16 @@ struct ChatWatch {
     dir_id: (u64, u64),
     dm: PathBuf,
     dm_id: Option<(u64, u64)>,
+    entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    total_line_bytes: usize,
     cached: Option<(String, Arc<RoomStamps>)>,
-    dirty: bool,
+    dirty_full: bool,
+    dirty_files: BTreeSet<(bool, Vec<u8>)>,
     broken: bool,
+    #[cfg(test)]
+    full_scans: usize,
+    #[cfg(test)]
+    incremental_updates: usize,
 }
 
 impl ChatWatch {
@@ -262,7 +323,23 @@ impl ChatWatch {
         let st = fs::metadata(&real).ok()?;
         waiter.watch_dir(&real).ok()?;
         let dm = real.join("dm");
-        let mut w = ChatWatch { waiter, real, dir_id: (st.dev(), st.ino()), dm, dm_id: None, cached: None, dirty: true, broken: false };
+        let mut w = ChatWatch {
+            waiter,
+            real,
+            dir_id: (st.dev(), st.ino()),
+            dm,
+            dm_id: None,
+            entries: BTreeMap::new(),
+            total_line_bytes: 0,
+            cached: None,
+            dirty_full: true,
+            dirty_files: BTreeSet::new(),
+            broken: false,
+            #[cfg(test)]
+            full_scans: 0,
+            #[cfg(test)]
+            incremental_updates: 0,
+        };
         w.watch_dm();
         Some(w)
     }
@@ -275,6 +352,11 @@ impl ChatWatch {
             .map(|s| (s.dev(), s.ino()));
     }
 
+    fn mark_full_dirty(&mut self) {
+        self.dirty_full = true;
+        self.dirty_files.clear();
+    }
+
     fn drain(&mut self, chat_dir: &Path) {
         if fs::metadata(chat_dir).ok().map(|s| (s.dev(), s.ino())) != Some(self.dir_id) {
             self.broken = true;
@@ -285,19 +367,42 @@ impl ChatWatch {
             return;
         };
         let mut dm_moved = false;
-        if !signals.is_empty() {
-            self.dirty = true;
-            for sig in &signals {
-                match sig {
-                    Signal::Overflow => dm_moved = true,
-                    Signal::Dir { dir, name, .. }
-                        if (dir == &self.real && name.as_deref() == Some(std::ffi::OsStr::new("dm")))
-                            || (dir == &self.dm && !self.waiter.watching(&self.dm)) =>
-                    {
-                        dm_moved = true;
-                    }
-                    _ => {}
+        for sig in &signals {
+            match sig {
+                Signal::Overflow => {
+                    dm_moved = true;
+                    self.mark_full_dirty();
                 }
+                Signal::Dir { dir, name, .. }
+                    if (dir == &self.real && name.as_deref() == Some(std::ffi::OsStr::new("dm")))
+                        || (dir == &self.dm && !self.waiter.watching(&self.dm)) =>
+                {
+                    dm_moved = true;
+                    self.mark_full_dirty();
+                }
+                Signal::Dir { dir, name: Some(name_os), .. } => {
+                    let raw = name_os.as_bytes();
+                    let Some(stem) = raw.strip_suffix(b".jsonl") else { continue };
+                    let is_dm = if dir == &self.real {
+                        false
+                    } else if dir == &self.dm {
+                        true
+                    } else {
+                        self.mark_full_dirty();
+                        continue;
+                    };
+                    if !room_name_ok_parts(is_dm, stem) { continue; }
+                    if !self.dirty_full {
+                        self.dirty_files.insert((is_dm, raw.to_vec()));
+                        if self.dirty_files.len() > MAX_INCREMENTAL_FILES {
+                            self.mark_full_dirty();
+                        }
+                    }
+                }
+                Signal::Dir { name: None, .. } => {
+                    self.mark_full_dirty();
+                }
+                _ => {}
             }
         }
         if !self.waiter.watching(&self.real) {
@@ -305,16 +410,87 @@ impl ChatWatch {
             return;
         }
         if dm_moved || fs::metadata(&self.dm).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino())) != self.dm_id {
-            self.dirty = true;
+            self.mark_full_dirty();
             self.watch_dm();
         }
     }
 
+    fn apply_incremental(&mut self, chat_dir: &Path) -> Option<(String, Arc<RoomStamps>)> {
+        let pending = std::mem::take(&mut self.dirty_files);
+        let Some((_, mut stamps_arc)) = self.cached.take() else {
+            self.mark_full_dirty();
+            return self.refresh(chat_dir);
+        };
+        let stamps = Arc::make_mut(&mut stamps_arc);
+        for (is_dm, raw) in pending {
+            let Some(stem) = raw.strip_suffix(b".jsonl") else { continue };
+            let dir = if is_dm { &self.dm } else { &self.real };
+            let key = entry_key(is_dm, &raw);
+            let room = room_slug(is_dm, stem);
+            let path = dir.join(std::ffi::OsStr::from_bytes(&raw));
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(old) = self.entries.remove(&key) {
+                        self.total_line_bytes = self.total_line_bytes.saturating_sub(old.len());
+                    }
+                    stamps.remove(&room);
+                }
+                Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                    self.entries.clear();
+                    self.total_line_bytes = 0;
+                    self.mark_full_dirty();
+                    return self.refresh(chat_dir);
+                }
+                Ok(lmeta) => {
+                    let stamp = Some((lmeta.dev(), lmeta.ino(), lmeta.size()));
+                    let line = format_head_line(&key, stamp);
+                    let new_len = line.len();
+                    if let Some(old) = self.entries.insert(key, line) {
+                        self.total_line_bytes = self.total_line_bytes.saturating_sub(old.len());
+                    }
+                    self.total_line_bytes += new_len;
+                    stamps.insert(room, stamp);
+                }
+                Err(_) => {
+                    let line = format_head_line(&key, None);
+                    let new_len = line.len();
+                    if let Some(old) = self.entries.insert(key, line) {
+                        self.total_line_bytes = self.total_line_bytes.saturating_sub(old.len());
+                    }
+                    self.total_line_bytes += new_len;
+                    stamps.insert(room, None);
+                }
+            }
+        }
+        let digest = digest_entries(&self.entries, self.total_line_bytes);
+        let snap = (digest, stamps_arc);
+        self.cached = Some(snap.clone());
+        #[cfg(test)]
+        {
+            self.incremental_updates += 1;
+        }
+        Some(snap)
+    }
+
     fn refresh(&mut self, chat_dir: &Path) -> Option<(String, Arc<RoomStamps>)> {
-        let (digest, stamps, linked) = scan_heads(chat_dir)?;
-        let snap = (digest, Arc::new(stamps));
-        self.dirty = false;
-        self.cached = (!linked).then(|| snap.clone());
+        let scanned = scan_heads_entries(chat_dir)?;
+        let snap = (scanned.digest, Arc::new(scanned.stamps));
+        self.dirty_files.clear();
+        if scanned.linked {
+            self.dirty_full = true;
+            self.entries.clear();
+            self.total_line_bytes = 0;
+            self.cached = None;
+        } else {
+            self.dirty_full = false;
+            self.entries = scanned.entries;
+            self.total_line_bytes = scanned.total_line_bytes;
+            self.cached = Some(snap.clone());
+        }
+        #[cfg(test)]
+        {
+            self.full_scans += 1;
+        }
         Some(snap)
     }
 }
@@ -355,8 +531,13 @@ fn heads_snapshot(chat_dir: &Path) -> Option<(String, Arc<RoomStamps>)> {
         forget_watch(chat_dir);
         return scan_heads(chat_dir).map(|(h, s, _)| (h, Arc::new(s)));
     }
-    if let Some(held) = w.cached.as_ref().filter(|_| !w.dirty) {
-        return Some(held.clone());
+    if !w.dirty_full && w.dirty_files.is_empty() {
+        if let Some(held) = w.cached.as_ref() {
+            return Some(held.clone());
+        }
+    }
+    if !w.dirty_full && !w.dirty_files.is_empty() && w.cached.is_some() {
+        return w.apply_incremental(chat_dir);
     }
     w.refresh(chat_dir)
 }
@@ -1309,7 +1490,7 @@ mod d6_chat_delivery_quiet {
     }
 
     #[test]
-    fn heads_watches_rooms_and_dm_logs_and_matches_prior_digest() {
+    fn heads_watches_rooms_and_dm_logs_and_matches_expected_digest() {
         let chat = std::env::temp_dir().join(format!("fleetd-hooks-heads-{}", std::process::id()));
         let _ = fs::remove_dir_all(&chat);
         fs::create_dir_all(chat.join("dm")).unwrap();
@@ -1455,5 +1636,88 @@ mod d6_chat_delivery_quiet {
             "DM body must carry typed timestamp and owner text: {}",
             rows[0]
         );
+    }
+
+    #[test]
+    fn heads_ignores_non_jsonl_churn_and_updates_single_room_incrementally() {
+        let chat = std::env::temp_dir().join(format!("fleetd-hooks-heads-incr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&chat);
+        fs::create_dir_all(chat.join("dm")).unwrap();
+        for i in 0..20 {
+            fs::write(chat.join(format!("r{i:02}.jsonl")), format!("{}\n", serde_json::json!({"n": i}))).unwrap();
+        }
+        fs::write(chat.join("dm.jsonl"), b"{\"root\":true}\n").unwrap();
+        fs::write(chat.join("dm").join("seat-a.jsonl"), b"{\"dm\":1}\n").unwrap();
+
+        let counts = |dir: &Path| -> (usize, usize) {
+            let slot = watches()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(p, _)| p == dir)
+                .map(|(_, s)| Arc::clone(s))
+                .expect("watch registered");
+            let w = slot.lock().unwrap_or_else(|e| e.into_inner());
+            (w.full_scans, w.incremental_updates)
+        };
+        let assert_matches_full = |dir: &Path, label: &str| {
+            let (got_h, got_stamps) = heads_snapshot(dir).expect("heads_snapshot");
+            let (want_h, want_stamps, _) = scan_heads(dir).expect("scan_heads");
+            assert_eq!(got_h, want_h, "digest mismatch at {label}");
+            assert_eq!(*got_stamps, want_stamps, "stamps mismatch at {label}");
+        };
+
+        // 1. Cold scan registers watch and matches full scan_heads.
+        assert_matches_full(&chat, "cold");
+        #[cfg(target_os = "linux")]
+        assert_eq!(counts(&chat), (1, 0), "cold scan must run exactly 1 full scan");
+
+        // 2. Non-.jsonl churn (stopbeacons, locks, roster, invalid room names) must NOT trigger any rescan.
+        let before_churn = heads(&chat);
+        fs::write(chat.join("demo-proj.stopbeacon.seat-a.1234"), b"arm\n").unwrap();
+        fs::write(chat.join("demo-proj.stopbeacon.seat-a.1234.arm"), b"1\n").unwrap();
+        fs::write(chat.join(".roster.json"), b"{}\n").unwrap();
+        fs::write(chat.join("r00.jsonl.lock"), b"").unwrap();
+        fs::write(chat.join("Odd.Room.jsonl"), b"ignored\n").unwrap();
+        fs::remove_file(chat.join("r00.jsonl.lock")).unwrap();
+        let after_churn = heads(&chat);
+        assert_eq!(after_churn, before_churn, "non-room churn must keep heads identical");
+        #[cfg(target_os = "linux")]
+        assert_eq!(counts(&chat), (1, 0), "non-room churn must trigger 0 full scans and 0 incremental updates");
+
+        // 3. Single-room append updates incrementally without a full directory rescan.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(chat.join("r07.jsonl"))
+            .unwrap()
+            .write_all(b"{\"n\":700}\n")
+            .unwrap();
+        assert_matches_full(&chat, "single-room-append");
+        #[cfg(target_os = "linux")]
+        assert_eq!(counts(&chat), (1, 1), "single room append must take incremental path");
+
+        // 4. Create, dm append, rename, and delete in one batch stay exact via incremental path.
+        fs::write(chat.join("z_new.jsonl"), b"{\"fresh\":1}\n").unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(chat.join("dm").join("seat-a.jsonl"))
+            .unwrap()
+            .write_all(b"{\"dm\":2}\n")
+            .unwrap();
+        fs::rename(chat.join("r01.jsonl"), chat.join("r99.jsonl")).unwrap();
+        fs::remove_file(chat.join("r02.jsonl")).unwrap();
+        assert_matches_full(&chat, "create-dm-rename-delete");
+        #[cfg(target_os = "linux")]
+        assert_eq!(counts(&chat), (1, 2), "room create/dm/rename/delete must stay incremental");
+
+        // 5. Introducing a symlink falls back to full uncached scan so target-file changes remain visible.
+        fs::remove_file(chat.join("r03.jsonl")).unwrap();
+        std::os::unix::fs::symlink(chat.join("r04.jsonl"), chat.join("r03.jsonl")).unwrap();
+        assert_matches_full(&chat, "symlink-fallback");
+        #[cfg(target_os = "linux")]
+        assert_eq!(counts(&chat), (2, 2), "symlink must fall back to full uncached scan");
+
+        forget_watch(&chat);
+        let _ = fs::remove_dir_all(&chat);
     }
 }

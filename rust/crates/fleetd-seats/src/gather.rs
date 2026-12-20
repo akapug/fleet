@@ -644,6 +644,16 @@ enum Jam {
     Stalled(String),
 }
 
+/// A quiet pane's busy spinner row and the spinner-stall clock over its screen ([`LiveReads::quiet_spinner`]).
+struct QuietSpinner {
+    row: String,
+    /// Seconds the screen, timers included, has held, and the instant it last changed.
+    still: f64,
+    since: f64,
+    /// The screen changed since the clock's last read of this pane.
+    moved: bool,
+}
+
 pub struct LiveReads<'a> {
     pub global_dir: &'a Path,
     /// The process table a Devin turn's open tool call is read from (`/proc`; a test's fake tree).
@@ -693,12 +703,15 @@ impl LiveReads<'_> {
             // bytes it still writes. A held row is still a turn.
             let idle = (!dispatched).then(|| self.idle_prompt(rec, pane)).flatten();
             let moving = dispatched || (idle.is_none() && quiet.is_some_and(|q| q < busy));
+            // A quiet pane still showing its CLI's busy spinner is a turn on screen whose host stamp says nothing: the
+            // spinner-stall clock reads its screen instead (module doc).
+            let spinner = (!moving && idle.is_none()).then(|| self.quiet_spinner(rec, pane)).flatten();
             // A quiet pane showing its CLI's own question (crate::cliprompt) is a turn that is not moving, named, never
             // Unknown.
             if let Some(blocked) = (!moving).then(|| self.blocked_at(rec, pane)).flatten() {
                 return (Fact::word(state::TURN_JAMMED), Some(blocked));
             }
-            match self.jammed(rec, pane, moving) {
+            match self.jammed(rec, pane, moving, spinner.as_ref()) {
                 Some(Jam::Arrested(jam)) => return (Fact::word(state::TURN_JAMMED), Some(jam)),
                 // A pane that only redraws is no stall while the seat's other signals say it works (crate::working).
                 Some(Jam::Stalled(jam)) => match self.pane_working(rec, pane, true) {
@@ -707,7 +720,7 @@ impl LiveReads<'_> {
                 },
                 None => {}
             }
-            if let (false, Some(r), Some(p)) = (moving, rec, pane) {
+            if let (false, None, Some(r), Some(p)) = (moving, &spinner, rec, pane) {
                 if remote_node(rec).is_none() && (quiet.is_some() || driver.is_some()) {
                     clear_pane_progress(self.global_dir, r.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&p.handle));
                 }
@@ -719,6 +732,13 @@ impl LiveReads<'_> {
             }
             if let Some(idle) = idle {
                 return (Fact::word(state::TURN_BETWEEN), Some(idle));
+            }
+            // A spinner whose shown timer advanced since the last read is a live frame, whatever the host's stamp says.
+            if let Some(s) = spinner.as_ref().filter(|s| s.moved) {
+                return (Fact::word(state::TURN_MID), Some(format!(
+                    "its busy spinner moved since its last read: {}",
+                    py_repr(&s.row)
+                )));
             }
             if let Some(q) = quiet {
                 let mut quiet = format!("its pane has been quiet for {}", age(q));
@@ -746,6 +766,9 @@ impl LiveReads<'_> {
                 // A quiet pane over a live tool call or a fresh model call is a turn (crate::working).
                 if let Some(working) = self.pane_working(rec, pane, false) {
                     return (Fact::word(state::TURN_MID), Some(format!("{quiet}, but {working}")));
+                }
+                if let Some(s) = &spinner {
+                    return (Fact::word(state::TURN_MID), Some(format!("{quiet}, but its screen shows its busy spinner {}", py_repr(&s.row))));
                 }
                 return (Fact::word(state::TURN_BETWEEN), Some(quiet));
             }
@@ -777,13 +800,13 @@ impl LiveReads<'_> {
     }
 
     /// state.py `_jammed` (1217): the lost-agent line, then a Devin turn held by one foreground subagent, then, while the pane is outputting (`moving`), nothing new on it for `seats.turn_stall_s` (the spinner-stall clock, module doc).
-    fn jammed(&self, rec: Option<&Rows>, pane: Option<&Pane>, moving: bool) -> Option<Jam> {
+    fn jammed(&self, rec: Option<&Rows>, pane: Option<&Pane>, moving: bool, spinner: Option<&QuietSpinner>) -> Option<Jam> {
         let rec = rec?;
         let family = recipe::program_row(rec);
         let lost = (rec.get("harness").and_then(Value::as_str) == Some(recipe::VENDOR_CLI)).then(|| family.and_then(|f| f.lost_regex)).flatten();
         let devin = family.is_some_and(|f| f.name == "devin");
         let pane = pane?;
-        if remote_node(Some(rec)).is_some() || !(lost.is_some() || moving || devin) {
+        if remote_node(Some(rec)).is_some() || !(lost.is_some() || moving || devin || spinner.is_some()) {
             return None;
         }
         let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
@@ -821,7 +844,14 @@ impl LiveReads<'_> {
             }
         }
         if !moving {
-            return None;
+            let s = spinner?;
+            return (bar > 0.0 && s.still >= bar).then(|| Jam::Stalled(format!(
+                "its pane has shown the same busy spinner for {} (since {}), its timer frozen: {} (seats.turn_stall_s {})",
+                age(s.still),
+                epoch_iso(s.since),
+                py_repr(&s.row),
+                bar as i64
+            )));
         }
         if bar > 0.0 && devin {
             if let Some((pid, held, head)) = open_tool(self.proc_root, pane.leader, self.now, bar) {
@@ -843,6 +873,22 @@ impl LiveReads<'_> {
             )));
         }
         None
+    }
+
+    /// A local quiet pane's busy spinner ([`busy_spinner`]) and the spinner-stall clock over its screen with the timers kept
+    /// ([`screen_text`]): how long that screen has held and whether it changed since the last read. No spinner, no pane, a
+    /// tail that did not read, or a node seat's pane: None, and no clock is written.
+    fn quiet_spinner(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> Option<QuietSpinner> {
+        let (rec, pane) = (rec?, pane?);
+        if remote_node(Some(rec)).is_some() {
+            return None;
+        }
+        let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
+        let row = busy_spinner(&tail)?;
+        let seat = rec.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&pane.handle);
+        let (still, since, moved) = hold_progress(self.global_dir, seat, &pane.handle, &screen_text(&tail), self.now);
+        Some(QuietSpinner { row, still, since, moved })
     }
 
     /// A pane-read seat's other working signals (crate::working::pane_in_flight): its chat beat only for a stall.
@@ -2422,7 +2468,7 @@ pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> O
 
 /// state.py `progress_text` (293): a pane tail with its spinner glyphs (`_SPINNER`) dropped, each counted span (`_COUNTED`: `12s`, `3.5k`, `40%`, `250 ms`, not followed by a letter) read as `#` and each run of `#`s (`_RUN`) as one, blank lines left out: two reads of a pane that only redrew are equal.
 pub fn progress_text(tail: &str) -> String {
-    let spinner = |c: char| ('\u{2800}'..='\u{28ff}').contains(&c) || "\u{b7}\u{2722}\u{2733}\u{2736}\u{273b}\u{273d}".contains(c);
+    let spinner = state::is_spinner_glyph;
     // Nd only (Python `str.isdecimal`): `char::is_numeric` also takes fractions and Roman numerals, which `\d` does not.
     let digit = |c: char| c.is_ascii_digit() || (c.is_numeric() && !c.is_ascii() && unicode_decimal(c));
     let mut out: Vec<String> = Vec::new();
@@ -2537,20 +2583,48 @@ fn with_progress(global: &Path, f: impl FnOnce(&mut Map<String, Value>) -> bool)
 /// and the instant it last did. The first read of a seat or of a new pane starts the clock at that read, so a stall is
 /// read across reads, never guessed from one.
 pub fn pane_progress(global: &Path, seat: &str, handle: &str, tail: &str, now: f64) -> (f64, f64) {
-    let digest = fleetd_infra::crypto::sha256_hex(progress_text(tail).as_bytes())[..24].to_owned();
-    let mut held_since = None;
+    let (still, since, _) = hold_progress(global, seat, handle, &progress_text(tail), now);
+    (still, since)
+}
+
+/// [`pane_progress`] over `text` as given: (seconds held, since, whether this pane's clock held a different text).
+fn hold_progress(global: &Path, seat: &str, handle: &str, text: &str, now: f64) -> (f64, f64, bool) {
+    let digest = fleetd_infra::crypto::sha256_hex(text.as_bytes())[..24].to_owned();
+    let (mut held_since, mut moved) = (None, false);
     with_progress(global, |doc| {
         let held = doc.get(seat).and_then(Value::as_object);
         let since = held.and_then(|h| h.get("since")).filter(|v| !v.is_boolean()).and_then(Value::as_f64);
-        let same = held.is_some_and(|h| h.get("handle").and_then(Value::as_str) == Some(handle) && h.get("digest").and_then(Value::as_str) == Some(digest.as_str()));
+        let pane = held.is_some_and(|h| h.get("handle").and_then(Value::as_str) == Some(handle));
+        let same = pane && held.is_some_and(|h| h.get("digest").and_then(Value::as_str) == Some(digest.as_str()));
         if let (true, Some(at)) = (same, since.filter(|at| *at <= now)) {
             held_since = Some(at);
             return false;
         }
+        moved = pane && !same;
         doc.insert(seat.to_owned(), serde_json::json!({"handle": handle, "digest": digest, "since": now}));
         true
     });
-    held_since.map_or((0.0, now), |at| (now - at, at))
+    held_since.map_or((0.0, now, moved), |at| (now - at, at, false))
+}
+
+/// The row of a busy spinner in a pane tail's live window (its last [`LOST_TAIL_LINES`] non-blank rows): the last row
+/// that starts with a spinner glyph (crate::state::is_spinner_glyph) and shows a counted span (an elapsed timer, a token
+/// count: [`progress_text`]'s `#`), its glyphs dropped and its spaces collapsed.
+pub fn busy_spinner(tail: &str) -> Option<String> {
+    let kept: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
+    kept[kept.len().saturating_sub(LOST_TAIL_LINES)..]
+        .iter()
+        .rev()
+        .find(|row| row.trim_start().chars().next().is_some_and(state::is_spinner_glyph) && progress_text(row).contains('#'))
+        .map(|row| clip(&row.chars().filter(|c| !state::is_spinner_glyph(*c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "), 200))
+}
+
+/// A pane tail as the quiet-spinner clock compares it: spinner glyphs dropped, each row's spaces collapsed, blank rows
+/// left out, every timer and counter KEPT, so a redrawn glyph is no change and an advanced timer is one.
+fn screen_text(tail: &str) -> String {
+    let rows = tail.lines().map(|l| l.chars().filter(|c| !state::is_spinner_glyph(*c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "));
+    let kept: Vec<String> = rows.filter(|r| !r.is_empty()).collect();
+    format!("quiet-spinner\n{}", kept.join("\n"))
 }
 
 /// state.py `clear_pane_progress` (329): an observed between-turn boundary ends the prior turn's progress clock.
@@ -3362,6 +3436,45 @@ mod flight_teeth {
             // The stall clock starts on the first read and fires once the same screen has held seats.turn_stall_s.
             for now in [10_000.0, 11_300.0] {
                 let cache = LiveCache::default();
+                let reads = LiveReads { global_dir: &global, proc_root: &global.join("proc"), settings: &keys, panes: &panes, now, cache: &cache, chat: None };
+                last = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
+            }
+            let why = last.1.unwrap_or_default();
+            assert_eq!(last.0, want, "{tag}: {why}");
+            assert!(why.contains(said), "{tag}: {why}");
+            let _ = std::fs::remove_dir_all(&global);
+        }
+    }
+
+    /// TOOTH: a Devin TUI drew one frozen `Thinking · 0s` for about a day while its host's last-output stamp stood
+    /// still, so its pane read quiet, the spinner-stall clock never ran and the seat read between turns; prompts
+    /// failing on a rate limit underneath showed nothing. Two reads seats.turn_stall_s apart over an unchanged
+    /// last-output stamp: a spinner whose timer stays put reads jammed, one whose timer advances reads mid-turn, and a
+    /// quiet screen at its CLI's empty prompt reads between turns.
+    #[test]
+    fn a_quiet_pane_whose_spinner_timer_is_frozen_reads_jammed() {
+        let rule = "\u{2500}".repeat(60);
+        let busy = |timer: &str| format!(
+            " \u{25cf} Reading shell 3b3c33\n\u{280b}\u{2800} Thinking \u{b7} {timer} (esc twice to interrupt)\n{rule}\n\u{276d} Guide Devin while it works\n{rule}\nSWE-2 Medium \u{b7} bypass\n"
+        );
+        let rec = serde_json::json!({"seat": "dv", "harness": "vendor-cli", "family": "devin", "pane_host": "orca", "handle": "h1"});
+        let cases = [
+            ("frozen", [busy("0s"), busy("0s")], Fact::word(state::TURN_JAMMED), "the same busy spinner"),
+            ("advancing", [busy("0s"), busy("21m 40s")], Fact::word(state::TURN_MID), "its busy spinner moved"),
+            ("idle", [DEVIN_IDLE.to_owned(), DEVIN_IDLE.to_owned()], Fact::word(state::TURN_BETWEEN), "empty prompt"),
+        ];
+        let table = crate::duty::shipped_defaults()["seats.vendor_cli_idle_marker"].clone();
+        for (tag, screens, want, said) in cases {
+            let global = std::env::temp_dir().join(format!("frozen-spinner-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&global);
+            std::fs::create_dir_all(global.join("proc")).unwrap();
+            let keys = IdleKeys(table.clone());
+            let mut last = (Fact::Unknown, None);
+            // The host's last-output stamp never moves, so it reads 1300 s older on the second read.
+            for (screen, (now, quiet)) in screens.into_iter().zip([(10_000.0, 30.0), (11_300.0, 1_330.0)]) {
+                let screen: &'static str = Box::leak(screen.into_boxed_str());
+                let (panes, cache) = (Still(screen), LiveCache::default());
+                let pane = Pane { handle: "h1".into(), alive: true, last_output_s: Some(quiet), ..Pane::default() };
                 let reads = LiveReads { global_dir: &global, proc_root: &global.join("proc"), settings: &keys, panes: &panes, now, cache: &cache, chat: None };
                 last = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
             }

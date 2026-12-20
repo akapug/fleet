@@ -92,7 +92,7 @@ fn is_hour(name: &str) -> bool {
         && b[..8].iter().chain(&b[9..11]).all(u8::is_ascii_digit)
 }
 
-fn hour_of(epoch: f64) -> String {
+pub(super) fn hour_of(epoch: f64) -> String {
     let days = (epoch / 86400.0).floor() as i64;
     let secs = epoch - days as f64 * 86400.0;
     let (y, m, d) = fleetd_infra::time::civil_from_days(days);

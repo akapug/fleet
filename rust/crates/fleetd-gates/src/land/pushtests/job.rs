@@ -52,6 +52,7 @@ one() {
   else part "$1" "$2" "$name" "$3" "${run[@]}" "$args"; fi
 }
 if [ "$mode" = each ]; then for u; do one tip 0 "$here" "$u"; done; exit 0; fi
+caused=0; stop=${FAB_PUSH_ANSWER_STOP:-0}
 for u; do
   t=0; red=1
   while [ "$t" -lt "$tries" ]; do t=$((t + 1)); if one tip "$t" "$here" "$u"; then red=0; break; fi; done
@@ -60,7 +61,11 @@ for u; do
     git clone -q --shared --no-checkout "$here" "$dir/base" >/dev/null 2>&1 &&
       git -C "$dir/base" checkout -q --detach "$base" >/dev/null 2>&1 && : >"$dir/base.ok"
   fi
-  if [ -e "$dir/base.ok" ]; then one base 1 "$dir/base" "$u"
+  if [ -e "$dir/base.ok" ]; then
+    if one base 1 "$dir/base" "$u"; then
+      caused=$((caused + 1))
+      if [ "$stop" -gt 0 ] && [ "$caused" -ge "$stop" ]; then break; fi
+    fi
   else echo "PUSH-NOBASE ${u%%=*} main's tip $base could not be checked out in the job"; fi
 done
 exit 0"#;
@@ -83,8 +88,28 @@ pub struct Part {
 impl Part {
     pub fn receipt(&self) -> Receipt {
         let mut r = Receipt { executed: self.rc.is_some(), ..Receipt::default() };
+        let mut stdout_test: Option<String> = None;
         for line in self.text.lines() {
             let line = line.trim_end();
+            if let Some(rest) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----")) {
+                stdout_test = Some(format!("{}::{}", self.unit, rest.trim()));
+                continue;
+            }
+            if line == "failures:" || line.starts_with("test result: ") {
+                stdout_test = None;
+            }
+            if let Some(rest) = line.strip_prefix("FAIL-ITEM ") {
+                if let Some((name, item)) = rest.split_once(':') {
+                    let item = item.trim();
+                    if !name.trim().is_empty() && !item.is_empty() {
+                        r.items
+                            .entry(format!("{}::{}", self.unit, name.trim()))
+                            .or_default()
+                            .push(item.to_owned());
+                    }
+                }
+                continue;
+            }
             if let Some(name) = line.strip_prefix("test ").and_then(|l| l.strip_suffix(" ... FAILED")) {
                 r.failed.insert(format!("{}::{name}", self.unit));
             } else if let Some(rest) = line.strip_prefix("test result: ") {
@@ -94,8 +119,22 @@ impl Part {
                 r.passed += count(" passed");
                 r.skipped += count(" ignored");
             } else if self.unit == AUDIT {
-                if let Some(check) = line.strip_prefix("FAIL ").and_then(|l| l.split(':').next()) {
-                    r.failed.insert(format!("{AUDIT}::{}", check.trim()));
+                if let Some(rest) = line.strip_prefix("FAIL ") {
+                    if let Some((check, detail)) = rest.split_once(':') {
+                        let key = format!("{AUDIT}::{}", check.trim());
+                        r.failed.insert(key.clone());
+                        let item = detail.trim();
+                        if !item.is_empty() {
+                            r.items.entry(key).or_default().push(item.to_owned());
+                        }
+                    } else {
+                        r.failed.insert(format!("{AUDIT}::{}", rest.trim()));
+                    }
+                }
+            } else if let Some(test_id) = stdout_test.as_deref() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("note: run with `RUST_BACKTRACE") {
+                    r.items.entry(test_id.to_owned()).or_default().push(trimmed.to_owned());
                 }
             }
         }
@@ -318,6 +357,10 @@ pub(super) fn run_with_env(
     for name in git::SELECTION_ENV {
         cmd.env_remove(name);
     }
+    if mode == "answer" {
+        cmd.env("FAB_PUSH_ANSWER_STOP", s.answer_caused_stop.to_string());
+        cmd.env("FAB_PUSH_WIDEN", if s.refusal_widen_active { "1" } else { "0" });
+    }
     if let Some(env_map) = extra_env {
         for key in ["FAB_EXPECT_S", "FAB_REPLACE_X", "FAB_EXCLUDE_HOSTS"] {
             if !env_map.contains_key(key) {
@@ -328,7 +371,8 @@ pub(super) fn run_with_env(
     }
     let progress = (mode == "each" && s.progress_s > 0).then(|| Progress::new(units, Duration::from_secs(s.progress_s)));
     let hold = hold_deadline(s);
-    let (code, mut out, expired) = watched(cmd, wall, hold, progress, relay);
+    let unplaced = UnplacedProbe { fab: &s.fab, root, interval_s: s.tests_unplaced_s };
+    let (code, mut out, expired) = watched(cmd, wall, hold, progress, &unplaced, relay);
     if expired {
         out.push_str(&format!("the push-tests job ran past its bound of {} s and was stopped\n", wall.as_secs()));
     }
@@ -668,8 +712,76 @@ impl<'a> Progress<'a> {
     }
 }
 
+struct UnplacedProbe<'a> {
+    fab: &'a str,
+    root: &'a Path,
+    interval_s: u64,
+}
+
+fn extract_client_job_id(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("fab: job ") {
+        let token = rest
+            .split(|c: char| c == ':' || c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !token.is_empty() {
+            return Some(token.to_owned());
+        }
+    }
+    for word in trimmed.split_whitespace() {
+        if let Some(id) = word.strip_prefix("id=") {
+            if id.starts_with("job_") {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+const UNPLACED_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const UNPLACED_PROBE_MAX_BYTES: usize = 64 * 1024;
+
+fn probe_unplaced_state(probe: &UnplacedProbe<'_>, job_id: &str) -> Option<(String, String)> {
+    let mut cmd = Command::new(probe.fab);
+    cmd.args(["job", "get", job_id, "--json"]).current_dir(probe.root);
+    let Ok(got) = capped(&mut cmd, None, UNPLACED_PROBE_TIMEOUT, UNPLACED_PROBE_MAX_BYTES) else {
+        return None;
+    };
+    if !got.finished() || got.code() != Some(0) {
+        return None;
+    }
+    if let Ok(doc) = fleetd_infra::json::decode::<Value>(&got.out) {
+        if let Some(state) = doc.get("state").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let reason = doc
+                .get("reason")
+                .or_else(|| doc.get("why"))
+                .or_else(|| doc.get("hold"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_owned();
+            return Some((state.to_ascii_uppercase(), reason));
+        }
+    }
+    let text = String::from_utf8_lossy(&got.out);
+    for state in ["UNKNOWN", "QUEUED", "ACCEPTED", "DISPATCHED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"] {
+        if text.contains(state) {
+            return Some((state.to_owned(), text.lines().next().unwrap_or("").trim().to_owned()));
+        }
+    }
+    None
+}
+
 fn watched(
-    mut cmd: Command, wall: Duration, hold: Option<Instant>, mut progress: Option<Progress<'_>>, relay: &mut dyn FnMut(&str),
+    mut cmd: Command,
+    wall: Duration,
+    hold: Option<Instant>,
+    mut progress: Option<Progress<'_>>,
+    unplaced: &UnplacedProbe<'_>,
+    relay: &mut dyn FnMut(&str),
 ) -> (i32, String, bool) {
     let failed = |why: String| (-1, why, false);
     let (reader, writer) = match std::io::pipe() {
@@ -705,15 +817,33 @@ fn watched(
             }
         }
     });
-    let mut clocks = Clocks { submitted: Some(Instant::now()), ..Clocks::default() };
+    let submitted = Instant::now();
+    let mut clocks = Clocks { submitted: Some(submitted), ..Clocks::default() };
+    let mut next_unplaced = (unplaced.interval_s > 0).then(|| submitted + Duration::from_secs(unplaced.interval_s));
+    let mut job_id: Option<String> = None;
+    let mut lost_unplaced = false;
     let mut lines = String::new();
     let mut expired = loop {
-        let left = clocks.deadline(wall, hold).saturating_duration_since(Instant::now());
+        let now_i = Instant::now();
+        let deadline = clocks.deadline(wall, hold);
+        let left = deadline.saturating_duration_since(now_i);
         if left.is_zero() {
             break true;
         }
-        match rx.recv_timeout(left) {
+        let wait = if clocks.running_at.is_none() {
+            if let Some(probe_at) = next_unplaced {
+                left.min(probe_at.saturating_duration_since(now_i))
+            } else {
+                left
+            }
+        } else {
+            left
+        };
+        match rx.recv_timeout(wait) {
             Ok(line) => {
+                if job_id.is_none() {
+                    job_id = extract_client_job_id(&line);
+                }
                 clocks.see(&line, relay);
                 if let Some(p) = &mut progress {
                     p.see(&line, relay);
@@ -721,12 +851,36 @@ fn watched(
                 lines.push_str(&line);
                 lines.push('\n');
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => break true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let tick_now = Instant::now();
+                if tick_now >= clocks.deadline(wall, hold) {
+                    break true;
+                }
+                if clocks.running_at.is_none() && unplaced.interval_s > 0 {
+                    next_unplaced = Some(tick_now + Duration::from_secs(unplaced.interval_s));
+                    if let Some(jid) = job_id.as_deref() {
+                        if let Some((state, reason)) = probe_unplaced_state(unplaced, jid) {
+                            let detail = if reason.is_empty() { String::new() } else { format!(" ({reason})") };
+                            let msg = format!("PUSH-UNPLACED {jid}: {state}{detail}");
+                            relay(&msg);
+                            if state == "UNKNOWN" {
+                                lines.push_str(&msg);
+                                lines.push_str(" — job lost before RUNNING\n");
+                                lost_unplaced = true;
+                                break false;
+                            }
+                        }
+                    }
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break false,
         }
     };
     let mut code = -1;
-    if !expired {
+    if lost_unplaced {
+        let _ = fleetd_infra::isolation::kill_process_group(child.id());
+        let _ = child.wait();
+    } else if !expired {
         // The stream ended; the job itself must exit within the clock that is running.
         loop {
             match child.try_wait() {

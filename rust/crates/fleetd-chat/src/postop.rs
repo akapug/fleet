@@ -2185,7 +2185,7 @@ mod tests {
         let dir = setup("lead", json!({"seats.integrator_seat": "lead-seat"}));
         let (store, settings, wake) = poster(&dir);
         let p = Poster::new(&store, &settings, &wake, caller("a"));
-        let ready = p.prepare("post", &["@napper please run the prior driver".into()], None, "ops", "aa0000000001", None).unwrap();
+        let ready = p.prepare("post", &["@napper please run the test driver".into()], None, "ops", "aa0000000001", None).unwrap();
         let row = ready["row"].as_object().unwrap().clone();
         let routed = cap_of(&row, "lead-seat").expect("the resting seat's lead is an addressee");
         assert_eq!(routed["routed_from"], json!("napper"), "{routed}");
@@ -2481,7 +2481,7 @@ mod tests {
         let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let window = settings.number("beacon_doorbell.busy_hook_s");
-        assert!(window > 60.0, "prior's live-turn window: {window}");
+        assert!(window > 60.0, "live-turn window: {window}");
         let row = |seat: &str| {
             let mut m = Map::new();
             m.insert("from".into(), Value::String("a".into()));
@@ -2536,7 +2536,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_reads_priors_flags_and_keeps_a_body_flag_as_text() {
+    fn parse_reads_cli_flags_and_keeps_a_body_flag_as_text() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-parse-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let (store, settings, wake) = poster(&dir);
         let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });

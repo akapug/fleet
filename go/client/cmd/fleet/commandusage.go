@@ -25,10 +25,15 @@ func commandUsage(verb string, args []string) bool {
 // localUsage is the usage of a verb this client parses itself; "" for one whose service answers its help.
 func localUsage(verb string) (usage string) {
 	switch verb {
+	case "fab init-local":
+		usage = initLocalUsage
 	case "fleet door":
 		usage = doorUsage
 	case "fleet chat read":
-		usage = "usage: fleet chat read [SEAT | --dm [SEAT] | --room ROOM] [--last N] [--since N] [--caught-up [--room ROOM]]\n--dm alone is your inbox: your DM lane, then every row addressed to you in a room that you have not acked. A positional names a seat's DM lane, not a room. Use --room ROOM for a shared room.\n--caught-up MOVES your read position in every room you read (or the one --room names) to now and prints how many rows it passed over, by sender; it prints no row, and an ask among them stays yours to answer."
+		usage = "usage: fleet chat read [SEAT | --dm [SEAT] | --room ROOM] [--last N] [--since N | --after ID] [--caught-up [--room ROOM]]\n" +
+			"[n] numbers messages within one room and skips reactions. It is not a time or wait cursor. --since N is a zero-based row offset including reactions.\n" +
+			"Resume with --after ID using the exact row ID from the room's continuation command. For mentions, use fleet chat wait: confirming a ring advances the wake cursor, not the read cursor.\n" +
+			"--dm alone is your inbox: your DM lane, then every row addressed to you in a room that you have not acked. A positional names a seat's DM lane, not a room. Use --room ROOM for a shared room.\n--caught-up MOVES your read position in every room you read (or the one --room names) to now and prints how many rows it passed over, by sender; it prints no row, and an ask among them stays yours to answer."
 	case "fleet chat post":
 		usage = "usage: fleet chat post [--idempotency-key KEY] [--room ROOM] [--dm SEAT] [--reply-to ID] [--hold-why design-fork|owner|large] TEXT...\n--idempotency-key before the body binds one authenticated caller operation to the same body and room across process retries; changed requests refuse. Requires an upgraded signed-prepare handler; never falls back on an older server.\n--hold-why declares the allowed reason on a review HOLD verdict that names no cure sha; without it or a cure sha the post refuses.\nPass chat text on stdin or in single quotes (`<<'EOF'` or `'...'`). Use --stdin or --body-file PATH for a body, or -- before literal body flags. A service identity enrolled for it may name a foreign source with --foreign-service S --foreign-channel C --foreign-author A --foreign-id M; a seat passing one is refused by name.\n" + tagsHowTo + "\nNothing is sent by help."
 	case "fleet chat reply":
@@ -43,16 +48,23 @@ func localUsage(verb string) (usage string) {
 		usage = "usage: fleet chat rooms [--show-last]\nThe shared rooms on this host; --show-last adds each room's newest row."
 	case "fleet chat wait":
 		usage = "usage: fleet chat wait [--seat S] [--room R] [--ambient] [--timeout SECONDS] [--follow [--once]] [--replace ROTATES your wait (an older wait of this seat stands down), needing seats.manage when --seat names another seat] [--down RETIRES this seat's wait and arms nothing, or with --waiter PID:START ONLY the wait of that one process incarnation, the one a census record judged]\n" +
-			"Arm it once, in background: `fleet chat wait --seat S` as a Bash run_in_background task. It stays up through your working " +
+			"Arm it by your harness. Where the harness streams a background command's output (Claude Code: setting beacons.arm_recipes " +
+			"names a --follow recipe for claude-native and claude-proxy) arm it WARM, once: " + chatWarmArm("S") + ". Each row " +
+			"reaches you as its event while it runs, so nothing re-arms per row; arm it again only when the Monitor reports its " +
+			"timeout (setting beacons.lease_s). A seat whose harness has no streaming monitor (a vendor CLI) arms the one-shot: " +
+			"`fleet chat wait --seat S` as a Bash run_in_background task. It stays up through your working " +
 			"turns, whose tool-boundary hook hands you each row, and prints and exits only to wake you idle (or for a row the hook " +
 			"left past setting beacon_doorbell.busy_hook_s); the exit is the wake, so re-arm once per wake. Nothing waits by help.\n" +
 			"Is my beacon armed? fleet beacons --seat SEAT --json reports the seat's verdict (covered, WAKING, DEAF, RESTING or UNPROVEN), " +
 			"each live waiter's pid and state, and whether its output reaches a reader (a blind sink proves it refutes), and it changes " +
 			"nothing. pgrep/ps are not a census: they match shell wrappers and other seats' waiters.\n" +
-			"A --follow wait is refused (no_reader) unless a streaming reader takes its output: arm it as a Monitor, never as a Bash " +
-			"background redirect, whose file is read only on exit and a follower never exits; the one-shot above is the beacon."
+			"A --follow wait is refused (follow_not_this_seats_beacon) for a seat whose recipe is the one-shot, and (no_reader) unless a " +
+			"streaming reader takes its output: arm it as a Monitor, never as a Bash background redirect, whose file is read only on " +
+			"exit and a follower never exits."
 	case "fleet chat ack":
 		usage = "usage: fleet chat ack ID [ID ...] [done|blocked] [--note TEXT]\nMarks rows sent to you as handled (done by default). Nothing is acked by help."
+	case "fleet chat react":
+		usage = "usage: fleet chat react ID EMOJI [--room R] [--no-ack] [--sha SHA] [--task ID] [--reply ROWID] [--seat S]\nToggles a reaction (literal emoji or :shortcode:) on a chat or DM row, and settles addressed non-[ACT] rows as done unless --no-ack is set (an [ACT] ask still requires --sha/--task/--reply to settle). Nothing is reacted by help."
 	case "fleet chat redact":
 		usage = "usage: fleet chat redact ID --because TEXT\nReplaces the row's body with a tombstone in the store, delivery queues, caches, indexes, and journal, keeping the row id and recording who redacted and why. Nothing is redacted by help."
 	case "fleet chat search":
@@ -99,11 +111,11 @@ func localUsage(verb string) (usage string) {
 		usage = "usage: fleet q [PROJECTION [FILTER...]]\n" +
 			"One read over fleetd's kernel (docs/bones.md): no PROJECTION lists them with owner and cursor; events [--since SEQ] [--type PREFIX], subscriptions, obligations [--all] and sources are the kernel's own. waits ranks every blocking wait over 10 minutes, longest first, from records fleet already keeps [--min S] [--hours H] [--seat S] [--json]. trace draws a period as one Chrome Trace Event JSON document (Perfetto, chrome://tracing) from records that already exist, no text [--since T] [--until T] [--seat S ...] [--session SEAT=ID ...] [--json]. Help reads nothing."
 	case "fleet seat list":
-		usage = "usage: fleet seat list [--review ROW | --missing-paths] [--json]\nWith --review, the existing seat list adds one review-context reason per seat. Missing canonical context is UNKNOWN, never eligible.\nWith --missing-paths, audit only canonical records under the serving state root: name missing recorded directory/config_home paths without importing seats or reading config contents. Remote paths are explicitly unchecked. Exit 1 on missing/invalid paths or an unreadable audit. Existing external homes remain supported. Help is local."
+		usage = "usage: fleet seat list [--all] [--review ROW | --missing-paths] [--json]\nBare, retired seats (the states setting seats.list_hidden_states names: Gone and Archived by default) are left out and counted on one closing line; --all lists every seat, --json included.\nWith --review, the existing seat list adds one review-context reason per seat. Missing canonical context is UNKNOWN, never eligible.\nWith --missing-paths, audit only canonical records under the serving state root: name missing recorded directory/config_home paths without importing seats or reading config contents. Remote paths are explicitly unchecked. Exit 1 on missing/invalid paths or an unreadable audit. Existing external homes remain supported. Help is local."
 	case "fleet seat model":
 		usage = "usage: fleet seat model [<seat> [<model>]] [--dry-run] [--json]\nBare, each seat's recorded launch model beside the model its transcript says it runs; a mismatch is flagged. With a seat and a model, the model is recorded as the seat's launch model, so relaunch, rehome and wake resume on it, and applied live when the window it moves to holds the session's tokens, else at the session's next compact boundary. Nothing is changed by help."
 	case "fleet seat names":
-		usage = "usage: fleet seat names [--check] [--json]\nEvery seat beside the canonical <provider>-<account short>-<model> name the account table proposes for it. --check prints only the drift and exits 1 when any exists, so a seat with no account binding fails it: an unbound seat is UNKNOWN, never CANONICAL. Help reads nothing."
+		usage = "usage: fleet seat names [--check] [--json]\nEvery seat beside its canonical <project>-<family> name, read from its record (project, and the model-family word seats.name_families gives its model, upstream model, family, provider or harness: a Morph seat on morph-kimik31 is <project>-kimi, since Morph is a provider and the provider, account and exact model stay on the record), with -2, -3 only for a second seat of one family in a project. --check prints only the drift, <current> -> <canonical> (rename at next relaunch), and a seat whose canonical cannot be built as <current> -> UNKNOWN (<why>); it exits 1 when any exists. fleet seat add, a seat's first fleet seat spawn and fleet chat seat rename refuse a new name off the canon. Help reads nothing."
 	case "fleet chat council", "fleet chat council-abort", "fleet chat council-status", "fleet chat verdict", "fleet chat reveal":
 		usage = "usage: fleet chat council    (consolidated into `fleet chat meld`)\n" +
 			"The sealed vote this command carried is gone (owner, 11-06), and the spellings that served it -- council, council-abort, council-status, verdict, reveal -- all answer the same fold refusal. A team that meets as a council sets meeting.style=council in its project settings, and the meld runs it: `fleet chat meld standing PEER` opens the pair's room, `fleet chat meld invite SEATS TOPIC --tip SHA` invites several. The old vote's records are kept unchanged in <global>/councils/<room>.jsonl; nothing removes them. See docs/meld-first.md and docs/meetings.md. Help is local."
@@ -114,6 +126,10 @@ func localUsage(verb string) (usage string) {
 		usage = "usage: fleet chat seats [--all] [--room R]\n       fleet chat seats --for <tip|meld room|review row> [--json]\nBare, the roster: each seat's presence, the rows addressed to it it has not been shown (pending), its home room and status; --all shows absent seats. fleet chat roster is the same.\nWith --for, each seat of the review's project with \"can take it\" or the one reason it can't: unreachable, busy, helped write it, or same AI family as the author.\nWhich reasons refuse is setting review.blocking_reasons; same family is shown and, by default, does not refuse. A meld invite with --tip refuses on the same answer. Help is local."
 	case "fleet chat claims":
 		usage = "usage: fleet chat claims [--json]\nThe live lease board: each held resource, its holder, the seconds left on its lease and its fence, with a mark when the holder is dead (STALE, and the release that clears it) or unprovable (UNKNOWN, not releasable). The `lease` field is YOUR OWN token, shown only on rows this seat holds. --json is the same rows without the token. Help is local and reads nothing."
+	case "fab task standdown":
+		usage = "usage: fab task standdown ID REASON... --until WHEN\nHold a native task until a future duration or UTC date/timestamp without changing its state."
+	case "fab task place":
+		usage = "usage: fab task place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY\nThe placement door: a listed row goes to a seat with room as the row's own claim, or is held or released; a hold may name the one seat it waits for, and holds only while that seat rests. A refusal is named and writes nothing."
 	case "fab owed":
 		usage = "usage: fab owed [--seat S] [--rows] [--json]\n" +
 			"The review owner's unanswered FIX verdicts, oldest first, from the accepted native review snapshot.\n" +
@@ -131,8 +147,6 @@ func localUsage(verb string) (usage string) {
 	return usage
 }
 
-// tagsHowTo is fleetd/chatread/tags.py HELP_LINE, byte for byte (tests/fleetd/test_tags.py keeps them equal): the six tags a row
-// may open with, one example each, so a seat can write them from the help alone.
 const tagsHowTo = `Open a row with a tag and the door seals it, so readers act on the form, not your prose: <say>text</say> | <fact kind="landed" about="tip:SHA"/> | <claim about="task/N" state="taken"/> | <ask of="SEAT" wants="verdict:tip:SHA">text</ask> | <verdict re="ROWID" is="agree">text</verdict> | <finding breaks="verdict:tip:SHA" affects="PATH">text</finding>. A row that fails a check goes out as plain speech with a note.`
 
 // askHowTo and doneHowTo are the two moves a newcomer could not find from any help (fleet/naive5 tasks 5
@@ -140,9 +154,6 @@ const tagsHowTo = `Open a row with a tag and the door seals it, so readers act o
 const askHowTo = "Ask a seat a question: fleet chat dm SEAT '[ACT] which room gets the test results?' " +
 	"([ACT] keeps it owed until SEAT answers; fleet chat pending shows it)."
 
-// dmRepliesHowTo answers "where did my reply go?" (fleet/naive-r6 task 3): a DM to a live seat that does not lead [FYI] goes to the
-// pair's standing room, and the answer comes back there, not in either seat's DM lane. It said "a DM that asks something", but a plain
-// row goes there too (fleet/naive-r7 task 3; fleetd/chatread/parts/meld.py asked_seat).
 const dmRepliesHowTo = "Where the answer arrives: a DM to a live seat that does not lead [FYI] goes to your pair's standing room " +
 	"(meld-0-standing-..., the send names it) and SEAT answers there; an [FYI] row, or one to a seat that isn't live, stays a row in " +
 	"SEAT's DM lane. Either way your inbox, " +

@@ -33,3 +33,14 @@ export/duty10.jsonl land-regen=ledger-copy
 # ours, so it is declared, not split.
 rust/patched/rquickjs-sys/quickjs/quickjs.c fleet-bulk=ok
 rust/crates/fleetd-gates/src/commitguard/nevertrack.rs fleet-bulk=quotes
+rust/vendor/windows_aarch64_gnullvm/lib/libwindows.0.52.0.a fleet-bulk=ok
+rust/vendor/windows_aarch64_msvc/lib/windows.0.52.0.lib fleet-bulk=ok
+rust/vendor/windows_i686_gnu/lib/libwindows.0.52.0.a fleet-bulk=ok
+rust/vendor/windows_i686_gnullvm/lib/libwindows.0.52.0.a fleet-bulk=ok
+rust/vendor/windows_i686_msvc/lib/windows.0.52.0.lib fleet-bulk=ok
+rust/vendor/windows_x86_64_gnu/lib/libwindows.0.52.0.a fleet-bulk=ok
+rust/vendor/windows_x86_64_gnullvm/lib/libwindows.0.52.0.a fleet-bulk=ok
+rust/vendor/windows_x86_64_msvc/lib/windows.0.52.0.lib fleet-bulk=ok
+# windows-sys 0.52.0's SystemServices module is upstream's one 1.3 MiB generated source file; splitting it is
+# upstream's call, not ours, so it is declared, not split (the quickjs.c precedent above).
+rust/vendor/windows-sys/src/Windows/Wdk/System/SystemServices/mod.rs fleet-bulk=ok

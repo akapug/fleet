@@ -190,11 +190,11 @@ mod tests {
     fn a_route_no_pattern_names_is_admitted_with_no_git_read() {
         let rs = routes();
         let register = SeatRegister::Read(SeatRoute {
-            family: Some("fleet-main-qwen"),
+            family: Some("fleet-worker-qwen"),
             model: Some("qwen4"),
             upstream_model: None,
         });
-        let (public_only, said) = recipient_route("fleet-main-qwen", &rs, register);
+        let (public_only, said) = recipient_route("fleet-worker-qwen", &rs, register);
         assert!(!public_only, "no pattern names this family: {said:?}");
         assert!(said.is_none());
     }
@@ -263,10 +263,10 @@ mod tests {
         );
         assert!(
             check(
-                "fleet-main-qwen",
+                "fleet-worker-qwen",
                 &rs,
                 SeatRegister::Read(SeatRoute {
-                    family: Some("fleet-main-qwen"),
+                    family: Some("fleet-worker-qwen"),
                     model: None,
                     upstream_model: None,
                 }),

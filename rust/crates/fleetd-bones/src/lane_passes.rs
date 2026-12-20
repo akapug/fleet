@@ -6,8 +6,10 @@ use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 // ============================================================================
@@ -407,6 +409,20 @@ impl WidthState {
         out
     }
 
+    /// The open lane deficits as a hook rule reads them: each seat with idle lanes beside a held, not-running row, as
+    /// `{seat, project, owes, task, since}` (`owes` the lanes it runs below its width, `task` its oldest such row), oldest
+    /// deficit first. The same rows `query` prints, so one measurement serves the lead's post and a spawn's note.
+    pub fn owing_facts(&self, now: f64) -> Vec<Value> {
+        let mut rows: Vec<(f64, Value)> = self.seats.iter().filter(|(_, r)| r.owing_fresh(now)).filter_map(|(seat, r)| {
+            let (ow, since) = (r.owing.as_ref()?, r.owing_since?);
+            let (run, cap) = r.width.as_deref()?.split_once('/')?;
+            let owes = cap.parse::<i64>().ok()? - run.parse::<i64>().ok()?;
+            (owes > 0).then(|| (since, json!({"seat": seat, "project": r.project, "owes": owes, "task": ow.id, "since": since})))
+        }).collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, v)| v).collect()
+    }
+
     pub fn due(&self, wait_s: f64, now: f64) -> (Option<String>, Option<f64>) {
         let mut keys = Vec::new();
         let mut wake: Option<f64> = None;
@@ -464,7 +480,7 @@ pub fn owing_action_text(recipient: &str, seat: &str, row: &WidthRow, oid: &str)
         .as_ref()
         .map_or(("?", 0.0), |o| (o.id.as_str(), o.ts));
     format!(
-        "{tag} @{recipient} a lane deficit is measured at {seat} ({}): {oid_row} is the oldest not-running held row (since {}). {must}dispatch it or record a proven block with its reason. {oid}",
+        "{tag} @{recipient} a lane deficit is measured at {seat} ({}): {oid_row} is the oldest not-running held row (since {}). {must}dispatch it or record a proven block with its reason (`fab task comment {oid_row} \"BLOCKED: <why>\"`, or `fab task standdown {oid_row} REASON --until WHEN`). {oid}",
         row.width.as_deref().unwrap_or("UNKNOWN"),
         clock_day_hm(ts)
     )
@@ -480,23 +496,158 @@ pub struct ContinuityInput<'a> {
     pub valid_until: Option<f64>,
 }
 
-/// Update durable resource-idle continuity checkpoint (`widthresource.continuity`).
-pub fn update_width_continuity(
+const CONTINUITY_CACHE_MAX: usize = 256;
+const CONTINUITY_RACY_S: f64 = 2.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContinuityStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl ContinuityStamp {
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+
+    fn is_settled(self, now_wall: f64) -> bool {
+        let mtime_s = self.mtime as f64 + self.mtime_nsec as f64 * 1e-9;
+        let ctime_s = self.ctime as f64 + self.ctime_nsec as f64 * 1e-9;
+        now_wall - mtime_s.max(ctime_s) >= CONTINUITY_RACY_S
+    }
+}
+
+struct ContinuityCacheEntry {
+    tick: u64,
+    stamp: ContinuityStamp,
+    value: Option<Value>,
+}
+
+#[derive(Default)]
+struct ContinuityCache {
+    tick: u64,
+    entries: HashMap<PathBuf, ContinuityCacheEntry>,
+}
+
+impl ContinuityCache {
+    fn get_matching(&mut self, path: &Path, stamp: ContinuityStamp) -> Option<Option<Value>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        entry.tick = tick;
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, path: PathBuf, stamp: ContinuityStamp, value: Option<Value>) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if !self.entries.contains_key(&path) && self.entries.len() >= CONTINUITY_CACHE_MAX {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(path, ContinuityCacheEntry { tick, stamp, value });
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+}
+
+fn continuity_cache() -> &'static Mutex<ContinuityCache> {
+    static CACHE: OnceLock<Mutex<ContinuityCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn invalidate_width_continuity(path: &Path) {
+    continuity_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+}
+
+fn wall_now_s() -> f64 {
+    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9)
+}
+
+fn read_width_continuity_cached(path: &Path, now_wall: f64) -> (Option<Value>, u64) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            invalidate_width_continuity(path);
+            return (None, 0);
+        }
+    };
+    let stamp = ContinuityStamp::from_meta(&meta);
+    let settled = stamp.is_settled(now_wall);
+    if settled {
+        let hit = continuity_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_matching(path, stamp);
+        if let Some(val) = hit {
+            return (val, 0);
+        }
+    }
+    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(path, 1 << 20, false) else {
+        invalidate_width_continuity(path);
+        return (None, 0);
+    };
+    let read_bytes = bytes.len() as u64;
+    let val: Option<Value> = json::decode(&bytes).ok();
+    if settled {
+        let still_same = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .is_some_and(|m| ContinuityStamp::from_meta(&m) == stamp);
+        if still_same {
+            continuity_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.to_path_buf(), stamp, val.clone());
+        } else {
+            invalidate_width_continuity(path);
+        }
+    } else {
+        invalidate_width_continuity(path);
+    }
+    (val, read_bytes)
+}
+
+fn update_width_continuity_at(
     state_dir: &Path,
     input: &ContinuityInput<'_>,
     now: f64,
     lock_wait: Duration,
-) -> f64 {
+    now_wall: f64,
+) -> (f64, u64) {
     let key = sha256_hex(input.seat.as_bytes());
     let path = state_dir.join(format!("width-resource-{key}.json"));
-    let prev: Option<Value> = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false)
-        .ok()
-        .and_then(|(b, _)| json::decode(&b).ok());
+    let (prev, read_bytes) = read_width_continuity_cached(&path, now_wall);
     if !input.under {
         if prev.is_some_and(|v| !v.is_null()) {
+            invalidate_width_continuity(&path);
             let _ = locked_write_json(&path, &Value::Null, lock_wait);
         }
-        return now;
+        return (now, read_bytes);
     }
     let same = prev.as_ref().is_some_and(|p| {
         json::py_eq_int(p.get("v"), 1)
@@ -512,10 +663,23 @@ pub fn update_width_continuity(
         now
     };
     let cur = json!({"v": 1, "seat": input.seat, "project": input.project, "resource": input.resource, "since": since, "until": input.valid_until});
-    if prev.as_ref() != Some(&cur) && locked_write_json(&path, &cur, lock_wait).is_err() {
-        return now;
+    if prev.as_ref() != Some(&cur) {
+        invalidate_width_continuity(&path);
+        if locked_write_json(&path, &cur, lock_wait).is_err() {
+            return (now, read_bytes);
+        }
     }
-    since
+    (since, read_bytes)
+}
+
+/// Update durable resource-idle continuity checkpoint (`widthresource.continuity`).
+pub fn update_width_continuity(
+    state_dir: &Path,
+    input: &ContinuityInput<'_>,
+    now: f64,
+    lock_wait: Duration,
+) -> f64 {
+    update_width_continuity_at(state_dir, input, now, lock_wait, wall_now_s()).0
 }
 
 // ============================================================================
@@ -1093,5 +1257,84 @@ mod hardening_w2_tests {
         };
         let text = lanecap_offer_text(&offer);
         assert!(text.contains("idle lane(s)"));
+    }
+
+    fn settled_wall(path: &Path) -> f64 {
+        let m = std::fs::symlink_metadata(path).unwrap();
+        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
+            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
+        changed + CONTINUITY_RACY_S + 10.0
+    }
+
+    #[test]
+    fn update_width_continuity_stat_cache_hits_and_invalidates_deterministically() {
+        let dir = std::env::temp_dir().join(format!("g5-lane-cont-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat = "seat-cache-test";
+        let key = sha256_hex(seat.as_bytes());
+        let path = dir.join(format!("width-resource-{key}.json"));
+
+        // Missing file with under=false performs 0 file reads.
+        let idle = ContinuityInput {
+            seat,
+            under: false,
+            project: None,
+            resource: None,
+            valid_until: None,
+        };
+        let (since0, read0) = update_width_continuity_at(&dir, &idle, 100.0, Duration::ZERO, 1000.0);
+        assert_eq!(since0, 100.0);
+        assert_eq!(read0, 0);
+
+        // Seed checkpoint on disk and verify warm settled repeat performs 0 file reads.
+        let under = ContinuityInput {
+            seat,
+            under: true,
+            project: Some("proj"),
+            resource: Some("claude"),
+            valid_until: Some(500.0),
+        };
+        let (since1, _) = update_width_continuity_at(&dir, &under, 100.0, Duration::from_secs(1), 1000.0);
+        assert_eq!(since1, 100.0);
+        let wall = settled_wall(&path);
+
+        // First settled read warms the cache.
+        let (since2, read2) = update_width_continuity_at(&dir, &under, 120.0, Duration::from_secs(1), wall);
+        assert_eq!(since2, 100.0);
+        assert!(read2 > 0, "cold settled read must read checkpoint");
+
+        // Second settled read with identical stat stamp performs 0 file reads.
+        let (since3, read3) = update_width_continuity_at(&dir, &under, 130.0, Duration::from_secs(1), wall);
+        assert_eq!(since3, 100.0);
+        assert_eq!(read3, 0, "warm settled hit must read 0 bytes");
+
+        // External file rewrite (different size) invalidates cache and reflects updated since.
+        let external = json!({
+            "v": 1,
+            "seat": seat,
+            "project": "proj",
+            "resource": "claude",
+            "since": 42.5,
+            "until": 500.0,
+            "extra": "bump-size-for-stamp-invalidation",
+        });
+        std::fs::write(&path, external.to_string()).unwrap();
+        let wall2 = settled_wall(&path);
+        let (since4, read4) = update_width_continuity_at(&dir, &under, 140.0, Duration::from_secs(1), wall2);
+        assert_eq!(since4, 42.5, "rewritten checkpoint must invalidate cache");
+        assert!(read4 > 0);
+
+        // Clearing via under=false writes null and invalidates cache cleanly.
+        let _ = update_width_continuity_at(&dir, &idle, 150.0, Duration::from_secs(1), wall2);
+        let wall3 = settled_wall(&path);
+        let (since5, read5) = update_width_continuity_at(&dir, &idle, 160.0, Duration::ZERO, wall3);
+        assert_eq!(since5, 160.0);
+        assert!(read5 > 0, "post-clear read warms null checkpoint");
+        let (since6, read6) = update_width_continuity_at(&dir, &idle, 170.0, Duration::ZERO, wall3);
+        assert_eq!(since6, 170.0);
+        assert_eq!(read6, 0, "warm settled null checkpoint must read 0 bytes");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

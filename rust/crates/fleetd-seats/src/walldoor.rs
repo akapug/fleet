@@ -186,6 +186,12 @@ impl Door {
         }
     }
 
+    /// Whether the door holds `seat` at `now`: its entry is open and its rest has not ended. Err when the record does not read.
+    pub fn walled_until(&self, seat: &str, now: f64) -> Result<bool, String> {
+        let held = self.held().ok_or("wall-door: its record does not read")?;
+        Ok(held.get(seat).and_then(Value::as_object).is_some_and(|entry| open(entry) && wall_end(entry) > now))
+    }
+
     fn save(&self, held: &Map<String, Value>) -> Result<(), String> {
         crate::wake::write_atomic_json(&self.path, &Value::Object(held.clone()))
     }

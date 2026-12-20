@@ -25,8 +25,22 @@ pub const DEFAULT_HOLD_WITHOUT_WORK_WARN_S: u64 = 900;
 /// The booking's warning record (`extra`): when hold_without_work warned it, when it may release it, whom it told, and
 /// the notice's delivery state (`pending` until engine::booking_notice delivers it).
 pub const IDLE_WARNED_KEY: &str = "idle_warned";
+/// A yielded booking's record (`extra`): what it gave back, when, by whom and why; when the sweep yielded it, whom it told
+/// and the notice's delivery state, as `IDLE_WARNED_KEY`'s.
+pub const YIELDED_KEY: &str = "yielded";
 /// Who made a booking (`extra`): the caller of `fab book ... set`, which differs from the holder under `--holder`.
 pub const BOOKED_BY_KEY: &str = "booked_by";
+/// `booking.ci_backlog_yield_s`'s shipped default: a booking yields once fab work it could make room for has queued this long.
+pub const DEFAULT_CI_BACKLOG_YIELD_S: u64 = 300;
+/// `booking.ci_backlog_check_s`'s shipped default: how often the backlog is read between full sweeps.
+pub const DEFAULT_CI_BACKLOG_CHECK_S: u64 = 60;
+const CI_BACKLOG_SENSOR: &str = "ci_backlog_yield";
+/// `booking.ci_backlog_new`'s values; `yield` is the shipped default.
+pub const CI_BACKLOG_NEW_YIELD: &str = "yield";
+pub const CI_BACKLOG_NEW_ASK: &str = "ask";
+/// A booking made under `booking.ci_backlog_new=ask` (`extra`): the queue it was told of, when it yields unless its holder
+/// acts first, whom it told and the notice's delivery state, as `IDLE_WARNED_KEY`'s.
+pub const CI_BACKLOG_ASK_KEY: &str = "ci_backlog_ask";
 const P90_QUANTILE: f64 = 0.9;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +51,13 @@ pub struct PlacementHealthConfig {
     pub threads_over_pct: f64, pub runaway_p90_mult: f64, pub runaway_min_samples: usize,
     pub duplicate_enabled: bool, pub stuck_enabled: bool,
     pub hold_without_work_enabled: bool, pub hold_without_work_grace_s: u64, pub hold_without_work_warn_s: u64,
+    /// `booking.ci_backlog_yield_*`: a live booking yields its cores and memory once fab work has queued past the window.
+    pub ci_backlog_yield_enabled: bool, pub ci_backlog_yield_s: u64, pub ci_backlog_check_s: u64,
+    /// `booking.ci_backlog_new`: a booking made while such work waits starts yielded (`yield`) or asks its holder (`ask`),
+    /// who then has `booking.ci_backlog_yield_s` to answer before it yields.
+    pub ci_backlog_new: String,
+    /// `booking.ci_backlog_keep`: booking ids the owner keeps whole through a backlog (config.set is an admin's).
+    pub ci_backlog_keep: Vec<String>,
 }
 
 impl Default for PlacementHealthConfig {
@@ -48,6 +69,8 @@ impl Default for PlacementHealthConfig {
             duplicate_enabled: true, stuck_enabled: true,
             hold_without_work_enabled: true, hold_without_work_grace_s: 300,
             hold_without_work_warn_s: DEFAULT_HOLD_WITHOUT_WORK_WARN_S,
+            ci_backlog_yield_enabled: true, ci_backlog_yield_s: DEFAULT_CI_BACKLOG_YIELD_S, ci_backlog_check_s: DEFAULT_CI_BACKLOG_CHECK_S,
+            ci_backlog_new: CI_BACKLOG_NEW_YIELD.to_owned(), ci_backlog_keep: Vec::new(),
         }
     }
 }
@@ -85,30 +108,48 @@ pub fn apply_policy_entry(cfg: &mut PlacementHealthConfig, k: &str, v: &Value) -
         "placement_health.hold_without_work_enabled" => cfg.hold_without_work_enabled = parse_bool(k, v)?,
         "placement_health.hold_without_work_grace_s" => cfg.hold_without_work_grace_s = parse_u64_bound(k, v, 0, 86_400)?,
         "placement_health.hold_without_work_warn_s" => cfg.hold_without_work_warn_s = parse_u64_bound(k, v, 0, 86_400)?,
+        "booking.ci_backlog_yield_enabled" => cfg.ci_backlog_yield_enabled = parse_bool(k, v)?,
+        "booking.ci_backlog_yield_s" => cfg.ci_backlog_yield_s = parse_u64_bound(k, v, 0, 86_400)?,
+        "booking.ci_backlog_check_s" => cfg.ci_backlog_check_s = parse_u64_bound(k, v, 1, 86_400)?,
+        "booking.ci_backlog_new" => cfg.ci_backlog_new = v.as_str().filter(|s| [CI_BACKLOG_NEW_YIELD, CI_BACKLOG_NEW_ASK].contains(s))
+            .ok_or_else(|| format!("policy.{k} must be {CI_BACKLOG_NEW_YIELD} or {CI_BACKLOG_NEW_ASK}"))?.to_owned(),
+        "booking.ci_backlog_keep" => cfg.ci_backlog_keep = v.as_array().and_then(|a| a.iter().map(|id| id.as_str().filter(|s| !s.is_empty()).map(str::to_owned)).collect())
+            .ok_or_else(|| format!("policy.{k} must be a list of booking ids"))?,
         _ => return Ok(false),
     }
     Ok(true)
 }
 
-fn effective_config(base: &PlacementHealthConfig, runtime: &BTreeMap<String, Value>) -> PlacementHealthConfig {
+pub(crate) fn effective_config(base: &PlacementHealthConfig, runtime: &BTreeMap<String, Value>) -> PlacementHealthConfig {
     let mut cfg = base.clone();
-    for (k, v) in runtime.iter().filter(|(k, _)| k.starts_with("placement_health.")) { let _ = apply_policy_entry(&mut cfg, k, v); }
+    for (k, v) in runtime.iter().filter(|(k, _)| live_key(k)) { let _ = apply_policy_entry(&mut cfg, k, v); }
     cfg
 }
 
+/// Whether a key is one `apply_policy_entry` reads, so a live `config.set` of it reaches the sweep (and is judged there).
+pub fn live_key(k: &str) -> bool { k.starts_with("placement_health.") || k.starts_with("booking.ci_backlog_") }
+
 #[derive(Debug, Clone)]
 pub struct PlacementHealthState {
-    last_scheduled_ms: u64, idle_fast_since: BTreeMap<String, u64>, active_latches: BTreeSet<String>,
+    last_scheduled_ms: u64, last_backlog_ms: u64, idle_fast_since: BTreeMap<String, u64>, active_latches: BTreeSet<String>,
 }
+
+/// What one sweep reads: every check (the scheduled and the asked-for sweep), or only the CI backlog, which runs between
+/// full sweeps every `booking.ci_backlog_check_s` so a booking yields within minutes, not at the next hourly sweep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepScope { Full, Backlog }
 
 impl PlacementHealthState {
     pub fn new(now_ms: u64) -> Self {
-        Self { last_scheduled_ms: now_ms, idle_fast_since: BTreeMap::new(), active_latches: BTreeSet::new() }
+        Self { last_scheduled_ms: now_ms, last_backlog_ms: now_ms, idle_fast_since: BTreeMap::new(), active_latches: BTreeSet::new() }
     }
     pub(crate) fn is_due(&self, now_ms: u64, cfg: &PlacementHealthConfig) -> bool {
         cfg.enabled && cfg.interval_s > 0 && now_ms.saturating_sub(self.last_scheduled_ms) >= cfg.interval_s.saturating_mul(1000)
     }
-    pub(crate) fn mark_scheduled(&mut self, now_ms: u64) { self.last_scheduled_ms = now_ms; }
+    pub(crate) fn mark_scheduled(&mut self, now_ms: u64) { self.last_scheduled_ms = now_ms; self.last_backlog_ms = now_ms; }
+    fn backlog_due(&self, now_ms: u64, cfg: &PlacementHealthConfig) -> bool {
+        cfg.enabled && cfg.ci_backlog_yield_enabled && now_ms.saturating_sub(self.last_backlog_ms) >= cfg.ci_backlog_check_s.saturating_mul(1000)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +167,7 @@ pub struct PlacementHealthReport {
 enum CureAction {
     None, ReplaceQueued, ReleaseBooking(String), ReleaseGameHold(String),
     WarnBooking { host: String, book_id: String, warning: Value },
+    YieldBooking { host: String, book_id: String, why: String, to: Vec<String> },
     MarkStuckUnknown { job_id: String, attempt_id: Option<String> },
 }
 
@@ -246,8 +288,17 @@ fn booking_purpose<'a>(reason: &'a str, extra: &'a BTreeMap<String, Value>) -> &
         .unwrap_or_else(|| reason.strip_prefix("book: ").unwrap_or(if reason == "book" { "" } else { reason }))
 }
 
+fn load_pct_outside_fab(snap: &StoreSnapshot, node: &NodeRecord) -> Option<f64> {
+    let threads = node_threads(node);
+    let fab: u32 = snap.jobs.values()
+        .filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running) && j.assigned_host.as_deref() == Some(node.host.as_str()))
+        .map(|j| j.allocated_cores).fold(0u32, u32::saturating_add);
+    if fab == 0 { return node_load_pct(node); }
+    node_load_1m(node).filter(|_| threads > 0).map(|l| ((l - f64::from(fab)).max(0.0) / f64::from(threads)) * 100.0)
+}
+
 fn hold_has_backing(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, host: &str, owner: &str, purpose: Option<&str>, extra: &BTreeMap<String, Value>) -> bool {
-    let busy = snap.nodes.get(host).and_then(node_load_pct).is_some_and(|p| p >= cfg.idle_fast_max_load_pct);
+    let busy = snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= cfg.idle_fast_max_load_pct);
     purpose.is_some_and(purpose_names_cards) || has_live_job_on_or_pinned(snap, host, owner) || extra_backing_alive(extra) || busy
 }
 
@@ -392,15 +443,13 @@ pub fn booking_recipients(holder: &str, extra: &BTreeMap<String, Value>) -> Vec<
     to
 }
 
-/// A booking that shows no work past grace is warned once, addressed to its holder and its maker, and released only at a
-/// sweep `hold_without_work_warn_s` after the warning (0: released at grace, unwarned). A booking that shows work again loses
-/// its warning (`rearm`), so a later idle spell is warned afresh. A started booking is never checked.
+/// A booking that shows no work past grace is warned once, addressed to its holder and its maker, and released only at a sweep `hold_without_work_warn_s` after the warning (0: released at grace, unwarned).
 fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, now_ms: u64, out: &mut Vec<Candidate>, rearm: &mut Vec<String>) {
     if !cfg.hold_without_work_enabled { return; }
     let grace_ms = cfg.hold_without_work_grace_s.saturating_mul(1000);
     let warn_ms = cfg.hold_without_work_warn_s.saturating_mul(1000);
     for (host, b) in &snap.bookings {
-        if b.state != BookingState::Active || !b.is_live_at(now_ms) || b.is_yielded() || b.extra.contains_key("started") { continue; }
+        if b.state != BookingState::Active || !b.is_live_at(now_ms) || b.is_yielded() { continue; }
         let age_ms = now_ms.saturating_sub(b.active_since_ms.unwrap_or(b.created_ms));
         let warned_s = b.extra.get(IDLE_WARNED_KEY).and_then(|w| w.get("at")).and_then(Value::as_u64);
         if age_ms < grace_ms { continue; }
@@ -424,7 +473,7 @@ fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, no
             if let Some(m) = details.as_object_mut() { m.insert("warning".to_owned(), warning.clone()); }
             out.push(Candidate::with_cause(
                 "hold_without_work", format!("placement_health:hold_without_work:booking_warn:{host}"), host.clone(),
-                format!("booking {book_id} on {host} by {} ('{}') has no backing work after {}s: warned {}; released at the first sweep from {release_s} unless marked started (fab book {host} started)",
+                format!("booking {book_id} on {host} by {} ('{}') has no backing work after {}s: warned {}; released at the first sweep from {release_s} unless work loads {host} outside fab or its purpose names its cards (cards=CARD)",
                     b.owner, b.reason, age_ms / 1000, to.join(", ")),
                 details, CureAction::WarnBooking { host: host.clone(), book_id, warning },
             ));
@@ -441,6 +490,65 @@ fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, no
                 CureAction::ReleaseGameHold(host.clone()),
             ));
         }
+    }
+}
+
+/// Fab work queued past `booking.ci_backlog_yield_s` that a live booking stands in front of: the booking yields its cores and
+/// memory (node.book yield), its holder and maker are told which queue took them, and the row names that queue. A job the
+/// booking's holder submitted, one pinned elsewhere or one that excludes the node does not count.
+/// The fab work queued for `host` that a booking of `owner` active since `since_ms` stands in front of: each job a placement
+/// pass refused there for cores or memory (`refused`, from `JobEngine::refused_for_booking`), another's, not pinned elsewhere
+/// and not excluding the node, that has waited `window_ms` behind the booking, so a booking asked at its start gets the
+/// window to answer. A job no yield would place (stale, unplaceable, refused for load or disk) does not count. Longest-waiting first, as (waited ms, job id).
+pub(crate) fn ci_backlog_queue<'a>(snap: &'a StoreSnapshot, refused: &BTreeSet<String>, host: &str, owner: &str, now_ms: u64, since_ms: u64, window_ms: u64) -> Vec<(u64, &'a str)> {
+    let mut queued: Vec<(u64, &str)> = snap.jobs.values().filter(|j| {
+        refused.contains(&j.job_id) && j.state == JobState::Accepted && j.assigned_host.is_none() && j.displaced_by.is_none() && j.submitted_by != owner
+            && j.pin_host.as_deref().is_none_or(|p| p == host) && !j.exclude_hosts.iter().any(|h| h == host)
+    }).filter_map(|j| {
+        let queued_at = if j.queued_ms > 0 { j.queued_ms } else { j.created_ms };
+        let waited = now_ms.saturating_sub(queued_at.max(since_ms));
+        (waited >= window_ms).then_some((waited, j.job_id.as_str()))
+    }).collect();
+    queued.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    queued
+}
+
+/// The queue a yield or an ask names: how many jobs, the longest wait and their ids.
+pub(crate) fn ci_backlog_why(cfg: &PlacementHealthConfig, host: &str, queued: &[(u64, &str)]) -> String {
+    let oldest_s = queued.first().map_or(0, |q| q.0 / 1000);
+    format!("booking.ci_backlog_yield_s={}: {} fab jobs queued for {host} past it (oldest {oldest_s}s): {}",
+        cfg.ci_backlog_yield_s, queued.len(), queued.iter().map(|q| q.1).collect::<Vec<_>>().join(", "))
+}
+
+fn check_ci_backlog(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &JobEngine, now_ms: u64, out: &mut Vec<Candidate>) {
+    if !cfg.ci_backlog_yield_enabled { return; }
+    let window_ms = cfg.ci_backlog_yield_s.saturating_mul(1000);
+    for (host, b) in &snap.bookings {
+        if b.state != BookingState::Active || !b.is_live_at(now_ms) || b.is_yielded() { continue; }
+        let book_id = booking_key(b);
+        if cfg.ci_backlog_keep.contains(&book_id) { continue; }
+        let since_ms = b.active_since_ms.unwrap_or(b.created_ms);
+        // Refused while this booking stood, so the booking is in front of it.
+        let refused = engine.refused_for_booking(host, since_ms);
+        let queued = ci_backlog_queue(snap, &refused, host, &b.owner, now_ms, since_ms, window_ms);
+        let Some(&(oldest_ms, _)) = queued.first() else { continue; };
+        let oldest_s = oldest_ms / 1000;
+        let ids: Vec<&str> = queued.iter().map(|(_, id)| *id).collect();
+        // The holder alone: the maker under --holder is often a principal or host alias, no seat to tell.
+        let to = vec![b.owner.clone()];
+        let held = match (b.booked_cores(), b.booked_mem_gb()) {
+            (None, None) => "the whole node".to_owned(),
+            (c, m) => [c.map(|c| format!("{c} cores")), m.map(|m| format!("{m} GB of memory"))].into_iter().flatten().collect::<Vec<_>>().join(" and "),
+        };
+        let why = ci_backlog_why(cfg, host, &queued);
+        out.push(Candidate::with_cause(
+            CI_BACKLOG_SENSOR, format!("placement_health:{CI_BACKLOG_SENSOR}:{host}:{book_id}"), host.clone(),
+            format!("booking {book_id} on {host} held by {} yields {held} to {} fab jobs queued past {}s (oldest {oldest_s}s): {}; told {}",
+                b.owner, ids.len(), cfg.ci_backlog_yield_s, ids.join(", "), to.join(", ")),
+            json!({ "host": host, "book_id": book_id, "holder": b.owner, "to": to, "held": held,
+                    "queue": { "jobs": ids.len(), "oldest_s": oldest_s, "window_s": cfg.ci_backlog_yield_s, "job_ids": ids } }),
+            CureAction::YieldBooking { host: host.clone(), book_id, why, to },
+        ));
     }
 }
 
@@ -473,6 +581,20 @@ fn execute_cure(engine: &JobEngine, action: &CureAction, now_ms: u64, details: &
                 true
             });
             if warned { engine.ring_dispatch(); (false, Some("warned_booking".to_owned())) } else { (false, None) }
+        }
+        CureAction::YieldBooking { host, book_id, why, to } => {
+            let args = json!({ "action": "yield", "id": book_id, "why": why, "by": "fabd/placement_health" });
+            if engine.book_node_action(host, "fabd/placement_health", &args).is_err() { return (false, None); }
+            // The notice rides the yield record: engine::booking_notice delivers it to the holder, never under this lock.
+            commit_store_cure(engine, |s| {
+                let Some(y) = s.bookings.get_mut(host).filter(|b| booking_key(b) == *book_id)
+                    .and_then(|b| b.extra.get_mut(YIELDED_KEY)).and_then(Value::as_object_mut) else { return false; };
+                y.insert("to".to_owned(), json!(to));
+                y.insert("notice".to_owned(), json!("pending"));
+                true
+            });
+            engine.ring_dispatch();
+            (true, Some("yielded_booking".to_owned()))
         }
         CureAction::ReleaseGameHold(host) => {
             if commit_store_cure(engine, |s| s.node_holds.get(host).is_some_and(is_game_mode_hold) && s.node_holds.remove(host).is_some()) {
@@ -512,7 +634,9 @@ fn emit_finding_rows(data_dir: &Path, f: &PlacementHealthFinding, now_ms: u64) -
 }
 
 /// Run one placement-health sweep against `engine` at `now_ms`.
-pub(crate) fn run_sweep(engine: &JobEngine, now_ms: u64) -> Result<PlacementHealthReport, FabError> {
+pub(crate) fn run_sweep(engine: &JobEngine, now_ms: u64) -> Result<PlacementHealthReport, FabError> { run_scoped(engine, now_ms, SweepScope::Full) }
+
+fn run_scoped(engine: &JobEngine, now_ms: u64, scope: SweepScope) -> Result<PlacementHealthReport, FabError> {
     let (snap, cfg, in_flight) = {
         let guard = lock_or(engine.store_ref(), "store")?;
         let snap = guard.snapshot().clone();
@@ -526,14 +650,19 @@ pub(crate) fn run_sweep(engine: &JobEngine, now_ms: u64) -> Result<PlacementHeal
     let (mut candidates, mut rearm) = (Vec::new(), Vec::new());
     let (newly_latched, active_latches) = {
         let mut st = lock_or(engine.placement_health_state(), "placement_health")?;
-        check_idle_fast(&snap, &cfg, engine, &mut st, now_ms, &mut candidates);
-        check_threads_over(&snap, &cfg, &mut candidates);
-        check_runaway(&snap, &cfg, now_ms, &mut candidates);
-        check_duplicate(&snap, &cfg, &mut candidates);
-        check_stuck(&snap, &cfg, engine, &in_flight, &mut candidates);
-        check_hold_without_work(&snap, &cfg, now_ms, &mut candidates, &mut rearm);
+        if scope == SweepScope::Full {
+            check_idle_fast(&snap, &cfg, engine, &mut st, now_ms, &mut candidates);
+            check_threads_over(&snap, &cfg, &mut candidates);
+            check_runaway(&snap, &cfg, now_ms, &mut candidates);
+            check_duplicate(&snap, &cfg, &mut candidates);
+            check_stuck(&snap, &cfg, engine, &in_flight, &mut candidates);
+            check_hold_without_work(&snap, &cfg, now_ms, &mut candidates, &mut rearm);
+        }
+        check_ci_backlog(&snap, &cfg, engine, now_ms, &mut candidates);
         let current_causes: BTreeSet<String> = candidates.iter().map(|c| c.cause.clone()).collect();
-        st.active_latches.retain(|c| current_causes.contains(c));
+        // A backlog-only sweep judges only its own latches; the others wait for the next full sweep.
+        let backlog_prefix = format!("placement_health:{CI_BACKLOG_SENSOR}:");
+        st.active_latches.retain(|c| current_causes.contains(c) || (scope == SweepScope::Backlog && !c.starts_with(&backlog_prefix)));
         let fresh: Vec<Candidate> = candidates.into_iter().filter(|c| st.active_latches.insert(c.cause.clone())).collect();
         (fresh, st.active_latches.iter().cloned().collect::<Vec<_>>())
     };
@@ -564,12 +693,12 @@ pub(crate) fn run_sweep(engine: &JobEngine, now_ms: u64) -> Result<PlacementHeal
 /// Run a scheduled sweep when `placement_health.interval_s` has elapsed since the previous one.
 pub(crate) fn maybe_run_scheduled(engine: &JobEngine, now_ms: u64) -> Result<Option<PlacementHealthReport>, FabError> {
     let cfg = effective_config(&engine.config_ref().placement_health, &lock_or(engine.store_ref(), "store")?.snapshot().settings);
-    let should_run = {
+    let scope = {
         let mut st = lock_or(engine.placement_health_state(), "placement_health")?;
-        let due = st.is_due(now_ms, &cfg);
-        if due { st.mark_scheduled(now_ms); }
-        due
+        if st.is_due(now_ms, &cfg) { st.mark_scheduled(now_ms); Some(SweepScope::Full) }
+        else if st.backlog_due(now_ms, &cfg) { st.last_backlog_ms = now_ms; Some(SweepScope::Backlog) }
+        else { None }
     };
-    if !should_run { return Ok(None); }
-    run_sweep(engine, now_ms).map(Some)
+    let Some(scope) = scope else { return Ok(None); };
+    run_scoped(engine, now_ms, scope).map(Some)
 }

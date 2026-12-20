@@ -6,13 +6,6 @@ import (
 	"strings"
 )
 
-// servesWords is fabd/client.py serves_words (F8d, task/12590): the `serves` object a submit carries, the caller's own
-// answer to "what does this job serve". `--serves NAME=VALUE` words come first and are the caller's exact claim
-// (fabd/serves.py argv spells them for the trunk keeper and the push rung); then, for whatever it did not name, what this
-// process already knows: the seat (FLEET_CHAT_NAME), the harness session (CLAUDE_CODE_SESSION_ID) and the lane branch the
-// checkout is on (supersedeBranch). land_base and land_head are one pair and fold into serves.land. fabd/server.py _serves
-// validates the names and values; nil when there is nothing to say. Rides outside the payload hash and kind, and an older
-// fabd's UNKNOWN_FIELD drops it once (submitRetrying).
 func servesWords(words []string, repoDir string) (map[string]any, error) {
 	out := map[string]any{}
 	land := map[string]any{}
@@ -33,9 +26,9 @@ func servesWords(words []string, repoDir string) (map[string]any, error) {
 	if len(land) == 2 {
 		out["land"] = land
 	}
-	for name, env := range map[string]string{"seat": "FLEET_CHAT_NAME", "session": "CLAUDE_CODE_SESSION_ID"} {
-		if _, named := out[name]; !named && os.Getenv(env) != "" {
-			out[name] = os.Getenv(env)
+	for name, value := range caller() {
+		if _, named := out[name]; !named {
+			out[name] = value
 		}
 	}
 	if _, named := out["lane"]; !named {
@@ -47,4 +40,25 @@ func servesWords(words []string, repoDir string) (map[string]any, error) {
 		return nil, nil
 	}
 	return out, nil
+}
+
+func caller() map[string]any {
+	out := map[string]any{}
+	for name, env := range map[string]string{"seat": "FLEET_CHAT_NAME", "session": "CLAUDE_CODE_SESSION_ID"} {
+		if value := os.Getenv(env); value != "" {
+			out[name] = value
+		}
+	}
+	return out
+}
+
+func cancelFields(project, job, key, reason string) map[string]any {
+	fields := map[string]any{"project": project, "job": job, "key": key}
+	if by := caller(); len(by) > 0 {
+		fields["by"] = by
+	}
+	if reason != "" {
+		fields["reason"] = reason
+	}
+	return fields
 }

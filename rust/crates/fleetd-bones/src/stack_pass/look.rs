@@ -9,8 +9,9 @@ use super::hub::{
 use super::rise::{RiseKind, RisePage};
 use super::{
     boxweight_judge, boxweight_line_state, evaluate_weigh, judged_rows, p99, pane_judged, pane_slice_items,
-    tool_judged, tool_scope_items, unread_files, JudgedProp, LayerState, PaneSliceReading, PropJudge, PropValue,
-    ResidentSettings, ResidentSnapshot, ResidentState, ResidentUnitSample, StackItem, ToolScopeReading, WeighDecision,
+    tool_judged, tool_scope_items, unread_files, CheckChildrenSample, JudgedProp, LayerState, PaneSliceReading,
+    PropJudge, PropValue, ResidentSettings, ResidentSnapshot, ResidentState, ResidentUnitSample, StackItem,
+    ToolScopeReading, WeighDecision,
 };
 use crate::health_passes::andon::{
     Andon, AndonConfig, DeliveryOutcome, HookReading, RecentHookReading, OVER, UNDER,
@@ -388,8 +389,11 @@ pub fn sample_residents(
         let mut wchar = Vec::with_capacity(ps.len());
         let mut rss = Vec::with_capacity(ps.len());
         let mut smaps = Vec::with_capacity(ps.len());
-        for &p in &ps {
-            let before = start_ticks_of(proc, p);
+        for (idx, &p) in ps.iter().enumerate() {
+            let before = identity
+                .as_ref()
+                .and_then(|ids| ids.get(idx).map(|&(_, start)| start))
+                .or_else(|| start_ticks_of(proc, p));
             let (rc, wc) = io_counters(proc, p);
             let vmrss = kb(proc, p, "status", "VmRSS");
             let smaps_rss = kb(proc, p, "smaps_rollup", "Rss");
@@ -530,12 +534,37 @@ pub fn tool_line(path: &Path) -> (PropValue, PropValue) {
     (high, io)
 }
 
+/// True when a directory entry is provably empty of child directories (`st_nlink == 2`: only `.` and `..`).
+/// Filesystems that do not track subdir link counts report `st_nlink < 2` (e.g. 1) and are never skipped;
+/// unreadable metadata is never skipped.
+pub(super) fn slice_has_no_children(entry: &std::fs::DirEntry) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    entry.metadata().ok().is_some_and(|m| m.is_dir() && m.nlink() == 2)
+}
+
 pub fn sample_tool_scopes(manager: &Path, look: &LookSettings) -> Vec<ToolScopeReading> {
-    if look.tool_scopes.is_empty() {
-        return Vec::new();
+    sample_agents_scopes(manager, look, false).0
+}
+
+/// Single-pass walk of `<manager>/agents.slice` (up to `TOOL_DEPTH` slices deep) collecting both tool call scope lines
+/// (`sample_tool_scopes`) and `fleet-call-*.scope` `cpu.stat` (`hub::sample_calls`) while pruning empty sub-slices
+/// (`st_nlink == 2`). Halves cgroup traversal on every `stack-hub` look and skips idle seat slices with 0 child scopes.
+fn sample_agents_scopes(
+    manager: &Path,
+    look: &LookSettings,
+    walk_calls: bool,
+) -> (Vec<ToolScopeReading>, Option<BTreeMap<String, u64>>) {
+    let want_tools = !look.tool_scopes.is_empty();
+    if !want_tools && !walk_calls {
+        return (Vec::new(), None);
     }
-    let mut out = Vec::new();
-    let mut stack = vec![(manager.join("agents.slice"), 0usize)];
+    let agents = manager.join("agents.slice");
+    if !agents.is_dir() {
+        return (Vec::new(), None);
+    }
+    let mut tools = Vec::new();
+    let mut usec = walk_calls.then(BTreeMap::new);
+    let mut stack = vec![(agents, 0usize)];
     while let Some((at, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&at) else {
             continue;
@@ -544,25 +573,38 @@ pub fn sample_tool_scopes(manager: &Path, look: &LookSettings) -> Vec<ToolScopeR
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if name.ends_with(".scope") && look.is_tool_scope(&name) {
+            let raw_name = entry.file_name();
+            let lossy = raw_name.to_string_lossy();
+            if lossy.ends_with(".scope") {
                 let p = entry.path();
-                let (high, io) = tool_line(&p);
-                out.push(ToolScopeReading {
-                    name,
-                    path: p.to_string_lossy().into_owned(),
-                    high,
-                    io,
-                });
-            } else if name.ends_with(".slice") && depth < TOOL_DEPTH {
+                if let Some(name) = want_tools
+                    .then(|| raw_name.to_str())
+                    .flatten()
+                    .filter(|n| look.is_tool_scope(n))
+                {
+                    let (high, io) = tool_line(&p);
+                    tools.push(ToolScopeReading {
+                        name: name.to_owned(),
+                        path: p.to_string_lossy().into_owned(),
+                        high,
+                        io,
+                    });
+                }
+                if let Some(map) = usec.as_mut().filter(|_| lossy.starts_with("fleet-call-")) {
+                    let used = text(&p.join("cpu.stat")).and_then(|t| {
+                        t.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse::<u64>().ok())
+                    });
+                    if let Some(n) = used {
+                        map.insert(p.to_string_lossy().into_owned(), n);
+                    }
+                }
+            } else if lossy.ends_with(".slice") && depth < TOOL_DEPTH && !slice_has_no_children(&entry) {
                 stack.push((entry.path(), depth + 1));
             }
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
-    out
+    tools.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    (tools, usec)
 }
 
 // -- The held reading -------------------------------------------------------------------------------------------------
@@ -731,6 +773,7 @@ impl Hub {
             call_tracked: None,
             uptime_s: sample.uptime_s,
         };
+        let check_changed = self.residents.check_ring.last().map(|(_, c)| c) != Some(&sample.check_children);
         let changed = self.at.is_none()
             || self.last != snap.residents
             || self.panes != sample.panes
@@ -739,8 +782,10 @@ impl Hub {
             || self.reading != sample.reading
             || self.service_slice != sample.service_slice
             || self.stall != sample.stall
-            || snap.call_usec.is_some();
+            || snap.call_usec.is_some()
+            || check_changed;
         self.residents.derive(&snap, &look.residents);
+        self.residents.derive_check_children(at, sample.check_children, &look.residents);
         self.last = snap.residents;
         self.at = Some(at);
         self.manager = sample.manager;
@@ -844,6 +889,7 @@ pub struct Sample {
     pub service_slice: ServiceSliceReading,
     pub uptime_s: Option<f64>,
     pub(crate) stall: super::stall::StallReading,
+    pub check_children: CheckChildrenSample,
 }
 
 pub fn sample(roots: &Roots, look: &LookSettings, hook: Option<&HookCalls>) -> Sample {
@@ -864,11 +910,17 @@ fn sample_in(
         _ => None,
     };
     let panes = manager.as_deref().map(|m| sample_pane_slices(m, look)).unwrap_or_default();
-    let tools = manager.as_deref().map(|m| sample_tool_scopes(m, look)).unwrap_or_default();
-    let call_usec = manager.as_deref().filter(|_| look.bars.call_walk).and_then(hub::sample_calls);
+    let (tools, call_usec) = manager.as_deref().map_or((Vec::new(), None), |m| {
+        if look.bars.call_walk {
+            sample_agents_scopes(m, look, true)
+        } else {
+            (sample_tool_scopes(m, look), None)
+        }
+    });
     let service_slice = sample_service_slice(manager.as_deref(), look);
     let uptime_s = sample_uptime(&roots.proc);
     let stall = super::stall::sample(&look.stall, release_root, global_dir, state_root);
+    let check_children = CheckChildrenSample::from_rows(&fleetd_infra::child::check_children());
     Sample {
         reading: hub::sample_hub(roots, &look.bars, hook),
         service_slice,
@@ -879,6 +931,7 @@ fn sample_in(
         call_usec,
         uptime_s,
         stall,
+        check_children,
     }
 }
 
@@ -943,6 +996,50 @@ pub struct FrontRead {
     pub dead_triggers: Option<DeadTriggersRead>,
 }
 
+type SettingsStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn settings_file_stamp(path: &Path) -> Option<SettingsStamp> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+/// Stat-keyed cache of parsed `<state_root>/settings.json` values so unchanged `stack-hub` looks skip
+/// re-reading and parsing `settings.json` while `LookSettings::read` still evaluates live timed overrides.
+#[derive(Default)]
+struct SettingsCache {
+    entry: Option<(SettingsStamp, Map<String, Value>)>,
+}
+
+impl SettingsCache {
+    fn load(&mut self, state_root: &Path) -> Result<LookSettings, String> {
+        let path = state_root.join("settings.json");
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {
+                use std::os::unix::fs::MetadataExt;
+                let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+                if let Some((_, values)) = self.entry.as_ref().filter(|(s, _)| *s == stamp) {
+                    return LookSettings::read(values);
+                }
+                let values = file_values(state_root);
+                let got = LookSettings::read(&values);
+                self.entry = (settings_file_stamp(&path) == Some(stamp)).then_some((stamp, values));
+                got
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.entry = None;
+                LookSettings::read(&Map::new())
+            }
+            _ => {
+                self.entry = None;
+                LookSettings::load(state_root)
+            }
+        }
+    }
+}
+
 struct Look {
     state_root: PathBuf,
     roots: Roots,
@@ -959,11 +1056,13 @@ struct Look {
     open: Option<Opener>,
     front: Option<FrontRead>,
     andon: AndonHeld,
+    /// Stat-keyed parsed `settings.json` cache so unchanged looks skip re-reading/parsing `settings.json`.
+    settings_cache: SettingsCache,
 }
 
 impl Body for Look {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let look = match LookSettings::load(&self.state_root) {
+        let look = match self.settings_cache.load(&self.state_root) {
             Ok(l) => l,
             Err(why) => {
                 let held = hold(&self.hub)
@@ -1693,6 +1792,7 @@ pub fn mount_seat(
         open,
         front,
         andon,
+        settings_cache: SettingsCache::default(),
     };
     bones.mount(
         LOOK,
@@ -1792,6 +1892,115 @@ mod hardening_w2_tests {
             !state_dir.join(crate::health_passes::andon::STATE_FILE).exists(),
             "unmeasured look at rest must not create andon.json"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_agents_scopes_matches_separate_walks_and_picks_up_new_child_in_previously_empty_slice() {
+        let dir = std::env::temp_dir().join(format!("g5-look-agents-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let agents = dir.join("agents.slice");
+        for i in 0..30 {
+            std::fs::create_dir_all(agents.join(format!("agents-empty_{i:02}.slice"))).unwrap();
+        }
+        let active_call = agents.join("agents-seat_a.slice/fleet-call-101.scope");
+        let active_tool = agents.join("agents-seat_a.slice/fleet-tool-202.scope");
+        let nested_call = agents.join("agents-seat_b.slice/sub.slice/fleet-call-303.scope");
+        for d in [&active_call, &active_tool, &nested_call] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(active_call.join("memory.high"), "2147483648\n").unwrap();
+        std::fs::write(active_call.join("io.weight"), "default 1\n").unwrap();
+        std::fs::write(active_call.join("cpu.stat"), "usage_usec 123456\n").unwrap();
+        std::fs::write(active_tool.join("memory.high"), "1073741824\n").unwrap();
+        std::fs::write(nested_call.join("memory.high"), "max\n").unwrap();
+        std::fs::write(nested_call.join("cpu.stat"), "usage_usec 654321\n").unwrap();
+
+        let mut look = LookSettings::defaults();
+        look.tool_scopes = vec!["fleet-*.scope".into()];
+
+        let (tools, calls) = sample_agents_scopes(&dir, &look, true);
+        let calls = calls.expect("agents.slice exists");
+        assert_eq!(tools, sample_tool_scopes(&dir, &look));
+        assert_eq!(Some(calls.clone()), hub::sample_calls(&dir));
+        assert_eq!(tools.len(), 3);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.get(&active_call.to_string_lossy().into_owned()), Some(&123_456));
+        assert_eq!(calls.get(&nested_call.to_string_lossy().into_owned()), Some(&654_321));
+
+        // Verify empty slice pruning on filesystems that track subdir link counts (st_nlink >= 2).
+        use std::os::unix::fs::MetadataExt;
+        let mut saw_empty = false;
+        let mut saw_active = false;
+        for entry in std::fs::read_dir(&agents).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "agents-empty_00.slice" {
+                if entry.metadata().unwrap().nlink() >= 2 {
+                    assert!(slice_has_no_children(&entry), "empty slice must prune");
+                }
+                saw_empty = true;
+            } else if name == "agents-seat_a.slice" {
+                assert!(!slice_has_no_children(&entry), "slice with child scopes must not prune");
+                saw_active = true;
+            }
+        }
+        assert!(saw_empty && saw_active);
+
+        // Adding a scope inside a previously empty slice immediately bumps st_nlink > 2 and is discovered.
+        let newly_active = agents.join("agents-empty_00.slice/fleet-call-999.scope");
+        std::fs::create_dir_all(&newly_active).unwrap();
+        std::fs::write(newly_active.join("memory.high"), "2147483648\n").unwrap();
+        std::fs::write(newly_active.join("cpu.stat"), "usage_usec 777\n").unwrap();
+        let (tools2, calls2) = sample_agents_scopes(&dir, &look, true);
+        let calls2 = calls2.expect("agents.slice exists");
+        assert_eq!(tools2.len(), 4);
+        assert_eq!(calls2.get(&newly_active.to_string_lossy().into_owned()), Some(&777));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn look_settings_cache_skips_unchanged_rereads_and_invalidates_on_change_or_removal() {
+        let dir = std::env::temp_dir().join(format!("g5-look-settings-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "x".repeat(64 * 1024);
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, json!({"stack.look_s": 45, "pad": pad}).to_string()).unwrap();
+
+        let mut cache = SettingsCache::default();
+
+        // Cold load reads 64+ KiB settings.json and caches parsed values.
+        let s1 = cache.load(&dir).expect("cold load");
+        assert_eq!(s1.look_s, 45.0);
+        assert!(cache.entry.is_some());
+
+        // 5 unchanged loads must read 0 bytes from settings.json.
+        let before = fleetd_infra::proc::thread_read_bytes();
+        for _ in 0..5 {
+            let s = cache.load(&dir).expect("warm load");
+            assert_eq!(s.look_s, 45.0);
+        }
+        if let (Some(b), Some(a)) = (before, fleetd_infra::proc::thread_read_bytes()) {
+            let steady_read = a.saturating_sub(b);
+            assert!(steady_read < 4096, "5 cached SettingsCache::load calls read {steady_read} B");
+        }
+
+        // Atomic replacement invalidates immediately.
+        let tmp = dir.join("settings.json.tmp");
+        std::fs::write(&tmp, json!({"stack.look_s": 75}).to_string()).unwrap();
+        std::fs::rename(&tmp, &settings_path).unwrap();
+        assert_eq!(cache.load(&dir).expect("after replace").look_s, 75.0);
+
+        // Truncation / invalid JSON falls back cleanly and invalidates.
+        std::fs::write(&settings_path, b"").unwrap();
+        assert_eq!(cache.load(&dir).expect("after truncate").look_s, LookSettings::defaults().look_s);
+
+        // Removal falls back cleanly to defaults and clears cache.
+        std::fs::remove_file(&settings_path).unwrap();
+        assert_eq!(cache.load(&dir).expect("after remove").look_s, LookSettings::defaults().look_s);
+        assert!(cache.entry.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

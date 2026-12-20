@@ -183,7 +183,7 @@ func TestExitForAndB64Decode(t *testing.T) {
 }
 
 func TestJobListRefusesMissingSubmittedByFilterEcho(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "current-oldfabd-")
+	dir, err := os.MkdirTemp("/tmp", "fab-oldfabd-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestJobListRefusesMissingSubmittedByFilterEcho(t *testing.T) {
 	}()
 	tok := "tok"
 	b := &Binding{Socket: sock, Token: &tok, Project: "p", Repo: "r"}
-	_, err = JobList(b, "p", false, 10, nil, "current/neon")
+	_, err = JobList(b, "p", false, 10, nil, "test-fleet/agent")
 	if err == nil || !strings.Contains(err.Error(), "predates the submitter filter") {
 		t.Fatalf("JobList(old fabd) err = %v, want predates the submitter filter refusal", err)
 	}

@@ -76,11 +76,11 @@ func TestUnknownSubcommandPreservesRetiredAndPositionalOwners(t *testing.T) {
 		args []string
 		want bool
 	}{
-		{[]string{"seat", "lisst"}, true},
-		{[]string{"seat", "lisst", "--help"}, true},
-		{[]string{"seat", "zzzz-unknown", "-h"}, true},
-		{[]string{"seat", "--help", "lisst"}, true},
-		{[]string{"seat", "-h", "zzzz-unknown"}, true},
+		{[]string{"seat", "lisst"}, false},
+		{[]string{"seat", "lisst", "--help"}, false},
+		{[]string{"seat", "zzzz-unknown", "-h"}, false},
+		{[]string{"seat", "--help", "lisst"}, false},
+		{[]string{"seat", "-h", "zzzz-unknown"}, false},
 		{[]string{"seat", "--help", "--", "lisst"}, false},
 		{[]string{"seat", "--help", "park"}, false},
 		{[]string{"seat", "--help", "adopt"}, false},

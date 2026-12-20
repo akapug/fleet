@@ -12,7 +12,7 @@
     "console": 215,
     "state": 119,
     "py_file": 1213,
-    "gen4_rs": 638,
+    "earlier_rs": 638,
     "client_entry": 29,
     "routes_domain": 181,
     "routes_retired": 132,
@@ -61,9 +61,9 @@
     "UNMAPPED": 9
   },
   "counts_by_status": {
-    "pending": 8031,
+    "pending": 8034,
     "keep_whole": 54,
-    "kept_as_is": 225,
+    "kept_as_is": 222,
     "rewrite": 1600,
     "delete": 183,
     "carry": 255,
@@ -72,7 +72,7 @@
   },
   "divergences": {
     "source": "divergences.jsonl",
-    "count": 283,
+    "count": 285,
     "ids": [
       "drop-autofold",
       "drop-seathealth-fold-remedy",
@@ -356,7 +356,9 @@
       "a-resumed-opencode-seats-first-turn-is-typed",
       "capacity-note-stack-hold-names-the-layer-the-work-is-in",
       "a-plain-mention-only-answers-whole-asks-already-shown",
-      "seat-attribution-other-remote-tips-verified-upstreams-only"
+      "seat-attribution-other-remote-tips-verified-upstreams-only",
+      "abandoned-room-no-branch-holds-goes-past-the-window",
+      "hub-cost-file-root-not-a-walk"
     ],
     "counts_by_duty": {
       "01-front-router": 18,
@@ -364,14 +366,14 @@
       "03-fab": 51,
       "04-gates-land-judge": 30,
       "05-bones-timers": 13,
-      "06-hooks-rulehost": 41,
+      "06-hooks-rulehost": 42,
       "07-release-deploy": 4,
       "08-tasks-custody-lanes": 5,
       "09-chat-melds": 9,
       "10-planner-capacity-creds": 35,
       "11-store-settings": 3,
       "12-console": 7,
-      "13-gc-health-housekeeping": 6,
+      "13-gc-health-housekeeping": 7,
       "14-fire-tools-actuators": 6
     },
     "unacked_ids": [
@@ -561,7 +563,9 @@
       "a-resumed-opencode-seats-first-turn-is-typed",
       "capacity-note-stack-hold-names-the-layer-the-work-is-in",
       "a-plain-mention-only-answers-whole-asks-already-shown",
-      "seat-attribution-other-remote-tips-verified-upstreams-only"
+      "seat-attribution-other-remote-tips-verified-upstreams-only",
+      "abandoned-room-no-branch-holds-goes-past-the-window",
+      "hub-cost-file-root-not-a-walk"
     ]
   }
 }

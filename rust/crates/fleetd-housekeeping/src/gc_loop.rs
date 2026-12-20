@@ -408,7 +408,7 @@ impl StepOutcome {
 }
 
 /// This thread's CPU seconds (Python's time.thread_time), from /proc/thread-self/stat.
-fn thread_time() -> f64 {
+pub(crate) fn thread_time() -> f64 {
     let Ok(bytes) = fleetd_infra::fs::read_regular(Path::new("/proc/thread-self/stat")) else { return 0.0 };
     let Ok(text) = String::from_utf8(bytes) else { return 0.0 };
     let tail = text.rsplit_once(')').map(|(_, t)| t).unwrap_or("");
@@ -770,11 +770,14 @@ impl GcHome {
                 }
             }
             "trash-reap" => {
-                // Only a reviewed dry manifest arms a deletion; a pass without one, scheduled or asked, only reports.
+                // A reviewed dry manifest arms a deletion; so does trash.reap_apply on the resident's own pass, which applies
+                // bound to the dry manifest that same pass writes (gc_trash::apply_own_pass). Otherwise a pass only reports.
                 let live = apply && reap.manifest.is_some();
+                let armed = apply && !explicit && reap.manifest.is_none() && settings.bool(crate::gc_trash::REAP_APPLY);
                 // The loop's own pass keeps the fill history its alarm bar is measured from (crate::disk_fill), beside
                 // the pass manifests in the trash reap's record dir.
                 let reap = crate::gc_trash::Opts {
+                    released_only: armed,
                     fill_state: reap.fill_state.clone()
                         .or_else(|| Some(crate::gc_trash::manifest_dir(settings, &self.global).join(crate::disk_fill::STATE_NAME))),
                     ..reap.clone()
@@ -790,11 +793,24 @@ impl GcHome {
                 out.extra.insert("roots".into(), Value::Array(got.roots));
                 out.extra.insert("roots_totals".into(), Value::Object(got.roots_totals));
                 out.extra.insert("approved".into(), got.approved.unwrap_or(Value::Null));
-                if !live && apply {
-                    out.lines.push("trash-reap: report only (no reviewed manifest; trash.reap_apply no longer arms a deletion); `fleet gc --step trash-reap --apply --manifest PATH --manifest-sha256 HEX` deletes that dry pass's entries".into());
+                let mut errors = got.errors;
+                if armed {
+                    // The apply is bounded by the step's CPU budget as well as trash.per_pass: once gcloop.step_cpu_budget_s
+                    // CPU-s have gone into deleting, it stops before its next entry and the rest wait for the next pass.
+                    let budget = settings.number(STEP_CPU_BUDGET_KEY);
+                    let bounded = crate::gc_trash::Opts { cpu_until: (budget > 0.0).then(|| thread_time() + budget), ..reap.clone() };
+                    let applied = crate::gc_trash::apply_own_pass(settings, now, &self.global, &bounded, out.extra["roots"].as_array().map(Vec::as_slice).unwrap_or_default());
+                    out.extra.insert("applied".into(), Value::Array(applied.iter().map(|a| json!({"manifest": a.manifest, "approved": a.approved, "totals": a.totals, "refused": a.refused})).collect()));
+                    for a in applied {
+                        out.acts.extend(a.acts.iter().map(|(x, y)| pair(x, y)));
+                        out.lines.extend(a.lines);
+                        errors += a.errors;
+                    }
+                } else if !live && apply {
+                    out.lines.push(format!("trash-reap: report only ({} is off and no reviewed manifest is named); `fleet gc --step trash-reap --apply --manifest PATH --manifest-sha256 HEX` deletes that dry pass's entries", crate::gc_trash::REAP_APPLY));
                 }
-                if got.errors > 0 {
-                    out.error = Some(format!("{} trash action{} failed", got.errors, plural(got.errors, "", "s")));
+                if errors > 0 {
+                    out.error = Some(format!("{errors} trash action{} failed", plural(errors, "", "s")));
                 }
                 if let (true, Some(said)) = (!reap.roots.is_empty() || reap.manifest.is_some(), got.refused.as_ref()) {
                     out.error = Some(format!("trash-reap refused: {said}"));
@@ -1000,8 +1016,8 @@ impl GcHome {
     }
 
     /// Run one pass; `explicit = false` honors scheduled-pass auto-apply guards (`gcloop.retention_auto_apply`,
-    /// `gcloop.retire_rooms_auto_apply`, `disk.auto_apply`, `gcloop.worktree_auto_apply`; trash-reap moves only on a
-    /// reviewed manifest), while `explicit = true` is a manual verb run.
+    /// `gcloop.retire_rooms_auto_apply`, `disk.auto_apply`, `gcloop.worktree_auto_apply`; trash-reap deletes on a reviewed
+    /// manifest, or on its own pass's dry manifest with `trash.reap_apply`), while `explicit = true` is a manual verb run.
     pub fn run_pass_with(
         &self,
         steps: &[String],
@@ -1780,7 +1796,7 @@ impl GcCli {
             }
         };
         let settings = self.home.settings();
-        let mut reap = crate::gc_trash::Opts { early: has_early, roots, mounts: None, manifest: approved, fill_state: None, audit: false };
+        let mut reap = crate::gc_trash::Opts { early: has_early, roots, mounts: None, manifest: approved, fill_state: None, audit: false, cpu_until: None, released_only: false };
         if !reap.roots.is_empty() {
             match crate::gc_trash::resolve(&settings, &reap) {
                 Ok(names) => reap.roots = names,
@@ -1903,7 +1919,7 @@ pub fn liveness_reader(proc_root: PathBuf, global: PathBuf, chat_dir: PathBuf, c
 
 fn read_liveness(proc_root: &Path, global: &Path, chat_dir: &Path, chat_root: &Path, roster: &RosterFn) -> Result<Live, String> {
     use fleetd_seats::census::{walk, Kind, ProcFs, RealProc, Source, WalkOptions};
-    use fleetd_seats::sessions::{codex_session, prior_session_action, harness_session, SessionConfig};
+    use fleetd_seats::sessions::{codex_session, harness_session, SessionConfig, SessionLookup};
     let proc_fs = RealProc { root: proc_root.to_path_buf() };
     let opts = WalkOptions { state_dir: Some(chat_root.to_path_buf()), ..Default::default() };
     let mut census = walk(&proc_fs, &opts);
@@ -1917,12 +1933,16 @@ fn read_liveness(proc_root: &Path, global: &Path, chat_dir: &Path, chat_root: &P
     }
     let (mut full, mut pairs) = (BTreeSet::new(), BTreeSet::new());
     let sess_cfg = SessionConfig { proc_root: proc_root.to_path_buf(), ..Default::default() };
+    let found_session_id = |lookup: SessionLookup| match lookup {
+        SessionLookup::Found(info) => Some(info.session_id),
+        SessionLookup::Absent | SessionLookup::Empty | SessionLookup::Unreadable(_) => None,
+    };
     for row in &census.rows {
         let sid = row.session.clone().or_else(|| match row.kind {
             Kind::Anthropic => row.home.as_deref()
-                .and_then(|h| prior_session_action(&harness_session(Path::new(h), row.pid as u32, &row.starttime.to_string(), &sess_cfg)).map(str::to_owned))
+                .and_then(|h| found_session_id(harness_session(Path::new(h), row.pid as u32, &row.starttime.to_string(), &sess_cfg)))
                 .or_else(|| resume_sid_from_proc(&proc_fs, row.pid)),
-            Kind::Codex => prior_session_action(&codex_session(row.pid as u32, &sess_cfg)).map(str::to_owned),
+            Kind::Codex => found_session_id(codex_session(row.pid as u32, &sess_cfg)),
             _ => None,
         });
         if let Some(s) = sid.filter(|s| !s.is_empty()) { full.insert(s); }
@@ -2008,7 +2028,7 @@ mod tests {
 
     impl TmpHome {
         fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("current-gcloop-hardening-{tag}-{}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("fleetd-gcloop-hardening-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).unwrap();
             Self(std::fs::canonicalize(&p).unwrap())
@@ -2126,7 +2146,7 @@ mod tests {
 
     #[test]
     fn audit18_gcloop_corrupt_state_and_alarm_not_wiped() {
-        let dir = std::env::temp_dir().join(format!("current-audit18-gcloop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-audit18-gcloop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let global = dir.join("global");
         let chat_dir = dir.join("chat");

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -141,6 +142,10 @@ func RecordJobRoot(jobID, root, project, repo string) error {
 	return recordJobRootAt(idxPath, jobID, root, project, repo)
 }
 
+func jobRecordMatches(existing JobRootRecord, absRoot, project, repo string) bool {
+	return existing.Root == absRoot && existing.Project == project && existing.Repo == repo
+}
+
 func recordJobRootAt(idxPath, jobID, root, project, repo string) error {
 	if jobID == "" || root == "" {
 		return nil
@@ -168,10 +173,23 @@ func recordJobRootAt(idxPath, jobID, root, project, repo string) error {
 
 	entries := readOrderedJobIndex(idxPath)
 	kept := make([]orderedIndexEntry, 0, len(entries)+1)
-	for _, e := range entries {
-		if e.key != jobID {
-			kept = append(kept, e)
+	existingIdx := -1
+	var existingRec JobRootRecord
+	for i, e := range entries {
+		if e.key == jobID {
+			if dec, ok := decodeJobRecord(e.value); ok {
+				existingIdx = i
+				existingRec = dec
+			}
+			continue
 		}
+		kept = append(kept, e)
+	}
+	// Skip full-file rewrite + fsync when jobID is already recorded with the same
+	// canonical (root, project, repo) and sits in the newer half of the LRU window
+	// (no risk of near-term eviction).
+	if existingIdx >= 0 && len(entries) <= jobIndexMax && len(entries)-existingIdx <= jobIndexMax/2 && jobRecordMatches(existingRec, absRoot, project, repo) {
+		return nil
 	}
 	rec := JobRootRecord{Root: absRoot, Project: project, Repo: repo}
 	if project != "" || repo != "" {
@@ -259,6 +277,25 @@ func LookupJobRoot(jobID string) (JobRootRecord, bool) {
 		return JobRootRecord{}, false
 	}
 	return lookupJobRootAt(idxPath, jobID)
+}
+
+func lookupJobRootFreshAt(idxPath, jobID string) (JobRootRecord, bool, bool) {
+	if jobID == "" || strings.ContainsAny(jobID, "\r\n\x00") {
+		return JobRootRecord{}, false, false
+	}
+	entries := readOrderedJobIndex(idxPath)
+	for i, e := range slices.Backward(entries) {
+		if e.key != jobID {
+			continue
+		}
+		rec, ok := decodeJobRecord(e.value)
+		if !ok {
+			return JobRootRecord{}, false, false
+		}
+		fresh := len(entries) <= jobIndexMax && len(entries)-i <= jobIndexMax/2
+		return rec, true, fresh
+	}
+	return JobRootRecord{}, false, false
 }
 
 func lookupJobRootAt(idxPath, jobID string) (JobRootRecord, bool) {

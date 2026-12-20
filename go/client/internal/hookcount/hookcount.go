@@ -1,11 +1,3 @@
-// Package hookcount is the compiled client's own count of hook NO ANSWER
-// exits — the "counted loudly" half of the hook contract (ACT
-// fd09a5ad5cff). Only the client knows nothing answered: fleetd may be
-// down, and the counter must not need it. On each of runHook's three
-// NO ANSWER exits the client appends ONE JSON line to
-// <state_root>/hooks-unanswered.jsonl — no socket, no process, no parse
-// beyond the record's own marshal.
-//
 // The state root derives from the socket path exactly as
 // sock.AuthTokenPath's does: the socket is canonically
 // <state_root>/run/fleetd.sock, so the root is its grandparent directory.
@@ -33,6 +25,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/sock"
@@ -55,19 +48,6 @@ const (
 	settingsFolded = "settings-overrides.json"
 )
 
-// record is one line of hooks-unanswered.jsonl. Detail rides only the
-// ok:false path — the response's own "detail" member when the server
-// sent one (ACT 040d19ce00fb: hook_unavailable's why, hook_deadline's
-// overrun, hook_failed's stderr tail); the transport misses have no
-// detail to carry and the member stays absent.
-//
-// Seat is the caller's FLEET_CHAT_NAME, the name a rendered hook command
-// already routes on (scripts/deploy.py `_front_hook_command`), so a reader
-// can tell one seat's misses from the fleet's: `fleet seat doctor` keys its
-// unanswered-hooks check on it, and until the client wrote it every row
-// read UNKNOWN there, "name no seat" (task/12137, 11-14: a seat's pane full
-// of misses that were the whole fleet's queue). A name the hook command
-// itself would not route on ("", ".", "..", one with a "/") stays absent.
 type record struct {
 	Event  string `json:"event"`
 	TS     int64  `json:"ts"`
@@ -80,6 +60,24 @@ type record struct {
 	// WaitedMs is how long the call had run when it was counted (Begin), so a row says whether the call was let
 	// through at once or after the caller's whole patience. Absent where the process never said when it began.
 	WaitedMs *int64 `json:"waited_ms,omitempty"`
+	// FrontGeneration is the terminal call's peer; dial misses and older peers may have none.
+	FrontGeneration *sock.FrontGeneration `json:"front_generation,omitempty"`
+	AnsweredBy     string `json:"answered_by,omitempty"`
+	HandbackReason string `json:"handback_reason,omitempty"`
+}
+
+// source is the front holding this process's hook call and the native front's hand-back reason (Source).
+var source struct {
+	sync.Mutex
+	by, handback string
+}
+
+// Source names the front holding this process's hook call now and why the native front handed it back, when it did:
+// every row written after carries both. The caller's kill handler writes from another goroutine, hence the lock.
+func Source(answeredBy, handbackReason string) {
+	source.Lock()
+	defer source.Unlock()
+	source.by, source.handback = answeredBy, handbackReason
 }
 
 // tool is the tool this process's hook call gates (Tool); empty, rows carry none.
@@ -115,19 +113,23 @@ func seatName() string {
 // swallowed and a panic is recovered — the hook contract's exit/stdout/
 // stderr bytes belong to the caller, not to this file.
 func Append(sockPath, event, why string) {
-	write(sockPath, event, why, "")
+	AppendDetail(sockPath, event, why, "")
 }
 
 // AppendDetail is Append plus the ok:false response's detail member —
 // recorded verbatim when the server sent one. An empty detail writes
 // the same row Append would.
 func AppendDetail(sockPath, event, why, detail string) {
-	write(sockPath, event, why, detail)
+	AppendFromFront(sockPath, event, why, detail, nil)
 }
 
-func write(sockPath, event, why, detail string) {
+// AppendFromFront records a miss with optional attribution to the connected peer.
+func AppendFromFront(sockPath, event, why, detail string, front *sock.FrontGeneration) {
 	defer func() { _ = recover() }()
-	rec := record{Event: event, TS: time.Now().UnixMilli(), Why: why, Detail: detail, Seat: seatName(), Tool: tool}
+	rec := record{Event: event, TS: time.Now().UnixMilli(), Why: why, Detail: detail, Seat: seatName(), Tool: tool, FrontGeneration: front}
+	source.Lock()
+	rec.AnsweredBy, rec.HandbackReason = source.by, source.handback
+	source.Unlock()
 	if !began.IsZero() {
 		ms := time.Since(began).Milliseconds()
 		rec.WaitedMs = &ms

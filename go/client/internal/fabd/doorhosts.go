@@ -13,10 +13,6 @@ import (
 	"time"
 )
 
-// A door of two or more addresses of one gateway: fabd/transport.py's door_hosts, pick_host and _call_hosts. Every
-// address reaches the same fabd (one port, one key, one pinned host key by HostKeyAlias), so a client that moves
-// between networks dials the first that answers. 11-11: the hub moved between the wired LAN and a NATing mesh, and
-// every door that named one address lost fabd on each move.
 
 // The shipped client.door_probe_s and client.door_remember_s are client-settings.json's, read when a door enrolled
 // before the settings existed carries neither.
@@ -132,13 +128,20 @@ var probeHost = func(host, port string, wait time.Duration) string {
 	return ""
 }
 
+// refusedConnect is a probe's why for a TCP connect nothing listened for (ECONNREFUSED), as net.Dial words it.
+func refusedConnect(why string) bool { return strings.HasSuffix(why, "connect: connection refused") }
+
 type lostHost struct{ host, why string }
 
 // pickHost is transport.py's pick_host for a door of two or more addresses: the one remembered within
 // door_remember_s, else the first in order that accepts a TCP connect within door_probe_s, then remembered. failed
 // holds the addresses this call already lost: they are skipped, and named. With none left it is Unreachable (Unsent)
-// naming every address tried and why.
+// naming every address tried and why, and Closed when every one of them refused the connection: the door between two fabds.
 func pickHost(door *Door, failed []lostHost) (string, error) {
+	return pickHostClosed(door, failed, false)
+}
+
+func pickHostClosed(door *Door, failed []lostHost, failedClosed bool) (string, error) {
 	tried := append([]lostHost(nil), failed...)
 	gone := map[string]bool{}
 	for _, lost := range tried {
@@ -153,6 +156,7 @@ func pickHost(door *Door, failed []lostHost) (string, error) {
 	if wait <= 0 {
 		wait = time.Second // as transport.py: a hand-written 0 never makes a probe that cannot pass
 	}
+	probedClosed := true
 	for _, host := range door.Hosts {
 		if gone[host] {
 			continue
@@ -163,13 +167,15 @@ func pickHost(door *Door, failed []lostHost) (string, error) {
 			return host, nil
 		}
 		tried = append(tried, lostHost{host, why})
+		probedClosed = probedClosed && refusedConnect(why)
 	}
 	named := make([]string, len(tried))
 	for i, lost := range tried {
 		named[i] = lost.host + ": " + lost.why
 	}
+	closed := len(tried) > 0 && probedClosed && (len(failed) == 0 || failedClosed)
 	return "", &Unreachable{Msg: fmt.Sprintf("no address of the gateway answered on port %s: %s", door.Port,
-		strings.Join(named, "; ")), Unsent: true}
+		strings.Join(named, "; ")), Unsent: true, Closed: closed}
 }
 
 // atHost is transport.py's at_host: the door dialed at one of its addresses.
@@ -192,17 +198,19 @@ func unsent(err error) error {
 // callHosts is transport.py's _call_hosts: through the address pickHost gives, and when no answer came before the
 // request went out, through the next in order. Once the request went out, no answer is UNKNOWN and is never sent down
 // a second address. Any no-answer forgets the remembered address, so the next call probes again.
-func callHosts(b *Binding, one func(*Binding) (map[string]any, error)) (map[string]any, error) {
+func callHosts[T any](b *Binding, one func(*Binding) (T, error)) (T, error) {
+	var zero T
 	var failed []lostHost
+	failedClosed := true
 	var drained *Unreachable // a stopping fabd at one address: the caller dials again through its stop
 	for {
-		host, err := pickHost(b.Gateway, failed)
+		host, err := pickHostClosed(b.Gateway, failed, failedClosed)
 		if err != nil {
 			var un *Unreachable
 			if drained != nil && errors.As(err, &un) {
 				un.Draining, un.DrainWait = true, drained.DrainWait
 			}
-			return nil, err
+			return zero, err
 		}
 		at := *b
 		at.Gateway = atHost(b.Gateway, host)
@@ -213,11 +221,12 @@ func callHosts(b *Binding, one func(*Binding) (map[string]any, error)) (map[stri
 		}
 		forgetHost(b.Gateway)
 		if !un.Unsent {
-			return nil, err
+			return zero, err
 		}
 		if un.Draining && (drained == nil || un.DrainWait > drained.DrainWait) {
 			drained = un
 		}
+		failedClosed = failedClosed && un.Closed
 		failed = append(failed, lostHost{host, un.Msg})
 	}
 }

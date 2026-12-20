@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use fleetd_infra::fs::{read_regular, regular_files, replace_unsynced, ReplaceOptions};
+use fleetd_infra::shell;
 use serde_json::{json, Value};
 
 /// Setting: the published book, relative to the fleet global dir.
@@ -17,6 +18,51 @@ pub const BOOK_FILE_KEY: &str = "hub_cost.book_file";
 /// Setting: seconds a published book is fresh.
 pub const BOOK_TTL_KEY: &str = "hub_cost.book_ttl_s";
 pub const BOOK_VERSION: i64 = 1;
+
+/// The trap wrappers' folder under the hook chain's state root (`ChainConfig::state_root`, the root
+/// `hubcost.trap_env` hands rules/hub_cost.ts). Never the front's own state root: nothing is written there.
+pub const TRAP_SCRIPTS: &str = ".state/hub-cost/scripts";
+
+/// The hook chain's state root under a global dir, `<global>/.state/hooks` (`ChainConfig::for_global`).
+pub fn trap_root(global_dir: &Path) -> PathBuf {
+    global_dir.join(".state").join("hooks")
+}
+
+/// The command a hub-cost trap wrapper runs. rules/hub_cost.ts rewrites a seat's Bash call to
+/// `bash '<trap_root>/.state/hub-cost/scripts/<id>.sh' '<cmd>'`, whose script ends `eval "$1"`, and Claude Code hands
+/// the rewritten line to PostToolUse and PostToolUseFailure as `tool_input.command`. Matched by shape and folder only:
+/// `sweep` deletes `<id>.sh` once the call ends, so the script is usually gone when the result is read.
+pub fn trap_operand<'a>(trap_root: &Path, call: &'a shell::Command) -> Option<&'a str> {
+    let [script, operand] = call.args() else { return None };
+    if call.program() != "bash" || script.dynamic || operand.dynamic || !script.text.ends_with(".sh") {
+        return None;
+    }
+    let path = Path::new(&script.text);
+    let name = path.strip_prefix(trap_root.join(TRAP_SCRIPTS)).ok()?;
+    (path.is_absolute() && name.components().count() == 1).then_some(operand.text.as_str())
+}
+
+/// [`trap_operand`] of a whole command line: the command the seat ran, or `None` when the line is not one trap call.
+pub fn trap_payload(trap_root: &Path, command: &str) -> Option<String> {
+    let read = shell::read(command, None, &BTreeMap::new(), 1);
+    let [call] = read.commands.as_slice() else { return None };
+    (read.unread.is_none() && call.origin == "top").then(|| trap_operand(trap_root, call).map(str::to_owned))?
+}
+
+/// Recorders attribute the exit and stderr to this operand, unlike a hint. Require the exact
+/// hub_cost.ts prefix for this tool use and hosted.rs quoting: no outer redirects or other shell syntax.
+pub(crate) fn recorded_operand(global_dir: &Path, id: &str, command: &str) -> Option<String> {
+    use crate::hosted::shell_quote;
+    let args = command.strip_prefix("bash ")?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let root = trap_root(global_dir);
+    let script = root.join(TRAP_SCRIPTS).join(format!("{id}.sh"));
+    let tail = args.strip_prefix(&shell_quote(script.to_str()?))?.strip_prefix(' ')?;
+    let inner = trap_payload(&root, command)?;
+    (tail == shell_quote(&inner)).then_some(inner)
+}
 
 fn setting<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a Value> {
     settings.get(key).or_else(|| crate::facts::catalog_default(key))

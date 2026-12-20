@@ -5,7 +5,7 @@ use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const PASS_WALLS: usize = 8;
 pub const FOLLOW_ENABLED_KEY: &str = "release.follow_enabled";
@@ -48,6 +48,65 @@ pub struct KeeperRunning { pub sha: String, pub at: i64 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeeperRecord { #[serde(default, deserialize_with = "deserialize_whole_green")] pub whole_green: Vec<KeeperVerdict>, #[serde(default)] pub judged: Option<KeeperVerdict>, #[serde(default)] pub running: Option<KeeperRunning> }
+
+fn lenient_epoch(v: &Value) -> i64 {
+    v.as_f64().filter(|n| n.is_finite()).map(|n| n.floor() as i64).unwrap_or(0)
+}
+
+fn lenient_verdict(j: &Value) -> KeeperVerdict {
+    KeeperVerdict {
+        sha: j.get("sha").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+        at: j.get("at").map(lenient_epoch).unwrap_or(0),
+        published_at: j.get("published_at").map(lenient_epoch).unwrap_or(0),
+        whole: j.get("whole").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+pub fn home_repo(estate_root: &Path, live: &str, door_settings: &crate::door::DoorSettings) -> Option<PathBuf> {
+    if live.is_empty() || live == "." || live == ".." || live.contains(['/', '\\', '\0']) { return None; }
+    let manifest = crate::door::Channel::Prod.releases_root(estate_root, door_settings)
+        .join(live).join(&door_settings.manifest_filename);
+    let bytes = read_regular(&manifest).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let repo = doc.get("home_repo").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    Some(PathBuf::from(repo))
+}
+
+pub fn repo_state_dir(fab: &Path, root: &Path) -> PathBuf {
+    let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ident = fleetd_infra::routeread::project_identity(root);
+    let keyed = fab.join(format!("{base}-{}", &fleetd_infra::crypto::sha256_hex(ident.as_bytes())[..8]));
+    let legacy = fab.join(&base);
+    if keyed.is_dir() || !legacy.is_dir() { return keyed; }
+    match read_regular(&legacy.join(".repo-id")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy,
+        Ok(b) if String::from_utf8_lossy(&b).trim() == ident => legacy,
+        _ => keyed,
+    }
+}
+
+pub fn keeper_record_for(fab_home: Option<&Path>, home: Option<&Path>) -> Option<KeeperRecord> {
+    let fab = fab_home.map(Path::to_path_buf).or_else(fleetd_infra::fabhome::fab_home)?;
+    read_keeper_record(&repo_state_dir(&fab, home?).join(".state/trunk-keeper.json"))
+}
+
+/// The trunk keeper's own record as [`KeeperRecord`], read leniently: the keeper writes its timestamps as floats and carries keys this port does not model, so serde's `i64` fields would not parse the real `trunk-keeper.json`.
+pub fn read_keeper_record(path: &Path) -> Option<KeeperRecord> {
+    let bytes = read_regular(path).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let judged = doc.get("judged").filter(|j| j.is_object()).map(lenient_verdict);
+    let running = doc.get("running").filter(|r| r.is_object()).map(|r| KeeperRunning {
+        sha: r.get("sha").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        at: r.get("at").map(lenient_epoch).unwrap_or(0),
+    });
+    // `whole_green` rows arrive wrapped in `{"release_verdict": {...}}` or bare (`deserialize_whole_green`); both feed
+    // the keeper-at-work pass walls, so reading them here leniently is the same rule serde's `i64` fields could not do.
+    let whole_green = doc.get("whole_green").and_then(Value::as_array).map(|rows| rows.iter().filter_map(|row| {
+        let j = row.get("release_verdict").filter(|v| v.is_object()).unwrap_or(row);
+        j.is_object().then(|| lenient_verdict(j))
+    }).collect()).unwrap_or_default();
+    Some(KeeperRecord { whole_green, judged, running })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
@@ -181,7 +240,7 @@ pub fn stale_cause(input: &LagInput) -> Option<String> {
     let sha = judged.sha.as_deref().filter(|s| is_full_sha(s) && *s != input.live)?;
     (judged.published_at > decided).then(|| format!(
         "the keeper published main {} at {}, after this run decided at {} from what it had read; the next run decides from that verdict",
-        &sha[..12], judged.published_at, decided))
+        &sha[..12], fleetd_infra::time::epoch_ts(judged.published_at), fleetd_infra::time::epoch_ts(decided)))
 }
 
 pub fn evaluate_lag(input: &LagInput, settings: &LagSettings) -> LagRecord { evaluate_lag_with_pause(input, settings, true, None) }
@@ -337,6 +396,52 @@ mod panic_audit_tests {
 mod hardening_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn read_keeper_record_reads_the_keepers_float_timestamps_and_reads_none_on_nothing_to_read() {
+        let dir = std::env::temp_dir().join(format!("g5-353545-read-keeper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("trunk-keeper.json");
+
+        assert!(read_keeper_record(&path).is_none(), "no record reads None");
+        std::fs::write(&path, b"{not json").expect("write");
+        assert!(read_keeper_record(&path).is_none(), "a malformed record reads None");
+        std::fs::write(&path, br#"{"judged": null}"#).expect("write");
+        assert!(read_keeper_record(&path).and_then(|r| r.judged).is_none(), "a record with no judged verdict carries no evidence");
+
+        std::fs::write(&path, serde_json::to_vec(&json!({
+            "v": 2, "running": {"sha": "aafc1b5375260000000000000000000000000000", "at": 1796900000.5},
+            "judged": {"sha": "aafc1b5375260000000000000000000000000000", "at": 1796899700.25, "published_at": 1796900300.75, "whole": true, "stray": "x"},
+        })).unwrap()).expect("write");
+        let rec = read_keeper_record(&path).expect("the keeper's real shape reads");
+        let judged = rec.judged.as_ref().expect("judged");
+        assert_eq!(judged.sha.as_deref(), Some("aafc1b5375260000000000000000000000000000"));
+        assert_eq!((judged.at, judged.published_at), (1796899700, 1796900300), "float timestamps floor to whole seconds");
+        assert!(judged.whole);
+        let running = rec.running.as_ref().expect("running");
+        assert_eq!(running.at, 1796900000);
+
+        std::fs::write(&path, serde_json::to_vec(&json!({
+            "whole_green": [
+                {"release_verdict": {"sha": "1".repeat(40), "at": 1000.5, "published_at": 3000.25, "whole": true}},
+                {"sha": "2".repeat(40), "at": 2000, "published_at": 4500, "whole": true},
+                "not a row",
+            ],
+        })).unwrap()).expect("write");
+        let rec = read_keeper_record(&path).expect("a record of whole_green rows reads");
+        assert_eq!(rec.whole_green.len(), 2, "a row that is not an object is dropped");
+        assert_eq!(rec.whole_green[0].published_at, 3000, "a wrapped row's floats read whole");
+        assert_eq!(rec.whole_green[1].sha.as_deref(), Some("2".repeat(40).as_str()), "a bare row reads");
+
+        // A sha this port cannot use is absent, not empty: `stale_cause` requires a full sha, so a blank one never
+        // quiets a page.
+        std::fs::write(&path, br#"{"judged": {"sha": "", "published_at": 1796900300}}"#).expect("write");
+        let rec = read_keeper_record(&path).expect("a record with a blank sha still reads");
+        assert!(rec.judged.as_ref().expect("judged").sha.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn keeper_pass_bound_large_span_does_not_overflow() {

@@ -45,7 +45,7 @@ func TestCoresRangeAndMinCoreSpeed(t *testing.T) {
 // fakeFabd answers one op a connection, as fabd does: the hello, then serve's reply frame and any raw bytes after it.
 func fakeFabd(t *testing.T, serve func(req map[string]any) (map[string]any, []byte)) *Binding {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "current-fakefabd-")
+	dir, err := os.MkdirTemp("/tmp", "fab-fakefabd-")
 	if err != nil {
 		t.Fatal(err)
 	}

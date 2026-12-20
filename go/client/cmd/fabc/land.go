@@ -1,8 +1,5 @@
 package main
 
-// `fab land` and `fab agreement publish`: a port of cmd_land and cmd_agreement.
-// `fab land log` reads the ledger: rows, and a count per outcome that the row
-// limit doesn't cut.
 
 import (
 	"encoding/json"
@@ -211,6 +208,10 @@ func cmdLand(argv []string) int {
 		}
 		return 0
 	}
+	// The client's disk cushion (diskcushion.go), before any byte is shipped; a --dry-run creates no job.
+	if code := diskCushion(values["--client-root"]); code != 0 {
+		return code
+	}
 	key := values["--key"]
 	minted := key == ""
 	if minted {
@@ -307,7 +308,6 @@ func cmdLand(argv []string) int {
 			fmt.Printf("qualification %s (tests not observed)\n", kind)
 		}
 		fmt.Printf("LANDED %s on %s\n", fabd.Str(job["tip"]), fabd.Str(land["target_ref"]))
-		// A red the land answered (land/red.py): already red on main, or passed alone. Said, never hidden in the LANDED line.
 		if answer, _ := land["red"].(map[string]any); fabd.Str(answer["said"]) != "" {
 			fmt.Printf("red answered: %s\n", fabd.Str(answer["said"]))
 			postFlakes(job, answer)
@@ -469,8 +469,6 @@ var flakePoster = func(room, text string) ([]byte, error) {
 	return exec.Command("fleet", "chat", "post", "--room", room, "--", text).CombinedOutput()
 }
 
-// postFlakes posts a flaky test's FIRST sighting (fabd's land_flakes, land/red.py) to the project's land.red.flake_room, so
-// it gets cured. Once: a test fabd has seen flake before is not in first_flakes. A post that fails is said, never fatal.
 func postFlakes(job map[string]any, answer map[string]any) {
 	room := fabd.Str(answer["flake_room"])
 	first, _ := answer["first_flakes"].([]any)
@@ -481,8 +479,8 @@ func postFlakes(job map[string]any, answer map[string]any) {
 		errf("land: land.red.flake_room %q is no room name; the flake was not posted", room)
 		return
 	}
-	// At-least-once (integrator ruling 11-06): a lost or replayed answer may post again, so each flake carries a delivery
-	// id, the land job and the test, by which a reader or a later dedupe folds the duplicates. No exactly-once at the chat door.
+	// At-least-once: a lost or replayed answer may post again, so each flake carries a delivery id, the land job and
+	// the test, by which a reader or a later dedupe folds the duplicates. No exactly-once at the chat door.
 	names, ids := []string{}, []string{}
 	for _, test := range first {
 		names = append(names, fabd.Str(test))

@@ -45,6 +45,10 @@ pub enum LandedStamp {
 
 /// Duty 8's task rows, as the land meter files and observes its band rows and after-land attaches `landed`.
 pub trait TaskDoor: Send + Sync {
+    /// Project review evidence for the driver's tips. An unavailable book is not zero reads.
+    fn land_reviews(&self, _tips: &std::collections::HashSet<&str>) -> Result<Vec<serde_json::Value>, String> {
+        Err("this task door serves no review rows".into())
+    }
     /// The row's state as duty 8 records it (`open`, `active`, `done`, ...); None when it cannot be read.
     fn state(&self, id: &str) -> Option<String>;
     fn report(&self, filing: &Filing) -> Result<String, String>;
@@ -57,6 +61,12 @@ pub trait TaskDoor: Send + Sync {
     /// recipient naming the reason). Returns the rows it moved and the pass's lines, or why the pass did not read.
     fn sweep_dead_seats(&self) -> Result<(usize, Vec<String>), String> {
         Err("this task door serves no dead-seat sweep".into())
+    }
+    /// Whether a seat's rest record was written after `since` (epoch seconds; `fleetd_tasks::handoff::rests_changed_since`):
+    /// the meter's clock pass then sweeps at once instead of waiting out its cadence, so a rest a person orders hands the
+    /// seat's rows to its lead on the next pass. A door that cannot tell answers false.
+    fn rests_changed_since(&self, _since: f64) -> bool {
+        false
     }
 }
 

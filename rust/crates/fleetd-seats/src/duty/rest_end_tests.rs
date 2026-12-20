@@ -55,7 +55,7 @@ impl Estate {
     /// `SEAT` with its pane showing `screen`, and a chat door that records each row (or refuses it: `post_fails`).
     fn new(screen: Option<&str>) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("current-rest-end-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("fleetd-rest-end-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state = global.join("front");

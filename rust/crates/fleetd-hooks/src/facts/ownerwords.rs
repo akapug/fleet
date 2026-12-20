@@ -1,5 +1,5 @@
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -483,58 +483,125 @@ impl Index {
         true
     }
 
-    fn refresh_miss(&mut self, transcript: Option<&str>, cap: u64, reader: &Ledgers<'_>) {
+    fn refresh_miss(
+        &mut self,
+        transcript: Option<&str>,
+        cap: u64,
+        settings: &BTreeMap<String, Value>,
+        reader: &Ledgers<'_>,
+    ) {
         self.refresh();
         let Some(path) = transcript.filter(|t| !t.is_empty()).map(PathBuf::from) else { return };
         let unreadable = |e: &std::io::Error| Some(format!("active transcript unreadable ({})", os_error_name(e)));
-        let mut file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                self.why = unreadable(&e);
-                return;
-            }
-        };
-        let meta = match file.metadata() {
-            Ok(m) => m,
-            Err(e) => {
-                self.why = unreadable(&e);
-                return;
-            }
-        };
-        if !meta.is_file() {
-            self.why = Some("active transcript unreadable (OSError)".to_string());
-            return;
+
+        struct WarmTailHit {
+            tail: crate::transcript_tail::TailRead,
+            ino: (u64, u64),
+            offset: u64,
+            corrupt: bool,
+            slice_off: usize,
         }
-        let (ino, size) = ((meta.dev(), meta.ino()), meta.len());
-        let (held, mut offset, mut corrupt) = self.active.get(&path).copied().unwrap_or(((0, 0), 0, false));
-        if held != ino || offset > size {
-            (offset, corrupt) = (0, false);
+
+        // Fast path: regular non-symlink transcript when `transcript_tail` is enabled. Reuses the
+        // process-wide bounded tail cache (0 B settled / small overlap probe / incremental delta)
+        // instead of re-reading up to `quote_check.miss_scan_mb` (8 MiB) cold on every miss.
+        let mut tail_hit: Option<WarmTailHit> = None;
+        if crate::transcript_tail::hold_bytes(settings) > 0 {
+            if let Ok(smeta) = std::fs::symlink_metadata(&path) {
+                if smeta.file_type().is_file() {
+                    let sino = (smeta.dev(), smeta.ino());
+                    let ssize = smeta.len();
+                    let (held, mut off, _) = self.active.get(&path).copied().unwrap_or(((0, 0), 0, false));
+                    if held != sino || off > ssize {
+                        off = 0;
+                    }
+                    let want = if ssize - off > cap { cap + 1 } else { ssize - off };
+                    if let Ok(tail) = crate::transcript_tail::read_tail(&path, want, settings) {
+                        let tino = (tail.dev, tail.ino);
+                        let tsize = tail.size;
+                        let (theld, mut toff, mut tcorrupt) = self.active.get(&path).copied().unwrap_or(((0, 0), 0, false));
+                        if theld != tino || toff > tsize {
+                            (toff, tcorrupt) = (0, false);
+                        }
+                        let capped = tsize - toff > cap;
+                        let rstart = if capped { tsize - cap - 1 } else { toff };
+                        if tail.file_start <= rstart {
+                            let base_off = (rstart - tail.file_start) as usize;
+                            let raw_slice = &tail.as_slice()[base_off..];
+                            let slice_off = if capped {
+                                let cut = raw_slice.iter().position(|b| *b == b'\n').map_or(raw_slice.len(), |p| p + 1);
+                                toff = rstart + cut as u64;
+                                base_off + cut
+                            } else {
+                                base_off
+                            };
+                            tail_hit = Some(WarmTailHit {
+                                tail,
+                                ino: tino,
+                                offset: toff,
+                                corrupt: tcorrupt,
+                                slice_off,
+                            });
+                        }
+                    }
+                }
+            }
         }
-        let read_start = if size - offset > cap { size - cap - 1 } else { offset };
-        let read = if size - offset > cap {
-            // Start one byte early so a cut that lands on a line boundary keeps that line whole.
-            let start = size - cap - 1;
-            read_at(&mut file, start, cap + 1).map(|data| {
-                let cut = data.iter().position(|b| *b == b'\n').map_or(data.len(), |p| p + 1);
-                offset = start + cut as u64;
-                data[cut..].to_vec()
-            })
+
+        let fallback_buf: Vec<u8>;
+        let (ino, offset, mut corrupt, data): ((u64, u64), u64, bool, &[u8]) = if let Some(ref hit) = tail_hit {
+            (hit.ino, hit.offset, hit.corrupt, &hit.tail.as_slice()[hit.slice_off..])
         } else {
-            read_at(&mut file, offset, size - offset)
-        };
-        let data = match read {
-            Ok(d) => d,
-            Err(e) => {
-                self.why = unreadable(&e);
+            let mut file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.why = unreadable(&e);
+                    return;
+                }
+            };
+            let meta = match file.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    self.why = unreadable(&e);
+                    return;
+                }
+            };
+            if !meta.is_file() {
+                self.why = Some("active transcript unreadable (OSError)".to_string());
                 return;
             }
+            let (ino, size) = ((meta.dev(), meta.ino()), meta.len());
+            let (held, mut offset, mut corrupt) = self.active.get(&path).copied().unwrap_or(((0, 0), 0, false));
+            if held != ino || offset > size {
+                (offset, corrupt) = (0, false);
+            }
+            let read_start = if size - offset > cap { size - cap - 1 } else { offset };
+            let read = if size - offset > cap {
+                // Start one byte early so a cut that lands on a line boundary keeps that line whole.
+                let start = size - cap - 1;
+                read_at(&mut file, start, cap + 1).map(|data| {
+                    let cut = data.iter().position(|b| *b == b'\n').map_or(data.len(), |p| p + 1);
+                    offset = start + cut as u64;
+                    data[cut..].to_vec()
+                })
+            } else {
+                read_at(&mut file, offset, size - offset)
+            };
+            fallback_buf = match read {
+                Ok(d) => d,
+                Err(e) => {
+                    self.why = unreadable(&e);
+                    return;
+                }
+            };
+            if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && !fallback_buf.is_empty() {
+                fleetd_infra::fs::fadvise_dontneed_range(&file, read_start, size.saturating_sub(read_start));
+            }
+            drop(file);
+            (ino, offset, corrupt, &fallback_buf)
         };
-        if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && !data.is_empty() {
-            fleetd_infra::fs::fadvise_dontneed_range(&file, read_start, size.saturating_sub(read_start));
-        }
-        drop(file);
         let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-        for (_, raw) in lines(&data, end) {
+        for (_, raw) in lines(data, end) {
             if !raw.windows(HUMAN.len()).any(|w| w == HUMAN) && !raw.windows(QUEUED.len()).any(|w| w == QUEUED) {
                 continue;
             }
@@ -627,7 +694,15 @@ fn with_index<R>(path: PathBuf, f: impl FnOnce(&mut Index) -> R) -> R {
 }
 
 fn setting<'a>(ctx: &'a LiveFactContext, key: &str) -> Option<&'a Value> {
-    ctx.settings.get(key).or_else(|| catalog_default(key))
+    s_get(&ctx.settings, key)
+}
+
+fn s_get<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a Value> {
+    settings.get(key).or_else(|| catalog_default(key))
+}
+
+fn s_int(settings: &BTreeMap<String, Value>, key: &str, default: i64) -> i64 {
+    s_get(settings, key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(default)
 }
 
 fn setting_int(ctx: &LiveFactContext, key: &str, default: i64) -> i64 {
@@ -657,7 +732,7 @@ fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
         idx.refresh();
         let mut hit = if idx.rows.is_empty() { None } else { idx.find(span) };
         if hit.is_none() || idx.why.is_some() {
-            idx.refresh_miss(transcript, miss_cap(ctx), &reader);
+            idx.refresh_miss(transcript, miss_cap(ctx), &ctx.settings, &reader);
             hit = idx.find(span);
         }
         match (&idx.why, hit) {
@@ -690,7 +765,7 @@ fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let reader = Ledgers::new(&ctx.global_dir, &ctx.settings);
     let ignore = ignore_words(ctx);
     Ok(with_index(record_path(ctx), |idx| {
-        idx.refresh_miss(transcript, miss_cap(ctx), &reader);
+        idx.refresh_miss(transcript, miss_cap(ctx), &ctx.settings, &reader);
         if let Some(why) = &idx.why {
             return json!({"clause": null, "why": why});
         }
@@ -1019,17 +1094,17 @@ fn take_chars(s: &str, n: usize) -> String {
 }
 
 fn open_directives(
-    ctx: &LiveFactContext,
+    settings: &BTreeMap<String, Value>,
+    rec_path: PathBuf,
+    now: f64,
     seat: Option<&str>,
     session: Option<&str>,
 ) -> (Vec<OpenDirective>, bool) {
-    let now = ctx.now_epoch;
-    let horizon = setting_int(ctx, K_DIR_AGE, 24).max(1) as f64 * 3600.0;
-    let min_chars = setting_int(ctx, K_DIR_MIN, 60).max(0) as usize;
-    let max_shown = setting_int(ctx, K_DIR_SHOWN, 3).max(0) as usize;
-    let ask_pat = setting(ctx, K_DIR_ASK).and_then(Value::as_str).unwrap_or("");
+    let horizon = s_int(settings, K_DIR_AGE, 24).max(1) as f64 * 3600.0;
+    let min_chars = s_int(settings, K_DIR_MIN, 60).max(0) as usize;
+    let max_shown = s_int(settings, K_DIR_SHOWN, 3).max(0) as usize;
+    let ask_pat = s_get(settings, K_DIR_ASK).and_then(Value::as_str).unwrap_or("");
     let ask_re = py_regex(ask_pat).ok();
-    let rec_path = record_path(ctx);
     let sidecar = acts_path(&rec_path);
 
     with_index(rec_path, |idx| {
@@ -1042,9 +1117,9 @@ fn open_directives(
             };
             let mut found = Vec::new();
             let mut by_id: HashMap<&str, &Row> = HashMap::new();
-            // One owner prompt the record holds twice (fleetd_infra::ownerwords::twin_key) is one directive: a close of
-            // either row closes it, and it is shown once.
-            let twin = |row: &Row| fleetd_infra::ownerwords::twin_key(row.session.as_deref(), &row.at, &row.flat);
+            // One owner prompt the record holds twice (fleetd_infra::ownerwords::twin_key: its stamp and words, in one
+            // session or replayed into a resumed one) is one directive: a close of either row closes it, and it is shown once.
+            let twin = |row: &Row| fleetd_infra::ownerwords::twin_key(&row.at, &row.flat);
             let closed_twins: HashSet<String> = idx
                 .rows
                 .iter()
@@ -1136,14 +1211,48 @@ pub(crate) fn directives_prompt_lines(ctx: &LiveFactContext, seat: Option<&str>)
     if !setting_bool(ctx, K_DIR_ENABLED, true) || ctx.sidechain_agent().is_some() {
         return json!({ "text": "", "ids": [] });
     }
-    let session = ctx.session_id();
-    let (shown, bind_needed) = open_directives(ctx, seat, session);
+    directives_text(&ctx.settings, record_path(ctx), ctx.now_epoch, seat, ctx.session_id())
+}
+
+/// The seat's open directives, newest first, at most `max`, each whole (slug, id, epoch, words): the aftlog's open asks
+/// (crate::aftlog), read from the same record and sidecar as the prompt's owner-directives lines.
+pub(crate) fn open_directives_verbatim(
+    global_dir: &std::path::Path,
+    settings: &BTreeMap<String, Value>,
+    now: f64,
+    seat: Option<&str>,
+    session: Option<&str>,
+    max: usize,
+) -> Vec<(String, String, f64, String)> {
+    if !s_get(settings, K_DIR_ENABLED).and_then(Value::as_bool).unwrap_or(true) {
+        return Vec::new();
+    }
+    let mut settings = settings.clone();
+    settings.insert(K_DIR_SHOWN.into(), Value::from(max as u64));
+    let rec = fleetd_infra::ownerwords::record_path(global_dir, settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), None);
+    open_directives(&settings, rec, now, seat, session).0.into_iter().map(|d| (d.slug, d.id, d.at, d.words)).collect()
+}
+
+fn directives_text(
+    settings: &BTreeMap<String, Value>,
+    rec_path: PathBuf,
+    now: f64,
+    seat: Option<&str>,
+    session: Option<&str>,
+) -> Value {
+    let (shown, bind_needed) = open_directives(settings, rec_path, now, seat, session);
     if shown.is_empty() {
         return json!({ "text": "", "ids": [], "bind": bind_needed });
     }
-    let cap = setting_int(ctx, K_DIR_CHARS, 1000).max(0) as usize;
-    let quote_chars = setting_int(ctx, K_DIR_QUOTE, 200).max(40) as usize;
-    let broad = setting_words(ctx, K_DIR_BROAD);
+    let cap = s_int(settings, K_DIR_CHARS, 1000).max(0) as usize;
+    let quote_chars = s_int(settings, K_DIR_QUOTE, 200).max(40) as usize;
+    let broad: Vec<String> = s_get(settings, K_DIR_BROAD)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
     let head = format!(
         "{DIR_TAG} Open directives, his words, newest first; your passive headline names each [slug] with its state. Close with evidence: fleet store get hook:owner-directives."
     );
@@ -1153,7 +1262,7 @@ pub(crate) fn directives_prompt_lines(ctx: &LiveFactContext, seat: Option<&str>)
     for d in &shown {
         let hit = find_phrase(&d.words, &broad, false);
         let ex = directive_quote(&d.words, quote_chars, hit);
-        let age = crate::settle::ownerask::oa_age(ctx.now_epoch - d.at);
+        let age = crate::settle::ownerask::oa_age(now - d.at);
         let line = match &d.relayed_by {
             Some(by) => format!(
                 "- [{}] {} [RELAYED by {} from {}], {} ago: \"{}\" closed by: nothing yet",
@@ -1284,7 +1393,7 @@ pub(crate) fn directives_scope_note(ctx: &LiveFactContext, seat: Option<&str>) -
     let Some(narrow_at) = find_phrase(&folded, &narrow_words, true) else { return Value::Null };
     let broad_words = setting_words(ctx, K_DIR_BROAD);
     let session = ctx.session_id();
-    let (shown, _) = open_directives(ctx, seat, session);
+    let (shown, _) = open_directives(&ctx.settings, record_path(ctx), ctx.now_epoch, seat, session);
     let low_text = raw_text.to_lowercase();
     for d in &shown {
         let short_id = take_chars(&d.id, 8).to_lowercase();
@@ -1335,12 +1444,12 @@ mod hardening_tests {
 #[cfg(test)]
 mod cite_tests {
     #[test]
-    fn a_citation_names_the_row_and_no_prior_script() {
+    fn a_citation_names_the_row_and_no_legacy_script() {
         let line = super::cite("c7cafe67-c90f-498f-b5ca-e78910fe221a");
         assert!(line.starts_with("reopen: row c7cafe67 of the owner's record"), "{line}");
         assert!(line.contains("fleet chat ack c7cafe67 done --sha S|--task T|--reply TEXT"), "{line}");
         for gone in ["ownerwords.py", "python3", "--state-root", "fleetd/hooks/"] {
-            assert!(!line.contains(gone), "the citation names a prior script reader ({gone:?}): {line}");
+            assert!(!line.contains(gone), "the citation names a legacy script reader ({gone:?}): {line}");
         }
     }
 }

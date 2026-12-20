@@ -76,10 +76,31 @@ pub struct CensusRow {
     pub why: String,
 }
 
+/// What starts the readiness clock. Never export a live setting value to the pager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadySince {
+    Landing,
+    Receipt(String),
+    Unknown(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffSwitch {
+    pub product: String,
+    pub key: String,
+    pub flip_row: String,
+    pub word: Option<String>,
+    pub since: ReadySince,
+}
+
 /// One default-off census reading across the inspected catalogs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CensusReading {
     pub switches: u64,
+    /// Independent of calendar overdue: the goal clock starts on landing or a passing receipt.
+    pub readiness: Vec<OffSwitch>,
+    /// Only an observed on value can discharge a page; absence from readiness is not evidence.
+    pub live: Vec<(String, String, Option<String>)>,
     pub overdue: Vec<CensusRow>,
     pub source: String,
 }
@@ -260,6 +281,8 @@ pub fn evaluate_catalogs(
     let today = utc_today(now_s)?;
     let mut switches = 0u64;
     let mut overdue = Vec::new();
+    let mut readiness = Vec::new();
+    let mut enabled = Vec::new();
     for &(product, cat) in catalogs {
         for (key, entry) in &cat.keys {
             if !is_falsy(entry) {
@@ -270,6 +293,10 @@ pub fn evaluate_catalogs(
             }
             switches += 1;
             if record_error(key, entry).is_some() {
+                readiness.push(OffSwitch {
+                    product: product.into(), key: key.clone(), word: None, flip_row: String::new(),
+                    since: ReadySince::Unknown("missing or invalid switch record"),
+                });
                 overdue.push(CensusRow {
                     product: product.to_owned(),
                     key: key.clone(),
@@ -282,14 +309,43 @@ pub fn evaluate_catalogs(
             let flip_row = entry.get("flip_row").and_then(Value::as_str).unwrap_or("");
             let swept = grandfathered_until(key) == Some(until) && SWEEP_BY < until;
             let due = if swept { SWEEP_BY } else { until };
-            if due >= today.as_str() {
+            let default = entry.get("default").unwrap_or(&Value::Null);
+            let current = live(product, key);
+            let off = current.as_ref().map(|v| still_off(v, default));
+            let mut record = |word: Option<String>, since| readiness.push(OffSwitch {
+                product: product.to_owned(), key: key.clone(), flip_row: flip_row.to_owned(), word, since,
+            });
+            if let Some(Value::Object(by_word)) = entry.get("on_when_by_word") {
+                match &current {
+                    Some(Value::Array(words)) if words.iter().all(|w| w.as_str().is_some()) => {
+                        for (word, spec) in by_word {
+                            if words.iter().any(|w| w.as_str() == Some(word.as_str())) {
+                                enabled.push((product.to_owned(), key.clone(), Some(word.clone())));
+                            } else if let Some(spec) = spec.as_str() {
+                                record(Some(word.clone()), ReadySince::Receipt(spec.to_owned()));
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        record(None, ReadySince::Unknown("live words unreadable"));
+                        continue;
+                    }
+                    None => {} // reported once below
+                }
+            }
+            if off == Some(false) {
+                enabled.push((product.to_owned(), key.clone(), None));
                 continue;
             }
-            let default = entry.get("default").unwrap_or(&Value::Null);
-            if let Some(current) = live(product, key) {
-                if !still_off(&current, default) {
-                    continue;
-                }
+            if off.is_none() {
+                record(None, ReadySince::Unknown("live value unreadable"));
+            } else if let Some(spec) = entry.get("on_when").and_then(Value::as_str) {
+                record(None, ReadySince::Receipt(spec.to_owned()));
+            } else if !matches!(off_class, "owner" | "site" | "superseded") {
+                record(None, ReadySince::Landing);
+            }
+            if due >= today.as_str() {
+                continue;
             }
             let tail = if swept {
                 format!(", grandfathered until {until}")
@@ -305,6 +361,8 @@ pub fn evaluate_catalogs(
     }
     Ok(CensusReading {
         switches,
+        readiness,
+        live: enabled,
         overdue,
         source: source.to_owned(),
     })
@@ -372,13 +430,22 @@ mod tests {
             }"#,
         );
         let now_s = 1_797_163_200.0;
+        let checked = std::cell::Cell::new(0);
         let live = |_prod: &str, key: &str| match key {
+            "c.future" => {
+                checked.set(checked.get() + 1);
+                Some(Value::Bool(false))
+            }
             "e.past_flipped_on" => Some(Value::Bool(true)),
             "d.past_still_off" => Some(Value::Bool(false)),
             _ => None,
         };
         let reading = evaluate_catalogs(&[("fleet", &cat)], &live, now_s, "test").unwrap();
+        assert_eq!(checked.get(), 1, "a future until must not hide the live state from the readiness meter");
         assert_eq!(reading.switches, 6, "not_a_switch is excluded from switch count");
+        assert!(reading.readiness.iter().any(|r| r.key == "c.future" && r.since == ReadySince::Landing));
+        assert!(!reading.readiness.iter().any(|r| r.key == "e.past_flipped_on"));
+        assert!(reading.readiness.iter().any(|r| r.key == "trash.reap_apply" && matches!(r.since, ReadySince::Unknown(_))));
         let keys: Vec<(&str, &str)> = reading
             .overdue
             .iter()
@@ -399,10 +466,80 @@ mod tests {
     }
 
     #[test]
+    fn readiness_uses_missing_words_and_never_ages_site_owner_or_superseded_switches() {
+        let raw = r#"{"keys":{"events":{"type":"words","default":[],"off_because":"pilot",
+            "off_class":"deliberate","flip_row":"task/100","until":"2026-12-20","on_test":"pilot.rs",
+            "on_when":"receipt:all.json","on_when_by_word":{"read":"receipt:r.json","write":"receipt:w.json"}}}}"#;
+        let catalog = catalog_from(raw);
+        let partial = |_: &str, _: &str| Some(Value::Array(vec![Value::Str("read".into())]));
+        let reading = evaluate_catalogs(&[("fleet", &catalog)], &partial, 1_797_163_200.0, "test").unwrap();
+        assert_eq!(reading.readiness, [OffSwitch {
+            product: "fleet".into(), key: "events".into(), flip_row: "task/100".into(),
+            word: Some("write".into()), since: ReadySince::Receipt("receipt:w.json".into()),
+        }]);
+        for class in ["site", "owner", "superseded"] {
+            let entry = fleetd_infra::json::encode_compact_sorted(&serde_json::json!({
+                "keys": {"off": {"type": "bool", "default": false, "off_because": "held",
+                    "off_class": class, "flip_row": "task/100", "until": "2026-12-20", "on_test": "pilot.rs"}}
+            })).unwrap();
+            let catalog = catalog_from(&entry);
+            let reading = evaluate_catalogs(&[("fab", &catalog)], &|_, _| Some(Value::Bool(false)), 1_797_163_200.0, "test").unwrap();
+            assert_eq!(reading.switches, 1);
+            assert!(reading.readiness.is_empty(), "{class}");
+        }
+    }
+
+    #[test]
     fn invalid_clock_fails_closed() {
         let cat = catalog_from(r#"{"keys": {}}"#);
         assert!(evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, f64::NAN, "test").is_err());
         assert!(evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, -1.0, "test").is_err());
+    }
+
+    #[test]
+    fn edit_clippy_is_overdue_only_without_the_site_opt_in() {
+        let global = std::env::temp_dir().join(format!("off-census-clippy-{}", std::process::id()));
+        let site = global.join("cultures/example");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"fleet.culture":"example"}"#).unwrap();
+        let duty = SettingsDuty::with_homes(&global, None);
+        // After the switch's decision date, postponing the deadline cannot satisfy both arms.
+        let overdue = || evaluate_shipped(&duty, 1_797_724_800.0).unwrap().overdue.into_iter()
+            .any(|row| row.product == "fleet" && row.key == "edit_check.clippy");
+        assert!(overdue(), "a site that has not opted in still owes the decision");
+        std::fs::write(site.join("settings.json"), r#"{"edit_check.clippy":true}"#).unwrap();
+        assert!(!overdue(), "a culture already running Clippy owes no flip");
+        std::fs::remove_dir_all(global).unwrap();
+    }
+
+    #[test]
+    fn hook_opt_ins_count_as_live_only_when_configured() {
+        let keys = [
+            "assistant.command", "judge.pa_equivalents", "classbrief.pa_angle",
+            "hub_cost.rewrite_grep_to_pa", "edit_check.command", "edit_check.extensions",
+        ];
+        let global = std::env::temp_dir().join(format!("off-census-hooks-{}", std::process::id()));
+        let site = global.join("cultures/example");
+        std::fs::create_dir_all(&site).unwrap();
+        let settings = global.join("settings.json");
+        std::fs::write(&settings, r#"{"fleet.culture":"example"}"#).unwrap();
+        let duty = SettingsDuty::with_homes(&global, None);
+        let read = || evaluate_shipped(&duty, 1_797_724_800.0).unwrap();
+        let before = read();
+        std::fs::write(site.join("settings.json"), r#"{
+            "adds":{"assistant.command":["checker","inspect"],"judge.pa_equivalents":["Grep=checker grep"]},
+            "edit_check.command":"checker check {file}","edit_check.extensions":["rs"]
+        }"#).unwrap();
+        std::fs::write(&settings, r#"{"fleet.culture":"example","classbrief.pa_angle":"read: checker inspect",
+            "hub_cost.rewrite_grep_to_pa":true}"#).unwrap();
+        let after = read();
+        for key in keys {
+            let overdue = |r: &CensusReading| r.overdue.iter().any(|row| row.product == "fleet" && row.key == key);
+            assert!(overdue(&before), "{key} must stay due at its shipped default");
+            assert!(!overdue(&after), "{key} is configured but still charged");
+            assert!(after.live.iter().any(|(p, k, w)| p == "fleet" && k == key && w.is_none()), "{key} missing from live");
+        }
+        std::fs::remove_dir_all(global).unwrap();
     }
 
     #[test]

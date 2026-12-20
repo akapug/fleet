@@ -88,6 +88,7 @@ pub(crate) struct Write {
     project: Option<String>,
     add_labels: Vec<String>,
     remove_labels: Vec<String>,
+    ref_paths: Vec<String>,
     because: String,
     moved: Option<String>,
     /// The rank the door mints into this write's `observed` record (the sig-v2 epistemic-rank port): `told` for
@@ -105,7 +106,9 @@ impl Write {
         }
         let (priority, project) = (flag(&got.opts, "priority").map(str::to_owned), flag(&got.opts, "project").map(str::to_owned));
         let (add_labels, remove_labels) = crate::update::label_args(got);
+        let ref_paths = crate::update::ref_asked(got);
         let note = match verb {
+            "update" if !ref_paths.is_empty() => "ref update".to_owned(),
             "update" if project.is_some() => "project move".to_owned(),
             "update" if !add_labels.is_empty() || !remove_labels.is_empty() => "label update".to_owned(),
             "update" => format!("priority {}", priority.as_deref().unwrap_or_default()),
@@ -134,6 +137,7 @@ impl Write {
             project,
             add_labels,
             remove_labels,
+            ref_paths,
             because: crate::update::because(got),
             moved: None,
             observed_rank: "told",
@@ -262,6 +266,18 @@ impl Write {
 
     fn updated(&mut self, prev: &Row) -> Option<Row> {
         let (by, now, why) = (self.by.clone(), self.now, self.because.clone());
+        if !self.ref_paths.is_empty() {
+            let (mut row, old) = crate::update::ref_fields(prev, &self.ref_paths)?;
+            let shown = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(", ") };
+            row.insert(
+                "ref_correction".into(),
+                json!({"from": old, "to": self.ref_paths.clone(), "by": &by, "at": now, "because": &why}),
+            );
+            row.insert("last_updated".into(), json!(now));
+            row.insert("read_root".into(), Value::from(read_root(prev)));
+            self.moved = Some(format!("ref {} -> {}", shown(&old), shown(&self.ref_paths)));
+            return Some(row);
+        }
         if let Some(target) = self.project.clone() {
             let (mut row, _old) = crate::update::move_fields(prev, &target, &by, now, &why)?;
             row.insert("last_updated".into(), json!(now));
@@ -308,9 +324,10 @@ impl Write {
             "observed" if self.observed_close => format!("observed and closed {id}"),
             "observed" => format!("observed {id}"),
             "comment" => format!("commented on {id}"),
-            "update" => match &self.moved {
-                Some(target) => format!("moved {id} to project {target}"),
-                None => format!("updated {id}"),
+            "update" => match (&self.moved, &self.ref_paths) {
+                (Some(target), paths) if paths.is_empty() => format!("moved {id} to project {target}"),
+                (Some(_), paths) => format!("corrected {id}'s ref to {}", paths.join(", ")),
+                (None, _) => format!("updated {id}"),
             },
             _ => format!("closed {id}"),
         }

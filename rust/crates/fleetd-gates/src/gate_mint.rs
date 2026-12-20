@@ -1589,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prior_row_reassembled_from_its_facts_is_byte_for_byte_the_row() {
+    fn a_fixture_row_reassembled_from_its_facts_is_byte_for_byte_the_row() {
         let mut checked = 0;
         for line in LEDGER_ROWS.lines().chain(SCENARIO_ROWS.lines()) {
             let row = pyjson::loads(line).expect("a fixture row reads");
@@ -1598,12 +1598,12 @@ mod tests {
                 _ => Protocol::Exit,
             };
             let id = s(row.get("id")).unwrap();
-            assert_eq!(receipt_id(&row).as_deref(), Some(id.as_str()), "prior's id recomputes: {line:.200}");
+            assert_eq!(receipt_id(&row).as_deref(), Some(id.as_str()), "receipt id recomputes: {line:.200}");
             let tail = s(row.get("stderr_tail")).unwrap_or_default();
             let total = row.get("stderr_tail_meta").and_then(|m| int(m.get("total_bytes"))).map_or(0, |n| n as u64);
             let again = with_tail(assemble(&facts_from(&row)), protocol, tail.as_bytes(), total, tail.len());
             let got = String::from_utf8(encode(&again)).unwrap();
-            assert_eq!(got, format!("{line}\n"), "re-minted row differs from prior's ({id})");
+            assert_eq!(got, format!("{line}\n"), "re-minted row differs from fixture ({id})");
             checked += 1;
         }
         assert_eq!(checked, 23, "11 ledger rows and 12 scenario rows");
@@ -1620,7 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn the_guards_unrun_lines_are_read_as_priors_pattern_reads_them() {
+    fn the_guards_unrun_lines_parse_module_and_held_count() {
         assert_eq!(
             unrun_line("UNRUN: tests.test_net declares FAB_NEEDS net=github, held (4 tests held back)"),
             Some(("tests.test_net".into(), 4))
@@ -1658,11 +1658,11 @@ mod tests {
     }
 
     #[test]
-    fn spec_defaults_are_priors() {
+    fn spec_defaults_fill_omitted_and_zero_heartbeat() {
         let spec = Spec::parse(r#"{"argv":["a"],"protocol":"unittest","suite_command":{"z":1,"a":2},"out":".fab-gate","heartbeat_s":0,"legs":{"stall_s":30}}"#).unwrap();
         assert_eq!(spec.tail_bytes, 16384);
         assert_eq!(spec.grace_s, 5.0);
-        assert_eq!(spec.heartbeat_s, HEARTBEAT_DEFAULT_S, "a zero heartbeat is prior's `or` default");
+        assert_eq!(spec.heartbeat_s, HEARTBEAT_DEFAULT_S, "a zero heartbeat uses HEARTBEAT_DEFAULT_S");
         assert!(!spec.sweep);
         assert_eq!(spec.label, PyJson::Null);
         let legs = spec.legs.unwrap();
@@ -1671,7 +1671,7 @@ mod tests {
     }
 
     #[test]
-    fn globbing_and_manifests_read_as_prior_reads_them() {
+    fn globbing_and_manifests_skip_hidden_and_escape_paths() {
         let root = std::env::temp_dir().join(format!("gate-mint-glob-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join(".gate-runs/r1")).unwrap();

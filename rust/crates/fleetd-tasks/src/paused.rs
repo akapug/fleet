@@ -243,7 +243,7 @@ pub fn paused_text(
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "[ACT] paused work: {} holds {} open row{} in a dry family ({} {}: {}). Rows: {rows}. Idle seats of a family that can take them: {}. Move the row to one of them, or record a proven block with its reason. Re-raised every {repeat_min} min while unmoved.",
+        "[ACT] paused work: {} holds {} open row{} in a dry family ({} {}: {}). Rows: {rows}. Idle seats of a family that can take them: {}. Move the row to one of them, or record a proven block with its reason (`fab task comment ID \"BLOCKED: <why>\"`, or `fab task standdown ID REASON --until WHEN`). Re-raised every {repeat_min} min while unmoved.",
         h.seat,
         h.rows.len(),
         if h.rows.len() != 1 { "s" } else { "" },

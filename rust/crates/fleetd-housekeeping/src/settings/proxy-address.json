@@ -148,7 +148,7 @@
         "--state-root",
         "{fleet_home}/_global"
       ],
-      "doc": "The off-peak gate pass's command line, the ExecStart the door renders into fleet-offpeak-gate.service from routes.json's timers row (the release door): one `--apply` over every gated seat proxy config, its clock proof asked only where a block is about to open."
+      "doc": "The off-peak gate pass's command line, the ExecStart the door renders into fleet-offpeak-gate.service from routes.json's timers row (the release door): one `--apply` over every gated seat proxy config, its clock proof asked only where a block is about to open. Runs the pass in `{release}/bin/fleetd tick offpeak` (fleetd_front:tick): no timer runs Python."
     },
     "offpeak.every": {
       "type": "text",
@@ -167,7 +167,7 @@
       "default": 5,
       "min": 1,
       "max": 600,
-      "doc": "This is the per-HEAD bound; offpeak.timeout_s is the whole pass' systemd wall."
+      "doc": "The bound, in seconds, on the one credentialless HEAD that reads a vendor's clock Date when a gate is about to open (fleetd-planner offpeak.rs `Clock::from_settings`, `vendor_date`): previously hardcoded as `CLOCK_TIMEOUT_S = 5`, declared here so a deployment can widen or tighten it as a settings write, not a land. This is the per-HEAD bound; offpeak.timeout_s is the whole pass' systemd wall."
     },
     "proxyanswers.qualification_window_s": {
       "type": "number",

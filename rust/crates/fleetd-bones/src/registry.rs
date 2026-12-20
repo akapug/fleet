@@ -109,19 +109,19 @@ mod tests {
         let regs = registrations().unwrap();
         assert_eq!(
             regs.len(),
-            210,
-            "docs/duty5-bones.md: the clock's 210 scheduled jobs (the row-first-commit tick and its three remedies added by task/24091; pressure-stall retired with prior c51563298d; lane-slots and lane-slot-empty retired by task/24035; main-steps added by task/23713; the seat-harness stale-binary tick added by the 12-12 seat-stale-binary-1212 lane; desktop-wake probe added for gate 1; the owner-push-retry pass added by the 12-14 duty-8 reach lane)"
+            211,
+            "docs/duty5-bones.md: the clock's 211 scheduled jobs (the owner-wait tick added by the owner-ask whose-move lane; the row-first-commit tick and its three remedies added by task/24091; pressure-stall retired in c51563298d; lane-slots and lane-slot-empty retired by task/24035; main-steps added by task/23713; the seat-harness stale-binary tick added by the 12-12 seat-stale-binary-1212 lane; desktop-wake probe added for gate 1; the owner-push-retry pass added by the 12-14 duty-8 reach lane)"
         );
-        assert!(!regs.iter().any(|r| r.id == "timer:kernel:tick:pressure-stall"), "a prior-retired row is no job");
+        assert!(!regs.iter().any(|r| r.id == "timer:kernel:tick:pressure-stall"), "a retired row is no job");
         let mut ids: Vec<&str> = regs.iter().map(|r| r.id.as_str()).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 210, "one registration per job");
+        assert_eq!(ids.len(), 211, "one registration per job");
         assert!(ids.contains(&"timer:kernel:tick:stalled-lanes"));
         assert!(ids.contains(&"timer:kernel:tick:desktop-wake"));
         assert_eq!(regs.iter().filter(|r| r.is_unit_timer()).count(), 25);
         let owned = regs.iter().filter(|r| r.duty().is_some()).count();
-        assert_eq!(owned, 210, "each body names its duty");
+        assert_eq!(owned, 211, "each body names its duty");
         let others = regs
             .iter()
             .filter(|r| r.duty().is_some_and(|d| d != 5))

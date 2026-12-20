@@ -20,6 +20,10 @@ fn held_lapse_s(global: &Path) -> f64 {
         .unwrap_or(HELD_LAPSE_DEFAULT)
 }
 
+fn wakeable_phase(rec: &Map<String, Value>) -> bool {
+    matches!(rec.get("phase").and_then(Value::as_str), Some("done" | "rests" | "exits"))
+}
+
 fn lapsed(rec: &Map<String, Value>, limit: f64) -> bool {
     let Some(at) = rec.get("woken_at").and_then(Value::as_f64) else { return false };
     let now = std::time::SystemTime::now()
@@ -27,7 +31,7 @@ fn lapsed(rec: &Map<String, Value>, limit: f64) -> bool {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
     if limit <= 0.0
-        || rec.get("phase").and_then(Value::as_str) != Some("done")
+        || !wakeable_phase(rec)
         || rec.get("dry") == Some(&Value::Bool(true))
         || now - at < limit
     {
@@ -144,6 +148,8 @@ fn validate(rec: Map<String, Value>) -> Result<Map<String, Value>, String> {
     Ok(rec)
 }
 
+/// Whether the drain reached a wakeable phase (`done`, `rests`, or `exits`), was woken with nothing held at
+/// wake, every member settled, and every paused unit restarted.
 fn resolved(rec: &Map<String, Value>) -> bool {
     let truthy = |v: Option<&Value>| match v {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
@@ -157,7 +163,7 @@ fn resolved(rec: &Map<String, Value>) -> bool {
     let claims = rec.get("wake_units").and_then(Value::as_object);
     let units = rec.get("paused_units").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     rec.get("woken_at").is_some_and(|at| !at.is_null())
-        && rec.get("phase").and_then(Value::as_str) == Some("done")
+        && wakeable_phase(rec)
         && !truthy(rec.get("wake_held"))
         && rec.get("dry") != Some(&Value::Bool(true))
         && members.iter().all(|m| m.get("wake").and_then(Value::as_str).is_some_and(|w| SETTLED.contains(&w)))

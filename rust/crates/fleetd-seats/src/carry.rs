@@ -517,12 +517,16 @@ pub struct FoldMarks {
     pub after: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FoldScan {
     /// (device, inode) of the file read; another file starts over.
     id: Option<(u64, u64)>,
     /// The byte after the last whole line read.
     offset: u64,
+    /// The starting byte of the window that seeded `seen` (so we know how far back `seen` covers).
+    window_start: u64,
+    /// Trailing proof bytes ending at `offset` (verifies append-only continuity across cached calls).
+    proof: Vec<u8>,
     /// Whether the first read began past the file's start (its tail was cut).
     cut: bool,
     /// (uuid, stamp) of each boundary read, oldest first.
@@ -532,25 +536,96 @@ pub struct FoldScan {
     partial: bool,
 }
 
+const FOLD_SCAN_CACHE_CAP: usize = 64;
+const FOLD_SCAN_WINDOWS: &[u64] = &[512 * 1024, 2 * 1024 * 1024, FOLD_SCAN_BYTES];
+
+#[derive(Default)]
+struct FoldScanCache {
+    seq: u64,
+    entries: HashMap<PathBuf, (u64, FoldScan)>,
+}
+
+static FOLD_SCAN_CACHE: LazyLock<Mutex<FoldScanCache>> = LazyLock::new(|| Mutex::new(FoldScanCache::default()));
+
+/// Non-blocking heap census reading for `seats.carry.fold_scan`.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    let base = fleetd_infra::heap::Reading::new(
+        "seats.carry.fold_scan",
+        "carry.rs:FOLD_SCAN_CACHE",
+        "FOLD_SCAN_CACHE_CAP (64) incremental transcript compact_boundary cursors",
+    )
+    .bound(FOLD_SCAN_CACHE_CAP);
+    let reading = base.read(&FOLD_SCAN_CACHE, |r, c| {
+        let bytes: u64 = c
+            .entries
+            .iter()
+            .map(|(p, (_, s))| {
+                let seen_b: usize = s.seen.iter().map(|(u, _)| u.capacity() + 32).sum();
+                (std::mem::size_of::<FoldScan>() + p.as_os_str().len() + s.proof.capacity() + seen_b) as u64
+            })
+            .fold(0u64, u64::saturating_add);
+        r.entries(c.entries.len()).bytes(bytes)
+    });
+    vec![reading]
+}
+
+/// Clone the cached incremental [`FoldScan`] for `transcript`, or a fresh default on miss.
+pub fn cached_fold_scan(transcript: &Path) -> FoldScan {
+    let mut cache = FOLD_SCAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = cache.seq.wrapping_add(1);
+    cache.seq = seq;
+    if let Some((used, scan)) = cache.entries.get_mut(transcript) {
+        *used = seq;
+        return scan.clone();
+    }
+    FoldScan::default()
+}
+
+/// Save an updated [`FoldScan`] into the bounded process-wide cache for `transcript`.
+pub fn save_fold_scan(transcript: &Path, scan: FoldScan) {
+    if !scan.readable {
+        return;
+    }
+    let mut cache = FOLD_SCAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = cache.seq.wrapping_add(1);
+    cache.seq = seq;
+    if !cache.entries.contains_key(transcript) && cache.entries.len() >= FOLD_SCAN_CACHE_CAP {
+        if let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, (u, _))| *u)
+            .map(|(k, _)| k.clone())
+        {
+            cache.entries.remove(&oldest);
+        }
+    }
+    cache.entries.insert(transcript.to_path_buf(), (seq, scan));
+}
+
 impl FoldScan {
-    /// Read what the transcript holds past the last read. False when it does not read.
-    pub fn read(&mut self, transcript: &Path) -> bool {
-        // fail-open-allow: an unreadable transcript answers what was read so far (nothing: unknown, so the fold is scored unkeyed), never a boundary
-        let Ok(mut file) = fleetd_infra::fs::open_no_follow(transcript, fs::OpenOptions::new().read(true), false) else {
-            return self.readable;
+    fn scan_window(&mut self, file: &mut fs::File, id: (u64, u64), file_len: u64, window: u64) -> bool {
+        let offset = file_len.saturating_sub(window);
+        *self = FoldScan {
+            id: Some(id),
+            offset,
+            window_start: offset,
+            proof: Vec::new(),
+            cut: offset > 0,
+            seen: Vec::new(),
+            readable: false,
+            partial: offset > 0,
         };
-        let Ok(meta) = file.metadata() else { return self.readable };
-        if !meta.is_file() {
-            return self.readable;
+        self.read_tail_from(file, file_len)
+    }
+
+    fn read_tail_from(&mut self, file: &mut fs::File, file_len: u64) -> bool {
+        let take = file_len.saturating_sub(self.offset).min(FOLD_SCAN_BYTES);
+        if take == 0 {
+            self.readable = true;
+            return true;
         }
-        let id = (meta.dev(), meta.ino());
-        if self.id != Some(id) || meta.len() < self.offset {
-            let offset = meta.len().saturating_sub(FOLD_SCAN_BYTES);
-            *self = FoldScan { id: Some(id), offset, cut: offset > 0, partial: offset > 0, ..FoldScan::default() };
-        }
-        let mut buf = Vec::new();
-        let take = meta.len().saturating_sub(self.offset).min(FOLD_SCAN_BYTES);
-        if file.seek(SeekFrom::Start(self.offset)).is_err() || file.take(take).read_to_end(&mut buf).is_err() {
+        let mut buf = Vec::with_capacity(take as usize);
+        if file.seek(SeekFrom::Start(self.offset)).is_err() || file.by_ref().take(take).read_to_end(&mut buf).is_err() {
             return self.readable;
         }
         self.readable = true;
@@ -581,7 +656,75 @@ impl FoldScan {
         }
         self.offset += end as u64;
         self.partial = false;
+        let plen = CARRY_PROOF_BYTES.min(self.offset as usize);
+        self.proof = if end >= plen {
+            buf[end - plen..end].to_vec()
+        } else {
+            read_proof(file, self.offset, plen).unwrap_or_default()
+        };
         true
+    }
+
+    /// Read what the transcript holds past the last read. False when it does not read.
+    pub fn read(&mut self, transcript: &Path) -> bool {
+        // fail-open-allow: an unreadable transcript answers what was read so far (nothing: unknown, so the fold is scored unkeyed), never a boundary
+        let Ok(mut file) = fleetd_infra::fs::open_no_follow(transcript, fs::OpenOptions::new().read(true), false) else {
+            return self.readable;
+        };
+        let Ok(meta) = file.metadata() else { return self.readable };
+        if !meta.is_file() {
+            return self.readable;
+        }
+        let id = (meta.dev(), meta.ino());
+        let file_len = meta.len();
+        let can_resume = self.id == Some(id)
+            && file_len >= self.offset
+            && (self.offset == 0
+                || read_proof(&mut file, self.offset, self.proof.len()).as_deref() == Some(self.proof.as_slice()));
+        if !can_resume {
+            return self.scan_window(&mut file, id, file_len, FOLD_SCAN_BYTES);
+        }
+        self.read_tail_from(&mut file, file_len)
+    }
+
+    /// Like [`Self::read`], using progressive tail windows (`512 KiB -> 2 MiB -> 16 MiB`) on a cold start
+    /// and stopping as soon as the prior boundary before `asked_at` is found (or the whole file is read).
+    /// Produces identical [`FoldMarks`] to [`Self::read`] while avoiding 16 MiB cold reads when a recent boundary exists.
+    pub fn read_for(&mut self, transcript: &Path, asked_at: f64) -> bool {
+        // fail-open-allow: an unreadable transcript answers what was read so far (nothing: unknown, so the fold is scored unkeyed), never a boundary
+        let Ok(mut file) = fleetd_infra::fs::open_no_follow(transcript, fs::OpenOptions::new().read(true), false) else {
+            return self.readable;
+        };
+        let Ok(meta) = file.metadata() else { return self.readable };
+        if !meta.is_file() {
+            return self.readable;
+        }
+        let id = (meta.dev(), meta.ino());
+        let file_len = meta.len();
+        let can_resume = self.id == Some(id)
+            && file_len >= self.offset
+            && file_len.saturating_sub(self.offset) <= FOLD_SCAN_BYTES
+            && (self.offset == 0
+                || read_proof(&mut file, self.offset, self.proof.len()).as_deref() == Some(self.proof.as_slice()));
+        if can_resume {
+            let ok = self.read_tail_from(&mut file, file_len);
+            if !self.cut || self.marks(asked_at).after.is_some() {
+                return ok;
+            }
+            let covered = file_len.saturating_sub(self.window_start);
+            if covered >= FOLD_SCAN_BYTES {
+                return ok;
+            }
+        }
+        for &window in FOLD_SCAN_WINDOWS {
+            if !self.scan_window(&mut file, id, file_len, window) {
+                return self.readable;
+            }
+            if !self.cut || self.marks(asked_at).after.is_some() {
+                return true;
+            }
+        }
+        self.readable
     }
 
     /// The marks of the fold whose SessionStart(compact) was asked at `asked_at` (unix seconds), as read so far. A
@@ -709,17 +852,17 @@ mod prod_panic_audit2_tests {
             .expect("grandchild pid numeric");
 
         let settle = std::time::Instant::now() + std::time::Duration::from_millis(400);
-        while std::time::Instant::now() < settle && !matches!(proc_state(grand_pid), None | Some('Z')) {
+        while std::time::Instant::now() < settle && !matches!(proc_state(grand_pid), None | Some('Z' | 'X' | 'x')) {
             std::thread::park_timeout(std::time::Duration::from_millis(5));
         }
         let grand_state = proc_state(grand_pid);
-        if !matches!(grand_state, None | Some('Z')) {
+        if !matches!(grand_state, None | Some('Z' | 'X' | 'x')) {
             let _ = std::process::Command::new("kill").args(["-9", &grand_pid.to_string()]).status();
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!dirty, "timed-out git_dirty must return false");
         assert!(
-            matches!(grand_state, None | Some('Z')),
+            matches!(grand_state, None | Some('Z' | 'X' | 'x')),
             "git_dirty leaked alive grandchild pid {grand_pid} past timeout (state={grand_state:?})"
         );
     }
@@ -761,20 +904,20 @@ mod prod_panic_audit2_tests {
         let grand_pid: Option<u32> = std::fs::read_to_string(&grand_file).ok().and_then(|s| s.trim().parse().ok());
         if let Some(pid) = grand_pid {
             let settle = std::time::Instant::now() + std::time::Duration::from_millis(400);
-            while std::time::Instant::now() < settle && !matches!(proc_state(pid), None | Some('Z')) {
+            while std::time::Instant::now() < settle && !matches!(proc_state(pid), None | Some('Z' | 'X' | 'x')) {
                 std::thread::park_timeout(std::time::Duration::from_millis(5));
             }
         }
         let grand_state = grand_pid.and_then(proc_state);
         if let Some(pid) = grand_pid {
-            if !matches!(grand_state, None | Some('Z')) {
+            if !matches!(grand_state, None | Some('Z' | 'X' | 'x')) {
                 let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!dirty, "pipe-timeout git_dirty must return false");
         assert!(
-            matches!(grand_state, None | Some('Z')),
+            matches!(grand_state, None | Some('Z' | 'X' | 'x')),
             "git_dirty left grandchild pid {grand_pid:?} alive (state={grand_state:?})"
         );
     }
@@ -965,6 +1108,93 @@ mod ring_fault_tests {
         let body = body_without_footer(&block);
         assert!(!body.contains("UNKNOWN"), "a well-formed ring claims no fault: {block}");
         assert!(body.contains("background tasks: b1 (task)"), "{block}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn g2_fold_scan_read_for_progressive_cached_delta_and_truncation_parity() {
+        use std::io::Write as _;
+        let d = dir("foldscan-progressive");
+        let t = d.join("big-fold.jsonl");
+        let pad = format!("{}\n", serde_json::json!({"type": "progress", "pad": "p".repeat(4000)}));
+        {
+            let mut f = fs::File::create(&t).unwrap();
+            // Write >2.5 MiB before the prior compact_boundary so progressive 512 KiB tail read stops early.
+            for _ in 0..640 {
+                f.write_all(pad.as_bytes()).unwrap();
+            }
+            let b_prev = serde_json::json!({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "isSidechain": false,
+                "uuid": "b-prev-1",
+                "timestamp": "2026-12-18T12:00:00Z"
+            });
+            writeln!(f, "{b_prev}").unwrap();
+            for _ in 0..20 {
+                f.write_all(pad.as_bytes()).unwrap();
+            }
+        }
+        let file_len = fs::metadata(&t).unwrap().len();
+        assert!(file_len > 2_500_000);
+        let asked_at = fleetd_infra::time::UtcTimestamp::parse_rfc3339("2026-12-18T12:05:00Z")
+            .unwrap()
+            .as_unix_f64();
+
+        // Oracle: full uncached FoldScan::read.
+        let mut oracle = FoldScan::default();
+        assert!(oracle.read(&t));
+        let want1 = oracle.marks(asked_at);
+        assert_eq!(want1, FoldMarks { fold: None, after: Some("b-prev-1".into()) });
+
+        // Progressive cold read stops at 512 KiB window instead of reading all 2.5+ MiB.
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let mut scan = cached_fold_scan(&t);
+        assert!(scan.read_for(&t, asked_at));
+        let got1 = scan.marks(asked_at);
+        save_fold_scan(&t, scan);
+        let cold_bytes = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        assert_eq!(got1, want1);
+        assert!(
+            cold_bytes < 1_000_000,
+            "progressive cold read should stop at 512 KiB window, read {cold_bytes} B of {file_len} B"
+        );
+
+        // Append own boundary: cached resume must read >100x fewer bytes than file_len.
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&t).unwrap();
+            let b_own = serde_json::json!({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "isSidechain": false,
+                "uuid": "b-own-2",
+                "timestamp": "2026-12-18T12:05:00.200Z"
+            });
+            writeln!(f, "{b_own}").unwrap();
+        }
+        let r1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let mut scan2 = cached_fold_scan(&t);
+        assert!(scan2.read_for(&t, asked_at));
+        let got2 = scan2.marks(asked_at);
+        save_fold_scan(&t, scan2);
+        let delta_bytes = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r1);
+        assert_eq!(got2, FoldMarks { fold: Some("b-own-2".into()), after: Some("b-prev-1".into()) });
+        assert!(
+            delta_bytes * 10 < file_len,
+            "cached append resume must read <1/10 of file ({file_len} B), read {delta_bytes} B"
+        );
+
+        // Truncate/replace file: cache invalidates and reports FIRST_FOLD cleanly.
+        fs::write(&t, "{\"type\":\"user\"}\n").unwrap();
+        let mut scan3 = cached_fold_scan(&t);
+        assert!(scan3.read_for(&t, asked_at));
+        assert_eq!(scan3.marks(asked_at), FoldMarks { fold: None, after: Some(FIRST_FOLD.into()) });
+
+        let hc = crate::heap_census();
+        assert!(
+            hc.iter().any(|r| r.owner == "seats.carry.fold_scan"),
+            "heap_census must report seats.carry.fold_scan"
+        );
         let _ = fs::remove_dir_all(&d);
     }
 }

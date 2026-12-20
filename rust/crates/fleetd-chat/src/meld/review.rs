@@ -152,6 +152,53 @@ fn on_bench(team: Option<&str>, project: Option<&str>, loose: bool) -> bool {
     team.is_none() || project == team || (loose && project.is_none())
 }
 
+/// An authenticated preflight has a submitting author and an exact tip, not a
+/// meld or a previous dispatch to infer them from. Use the same availability
+/// and blocking policy as an invite, restricted to the author's own project.
+pub struct LandBench {
+    pub author_family: String,
+    pub readers: Vec<(String, String, bool)>, // seat, family, busy
+}
+
+pub fn land_bench(settings: &Settings, readings: &[fleetd_seats::duty::SeatReading], author: &str, tip: &str,
+                  held: &BTreeSet<String>) -> Result<LandBench, String> {
+    let author = key(author).ok_or("unknown author")?;
+    let mut records = BTreeMap::new();
+    for reading in readings {
+        let Some(name) = key(&reading.seat) else { continue };
+        if records.insert(name, reading).is_some() { return Err("ambiguous seat records".into()); }
+    }
+    let (mine, _, _) = records.get(&author).and_then(|r| r.read.as_ref().ok()).ok_or("author record UNKNOWN")?;
+    let team = mine.get("project").and_then(Value::as_str).filter(|p| !p.trim().is_empty()).ok_or("author project UNKNOWN")?;
+    let author_family = fleetd_seats::seatwords::registered_family(&author, mine).ok_or("author family UNKNOWN")?.to_owned();
+    let mut context = Context {
+        row_id: tip.into(), project_id: Some(team.into()), author: Some(author.clone()),
+        author_family: Some(author_family.clone()), contributors: Some(BTreeSet::from([author.clone()])),
+        availability: BTreeMap::new(), blocking: Ok(blocking(settings)?),
+    };
+    let mut readers = Vec::new();
+    for (name, reading) in records {
+        let Ok((record, verdict, facts)) = &reading.read else { continue };
+        let Some(family) = fleetd_seats::seatwords::registered_family(&name, record) else { continue };
+        if name == author || family == author_family || record.get("project").and_then(Value::as_str) != Some(team) { continue; }
+        let mut available = from_facts(facts, verdict);
+        // Working returns before the classifier checks the listener. The same
+        // census may still prove an armed waiter; working alone proves nothing.
+        if verdict.state == state::WORKING && facts.listener.as_word() == Some(state::LISTENER_ARMED)
+            && available.reachable.is_none() {
+            available.reachable = Some(true);
+            available.busy = Some(true);
+        }
+        if available.reachable != Some(true) { continue; }
+        if held.contains(&name) { available.busy = Some(true); }
+        context.availability.insert(name.clone(), available);
+        if project(&name, Some(family), &context, tip)["state"] == "eligible" {
+            readers.push((reading.seat.clone(), family.to_owned(), available.busy != Some(false)));
+        }
+    }
+    Ok(LandBench { author_family, readers })
+}
+
 /// The review bench for one asker: each invited peer's eligibility for a tip (the closure `meld::answer` reads).
 pub struct Bench<'a> {
     pub store: &'a ChatStore,
@@ -223,6 +270,24 @@ mod tests {
             availability: available.iter().map(|(s, a)| (s.to_string(), *a)).collect(),
             blocking: Ok(blocking.iter().map(|s| s.to_string()).collect()),
         }
+    }
+
+    #[test]
+    fn land_bench_requires_project_family_and_reachability() {
+        let seat = |name: &str, team: &str, family: &str, word: &'static str| {
+            let record = json!({"project":team,"family":family}).as_object().unwrap().clone();
+            let verdict = state::Verdict { state: word, reason: String::new(), unresolved: None, seen: vec![] };
+            fleetd_seats::duty::SeatReading { seat: name.into(), read: Ok((record, verdict, state::Facts::default())) }
+        };
+        let settings = Settings::new(&std::env::temp_dir().join(format!("land-bench-{}", std::process::id())));
+        let rows = [seat("author", "p", "one", state::WORKING), seat("peer", "p", "two", state::LISTENING),
+            seat("other", "q", "two", state::LISTENING), seat("same", "p", "ONE", state::LISTENING),
+            seat("unbound", "p", "unbound", state::LISTENING),
+            seat("unsure", "p", "unknown", state::LISTENING), seat("silent", "p", "two", state::WORKING)];
+        assert!(land_bench(&settings, &rows, "unbound", "tip", &BTreeSet::new()).is_err());
+        let bench = land_bench(&settings, &rows, "author", "tip", &BTreeSet::from(["peer".into()])).unwrap();
+        assert_eq!(bench.readers, vec![("peer".into(), "two".into(), true)]);
+        assert!(land_bench(&settings, &rows, "unsure", "tip", &BTreeSet::new()).is_err());
     }
 
     #[test]

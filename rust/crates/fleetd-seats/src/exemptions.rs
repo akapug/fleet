@@ -17,6 +17,7 @@ use fleetd_infra::seat_exemption::{
     MECHANISMS_KEY, NOTICE_H_KEY, REVIEW_DAYS_KEY,
 };
 use fleetd_infra::settings_until::{format_until_iso, parse_until_str, until_view, RECORDS};
+use fleetd_infra::time::{self, Zone};
 use fleetd_infra::unit_census::{Units, LIVE_UNIT};
 use serde_json::{json, Map, Value};
 use std::cell::OnceCell;
@@ -27,18 +28,27 @@ use std::path::Path;
 /// The settings ledger every settings write appends to, beside the override (fleetd-store's `settings-changes.jsonl`).
 const LEDGER: &str = "settings-changes.jsonl";
 const OVERRIDES: &str = "settings.json";
+/// The owner zone, the planner's own clock keys and shipped defaults (fleetd-planner clock.rs; settings
+/// clock.zone / clock.zoneinfo_dir): a date-only `valid_until=YYYY-MM-DD` ends at that zone's next midnight.
+const ZONE_KEY: &str = "clock.zone";
+const ZONEINFO_KEY: &str = "clock.zoneinfo_dir";
+const DEFAULT_ZONE: &str = "America/Los_Angeles";
+const DEFAULT_ZONEINFO: &str = "/usr/share/zoneinfo";
 const DAY_S: f64 = 86_400.0;
 /// A `--because` longer than this is cut in a line (the JSON keeps it whole).
 const WHY_CHARS: usize = 140;
 const UNIT_SUFFIXES: [&str; 5] = [".service", ".timer", ".socket", ".path", ".target"];
 
-/// The review settings, read: the age bound, the mechanism words, and the lapsed and expiring windows.
-#[derive(Debug, Clone, PartialEq)]
+/// The review settings, read: the age bound, the mechanism words, the lapsed and expiring windows, and the owner zone.
+#[derive(Debug, Clone)]
 pub struct Review {
     pub days: f64,
     pub mechanisms: Vec<String>,
     pub lookback_days: f64,
     pub notice_h: f64,
+    /// The owner's zone (clock.zone / clock.zoneinfo_dir, the planner's clock): a date-only end stands through that
+    /// zone's day; one that does not load reads UTC, as the planner's clock does.
+    zone: Zone,
 }
 
 impl Review {
@@ -50,11 +60,17 @@ impl Review {
             Some(words) => words.iter().filter_map(Value::as_str).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect(),
             None => DEFAULT_MECHANISMS.iter().map(|w| (*w).to_owned()).collect(),
         };
+        let text = |key: &str, default: &str| -> String {
+            get(key).as_str().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default).to_owned()
+        };
+        let zone = Zone::load(Path::new(&text(ZONEINFO_KEY, DEFAULT_ZONEINFO)), &text(ZONE_KEY, DEFAULT_ZONE))
+            .unwrap_or_else(|_| Zone::utc());
         Review {
             days: positive(REVIEW_DAYS_KEY, DEFAULT_REVIEW_DAYS),
             mechanisms,
             lookback_days: positive(LOOKBACK_DAYS_KEY, DEFAULT_LOOKBACK_DAYS),
             notice_h: positive(NOTICE_H_KEY, DEFAULT_NOTICE_H),
+            zone,
         }
     }
 }
@@ -246,15 +262,25 @@ pub struct Reading {
     pub timed: Vec<TimedWord>,
 }
 
+/// A word's end as an instant: a bare date (`YYYY-MM-DD`) stands through the END of that day in the owner's zone
+/// (`zone.day_end`, the planner clock's reading), the day the cap words pass; a full instant (RFC3339/ISO) is read
+/// as written, UTC. None for text that is neither.
+fn until_instant(end: &str, zone: &Zone) -> Option<f64> {
+    if let Some((y, m, d)) = time::parse_date(end.trim()) {
+        return zone.day_end(y, m, d).map(|t| t as f64);
+    }
+    parse_until_str(end)
+}
+
 /// Every seat word with an end in the raw override map: a word's own `:valid_until=`, or the end of the key's `--until`
 /// dose over a seat-keyed key's words (a lapsed dose the clock has not yet written back still names its words). In a
 /// seat-keyed key every word's name is a seat; elsewhere the name must be a seat the estate knows. -> (key, word, seat, end).
-fn ended_words(overrides: &Map<String, Value>, estate: &Estate) -> Vec<(String, String, String, String, f64)> {
+fn ended_words(overrides: &Map<String, Value>, estate: &Estate, zone: &Zone) -> Vec<(String, String, String, String, f64)> {
     let mut out = Vec::new();
     for (key, value) in overrides.iter().filter(|(k, _)| k.as_str() != RECORDS) {
         for word in value.as_array().into_iter().flatten().filter_map(Value::as_str) {
             if let Some((name, end)) = word_end(word).filter(|(n, _)| seat_keyed(key) || estate.knows(n)) {
-                if let Some(at) = parse_until_str(&end) {
+                if let Some(at) = until_instant(&end, zone) {
                     out.push((key.clone(), word.to_owned(), name, end, at));
                 }
             }
@@ -430,7 +456,7 @@ pub fn review(
         // (c) its end, or its age.
         match (&ex.until, &ex.set) {
             (Some(u), _) => {
-                if parse_until_str(u).is_some_and(|end| end <= now) {
+                if until_instant(u, &review.zone).is_some_and(|end| end <= now) {
                     ex.notes.push(format!("its own end {u} has passed, so the word binds nothing; take it out"));
                 }
             }
@@ -470,7 +496,7 @@ pub fn read_estate(
         Err(e) => return Err(format!("{} did not read ({e})", path.display())),
     };
     let estate = Estate::read(global, recorded)?;
-    let ended: Vec<_> = ended_words(&overrides, &estate)
+    let ended: Vec<_> = ended_words(&overrides, &estate, &rules.zone)
         .into_iter()
         .filter(|(.., at)| *at > now - rules.lookback_days * DAY_S && *at <= now + rules.notice_h * 3600.0)
         .collect();

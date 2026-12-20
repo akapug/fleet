@@ -20,6 +20,8 @@ pub struct Subs {
     pub secret_patterns: String,
     pub secret_admit: String,
     pub catch_up: u64,
+    /// commit_guard.edit_checks_timeout_s, baked into the pre-commit's edit-checks rung.
+    pub edit_checks_timeout: u64,
     pub notes: Notes,
 }
 
@@ -144,6 +146,50 @@ if [ "$FAB_SECRET_SKIP" != "1" ]; then
   "$native_fleetd" commit-guard secret --staged --patterns "$secret_patterns" --admit-file "$secret_admit" || exit $?
   fab_rung=
 fi
+# The edit-checks rung: the registry's edit-local checks (the same set the edit-time hook runs: checks --files with no --only)
+# over every rust/, go/ and scripts/ file this commit stages or this lane already changed against the land base, so a red an
+# earlier commit carried refuses here and not 20 minutes later at the land preflight. A checker past its timeout, one that
+# cannot run, or a repository without the checks settings is UNKNOWN: said aloud, never a pass and never a wait, and the
+# land door judges the commit.
+if [ "$FAB_EDIT_CHECKS_SKIP" = "1" ] && fab_skip_leased FAB_EDIT_CHECKS_SKIP edit-checks; then
+  :
+else
+  fab_top=$(git rev-parse --show-toplevel 2>/dev/null)
+  fab_checks=$(dirname "$native_fleetd")/checks
+  if [ -n "$fab_top" ] && [ -f "$fab_top/checks/settings.json" ]; then
+    fab_base=$(git merge-base HEAD origin/main 2>/dev/null)
+    fab_list=$({ git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR -- rust go scripts
+      [ -z "$fab_base" ] || git -c core.quotepath=off diff --name-only --diff-filter=ACMR "$fab_base" HEAD -- rust go scripts; } 2>/dev/null | sort -u)
+    set --
+    while IFS= read -r fab_file; do
+      [ -n "$fab_file" ] && [ -f "$fab_top/$fab_file" ] && set -- "$@" "$fab_top/$fab_file"
+    done <<FAB_EDIT_FILES
+$fab_list
+FAB_EDIT_FILES
+    if [ "$#" -gt 0 ]; then
+      fab_rung=edit-checks
+      if [ -x "$fab_checks" ]; then
+        fab_edit_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --root "$fab_top" --files "$@" 2>&1)
+        fab_edit_rc=$?
+      else
+        fab_edit_out="$fab_checks is not an executable file"
+        fab_edit_rc=127
+      fi
+      case "$fab_edit_rc" in
+        0) fab_rung=;;
+        1)
+          echo "[fab edit-checks] REFUSED: a line this lane adds fails a check the land preflight runs; fix each line below, then commit again" >&2
+          printf '%s\n' "$fab_edit_out" >&2
+          exit 1;;
+        *)
+          fab_rung=
+          [ -n "$fab_edit_out" ] || fab_edit_out="no output"
+          [ "$fab_edit_rc" != 124 ] || fab_edit_out="timed out after @EDIT_TIMEOUT@s"
+          echo "[fab edit-checks] UNKNOWN (exit $fab_edit_rc): $fab_edit_out; not a pass; the land door judges it" >&2;;
+      esac
+    fi
+  fi
+fi
 if [ "$FAB_NEVER_TRACK_SKIP" = "1" ] && fab_skip_leased FAB_NEVER_TRACK_SKIP never-track; then
   exit 0
 fi
@@ -199,10 +245,15 @@ fn with_change_timeout(text: &str) -> String {
     text.replace("@CHANGE_TIMEOUT@", &super::rail_private_name::CHANGE_TIMEOUT_S.to_string())
 }
 
+/// The edit-checks rung's bound (commit_guard.edit_checks_timeout_s), baked at install.
+fn with_edit_timeout(text: &str, subs: &Subs) -> String {
+    text.replace("@EDIT_TIMEOUT@", &subs.edit_checks_timeout.to_string())
+}
+
 pub fn pre_commit(subs: &Subs) -> String {
     let mut t = head("pre-commit", subs);
     let _ = write!(t, "identity_allow={}\nsecret_patterns={}\nsecret_admit={}\n", q(&subs.identity_allow.join("\n")), q(&subs.secret_patterns), q(&subs.secret_admit));
-    for part in [NEED_FLEETD, &trap("pre-commit"), LEASED, USER_HOOK, CARRY, IDENTITY, &with_change_timeout(PRE_COMMIT_RUNGS)] {
+    for part in [NEED_FLEETD, &trap("pre-commit"), LEASED, USER_HOOK, CARRY, IDENTITY, &with_edit_timeout(&with_change_timeout(PRE_COMMIT_RUNGS), subs)] {
         t.push_str(part);
     }
     t
@@ -302,6 +353,8 @@ pub struct RailSubs {
     /// The private-name rung's audience, LOCAL, TEAM or WORLD.
     pub audience: String,
     pub admit_id_len: usize,
+    /// `private_names.min_len_in_code`, baked into the rail pre-commit hook.
+    pub min_len_in_code: usize,
     /// The retired-word ledger (retired_word.ratchet_file) and whether the installed local binding is enabled.
     pub ledger: String,
     pub binding_enabled: bool,
@@ -329,8 +382,8 @@ const HARDCODE: &str = r#""$native_fleetd" commit-guard hardcode --staged"#;
 pub fn rail_pre_commit(r: &RailSubs) -> String {
     let s = &r.base;
     let mut t = rail_head("pre-commit", s);
-    let _ = write!(t, "identity_allow={}\nsecret_patterns={}\nsecret_admit={}\nprivate_name_audience={}\nprivate_name_id_len={}\nretired_word_ledger={}\nretired_word_binding={}\n",
-        q(&s.identity_allow.join("\n")), q(&s.secret_patterns), q(&s.secret_admit), q(&r.audience), r.admit_id_len, q(&r.ledger), u8::from(r.binding_enabled));
+    let _ = write!(t, "identity_allow={}\nsecret_patterns={}\nsecret_admit={}\nprivate_name_audience={}\nprivate_name_id_len={}\nprivate_name_min_len_in_code={}\nretired_word_ledger={}\nretired_word_binding={}\n",
+        q(&s.identity_allow.join("\n")), q(&s.secret_patterns), q(&s.secret_admit), q(&r.audience), r.admit_id_len, r.min_len_in_code, q(&r.ledger), u8::from(r.binding_enabled));
     let need = NEED_FLEETD.replace("--profile leak", "--profile rail");
     let staged = |verb: &str| format!("\"$native_fleetd\" commit-guard {verb} --staged");
     for part in [need.as_str(), &trap("pre-commit"), LEASED, USER_HOOK] {
@@ -343,7 +396,7 @@ pub fn rail_pre_commit(r: &RailSubs) -> String {
     t.push_str(CARRY);
     t.push_str(&leased_rung("FAB_CONFLICT_MARKER_SKIP", "conflict-marker", &staged("conflict-marker"), "exit $?"));
     t.push_str(&leased_rung("FAB_PRIVATE_NAME_SKIP", "private-name",
-        r#""$native_fleetd" commit-guard private-name --staged --audience "$private_name_audience" --admit-id-len "$private_name_id_len""#, "exit $?"));
+        r#""$native_fleetd" commit-guard private-name --staged --audience "$private_name_audience" --admit-id-len "$private_name_id_len" --min-len-in-code "$private_name_min_len_in_code""#, "exit $?"));
     t.push_str(&leased_rung("FAB_SECRET_SKIP", "secret",
         r#""$native_fleetd" commit-guard secret --staged --patterns "$secret_patterns" --admit-file "$secret_admit""#, "exit $?"));
     for (skip, rung) in [("FAB_SEAM_DECLARE_SKIP", "seam-declare"), ("FAB_RUNNER_MANIFEST_SKIP", "runner-manifest"),

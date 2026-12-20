@@ -12,11 +12,20 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const SEEK_SLACK_S: f64 = 900.0;
 const SEEK_GRAIN: u64 = 65536;
 const SEEK_PROBE: usize = 64;
+const CKPT_MAGIC: [u8; 4] = *b"FPRQ";
+const CKPT_VERSION: u32 = 1;
+const CKPT_MAX_BYTES: u64 = 16 << 20;
+const CKPT_MAX_TAIL: usize = 1 << 20;
+const CKPT_MAX_PROVIDERS: usize = 4096;
+const CKPT_MAX_NAME: usize = 1024;
+const CKPT_MAX_TIMESTAMPS: usize = 2_000_000;
+const CKPT_SAVE_STEP_BYTES: u64 = 512 * 1024;
+const SLEW_SLACK_S: f64 = 60.0;
 
 /// A row's instant and account, or None for a row this window does not hold.
 pub type Pick = fn(&Value) -> Option<(f64, String)>;
@@ -332,6 +341,7 @@ fn ts_of(raw: &[u8]) -> Option<f64> {
 }
 
 type RequestKey = (Option<i64>, u64, u64, u64, i128);
+type CheckpointData = (RequestKey, f64, Vec<u8>, BTreeMap<String, Vec<f64>>);
 
 #[derive(Default)]
 pub struct Requests {
@@ -341,14 +351,176 @@ pub struct Requests {
     /// A torn last line, kept until an append completes it.
     tail: Vec<u8>,
     by_provider: BTreeMap<String, Vec<f64>>,
+    /// Optional stat-validated binary checkpoint so a process restart resumes past the last
+    /// persisted cursor instead of re-reading ~58 MB of 24h proxy-usage segments cold.
+    checkpoint: Option<PathBuf>,
+    /// `(seg_day, size)` last persisted to `checkpoint`.
+    checkpoint_at: Option<(Option<i64>, u64)>,
 }
 
 impl Requests {
-    fn forget(&mut self) {
-        *self = Requests::default();
+    pub fn with_checkpoint(mut self, path: PathBuf) -> Self {
+        self.checkpoint = Some(path);
+        self
     }
 
-    fn read_segment(
+    fn forget(&mut self) {
+        self.key = None;
+        self.since = 0.0;
+        self.tail.clear();
+        self.by_provider.clear();
+        self.checkpoint_at = None;
+    }
+
+    fn encode_checkpoint(
+        key: RequestKey,
+        since: f64,
+        tail: &[u8],
+        by_provider: &BTreeMap<String, Vec<f64>>,
+    ) -> Option<Vec<u8>> {
+        if tail.len() > CKPT_MAX_TAIL || by_provider.len() > CKPT_MAX_PROVIDERS || !since.is_finite() {
+            return None;
+        }
+        let total_ts: usize = by_provider.values().map(Vec::len).sum();
+        if total_ts > CKPT_MAX_TIMESTAMPS {
+            return None;
+        }
+        let est = 64 + tail.len() + by_provider.len() * 24 + total_ts * 8;
+        let mut out = Vec::with_capacity(est);
+        out.extend_from_slice(&CKPT_MAGIC);
+        out.extend_from_slice(&CKPT_VERSION.to_le_bytes());
+        match key.0 {
+            Some(day) => {
+                out.push(1);
+                out.extend_from_slice(&day.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0i64.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&key.1.to_le_bytes());
+        out.extend_from_slice(&key.2.to_le_bytes());
+        out.extend_from_slice(&key.3.to_le_bytes());
+        out.extend_from_slice(&key.4.to_le_bytes());
+        out.extend_from_slice(&since.to_bits().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(tail.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(tail);
+        out.extend_from_slice(&u32::try_from(by_provider.len()).ok()?.to_le_bytes());
+        for (name, times) in by_provider {
+            if name.len() > CKPT_MAX_NAME {
+                return None;
+            }
+            out.extend_from_slice(&u32::try_from(name.len()).ok()?.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&u32::try_from(times.len()).ok()?.to_le_bytes());
+            for &t in times {
+                out.extend_from_slice(&t.to_bits().to_le_bytes());
+            }
+        }
+        Some(out)
+    }
+
+    fn take_bytes<'a>(cur: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        if cur.len() < n {
+            return None;
+        }
+        let (head, rest) = cur.split_at(n);
+        *cur = rest;
+        Some(head)
+    }
+
+    fn decode_checkpoint(bytes: &[u8]) -> Option<CheckpointData> {
+        let mut cur = bytes;
+        if Self::take_bytes(&mut cur, 4)? != CKPT_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(Self::take_bytes(&mut cur, 4)?.try_into().ok()?);
+        if version != CKPT_VERSION {
+            return None;
+        }
+        let has_day = Self::take_bytes(&mut cur, 1)?[0];
+        let raw_day = i64::from_le_bytes(Self::take_bytes(&mut cur, 8)?.try_into().ok()?);
+        let seg_day = match has_day {
+            0 => None,
+            1 => Some(raw_day),
+            _ => return None,
+        };
+        let dev = u64::from_le_bytes(Self::take_bytes(&mut cur, 8)?.try_into().ok()?);
+        let ino = u64::from_le_bytes(Self::take_bytes(&mut cur, 8)?.try_into().ok()?);
+        let size = u64::from_le_bytes(Self::take_bytes(&mut cur, 8)?.try_into().ok()?);
+        let mtime_ns = i128::from_le_bytes(Self::take_bytes(&mut cur, 16)?.try_into().ok()?);
+        let since = f64::from_bits(u64::from_le_bytes(Self::take_bytes(&mut cur, 8)?.try_into().ok()?));
+        if !since.is_finite() {
+            return None;
+        }
+        let tail_len = usize::try_from(u32::from_le_bytes(Self::take_bytes(&mut cur, 4)?.try_into().ok()?)).ok()?;
+        if tail_len > CKPT_MAX_TAIL {
+            return None;
+        }
+        let tail = Self::take_bytes(&mut cur, tail_len)?.to_vec();
+        let prov_count = usize::try_from(u32::from_le_bytes(Self::take_bytes(&mut cur, 4)?.try_into().ok()?)).ok()?;
+        if prov_count > CKPT_MAX_PROVIDERS {
+            return None;
+        }
+        let mut by_provider = BTreeMap::new();
+        let mut total_ts = 0usize;
+        for _ in 0..prov_count {
+            let name_len = usize::try_from(u32::from_le_bytes(Self::take_bytes(&mut cur, 4)?.try_into().ok()?)).ok()?;
+            if name_len == 0 || name_len > CKPT_MAX_NAME {
+                return None;
+            }
+            let name = std::str::from_utf8(Self::take_bytes(&mut cur, name_len)?).ok()?.to_owned();
+            let ts_count = usize::try_from(u32::from_le_bytes(Self::take_bytes(&mut cur, 4)?.try_into().ok()?)).ok()?;
+            total_ts = total_ts.checked_add(ts_count)?;
+            if total_ts > CKPT_MAX_TIMESTAMPS {
+                return None;
+            }
+            let raw_ts = Self::take_bytes(&mut cur, ts_count.checked_mul(8)?)?;
+            let mut times = Vec::with_capacity(ts_count);
+            for &chunk in raw_ts.as_chunks::<8>().0 {
+                let t = f64::from_bits(u64::from_le_bytes(chunk));
+                if !t.is_finite() {
+                    return None;
+                }
+                times.push(t);
+            }
+            by_provider.insert(name, times);
+        }
+        if !cur.is_empty() {
+            return None;
+        }
+        Some(((seg_day, dev, ino, size, mtime_ns), since, tail, by_provider))
+    }
+
+    fn load_checkpoint(path: &Path) -> Option<CheckpointData> {
+        let (bytes, _) = fleetd_infra::fs::read_no_follow(path, CKPT_MAX_BYTES, false).ok()?;
+        Self::decode_checkpoint(&bytes)
+    }
+
+    fn save_checkpoint(&mut self) {
+        let (Some(path), Some(key)) = (self.checkpoint.as_ref(), self.key) else {
+            return;
+        };
+        let Some(bytes) = Self::encode_checkpoint(key, self.since, &self.tail, &self.by_provider) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if fleetd_infra::fs::replace_atomic(
+            path,
+            &bytes,
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        )
+        .is_ok()
+        {
+            self.checkpoint_at = Some((key.0, key.3));
+        }
+    }
+
+    fn read_open_segment(
+        file: &mut std::fs::File,
         seg_path: &Path,
         seg_day: Option<i64>,
         since: f64,
@@ -356,7 +528,6 @@ impl Requests {
         mut pending: Vec<u8>,
         added: &mut BTreeMap<String, Vec<f64>>,
     ) -> std::io::Result<(RequestKey, Vec<u8>)> {
-        let mut file = fleetd_infra::fs::open_no_follow(seg_path, std::fs::OpenOptions::new().read(true), true)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "proxy-usage ledger is not a regular file"));
@@ -404,7 +575,30 @@ impl Requests {
         Ok((key, tail))
     }
 
+    fn read_segment(
+        seg_path: &Path,
+        seg_day: Option<i64>,
+        since: f64,
+        start: u64,
+        pending: Vec<u8>,
+        added: &mut BTreeMap<String, Vec<f64>>,
+    ) -> std::io::Result<(RequestKey, Vec<u8>)> {
+        let mut file = fleetd_infra::fs::open_no_follow(seg_path, std::fs::OpenOptions::new().read(true), true)?;
+        Self::read_open_segment(&mut file, seg_path, seg_day, since, start, pending, added)
+    }
+
     fn update(&mut self, path: &Path, since: f64) -> std::io::Result<()> {
+        if self.key.is_none() {
+            if let Some(ckpt_path) = self.checkpoint.as_ref() {
+                if let Some((key, ckpt_since, tail, by_provider)) = Self::load_checkpoint(ckpt_path) {
+                    self.key = Some(key);
+                    self.since = ckpt_since;
+                    self.tail = tail;
+                    self.by_provider = by_provider;
+                    self.checkpoint_at = Some((key.0, key.3));
+                }
+            }
+        }
         let segs = fleetd_infra::ledger_resume::segments(path)?;
         if segs.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "proxy-usage ledger absent"));
@@ -412,9 +606,10 @@ impl Requests {
         let mut added: BTreeMap<String, Vec<f64>> = BTreeMap::new();
 
         // Try warm incremental resume on the segment we last read, then advance through any newer daily segments.
-        let mut resumed: Option<(RequestKey, Vec<u8>)> = None;
+        let mut resumed: Option<(RequestKey, Vec<u8>, f64)> = None;
         if let Some(old) = self.key {
             if since >= self.since {
+                let keep_since = (since - SLEW_SLACK_S).max(self.since);
                 if let Some(idx) = segs.iter().position(|s| s.day == old.0) {
                     let meta = std::fs::symlink_metadata(&segs[idx].path)?;
                     if !meta.file_type().is_file() {
@@ -429,22 +624,23 @@ impl Requests {
                         let (mut key, mut tail) = if cur_key == old && idx + 1 == segs.len() {
                             (old, std::mem::take(&mut self.tail))
                         } else {
-                            Self::read_segment(&segs[idx].path, segs[idx].day, since, old.3, std::mem::take(&mut self.tail), &mut added)?
+                            Self::read_segment(&segs[idx].path, segs[idx].day, keep_since, old.3, std::mem::take(&mut self.tail), &mut added)?
                         };
                         for seg in &segs[idx + 1..] {
-                            let (next_key, next_tail) = Self::read_segment(&seg.path, seg.day, since, 0, Vec::new(), &mut added)?;
+                            let (next_key, next_tail) = Self::read_segment(&seg.path, seg.day, keep_since, 0, Vec::new(), &mut added)?;
                             key = next_key;
                             tail = next_tail;
                         }
-                        resumed = Some((key, tail));
+                        resumed = Some((key, tail, keep_since));
                     }
                 }
             }
         }
 
-        let (reset, (key, tail)) = if let Some(got) = resumed {
+        let (reset, (key, tail, keep_since)) = if let Some(got) = resumed {
             (false, got)
         } else {
+            let read_since = (since - SLEW_SLACK_S).max(0.0);
             let seek_floor = since - SEEK_SLACK_S;
             let floor_day = fleetd_infra::ledger_resume::utc_day(seek_floor);
             let mut candidates: Vec<_> = segs.iter().filter(|s| s.day.is_none_or(|d| d >= floor_day)).collect();
@@ -456,24 +652,24 @@ impl Requests {
             let mut last_key = None;
             let mut last_tail = Vec::new();
             for (i, seg) in candidates.iter().enumerate() {
-                let start = if i == 0 || seg.day.is_none() || seg.day == Some(floor_day) {
+                let (k, t) = if i == 0 || seg.day.is_none() || seg.day == Some(floor_day) {
                     let mut file = fleetd_infra::fs::open_no_follow(&seg.path, std::fs::OpenOptions::new().read(true), true)?;
                     let meta = file.metadata()?;
                     if !meta.is_file() {
                         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "proxy-usage ledger is not a regular file"));
                     }
-                    fleetd_infra::tail::seek_since(&mut file, meta.size(), seek_floor, SEEK_GRAIN, SEEK_PROBE, ts_of)?
+                    let start = fleetd_infra::tail::seek_since(&mut file, meta.size(), seek_floor, SEEK_GRAIN, SEEK_PROBE, ts_of)?;
+                    Self::read_open_segment(&mut file, &seg.path, seg.day, read_since, start, Vec::new(), &mut added)?
                 } else {
-                    0
+                    Self::read_segment(&seg.path, seg.day, read_since, 0, Vec::new(), &mut added)?
                 };
-                let (k, t) = Self::read_segment(&seg.path, seg.day, since, start, Vec::new(), &mut added)?;
                 last_key = Some(k);
                 last_tail = t;
             }
             let Some(k) = last_key else {
                 return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "proxy-usage ledger absent"));
             };
-            (true, (k, last_tail))
+            (true, (k, last_tail, read_since))
         };
 
         if reset {
@@ -486,11 +682,18 @@ impl Requests {
             held.sort_by(f64::total_cmp);
         }
         for times in self.by_provider.values_mut() {
-            let expired = times.partition_point(|t| *t <= since);
+            let expired = times.partition_point(|t| *t <= keep_since);
             times.drain(..expired);
         }
         self.by_provider.retain(|_, t| !t.is_empty());
-        (self.key, self.since, self.tail) = (Some(key), since, tail);
+        (self.key, self.since, self.tail) = (Some(key), keep_since, tail);
+        let should_save = reset
+            || self
+                .checkpoint_at
+                .is_none_or(|(d, sz)| d != key.0 || key.3.saturating_sub(sz) >= CKPT_SAVE_STEP_BYTES);
+        if should_save {
+            self.save_checkpoint();
+        }
         Ok(())
     }
 
@@ -593,6 +796,69 @@ mod tests {
             let got = r.windows(&path, 3600.0, &[600]).unwrap();
             assert_eq!(got[&600], BTreeMap::from([("claude".to_owned(), 1)]));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requests_checkpoint_resumes_across_restart_and_invalidates_on_replace_or_corrupt() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("g5-pace-req-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proxy-usage.jsonl");
+        let ckpt = dir.join("pace-requests-cursor.bin");
+        let pad = "x".repeat(1024);
+        let row = |at: f64, p: &str| {
+            format!(
+                "{}\n",
+                json!({"v": 1, "kind": "request", "provider": p, "at": at, "ts": at, "pad": pad})
+            )
+        };
+        let mut initial = String::new();
+        for i in 0..800 {
+            initial.push_str(&row(10_000.0 + i as f64, if i % 2 == 0 { "codex" } else { "claude" }));
+        }
+        std::fs::write(&path, &initial).unwrap();
+
+        let mut cold = Requests::default().with_checkpoint(ckpt.clone());
+        let first = cold.windows(&path, 11_000.0, &[600, 3600]).unwrap();
+        assert_eq!(first[&3600]["codex"], 400);
+        assert_eq!(first[&3600]["claude"], 400);
+        assert!(ckpt.is_file(), "checkpoint must be persisted after cold read");
+
+        // Append two new rows and open a brand-new `Requests` (process restart).
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(format!("{}{}", row(11_010.0, "codex"), row(11_020.0, "devin")).as_bytes())
+            .unwrap();
+
+        let read_rchar = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .ok()
+                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse().ok()))
+                .unwrap_or(0)
+        };
+        let mut restarted = Requests::default().with_checkpoint(ckpt.clone());
+        let r0 = read_rchar();
+        let resumed = restarted.windows(&path, 11_050.0, &[600, 3600]).unwrap();
+        let r1 = read_rchar();
+        let oracle = Requests::default().windows(&path, 11_050.0, &[600, 3600]).unwrap();
+        assert_eq!(resumed, oracle, "checkpoint resume must match cold read bit-for-bit");
+        assert!(
+            r1.saturating_sub(r0) < 128 * 1024,
+            "checkpoint resume re-read the ~880 KiB ledger instead of only appended bytes: delta={} B",
+            r1.saturating_sub(r0)
+        );
+
+        // Corrupt checkpoint and replaced ledger both fall back cleanly to cold read with exact parity.
+        std::fs::write(&ckpt, b"corrupt-bytes").unwrap();
+        std::fs::write(&path, row(11_040.0, "kimi")).unwrap();
+        let mut recovered = Requests::default().with_checkpoint(ckpt);
+        let got = recovered.windows(&path, 11_050.0, &[600]).unwrap();
+        assert_eq!(got[&600], BTreeMap::from([("kimi".to_owned(), 1)]));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

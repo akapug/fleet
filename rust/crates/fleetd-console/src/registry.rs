@@ -44,8 +44,10 @@ pub enum SourceKind {
     Models,
     Landed,
     Signing,
-    Current,
+    /// The progress board (crate::console_board::PAGE), served only while its host file exists; not a PAGES row.
+    Progress,
     Activity,
+    DueTruth,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,6 +182,7 @@ pub fn experimental_pages_json() -> serde_json::Value {
     )
 }
 
+/// The routes admitted in-place by the console's default `console.write_routes`.
 pub const CONSOLE_WRITE_ROUTES: &[&str] = DEFAULT_WRITE_ROUTES;
 
 pub const DECIDE_ROUTES: &[&str] = &[
@@ -194,8 +197,10 @@ pub const DECIDE_ROUTES: &[&str] = &[
 pub const MODEL_ROUTES: &[&str] = &["/api/owner/models"];
 pub const CHAT_ROUTES: &[&str] = &[
     "/api/owner/chat",
+    "/api/owner/chat/open",
     "/api/owner/chat/read",
     "/api/owner/dm",
+    "/api/owner/meld/open",
     "/api/owner/react",
     "/api/owner/reply",
 ];
@@ -224,7 +229,7 @@ pub const KNOWN_GET_API_ENDPOINTS: &[&str] = &[
     "/api/owner/toggle",
 ];
 
-/// The 51 unique Owner Door / console POST endpoints.
+/// The 53 unique Owner Door / console POST endpoints.
 pub const KNOWN_POST_ENDPOINTS: &[&str] = &[
     "/api/decisions/comment",
     "/api/decisions/deliver",
@@ -239,6 +244,7 @@ pub const KNOWN_POST_ENDPOINTS: &[&str] = &[
     "/api/owner/burn/declare",
     "/api/owner/capacity/set",
     "/api/owner/chat",
+    "/api/owner/chat/open",
     "/api/owner/chat/read",
     "/api/owner/codex-reset",
     "/api/owner/config",
@@ -254,6 +260,7 @@ pub const KNOWN_POST_ENDPOINTS: &[&str] = &[
     "/api/owner/inject/act",
     "/api/owner/kudos",
     "/api/owner/launch",
+    "/api/owner/meld/open",
     "/api/owner/models",
     "/api/owner/modules/loo",
     "/api/owner/modules/preset",

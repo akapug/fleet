@@ -197,6 +197,10 @@ impl Reader<'_> {
         if !is_name(project) {
             return Some(format!("{} is not a project name", repr(project)));
         }
+        // Reads judge expiry and writes stamp the word, even without a registry.
+        if !self.now.is_finite() {
+            return Some("ship mode clock is not finite".into());
+        }
         let names = self.names?;
         match names() {
             Err(why) => Some(format!("the project registry did not read ({why})")),
@@ -481,6 +485,36 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_clock_neither_trusts_nor_replaces_a_fast_override() {
+        let dir = std::env::temp_dir().join(format!("ship-mode-clock-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let expiry = "2026-11-20T00:00:00Z";
+        let word = make_word("alpha", "fast", Some(expiry), "seat-a", "2026-11-19T22:00:00Z", "test");
+        let config = dir.join(products::CONFIG);
+        let original = json!({ MODE_KEY: [word] }).to_string();
+        std::fs::write(&config, &original).unwrap();
+        let product = Product::fleet(&dir, None, catalog::Catalog::shipped_fleet());
+        let reader = |now| Reader { product: &product, names: None, now };
+        let end = parse_iso(expiry).unwrap();
+        for (now, expected) in [(end - 1.0, "fast"), (end, "gated")] {
+            let (rc, rec) = reader(now).read("alpha");
+            assert_eq!(rc, 0, "{rec:?}");
+            assert_eq!(rec["effective"], expected);
+        }
+        for now in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            let (rc, rec) = reader(now).read("alpha");
+            assert_eq!(rc, FAIL_RC, "{now}: {rec:?}");
+            assert_eq!(rec["effective"], "gated");
+            assert!(rec["error"].as_str().unwrap().contains("clock"));
+            let (rc, lines) = set_mode(&reader(now), "alpha", "fast", Some("extend"), Some(1.0), None, &|_| Ok(()));
+            assert_eq!(rc, FAIL_RC, "{lines:?}");
+            assert!(lines[0].contains("clock"));
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn only_set_writes() {
         let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(writes(&w(&["ship", "mode", "set", "--project", "a", "fast", "--because", "b"])));
@@ -490,8 +524,8 @@ mod tests {
     }
 
     #[test]
-    fn names_are_priors_pattern() {
-        assert!(is_name("fleet-main_2.x"));
+    fn names_follow_shipmode_pattern() {
+        assert!(is_name("fleet-worker_2.x"));
         for bad in ["", "-a", ".a", "a/b", "../x", &"a".repeat(129)] {
             assert!(!is_name(bad), "{bad}");
         }

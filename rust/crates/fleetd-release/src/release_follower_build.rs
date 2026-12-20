@@ -487,7 +487,7 @@ mod tests {
     impl Fake {
         fn new(steps: impl IntoIterator<Item = (&'static str, i32, String)>) -> Self {
             let path = std::env::temp_dir().join(format!(
-                "currentfollow-build-test-{}-{}",
+                "release-follower-build-test-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));

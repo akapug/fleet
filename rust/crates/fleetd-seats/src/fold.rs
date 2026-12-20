@@ -6155,7 +6155,7 @@ mod pointer_compaction_stats_tooth {
     }
 
     #[test]
-    fn grouped_pointer_chars_after_matches_prior_python_len() {
+    fn grouped_pointer_chars_after_uses_scalar_char_len() {
         let singleton = format!("[folded 1 pointers; source lines 3 of {U} \u{2014} note: \u{1F600}]");
         let human = serde_json::json!({
             "type": "user",
@@ -6181,14 +6181,14 @@ mod pointer_compaction_stats_tooth {
         assert_eq!(
             grouped_text,
             format!("[folded 2 pointers; source lines 3, 5 of {U}]"),
-            "the grouped pointer text is prior's"
+            "the grouped pointer text matches the expected format"
         );
 
         let row = stats
             .get("pointer compaction (grouped same-session runs)")
             .copied()
             .expect("the grouped-run stat is recorded");
-        assert_eq!(row, [1, 235, 163], "prior answered [1, 235, 163] for this fixture");
+        assert_eq!(row, [1, 235, 163], "expected [1, 235, 163] for this fixture");
     }
 }
 
@@ -6208,7 +6208,7 @@ mod len_unit_sweep_tooth {
                 {"type": "redacted_thinking", "data": format!("d{E}")},
             ]},
         });
-        assert_eq!(signature_chars(&rec), 6, "prior signature_chars answered 6 (sig\u{1F600}=4, d\u{1F600}=2)");
+        assert_eq!(signature_chars(&rec), 6, "signature_chars counts 6 Unicode scalars (sig\u{1F600}=4, d\u{1F600}=2)");
     }
 
     #[test]
@@ -6225,7 +6225,7 @@ mod len_unit_sweep_tooth {
         });
         f.reasoning(&mut d, 0);
         let row = f.stats.get("assistant: reasoning left out (signature chars)").copied().expect("stat recorded");
-        assert_eq!(row, [1, 9, 0], "prior answered [1, 9, 0] (sig\u{1F600}+th\u{1F600}+d\u{1F600})");
+        assert_eq!(row, [1, 9, 0], "expected [1, 9, 0] (sig\u{1F600}+th\u{1F600}+d\u{1F600})");
     }
 
     #[test]
@@ -6239,7 +6239,7 @@ mod len_unit_sweep_tooth {
         // k=0 differs from newest["stop"]=1, so this is not the newest copy and gets replaced.
         f.user(&mut d, 3, 0, &HashMap::from([("stop".to_owned(), 1usize)]), &HashMap::new(), &mut HashSet::new());
         let row = f.stats.get("system: repeated Stop-hook feedback").copied().expect("stat recorded");
-        assert_eq!(row, [1, 28, 93], "prior answered [1, 28, 93] (content py-len 28, replacement 93)");
+        assert_eq!(row, [1, 28, 93], "expected [1, 28, 93] (content scalar len 28, replacement 93)");
     }
 
     #[test]
@@ -6251,7 +6251,7 @@ mod len_unit_sweep_tooth {
         assert_eq!(
             out,
             format!("HEAD{E}{E}{E}TAI\n{MARK}rest of the task notification, 251 chars, source line 7 of src]"),
-            "prior answered 251 (= py-len 261 - notice_chars 10)"
+            "expected 251 (= scalar len 261 - notice_chars 10)"
         );
     }
 
@@ -6264,7 +6264,7 @@ mod len_unit_sweep_tooth {
         assert_eq!(
             out,
             format!("{MARK}task notification abc, 66 chars, source line 9 of src]"),
-            "prior answered 66 (py-len of the 40-emoji notification)"
+            "expected 66 (scalar len of the 40-emoji notification)"
         );
     }
 
@@ -6282,8 +6282,8 @@ mod len_unit_sweep_tooth {
         });
         f.assistant(&mut d, 0);
         let got = get(&d["message"]["content"][0], "input").and_then(|i| get_str(i, "command")).unwrap_or("");
-        assert_eq!(got, cmd, "prior keeps an input of py-len 7 at input_chars 8; a jslen port folds it");
-        assert!(f.stats.is_empty(), "prior records no input stat for this record");
+        assert_eq!(got, cmd, "keeps an input of scalar len 7 at input_chars 8; UTF-16 len would fold it");
+        assert!(f.stats.is_empty(), "records no input stat for this record");
     }
 
     #[test]
@@ -6302,7 +6302,7 @@ mod len_unit_sweep_tooth {
         assert_eq!(
             got,
             format!(": \"{MARK}Bash command, 8 chars | cv cat --input src t2]\""),
-            "prior emitted 8 (py-len of \"echo 😀😀😀\"); a jslen port emits 11"
+            "emits 8 (scalar len of \"echo 😀😀😀\"); UTF-16 len would emit 11"
         );
     }
 

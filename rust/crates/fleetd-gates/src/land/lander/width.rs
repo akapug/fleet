@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_caps_replays_the_ledger_as_priors_width_caps_does() {
+    fn budget_caps_replays_ledger_halve_and_regrow() {
         use super::BUDGET;
         let rides: Vec<(usize, &str)> = vec![
             (27, "refused:push"),

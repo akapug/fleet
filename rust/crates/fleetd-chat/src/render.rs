@@ -730,12 +730,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launder_drops_what_prior_drops_and_keeps_tabs() {
+    fn launder_strips_control_chars_and_keeps_tabs() {
         assert_eq!(launder("a\u{1b}[31mb\u{202e}c\nd\te\u{2028}"), "a[31mbcd\te");
     }
 
     #[test]
-    fn day_stamp_matches_prior_for_another_day_and_garbage() {
+    fn day_stamp_formats_other_days_and_malformed_input() {
         assert_eq!(day_stamp("2026-01-02T03:04:05Z"), "Jan 02 03:04Z");
         assert_eq!(day_stamp("short"), "--:--");
         assert_eq!(day_stamp("2026-13-02T03:04:05Z"), "??? 02 03:04Z");

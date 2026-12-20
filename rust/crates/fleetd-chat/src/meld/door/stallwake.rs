@@ -2,7 +2,8 @@
 //! its stall is due, so a quiet fleet costs one timer and no room reads. At the first stall it posts one row that wakes
 //! the seat whose move it is with an addressed typed ask (meeting.lifecycle's `owed`); a seat that is resting or has no
 //! live beacon isn't woken, and the wake goes to the other side instead, saying why. At the next stall it invites one
-//! live seat with room from the capacity memos. The rows are the record (a sealed `meld-stall` fact plus one ask per
+//! live seat with room from the capacity memos — a coordinate meld instead re-asks the seats still owing DONE, never
+//! an outsider. The rows are the record (a sealed `meld-stall` fact plus one ask per
 //! woken seat), so a restart reads its typed epoch/count and neither repeats nor forgets one.
 //!
 //! The same pass reveals a converge meld's blind round when its entry window passes (parts/converge.py `look`), and
@@ -90,13 +91,28 @@ fn seed_norms(seed: &str, settings: &Settings) -> meeting::Norms {
     meeting::read_norms(seed, &fallback)
 }
 
-fn live_seat(store: &ChatStore, name: &str, now: i64) -> String {
-    crate::roster::resolve_live_seat(store, name, now).unwrap_or_else(|| name.to_string())
+fn live_seat(store: &ChatStore, name: &str, now: i64, memo: &mut BTreeMap<String, String>) -> String {
+    if let Some(hit) = memo.get(name) {
+        return hit.clone();
+    }
+    let resolved = crate::roster::resolve_live_seat(store, name, now).unwrap_or_else(|| name.to_string());
+    memo.insert(name.to_string(), resolved.clone());
+    resolved
 }
 
-/// `meld.life_of`: (the lifecycle, its norms, the time of its last move or None) for one epoch, read from every row of it.
+/// `meld.life_of`: (the lifecycle, its norms, the time of its last move or None, the seats that yielded) for one epoch, read from every row of it.
 #[allow(clippy::too_many_arguments)]
-fn life_of(store: &ChatStore, room: &Room, epoch: i64, seed: &str, convener: &str, invited: &[String], now: i64, settings: &Settings) -> (meeting::Life, meeting::Norms, Option<i64>) {
+fn life_of(
+    store: &ChatStore,
+    room: &Room,
+    epoch: i64,
+    seed: &str,
+    convener: &str,
+    invited: &[String],
+    now: i64,
+    settings: &Settings,
+    seat_memo: &mut BTreeMap<String, String>,
+) -> (meeting::Life, meeting::Norms, Option<i64>, BTreeSet<String>) {
     let spoken: Vec<meeting::Spoken> = room
         .rows
         .iter()
@@ -104,7 +120,7 @@ fn life_of(store: &ChatStore, room: &Room, epoch: i64, seed: &str, convener: &st
         .filter_map(|(m, s)| {
             let s = s.as_ref().filter(|s| s.epoch == Some(epoch))?;
             Some(meeting::Spoken {
-                from: live_seat(store, &s.from, now),
+                from: live_seat(store, &s.from, now, seat_memo),
                 text: s.text.clone(),
                 at: meeting::row_time(m.get("ts").and_then(Value::as_str)),
                 marker: s.marker.map(str::to_string),
@@ -113,14 +129,18 @@ fn life_of(store: &ChatStore, room: &Room, epoch: i64, seed: &str, convener: &st
         })
         .collect();
     let n = seed_norms(seed, settings);
-    let mut parties: BTreeSet<String> = invited.iter().map(|s| live_seat(store, s, now)).collect();
-    parties.insert(live_seat(store, convener, now));
+    let mut parties: BTreeSet<String> = invited.iter().map(|s| live_seat(store, s, now, seat_memo)).collect();
+    parties.insert(live_seat(store, convener, now, seat_memo));
     if n.ask() == Some("help") {
-        parties.extend(meeting::rescuers(&room.rows, epoch).into_iter().map(|s| live_seat(store, &s, now)));
+        parties.extend(
+            meeting::rescuers(&room.rows, epoch)
+                .into_iter()
+                .map(|s| live_seat(store, &s, now, seat_memo)),
+        );
     }
     let last = spoken.iter().filter_map(|r| r.at).max();
     let parties: Vec<String> = parties.into_iter().collect();
-    (meeting::lifecycle(&spoken, &parties, now, &n, None), n, last)
+    (meeting::lifecycle(&spoken, &parties, now, &n, None), n, last, meeting::yielded(&spoken))
 }
 
 /// `meld.reach`: (Ok, "") when a wake can reach `seat`, else Err(why): resting (or an unreadable rest record, which
@@ -234,17 +254,23 @@ fn invite(
 }
 
 /// `look`: (the wake row posted or None, when to look again or None) for the newest meeting in `room`.
-fn stall_look(store: &ChatStore, settings: &Settings, plane: &WakePlane, poster: &Poster, room_name: &str, now: f64) -> Result<(Option<crate::types::ChatRow>, Option<f64>), String> {
-    let room = match Room::read(store, room_name) {
-        Ok(room) => room,
-        Err(_) => return Ok((None, None)),
-    };
+#[allow(clippy::too_many_arguments)]
+fn stall_look_room(
+    store: &ChatStore,
+    settings: &Settings,
+    plane: &WakePlane,
+    poster: &Poster,
+    room_name: &str,
+    room: &Room,
+    now: f64,
+    seat_memo: &mut BTreeMap<String, String>,
+) -> Result<(Option<crate::types::ChatRow>, Option<f64>), String> {
     let (epoch, convener, seed) = room.seed(None, false);
     let (Some(epoch), Some(convener), Some(seed)) = (epoch, convener, seed) else { return Ok((None, None)) };
     let now_i = now as i64;
-    let convener = live_seat(store, &convener, now_i);
-    let invited: Vec<String> = invited(&seed).into_iter().map(|s| live_seat(store, &s, now_i)).collect();
-    let (life, n, last) = life_of(store, &room, epoch, &seed, &convener, &invited, now_i, settings);
+    let convener = live_seat(store, &convener, now_i, seat_memo);
+    let invited: Vec<String> = invited(&seed).into_iter().map(|s| live_seat(store, &s, now_i, seat_memo)).collect();
+    let (life, n, last, yielded) = life_of(store, room, epoch, &seed, &convener, &invited, now_i, settings, seat_memo);
     let wakes = meeting::wakes_of(&room.rows, epoch, last);
     let (stage, again) = meeting::next_wake(&life, last, &wakes, now_i, &n, settings.int(WAKES), settings.int(REWAKE));
     let Some(stage) = stage else { return Ok((None, again)) };
@@ -255,10 +281,18 @@ fn stall_look(store: &ChatStore, settings: &Settings, plane: &WakePlane, poster:
     let closed: BTreeSet<String> = room
         .said()
         .filter(|s| s.epoch == Some(epoch) && s.marker == Some("DONE"))
-        .map(|s| live_seat(store, &s.from, now_i))
+        .map(|s| live_seat(store, &s.from, now_i, seat_memo))
         .collect();
-    let open_parties: Vec<String> = parties.iter().filter(|p| !closed.contains(*p)).cloned().collect();
-    let (words, to) = if stage == 1 {
+    // A seat that closed or yielded is never the one a wake routes to: when nobody else can take it, nobody is woken.
+    // A coordinate meld counts only DONE as an answer, so a YIELD or HOLD excuses nobody there.
+    let open_parties: Vec<String> = if coordinate::is_coordinate(&seed) {
+        parties.iter().filter(|p| !closed.contains(*p)).cloned().collect()
+    } else {
+        parties.iter().filter(|p| !closed.contains(*p) && !yielded.contains(*p)).cloned().collect()
+    };
+    // A coordinate room closes on its parties' own DONES, so every stall wake — not only the first — asks the seats
+    // still owing one; the outsider invite is the rescue for meetings, never for this kind.
+    let (words, to) = if stage == 1 || coordinate::is_coordinate(&seed) {
         first(&c, &life.owed, &open_parties, poster, now)
     } else {
         invite(&c, &parties, &convener, &room.rows, epoch, poster, now, &n, store, settings)
@@ -297,15 +331,18 @@ fn stall_look(store: &ChatStore, settings: &Settings, plane: &WakePlane, poster:
 }
 
 /// `converge.look`: reveal a converge epoch whose window passed, or whose every required diagnosis is in with no reveal
-/// yet (a race between two last says). -> when to look again, or None.
-fn converge_look(store: &ChatStore, plane: &WakePlane, poster: &Poster, room_name: &str, now: f64) -> Result<Option<f64>, String> {
-    let room = match Room::read(store, room_name) {
-        Ok(room) => room,
-        Err(_) => return Ok(None),
-    };
+/// yet (a race between two last says). -> (when to look again or None, whether a reveal row was posted).
+fn converge_look_room(
+    store: &ChatStore,
+    plane: &WakePlane,
+    poster: &Poster,
+    room_name: &str,
+    room: &Room,
+    now: f64,
+) -> Result<(Option<f64>, bool), String> {
     let (epoch, convener, seed) = room.seed(None, false);
-    let Some(w) = seed.as_deref().and_then(converge::blind_window) else { return Ok(None) };
-    let (Some(epoch), Some(convener)) = (epoch, convener) else { return Ok(None) };
+    let Some(w) = seed.as_deref().and_then(converge::blind_window) else { return Ok((None, false)) };
+    let (Some(epoch), Some(convener)) = (epoch, convener) else { return Ok((None, false)) };
     let invited = invited(seed.as_deref().unwrap_or(""));
     let mut parties: Vec<String> = vec![convener.clone()];
     parties.extend(invited.iter().filter(|p| **p != convener).cloned());
@@ -320,16 +357,16 @@ fn converge_look(store: &ChatStore, plane: &WakePlane, poster: &Poster, room_nam
         session: None,
         review: &review_fn,
     };
-    let (sealed, revealed) = converge::state(&door.converge_rows(&room), epoch, &parties);
+    let (sealed, revealed) = converge::state(&door.converge_rows(room), epoch, &parties);
     if revealed {
-        return Ok(None);
+        return Ok((None, false));
     }
     let due = epoch + w;
     let sealed_low: BTreeSet<String> = sealed.iter().map(|s| cf(s)).collect();
     let req_low: BTreeSet<String> = req.iter().map(|p| cf(p)).collect();
     let every = req_low.iter().all(|p| sealed_low.contains(p));
     if !every && (now as i64) < due {
-        return Ok(Some(due as f64));
+        return Ok((Some(due as f64), false));
     }
     let in_n = req_low.intersection(&sealed_low).count();
     let why = if every {
@@ -342,7 +379,7 @@ fn converge_look(store: &ChatStore, plane: &WakePlane, poster: &Poster, room_nam
     let seed_key = agreement::load_machine_seed(store).ok().flatten();
     crate::post::machine_row(store, room_name, meeting::WAKE_SENDER, &text, seed_key.as_ref(), None).map_err(|e| e.to_string())?;
     plane.notify_room(room_name);
-    Ok(None)
+    Ok((None, true))
 }
 
 /// The timer.
@@ -391,23 +428,54 @@ impl Watch {
         let wakes = settings.int(WAKES) > 0;
         let caller = Caller { name: meeting::WAKE_SENDER.to_string(), public_key_hex: String::new(), principal_id: None, project_id: None };
         let poster = Poster::new(store, settings, plane, caller).with_seats(seats);
+        let mut seat_memo: BTreeMap<String, String> = BTreeMap::new();
         for room in rooms {
             self.due.remove(&room);
+            let checked = read_checked(store, &room);
+            if checked.fault.as_deref() == Some("unreadable") {
+                continue;
+            }
             let mut due: Vec<f64> = Vec::new();
             let mut failed = false;
-            match rapid::look(store, &room, now, plane) {
-                Ok(v) => due.extend(v),
-                Err(_) => failed = true,
-            }
+            let rapid_posted = match rapid::look_rows(store, &room, &checked.rows, now, plane) {
+                Ok((v, posted)) => {
+                    due.extend(v);
+                    posted
+                }
+                Err(_) => {
+                    failed = true;
+                    false
+                }
+            };
             if !failed && is_meeting_room(&room) {
+                let mut parsed_room = if rapid_posted {
+                    match Room::read(store, &room) {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    }
+                } else {
+                    Room::of(checked.rows.clone())
+                };
                 // A converge meld's REVEAL is due whether or not stalls wake; the reveal is read before the
                 // stall, which then sees it.
-                match converge_look(store, plane, &poster, &room, now) {
-                    Ok(v) => due.extend(v),
-                    Err(_) => failed = true,
-                }
+                let converge_posted = match converge_look_room(store, plane, &poster, &room, &parsed_room, now) {
+                    Ok((v, posted)) => {
+                        due.extend(v);
+                        posted
+                    }
+                    Err(_) => {
+                        failed = true;
+                        false
+                    }
+                };
                 if !failed && wakes {
-                    match stall_look(store, settings, plane, &poster, &room, now) {
+                    if converge_posted {
+                        match Room::read(store, &room) {
+                            Ok(fresh) => parsed_room = fresh,
+                            Err(_) => continue,
+                        }
+                    }
+                    match stall_look_room(store, settings, plane, &poster, &room, &parsed_room, now, &mut seat_memo) {
                         Ok((_, v)) => due.extend(v),
                         Err(_) => failed = true,
                     }
@@ -513,6 +581,372 @@ mod tests {
         let rows2 = room_rows(&store, "meld-1-settle");
         let wakes2: Vec<&Row> = rows2.iter().filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings")).collect();
         assert_eq!(wakes2.len(), 1, "no second wake inside the rewake window");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows for one room, each `(seconds before now, from, text)`.
+    fn write_rows(store: &ChatStore, room: &str, now: i64, rows: &[(i64, &str, String)]) {
+        let ts = |e: i64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
+        let mut text = String::new();
+        for (i, (ago, from, body)) in rows.iter().enumerate() {
+            let mut row = serde_json::json!({"ts": ts(now - ago), "from": from, "text": body, "id": format!("r{i}")});
+            // The door seals each marked chunk with its marker (a DONE counts only so).
+            if let Some(mk) = MARKERS.iter().find(|mk| body.ends_with(&format!("[{mk}]"))) {
+                row["meld_marker"] = Value::from(*mk);
+            }
+            text.push_str(&serde_json::to_string(&row).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(store.room_path(room), text).unwrap();
+    }
+
+    /// The one stall wake row's text and the seats it addresses (its leading @names and its asks' `of`).
+    fn the_wake(store: &ChatStore, room: &str) -> (String, BTreeSet<String>) {
+        let rows = room_rows(store, room);
+        let wakes: Vec<&Row> = rows.iter().filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings")).collect();
+        assert_eq!(wakes.len(), 1, "one stall wake row: {rows:?}");
+        let text = wakes[0].get("text").and_then(Value::as_str).unwrap_or("").to_string();
+        let head = text.split("<fact").next().unwrap_or("");
+        let at: BTreeSet<String> = head.split_whitespace().filter_map(|w| w.strip_prefix('@')).map(str::to_string).collect();
+        let of: BTreeSet<String> = text.split("of=\"").skip(1).filter_map(|s| s.split('"').next()).map(str::to_string).collect();
+        assert_eq!(at, of, "the @names and the asks name the same seats: {text}");
+        (text, at)
+    }
+
+    fn real_now() -> f64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+    }
+
+    fn seed_text(epoch: i64, invited: &str) -> String {
+        format!("[MELD e:{epoch}] PROBLEM: keep the queue moving | convener=alice invited={invited} | NORMS: style=pair stall=1m abandon=24h quote=off")
+    }
+
+    fn ready_text(seat: &str, epoch: i64) -> String {
+        format!("@alice [MELD e:{epoch}] READY:{epoch} ({seat} joined the meld)")
+    }
+
+    fn chunk(epoch: i64, words: &str, marker: &str) -> String {
+        format!("[MELD e:{epoch}] {words} [{marker}]")
+    }
+
+    fn seats(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_stall_goes_to_the_convener_alone_once_every_joiner_has_yielded_or_closed() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-1-open";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", seed_text(e, "bob,carol,dave")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (3570, "dave", ready_text("dave", e)),
+                (1800, "bob", chunk(e, "my leg landed; closing", "DONE")),
+                (1200, "carol", chunk(e, "my leg is clear", "YIELD")),
+                (600, "dave", chunk(e, "unchanged, nothing queued", "YIELD")),
+            ],
+        );
+        for s in ["alice", "bob", "carol", "dave"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert_eq!(to, seats(&["alice"]), "only the silent convener owes the outcome: {text}");
+        assert!(text.contains("bob closed; carol, dave yielded; waiting on alice"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stall_wakes_nobody_when_every_joiner_yielded_and_the_convener_cannot_be_woken() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-5-open";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", seed_text(e, "bob,carol")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (1200, "bob", chunk(e, "my leg is clear", "YIELD")),
+                (600, "carol", chunk(e, "unchanged", "YIELD")),
+            ],
+        );
+        // alice has no live beacon; the yielders do, and still are not the ones the wake goes to.
+        for s in ["bob", "carol"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert!(to.is_empty(), "nobody is woken: {text}");
+        assert!(text.contains("No one in it can be woken (alice has no live beacon)"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stall_still_wakes_a_joiner_that_has_not_yielded_and_spares_the_ones_that_did() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-2-open";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", seed_text(e, "bob,carol,eve")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (3570, "eve", ready_text("eve", e)),
+                (1200, "bob", chunk(e, "my leg is clear", "YIELD")),
+                (600, "carol", chunk(e, "unchanged", "YIELD")),
+            ],
+        );
+        for s in ["alice", "bob", "carol", "eve"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert_eq!(to, seats(&["eve"]), "the joiner that never yielded is woken, the yielders and the convener are not: {text}");
+        assert!(text.contains("bob, carol yielded; waiting on eve"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_yield_from_an_older_epoch_does_not_excuse_a_joiner() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let n = now as i64;
+        let (old, e) = (n - 7200, n - 3600);
+        let room = "meld-3-reopened";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (7200, "alice", seed_text(old, "bob,carol")),
+                (7190, "bob", ready_text("bob", old)),
+                (7000, "bob", chunk(old, "my take on the first round", "YIELD")),
+                (3600, "alice", seed_text(e, "bob,carol")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (600, "carol", chunk(e, "my take", "YIELD")),
+            ],
+        );
+        for s in ["alice", "bob", "carol"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert_eq!(to, seats(&["bob"]), "bob yielded only in the older epoch, so this one still waits on him: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pair_meld_still_hands_the_floor_back_and_forth() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-4-pair";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", seed_text(e, "bob")),
+                (3590, "bob", ready_text("bob", e)),
+                (1800, "bob", chunk(e, "here is my read", "YIELD")),
+                (600, "alice", chunk(e, "and my answer", "YIELD")),
+            ],
+        );
+        for s in ["alice", "bob"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert_eq!(to, seats(&["bob"]), "the convener's later YIELD hands bob the floor again: {text}");
+        assert!(text.contains("alice yielded; waiting on bob"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standing_room_without_rapid_short_circuits_and_rapid_timeout_still_closes() {
+        let (dir, store, settings, plane) = scratch();
+        let now = 1_790_000_500.0;
+        let plain_room = "meld-0-standing-alice-bob";
+        let mut plain_lines = String::new();
+        for i in 0..200 {
+            let row = serde_json::json!({
+                "id": format!("s{i}"),
+                "from": if i % 2 == 0 { "alice" } else { "bob" },
+                "text": format!("[STANDING] ordinary update {i}"),
+                "ts": "2026-12-18T00:00:00Z",
+            });
+            plain_lines.push_str(&row.to_string());
+            plain_lines.push('\n');
+        }
+        std::fs::write(store.room_path(plain_room), plain_lines).unwrap();
+        let checked = crate::rows::read_checked(&store, plain_room);
+        let (due, posted) = rapid::look_rows(&store, plain_room, &checked.rows, now, &plane).unwrap();
+        assert_eq!((due, posted), (None, false), "non-rapid standing room must return (None, false)");
+
+        // Adding a timed-out rapid OPEN in a meeting room with alice as convener must close and write rapid-end.
+        let rapid_room = "meld-1790000001-rapid";
+        let seed_row = serde_json::json!({
+            "id": "m0",
+            "from": "alice",
+            "text": "[MELD e:1790000001] PROBLEM: settle? | convener=alice invited=carol | NORMS: style=pair stall=60m abandon=24h quote=off",
+            "ts": "2026-12-18T00:00:00Z",
+        });
+        let open_row = serde_json::json!({
+            "id": "r1",
+            "from": "alice",
+            "rapid": "0123abcd",
+            "text": "[RAPID r:0123abcd] OPEN until=1790000400 join=1790000200 idle=60 family=alpha | settle?",
+            "ksig": {"at": 1_790_000_000i64 * 1_000_000_000},
+        });
+        std::fs::write(
+            store.room_path(rapid_room),
+            format!("{seed_row}\n{open_row}\n"),
+        )
+        .unwrap();
+        let checked_r = crate::rows::read_checked(&store, rapid_room);
+        let (due_r, posted_r) = rapid::look_rows(&store, rapid_room, &checked_r.rows, now, &plane).unwrap();
+        assert_eq!(due_r, None);
+        assert!(posted_r, "timed-out rapid meld must post rapid-end");
+
+        let mut watch = Watch::new();
+        let wait = watch.pass_once(&store, &settings, &plane, None, now);
+        assert!(wait > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A coordinate seed: the same NORMS stamp plus ` kind=coordinate`.
+    fn coordinate_seed_text(epoch: i64, invited: &str) -> String {
+        format!("[MELD e:{epoch}] PROBLEM: keep the queue moving | convener=alice invited={invited} | NORMS: style=pair stall=1m abandon=24h quote=off kind=coordinate")
+    }
+
+    #[test]
+    fn a_coordinate_stall_wakes_only_the_seats_still_owing_done() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-6-coordinate";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", coordinate_seed_text(e, "bob,carol")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (1800, "alice", chunk(e, "my part is done", "DONE")),
+                (1200, "bob", chunk(e, "mine too", "DONE")),
+                // carol never answers; bob even yields later and still owes DONE — a yield excuses nobody here.
+                (600, "bob", chunk(e, "passing the floor", "YIELD")),
+            ],
+        );
+        for s in ["alice", "bob", "carol"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert_eq!(to, seats(&["carol"]), "only the seat still owing DONE is woken: {text}");
+        assert!(text.contains("alice, bob closed; waiting on carol"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_coordinate_second_stall_still_asks_the_owing_seat_never_a_free_outsider() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-8-coordinate";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", coordinate_seed_text(e, "bob,carol")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (1800, "alice", chunk(e, "my part is done", "DONE")),
+                (1200, "bob", chunk(e, "mine too", "DONE")),
+                (600, "bob", chunk(e, "passing the floor", "YIELD")),
+            ],
+        );
+        for s in ["alice", "bob", "carol", "dave"] {
+            beacon(&store, s);
+        }
+        // dave is a free outsider — a fresh slots memo and a live beacon — the seat a later stall's invite() would pick.
+        let slots = store.fleet_global().join(".state").join("stopguard-slots-dave.json");
+        let memo = |at: f64| {
+            std::fs::write(
+                &slots,
+                serde_json::json!({"v": 1, "seat": "dave", "at": at, "free": 3, "running": 0, "effective": 3}).to_string(),
+            )
+            .unwrap();
+        };
+        memo(now);
+        let mut watch = Watch::new();
+        watch.pass_once(&store, &settings, &plane, None, now);
+        // The rewake falls due rewake_m after the first wake's row; restamp dave's memo so it is fresh for that pass.
+        let later = now + 1900.0;
+        memo(later);
+        watch.pass_once(&store, &settings, &plane, None, later);
+
+        let wakes: Vec<String> = room_rows(&store, room)
+            .iter()
+            .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
+            .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
+            .collect();
+        assert_eq!(wakes.len(), 2, "the first stall and its rewake each post one wake: {wakes:?}");
+        for text in &wakes {
+            let head = text.split("<fact").next().unwrap_or("");
+            let to: BTreeSet<String> = head.split_whitespace().filter_map(|w| w.strip_prefix('@')).map(str::to_string).collect();
+            assert_eq!(to, seats(&["carol"]), "every coordinate stall wake asks only the seat still owing DONE: {text}");
+            assert!(text.contains("of=\"carol\""), "{text}");
+            assert!(!text.contains("dave"), "the free outsider is never asked: {text}");
+        }
+        assert!(wakes[1].contains("is=\"2\""), "the second wake is the rewake's: {}", wakes[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_coordinate_room_with_every_done_never_wakes() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-7-coordinate";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", coordinate_seed_text(e, "bob,carol")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (1800, "alice", chunk(e, "my part is done", "DONE")),
+                (1200, "bob", chunk(e, "mine too", "DONE")),
+                (600, "carol", chunk(e, "and mine", "DONE")),
+            ],
+        );
+        for s in ["alice", "bob", "carol"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let rows = room_rows(&store, room);
+        let wakes: Vec<&Row> = rows.iter().filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings")).collect();
+        assert!(wakes.is_empty(), "a closed coordinate room wakes nobody: {rows:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

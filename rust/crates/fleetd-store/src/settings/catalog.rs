@@ -42,6 +42,12 @@ impl Catalog {
         Catalog::clone(Self::cached_fleet())
     }
 
+    /// The cached shipped fleet catalog as a shared handle: a caller that looks up a few keys per request shares the
+    /// one parse instead of deep-cloning its entries (~3.15 MiB) on each call.
+    pub fn shipped_fleet_arc() -> Arc<Self> {
+        Arc::clone(Self::cached_fleet())
+    }
+
     pub fn shipped_fab() -> Self {
         Catalog::clone(Self::cached_fab())
     }
@@ -535,4 +541,19 @@ fn under_root(key: &str, raw: &str, root: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod shared_catalog_tests {
+    use super::*;
+
+    /// The shared handle is the one cached parse, never a deep clone of its 3,400-odd entries: two handles are the
+    /// same allocation, and the catalog it answers from is the shipped fleet one.
+    #[test]
+    fn the_shared_shipped_fleet_handle_is_the_one_cached_parse_not_a_clone() {
+        let one = Catalog::shipped_fleet_arc();
+        let two = Catalog::shipped_fleet_arc();
+        assert!(Arc::ptr_eq(&one, &two), "each call deep-cloned the shipped catalog");
+        assert_eq!(one.keys.len(), Catalog::shipped_fleet().keys.len());
+    }
 }

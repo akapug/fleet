@@ -22,6 +22,26 @@ func taskWrites(verb string) bool {
 	}
 }
 
+var taskFilterCheck = chatFiltered
+
+// taskWhole says whether this task call should ask fleetd for unbudgeted output without
+// scanning /proc when the answer is already fixed: write verbs never page under
+// read.budget_bytes, and --json (before --) always prints whole.
+func taskWhole(verb string, args []string) bool {
+	if taskWrites(verb) {
+		return false
+	}
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--json" {
+			return true
+		}
+	}
+	return taskFilterCheck() != ""
+}
+
 func taskDeadlineError(err error, timeout time.Duration, write bool) error {
 	var timed net.Error
 	if !errors.As(err, &timed) || !timed.Timeout() {
@@ -61,7 +81,7 @@ func serveTaskRead(verb string) func(args []string, call routeCall) routeOutcome
 			return routeOutcome{miss: taskDeadlineError(err, timeout, false)}
 		}
 		defer c.Close()
-		fields := map[string]any{"args": args, "cwd": cwd, "whole": chatFiltered() != ""}
+		fields := map[string]any{"args": args, "cwd": cwd, "whole": taskWhole(verb, args)}
 		resp, err := c.CallOrDefer(call.socket, proto.Request{Op: "task." + verb, Fields: fields}, timeout, os.Stdout)
 		if err != nil {
 			return routeOutcome{miss: taskDeadlineError(err, timeout, taskWrites(verb))}

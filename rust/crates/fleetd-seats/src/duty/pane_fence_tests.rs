@@ -73,7 +73,7 @@ struct World { root: PathBuf, duty: SeatsDuty, pty: Arc<Mutex<Pty>>, census: Arc
 impl World {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("current-pane-fence-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("fleetd-pane-fence-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let global = root.join("_global");
         let state = global.join("front");
         fs::create_dir_all(state.join("seats")).unwrap();

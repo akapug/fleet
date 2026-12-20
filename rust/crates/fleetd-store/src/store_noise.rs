@@ -19,7 +19,7 @@ const STEM_COMMON_FLOOR: usize = 4;
 const LONE_COMMON: f64 = 0.04;
 const NOISE_COMMON: f64 = 0.01;
 const DUP_TAG: &str = "prem:b2b:";
-const CORE_KEYS_PRIOR: [&str; 11] = [
+const CORE_RECORD_KEYS: [&str; 11] = [
     "v", "op", "premise_id", "root", "project", "digest", "ts", "source", "attest_by",
     "supersedes", "supersedes_record",
 ];
@@ -261,7 +261,7 @@ fn verify_record(
             );
         }
         let mut core = Map::new();
-        for k in CORE_KEYS_PRIOR {
+        for k in CORE_RECORD_KEYS {
             core.insert(
                 k.to_string(),
                 rec.get(k).cloned().unwrap_or(Value::String(String::new())),

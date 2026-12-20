@@ -21,13 +21,6 @@
       "max": 86400,
       "doc": "Seconds before the incident watch applies the same remedy to the same item again while its incident stays RED (fleet/incidentwatch.py; the interim watch's 30-minute seat-resume window)."
     },
-    "incidents.runner_drift_recheck_s": {
-      "type": "int",
-      "default": 3600,
-      "min": 0,
-      "max": 86400,
-      "doc": "Seconds the runner-drift probe reuses its last full `deploy-runner.sh --check` while the ref's commit, the live runner home, the deploy script and the row's links are unchanged by stat. The full check was 32.6 s and 11.6 CPU-s on the hub every 300 s pass; past this age it runs again, since other nodes' copies change where no local stat sees them. 0 runs the full check every pass."
-    },
     "incidents.remedy_timeout_s": {
       "type": "int",
       "default": 300,
@@ -125,6 +118,37 @@
       "type": "text",
       "doc": "Basename, under the fleet global dir, of the resident's published status: each incident's status and detail with the instant of the pass that wrote it. A reader outside the resident reads the watch's own verdict here without a socket or a second probe; a file older than the reader's own bound reads UNKNOWN, never quiet. Written by atomic replace on every pass."
     },
+    "incidents.land_flow.path": {
+      "type": "text",
+      "default": "~/.cache/pack-vitals/land-flow.json",
+      "doc": "Path of the JSON scripts/land-flow writes each tick (its scoreboard and gate windows); ~ expands to the home directory. The land-flow-speed incident reads it; a missing or stale file reads UNKNOWN, never quiet."
+    },
+    "incidents.land_flow.max_age_s": {
+      "type": "int",
+      "default": 300,
+      "min": 60,
+      "max": 86400,
+      "doc": "Seconds the land-flow-speed incident tolerates the land-flow JSON's own `now` (its mtime when the document carries none) before the reading is UNKNOWN: scripts/land-flow runs on a timer far inside this, so an older file means the writer stopped."
+    },
+    "incidents.land_flow.oldest_bar_min": {
+      "type": "number",
+      "default": 60,
+      "min": 0,
+      "doc": "Minutes the oldest unanswered land ticket may sit before land-flow-speed reads RED \"stall\" (scoreboard.oldest_min): the queue is not draining."
+    },
+    "incidents.land_flow.landed_per_h_min": {
+      "type": "number",
+      "default": 8,
+      "min": 0,
+      "doc": "Landings per hour (scoreboard.h6.landed_per_h over the last 6 h) under which land-flow-speed reads RED \"p50\" while scoreboard.depth is nonzero: work waits and nothing lands."
+    },
+    "incidents.land_flow.train_red_max": {
+      "type": "number",
+      "default": 0.7,
+      "min": 0,
+      "max": 1,
+      "doc": "Share of red train gates ((n - green) / n over the script's widest emitted train-gates window, h6 when present) above which land-flow-speed reads RED \"eject\": the whole-suite gates are failing often enough that looser land dials only feed them."
+    },
     "incidents.cursor_bytes": {
       "default": 1048576,
       "type": "int",
@@ -145,15 +169,6 @@
       "doc": "Maximum file_fresh tail bytes, cached until the input stat changes. Age is recomputed without rereading payload.",
       "min": 1,
       "max": 1073741824
-    },
-    "incidents.timer_probe_argv": {
-      "default": [
-        "{python}",
-        "-I",
-        "{front}/fleetd/timerprobe.py"
-      ],
-      "doc": "The old incident watch's timer-failed row, served from this tree: the argv the runtime module overlay-row` prints as that row's `kind: argv` probe for the watch's local overlay (<fleet global>/incidents.json). {python} is the interpreter that prints it, {front} the production pointer of the estate that release is in, so the row follows each deploy; {release} (that release's real path) still renders, but a deploy strands such a row and the release census fails it. The probe reads the pause registry as well as declared darkness, so a paused timer is PLANNED, never RED.",
-      "type": "words"
     },
     "incidents.dark_file": {
       "default": "declared-dark.json",
@@ -226,18 +241,18 @@
       "default": 7200,
       "min": 0,
       "max": 604800,
-      "doc": "0 pages on the first pass that observes the finding."
+      "doc": "Seconds a FAIL, DISAGREE, UNKNOWN, or rested-owner line on the status board digest may stand before the board-unowned-red incident row grades RED and pages its named live owner or the lead. 0 pages on the first pass that observes the finding."
     },
     "incidents.board_owners": {
       "type": "words",
       "default": [],
       "empty_ok": true,
       "keyed": true,
-      "not_a_switch": "owner table assigning current board lines (gates, readings, tips, sections) to live seats; empty leaves lines unowned",
+      "not_a_switch": "owner table assigning status board lines (gates, readings, tips, sections) to live seats; empty leaves lines unowned",
       "authority": {
-        "steers_nothing": ""
+        "steers_nothing": "records the live owner seat for a status board line, shown on the status board and read by board-unowned-red; it grants or refuses no act"
       },
-      "doc": "Written by the lead via `fleet settings set incidents.board_owners 'gate:2=seat-a,gate:2:due-jobs-with-no-run=seat-b,gate:4=seat-c'`. Keys match exact finding IDs, gates (`gate:N` or `N`), gate readings (`gate:N:<slug>` or `gate:N:reading:<label>`), gate tips (`gate:N:tip:<sha>`), sections (`section:<name>` or `<name>`), or `instrument` (optional leading `@` on seat names is trimmed)."
+      "doc": "Recorded owners for status board lines, as `<line_key>=<seat>` words (keyed merge: `<line_key>=` clears it). Written by the lead via `fleet settings set incidents.board_owners 'gate:2=seat-a,gate:2:due-jobs-with-no-run=seat-b,gate:4=seat-c'`. Keys match exact finding IDs, gates (`gate:N` or `N`), gate readings (`gate:N:<slug>` or `gate:N:reading:<label>`), gate tips (`gate:N:tip:<sha>`), sections (`section:<name>` or `<name>`), or `instrument` (optional leading `@` on seat names is trimmed). Shown on the status board (HTML and `?format=json`) and read by `board-unowned-red`: a red line with a live (non-rested) recorded owner is owned and stops paging the lead; if the recorded owner is rested or absent, `board-unowned-red` grades RED and pages the lead."
     },
     "tmp_quota.argv": {
       "type": "words",

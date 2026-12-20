@@ -349,11 +349,8 @@ pub(crate) fn settled_regular_stamp(meta: &std::fs::Metadata) -> Option<crate::s
     }
     use std::os::unix::fs::MetadataExt;
     let (mtime_ns, ctime_ns) = meta_times_ns(meta);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0);
-    (now - mtime_ns.max(ctime_ns) > ACK_RACY_NS)
+    let now = fleetd_infra::time::unix_now_ns()?;
+    (now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(ACK_RACY_NS))
         .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
 }
 
@@ -1246,6 +1243,25 @@ pub struct Pending<'a> {
     pub settings: &'a Settings,
 }
 
+/// `pendingview.owed_pairs`' fold: `{(row_id, folded_target): state}` over the non-`done-unchecked`
+/// items, and the joined fault reasons. Shared by the uncached and the cached owed readers.
+fn owed_fold(shown: &Shown) -> (BTreeMap<(String, String), String>, Option<String>) {
+    let mut pairs = BTreeMap::new();
+    for it in &shown.items {
+        if it.state == "done-unchecked" {
+            continue;
+        }
+        let target = canonical(&it.to).unwrap_or_else(|| it.to.to_lowercase());
+        pairs.insert((it.id.clone(), target), it.state.clone());
+    }
+    let mut reasons: BTreeSet<String> = BTreeSet::new();
+    for f in &shown.faults {
+        reasons.insert(format!("{} {} {}", f.kind, f.r#where, f.reason));
+    }
+    let why = (!reasons.is_empty()).then(|| reasons.into_iter().collect::<Vec<_>>().join("; "));
+    (pairs, why)
+}
+
 impl Pending<'_> {
     fn cursor(&self, room: &str, seat: &str, session: Option<&str>) -> Result<Option<Map<String, Value>>, Fault> {
         let mut name = format!("{}.cursor.{}", slug(room), seat_key(seat));
@@ -1356,21 +1372,20 @@ impl Pending<'_> {
     /// `pendingview.owed_pairs`: `({(row_id, folded_target): state}, fault_why)` over all
     /// non-`done-unchecked` outbound pending pairs of `seat`.
     pub fn owed_pairs(&self, seat: &str) -> (BTreeMap<(String, String), String>, Option<String>) {
-        let shown = self.pending(seat, None);
-        let mut pairs = BTreeMap::new();
-        for it in &shown.items {
-            if it.state == "done-unchecked" {
-                continue;
-            }
-            let target = canonical(&it.to).unwrap_or_else(|| it.to.to_lowercase());
-            pairs.insert((it.id.clone(), target), it.state.clone());
-        }
-        let mut reasons: BTreeSet<String> = BTreeSet::new();
-        for f in &shown.faults {
-            reasons.insert(format!("{} {} {}", f.kind, f.r#where, f.reason));
-        }
-        let why = (!reasons.is_empty()).then(|| reasons.into_iter().collect::<Vec<_>>().join("; "));
-        (pairs, why)
+        owed_fold(&self.pending(seat, None))
+    }
+
+    /// [`owed_pairs`] over the cached projection ([`pending_cached`]): repeated reads reuse one
+    /// [`ProjectionCache`] entry while every authority directory & setting stands unchanged, instead
+    /// of re-running the owed index's catch-up (room listing, per-room metadata, alias map,
+    /// changed-room re-reads) per read — the outbound remedy's owed reader on duty 9's clock.
+    pub fn owed_pairs_cached(
+        &self,
+        cache: &ProjectionCache,
+        seat: &str,
+        now: Option<f64>,
+    ) -> (BTreeMap<(String, String), String>, Option<String>) {
+        owed_fold(&self.pending_cached(cache, seat, None, now))
     }
 
     /// Cached projection (`pendingview.pending` over `row_cache` / `refresh_at`). Reuses only
@@ -2076,7 +2091,7 @@ mod tests {
     }
 
     #[test]
-    fn durations_and_ages_read_as_priors() {
+    fn durations_and_ages_parse_and_format() {
         assert_eq!(parse_withdraw_duration("30m"), Some(1800.0));
         assert_eq!(parse_withdraw_duration("1.5h"), Some(5400.0));
         assert_eq!(parse_withdraw_duration("0d"), None);
@@ -2150,8 +2165,8 @@ mod tests {
         assert!(body.len() > 450_000, "fixture ack file len={}", body.len());
         std::fs::write(&ack_path, &body).unwrap();
 
-        // Wait past statkey's 2s racy window once.
-        std::thread::sleep(Duration::from_millis(2_100));
+        // Shift thread-local clock past statkey's 2s racy window without sleeping.
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
         // Warm the tail cache and prove zero-clone Arc sharing on settled steady state.
         let (warm, fault) = ack_acts_shared(&store, "room");
@@ -2164,7 +2179,7 @@ mod tests {
         let (map2, mf2) = ack_map_shared(&store, "room");
         assert!(mf1.is_none() && mf2.is_none());
         assert_eq!(map1.len(), 3_000);
-        assert!(Arc::ptr_eq(&map1, &map2), "settled ack_map_shared must reuse the same Arc without rebuilding");
+        assert!(Arc::ptr_eq(&map1, &map2), "settled ack_map_shared must reuse the same Arc without recomputing");
 
         // Concurrent readers must NEVER evict the cached tail and trigger whole-file re-reads.
         let threads = 8usize;
@@ -2174,6 +2189,7 @@ mod tests {
             let b = Arc::clone(&barrier);
             let r = root.clone();
             handles.push(std::thread::spawn(move || {
+                let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
                 let s = ChatStore::new(&r, &r);
                 b.wait();
                 let before = rchar();
@@ -2471,6 +2487,75 @@ mod tests {
         let (_, map_after, _, fm) = ack_state_in(&tails, &store, "lazy", true, false);
         assert!(fm.is_none() && map_after.len() == 101);
         assert!(map_after.contains_key("deadbeef0001"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The owed reader the outbound remedy binds (fleetd-front `outbound`) must not re-run the owed
+    /// index's catch-up (room listing + per-room metadata + alias map + changed-room re-read) while
+    /// the authority stands unchanged: N owed reads with one [`ProjectionCache`] catch up once, and
+    /// the uncached reader catches up on every read.
+    #[test]
+    fn owed_pairs_cached_catches_up_the_owed_index_once_while_the_authority_stands_unchanged() {
+        let rand = fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0u8; 6]));
+        let root = std::env::temp_dir().join(format!("pending-owed-once-{}-{}", std::process::id(), rand));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), "{}").unwrap();
+        let store = ChatStore::new(&root, &root);
+        store.ensure_dirs().unwrap();
+        let settings = Settings::new(&root);
+        let view = Pending { store: &store, settings: &settings };
+
+        // One room, one sender row: an `[ACT]` ask from `sender` to `recipient-seat`, stamped 2 h
+        // ago, so it reads owed (`chat.owed_ask_after_s` default 1800) and never nears `refresh_at`.
+        let ts = crate::store::format_unix_ts(
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 7200,
+        );
+        let row = json!({"id": "123456abcdef", "from": "sender", "ts": ts, "text": "@recipient-seat [ACT] answer me"});
+        let path = store.room_path("room");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        std::fs::write(
+            store.chat_dir.join(".roster.json"),
+            r#"{"sender": {}, "recipient-seat": {}}"#,
+        )
+        .unwrap();
+
+        // Settle the room file's mtime/ctime past the 2 s racy window (settled stamps gate the
+        // cached projection) by shifting the test clock forward.
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        let catch_ups = || crate::owedindex::CATCH_UP_CALLS.with(std::cell::Cell::get);
+        let n = 8usize;
+
+        // (1) The cached reader: one cold call catches up once; every further read is a hit.
+        let cache = ProjectionCache::new();
+        let first = view.owed_pairs_cached(&cache, "sender", None);
+        let after_first = catch_ups();
+        let cached = (0..n).map(|_| view.owed_pairs_cached(&cache, "sender", None)).collect::<Vec<_>>();
+        assert_eq!(catch_ups(), after_first, "cached owed reads re-ran catch_up while the authority stood unchanged");
+        assert_eq!(after_first, 1, "the first cached owed read must catch up the owed index once");
+        assert!(cached.iter().all(|p| *p == first), "cached owed reads must return the same pairs");
+        assert_eq!(first.1, None, "the fixture must read without faults");
+        assert_eq!(first.0.len(), 1, "one owed pair expected, got {:?}", first.0);
+        assert_eq!(first.0.keys().next().map(|k| k.0.clone()), Some("123456abcdef".to_string()));
+
+        // (2) A write past the authority changes the stamp: the next read recomputes (catches up).
+        let row2 = json!({"id": "abcdef123456", "from": "sender", "ts": ts, "text": "@recipient-seat [ACT] second"});
+        std::fs::write(&path, format!("{row}\n{row2}\n")).unwrap();
+        let after_append = catch_ups();
+        let grown = view.owed_pairs_cached(&cache, "sender", None);
+        assert!(catch_ups() > after_append, "an authority change must recompute the cached projection");
+        assert_eq!(grown.0.len(), 2, "the appended row must show, got {:?}", grown.0);
+        assert_eq!(grown.1, None);
+
+        // (3) The uncached reader catches up on every read: it is the cost the cache exists to
+        // remove (the outbound remedy's `owed` reader used it per clock tick).
+        let before = catch_ups();
+        let fresh = view.owed_pairs("sender");
+        assert!(catch_ups() > before, "the uncached owed reader must re-run catch_up per read");
+        assert_eq!(fresh, grown, "both readers must agree on the same pairs");
 
         let _ = std::fs::remove_dir_all(&root);
     }

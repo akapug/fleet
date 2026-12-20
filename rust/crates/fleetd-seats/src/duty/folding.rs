@@ -541,7 +541,11 @@ fn fold_undo(duty: &SeatsDuty, call: &Call<'_>, seat: &str, hosts: HostOf<'_>) -
     Ok((target.session, back))
 }
 
-/// The production [`crate::foldresume::Verbs`]: each read is the owning module's, over this duty's home; the live process's resolved window is the autocompact gauge's own reader ([`crate::autocompact::process_window`]).
+/// The production [`crate::foldresume::Verbs`]: each read is the owning module's, over this duty's home; the live
+/// process's resolved window is the autocompact gauge's own reader ([`crate::autocompact::process_window`]). A gauge's
+/// verbs hold the one census its call walked (`held`), so a non-fresh census read does not walk /proc again per seat.
+/// The reads this port does not carry answer `None`, named here: a ported family's adapter proof
+/// (foldport.live_target_record), and the lead's held-seat notice (holdtell.tell: the refusal reaches the caller).
 struct FoldVerbs<'a> {
     duty: &'a SeatsDuty,
     hosts: HostOf<'a>,
@@ -617,7 +621,6 @@ impl crate::foldresume::Verbs for FoldVerbs<'_> {
         let path = crate::facts::newest_transcript(home, session)?;
         crate::foldresume::context_tokens(&path.to_string_lossy(), crate::foldresume::OBSERVED_TAIL)
     }
-    fn owner_prompt_at(&self, _transcript: &str) -> Option<f64> { None }
     fn port_target(&self, _seat: &str, _record: &Map<String, Value>, port: &crate::recipe::FoldPort, _recovery: bool, _destination: Option<&str>) -> Result<crate::foldresume::Target, crate::Error> {
         Err(crate::Error::refused(format!("a {} seat's live pane requires a family adapter, which fleet 0.1 does not carry", port.cv.unwrap_or_default())))
     }

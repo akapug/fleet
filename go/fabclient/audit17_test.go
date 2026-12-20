@@ -137,7 +137,7 @@ func TestAudit17SendBlobsRefusesBadOffsetsAndUnknownDigest(t *testing.T) {
 	}
 
 	t.Run("offset_past_size_refused", func(t *testing.T) {
-		sockDir, err := os.MkdirTemp("/tmp", "current-off-")
+		sockDir, err := os.MkdirTemp("/tmp", "fab-off-")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -177,7 +177,7 @@ func TestAudit17SendBlobsRefusesBadOffsetsAndUnknownDigest(t *testing.T) {
 	})
 
 	t.Run("stalled_ranged_have_refused", func(t *testing.T) {
-		sockDir, err := os.MkdirTemp("/tmp", "current-stall-")
+		sockDir, err := os.MkdirTemp("/tmp", "fab-stall-")
 		if err != nil {
 			t.Fatal(err)
 		}

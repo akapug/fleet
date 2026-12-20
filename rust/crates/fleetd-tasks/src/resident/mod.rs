@@ -16,6 +16,7 @@ pub mod lanefill;
 pub mod lanespawn;
 pub mod placebook;
 pub mod pushretry;
+pub mod ownerwait;
 pub mod rowclock;
 pub mod saiddone;
 pub mod stalled_lanes;

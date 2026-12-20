@@ -1,5 +1,5 @@
 
-use crate::capacity::{read_register, read_register_with_current, Seat};
+use crate::capacity::{read_register, read_register_with_front, Seat};
 use crate::orcaread::{append_lines, write_record};
 use crate::settings::Settings;
 use crate::vendorread::provider_blocks;
@@ -457,7 +457,7 @@ fn devin_seats(seats_root: &Path, register: &BTreeMap<String, Seat>) -> BTreeMap
     out
 }
 
-fn free_model_is(model: Option<&str>, word: &str) -> bool {
+pub(crate) fn free_model_is(model: Option<&str>, word: &str) -> bool {
     let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else { return false };
     let (m_low, w_low) = (m.to_ascii_lowercase(), word.trim().to_ascii_lowercase());
     if w_low.is_empty() { return false; }
@@ -771,7 +771,7 @@ fn read_snapshot_carried(path: &Path) -> Vec<Value> {
 }
 
 fn load_register(root: &Path, s: &Settings, seats_root: &Path) -> BTreeMap<String, Seat> {
-    let mut reg = read_register_with_current(root, s).unwrap_or_default();
+    let mut reg = read_register_with_front(root, s).unwrap_or_default();
     if seats_root != s.path(root, "planner.seats_dir") {
         if let Ok(extra) = read_register(seats_root, s) { reg.extend(extra); }
     }
@@ -813,6 +813,9 @@ fn collect(root: &Path, s: &Settings, seats_root: &Path, now: f64, send: &SendFn
         rec["plan_proven"] = json!(entry.proven);
         rec["free_families"] = json!(free_families);
         rec["free_seats"] = json!(free_seats);
+        // Every seat on the account, so the paid meter names its own seats beside the free ones (one account, two meters).
+        rec["seats"] = json!(seats.iter().filter(|(_, s)| s.records.values().any(|r| r.identity == entry.identity))
+            .map(|(name, _)| name.clone()).collect::<Vec<_>>());
         records.push(rec);
     }
     for (account, entry) in kimi_accounts(seats_root, &register) {

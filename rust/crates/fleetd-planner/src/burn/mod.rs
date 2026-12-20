@@ -756,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn instants_and_account_handles_read_as_prior_reads_them() {
+    fn instants_and_account_handles_parse_expected_forms() {
         let now = 1_800_000_000.0;
         assert!(roster::parse_until_instant("2h", now).is_ok());
         assert!(roster::parse_until_instant("0s", now).is_err());

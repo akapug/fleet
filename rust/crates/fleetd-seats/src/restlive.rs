@@ -318,11 +318,44 @@ impl Watch {
         self.duty.fleet_global().join(".state").join(RECORD)
     }
 
-    fn rested(&self) -> Result<Map<String, Value>, String> {
-        let Some(doc) = read_record(&self.path()).map_err(|e| format!("{RECORD} {e}"))? else { return Ok(Map::new()) };
+    fn rested_state(&self) -> Result<(Map<String, Value>, bool, bool), String> {
+        let Some(doc) = read_record(&self.path()).map_err(|e| format!("{RECORD} {e}"))? else {
+            return Ok((Map::new(), false, false));
+        };
         let seats = doc.get("seats").and_then(Value::as_object).ok_or_else(|| format!("{RECORD} is not a seat-affects record"))?;
-        Ok(seats.iter().filter(|(_, e)| e.is_object()).map(|(k, v)| (k.clone(), v.clone())).collect())
+        let filtered: Map<String, Value> = seats
+            .iter()
+            .filter(|(_, e)| e.is_object())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let needs_rewrite = filtered.len() != seats.len() || doc.get("v").and_then(Value::as_i64) != Some(1);
+        Ok((filtered, true, needs_rewrite))
     }
+}
+
+/// Filter the task union to ONLY the rows `plan` can ever consult: rows referenced by `rested` or carrying a
+/// non-empty `affects` array. Avoids deep-cloning ~10k unaffected task rows on every steady tick while preserving
+/// exact bit-for-bit parity with `plan` over the full union.
+fn relevant_rows(
+    union: &BTreeMap<String, Arc<Map<String, Value>>>,
+    rested: &Map<String, Value>,
+) -> BTreeMap<String, Value> {
+    let rested_rids: BTreeSet<&str> = rested
+        .values()
+        .filter_map(|e| e.get("row").and_then(Value::as_str))
+        .collect();
+    let mut rows = BTreeMap::new();
+    for (id, row) in union {
+        let tracked = rested_rids.contains(id.as_str());
+        let has_affects = row
+            .get("affects")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if tracked || has_affects {
+            rows.insert(id.clone(), Value::Object(row.as_ref().clone()));
+        }
+    }
+    rows
 }
 
 impl Pass for Watch {
@@ -342,14 +375,14 @@ impl Pass for Watch {
                 return Vec::new();
             }
         };
-        let rows: BTreeMap<String, Value> = union.iter().map(|(id, row)| (id.clone(), Value::Object(row.as_ref().clone()))).collect();
-        let mut rested = match self.rested() {
+        let (mut rested, had_file, needs_rewrite) = match self.rested_state() {
             Ok(r) => r,
             Err(why) => {
                 self.why = Some(why);
                 return Vec::new();
             }
         };
+        let rows = relevant_rows(&union, &rested);
         self.why = None;
         let global = self.duty.fleet_global().to_path_buf();
         let held = |seat: &str| crate::wake::read::rest_record(&global, seat);
@@ -357,6 +390,7 @@ impl Pass for Watch {
         let mut whys = Vec::new();
         let holds: Vec<String> = steps.iter().filter(|s| s.0 == Act::Hold).map(|(_, seat, _, said)| format!("{seat} ({said})")).collect();
         let mut out = Vec::new();
+        let mut mutated = !had_file || needs_rewrite;
         for (act, seat, rid, said) in steps {
             let key = format!("{seat}@{rid}");
             match act {
@@ -365,6 +399,7 @@ impl Pass for Watch {
                     Err(e) => whys.push(format!("{seat}' rest for {rid} not written: {e}")),
                     Ok(rec) => {
                         rested.insert(seat.clone(), json!({"row": rid, "at": rec.at}));
+                        mutated = true;
                         out.push(("seat.affected".into(), key, json!({"seat": seat, "row": rid, "action": "rest", "said": said,
                                                                      "at_rest": {"outcome": null, "said": UNBOUND_AT_REST}})));
                     }
@@ -374,10 +409,13 @@ impl Pass for Watch {
                     entry.insert("row".into(), json!(rid));
                     entry.insert("released".into(), json!(true));
                     rested.insert(seat.clone(), Value::Object(entry));
+                    mutated = true;
                     out.push(("seat.affected".into(), key, json!({"seat": seat, "row": rid, "action": "release", "said": said})));
                 }
                 Act::Forget => {
-                    rested.remove(&seat);
+                    if rested.remove(&seat).is_some() {
+                        mutated = true;
+                    }
                 }
                 Act::End => {
                     match crate::wake::read::rest_record(&global, &seat) {
@@ -391,6 +429,7 @@ impl Pass for Watch {
                         Err(e) => whys.push(format!("{seat}'s rest not ended: {e}")),
                         Ok(_) => {
                             rested.remove(&seat);
+                            mutated = true;
                             out.push(("seat.affected".into(), key, json!({"seat": seat, "row": rid, "action": "end", "said": said})));
                             let (rc, line) = self.seams.relaunch(&seat, &[]);
                             if rc.is_some_and(|rc| rc != 0) {
@@ -401,8 +440,10 @@ impl Pass for Watch {
                 }
             }
         }
-        if let Err(e) = keep_record(&self.path(), &json!({"v": 1, "seats": rested})) {
-            whys.push(format!("seat-affects record not written ({e})"));
+        if mutated {
+            if let Err(e) = keep_record(&self.path(), &json!({"v": 1, "seats": rested})) {
+                whys.push(format!("seat-affects record not written ({e})"));
+            }
         }
         if !holds.is_empty() {
             whys.push(format!("held, a rest record does not read: {}", holds.join("; ")));
@@ -439,4 +480,166 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), St
     crate::bodies::project(bones, "seat-affects", "seats rested for a row naming them, until its go-live step",
                            Arc::clone(&state), query)?;
     bones.mount(TICK, mount_of(Watch { duty, seams, why: None }, state))
+}
+
+#[cfg(test)]
+mod restlive_perf_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    type RowMap = BTreeMap<String, Arc<Map<String, Value>>>;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_home() -> (PathBuf, Arc<SeatsDuty>) {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-restlive-perf-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("global");
+        let state = dir.join("state");
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let duty = Arc::new(SeatsDuty::new(&global, &state, None));
+        (dir, duty)
+    }
+
+    #[test]
+    fn relevant_rows_filters_unaffected_union_and_matches_full_plan() {
+        let mut union: RowMap = BTreeMap::new();
+        for i in 0..500 {
+            let row = json!({
+                "id": format!("task/{i}"),
+                "status": "open",
+                "title": format!("ordinary task {i}"),
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            union.insert(format!("task/{i}"), Arc::new(row));
+        }
+        let affecting = json!({
+            "id": "task/900",
+            "status": "open",
+            "title": "deploy rollout",
+            "affects": ["seat-a"],
+            "go_live_down": "stop seat-a during rollout",
+            "affects_by": "owner",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        union.insert("task/900".into(), Arc::new(affecting));
+        let closed_tracked = json!({
+            "id": "task/901",
+            "status": "done",
+            "title": "previous deploy",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        union.insert("task/901".into(), Arc::new(closed_tracked));
+
+        let mut rested = Map::new();
+        rested.insert("seat-b".into(), json!({"row": "task/901", "at": 100.0, "released": true}));
+
+        let filtered = relevant_rows(&union, &rested);
+        assert_eq!(filtered.len(), 2, "only the affecting row and rested row should be materialized");
+        assert!(filtered.contains_key("task/900"));
+        assert!(filtered.contains_key("task/901"));
+
+        let full: BTreeMap<String, Value> = union
+            .iter()
+            .map(|(id, row)| (id.clone(), Value::Object(row.as_ref().clone())))
+            .collect();
+        let held = |_: &str| Reader::Absent;
+        assert_eq!(
+            plan(&filtered, &rested, &held, 200.0, &standing),
+            plan(&full, &rested, &held, 200.0, &standing),
+        );
+    }
+
+    #[test]
+    fn tick_skips_record_rewrite_when_unchanged_and_re_writes_on_go_live() {
+        let (dir, duty) = temp_home();
+        let shared_union: Arc<Mutex<RowMap>> = Arc::new(Mutex::new(BTreeMap::new()));
+        {
+            let mut u = shared_union.lock().unwrap();
+            for i in 0..200 {
+                let row = json!({"id": format!("task/{i}"), "status": "open", "title": "plain"})
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                u.insert(format!("task/{i}"), Arc::new(row));
+            }
+            let aff = json!({
+                "id": "task/777",
+                "status": "open",
+                "title": "release-roll",
+                "affects": ["seat-a"],
+                "go_live_down": "stop seat-a",
+                "affects_by": "owner",
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            u.insert("task/777".into(), Arc::new(aff));
+        }
+
+        let rows_ref = Arc::clone(&shared_union);
+        let seams = Seams {
+            setting: Arc::new(|k: &str| {
+                if k == "bones.seat_affects.enabled" {
+                    json!(true)
+                } else {
+                    Value::Null
+                }
+            }),
+            relaunch: None,
+            tell: None,
+            rows: Some(Arc::new(move || Ok(Arc::new(rows_ref.lock().unwrap().clone())))),
+        };
+        let mut watch = Watch { duty: Arc::clone(&duty), seams, why: None };
+
+        // Tick 1: rests seat-a and writes seat-affects.json.
+        let out1 = watch.tick(1_000.0);
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0].2["action"], "rest");
+        let rec_path = duty.fleet_global().join(".state").join(RECORD);
+        let ino1 = std::fs::symlink_metadata(&rec_path).unwrap().ino();
+
+        // Tick 2: steady state -> no steps, no atomic rewrite (inode unchanged).
+        let out2 = watch.tick(1_060.0);
+        assert!(out2.is_empty());
+        let ino2 = std::fs::symlink_metadata(&rec_path).unwrap().ino();
+        assert_eq!(ino1, ino2, "steady-state tick must not atomically rewrite seat-affects.json");
+
+        // Tick 3: row records go_live -> ends rest and updates seat-affects.json.
+        {
+            let mut u = shared_union.lock().unwrap();
+            let done_row = json!({
+                "id": "task/777",
+                "status": "open",
+                "title": "release-roll",
+                "affects": ["seat-a"],
+                "go_live_down": "stop seat-a",
+                "affects_by": "owner",
+                "landed": {"sha": "abc1234", "go_live": "restarted"},
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            u.insert("task/777".into(), Arc::new(done_row));
+        }
+        let out3 = watch.tick(1_120.0);
+        assert_eq!(out3.len(), 1);
+        assert_eq!(out3[0].2["action"], "end");
+        let after: Value = serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+        assert!(after["seats"].as_object().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

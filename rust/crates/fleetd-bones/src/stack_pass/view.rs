@@ -48,6 +48,7 @@ pub fn lines(rows: &[LayerRow], lowest: Option<&LayerRow>, now: f64) -> Vec<Stri
         out.push(format!("{} {:<7} {:<10} {}{}", n + 1, row.layer, row.state.as_str().to_uppercase(), row.title, read_age(row, now)));
         for i in &row.items {
             out.push(format!("    {:<10} {:<32} {}{}  (bar {})", i.state.as_str(), i.item, i.reading, reread_hint(row, i, now), i.bar));
+            if !i.source.is_empty() { out.push(format!("               from {}", i.source)); }
         }
     }
     out

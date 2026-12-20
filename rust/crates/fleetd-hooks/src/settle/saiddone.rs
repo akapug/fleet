@@ -49,13 +49,23 @@ pub fn record(global_dir: &Path, effect: &ValidatedEffect) {
 
 /// `record` under an explicit byte cap (the settings layer's `saiddone.ledger_max_bytes`, [`ledger_max_bytes`]).
 pub fn record_under(global_dir: &Path, effect: &ValidatedEffect, max_bytes: u64) {
+    let settings = crate::facts::load_effective_settings(global_dir);
+    record_under_with_settings(global_dir, &settings, effect, max_bytes);
+}
+
+/// Like [`record_under`], reusing the caller's already-loaded effective settings instead of re-reading them twice.
+pub fn record_under_with_settings(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    effect: &ValidatedEffect,
+    max_bytes: u64,
+) {
     if let Err((exc, msg)) = write_record(global_dir, &effect.args, max_bytes) { swallow(global_dir, WHERE, exc, &msg); }
     // JOB 6: the turn's record is written; remind any stated promise it now makes due. Fail-open — the tick's own
     // fault is a `saiddone.due` breadcrumb, never the Stop's, and it never holds the turn that already ended.
     let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.unix_parts().0 as f64);
-    let settings = crate::facts::load_effective_settings(global_dir);
-    let chat_dir = crate::facts::call_chat_dir(&std::collections::BTreeMap::new(), None, &settings, global_dir);
-    due::tick(global_dir, &chat_dir, now);
+    let chat_dir = crate::facts::call_chat_dir(&std::collections::BTreeMap::new(), None, settings, global_dir);
+    due::tick_with_settings(global_dir, &chat_dir, settings, now);
 }
 
 fn write_record(global_dir: &Path, args: &Map<String, Value>, max_bytes: u64) -> Result<(), (&'static str, String)> {

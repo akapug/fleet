@@ -326,7 +326,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verb_parse_is_prior_parse() {
+    fn verb_parse_handles_help_flags_and_positionals() {
         let p = |s: &str| verb_parse(&s.split_whitespace().collect::<Vec<_>>(), &["--seat", "--cwd"], &["--print"]);
         let (words, flags) = p("a --seat s b --print").unwrap();
         assert_eq!(words, ["a", "b"]);

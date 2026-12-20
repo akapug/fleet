@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn lanes_and_seats_read_from_the_whole_cwd() {
-        assert_eq!(lane_of("/work/x/fleet-main-wt-lane.a_1/src"), Some("wt/lane.a_1".into()));
+        assert_eq!(lane_of("/work/x/fleet-wt-lane.a_1/src"), Some("wt/lane.a_1".into()));
         assert_eq!(lane_of("/home/x/repo"), None);
         assert_eq!(seat_of("/home/x/repo/seats/alpha"), Some("alpha".into()));
         assert_eq!(seat_of("seats/alpha/wt-x"), Some("alpha".into()));

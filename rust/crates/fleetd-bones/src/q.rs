@@ -132,6 +132,7 @@ fn q(
         "clock" => clock(shared, rest),
         "loops" => return loops_section(shared, regs, loops, rest),
         "heal" => return heal_section(shared, kernel, regs, (loops, healing), rest),
+        crate::rollout::Alias::PROJECTION => return projection(shared, crate::rollout::PROJECTION, rest),
         _ => return projection(shared, name, rest),
     };
     CliAnswer {
@@ -600,8 +601,49 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
                 .collect::<Vec<_>>().join(", ");
             out.push(format!("passes: reaped children by program (reaps; approximate read/write bytes from child rchar/wchar before reap; a git caller names its subcommand): {rows}"));
         }
+        if let Some(line) = isolated_check_children_line(fleetd_infra::child::check_children()) {
+            out.push(line);
+        }
     }
     out
+}
+
+fn isolated_check_children_line(mut checks: Vec<fleetd_infra::child::CheckChildIo>) -> Option<String> {
+    if checks.is_empty() {
+        return None;
+    }
+    checks.sort_by_key(|c| std::cmp::Reverse((c.rchar, c.runs, c.fallback_runs)));
+    let rows = checks
+        .iter()
+        .map(|c| {
+            let mut notes = Vec::new();
+            if c.unknown_io > 0 {
+                notes.push(format!("{} unmeasured", c.unknown_io));
+            }
+            if c.fallback_runs > 0 {
+                match c.last_fallback_reason {
+                    Some(why) => notes.push(format!("{} direct fallback (billed to resident: {why})", c.fallback_runs)),
+                    None => notes.push(format!("{} direct fallback (billed to resident)", c.fallback_runs)),
+                }
+            }
+            let suffix = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", notes.join(", "))
+            };
+            format!(
+                "{} x{} ~{} write ~{}{suffix}",
+                c.label,
+                c.runs,
+                bytes(Some(c.rchar)),
+                bytes(Some(c.wchar))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "passes: isolated check children (from check-slice receipts): {rows}"
+    ))
 }
 
 fn schedule(shared: &Shared, r: &Registration) -> String {
@@ -674,6 +716,9 @@ fn remedies(kernel: &Kernel) -> BTreeMap<String, (f64, String)> {
     out
 }
 
+const FOLLOW_ENABLED_KEY: &str = "release.follow.enabled";
+const FOLLOW_ENABLED_LEGACY: &str = "release.follow.enabled";
+
 /// Enabling boolean setting key for known watches/passes/subs/remedies, with its shipped default.
 fn watch_enabled_setting(job_name: &str) -> Option<(&'static str, bool)> {
     match job_name {
@@ -695,7 +740,7 @@ fn watch_enabled_setting(job_name: &str) -> Option<(&'static str, bool)> {
         "kernel:sub:keeper-lag" => Some(("bones.keeper_lag.enabled", true)),
         "kernel:tick:pressure-memory" => Some(("bones.pressure.enabled", true)),
         "kernel:tick:obligation-digest" => Some(("actuators.recovery.enabled", true)),
-        "release_follow" => Some(("release.follow.enabled", true)),
+        "release_follow" => Some((FOLLOW_ENABLED_KEY, true)),
         "export_follow" => Some(("export.follow_enabled", false)),
         _ => None,
     }
@@ -789,6 +834,13 @@ fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]
         let (enabled_setting, enabled) = match watch_enabled_setting(r.name()) {
             Some((k, default_on)) => {
                 let on = fleetd_infra::settings_until::over(&shared.settings.values, k, now_s)
+                    .or_else(|| {
+                        if k == FOLLOW_ENABLED_KEY {
+                            fleetd_infra::settings_until::over(&shared.settings.values, FOLLOW_ENABLED_LEGACY, now_s)
+                        } else {
+                            None
+                        }
+                    })
                     .and_then(Value::as_bool)
                     .unwrap_or(default_on);
                 (Some(k), Some(on))
@@ -981,4 +1033,74 @@ pub(crate) fn projections_inventory(shared: &Shared, fleet_global: &Path, fab_gl
             "home": home_sq,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::isolated_check_children_line;
+    use fleetd_infra::child::CheckChildIo;
+
+    #[test]
+    fn clock_passes_formats_isolated_check_children_line() {
+        assert_eq!(isolated_check_children_line(Vec::new()), None);
+        let line = isolated_check_children_line(vec![
+            CheckChildIo {
+                label: "editcheck".into(),
+                runs: 4,
+                rchar: 2 * 1024 * 1024,
+                wchar: 512 * 1024,
+                unknown_io: 0,
+                fallback_runs: 0,
+                last_fallback_reason: None,
+            },
+            CheckChildIo {
+                label: "tick-release-export-check".into(),
+                runs: 2,
+                rchar: 10 * 1024 * 1024,
+                wchar: 1024 * 1024,
+                unknown_io: 1,
+                fallback_runs: 0,
+                last_fallback_reason: None,
+            },
+        ])
+        .expect("non-empty check children produces line");
+        assert!(
+            line.starts_with("passes: isolated check children (from check-slice receipts): "),
+            "{line}"
+        );
+        assert!(
+            line.contains("tick-release-export-check x2 ~10.0MB write ~1.0MB (1 unmeasured), editcheck x4 ~2.0MB write ~512.0KB"),
+            "{line}"
+        );
+
+        let fb_line = isolated_check_children_line(vec![
+            CheckChildIo {
+                label: "editcheck".into(),
+                runs: 1,
+                rchar: 1024 * 1024,
+                wchar: 256 * 1024,
+                unknown_io: 1,
+                fallback_runs: 2,
+                last_fallback_reason: Some("unit_not_started"),
+            },
+            CheckChildIo {
+                label: "editcheck-clippy".into(),
+                runs: 0,
+                rchar: 0,
+                wchar: 0,
+                unknown_io: 0,
+                fallback_runs: 3,
+                last_fallback_reason: Some("empty_slice"),
+            },
+        ])
+        .expect("fallback rows produce line");
+        assert!(
+            fb_line.contains("editcheck x1 ~1.0MB write ~256.0KB (1 unmeasured, 2 direct fallback (billed to resident: unit_not_started))"),
+            "{fb_line}"
+        );
+        assert!(
+            fb_line.contains("editcheck-clippy x0 ~0B write ~0B (3 direct fallback (billed to resident: empty_slice))"),
+            "{fb_line}"
+        );
+    }
 }

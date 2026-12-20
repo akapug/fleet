@@ -186,7 +186,7 @@ fn show_directive(doc: &Map<String, Value>, token: &str) -> CliAnswer {
         }
         let text = match directive.get("text") {
             Some(Value::String(text)) => text.as_str(),
-            Some(other) if truthy(other) => continue,
+            Some(other) if truthy(other) => continue, // non-string truthy text cannot match a sha256 digest
             _ => "",
         };
         if directive.get("digest").and_then(Value::as_str) != Some(fleetd_infra::crypto::sha256_hex(text.as_bytes()).as_str()) {
@@ -273,10 +273,64 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(if green { 0 } else { 1 }, lines)
 }
 
+/// `fleet seat land-rate`'s usage.
+const LAND_RATE_USAGE: &str = "usage: fleet seat land-rate <seat> [--json]   (the seat's land share over land.seat_rate.window_s; under land.seat_rate.read_first_below it asks for another family's read first; always exits 0)";
+
+/// `fleet seat land-rate <seat> [--json]`: the one line scripts/land prints at `--queue` — the seat's land share
+/// over the window, and under the bar an ask to have another model family read the tip first. The share is the
+/// console's (fleetd-console land_share::seat_doc, the seat card's `lands`), reached through the front-bound reader
+/// as [`check`] reaches the roster. It always exits 0: a nudge with a measure, never a block, so an unbound reader,
+/// an unread ledger or a malformed call says why on stderr and still exits 0.
+pub(super) fn land_rate(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
+    let nudge = |note: String| CliAnswer { lines: Vec::new(), notes: vec![note], rc: 0 };
+    let (words, flags) = match parse(rest, &["--json"]) {
+        Scan::Help => return CliAnswer::refuse(2, LAND_RATE_USAGE.into()),
+        Scan::Unknown(flag) => return nudge(format!("fleet seat land-rate: {flag} is not served here")),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    let [seat] = &words[..] else { return nudge(LAND_RATE_USAGE.into()) };
+    let Some(reader) = duty.land_share_reader() else {
+        return nudge("fleet seat land-rate: no console land share reader is bound to this front's duty 2".into());
+    };
+    let doc = reader(seat);
+    if flags.contains("--json") {
+        return json_answer(&doc);
+    }
+    let line = doc.get("line").and_then(Value::as_str).filter(|l| !l.is_empty());
+    CliAnswer::out(0, line.map(str::to_owned).into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// `fleet seat land-rate` prints the bound reader's one line at exit 0, its doc under --json, and with no reader
+    /// bound or a malformed call says why on stderr, still at exit 0: a nudge never blocks the land.
+    #[test]
+    fn land_rate_prints_the_bound_line_and_always_exits_0() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-seatreads-land-rate-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let duty = SeatsDuty::new(&root, &root, None);
+        let got = land_rate(&duty, &["seat-a".to_owned()]);
+        assert_eq!((got.rc, got.lines.len()), (0, 0), "{got:?}");
+        assert!(got.notes[0].contains("no console land share reader"), "{got:?}");
+
+        let under = "seat-a lands 12h: 1 of 4 (25%), under 50%: have another model family read this tip before it lands";
+        let doc = json!({"state": "ok", "seat": "seat-a", "landed": 1, "decided": 4, "line": under});
+        let duty = SeatsDuty::new(&root, &root, None);
+        duty.bind_land_share(Arc::new(move |seat| { let mut d = doc.clone(); d["seat"] = json!(seat); d }));
+        let got = land_rate(&duty, &["seat-a".to_owned()]);
+        assert_eq!((got.rc, got.lines.clone()), (0, vec![under.to_owned()]), "{got:?}");
+        let got = land_rate(&duty, &["seat-a".to_owned(), "--json".to_owned()]);
+        assert_eq!(got.rc, 0, "{got:?}");
+        assert!(got.lines.join("\n").contains("\"decided\": 4"), "{got:?}");
+        let got = land_rate(&duty, &[]);
+        assert_eq!((got.rc, got.lines.len()), (0, 0), "{got:?}");
+        assert!(got.notes[0].starts_with("usage: fleet seat land-rate"), "{got:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// `fleet seat check` went unanswered live: the roster reader is the console's, bound by the front.
     #[test]

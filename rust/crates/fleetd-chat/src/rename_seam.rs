@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
-use fleetd_seats::identity::store::rename::{enrolled, rename as rename_identity, EnrolledRow};
+use fleetd_seats::identity::store::rename::{enrolled, rename as rename_identity, EnrolledRow, VERB as RELABEL};
 use fleetd_seats::identity::store::{self, Context, Limits, Sql};
+use fleetd_seats::rename::Held;
 use fleetd_seats::record::seams::ChatIdentityRename;
 use fleetd_seats::record::RosterView;
 use fleetd_seats::Error;
@@ -31,6 +32,31 @@ pub struct ChatRename {
 fn unreadable(err: impl std::fmt::Display) -> Error { Error::unreadable(err.to_string()) }
 fn refused(err: impl std::fmt::Display) -> Error { Error::refused(err.to_string()) }
 
+/// Whether an `identities()` row is the one `public_key_hex` proves.
+fn proves(row: &[Sql], public_key_hex: &str) -> bool {
+    row.first().and_then(Sql::as_text).is_some_and(|k| k.eq_ignore_ascii_case(public_key_hex))
+}
+
+/// The enrolled row's own context (`seatauth.rename_identity`'s `context`): its principal, project, session and seat,
+/// and the `identity.rename` grant its role carries. The relabel acts as it, and the dry run asks the store as it.
+fn own_context(identity: &[Sql]) -> Context {
+    let text = |i: usize| identity.get(i).and_then(Sql::as_text).map(str::to_owned);
+    // identities() columns (`open.rs` `identities`): key(0), label(1), project(2), repo(3), principal(4),
+    // session(5), seat(6).
+    Context {
+        principal_id: text(4).unwrap_or_default(),
+        project_id: text(2).unwrap_or_default(),
+        repo_id: text(3),
+        session_id: text(5).unwrap_or_default(),
+        capabilities: vec![RELABEL.to_owned()],
+        seat_id: text(6),
+        incarnation_id: None,
+        team_id: None,
+        name: text(1),
+        public_key_hex: text(0),
+    }
+}
+
 impl ChatRename {
     pub fn new(chat: ChatStore, store_root: Option<std::path::PathBuf>) -> Self {
         Self { chat, store_root, limits: Limits::default() }
@@ -55,23 +81,9 @@ impl ChatRename {
         .map_err(unreadable)?;
         let identity = rows
             .into_iter()
-            .find(|r| r.first().and_then(Sql::as_text).is_some_and(|k| k.eq_ignore_ascii_case(public_key_hex)))
+            .find(|r| proves(r, public_key_hex))
             .ok_or_else(|| Error::refused(format!("no identity is enrolled under the key {public_key_hex} the plan read")))?;
-        let text = |i: usize| identity.get(i).and_then(Sql::as_text).map(str::to_owned);
-        // identities() columns (`open.rs` `identities`): key(0), label(1), project(2), repo(3), principal(4),
-        // session(5), seat(6).
-        let context = Context {
-            principal_id: text(4).unwrap_or_default(),
-            project_id: text(2).unwrap_or_default(),
-            repo_id: text(3),
-            session_id: text(5).unwrap_or_default(),
-            capabilities: vec!["identity.rename".to_owned()],
-            seat_id: text(6),
-            incarnation_id: None,
-            team_id: None,
-            name: text(1),
-            public_key_hex: text(0),
-        };
+        let context = own_context(&identity);
         let wrote = match lease {
             Some(lease) => shared.write_under(lease, |s| rename_identity(s, &context, new, key, &self.limits)),
             None => shared.write(|s| rename_identity(s, &context, new, key, &self.limits)),
@@ -134,6 +146,28 @@ impl ChatIdentityRename for ChatRename {
             })
             .collect();
         Ok(RosterView { live: rows.into_iter().map(|(k, _)| k).collect(), aliases })
+    }
+
+    /// The store's own `identity.rename` authorize (`write::recheck`, which writes nothing) for the context the relabel acts
+    /// as: AUTH_DENIED is NOT held, any other failure is UNKNOWN.
+    fn relabel_authority(&self, public_key_hex: &str) -> Held {
+        let Some(root) = self.store_root.as_deref() else {
+            return Held::Unknown("this front has no identity store to ask".to_owned());
+        };
+        let shared = match store::shared::at(root) {
+            Ok(shared) => shared,
+            Err(err) => return Held::Unknown(format!("the identity store does not open ({err})")),
+        };
+        let asked = shared.read(|s| {
+            let rows = s.identities()?;
+            Ok(rows.iter().find(|r| proves(r, public_key_hex)).map(|identity| own_context(identity)).map(|context| store::write::recheck(s, &context, RELABEL)))
+        });
+        match asked {
+            Ok(Some(Ok(()))) => Held::Yes,
+            Ok(Some(Err(err))) if err.code == store::code::AUTH_DENIED => Held::No(err.to_string()),
+            Ok(Some(Err(err))) | Err(err) => Held::Unknown(format!("the identity store did not answer ({err})")),
+            Ok(None) => Held::Unknown(format!("no identity is enrolled under the key {public_key_hex}")),
+        }
     }
 
     fn hold_identity_store(&self) -> Result<Option<store::shared::StoreLease>, Error> {

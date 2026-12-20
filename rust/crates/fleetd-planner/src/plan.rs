@@ -185,7 +185,7 @@ fn headroom(root: &Path, s: &Settings, now: f64) -> Value {
                                          s.number("vendorread.max_age_s").unwrap_or(2400.0), Some(&says));
     match pools {
         Err(why) => json!({"state": "UNKNOWN", "rooms": null, "unpooled": null, "why": why, "projected_at": now}),
-        Ok(pools) => json!({"state": "OK", "rooms": pools.iter().map(|p| pool_headroom(&p.room)).collect::<Vec<_>>(),
+        Ok(pools) => json!({"state": "OK", "rooms": crate::offboard::drop_pools(pools, s).0.iter().map(|p| pool_headroom(&p.room)).collect::<Vec<_>>(),
                             "unpooled": [], "why": null, "projected_at": now, "seats_why": SEATS_UNREAD}),
     }
 }

@@ -9,11 +9,11 @@ pub const PUBLIC_SLICE_KEY: &str = "brief_budget.public_slice_max_bytes";
 const FILES: [&str; 3] = ["AGENTS.md", "culture/plain/rules.md", "culture/plain/agents.json"];
 
 pub fn public_slice_max_bytes() -> Result<u64, String> {
-    Catalog::shipped_fleet().default_of(PUBLIC_SLICE_KEY).map(to_serde).and_then(|v| v.as_u64()).ok_or_else(|| format!("shipped catalog missing {PUBLIC_SLICE_KEY}"))
+    Catalog::shipped_fleet_arc().default_of(PUBLIC_SLICE_KEY).map(to_serde).and_then(|v| v.as_u64()).ok_or_else(|| format!("shipped catalog missing {PUBLIC_SLICE_KEY}"))
 }
 
 pub fn default_brief() -> Result<String, String> {
-    let cat = Catalog::shipped_fleet();
+    let cat = Catalog::shipped_fleet_arc();
     let get = |k: &str| cat.default_of(k).map(to_serde).ok_or_else(|| format!("shipped catalog missing {k}"));
     if get("fleet.culture")?.as_str() != Some("plain") { return Err("the core startup budget requires plain as the shipped default".into()); }
     let sub = |s: &str| [("seat", "seat"), ("role", "lead"), ("room", "main"), ("room_flag", ""), ("arm", ""), ("expiry", ""), ("lanes", "")]

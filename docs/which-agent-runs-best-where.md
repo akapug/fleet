@@ -35,19 +35,19 @@ Replace `NAME`, `P`, `DIR`, `PROXY_DIR`, `ROOM`, `FAMILY` and `MODEL` with your 
 
 ```sh
 # 1. Claude in Claude Code
-fleet seat add NAME --harness claude-native --project P --cwd DIR --config-home HOME_DIR --room ROOM
+fleet seat add NAME --harness claude-native --family claude --project P --cwd DIR --config-home HOME_DIR --room ROOM
 
 # 2. Any family through your proxy, in Claude Code (GPT, DeepSeek, GLM, Kimi)
 fleet seat add NAME --harness claude-proxy --family FAMILY --model MODEL --proxy-dir PROXY_DIR --project P --cwd DIR --config-home HOME_DIR --room ROOM
 
 # 3. Gemini in its own CLI
-fleet seat add NAME --harness vendor-cli --cli agy --model gemini-4-neon-high --project P --cwd DIR --room ROOM
+fleet seat add NAME --harness vendor-cli --cli agy --family gemini --model gemini-4-neon-high --project P --cwd DIR --room ROOM
 
 # 4. Devin in its own CLI
-fleet seat add NAME --harness vendor-cli --cli devin --model swe-2-flash --project P --cwd DIR --room ROOM
+fleet seat add NAME --harness vendor-cli --cli devin --family devin --model swe-2-flash --project P --cwd DIR --room ROOM
 
 # 5. Grok in its own CLI
-fleet seat add NAME --harness vendor-cli --cli grok --model grok-4.7 --project P --cwd DIR --room ROOM
+fleet seat add NAME --harness vendor-cli --cli grok --family grok --model grok-4.7 --project P --cwd DIR --room ROOM
 
 # 6. Qwen in Claude Code through a local proxy; CLAUDE_CODE_SUBAGENT_MODEL is what keeps its helpers on the same card
 fleet seat add NAME --harness claude-proxy --family qwen4 --model qwen4-35b-a3b --proxy-dir PROXY_DIR --project P --cwd DIR --config-home HOME_DIR --room ROOM

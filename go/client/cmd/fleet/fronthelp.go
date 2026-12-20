@@ -15,7 +15,7 @@ import (
 
 const clientUsage = `usage: fleetc VERB [flags]
   version | source-tree | ping | hook
-  session-whoami | session-open | identity-add | identity-reconcile | identity-revoke
+  session-whoami | identity-add | identity-reconcile | identity-revoke
   settings | settings-get | settings-get-many | settings-version | settings-set
   settings-revert | settings-snapshot | settings-effective | settings-explain | settings-stamped
   events-append | events-tail | records-attest | chat | map | roots | team | pause | cli | owner
@@ -50,6 +50,10 @@ func (table *routeTable) nativeReadHelp(product string, args []string) bool {
 		return false
 	}
 	verb, _ := table.route(product, args)
+	if verb == "fab task standdown" || verb == "fab task place" {
+		// These leaves are served by the kept client, not by fabc's legacy task parser.
+		return false
+	}
 	_, domain := table.domainOf(product, args)
 	_, script := table.Scripts[verb]
 	return !script && (domain.Prefix == "" || domain.Prefix == product+" "+args[0])
@@ -65,6 +69,9 @@ func (table *routeTable) unknownSubcommand(release, verb string, args []string) 
 	}
 	at := len(strings.Fields(verb)) - 1
 	if verb == "" || table.Routes[verb] != routeNew || len(args) <= at || strings.HasPrefix(args[at], "-") || rootHelp(args[at:]) {
+		return false
+	}
+	if frontParsesWords(verb) {
 		return false
 	}
 	for _, domain := range table.Domains {

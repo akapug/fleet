@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::driver::{
     compute_selection_digest, inspect_tree_entries, kick_release_follow, publish_fast_forward_cas,
     publish_fast_forward_cas_chain, publish_via_door_url, reconcile_post_crash_with_work,
-    DoorPublishResult, PublishResult, ReconcileOutcome,
+    write_land_receipt, DoorPublishResult, LandReceipt, PublishResult, ReconcileOutcome,
 };
 use super::journal::{
     encode_events, parse_jsonl, AgreementRef, DoorEvent, PublishIntent, PublishOutcome,
@@ -313,7 +313,7 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
     let mut priority = "normal".to_owned();
     let mut queued_at = now_unix_s();
     let mut touched_paths: Vec<String> = Vec::new();
-    let mut touches_prior_commit_pin = false;
+    let mut touches_manifest_pin = false;
     let mut caller_declared_irreversible = false;
     let mut agreement_id: Option<String> = None;
     let mut agreement_family: Option<String> = None;
@@ -337,7 +337,7 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
             "--touched-path" => {
                 touched_paths.push(next_val(args, &mut i, "--touched-path")?.to_owned())
             }
-            "--touches-prior-commit-pin" => touches_prior_commit_pin = true,
+            "--touches-manifest-pin" | "--touches-prior-commit-pin" => touches_manifest_pin = true,
             "--caller-declared-irreversible" => caller_declared_irreversible = true,
             "--agreement-id" => {
                 agreement_id = Some(next_val(args, &mut i, "--agreement-id")?.to_owned())
@@ -390,7 +390,7 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
 
     let reversible = derive_reversible(
         &touched_paths,
-        touches_prior_commit_pin,
+        touches_manifest_pin,
         caller_declared_irreversible,
         &settings,
     );
@@ -416,7 +416,7 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
         priority: normalized_priority.clone(),
         queued_at,
         touched_paths,
-        touches_prior_commit_pin,
+        touches_manifest_pin,
         caller_declared_irreversible,
         agreement: agreement.clone(),
         builder_gate: builder_gate.clone(),
@@ -548,7 +548,7 @@ fn cmd_merge_file(
             let raw = read_required_utf8(&p)?;
             MergePolicy::from_json(&raw).map_err(CliErr::runtime)?
         }
-        None => MergePolicy::default_current(),
+        None => MergePolicy::default_policy(),
     };
 
     let rule = policy.rule_for(&path);
@@ -644,7 +644,7 @@ fn cmd_plan_delta(
     let mut repo: Option<PathBuf> = None;
     let mut tree: Option<String> = None;
     let mut gate_env_digest: Option<String> = None;
-    let mut prior_commit_pin: Option<String> = None;
+    let mut manifest_commit_pin: Option<String> = None;
     let mut raw_selections: Vec<(String, Vec<String>)> = Vec::new();
     let mut toolchain_paths: Vec<String> = Vec::new();
     let mut changed_paths: Vec<String> = Vec::new();
@@ -661,8 +661,9 @@ fn cmd_plan_delta(
             "--gate-env-digest" => {
                 gate_env_digest = Some(next_val(args, &mut i, "--gate-env-digest")?.to_owned())
             }
-            "--prior-commit-pin" => {
-                prior_commit_pin = Some(next_val(args, &mut i, "--prior-commit-pin")?.to_owned())
+            "--manifest-commit-pin" | "--prior-commit-pin" => {
+                let flag = args[i].as_str();
+                manifest_commit_pin = Some(next_val(args, &mut i, flag)?.to_owned())
             }
             "--selection" => {
                 let spec = next_val(args, &mut i, "--selection")?;
@@ -720,8 +721,12 @@ fn cmd_plan_delta(
         if let Some(g) = doc.get("gate_env_digest").and_then(Value::as_str) {
             gate_env_digest = Some(g.to_owned());
         }
-        if let Some(p) = doc.get("prior_commit_pin").and_then(Value::as_str) {
-            prior_commit_pin = Some(p.to_owned());
+        if let Some(p) = doc
+            .get("manifest_commit_pin")
+            .or_else(|| doc.get("prior_commit_pin"))
+            .and_then(Value::as_str)
+        {
+            manifest_commit_pin = Some(p.to_owned());
         }
         if let Some(arr) = doc.get("changed_paths").and_then(Value::as_array) {
             for item in arr {
@@ -785,8 +790,8 @@ fn cmd_plan_delta(
     let tree = tree.ok_or_else(|| CliErr::usage("plan-delta: --tree is required"))?;
     let gate_env_digest = gate_env_digest
         .ok_or_else(|| CliErr::usage("plan-delta: --gate-env-digest is required"))?;
-    let prior_commit_pin = prior_commit_pin
-        .ok_or_else(|| CliErr::usage("plan-delta: --prior-commit-pin is required"))?;
+    let manifest_commit_pin = manifest_commit_pin
+        .ok_or_else(|| CliErr::usage("plan-delta: --manifest-commit-pin is required"))?;
     if specs.is_empty() {
         return Err(CliErr::usage(
             "plan-delta: at least one --selection is required",
@@ -808,7 +813,7 @@ fn cmd_plan_delta(
             &sel_refs,
             &tc_refs,
             &gate_env_digest,
-            &prior_commit_pin,
+            &manifest_commit_pin,
         )
         .map_err(CliErr::runtime)?;
         driver_digests.insert(spec.selection_id.clone(), driver_digest);
@@ -842,7 +847,7 @@ fn cmd_plan_delta(
             entries: sel_entries,
             toolchain_inputs: tc_entries,
             gate_env_digest: gate_env_digest.clone(),
-            pinned_prior_commit: Some(prior_commit_pin.clone()),
+            pinned_manifest_commit: Some(manifest_commit_pin.clone()),
         });
     }
 
@@ -1286,6 +1291,7 @@ fn cmd_publish_cas(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliEr
             },
             PublishResult::DescendantMismatch => DoorPublishResult::DescendantMismatch,
             PublishResult::TreeMismatch => DoorPublishResult::TreeMismatch,
+            PublishResult::Unconfirmed { accepted, reason } => DoorPublishResult::Unconfirmed { accepted, reason },
             PublishResult::Error(msg) => DoorPublishResult::Error(msg),
         }
     };
@@ -1329,6 +1335,16 @@ fn cmd_publish_cas(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliEr
                 }
             }
             append_events(&journal, &post_events)?;
+            let notary_receipt = write_publish_notary_receipt(
+                &work_repo,
+                settings_path.as_deref(),
+                &base,
+                &commit,
+                &tree,
+                &target_ref,
+                state.composes.get(&compose_id),
+                now as f64,
+            );
             // A landed main does not wait for the follower's next timer tick: kick the
             // release-follow unit now; the timer stays the net if the kick cannot run.
             let follow_kick = match kick_release_follow() {
@@ -1347,6 +1363,7 @@ fn cmd_publish_cas(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliEr
                     "door_wait_s": max_wait_s,
                     "parked_by": parked_by.as_deref().unwrap_or("none"),
                     "follow_kick": follow_kick,
+                    "notary_receipt": notary_receipt,
                 }),
             )?;
             Ok(0)
@@ -1437,6 +1454,22 @@ fn cmd_publish_cas(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliEr
             )?;
             Ok(1)
         }
+        DoorPublishResult::Unconfirmed { accepted, reason } => {
+            // Every PublishAttempted clears the pending intent, even Failed. Leave
+            // PublishIntentWritten last so reconcile owns the next canonical read
+            // and only proven publication creates measurements and review debt.
+            write_json(
+                stdout,
+                &json!({
+                    "status": "unconfirmed",
+                    "accepted": accepted,
+                    "lock_ms": lock_ms,
+                    "compose_id": compose_id,
+                    "reason": reason,
+                }),
+            )?;
+            Ok(1)
+        }
         DoorPublishResult::Error(reason) => {
             append_events(
                 &journal,
@@ -1457,6 +1490,67 @@ fn cmd_publish_cas(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliEr
                 }),
             )?;
             Ok(1)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_publish_notary_receipt(
+    work_repo: &Path,
+    settings_path: Option<&Path>,
+    base: &str,
+    commit: &str,
+    tree: &str,
+    target_ref: &str,
+    compose: Option<&super::state::Compose>,
+    at: f64,
+) -> String {
+    let fleet_home = super::super::pushtests::env_home("FLEET_HOME", ".fleet");
+    // Fail-open only on non-repo test fixtures without a git common dir.
+    if super::super::pushtests::retry::verdict_store(work_repo, &fleet_home).is_none() {
+        return "skipped: no git common dir".to_owned();
+    }
+    let fab_home = settings_path
+        .and_then(Path::parent)
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("_global"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(fleetd_infra::fabhome::fab_home);
+    let Some(fab_home) = fab_home else {
+        let msg = "cannot resolve fab home for push-verdict.key";
+        eprintln!("land-door: notary receipt write failed for {commit}: {msg}");
+        return format!("failed: {msg}");
+    };
+    let (modules, ran) = match compose {
+        Some(c) => {
+            let modules = c.required_selections.clone();
+            let ran = c
+                .outcomes
+                .iter()
+                .filter(|&(_, out)| matches!(out, SelectionOutcome::Green { .. } | SelectionOutcome::Reused { .. })).map(|(sel, _)| sel.clone())
+                .collect();
+            (modules, ran)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let receipt = LandReceipt {
+        base,
+        head: commit,
+        expected_tree: Some(tree),
+        trunk_ref: target_ref,
+        destination: "origin",
+        entry: "land-door",
+        policy: "land-door",
+        verdict: "PASS",
+        modules,
+        ran,
+        at,
+    };
+    match write_land_receipt(work_repo, &fleet_home, &fab_home, &receipt) {
+        Ok(_) => "written".to_owned(),
+        Err(why) => {
+            eprintln!("land-door: notary receipt write failed for {commit}: {why}");
+            format!("failed: {why}")
         }
     }
 }

@@ -188,7 +188,7 @@ pub enum ParsedReleaseCommand {
     DoorSeatPin { seat: String, target: String, reason: Option<String>, actor: Option<String>, dry_run: bool },
     DoorSeatUnpin { seat: String, actor: Option<String>, dry_run: bool },
     DoorStartRehearsal { channel: Channel, sha: String },
-    DoorGc { channel: Channel, dry_run: bool, force: bool, scheduled: bool, #[serde(default)] apply: bool, #[serde(default)] current: GcCurrent },
+    DoorGc { channel: Channel, dry_run: bool, force: bool, scheduled: bool, #[serde(default)] apply: bool, #[serde(default)] follower: GcFollower },
     DoorDrainCalls,
     DoorRestartResidents { units: Vec<String>, live_jobs: Option<usize>, batch_size: Option<usize> },
     DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String },
@@ -210,7 +210,7 @@ pub enum ParsedReleaseCommand {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GcCurrent {
+pub enum GcFollower {
     #[default]
     Skip,
     Also,
@@ -468,12 +468,12 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
         ));
     };
     let explicit_channel = flag_value(&parsed, "--channel");
-    let gc_current = match (sub, explicit_channel.as_deref()) {
-        ("gc", Some("current")) => GcCurrent::Only,
-        ("gc", None) => GcCurrent::Also,
-        _ => GcCurrent::Skip,
+    let gc_follower = match (sub, explicit_channel.as_deref()) {
+        ("gc", Some("current")) => GcFollower::Only,
+        ("gc", None) => GcFollower::Also,
+        _ => GcFollower::Skip,
     };
-    let channel = parse_channel(explicit_channel.as_deref().filter(|_| gc_current != GcCurrent::Only))?;
+    let channel = parse_channel(explicit_channel.as_deref().filter(|_| gc_follower != GcFollower::Only))?;
 
     match sub {
         "status" if rest.is_empty() => Ok(ParsedReleaseCommand::DoorStatus { channel: explicit_channel.as_deref().map(|_| channel) }),
@@ -610,7 +610,7 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
                 force: has_flag(&parsed, "--force"),
                 scheduled: has_flag(&parsed, "--scheduled"),
                 apply,
-                current: gc_current,
+                follower: gc_follower,
             })
         }
         "drain-calls" if rest.is_empty() => Ok(ParsedReleaseCommand::DoorDrainCalls),

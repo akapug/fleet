@@ -161,8 +161,8 @@ fn chat_delivery_hot_reads_stay_bounded_and_invalidate() {
         write_at_eof_cursor(&store, &name, "alice", None);
     }
 
-    // Let .roster.json, registry.json, and settings.json settle past statkey's 2s racy window.
-    std::thread::sleep(Duration::from_millis(2_100));
+    // Shift thread-local clock past statkey's 2s racy window without sleeping.
+    let clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
     // --- Check 1: boundary::pass over 24 carried-quiet rooms must not re-read the 160 KB roster per room ---
     let ask_quiet = Ask {
@@ -228,6 +228,8 @@ fn chat_delivery_hot_reads_stay_bounded_and_invalidate() {
     );
 
     // --- Check 5: Cache invalidation on write ---
+    // Restore real clock so the atomic rename is tested inside the racy window.
+    drop(clk);
     // Roster write invalidates immediately (even before 2s settle)
     let roster_v2 = big_roster(Some(("zoe", "zoe-sess-99")));
     let tmp = chat_dir.join(".roster.json.tmp");
@@ -287,7 +289,7 @@ fn boundary_pass_dirty_room_reads_window_once_and_preserves_coalesce() {
     let appended_bytes = fs::metadata(&rpath).unwrap().size();
     assert!(appended_bytes > 300_000, "fixture must be > 300 KB (got {appended_bytes})");
 
-    std::thread::sleep(Duration::from_millis(2_100));
+    let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
     // Warm roster/settings caches via a cheap call on another quiet session.
     let _ = crate::delivery::seat_scope(&store, "alice");
@@ -393,8 +395,8 @@ fn stopread_pending_uses_settled_seen_memo_and_invalidates() {
         writeln!(fh, "{row}").unwrap();
     }
 
-    // Settle all files past statkey::RACY_NS (2s).
-    std::thread::sleep(Duration::from_millis(2_100));
+    // Shift thread-local clock past statkey::RACY_NS (2s) without sleeping.
+    let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
     let first = crate::stopread::pending(&store, "alice", Some("sess-stop"), "dirty-a");
     assert_eq!(first.rows.len(), 1, "must find the one holding row");

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -62,9 +63,9 @@ func (h *heldJob) watch(binding *fabd.Binding, project, jobID, key string, out i
 		// The cancel and the log ride connections of their own: a master started now would outlive this client.
 		endShared()
 		cancelKey := "signal-" + key
-		if _, err := fabd.CallRetrying(binding, proto.Request{Op: "job.cancel", Fields: map[string]any{
-			"project": project, "job": jobID, "key": cancelKey,
-		}}, cancelKey); err != nil {
+		fields := cancelFields(project, jobID, cancelKey,
+			fmt.Sprintf("its submitting client got %s and was asked to cancel on exit", sig))
+		if _, err := fabd.CallRetrying(binding, proto.Request{Op: "job.cancel", Fields: fields}, cancelKey); err != nil {
 			errf("job %s cancel: %v; the job may still run (fab job cancel %s)", jobID, err, jobID)
 		}
 	}
@@ -87,9 +88,6 @@ func (h *heldJob) release() {
 	close(h.stop)
 }
 
-// submitRetrying is fabd/client.py's submit_retrying: a fabd from before the clientless reap refuses `attached` as
-// UNKNOWN_FIELD and admits nothing, so the submit goes once more without it. That job is only not reap-eligible, today's
-// custody; `supersede_key` and `serves` are the same shape (hints a later fabd reads), and every other refusal stands.
 func submitRetrying(binding *fabd.Binding, fields map[string]any, key string) (map[string]any, error) {
 	reply, err := fabd.CallRetrying(binding, proto.Request{Op: "job.submit", Fields: fields}, key)
 	var ref *fabd.Refused

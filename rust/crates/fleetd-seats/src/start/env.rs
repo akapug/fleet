@@ -14,6 +14,7 @@ pub const CARRY_PLUGIN_KEY: &str = "carry.plugin_dir";
 /// The release estate root (fleetd-seats duty/settings `release_roots` reads the same key) and its shipped default, so the
 /// carry plugin resolves from the release the install runs.
 const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
+const ESTATE_ROOT_LEGACY_KEY: &str = "release.follow.estate_root";
 const DEFAULT_ESTATE_ROOT: &str = "{global}/artifacts/fleet/runtime";
 pub const SUBAGENT_MODEL_ENV: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
 pub const MODEL_LABEL: &str = "FLEET_MODEL_ID";
@@ -120,10 +121,22 @@ pub fn carry_folder_with_release(
     settings: &Map<String, Value>,
     release: Option<&Path>,
 ) -> String {
+    out_of_seal(global, carry_source_with_release(global, settings, release))
+}
+
+/// The folder [`carry_folder`] would load before [`out_of_seal`] moves it off a sealed release: what a start
+/// materializes (crate::duty::plugin_copy::ensure) so the copy exists before the harness is pointed at it.
+pub fn carry_source(global: &std::path::Path, settings: &Map<String, Value>) -> String {
+    carry_source_with_release(global, settings, crate::identity::running_release_root().as_deref())
+}
+
+fn carry_source_with_release(global: &std::path::Path, settings: &Map<String, Value>, release: Option<&Path>) -> String {
     let named = plugin_folder(settings, CARRY_PLUGIN_KEY);
     if !named.is_empty() { return named; }
     if let Some(installed) = running_release_carry_folder_at(release) { return installed; }
-    let raw = text(settings.get(ESTATE_ROOT_KEY)).unwrap_or(DEFAULT_ESTATE_ROOT);
+    let raw = text(settings.get(ESTATE_ROOT_KEY))
+        .or_else(|| text(settings.get(ESTATE_ROOT_LEGACY_KEY)))
+        .unwrap_or(DEFAULT_ESTATE_ROOT);
     let root = raw.replace("{global}", &global.to_string_lossy());
     let root = expand(&root);
     let root = if root.starts_with('/') { root } else { format!("{}/{}", global.to_string_lossy(), root) };
@@ -147,44 +160,101 @@ fn plugin_folder(settings: &Map<String, Value>, key: &str) -> String {
     text(settings.get(key)).map(expand).unwrap_or_default()
 }
 
+/// The digest record a sealed release tree keeps at its root (fleetd-release door.rs
+/// `DoorSettings::DEFAULT_MANIFEST_FILENAME`): a folder with one above it lives inside a sealed artifact.
+pub const RELEASE_MANIFEST: &str = "artifact-manifest.json";
+/// Where a start keeps the writable copies of the plugins sealed releases ship: under the fleet state dir
+/// (crate::identity::state_dir_of), one tree per release sha mirroring the release's own layout.
+pub const PLUGIN_COPY_DIR: &str = "release-plugins";
+
+/// A plugin folder that lives inside a sealed release: the release root, the folder's path under it, and the sha its
+/// manifest names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedPlugin { pub release: PathBuf, pub rel: String, pub sha: String }
+
+/// Whether `folder` lives inside a sealed release: None when it does not resolve or no ancestor holds a
+/// [`RELEASE_MANIFEST`]; Some(Err) when one does but names no hex release sha to key a copy by. Claude Code writes
+/// `.claude-plugin/types/` into every plugin folder it loads, so such a folder is never handed to the harness: the
+/// door's tamper check refuses any file the manifest does not list, and the release's own rollback then fails.
+pub fn sealed_plugin(folder: &str) -> Option<Result<SealedPlugin, String>> {
+    if folder.is_empty() { return None; }
+    let real = std::fs::canonicalize(folder).ok()?;
+    let release = real.ancestors().skip(1).find(|a| a.join(RELEASE_MANIFEST).is_file())?.to_path_buf();
+    let rel = real.strip_prefix(&release).ok()?.to_string_lossy().into_owned();
+    let sha = release_manifest(&release).and_then(|doc| {
+        ["sha", "commit"].iter().find_map(|k| doc.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned))
+            .ok_or_else(|| format!("{} names no hex release sha", release.join(RELEASE_MANIFEST).display()))
+    });
+    Some(sha.map(|sha| SealedPlugin { release, rel, sha }))
+}
+
+/// A release's [`RELEASE_MANIFEST`] as a JSON object.
+pub fn release_manifest(release: &Path) -> Result<Map<String, Value>, String> {
+    let path = release.join(RELEASE_MANIFEST);
+    let bytes = fleetd_infra::fs::read_regular(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice::<Map<String, Value>>(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The writable copy of a sealed plugin: `<global>/.state/release-plugins/<sha>/<path under the release>`.
+pub fn plugin_copy_dir(global: &Path, sealed: &SealedPlugin) -> PathBuf {
+    crate::identity::state_dir_of(global).join(PLUGIN_COPY_DIR).join(&sealed.sha).join(&sealed.rel)
+}
+
+/// The folder a launch hands the harness for `folder`: itself when it lives outside every sealed release, else its
+/// writable copy ([`plugin_copy_dir`]), else empty (a sealed tree with no sha to key a copy by loads nothing rather
+/// than the sealed folder). Pure: the copy is made by crate::duty::plugin_copy::ensure before a start reads this.
+pub fn out_of_seal(global: &Path, folder: String) -> String {
+    match sealed_plugin(&folder) {
+        None => folder,
+        Some(Ok(sealed)) => plugin_copy_dir(global, &sealed).to_string_lossy().into_owned(),
+        Some(Err(_)) => String::new(),
+    }
+}
+
 /// The plugin folders this tree decides, each for the seats that load it: cv's compaction plugin for a seat
 /// \`precompute.cv_seats\` names (the folder \`precompute.cv_plugin\`), and the fleet-carry plugin (\`carry.plugin_dir\`) for a
 /// power-compaction seat (\`carries\`); a folder loads only when it holds \`.claude-plugin/plugin.json\`. \`inherited\` is the
 /// launching shell's list when this tree reads that shell (an in-place \`fleet launch\`), else None: a pane's line only ever
 /// ADDS its folders and never unsets a list it cannot see. Every other folder the shell handed down is kept (Orca's agent
 /// view rides this variable).
-pub fn plugin_dirs(seat: &str, global: &std::path::Path, settings: &Map<String, Value>, carries: bool, inherited: Option<&str>) -> PluginDirs {
-    let cv = plugin_folder(settings, "precompute.cv_plugin");
+/// `loads` is what this seat loads of them (crate::duty::plugin_copy::loads, or [`loadable`] of [`decided_sources`] for a
+/// read that makes no copy).
+pub fn plugin_dirs(global: &std::path::Path, settings: &Map<String, Value>, loads: &[String], inherited: Option<&str>) -> PluginDirs {
+    let cv = out_of_seal(global, plugin_folder(settings, "precompute.cv_plugin"));
     let carry = carry_folder(global, settings);
     let ours: Vec<&str> = [cv.as_str(), carry.as_str()].into_iter().filter(|f| !f.is_empty()).collect();
-    let loads = decided_loads(seat, global, settings, carries);
     let Some(inherited) = inherited else { return if loads.is_empty() { PluginDirs::Leave } else { PluginDirs::Set(loads.join(":")) }; };
-    let mut dirs: Vec<&str> = inherited.split(':').filter(|d| !d.is_empty() && !ours.contains(d)).collect();
+    let mut dirs: Vec<&str> = inherited.split(':').filter(|d| !d.is_empty() && !ours.contains(d) && sealed_plugin(d).is_none()).collect();
     dirs.extend(loads.iter().map(String::as_str));
     if dirs.is_empty() { PluginDirs::Unset } else { PluginDirs::Set(dirs.join(":")) }
 }
 
-/// The folders \`plugin_dirs\` decides and this seat loads: one resolver, so the start path can merge a saved list with
-/// exactly what the start computed rather than recomputing it a second way. \`global\` feeds the same carry-folder
-/// resolution the start used (a named \`carry.plugin_dir\`, else the release estate's shipped plugin).
-pub fn decided_loads(seat: &str, global: &std::path::Path, settings: &Map<String, Value>, carries: bool) -> Vec<String> {
+/// The folders of `folders` a launch can load: named, and holding `.claude-plugin/plugin.json`. The start passes the
+/// folders crate::duty::plugin_copy::ensure made writable, so the list it computes and the one it merges with a saved
+/// list are the same list, and a sealed folder whose copy was refused is in neither.
+pub fn loadable(folders: impl IntoIterator<Item = String>) -> Vec<String> {
+    folders.into_iter().filter(|folder| !folder.is_empty() && Path::new(folder).join(".claude-plugin/plugin.json").is_file()).collect()
+}
+
+/// The folders this seat loads as the settings and the release name them, before [`out_of_seal`] moves a sealed one to
+/// its copy: what a start materializes (crate::duty::plugin_copy::loads) into the list [`plugin_dirs`] and
+/// [`merge_saved_plugin_dirs`] take.
+pub fn decided_sources(seat: &str, global: &std::path::Path, settings: &Map<String, Value>, carries: bool) -> Vec<String> {
     let cv = plugin_folder(settings, "precompute.cv_plugin");
-    let carry = carry_folder(global, settings);
+    let carry = carry_source(global, settings);
     let named = !cv.is_empty() && words(settings, "precompute.cv_seats").iter().any(|s| s == seat);
-    [(cv, named), (carry, carries)].into_iter()
-        .filter(|(folder, wanted)| *wanted && !folder.is_empty() && Path::new(folder).join(".claude-plugin/plugin.json").is_file())
-        .map(|(folder, _)| folder)
-        .collect()
+    [(cv, named), (carry, carries)].into_iter().filter(|(folder, wanted)| *wanted && !folder.is_empty()).map(|(folder, _)| folder).collect()
 }
 
 /// A \`CLAUDE_CODE_PLUGIN_DIRS\` the seat record saved rides over the list the start computed (it is not a refused name,
 /// recipe::SEAT_ENV_REFUSED), so a stale saved list used to REPLACE the folders this start decided: the seat carried
 /// \`FLEET_CARRY_DIR\` and the function hooks while no plugin folder loaded. Keep both lists — \`ours\` first, then the saved
-/// folders \`ours\` does not already name, each listed once.
+/// folders \`ours\` does not already name, each listed once. A saved folder inside a sealed release ([`sealed_plugin`]:
+/// a list saved before launches loaded the copy) is dropped, never handed to the harness to write into.
 pub fn merge_saved_plugin_dirs(ours: &[String], saved: &str) -> String {
     let mut dirs: Vec<&str> = ours.iter().map(String::as_str).collect();
     for folder in saved.split(':') {
-        if !folder.is_empty() && !dirs.contains(&folder) { dirs.push(folder); }
+        if !folder.is_empty() && !dirs.contains(&folder) && sealed_plugin(folder).is_none() { dirs.push(folder); }
     }
     dirs.join(":")
 }
@@ -204,15 +274,22 @@ pub fn carry_in_dirs(dirs: &str, global: &std::path::Path, settings: &Map<String
 /// A seat name as a slice component (seatlsp.py \`_seat_word\`).
 fn seat_word(seat: &str) -> String { seat.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect() }
 
+#[path = "slicelimits.rs"]
+mod slicelimits;
+
 fn live_ceiling_mb(seat: &str, proc_root: &Path, cgroup_root: &Path) -> (Option<u64>, String) {
-    let raw = match fleetd_infra::fs::read_no_follow(&proc_root.join("self/cgroup"), 1 << 20, false) {
-        Ok((bytes, _)) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => String::new(),
+    let own = proc_root.join("self/cgroup");
+    let raw = match slicelimits::resource_text(&own, slicelimits::FACT_MAX_BYTES) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, format!("no {} (this process's cgroup path)", own.display())),
+        Err(e) => return (None, format!("this process's cgroup path {} would not read ({e})", own.display())),
     };
-    let unified = raw.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("");
+    let lines: Vec<&str> = raw.lines().filter_map(|l| l.strip_prefix("0::")).collect();
+    let unified = match lines.as_slice() { [path] if path.starts_with('/') => *path, _ => return (None, "no unique absolute unified cgroup path".into()) };
     let parts: Vec<&str> = unified.split('/').filter(|p| !p.is_empty()).collect();
+    // Check the raw words before Path::join can normalise away a dot component.
     if parts.iter().any(|p| matches!(*p, "." | "..")) {
-        return (None, "invalid cgroup path".into());
+        return (None, "unified cgroup path contains a dot or dotdot component".into());
     }
     let keep: Vec<&str> = if let Some(at) = parts.iter().position(|p| *p == "agents.slice") { parts[..=at].to_vec() } else {
         let Some(at) = parts.iter().position(|p| p.strip_prefix("user@").and_then(|r| r.strip_suffix(".service")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))) else {
@@ -221,20 +298,47 @@ fn live_ceiling_mb(seat: &str, proc_root: &Path, cgroup_root: &Path) -> (Option<
         parts[..=at].iter().copied().chain(std::iter::once("agents.slice")).collect()
     };
     let path = keep.iter().fold(cgroup_root.to_path_buf(), |p, part| p.join(part)).join(format!("agents-{}.slice", seat_word(seat))).join("memory.max");
-    match fleetd_infra::fs::read_no_follow(&path, 4096, false).map(|(b, _)| String::from_utf8_lossy(&b).trim().to_owned()) {
-        Err(_) => (None, format!("no {}", path.display())),
+    match slicelimits::resource_text(&path, 4096).map(|s| s.trim().to_owned()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, format!("no {}", path.display())),
+        Err(e) => (None, format!("{} would not read ({e})", path.display())),
         Ok(v) if v == "max" => (None, format!("{} is max (the seat has no ceiling to refuse against)", path.display())),
-        Ok(v) => match v.parse::<u64>() { Ok(n) => (Some(n / (1024 * 1024)), format!("live {}", path.display())), Err(_) => (None, format!("{} would not read", path.display())) },
+        Ok(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => match v.parse::<u64>() {
+            Ok(n) => (Some(n / (1024 * 1024)), format!("live {}", path.display())),
+            Err(_) => (None, format!("{} would not read as representable bytes", path.display())),
+        },
+        Ok(_) => (None, format!("{} would not read", path.display())),
     }
 }
 
-pub fn lsp_env(seat: &str, global_dir: &Path, lsp_mb: Option<&Value>, proc_root: &Path, cgroup_root: &Path) -> Result<BTreeMap<String, String>, String> {
-    let Some(value) = lsp_mb else { return Ok(BTreeMap::new()) };
+fn ceiling_mb(seat: &str, proc_root: &Path, cgroup_root: &Path, sys_root: &Path) -> Result<(Option<u64>, String), String> {
+    let (live, why) = live_ceiling_mb(seat, proc_root, cgroup_root);
+    if live.is_some() { return Ok((live, why)); }
+    match slicelimits::memory_line(sys_root, proc_root) {
+        Ok((high, source)) => {
+            let mb = (high / 4 / (1024 * 1024)).max(4096); // recorded-literal: seatlsp.py CEILING_SHARE=0.25, CEILING_FLOOR_MB=4096.
+            Ok((Some(mb), format!("derived: a quarter of agents.slice's MemoryHigh {high} bytes, never under 4096M ({source}; {why})")))
+        }
+        Err(slicelimits::LineError::Unknown(dwhy)) => Ok((None, format!("the seat's ceiling is UNKNOWN ({why}; {dwhy}), so the cap is applied unjudged"))),
+        Err(slicelimits::LineError::Refused(dwhy)) => Err(format!("seat {seat}: {dwhy}")),
+    }
+}
+
+/// Use the same keyed synthetic host as workspace placement; never combine fixture proc with host sysfs.
+pub(super) fn sys_root(_proc_root: &Path) -> PathBuf {
+    #[cfg(test)]
+    if caller_placement_entry_proof::host_override(_proc_root).is_some() {
+        return _proc_root.with_file_name("sys");
+    }
+    PathBuf::from("/sys")
+}
+
+pub fn lsp_env(seat: &str, global_dir: &Path, cap: Option<(Value, String)>, proc_root: &Path, sys_root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let Some((value, source)) = cap else { return Ok(BTreeMap::new()) };
     let mb = value.as_u64().filter(|n| *n > 0 && !value.is_boolean())
-        .ok_or_else(|| format!("seat {seat}: {LSP_KEY}={value} is not a positive whole number of MiB"))?;
-    if let (Some(ceiling), why) = live_ceiling_mb(seat, proc_root, cgroup_root) {
+        .ok_or_else(|| format!("seat {seat}: {LSP_KEY}={value} ({source}) is not a positive whole number of MiB"))?;
+    if let (Some(ceiling), why) = ceiling_mb(seat, proc_root, &sys_root.join("fs/cgroup"), sys_root)? {
         if mb > ceiling {
-            return Err(format!("seat {seat}: {LSP_KEY}={mb}M is above {seat}'s own ceiling {ceiling}M ({why}): a cap the seat's line already binds would bind nothing, so it is refused rather than clamped"));
+            return Err(format!("seat {seat}: {LSP_KEY}={mb}M is above {seat}'s own ceiling {ceiling}M ({why}; cap from {source}): a cap the seat's line already binds would bind nothing, so it is refused rather than clamped"));
         }
     }
     Ok(BTreeMap::from([(LSP_ENV.to_owned(), mb.to_string()), (LSP_LEDGER_ENV.to_owned(), global_dir.join(".state").join(LSP_LEDGER).to_string_lossy().into_owned())]))
@@ -694,18 +798,19 @@ mod tests {
         let c = carry.to_string_lossy().into_owned();
         let mut s = Map::new();
         s.insert(CARRY_PLUGIN_KEY.to_owned(), json!(c));
-        assert_eq!(plugin_dirs("s", &t, &s, true, None), PluginDirs::Set(c.clone()));
-        assert_eq!(plugin_dirs("s", &t, &s, false, None), PluginDirs::Leave);
-        assert_eq!(plugin_dirs("s", &t, &s, false, Some(&format!("/orca/view:{c}"))), PluginDirs::Set("/orca/view".into()));
-        assert_eq!(plugin_dirs("s", &t, &s, false, Some(&c)), PluginDirs::Unset);
-        assert_eq!(plugin_dirs("s", &t, &s, true, Some("/orca/view")), PluginDirs::Set(format!("/orca/view:{c}")));
-        assert!(carry_selected(&plugin_dirs("s", &t, &s, true, None), &t, &s), "planned pane prepend activates carry");
-        assert!(carry_selected(&plugin_dirs("s", &t, &s, true, Some("/orca/view")), &t, &s));
-        assert!(!carry_selected(&plugin_dirs("s", &t, &s, false, None), &t, &s));
-        assert!(!carry_selected(&plugin_dirs("s", &t, &s, false, Some(&c)), &t, &s));
+        let loads = |s: &Map<String, Value>, carries| loadable(decided_sources("s", &t, s, carries).into_iter().map(|f| out_of_seal(&t, f)));
+        assert_eq!(plugin_dirs(&t, &s, &loads(&s, true), None), PluginDirs::Set(c.clone()));
+        assert_eq!(plugin_dirs(&t, &s, &loads(&s, false), None), PluginDirs::Leave);
+        assert_eq!(plugin_dirs(&t, &s, &loads(&s, false), Some(&format!("/orca/view:{c}"))), PluginDirs::Set("/orca/view".into()));
+        assert_eq!(plugin_dirs(&t, &s, &loads(&s, false), Some(&c)), PluginDirs::Unset);
+        assert_eq!(plugin_dirs(&t, &s, &loads(&s, true), Some("/orca/view")), PluginDirs::Set(format!("/orca/view:{c}")));
+        assert!(carry_selected(&plugin_dirs(&t, &s, &loads(&s, true), None), &t, &s), "planned pane prepend activates carry");
+        assert!(carry_selected(&plugin_dirs(&t, &s, &loads(&s, true), Some("/orca/view")), &t, &s));
+        assert!(!carry_selected(&plugin_dirs(&t, &s, &loads(&s, false), None), &t, &s));
+        assert!(!carry_selected(&plugin_dirs(&t, &s, &loads(&s, false), Some(&c)), &t, &s));
         assert!(!carry_selected(&PluginDirs::Set(format!("{c}-other")), &t, &s), "membership, not a path prefix");
         s.insert(CARRY_PLUGIN_KEY.to_owned(), json!(""));
-        assert!(!carry_selected(&plugin_dirs("s", &t, &s, true, Some("/orca/view")), &t, &s), "opt-in plus an unmanaged plugin is not carry");
+        assert!(!carry_selected(&plugin_dirs(&t, &s, &loads(&s, true), Some("/orca/view")), &t, &s), "opt-in plus an unmanaged plugin is not carry");
     }
 
     #[test]
@@ -717,9 +822,9 @@ mod tests {
         let c = carry.to_string_lossy().into_owned();
         let mut s = Map::new();
         s.insert(CARRY_PLUGIN_KEY.to_owned(), json!(c.clone()));
-        let ours = decided_loads("s", &t, &s, true);
+        let ours = loadable(decided_sources("s", &t, &s, true));
         assert_eq!(ours, vec![c.clone()], "the carry folder is what this start decided");
-        assert!(decided_loads("s", &t, &s, false).is_empty(), "a seat that does not carry decides no folder");
+        assert!(loadable(decided_sources("s", &t, &s, false)).is_empty(), "a seat that does not carry decides no folder");
         // A saved list that never heard of the carry folder must not drop it, and must not double it either.
         assert_eq!(merge_saved_plugin_dirs(&ours, "/orca/view"), format!("{c}:/orca/view"), "ours leads, the saved list rides behind");
         assert_eq!(merge_saved_plugin_dirs(&ours, &format!("{c}:/orca/view")), format!("{c}:/orca/view"), "listed once, not twice");
@@ -733,10 +838,59 @@ mod tests {
         let g = Path::new("/home/u/.fleet/_global");
         let none = Path::new("/nonexistent-proc");
         assert!(lsp_env("s", g, None, none, none).unwrap().is_empty());
-        assert!(lsp_env("s", g, Some(&json!(0)), none, none).unwrap_err().contains("not a positive whole number"));
-        let env = lsp_env("s", g, Some(&json!(2048)), none, none).unwrap();
+        assert!(lsp_env("s", g, Some((json!(0), "fixture".into())), none, none).unwrap_err().contains("not a positive whole number"));
+        let env = lsp_env("s", g, Some((json!(2048), "fixture".into())), none, none).unwrap();
         assert_eq!(env.get(LSP_ENV).map(String::as_str), Some("2048"));
         assert_eq!(env.get(LSP_LEDGER_ENV).map(String::as_str), Some("/home/u/.fleet/_global/.state/seat-lsp.jsonl"));
+        let (ceiling, why) = ceiling_mb("s", none, none, none).unwrap();
+        assert_eq!(ceiling, None, "missing box facts never invent a ceiling");
+        assert!(why.contains("UNKNOWN") && why.contains("applied unjudged") && why.contains("cgroup") && why.contains("devices/system/cpu/online"), "{why}");
+    }
+
+    #[test]
+    fn lsp_live_reader_names_absence_read_and_decode_failures() {
+        let t = tmp("lsp-read");
+        let proc = t.join("proc");
+        let cgroup = t.join("cgroup");
+        std::fs::create_dir_all(proc.join("self")).unwrap();
+        // A synthetic numeric user-manager instance exercises the fallback beside it, not a contact address.
+        let manager = format!("user@{}.service", 123);
+        let slice = cgroup.join(format!("user.slice/{manager}/agents.slice/agents-s.slice"));
+        std::fs::create_dir_all(&slice).unwrap();
+        std::fs::write(proc.join("self/cgroup"), format!("0::/user.slice/{manager}/app.slice\n")).unwrap();
+        let max = slice.join("memory.max");
+        let (cap, absent) = live_ceiling_mb("s", &proc, &cgroup);
+        assert_eq!(cap, None);
+        assert_eq!(absent, format!("no {}", max.display()));
+        std::fs::create_dir(&max).unwrap();
+        let (cap, unread) = live_ceiling_mb("s", &proc, &cgroup);
+        assert_eq!(cap, None);
+        assert!(unread.contains("would not read") && unread.contains("not a regular file"), "{unread}");
+        std::fs::remove_dir(&max).unwrap();
+        std::fs::write(&max, [0xff]).unwrap();
+        let (_, decode) = live_ceiling_mb("s", &proc, &cgroup);
+        assert!(decode.contains("would not decode"), "{decode}");
+        for (raw, expected) in [("max", None), ("broken", None), ("18446744073709551616", None), ("0", Some(0))] {
+            std::fs::write(&max, raw).unwrap();
+            assert_eq!(live_ceiling_mb("s", &proc, &cgroup).0, expected, "{raw}");
+        }
+        std::fs::write(&max, (8192_u64 * 1024 * 1024).to_string()).unwrap();
+        assert_eq!(live_ceiling_mb("s", &proc, &cgroup).0, Some(8192));
+        std::fs::write(proc.join("self/cgroup"), format!("0::/user.slice/{manager}/agents.slice/agents-s.slice\n")).unwrap();
+        assert_eq!(live_ceiling_mb("s", &proc, &cgroup).0, Some(8192), "already inside agents.slice");
+        for raw in ["", "0::relative\n", "0::/agents.slice\n0::/agents.slice\n"] {
+            std::fs::write(proc.join("self/cgroup"), raw).unwrap();
+            let (cap, why) = live_ceiling_mb("s", &proc, &cgroup);
+            assert_eq!(cap, None);
+            assert!(why.contains("no unique absolute unified cgroup path"), "{why}");
+        }
+        for component in [".", ".."] {
+            std::fs::write(proc.join("self/cgroup"), format!("0::/user.slice/{component}/{manager}/app.slice\n")).unwrap();
+            let (cap, why) = live_ceiling_mb("s", &proc, &cgroup);
+            assert_eq!(cap, None);
+            assert!(why.contains("dot or dotdot"), "{why}");
+        }
+        std::fs::remove_dir_all(t).unwrap();
     }
 
     #[test]
@@ -761,7 +915,7 @@ mod hardening_w3_tests {
         let base = std::env::temp_dir().join(format!("fleetd-seats-w3-startenv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let proc_root = base.join("proc");
-        let cgroup_root = base.join("cgroup");
+        let cgroup_root = base.join("fs/cgroup");
         let escape = base.join("escape").join("agents.slice").join("agents-s1.slice");
         std::fs::create_dir_all(proc_root.join("self")).unwrap();
         std::fs::create_dir_all(&cgroup_root).unwrap();
@@ -769,7 +923,7 @@ mod hardening_w3_tests {
         std::fs::write(proc_root.join("self").join("cgroup"), "0::/../../escape/agents.slice\n").unwrap();
         std::fs::write(escape.join("memory.max"), "104857600\n").unwrap();
         assert!(
-            lsp_env("s1", &base, Some(&json!(2048)), &proc_root, &cgroup_root).is_ok(),
+            lsp_env("s1", &base, Some((json!(2048), "fixture".into())), &proc_root, &base).is_ok(),
             "cgroup traversal must not escape cgroup_root to read outside memory.max"
         );
         let fifo = base.join("mountinfo.fifo");

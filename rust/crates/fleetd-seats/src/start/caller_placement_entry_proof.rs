@@ -35,7 +35,7 @@ impl Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
 struct Fixture { root: PathBuf, duty: SeatsDuty, seat: String }
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("current-h1-entry-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleetd-h1-entry-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
@@ -87,11 +87,14 @@ impl Fixture {
             Arc::new(|_| crate::census::Census::default()), Arc::new(|| Ok(Vec::new())));
         Self { root, duty, seat }
     }
+    fn settings_bytes(path: &Path) -> Vec<u8> {
+        let (bytes, cut) = fleetd_infra::fs::read_no_follow(path, 1024 * 1024, false).unwrap();
+        assert!(!cut, "fixture settings must be read whole");
+        bytes
+    }
     fn select(&self, names: Value) {
         let path = self.root.join("_global/settings.json");
-        let (bytes, cut) = fleetd_infra::fs::read_no_follow(&path, 1024 * 1024, false).unwrap();
-        assert!(!cut, "fixture settings must be read whole");
-        let mut settings: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut settings: Value = serde_json::from_slice(&Self::settings_bytes(&path)).unwrap();
         settings[CALLER_ENV_KEY] = names;
         fs::write(path, settings.to_string()).unwrap();
     }
@@ -267,4 +270,96 @@ fn injected_map_control_proves_the_factory_already_rejects_conflicting_roots() {
         assert_eq!(answer["rc"], json!(1), "{answer}");
         assert!(answer.to_string().contains(&format!("workspace root conflicts with {key}")), "{answer}");
     } }
+}
+
+// H3 uses H1's keyed Fab home and synthetic host. Only ask the factory to print; never execute its plan.
+impl Fixture {
+    fn lsp_box(tag: &str) -> Self {
+        let e = Self::new(tag);
+        let cpu = e.root.join("sys/devices/system/cpu");
+        fs::create_dir_all(&cpu).unwrap();
+        fs::write(cpu.join("online"), "0-3,8-11\n").unwrap();
+        fs::write(e.root.join("proc/meminfo"), "MemTotal: 34078720 kB\n").unwrap(); // 32.5 GiB
+        e
+    }
+
+    fn lsp_print(&self, cap: Value, dose: Value, expected: Result<u64, &str>) -> String {
+        let path = self.root.join("fab/_global/settings.json");
+        let mut doc: Value = serde_json::from_slice(&Self::settings_bytes(&path)).unwrap();
+        doc[LSP_KEY] = cap;
+        doc["_settings_until"] = json!({(LSP_KEY): dose});
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut words = self.words(false);
+        words.push("--print".into());
+        let (answer, _) = self.ask(&words, &Map::new(), true);
+        let text = answer.to_string();
+        let ledger = self.root.join("_global/.state/seat-lsp.jsonl");
+        match expected {
+            Ok(mb) => {
+                assert_eq!(answer["rc"], json!(0), "{text}");
+                assert!(text.contains(&format!(" {LSP_ENV}={mb} ")), "{text}");
+                assert!(text.contains(&format!(" {LSP_LEDGER_ENV}={} ", ledger.display())), "{text}");
+            }
+            Err(reason) => {
+                assert_eq!(answer["rc"], json!(1), "{text}");
+                assert!(text.contains(reason), "{text}");
+            }
+        }
+        assert_eq!(Self::settings_bytes(&path), bytes);
+        assert!(!ledger.exists() && !self.root.join("fab/_global/.state/settings-refused.jsonl").exists());
+        text
+    }
+}
+
+#[test]
+fn lsp_factory_derives_and_refuses_above_the_whole_gib_line() {
+    let e = Fixture::lsp_box("derived");
+    e.lsp_print(json!(6656), Value::Null, Ok(6656));
+    let text = e.lsp_print(json!(6657), Value::Null, Err("own ceiling 6656M"));
+    assert!(text.contains("seat.lsp_memory_max_mb=6657M") && text.contains("derived") && text.contains("refused rather than clamped"), "{text}");
+    fs::write(e.root.join("proc/meminfo"), "MemTotal: 8388608 kB\n").unwrap();
+    e.lsp_print(json!(4097), Value::Null, Err("own ceiling 4096M"));
+    fs::write(e.root.join("proc/meminfo"), "MemTotal: 6291456 kB\n").unwrap();
+    e.lsp_print(json!(2048), Value::Null, Err("too small to size agents.slice"));
+}
+
+#[test]
+fn lsp_factory_finite_live_wins_and_unreadable_live_falls_back() {
+    let e = Fixture::lsp_box("live");
+    fs::write(e.root.join("proc/self/cgroup"), "0::/fixture.slice/agents.slice/fleetd.service\n").unwrap();
+    let slice = e.root.join("sys/fs/cgroup/fixture.slice/agents.slice/agents-h1_live.slice");
+    fs::create_dir_all(&slice).unwrap();
+    let max = slice.join("memory.max");
+    for raw in ["max", "broken", "+0"] {
+        fs::write(&max, raw).unwrap();
+        e.lsp_print(json!(6657), Value::Null, Err("own ceiling 6656M"));
+    }
+    fs::write(&max, (8192_u64 * 1024 * 1024).to_string()).unwrap();
+    e.lsp_print(json!(8192), Value::Null, Ok(8192));
+    fs::remove_file(e.root.join("proc/meminfo")).unwrap();
+    e.lsp_print(json!(8193), Value::Null, Err("own ceiling 8192M"));
+    fs::write(&max, "0").unwrap();
+    e.lsp_print(json!(1), Value::Null, Err("own ceiling 0M"));
+    let invalid = e.lsp_print(json!(0), Value::Null, Err("own ceiling 0M"));
+    assert!(invalid.contains("cap from default; override refused"), "{invalid}");
+    let expired = json!({"value": 6657, "until": 1, "prior_present": false});
+    let text = e.lsp_print(json!(6657), expired, Err("own ceiling 0M"));
+    assert!(text.contains("2048M") && text.contains("expired"), "{text}");
+    fs::remove_file(max).unwrap();
+    e.lsp_print(json!(100000), Value::Null, Ok(100000));
+}
+
+#[test]
+fn lsp_factory_validates_effective_cap_even_when_unjudged() {
+    let e = Fixture::new("effective");
+    for bad in [json!(0), json!(-1), json!(true), json!(1.5), json!("2049"), json!(1048577)] {
+        e.lsp_print(bad, Value::Null, Ok(2048));
+    }
+    for (prior, expected) in [(json!(3072), 3072), (Value::Null, 2048), (json!(-1), 2048)] {
+        let dose = json!({"value": 6657, "until": 1, "prior_present": !prior.is_null(), "prior": prior});
+        e.lsp_print(json!(6657), dose, Ok(expected));
+    }
+    let live = json!({"value": 6657, "until": 4102444800_u64, "prior_present": false});
+    e.lsp_print(json!(6657), live, Ok(6657));
 }

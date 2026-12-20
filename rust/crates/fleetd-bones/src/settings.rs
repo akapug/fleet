@@ -3,6 +3,11 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::time::Duration;
 
+/// Named default file-count cap for the `/trace` incremental transcript Shape cache (`trace.cache_max_files`).
+pub const DEFAULT_TRACE_CACHE_MAX_FILES: usize = 256;
+/// Named default heap-byte cap for the `/trace` incremental transcript Shape cache (`trace.cache_max_bytes`).
+pub const DEFAULT_TRACE_CACHE_MAX_BYTES: usize = 67_108_864;
+
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Count { default: u64, min: u64, max: u64 },
@@ -403,6 +408,9 @@ const SPECS: &[Spec] = &[
     Spec { key: "sensors.unmeasure_stack", kind: Kind::Bool { default: true } },
     Spec { key: "sensors.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "stack.lead_seat", kind: Kind::Text { default: "" } },
+    Spec { key: "stack.fab.probe_cwd", kind: Kind::Text { default: "" } },
+    Spec { key: "stack.fab.shell_probe", kind: Kind::Bool { default: true } },
+    Spec { key: "stack.fab.shell_seen_s", kind: Kind::Count { default: 600, min: 30, max: 86_400 } },
     Spec { key: "sensors.log_file", kind: Kind::Text { default: "sensor-guidance.jsonl" } },
     Spec { key: "sensors.hook_recent_s", kind: Kind::Count { default: 300, min: 30, max: 86_400 } },
     Spec { key: "fleetd.watch_revalidate_s", kind: Kind::Number { default: 30.0, min: 1.0, max: 3600.0 } },
@@ -416,6 +424,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "bones.desktop_wake.echo_ready_s", kind: Kind::Number { default: 60.0, min: 1.0, max: 600.0 } },
     Spec { key: "bones.desktop_wake.orca_runtime_file", kind: Kind::Text { default: "~/.config/orca/orca-runtime.json" } },
     Spec { key: "bones.desktop_wake.max_runs_kept", kind: Kind::Count { default: 64, min: 4, max: 1000 } },
+    // Route rollout counter (`fleet q rollout`, `timer:kernel:tick:routes`): the pulse's old-route count and its counter status.
     Spec { key: "bones.read_timeout_s", kind: Kind::Count { default: 60, min: 5, max: 600 } },
     Spec { key: "bones.pulse.routes_look_s", kind: Kind::Count { default: 60, min: 10, max: 3600 } },
     Spec { key: "bones.pulse.routes_window_min", kind: Kind::Count { default: 60, min: 5, max: 10_080 } },
@@ -430,6 +439,25 @@ const SPECS: &[Spec] = &[
     Spec { key: "bones.latch.page_seat", kind: Kind::Text { default: "" } },
     Spec { key: "bones.latch.relaunch_again_s", kind: Kind::Count { default: 86_400, min: 3600, max: 2_592_000 } },
     Spec { key: "hookless.row_stale_factor", kind: Kind::Count { default: 3, min: 1, max: 100 } },
+    // Bounded LRU file-count and heap-byte caps for the `/trace` incremental transcript Shape cache
+    // (`trace.rs:TRACE_SHAPE_CACHE`); setting either to 0 turns the cache off and clears it on the next read. Read at
+    // start, as every key here.
+    Spec {
+        key: "trace.cache_max_files",
+        kind: Kind::Count {
+            default: DEFAULT_TRACE_CACHE_MAX_FILES as u64,
+            min: 0,
+            max: 4096,
+        },
+    },
+    Spec {
+        key: "trace.cache_max_bytes",
+        kind: Kind::Count {
+            default: DEFAULT_TRACE_CACHE_MAX_BYTES as u64,
+            min: 0,
+            max: 268_435_456,
+        },
+    },
 ];
 
 fn spec(key: &str) -> Result<&'static Spec, String> {
@@ -450,9 +478,38 @@ pub(crate) fn timed_value(values: &Map<String, Value>, key: &str, now: f64) -> R
 }
 
 pub(crate) fn file_values(state_root: &Path) -> Map<String, Value> {
-    match std::fs::read(state_root.join("settings.json")).map(|b| fleetd_infra::json::decode::<Value>(&b)) {
+    let mut map: Map<String, Value> = match std::fs::read(state_root.join("settings.json")).map(|b| fleetd_infra::json::decode::<Value>(&b)) {
         Ok(Ok(Value::Object(map))) => map,
         _ => Map::new(),
+    };
+    by_word(&mut map);
+    map
+}
+
+/// Merge each keyed words setting in `values` over its shipped default by word, as `fleet settings get` answers it. A
+/// keyed key the override does not list, or whose value does not read as a list of words, stands as written.
+fn by_word(values: &mut Map<String, Value>) {
+    static CATALOG: std::sync::OnceLock<Option<Map<String, Value>>> = std::sync::OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
+            .ok()
+            .and_then(|v| v.get("keys").and_then(Value::as_object).cloned())
+    });
+    let Some(catalog) = catalog else { return };
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    for (key, over) in values.iter_mut() {
+        let Some(entry) = catalog.get(key) else { continue };
+        if entry.get("keyed").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(over_words) = words(over) else { continue };
+        let Some(base) = entry.get("default").and_then(words) else { continue };
+        *over = Value::Array(
+            fleetd_infra::settings_keyed::merge_words(&base, &over_words)
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        );
     }
 }
 
@@ -488,6 +545,10 @@ pub struct Settings {
     pub look_clock: bool,
     /// Whether a held start (`Bones::start_held`) runs nothing until the front serves.
     pub hold_runs_until_serving: bool,
+    /// Bounded LRU file-count cap for `/trace` incremental transcript Shape cache (`trace.cache_max_files`).
+    pub trace_cache_max_files: usize,
+    /// Bounded LRU heap-byte cap for `/trace` incremental transcript Shape cache (`trace.cache_max_bytes`).
+    pub trace_cache_max_bytes: usize,
     /// The whole file, for the keys other duties' rows name (a timer's schedule setting).
     pub values: Map<String, Value>,
 }
@@ -559,6 +620,8 @@ impl Settings {
                 .collect(),
             look_clock: get("bones.look_clock")?.as_bool().expect("checked as a bool"),
             hold_runs_until_serving: get("bones.hold_runs_until_serving")?.as_bool().expect("checked as a bool"),
+            trace_cache_max_files: count("trace.cache_max_files")? as usize,
+            trace_cache_max_bytes: count("trace.cache_max_bytes")? as usize,
             values,
         })
     }
@@ -693,5 +756,48 @@ mod tests {
         let got = value(&overridden, "front.attempt_age_max_s")
             .expect("front.attempt_age_max_s override must parse");
         assert_eq!(got.as_f64(), Some(120.0), "unexpected override: {got}");
+    }
+
+    #[test]
+    fn trace_cache_settings_defaults_overrides_and_bounds() {
+        let defaults = Settings::defaults();
+        assert_eq!(defaults.trace_cache_max_files, DEFAULT_TRACE_CACHE_MAX_FILES);
+        assert_eq!(defaults.trace_cache_max_bytes, DEFAULT_TRACE_CACHE_MAX_BYTES);
+        assert_eq!(defaults.trace_cache_max_files, 256);
+        assert_eq!(defaults.trace_cache_max_bytes, 67_108_864);
+
+        let empty = Map::new();
+        assert_eq!(
+            value(&empty, "trace.cache_max_files")
+                .expect("trace.cache_max_files must be declared")
+                .as_u64(),
+            Some(256)
+        );
+        assert_eq!(
+            value(&empty, "trace.cache_max_bytes")
+                .expect("trace.cache_max_bytes must be declared")
+                .as_u64(),
+            Some(67_108_864)
+        );
+
+        let with = |v: Value| Settings::from_values(v.as_object().unwrap().clone());
+        let zero = with(json!({"trace.cache_max_files": 0, "trace.cache_max_bytes": 0})).unwrap();
+        assert_eq!(zero.trace_cache_max_files, 0);
+        assert_eq!(zero.trace_cache_max_bytes, 0);
+
+        let custom = with(json!({"trace.cache_max_files": 64, "trace.cache_max_bytes": 4_194_304})).unwrap();
+        assert_eq!(custom.trace_cache_max_files, 64);
+        assert_eq!(custom.trace_cache_max_bytes, 4_194_304);
+
+        let upper = with(json!({"trace.cache_max_files": 4096, "trace.cache_max_bytes": 268_435_456})).unwrap();
+        assert_eq!(upper.trace_cache_max_files, 4096);
+        assert_eq!(upper.trace_cache_max_bytes, 268_435_456);
+
+        assert!(with(json!({"trace.cache_max_files": -1})).is_err());
+        assert!(with(json!({"trace.cache_max_files": 4097})).is_err());
+        assert!(with(json!({"trace.cache_max_files": "256"})).is_err());
+        assert!(with(json!({"trace.cache_max_bytes": -1})).is_err());
+        assert!(with(json!({"trace.cache_max_bytes": 268_435_457})).is_err());
+        assert!(with(json!({"trace.cache_max_bytes": true})).is_err());
     }
 }

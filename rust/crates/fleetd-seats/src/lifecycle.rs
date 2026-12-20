@@ -595,6 +595,48 @@ pub fn episode(record: &Value) -> Result<Option<Episode>, String> {
     }))
 }
 
+/// The record's wall episode with one binding word re-spelled, its id re-hashed over the moved binding, so the episode still reads as this seat's after the record moves: `fleet seat set --cwd` moves `worktree`, `fleet seat rename` moves `seat` (which [`episode`] holds to the record's own `seat`; a rename that left it on the old name read as custody UNKNOWN).
+pub fn rebind_episode(
+    record: &serde_json::Map<String, Value>,
+    key: &str,
+    to: &str,
+) -> Result<Option<serde_json::Map<String, Value>>, String> {
+    let Some(held) = episode(&Value::Object(record.clone()))? else { return Ok(None) };
+    if !PARK_TERMINAL.contains(&held.phase.as_str()) && !matches!(held.phase.as_str(), "parked" | "wake_due") {
+        return Err(format!("its wall episode is {}, an in-flight effect that needs reconciliation before its seat moves", held.phase));
+    }
+    let mut park = record.get(PARK_FIELD).and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut bound = park.get("binding").and_then(Value::as_object).cloned().unwrap_or_default();
+    bound.insert(key.to_owned(), Value::String(to.to_owned()));
+    let bound = Value::Object(bound);
+    let id = episode_id(&bound, park.get("process").unwrap_or(&Value::Null), park.get("reset_at").unwrap_or(&Value::Null))
+        .ok_or_else(|| "wall park episode identity cannot be spelled".to_owned())?;
+    park.insert("binding".into(), bound);
+    park.insert("id".into(), Value::String(id));
+    Ok(Some(park))
+}
+
+/// A wall episode a rename left behind, re-bound: an ENDED episode (`woken`/`cancelled`) whose `binding.seat` is a name
+/// `is_former` owns as THIS seat's former name, re-bound to the record's own `seat` through [`rebind_episode`] (judged as
+/// the episode validated under that name, so a binding that drifted in any other key stays a fault). Renames before
+/// the rename re-bound the episode left exactly this shape, and [`episode`] reads it UNKNOWN. -> (the former name, the
+/// healed episode); None for a record that validates, has no episode, holds a live or in-flight one, or names a seat
+/// `is_former` does not own, all of which stay as they are. `is_former` is asked only for the one name, and only after
+/// every cheaper test passed.
+pub fn heal_renamed_episode(
+    record: &serde_json::Map<String, Value>,
+    is_former: &mut dyn FnMut(&str) -> bool,
+) -> Option<(String, serde_json::Map<String, Value>)> {
+    let park = record.get(PARK_FIELD)?.as_object()?;
+    if !obj_str(park, "phase").is_some_and(|p| PARK_TERMINAL.contains(&p)) { return None; }
+    let current = obj_str(record, "seat")?;
+    let bound = park.get("binding").and_then(Value::as_object).and_then(|b| obj_str(b, "seat"))?;
+    if bound.eq_ignore_ascii_case(current) || episode(&Value::Object(record.clone())).is_ok() || !is_former(bound) { return None; }
+    let mut then = record.clone();
+    then.insert("seat".into(), Value::String(bound.to_owned()));
+    rebind_episode(&then, "seat", current).ok().flatten().map(|held| (bound.to_owned(), held))
+}
+
 pub fn admission_reason(record: &Value) -> Result<Option<String>, String> {
     let Some(held) = episode(record)? else { return Ok(None); };
     if PARK_TERMINAL.contains(&held.phase.as_str()) { return Ok(None); }

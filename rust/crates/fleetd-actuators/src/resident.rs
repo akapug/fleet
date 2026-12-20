@@ -1024,32 +1024,67 @@ struct InboxRowSubBody {
     home: Arc<FireHome>,
     setting: Setting,
     poll: Duration,
+    /// Row ids already observed as started on disk, pruned to the live `InboxFold` window
+    /// (`<= INBOX_KEEP`) so quiet ticks avoid re-reading up to 4096 `record.json` files.
+    known_started: HashSet<String>,
 }
 
 impl Body for InboxRowSubBody {
+    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        vec![fleetd_infra::heap::Reading::new(
+            "actuators.inbox_row_started",
+            "resident.rs:InboxRowSubBody",
+            "INBOX_KEEP",
+        )
+        .bound(INBOX_KEEP)
+        .entries(self.known_started.len())]
+    }
+
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(self.poll);
-        let rows: Vec<InboxRowFocus> = hold(&self.fold)
-            .rows
-            .iter()
-            .map(|r| InboxRowFocus {
-                id: r.id.clone(),
-                frm: r.frm.clone(),
-                text: r.text.clone(),
-                room: r.room.clone(),
-                seat: r.seat.clone(),
-                path: r.path.clone(),
-                at: r.at,
-            })
-            .collect();
         let mut sub = FireInboxRowSub::new(&self.setting);
+        if sub.seats.is_empty() {
+            self.known_started.clear();
+            return Outcome::Unchanged;
+        }
+        let rows: Vec<InboxRowFocus> = {
+            let fold = hold(&self.fold);
+            self.known_started.retain(|id| fold.keys.contains(id));
+            fold.rows
+                .iter()
+                .filter(|r| !self.known_started.contains(&r.id))
+                .map(|r| InboxRowFocus {
+                    id: r.id.clone(),
+                    frm: r.frm.clone(),
+                    text: r.text.clone(),
+                    room: r.room.clone(),
+                    seat: r.seat.clone(),
+                    path: r.path.clone(),
+                    at: r.at,
+                })
+                .collect()
+        };
+        if rows.is_empty() {
+            return Outcome::Unchanged;
+        }
+        let Some(key) = sub.predicate(&rows, &self.home) else {
+            for row in &rows {
+                self.known_started.insert(row.id.clone());
+            }
+            return Outcome::Unchanged;
+        };
+        let unstarted: HashSet<&str> = key.split_whitespace().collect();
+        for row in &rows {
+            if !unstarted.contains(row.id.as_str()) {
+                self.known_started.insert(row.id.clone());
+            }
+        }
         let held = self
             .home
             .active_stops(None)
             .map(|stops| stops.iter().any(|s| s.scope == "*" || s.scope == "all"))
             .unwrap_or(false);
         let ts = secs(ctx.now) as u64;
-        let Some(key) = sub.predicate(&rows, &self.home) else { return Outcome::Unchanged };
         let mut started = Vec::new();
         sub.fire(
             &key,
@@ -1059,6 +1094,9 @@ impl Body for InboxRowSubBody {
             ts,
             &mut |row: &InboxRowFocus| started.push(row.id.clone()),
         );
+        for id in &started {
+            self.known_started.insert(id.clone());
+        }
         if started.is_empty() { Outcome::Unchanged } else { Outcome::Changed }
     }
 }
@@ -1440,6 +1478,7 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             home: Arc::clone(&fire_home),
             setting: Arc::clone(&r.setting),
             poll,
+            known_started: HashSet::new(),
         }),
     )?;
     let keeper = keeper_ledger(
@@ -1481,7 +1520,7 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             .map(|p| vec![Input::File(p.clone())])
             .unwrap_or_default(),
         Some(poll),
-        "the attributed cure branch: owes nothing while current has no reader of the keeper's episodes",
+        "the attributed cure branch: owes nothing while no reader of the keeper's episodes is wired",
         Box::new(CureRedSubBody {
             ledger: keeper,
             home: Arc::clone(&fire_home),
@@ -1614,10 +1653,10 @@ mod tests {
     fn inbox_parse_reads_addressees() {
         let raw = json!({"id":"r1","from":"seat-b","text":"@lead-a hi","ts":"2026-11-14T00:00:00Z",
             "addressees":[{"canonical":"lead-a"}],"dm":null});
-        let parsed = inbox_parse(raw.as_object().unwrap(), "fleet-main");
+        let parsed = inbox_parse(raw.as_object().unwrap(), "fleet");
         assert_eq!(parsed.id, "r1");
         assert_eq!(parsed.to, vec!["lead-a".to_string()]);
-        assert_eq!(parsed.room, "fleet-main");
+        assert_eq!(parsed.room, "fleet");
     }
 
     #[test]

@@ -413,7 +413,7 @@ mod tests {
         assert!(b
             .why
             .unwrap()
-            .contains("the clause '00' is none of split"), "prior lanewords' words, quoted as Python's %r quotes");
+            .contains("the clause '00' is none of split"), "lanewords' words, quoted with single quotes");
         assert_eq!(
             split(5, &[("a".into(), 1), ("b".into(), 1)]),
             vec![("a".into(), 3), ("b".into(), 2)]

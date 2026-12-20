@@ -112,18 +112,19 @@ func TestJobReconcileRefusedBeforeQueueSweep(t *testing.T) {
 	}
 }
 
-func TestJobVerbsCoverGen3s(t *testing.T) {
+// Every client job verb must be served or explicitly redirect users to a supported client and daemon.
+func TestJobVerbsCoverFabcUsage(t *testing.T) {
 	src, err := os.ReadFile(filepath.Join("..", "..", "client", "cmd", "fabc", "main.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := regexp.MustCompile(`usage: fab job ([a-z]+(?:\|[a-z]+)+) JOB`).FindSubmatch(src)
 	if m == nil {
-		t.Fatal("prior cmd/fabc/main.go names no `usage: fab job VERB|VERB JOB` line")
+		t.Fatal("client cmd/fabc/main.go names no `usage: fab job VERB|VERB JOB` line")
 	}
 	verbs := strings.Split(string(m[1]), "|")
 	if len(verbs) < 5 {
-		t.Fatalf("prior's job verbs read as %v", verbs)
+		t.Fatalf("client job verbs read as %v", verbs)
 	}
 	for _, verb := range verbs {
 		code, out, errOut := captureRun([]string{"job", verb, "--help"})
@@ -131,7 +132,7 @@ func TestJobVerbsCoverGen3s(t *testing.T) {
 			t.Errorf("reconcile help must explain the refusal and alternative: %q", out)
 		}
 		if code != 0 || !strings.Contains(out, "usage:") {
-			t.Fatalf("fab job %s (prior serves it): exit=%d out=%q err=%q", verb, code, out, errOut)
+			t.Fatalf("fab job %s (client serves it): exit=%d out=%q err=%q", verb, code, out, errOut)
 		}
 	}
 }

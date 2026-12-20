@@ -827,13 +827,14 @@ pub struct ClaudeFacts {
     pub policies: Result<(), String>,
 }
 
-fn load_horizon(state: &Path, now: f64, max: u64) -> Value {
-    let doc = match fleetd_infra::fs::read_no_follow(&state.join("pace-horizon.json"), max, false) {
-        Ok((bytes, _)) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(doc) => doc,
-            Err(_) => return json!({"error": "authored horizon unreadable/malformed"}),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Value::Null,
+fn load_horizon(state: &Path, now: f64, max: u64, file_cache: &std::sync::Mutex<super::FactsFileCache>) -> Value {
+    let doc = match file_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .read_json(&state.join("pace-horizon.json"), max)
+    {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return Value::Null,
         Err(_) => return json!({"error": "authored horizon unreadable/malformed"}),
     };
     if !doc.is_object() {
@@ -859,12 +860,19 @@ fn load_horizon(state: &Path, now: f64, max: u64) -> Value {
 impl ClaudeFacts {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn acquire(root: &Path, user: &Path, s: &Settings, cfg: &Cfg, now: f64, native: &super::history::Native, orca: Option<&Value>,
-                          policies: &Result<(), String>, identities: &std::sync::Mutex<IdentityCache>) -> ClaudeFacts {
+                          policies: &Result<(), String>, identities: &std::sync::Mutex<IdentityCache>,
+                          file_cache: &std::sync::Mutex<super::FactsFileCache>) -> ClaudeFacts {
         let rule = Rule::of(s);
         let max = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
         let state = root.join(".state");
-        let doc = |name: &str| fleetd_infra::fs::read_no_follow(&state.join(name), max, false).ok()
-            .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok());
+        let doc = |name: &str| {
+            file_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_json(&state.join(name), max)
+                .ok()
+                .flatten()
+        };
         let rows = recent_rows(&rule, &native.rows(), now);
         let prior = doc("claude-pace5h.json").filter(Value::is_object).unwrap_or_else(|| json!({}));
         let says = native.homes();
@@ -874,10 +882,16 @@ impl ClaudeFacts {
         };
         let default_account = (s.text("claudepace.default_identity_source") == "probe")
             .then(|| says.get(&real(&user.join(".claude")).to_string_lossy().into_owned()).cloned().flatten()).flatten();
-        let usage = fleetd_infra::fs::read_no_follow(&expand(&s.text("planner.usage_record"), user), max, false).ok()
-            .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok()).filter(|d| d["v"] == 1 && d["accounts"].is_object()).unwrap_or(Value::Null);
+        let usage = file_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_json(&expand(&s.text("planner.usage_record"), user), max)
+            .ok()
+            .flatten()
+            .filter(|d| d["v"] == 1 && d["accounts"].is_object())
+            .unwrap_or(Value::Null);
         let dormant = dormant(&usage, now, cfg.max_age_s);
-        let horizon = load_horizon(&state, now, max);
+        let horizon = load_horizon(&state, now, max, file_cache);
         let (reading, points) = read(cfg, &rule, s, &rows, now, &prior, census, None, default_account, Some(homed), policies, dormant);
         let switch = doc(&s.text("autoswitch.state_file")).filter(Value::is_object).unwrap_or_else(|| json!({}));
         ClaudeFacts {
@@ -1389,7 +1403,8 @@ mod hardening_w3_tests {
         let doc = json!({"anthropic": {"at": -1e15}});
         std::fs::write(dir.join("pace-horizon.json"), doc.to_string()).unwrap();
 
-        let got = load_horizon(&dir, 1_700_000_000.0, 65_536);
+        let cache = std::sync::Mutex::new(crate::publisher::FactsFileCache::default());
+        let got = load_horizon(&dir, 1_700_000_000.0, 65_536, &cache);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got["error"].as_str().is_some_and(|e| e.contains("expired")), "expected expired error without panic: {got}");
     }

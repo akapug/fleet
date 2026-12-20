@@ -266,6 +266,152 @@ impl ChatDuty {
         Ok(Value::Object(crate::readop::answer(lines, notes, rc)))
     }
 
+    /// `chat.react`: toggle a reaction on a row across rooms or DM lanes, and optionally settle addressed rows.
+    pub(crate) fn op_react(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let seat = resolve_seat(call)?;
+        let req = call.request;
+        if let Some(other) = opt_str(req, "seat")?.filter(|s| !s.is_empty()) {
+            let aliases = crate::roster::aliases_for(&self.store, &seat);
+            if !aliases.iter().any(|a| crate::names::recipient_matches(other, a)) {
+                return Err(Refusal::with(
+                    "join_refused",
+                    format!("cannot react as '{other}' (caller is '{seat}')"),
+                ));
+            }
+        }
+        let id = req_str(req, "id")?.trim();
+        let emoji = req_str(req, "emoji")?.trim();
+        if id.is_empty() || emoji.is_empty() {
+            return Err(Refusal::with("invalid_request", "chat.react needs non-empty id and emoji"));
+        }
+        let room_filter = opt_str(req, "room")?.map(str::trim).filter(|r| !r.is_empty());
+        let no_ack = opt_bool(req, "no_ack")?.unwrap_or(false);
+        let session = opt_str(req, "session")?.filter(|s| !s.is_empty());
+        let mut evidence: Vec<(String, String)> = Vec::new();
+        for (field, lower) in [("reply", false), ("sha", true), ("task", true)] {
+            if let Some(raw) = opt_str(req, field)?.map(str::trim).filter(|s| !s.is_empty()) {
+                let val = if lower { raw.to_lowercase() } else { raw.to_owned() };
+                evidence.push((field.to_owned(), val));
+            }
+        }
+        let err_reply = |msg: String| Ok(Value::Object(crate::readop::answer(Vec::new(), vec![msg], 1)));
+        let acker = crate::ackop::Acker { store: &self.store, settings: &self.settings };
+        if !evidence.is_empty() {
+            if let Err(why) = acker.validate_evidence(&evidence, &seat) {
+                return err_reply(format!("fleet chat: {why}"));
+            }
+        }
+        let expanded = match crate::post::expand_emoji(emoji) {
+            Ok(e) => e,
+            Err(why) => return err_reply(format!("fleet chat: {why}")),
+        };
+        let (rid, room) = match room_filter {
+            Some(r) => {
+                if slug(r) != r {
+                    return err_reply(format!("fleet chat: invalid room name '{r}'"));
+                }
+                let dm = r.starts_with(DM_PREFIX);
+                let live = crate::readop::rooms(&self.store, dm).unwrap_or_default();
+                if !live.iter().any(|x| x == r) {
+                    return err_reply(format!("fleet chat: no room named {r}"));
+                }
+                let checked = crate::rows::read_checked(&self.store, r);
+                if checked.fault.as_deref() == Some("unreadable") {
+                    return err_reply(format!("fleet chat: room {r} is unreadable"));
+                }
+                let mut exact = None;
+                let mut prefix_hits: Vec<String> = Vec::new();
+                for row in &checked.rows {
+                    let Some(cand) = row.get("id").and_then(Value::as_str) else { continue };
+                    if cand == id {
+                        exact = Some(cand.to_owned());
+                        break;
+                    }
+                    if id.len() >= 4 && cand.starts_with(id) && !prefix_hits.iter().any(|p| p == cand) {
+                        prefix_hits.push(cand.to_owned());
+                    }
+                }
+                match exact {
+                    Some(found) => (found, r.to_owned()),
+                    None if prefix_hits.len() == 1 => (prefix_hits.remove(0), r.to_owned()),
+                    None if prefix_hits.len() > 1 => {
+                        return err_reply(format!("fleet chat: id '{id}' is ambiguous in #{r} — use more of it"));
+                    }
+                    None => return err_reply(format!("fleet chat: no message matches id '{id}' in #{r}")),
+                }
+            }
+            None => match crate::locate::locate_rows(&self.store, &[id.to_owned()], "react").into_iter().next() {
+                Some(Ok(found)) => found,
+                Some(Err(why)) => return err_reply(format!("fleet chat: {why}")),
+                None => return err_reply("fleet chat: react needs a message id".into()),
+            },
+        };
+        let Some(target) = crate::span_index::find_first_obj_by_id_path(&self.store.room_path(&room), &rid)
+            .ok()
+            .flatten()
+        else {
+            return err_reply(format!("fleet chat: no message matches id '{rid}'"));
+        };
+        if room.starts_with(DM_PREFIX) {
+            let aliases = crate::roster::aliases_for(&self.store, &seat);
+            let my_lanes: std::collections::BTreeSet<String> =
+                aliases.iter().map(|n| crate::store::dm_room(n)).collect();
+            if !crate::readop::dm_lane_allowed_for(&self.store, &my_lanes, &room)
+                && !crate::readop::is_dm_sender(&aliases, &target)
+                && !crate::readop::is_dm_recipient(&aliases, &target)
+            {
+                let short: String = rid.chars().take(8).collect();
+                return err_reply(format!(
+                    "fleet chat: {short} is a DM in a private lane, not yours ({})",
+                    crate::names::seat_label(&seat)
+                ));
+            }
+        }
+        let row = match crate::post::owner_react(&self.store, &room, &rid, &expanded, &seat) {
+            Ok(row) => row,
+            Err(why) => return err_reply(format!("fleet chat: {why}")),
+        };
+        let un = crate::render::truthy(row.get("un"));
+        let sym = row.get("react").and_then(Value::as_str).unwrap_or(&expanded);
+        let mut notes = Vec::new();
+        let (acked, ack_note) = if !un && !no_ack {
+            match acker.ack_on_react(&room, &target, sym, &seat, session, &evidence, Some(&self.wake)) {
+                Ok(res) => {
+                    if let Some(w) = res.warn { notes.push(w); }
+                    (res.acked, res.note)
+                }
+                Err(why) => (false, Some(why)),
+            }
+        } else {
+            (false, None)
+        };
+        self.wake.notify_room(&room);
+        if acked {
+            self.wake.notify();
+        }
+        let short: String = rid.chars().take(8).collect();
+        let suffix = if un {
+            " (removed)".to_owned()
+        } else if acked {
+            " (acked)".to_owned()
+        } else if let Some(ref why) = ack_note {
+            format!(" (not acked: {why})")
+        } else if no_ack {
+            " (no-ack)".to_owned()
+        } else {
+            String::new()
+        };
+        let line = format!("fleet chat [#{room}] reacted {sym} on {short}{suffix}");
+        let mut out = crate::readop::answer(vec![line], notes, 0);
+        out.insert("room".into(), json!(room));
+        out.insert("id".into(), json!(rid));
+        out.insert("emoji".into(), json!(sym));
+        out.insert("un".into(), json!(un));
+        out.insert("acked".into(), json!(acked));
+        out.insert("ack_note".into(), ack_note.map(Value::String).unwrap_or(Value::Null));
+        Ok(Value::Object(out))
+    }
+
     /// `chat.caught_up`: move caller's delivery & wake cursors to end of room(s).
     pub(crate) fn op_caught_up(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let seat = resolve_seat(call)?;

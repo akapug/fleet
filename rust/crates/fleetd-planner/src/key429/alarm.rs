@@ -12,6 +12,7 @@ use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -150,6 +151,12 @@ pub(crate) struct OverloadState {
 
 pub(crate) type ReadHook = Box<dyn FnMut(f64) -> Rows + Send>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsStamp {
+    Absent,
+    File(u64, u64, u64, i64, i64, i64, i64),
+}
+
 /// The key 429 alarm body on duty 5's clock (`timer:kernel:tick:key-429`).
 pub(crate) struct Pass {
     root: PathBuf,
@@ -164,6 +171,8 @@ pub(crate) struct Pass {
     read_hook: Option<ReadHook>,
     record_dirs: Option<Vec<PathBuf>>,
     settings_override: Option<Settings>,
+    /// Racy-clean cached `Settings` for `settings.json`, avoiding 2x `Settings::load` per 60s tick when unchanged.
+    cached_settings: Option<(SettingsStamp, Settings)>,
     memo_unread: Option<String>,
 }
 
@@ -204,8 +213,48 @@ impl Pass {
             read_hook: None,
             record_dirs: None,
             settings_override: None,
+            cached_settings: None,
             memo_unread,
         }
+    }
+
+    fn load_settings(&mut self, now: f64) -> Result<Settings, String> {
+        if let Some(s) = &self.settings_override {
+            return Ok(s.clone());
+        }
+        let path = self.root.join(crate::settings::OVERRIDES);
+        let stat = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {
+                let stamp = SettingsStamp::File(
+                    m.dev(),
+                    m.ino(),
+                    m.size(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                );
+                let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
+                    .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
+                Some((stamp, now - changed >= 2.0))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((SettingsStamp::Absent, true)),
+            _ => None,
+        };
+        if let Some((stamp, true)) = stat {
+            if let Some((held_stamp, s)) = &self.cached_settings {
+                if *held_stamp == stamp {
+                    return Ok(s.clone());
+                }
+            }
+        }
+        let s = Settings::load(&self.root)?;
+        if let Some((stamp, true)) = stat {
+            self.cached_settings = Some((stamp, s.clone()));
+        } else {
+            self.cached_settings = None;
+        }
+        Ok(s)
     }
 
     #[cfg(test)]
@@ -252,14 +301,19 @@ impl Pass {
         self.reader.rates(&found, now, window, tail_bytes, journal, nodes, Some(&self.endings_held))
     }
 
+    #[cfg(test)]
     pub(crate) fn fire(&mut self, now: f64) -> Result<bool, String> {
         if let Some(why) = &self.memo_unread {
             return Err(why.clone());
         }
-        let s = match &self.settings_override {
-            Some(s) => s.clone(),
-            None => Settings::load(&self.root)?,
-        };
+        let s = self.load_settings(now)?;
+        self.fire_with_settings(now, &s)
+    }
+
+    fn fire_with_settings(&mut self, now: f64, s: &Settings) -> Result<bool, String> {
+        if let Some(why) = &self.memo_unread {
+            return Err(why.clone());
+        }
         if !s.flag("bones.key429.enabled") {
             return Ok(false);
         }
@@ -273,15 +327,15 @@ impl Pass {
         let tail_bytes = s.number(TAIL_KEY).unwrap_or((8 << 20) as f64) as u64;
         let mut read = match self.read_hook.as_mut() {
             Some(hook) => hook(now),
-            None => self.read_live(&s, now, window, tail_bytes),
+            None => self.read_live(s, now, window, tail_bytes),
         };
         if let Some(held) = read.held.take() {
             self.endings_held = held;
         }
-        let walls = walls::state_walls(&read.endings, &s, &self.root, now);
+        let walls = walls::state_walls(&read.endings, s, &self.root, now);
         let mut changed = walls.iter().any(|w| w.stated);
         let mut leads_cache: Option<BTreeMap<String, String>> = None;
-        let dirs = self.dirs(&s);
+        let dirs = self.dirs(s);
         let page_fallback = {
             let p = s.text("bones.key429.page_seat");
             if !p.is_empty() { Some(p) } else { let l = s.text("incidents.lead_seat"); (!l.is_empty()).then_some(l) }
@@ -402,10 +456,16 @@ impl Pass {
 
 impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let s = Settings::load(&self.root).unwrap_or_else(|_| Settings::empty());
-        ctx.wake_in(every(&s));
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        match self.fire(now) {
+        let s = match self.load_settings(now) {
+            Ok(s) => s,
+            Err(why) => {
+                ctx.wake_in(every(&Settings::empty()));
+                return Outcome::Failed(why);
+            }
+        };
+        ctx.wake_in(every(&s));
+        match self.fire_with_settings(now, &s) {
             Err(why) => Outcome::Failed(why),
             Ok(true) => Outcome::Changed,
             Ok(false) => Outcome::Unchanged,
@@ -419,7 +479,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_key429_alarm_refuses_corrupt_memo_overwrite() {
-        let dir = std::env::temp_dir().join(format!("current-audit18-key429-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-audit18-key429-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = memo_path(&dir);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -481,5 +541,60 @@ mod hardening_w3_tests {
         let res = pass.fire(1_700_000_000.0);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_ok(), "fire must not overflow on huge sustain/window: {res:?}");
+    }
+
+    #[test]
+    fn load_settings_caches_racy_clean_overrides_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!("g5-w3-key429-scache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::settings::OVERRIDES);
+        std::fs::write(&path, json!({"bones.key429.sample_s": 45}).to_string()).unwrap();
+
+        let mut pass = Pass::new(&dir, None, None);
+        // Far-future `now` satisfies racy-clean (`now - max(mtime, ctime) >= 2.0`) deterministically with zero sleep.
+        let s1 = pass.load_settings(4_000_000_000.0).unwrap();
+        assert_eq!(s1.number("bones.key429.sample_s"), Some(45.0));
+        assert!(pass.cached_settings.is_some());
+
+        let s2 = pass.load_settings(4_000_000_060.0).unwrap();
+        assert_eq!(s2.number("bones.key429.sample_s"), Some(45.0));
+
+        // Modify file size -> stamp changes -> cache invalidates immediately.
+        std::fs::write(&path, json!({"bones.key429.sample_s": 120, "extra": "bump"}).to_string()).unwrap();
+        let s3 = pass.load_settings(4_000_000_120.0).unwrap();
+        assert_eq!(s3.number("bones.key429.sample_s"), Some(120.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credentials_or_oauth_matches_key_and_oauth_configs_in_one_read() {
+        let dir = std::env::temp_dir().join(format!("g5-w3-key429-cred-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let auth = dir.join("auth");
+        std::fs::create_dir_all(&auth).unwrap();
+        std::fs::write(auth.join("acct.json"), "{}").unwrap();
+
+        let cfg_key = dir.join("key.yaml");
+        std::fs::write(&cfg_key, "claude-api-key:\n  - api-key: \"sk-test-1\"\n").unwrap();
+        let (ids, kind, why) = proxylog::credentials_or_oauth(&cfg_key);
+        assert_eq!(kind, "key");
+        assert!(why.is_none());
+        assert_eq!(ids, vec![proxylog::cred("sk-test-1")]);
+
+        let cfg_oauth = dir.join("oauth.yaml");
+        std::fs::write(&cfg_oauth, format!("auth-dir: \"{}\"\n", auth.display())).unwrap();
+        let (ids2, kind2, why2) = proxylog::credentials_or_oauth(&cfg_oauth);
+        assert_eq!(kind2, "oauth");
+        assert!(why2.is_none());
+        assert_eq!(ids2, vec![proxylog::cred("acct.json")]);
+
+        let (ids3, kind3, why3) = proxylog::credentials_or_oauth(&dir.join("missing.yaml"));
+        assert!(ids3.is_empty());
+        assert_eq!(kind3, "unread");
+        assert!(why3.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

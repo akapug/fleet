@@ -2,7 +2,7 @@
 use crate::pytext::py_truthy as truthy;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -69,7 +69,7 @@ pub fn read(global: &Path, seat: &str) -> Option<Map<String, Value>> {
     if !crate::record::valid_name(seat) {
         return None;
     }
-    let (bytes, cut) = fleetd_infra::fs::read_no_follow(&recut_path(global, seat), MAX_RECORD_BYTES, false).ok()?;
+    let (bytes, cut) = fleetd_infra::fs::read_no_follow(&recut_path(global, seat), MAX_RECORD_BYTES, false).ok()?; // fail-open-allow: recut.read answers None for a record that does not read
     if cut {
         return None;
     }
@@ -98,7 +98,7 @@ pub fn read_cached(global: &Path, seat: &str) -> Option<Map<String, Value>> {
             }
         }
     }
-    let (bytes, cut, meta) = fleetd_infra::fs::read_no_follow_meta(&path, MAX_RECORD_BYTES, false).ok()?;
+    let (bytes, cut, meta) = fleetd_infra::fs::read_no_follow_meta(&path, MAX_RECORD_BYTES, false).ok()?; // fail-open-allow: recut.read answers None for a record that does not read
     let parsed = if cut {
         None
     } else {
@@ -277,7 +277,7 @@ fn copied_lines(path: &Path) -> Result<i64, String> {
 
 fn copied_sources(path: &Path) -> Vec<String> {
     let Some(side) = sidecar(path) else { return Vec::new() };
-    match std::fs::read(&side) {
+    match std::fs::read(&side) { // fail-open-allow: returns empty vec for a sidecar that does not read; extra ids only widen the census
         Ok(bytes) => uuids_in(&String::from_utf8_lossy(&bytes[..bytes.len().min(1 << 20)])),
         Err(_) => Vec::new(),
     }
@@ -327,62 +327,111 @@ pub fn running_background(path: &Path, alive: Option<Alive<'_>>, settle: Option<
     running_background_with(path, alive, settle, None)
 }
 
-/// [`running_background`] plus the live harness's start. A call its own story ended (a terminal notice, a TaskStop)
-/// stays ended unless `alive` proves its agent running. A launch older than `harness_started` ran in a process that
-/// is gone (the harness now holding the session started after it), so it holds only when `alive` proves it running:
-/// an unread census does not resurrect it. An alive that came from a waiting notice after that start holds unless
-/// `alive` proves it dead. A copied prefix's live work is named, never UNKNOWN.
-pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Option<Settle<'_>>, harness_started: Option<f64>) -> Result<Option<Vec<Running>>, String> {
-    let Ok(inherited) = copied_lines(path) else { return Ok(None) };
-    let mut calls: BTreeMap<String, (Option<String>, String, Option<String>)> = BTreeMap::new();
-    let mut launched: BTreeMap<String, &'static str> = BTreeMap::new();
-    let mut state: BTreeMap<String, &'static str> = BTreeMap::new();
-    let mut ids: Vec<(String, String)> = Vec::new();
-    let mut order: Vec<String> = Vec::new();
-    let mut lineage: BTreeSet<String> = BTreeSet::new();
-    let mut unresolved: Vec<String> = Vec::new();
-    let mut inherited_agents: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut waiting_hold: BTreeSet<String> = BTreeSet::new();
-    let mut born: BTreeMap<String, f64> = BTreeMap::new();
-    let mut uncertain = false;
-    let mut prefix_live: Vec<String> = Vec::new();
-    let id_of = |ids: &[(String, String)], key: &str| ids.iter().find(|(k, _)| k == key).map(|(_, t)| t.clone());
-    let set_id = |ids: &mut Vec<(String, String)>, key: String, tool: String, keep: bool| match ids.iter_mut().find(|(k, _)| *k == key) {
-        Some(slot) if !keep => slot.1 = tool,
-        Some(_) => {}
-        None => ids.push((key, tool)),
-    };
-    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut reader = BufReader::with_capacity(1 << 20, file);
-    let mut raw = Vec::new();
-    let mut number = 0i64;
-    loop {
-        raw.clear();
-        if reader.read_until(b'\n', &mut raw).map_err(|e| format!("{}: {e}", path.display()))? == 0 {
-            break;
+const BG_SCAN_CACHE_CAP: usize = 32;
+const BG_SCAN_ENTRY_MAX_BYTES: usize = 2 * 1024 * 1024;
+const BG_SCAN_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const BG_SCAN_SAMPLE_BYTES: usize = 64;
+const BG_SCAN_RACY_SMALL_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone)]
+struct CallInfo {
+    ignored: bool,
+    what: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct BgScanState {
+    calls: BTreeMap<String, CallInfo>,
+    launched: BTreeMap<String, &'static str>,
+    state: BTreeMap<String, &'static str>,
+    ids: Vec<(String, String)>,
+    order: Vec<String>,
+    lineage: BTreeSet<String>,
+    unresolved: Vec<String>,
+    inherited_agents: BTreeMap<String, Option<String>>,
+    waiting_hold: BTreeSet<String>,
+    born: BTreeMap<String, f64>,
+    uncertain: bool,
+    number: i64,
+}
+
+impl BgScanState {
+    fn estimated_bytes(&self) -> usize {
+        let map_str_overhead = |n: usize| n * 64;
+        let calls_b: usize = self
+            .calls
+            .iter()
+            .map(|(k, v)| k.len() + v.what.as_ref().map_or(0, String::len) + 64)
+            .sum();
+        let ids_b: usize = self.ids.iter().map(|(k, v)| k.len() + v.len() + 48).sum();
+        let order_b: usize = self.order.iter().map(|s| s.len() + 24).sum();
+        let lineage_b: usize = self.lineage.iter().map(|s| s.len() + 48).sum();
+        let unresolved_b: usize = self.unresolved.iter().map(|s| s.len() + 24).sum();
+        let inherited_b: usize = self
+            .inherited_agents
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + 64)
+            .sum();
+        let waiting_b: usize = self.waiting_hold.iter().map(|s| s.len() + 48).sum();
+        let born_b: usize = self.born.keys().map(|k| k.len() + 56).sum();
+        calls_b
+            + map_str_overhead(self.launched.len())
+            + map_str_overhead(self.state.len())
+            + ids_b
+            + order_b
+            + lineage_b
+            + unresolved_b
+            + inherited_b
+            + waiting_b
+            + born_b
+            + 256
+    }
+
+    fn id_of(&self, key: &str) -> Option<String> {
+        self.ids.iter().find(|(k, _)| k == key).map(|(_, t)| t.clone())
+    }
+
+    fn set_id(&mut self, key: String, tool: String, keep: bool) {
+        match self.ids.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) if !keep => slot.1 = tool,
+            Some(_) => {}
+            None => self.ids.push((key, tool)),
         }
-        number += 1;
-        let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(&raw) else { continue };
+    }
+
+    fn by_any(&self, key: &str) -> Option<String> {
+        if self.launched.contains_key(key) {
+            Some(key.to_owned())
+        } else {
+            self.id_of(key)
+        }
+    }
+
+    fn feed_line(&mut self, raw: &[u8], inherited: i64) {
+        self.number += 1;
+        let number = self.number;
+        if number > inherited && !line_may_affect_bg(raw) {
+            return;
+        }
+        let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(raw) else { return };
         let kind = rec.get("type").and_then(Value::as_str).unwrap_or_default();
-        let by_any = |launched: &BTreeMap<String, &str>, ids: &[(String, String)], key: &str| {
-            if launched.contains_key(key) { Some(key.to_owned()) } else { id_of(ids, key) }
-        };
         // A notice counts only where the harness DELIVERS one, never in a record that replays history.
-        if raw.windows(19).any(|w| w == b"<task-notification>") && matches!(kind, "user" | "attachment" | "queue-operation")
+        if raw.windows(19).any(|w| w == b"<task-notification>")
+            && matches!(kind, "user" | "attachment" | "queue-operation")
             && !truthy(rec.get("isCompactSummary"))
         {
-            let text = String::from_utf8_lossy(&raw).replace("\\n", "\n").replace("\\\"", "\"");
+            let text = String::from_utf8_lossy(raw).replace("\\n", "\n").replace("\\\"", "\"");
             for fields in notices(&text) {
                 let get = |k: &str| fields.get(k).map(String::as_str).unwrap_or_default();
-                let call = by_any(&launched, &ids, get("tool-use-id")).or_else(|| by_any(&launched, &ids, get("task-id")));
+                let call = self.by_any(get("tool-use-id")).or_else(|| self.by_any(get("task-id")));
                 if let Some(call) = call {
                     let waiting = WAITING_WORDS.iter().any(|w| get("summary").contains(w));
                     if waiting {
-                        state.insert(call.clone(), "alive");
-                        waiting_hold.insert(call);
+                        self.state.insert(call.clone(), "alive");
+                        self.waiting_hold.insert(call);
                     } else {
-                        state.insert(call.clone(), "ended");
-                        waiting_hold.remove(&call);
+                        self.state.insert(call.clone(), "ended");
+                        self.waiting_hold.remove(&call);
                     }
                 }
             }
@@ -390,25 +439,45 @@ pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Op
         let content = rec.get("message").and_then(Value::as_object).and_then(|m| m.get("content"));
         if kind == "assistant" {
             for block in content.and_then(Value::as_array).into_iter().flatten() {
-                let Some(id) = block.get("type").and_then(Value::as_str).filter(|t| *t == "tool_use").and(block.get("id")).filter(|i| truthy(Some(i))) else { continue };
-                let name = block.get("name").and_then(Value::as_str).map(str::to_owned);
+                let Some(id) = block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|t| *t == "tool_use")
+                    .and(block.get("id"))
+                    .filter(|i| truthy(Some(i)))
+                else {
+                    continue;
+                };
+                let name = block.get("name").and_then(Value::as_str);
                 let given = block.get("input").and_then(Value::as_object);
                 let word = |k: &str| given.and_then(|g| g.get(k)).filter(|v| truthy(Some(v))).map(py_str);
-                calls.insert(py_str(id), (name.clone(), word("command").unwrap_or_default(), word("description")));
-                match name.as_deref() {
+                let command = word("command");
+                let description = word("description");
+                let ignored = name == Some("Monitor")
+                    || command.as_deref().is_some_and(|c| WAITER_WORDS.iter().any(|w| c.contains(w)));
+                let what = description
+                    .or_else(|| {
+                        command
+                            .as_deref()
+                            .map(|c| c.chars().take(80).collect::<String>())
+                            .filter(|c| !c.is_empty())
+                    })
+                    .or_else(|| name.map(str::to_owned));
+                self.calls.insert(py_str(id), CallInfo { ignored, what });
+                match name {
                     Some("TaskStop") => {
                         let key = word("task_id").or_else(|| word("shell_id")).unwrap_or_default();
-                        if let Some(call) = by_any(&launched, &ids, &key) {
-                            state.insert(call.clone(), "ended");
-                            waiting_hold.remove(&call);
+                        if let Some(call) = self.by_any(&key) {
+                            self.state.insert(call.clone(), "ended");
+                            self.waiting_hold.remove(&call);
                         }
                     }
                     Some("SendMessage") => {
                         let key = word("to").or_else(|| word("agent_id")).unwrap_or_default();
-                        if let Some(call) = by_any(&launched, &ids, &key) {
-                            if launched.get(&call) == Some(&"agent") {
-                                state.insert(call.clone(), "alive");
-                                waiting_hold.remove(&call);
+                        if let Some(call) = self.by_any(&key) {
+                            if self.launched.get(&call) == Some(&"agent") {
+                                self.state.insert(call.clone(), "alive");
+                                self.waiting_hold.remove(&call);
                             }
                         }
                     }
@@ -422,57 +491,380 @@ pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Op
             let has_result = blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
             let text = content.and_then(Value::as_str);
             let folded_run = text.is_some_and(|c| c.contains("[folded ") && c.contains("tool calls"));
-            if (has_result && !result.is_some_and(Value::is_object) && !answered_without_launch(result, blocks)) || folded_run {
-                uncertain = true;
+            if (has_result && !result.is_some_and(Value::is_object) && !answered_without_launch(result, blocks))
+                || folded_run
+            {
+                self.uncertain = true;
             }
             if folded_run {
-                lineage.extend(uuids_in(text.unwrap_or_default()));
+                self.lineage.extend(uuids_in(text.unwrap_or_default()));
             }
         }
         if number <= inherited {
             if let Some(source) = rec.get("fleetFoldRange").and_then(|r| r.get("source")).and_then(Value::as_str) {
                 if source.len() == 36 && uuids_in(source).len() == 1 {
-                    lineage.insert(source.to_owned());
+                    self.lineage.insert(source.to_owned());
                 }
             }
         }
-        let (Some(Value::Object(result)), Some(Value::Array(blocks))) = (result, content) else { continue };
+        let (Some(Value::Object(result)), Some(Value::Array(blocks))) = (result, content) else { return };
         if kind != "user" {
-            continue;
+            return;
         }
-        let Some(tool_id) = blocks.iter().find_map(|b| b.get("tool_use_id").filter(|t| truthy(Some(t)))).map(py_str) else { continue };
-        let is_async = truthy(result.get("isAsync")) || result.get("status").and_then(Value::as_str) == Some("async_launched");
+        let Some(tool_id) = blocks
+            .iter()
+            .find_map(|b| b.get("tool_use_id").filter(|t| truthy(Some(t))))
+            .map(py_str)
+        else {
+            return;
+        };
+        let is_async = truthy(result.get("isAsync"))
+            || result.get("status").and_then(Value::as_str) == Some("async_launched");
         let agent = result.get("agentId").filter(|a| truthy(Some(a))).map(py_str);
         if number <= inherited {
             // A launch the fold copied from its source belongs to the source's process, unless a resumed harness adopted it.
-            if is_async && state.get(&tool_id) != Some(&"ended") {
-                if !unresolved.contains(&tool_id) {
-                    unresolved.push(tool_id.clone());
+            if is_async && self.state.get(&tool_id) != Some(&"ended") {
+                if !self.unresolved.contains(&tool_id) {
+                    self.unresolved.push(tool_id.clone());
                 }
-                inherited_agents.insert(tool_id.clone(), agent.clone());
+                self.inherited_agents.insert(tool_id.clone(), agent.clone());
                 if let Some(agent) = agent {
-                    set_id(&mut ids, agent, tool_id.clone(), true);
+                    self.set_id(agent, tool_id.clone(), true);
                 }
             }
-            continue;
+            return;
         }
         if is_async {
-            launched.insert(tool_id.clone(), "agent");
+            self.launched.insert(tool_id.clone(), "agent");
             if let Some(agent) = agent {
-                set_id(&mut ids, agent, tool_id.clone(), false);
+                self.set_id(agent, tool_id.clone(), false);
             }
         } else if let Some(task) = result.get("backgroundTaskId").filter(|t| truthy(Some(t))) {
-            launched.insert(tool_id.clone(), "shell");
-            set_id(&mut ids, py_str(task), tool_id.clone(), false);
+            self.launched.insert(tool_id.clone(), "shell");
+            self.set_id(py_str(task), tool_id.clone(), false);
         } else {
-            continue;
+            return;
         }
-        state.entry(tool_id.clone()).or_insert("alive");
-        if let Some(at) = rec.get("timestamp").and_then(Value::as_str).and_then(|t| fleetd_infra::time::UtcTimestamp::parse_iso_utc(t).map(|t| t.as_unix_f64())) {
-            born.insert(tool_id.clone(), at);
+        self.state.entry(tool_id.clone()).or_insert("alive");
+        if let Some(at) = rec
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|t| fleetd_infra::time::UtcTimestamp::parse_iso_utc(t).map(|t| t.as_unix_f64()))
+        {
+            self.born.insert(tool_id.clone(), at);
         }
-        order.push(tool_id);
+        self.order.push(tool_id);
     }
+}
+
+/// Fast ASCII prefilter for transcript lines past the copied prefix (`number > inherited`):
+/// every reachable state transition past the prefix requires at least one of these five tokens.
+fn line_may_affect_bg(raw: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(raw) else {
+        return true;
+    };
+    s.contains("<task-notification>")
+        || s.contains("tool_use")
+        || s.contains("isAsync")
+        || s.contains("async_launched")
+        || s.contains("backgroundTaskId")
+}
+
+fn push_tail_sample(tail: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= BG_SCAN_SAMPLE_BYTES {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - BG_SCAN_SAMPLE_BYTES..]);
+    } else {
+        let combined = tail.len() + chunk.len();
+        if combined > BG_SCAN_SAMPLE_BYTES {
+            tail.drain(0..combined - BG_SCAN_SAMPLE_BYTES);
+        }
+        tail.extend_from_slice(chunk);
+    }
+}
+
+#[derive(Clone)]
+struct CachedBgScan {
+    dev: u64,
+    ino: u64,
+    inherited: i64,
+    offset: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    head_sample: Vec<u8>,
+    tail_sample: Vec<u8>,
+    state: BgScanState,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct BgScanCache {
+    entries: std::collections::HashMap<PathBuf, CachedBgScan>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl BgScanCache {
+    fn insert(&mut self, path: PathBuf, mut entry: CachedBgScan) {
+        if entry.bytes > BG_SCAN_ENTRY_MAX_BYTES {
+            if let Some(old) = self.entries.remove(&path) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        if let Some(old) = self.entries.remove(&path) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while self.entries.len() >= BG_SCAN_CACHE_CAP
+            || (self.total_bytes + entry.bytes > BG_SCAN_CACHE_MAX_BYTES && !self.entries.is_empty())
+        {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.total_bytes += entry.bytes;
+        self.entries.insert(path, entry);
+    }
+}
+
+static BG_SCAN_CACHE: std::sync::OnceLock<std::sync::Mutex<BgScanCache>> = std::sync::OnceLock::new();
+
+fn bg_scan_cache() -> &'static std::sync::Mutex<BgScanCache> {
+    BG_SCAN_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "seats.foldswitch.running_bg_cache",
+                "foldswitch.rs:BG_SCAN_CACHE",
+                "BG_SCAN_CACHE_CAP",
+            )
+            .bound(BG_SCAN_CACHE_CAP);
+            let Some(held) = BG_SCAN_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, cache| {
+                r.entries(cache.entries.len()).bytes(cache.total_bytes as u64).estimate()
+            })])
+        });
+        std::sync::Mutex::new(BgScanCache::default())
+    })
+}
+
+fn file_meta_stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, i128, i128, bool) {
+    use std::os::unix::fs::MetadataExt as _;
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    let settled = fleetd_infra::time::unix_now_ns()
+        .is_some_and(|now| now - mtime_ns.max(ctime_ns) > i128::from(RECUT_RACY_NS));
+    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, settled)
+}
+
+fn verify_samples(file: &mut std::fs::File, entry: &CachedBgScan) -> std::io::Result<bool> {
+    let mut head_buf = vec![0u8; entry.head_sample.len()];
+    if !head_buf.is_empty() {
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut head_buf)?;
+        if head_buf != entry.head_sample {
+            return Ok(false);
+        }
+    }
+    let mut tail_buf = vec![0u8; entry.tail_sample.len()];
+    if !tail_buf.is_empty() {
+        file.seek(SeekFrom::Start(entry.offset - tail_buf.len() as u64))?;
+        file.read_exact(&mut tail_buf)?;
+        if tail_buf != entry.tail_sample {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+struct ScanLinesOut {
+    committed: BgScanState,
+    snapshot: BgScanState,
+    offset: u64,
+    head_sample: Vec<u8>,
+    tail_sample: Vec<u8>,
+}
+
+fn scan_lines_from(
+    file: std::fs::File,
+    path: &Path,
+    inherited: i64,
+    mut committed: BgScanState,
+    mut offset: u64,
+    mut head_sample: Vec<u8>,
+    mut tail_sample: Vec<u8>,
+) -> Result<ScanLinesOut, String> {
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut raw = Vec::new();
+    let mut snapshot: Option<BgScanState> = None;
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if raw.ends_with(b"\n") {
+            if offset < BG_SCAN_SAMPLE_BYTES as u64 && head_sample.len() < BG_SCAN_SAMPLE_BYTES {
+                let take = (BG_SCAN_SAMPLE_BYTES - head_sample.len()).min(raw.len());
+                head_sample.extend_from_slice(&raw[..take]);
+            }
+            push_tail_sample(&mut tail_sample, &raw);
+            committed.feed_line(&raw, inherited);
+            offset += n as u64;
+        } else {
+            // Trailing partial line (no terminating newline): include in this call's snapshot without
+            // advancing the committed cache cursor past the incomplete line.
+            let mut snap = committed.clone();
+            snap.feed_line(&raw, inherited);
+            snapshot = Some(snap);
+            break;
+        }
+    }
+    let snapshot = snapshot.unwrap_or_else(|| committed.clone());
+    Ok(ScanLinesOut { committed, snapshot, offset, head_sample, tail_sample })
+}
+
+fn scan_transcript_cached(path: &Path, inherited: i64) -> Result<BgScanState, String> {
+    let pre_meta = std::fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file());
+    let cached = pre_meta.as_ref().and_then(|meta| {
+        let (dev, ino, size, mtime_ns, ctime_ns, settled) = file_meta_stamp(meta);
+        let mut guard = bg_scan_cache().lock().ok()?;
+        let hit = guard.entries.get(path)?.clone();
+        if hit.dev != dev || hit.ino != ino || hit.inherited != inherited {
+            return None;
+        }
+        if size == hit.offset && mtime_ns == hit.mtime_ns && ctime_ns == hit.ctime_ns && settled {
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            if let Some(slot) = guard.entries.get_mut(path) {
+                slot.last_used = tick;
+            }
+            return Some(Ok(hit.state));
+        }
+        if hit.offset > 0 && size >= hit.offset && (size > hit.offset || size > BG_SCAN_RACY_SMALL_BYTES) {
+            return Some(Err(hit));
+        }
+        None
+    });
+
+    if let Some(Ok(state)) = cached {
+        return Ok(state);
+    }
+
+    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let fd_meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    let (fd_dev, fd_ino, fd_size, fd_mtime_ns, fd_ctime_ns, _) = file_meta_stamp(&fd_meta);
+
+    if let Some(Err(hit)) = cached {
+        if fd_dev == hit.dev
+            && fd_ino == hit.ino
+            && fd_size >= hit.offset
+            && verify_samples(&mut file, &hit).unwrap_or(false)
+        {
+            if fd_size == hit.offset {
+                let mut updated = hit.clone();
+                updated.mtime_ns = fd_mtime_ns;
+                updated.ctime_ns = fd_ctime_ns;
+                if let Ok(mut guard) = bg_scan_cache().lock() {
+                    guard.insert(path.to_path_buf(), updated);
+                }
+                return Ok(hit.state);
+            }
+            file.seek(SeekFrom::Start(hit.offset))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let ScanLinesOut { committed, snapshot, offset, head_sample, tail_sample } = scan_lines_from(
+                file,
+                path,
+                inherited,
+                hit.state,
+                hit.offset,
+                hit.head_sample,
+                hit.tail_sample,
+            )?;
+            let bytes = committed.estimated_bytes() + head_sample.len() + tail_sample.len() + path.as_os_str().len();
+            if let Ok(mut guard) = bg_scan_cache().lock() {
+                guard.insert(
+                    path.to_path_buf(),
+                    CachedBgScan {
+                        dev: fd_dev,
+                        ino: fd_ino,
+                        inherited,
+                        offset,
+                        mtime_ns: fd_mtime_ns,
+                        ctime_ns: fd_ctime_ns,
+                        head_sample,
+                        tail_sample,
+                        state: committed,
+                        bytes,
+                        last_used: 0,
+                    },
+                );
+            }
+            return Ok(snapshot);
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+
+    let ScanLinesOut { committed, snapshot, offset, head_sample, tail_sample } =
+        scan_lines_from(file, path, inherited, BgScanState::default(), 0, Vec::new(), Vec::new())?;
+    let bytes = committed.estimated_bytes() + head_sample.len() + tail_sample.len() + path.as_os_str().len();
+    if let Ok(mut guard) = bg_scan_cache().lock() {
+        guard.insert(
+            path.to_path_buf(),
+            CachedBgScan {
+                dev: fd_dev,
+                ino: fd_ino,
+                inherited,
+                offset,
+                mtime_ns: fd_mtime_ns,
+                ctime_ns: fd_ctime_ns,
+                head_sample,
+                tail_sample,
+                state: committed,
+                bytes,
+                last_used: 0,
+            },
+        );
+    }
+    Ok(snapshot)
+}
+
+/// [`running_background`] plus the live harness's start. A call its own story ended (a terminal notice, a TaskStop)
+/// stays ended unless `alive` proves its agent running. A launch older than `harness_started` ran in a process that
+/// is gone (the harness now holding the session started after it), so it holds only when `alive` proves it running:
+/// an unread census does not resurrect it. An alive that came from a waiting notice after that start holds unless
+/// `alive` proves it dead. A copied prefix's live work is named, never UNKNOWN.
+pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Option<Settle<'_>>, harness_started: Option<f64>) -> Result<Option<Vec<Running>>, String> {
+    let Ok(inherited) = copied_lines(path) else { return Ok(None) };
+    let BgScanState {
+        calls,
+        mut launched,
+        mut state,
+        ids,
+        mut order,
+        mut lineage,
+        mut unresolved,
+        inherited_agents,
+        waiting_hold,
+        born,
+        uncertain,
+        ..
+    } = scan_transcript_cached(path, inherited)?;
+    let mut prefix_live: Vec<String> = Vec::new();
     let agent_map: BTreeMap<String, String> =
         ids.iter().filter(|(_, t)| launched.get(t) == Some(&"agent")).map(|(k, t)| (t.clone(), k.clone())).collect();
     let agent_of = |tool: &str| agent_map.get(tool).cloned();
@@ -525,14 +917,11 @@ pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Op
         if !live {
             continue;
         }
-        let (name, command, description) = calls.get(tool).cloned().unwrap_or((None, String::new(), None));
-        if name.as_deref() == Some("Monitor") || WAITER_WORDS.iter().any(|w| command.contains(w)) {
+        let info = calls.get(tool);
+        if info.is_some_and(|c| c.ignored) {
             continue;
         }
-        let what = description
-            .or_else(|| Some(command.chars().take(80).collect::<String>()).filter(|c| !c.is_empty()))
-            .or(name)
-            .unwrap_or_else(|| kind.to_owned());
+        let what = info.and_then(|c| c.what.clone()).unwrap_or_else(|| kind.to_owned());
         let task = ids.iter().find(|(_, t)| t == tool).map(|(k, _)| k.clone());
         out.push(Running { id: tool.clone(), kind: kind.to_owned(), what, task });
     }

@@ -940,7 +940,7 @@ mod tests {
 
     fn root(tag: &str) -> (PathBuf, PathBuf) {
         let home = std::env::temp_dir()
-            .join(format!("current-jit-lane-{tag}-{}", std::process::id()))
+            .join(format!("fleet-jit-lane-{tag}-{}", std::process::id()))
             .join("home");
         let _ = fs::remove_dir_all(&home);
         let state_root = home.join(".fleet").join("_global");
@@ -1056,7 +1056,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_valid_until_and_a_racy_write_rebuild_the_lane() {
+    fn a_valid_until_and_a_racy_write_refresh_the_lane() {
         let (state_root, premises) = root("expiry");
         let now = time::now();
         let until = time::iso_utc(now + 600.0).unwrap();
@@ -1211,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn r6_jit_lenses_share_entries_rebuild_incrementally_and_invalidate_on_chmod() {
+    fn r6_jit_lenses_share_entries_refresh_incrementally_and_invalidate_on_chmod() {
         use std::os::unix::fs::PermissionsExt;
 
         let thread_rchar = || -> u64 {
@@ -1277,7 +1277,7 @@ mod tests {
         let parses_delta = stats_for(&state_root).parses - parses_before;
         assert!(
             rebuilt.resolve("editedtoken42", &Census::default(), false, 4).iter().any(|(e, _)| e.id == "r6-042"),
-            "edited entry must be visible immediately after incremental rebuild"
+            "edited entry must be visible immediately after incremental refresh"
         );
         assert!(
             rchar_delta < 96_000 && parses_delta <= 2,
@@ -1368,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_over_one_store_share_one_lane_and_a_store_change_rebuilds_it_once() {
+    fn projects_over_one_store_share_one_lane_and_a_store_change_refreshes_it_once() {
         let (state_root, premises) = root("shared");
         let path = prior(&premises, "nebula-drift", "nebula drift", "");
         settle(&path);

@@ -35,7 +35,7 @@ func TestLandTakesOnlyTheReadsItServes(t *testing.T) {
 		{"fleet plainland", []string{"--help"}, false},
 		{"fab landmerge", []string{"--help"}, false},
 	} {
-		if got := landNativeRead(c.spelling, c.args, noEnv) != nil; got != c.native {
+		if got := landNativeRead(c.spelling, c.args, noEnv, "") != nil; got != c.native {
 			t.Errorf("%s %q: native %v, want %v", c.spelling, c.args, got, c.native)
 		}
 	}
@@ -45,13 +45,13 @@ func TestLandTakesOnlyTheReadsItServes(t *testing.T) {
 		}
 		return ""
 	}
-	if landNativeRead("fab land", []string{"report"}, bound) != nil {
+	if landNativeRead("fab land", []string{"report"}, bound, "") != nil {
 		t.Errorf("fab land report with a bound fabd is fabd's land job, the lander's to hand on")
 	}
-	if landNativeRead("fab land", []string{"report", "--via-fabd"}, bound) != nil {
+	if landNativeRead("fab land", []string{"report", "--via-fabd"}, bound, "") != nil {
 		t.Errorf("--via-fabd is no report flag: the lander refuses it")
 	}
-	if landNativeRead("fab land", []string{"--help"}, bound) == nil {
+	if landNativeRead("fab land", []string{"--help"}, bound, "") == nil {
 		t.Errorf("a help ask answers before the fabd forms, as the lander does")
 	}
 }

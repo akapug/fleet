@@ -10,7 +10,7 @@ use crate::reading::{self, Room, MEMO_PREFIX};
 use crate::settings::{Settings, OVERRIDES};
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_infra::wait::{Signal, Waiter, Waker};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -277,6 +277,20 @@ impl Resident {
             facts::TOKENS => Value::from(pace::tokens(args)),
             facts::ERROR_PRESSURE => Value::from(pace::error_pressure(&args["own"], &args["tokens"], k)),
             facts::CAPACITY_LINE => Value::from(reading::line(args)),
+            facts::HOMED_WASTE => {
+                // The seat's own project's homed pool, from the reading the spawn door already computes (its pools carry
+                // the walk, room_json) and the settings the rule reads off the args.
+                let entry = held.inputs.register.as_ref().ok().and_then(|r| r.get(seat).cloned());
+                let Some(entry) = entry else { return Some(Ok(Value::Null)) };
+                let reading = reading::read(&held.inputs, &held.room, &self.shared.root, seat, &census(None), now());
+                let rows: Vec<Value> = reading["pools"]["rooms"].as_array().cloned().unwrap_or_default();
+                let mut args = args.clone();
+                if let Value::Object(m) = &mut args {
+                    m.insert("reading".into(), json!({"pools": {"rooms": rows}}));
+                    m.insert("now".into(), json!(now()));
+                }
+                Value::from(facts::homed_waste(&entry, Some(&args), &[]))
+            }
             facts::SEAT_RECORD => held.inputs.register.as_ref().ok().and_then(|r| r.get(seat)?.record.clone()).unwrap_or_default(),
             _ => return facts::fact(&held.inputs, name, seat).map(|v| Ok(facts::aged(v, now() - held.at))),
         };
@@ -353,10 +367,8 @@ fn watched_with(root: &Path, s: &Settings) -> WatchList {
         }
     };
     name_in(root.to_path_buf(), Some(std::ffi::OsStr::new(OVERRIDES)));
-    // The capacity reading's records: the pools record, the modes ledger, and every free-slots memo (a name ending in `*`
-    // names a prefix).
-    for key in ["planner.pace_record", "planner.modes_ledger"] {
-        let file = s.path(root, key);
+    // Expiry wakes a held cut, but a fresh cut or early lift changes only the autoswitch record.
+    for file in [s.path(root, "planner.pace_record"), s.path(root, "planner.modes_ledger"), crate::autoswitch::state_path(root, s)] {
         if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
             name_in(dir.to_path_buf(), Some(name));
         }
@@ -545,12 +557,22 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn configured_pace_state_wakes_the_immediate_watch() {
+        let root = Path::new("/planner");
+        let doc = json!({"autoswitch.state_file": "cuts.json"});
+        let settings = Settings::from_doc(doc.as_object().unwrap().clone());
+        let (dirs, _, _) = watch_sets(root, &Ok(settings));
+        let changed = |name: &str| Signal::Dir { dir: root.join(".state"), name: Some(name.into()), settled: true };
+        assert!(!names(&dirs, &changed("unrelated.json")));
+        assert!(names(&dirs, &changed("cuts.json")));
+    }
 
     /// Work per write is bounded: N free-slots memo writes inside `planner.memo_round_floor_s` of the last round are one round at the floor, never N.
     #[test]
     fn a_burst_of_memo_writes_is_one_round_at_the_floor() {
         let root = root();
-        let doc = json!({"planner.memo_round_floor_s": 5});
+        let doc = json!({"planner.memo_round_floor_s": 0.6});
         let tmp = root.join("settings.json.tmp");
         fs::write(&tmp, fleetd_infra::json::encode(&doc).unwrap()).unwrap();
         fs::rename(tmp, root.join("settings.json")).unwrap();
@@ -562,9 +584,9 @@ mod tests {
             let tmp = root.join(".state/.memo.tmp");
             fs::write(&tmp, fleetd_infra::json::encode(&json!({"v": 1, "at": i, "seat": "seat-a", "running": i})).unwrap()).unwrap();
             fs::rename(&tmp, root.join(".state").join(format!("{MEMO_PREFIX}seat-a.json"))).unwrap();
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(80));
         assert_eq!(r.rounds(), before, "20 memo writes inside the floor ran rounds of their own");
         // Unrelated writes in the same directory keep the wait waking on signals; the floor still comes due.
         let stop = Arc::new(AtomicBool::new(false));
@@ -580,7 +602,7 @@ mod tests {
         settle(&r, "the memos read at the floor, under unrelated writes", |r| r.rounds() > before);
         stop.store(true, Ordering::SeqCst);
         let _ = noise.join();
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(100));
         assert!(r.rounds() - before <= 2, "{} rounds for one burst", r.rounds() - before);
         r.stop();
         let _ = fs::remove_dir_all(root);

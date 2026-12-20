@@ -694,7 +694,7 @@ mod tests {
     #[test]
     fn outcomes_map_is_bounded_after_load_and_prune() {
         let dir = std::env::temp_dir().join(format!(
-            "current-kernel-outcomes-bound-{}",
+            "fleet-kernel-outcomes-bound-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn append_refuses_symlink_target() {
-        let dir = std::env::temp_dir().join(format!("current-kernel-append-sym-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-kernel-append-sym-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.txt");

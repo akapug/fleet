@@ -698,12 +698,15 @@ pub fn serve_judge(
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ProbeReading {
     pub last_at: Option<f64>,
     pub every_s: Option<f64>,
     pub why: Option<String>,
     pub has_spec: bool,
+    /// The registry drop answer (`Registration::dropped`: divergence and the owner's words) when the owner dropped this
+    /// loop's pass; its silence is the owner's decision, never "PROBE NOT RUNNING".
+    pub dropped: Option<String>,
 }
 
 /// Whole seconds under two minutes, else the largest whole unit ([`fleetd_infra::time::ago_words`]).
@@ -757,6 +760,7 @@ pub fn query_loops(
     let mut silent = Vec::new();
     for loop_name in &names {
         let p = probes.get(loop_name);
+        let dropped = p.and_then(|pr| pr.dropped.as_deref());
         let (clock, stale) = match p {
             Some(pr) => match pr.last_at {
                 Some(last) => {
@@ -784,6 +788,28 @@ pub fn query_loops(
                 false,
             ),
         };
+        if let Some(answer) = dropped {
+            // The owner dropped this loop's pass (ledger status drop, Registration::dropped): its silence is his
+            // decision, not a stale probe. The registry's drop answer stands in place of PROBE NOT RUNNING; the loop's
+            // history and judgments stay in the rows and episodes below.
+            lead.push(format!(
+                "  PROBE DROPPED: {loop_name}: {answer}; its silence is the owner's decision, not a missing probe"
+            ));
+            rest.push(format_loop_row(
+                loop_name,
+                &format!("{}h", settings.short_h),
+                &state.counts(loop_name, now - settings.short_h * 3600.0, settings.hand_join_s),
+                &format!("dropped: {answer}"),
+            ));
+            rest.push(format_loop_row(
+                "",
+                &format!("{}d", settings.long_days),
+                &state.counts(loop_name, now - settings.long_days * 86_400.0, settings.hand_join_s),
+                "",
+            ));
+            // A dropped pass is the owner's decision, not a loop "writing no outcome rows yet": it stays out of silent.
+            continue;
+        }
         if stale {
             lead.push(format!(
                 "  PROBE NOT RUNNING: {loop_name}: {clock}; its silence is not health"
@@ -1016,13 +1042,27 @@ impl Loops {
                 every_s: None,
                 why: Some("no probe clock is known for this loop".to_string()),
                 has_spec: false,
+                dropped: None,
             },
-            ProbeSpec::Pass(name) => ProbeReading {
-                last_at: None,
-                every_s: None,
-                why: Some(format!("no timed pass {name} is registered in this resident")),
-                has_spec: true,
-            },
+            ProbeSpec::Pass(name) => {
+                let id = format!("timer:pass:{name}");
+                if let Some(answer) = regs.iter().find(|r| r.id == id).and_then(Registration::dropped) {
+                    return ProbeReading {
+                        last_at: None,
+                        every_s: None,
+                        why: None,
+                        has_spec: true,
+                        dropped: Some(answer),
+                    };
+                }
+                ProbeReading {
+                    last_at: None,
+                    every_s: None,
+                    why: Some(format!("no timed pass {name} is registered in this resident")),
+                    has_spec: true,
+                    dropped: None,
+                }
+            }
             ProbeSpec::Tick(name) => {
                 let id = format!("timer:kernel:tick:{name}");
                 let Some(last) = ticks.and_then(|t| t.get(&id)) else {
@@ -1031,6 +1071,7 @@ impl Loops {
                         every_s: None,
                         why: Some(format!("no kernel source {name} is mounted")),
                         has_spec: true,
+                        dropped: None,
                     };
                 };
                 let every = regs
@@ -1045,12 +1086,14 @@ impl Loops {
                         every_s: Some(e),
                         why: None,
                         has_spec: true,
+                        dropped: None,
                     },
                     _ => ProbeReading {
                         last_at: None,
                         every_s: every,
                         why: Some("its source has not polled yet".to_string()),
                         has_spec: true,
+                        dropped: None,
                     },
                 }
             }
@@ -1072,6 +1115,7 @@ impl Loops {
                         every_s: every,
                         why: Some("no fab home is known".to_string()),
                         has_spec: true,
+                        dropped: None,
                     };
                 };
                 let where_ = root.join(path);
@@ -1084,12 +1128,14 @@ impl Loops {
                             every_s: every,
                             why: None,
                             has_spec: true,
+                            dropped: None,
                         },
                         None => ProbeReading {
                             last_at: None,
                             every_s: every,
                             why: Some(format!("{}: no {field}", where_.display())),
                             has_spec: true,
+                            dropped: None,
                         },
                     },
                     Err(e) => ProbeReading {
@@ -1097,6 +1143,7 @@ impl Loops {
                         every_s: every,
                         why: Some(format!("{} unread: {e}", where_.display())),
                         has_spec: true,
+                        dropped: None,
                     },
                 }
             }
@@ -1206,6 +1253,52 @@ mod tests {
         assert_eq!(ok.last_at, Some(1700000123.0));
         assert!(ok.why.is_none(), "regular file must have no error: {ok:?}");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_probe_pass_uses_the_registry_drop_answer_for_autofold() {
+        let regs = crate::registry::registrations().expect("duty5 ledger reads");
+        let tmp = std::env::temp_dir().join(format!("fleetd-bones-ratings-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let loops = Loops::new(tmp.clone(), None, LoopsSettings::default(), None);
+        let values = Map::new();
+
+        // The owner dropped timer:pass:autofold: the probe carries the registry's drop answer, never a stale clock.
+        let dropped = loops.read_probe(catalogue_probe("autofold"), &values, None, &regs);
+        assert!(dropped.last_at.is_none());
+        let answer = dropped.dropped.as_deref().expect("autofold probe carries the registry drop answer");
+        assert!(answer.contains("drop-autofold") && answer.contains("Drop auto-fold OK"), "{answer}");
+
+        // query_loops renders that answer in place of PROBE NOT RUNNING while the loop's history stays in the rows.
+        let state = LoopState::default();
+        let mut probes = BTreeMap::new();
+        probes.insert("autofold".to_string(), dropped.clone());
+        let lines = query_loops(&state, &probes, &[], 1_700_000_000.0, &LoopsSettings::default());
+        assert!(lines.iter().any(|l| l.contains("PROBE DROPPED: autofold: divergence drop-autofold")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("PROBE NOT RUNNING: autofold")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("  autofold ")), "the loop still has its row: {lines:?}");
+        // An empty ledger with only the dropped autofold probe prints no "writing no outcome rows yet: autofold" line.
+        assert!(
+            !lines.iter().any(|l| l.contains("writing no outcome rows yet") && l.contains("autofold")),
+            "a dropped pass is not reported as writing no outcome rows: {lines:?}"
+        );
+        // A mounted, not-dropped loop on the same empty ledger still is.
+        let mut with_live = probes.clone();
+        with_live.insert(
+            "seat-wake".to_string(),
+            ProbeReading { last_at: Some(1_700_000_000.0), every_s: Some(60.0), why: None, has_spec: true, dropped: None },
+        );
+        let lines = query_loops(&state, &with_live, &[], 1_700_000_000.0, &LoopsSettings::default());
+        assert!(
+            lines.iter().any(|l| l.contains("writing no outcome rows yet:") && l.contains("seat-wake") && !l.contains("autofold")),
+            "a non-dropped loop still names itself as writing no outcome rows: {lines:?}"
+        );
+
+        // A pass that is not dropped keeps the ordinary probe reading.
+        let incidents = loops.read_probe(catalogue_probe("incidents"), &values, None, &regs);
+        assert!(incidents.dropped.is_none(), "{incidents:?}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

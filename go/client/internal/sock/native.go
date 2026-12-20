@@ -22,16 +22,10 @@ const (
 	// EnvNativeSock optionally pins the explicit native fleetd-rs Unix socket path.
 	// It is a PATH, never a route: whether a call goes native is the live route's.
 	EnvNativeSock = "FLEET_NATIVE_SOCK"
-	// EnvSeatName is the seat a call speaks for (rendered at launch by
-	// fleetd/seats/harnesses.py _identity); the route's pilots name seats, and
-	// "*" names a caller with none too (nativeRoute.onOp).
 	EnvSeatName = "FLEET_CHAT_NAME"
 	// defaultNativeSockName is the sibling socket tried next to primarySock when
 	// the route sends a call native and FLEET_NATIVE_SOCK is unset.
 	defaultNativeSockName = "fleetd-native.sock"
-	// NativeRouteFile and NativeRouteFormat are fleetd/seats/nativeroute.py's FILE
-	// and FORMAT: the route fleetd publishes beside its socket. A file in any
-	// other format, or with any field this client does not know, routes nothing.
 	NativeRouteFile   = "native-route.json"
 	NativeRouteFormat = "fleet-native-route/1"
 	// maxNativeRouteBytes bounds the read: a route is a few hundred bytes.
@@ -56,11 +50,6 @@ type nativeRoute struct {
 	// callers that read this route follow it (callOp does; callBefore and the
 	// Python-side clients do not), so a family flips once all of its callers do.
 	write []string
-	// opsPilots is the optional "ops_pilots" key: per-op pilot seat allowlists
-	// (`{"chat.wait": ["fleet-rebuild-morph-ultra-ds41f"]}`). When an op is
-	// present here, ONLY seats listed for it (or "*") route that op native,
-	// overriding the fleet-wide pilots/ops lists so a canary seat can pilot an
-	// op while non-pilot seats still dial Python.
 	opsPilots map[string]map[string]bool
 }
 
@@ -228,8 +217,6 @@ func parseRoute(data []byte) *nativeRoute {
 	return route
 }
 
-// phase1NativeReadOps is defined in phase1_native_read_ops_gen.go (generated from
-// rust/crates/fleetd-bin/src/slices.rs by scripts/gen_native_read_ops.py).
 
 // transportOps are never a write family: a hook routes by its events, and the
 // rest are the transport's own verbs.
@@ -365,12 +352,10 @@ func ResolveNativeHook(primarySock, event string) string {
 // adapter decides its fleet event per call (agy.route), so it keeps its own
 // words and stays on the primary route even when UserPromptSubmit is routed.
 var vendorHookEvents = map[string]string{
-	// agy:<Event> (fleetd/hooks/agy.py EVENTS)
 	"agy:SessionStart": "SessionStart",
 	"agy:PreToolUse":   "PreToolUse",
 	"agy:PostToolUse":  "PostToolUse",
 	"agy:Stop":         "Stop",
-	// devin:<Event> (fleetd/hooks/devin.py EVENTS)
 	"devin:SessionStart":     "SessionStart",
 	"devin:UserPromptSubmit": "UserPromptSubmit",
 	"devin:PreToolUse":       "PreToolUse",
@@ -380,7 +365,9 @@ var vendorHookEvents = map[string]string{
 	"devin:PreCompact":       "PreCompact",
 	"devin:PostCompact":      "PostCompact",
 	"devin:SessionEnd":       "SessionEnd",
-	// Cursor's camelCase names (fleetd/hooks/cursor.py EVENTS)
+	// opencode:<Event>, from fleet's plugin (fleetd-hooks adapters.rs VENDOR_EVENT_SPELLINGS)
+	"opencode:PreToolUse":   "PreToolUse",
+	"opencode:SessionStart": "SessionStart",
 	"preToolUse":         "PreToolUse",
 	"postToolUse":        "PostToolUse",
 	"beforeSubmitPrompt": "UserPromptSubmit",
@@ -530,6 +517,24 @@ func IsNativeDeferral(errCode, detail string) bool {
 // answer is the answer. The native front answers only what it can decide; an
 // unreadable key or an unplaced seat is Python's to decide, never a refusal of
 // its own and never an allow.
+// capacityDeferral reports whether a native op_not_native answer deferred because the native front
+// was saturated or slow rather than because the op is unrouted.
+func capacityDeferral(errCode, detail string) bool {
+	return errCode == "op_not_native" &&
+		(strings.HasPrefix(detail, "saturated:") || strings.HasPrefix(detail, "slow:"))
+}
+
+// deferralTaker reports whether the Python primary can take a native deferral: true when there is
+// no serve-phase record, or when a live writer published phase "ready". Down (dead writer),
+// starting, and stopping have no taker.
+func deferralTaker(primarySock string) bool {
+	rec, ok := readPhase(primarySock)
+	if !ok {
+		return true
+	}
+	return rec.live() && rec.Phase == phaseReady
+}
+
 func (c *Client) CallOrDefer(primarySock string, req proto.Request, timeout time.Duration, out io.Writer) (proto.Response, error) {
 	call := func(cl *Client, within time.Duration) (proto.Response, error) {
 		if out != nil {
@@ -542,18 +547,69 @@ func (c *Client) CallOrDefer(primarySock string, req proto.Request, timeout time
 	if err != nil || resp.OK || !c.native || !IsNativeDeferral(resp.Error, resp.Detail) {
 		return resp, err
 	}
-	// Zero is no deadline, as in Call; a positive budget the native call used up
-	// leaves the native refusal standing rather than a deadline of none.
+	remaining := func() time.Duration {
+		if timeout <= 0 {
+			return 0
+		}
+		return timeout - time.Since(began)
+	}
+	// A capacity deferral while the Python front cannot take it (down, starting, or stopping) is
+	// asked of the native front again on DialWait's doubling pause inside the caller's deadline;
+	// its last answer stands if the deadline runs out, and no dial or call runs with a spent budget.
+	const maxDeferStep = 100 * time.Millisecond
+	sleep := firstStep
+	for timeout > 0 && capacityDeferral(resp.Error, resp.Detail) && !deferralTaker(primarySock) {
+		left := remaining()
+		if left < 2*sleep {
+			return resp, nil
+		}
+		time.Sleep(sleep)
+		sleep = min(sleep*2, maxDeferStep)
+		left = remaining()
+		if left <= 0 {
+			return resp, nil
+		}
+		if deferralTaker(primarySock) {
+			break
+		}
+		next, derr := dial(c.Path(), left, c.key)
+		if derr != nil {
+			return resp, nil
+		}
+		callLeft := remaining()
+		if callLeft <= 0 {
+			next.Close()
+			return resp, nil
+		}
+		last := resp
+		nextResp, cerr := call(next, callLeft)
+		next.Close()
+		if cerr != nil {
+			return last, nil
+		}
+		resp = nextResp
+		if resp.OK || !IsNativeDeferral(resp.Error, resp.Detail) {
+			return resp, nil
+		}
+	}
+	// Zero is no deadline, as in Call; a positive budget spent before or during the primary's dial
+	// and hello leaves the native refusal standing rather than passing a spent or reused deadline.
 	left := timeout
 	if timeout > 0 {
-		if left = timeout - time.Since(began); left <= 0 {
+		if left = remaining(); left <= 0 {
 			return resp, nil
 		}
 	}
 	primary, err := dial(primarySock, left, c.key)
 	if err != nil {
-		return proto.Response{}, err
+		return proto.Response{}, AfterRequest(err)
 	}
 	defer primary.Close()
-	return call(primary, left)
+	callLeft := timeout
+	if timeout > 0 {
+		if callLeft = remaining(); callLeft <= 0 {
+			return resp, nil
+		}
+	}
+	return call(primary, callLeft)
 }

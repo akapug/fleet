@@ -33,7 +33,7 @@ func TestAudit17CmdTestRefUsesEndOfOptions(t *testing.T) {
 	runGit("update-ref", "refs/tags/-audit17", "HEAD")
 	tree := runGit("rev-parse", "HEAD^{tree}")
 
-	sockDir, err := os.MkdirTemp("/tmp", "current-ref-")
+	sockDir, err := os.MkdirTemp("/tmp", "fab-ref-")
 	if err != nil {
 		t.Fatal(err)
 	}

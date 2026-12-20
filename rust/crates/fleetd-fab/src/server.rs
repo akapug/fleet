@@ -645,13 +645,14 @@ impl RpcDispatcher {
     }
 
     fn op_project_config_set(ctx: &RpcContext<'_>, actor: &str, project: &str, params: &Value) -> Result<Value, FabError> {
-        const SECTIONS: &[&str] = &["ci", "services", "land", "staging", "forge", "secrets"];
+        const SECTIONS: &[&str] = &["ci", "services", "land", "staging", "forge", "secrets", "fab"];
         const ADMIN_SECTIONS: &[&str] = &["land", "staging", "forge", "secrets"];
         req_str(params, "key")?;
         let doc = params.get("doc").filter(|d| d.is_object()).cloned().ok_or_else(|| FabError::bad_request("doc must be an object"))?;
         if let Some(bad) = doc.as_object().and_then(|o| o.keys().find(|k| !SECTIONS.contains(&k.as_str()))) {
             return Err(FabError::bad_request(format!("{bad} is no project config section (one of {})", SECTIONS.join(", "))));
         }
+        crate::node_runner::failure_debug(&doc)?;
         if let Some(ci) = doc.get("ci") {
             if !ci.is_object() { return Err(FabError::bad_request("ci must be an object")); }
             if let Some(v) = ci.get("target_slot_max_gb") { crate::compiler_use::parse_target_slot_max_gb(v).map_err(FabError::bad_request)?; }
@@ -765,6 +766,7 @@ impl RpcDispatcher {
             k if crate::reserves::retired(k) => return Err(FabError::bad_request(format!("{k} is retired: reserves lend and land work takes the land reserve first (placement.reserves, placement.land.min_core_speed)"))),
             k if crate::grant_release::retired(k) => return Err(FabError::bad_request(format!("{k} is retired: one resize round (job.busy_window_fab_s, job.grant_release_margin) and one pin patience (node.pin_patience_s) replaced it"))),
             k if crate::reserves::validate(k, &value).is_some() => crate::reserves::validate(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
+            k if crate::light_node::validate(k, &value).is_some() => crate::light_node::validate(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
             k if crate::engine::validate_link_setting(k, &value).is_some() => crate::engine::validate_link_setting(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
             k if k.starts_with("placement.write_") => crate::write_rate::validate(k, &value).map_err(FabError::bad_request)?,
             "placement.io_settle_s" if !value.is_u64() => return Err(FabError::bad_request("placement.io_settle_s must be a nonnegative whole number of seconds (0: off)")),
@@ -786,6 +788,13 @@ impl RpcDispatcher {
                 let mut probe = ctx.config.gate_calm.clone();
                 if !crate::gate_calm::apply_policy_entry(&mut probe, k, &value).map_err(FabError::bad_request)? {
                     return Err(FabError::bad_request(format!("{k} is no calm-gate setting")));
+                }
+            }
+            // Judged as the config file's are (crate::placement_health::apply_policy_entry) and read live by the next sweep.
+            k if crate::placement_health::live_key(k) => {
+                let mut probe = ctx.config.placement_health.clone();
+                if !crate::placement_health::apply_policy_entry(&mut probe, k, &value).map_err(FabError::bad_request)? {
+                    return Err(FabError::bad_request(format!("{k} is no placement-health or booking backlog setting")));
                 }
             }
             "read.waits_window_s" | "read.waits_window_max_s" if !value.as_u64().is_some_and(|n| n >= 1) => {
@@ -911,12 +920,19 @@ impl RpcDispatcher {
                 Some(repo),
             )?;
         }
+        // The objects the client asks the store holds (its tip's ancestors, or its tree's objects): strings only, the
+        // store bounds how many it reads.
+        let objects: Vec<String> = params.get("objects").and_then(Value::as_array)
+            .map(|asked| asked.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
         ctx.sources.source_check(
             project,
             repo,
             rev,
             ctx.config.pack_threads,
             ctx.config.object_haves_max,
+            ctx.config.ancestor_haves_max,
+            &objects,
         )
     }
 
@@ -1793,6 +1809,8 @@ impl RpcDispatcher {
                     tip,
                     ctx.config.pack_threads,
                     ctx.config.object_haves_max,
+                    ctx.config.ancestor_haves_max,
+                    &[],
                 )?;
                 let tree = check.get("tree").and_then(Value::as_str).ok_or_else(|| {
                     FabError::not_found(format!(
@@ -1937,8 +1955,12 @@ impl RpcDispatcher {
             reply["reason"] = json!(r);
         }
         let mut guard = ctx.lock_store()?;
-        guard.snapshot_mut().jobs.insert(job_id, record);
-        crate::engine::commit_admitted(guard.as_mut(), actor, req.keyed.as_ref(), &reply)?;
+        let was_new = guard.snapshot_mut().jobs.insert(job_id.clone(), record).is_none();
+        ctx.engine.sync_active_job(guard.snapshot(), &job_id, was_new);
+        if let Err(err) = crate::engine::commit_admitted(guard.as_mut(), actor, req.keyed.as_ref(), &reply) {
+            ctx.engine.mark_active_jobs_dirty();
+            return Err(err);
+        }
         Ok(reply)
     }
 
@@ -2298,19 +2320,19 @@ impl RpcDispatcher {
                 .as_deref()
                 .filter(|h| !h.is_empty() && *h != crate::sqlite_store::UNPLACED_NODE)
             {
-                let prior_key = job
+                let effect_key = job
                     .extra
                     .get("prior_effect_key")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
                 let is_remote = ctx.engine.is_remote_host(host)
-                    || (!matches!(host, "local" | "local-process") && prior_key.is_some());
+                    || (!matches!(host, "local" | "local-process") && effect_key.is_some());
                 if is_remote {
                     let mut keys: Vec<&str> = Vec::new();
                     if let Some(att) = job.current_attempt_id.as_deref().filter(|s| !s.is_empty()) {
                         keys.push(att);
                     }
-                    if let Some(ek) = prior_key {
+                    if let Some(ek) = effect_key {
                         if !keys.contains(&ek) {
                             keys.push(ek);
                         }
@@ -2858,7 +2880,7 @@ impl RpcDispatcher {
             let held_or_booked = Self::held_or_booked_pin(snap, job, now);
             let last_reason = job.extra.get("last_reason").and_then(Value::as_str);
             let blocker = held_or_booked.as_ref().map(|(h, n, o)| crate::engine::pin_blocker(h, n, o, last_reason));
-            Self::build_queued_row(snap, job, now, idx + 1, blocker.as_ref())
+            Self::build_queued_row(snap, job, now, idx + 1, blocker.as_ref(), &ctx.engine.floor_kept_off(snap, job))
         }).collect();
         let caller_waits = Self::caller_waits_doc(&queued);
         let visible = (!admin).then(|| snap.jobs.values().filter(|j| job_visible(j)).map(|j| j.project.as_str()).collect::<BTreeSet<_>>());
@@ -2932,7 +2954,13 @@ impl RpcDispatcher {
 
     fn op_capacity_read(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         #[derive(Default)]
-        struct HostRun { jobs: usize, cores: f64, claimed: f64, busy: f64, unread: usize, ids: Vec<String>, idle: Vec<Value>, idle_cores: u32 }
+        struct HostRun {
+            jobs: usize, claimed: u64, busy: f64, unread: usize, ids: Vec<String>, idle: Vec<Value>,
+            idle_cores: u64, use_and_margin: u64, protected_width: u64, held_back: u64,
+            sample_unavailable: u64, grant_unavailable: u64,
+            meter_rejected: BTreeMap<crate::grant_release::MeterRejection, usize>,
+            meter: crate::resource_meter::LiveNode,
+        }
 
         let guard = ctx.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
         ctx.policy.authorize(guard.as_ref(), actor, "capacity.read", None, None)?;
@@ -2947,44 +2975,62 @@ impl RpcDispatcher {
             project_filter.is_none_or(|p| j.project == p)
                 && (admin || ctx.policy.holds_grant(guard.as_ref(), actor, "job.read", Some(&j.project), Some(&j.repo)))
         };
+        let mut meter = crate::resource_meter::LiveMeter::new(|key| snap.settings.get(key).or_else(|| ctx.config.extra.get(key)));
         let mut running_by_host: BTreeMap<&str, HostRun> = BTreeMap::new();
         for j in snap.jobs.values().filter(|j| j.state.is_live() && j.state != JobState::Accepted) {
             let Some(h) = j.assigned_host.as_deref() else { continue; };
             let slot = running_by_host.entry(h).or_default();
             slot.jobs += 1;
-            let cores = f64::from(if j.allocated_cores > 0 { j.allocated_cores } else { j.min_cores });
-            slot.cores += cores;
-            slot.claimed += cores;
+            let cores = if j.allocated_cores > 0 { j.allocated_cores } else { j.min_cores };
+            slot.claimed += u64::from(cores);
             match ctx.engine.busy_of(&j.job_id) { Some(b) => slot.busy += b, None => slot.unread += 1 }
-            // Who holds claimed but idle cores here (over job.busy_window_fab_s): what the resize round takes for a job waiting here.
-            if let Some(ic) = ctx.engine.idle_claim_of(snap, j, now_s) {
-                slot.idle_cores += ic.idle();
-                let (job, seat) = if job_visible(j) { (json!(j.job_id), json!(j.submitted_by)) } else { (Value::Null, Value::Null) };
+            let visible = job_visible(j);
+            if visible { slot.ids.push(j.job_id.clone()); }
+            // Account for every claim, including hidden jobs. During a resize the ledger and the
+            // grant may disagree: never attribute the old grant's idle cores to the new width.
+            let Some(split) = ctx.engine.claim_decision_of(snap, j, now_s).filter(|s| s.held == cores) else {
+                slot.grant_unavailable += u64::from(cores);
+                // The grant ledger and the job's cores disagree: a resize in flight. Counted once.
+                *slot.meter_rejected.entry(crate::grant_release::MeterRejection::GrantMismatch).or_insert(0) += 1;
+                continue;
+            };
+            if let Some(reason) = split.meter_rejection {
+                *slot.meter_rejected.entry(reason).or_insert(0) += 1;
+            }
+            if let Some(busy) = split.meter_cores { slot.meter.observe(busy); }
+            slot.held_back += u64::from(split.held_back);
+            slot.sample_unavailable += u64::from(split.sample_unavailable);
+            slot.use_and_margin += u64::from(split.use_and_margin);
+            slot.protected_width += u64::from(split.protected_width);
+            if let Some(ic) = split.idle {
+                slot.idle_cores += u64::from(ic.idle());
+                let (job, seat) = if visible { (json!(j.job_id), json!(j.submitted_by)) } else { (Value::Null, Value::Null) };
                 slot.idle.push(json!({
                     "job": job, "seat": seat, "priority": j.priority, "claimed": ic.held, "used": (ic.used * 100.0).round() / 100.0,
                     "reclaimable": ic.idle(), "window_s": ic.window_s.round(),
                 }));
             }
-            if job_visible(j) { slot.ids.push(j.job_id.clone()); }
         }
         let (mut total_cores, mut used_cores, mut free_cores, mut placed_jobs) = (0u32, 0u32, 0u32, 0usize);
         let mut per_node = Vec::new();
         let stall_bar = snap.settings.get("placement.admit_io_pressure_max_pct").and_then(Value::as_f64)
             .or(ctx.config.capacity_stall_bar).unwrap_or(100.0);
+        let reserves = crate::reserves::Policy::read(&snap.settings, &ctx.config.extra);
         for node in snap.nodes.values() {
             if want_hosts.as_ref().is_some_and(|want| !want.contains(node.host.as_str())) { continue; }
-            let (used, _) = JobEngine::used_cores_on_host(guard.as_ref(), &node.host);
+            let (used, _) = ctx.engine.used_cores_on_host_live(snap, &node.host);
             let wanted = ctx.engine.wanted_cores(&node.host, now);
-            let free = if node.status == NodeStatus::Online { node.total_cores.saturating_sub(used).saturating_sub(wanted) } else { 0 };
             if node.status == NodeStatus::Online {
                 total_cores = total_cores.saturating_add(node.total_cores);
                 used_cores = used_cores.saturating_add(used);
-                free_cores = free_cores.saturating_add(free);
             }
             let run = running_by_host.remove(node.host.as_str()).unwrap_or_default();
             placed_jobs += run.jobs;
             let active_hold = snap.node_holds.get(&node.host).filter(|h| h.expires_ms.is_none_or(|e| e > now));
             let held = active_hold.is_some();
+            // A game hold lends the player's idle threads (crate::reserves), and placement reads the node's CPU window to do
+            // it: its probe and CPU source show, as an unheld node's do. Any other hold fences the node, and shows none.
+            let fenced = held && !active_hold.is_some_and(|h| reserves.lend && reserves.is_game_hold(h));
             let excluded = node.extra.get("excluded").and_then(Value::as_bool).unwrap_or(false);
             let probe_state = node.extra.get("probe_state").and_then(Value::as_str);
             let state = if excluded {
@@ -3002,9 +3048,9 @@ impl RpcDispatcher {
                 }
             };
             let online_cpus = Self::node_extra_u32(node, "threads").unwrap_or(node.total_cores);
-            let reserve_cores = Self::node_extra_u32(node, "reserve_threads").unwrap_or(0);
-            let budget_cores = Self::node_extra_u32(node, "budget_cores")
-                .unwrap_or_else(|| node.total_cores.saturating_sub(reserve_cores));
+            let reserve_cores = JobEngine::node_reserve_threads(node);
+            let budget_cores = node.total_cores.saturating_sub(reserve_cores)
+                .min(Self::node_extra_u32(node, "budget_cores").unwrap_or(node.total_cores));
             let claim_cores = Self::node_extra_u32(node, "quiet_cores")
                 .filter(|&q| q > 0).map_or(budget_cores, |q| budget_cores.min(q));
             let core_speed = node.extra.get("core_speed").and_then(Value::as_f64)
@@ -3040,13 +3086,15 @@ impl RpcDispatcher {
                 .or_else(|| (node.last_seen_ms > 0).then_some(node.last_seen_ms as f64 / 1000.0));
             let stale_s = node.extra.get("stale_s").and_then(Value::as_f64)
                 .or_else(|| sampled_at.map(|sa| (now_s - sa).max(0.0)));
-            let probe_failed = matches!(state, "DOWN" | "SLEEPING" | "NO_ANSWER" | "UNREACHABLE");
+            // A held node reads MAINT whatever its probe says: a game node whose probe fails shows no reading either.
+            let probe_failed = matches!(state, "DOWN" | "SLEEPING" | "NO_ANSWER" | "UNREACHABLE")
+                || (held && (node.status != NodeStatus::Online || matches!(probe_state, Some("NO_ANSWER" | "UNREACHABLE"))));
             let load = node
                 .measured_load_1m
                 .or_else(|| node.extra.get("load").and_then(Value::as_f64))
                 .or_else(|| node.extra.get(crate::probe::REMOTE_PROBE_LOAD_KEY).and_then(Value::as_f64))
                 .filter(|v| v.is_finite() && *v >= 0.0);
-            let load_source = if held || excluded || probe_failed {
+            let load_source = if fenced || excluded || probe_failed {
                 None
             } else {
                 node.extra
@@ -3068,10 +3116,16 @@ impl RpcDispatcher {
             };
             let sample_age_s = load_source
                 .and_then(|_| stale_s.filter(|s| s.is_finite()).map(|s| s.max(0.0).round() as u64));
-            let probe = if held || excluded || probe_failed {
+            let probe = if fenced || excluded || probe_failed {
                 Value::Null
             } else {
+                // Cumulative Fab CPU, not the current jobs' rolling means or a placement input.
+                // Difference only increasing sample times on the same host and fence; a reset is unknown.
+                let compute_cpu = (node.status == NodeStatus::Online && probe_state == Some("UP"))
+                    .then(|| crate::probe::compute_cpu_sample(node))
+                    .flatten();
                 json!({
+                    "compute_cpu": compute_cpu,
                     "load": load,
                     "mem_mb": (node.memory_available_bytes > 0).then_some(node.memory_available_bytes / (1024 * 1024)),
                     "disk_mb": (node.disk_total_bytes > 0).then_some(node.disk_total_bytes.saturating_sub(node.disk_used_bytes) / (1024 * 1024)),
@@ -3088,23 +3142,56 @@ impl RpcDispatcher {
             } else {
                 None
             };
-            let free_obj = if held || excluded || node.status != NodeStatus::Online {
-                json!({ "cores": 0.0 })
-            } else {
-                json!({ "cores": f64::from(free) })
+            // Unclaimed cores, not a placement promise. Only the engine knows which reserves a given ask can borrow.
+            let free = if held || excluded || node.status != NodeStatus::Online || crate::probe::unreachable(node) { 0 } else {
+                claim_cores.saturating_sub(used).saturating_sub(wanted)
             };
+            free_cores = free_cores.saturating_add(free);
+            let free_obj = json!({ "cores": f64::from(free) });
+            // A game hold's node takes a whole gate on its game loan (crate::reserves::Policy::game_borrower).
+            let (whole_gate_room_cores, whole_gate_room_basis) = if fenced || excluded || node.status != NodeStatus::Online || (held && probe_failed) {
+                (Some(0), "blocked")
+            } else if state != "UP" && !held {
+                (None, "unknown")
+            } else {
+                ctx.engine.whole_gate_room(guard.as_ref(), node, actor)
+            };
+            // The land driver's word for a gate's room on a game's loan (scripts/land reads MAINT + held + this + the room,
+            // never the hold's reason): a live lending game hold, an answering probe and room above 0.
+            let whole_gate_game_loan = held && !fenced && !excluded && !probe_failed && whole_gate_room_cores.is_some_and(|c| c > 0);
             let executor = Self::node_executor(node);
             let gc = ctx.node_gc.project_for_node(executor, &node.host);
+            meter.node(&node.host, executor, run.jobs, run.claimed, &run.meter);
             per_node.push(json!({
                 "host": node.host, "status": node.status, "state": state, "held": held, "excluded": excluded,
                 "executor": executor, "online_cpus": online_cpus, "reserve_cores": reserve_cores,
                 "budget_cores": budget_cores, "claim_cores": claim_cores, "core_speed": core_speed,
                 "holds": holds_list, "probe": probe, "probe_error": probe_error, "gc": gc, "free": free_obj,
+                "whole_gate_room_cores": whole_gate_room_cores, "whole_gate_room_basis": whole_gate_room_basis,
+                "whole_gate_game_loan": whole_gate_game_loan,
                 "load_source": load_source, "sample_age_s": sample_age_s,
                 "running": {
-                    "jobs": run.jobs, "cores": run.cores, "claimed_cores": run.claimed,
+                    "jobs": run.jobs, "cores": run.claimed as f64, "claimed_cores": run.claimed as f64,
+                    "claim_by_reason": {
+                        "use_and_margin": run.use_and_margin, "protected_width": run.protected_width,
+                        "held_back": run.held_back, "sample_unavailable": run.sample_unavailable,
+                        "grant_unavailable": run.grant_unavailable, "reclaimable": run.idle_cores,
+                    },
                     "busy_cores": (run.busy * 100.0).round() / 100.0, "busy_unread": run.unread, "ids": run.ids,
                     "idle_claims": run.idle, "reclaimable_cores": run.idle_cores,
+                    "meter_rejected_by_reason": run.meter_rejected.iter().map(|(r, n)| (
+                        match r {
+                            crate::grant_release::MeterRejection::GrantMismatch => "grant_mismatch",
+                            crate::grant_release::MeterRejection::Unmetered => "unmetered",
+                            crate::grant_release::MeterRejection::TooFewPoints => "too_few_points",
+                            crate::grant_release::MeterRejection::ShortSpan => "short_span",
+                            crate::grant_release::MeterRejection::StaleNewest => "stale_newest",
+                            crate::grant_release::MeterRejection::Gap => "gap",
+                            crate::grant_release::MeterRejection::Young => "young",
+                            crate::grant_release::MeterRejection::Invalid => "invalid",
+                        },
+                        *n,
+                    )).collect::<BTreeMap<_, _>>(),
                 },
                 "total_cores": node.total_cores, "used_cores": used, "free_cores": free, "wanted_cores": wanted,
                 "io_pressure_pct": node.io_pressure_full_pct, "memory_pressure_pct": node.memory_pressure_full_pct,
@@ -3129,6 +3216,7 @@ impl RpcDispatcher {
         for job in accepted {
             let q_ms = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
             let wait_s = now.saturating_sub(q_ms) / 1000;
+            meter.wait(wait_s); // Site wait includes pins and jobs hidden by the caller's scope.
             if counts_for_land(job) {
                 land_queued += 1;
                 land_oldest_s = land_oldest_s.max(wait_s);
@@ -3143,7 +3231,7 @@ impl RpcDispatcher {
             let is_pin_blocker = blocker_json.as_ref().and_then(|b| b.get("kind")).and_then(Value::as_str) == Some("pin");
             if job_visible(job) {
                 visible_seq += 1;
-                queued_rows.push(Self::build_queued_row(snap, job, now, visible_seq, blocker_json.as_ref()));
+                queued_rows.push(Self::build_queued_row(snap, job, now, visible_seq, blocker_json.as_ref(), &ctx.engine.floor_kept_off(snap, job)));
             }
             if is_pin_blocker {
                 if let Some(key) = held_or_booked {
@@ -3200,6 +3288,7 @@ impl RpcDispatcher {
                 _ => {}
             }
         }
+        let meter = meter.finish(if project_filter.is_some() { "granted" } else { scope }, queued_rows.len());
         Ok(json!({
             "ok": true, "now": now_s, "scope": scope, "caller_waits": caller_waits, "sizes": [],
             "fabd": Self::service_identity(ctx.config, &snap.settings), "sizes_unmetered": Self::sizes_unmetered_none(),
@@ -3209,7 +3298,7 @@ impl RpcDispatcher {
                 "succeeded": n_ok, "failed": n_fail, "cancelled": n_cancel,
                 "infra_failed": n_infra, "test_failed": n_test,
             },
-            "meter": null, "monitor_cycle_health": null,
+            "meter": meter, "monitor_cycle_health": null,
             "total_cores": total_cores, "used_cores": used_cores, "free_cores": free_cores,
             "land_reserve_cores": ctx.config.land_reserve_cores, "queued_oldest_s": queued_oldest_s,
             "unplaced_jobs": unplaced_jobs, "idle_up": idle_up, "unplaced_reading": unplaced_reading,
@@ -3312,6 +3401,7 @@ impl RpcDispatcher {
         now: u64,
         seq: usize,
         blocker: Option<&Value>,
+        floor_kept_off: &[String],
     ) -> Value {
         let q_ms = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
         let wait_s = now.saturating_sub(q_ms) / 1000;
@@ -3332,7 +3422,9 @@ impl RpcDispatcher {
             "priority": Self::job_priority_str(job), "waited_s": wait_s,
             "executor": exec, "submitted_by": job.submitted_by,
             "resources": { "cpu_millicores": cpu_millicores, "cpu_min_millicores": cpu_min_millicores, "slots": res_slots },
-            "placement": { "host": job.pin_host, "strict": strict_val, "executor": exec },
+            // floor_kept_off (JobEngine::floor_kept_off): the nodes a hard speed floor keeps this job off whatever their load,
+            // by placement's own rule, so a reader (fleetd fab-alarm's claims legs) need not re-derive the floor from its knobs.
+            "placement": { "host": job.pin_host, "strict": strict_val, "executor": exec, "floor_kept_off": floor_kept_off },
             "queue": { "blocker": blocker, "waited_s": wait_s, "waiting_on": Self::job_waiting_on(job, wait_s, snap) },
         })
     }
@@ -3436,7 +3528,8 @@ impl RpcDispatcher {
         if key.starts_with("job.grant_release_") {
             return Some(false);
         }
-        (READ_LIVE.contains(&key) || crate::gate_calm::live_key(key) || crate::reserves::validate(key, &Value::Null).is_some()).then_some(true)
+        (READ_LIVE.contains(&key) || crate::gate_calm::live_key(key) || crate::reserves::validate(key, &Value::Null).is_some()
+            || crate::light_node::validate(key, &Value::Null).is_some()).then_some(true)
     }
 
     // -----------------------------------------------------------------------
@@ -3759,7 +3852,7 @@ impl RpcDispatcher {
         for key in ["reserve_ram_gb", "reserve_threads", "capabilities", "spill_lpc", "auto_place"] {
             if let Some(value) = params.get(key) { extra.insert(key.to_owned(), value.clone()); }
         }
-        for key in ["roles", "hot", "compute_usage", "boot_id", "sampled_at", "disk_free_mb", "scratch_free_mb"] {
+        for key in ["roles", "hot", "compute_usage", "sampled_at", "disk_free_mb", "scratch_free_mb"] {
             if let Some(value) = params.get(key).filter(|v| !v.is_null()) {
                 extra.insert(key.to_owned(), value.clone());
             }
@@ -3822,11 +3915,19 @@ impl RpcDispatcher {
             if node.executor.is_none() {
                 node.executor.clone_from(&prev.executor);
             }
+            if node.executor == prev.executor && crate::probe::unreachable(prev) {
+                crate::probe::remember_unreachable(&mut node);
+            }
             for key in ["boot_id", "fence"] {
                 if let Some(v) = prev.extra.get(key) {
-                    node.extra.entry(key.to_owned()).or_insert_with(|| v.clone());
+                    node.extra.insert(key.to_owned(), v.clone());
                 }
             }
+        }
+        // Compare against the old binding before publishing a replacement boot. Otherwise
+        // its first probe sees a match and silently reuses the previous boot's fence.
+        if let Some(boot) = params.get("boot_id").and_then(Value::as_str) {
+            crate::probe::bind_boot(&mut node, boot);
         }
         guard
             .snapshot_mut()
@@ -4217,8 +4318,8 @@ impl RpcDispatcher {
                 json!({ "error_kind": "UNKNOWN_HOLDER", "host": host, "node": host }),
             ));
         };
-        const PRIOR_HOLD_NO_END: i64 = 253_402_300_799;
-        let until_s = hold.expires_ms.map_or(PRIOR_HOLD_NO_END, |e| (e / 1000) as i64);
+        const HOLD_NO_END_S: i64 = 253_402_300_799;
+        let until_s = hold.expires_ms.map_or(HOLD_NO_END_S, |e| (e / 1000) as i64);
         let mut live_holders: BTreeMap<String, crate::node_lifecycle::MaintHolder> = doc
             .holders
             .iter()
@@ -5257,8 +5358,8 @@ impl RpcDispatcher {
                     .filter(|h| h.is_finite() && *h > 0.0)
                     .map(|h| now.saturating_add((h * 3_600_000.0).round() as u64))
             });
-        const PRIOR_HOLD_NO_END: i64 = 253_402_300_799;
-        let until_s = expires_ms.map_or(PRIOR_HOLD_NO_END, |e| (e / 1000) as i64);
+        const HOLD_NO_END_S: i64 = 253_402_300_799;
+        let until_s = expires_ms.map_or(HOLD_NO_END_S, |e| (e / 1000) as i64);
         let mut extra = BTreeMap::new();
         let is_verbatim_hold = reason.starts_with(crate::node_lifecycle::POWER_HOLD_PREFIX)
             || reason.starts_with("node-reboot:");
@@ -5468,7 +5569,7 @@ impl RpcDispatcher {
             let named = params.get("bridge").and_then(Value::as_str).or_else(|| ctx.config.extra.get("gateway").and_then(Value::as_object).and_then(|g| g.get("bridge")).and_then(Value::as_str));
             let compiled = named.or_else(|| params.get("compiled").and_then(Value::as_str)).unwrap_or("bin/fabc-client");
             let argv = crate::door_bridge::gateway_bridge_argv(params.get("python").and_then(Value::as_str).unwrap_or("python3"), std::path::Path::new(compiled), std::path::Path::new(params.get("bridge_script").and_then(Value::as_str).unwrap_or("fabd/bridge.py")), named.is_some())?;
-            let sock = params.get("bridge_socket").and_then(Value::as_str).unwrap_or(crate::daemon::PRIOR_BRIDGE_REL);
+            let sock = params.get("bridge_socket").and_then(Value::as_str).unwrap_or(crate::daemon::DEFAULT_BRIDGE_REL);
             let mut key_lines = Vec::new();
             for p in guard.snapshot().principals.values().filter(|p| p.active) {
                 for k in p.keys.iter().filter(|k| !k.revoked) { key_lines.push(crate::door_bridge::gateway_key_line(&argv, sock, &k.key_id, &k.public_key_hex)?); }

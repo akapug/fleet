@@ -441,6 +441,7 @@ impl NodePower {
         engine.unquarantine_node(node);
         self.update_node(node, &[("up", json!(true)), ("probe_state", json!("UP")), ("no_answer", json!(false)), ("sampled_at", json!(now_ms() / 1000))], |rec| {
             rec.extra.remove("reason");
+            rec.extra.remove(crate::probe::PRIOR_UNREACHABLE);
             if rec.status == NodeStatus::Sleeping { rec.status = NodeStatus::Online; }
         });
         if let Ok(mut awake) = self.awake.lock() { if let Some(st) = awake.get_mut(node) { st.asleep_since = None; } }

@@ -157,6 +157,9 @@ impl Fold {
     fn read(&mut self, root: &Path, s: &Settings, since: f64, now: f64) -> Result<usize, String> {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::fs::MetadataExt;
+        if !since.is_finite() || !now.is_finite() {
+            return Err("proxydrift: non-finite clock or window bound".into());
+        }
         let bucket = n(s, "proxydrift.bucket_s", 300.0).max(1.0) as i64;
         let rules = Rules::of(s);
         let shape = format!("{bucket}|{:?}|{}|{:?}|{}", rules.overload, rules.hang_ms, rules.hang_statuses, rules.ttft_ms);
@@ -165,11 +168,16 @@ impl Fold {
         }
         let mut day = since;
         let mut files = Vec::new();
-        while day <= now + 86400.0 {
+        while day <= now + 86400.0 && files.len() < 400 {
             files.push(root.join(format!("proxy-usage-{}.jsonl", utc_day(day))));
-            day += 86400.0;
+            let next = day + 86400.0;
+            if next <= day {
+                break;
+            }
+            day = next;
         }
         files.dedup();
+        let active_files: BTreeSet<PathBuf> = files.iter().cloned().collect();
         let mut rows = 0;
         for path in files {
             // fail-open-allow: a day file not written yet is no rows of that day; any other failure is the rung's reason
@@ -177,7 +185,10 @@ impl Fold {
                 .and_then(|f| f.metadata().map(|m| (f, m)));
             let (mut f, meta) = match opened {
                 Ok(got) => got,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.files.remove(&path);
+                    continue;
+                }
                 Err(e) => return Err(format!("{} did not read ({e})", path.display())),
             };
             let id = (meta.dev(), meta.ino());
@@ -190,7 +201,7 @@ impl Fold {
             }
             f.seek(SeekFrom::Start(from)).map_err(|e| format!("{} did not read ({e})", path.display()))?;
             let mut buf = Vec::new();
-            f.take(meta.len() - from).read_to_end(&mut buf).map_err(|e| format!("{} did not read ({e})", path.display()))?;
+            f.take(meta.len().saturating_sub(from)).read_to_end(&mut buf).map_err(|e| format!("{} did not read ({e})", path.display()))?;
             let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { continue };
             for line in buf[..end].split(|b| *b == b'\n') {
                 let Ok(row) = fleetd_infra::json::decode::<Value>(line) else { continue };
@@ -209,9 +220,11 @@ impl Fold {
             }
             self.files.insert(path, (id, from + end as u64 + 1));
         }
-        let floor = ((since as i64).div_euclid(bucket) - 1) * bucket;
+        let floor = (since as i64).div_euclid(bucket).saturating_sub(1).saturating_mul(bucket);
         self.health.retain(|start, _| *start >= floor);
-        self.files.retain(|p, _| p.exists());
+        self.newest.retain(|_, at| *at >= floor as f64);
+        self.route.retain(|seat, _| self.newest.contains_key(seat));
+        self.files.retain(|p, _| active_files.contains(p));
         Ok(rows)
     }
 
@@ -561,5 +574,65 @@ mod tests {
     fn utc_day_names_the_civil_day() {
         assert_eq!(utc_day(1_797_532_800.0), "2026-12-17");
         assert_eq!(utc_day(0.0), "1970-01-01");
+    }
+
+    #[test]
+    fn fold_prunes_retired_seats_and_out_of_window_day_files() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("fleetd-proxydrift-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings::empty();
+
+        let day1 = 1_797_336_000.0;
+        let p1 = dir.join(format!("proxy-usage-{}.jsonl", utc_day(day1)));
+        {
+            let mut f = std::fs::File::create(&p1).unwrap();
+            for i in 0..10 {
+                let row = json!({
+                    "kind": "request", "v": 1, "at": day1 + i as f64,
+                    "seat": format!("retired-{i}"), "provider": "morph", "model": "m1", "failed": false
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+        }
+
+        let mut fold = Fold::default();
+        let count1 = fold.read(&dir, &settings, day1 - 3600.0, day1 + 60.0).unwrap();
+        assert_eq!(count1, 10);
+        assert_eq!(fold.newest.len(), 10);
+        assert_eq!(fold.route.len(), 10);
+        assert!(fold.files.contains_key(&p1));
+
+        let day4 = day1 + 3.0 * 86_400.0;
+        let p4 = dir.join(format!("proxy-usage-{}.jsonl", utc_day(day4)));
+        {
+            let mut f = std::fs::File::create(&p4).unwrap();
+            let row = json!({
+                "kind": "request", "v": 1, "at": day4,
+                "seat": "active-seat", "provider": "morph", "model": "m2", "failed": false
+            });
+            writeln!(f, "{row}").unwrap();
+        }
+
+        let count2 = fold.read(&dir, &settings, day4 - 86_400.0, day4 + 60.0).unwrap();
+        assert_eq!(count2, 1);
+        assert_eq!(fold.newest.keys().cloned().collect::<Vec<_>>(), vec!["active-seat".to_owned()]);
+        assert_eq!(fold.route.keys().cloned().collect::<Vec<_>>(), vec!["active-seat".to_owned()]);
+        assert!(!fold.files.contains_key(&p1), "aged-out day file cursor must be evicted even while file stays on disk");
+        assert!(fold.files.contains_key(&p4));
+
+        // Removing an in-window day file must also drop its cursor from fold.files.
+        std::fs::remove_file(&p4).unwrap();
+        let count3 = fold.read(&dir, &settings, day4 - 86_400.0, day4 + 120.0).unwrap();
+        assert_eq!(count3, 0);
+        assert!(!fold.files.contains_key(&p4));
+
+        // Non-finite clock/window bounds fail cleanly without spinning.
+        assert!(fold.read(&dir, &settings, f64::NEG_INFINITY, day4).is_err());
+        assert!(fold.read(&dir, &settings, day4 - 3600.0, f64::NAN).is_err());
+        assert!(fold.read(&dir, &settings, day4 - 3600.0, f64::INFINITY).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

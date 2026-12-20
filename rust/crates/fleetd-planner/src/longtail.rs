@@ -273,7 +273,7 @@ mod tests {
     use serde_json::{json, Value};
 
     fn judge(tag: &str, seats: &[(&str, Value)], rows: Value, settings: Value) -> Value {
-        let root = std::env::temp_dir().join(format!("current-longtail-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-longtail-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("seats")).unwrap();
         std::fs::write(root.join("settings.json"), serde_json::to_string(&settings).unwrap()).unwrap();
@@ -302,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proxy_seat_on_no_card_reads_unknown_where_prior_asked_its_plan_pace_collector() {
+    fn a_proxy_seat_on_no_card_reads_unknown_without_plan_pace_collector() {
         let record = json!({"v": 1, "seat": "p1", "family": "p1", "provider": "acme", "upstream_model": "acme-x1",
                             "harness": "claude-proxy"});
         let out = judge("no-plan-pace", &[("p1", record)], json!([

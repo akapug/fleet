@@ -88,6 +88,8 @@ pub fn ensure_for_seat(seat: &str, record: &Map<String, Value>, settings: &Map<S
 pub const ARTIFACT_ROOT_KEY: &str = "seats.artifact_root";
 pub const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
 pub const HOOK_SOCK_KEY: &str = "release.follow.hook_sock";
+pub(crate) const ESTATE_ROOT_LEGACY_KEY: &str = "release.follow.estate_root";
+pub(crate) const HOOK_SOCK_LEGACY_KEY: &str = "release.follow.hook_sock";
 pub const HOOK_PATH_KEYS: [&str; 3] = [ARTIFACT_ROOT_KEY, ESTATE_ROOT_KEY, HOOK_SOCK_KEY];
 /// How long the hook line's client waits for fleetd's socket to come back across a front restart
 /// (`FLEET_HOOK_RESTART_WAIT_MS`, go/client/cmd/fleet/main.go restartWaitEnv), read as the launch reads the paths.
@@ -257,7 +259,10 @@ struct HookLine {
 impl HookLine {
     fn read(settings: &Map<String, Value>) -> Result<HookLine, String> {
         let path_of = |key: &str| settings.get(key).and_then(Value::as_str).map(|s| s.trim_end_matches('/').to_owned()).filter(|s| !s.is_empty());
-        let (Some(estate), Some(sock)) = (path_of(ESTATE_ROOT_KEY), path_of(HOOK_SOCK_KEY)) else {
+        let (Some(estate), Some(sock)) = (
+            path_of(ESTATE_ROOT_KEY).or_else(|| path_of(ESTATE_ROOT_LEGACY_KEY)),
+            path_of(HOOK_SOCK_KEY).or_else(|| path_of(HOOK_SOCK_LEGACY_KEY)),
+        ) else {
             return Err(format!("{ESTATE_ROOT_KEY} and {HOOK_SOCK_KEY} must resolve to paths"));
         };
         let wait = settings.get(RESTART_WAIT_KEY).and_then(Value::as_u64)

@@ -1,10 +1,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::duty::{CliAnswer, Roster};
-use fleetd_infra::fs::{chain, read_no_follow, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{chain, replace_atomic, ReplaceOptions};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
@@ -31,6 +33,7 @@ const HISTORY_MAX: u64 = 32 << 20;
 /// it grows past it by one row at most, and a seat file's worth of room keeps that row under HISTORY_MAX, the bound this
 /// verb's readers and the hooks' reader read a history file whole within.
 const ROLL_MAX: u64 = HISTORY_MAX - SEAT_FILE_MAX;
+const MOOD_HISTORY_CACHE_MAX: usize = 16;
 const LOCK_POLL: Duration = Duration::from_millis(5);
 const SCORECARD: &str = "fleet seat mood scorecard: not in 0.1 as its own verb; `fleet seat mood` reads every seat's face and `fleet seat mood rank` the causes their blockers name";
 
@@ -463,7 +466,7 @@ fn reading(got: &Map<String, Value>, at: &Value, lane: Option<String>) -> Option
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    let (bytes, _) = read_no_follow(path, SEAT_FILE_MAX, false).ok()?;
+    let bytes = fleetd_infra::filecache::read_bounded(path, SEAT_FILE_MAX).ok()?;
     fleetd_infra::json::decode::<Value>(&bytes).ok()
 }
 
@@ -472,24 +475,133 @@ fn ts_epoch(text: &str) -> Option<i64> {
     UtcTimestamp::parse_rfc3339(text).or_else(|| UtcTimestamp::parse_iso_utc(text)).map(|t| t.as_unix_f64().floor() as i64)
 }
 
+type FileStamp = (u64, u64, u64, i128, i128);
+type HistoryKey = [Option<FileStamp>; 2];
+
+/// Racy-clean window matching `fleetd_infra::filecache::RACY_NS` (2 s).
+const HISTORY_RACY_NS: i128 = 2_000_000_000;
+
+struct CachedHistory {
+    path: PathBuf,
+    key: HistoryKey,
+    rows: Arc<Vec<Map<String, Value>>>,
+    why: Option<String>,
+}
+
+static HISTORY_CACHE: OnceLock<Mutex<Vec<CachedHistory>>> = OnceLock::new();
+
+fn history_cache() -> &'static Mutex<Vec<CachedHistory>> {
+    HISTORY_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new("seats.mood.history_cache", "mood.rs:HISTORY_CACHE", "parsed mood history cache")
+                .bound(MOOD_HISTORY_CACHE_MAX);
+            let Some(held) = HISTORY_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn meta_stamp(meta: &std::fs::Metadata) -> (FileStamp, bool) {
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    let settled = fleetd_infra::time::unix_now_ns()
+        .is_some_and(|now| now - mtime_ns.max(ctime_ns) > HISTORY_RACY_NS);
+    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
+}
+
 /// The history's rows, the rolled `.1` before the live file, each whole JSON line that is an object; and why a file did
-/// not read, when one did not.
-fn history_rows(state_dir: &Path) -> (Vec<Map<String, Value>>, Option<String>) {
-    let (mut rows, mut why) = (Vec::new(), None);
+/// not read, when one did not. Backed by a racy-clean stat-keyed parsed cache over streaming `Lines` reads so steady-state
+/// polls read zero disk bytes while cold or changed files over 32 MiB still stream unbounded.
+fn history_rows(state_dir: &Path) -> (Arc<Vec<Map<String, Value>>>, Option<String>) {
     let live = ledger_path(state_dir);
-    for path in [sibling(&live, ".1"), live] {
-        let bytes = match read_no_follow(&path, HISTORY_MAX, false) {
-            Ok((bytes, _)) => bytes,
+    let paths = [sibling(&live, ".1"), live];
+    let mut pre_stamps: HistoryKey = [None, None];
+    let mut all_settled = true;
+    for (idx, path) in paths.iter().enumerate() {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let (stamp, settled) = meta_stamp(&meta);
+                pre_stamps[idx] = Some(stamp);
+                if !settled {
+                    all_settled = false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                all_settled = false;
+            }
+        }
+    }
+    if all_settled {
+        if let Ok(mut held) = history_cache().lock() {
+            if let Some(pos) = held.iter().position(|e| {
+                e.path == state_dir && e.why.is_none() && e.key == pre_stamps
+            }) {
+                let rows = Arc::clone(&held[pos].rows);
+                if pos + 1 < held.len() {
+                    let hit = held.remove(pos);
+                    held.push(hit);
+                }
+                return (rows, None);
+            }
+        }
+    }
+    let (mut rows, mut why) = (Vec::new(), None);
+    let mut post_stamps: HistoryKey = [None, None];
+    for (idx, path) in paths.iter().enumerate() {
+        let file = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 why.get_or_insert_with(|| format!("{} did not read: {e}", path.display()));
                 continue;
             }
         };
-        for raw in bytes.split_inclusive(|b| *b == b'\n').filter(|raw| raw.ends_with(b"\n")) {
-            if let Ok(Value::Object(row)) = fleetd_infra::json::decode::<Value>(raw) {
+        let meta = match file.metadata() {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                why.get_or_insert_with(|| format!("{} did not read: not a regular file", path.display()));
+                continue;
+            }
+            Err(e) => {
+                why.get_or_insert_with(|| format!("{} did not read: {e}", path.display()));
+                continue;
+            }
+        };
+        let (stamp, _) = meta_stamp(&meta);
+        post_stamps[idx] = Some(stamp);
+        let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+            if !line.terminated || line.over_long {
+                return;
+            }
+            if let Ok(Value::Object(row)) = fleetd_infra::json::decode::<Value>(line.raw()) {
                 rows.push(row);
             }
+        });
+        if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+            fleetd_infra::fs::fadvise_dontneed(&file);
+        }
+        if let Err(e) = read {
+            why.get_or_insert_with(|| format!("{} did not read: {e}", path.display()));
+        }
+    }
+    let rows = Arc::new(rows);
+    if why.is_none() && all_settled && post_stamps == pre_stamps {
+        if let Ok(mut held) = history_cache().lock() {
+            held.retain(|e| e.path != state_dir);
+            while held.len() >= MOOD_HISTORY_CACHE_MAX {
+                held.remove(0);
+            }
+            held.push(CachedHistory {
+                path: state_dir.to_path_buf(),
+                key: post_stamps,
+                rows: Arc::clone(&rows),
+                why: None,
+            });
         }
     }
     (rows, why)
@@ -858,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn pain_tags_follow_priors_pattern() {
+    fn pain_tags_follow_expected_pattern() {
         let got = |t: &str| pains_of(t).into_iter().collect::<Vec<_>>();
         assert_eq!(got("x pain:replay, and PAIN:Gate-Timeout."), vec!["gate-timeout", "replay"]);
         assert_eq!(got("nopain:replay pain:a pain:ab_c"), Vec::<String>::new());
@@ -868,14 +980,14 @@ mod tests {
     #[test]
     fn a_line_folds_its_whitespace_and_refuses_a_control_character() {
         assert_eq!(line(Some(" a    b "), "--why"), Ok(Some("a b".to_owned())));
-        assert!(line(Some("a\tb"), "--why").is_err(), "a tab is Cc, refused as prior's _one_line refuses it");
+        assert!(line(Some("a\tb"), "--why").is_err(), "a tab is a Cc control character and must be refused");
         assert!(line(Some(""), "--why").is_err());
         assert!(line(Some("a\u{200B}b"), "--why").is_err());
         assert_eq!(line(None, "--why"), Ok(None));
     }
 
     #[test]
-    fn ages_read_like_priors() {
+    fn ages_format_short_units() {
         assert_eq!((fleetd_infra::time::ago_words(59.9), fleetd_infra::time::ago_words(61.0), fleetd_infra::time::ago_words(7200.0), fleetd_infra::time::ago_words(90000.0)), ("59s".into(), "1m".into(), "2h".into(), "1d".into()));
     }
 }
@@ -903,5 +1015,103 @@ mod hardening_w2_tests {
         let res = record(&dir, "alpha", &fields, &knobs, 1_700_000_000.0);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_ok(), "record must not panic on Duration::MAX lock_wait: {res:?}");
+    }
+
+    #[test]
+    fn rollup_caches_warm_history_and_seat_reads_and_invalidates_on_checkin() {
+        let dir = std::env::temp_dir().join(format!("g5-mood-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let knobs = Knobs::read(&Map::new());
+        let base_ts = 1_700_000_000.0;
+        let fields = Fields {
+            word: "happy".into(),
+            why: Some("steady".into()),
+            rating: Some(5),
+            blocker: None,
+            win: None,
+            lane: None,
+            axes: BTreeMap::new(),
+        };
+        for idx in 0..8 {
+            record(&dir, &format!("seat-{idx}"), &fields, &knobs, base_ts + idx as f64).unwrap();
+        }
+        // Pad history ledger so cold vs warm byte savings are unambiguous.
+        let mut pad_line = serde_json::to_string(&json!({
+            "seat": "seat-0",
+            "word": "happy",
+            "rating": 5,
+            "why": "x".repeat(160),
+            "ts": "2023-11-14T22:13:20Z",
+        }))
+        .unwrap();
+        pad_line.push('\n');
+        let mut hist = std::fs::read_to_string(ledger_path(&dir)).unwrap();
+        for _ in 0..1024 {
+            hist.push_str(&pad_line);
+        }
+        std::fs::write(ledger_path(&dir), hist).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+
+        let seats: Vec<(String, Value)> = (0..8).map(|i| (format!("seat-{i}"), Value::Null)).collect();
+        let cold = rollup(&dir, &seats, &knobs, base_ts + 60.0);
+        assert_eq!(cold["counts"]["5"], 8);
+
+        #[cfg(target_os = "linux")]
+        let rchar_now = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .expect("read /proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+        #[cfg(target_os = "linux")]
+        let before = rchar_now();
+        for _ in 0..10 {
+            let warm = rollup(&dir, &seats, &knobs, base_ts + 60.0);
+            assert_eq!(warm, cold);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let delta = rchar_now().saturating_sub(before);
+            assert!(delta < 8192, "10 warm mood::rollup passes should read ~0 bytes, moved {delta}");
+        }
+
+        // A new check-in immediately invalidates the cache.
+        let sad = Fields {
+            word: "stuck".into(),
+            why: Some("blocked".into()),
+            rating: Some(2),
+            blocker: None,
+            win: None,
+            lane: None,
+            axes: BTreeMap::new(),
+        };
+        record(&dir, "seat-0", &sad, &knobs, base_ts + 120.0).unwrap();
+        let updated = rollup(&dir, &seats, &knobs, base_ts + 125.0);
+        assert_eq!(updated["counts"]["5"], 7);
+        assert_eq!(updated["counts"]["2"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_rows_streams_over_32_mib_cap() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let dir = std::env::temp_dir().join(format!("t13639-seat-mood-over32m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = ledger_path(&dir);
+        let mut f = std::fs::File::create(&live).unwrap();
+        f.set_len(32 << 20).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let row = json!({"seat": "alpha", "word": "happy", "ts": "2026-12-17T00:00:00Z"});
+        writeln!(f, "\n{row}").unwrap();
+        drop(f);
+
+        let (rows, why) = history_rows(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(why.is_none(), "history_rows over 32 MiB must stream without error: {why:?}");
+        assert_eq!(rows.len(), 1, "trailing row past 32 MiB must be read: {rows:?}");
+        assert_eq!(rows[0].get("seat").and_then(Value::as_str), Some("alpha"));
     }
 }

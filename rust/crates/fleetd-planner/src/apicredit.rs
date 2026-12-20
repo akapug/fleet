@@ -1,6 +1,8 @@
 //! API-credit spend ceilings (`capacity.api_credit_budgets`): a seat that spends a dollar balance (an API key's prepaid
 //! credits) gets 0 lanes and no wake once its banked allowance, or the balance itself, is under the reserve.
 //!
+//! See THE FALLBACK below.
+//!
 //! THE SPEND is the key's priced tokens since the cycle start: the proxy-usage ledger's request rows (the ledger every proxy
 //! reader folds), kept per key, model and UTC hour by a checkpointed fold, and priced at READ through THE one price function
 //! (`tokencost::price` over `tokencost::model_price`), so a price word changed today reprices the cycle.
@@ -25,6 +27,7 @@ use std::path::Path;
 pub const BUDGETS_KEY: &str = "capacity.api_credit_budgets";
 pub const BANK_KEY: &str = "capacity.api_credit_bank_days";
 pub const DRAIN_KEY: &str = "capacity.api_credit_drain_days";
+pub const FALLBACK_MODES_KEY: &str = "capacity.api_credit_fallback_modes";
 /// The fold's checkpoint name under the ledger's `.state/capacity-board/`.
 pub const CHECKPOINT: &str = "api-credit-spend";
 const CHECKPOINT_V: u64 = 2;
@@ -55,6 +58,8 @@ pub struct Budget {
     pub reserve: f64,
     /// Optional seat or family keys whose drain-window spend counts as orchestration overhead for `key`.
     pub orchestrators: BTreeSet<String>,
+    /// The family this key is the reserve of (`fallback_of=<family>`): held while that family has room (module doc).
+    pub fallback_of: Option<String>,
 }
 
 fn valid_key(key: &str) -> bool {
@@ -77,7 +82,7 @@ pub fn parse(word: &str) -> Result<Budget, String> {
     if !valid_key(key) {
         return Err(format!("{word:?}: {key:?} is not a seat or family word"));
     }
-    let mut out = Budget { key: key.to_owned(), first: None, per_cycle: None, reserve: 0.0, orchestrators: BTreeSet::new() };
+    let mut out = Budget { key: key.to_owned(), first: None, per_cycle: None, reserve: 0.0, orchestrators: BTreeSet::new(), fallback_of: None };
     for term in terms.split(',').map(str::trim) {
         if let Some(r) = term.strip_prefix("reserve=") {
             out.reserve = usd(r, "reserve")?;
@@ -90,6 +95,18 @@ pub fn parse(word: &str) -> Result<Budget, String> {
                 return Err(format!("{word:?}: orchestrator {orch:?} cannot be the credit key itself"));
             }
             out.orchestrators.insert(orch.to_owned());
+        } else if let Some(fam) = term.strip_prefix("fallback_of=") {
+            let fam = fam.trim();
+            if !valid_key(fam) {
+                return Err(format!("{word:?}: fallback_of={fam} does not parse: it is not a family word"));
+            }
+            if fam == key {
+                return Err(format!("{word:?}: fallback_of={fam} does not parse: it names the credit key itself"));
+            }
+            if let Some(first) = &out.fallback_of {
+                return Err(format!("{word:?}: fallback_of={first} does not parse: the word names fallback_of twice (also {fam})"));
+            }
+            out.fallback_of = Some(fam.to_owned());
         } else if let Some((amount, day)) = term.split_once("/cycle@") {
             let day = day.trim().parse::<u32>().ok().filter(|d| (1..=31).contains(d))
                 .ok_or_else(|| format!("{word:?}: cycle day {day:?} is not a day of the month (1-31)"))?;
@@ -108,7 +125,7 @@ pub fn parse(word: &str) -> Result<Budget, String> {
                 return Err(format!("{word:?} names two first stages"));
             }
         } else {
-            return Err(format!("{word:?}: the term {term:?} is not <usd>@<until>, <usd>/cycle@<day>, reserve=<usd> or orchestrator=<key>"));
+            return Err(format!("{word:?}: the term {term:?} is not <usd>@<until>, <usd>/cycle@<day>, reserve=<usd>, orchestrator=<key> or fallback_of=<family>"));
         }
     }
     if out.first.is_none() && out.per_cycle.is_none() {
@@ -608,10 +625,136 @@ fn floor_of(budgets: &[Budget], now: f64) -> f64 {
     budgets.iter().filter_map(|b| b.cycle(now)).map(|c| c.start).fold(now, f64::min)
 }
 
+/// The modes a fallback key's family must read to open it, when `capacity.api_credit_fallback_modes` does not read.
+const FALLBACK_MODES: [&str; 1] = ["WALLED"];
+
+/// The mode words that open a fallback key (`capacity.api_credit_fallback_modes`, upper-cased; UNKNOWN never opens one).
+fn fallback_modes(s: &Settings) -> Vec<String> {
+    let got: Vec<String> = s.words(FALLBACK_MODES_KEY).iter().map(|w| w.trim().to_uppercase())
+        .filter(|w| !w.is_empty() && w != "NONE" && w != "UNKNOWN").collect();
+    if got.is_empty() { FALLBACK_MODES.iter().map(|m| (*m).to_owned()).collect() } else { got }
+}
+
+/// An instant as `YYYY-MM-DDTHH:MM:SSZ`.
+fn instant_text(t: f64) -> String {
+    UtcTimestamp::from_unix_parts(t.floor() as i64, 0).map_or_else(|| "UNKNOWN".into(), UtcTimestamp::format_utc_seconds)
+}
+
+/// A fallback key's family as the modes ledger's newest row for it reads (module doc, THE FALLBACK).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FamilyVerdict {
+    /// A mode the opening modes do not name (the mode word): the key stays held.
+    Room(String),
+    /// A mode the opening modes name, its recorded reset (if any) still ahead: the key opens, paced.
+    Walled(String),
+    /// An opening mode whose row's recorded reset has passed: the wall is unproven until a newer row, so the key is held.
+    Stale { mode: String, reset: f64 },
+    /// An opening mode the lane plan holds while a change to a mode that would not open the key waits its dwell
+    /// (`pending_mode`): the wall is unproven, so the key is held.
+    Pending { mode: String, pending: String },
+    /// No row, UNKNOWN or an unread ledger (why): never room for spend, so the key stays held.
+    Unread(String),
+}
+
+/// One `fallback_of=<family>` key's family and its verdict now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fallback {
+    pub family: String,
+    pub verdict: FamilyVerdict,
+    /// The modes that open the key (`capacity.api_credit_fallback_modes`).
+    pub opens: Vec<String>,
+}
+
+impl Fallback {
+    /// The family's verdict at `now` over the modes ledger's newest row per family (`rows`, keyed by `modes::family_word`).
+    pub fn read(family: &str, rows: &Result<BTreeMap<String, Value>, String>, s: &Settings, now: f64) -> Fallback {
+        let opens = fallback_modes(s);
+        let verdict = match rows {
+            Err(why) => FamilyVerdict::Unread(format!("the modes ledger did not read: {why}")),
+            Ok(rows) => match rows.get(&crate::modes::family_word(family, s)) {
+                None => FamilyVerdict::Unread(format!("no modes-ledger row names {family}")),
+                Some(row) => match row["mode"].as_str().filter(|m| !m.is_empty()) {
+                    None | Some("UNKNOWN") => FamilyVerdict::Unread(format!("its mode is UNKNOWN ({})",
+                        row["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("no reason said"))),
+                    // The ledger writes only on an edge, so a row's age is no heartbeat: a wall whose recorded reset has
+                    // passed proves nothing until a newer row says it again.
+                    // A held mode with a change pending (modetell's `pending_mode`) opens only if the change would too.
+                    Some(m) if opens.iter().any(|o| o == m) => {
+                        let pending = row["pending_mode"].as_str().filter(|p| !p.is_empty() && !opens.iter().any(|o| o == p));
+                        match (pending, row["reset_at"].as_f64().filter(|r| r.is_finite() && now >= *r)) {
+                            (Some(p), _) => FamilyVerdict::Pending { mode: m.to_owned(), pending: p.to_owned() },
+                            (None, Some(reset)) => FamilyVerdict::Stale { mode: m.to_owned(), reset },
+                            (None, None) => FamilyVerdict::Walled(m.to_owned()),
+                        }
+                    }
+                    Some(m) => FamilyVerdict::Room(m.to_owned()),
+                },
+            },
+        };
+        Fallback { family: family.to_owned(), verdict, opens }
+    }
+
+    /// Why `key` may start no row while its family is not walled, or None once it is (the key's own pace then decides).
+    pub fn held(&self, key: &str) -> Option<String> {
+        let f = &self.family;
+        let head = format!("api credit {key} held as {f}'s fallback");
+        match &self.verdict {
+            FamilyVerdict::Walled(_) => None,
+            FamilyVerdict::Room(mode) if crate::modes::LOUD.contains(&mode.as_str()) => Some(format!(
+                "{head}: {f} reads mode {mode}, which is not a wall ({FALLBACK_MODES_KEY} opens on {})", self.opens.join(", "))),
+            FamilyVerdict::Room(mode) => Some(format!("{head}: {f} has room (mode {mode})")),
+            FamilyVerdict::Stale { mode, reset } => Some(format!(
+                "{head}: {f}'s {mode} row is past its recorded reset {}, so the wall is unproven until a newer row says {mode} again",
+                instant_text(*reset))),
+            FamilyVerdict::Pending { mode, pending } => Some(format!(
+                "{head}: {f}'s {mode} is pending a change to {pending}, so the wall is unproven")),
+            FamilyVerdict::Unread(why) => Some(format!("{head}: {f}'s verdict is unread ({why}), and an unread meter is never room for spend")),
+        }
+    }
+
+    /// `armed` while held, `open` once the family walls.
+    pub fn state(&self) -> &'static str {
+        if matches!(self.verdict, FamilyVerdict::Walled(_)) { "open" } else { "armed" }
+    }
+
+    /// The board line's clause: armed (and why) or open (and the pace it opens at).
+    fn clause(&self, a: Option<&Account>) -> String {
+        let f = &self.family;
+        match (&self.verdict, a) {
+            (FamilyVerdict::Room(mode), _) if crate::modes::LOUD.contains(&mode.as_str()) =>
+                format!("; armed: opens when {f} walls ({f} reads {mode}, not a wall)"),
+            (FamilyVerdict::Room(mode), _) => format!("; armed: opens when {f} walls ({f} has room now, mode {mode})"),
+            (FamilyVerdict::Stale { mode, reset }, _) =>
+                format!("; armed: opens when {f} walls again (its {mode} row is past its recorded reset {})", instant_text(*reset)),
+            (FamilyVerdict::Pending { mode, pending }, _) =>
+                format!("; armed: opens when {f} walls ({f}'s {mode} is pending a change to {pending})"),
+            (FamilyVerdict::Unread(why), _) => format!("; armed: opens when {f} walls ({f}'s verdict is unread: {why})"),
+            (FamilyVerdict::Walled(mode), Some(a)) => format!("; open: {f} walled (mode {mode}); {} banked of {}/day, reserve {}",
+                                                              money(a.banked), money(a.daily), money(a.reserve)),
+            (FamilyVerdict::Walled(mode), None) => format!("; open: {f} walled (mode {mode})"),
+        }
+    }
+
+    fn json(&self) -> Value {
+        let (verdict, said) = match &self.verdict {
+            FamilyVerdict::Room(m) => ("room", m.clone()),
+            FamilyVerdict::Walled(m) => ("walled", m.clone()),
+            FamilyVerdict::Stale { mode, reset } => ("stale", format!("{mode} past its recorded reset {}", instant_text(*reset))),
+            FamilyVerdict::Pending { mode, pending } => ("pending", format!("{mode} pending a change to {pending}")),
+            FamilyVerdict::Unread(w) => ("unread", w.clone()),
+        };
+        json!({"of": self.family, "state": self.state(), "verdict": verdict, "said": said, "opens": self.opens})
+    }
+}
+
 /// Every configured key's account (or why it did not read), read once with the capacity inputs.
 #[derive(Clone, Debug, Default)]
 pub struct Credit {
     pub accounts: BTreeMap<String, Result<Account, String>>,
+    /// Each `fallback_of=<family>` key's family verdict (module doc, THE FALLBACK).
+    pub fallbacks: BTreeMap<String, Fallback>,
+    /// Keys whose word names fallback_of= but does not parse, each with why: held at 0 lanes, never ungated.
+    pub broken: BTreeMap<String, String>,
     /// Words that did not parse, each with why: said on the board, never a silent drop.
     pub unread_words: Vec<String>,
 }
@@ -619,9 +762,20 @@ pub struct Credit {
 impl Credit {
     /// Read the budgets and the spend at `now`; no budget word reads nothing (the shipped default).
     pub fn load(root: &Path, s: &Settings, now: f64) -> Credit {
-        let (budgets, unread_words) = budgets(s);
+        let (budgets, unread_words, broken) = budgets(s);
         if budgets.is_empty() {
-            return Credit { accounts: BTreeMap::new(), unread_words };
+            return Credit { accounts: BTreeMap::new(), fallbacks: BTreeMap::new(), broken, unread_words };
+        }
+        // The modes ledger is read only when a key names a family to fall back for: the wake's fast headroom path reads
+        // nothing more for a budget without one.
+        let mut fallbacks = BTreeMap::new();
+        if budgets.iter().any(|b| b.fallback_of.is_some()) {
+            let rows = crate::reading::modes_ledger(root, s);
+            for b in &budgets {
+                if let Some(family) = &b.fallback_of {
+                    fallbacks.insert(b.key.clone(), Fallback::read(family, &rows, s, now));
+                }
+            }
         }
         let keys: BTreeSet<String> = budgets.iter().map(|b| b.key.clone()).collect();
         let orchestrators: BTreeMap<String, BTreeSet<String>> = budgets
@@ -633,23 +787,50 @@ impl Credit {
         let accounts = budgets.iter()
             .map(|b| (b.key.clone(), folded.as_ref().map_err(Clone::clone).and_then(|f| account(b, f, s, now, bank_days(s), drain_days(s)))))
             .collect();
-        Credit { accounts, unread_words }
+        Credit { accounts, fallbacks, broken, unread_words }
+    }
+
+    /// No key reads and none is held: nothing here gates any seat.
+    pub fn is_empty(&self) -> bool {
+        self.accounts.is_empty() && self.broken.is_empty()
+    }
+
+    /// The key that names `seat` (its own, else its family's), read or held as broken.
+    fn key_of<'a>(&self, seat: &'a str, family: Option<&'a str>) -> Option<&'a str> {
+        [Some(seat), family].into_iter().flatten().find(|k| self.accounts.contains_key(*k) || self.broken.contains_key(*k))
     }
 
     /// The gate for a seat of `family`: its own key's, else its family's; None when no key names it or it may start a row.
     pub fn gate(&self, seat: &str, family: Option<&str>) -> Option<String> {
-        let (key, got) = self.accounts.get_key_value(seat).or_else(|| family.and_then(|f| self.accounts.get_key_value(f)))?;
-        match got {
+        let key = self.key_of(seat, family)?;
+        if let Some(why) = self.broken.get(key) {
+            return Some(why.clone());
+        }
+        if let Some(why) = self.fallbacks.get(key).and_then(|f| f.held(key)) {
+            return Some(why);
+        }
+        match self.accounts.get(key)? {
             Ok(a) => a.gated.clone(),
             Err(why) => Some(format!("api credit {key} UNKNOWN ({why}): an unread meter is never room")),
         }
     }
 
+    /// Whether a `fallback_of=` key names `seat` (its own key, else its family's, as [`Credit::gate`] binds it) and, if so,
+    /// that gate whole: None when no fallback key names the seat, `Some(None)` while the key is open, `Some(Some(why))` while
+    /// it is held (its family has room, its verdict is unread, its word does not parse, or its own pace gates it).
+    pub fn fallback_gate(&self, seat: &str, family: Option<&str>) -> Option<Option<String>> {
+        let key = self.key_of(seat, family)?;
+        (self.fallbacks.contains_key(key) || self.broken.contains_key(key)).then(|| self.gate(seat, family))
+    }
+
     /// The expiring API credit (`drain_usd`) unlocked for `seat` (its own key, else its family's), or `None` when not
     /// draining, gated, unread, or unnamed.
     pub fn drain_usd(&self, seat: &str, family: Option<&str>) -> Option<f64> {
-        let (_, got) = self.accounts.get_key_value(seat).or_else(|| family.and_then(|f| self.accounts.get_key_value(f)))?;
-        match got {
+        let key = self.key_of(seat, family)?;
+        if self.broken.contains_key(key) || self.fallbacks.get(key).is_some_and(|f| f.held(key).is_some()) {
+            return None;
+        }
+        match self.accounts.get(key)? {
             Ok(a) if a.is_draining() => Some(a.drain_usd),
             _ => None,
         }
@@ -657,8 +838,12 @@ impl Credit {
 
     /// The capacity board's lines: one per key, and one per word that did not read.
     pub fn lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.accounts.iter().map(|(key, got)| match got {
-            Ok(a) => format!("  api-credit {key}: {}/{} spent ({} left), {} banked allowance ({}/day, reserve {}), cycle resets {}{}{}{}",
+        let mut out: Vec<String> = self.accounts.iter().map(|(key, got)| {
+            let fallback = self.fallbacks.get(key);
+            let held = fallback.and_then(|f| f.held(key));
+            let clause = fallback.map_or_else(String::new, |f| f.clause(got.as_ref().ok()));
+            match got {
+            Ok(a) => format!("  api-credit {key}: {}/{} spent ({} left), {} banked allowance ({}/day, reserve {}), cycle resets {}{}{}{}{}",
                              money(a.spent), money(a.cycle.usd), money(a.remaining), money(a.banked), money(a.daily), money(a.reserve), day_text(a.cycle.end),
                              if a.drain_usd > 0.0 {
                                  if a.orchestration_usd > 0.0 {
@@ -669,16 +854,19 @@ impl Credit {
                                  }
                              } else { String::new() },
                              if a.unread > 0 { format!("; {} row(s) unread, not priced", a.unread) } else { String::new() },
-                             a.gated.as_ref().map_or_else(String::new, |why| format!("; 0 lanes, no wake: {why}"))),
-            Err(why) => format!("  api-credit {key}: UNKNOWN ({why}); 0 lanes, no wake: an unread meter is never room"),
+                             clause,
+                             held.as_ref().or(a.gated.as_ref()).map_or_else(String::new, |why| format!("; 0 lanes, no wake: {why}"))),
+            Err(why) => format!("  api-credit {key}: UNKNOWN ({why}){clause}; 0 lanes, no wake: an unread meter is never room"),
+            }
         }).collect();
+        out.extend(self.broken.iter().map(|(key, why)| format!("  api-credit {key}: 0 lanes, no wake: {why}")));
         out.extend(self.unread_words.iter().map(|why| format!("  api-credit word UNKNOWN ({BUDGETS_KEY}): {why}")));
         out
     }
 
     /// The board document's `api_credit` block.
     pub fn json(&self) -> Value {
-        let accounts: Map<String, Value> = self.accounts.iter().map(|(k, got)| (k.clone(), match got {
+        let mut accounts: Map<String, Value> = self.accounts.iter().map(|(k, got)| (k.clone(), match got {
             Ok(a) => {
                 let overhead = a.check_orchestration_overhead(a.orchestration_usd).ok();
                 json!({"state": "measured", "spent": a.spent, "budget": a.cycle.usd, "remaining": a.remaining, "banked": a.banked,
@@ -691,20 +879,39 @@ impl Credit {
                        "stage": a.cycle.stage, "requests": a.requests, "unread": a.unread, "gated": a.gated})
             }
             Err(why) => json!({"state": "UNKNOWN", "why": why, "gated": true}),
-        })).collect();
+        })).map(|(k, mut v)| {
+            if let Some(f) = self.fallbacks.get(&k) {
+                v["fallback"] = f.json();
+                if let Some(why) = f.held(&k) {
+                    v["gated"] = json!(why);
+                }
+            }
+            (k, v)
+        }).collect();
+        for (k, why) in &self.broken {
+            accounts.entry(k.clone()).or_insert_with(|| json!({"state": "UNKNOWN", "why": why, "gated": why}));
+        }
         json!({"accounts": accounts, "unread_words": self.unread_words, "lines": self.lines()})
     }
 }
 
-/// The parsed budget words, one per key, and why each word that did not read did not.
-fn budgets(s: &Settings) -> (Vec<Budget>, Vec<String>) {
-    let (mut out, mut unread): (Vec<Budget>, Vec<String>) = (Vec::new(), Vec::new());
+/// The parsed budget words, one per key; why each word that did not read did not; and each key held because its word
+/// names `fallback_of=` yet does not parse (a reserve whose condition is unread is never opened by dropping its gate).
+fn budgets(s: &Settings) -> (Vec<Budget>, Vec<String>, BTreeMap<String, String>) {
+    let (mut out, mut unread, mut broken): (Vec<Budget>, Vec<String>, BTreeMap<String, String>) = (Vec::new(), Vec::new(), BTreeMap::new());
     for w in s.words(BUDGETS_KEY) {
         match parse(&w) {
             Ok(b) if out.iter().any(|x| x.key == b.key) => unread.push(format!("{w:?}: a second word for key {}", b.key)),
             Ok(b) => out.push(b),
-            Err(why) => unread.push(why),
+            Err(why) => {
+                let key = w.split_once('=').map(|(k, _)| k.trim()).filter(|k| valid_key(k));
+                let names_fallback = w.split_once('=').is_some_and(|(_, terms)| terms.split(',').any(|t| t.trim().starts_with("fallback_of")));
+                if let (Some(key), true) = (key, names_fallback) {
+                    broken.insert(key.to_owned(), format!("api credit {key} held: its word names fallback_of= but does not read ({why})"));
+                }
+                unread.push(why);
+            }
         }
     }
-    (out, unread)
+    (out, unread, broken)
 }

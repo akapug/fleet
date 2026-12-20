@@ -140,6 +140,46 @@ pub struct RungSettings {
     /// push.warm_selection (true): whether a lane push warms the build of the units it selects, as a detached fab job,
     /// before the land door judges it. WARM_ENV (FAB_PUSH_WARM=0) turns it off for one push.
     pub warm_selection: bool,
+    /// push.plain_tests (default true): whether a plain git push to trunk runs push-tests (a land always runs).
+    pub plain_tests: bool,
+    /// push.answer_max (0..=10000, default 20): max red units answered alone per job (0 answers all).
+    pub answer_max: usize,
+    /// push.answer_caused_stop (0..=100, default 1): stop the answer job after N confirmed CAUSED units (0 never stops early).
+    pub answer_caused_stop: usize,
+    /// push.tests_timeout_log_tail_chars (1..=1048576, default 16384): tail characters quoted from a timed-out job log.
+    pub timeout_log_tail_chars: usize,
+    /// push.tests_plain_module_max_s (0..=86400, default 0): on a plain push, defer memoized units slower than this to keeper (0 off).
+    pub plain_module_max_s: u64,
+    /// push.tests_plain_audit_floor (default true): plain push reaching a tree audit keeps audit wall floor and never defers audits.
+    pub plain_audit_floor: bool,
+    /// push.tests_audits_left ("refuse"|"keeper", default "refuse"): whether a land refuses when a tree audit is left past budget.
+    pub audits_left: String,
+    /// push.fix_focused (default true): whether a `--fix` land with an open keeper red episode runs focused tests.
+    pub fix_focused: bool,
+    /// Whether this push is a `--fix` land (`FAB_PUSH_FIX=1` or set directly by caller).
+    pub fix_door: bool,
+    /// push.refusal_widen (default true): whether a receipt proof widens past `push.answer_caused_stop`.
+    pub refusal_widen: bool,
+    /// Whether this push is a receipt proof outside the station lock (`FAB_PUSH_WIDEN=1` or set directly by caller).
+    pub widen_proof: bool,
+    /// Resolved widening flag passed to the answer job (`FAB_PUSH_WIDEN`).
+    pub refusal_widen_active: bool,
+    /// push.tests_itemise (default true): compare failing items on shared tip/base reds.
+    pub tests_itemise: bool,
+    /// push.tests_item_chars (40..=4000, default 300): max characters kept per failing item.
+    pub tests_item_chars: usize,
+    /// push.tests_items_max (1..=20000, default 400): max failing items per red before falling back to not itemised.
+    pub tests_items_max: usize,
+    /// push.tests_item_volatile (default 5 patterns): regexes stripped before comparing failing items.
+    pub tests_item_volatile: Vec<String>,
+    /// push.tests_keeper_red_recheck (default true): skip alone recheck for reds/flakes already judged by trunk keeper.
+    pub tests_keeper_red_recheck: bool,
+    /// push.tests_keeper_red_recheck_max_age_s (1..=86400, default 3600): max age of trunk keeper verdict.
+    pub tests_keeper_red_recheck_max_age_s: u64,
+    /// push.tests_keeper_red_recheck_max_commits (0..=500, default 25): max trunk commits ahead of keeper judged tip.
+    pub tests_keeper_red_recheck_max_commits: usize,
+    /// push.tests_unplaced_s (0..=3600, default 60): seconds between unplaced `fab job get` probes before RUNNING (0 off).
+    pub tests_unplaced_s: u64,
 }
 
 impl Default for RungSettings {
@@ -187,6 +227,26 @@ impl Default for RungSettings {
             wide_units: BTreeSet::new(),
             tickets: super::traintickets::TicketSettings::default(),
             warm_selection: true,
+            plain_tests: true,
+            answer_max: 20,
+            answer_caused_stop: 1,
+            timeout_log_tail_chars: 16_384,
+            plain_module_max_s: 0,
+            plain_audit_floor: true,
+            audits_left: ZERO_RUN_REFUSE.into(),
+            fix_focused: true,
+            fix_door: false,
+            refusal_widen: true,
+            widen_proof: false,
+            refusal_widen_active: false,
+            tests_itemise: true,
+            tests_item_chars: 300,
+            tests_items_max: 400,
+            tests_item_volatile: judge::DEFAULT_ITEM_VOLATILE.iter().map(|s| (*s).to_owned()).collect(),
+            tests_keeper_red_recheck: true,
+            tests_keeper_red_recheck_max_age_s: 3600,
+            tests_keeper_red_recheck_max_commits: 25,
+            tests_unplaced_s: 60,
         }
     }
 }
@@ -304,10 +364,66 @@ impl RungSettings {
         if let Some(n) = int("push.tests_retry_sibling_limit", 0, 4) {
             s.retry_sibling_limit = n as usize;
         }
+        if let Some(on) = over(&doc, "push.plain_tests", at).and_then(Value::as_bool) {
+            s.plain_tests = on;
+        }
+        if let Some(n) = int("push.answer_max", 0, 10_000) {
+            s.answer_max = n as usize;
+        }
+        if let Some(n) = int("push.answer_caused_stop", 0, 100) {
+            s.answer_caused_stop = n as usize;
+        }
+        if let Some(n) = int("push.tests_timeout_log_tail_chars", 1, 1_048_576) {
+            s.timeout_log_tail_chars = n as usize;
+        }
+        if let Some(n) = int("push.tests_plain_module_max_s", 0, 86_400) {
+            s.plain_module_max_s = n as u64;
+        }
+        if let Some(on) = over(&doc, "push.tests_plain_audit_floor", at).and_then(Value::as_bool) {
+            s.plain_audit_floor = on;
+        }
+        if let Some(v) = choice("push.tests_audits_left", &[ZERO_RUN_REFUSE, ZERO_RUN_KEEPER]) {
+            s.audits_left = v;
+        }
+        if let Some(on) = over(&doc, "push.fix_focused", at).and_then(Value::as_bool) {
+            s.fix_focused = on;
+        }
+        if let Some(on) = over(&doc, "push.refusal_widen", at).and_then(Value::as_bool) {
+            s.refusal_widen = on;
+        }
+        if let Some(on) = over(&doc, "push.tests_itemise", at).and_then(Value::as_bool) {
+            s.tests_itemise = on;
+        }
+        if let Some(n) = int("push.tests_item_chars", 40, 4000) {
+            s.tests_item_chars = n as usize;
+        }
+        if let Some(n) = int("push.tests_items_max", 1, 20_000) {
+            s.tests_items_max = n as usize;
+        }
+        if let Some(pats) = over(&doc, "push.tests_item_volatile", at).and_then(Value::as_array) {
+            if pats.iter().all(Value::is_string) {
+                s.tests_item_volatile = pats.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            }
+        }
+        if let Some(on) = over(&doc, "push.tests_keeper_red_recheck", at).and_then(Value::as_bool) {
+            s.tests_keeper_red_recheck = on;
+        }
+        if let Some(n) = int("push.tests_keeper_red_recheck_max_age_s", 1, 86_400) {
+            s.tests_keeper_red_recheck_max_age_s = n as u64;
+        }
+        if let Some(n) = int("push.tests_keeper_red_recheck_max_commits", 0, 500) {
+            s.tests_keeper_red_recheck_max_commits = n as usize;
+        }
+        if let Some(n) = int("push.tests_unplaced_s", 0, 3600) {
+            s.tests_unplaced_s = n as u64;
+        }
         s.tickets = super::traintickets::TicketSettings::from_doc(fab_home, &doc, at);
         s.hold_end_ns = std::env::var(HOLD_END_ENV).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        s.fix_door = std::env::var("FAB_PUSH_FIX").ok().is_some_and(|v| v.trim() == "1");
+        s.widen_proof = std::env::var("FAB_PUSH_WIDEN").ok().is_some_and(|v| v.trim() == "1");
         s
     }
+
 }
 
 fn train_floor(s: &RungSettings, train: bool) -> Option<f64> {
@@ -456,6 +572,11 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     if head == ZERO {
         return said; // a trunk delete is the remote's own guard's, not a test question
     }
+    if !push.land && !s.plain_tests {
+        let mut said = said;
+        said.note("SKIPPED: plain push tests disabled (push.plain_tests=false)");
+        return said.end(0);
+    }
     if !git::is_oid(&head) {
         return unchecked(said, push, s, &format!("the pushed trunk head is not a valid commit id: {head}"), None, &head);
     }
@@ -485,8 +606,26 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         Ok(units) => units,
         Err(why) => return unchecked(said, push, s, &format!("the selection could not be made: {why}"), None, &head),
     };
+    if push.land && s.fix_door {
+        apply_fix_focused(push.root, &base, &head, &fleet_home, &fab_home, s.fix_focused, bound, &mut units, &mut said);
+    }
     if units.is_empty() {
         said.note("NO TESTS SELECTED: the change reaches no test; no tests executed");
+        record_green_verdict(
+            push,
+            s,
+            &fleet_home,
+            &base,
+            &head,
+            &tree,
+            "NO TESTS SELECTED",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            "push-tests",
+            job::now(),
+            bound,
+        );
         return said.end(0);
     }
     let memo_at = job::memo_path(push.root, bound);
@@ -495,9 +634,44 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         let _ = previous.narrow(push.root, &fleet_home, &base, &head, s.reuse_age_s, &mut units, &mut said);
     }
     let memo = memo_at.as_deref().map(|p| job::read_seconds(p, s.memo_bytes)).unwrap_or_default();
+    let now = job::now();
+    let rung_memo = job::parse_memo_rows(&memo);
+    let mut plain_deferred: Vec<String> = Vec::new();
+    if !push.land && s.plain_module_max_s > 0 {
+        let cap_s = s.plain_module_max_s as f64;
+        let max_age = s.memo_age_s as f64;
+        let mut kept_units = Vec::with_capacity(units.len());
+        for u in units {
+            let slow = !(u.audit && s.plain_audit_floor)
+                && rung_memo
+                    .get(&u.name)
+                    .filter(|r| max_age <= 0.0 || now - r.at <= max_age)
+                    .and_then(|r| r.s)
+                    .is_some_and(|sec| sec > cap_s);
+            if slow {
+                plain_deferred.push(u.name);
+            } else {
+                kept_units.push(u);
+            }
+        }
+        units = kept_units;
+        if !plain_deferred.is_empty() {
+            said.note(format!(
+                "LEFT TO THE KEEPER, slower than push.tests_plain_module_max_s ({} s): {}",
+                s.plain_module_max_s,
+                plain_deferred.join(" ")
+            ));
+        }
+        if units.is_empty() {
+            said.note(format!(
+                "NO NEW RED: 0 tests, 0 skipped, 0 red, {} modules left to the keeper, 0 tree audits run; tree {tree}",
+                plain_deferred.len()
+            ));
+            return said.end(0);
+        }
+    }
     let names: Vec<String> = job::launch_order(&units, &memo).into_iter().map(|u| u.name.clone()).collect();
     let order: Vec<&Unit> = names.iter().filter_map(|n| units.iter().find(|u| &u.name == n)).collect();
-    let now = job::now();
     let (priority, holder) = rung_priority(push, s, now);
     if let Some(ref h) = holder {
         said.note(format!(
@@ -510,7 +684,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         said.note(format!("BLOCKED WAIT {b}: ready tips waiting on this rung, declared to fab as serves.blocks (push.tests_declare_blocks)"));
     }
     let s = &RungSettings { run_priority: priority, run_serves_blocks: blocks, ..s.clone() };
-    let rung_memo = job::parse_memo_rows(&memo);
     let split_units = job::split_units_from_memo(&memo);
     let job_cores = super::rung::rung_cores_with_split(
         s.cores,
@@ -523,7 +696,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         now,
     );
     let audits = order.iter().any(|u| u.audit);
-    let wall = if push.land && audits { s.budget_s.max(s.audits_budget_s) } else { s.budget_s };
+    let wall = if (push.land || s.plain_audit_floor) && audits { s.budget_s.max(s.audits_budget_s) } else { s.budget_s };
     let quiet_cores = s.cores.min(super::rung::QUIET_CORES);
     let planned_parts = super::rung::plan_rung_parts(
         &names,
@@ -598,6 +771,13 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         let text = ran.text();
         if ran.rc.is_none() {
             said.note(format!("{BUDGET_ENDED} every module"));
+            if !text.trim().is_empty() {
+                said.note(format!(
+                    "TIMEOUT LOG TAIL ({} chars max): {}",
+                    s.timeout_log_tail_chars,
+                    tail(text.trim(), s.timeout_log_tail_chars)
+                ));
+            }
             return unchecked(said, push, s, "total test budget expired before any module finished", None, &head);
         }
         let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -621,16 +801,71 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     let absent: BTreeSet<String> = red.iter().filter(|u| !select::present_at(push.root, &base, u, bound)).map(|u| u.name.clone()).collect();
     let absent_tip: BTreeSet<String> = red.iter().filter(|u| absent.contains(&u.name) && !select::present_at(push.root, &head, u, bound)).map(|u| u.name.clone()).collect();
     // A red whose target neither side holds is UNPROVEN (judge): no rerun alone or main comparison can say more of it.
-    let asked: Vec<&Unit> = red.iter().copied().filter(|u| !absent_tip.contains(&u.name)).collect();
+    let mut asked: Vec<&Unit> = red.iter().copied().filter(|u| !absent_tip.contains(&u.name)).collect();
+    let mut keeper_inherited: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut keeper_flaky: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut keeper_skipped_count: usize = 0;
+    if s.tests_keeper_red_recheck && !s.fix_door && !asked.is_empty() {
+        keeper_skipped_count = filter_keeper_known_reds(
+            push.root,
+            &base,
+            &head,
+            &fleet_home,
+            &fab_home,
+            now,
+            s,
+            bound,
+            &rows,
+            &mut asked,
+            &mut keeper_inherited,
+            &mut keeper_flaky,
+            &mut said,
+        );
+    }
+    let mut skipped_by_answer_max: Vec<String> = Vec::new();
+    if s.answer_max > 0 && asked.len() > s.answer_max {
+        for u in asked.drain(s.answer_max..) {
+            skipped_by_answer_max.push(u.name.clone());
+        }
+    }
     let mut answers = judge::Answers::default();
     if !asked.is_empty() {
         let tries = s.reruns;
         let wide_env = std::env::var(piecefork::WIDE_ENV).ok();
         let ans_cores = job::answer_job_cores(&asked, s, wide_env.as_deref());
-        let answered = job::run(push.root, &head, &tree, &base, "answer", &asked, ans_cores, &RungSettings { reruns: tries, ..s.clone() }, floor, Duration::from_secs(s.answer_s.max(wall)), &mut relay);
+        let (eff_stop, widened) = piecefork::effective_answer_stop(
+            s.answer_caused_stop,
+            s.refusal_widen,
+            s.widen_proof,
+            push.land,
+            push.train,
+            s.fix_door,
+        );
+        if widened {
+            said.note("REFUSAL WIDEN: receipt proof runs every red unit to name all new reds (push.refusal_widen=true)");
+        }
+        let ans_settings = RungSettings {
+            reruns: tries,
+            answer_caused_stop: eff_stop,
+            refusal_widen_active: widened,
+            ..s.clone()
+        };
+        let ans_wall = Duration::from_secs(s.answer_s.max(wall));
+        let answered = job::run(push.root, &head, &tree, &base, "answer", &asked, ans_cores, &ans_settings, floor, ans_wall, &mut relay);
         answers = answered.answers();
     }
-    let verdict = judge(&rows, &answers, &absent, &absent_tip);
+    let judge_opts = judge::JudgeOptions {
+        itemise: s.tests_itemise,
+        item_chars: s.tests_item_chars,
+        items_max: s.tests_items_max,
+        item_volatile: &s.tests_item_volatile,
+        keeper_inherited: &keeper_inherited,
+        keeper_flaky: &keeper_flaky,
+    };
+    let verdict = judge::judge_with_options(&rows, &answers, &absent, &absent_tip, &judge_opts);
+    for note in &verdict.notes {
+        said.note(note);
+    }
     for (unit, why) in &verdict.unproven {
         said.note(format!("UNPROVEN {unit}: {why} (base {base}); the push proceeds unproven by it"));
     }
@@ -643,9 +878,14 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         let id = ran.text().lines().take_while(|l| !l.starts_with("PUSH-BEGIN "))
             .find(|l| super::lander::rung_running(l)).and_then(|l| l.strip_prefix("fab: job "))
             .and_then(|s| s.split_once(':')).map_or("", |(id, _)| id);
-        let counter = serde_json::json!({"at": now, "base": base, "head": head, "job": id,
+        let mut counter = serde_json::json!({"at": now, "base": base, "head": head, "job": id,
             "outcome": if kept == 0 { "ran" } else { "partial" }, "selected": rerun + kept,
             "rerun": rerun, "rung_s": start.elapsed().as_secs_f64()});
+        if keeper_skipped_count > 0 {
+            if let Some(obj) = counter.as_object_mut() {
+                obj.insert("keeper_red_recheck_skipped".into(), serde_json::json!(keeper_skipped_count));
+            }
+        }
         if let Err(why) = super::lander::meter::record_rung(common, &counter) {
             said.note(format!("reuse counter unavailable: {why}"));
         }
@@ -655,7 +895,11 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     }
     let mut unanswered = verdict.unanswered.clone();
     for unit in &verdict.unread {
-        unanswered.insert(unit.clone(), "the answer job wrote no receipt for it".into());
+        if skipped_by_answer_max.iter().any(|skipped| skipped == unit) {
+            unanswered.insert(unit.clone(), format!("past push.answer_max={} (not answered alone)", s.answer_max));
+        } else {
+            unanswered.insert(unit.clone(), "the answer job wrote no receipt for it".into());
+        }
     }
     for (unit, why) in &unanswered {
         said.note(format!("RED NOT ANSWERED: {unit}: {why}"));
@@ -694,11 +938,38 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     let (tests, skipped) = rows.values().fold((0, 0), |(t, k), r| (t + r.passed + r.failed.len(), k + r.skipped));
     if rows.is_empty() && !verdict.unproven.is_empty() && left.is_empty() {
         said.note(format!("UNPROVEN: no test proves or refuses this change ({}); tree {tree}", verdict.unproven.keys().cloned().collect::<Vec<_>>().join(" ")));
+        record_green_verdict(
+            push,
+            s,
+            &fleet_home,
+            &base,
+            &head,
+            &tree,
+            "UNPROVEN",
+            Vec::new(),
+            order.iter().map(|u| u.name.clone()).collect(),
+            Vec::new(),
+            "push-tests",
+            now,
+            bound,
+        );
         return said.end(0);
     }
     if rows.is_empty() || (tests == 0 && red.is_empty()) {
         let why = if rows.is_empty() { "no module reported an executed test" } else { "no readable, nonempty executed test" };
         return unchecked(said, push, s, why, None, &head);
+    }
+    let left_audits: Vec<&str> = order
+        .iter()
+        .filter(|u| u.audit && !rows.contains_key(&u.name) && !verdict.unproven.contains_key(&u.name))
+        .map(|u| u.name.as_str())
+        .collect();
+    if push.land && !left_audits.is_empty() && s.audits_left == ZERO_RUN_REFUSE {
+        said.note(format!(
+            "REFUSED: TREE AUDIT LEFT PAST BUDGET (push.tests_audits_left=refuse): {}",
+            left_audits.join(" ")
+        ));
+        return said.end(1);
     }
     let green: Vec<&str> = rows.iter().filter(|(_, r)| r.reds().is_empty() && r.passed > 0).map(|(u, _)| u.as_str()).collect();
     if !green.is_empty() {
@@ -706,15 +977,92 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     }
     let audits_run = order.iter().filter(|u| u.audit && rows.contains_key(&u.name)).count();
     let reds: usize = rows.values().map(|r| r.reds().len()).sum();
-    if reds > 0 || !left.is_empty() {
+    let total_left = left.len() + plain_deferred.len();
+    let verdict_label = if reds > 0 || total_left > 0 {
         said.note(format!(
-            "NO NEW RED: {tests} tests, {skipped} skipped, {reds} red, {} modules left to the keeper, {audits_run} tree audits run; tree {tree}",
-            left.len()
+            "NO NEW RED: {tests} tests, {skipped} skipped, {reds} red, {total_left} modules left to the keeper, {audits_run} tree audits run; tree {tree}"
         ));
+        "NO NEW RED"
     } else {
         said.note(format!("PASS: {tests} tests, {skipped} skipped, {audits_run} tree audits run; tree {tree}"));
-    }
+        "PASS"
+    };
+    let red_names: Vec<String> = rows
+        .values()
+        .flat_map(|r| r.reds().iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    record_green_verdict(
+        push,
+        s,
+        &fleet_home,
+        &base,
+        &head,
+        &tree,
+        verdict_label,
+        red_names,
+        order.iter().map(|u| u.name.clone()).collect(),
+        rows.keys().cloned().collect(),
+        "push-tests",
+        now,
+        bound,
+    );
     said.end(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_green_verdict(
+    push: &Push<'_>,
+    s: &RungSettings,
+    fleet_home: &Path,
+    base: &str,
+    head: &str,
+    tree: &str,
+    verdict_label: &str,
+    reds: Vec<String>,
+    modules: Vec<String>,
+    ran: Vec<String>,
+    policy: &str,
+    at: f64,
+    bound: Duration,
+) {
+    let Some(fab_root) = s.fab_home.as_deref() else {
+        return;
+    };
+    if retry::verdict_store(push.root, fleet_home).is_none() {
+        return;
+    }
+    let base_tree_cmd = git::run(
+        push.root,
+        &["rev-parse", "--verify", "-q", &format!("{base}^{{tree}}")],
+        bound,
+        &gate_reuse::PINNED_GIT,
+    );
+    let base_tree = git::py_strip(&base_tree_cmd.out).to_owned();
+    if !base_tree_cmd.ok() || !git::is_oid(&base_tree) {
+        eprintln!("{TEST_RUNG} notary receipt skipped for {}: unreadable base tree for {base}", git::short(head));
+        return;
+    }
+    let stored = retry::StoredVerdict {
+        base: base.to_owned(),
+        head: head.to_owned(),
+        base_tree,
+        tree: tree.to_owned(),
+        verdict: verdict_label.to_owned(),
+        reds,
+        moved: false,
+        at,
+        modules,
+        ran,
+        destination: s.destination.clone().unwrap_or_else(|| "origin".to_owned()),
+        trunk_ref: push.trunk_ref.to_owned(),
+        entry: if push.land { "land" } else { "push" }.to_owned(),
+        policy: policy.to_owned(),
+    };
+    if let Err(why) = retry::keep_verdict(push.root, fleet_home, fab_root, &stored) {
+        eprintln!("{TEST_RUNG} notary receipt write failed for {}: {why}", git::short(head));
+    }
 }
 
 fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str, s: &RungSettings, bound: Duration) -> Result<Said, Said> {
@@ -768,7 +1116,23 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
     match gate_reuse::qualifying_receipt(&top, head, tree, &fleet_home, &fab_home, bound) {
         Ok(gate_reuse::Qualified::Whole(row)) => {
             let id = row.get("id").and_then(Value::as_str).unwrap_or("?");
-            said.note(format!("WHOLE_COMMAND_SUCCEEDED: declared gate receipt gate:{id}; tree {tree}; test_execution: not-observed"));
+            let gate_ref = format!("gate:{id}");
+            said.note(format!("WHOLE_COMMAND_SUCCEEDED: declared gate receipt {gate_ref}; tree {tree}; test_execution: not-observed"));
+            record_green_verdict(
+                push,
+                s,
+                &fleet_home,
+                base,
+                head,
+                tree,
+                "WHOLE_COMMAND_SUCCEEDED",
+                Vec::new(),
+                vec![gate_ref.clone()],
+                vec![gate_ref],
+                "declared-gate",
+                job::now(),
+                bound,
+            );
             Err(said.end(0))
         }
         Ok(gate_reuse::Qualified::Shards(stood)) => {
@@ -777,6 +1141,21 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
                 "WHOLE_COMMAND_SUCCEEDED: declared gate shard receipts {}; every declared shard green at tree {tree}'s inputs; test_execution: not-observed",
                 each.join(" ")
             ));
+            record_green_verdict(
+                push,
+                s,
+                &fleet_home,
+                base,
+                head,
+                tree,
+                "WHOLE_COMMAND_SUCCEEDED",
+                Vec::new(),
+                each.clone(),
+                each,
+                "declared-gate",
+                job::now(),
+                bound,
+            );
             Err(said.end(0))
         }
         Err(why) => {
@@ -784,6 +1163,273 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
             Err(said.end(1))
         }
     }
+}
+
+const DEFAULT_KEEPER_FLAKE_WINDOW_S: f64 = 86_400.0;
+
+fn read_keeper_record(root: &Path, fleet_home: &Path, fab_home: &Path) -> Option<serde_json::Map<String, Value>> {
+    let state_dir = super::lander::repo_state_dir(
+        fab_home,
+        &super::lander::train_root(&super::lander::project_root(root), fleet_home),
+    )
+    .join(".state");
+    let path = state_dir.join("trunk-keeper.json");
+    let raw = match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return None,
+    };
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+fn diff_touched_files(root: &Path, base: &str, head: &str, bound: Duration) -> BTreeSet<String> {
+    let ran = git::run(
+        root,
+        &["diff", "--name-only", "--no-renames", base, head],
+        bound,
+        &gate_reuse::PINNED_GIT,
+    );
+    if !ran.ok() {
+        return BTreeSet::new();
+    }
+    ran.out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn open_keeper_episode_reds(doc: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+    let mut episodes: Vec<Value> = doc
+        .get("converge")
+        .and_then(|c| c.get("episodes"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let owed = super::lander::redread::owed_episode(
+        doc.get("judged").and_then(Value::as_object),
+        &episodes,
+    );
+    episodes.extend(owed);
+    let mut reds = BTreeSet::new();
+    for ep in &episodes {
+        if ep.get("state").and_then(Value::as_str) != Some("OPEN") {
+            continue;
+        }
+        if let Some(tests) = ep.get("tests").and_then(Value::as_array) {
+            for t in tests.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+                reds.insert(t.to_owned());
+            }
+        }
+    }
+    reds
+}
+
+/// Apply `push.fix_focused` for a `--fix` land: when an OPEN keeper red episode exists, narrow selection to
+/// units covering those red test ids, test files edited/added by the push, and tree audits.
+#[allow(clippy::too_many_arguments)]
+fn apply_fix_focused(
+    root: &Path,
+    base: &str,
+    head: &str,
+    fleet_home: &Path,
+    fab_home: &Path,
+    fix_focused: bool,
+    bound: Duration,
+    units: &mut Vec<Unit>,
+    said: &mut Said,
+) {
+    if !fix_focused {
+        said.note("FIX DOOR: push.fix_focused=false, running ordinary diff selection");
+        return;
+    }
+    let Some(doc) = read_keeper_record(root, fleet_home, fab_home) else {
+        return;
+    };
+    let open_reds = open_keeper_episode_reds(&doc);
+    if open_reds.is_empty() {
+        return;
+    }
+    let touched = diff_touched_files(root, base, head, bound);
+    let focused: Vec<Unit> = units
+        .iter()
+        .filter(|u| {
+            u.audit
+                || touched.contains(&u.path)
+                || open_reds
+                    .iter()
+                    .any(|id| id == &u.name || judge::of_unit(id, &u.name))
+        })
+        .cloned()
+        .collect();
+    if !focused.is_empty() {
+        let names: Vec<&str> = focused.iter().map(|u| u.name.as_str()).collect();
+        said.note(format!(
+            "FIX DOOR: focused selection (push.fix_focused=true): {} unit(s) [{}] for open keeper episode red(s)",
+            focused.len(),
+            names.join(" ")
+        ));
+        *units = focused;
+    }
+}
+
+fn keeper_covers_test(set: &BTreeSet<String>, test: &str, unit: &str) -> bool {
+    set.iter()
+        .any(|k| k == test || k == unit || judge::of_unit(test, k))
+}
+
+fn keeper_known_verdicts(
+    root: &Path,
+    base: &str,
+    fab_home: &Path,
+    now: f64,
+    s: &RungSettings,
+    doc: &serde_json::Map<String, Value>,
+    bound: Duration,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut keeper_red = BTreeSet::new();
+    let mut keeper_flaky = BTreeSet::new();
+    if let Some(judged) = doc.get("judged").and_then(Value::as_object) {
+        let pub_at = judged
+            .get("published_at")
+            .or_else(|| judged.get("at"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let fresh_age = pub_at.is_some_and(|ts| now - ts <= s.tests_keeper_red_recheck_max_age_s as f64);
+        let judged_sha = judged.get("sha").and_then(Value::as_str).unwrap_or("");
+        let fresh_commits = if judged_sha.is_empty() {
+            false
+        } else if judged_sha == base {
+            true
+        } else if s.tests_keeper_red_recheck_max_commits == 0 {
+            false
+        } else {
+            let anc = git::run(
+                root,
+                &["merge-base", "--is-ancestor", judged_sha, base],
+                bound,
+                &gate_reuse::PINNED_GIT,
+            );
+            if anc.ok() {
+                let cnt = git::run(
+                    root,
+                    &["rev-list", "--count", &format!("{judged_sha}..{base}")],
+                    bound,
+                    &gate_reuse::PINNED_GIT,
+                );
+                cnt.ok()
+                    && cnt
+                        .out
+                        .trim()
+                        .parse::<usize>()
+                        .is_ok_and(|n| n <= s.tests_keeper_red_recheck_max_commits)
+            } else {
+                false
+            }
+        };
+        if fresh_age && fresh_commits {
+            if let Some(arr) = judged.get("red").and_then(Value::as_array) {
+                for t in arr.iter().filter_map(Value::as_str).filter(|x| !x.is_empty()) {
+                    keeper_red.insert(t.to_owned());
+                }
+            }
+            if let Some(arr) = judged.get("flaky").and_then(Value::as_array) {
+                for t in arr.iter().filter_map(Value::as_str).filter(|x| !x.is_empty()) {
+                    keeper_flaky.insert(t.to_owned());
+                }
+            }
+        }
+    }
+    let fdoc = override_doc(fab_home);
+    let flake_window_s = over(&fdoc, "tasks.trunk_keeper.flake_window_s", now)
+        .and_then(Value::as_i64)
+        .filter(|n| (1..=2_592_000).contains(n))
+        .map_or(DEFAULT_KEEPER_FLAKE_WINDOW_S, |n| n as f64);
+    if let Some(events) = doc
+        .get("flakes")
+        .and_then(|f| f.get("events"))
+        .and_then(Value::as_array)
+    {
+        for ev in events {
+            let Some(obj) = ev.as_object() else { continue };
+            if obj.get("burst").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(at) = obj.get("at").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
+                continue;
+            };
+            if now - at > flake_window_s {
+                continue;
+            }
+            if let Some(test) = obj.get("test").and_then(Value::as_str).filter(|x| !x.is_empty()) {
+                keeper_flaky.insert(test.to_owned());
+            }
+        }
+    }
+    (keeper_red, keeper_flaky)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_keeper_known_reds(
+    root: &Path,
+    base: &str,
+    head: &str,
+    fleet_home: &Path,
+    fab_home: &Path,
+    now: f64,
+    s: &RungSettings,
+    bound: Duration,
+    rows: &BTreeMap<String, Receipt>,
+    asked: &mut Vec<&Unit>,
+    keeper_inherited: &mut BTreeMap<String, Vec<String>>,
+    keeper_flaky: &mut BTreeMap<String, Vec<String>>,
+    said: &mut Said,
+) -> usize {
+    let Some(doc) = read_keeper_record(root, fleet_home, fab_home) else {
+        return 0;
+    };
+    let (k_red, k_flaky) = keeper_known_verdicts(root, base, fab_home, now, s, &doc, bound);
+    if k_red.is_empty() && k_flaky.is_empty() {
+        return 0;
+    }
+    let touched = diff_touched_files(root, base, head, bound);
+    let mut kept = Vec::with_capacity(asked.len());
+    let mut skipped = 0usize;
+    for u in asked.drain(..) {
+        if touched.contains(&u.path) {
+            kept.push(u);
+            continue;
+        }
+        let reds = rows.get(&u.name).map(|r| r.reds());
+        let Some(reds) = reds.filter(|r| !r.is_empty()) else {
+            kept.push(u);
+            continue;
+        };
+        let all_covered = reds
+            .iter()
+            .all(|t| keeper_covers_test(&k_red, t, &u.name) || keeper_covers_test(&k_flaky, t, &u.name));
+        if !all_covered {
+            kept.push(u);
+            continue;
+        }
+        for t in reds {
+            if keeper_covers_test(&k_red, t, &u.name) {
+                keeper_inherited.entry(u.name.clone()).or_default().push(t.clone());
+            } else {
+                keeper_flaky.entry(u.name.clone()).or_default().push(t.clone());
+            }
+        }
+        skipped += 1;
+        said.note(format!(
+            "KEEPER RED RECHECK SKIPPED {}: already judged red/flaky by trunk keeper (push.tests_keeper_red_recheck=true)",
+            u.name
+        ));
+    }
+    *asked = kept;
+    skipped
 }
 
 fn tail(text: &str, n: usize) -> String {

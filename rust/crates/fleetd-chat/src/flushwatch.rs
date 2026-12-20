@@ -651,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_outcome_maps_priors_states() {
+    fn flush_outcome_maps_all_states() {
         assert_eq!(flush_outcome(Some(3), None, &report()), ("ok".into(), String::new()));
         assert_eq!(
             flush_outcome(None, Some("boom"), &report()),
@@ -745,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn dur_matches_priors_buckets() {
+    fn dur_formats_time_buckets() {
         assert_eq!(dur(5.0), "5s");
         assert_eq!(dur(300.0), "5m");
         assert_eq!(dur(10_000.0), "2h");

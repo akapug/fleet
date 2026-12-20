@@ -873,7 +873,7 @@ mod security_tests {
 
     #[test]
     fn andon_io_refuses_symlinks() {
-        let dir = std::env::temp_dir().join(format!("current-health-passes-sym-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-health-passes-sym-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.txt");
@@ -898,7 +898,7 @@ mod security_tests {
     fn andon_open_records_a_present_but_broken_stop_record_and_health_shows_it() {
         use super::andon::{Andon, AndonConfig, STATE_FILE};
 
-        let dir = std::env::temp_dir().join(format!("current-andon-broken-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-andon-broken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join(STATE_FILE);

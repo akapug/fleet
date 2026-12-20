@@ -10,9 +10,20 @@
 //! window that is over, a stale account and a seat moved to an account that does not read hold nothing. A census that did
 //! not read, or a seat not running, keeps it until that reset. Each write goes through
 //! `fleet capacity set`'s own door (capverbs.rs) and one line to the fleet intent log (`home.intent_log_file`).
+//!
+//! A rule over proxy seats (`target=proxy-seats`, `source=proxy`, `cap=step`) writes a ceiling too: every seat whose proxy
+//! answered a request in the last `capacity.refusal_window_min`, judged by its own count of rate refusals there (the 429s
+//! that refused its per-minute, model or key rate; never an overload, a usage or quota wall, or fleet's own key gate). A
+//! holding rule bounds the seat one `capacity.refusal_step_lanes` under its door's cap before any ceiling, never under one
+//! lane, so a second pass steps from the same base: one step, never a ratchet. Under the rule's count a refusal still in
+//! the window keeps the ceiling it wrote, so a lull between two bursts of one episode never lets go; a window with no
+//! refusal lifts it: the quiet window is the step back up. A seat that went quiet is a measured 0 of 0 only if the ledger
+//! read. An unread ledger neither lifts nor restates the ceiling: it expires a window after the last valid pass.
 
 #[cfg(test)]
 mod read_budget;
+#[cfg(test)]
+mod refusal_replay;
 
 use crate::capverbs;
 use crate::settings::Settings;
@@ -27,6 +38,8 @@ use std::time::Duration;
 pub const PASS_ID: &str = "timer:pass:capacity-probe";
 pub const PASS_DOC: &str = "the capacity probe: the cap rule table over the cached readings, every capacity.probe_interval_s";
 pub const NATIVE_SEATS: &str = "native-seats";
+/// The group target over every seat whose proxy answered in the refusal window, each judged by its own rate refusals.
+pub(crate) const PROXY_SEATS: &str = "proxy-seats";
 const PREMISE: &str = "capacity-rule-";
 const NATIVE_FAMILY: &str = "anthropic";
 const NATIVE_WINDOW: &str = "7d";
@@ -118,9 +131,36 @@ fn native_rows(best: &BTreeMap<String, Value>, now: f64, fresh_s: f64) -> Vec<Va
     one.into_values().map(|(_, row)| row).collect()
 }
 
+/// The proxy source's window, in minutes (`capacity.refusal_window_min`).
+fn refusal_window_min(s: &Settings) -> i64 {
+    s.number("capacity.refusal_window_min").filter(|n| n.is_finite() && *n >= 1.0).unwrap_or(30.0) as i64
+}
+
+/// The ceiling a holding proxy-seats rule writes over `seat`: one `capacity.refusal_step_lanes` under the door's cap
+/// before any ceiling, never under one lane. A width at one lane has nothing to step (the look reads clear); an uncapped
+/// or unread width names no count to step from (UNKNOWN, which writes nothing and lifts the rule's ceiling).
+fn step_down(inputs: &crate::capacity::Inputs, s: &Settings, seat: &str) -> Result<i64, (&'static str, String)> {
+    use crate::capacity::Limit;
+    let step = s.number("capacity.refusal_step_lanes").filter(|n| n.is_finite()).unwrap_or(1.0).max(1.0) as u64;
+    let unread = |what: String| Err(("unknown", format!("its width {what}: no count to step down from")));
+    match inputs.cap_before_ceilings(seat) {
+        Ok(Limit::Lanes(n)) if n > 1 => Ok(n.saturating_sub(step).max(1) as i64),
+        Ok(Limit::Lanes(n)) => Err(("clear", format!("its width {n} is at the floor of one lane: nothing to step down"))),
+        Ok(Limit::Uncapped) => unread("reads uncapped".into()),
+        Ok(Limit::Unknown) => unread("reads UNKNOWN".into()),
+        Err(raised) => unread(format!("does not read ({})", raised.text)),
+    }
+}
+
 /// One source's rows, or why it did not read (an UNKNOWN for every rule on it).
-fn source(name: &str, s: &Settings, now: f64, history: &mut NativeHistory) -> Result<Vec<Value>, String> {
+fn source(name: &str, s: &Settings, now: f64, history: &mut NativeHistory, root: &Path) -> Result<Vec<Value>, String> {
     match name {
+        "proxy" => {
+            let window = refusal_window_min(s);
+            crate::proxy429::refusals(root, now, window).map(|seats| seats.into_iter()
+                .map(|(seat, (refusals, requests))| json!({"seat": seat, "refusals": refusals, "requests": requests, "window_min": window}))
+                .collect())
+        }
         "native" => {
             let path = crate::meters::expand(&s.text("capacity.native_history"));
             Ok(history.rows(&path, now, s.number("capacity.native_fresh_s").unwrap_or(4200.0)))
@@ -135,6 +175,7 @@ fn metric(source: &str, metric: &str, row: &Value) -> Option<f64> {
     match (source, metric) {
         ("codex-pool", "bonus_credits") => num(&row["reset_credits"]["bonus"]),
         ("codex-pool", "reset_credits") => num(&row["reset_credits"]["available"]),
+        ("proxy", "refusals") => num(&row["refusals"]),
         (_, "longest_pct") => num(&row["longest_pct"]),
         (_, "window_5h_pct") => num(&row["five_h_pct"])
             .filter(|_| matches!(row["state"].as_str(), Some("ok" | "no-window")) && row["five_h_over"] != true),
@@ -143,6 +184,9 @@ fn metric(source: &str, metric: &str, row: &Value) -> Option<f64> {
 }
 
 fn identities(source: &str, row: &Value) -> Vec<String> {
+    if source == "proxy" {
+        return vec![row["seat"].as_str().unwrap_or_default().to_lowercase()];
+    }
     if source == "codex-pool" {
         return vec![row["email"].as_str().unwrap_or_default().to_lowercase()];
     }
@@ -154,6 +198,9 @@ fn identities(source: &str, row: &Value) -> Vec<String> {
 }
 
 fn shown(source: &str, row: &Value) -> String {
+    if source == "proxy" {
+        return format!("{} ({} requests in {} min)", row["seat"].as_str().unwrap_or("?"), row["requests"], row["window_min"]);
+    }
     let pick = if source == "codex-pool" { ["email", "account_id"] } else { ["account", "label"] };
     pick.iter().find_map(|k| row[*k].as_str().filter(|v| !v.is_empty())).unwrap_or("?").to_owned()
 }
@@ -250,14 +297,27 @@ fn draws_claude(inputs: &crate::capacity::Inputs, seat: &str) -> bool {
 }
 
 pub(crate) fn probe(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors) -> Value {
-    probe_with_history(verb, dry, doors, &mut NativeHistory::default())
+    let inputs = crate::capacity::Inputs::load(verb.state_root, verb.now);
+    probe_with_inputs(verb, dry, doors, &mut NativeHistory::default(), &inputs)
 }
 
-fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, history: &mut NativeHistory) -> Value {
+fn load_census<'a>(
+    slot: &'a mut Option<Option<BTreeMap<String, Vec<Value>>>>,
+    verb: &Verb,
+) -> Option<&'a BTreeMap<String, Vec<Value>>> {
+    slot.get_or_insert_with(|| verb.sources.rows.as_ref().map(|rows| rows())).as_ref()
+}
+
+fn probe_with_inputs(
+    verb: &Verb,
+    dry: bool,
+    doors: &crate::burnreset::Doors,
+    history: &mut NativeHistory,
+    inputs: &crate::capacity::Inputs,
+) -> Value {
     let mut out = json!({"at": verb.now, "dry": dry, "malformed": [], "evaluations": [], "applied": [], "held": [], "unknown": [],
                          "unchanged": [], "orphans": [], "writes": [], "errors": []});
     let push = |out: &mut Value, k: &str, v: Value| out[k].as_array_mut().expect("list").push(v);
-    let inputs = crate::capacity::Inputs::load(verb.state_root, verb.now);
     let s = match &inputs.settings {
         Ok(s) => s.clone(),
         Err(why) => { push(&mut out, "errors", json!(format!("the settings did not read ({why}): nothing judged"))); return out; }
@@ -269,8 +329,8 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
             Err(why) => push(&mut out, "malformed", json!({"word": w, "why": why})),
         }
     }
-    // Duty 2's census rows, read once: target=native-seats and account=own follow the account each seat is on now.
-    let census = verb.sources.rows.as_ref().map(|rows| rows());
+    // Duty 2's census rows, read lazily at most once: only target=native-seats, account=own, or an active orphan ceiling needs it.
+    let mut census: Option<Option<BTreeMap<String, Vec<Value>>>> = None;
     let mut cache: BTreeMap<String, Result<Vec<Value>, String>> = BTreeMap::new();
     // (rule, verdict, detail) by target; a rule that follows seats writes ceilings, in a group of its own.
     let mut by_target: BTreeMap<String, Vec<(Value, &'static str, String)>> = BTreeMap::new();
@@ -281,8 +341,38 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
         // single seat's account. Both read the same mapping `fleet creds` prints (creds::account_seats).
         let mut looks: Vec<Value> = Vec::new();
         let follows = target == NATIVE_SEATS || rule["account"].as_str() == Some("own");
-        if follows {
-            let Some(rows) = census.as_ref() else {
+        if target == PROXY_SEATS {
+            let src = rule["source"].as_str().unwrap_or_default().to_owned();
+            let premise = format!("{PREMISE}{}", rule["name"].as_str().unwrap_or_default());
+            let rows = cache.entry(src.clone()).or_insert_with(|| source(&src, &s, verb.now, history, verb.state_root));
+            // Every seat the window's ledger names, and every seat this rule's ceiling stands on: a seat gone quiet reads a
+            // measured 0 of 0 (the ledger read), so its ceiling is judged and lifted, never left behind.
+            let mut seats: std::collections::BTreeSet<String> = inputs.ceilings.iter()
+                .filter(|(_, w)| w.premise.as_deref() == Some(premise.as_str())).map(|(n, _)| n.clone()).collect();
+            if let Ok(rows) = rows {
+                let seen: std::collections::BTreeSet<String> = rows.iter().filter_map(|r| r["seat"].as_str().map(str::to_owned)).collect();
+                for seat in seats.difference(&seen) {
+                    rows.push(json!({"seat": seat, "refusals": 0, "requests": 0, "window_min": refusal_window_min(&s)}));
+                }
+                seats.extend(seen);
+            }
+            looks.extend(seats.into_iter().map(|seat| {
+                let mut r = rule.clone();
+                r["target"] = json!(seat);
+                r["account"] = json!(seat);
+                r
+            }));
+            if looks.is_empty() {
+                let (verdict, detail) = match rows {
+                    Ok(_) => ("clear", "no seat's proxy answered a request in the window"),
+                    Err(why) => ("unknown", why.as_str()),
+                };
+                push(&mut out, "evaluations", json!({"rule": rule["name"], "target": target, "verdict": verdict, "measured": null,
+                    "detail": detail}));
+                continue;
+            }
+        } else if follows {
+            let Some(rows) = load_census(&mut census, verb) else {
                 push(&mut out, "evaluations", json!({"rule": rule["name"], "target": target, "verdict": "unknown", "measured": null,
                     "detail": "the seat census is not bound here: no seat is followed"}));
                 continue;
@@ -290,7 +380,7 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
             let (by_account, _) = crate::creds::account_seats(rows);
             if target == NATIVE_SEATS {
                 for (account, seats) in &by_account {
-                    for seat in seats.iter().filter(|seat| draws_claude(&inputs, seat)) {
+                    for seat in seats.iter().filter(|seat| draws_claude(inputs, seat)) {
                         let mut r = rule.clone();
                         r["target"] = json!(seat);
                         r["account"] = json!(account);
@@ -321,20 +411,44 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
         }
         for mut r in looks {
             let src = r["source"].as_str().unwrap_or_default().to_owned();
-            let rows = cache.entry(src.clone()).or_insert_with(|| source(&src, &s, verb.now, history));
+            let rows = cache.entry(src.clone()).or_insert_with(|| source(&src, &s, verb.now, history, verb.state_root));
             let (mut verdict, measured, mut detail) = match &*rows {
                 Ok(rows) => evaluate(&r, rows),
                 Err(why) => ("unknown", None, why.clone()),
             };
-            let ceiling = target == NATIVE_SEATS;
-            let reset = rows.as_ref().ok().filter(|_| ceiling && verdict == "holds").and_then(|rows| window_reset(&r, rows, verb.now));
-            if ceiling && verdict == "holds" && reset.is_none() {
+            let native = target == NATIVE_SEATS;
+            let ceiling = native || target == PROXY_SEATS;
+            let reset = rows.as_ref().ok().filter(|_| native && verdict == "holds").and_then(|rows| window_reset(&r, rows, verb.now));
+            if native && verdict == "holds" && reset.is_none() {
                 (verdict, detail) = ("unknown", format!("{detail}, and its window names no reset ahead"));
+            }
+            // The quiet window steps a seat back up: under the rule's count, a refusal still in the window keeps the ceiling
+            // this rule wrote, so a lull inside one episode never lets go between two bursts.
+            if ceiling && !native && verdict == "clear" && measured.is_some_and(|n| n > 0.0) {
+                let premise = format!("{PREMISE}{}", r["name"].as_str().unwrap_or_default());
+                let stands = inputs.ceilings.get(r["target"].as_str().unwrap_or_default())
+                    .is_some_and(|w| w.premise.as_deref() == Some(premise.as_str()) && w.state != crate::words::State::Expired);
+                if stands {
+                    (verdict, detail) = ("holds", format!("{detail}; its ceiling stands until the window holds no refusal"));
+                }
+            }
+            if native {
+                r["until"] = json!(reset.map(crate::clock::instant));
+            } else if ceiling && verdict == "holds" {
+                match step_down(inputs, &s, r["target"].as_str().unwrap_or_default()) {
+                    Ok(cap) => {
+                        // It ends a window from this pass by itself, and a pass restates it once half of that is gone.
+                        let window_s = refusal_window_min(&s) as f64 * 60.0;
+                        r["cap"] = json!(cap);
+                        r["until"] = json!(crate::clock::instant(verb.now + window_s));
+                        r["restate_s"] = json!(window_s / 2.0);
+                    }
+                    Err((said, why)) => (verdict, detail) = (said, format!("{detail}, but {why}")),
+                }
             }
             push(&mut out, "evaluations", json!({"rule": r["name"], "target": r["target"], "verdict": verdict, "measured": measured, "detail": detail}));
             let on = r["target"].as_str().unwrap_or_default().to_owned();
             if ceiling {
-                r["until"] = json!(reset.map(crate::clock::instant));
                 by_seat.entry(on).or_default().push((r, verdict, detail));
             } else {
                 by_target.entry(on).or_default().push((r, verdict, detail));
@@ -382,16 +496,34 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
         put(out, false, target, cap, because, until, premise, rule);
     };
     let name = |r: &Value| r["name"].as_str().unwrap_or_default().to_owned();
+    let follows = |premise: Option<&str>, kind: &str| {
+        let owner = premise.and_then(|p| p.strip_prefix(PREMISE));
+        good.iter().any(|r| r["target"] == kind && r["name"].as_str() == owner)
+    };
+    let mut running = |target: &str| load_census(&mut census, verb).and_then(|rows| rows.get(target)).is_some_and(|procs| !procs.is_empty());
     for (target, group) in &by_seat {
         let held = inputs.ceilings.get(target);
         let pick = group.iter().filter(|e| e.1 == "holds" && e.0["cap"].is_i64()).min_by_key(|e| e.0["cap"].as_i64());
+        // The two sources share one ceiling word. A look by the other source must not lift or loosen a
+        // still-live ceiling whose own ledger or census is missing. A stricter measured cap still wins.
+        if let Some(h) = held.filter(|h| h.state != crate::words::State::Expired) {
+            let premise = h.premise.as_deref();
+            let unseen = (follows(premise, PROXY_SEATS) && cache.get("proxy").is_some_and(Result::is_err))
+                || (follows(premise, NATIVE_SEATS) && !group.iter().any(|e| e.0["source"] == "native") && !running(target));
+            if unseen && pick.is_none_or(|e| e.0["cap"].as_i64() >= h.cap) {
+                push(&mut out, "held", json!({"target": target, "word": h.word, "detail": "no fresh source for this ceiling; keeping its original expiry"}));
+                continue;
+            }
+        }
         if let Some(h) = held.filter(|h| !owned(h.premise.as_deref()) && h.state != crate::words::State::Expired) {
             push(&mut out, "held", json!({"target": target, "word": h.word, "detail": format!(
                 "a ceiling not written by the probe stands ({})", h.premise.as_deref().unwrap_or("no premise"))}));
         } else if let Some((rule, _, detail)) = pick {
             let (cap, premise) = (&rule["cap"], format!("{PREMISE}{}", name(rule)));
             let until = rule["until"].as_str();
-            if held.is_some_and(|h| h.cap == cap.as_i64() && h.premise.as_deref() == Some(premise.as_str()) && h.valid_until.as_deref() == until) {
+            let restate = rule["restate_s"].as_f64();
+            if held.is_some_and(|h| h.cap == cap.as_i64() && h.premise.as_deref() == Some(premise.as_str())
+                && (h.valid_until.as_deref() == until || restate.is_some_and(|half| h.ends.is_some_and(|end| end - verb.now >= half)))) {
                 push(&mut out, "unchanged", json!({"target": target, "detail": format!("the ceiling word {} already reads {cap}", held.map(|h| h.word.as_str()).unwrap_or_default())}));
             } else {
                 put(&mut out, true, target, cap, format!("capacity rule {}: {detail}", name(rule)), until, Some(&premise), Some(&name(rule)));
@@ -404,7 +536,11 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
                 push(&mut out, "unknown", json!({"target": target, "detail": unread.join("; ")}));
             }
             if held.is_some() {
-                let why = if unread.is_empty() { "the reading cleared" } else { "lifted, an account that does not read holds no seat" };
+                let why = match (unread.is_empty(), group[0].0["source"] == "proxy") {
+                    (true, _) => "the reading cleared",
+                    (false, true) => "lifted, a reading that does not read holds no seat",
+                    (false, false) => "lifted, an account that does not read holds no seat",
+                };
                 let rule = name(&group[0].0);
                 put(&mut out, true, target, &json!("default"), format!("capacity rule {rule}: {why} ({})", said.join("; ")), None, None, Some(&rule));
             } else if unread.is_empty() {
@@ -457,7 +593,7 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
             push(&mut out, "unchanged", json!({"target": target, "detail": "clear; no probe word stands"}));
         }
     }
-    let (burn, burn_writes) = crate::burnreset::judge(verb, dry, &inputs, &s, || cache.remove("native").unwrap_or_else(|| source("native", &s, verb.now, history)), doors);
+    let (burn, burn_writes) = crate::burnreset::judge(verb, dry, inputs, &s, || cache.remove("native").unwrap_or_else(|| source("native", &s, verb.now, history, verb.state_root)), doors);
     for w in burn_writes {
         let u = w.cap.is_i64().then_some(until.as_str());
         write(&mut out, &w.target, &w.cap, w.because, u, w.premise.as_deref(), Some("burn-to-reset"));
@@ -478,14 +614,14 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
     // A ceiling no look reached: its rule is gone, its window has reset, or its seat runs where no Claude account is read
     // for it. A seat that is down, or a census that did not read, keeps its ceiling until the reset it carries.
     if out["malformed"].as_array().is_some_and(Vec::is_empty) {
-        let follows = good.iter().any(|r| r["target"] == json!(NATIVE_SEATS));
-        let runs = |seat: &str| census.as_ref().and_then(|rows| rows.get(seat)).is_some_and(|procs| !procs.is_empty());
         for (target, w) in inputs.ceilings.iter().filter(|(n, w)| owned(w.premise.as_deref()) && !by_seat.contains_key(*n)) {
-            let why = if !follows {
+            // Only the rule its premise names keeps a ceiling: a renamed or deleted rule frees it.
+            let premise = w.premise.as_deref();
+            let why = if !follows(premise, NATIVE_SEATS) && !follows(premise, PROXY_SEATS) {
                 format!("no rule follows {target} any longer")
             } else if w.state == crate::words::State::Expired {
                 format!("the window {target} was held by has reset")
-            } else if runs(target) {
+            } else if running(target) {
                 format!("lifted, no Claude account reads for {target}, which runs now")
             } else {
                 continue;
@@ -552,29 +688,40 @@ impl Pass {
         Pass { root: root.to_path_buf(), history: NativeHistory::default(), doors, rows }
     }
 
-    pub(crate) fn every(root: &Path) -> Duration {
-        let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
+    fn every_from(s: &Settings) -> Duration {
         let raw = s.number("capacity.probe_interval_s").unwrap_or(300.0);
         let secs = if raw.is_finite() { raw.clamp(1.0, 86_400.0) } else { 300.0 };
         fleetd_infra::time::safe_duration_secs(secs)
+    }
+
+    pub(crate) fn every(root: &Path) -> Duration {
+        let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
+        Self::every_from(&s)
     }
 }
 
 impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        ctx.wake_in(Pass::every(&self.root));
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let inputs = crate::capacity::Inputs::load(&self.root, now);
+        ctx.wake_in(inputs.settings.as_ref().map_or_else(|_| Self::every_from(&Settings::empty()), Self::every_from));
         let sources = crate::board::Sources { rows: self.rows.clone(), ..Default::default() };
         let caller = Caller { principal: "fleetd".into(), seat: None, name: Some(WHO.into()), capabilities: vec!["settings.set".into()] };
         let verb = Verb { state_root: &self.root, caller, stdin: None, now, sources: &sources, deadline: None };
-        let got = probe_with_history(&verb, false, &self.doors, &mut self.history);
+        let got = probe_with_inputs(&verb, false, &self.doors, &mut self.history, &inputs);
         let mut errors: Vec<String> = got["errors"].as_array().into_iter().flatten().map(capverbs::plain).collect();
         let moved = got["applied"].as_array().is_some_and(|a| !a.is_empty());
         if moved {
             ctx.emit("capacity.probe", "capacity-probe", json!({"applied": got["applied"], "errors": errors}));
         }
         // The same clock tells each time-bounded word's owners before and when it ends (capexpiry.rs).
-        let told = match crate::capexpiry::pass(&self.root, now, &self.doors) {
+        // Reuse `inputs` when `probe` made no settings write; reload only when `probe` applied a change.
+        let expiry = if moved {
+            crate::capexpiry::pass(&self.root, now, &self.doors)
+        } else {
+            crate::capexpiry::pass_with_inputs(&self.root, &inputs, &self.doors)
+        };
+        let told = match expiry {
             Ok(rec) => {
                 errors.extend(rec["errors"].as_array().into_iter().flatten().map(capverbs::plain));
                 rec["told"].as_array().cloned().unwrap_or_default()
@@ -745,6 +892,52 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_proxy_window_neither_clears_nor_extends_its_step() {
+        let root = scratch("proxy-hold");
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let sources = crate::board::Sources::default();
+        let run = |at| {
+            let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
+            let got = probe(&Verb { state_root: &root, caller, stdin: None, now: at, sources: &sources, deadline: None }, false, &crate::burnreset::Doors::default());
+            assert_eq!(got["errors"], json!([]), "{got}");
+            crate::capacity::Inputs::load(&root, at).ceilings.remove("seat-a")
+        };
+        std::fs::write(root.join("settings.json"), json!({"subagent_cap.by_family": ["seat-a=5"]}).to_string()).unwrap();
+        let ledger = root.join(crate::proxy429::LEDGER);
+        let row = json!({"kind":"request", "seat":"seat-a", "at":now, "fail":{"status_code":429,"body":"rate limit exceeded"}});
+        std::fs::write(&ledger, format!("{row}\n").repeat(5)).unwrap();
+        let first = run(now).unwrap();
+        assert_eq!(first.cap, Some(4));
+        std::fs::remove_file(&ledger).unwrap();
+        let kept = run(now + 1200.0);
+        std::fs::write(&ledger, "").unwrap();
+        let quiet = run(now + 1201.0);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(kept.map(|w| w.word), Some(first.word), "a missing ledger cannot clear or renew the step");
+        assert!(quiet.is_none(), "a readable quiet window releases the step");
+    }
+
+    #[test]
+    fn a_missing_proxy_ledger_is_not_a_quiet_window() {
+        let root = scratch("proxy-missing");
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let sources = crate::board::Sources::default();
+        let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec![] };
+        let verb = Verb { state_root: &root, caller, stdin: None, now, sources: &sources, deadline: None };
+        let look = || {
+            let got = probe(&verb, true, &crate::burnreset::Doors::default());
+            got["evaluations"].as_array().unwrap().iter().find(|e| e["target"] == PROXY_SEATS).unwrap().clone()
+        };
+        let missing = look();
+        std::fs::write(root.join(crate::proxy429::LEDGER), "").unwrap();
+        let quiet = look();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(missing["verdict"], "unknown", "{missing}");
+        assert!(missing["detail"].as_str().unwrap().contains(crate::proxy429::LEDGER), "{missing}");
+        assert_eq!(quiet["verdict"], "clear", "{quiet}");
+    }
+
+    #[test]
     fn a_deleted_seat_rule_sweeps_its_ceiling_but_a_standing_one_keeps_it() {
         let root = scratch("sweep");
         let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
@@ -774,6 +967,17 @@ mod tests {
         let kept = probe(&verb_none, false, &crate::burnreset::Doors::default());
         assert_eq!(kept["errors"].as_array().unwrap().len(), 0, "{kept}");
         assert!(crate::capacity::Inputs::load(&root, now).ceilings.contains_key("seat-a"), "an unread census never frees a ceiling");
+
+        // A recent proxy answer under the same seat name says nothing about the missing native census.
+        let mut both = Settings::load(&root).unwrap().words("capacity.rules");
+        both.push("name=proxy-step:target=proxy-seats:source=proxy:metric=refusals:op=gte:value=5:cap=step".into());
+        write_rules(&both);
+        let row = json!({"kind": "request", "seat": "seat-a", "at": now, "fail": {"status_code": 200}});
+        std::fs::write(root.join(crate::proxy429::LEDGER), format!("{row}\n")).unwrap();
+        let mixed = probe(&verb_none, false, &crate::burnreset::Doors::default());
+        assert!(mixed["evaluations"].as_array().unwrap().iter().any(|e| e["rule"] == "proxy-step" && e["verdict"] == "clear"), "{mixed}");
+        assert_eq!(crate::capacity::Inputs::load(&root, now).ceilings.get("seat-a").and_then(|w| w.cap), Some(0),
+                   "a clear proxy reading must not lift a native ceiling on an unread census: {mixed}");
 
         // The rule is deleted: the next look sweeps its ceiling.
         write_rules(&[]);
@@ -929,6 +1133,29 @@ mod tests {
         let dry = probe(&verb, true, &crate::burnreset::Doors::default());
         assert!(dry["evaluations"].as_array().unwrap().iter().any(|e| e["target"] == "seat-a" && e["verdict"] == "unknown"), "{dry}");
         assert!(dry["applied"].as_array().unwrap().is_empty(), "nothing is written on an unread window: {dry}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_census_skips_rows_walk_when_no_rule_or_ceiling_follows_seats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = scratch("lazy-census");
+        let now = 1_797_300_000.0;
+        std::fs::write(root.join("settings.json"), json!({"capacity.rules": []}).to_string()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let sources = crate::board::Sources {
+            rows: Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                BTreeMap::new()
+            })),
+            ..Default::default()
+        };
+        let caller = Caller { principal: "fleetd".into(), seat: None, name: Some("probe-test".into()), capabilities: vec!["settings.set".into()] };
+        let verb = Verb { state_root: &root, caller, stdin: None, now, sources: &sources, deadline: None };
+        let got = probe(&verb, false, &crate::burnreset::Doors::default());
+        assert_eq!(got["errors"], json!([]), "{got}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "rows census must not run when no rule or ceiling needs it");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

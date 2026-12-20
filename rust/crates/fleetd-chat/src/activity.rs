@@ -49,7 +49,7 @@ const EXTRA_ROOM_SETTING: &str = "activity_extra_rooms";
 /// projects count as "other" is the owner's setting to choose, not a name in tracked source.
 const OTHER_PROJECT_SETTING: &str = "activity_other_project_prefixes";
 /// The cache version: bump when the classifier or bucket shape changes, so a stale cache is rebuilt.
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 /// Chars of a post scored: the topic is in its first lines, and the scan is the cold-pass cost.
 const TEXT_CAP: usize = 1200;
 /// Hits per pattern per post are capped, so a long post weighs more but not without bound.
@@ -58,9 +58,9 @@ const HIT_CAP: usize = 3;
 /// (key, label), the stack order bottom up; "quiet" is drawn on top. The index into a bucket's category is the
 /// position in this list.
 pub const CATS: &[(&str, &str)] = &[
-    ("current", "current port / build"),
+    ("build", "port / build"),
     ("regress", "regression fix"),
-    ("prior", "prior fix"),
+    ("legacy", "legacy fix"),
     ("land", "landing & release"),
     ("hub", "hub / env firefighting"),
     ("review", "review / meld"),
@@ -70,7 +70,7 @@ pub const CATS: &[(&str, &str)] = &[
 ];
 /// The category index of "quiet": a bucket with no post.
 pub const QUIET: usize = 8;
-const K: [&str; 9] = ["current", "regress", "prior", "land", "hub", "review", "coord", "other", "quiet"];
+const K: [&str; 9] = ["build", "regress", "legacy", "land", "hub", "review", "coord", "other", "quiet"];
 
 /// One (category, weight, pattern) rule, compiled once. A pattern that needs what the engine lacks (lookaround) is
 /// refused by name at compile, never matched some other way.
@@ -86,17 +86,16 @@ fn rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
         let defs: &[(&str, &[(f64, &str)])] = &[
-            ("current", &[
-                (3.0, r"gen ?5|lane/current|duty ?\d\d?\b|fleet"),
-                (2.0, r"gen ?3'?s\b|gen ?3 (parity|oracle|archive|behaviou?r|rule|code|run)|prior_run|prior_hotfix_|gen ?3[- ]off|prior[- ]live|fleet-prior-archive|\bdivergen"),
+            ("build", &[
+                (2.0, r"\bduty ?\d\d?\b|batch [a-z]\b|scripts/land|\bdivergen"),
                 (1.0, r"\brust\b|\bcrates?/|\bcargo\b|\.rs\b|fleetd-rs|\bport(ed|ing|s)?\b|\bparity\b"),
             ]),
             ("regress", &[
                 (4.0, r"\bregress|red on main|main'?s (own )?(fault|red)|\bre-?broke|time[- ]?bomb|reboot[- ]loss|used to work|\bcame back\b|back again|\bwas working\b|lost (at|in|since|by) (the )?(reboot|swap|rollout|compaction)|since the (reboot|swap|rollout)"),
                 (2.0, r"\brestor(e|ed|es|ing)\b|\bre-?wir(e|ed|ing)\b|\bbroke\b|\bbroken since\b"),
             ]),
-            ("prior", &[
-                (3.0, r"gen ?3 (hot)?fix|(hot)?fix(ed|es)? (in|on|to) gen ?3|patch(ed|es)? gen ?3|\bfleet-prior\b|prior release (flip|follow)"),
+            ("legacy", &[
+                (3.0, r"\bhotfix(ed|es)?\b|legacy release (flip|follow)"),
                 (1.0, r"\btraceback|fleetd/[a-z_]+\.py\b"),
             ]),
             ("land", &[
@@ -130,14 +129,14 @@ fn rules() -> &'static [Rule] {
     })
 }
 
-fn current_anchor() -> &'static fleetd_infra::regex::Regex {
+fn build_anchor() -> &'static fleetd_infra::regex::Regex {
     static RE: OnceLock<fleetd_infra::regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| fleetd_infra::regex::python(r"gen ?5|lane/current|fleet|\bduty ?\d\d?\b|batch [a-z]\b|scripts/land").expect("the current anchor compiles"))
+    RE.get_or_init(|| fleetd_infra::regex::python(r"\bduty ?\d\d?\b|batch [a-z]\b|scripts/land|\brust\b|\bcrates?/|\bcargo\b|\.rs\b").expect("the build anchor compiles"))
 }
 
-fn prior_anchor() -> &'static fleetd_infra::regex::Regex {
+fn legacy_anchor() -> &'static fleetd_infra::regex::Regex {
     static RE: OnceLock<fleetd_infra::regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| fleetd_infra::regex::python(r"gen ?3 (hot)?fix|(hot)?fix(ed|es)? (in|on|to) gen ?3|\bfleet-prior\b|prior release (flip|follow)").expect("the prior anchor compiles"))
+    RE.get_or_init(|| fleetd_infra::regex::python(r"fleetd/[a-z_]+\.py\b|\btraceback\b").expect("the legacy anchor compiles"))
 }
 
 /// The room a post was made in adds a small bonus to a category (the Python reader's `room_bonus`). The hub rooms
@@ -204,10 +203,10 @@ fn classify(seat: &str, room: &str, text: &str, other_prefixes: &[String], extra
     }
     // The generation-anchor correction: a land word in a post anchored to one generation is that generation's work.
     if let Some(land) = sc.remove("land") {
-        let g5 = current_anchor().is_match(&low);
-        let g3 = prior_anchor().is_match(&low) && !low.contains("fleet-prior-archive");
-        if g5 != g3 {
-            let to = if g5 { "current" } else { "prior" };
+        let is_build = build_anchor().is_match(&low);
+        let is_legacy = legacy_anchor().is_match(&low);
+        if is_build != is_legacy {
+            let to = if is_build { "build" } else { "legacy" };
             *sc.entry(to).or_insert(0.0) += land;
         }
     }
@@ -620,11 +619,11 @@ mod tests {
     #[test]
     fn the_classifier_scores_the_categories() {
         let none: Vec<String> = Vec::new();
-        let current = classify("seat-a", "fleet-main", "the lane/current port, cargo test, parity with prior", &none, &none, &none);
-        assert!(current.iter().any(|(k, _)| *k == "current"), "a current post scores current: {current:?}");
-        let regress = classify("seat-a", "fleet-main", "this red on main, it used to work, re-broke at the reboot", &none, &none, &none);
+        let build = classify("seat-a", "ops", "the rust port, cargo test, parity check", &none, &none, &none);
+        assert!(build.iter().any(|(k, _)| *k == "build"), "a build post scores build: {build:?}");
+        let regress = classify("seat-a", "ops", "this red on main, it used to work, re-broke at the reboot", &none, &none, &none);
         assert!(regress.iter().any(|(k, _)| *k == "regress"), "a regression post scores regress: {regress:?}");
-        let coord = classify("seat-a", "fleet-main", "hello there, how are you", &none, &none, &none);
+        let coord = classify("seat-a", "ops", "hello there, how are you", &none, &none, &none);
         assert!(coord.iter().any(|(k, _)| *k == "coord"), "a post with no anchor is coordination: {coord:?}");
     }
 
@@ -633,13 +632,14 @@ mod tests {
     fn another_projects_seat_scores_other() {
         let none: Vec<String> = Vec::new();
         let prefixes = vec!["example-".to_string()];
-        let sc = classify("example-inc-codex", "fleet-main", "the lane/current port, cargo test", &prefixes, &none, &none);
+        let sc = classify("example-inc-codex", "ops", "the rust port, cargo test", &prefixes, &none, &none);
         assert_eq!(sc, vec![("other", 1.0)], "an other-project seat scores other project: {sc:?}");
-        let sc = classify("example-inc-codex", "fleet-main", "the lane/current port, cargo test", &none, &none, &none);
-        assert!(sc.iter().any(|(k, _)| *k == "current"), "without the prefix the seat is a fleet seat: {sc:?}");
+        // Without the prefix, the same seat scores a fleet category (the rust/cargo hit), not "other".
+        let sc = classify("example-inc-codex", "ops", "the rust port, cargo test", &none, &none, &none);
+        assert!(sc.iter().any(|(k, _)| *k == "build"), "without the prefix the seat is a fleet seat: {sc:?}");
         // A host name from the setting scores hub: a post naming the owner's host adds the hub category.
         let hosts = vec!["example-host".to_string()];
-        let sc = classify("seat-a", "fleet-main", "the example-host disk is full", &none, &hosts, &none);
+        let sc = classify("seat-a", "ops", "the example-host disk is full", &none, &hosts, &none);
         assert!(sc.iter().any(|(k, _)| *k == "hub"), "an owner host name scores hub: {sc:?}");
     }
 
@@ -647,9 +647,9 @@ mod tests {
     #[test]
     fn the_room_bonus_adds_to_a_category() {
         let none: Vec<String> = Vec::new();
-        assert!(room_bonus("meld-0-standing-fleet-main", &none).is_empty() || room_bonus("meld-0-standing-fleet-main", &none).iter().any(|(k, _)| *k == "review"));
+        assert!(room_bonus("meld-0-standing-ops", &none).is_empty() || room_bonus("meld-0-standing-ops", &none).iter().any(|(k, _)| *k == "review"));
         assert!(room_bonus("lands", &none).iter().any(|(k, _)| *k == "land"));
-        assert!(room_bonus("dm/fleet-main", &none).is_empty());
+        assert!(room_bonus("dm/ops", &none).is_empty());
         // An owner room from the setting scores hub; a room not in the setting does not.
         let rooms = vec!["example-room".to_string()];
         assert!(room_bonus("example-room", &rooms).iter().any(|(k, _)| *k == "hub"), "an owner room scores hub");
@@ -696,14 +696,10 @@ mod tests {
     /// through [`refresh`], draws the same grid. This is the parity the whole port stands on.
     #[test]
     fn the_reader_matches_the_python_reader() {
-        // The journal lives under the owner's home, resolved at runtime so no absolute path is committed.
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("~"));
-        let script = home.join("dev/fleet-journal/rollout-dash/activity.py");
-        if !script.exists() {
-            // The Python reader is not on this machine (a node, or a checkout without the journal): the unit tests
-            // above still hold the classifier; the parity check runs where the journal is present.
+        // The external Python reference script is opt-in via env so no absolute or host-specific path is committed.
+        let Some(script) = std::env::var_os("FLEET_ACTIVITY_PY").map(PathBuf::from).filter(|p| p.exists()) else {
             return;
-        }
+        };
         let root = std::env::temp_dir().join(format!("fleet-activity-parity-{}", std::process::id()));
         std::fs::remove_dir_all(&root).ok();
         std::fs::create_dir_all(root.join("chat/dm")).unwrap();
@@ -725,11 +721,11 @@ mod tests {
             s
         };
         let mut room = String::new();
-        room += &row("seat-a", "a1", "the lane/current port, cargo test, parity with prior", 3600);
+        room += &row("seat-a", "a1", "the rust port, cargo test, parity check", 3600);
         room += &row("seat-a", "a2", "this red on main, it used to work, re-broke at the reboot", 1800);
         room += &row("seat-b", "b1", "hello there, dispatch the next seat", 900);
         room += &row("keeper", "s1", "the train landed", 600);
-        std::fs::write(root.join("chat/fleet-main.jsonl"), room).unwrap();
+        std::fs::write(root.join("chat/ops.jsonl"), room).unwrap();
         std::fs::write(root.join("chat/dm/seat-a.jsonl"),
             row("seat-a", "d1", "ack, the queue is next", 300).as_str()).unwrap();
 

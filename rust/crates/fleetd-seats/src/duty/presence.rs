@@ -136,6 +136,23 @@ fn minted_line(seat: &str, minted: &crate::agentmint::Minted) -> String {
     }
 }
 
+/// Keep the agent a seat's key belongs to in its record (crate::agentmint::AGENT_ID_FIELD), so a rename, which moves the
+/// record whole, keeps it. A newly written key's agent replaces whatever was stored; a held key's is written only when
+/// none is.
+fn keep_agent_id(register: &Register, seat: &str, minted: &crate::agentmint::Minted) -> Result<(), String> {
+    use crate::agentmint::{Minted, AGENT_ID_FIELD};
+    let (agent, wrote) = match minted { Minted::Wrote { agent, .. } => (agent, true), Minted::Held { agent, .. } => (agent, false) };
+    let mut map = match register.get_map(seat) {
+        Ok(Some(map)) => map,
+        Ok(None) => return Err(format!("{seat} has no record to keep {agent} in")),
+        Err(e) => return Err(format!("{seat}'s record does not read ({e}), so {agent} is not kept in it")),
+    };
+    let stored = map.get(AGENT_ID_FIELD).and_then(Value::as_str);
+    if stored == Some(agent.as_str()) || (!wrote && stored.is_some()) { return Ok(()); }
+    map.insert(AGENT_ID_FIELD.into(), Value::from(agent.as_str()));
+    record::put_map(register, seat, &mut map).map_err(|e| format!("{seat}'s record did not take {agent} ({e})"))
+}
+
 /// `agentmint.mint_on_add`: the seat just recorded becomes its own agent on the agent service (crate::agentmint). A mint that does not
 /// happen leaves the seat added and says why.
 pub(super) fn agentmint_on_add(duty: &SeatsDuty, register: &Register, seat: &str, record: &Map<String, Value>, answer: &mut CliAnswer) {
@@ -147,49 +164,114 @@ pub(super) fn agentmint_on_add(duty: &SeatsDuty, register: &Register, seat: &str
     let minted = register.names().map_err(|e| format!("the register does not read ({e})"))
         .and_then(|others| crate::agentmint::mint(&duty.global_dir, seat, record, &others, &knobs, &mut crate::agentmint::OwnerSlot::default()));
     match minted {
-        Ok(minted) => answer.lines.push(minted_line(seat, &minted)),
+        Ok(minted) => {
+            answer.lines.push(minted_line(seat, &minted));
+            if let Err(why) = keep_agent_id(register, seat, &minted) { answer.notes.push(format!("agentmint: {why}")); }
+            // A face the seat already wears (a re-add under a name whose claim stands) goes to its agent now, as agent-mint sends it.
+            agentmint_face(duty, seat, face_worn(&worn_faces(duty).0, seat, record), answer);
+        }
         Err(why) => answer.notes.push(format!("agentmint: {seat} is not an agent on the agent service: {why}; the seat is added, and `fleet seat agent-mint {seat}` tries again")),
     }
 }
 
-/// A face the seat now wears, mirrored to its agent on the agent service with its own key (crate::agentmint::mirror_face). Silent
-/// for a seat that holds no key: it has no agent to wear it.
+/// What [`agentmint_on_add`] and a later face claim would do for the seat `record` is about to record, from the gates they read
+/// (crate::agentmint::plan, `agentmint.mint_on_add`, `agentmint.face_mirror`): its agent key line, then its face line. Nothing is
+/// asked of the agent service and no key file is opened.
+pub(super) fn agentmint_plan_on_add(duty: &SeatsDuty, register: &Register, seat: &str, record: &Map<String, Value>) -> [String; 2] {
+    use crate::agentmint::Plan;
+    let knobs = agentmint_knobs(duty);
+    let (agent, key_comes) = match &knobs {
+        Err(why) => (format!("agent key: not minted at add: {why}"), false),
+        Ok(knobs) if !knobs.mint_on_add => match crate::agentmint::held(&duty.global_dir, seat, record, knobs) {
+            Ok(Some(_)) => ("agent key: off (agentmint.mint_on_add false); the seat already holds one".to_owned(), true),
+            _ => ("agent key: off (agentmint.mint_on_add false)".to_owned(), false),
+        },
+        Ok(knobs) => match register.names().map_err(|e| format!("the register does not read ({e})"))
+            .and_then(|others| crate::agentmint::plan(&duty.global_dir, seat, record, &others, knobs)) {
+            Ok(Plan::Held(crate::agentmint::Minted::Held { agent, path } | crate::agentmint::Minted::Wrote { agent, path })) =>
+                (format!("agent key: already held at {}, kept as {agent}; nothing minted", path.display()), true),
+            Ok(Plan::Mint { agent, .. }) =>
+                (format!("agent key: minted at add as {agent} (agentmint.mint_on_add on); whether it is granted is decided by the agent service at mint"), true),
+            Err(why) => (format!("agent key: not minted at add: {why}"), false),
+        },
+    };
+    let worn = worn_faces(duty).0;
+    let (face, when) = match face_worn(&worn, seat, record) {
+        Some(face) => (format!("{face} already worn"), "at add"),
+        None => ("none until `fleet seat face <glyph>`".to_owned(), "then"),
+    };
+    let sent = match &knobs {
+        Err(why) => format!("whether it is sent to the agent service is not known ({why})"),
+        Ok(knobs) if !knobs.face_mirror => "not sent to the agent service (agentmint.face_mirror off)".to_owned(),
+        Ok(_) if key_comes => format!("sent to the agent service {when} (agentmint.face_mirror on)"),
+        Ok(_) => "sent to the agent service only once the seat holds an agent key, which this add does not mint (agentmint.face_mirror on)".to_owned(),
+    };
+    [agent, format!("face: {face}; {sent}")]
+}
+
+/// A face the seat now wears, mirrored to its agent on the agent service with its own key (crate::agentmint::mirror_face), the
+/// agent its record stores first. Silent for a seat that holds no key (it has no agent to wear it) and while
+/// `agentmint.face_mirror` is off; every other face that is not sent is named.
 fn agentmint_face(duty: &SeatsDuty, seat: &str, face: Option<&str>, answer: &mut CliAnswer) {
     let Some(face) = face.filter(|f| !f.is_empty()) else { return };
+    let not_sent = |why: String| format!("agentmint: {seat}'s face is not mirrored: {why}");
     // The canonical face (identity::validate, the vendored kaomoji-id rule) at the claim's own limit.
-    let Ok(rules) = face_rules(&duty.global_dir, &duty.state_root) else { return };
-    let Ok(face) = identity::validate(face, rules.max_chars) else { return };
+    let rules = match face_rules(&duty.global_dir, &duty.state_root) { Ok(rules) => rules, Err(why) => return answer.notes.push(not_sent(why)) };
+    let face = match identity::validate(face, rules.max_chars) { Ok(face) => face, Err(err) => return answer.notes.push(not_sent(format!("{face} is no face ({err})"))) };
+    let record = match duty.register().get_map(seat) {
+        Ok(record) => record.unwrap_or_default(),
+        Err(e) => return answer.notes.push(not_sent(format!("its record does not read ({e})"))),
+    };
     match agentmint_knobs(duty) {
-        Ok(knobs) => match crate::agentmint::mirror_face(&duty.global_dir, seat, &face, &knobs) {
+        Ok(knobs) => match crate::agentmint::mirror_face(&duty.global_dir, seat, &record, &face, &knobs) {
             None => {}
             Some(Ok(line)) => answer.lines.push(line),
             Some(Err(why)) => answer.notes.push(why),
         },
-        Err(why) => answer.notes.push(format!("agentmint: {seat}'s face is not mirrored: {why}")),
+        Err(why) => answer.notes.push(not_sent(why)),
     }
 }
 
-const AGENT_MINT_USAGE: &str = "usage: fleet seat agent-mint <seat> [<seat> ...] [--dry-run]\n\
+/// The face each seat wears, by the name it has now (lowercased): its claim ([`SeatsDuty::faces_now`]), else its record's
+/// mirror of that claim. The second value names a claims file that did not read.
+fn worn_faces(duty: &SeatsDuty) -> (std::collections::BTreeMap<String, String>, Option<String>) {
+    match duty.faces_now().0 {
+        FacesRead::Read(rows) => (rows.into_values().filter_map(|row| Some((row.name?.to_lowercase(), row.face.filter(|f| !f.is_empty())?))).collect(), None),
+        FacesRead::Unreadable(why) => (Default::default(), Some(format!("the faces file did not read ({why}); each face is read from its seat's record"))),
+        _ => Default::default(),
+    }
+}
+
+fn face_worn<'a>(faces: &'a std::collections::BTreeMap<String, String>, seat: &str, record: &'a Map<String, Value>) -> Option<&'a str> {
+    faces.get(&seat.to_lowercase()).map(String::as_str).or_else(|| record.get("face").and_then(Value::as_str).filter(|f| !f.is_empty()))
+}
+
+const AGENT_MINT_USAGE: &str = "usage: fleet seat agent-mint <seat> [<seat> ...] [--dry-run] | --faces [<seat> ...] [--dry-run]\n\
 Make each recorded seat its own agent on the agent service with its own key, through the owner key agentmint.owner_key_file names (agentmint.*); \
-a seat that already holds a key is kept, and a face it wears is mirrored to its new agent. --dry-run calls nothing.";
+a seat that already holds a key is kept, the agent its key belongs to is kept in its record, and the face it wears is mirrored to that agent. \
+--faces mints nothing: for every seat (or each one named) it mirrors the face of a seat that holds a key and says what it did for each. \
+--dry-run calls nothing.";
 
 /// `fleet seat agent-mint <seat>... [--dry-run]` (crate::agentmint): what `agentmint.mint_on_add` does at add, for seats already
-/// recorded (the backfill). Each seat is the caller's own or needs seats.manage; one owner key serves the batch.
+/// recorded (the backfill), plus the face a seat that already holds a key wears. `--faces [<seat>...]` is the face backfill
+/// alone, over every recorded seat when none is named. Each seat is the caller's own or needs seats.manage; one owner key
+/// serves the batch.
 pub(super) fn seat_agent_mint(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
-    let (seats, flags) = match parse(rest, &["--dry-run"]) {
-        Scan::Words(words, flags) if !words.is_empty() => (words, flags),
+    let (seats, flags) = match parse(rest, &["--dry-run", "--faces"]) {
+        Scan::Words(words, flags) if !words.is_empty() || flags.contains("--faces") => (words, flags),
         Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat agent-mint: {flag} is not a flag it takes")),
         _ => return CliAnswer::refuse(2, AGENT_MINT_USAGE.into()),
     };
-    for seat in &seats {
-        if !record::valid_name(seat) { return CliAnswer::refuse(2, format!("fleet seat agent-mint: {seat:?} is not a seat name")); }
-        if let Some(denied) = may_act(duty, call, "agent-mint", seat) { return denied; }
-    }
     let register = duty.register();
     let mut others = match register.names() {
         Ok(names) => names,
         Err(e) => return CliAnswer::refuse(1, format!("fleet seat agent-mint: the register does not read ({e})")),
     };
+    let seats = if seats.is_empty() { others.iter().cloned().collect() } else { seats };
+    for seat in &seats {
+        if !record::valid_name(seat) { return CliAnswer::refuse(2, format!("fleet seat agent-mint: {seat:?} is not a seat name")); }
+        if let Some(denied) = may_act(duty, call, "agent-mint", seat) { return denied; }
+    }
     let mut records = Vec::new();
     for seat in &seats {
         match register.get_map(seat) {
@@ -198,20 +280,24 @@ pub(super) fn seat_agent_mint(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]
             Err(e) => return CliAnswer::refuse(1, format!("fleet seat agent-mint: {seat}'s record does not read ({e})")),
         }
     }
+    let knobs = match agentmint_knobs(duty) {
+        Ok(knobs) => knobs,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet seat agent-mint: {why}")),
+    };
+    let dry_run = flags.contains("--dry-run");
+    if flags.contains("--faces") { return agent_faces(duty, &register, &records, &knobs, dry_run); }
     // One agent per seat: two seats of this batch, or one and a recorded seat, that fold to one agent id would share it.
     others.extend(seats.iter().cloned());
     for seat in &seats {
         if let Some(why) = crate::agentmint::fold_refusal(seat, &others) { return CliAnswer::refuse(1, format!("fleet seat agent-mint: {why}")); }
     }
-    let knobs = match agentmint_knobs(duty) {
-        Ok(knobs) => knobs,
-        Err(why) => return CliAnswer::refuse(1, format!("fleet seat agent-mint: {why}")),
-    };
+    let (faces, unread) = worn_faces(duty);
     let mut answer = CliAnswer::out(0, Vec::new());
+    answer.notes.extend(unread.map(|why| format!("agentmint: {why}")));
     let mut owner = crate::agentmint::OwnerSlot::default();
     for (seat, record) in &records {
-        if flags.contains("--dry-run") {
-            let planned = crate::agentmint::held(&duty.global_dir, seat, &knobs).and_then(|held| match held {
+        if dry_run {
+            let planned = crate::agentmint::held(&duty.global_dir, seat, record, &knobs).and_then(|held| match held {
                 Some(held) => Ok(minted_line(seat, &held)),
                 None => Ok(format!("plan: {seat} -> agent:{} external, owner {}, key {}, cli_preference {}", crate::agentmint::seat_slug(seat).unwrap_or_default(),
                     if knobs.owner.is_empty() { "(agentmint.owner unset)" } else { knobs.owner.as_str() },
@@ -227,12 +313,43 @@ pub(super) fn seat_agent_mint(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]
         }
         match crate::agentmint::mint(&duty.global_dir, seat, record, &others, &knobs, &mut owner) {
             Ok(minted) => {
-                let wrote = matches!(minted, crate::agentmint::Minted::Wrote { .. });
                 answer.lines.push(minted_line(seat, &minted));
-                if wrote { agentmint_face(duty, seat, record.get("face").and_then(Value::as_str), &mut answer); }
+                if let Err(why) = keep_agent_id(&register, seat, &minted) { answer.rc = 1; answer.notes.push(format!("agentmint: {why}")); }
+                agentmint_face(duty, seat, face_worn(&faces, seat, record), &mut answer);
             }
             Err(why) => { answer.rc = 1; answer.notes.push(format!("agentmint: {seat} is not an agent on the agent service: {why}")); }
         }
+    }
+    answer
+}
+
+/// `fleet seat agent-mint --faces`: the face of each seat that holds a key, mirrored to its agent (the agent its record
+/// stores, kept there now if it was not); nothing is minted. One line a seat says what was done, and a face that was not
+/// sent makes the exit 1.
+fn agent_faces(duty: &SeatsDuty, register: &Register, records: &[(&str, Map<String, Value>)], knobs: &crate::agentmint::Knobs, dry_run: bool) -> CliAnswer {
+    if !knobs.face_mirror && !dry_run {
+        return CliAnswer::refuse(1, "fleet seat agent-mint --faces: agentmint.face_mirror is off, so no face is sent; nothing asked".into());
+    }
+    let (faces, unread) = worn_faces(duty);
+    let mut answer = CliAnswer::out(0, Vec::new());
+    answer.notes.extend(unread.map(|why| format!("agentmint: {why}")));
+    if records.is_empty() { answer.lines.push("agentmint: no seat is recorded; nothing asked".into()); }
+    for (seat, record) in records {
+        let held = match crate::agentmint::held(&duty.global_dir, seat, record, knobs) {
+            Ok(Some(held)) => held,
+            Ok(None) => { answer.lines.push(format!("agentmint: {seat} holds no key; nothing asked")); continue; }
+            Err(why) => { answer.rc = 1; answer.notes.push(format!("agentmint: {seat}: {why}")); continue; }
+        };
+        let Some(face) = face_worn(&faces, seat, record) else {
+            answer.lines.push(format!("agentmint: {seat} wears no face; nothing asked"));
+            continue;
+        };
+        let crate::agentmint::Minted::Held { agent, .. } = &held else { continue };
+        if dry_run { answer.lines.push(format!("plan: {seat} -> {agent} wears {face}")); continue; }
+        if let Err(why) = keep_agent_id(register, seat, &held) { answer.rc = 1; answer.notes.push(format!("agentmint: {why}")); continue; }
+        let said = (answer.lines.len(), answer.notes.len());
+        agentmint_face(duty, seat, Some(face), &mut answer);
+        if answer.notes.len() > said.1 || answer.lines.len() == said.0 { answer.rc = 1; }
     }
     answer
 }

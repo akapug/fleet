@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn the_projection_moves_a_replaced_root_and_drops_a_private_one_as_prior_does() {
+    fn the_projection_moves_a_replaced_root_and_drops_a_private_one() {
         let decl = json!({"schema": 1, "docs": ["old/README.md"], "roots": [{"path": "gui.py", "why": "private-only"}], "baseline": {}});
         let kept: BTreeSet<String> = ["reach.json", "README.md"].iter().map(|s| (*s).to_owned()).collect();
         let m = manifest(json!([{"path": "README.md", "from": "old/README.md", "why": "w"}]));

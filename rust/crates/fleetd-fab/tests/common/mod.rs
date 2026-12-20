@@ -18,14 +18,13 @@ pub const FOLLOW_ROUNDS: u32 = 6;
 /// many times its quiet wall, so a test never needs the step within a time of its own.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
-/// Put a runnable copy of the executable `src` at `dst` for a test to exec, with no write descriptor on it left anywhere
-/// (fleetd-front tests/common's helper, task test-exec-race). A copy written in this process (fs::copy) leaves its
-/// descriptor in every child a sibling test thread forks before that child reaches exec, and exec of `dst` meanwhile
-/// can fail with ETXTBSY (text file busy). The destination may be on a different filesystem,
-/// so a hard link cannot stand in. `cp` writes it in its own process, reaped before this returns.
+/// Put a runnable copy of the executable `src` at `dst` for a test to exec, with no write descriptor on it left anywhere (fleetd-front tests/common's helper, task test-exec-race).
 pub fn install_executable(src: &std::path::Path, dst: &std::path::Path) {
+    if fs::hard_link(src, dst).is_ok() {
+        return;
+    }
     let out = std::process::Command::new("cp")
-        .arg("--")
+        .args(["--reflink=auto", "--"])
         .arg(src)
         .arg(dst)
         .stdin(std::process::Stdio::null())

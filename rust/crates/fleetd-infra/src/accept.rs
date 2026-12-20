@@ -473,18 +473,29 @@ impl Acceptor {
         self.draining.store(true, Ordering::SeqCst);
     }
 
+    /// Start the drain clock now. Multiple listeners stopping together share the service's
+    /// deadline, without extending an earlier deadline or a shorter per-listener budget.
+    pub fn mark_draining_until(&self, deadline: Instant) {
+        let local = Instant::now().checked_add(drain_budget(self.limits.stop_budget, self.limits.stop_drain_fraction));
+        let until = local.map_or(deadline, |u| u.min(deadline));
+        let mut guard = self.drain_deadline.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(guard.map_or(until, |u| u.min(until)));
+        self.mark_draining();
+    }
+
     /// Enter draining mode while keeping the accept loop alive so [`Acceptor::serve_draining`]
     /// answers new dials with `DRAINING` + remaining wait until in-flight active and parked calls
     /// finish or `stop_budget * stop_drain_fraction` elapses; then stop accepting (the accept loop sees it
     /// within one tick) and unlink the socket if this acceptor created it.
     pub fn drain_and_stop(&self) {
         let drain = drain_budget(self.limits.stop_budget, self.limits.stop_drain_fraction);
-        let until = Instant::now().checked_add(drain);
-        let effective_until = match (until, self.drain_deadline.lock()) {
+        let now = Instant::now();
+        let effective_until = match (now.checked_add(drain), self.drain_deadline.lock()) {
             (Some(u), Ok(mut guard)) => Some(*guard.get_or_insert(u)),
             (None, Ok(guard)) => *guard,
             (u, Err(_)) => u,
         };
+        let drain = effective_until.map_or(drain, |u| u.saturating_duration_since(now));
         self.draining.store(true, Ordering::SeqCst);
         while (self.active.load(Ordering::SeqCst) > 0 || self.waiting.load(Ordering::SeqCst) > 0)
             && effective_until.is_none_or(|u| Instant::now() < u)
@@ -627,6 +638,21 @@ pub fn exec_holding(cmd: &mut Command, held: &OwnedFd) -> io::Error {
         });
     }
     cmd.exec()
+}
+
+/// Shut down a listening `TcpListener` (`shutdown(SHUT_RDWR)`) so the kernel transitions the
+/// underlying socket out of `TCP_LISTEN` immediately, even if a concurrently forked child still
+/// holds an inherited `SOCK_CLOEXEC` duplicate of the descriptor until `execve(2)`.
+#[allow(unsafe_code)]
+pub fn shutdown_tcp_listener(listener: &std::net::TcpListener) -> io::Result<()> {
+    // SAFETY: `listener` owns a live socket descriptor for the duration of this call;
+    // `shutdown(2)` takes only the descriptor and mode and dereferences no pointers.
+    let rc = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[cfg(test)]
@@ -1046,5 +1072,21 @@ mod hardening_tests {
 
         acc.stop();
         server.join().unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_tcp_listener_stops_listening_even_with_inherited_fd() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _inherited = listener.try_clone().unwrap();
+        shutdown_tcp_listener(&listener).unwrap();
+        drop(listener);
+        let err = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .expect_err("connect must be refused even while an inherited dup fd is still open");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        let rebound =
+            std::net::TcpListener::bind(addr).expect("stopped listener port must be immediately rebindable");
+        drop(rebound);
     }
 }

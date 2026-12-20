@@ -9,7 +9,12 @@
 //!
 //! A face claimed with `fleet seat face` is mirrored with the seat's OWN key through `profiles.patch_agent`
 //! {agent_id, kaomoji} (the agent service's workers/mcp-server/src/tools/grouped/identity.ts:74): claim-once there,
-//! as on fleet.
+//! as on fleet. `fleet seat agent-mint` mirrors the face a seat already holding a key wears, and `--faces` does that
+//! for every seat, so a face claimed before the mirror was on reaches its agent too.
+//!
+//! The agent a key belongs to is stored in the seat record ([`AGENT_ID_FIELD`]) when the key is minted or first found
+//! held, and every read takes it before the id the seat's name derives: a rename moves the record whole and links the
+//! key file under the new name (crate::rename), so a renamed seat stays the agent its key was minted for.
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -63,11 +68,29 @@ impl Knobs {
 
     /// The seat's key file: `<global>/seats/<seat>/<agentmint.key_file>`, the leaf a launch reads (crate::projection).
     pub fn key_path(&self, global: &Path, seat: &str) -> Result<PathBuf, String> {
-        let leaf = self.key_file.as_str();
-        if leaf.is_empty() || leaf.contains('/') || leaf == "." || leaf == ".." {
-            return Err("agentmint.key_file is not a filename".to_owned());
-        }
-        Ok(global.join("seats").join(seat).join(leaf))
+        key_path_at(global, seat, &self.key_file)
+    }
+}
+
+/// `<global>/seats/<seat>/<leaf>`, `leaf` being `agentmint.key_file`: the one place the seat key's path is made.
+pub fn key_path_at(global: &Path, seat: &str, leaf: &str) -> Result<PathBuf, String> {
+    if leaf.is_empty() || leaf.contains('/') || leaf == "." || leaf == ".." {
+        return Err("agentmint.key_file is not a filename".to_owned());
+    }
+    Ok(global.join("seats").join(seat).join(leaf))
+}
+
+/// The seat record's field naming the agent its key belongs to (`agent:<slug>`): written when a mint writes the key, or
+/// when a held key is first seen, and carried whole by a rename.
+pub const AGENT_ID_FIELD: &str = "agent_id";
+
+/// The agent `seat` is on the agent service: the id its record stores, else the one its name derives (a seat keyed before
+/// the id was stored). A stored id that is not an agent id is refused, never replaced by a guess.
+pub fn agent_of(seat: &str, record: &Map<String, Value>) -> Result<String, String> {
+    match record.get(AGENT_ID_FIELD) {
+        None | Some(Value::Null) => seat_slug(seat).map(|slug| format!("agent:{slug}")),
+        Some(Value::String(id)) if id.strip_prefix("agent:").is_some_and(|slug| seat_slug(slug).ok().as_deref() == Some(slug)) => Ok(id.clone()),
+        Some(other) => Err(format!("{seat}'s record names {AGENT_ID_FIELD} {other}, which is no agent id")),
     }
 }
 
@@ -231,10 +254,7 @@ pub struct OwnerKey { token: String }
 
 impl OwnerKey {
     pub fn open(knobs: &Knobs) -> Result<OwnerKey, String> {
-        if knobs.owner.is_empty() { return Err("agentmint.owner is unset (the agent service's user id that owns the seats' agents, github:<login>)".to_owned()); }
-        if knobs.owner_key_file.is_empty() { return Err("agentmint.owner_key_file is unset (the key file of an agent agentmint.owner owns)".to_owned()); }
-        let path = Path::new(&knobs.owner_key_file);
-        if !path.is_absolute() { return Err("agentmint.owner_key_file is not an absolute path".to_owned()); }
+        let path = owner_key_path(knobs)?;
         let token = read_token(path, knobs).map_err(|why| format!("agentmint.owner_key_file: {why}"))?
             .ok_or_else(|| format!("agentmint.owner_key_file {} does not exist", path.display()))?;
         let me = rpc(knobs, &token, "me", json!({}))?;
@@ -245,6 +265,16 @@ impl OwnerKey {
         }
         Ok(OwnerKey { token })
     }
+}
+
+/// The owner key file the settings name, before it is opened: refused when agentmint.owner or the file is unset, or the file
+/// is not absolute.
+fn owner_key_path(knobs: &Knobs) -> Result<&Path, String> {
+    if knobs.owner.is_empty() { return Err("agentmint.owner is unset (the agent service's user id that owns the seats' agents, github:<login>)".to_owned()); }
+    if knobs.owner_key_file.is_empty() { return Err("agentmint.owner_key_file is unset (the key file of an agent agentmint.owner owns)".to_owned()); }
+    let path = Path::new(&knobs.owner_key_file);
+    if !path.is_absolute() { return Err("agentmint.owner_key_file is not an absolute path".to_owned()); }
+    Ok(path)
 }
 
 /// What one seat's mint came to.
@@ -263,25 +293,43 @@ pub fn fold_refusal(seat: &str, others: &BTreeSet<String>) -> Option<String> {
         .map(|other| format!("seats {other} and {seat} would share agent:{slug}"))
 }
 
-/// The seat's key file when it already holds one.
-pub fn held(global: &Path, seat: &str, knobs: &Knobs) -> Result<Option<Minted>, String> {
+/// The seat's key file when it already holds one, with the agent its record names (crate::agentmint::agent_of).
+pub fn held(global: &Path, seat: &str, record: &Map<String, Value>, knobs: &Knobs) -> Result<Option<Minted>, String> {
     let path = knobs.key_path(global, seat)?;
     match std::fs::symlink_metadata(&path) {
-        Ok(_) => Ok(Some(Minted::Held { agent: format!("agent:{}", seat_slug(seat)?), path })),
+        Ok(_) => Ok(Some(Minted::Held { agent: agent_of(seat, record)?, path })),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{} does not read ({})", path.display(), e.kind())),
     }
 }
 
+/// What [`mint`] would do for `seat`, by every gate it passes before it calls the agent service: the key it already holds,
+/// or the agent, key file and cli word it would ask for. Err is a refusal the mint would make before any call. Whether the
+/// agent service grants the mint (the owner key's own grants, its sibling cap) is known only when it answers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Plan {
+    Held(Minted),
+    Mint { agent: String, path: PathBuf, cli: String },
+}
+
+pub fn plan(global: &Path, seat: &str, record: &Map<String, Value>, others: &BTreeSet<String>, knobs: &Knobs) -> Result<Plan, String> {
+    if let Some(why) = fold_refusal(seat, others) { return Err(why); }
+    if let Some(held) = held(global, seat, record, knobs)? { return Ok(Plan::Held(held)); }
+    let agent = format!("agent:{}", seat_slug(seat)?);
+    let path = knobs.key_path(global, seat)?;
+    let cli = cli_preference(knobs, record)?;
+    owner_key_path(knobs)?;
+    Ok(Plan::Mint { agent, path, cli })
+}
+
 /// Mint `seat`'s agent and key through the owner key. `others` are every recorded seat's name (a seat whose name folds
 /// onto another's agent id is refused); an existing key file is kept and nothing is asked.
 pub fn mint(global: &Path, seat: &str, record: &Map<String, Value>, others: &BTreeSet<String>, knobs: &Knobs, owner: &mut OwnerSlot) -> Result<Minted, String> {
-    if let Some(why) = fold_refusal(seat, others) { return Err(why); }
-    if let Some(held) = held(global, seat, knobs)? { return Ok(held); }
+    let (agent, path, cli) = match plan(global, seat, record, others, knobs)? {
+        Plan::Held(held) => return Ok(held),
+        Plan::Mint { agent, path, cli } => (agent, path, cli),
+    };
     let slug = seat_slug(seat)?;
-    let agent = format!("agent:{slug}");
-    let path = knobs.key_path(global, seat)?;
-    let cli = cli_preference(knobs, record)?;
     let owner = owner.get(knobs)?;
     let params = json!({
         "agent_id": slug, "role_slug": slug, "role_toml": role_toml(&slug, seat, &knobs.owner),
@@ -313,7 +361,8 @@ pub fn mint(global: &Path, seat: &str, record: &Map<String, Value>, others: &BTr
 
 /// Mirror `face` to `seat`'s agent with the seat's own key (profiles.patch_agent). None when the mirror is off or the
 /// seat holds no key (it has no agent to wear it); Some(Ok(line)) when the agent service took it, Some(Err(why)) when not.
-pub fn mirror_face(global: &Path, seat: &str, face: &str, knobs: &Knobs) -> Option<Result<String, String>> {
+/// `record` is the seat's, whose stored agent id goes first ([`agent_of`]). The same face again is no change there.
+pub fn mirror_face(global: &Path, seat: &str, record: &Map<String, Value>, face: &str, knobs: &Knobs) -> Option<Result<String, String>> {
     if !knobs.face_mirror { return None; }
     let path = match knobs.key_path(global, seat) { Ok(p) => p, Err(why) => return Some(Err(why)) };
     let token = match read_token(&path, knobs) {
@@ -321,7 +370,7 @@ pub fn mirror_face(global: &Path, seat: &str, face: &str, knobs: &Knobs) -> Opti
         Ok(Some(t)) => t,
         Err(why) => return Some(Err(format!("{}: {why}", path.display()))),
     };
-    let agent = match seat_slug(seat) { Ok(slug) => format!("agent:{slug}"), Err(why) => return Some(Err(why)) };
+    let agent = match agent_of(seat, record) { Ok(agent) => agent, Err(why) => return Some(Err(why)) };
     Some(rpc(knobs, &token, "profiles.patch_agent", json!({"agent_id": agent, "kaomoji": face}))
         .map(|_| format!("agentmint: {agent} wears {face}"))
         .map_err(|why| format!("agentmint: {seat}'s face is not mirrored to {agent}: {why}")))

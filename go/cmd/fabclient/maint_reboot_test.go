@@ -140,11 +140,11 @@ func TestMaintRebootWireVerbs(t *testing.T) {
 func TestMaintRebootRefusalShapes(t *testing.T) {
 	rootDir := t.TempDir()
 	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
-		if req["node"] == "current-refused" {
+		if req["node"] == "structured-refused" {
 			return map[string]any{
 				"ok":      false,
 				"refused": true,
-				"reason":  "current-refused: reboot refused (node.reboot_refuse_transient_listeners)",
+				"reason":  "structured-refused: reboot refused (node.reboot_refuse_transient_listeners)",
 			}, true
 		}
 		return map[string]any{
@@ -154,14 +154,14 @@ func TestMaintRebootRefusalShapes(t *testing.T) {
 		}, true
 	})
 
-	code, _, stderr := captureRun([]string{"maint", "reboot", "current-refused", "--when-idle", "--client-root", rootDir})
+	code, _, stderr := captureRun([]string{"maint", "reboot", "structured-refused", "--when-idle", "--client-root", rootDir})
 	if code != fabclient.ExitRefused || !strings.Contains(stderr, "reboot refused (node.reboot_refuse_transient_listeners)") || strings.Contains(stderr, "None:") {
-		t.Fatalf("current refusal: code=%d stderr=%q", code, stderr)
+		t.Fatalf("structured refusal: code=%d stderr=%q", code, stderr)
 	}
 
-	code, _, stderr = captureRun([]string{"maint", "reboot", "prior-refused", "--when-idle", "--client-root", rootDir})
+	code, _, stderr = captureRun([]string{"maint", "reboot", "legacy-refused", "--when-idle", "--client-root", rootDir})
 	if code != fabclient.ExitRefused || !strings.Contains(stderr, "FORBIDDEN: operator required") {
-		t.Fatalf("prior refusal: code=%d stderr=%q", code, stderr)
+		t.Fatalf("legacy refusal: code=%d stderr=%q", code, stderr)
 	}
 }
 
@@ -229,15 +229,16 @@ func TestMaintFullFlagAndSubverbParity(t *testing.T) {
 		mu.Unlock()
 		switch req["op"] {
 		case "admin.node.hold":
-			if fabclient.Str(req["if_reason_prefix"]) == "current-conflict:" {
+			if fabclient.Str(req["if_reason_prefix"]) == "structured-conflict:" {
+				// Structured server.rs FabError::with_details(ErrorCode::Conflict, ..., {"error_kind": "HOLD_NOT_YOURS"}) shape.
 				return map[string]any{
 					"ok":      false,
 					"error":   "CONFLICT",
-					"detail":  "n002 hold is owned by another holder (reason does not match 'current-conflict:')",
+					"detail":  "n002 hold is owned by another holder (reason does not match 'structured-conflict:')",
 					"details": map[string]any{"error_kind": "HOLD_NOT_YOURS", "host": "n002", "node": "n002"},
 				}, true
 			}
-			if fabclient.Str(req["if_reason_prefix"]) == "prior-conflict:" {
+			if fabclient.Str(req["if_reason_prefix"]) == "legacy-conflict:" {
 				return map[string]any{
 					"ok":     false,
 					"error":  "HOLD_NOT_YOURS",
@@ -330,7 +331,8 @@ func TestMaintFullFlagAndSubverbParity(t *testing.T) {
 		t.Fatalf("maint set wire reqs = %#v", gotReqs)
 	}
 
-	for _, pfx := range []string{"current-conflict:", "prior-conflict:"} {
+	// 4. Both structured CONFLICT(details.error_kind=HOLD_NOT_YOURS) and legacy HOLD_NOT_YOURS exit 3 with "unchanged".
+	for _, pfx := range []string{"structured-conflict:", "legacy-conflict:"} {
 		code, _, stderr = captureRun([]string{"maint", "n002", "clear", "--if-reason-prefix", pfx, "--client-root", rootDir})
 		if code != 3 || !strings.Contains(stderr, "unchanged") {
 			t.Fatalf("HOLD_NOT_YOURS (%s): code=%d want 3; stderr=%q", pfx, code, stderr)

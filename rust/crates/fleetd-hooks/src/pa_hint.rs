@@ -5,9 +5,16 @@
 //!   shape that opens a command wins, and a built-in tool's row is its tool name);
 //! - a brief-lines refusal that lacks ANGLES names `classbrief.pa_angle`, an ANGLES line whose third angle is a pa call
 //!   (`angles.named` counts `pa: <call> <target>` as the angle `pa`).
+//!
+//! A steer at the end of the system prompt moved no seat off grep either, so the call is named at the moment of the
+//! grep: a seat `pa_hint.grep_hint_seats` names has its admitted grep answered, in the same PreToolUse answer, with the
+//! one pa call for that pattern ([`PaHints::grep_hint`]: `def NAME`, `refs NAME` or `grep 'PATTERN'`, its words read
+//! by the rewrite's own walk), at most once per `pa_hint.grep_hint_every_s` per seat ([`GrepHintClock`]). A refused
+//! call never carries it, and a failed test run carries its debugger line instead ([`test_failure`]).
 
 use serde_json::{Map, Value};
 
+pub(crate) mod test_failure;
 
 /// `judge.pa_equivalents` default: none — a team ships its own `SHAPE=TEXT` rows (an overlay's
 /// `judge.pa_equivalents` carries the texts that name its assistant tool's calls).
@@ -32,6 +39,18 @@ words: the same stdout and exit code, from one process (hub_cost.rewrite_grep_to
 /// `classbrief.pa_angle` default: none — a team ships the ANGLES line that names its assistant call.
 pub const DEFAULT_ANGLE: &str = "";
 
+/// `pa_hint.grep_hint_seats` default: none — no seat's grep is hinted until a team names the seat.
+pub fn default_grep_hint_seats() -> Vec<String> {
+    Vec::new()
+}
+
+/// `pa_hint.grep_hint_every_s` default: a seat is hinted at most once in this many seconds, so a script of ten greps
+/// hints once.
+pub const DEFAULT_GREP_HINT_EVERY_S: u64 = 600;
+
+/// The line that opens every grep hint, so a reader (and a test) tells it from the call's other notes.
+pub const GREP_HINT_OPENS: &str = "[fleet pa]";
+
 /// What the composer reads: rows parsed once from the settings.
 #[derive(Clone, Debug, Default)]
 pub struct PaHints {
@@ -47,6 +66,11 @@ pub struct PaHints {
     /// `assistant.command`: the configured call's words (binary first, then its subcommand path), e.g.
     /// `["<tool>", "pa"]`; empty leaves the rewrite and every pa hint off.
     pub assistant: Vec<String>,
+    /// `pa_hint.grep_hint_seats`: the seats whose admitted grep is answered with the pa call for its pattern
+    /// ([`Self::grep_hint`]).
+    pub grep_hint_seats: Vec<String>,
+    /// `pa_hint.grep_hint_every_s`: the seconds a seat's hint keeps the next one away ([`GrepHintClock`]).
+    pub grep_hint_every_s: u64,
 }
 
 impl PaHints {
@@ -68,7 +92,46 @@ impl PaHints {
             angle: angle.trim().to_owned(),
             rewrite_grep: DEFAULT_REWRITE_GREP,
             assistant: Vec::new(),
+            grep_hint_seats: default_grep_hint_seats(),
+            grep_hint_every_s: DEFAULT_GREP_HINT_EVERY_S,
         }
+    }
+
+    /// Whether `seat` is one `pa_hint.grep_hint_seats` names.
+    pub fn hints_seat(&self, seat: &str) -> bool {
+        self.grep_hint_seats.iter().any(|s| s.eq_ignore_ascii_case(seat))
+    }
+
+    /// The one line naming the configured pa call for the first code search in a Bash call: `grep`, `egrep`,
+    /// `fgrep`, `rg` or `git grep` over files (never a filter reading a pipe, a here-document or a grep given no
+    /// path), its words read by the rewrite's own walk ([`read_search`]). The call is `def NAME` when the pattern names a
+    /// definition, `refs NAME` for a bare identifier, else `grep 'PATTERN'`, which a call already run as the assistant
+    /// grep (`rewrote`) is not told again. None when `assistant.command` is empty or no literal pattern is read.
+    pub fn grep_hint(&self, payload: &Map<String, Value>, rewrote: bool) -> Option<String> {
+        if self.assistant.is_empty()
+            || self.assistant.iter().any(|w| w.is_empty() || !w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./+-".contains(&b)))
+        {
+            return None;
+        }
+        if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
+            return None;
+        }
+        let command = payload.get("tool_input")?.get("command")?.as_str()?;
+        if command.len() > MAX_HINT_COMMAND_BYTES || !(command.contains("grep") || command.contains("rg")) {
+            return None;
+        }
+        let read = fleetd_infra::shell::read(command, None, &std::collections::BTreeMap::new(), 4);
+        let pattern = read.commands.iter().find_map(searched)?;
+        if pattern.is_empty() || pattern.len() > MAX_HINT_PATTERN_BYTES || pattern.contains('\n') {
+            return None;
+        }
+        let tool = self.assistant.join(" ");
+        Some(match named(pattern) {
+            Named::Definition(name) => format!("{GREP_HINT_OPENS} for a definition: {tool} def {name}"),
+            Named::Identifier(name) => format!("{GREP_HINT_OPENS} for a name's uses: {tool} refs {name}"),
+            Named::Text if rewrote => return None,
+            Named::Text => format!("{GREP_HINT_OPENS} for this search: {tool} grep '{}'", pattern.replace('\'', r"'\''")),
+        })
     }
 
     /// The pa line for a refusal by `rule` of the call whose tool is `tool` and whose payload is `payload`, if any.
@@ -167,22 +230,162 @@ fn tool_on(path: &str, name: &str) -> Option<String> {
     None
 }
 
+/// The longest command the grep hint reads, and the longest pattern it names: past these it says nothing.
+const MAX_HINT_COMMAND_BYTES: usize = 16 * 1024;
+const MAX_HINT_PATTERN_BYTES: usize = 200;
+
+/// The pattern of a command that searches files: `grep`, `egrep`, `fgrep`, `rg`, or `git` whose subcommand is `grep`
+/// (past git's own options, as the tool mix reads it), when it reads no pipe or here-document and, for a grep, names a
+/// path or walks one; None for a filter.
+fn searched(c: &fleetd_infra::shell::Command) -> Option<&str> {
+    if c.origin == "remote" || c.piped_from.is_some() || c.stdin_body.is_some() {
+        return None;
+    }
+    let args = c.args();
+    let (words, walks) = match c.program() {
+        "grep" | "egrep" | "fgrep" => (args, false),
+        "rg" => (args, true),
+        "git" => {
+            let texts: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+            let at = crate::settle::record::git_sub_at(&texts)?;
+            if args[..=at].iter().any(|w| w.dynamic) || texts[at] != "grep" {
+                return None;
+            }
+            (&args[at + 1..], true)
+        }
+        _ => return None,
+    };
+    let search = read_search(words);
+    (walks || search.recursive || search.operands > 0).then_some(search.pattern).flatten()
+}
+
+/// What a search pattern asks for, read for the hint: a definition by name, a bare identifier, or any other text.
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    Definition(String),
+    Identifier(String),
+    Text,
+}
+
+/// The keywords that open a definition in the languages the assistant reads.
+const DEFINES: &[&str] = &["fn", "def", "struct", "class", "impl", "type", "macro_rules", "const", "enum", "trait", "func", "interface"];
+
+/// Read with its whitespace classes (`\s`, `[[:space:]]`) as a space and its word boundaries (`\b`, `\<`, `\>`)
+/// dropped, a pattern names a definition when a keyword ([`DEFINES`]) is followed, past whitespace (with `+` or `*`
+/// after it, and `macro_rules`'s `!`), by a whole identifier: one the pattern ends after, or follows with a space, an
+/// escape, `(`, `<`, `:`, `{`, `;` or `$`. A pattern that is one identifier, past `^` and `$`, names that
+/// identifier. An alternation (`|`) is text: it asks for more than one thing.
+fn named(pattern: &str) -> Named {
+    if pattern.contains('|') {
+        return Named::Text;
+    }
+    let is_ident = |t: &str| {
+        t.len() >= 2
+            && t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let plain = pattern
+        .replace("[[:space:]]", " ")
+        .replace("\\s", " ")
+        .replace("\\b", "")
+        .replace("\\<", "")
+        .replace("\\>", "");
+    let bare = plain.trim_start_matches('^').trim_end_matches('$');
+    if is_ident(bare) && !DEFINES.contains(&bare) {
+        return Named::Identifier(bare.to_owned());
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = plain.as_bytes();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        while at < bytes.len() && word(bytes[at]) {
+            at += 1;
+        }
+        if at > start {
+            runs.push((start, at));
+        } else {
+            at += 1;
+        }
+    }
+    for pair in runs.windows(2) {
+        let ((ks, ke), (ns, ne)) = (pair[0], pair[1]);
+        if !DEFINES.contains(&&plain[ks..ke]) || (ks > 0 && bytes[ks - 1] == b'\\') {
+            continue;
+        }
+        let gap = &bytes[ke..ns];
+        let spaced = gap.iter().any(|b| matches!(b, b' ' | b'\t'));
+        if !spaced || !gap.iter().all(|b| matches!(b, b' ' | b'\t' | b'+' | b'*' | b'!')) {
+            continue;
+        }
+        let name = &plain[ns..ne];
+        if is_ident(name) && bytes.get(ne).is_none_or(|b| b" \\(<:{;$".contains(b)) {
+            return Named::Definition(name.to_owned());
+        }
+    }
+    Named::Text
+}
+
+/// When each named seat was last shown a grep hint (`pa_hint.grep_hint_every_s`). Kept in the resident's memory: only
+/// seats `pa_hint.grep_hint_seats` names are entered, and a restart may show one hint more.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GrepHintClock(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>>>);
+
+impl GrepHintClock {
+    /// Whether `seat` may be hinted at `now`; a true answer starts its next window.
+    pub(crate) fn take(&self, seat: &str, now: std::time::Instant, every: std::time::Duration) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let seat = seat.to_ascii_lowercase();
+        if last.get(&seat).is_some_and(|at| now.saturating_duration_since(*at) < every) {
+            return false;
+        }
+        last.insert(seat, now);
+        true
+    }
+}
+
 /// The configured assistant grep's own shape check over git grep's words after `grep`: true when the words carry a short
 /// flag or a `--` (else the assistant grep reads them as its own search form) and every option is one it answers.
 /// An option word the shell could change (an expansion or a glob) ends the options as the pattern would: both programs
 /// read the same expanded words, so only whether the assistant grep answers them itself, never what is printed, rides on it.
 fn answered_shape(words: &[fleetd_infra::shell::Word]) -> bool {
+    read_search(words).answered
+}
+
+/// One reading of a search's words after its program (after `grep` for git grep): the one option walk both the rewrite
+/// ([`answered_shape`]) and the grep hint ([`PaHints::grep_hint`]) read.
+struct Search<'a> {
+    /// The first `-e`/`--regexp` value, else the first operand; None when the shell could change it.
+    pattern: Option<&'a str>,
+    /// The words after the pattern operand (the paths searched), `--` aside.
+    operands: usize,
+    /// `-r`, `-R` or `--recursive`: a grep given no path walks the cwd rather than reading its stdin.
+    recursive: bool,
+    /// Whether the configured assistant grep answers the whole shape ([`answered_shape`]).
+    answered: bool,
+}
+
+fn read_search(words: &[fleetd_infra::shell::Word]) -> Search<'_> {
     const FLAGS: &str = "nlciwvEGFhHaIqr";
+    // The short options that take a value: those the assistant grep answers, then grep's and rg's others.
+    const VALUED: &str = "eABC";
+    const VALUED_ELSE: &str = "fmtTgjMdD";
     const LONG: &[&str] = &[
         "line-number", "count", "files-with-matches", "name-only", "ignore-case", "word-regexp", "invert-match",
         "extended-regexp", "basic-regexp", "fixed-strings", "text", "quiet", "recursive", "no-color",
     ];
+    const LONG_VALUED_ELSE: &[&str] = &[
+        "regexp", "file", "max-count", "type", "type-not", "glob", "iglob", "max-depth", "threads", "include", "exclude",
+        "exclude-dir", "directories",
+    ];
     let digits = |t: &str| !t.is_empty() && t.len() <= 9 && t.bytes().all(|b| b.is_ascii_digit());
     let literal = |w: &fleetd_infra::shell::Word| !w.dynamic && !w.glob;
+    let mut out = Search { pattern: None, operands: 0, recursive: false, answered: true };
     let mut shaped = false;
-    let mut patterns = 0;
+    let mut patterns: Vec<&str> = Vec::new();
     let mut i = 0;
-    while let Some(word) = words.get(i) {
+    'walk: while let Some(word) = words.get(i) {
         if !literal(word) {
             break;
         }
@@ -195,25 +398,37 @@ fn answered_shape(words: &[fleetd_infra::shell::Word]) -> bool {
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
+            out.recursive |= name == "recursive";
             match name {
                 _ if value.is_none() && LONG.contains(&name) => {}
                 "color" if value == Some("never") => {}
-                "after-context" | "before-context" | "context" => {
+                "after-context" | "before-context" | "context" | "regexp" => {
                     let value = match value {
                         Some(value) => value,
                         None => {
                             i += 1;
                             match words.get(i) {
                                 Some(w) if literal(w) => w.text.as_str(),
-                                _ => return false,
+                                _ => {
+                                    out.answered = false;
+                                    break 'walk;
+                                }
                             }
                         }
                     };
-                    if !digits(value) {
-                        return false;
+                    if name == "regexp" {
+                        out.answered = false;
+                        patterns.push(value);
+                    } else if !digits(value) {
+                        out.answered = false;
                     }
                 }
-                _ => return false,
+                _ => {
+                    out.answered = false;
+                    if value.is_none() && LONG_VALUED_ELSE.contains(&name) {
+                        i += 1;
+                    }
+                }
             }
             i += 1;
             continue;
@@ -221,42 +436,53 @@ fn answered_shape(words: &[fleetd_infra::shell::Word]) -> bool {
         shaped = true;
         let cluster = &token[1..];
         for (at, c) in cluster.char_indices() {
+            out.recursive |= matches!(c, 'r' | 'R');
             if FLAGS.contains(c) {
                 continue;
             }
-            if !matches!(c, 'e' | 'A' | 'B' | 'C') {
-                return false;
+            if !VALUED.contains(c) && !VALUED_ELSE.contains(c) {
+                out.answered = false;
+                continue;
             }
             let rest = &cluster[at + 1..];
             let value = if rest.is_empty() {
                 i += 1;
                 match words.get(i) {
                     Some(w) if literal(w) => w.text.as_str(),
-                    _ => return false,
+                    _ => {
+                        out.answered = false;
+                        break 'walk;
+                    }
                 }
             } else {
                 rest
             };
             if c == 'e' {
-                patterns += 1;
-            } else if !digits(value) {
-                return false;
+                patterns.push(value);
+            } else if VALUED_ELSE.contains(c) || !digits(value) {
+                out.answered = false;
             }
             break;
         }
         i += 1;
     }
-    if patterns == 0 {
+    if patterns.is_empty() {
         if words.get(i).is_some_and(|w| literal(w) && w.text == "--") {
             shaped = true;
             i += 1;
         }
-        if words.get(i).is_none() {
-            return false;
+        match words.get(i) {
+            None => out.answered = false,
+            Some(w) => out.pattern = literal(w).then_some(w.text.as_str()),
         }
         i += 1;
+    } else {
+        out.pattern = patterns.first().copied();
     }
-    shaped || words[i.min(words.len())..].iter().any(|w| literal(w) && w.text == "--")
+    let rest = &words[i.min(words.len())..];
+    out.operands = rest.iter().filter(|w| w.text != "--").count();
+    out.answered &= shaped || rest.iter().any(|w| literal(w) && w.text == "--");
+    out
 }
 
 /// Whether a command's words (program first) open with `shape`: the program by its basename, then each shape word,
@@ -376,6 +602,83 @@ mod tests {
         assert_eq!(default("judge.pa_equivalent_rules"), json!(DEFAULT_RULES));
         assert_eq!(default("classbrief.pa_angle"), json!(DEFAULT_ANGLE));
         assert_eq!(default("hub_cost.rewrite_grep_to_pa"), json!(DEFAULT_REWRITE_GREP));
+        assert_eq!(default("pa_hint.grep_hint_seats"), json!(default_grep_hint_seats()));
+        assert_eq!(default("pa_hint.grep_hint_every_s"), json!(DEFAULT_GREP_HINT_EVERY_S));
+    }
+
+    #[test]
+    fn a_pattern_names_a_definition_an_identifier_or_text() {
+        let def = |n: &str| Named::Definition(n.to_owned());
+        let ident = |n: &str| Named::Identifier(n.to_owned());
+        for (pattern, want) in [
+            ("fn foo", def("foo")),
+            ("pub fn parseAdmission", def("parseAdmission")),
+            (r"fn\s+foo\(", def("foo")),
+            ("macro_rules! alone", def("alone")),
+            ("struct Settings {", def("Settings")),
+            ("^def run_job(", def("run_job")),
+            ("class Foo:", def("Foo")),
+            ("impl Judge for", def("Judge")),
+            ("type Result<", def("Result")),
+            ("const MAX_BYTES:", def("MAX_BYTES")),
+            ("[[:space:]]fn[[:space:]]foo$", def("foo")),
+            ("parseAdmission", ident("parseAdmission")),
+            (r"\bgrep_hint\b", ident("grep_hint")),
+            ("^foo_bar$", ident("foo_bar")),
+            ("fn foo|fn bar", Named::Text),
+            (r"fn \w+_test", Named::Text),
+            ("fn foo.*bar", Named::Text),
+            ("fn_name", ident("fn_name")),
+            ("fn", Named::Text),
+            ("x", Named::Text),
+            ("alone!(", Named::Text),
+            ("TODO: fix", Named::Text),
+        ] {
+            assert_eq!(named(pattern), want, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn the_grep_hint_reads_the_first_search_over_files() {
+        let hints = configured();
+        let hint = |c: &str| hints.grep_hint(&bash(c), false);
+        assert_eq!(hint(r#"git grep -n "fn foo""#).as_deref(), Some("[fleet pa] for a definition: astool pa def foo"));
+        assert_eq!(hint("git -C /r grep -n -e parseAdmission").as_deref(), Some("[fleet pa] for a name's uses: astool pa refs parseAdmission"));
+        assert_eq!(hint("timeout 30 rg -n -t rust 'fn x_y' src").as_deref(), Some("[fleet pa] for a definition: astool pa def x_y"));
+        assert_eq!(hint("grep -rn \"it's\" .").as_deref(), Some(r"[fleet pa] for this search: astool pa grep 'it'\''s'"));
+        assert_eq!(hint("rg 'a|b' | head").as_deref(), Some("[fleet pa] for this search: astool pa grep 'a|b'"));
+        assert_eq!(hint("ls; egrep -n needle f.rs").as_deref(), Some("[fleet pa] for a name's uses: astool pa refs needle"));
+        // A filter reads its pipe or here-document, a bare grep its stdin; a pattern the shell could change says nothing.
+        for command in [
+            "cargo test 2>&1 | grep FAILED",
+            "grep -c x <<EOF\nx\nEOF",
+            "grep needle",
+            r#"rg -n "$pat" src"#,
+            "git log --grep fix",
+            "git grep",
+            "echo grep foo",
+        ] {
+            assert_eq!(hint(command), None, "{command}");
+        }
+        // A call already run as the assistant grep is not told to run it again; a definition still is.
+        assert_eq!(hints.grep_hint(&bash("git grep -n 'a b'"), true), None);
+        assert!(hints.grep_hint(&bash("git grep -n 'fn foo'"), true).is_some());
+        let unconfigured = PaHints { assistant: Vec::new(), ..configured() };
+        assert_eq!(unconfigured.grep_hint(&bash("git grep -n foo"), false), None);
+        let grep_tool = payload(json!({"tool_name": "Grep", "tool_input": {"pattern": "foo"}}));
+        assert_eq!(hints.grep_hint(&grep_tool, false), None);
+    }
+
+    #[test]
+    fn the_clock_hints_a_seat_once_per_window() {
+        let clock = GrepHintClock::default();
+        let every = std::time::Duration::from_secs(600);
+        let t0 = std::time::Instant::now();
+        assert!(clock.take("Seat-A", t0, every));
+        assert!(!clock.take("seat-a", t0 + std::time::Duration::from_secs(599), every));
+        assert!(clock.take("seat-b", t0, every), "each seat has its own window");
+        assert!(clock.take("seat-a", t0 + every, every));
+        assert!(clock.take("seat-a", t0 + every, std::time::Duration::ZERO), "0 hints every grep");
     }
 
     fn words(text: &str) -> Vec<fleetd_infra::shell::Word> {

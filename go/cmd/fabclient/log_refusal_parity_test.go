@@ -48,7 +48,7 @@ func TestGap4ExitForErrFormatsRefusedPrefix(t *testing.T) {
 	}
 }
 
-func TestGap4CmdTestEmitsKeyAndGen3RefusalUnknownLines(t *testing.T) {
+func TestGap4CmdTestEmitsKeyAndRefusalUnknownLines(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	restore := fabclient.SetRetryDelays([]time.Duration{time.Millisecond})
 	defer restore()
@@ -87,7 +87,7 @@ func TestGap4CmdTestEmitsKeyAndGen3RefusalUnknownLines(t *testing.T) {
 		}
 	})
 
-	const reqKey = "current-hold-request-0123456789abcdef0123456789abcdef"
+	const reqKey = "fab-hold-request-0123456789abcdef0123456789abcdef"
 
 	// 1. Refused submit prints "fab: key <key>" before "fab: REFUSED <CODE>: <detail> (key <key>)" and exits 2.
 	code, _, stderr := captureRun([]string{

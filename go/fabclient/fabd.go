@@ -376,10 +376,10 @@ func throughDrain[T any](ctx context.Context, door *Door, op string, once func()
 		if !now.Before(deadline) {
 			if closed {
 				return zero, &Unreachable{Msg: fmt.Sprintf("%s; nothing answered at the door for %d s (client.door_restart_wait_s), "+
-					"so no fabd came back there; %s was never sent", un.Msg, int64(wait/time.Second), op), Unsent: true, Closed: true}
+					"so no fabd came back there%s", un.Msg, int64(wait/time.Second), neverSent(op)), Unsent: true, Closed: true}
 			}
-			return zero, &Unreachable{Msg: fmt.Sprintf("%s; fabd was stopping, and no fabd answered by the end of its drain and %d s more; %s was never sent",
-				un.Msg, int64(wait/time.Second), op), Unsent: true}
+			return zero, &Unreachable{Msg: fmt.Sprintf("%s; fabd was stopping, and no fabd answered by the end of its drain and %d s more%s",
+				un.Msg, int64(wait/time.Second), neverSent(op)), Unsent: true}
 		}
 		if err := followSleep(ctx, min(drainRedial, deadline.Sub(now))); err != nil {
 			return zero, err
@@ -406,22 +406,50 @@ func draining(op string, refused *Refused) *Unreachable {
 // answer is sent again on retryDelays; any other op's no answer stays UNKNOWN, sent once.
 var ResendSafe = map[string]bool{"job.artifacts": true, "source.put": true, "node.gc": true}
 
-// resending is one call, and for a ResendSafe op that got no answer, the same call again after each of retryDelays.
+// resending is one call, and for a ResendSafe op that got no answer, the same call again after each of retryDelays. Once
+// one of them went out, the no-answer it ends on is afterSent's.
 func resending(op string, door *Door, once func() (map[string]any, error)) (map[string]any, error) {
 	reply, err := once()
 	if !ResendSafe[op] {
 		return reply, err
 	}
-	for _, wait := range retryDelays {
+	var sent *Unreachable
+	for i := 0; ; i++ {
 		var un *Unreachable
-		if !errors.As(err, &un) || un.Closed && restartWait(door) > 0 { // dial already waited for a closed door
+		if !errors.As(err, &un) {
 			return reply, err
 		}
+		if sent != nil {
+			un = afterSent(op, sent, un)
+			err = un
+		} else if !un.Unsent {
+			sent = un
+		}
+		if i == len(retryDelays) || un.Closed && restartWait(door) > 0 { // dial already waited for a closed door
+			return reply, err
+		}
+		wait := retryDelays[i]
 		errLine("%s; no answer, and %s is safe to send again: sending it again in %s", un.Msg, op, wait)
 		time.Sleep(wait)
 		reply, err = once()
 	}
-	return reply, err
+}
+
+// neverSent and sharedEndUnsent are the clauses a dial's no-answer carries when its request never went out. afterSent
+// cuts them from a later dial's message once an earlier dial of the same call went out.
+func neverSent(op string) string { return "; " + op + " was never sent" }
+
+const sharedEndUnsent = "; it ended before fabd's hello, so nothing was sent (a door sshd at MaxSessions refuses a shared connection's new channel so)"
+
+// afterSent is a call's last no-answer when an earlier dial of it went out and got none (sent): whatever the last
+// dial says of itself, the call may have reached a fabd, so it is not Unsent and does not say it was never sent.
+func afterSent(op string, sent, last *Unreachable) *Unreachable {
+	if !last.Unsent {
+		return last
+	}
+	msg := strings.Replace(strings.Replace(last.Msg, neverSent(op), "", 1), sharedEndUnsent, "", 1)
+	return &Unreachable{Msg: fmt.Sprintf("%s; an earlier dial sent %s and got no answer (%s), so it may have reached a fabd",
+		msg, op, sent.Msg), Closed: last.Closed}
 }
 
 // silentMaster is a call's channel on a standing shared master that gave no hello within mux_answer_s: a master whose
@@ -478,8 +506,8 @@ func onUsableMaster[T any](b *Binding, op string, once func(*Binding) (T, error)
 	reply, err = once(&fresh)
 	var un *Unreachable
 	if errors.As(err, &un) {
-		var zero T
-		return zero, &Unreachable{Msg: fmt.Sprintf("%s; %s, was dropped, and a fresh dial failed too: check the route to the door", un.Msg, silent.Error())}
+		// Keep the fresh dial's send and restart state for callHosts and throughDrain.
+		un.Msg = fmt.Sprintf("%s; %s, was dropped, and a fresh dial failed too: check the route to the door", un.Msg, silent.Error())
 	}
 	return reply, err
 }
@@ -566,7 +594,7 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 			un.Closed = true
 		} else if un != nil && answerIn > 0 {
 			un.SharedEnd = true
-			un.Msg += "; it ended before fabd's hello, so nothing was sent (a door sshd at MaxSessions refuses a shared connection's new channel so)"
+			un.Msg += sharedEndUnsent
 		}
 		return failed
 	}
@@ -703,14 +731,25 @@ var fullSleep = time.Sleep
 // CallRetrying is client.py's call_retrying: it retries on no-answer, and on fabd refusing the connection as full
 // (connectionsFull), which comes before dispatch, so nothing was admitted; the request, key included, never
 // changes, so a retry admits it once. The full retries back off from client.submit_full_backoff_s, doubling,
-// client.submit_full_attempts times; past them the refusal stands.
+// client.submit_full_attempts times; past them the refusal stands when no dial of the call went out. Once one went
+// out and got no answer (sent), the refusals running out say nothing of it: the call may have reached a fabd, so
+// it ends UNKNOWN (afterSent), never a plain full refusal a caller reads as not admitted and submits again.
 func CallRetrying(b *Binding, request Request, sayKey string) (map[string]any, error) {
 	attempts, backoff := doorSetting(b.Gateway, "submit_full_attempts"), doorSetting(b.Gateway, "submit_full_backoff_s")
+	var sent *Unreachable // a dial of an earlier attempt that went out: a full refusal after it does not unsend it
 	for tried := int64(0); ; tried++ {
-		reply, err := callAnswered(b, request, sayKey)
+		reply, err := callAnsweredSince(b, request, sayKey, &sent)
 		full := connectionsFull(err)
-		if full == nil || tried >= attempts {
+		if full == nil {
 			return reply, err
+		}
+		if tried >= attempts {
+			if sent == nil {
+				return reply, err
+			}
+			un := afterSent(request.Op, sent, &Unreachable{Msg: fmt.Sprintf("fabd refused the connection as full (%s) %d times (client.submit_full_attempts)",
+				full.Detail, tried+1), Unsent: true})
+			return nil, &Unreachable{Msg: outcomeUnknown(un.Msg, sayKey)}
 		}
 		delay := seconds(backoff) << tried
 		errLine("fabd refused the connection as full (%s); asking again in %g s, %d of %d (client.submit_full_attempts)",
@@ -722,6 +761,12 @@ func CallRetrying(b *Binding, request Request, sayKey string) (map[string]any, e
 // callAnswered is one call, repeated only on no answer (retryDelays); the request, key included, never changes. sayKey
 // appends the UNKNOWN retry hint, exactly as client.py does.
 func callAnswered(b *Binding, request Request, sayKey string) (map[string]any, error) {
+	var sent *Unreachable
+	return callAnsweredSince(b, request, sayKey, &sent)
+}
+
+// callAnsweredSince is callAnswered remembering, in *sent, the first dial that went out, across CallRetrying's attempts.
+func callAnsweredSince(b *Binding, request Request, sayKey string, sent **Unreachable) (map[string]any, error) {
 	var last *Unreachable
 	for i := 0; i <= len(retryDelays); i++ {
 		if i > 0 {
@@ -735,16 +780,25 @@ func callAnswered(b *Binding, request Request, sayKey string) (map[string]any, e
 		if !errors.As(err, &un) {
 			return nil, err // a Refused is an answer; it is never retried
 		}
+		if *sent != nil {
+			un = afterSent(request.Op, *sent, un)
+		} else if !un.Unsent {
+			*sent = un
+		}
 		last = un
 		if un.Closed && restartWait(b.Gateway) > 0 {
 			break // dial already waited client.door_restart_wait_s for a fabd behind the door
 		}
 	}
-	msg := last.Error()
+	return nil, &Unreachable{Msg: outcomeUnknown(last.Error(), sayKey), Closed: last.Closed}
+}
+
+// outcomeUnknown appends sayKey's UNKNOWN retry hint, exactly as client.py does; no key, no hint.
+func outcomeUnknown(msg, sayKey string) string {
 	if sayKey != "" {
 		msg += "; outcome UNKNOWN, retry with --key " + sayKey
 	}
-	return nil, &Unreachable{Msg: msg, Closed: last.Closed}
+	return msg
 }
 
 // FollowPatience is client.py's follow_patience: how long a read of an admitted job keeps asking through no answer.

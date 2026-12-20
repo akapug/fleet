@@ -63,7 +63,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stamps_round_trip_in_priors_spelling() {
+    fn stamps_round_trip_iso_and_short_spellings() {
         assert_eq!(iso(1_796_000_000.25), "2026-11-30T00:53:20Z");
         assert_eq!(parse_stamp("2026-11-30T00:53:20Z"), Some(1_796_000_000.0));
         assert_eq!(parse_stamp("2026-11-30T00:53"), Some(1_795_999_980.0));
@@ -73,7 +73,7 @@ mod tests {
     }
 
     #[test]
-    fn durations_and_ages_read_as_prior_reads_them() {
+    fn durations_and_ages_parse_and_format() {
         assert_eq!(parse_duration("48h"), Some(172_800));
         assert_eq!(parse_duration("0h"), None);
         assert_eq!(parse_duration("h"), None);

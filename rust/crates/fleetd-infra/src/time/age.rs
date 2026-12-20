@@ -110,7 +110,7 @@ mod tests {
 
     /// The bytes every folded copy's callers printed (stated.rs's `age_matches_priors_units` still pins its own).
     #[test]
-    fn age_words_read_as_priors() {
+    fn age_words_format_all_duration_columns() {
         type Row = (f64, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
         let rows: &[Row] = &[
             // seconds, ago_words, age_hm, age_dh, age_m_hm, age_m_dh, pk_span, state_age

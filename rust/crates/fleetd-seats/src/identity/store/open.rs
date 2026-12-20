@@ -620,7 +620,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_schema_splits_into_the_thirty_one_statements_prior_ships() {
+    fn the_schema_splits_into_thirty_one_statements() {
         let statements = schema_statements().unwrap();
         assert_eq!(statements.len(), 31);
         assert_eq!(
@@ -643,6 +643,17 @@ mod tests {
                 .filter(|s| s.starts_with("CREATE INDEX") || s.starts_with("CREATE UNIQUE INDEX"))
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn the_schema_bytes_match_pinned_git_blob() {
+        let bytes = SCHEMA_SQL.as_bytes();
+        let header = format!("blob {}\0", bytes.len());
+        let hash = fleetd_infra::crypto::sha1(&[header.as_bytes(), bytes].concat());
+        assert_eq!(
+            fleetd_infra::crypto::hex_encode(&hash),
+            "ec8968bb1df8c07656abe6d0d8ef82bc9374293b"
         );
     }
 

@@ -1,13 +1,28 @@
 
+use fleetd_infra::regex::{python as compile_python_regex, Regex};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One run's receipt: whether it executed (the script fenced its end), the tests it passed and ignored, and its reds.
+/// Shipped default for `push.tests_item_volatile`: addresses, long hex ids, temp paths, tempfile names, and numbers.
+pub(crate) const DEFAULT_ITEM_VOLATILE: [&str; 5] = [
+    r"0x[0-9a-fA-F]+",
+    r"(?<![0-9a-fA-F])[0-9a-f]{12,}(?![0-9a-fA-F])",
+    r"<tmp>/[\w.-]+",
+    r"\btmp\w{6,}",
+    r"\d+(?:\.\d+)?",
+];
+
+const STANDALONE_HEX12_PAT: &str = r"(?<![0-9a-fA-F])[0-9a-f]{12,}(?![0-9a-fA-F])";
+const STANDALONE_HEX12_MIN: usize = 12;
+
+/// One run's receipt: whether it executed (the script fenced its end), the tests it passed and ignored, its reds,
+/// and any captured per-test failing items for `push.tests_itemise`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Receipt {
     pub executed: bool,
     pub passed: usize,
     pub skipped: usize,
     pub failed: BTreeSet<String>,
+    pub items: BTreeMap<String, Vec<String>>,
 }
 
 impl Receipt {
@@ -41,6 +56,8 @@ pub struct Verdict {
     pub unanswered: BTreeMap<String, String>,
     /// Units with no answer at all.
     pub unread: BTreeSet<String>,
+    /// Diagnostic notes emitted by itemisation (e.g. not-itemised / invalid volatile pattern).
+    pub notes: Vec<String>,
 }
 
 impl Verdict {
@@ -54,19 +71,145 @@ impl Verdict {
     }
 }
 
+/// Options governing itemised comparison and keeper-skipped reds inside `judge_with_options`.
+pub(crate) struct JudgeOptions<'a> {
+    pub itemise: bool,
+    pub item_chars: usize,
+    pub items_max: usize,
+    pub item_volatile: &'a [String],
+    pub keeper_inherited: &'a BTreeMap<String, Vec<String>>,
+    pub keeper_flaky: &'a BTreeMap<String, Vec<String>>,
+}
+
+enum VolatileMatcher {
+    Regex(Regex),
+    StandaloneHex12,
+}
+
+struct VolatileScrubber {
+    matchers: Vec<VolatileMatcher>,
+}
+
+impl VolatileScrubber {
+    fn compile(patterns: &[String]) -> Result<Self, String> {
+        let mut matchers = Vec::with_capacity(patterns.len());
+        for pat in patterns {
+            if pat == STANDALONE_HEX12_PAT {
+                matchers.push(VolatileMatcher::StandaloneHex12);
+                continue;
+            }
+            let rx = compile_python_regex(pat).map_err(|e| format!("{pat:?} ({e})"))?;
+            matchers.push(VolatileMatcher::Regex(rx));
+        }
+        Ok(Self { matchers })
+    }
+
+    fn scrub(&self, item: &str, max_chars: usize) -> String {
+        let mut text = item.to_owned();
+        for matcher in &self.matchers {
+            text = match matcher {
+                VolatileMatcher::Regex(rx) => rx.replace_all(&text, "#").into_owned(),
+                VolatileMatcher::StandaloneHex12 => scrub_standalone_hex12(&text),
+            };
+        }
+        if max_chars > 0 {
+            text.chars().take(max_chars).collect()
+        } else {
+            text
+        }
+    }
+}
+
+fn scrub_standalone_hex12(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            let mut all_lower = true;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                if bytes[i].is_ascii_uppercase() {
+                    all_lower = false;
+                }
+                i += 1;
+            }
+            if all_lower && i - start >= STANDALONE_HEX12_MIN {
+                out.push('#');
+            } else {
+                out.push_str(&input[start..i]);
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Whether test id `test` belongs to `unit` (the unit itself, or `UNIT::NAME`).
 pub fn of_unit(test: &str, unit: &str) -> bool {
     test == unit || test.strip_prefix(unit).is_some_and(|rest| rest.starts_with("::"))
 }
 
 pub fn judge(rows: &BTreeMap<String, Receipt>, answers: &Answers, absent: &BTreeSet<String>, absent_tip: &BTreeSet<String>) -> Verdict {
+    let empty_map = BTreeMap::new();
+    let opts = JudgeOptions {
+        itemise: false,
+        item_chars: 300,
+        items_max: 400,
+        item_volatile: &[],
+        keeper_inherited: &empty_map,
+        keeper_flaky: &empty_map,
+    };
+    judge_with_options(rows, answers, absent, absent_tip, &opts)
+}
+
+/// Extended judge supporting itemised comparison (`push.tests_itemise*`) and trunk-keeper skipped reds/flakes.
+pub(crate) fn judge_with_options(
+    rows: &BTreeMap<String, Receipt>,
+    answers: &Answers,
+    absent: &BTreeSet<String>,
+    absent_tip: &BTreeSet<String>,
+    opts: &JudgeOptions<'_>,
+) -> Verdict {
     let mut out = Verdict::default();
+    let compiled = if opts.itemise {
+        match VolatileScrubber::compile(opts.item_volatile) {
+            Ok(scrubber) => Some(scrubber),
+            Err(bad) => {
+                out.notes.push(format!(
+                    "not itemised: push.tests_item_volatile pattern {bad} did not compile; shared reds stay INHERITED"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     for (unit, row) in rows {
         if row.reds().is_empty() {
             continue;
         }
         if absent.contains(unit) && absent_tip.contains(unit) {
             out.unproven.insert(unit.clone(), "its target is absent on the tip and on base, so nothing ran that proves or refuses it".into());
+            continue;
+        }
+        let has_keeper_inh = opts.keeper_inherited.get(unit);
+        let has_keeper_flk = opts.keeper_flaky.get(unit);
+        if has_keeper_inh.is_some() || has_keeper_flk.is_some() {
+            if let Some(tests) = has_keeper_inh {
+                for test in tests {
+                    out.inherited.insert(test.clone(), unit.clone());
+                }
+            }
+            if let Some(tests) = has_keeper_flk {
+                for test in tests {
+                    out.flaky.insert(test.clone(), unit.clone());
+                }
+            }
             continue;
         }
         let Some(got) = answers.get(unit).filter(|a| !a.tip.is_empty()) else {
@@ -110,7 +253,42 @@ pub fn judge(rows: &BTreeMap<String, Receipt>, answers: &Answers, absent: &BTree
         }
         for test in reds {
             if main.reds().contains(test) {
-                out.inherited.insert(test.clone(), unit.clone());
+                if let Some(scrubber) = &compiled {
+                    let tip_items = last.items.get(test).map(Vec::as_slice).unwrap_or(&[]);
+                    let base_items = main.items.get(test).map(Vec::as_slice).unwrap_or(&[]);
+                    if tip_items.is_empty() || base_items.is_empty() {
+                        out.notes.push(format!("{test}: not itemised (missing items on tip or base)"));
+                        out.inherited.insert(test.clone(), unit.clone());
+                    } else if tip_items.len() > opts.items_max || base_items.len() > opts.items_max {
+                        out.notes.push(format!(
+                            "{test}: not itemised (exceeds push.tests_items_max={})",
+                            opts.items_max
+                        ));
+                        out.inherited.insert(test.clone(), unit.clone());
+                    } else {
+                        let base_norm: BTreeSet<String> = base_items
+                            .iter()
+                            .map(|it| scrubber.scrub(it, opts.item_chars))
+                            .collect();
+                        let new_items: Vec<String> = tip_items
+                            .iter()
+                            .map(|it| scrubber.scrub(it, opts.item_chars))
+                            .filter(|it| !base_norm.contains(it))
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        if !new_items.is_empty() {
+                            out.caused.insert(
+                                test.clone(),
+                                format!("new failing item(s) on tip not on base: {}", new_items.join("; ")),
+                            );
+                        } else {
+                            out.inherited.insert(test.clone(), unit.clone());
+                        }
+                    }
+                } else {
+                    out.inherited.insert(test.clone(), unit.clone());
+                }
             } else {
                 out.caused.insert(test.clone(), "red on the tip, green on base".into());
             }
@@ -125,7 +303,13 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     fn red(ids: &[&str], passed: usize) -> Receipt {
-        Receipt { executed: true, passed, skipped: 0, failed: ids.iter().map(|s| (*s).to_owned()).collect() }
+        Receipt {
+            executed: true,
+            passed,
+            skipped: 0,
+            failed: ids.iter().map(|s| (*s).to_owned()).collect(),
+            items: BTreeMap::new(),
+        }
     }
 
     #[test]

@@ -3414,19 +3414,24 @@ function nativeTrapPlan(
       const tries = Math.max(1, Math.trunc(Number(setting("hub_cost.scope_adopt_wait_s")) / poll));
       ask = "{ [ -p " + fifo + " ] && { if read -t 0 -u 3; then " + pause + " fi; ! read -t 0 -u 3 && "
         + "echo \"" + toolUseId + " $__fleet_u $__fleet_p\" >&3; } 3<>" + fifo + "; } 2>/dev/null && "
-        + "for ((__fleet_i=0; __fleet_i<" + tries + "; __fleet_i++)); do " + look + " done; ";
+        + "{ for ((__fleet_i=0; __fleet_i<" + tries + "; __fleet_i++)); do " + look + " done; "
+        + "read -r __fleet_c <" + me + "; __fleet_c=${__fleet_c#0::}; }; ";
     }
     adopt = "case ${__fleet_c##*/} in fleet-call-*) ;; *) __fleet_s=${__fleet_c%/*}; __fleet_s=${__fleet_s##*/}; "
       + "case $__fleet_s in " + slicePat + ") ;; *) " + seat + " esac; "
       + "if [ -n \"$__fleet_s\" ]; then __fleet_u=fleet-call-$$-" + nonce + ".scope; __fleet_p=\"" + propsStr + "\"; " + ask
-      + got + " || { busctl --user --timeout=" + waitStr + " call "
+      + got + " || { __fleet_b=$(LC_ALL=C busctl --user --timeout=" + waitStr + " call "
       + "org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit "
-      + "'ssa(sv)a(sa(sv))' $__fleet_u fail $__fleet_p 0 "
-      + ">/dev/null 2>&1 && for ((__fleet_i=0; __fleet_i<" + iters + "; __fleet_i++)); do " + look + " done; "
+      + "'ssa(sv)a(sa(sv))' $__fleet_u fail $__fleet_p 0 2>&1); __fleet_r=$?; __fleet_w=; "
+      + "case \"$__fleet_r:$__fleet_b\" in 0:*|*:*\"already loaded\"*|*:*\"already exists\"*|*:*UnitExists*) "
+      + "__fleet_w=1; for ((__fleet_i=0; __fleet_i<" + iters + "; __fleet_i++)); do " + look + " done;; esac; "
       + "read -r __fleet_c <" + me + "; __fleet_c=${__fleet_c#0::}; }; "
-      + got + " || echo \"fleet: this call runs in no scope of its own "
-      + "(the user manager did not place it in $__fleet_s within hub_cost.scope_wait_s=" + waitStr + "), so no per-call CPU quota "
-      + "bounds it\" >&2; fi;; esac; ";
+      + got + " || { if [ -n \"$__fleet_w\" ]; then "
+      + "__fleet_d=\"the user manager did not place it in $__fleet_s within hub_cost.scope_wait_s=" + waitStr + "\"; "
+      + "else __fleet_b=${__fleet_b//$'\\r'/}; __fleet_b=${__fleet_b//$'\\n'/ }; __fleet_b=${__fleet_b:0:200}; "
+      + "__fleet_d=\"busctl StartTransientUnit for $__fleet_s failed, exit $__fleet_r${__fleet_b:+: $__fleet_b}\"; fi; "
+      + "echo \"fleet: this call runs in no scope of its own ($__fleet_d), so no per-call CPU quota "
+      + "bounds it\" >&2; }; fi;; esac; ";
   }
   const usage = (tag: string): string =>
     "while read -r __fleet_k __fleet_v; do [ \"$__fleet_k\" = usage_usec ] && echo \"" + tag + " $__fleet_v\"; done "
@@ -4418,13 +4423,14 @@ function walkReason(host: Host, program: string, args: readonly ScanWord[], path
 
 /** `_roots_reason`: THE ROOT RULE for a walk with no proven bound, the shell's and a built-in search tool's alike: it
  *  runs only from roots inside ONE git checkout; otherwise refused under hub_cost.unsettled_recursive=refuse, noted
- *  under =note. */
+ *  under =note. A root that walks nothing (missing, or an existing non-directory: a regular file) is not judged. */
 function rootsReason(host: Host, program: string, paths: readonly (string | null)[], follows: boolean,
   setting: (key: string) => Json, unsettled: Unsettled[]): string | null {
-  // A root that does not exist walks nothing, so only the others are judged (`os.path.exists`).
+  // A root that does not exist walks nothing (`os.path.exists`), and an existing root that is not a directory walks
+  // nothing either: the same rule searchToolReason applies (st.kind !== "dir" returns null). Only existing directory
+  // roots and the unresolved null root are judged.
   const checked: (string | null)[] = [];
   const seenPaths: Set<string | null> = new Set();
-  const isDir: Map<string, boolean> = new Map();
   for (const p of paths) {
     if (seenPaths.has(p)) continue;
     seenPaths.add(p);
@@ -4433,10 +4439,7 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
       continue;
     }
     const st = host.fact("path.stat", { path: p, follow: true });
-    if (st.exists) {
-      checked.push(p);
-      isDir.set(p, st.kind === "dir");
-    }
+    if (st.exists && st.kind === "dir") checked.push(p);
   }
   if (checked.length === 0) return null;
   const memo: Map<string, string | null> = new Map();
@@ -4445,9 +4448,8 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
     if (p === null) {
       homes.add(null);
     } else {
-      // A non-directory cannot hold `<p>/.git`, so start at its parent directory (memoized across glob siblings).
-      const start = isDir.get(p) ? p : pyDirname(p);
-      homes.add(checkoutOf(host, start, memo));
+      // Every remaining root is a directory (non-dirs were left out above): its own directory starts the checkout walk.
+      homes.add(checkoutOf(host, p, memo));
     }
   }
   if (!homes.has(null) && homes.size === 1) {

@@ -138,8 +138,7 @@ fn interrupt(duty: &SeatsDuty, record: &Map<String, Value>, session: &str, door:
         .into_iter().find(|p| p.handle == handle).ok_or_else(|| format!("its pane {handle} is not listed"))?;
     if !pane.alive { return Err(format!("the pane {handle} is listed but dead")); }
     let mut read = || -> Draft { host.draft(handle).unwrap_or_else(|| Err(HostError::unreadable("the host reads no input box"))) };
-    let now = (door.clock.now)();
-    let person = if draft_counts(pane.agent.as_deref()) { None } else { attended(&mut read, None, None, door.settle_s, now, door.clock.sleep) };
+    let person = if draft_counts(pane.agent.as_deref()) { None } else { attended(&mut read, door.settle_s, door.clock.sleep) };
     match gate_send(&read(), pane.agent.as_deref(), person) {
         Gate::Pass => {}
         Gate::Refuse { why } => return Err(format!("no key was typed: {why}")),

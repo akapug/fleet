@@ -431,10 +431,25 @@ fn reading(
 
 /// Register every resident cache in `fleetd-front` using `Weak` handles so `HeapCensus` creates no reference cycles.
 pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
-    let ids = Arc::downgrade(c.identities);
+    let ids_key = Arc::downgrade(c.identities);
     census.register(move || {
-        let entries = ids.upgrade().map_or(0, |id| id.len());
+        let entries = ids_key.upgrade().map_or(0, |id| id.census_counts().0);
         reading("auth.identities", "auth.rs:Snapshot::by_key", entries, None, None, None, "identities.file")
+    });
+    let ids_known = Arc::downgrade(c.identities);
+    census.register(move || {
+        let entries = ids_known.upgrade().map_or(0, |id| id.census_counts().1);
+        reading("auth.identities.known_names", "auth.rs:Snapshot::known_names", entries, None, None, None, "identities.file")
+    });
+    let ids_name = Arc::downgrade(c.identities);
+    census.register(move || {
+        let entries = ids_name.upgrade().map_or(0, |id| id.census_counts().2);
+        reading("auth.identities.by_name_seat", "auth.rs:Snapshot::by_name_seat", entries, None, None, None, "identities.file")
+    });
+    let ids_label = Arc::downgrade(c.identities);
+    census.register(move || {
+        let entries = ids_label.upgrade().map_or(0, |id| id.census_counts().3);
+        reading("auth.identities.seat_label_lower", "auth.rs:Snapshot::seat_label_lower", entries, None, None, None, "identities.file")
     });
 
     let max_conn = c.settings.max_connections;
@@ -637,7 +652,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn the_trim_ticker_trims_fragmented_arenas_on_its_stride_and_0_trims_never() {
-        let root = std::env::temp_dir().join(format!("current-heap-trim-ticker-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-heap-trim-ticker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // Keep `off` and `on` on separate config roots: sharing one `settings.json` let the main thread overwrite 0 with
         // 1 before `off`'s thread ran its first `trim_stride` read under CPU contention (job_2b070fd07d326dd256d94ef6).

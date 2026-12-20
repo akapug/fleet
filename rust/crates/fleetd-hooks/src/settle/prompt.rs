@@ -592,6 +592,9 @@ struct SeenState {
     fired: Map<String, Value>,
     fps: Map<String, Value>,
     pinned: Option<String>,
+    pinned_turn: Option<i64>,
+    pinned_checkpoint: Option<i64>,
+    pinned_step: Option<i64>,
     pinned_lines: Vec<String>,
     nudges: Map<String, Value>,
     lines: BTreeMap<String, (i64, i64)>,
@@ -612,6 +615,9 @@ impl SeenState {
             fired: Map::new(),
             fps: Map::new(),
             pinned: None,
+            pinned_turn: None,
+            pinned_checkpoint: None,
+            pinned_step: None,
             pinned_lines: Vec::new(),
             nudges: Map::new(),
             lines: BTreeMap::new(),
@@ -722,6 +728,9 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
         fired,
         fps: str_entries(d.get("fps")),
         pinned: text(d.get("pinned")),
+        pinned_turn: d.get("pinned_turn").and_then(Value::as_i64).filter(|t| *t > 0),
+        pinned_checkpoint: d.get("pinned_checkpoint").and_then(Value::as_i64).filter(|t| *t > 0),
+        pinned_step: d.get("pinned_step").and_then(Value::as_i64).filter(|t| *t >= 0),
         pinned_lines: strings(d.get("pinned_lines")),
         nudges: str_entries(d.get("nudges")),
         lines,
@@ -736,6 +745,83 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
     }
 }
 
+// Failure hints share the prompt ledger's nudge map and its context reset. Store only
+// fingerprints, not output or test names. The lookup runs only for a named failure.
+fn test_hint_key(payload: &Map<String, Value>, test: &str) -> String {
+    let agent = payload.get("agent_id").and_then(Value::as_str).unwrap_or_default();
+    format!("test:{}", pinned_digest(&format!("{agent}\0{test}")))
+}
+
+/// Only evaluations and staged answers own reservations. A deadline, eviction or failed
+/// write releases the key without spending the durable nudge. Never hold the mutex over IO.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingHints(std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>);
+
+#[derive(Debug)]
+pub(crate) struct HintReservation {
+    pending: PendingHints,
+    key: String,
+}
+
+impl Drop for HintReservation {
+    fn drop(&mut self) {
+        self.pending.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
+}
+
+impl PendingHints {
+    pub(crate) fn reserve(&self, dir: &Path, payload: &Map<String, Value>, test: &str) -> Option<HintReservation> {
+        let sid = payload.get("session_id")?.as_str().filter(|s| !s.is_empty())?;
+        let slug = super::pk_slug(sid);
+        let nudge = test_hint_key(payload, test);
+        let key = format!("{slug}:{nudge}");
+        if !self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+            return None;
+        }
+        let hold = HintReservation { pending: self.clone(), key };
+        // Reserve before checking disk: a prior delivery may just have written its ledger.
+        let path = dir.join(format!("{slug}.json"));
+        if read_doc(&path).is_some_and(|doc| doc["nudges"].get(&nudge).is_some()) {
+            return None;
+        }
+        Some(hold)
+    }
+}
+
+/// Spend only an actually delivered note. Update just its key under the session lock,
+/// without a turn increment or the per-prompt stale-sibling sweep.
+/// Whether an answer carries the failed-test hint for `test`. The hint ends at the test name (no `--show <expr>`
+/// placeholder), so the name must be the whole selector, never a prefix of a longer test named beside it.
+fn hint_delivered(action: &str, test: &str) -> bool {
+    let needle = format!("debug --test {test}");
+    action.match_indices(&needle).any(|(at, _)| {
+        action[at + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || "_:/.-".contains(c)))
+    })
+}
+
+pub(crate) fn record_test_hint(env: &Env<'_>, s: &Settlement) {
+    let trap_root = crate::hubcost::trap_root(env.global_dir);
+    let Some(test) = crate::pa_hint::test_failure::selector(&s.payload, s.event == crate::Event::PostToolUseFailure, &trap_root) else { return };
+    if !hint_delivered(&s.action, &test) { return; }
+    let Some(sid) = s.payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
+    let dir = super::inject_seen_dir(env.global_dir, env.settings, env.home);
+    let slug = super::pk_slug(sid);
+    if fs::create_dir_all(&dir).is_err() { return; }
+    let Some(_held) = lock(&dir.join(format!("{slug}.json.lock"))) else { return };
+    let path = dir.join(format!("{slug}.json"));
+    let mut doc = match read_doc(&path) {
+        Some(Value::Object(doc)) => doc,
+        None if !path.exists() => Map::from_iter([("v".into(), json!(1)), ("turn".into(), json!(0)), ("fired".into(), json!({}))]),
+        _ => return,
+    };
+    let Some(nudges) = doc.entry("nudges").or_insert_with(|| json!({})).as_object_mut() else { return };
+    nudges.insert(test_hint_key(&s.payload, &test), json!("shown"));
+    write(&path, &pyjson::PyJson::from(&Value::Object(doc)));
+}
+
 fn ending_pair(v: &Value) -> bool {
     v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|x| x.is_null() || x.is_string()))
 }
@@ -746,7 +832,75 @@ pub(crate) fn pinned_digest(text: &str) -> String {
     fleetd_infra::crypto::sha256_hex(text.as_bytes())[..16].to_string()
 }
 
-pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<String>, String> {
+/// The pinned advice state this session's context last heard, read from `<inject.seen_dir>/<slug>.json`.
+pub(crate) struct HeardPinned {
+    digest: String,
+    turn: i64,
+    pinned_turn: Option<i64>,
+    pinned_checkpoint: Option<i64>,
+    pinned_step: Option<i64>,
+}
+
+impl HeardPinned {
+    /// Whether `digest` is still fresh in this context under `redeliver_every_turns`:
+    /// - digest mismatch -> `false` (store changed, deliver immediately)
+    /// - `redeliver_every_turns == 0` -> `true` (hold for entire context until boundary or store change)
+    /// - `redeliver_every_turns > 0` -> `true` only while `(turn + 1) - pinned_turn < redeliver_every_turns`;
+    ///   missing or invalid `pinned_turn` fails safe (`false`) so legacy seen files re-deliver and stamp it.
+    pub(crate) fn is_fresh(&self, digest: &str, redeliver_every_turns: usize) -> bool {
+        if self.digest != digest {
+            return false;
+        }
+        if redeliver_every_turns == 0 {
+            return true;
+        }
+        let Some(last_turn) = self.pinned_turn else {
+            return false;
+        };
+        let next_turn = self.turn.saturating_add(1);
+        if last_turn <= 0 || next_turn < last_turn {
+            return false;
+        }
+        let cadence = i64::try_from(redeliver_every_turns).unwrap_or(i64::MAX);
+        next_turn.saturating_sub(last_turn) < cadence
+    }
+
+    /// Whether an AGY transcript `CHECKPOINT` compaction boundary has occurred since pinned advice
+    /// was last delivered in this conversation.
+    pub(crate) fn checkpoint_crossed(
+        &self,
+        obs: Option<crate::adapters::AgyTranscriptCheckpoint>,
+    ) -> bool {
+        let Some(obs) = obs else {
+            return false;
+        };
+        match obs {
+            crate::adapters::AgyTranscriptCheckpoint::Unread => true,
+            crate::adapters::AgyTranscriptCheckpoint::Read {
+                latest_checkpoint,
+                earliest_step,
+                truncated,
+                ..
+            } => match latest_checkpoint {
+                Some(cp) => self.pinned_checkpoint.is_none_or(|prev| cp > prev),
+                None => {
+                    if self.pinned_checkpoint.is_some_and(|prev| prev > 0) {
+                        return true;
+                    }
+                    if truncated {
+                        !self
+                            .pinned_step
+                            .is_some_and(|ps| earliest_step.is_some_and(|es| es <= ps))
+                    } else {
+                        false
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<HeardPinned>, String> {
     if session.is_empty() {
         return Ok(None);
     }
@@ -759,7 +913,22 @@ pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<Stri
     let Some(Value::Object(d)) = read_doc(&path) else {
         return Err(format!("{} does not read as a seen document", path.display()));
     };
-    Ok(text(d.get("pinned")))
+    let Some(digest) = text(d.get("pinned")) else {
+        return Ok(None);
+    };
+    let Some(turn) = d.get("turn").and_then(Value::as_i64).filter(|t| *t >= 0) else {
+        return Err(format!("{} has missing or invalid turn", path.display()));
+    };
+    let pinned_turn = d.get("pinned_turn").and_then(Value::as_i64).filter(|t| *t > 0);
+    let pinned_checkpoint = d.get("pinned_checkpoint").and_then(Value::as_i64).filter(|t| *t > 0);
+    let pinned_step = d.get("pinned_step").and_then(Value::as_i64).filter(|t| *t >= 0);
+    Ok(Some(HeardPinned {
+        digest,
+        turn,
+        pinned_turn,
+        pinned_checkpoint,
+        pinned_step,
+    }))
 }
 
 /// The posture memo's `ending` pair this session's context last heard, for the prompt chain's posture lane: one small
@@ -832,6 +1001,15 @@ fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
         "posture": seen.posture,
         "fleet_phase": seen.fleet_phase,
     });
+    if let Some(t) = seen.pinned_turn {
+        out["pinned_turn"] = json!(t);
+    }
+    if let Some(cp) = seen.pinned_checkpoint {
+        out["pinned_checkpoint"] = json!(cp);
+    }
+    if let Some(step) = seen.pinned_step {
+        out["pinned_step"] = json!(step);
+    }
     for (key, value) in [("pace5h", &seen.pace5h), ("pace7dhomed", &seen.pace7dhomed), ("pacecoach", &seen.pacecoach)] {
         if let Some(v) = value {
             out[key] = Value::String(v.clone());
@@ -1024,12 +1202,17 @@ pub(crate) fn is_peer_wake_or_handback(prompt: &str, now: f64) -> bool {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rendered {
+    pub whisper: usize,
+    /// The aftlog reading the whisper lane carried, marked delivered once the answer has left.
+    pub aftlog: Option<String>,
     pub pinned: usize,
     pub reflex: usize,
     pub posture: usize,
     pub state: usize,
     pub jit: usize,
     pub pinned_block: Option<String>,
+    pub pinned_checkpoint: Option<i64>,
+    pub pinned_step: Option<i64>,
     pub words: BTreeMap<String, String>,
     pub project: Option<String>,
     pub has_project: bool,
@@ -1060,12 +1243,16 @@ impl Rendered {
             "op": WHISPER_AFTER,
             "args": {
                 "rendered": {
+                    "whisper": self.whisper,
+                    "aftlog": self.aftlog,
                     "pinned": self.pinned,
                     "reflex": self.reflex,
                     "posture": self.posture,
                     "state": self.state,
                     "jit": self.jit,
                     "pinned_block": self.pinned_block,
+                    "pinned_checkpoint": self.pinned_checkpoint,
+                    "pinned_step": self.pinned_step,
                     "words": self.words,
                     "project": self.project,
                     "seat": self.seat,
@@ -1106,12 +1293,16 @@ impl Rendered {
             })
             .unwrap_or_default();
         Some(Self {
+            whisper: n("whisper"),
+            aftlog: text(r.get("aftlog")),
             pinned: n("pinned"),
             reflex: n("reflex"),
             posture: n("posture"),
             state: n("state"),
             jit: n("jit"),
             pinned_block: text(r.get("pinned_block")),
+            pinned_checkpoint: r.get("pinned_checkpoint").and_then(Value::as_i64).filter(|t| *t > 0),
+            pinned_step: r.get("pinned_step").and_then(Value::as_i64).filter(|t| *t >= 0),
             words: r
                 .get("words")
                 .and_then(Value::as_object)
@@ -1296,7 +1487,7 @@ fn attempt_hex() -> String {
     }
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     UtcTimestamp::now().map(UtcTimestamp::format_utc_seconds).unwrap_or_default()
 }
 
@@ -1368,7 +1559,7 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
             "encoding": "utf-8",
             "rendered_bytes": bytes,
             "lane_bytes": {
-                "whisper": 0,
+                "whisper": rendered.whisper,
                 "pinned": rendered.pinned,
                 "reflex": rendered.reflex,
                 "posture": rendered.posture,
@@ -1421,6 +1612,13 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
         seen.turn = turn;
         if rendered.pinned_block.is_some() {
             seen.pinned = rendered.pinned_block.clone();
+            seen.pinned_turn = Some(turn);
+            if let Some(cp) = rendered.pinned_checkpoint {
+                seen.pinned_checkpoint = Some(cp);
+            }
+            if let Some(step) = rendered.pinned_step {
+                seen.pinned_step = Some(step);
+            }
         }
         for (id, score, fp) in &rendered.jit_delivered {
             seen.fired.insert(id.clone(), json!([turn, score]));
@@ -1436,6 +1634,11 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     // 2a. Ghost-tip pilot follow-up, predictions, tip and trace (written only after answer left).
     if let Some(gt) = rendered.ghost_tip.as_ref() {
         crate::ghosttip::settle_after(env.global_dir, env.settings, gt);
+    }
+
+    // 2a. The aftlog line this answer carried is said once: marked delivered only when the answer left with it.
+    if let Some(id) = rendered.aftlog.as_deref().filter(|_| !s.denied && bytes > 0 && !session.is_empty()) {
+        crate::aftlog::delivered(env.global_dir, session, id, &ts);
     }
 
     if !s.denied {
@@ -1505,36 +1708,89 @@ fn arrival_cap<'a>(kind: &str, setting: &dyn Fn(&str) -> Option<&'a Value>) -> i
     }
 }
 
+/// Parameters shared by delivered and suppressed `agy:PreInvocation` wake audit/seen records.
+pub(crate) struct AgyWakeRecord<'a> {
+    pub(crate) global_dir: &'a Path,
+    pub(crate) settings: &'a BTreeMap<String, Value>,
+    pub(crate) home: Option<&'a str>,
+    pub(crate) session: &'a str,
+    pub(crate) wake: &'a crate::chains::WakePinned,
+    pub(crate) began: Instant,
+}
+
 pub(crate) fn record_agy_wake(
-    global_dir: &Path,
-    settings: &BTreeMap<String, Value>,
-    home: Option<&str>,
-    session: &str,
+    rec: &AgyWakeRecord<'_>,
     digest: &str,
-    wake: &crate::chains::WakePinned,
-    began: Instant,
+    checkpoint: Option<crate::adapters::AgyTranscriptCheckpoint>,
+    reset_seen: bool,
 ) {
-    let (text, admitted, candidates, project) = wake;
+    let (text, admitted, candidates, project) = rec.wake;
     let text_bytes = text.len();
     let ts = now_iso();
     let deliv: Vec<Value> = admitted.lines.iter().zip(&admitted.ids).map(|(l, id)| json!([id, l.len()])).collect();
     let row = json!({
-        "v": 2, "ts": ts, "project": project.as_deref(), "session": session,
-        "elapsed_ms": (began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+        "v": 2, "ts": ts, "project": project.as_deref(), "session": rec.session,
+        "elapsed_ms": (rec.began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
         "sample": { "encoding": "utf-8", "rendered_bytes": text_bytes, "lane_bytes": {"whisper": 0, "pinned": text_bytes, "jit": 0, "reflex": 0} },
         "arrival": "agy-wake", "moments": [], "timed_out": false, "fast_path": false,
         "fired": {"pinned": admitted.ids, "jit": [], "reflex": []}, "delivered": {"pinned": deliv, "jit": [], "reflex": []},
         "pinned_over_budget": admitted.dropped_ids, "pinned_over_why": "budget", "candidates": candidates,
         "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
     });
-    let ledger = global_dir.join(".state/inject-ledger.jsonl");
-    let max = settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
+    let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
+    let max = rec.settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
     append_rotating(&ledger, format!("{row}\n").as_bytes(), max, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
-    if !session.is_empty() && !digest.is_empty() {
-        let seen_dir = super::inject_seen_dir(global_dir, settings, home);
-        let mut seen = seen_load(&seen_dir, session);
+    if !rec.session.is_empty() && !digest.is_empty() {
+        let seen_dir = super::inject_seen_dir(rec.global_dir, rec.settings, rec.home);
+        let mut seen = if reset_seen {
+            SeenState::fresh()
+        } else {
+            seen_load(&seen_dir, rec.session)
+        };
+        seen.turn = seen.turn.saturating_add(1);
         seen.pinned = Some(digest.to_string());
-        seen_save(&seen_dir, session, &seen, &ts);
+        seen.pinned_turn = Some(seen.turn);
+        if let Some(crate::adapters::AgyTranscriptCheckpoint::Read {
+            latest_checkpoint,
+            latest_step,
+            ..
+        }) = checkpoint
+        {
+            if let Some(cp) = latest_checkpoint.filter(|t| *t > 0) {
+                seen.pinned_checkpoint = Some(cp);
+            }
+            if let Some(step) = latest_step.filter(|t| *t >= 0) {
+                seen.pinned_step = Some(step);
+            }
+        }
+        seen_save(&seen_dir, rec.session, &seen, &ts);
+    }
+}
+
+/// Record a suppressed opening `agy:PreInvocation` wake: append a zero-byte `arrival: "agy-wake"` audit
+/// row with `in_context` to `<global>/.state/inject-ledger.jsonl`, and advance the per-context turn counter
+/// when `advance_turn` is true (`inject.pinned_redeliver_every_turns > 0`).
+pub(crate) fn record_agy_wake_suppressed(rec: &AgyWakeRecord<'_>, advance_turn: bool) {
+    let (_, admitted, candidates, project) = rec.wake;
+    let ts = now_iso();
+    let row = json!({
+        "v": 2, "ts": ts, "project": project.as_deref(), "session": rec.session,
+        "elapsed_ms": (rec.began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+        "sample": { "encoding": "utf-8", "rendered_bytes": 0, "lane_bytes": {"whisper": 0, "pinned": 0, "jit": 0, "reflex": 0} },
+        "arrival": "agy-wake", "moments": [], "timed_out": false, "fast_path": false,
+        "in_context": admitted.ids.len(),
+        "fired": {"pinned": [], "jit": [], "reflex": []}, "delivered": {"pinned": [], "jit": [], "reflex": []},
+        "pinned_over_budget": admitted.dropped_ids, "pinned_over_why": "budget", "candidates": candidates,
+        "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
+    });
+    let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
+    let max = rec.settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
+    append_rotating(&ledger, format!("{row}\n").as_bytes(), max, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+    if advance_turn && !rec.session.is_empty() {
+        let seen_dir = super::inject_seen_dir(rec.global_dir, rec.settings, rec.home);
+        let mut seen = seen_load(&seen_dir, rec.session);
+        seen.turn = seen.turn.saturating_add(1);
+        seen_save(&seen_dir, rec.session, &seen, &ts);
     }
 }
 
@@ -1633,5 +1889,15 @@ mod hardening_w4_tests {
         let n = rw.read(&mut buf).unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(&buf[..n], b"END", "append_rotating must not write ledger bytes into a FIFO");
+    }
+
+    #[test]
+    fn a_hint_counts_delivered_only_for_the_whole_test_name_not_a_longer_tests_prefix() {
+        let action = r#"{"hookSpecificOutput":{"additionalContext":"see why: fixture-tool inspect debug --test module::same_extra","hookEventName":"PostToolUse"}}"#;
+        assert!(hint_delivered(action, "module::same_extra"));
+        assert!(!hint_delivered(action, "module::same"), "a longer test name must not spend a shorter one's hint");
+        let new = r#"{"hookSpecificOutput":{"additionalContext":"see why: fixture-tool inspect debug --test module::name\n","hookEventName":"PostToolUse"}}"#;
+        assert!(hint_delivered(new, "module::name"));
+        assert!(hint_delivered(r#"..."debug --test module::name""#, "module::name"));
     }
 }

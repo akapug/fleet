@@ -288,10 +288,10 @@ fn head(cwd: &Path) -> Option<String> {
             return is_git_oid(sha).then(|| sha.to_owned());
         }
     }
-    let packed = read_text(&common.join("packed-refs"))?;
-    packed
-        .lines()
-        .find_map(|l| l.split_once(' ').filter(|(sha, r)| *r == name && is_git_oid(sha)).map(|(sha, _)| sha.to_owned()))
+    match fleetd_infra::revlist_cache::lookup_packed_ref_status(&common, name) {
+        fleetd_infra::revlist_cache::PackedRefStatus::Resolved(sha) if is_git_oid(&sha) => Some(sha),
+        _ => None,
+    }
 }
 
 struct Lease {
@@ -676,5 +676,51 @@ mod hardening_w3_tests {
         let got = head(&repo);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(got.as_deref(), Some(sha.as_str()));
+    }
+
+    #[test]
+    fn part13ac_friction_record_head_packed_refs_hits_revlist_cache() {
+        let dir = fresh_dir("headpacked13ac");
+        let repo = dir.join("repo");
+        let git = repo.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        let sha1 = "c".repeat(40);
+        let sha2 = "d".repeat(40);
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut packed = String::with_capacity(4_800_000);
+        packed.push_str("# pack-refs with: peeled fully-peeled sorted \n");
+        for i in 0..48_000 {
+            packed.push_str(&format!("{sha1} refs/heads/lane/pad-{i:06}-xxxxxxxxxxxxxxxxxxxxxxxxx\n"));
+        }
+        packed.push_str(&format!("{sha1} refs/heads/main\n"));
+        assert!(packed.len() > 4_500_000, "packed-refs fixture must exceed 4 MiB: {}", packed.len());
+        let packed_path = git.join("packed-refs");
+        fs::write(&packed_path, &packed).unwrap();
+        let old_t = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        fs::File::options().write(true).open(&packed_path).unwrap().set_modified(old_t).unwrap();
+
+        assert_eq!(head(&repo).as_deref(), Some(sha1.as_str()));
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("thread rchar");
+        for _ in 0..5 {
+            assert_eq!(head(&repo).as_deref(), Some(sha1.as_str()));
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("thread rchar").saturating_sub(r0);
+        assert!(
+            warm_rchar < 256 * 1024,
+            "5 warm friction_record::head calls over >4 MiB packed-refs must hit PACKED_REFS_CACHE (< 256 KiB), got {warm_rchar} B"
+        );
+
+        // Updating packed-refs invalidates immediately.
+        fs::write(&packed_path, format!("# pack-refs with: peeled\n{sha2} refs/heads/main\n")).unwrap();
+        assert_eq!(head(&repo).as_deref(), Some(sha2.as_str()));
+
+        // Symlinked packed-refs fails closed.
+        let target = dir.join("real-packed-refs");
+        fs::rename(&packed_path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &packed_path).unwrap();
+        assert_eq!(head(&repo), None, "symlinked packed-refs must fail closed");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

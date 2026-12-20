@@ -75,6 +75,24 @@ fn expect_pid(flags: &BTreeMap<&str, &str>) -> Result<Option<i32>, CliAnswer> {
         .ok_or_else(|| CliAnswer::refuse(2, format!("fleet seat relaunch: --expect-pid wants a process id, not {word:?}")))).transpose()
 }
 
+/// Why a relaunch of a Devin seat starts a fresh conversation instead of resuming `session`, or None to resume it.
+///
+/// At 102,511 nodes (about 1 GB, in a 12 GB store shared with another seat) its CLI logged
+/// time_to_first_prompt_ms=143859, and its TUI's main thread ran at a third of a core drawing only a frozen
+/// "Thinking · 0s" while its agent worked unseen; the fresh spawn after it logged 766 ms and drew every tool call.
+/// Past `seat.devin_resume_max_nodes` (0: off) the relaunch is the spawn's fresh start; the old conversation stays
+/// in the store, and its record's `session_prev` names it for `fleet seat fold --from-session`. A store that does
+/// not read, or another family, resumes as before.
+fn outgrown(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, session: &str) -> Option<String> {
+    if !crate::recipe::program_row(record).is_some_and(|f| f.name == "devin") { return None; }
+    let bound = start_settings_map(&duty.global_dir).ok()?.get(DEVIN_RESUME_MAX_NODES).and_then(Value::as_i64).filter(|b| *b > 0)?;
+    let nodes = crate::devinstore::session_nodes(record, session).ok()?;
+    (nodes > bound).then(|| format!("session {session} holds {nodes} message nodes, past {DEVIN_RESUME_MAX_NODES} {bound}, and a resume loads them all before its first prompt, so {seat} starts a fresh conversation; `fleet seat fold {seat} --from-session` carries the old one"))
+}
+
+/// The bound [`outgrown`] reads.
+pub(super) const DEVIN_RESUME_MAX_NODES: &str = "seat.devin_resume_max_nodes";
+
 fn session_refusal(seat: &str, record: &Map<String, Value>, asked: &str) -> Option<CliAnswer> {
     let uuid = super::noderelaunch::session_id(asked);
     let (ported, resumed) = (crate::foldresume::fold_port(record).is_some(), crate::recipe::resume_port(record).is_some());
@@ -170,13 +188,16 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     let recorded = own.or_else(|| record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
     let mut named: Vec<String> = Vec::new();
     if req_session.is_none() && recorded.is_none() && claude_harness(&record) {
-        let Some(live) = crate::health_read::own_row(&record, &duty.seat_census(seat), seat).and_then(|row| row.session.clone()) else {
+        let Some(live) = crate::health_read::own_row(&record, &duty.walk_census(), seat).and_then(|row| row.session.clone()) else {
             return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat} has no session on its record and no live process naming one, so a relaunch would start a fresh session; `fleet seat spawn {seat} --replace` starts one on purpose"));
         };
         named = rest.iter().cloned().chain(["--session".to_owned(), live]).collect();
     }
     let rest = if named.is_empty() { rest } else { &named[..] };
     let session = req_session.or(recorded.as_deref()).or(named.last().map(String::as_str));
+    // A DEVIN CONVERSATION PAST seat.devin_resume_max_nodes STARTS FRESH ([`outgrown`]); a session the caller names is resumed.
+    let outgrown = if req_session.is_none() { session.and_then(|s| outgrown(duty, seat, &record, s)) } else { None };
+    let session = if outgrown.is_some() { None } else { session };
     let renders = !bools.contains("--dry-run") && crate::proxy::renders_config(&record);
     let pre_rendered = renders && crate::proxytriple::start_port(&record).is_none();
     let ensure_config = || -> Option<CliAnswer> {
@@ -215,6 +236,7 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         }
         let line = start.line();
         let mut lines = vec![format!("fleet seat relaunch {seat} - plan (nothing changed): {line}"), format!("  drain: {drain}"), first_turn_plan(&start)];
+        if let Some(why) = &outgrown { lines.push(format!("  fresh: {why}")); }
         if let Some(note) = harness_note { lines.push(format!("  harness: {note}")); }
         return CliAnswer::out(0, lines);
     }
@@ -229,7 +251,7 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     if now_mode && exit_text.is_none() {
         return CliAnswer::refuse(1, format!("fleet seat relaunch --now: {seat} runs {}, whose family names no exit text, so --now cannot end it from its prompt; nothing was typed, stopped or started. {}", record.get("harness").and_then(Value::as_str).unwrap_or("an unnamed harness"), crate::relaunchstop::cuts_the_turn(seat, None)));
     }
-    let census = duty.seat_census(seat);
+    let census = duty.walk_census();
     let (liveness, unknown) = duty.process_gone(seat, &record, &census);
     let mut drain = !now_mode && !bools.contains("--no-drain");
     let gone = liveness == crate::wake::relaunch::ProcessGone::Gone;
@@ -253,7 +275,7 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
                 }
                 Err(why) => return queue_turn_end(duty, call, seat, &record, &census, rest, exit_text.as_deref(), &why),
             },
-            crate::wake::relaunch::ProcessGone::Live if drain => return queue_relaunch(duty, call, seat, &record, &census, rest, exit_text.as_deref(), bools.contains("--force")),
+            crate::wake::relaunch::ProcessGone::Live if drain => return queue_relaunch(duty, call, seat, &record, &census, rest, exit_text.as_deref(), bools.contains("--force"), None),
             _ => {}
         }
     }
@@ -281,6 +303,7 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
             return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat}'s pane host cannot place a new pane ({err}); nothing was typed, stopped or started"));
         }
     };
+    if let Some(why) = &outgrown { crate::wake::relaunch::append_log(&records_dir, seat, &format!("fresh: {why}")); }
     let work = Finish {
         seat: seat.to_owned(), record, census, start, host_start, stop: stop.as_ref().map(StopHow::of), liveness, now_mode, turn_ended, gone, drain,
         req_session: req_session.map(str::to_owned), session: session.map(str::to_owned), intent_path,
@@ -689,7 +712,7 @@ pub(super) fn arm_prompt_answer(duty: &SeatsDuty, seat: &str, handle: &str) -> O
 /// Refused, with nothing typed, for a family whose CLI is not measured to hold a typed command to its turn end, and for
 /// a seat whose background work the exit would end unless `--force`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn queue_relaunch(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, rest: &[String], exit_text: Option<&str>, force: bool) -> CliAnswer {
+pub(super) fn queue_relaunch(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, rest: &[String], exit_text: Option<&str>, force: bool, drain_rest: Option<DrainRest<'_>>) -> CliAnswer {
     use crate::host::Settings;
     let claude = matches!(record.get("harness").and_then(Value::as_str), Some("claude" | "claude-native" | "claude-proxy"));
     let Some(exit) = exit_text.filter(|_| claude) else {
@@ -712,8 +735,16 @@ pub(super) fn queue_relaunch(duty: &SeatsDuty, call: &Call<'_>, seat: &str, reco
         }
     }
     let register = duty.register();
-    let holds = DutyHolds { duty, register: &register, waking: None };
-    let gated = seat_gate(&hs, host.as_ref(), &holds, record);
+    let duty_holds = DutyHolds { duty, register: &register, waking: None };
+    let drain_holds = drain_rest.map(|drain_rest| DrainHolds {
+        inner: DutyHolds { duty, register: &register, waking: None },
+        drain_rest,
+    });
+    let holds: &dyn crate::host::Holds = match &drain_holds {
+        Some(h) => h,
+        None => &duty_holds,
+    };
+    let gated = seat_gate(&hs, host.as_ref(), holds, record);
     let origin = std::time::Instant::now();
     let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
     let mut now = || origin.elapsed().as_secs_f64();
@@ -777,7 +808,7 @@ impl SeatsDuty {
         let answer = as_kernel(by, |call| relaunch_with(self, call, args, RelaunchAnswer::AtEnd, asked));
         let seat = args.first().map(String::as_str).unwrap_or_default();
         let after = match self.register().get_map(seat) {
-            Ok(Some(record)) => match self.process_gone(seat, &record, &self.seat_census(seat)).0 {
+            Ok(Some(record)) => match self.process_gone(seat, &record, &self.walk_census()).0 {
                 crate::wake::relaunch::ProcessGone::Live => Some(true),
                 crate::wake::relaunch::ProcessGone::Gone => Some(false),
                 crate::wake::relaunch::ProcessGone::Unknown => None,

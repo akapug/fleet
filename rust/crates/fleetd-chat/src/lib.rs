@@ -111,6 +111,7 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(search_cache::census());
     out.extend(settings::census());
     out.extend(span_index::census());
+    out.extend(stopread::census());
     out.extend(store::census());
     out.extend(wake::census());
     out

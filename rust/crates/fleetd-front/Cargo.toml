@@ -35,3 +35,5 @@ regex-lite = { version = "=0.1.9" }
 
 [dev-dependencies]
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
+# Client for the composed web-listener lifecycle test; use Console's already pinned rustls.
+rustls = { version = "=0.23.41", default-features = false, features = ["std", "ring"] }

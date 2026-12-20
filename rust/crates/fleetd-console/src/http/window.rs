@@ -7,7 +7,7 @@ use serde_json::json;
 
 const HEADER: &str = "x-fleet-window";
 const VERDICT: &str = "/api/decisions/verdict";
-const CHAT: &[&str] = &["/api/owner/chat", "/api/owner/reply", "/api/owner/dm"];
+const CHAT: &[&str] = &["/api/owner/chat", "/api/owner/reply", "/api/owner/dm", "/api/owner/react"];
 
 pub(super) fn now() -> Option<u64> {
     UtcTimestamp::now()?.unix_parts().0.try_into().ok()
@@ -83,7 +83,9 @@ impl Console {
             && self
                 .check_loopback_page(request, normalize_ip(addr.ip()))
                 .is_ok();
-        let remote = listener == ListenerKind::Tailnet && device.is_some() && header.is_none();
+        let remote = matches!(listener, ListenerKind::Tailnet | ListenerKind::TailnetTls)
+            && device.is_some()
+            && header.is_none();
         if !self.windows_enabled() || !(local || remote) {
             drain_content_length(stream, request, self.settings.max_request_bytes);
             return denied();
@@ -104,7 +106,7 @@ impl Console {
             let Ok(_serial) = self.window_changes.lock() else {
                 return unavailable();
             };
-            let Some(cookie) = self.device_write(request, d) else {
+            let Some(cookie) = self.device_write(request, d, listener) else {
                 return denied();
             };
             let id = fields.get("id").and_then(Value::as_str).unwrap_or("");
@@ -136,7 +138,7 @@ impl Console {
             }
             response
                 .extra_headers
-                .push_str(&format!("Set-Cookie: {cookie}\r\n"));
+                .push_str(&format!("Set-Cookie: {}\r\n", cookie_for_listener(&cookie, listener)));
             return response;
         }
         let Some(token) = header.filter(|_| local) else {
@@ -145,9 +147,11 @@ impl Console {
         match action {
             Some("request") if token == "request" => {
                 let Some(door) = &self.tailnet else { return denied() };
-                let address = SocketAddr::new(door.bind_ip, self.settings.port);
+                let address = self
+                    .hub_https_base()
+                    .unwrap_or_else(|| SocketAddr::new(door.bind_ip, self.settings.port).to_string());
                 return result(self.windows.request(
-                    &address.to_string(),
+                    &address,
                     time,
                     self.settings.window_request_s,
                 ));
@@ -195,6 +199,10 @@ impl Console {
         let response = match (path, &self.decisions, &self.chat) {
             (VERDICT, Some(store), _) => {
                 let (status, body) = store.verdict_route(fields, By::Owner(WINDOW_DOOR));
+                HttpResponse::json(status, body)
+            }
+            ("/api/owner/react", _, Some(chat)) => {
+                let (status, body) = chat.react(fields);
                 HttpResponse::json(status, body)
             }
             (_, _, Some(chat)) if CHAT.contains(&path) => {

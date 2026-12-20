@@ -405,7 +405,13 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
         let Some(Ok(old)) = listing.readings.get(&a.id).cloned() else { continue };
         let Some(why) = orca_old(a, &old, now, bound) else { continue };
         let Some(home) = homes.iter().find(|h| h.name == a.name) else { continue };
-        let got = match kept_home(kept, a, &home.name, now, bound) {
+        if let Some(other_name) = kept_shared_home(kept, a, &old, &home.name, &bucket, &listing.accounts, &listing.readings, now, bound) {
+            let (level, note) = carry_shared_home(&old, &home.name, &other_name, now);
+            listing.readings.insert(a.id.clone(), Ok(level));
+            notes.insert(a.id.clone(), note);
+            continue;
+        }
+        let got = match kept_home(kept, a, &home.name, &bucket, now, bound) {
             Some(r) => Ok(r),
             None => agy::usage_doc(exec, &homes, home, &binary, timeout).and_then(|doc| home_reading(&doc, &bucket, now)),
         };
@@ -420,12 +426,9 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
                 });
                 match other {
                     Some(b) if old.resets_at.is_some_and(|at| at > now) => {
-                        let refilled = old.five_resets_at.is_some_and(|at| at <= now);
-                        let level = OrcaReading { updated_at: Some(now), five_hour: if refilled { Some(1.0) } else { old.five_hour },
-                                                  five_resets_at: old.five_resets_at.filter(|_| !refilled), ..old.clone() };
-                        let age_h = old.updated_at.map_or(0.0, |at| (now - at) / 3600.0);
+                        let (level, note) = carry_shared_home(&old, &home.name, &b.name, now);
                         listing.readings.insert(a.id.clone(), Ok(level));
-                        RowNote { source: Some(format!("Orca, last read {age_h:.1}h ago: its home {} holds {}'s login now, so its last level stands until its weekly reset", home.name, b.name)), why: None }
+                        note
                     }
                     Some(b) => RowNote { source: None, why: Some(format!(
                         "{why}; {}'s registered home reads the same login as {}, so its reading is not this account's", home.name, b.name)) },
@@ -441,23 +444,148 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
     notes
 }
 
+/// Weekly remaining fraction at or below which a non-ambient account is exhausted and cannot recover until its weekly reset.
+const EXHAUSTED_REMAINING_MAX: f64 = 0.0;
+/// Full 5-hour bucket fraction after a 5-hour reset has passed on a carried-forward exhausted reading.
+const REFILLED_FIVE_HOUR: f64 = 1.0;
+const SHARED_HOME_NOTE_PREFIX: &str = "Orca, last read ";
+const SHARED_HOME_NOTE_SUFFIX: &str = "'s login now, so its last level stands until its weekly reset";
+
+fn carry_shared_home(old: &OrcaReading, home: &str, other_name: &str, now: f64) -> (OrcaReading, RowNote) {
+    let refilled = old.five_resets_at.is_some_and(|at| at <= now);
+    let level = OrcaReading {
+        updated_at: Some(now),
+        five_hour: if refilled { Some(REFILLED_FIVE_HOUR) } else { old.five_hour },
+        five_resets_at: old.five_resets_at.filter(|_| !refilled),
+        ..old.clone()
+    };
+    let age_h = old.updated_at.map_or(0.0, |at| (now - at) / 3600.0);
+    let note = RowNote {
+        source: Some(format!(
+            "{SHARED_HOME_NOTE_PREFIX}{age_h:.1}h ago: its home {home} holds {other_name}{SHARED_HOME_NOTE_SUFFIX}"
+        )),
+        why: None,
+    };
+    (level, note)
+}
+
+fn parse_shared_home_other<'a>(source: &'a str, home: &str) -> Option<&'a str> {
+    let rest = source.strip_prefix(SHARED_HOME_NOTE_PREFIX)?;
+    let mid = format!(": its home {home} holds ");
+    let (_, after_mid) = rest.split_once(&mid)?;
+    let other = after_mid.strip_suffix(SHARED_HOME_NOTE_SUFFIX)?;
+    (!other.is_empty()).then_some(other)
+}
+
+/// Reuse a kept carried-forward shared-home row for an inactive non-ambient account whose registered home was already
+/// proven to hold another fresh listed account's login, until its weekly reset passes, it becomes active, Orca reports
+/// a newer reading or different level, or the other account stops holding a fresh Orca reading.
+#[allow(clippy::too_many_arguments)]
+fn kept_shared_home(
+    kept: Option<(&Value, f64)>,
+    a: &OrcaAccount,
+    old: &OrcaReading,
+    home: &str,
+    bucket: &str,
+    accounts: &[OrcaAccount],
+    readings: &BTreeMap<String, Result<OrcaReading, String>>,
+    now: f64,
+    bound: f64,
+) -> Option<String> {
+    if a.active {
+        return None;
+    }
+    let reset = old.resets_at.filter(|at| at.is_finite() && now < *at)?;
+    let (doc, _) = kept?;
+    if doc["bucket"].as_str().is_some_and(|b| b != bucket) {
+        return None;
+    }
+    let row = doc["accounts"]
+        .as_array()?
+        .iter()
+        .find(|r| r["account_id"].as_str() == Some(a.id.as_str()))?;
+    if row["ambient"].as_bool() == Some(true) || !row["why"].is_null() {
+        return None;
+    }
+    let at = row["read_at"].as_f64().filter(|t| t.is_finite() && *t <= now)?;
+    if old.updated_at.is_some_and(|u| u > at) {
+        return None;
+    }
+    if row["resets_at"].as_f64().is_none_or(|r| (r - reset).abs() > 1e-6) {
+        return None;
+    }
+    if row["remaining"].as_f64().is_none_or(|r| (r - old.remaining).abs() > 1e-9) {
+        return None;
+    }
+    let other_name = parse_shared_home_other(row["source"].as_str()?, home)?;
+    let other_fresh = accounts.iter().any(|b| {
+        b.id != a.id
+            && b.name == other_name
+            && readings
+                .get(&b.id)
+                .and_then(|g| g.as_ref().ok())
+                .is_some_and(|rb| orca_old(b, rb, now, bound).is_none())
+    });
+    other_fresh.then(|| other_name.to_owned())
+}
+
+/// Whether a cached non-ambient account reading is exhausted (`remaining <= 0.0`) with a valid future weekly `resets_at`.
+/// Exhausted weekly quota cannot recover before `resets_at`, so re-spawning the vendor CLI before then is wasted work.
+fn exhausted_until_reset(a: &OrcaAccount, row: &Value, remaining: f64, resets_at: Option<f64>, now: f64) -> bool {
+    !a.active
+        && row["ambient"].as_bool() != Some(true)
+        && remaining <= EXHAUSTED_REMAINING_MAX
+        && resets_at.is_some_and(|reset| now < reset)
+}
+
 /// The reading the record `kept` holds for `a` from its registered home `home` (the row's source names that home's
-/// `agy usage --json`), while it stays inside `bound` for the kept record's own margin past `now`; None for any other
-/// row, or one that would pass the bound first. Its read time stays the home's own read.
-fn kept_home(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, now: f64, bound: f64) -> Option<OrcaReading> {
+/// `agy usage --json`), while it stays inside `bound` for the kept record's own margin past `now` — or, for an
+/// exhausted non-ambient account (`remaining <= 0.0`) with a valid future `resets_at`, until `now >= resets_at`, since
+/// exhausted weekly quota cannot recover before reset. A cached reading whose weekly reset passed since it was read is
+/// never reused, so the account refreshes promptly at reset.
+fn kept_home(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, bucket: &str, now: f64, bound: f64) -> Option<OrcaReading> {
     let (doc, keep_for) = kept?;
+    if doc["bucket"].as_str().is_some_and(|b| b != bucket) {
+        return None;
+    }
     let row = doc["accounts"].as_array()?.iter().find(|r| r["account_id"].as_str() == Some(a.id.as_str()))?;
     if row["source"].as_str() != Some(format!("agy usage --json ({home})").as_str()) || !row["why"].is_null() {
         return None;
     }
     let at = row["read_at"].as_f64().filter(|t| t.is_finite())?;
-    if !(0.0..=bound - keep_for.max(0.0)).contains(&(now - at)) {
+    if now < at {
         return None;
     }
     let remaining = row["remaining"].as_f64().filter(|f| (0.0..=1.0).contains(f))?;
     let num = |k: &str| row[k].as_f64().filter(|f| f.is_finite());
-    Some(OrcaReading { remaining, resets_at: num("resets_at"), five_hour: num("five_hour"), five_resets_at: num("five_resets_at"),
-                       group: row["group"].as_str().map(str::to_owned), updated_at: Some(at) })
+    let resets_at = num("resets_at");
+    // A weekly reset passed since this reading was taken: refresh live immediately.
+    if resets_at.is_some_and(|reset| at < reset && now >= reset) {
+        return None;
+    }
+    let inside_bound = (0.0..=bound - keep_for.max(0.0)).contains(&(now - at));
+    if !inside_bound && !exhausted_until_reset(a, row, remaining, resets_at, now) {
+        return None;
+    }
+    let raw_five_resets = num("five_resets_at");
+    let (updated_at, five_hour, five_resets_at) = if inside_bound {
+        (Some(at), num("five_hour"), raw_five_resets)
+    } else {
+        let refilled = raw_five_resets.is_some_and(|t| t <= now);
+        (
+            Some(now),
+            if refilled { Some(REFILLED_FIVE_HOUR) } else { num("five_hour") },
+            raw_five_resets.filter(|_| !refilled),
+        )
+    };
+    Some(OrcaReading {
+        remaining,
+        resets_at,
+        five_hour,
+        five_resets_at,
+        group: row["group"].as_str().map(str::to_owned),
+        updated_at,
+    })
 }
 
 /// What one account's reading says about WHICH login it is: its Orca account ID (when exposed), every bucket's
@@ -588,6 +716,39 @@ pub fn logins(s: &Settings, doc: &Value) -> Vec<Vec<String>> {
         }
     }
     groups
+}
+
+/// The active ambient account named by a fresh Orca `agy-usage.json` (`active_account_id`, else the unique
+/// `ambient: true` row): what an Antigravity seat running on the default home (no `HOME=` in `agent_cmd`)
+/// actually draws when Orca switches the ambient login. None when the record is absent, stale, or non-Orca.
+pub(crate) fn ambient_account(doc: &Value, s: &Settings, now: f64) -> Option<String> {
+    let max_age = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    let at = doc["at"].as_f64().filter(|t| t.is_finite())?;
+    if now - at > max_age {
+        return None;
+    }
+    let rows = doc["accounts"].as_array()?;
+    let is_orca = doc["source"].as_str() == Some("orca")
+        || doc["active_account_id"].as_str().is_some_and(|id| !id.is_empty());
+    if !is_orca {
+        return None;
+    }
+    if let Some(active_id) = doc["active_account_id"].as_str().filter(|id| !id.is_empty()) {
+        if let Some(name) = rows
+            .iter()
+            .find(|r| r["account_id"].as_str() == Some(active_id))
+            .and_then(|r| r["name"].as_str())
+            .filter(|n| !n.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+    }
+    let mut ambient = rows
+        .iter()
+        .filter(|r| r["ambient"].as_bool() == Some(true))
+        .filter_map(|r| r["name"].as_str().filter(|n| !n.is_empty()));
+    let first = ambient.next()?;
+    ambient.next().is_none().then(|| first.to_owned())
 }
 
 /// The exact line a group of more than one account prints: the one login, its weekly reset, and the cure.
@@ -1192,5 +1353,333 @@ mod hardening_w2_tests {
         bones.stop();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ok, "agymeter Pass::run must not panic on huge poll setting");
+    }
+}
+
+#[cfg(test)]
+mod exhausted_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BASE_NOW: f64 = 1_797_600_000.0;
+    const HOUR_S: f64 = 3600.0;
+    const MAX_AGE_S: f64 = 1200.0;
+    const POLL_S: f64 = 900.0;
+    const ACCT1_ID: &str = "orca-id-acct1";
+    const ACCT2_ID: &str = "orca-id-acct2";
+
+    fn fixture_settings() -> Settings {
+        let mut map = serde_json::Map::new();
+        map.insert("autoswitch.agy_usage_max_age_s".into(), json!(MAX_AGE_S));
+        map.insert("autoswitch.agy_usage_poll_s".into(), json!(POLL_S));
+        map.insert("autoswitch.agy_weekly_bucket".into(), json!("gemini-weekly"));
+        map.insert(
+            "autoswitch.agy_accounts".into(),
+            json!(["acct1=", "acct2=HOME=/h/agy-homes/acct2"]),
+        );
+        Settings::from_doc(map)
+    }
+
+    fn fixture_listing(now: f64, acct2_active: bool) -> OrcaListing {
+        let mut readings = BTreeMap::new();
+        readings.insert(
+            ACCT1_ID.to_owned(),
+            Ok(OrcaReading {
+                remaining: 0.24,
+                resets_at: Some(now + 110.0 * HOUR_S),
+                five_hour: Some(0.72),
+                five_resets_at: Some(now + 1.5 * HOUR_S),
+                group: Some("Gemini Models".into()),
+                updated_at: Some(now - 30.0),
+            }),
+        );
+        readings.insert(
+            ACCT2_ID.to_owned(),
+            Ok(OrcaReading {
+                remaining: 0.01,
+                resets_at: Some(now - 20.0 * HOUR_S),
+                five_hour: Some(1.0),
+                five_resets_at: None,
+                group: Some("Gemini Models".into()),
+                updated_at: Some(now - 30.0 * HOUR_S),
+            }),
+        );
+        OrcaListing {
+            accounts: vec![
+                OrcaAccount {
+                    id: ACCT1_ID.to_owned(),
+                    name: "acct1".into(),
+                    email: None,
+                    active: !acct2_active,
+                    login_digest: None,
+                },
+                OrcaAccount {
+                    id: ACCT2_ID.to_owned(),
+                    name: "acct2".into(),
+                    email: None,
+                    active: acct2_active,
+                    login_digest: None,
+                },
+            ],
+            active_id: Some(if acct2_active { ACCT2_ID } else { ACCT1_ID }.to_owned()),
+            readings,
+        }
+    }
+
+    fn kept_doc(read_at: f64, remaining: f64, resets_at: Option<f64>, ambient: bool) -> Value {
+        json!({
+            "v": RECORD_V,
+            "at": read_at,
+            "bucket": "gemini-weekly",
+            "source": "orca",
+            "accounts": [
+                {
+                    "account_id": ACCT2_ID,
+                    "name": "acct2",
+                    "ambient": ambient,
+                    "remaining": remaining,
+                    "resets_at": resets_at,
+                    "five_hour": 1.0,
+                    "five_resets_at": null,
+                    "group": "Gemini Models",
+                    "read_at": read_at,
+                    "source": "agy usage --json (acct2)",
+                    "why": null
+                }
+            ]
+        })
+    }
+
+    fn agy_json(remaining: f64, reset_at: f64, five_reset: f64) -> String {
+        let stamp = crate::clock::utc_stamp;
+        json!({
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": remaining, "reset_time": stamp(reset_at)},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": stamp(five_reset)}
+                        ]
+                    }]
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn exhausted_non_ambient_account_skips_reread_until_reset() {
+        let s = fixture_settings();
+        let reset = BASE_NOW + 31.6 * HOUR_S;
+        let kept = kept_doc(BASE_NOW - 3.0 * HOUR_S, 0.0, Some(reset), false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let exec = move |_: &[String], _: &[(String, String)], _: &Path, _: f64| -> Result<String, String> {
+            count.fetch_add(1, Ordering::SeqCst);
+            panic!("exhausted non-ambient account with future resets_at must not re-run agy CLI");
+        };
+
+        let mut listing = fixture_listing(BASE_NOW, false);
+        let notes = reread_old(&exec, &s, Some((&kept, POLL_S)), &mut listing, BASE_NOW);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let reading = listing.readings[ACCT2_ID].as_ref().expect("kept exhausted reading");
+        assert_eq!(reading.remaining, 0.0);
+        assert_eq!(reading.resets_at, Some(reset));
+        assert_eq!(reading.updated_at, Some(BASE_NOW));
+        assert_eq!(
+            notes[ACCT2_ID],
+            RowNote { source: Some("agy usage --json (acct2)".into()), why: None }
+        );
+
+        // The emitted record stays fresh with why=null and continues skipping CLI spawns on later passes.
+        let written = orca_record(&s, &listing, &notes, BASE_NOW);
+        let row = written["accounts"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["account_id"] == ACCT2_ID))
+            .expect("acct2 row");
+        assert!(row["why"].is_null(), "exhausted carried-forward row must have no stale why: {row}");
+        assert!(row_old(row, &written, BASE_NOW, MAX_AGE_S).is_none(), "carried-forward row must be fresh: {row}");
+
+        let later = BASE_NOW + 2.0 * HOUR_S;
+        let mut later_listing = fixture_listing(later, false);
+        let later_notes = reread_old(&exec, &s, Some((&written, POLL_S)), &mut later_listing, later);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(later_listing.readings[ACCT2_ID].as_ref().expect("still kept").remaining, 0.0);
+        assert!(later_notes[ACCT2_ID].why.is_none());
+    }
+
+    #[test]
+    fn exhausted_non_ambient_account_rereads_immediately_at_and_after_reset() {
+        let s = fixture_settings();
+        let reset = BASE_NOW + 10.0 * HOUR_S;
+        let new_reset = reset + 168.0 * HOUR_S;
+
+        // Even when cached 100s before reset (inside max_age_s), reaching now == reset refreshes immediately.
+        let just_before = kept_doc(reset - 100.0, 0.0, Some(reset), false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let exec = move |_: &[String], _: &[(String, String)], _: &Path, _: f64| -> Result<String, String> {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(agy_json(1.0, new_reset, reset + 5.0 * HOUR_S))
+        };
+
+        let mut at_reset = fixture_listing(reset, false);
+        let _notes = reread_old(&exec, &s, Some((&just_before, 0.0)), &mut at_reset, reset);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "must refresh immediately when now == resets_at");
+        let fresh = at_reset.readings[ACCT2_ID].as_ref().expect("refreshed reading");
+        assert_eq!(fresh.remaining, 1.0);
+        assert_eq!(fresh.updated_at, Some(reset));
+
+        // Past reset with an older cached entry also refreshes immediately.
+        let stale_before = kept_doc(reset - 2.0 * HOUR_S, 0.0, Some(reset), false);
+        let after = reset + 60.0;
+        let mut after_reset = fixture_listing(after, false);
+        let _notes = reread_old(&exec, &s, Some((&stale_before, POLL_S)), &mut after_reset, after);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "must refresh immediately when now > resets_at");
+        assert_eq!(after_reset.readings[ACCT2_ID].as_ref().expect("refreshed").remaining, 1.0);
+    }
+
+    #[test]
+    fn non_exhausted_account_still_refreshes_after_max_age() {
+        let s = fixture_settings();
+        let reset = BASE_NOW + 31.6 * HOUR_S;
+        let kept = kept_doc(BASE_NOW - MAX_AGE_S - 60.0, 0.25, Some(reset), false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let exec = move |_: &[String], _: &[(String, String)], _: &Path, _: f64| -> Result<String, String> {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(agy_json(0.20, reset, BASE_NOW + 5.0 * HOUR_S))
+        };
+
+        let mut listing = fixture_listing(BASE_NOW, false);
+        let _notes = reread_old(&exec, &s, Some((&kept, 0.0)), &mut listing, BASE_NOW);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "non-exhausted account must still refresh past max_age_s");
+        assert_eq!(listing.readings[ACCT2_ID].as_ref().expect("refreshed").remaining, 0.20);
+    }
+
+    #[test]
+    fn exhausted_account_without_valid_future_reset_or_ambient_still_refreshes_after_max_age() {
+        let s = fixture_settings();
+        let future = BASE_NOW + 31.6 * HOUR_S;
+        let cases = [
+            ("missing resets_at", kept_doc(BASE_NOW - MAX_AGE_S - 60.0, 0.0, None, false), false),
+            ("past resets_at", kept_doc(BASE_NOW - MAX_AGE_S - 60.0, 0.0, Some(BASE_NOW - 10.0), false), false),
+            ("ambient account", kept_doc(BASE_NOW - MAX_AGE_S - 60.0, 0.0, Some(future), true), true),
+        ];
+
+        for (label, kept, active) in cases {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&calls);
+            let exec = move |_: &[String], _: &[(String, String)], _: &Path, _: f64| -> Result<String, String> {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(agy_json(0.5, future, BASE_NOW + 5.0 * HOUR_S))
+            };
+            let mut listing = fixture_listing(BASE_NOW, active);
+            let _notes = reread_old(&exec, &s, Some((&kept, 0.0)), &mut listing, BASE_NOW);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{label} must still refresh past max_age_s");
+        }
+    }
+
+    #[test]
+    fn shared_home_carried_forward_skips_reread_until_reset_or_invalidation() {
+        let s = fixture_settings();
+        let reset = BASE_NOW + 31.6 * HOUR_S;
+        let old_orca_at = BASE_NOW - 0.6 * HOUR_S;
+        let make_listing = |now: f64, acct1_active: bool, acct2_fresh: bool, acct1_rem: f64, acct1_updated: f64| {
+            let mut readings = BTreeMap::new();
+            readings.insert(
+                ACCT1_ID.to_owned(),
+                Ok(OrcaReading {
+                    remaining: acct1_rem,
+                    resets_at: Some(reset),
+                    five_hour: Some(0.4),
+                    five_resets_at: Some(BASE_NOW + 1.0 * HOUR_S),
+                    group: Some("Gemini Models".into()),
+                    updated_at: Some(acct1_updated),
+                }),
+            );
+            readings.insert(
+                ACCT2_ID.to_owned(),
+                Ok(OrcaReading {
+                    remaining: 0.99,
+                    resets_at: Some(now + 140.0 * HOUR_S),
+                    five_hour: Some(1.0),
+                    five_resets_at: Some(now + 4.0 * HOUR_S),
+                    group: Some("Gemini Models".into()),
+                    updated_at: Some(if acct2_fresh { now - 60.0 } else { now - MAX_AGE_S - 300.0 }),
+                }),
+            );
+            OrcaListing {
+                accounts: vec![
+                    OrcaAccount { id: ACCT1_ID.to_owned(), name: "acct1".into(), email: None, active: acct1_active, login_digest: None },
+                    OrcaAccount { id: ACCT2_ID.to_owned(), name: "acct2".into(), email: None, active: !acct1_active, login_digest: None },
+                ],
+                active_id: Some(if acct1_active { ACCT1_ID } else { ACCT2_ID }.to_owned()),
+                readings,
+            }
+        };
+
+        // First pass: acct1's home holds acct2's login -> 1 live CLI probe for acct1, writes carried-forward source.
+        let acct1_calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&acct1_calls);
+        let acct2_reset = BASE_NOW + 140.0 * HOUR_S;
+        let exec = move |_: &[String], env: &[(String, String)], _: &Path, _: f64| -> Result<String, String> {
+            let is_acct2_home = env.iter().rev().any(|(k, v)| k == "HOME" && v == "/h/agy-homes/acct2");
+            if !is_acct2_home {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(agy_json(0.99, acct2_reset, BASE_NOW + 4.0 * HOUR_S))
+        };
+        let mut first = make_listing(BASE_NOW, false, true, 0.0, old_orca_at);
+        let notes1 = reread_old(&exec, &s, None, &mut first, BASE_NOW);
+        assert_eq!(acct1_calls.load(Ordering::SeqCst), 1, "initial pass probes acct1 home once");
+        let doc1 = orca_record(&s, &first, &notes1, BASE_NOW);
+        let row1 = doc1["accounts"].as_array().unwrap().iter().find(|r| r["account_id"] == ACCT1_ID).unwrap();
+        assert!(row1["source"].as_str().unwrap_or("").contains("holds acct2's login now"), "{row1}");
+        assert!(row1["why"].is_null(), "{row1}");
+
+        // Second pass (autoswitch: keep_for = 0.0) & third pass (meter: keep_for = POLL_S, past five_resets_at):
+        // MUST NOT re-spawn agy CLI while acct1 is inactive, before reset, and acct2 stays fresh.
+        let t2 = BASE_NOW + 180.0;
+        let mut second = make_listing(t2, false, true, 0.0, old_orca_at);
+        let notes2 = reread_old(&exec, &s, Some((&doc1, 0.0)), &mut second, t2);
+        assert_eq!(acct1_calls.load(Ordering::SeqCst), 1, "autoswitch pass must reuse kept shared-home row with 0 CLI spawns");
+        assert!(notes2[ACCT1_ID].why.is_none());
+        assert_eq!(second.readings[ACCT1_ID].as_ref().unwrap().remaining, 0.0);
+        assert_eq!(second.readings[ACCT1_ID].as_ref().unwrap().updated_at, Some(t2));
+
+        let t3 = BASE_NOW + 2.0 * HOUR_S;
+        let doc2 = orca_record(&s, &second, &notes2, t2);
+        let mut third = make_listing(t3, false, true, 0.0, old_orca_at);
+        let notes3 = reread_old(&exec, &s, Some((&doc2, POLL_S)), &mut third, t3);
+        assert_eq!(acct1_calls.load(Ordering::SeqCst), 1, "meter pass past max_age_s must still reuse kept shared-home row until weekly reset");
+        assert_eq!(third.readings[ACCT1_ID].as_ref().unwrap().five_hour, Some(1.0), "5h bucket must refill past five_resets_at");
+        assert!(notes3[ACCT1_ID].source.as_deref().unwrap_or("").contains("holds acct2's login now"));
+
+        // Invalidation 1: weekly reset reached -> MUST re-probe live.
+        let mut at_reset = make_listing(reset, false, true, 0.0, old_orca_at);
+        let _ = reread_old(&exec, &s, Some((&doc2, POLL_S)), &mut at_reset, reset);
+        assert_eq!(acct1_calls.load(Ordering::SeqCst), 2, "must re-probe when now >= resets_at");
+
+        // Invalidation 2: acct2 stops being fresh -> MUST re-probe acct1 live.
+        let mut acct2_stale = make_listing(t3, false, false, 0.0, old_orca_at);
+        let _ = reread_old(&exec, &s, Some((&doc2, 0.0)), &mut acct2_stale, t3);
+        assert_eq!(acct1_calls.load(Ordering::SeqCst), 3, "must re-probe when other account stops being fresh");
+
+        // Invalidation 3: acct1 becomes active -> MUST re-probe live.
+        let mut became_active = make_listing(t3, true, true, 0.0, old_orca_at);
+        let _ = reread_old(&exec, &s, Some((&doc2, 0.0)), &mut became_active, t3);
+        assert_eq!(acct1_calls.load(Ordering::SeqCst), 4, "must re-probe when account becomes active");
+
+        // Invalidation 4: Orca delivered a newer updated_at or changed remaining -> MUST re-probe live.
+        let mut newer_orca = make_listing(t3, false, true, 0.0, t2 + 10.0);
+        let _ = reread_old(&exec, &s, Some((&doc2, 0.0)), &mut newer_orca, t3);
+        assert_eq!(acct1_calls.load(Ordering::SeqCst), 5, "must re-probe when Orca updated_at advances");
+
+        let mut level_changed = make_listing(t3, false, true, 0.5, old_orca_at);
+        let _ = reread_old(&exec, &s, Some((&doc2, 0.0)), &mut level_changed, t3);
+        assert_eq!(acct1_calls.load(Ordering::SeqCst), 6, "must re-probe when Orca remaining changes");
     }
 }

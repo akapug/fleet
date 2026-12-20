@@ -37,6 +37,12 @@ pub const DEFAULT_READ_ONLY_AGENT_TYPES: &[&str] =
     &["Explore", "Plan", "claude-code-guide", "statusline-setup"];
 /// Default own project names receiving build physics (`saguide.py:_PROJECTS`).
 pub const DEFAULT_OWN_PROJECTS: &[&str] = &["dev"];
+/// Default re-delivery cadence in turns when `inject.pinned_once_per_context` is on.
+const DEFAULT_PINNED_REDELIVER_EVERY_TURNS: usize = 8;
+
+fn default_pinned_redeliver_every_turns() -> usize {
+    DEFAULT_PINNED_REDELIVER_EVERY_TURNS
+}
 
 /// Two short boundary lines delivered to EVERY helper on `SubagentStart` (regardless of agent type,
 /// project, or `subagents.count_mode`), keeping well inside the `SubagentStart` token budget.
@@ -99,6 +105,10 @@ pub struct InjectConfig {
     pub pinned: PinnedConfig,
     #[serde(default)]
     pub pinned_once_per_context: bool,
+    #[serde(default = "default_pinned_redeliver_every_turns")]
+    pub pinned_redeliver_every_turns: usize,
+    #[serde(default)]
+    pub pinned_once_per_context_seats: Vec<String>,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -133,6 +143,8 @@ impl Default for InjectConfig {
                 .collect(),
             pinned: PinnedConfig::default(),
             pinned_once_per_context: false,
+            pinned_redeliver_every_turns: DEFAULT_PINNED_REDELIVER_EVERY_TURNS,
+            pinned_once_per_context_seats: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -142,6 +154,10 @@ impl InjectConfig {
     /// Overlay effective settings (`subagents.*`, `inject.*`, `fleetd.hook_token_*`) onto `self`.
     pub fn with_settings(mut self, lookup: &dyn Fn(&str) -> Option<Value>) -> Self {
         let pos = |k| lookup(k).and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0);
+        if let Some(t) = lookup("relevance.threshold").and_then(|v| v.as_f64()).filter(|&t| (0.0..=1.0).contains(&t)) {
+            self.relevance_threshold = t;
+        }
+        if let Some(n) = pos("relevance.candidates") { self.default_candidates = n; }
         if let Some(b) = lookup("subagents.count_mode").and_then(|v| v.as_bool()) { self.subagents_count_mode = b; }
         if let Some(s) = lookup("subagents.count_mode_text").and_then(|v| v.as_str().map(str::to_owned)) { self.subagents_count_mode_text = Some(s); }
         if let Some(b) = lookup("subagents.pinned_rules").and_then(|v| v.as_bool()) { self.subagents_pinned_rules = b; }
@@ -149,6 +165,18 @@ impl InjectConfig {
         if let Some(n) = crate::duty::token_budget(lookup("fleetd.hook_token_budget").as_ref(), "SubagentStart").and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0) { self.subagent_token_budget = Some(n); }
         if let Some(n) = pos("inject.pinned_budget") { self.pinned.pinned_budget = n; }
         if let Some(b) = lookup("inject.pinned_once_per_context").and_then(|v| v.as_bool()) { self.pinned_once_per_context = b; }
+        if let Some(n) = lookup("inject.pinned_redeliver_every_turns").and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()) {
+            self.pinned_redeliver_every_turns = n;
+        }
+        if let Some(seats) = lookup("inject.pinned_once_per_context_seats").as_ref().and_then(Value::as_array) {
+            self.pinned_once_per_context_seats = seats
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
         if let Some(n) = pos("inject.turn_entry_budget") { self.turn_entry_budget = n; }
         match lookup("inject.turn_budget_order").as_ref().and_then(Value::as_str) {
             Some("reflex-first") => self.turn_budget_order = TurnBudgetOrder::ReflexFirst,
@@ -156,6 +184,20 @@ impl InjectConfig {
             _ => {}
         }
         self
+    }
+
+    /// Whether `seat` runs once-per-context pinned delivery: true when `inject.pinned_once_per_context` is on,
+    /// or when `seat` matches an entry in `inject.pinned_once_per_context_seats` (case-insensitive).
+    pub fn pinned_once_for_seat(&self, seat: Option<&str>) -> bool {
+        self.pinned_once_per_context
+            || seat
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|name| {
+                    self.pinned_once_per_context_seats
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(name))
+                })
     }
 }
 
@@ -1045,4 +1087,36 @@ fn match_kv_secret(s: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pinned_once_for_seat_honors_global_flag_and_case_insensitive_canary_list() {
+        let lookup = |k: &str| match k {
+            "inject.pinned_once_per_context" => Some(json!(false)),
+            "inject.pinned_once_per_context_seats" => Some(json!(["  Seat-Canary ", "", "   ", "fleet-neon"])),
+            "inject.pinned_redeliver_every_turns" => Some(json!(5)),
+            _ => None,
+        };
+        let cfg = InjectConfig::default().with_settings(&lookup);
+        assert!(!cfg.pinned_once_per_context);
+        assert_eq!(cfg.pinned_redeliver_every_turns, 5);
+        assert_eq!(cfg.pinned_once_per_context_seats, vec!["Seat-Canary", "fleet-neon"]);
+        assert!(cfg.pinned_once_for_seat(Some("seat-canary")));
+        assert!(cfg.pinned_once_for_seat(Some("FLEET-NEON")));
+        assert!(!cfg.pinned_once_for_seat(Some("seat-other")));
+        assert!(!cfg.pinned_once_for_seat(None));
+        assert!(!cfg.pinned_once_for_seat(Some("   ")));
+
+        let global_on = InjectConfig::default().with_settings(&|k| match k {
+            "inject.pinned_once_per_context" => Some(json!(true)),
+            _ => None,
+        });
+        assert!(global_on.pinned_once_for_seat(Some("seat-other")));
+        assert!(global_on.pinned_once_for_seat(None));
+    }
 }

@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn foundation_piece_refusal_names_current_release_door() {
+    fn foundation_piece_refusal_names_release_door() {
         let dir = std::env::temp_dir().join(format!("fleetd-pieces-found-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

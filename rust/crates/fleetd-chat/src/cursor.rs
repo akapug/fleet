@@ -216,7 +216,7 @@ pub enum Anchor<'a> {
     Unknown,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // state() takes the whole row: one cursor row needs every field
 pub fn state(
     dev: u64, ino: u64, off: u64, rid: Option<&str>,
     ct: Option<i64>, active: bool, base: u64, anchor: Anchor<'_>,
@@ -1016,9 +1016,9 @@ mod tests {
         let big_json = json!({"v": 2, "off": 7, "pad": big_pad});
         fs::write(&big_path, serde_json::to_vec(&big_json).unwrap()).unwrap();
 
-        // Settle all fixture files past statkey::RACY_NS (2 s) so read_through_memo_in populates CursorMemo
-        // and exercises LRU eviction and heap bounds rather than vacuously holding 0 entries.
-        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        // Shift thread-local clock past statkey::RACY_NS (2 s) so read_through_memo_in populates CursorMemo
+        // and exercises LRU eviction and heap bounds without sleeping.
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
 
         for p in &paths {
             let v = read_through_memo_in(&local_memo, p).unwrap();
@@ -1137,7 +1137,7 @@ mod tests {
             fs::write(&p, serde_json::to_vec_pretty(val).unwrap()).unwrap();
             paths.push((p, val.clone()));
         }
-        std::thread::sleep(Duration::from_millis(2_100));
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
         // Cold populate + warm hit round-trip verification.
         for (p, expected) in &paths {
             assert_eq!(&read_through_memo_in(&local_memo, p).unwrap(), expected);
@@ -1165,13 +1165,14 @@ mod tests {
         let scratch = ScratchDir::new("txn-settled-memo");
         let store = ChatStore::new(scratch.path().join("chat"), scratch.path().join("global"));
 
-        let cpath = cursor_path(&store, "fleet-main", "seat-a", None, false);
+        // Commit a real cursor transaction so `.cursor-txn-room.ops.json` exists in `committed` state.
+        let cpath = cursor_path(&store, "ops", "seat-a", None, false);
         {
-            let _held = moving(&store, "fleet-main", "seat-a", None).unwrap();
+            let _held = moving(&store, "ops", "seat-a", None).unwrap();
             let row = state(1, 2, 128, Some("r1"), Some(100), true, 0, Anchor::Key("r1"));
-            commit(&store, "fleet-main", "seat-a", None, Some(row), None).unwrap();
+            commit(&store, "ops", "seat-a", None, Some(row), None).unwrap();
         }
-        let jpath = txn_pointer(&store, "fleet-main");
+        let jpath = txn_pointer(&store, "ops");
         assert!(jpath.exists(), "commit must leave a committed room journal");
 
         let thread_io = || -> (u64, u64) {
@@ -1185,7 +1186,7 @@ mod tests {
         // Immediately after our own commit (write-through!), 50x lock_room should do 0 journal file reads!
         let (r0, s0) = thread_io();
         for _ in 0..50 {
-            let _g = lock_room(&store, "fleet-main").unwrap();
+            let _g = lock_room(&store, "ops").unwrap();
         }
         let (r1, s1) = thread_io();
         let dr = r1 - r0;
@@ -1204,7 +1205,7 @@ mod tests {
         let after_raw = serde_json::to_string_pretty(&Value::Object(after_row)).unwrap() + "\n";
         let prepared = json!({
             "v": JOURNAL_VERSION,
-            "room": "fleet-main",
+            "room": "ops",
             "tx": "crash-test-tx",
             "state": "prepared",
             "paths": [cname],
@@ -1217,7 +1218,7 @@ mod tests {
         fs::rename(&jtmp, &jpath).unwrap();
 
         {
-            let _g = lock_room(&store, "fleet-main").unwrap();
+            let _g = lock_room(&store, "ops").unwrap();
         }
         let restored = fs::read_to_string(&cpath).unwrap();
         assert_eq!(restored, before_raw, "prepared journal must NEVER be skipped by settled memo and must roll back");

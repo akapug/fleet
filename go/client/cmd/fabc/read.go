@@ -211,7 +211,6 @@ func printStatus(reply map[string]any, singleHost bool) int {
 				if fabd.Truthy(row["reason"]) {
 					detail += " (" + fabd.PyStr(row["reason"]) + ")"
 				}
-				// Its grant over its ask in cores, from a fabd that reports one (fabd/client.py the same).
 				cores := ""
 				if fabd.Truthy(row["grant"]) {
 					cores = fmt.Sprintf(", %d/%d cores", fabd.NumInt(row["grant"]), max(1, fabd.NumInt(row["cpu_millicores"])/1000))
@@ -367,7 +366,7 @@ func printNodeLog(b *fabd.Binding, project, jobID, offsetArg, countArg string, h
 // interleave log pages between waits. seen starts nil, like follow().
 func waitOnce(b *fabd.Binding, project, jobID string, seen any) (map[string]any, any, error) {
 	reply, err := fabd.CallFollowing(b, proto.Request{Op: "job.wait", Fields: map[string]any{
-		"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": 1000,
+		"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": fabd.TailWaitMS(b),
 	}})
 	if err != nil {
 		return nil, seen, err
@@ -481,8 +480,11 @@ func cmdTail(argv []string) int {
 	}
 	var seen any
 	var final map[string]any
+	// The waits share one job.wait.mux stream (fabd.FollowScope); the log pages between them stay calls of their own.
+	waits, end := fabd.FollowScope(binding, project)
+	defer end()
 	for {
-		doc, rev, werr := waitOnce(binding, project, id, seen)
+		doc, rev, werr := waitOnce(waits, project, id, seen)
 		if werr != nil {
 			return classifyJobErr(werr)
 		}
@@ -550,10 +552,29 @@ func cmdCapacity(argv []string) int {
 	meter, _ := reply["meter"].(map[string]any)
 	checked := meterExit(meter, check)
 	if asJSON {
-		fmt.Println(pyJSON(pyOrdered{
+		out := pyOrdered{
 			{"v", 1}, {"now", reply["now"]}, {"scope", reply["scope"]}, {"fabd", reply["fabd"]},
 			{"nodes", nodes}, {"queued", reply["queued"]}, {"shares", reply["shares"]}, {"sizes", reply["sizes"]}, {"meter", reply["meter"]},
-		}, 0))
+		}
+		// Every other field fabd's reply carries follows, in name order (absent or null ones stay out). queued lists
+		// only the jobs this binding may read, and the binding follows the caller's directory; placement,
+		// pin_waiting and hard_pinned count every project's waiting jobs, whoever asks. A reader that kept only the
+		// listed rows read its own project's queue as the fleet's.
+		named := map[string]bool{"ok": true}
+		for _, kv := range out {
+			named[kv[0].(string)] = true
+		}
+		var rest []string
+		for k, v := range reply {
+			if !named[k] && v != nil {
+				rest = append(rest, k)
+			}
+		}
+		sort.Strings(rest)
+		for _, k := range rest {
+			out = append(out, [2]any{k, reply[k]})
+		}
+		fmt.Println(pyJSON(out, 0))
 		return checked
 	}
 	identity, _ := reply["fabd"].(map[string]any)
@@ -576,19 +597,18 @@ func cmdCapacity(argv []string) int {
 		}
 		return checked
 	}
-	fmt.Printf("%-10s %-11s %-11s %-15s %-11s %-21s %s\n",
-		"NODE", "STATE", "FREE-CORES", "CPU-SOURCE", "FREE-SLOTS", "RUNNING", "QUEUED")
+	fmt.Printf("%-10s %-11s %-11s %-15s %-21s %s\n",
+		"NODE", "STATE", "FREE-CORES", "CPU-SOURCE", "RUNNING", "QUEUED")
 	// The one legend line: RUNNING's two numbers were read as a cap (naive r10 task 5).
 	fmt.Println(capacityLegend)
 	queued, _ := reply["queued"].([]any)
 	for _, nodeAny := range nodes.([]any) {
 		node, _ := nodeAny.(map[string]any)
 		state := fabd.PyStr(node["state"])
-		freeCores, freeSlots := "-", "-"
+		freeCores := "-"
 		if state != "MAINT" && state != "EXCLUDED" {
 			free, _ := node["free"].(map[string]any)
 			freeCores = pyNum(free["cores"])
-			freeSlots = pyNum(free["slots"])
 		}
 		running, _ := node["running"].(map[string]any)
 		runCell := fmt.Sprintf("%d/%s", fabd.NumInt(running["jobs"]), pyNum(running["cores"]))
@@ -598,8 +618,8 @@ func cmdCapacity(argv []string) int {
 		} else if age, ok := fabd.NumIntOK(node["sample_age_s"]); ok {
 			source += fmt.Sprintf("@%ds", age)
 		}
-		fmt.Printf("%-10s %-11s %-11s %-15s %-11s %-21s %s\n",
-			fabd.PyStr(node["host"]), state, freeCores, source, freeSlots, runCell, "-")
+		fmt.Printf("%-10s %-11s %-11s %-15s %-21s %s\n",
+			fabd.PyStr(node["host"]), state, freeCores, source, runCell, "-")
 		if fabd.Truthy(node["probe_pending"]) && state != "LATE" {
 			fmt.Printf("  %s %s\n", fabd.PyStr(node["host"]), fabd.PyStr(node["probe_pending_reason"]))
 		}
@@ -628,7 +648,6 @@ func cmdCapacity(argv []string) int {
 			fmt.Printf("  %s probe load=%s mem=%sMB disk=%sMB live=%s%s\n", fabd.PyStr(node["host"]),
 				pyNum(probe["load"]), pyNum(probe["mem_mb"]), pyNum(probe["disk_mb"]), pyNum(probe["live_jobs"]), age)
 		}
-		// fleet/691: show a claim ceiling below the budget (fabd/client.py prints the same).
 		ceiling := ""
 		if claim := pyNum(node["claim_cores"]); node["claim_cores"] != nil && claim != pyNum(node["budget_cores"]) {
 			ceiling = " claim=" + claim
@@ -636,23 +655,18 @@ func cmdCapacity(argv []string) int {
 				ceiling += " (quiet_cores)"
 			}
 		}
-		fmt.Printf("  %s slots=%s reserve=%s budget=%s%s\n", fabd.PyStr(node["host"]),
-			pyNum(node["slots"]), pyNum(node["reserve_cores"]), pyNum(node["budget_cores"]), ceiling)
-		// What placement ranks it by where the same work was timed on other nodes, beside its catalog (fabd
-		// executors.measured_speeds; fabd/client.py prints the same).
+		fmt.Printf("  %s reserve=%s budget=%s%s\n", fabd.PyStr(node["host"]),
+			pyNum(node["reserve_cores"]), pyNum(node["budget_cores"]), ceiling)
 		if speed, _ := node["measured_speed"].(map[string]any); len(speed) > 0 {
 			fmt.Printf("  %s speed declared=%s measured=%s (factor %s over %s comparisons, weight %s)\n", fabd.PyStr(node["host"]),
 				pyNum(speed["declared"]), pyNum(speed["speed"]), pyNum(speed["factor"]), pyNum(speed["comparisons"]), pyNum(speed["weight"]))
 		}
-		// task/12502: a memory booking's GiB and holder; placement counts free memory as at most RAM less it (fabd/client.py prints the same).
 		if gb := fabd.NumInt(node["booked_mem_gb"]); gb > 0 {
 			fmt.Printf("  %s booked mem=%dGB holder=%s (free memory counts at most RAM less it)\n", fabd.PyStr(node["host"]), gb, fabd.PyStr(node["booked_mem_holder"]))
 		}
-		// `fab want HOST N`: cores no new fab job takes (fabd/client.py prints the same).
 		if n := fabd.NumInt(node["wanted_cores"]); n > 0 {
 			fmt.Printf("  %s wanted=%d cores (fab want: no new fab job takes them)\n", fabd.PyStr(node["host"]), n)
 		}
-		// A research slice holding a live unit: its cpu.max quota is cores no fab job takes (fabd/client.py prints the same).
 		if holds, _ := node["research_holds"].(map[string]any); len(holds) > 0 {
 			names := make([]string, 0, len(holds))
 			for name := range holds {
@@ -664,15 +678,12 @@ func cmdCapacity(argv []string) int {
 					fabd.PyStr(node["host"]), pyNum(holds[name]), name)
 			}
 		}
-		// `fab maint reboot`'s status line for the node (fabd/maint_reboot.py; fabd/client.py prints the same).
 		if fabd.Truthy(node["reboot"]) {
 			fmt.Printf("  %s %s\n", fabd.PyStr(node["host"]), fabd.PyStr(node["reboot"]))
 		}
-		// The node's last gc pass in one line (fabd engine.gc_line; fabd/client.py prints the same).
 		if gc, _ := node["gc"].(map[string]any); fabd.Truthy(gc["last_gc_line"]) {
 			fmt.Printf("  %s %s\n", fabd.PyStr(node["host"]), fabd.PyStr(gc["last_gc_line"]))
 		}
-		// Its per-class reap bytes, named by the node, or UNKNOWN when it has no reading (fabd/client.py prints the same).
 		if _, ok := node["gc"].(map[string]any); ok {
 			for _, line := range fabd.GcClassLines(node) {
 				fmt.Println(line)
@@ -721,7 +732,7 @@ func meterExit(meter map[string]any, check bool) int {
 }
 
 // capacityLegend says what each column of `fab capacity` counts, under its header.
-const capacityLegend = "(RUNNING jobs/cores: jobs and held cores; FREE-CORES/FREE-SLOTS: core/slot headroom, not an admission promise; " +
+const capacityLegend = "(RUNNING jobs/cores: jobs and held cores; FREE-CORES: core headroom, not an admission promise; " +
 	"CPU-SOURCE: CPU sample source @age, ? unknown; " +
 	"QUEUED: jobs waiting for a node)"
 

@@ -155,7 +155,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn line_id_is_priors() {
+    fn line_id_hashes_and_strips_cr() {
         // sha256("x")[:12].upper(), with and without the CR.
         assert_eq!(line_id(b"x"), "2D711642B726");
         assert_eq!(line_id(b"x\r"), "2D711642B726");

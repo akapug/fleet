@@ -9,7 +9,7 @@ use fleetd_infra::pyjson;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-const OPTS: [crate::argv::Opt; 12] = {
+pub(crate) const OPTS: [crate::argv::Opt; 12] = {
     use crate::argv::Opt;
     [
         Opt("--producer", "producer", false, true),

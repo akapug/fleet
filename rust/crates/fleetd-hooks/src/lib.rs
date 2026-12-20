@@ -13,6 +13,7 @@ use fleetd_infra::json;
 use serde_json::{Map, Value};
 
 pub mod adapters;
+pub mod aftlog;
 pub mod deferral;
 pub mod afterpool;
 pub mod apart;
@@ -44,6 +45,9 @@ pub mod pa_hint;
 pub mod powercompact;
 pub mod prompt_hold;
 mod prompt_lanes;
+mod selfsense;
+#[cfg(test)]
+mod selfsense_tests;
 mod published;
 pub mod quickjs;
 pub mod sessionstart;
@@ -83,6 +87,7 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(settle::owner_provenance::census());
     out.extend(settle::ownerask::census());
     out.extend(settle::ownerwords::census());
+    out.extend(settle::saiddone::due::census());
     out.extend(transcript_tail::census());
     out.extend(facts::seat::census());
     out.extend(facts::refocus_goal::census());
@@ -191,6 +196,8 @@ pub struct Call {
     deadline: Option<std::time::Instant>,
     /// The kernel-attested pid of the hook client (the front's SO_PEERCRED read), the `caller.lineage` fact's root.
     caller_pid: Option<i32>,
+    /// Wall-clock unix seconds when this hook call arrived at `HooksDuty::handle_policy` (before rule/fact latency).
+    asked_at: Option<f64>,
     /// This call's own number, process-wide ([`Call::seq`]).
     seq: u64,
 }
@@ -232,6 +239,7 @@ impl Call {
             bound: None,
             deadline: None,
             caller_pid: None,
+            asked_at: None,
             seq: NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
@@ -259,6 +267,8 @@ impl Call {
             "MELD_CHAT_ROOM",
             "PWD",
             "FLEET_POWER_COMPACT",
+            // The caller's command search path: legacy-fence resolves a bare `fab` on it, as the shell will, to tell a legacy
+            // client from the current one (rules/legacy_fence.ts). A list of directories, no credential.
             "PATH",
         ];
         self.peer_environ = Some(PeerEnviron(
@@ -343,6 +353,8 @@ impl Call {
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> { self.deadline }
     pub(crate) fn with_caller_pid(mut self, pid: Option<i32>) -> Self { self.caller_pid = pid.filter(|p| *p > 0); self }
     pub(crate) fn caller_pid(&self) -> Option<i32> { self.caller_pid }
+    pub(crate) fn with_asked_at(mut self, at: Option<f64>) -> Self { self.asked_at = at.filter(|t| t.is_finite() && *t > 0.0); self }
+    pub(crate) fn asked_at(&self) -> Option<f64> { self.asked_at }
 
     /// The after-work this call's fact readers staged, taken once.
     pub(crate) fn take_staged(&self) -> Vec<effects::ValidatedEffect> {

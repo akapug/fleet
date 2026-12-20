@@ -27,6 +27,16 @@ struct View {
 }
 
 fn meter_jobs(path: &Path, max_bytes: u64, stale_after_s: u64) -> Result<BTreeMap<String, Value>, String> {
+    // Reject stale regular checkpoints via symlink_metadata before reading a multi-MiB snapshot from disk.
+    let pre = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("the land meter's kept job record did not read ({e})"))?;
+    if pre.file_type().is_file() {
+        let saved = pre.modified().map_err(|e| format!("the land meter's checkpoint time did not read ({e})"))?;
+        let age = saved.elapsed().map_err(|_| "the land meter's checkpoint time is in the future")?;
+        if age > std::time::Duration::from_secs(stale_after_s) {
+            return Err(format!("the land meter's checkpoint is stale ({}s old, bound {stale_after_s}s)", age.as_secs()));
+        }
+    }
     let (bytes, _, meta) = read_no_follow_meta(path, max_bytes, false)
         .map_err(|e| format!("the land meter's kept job record did not read ({e})"))?;
     // A recent checkpoint is not a live Fab read. An old checkpoint cannot prove a wait is still active.
@@ -125,5 +135,46 @@ mod tests {
             path.display()
         );
         assert!(err.contains("2048"), "error must name actual byte size: {err}");
+    }
+
+    #[test]
+    fn meter_jobs_rejects_stale_snapshot_before_reading_file_bytes() {
+        /// Upper bound on thread read bytes when rejecting a stale checkpoint via metadata alone.
+        const STALE_META_READ_BOUND_BYTES: u64 = 16 * 1024;
+        /// Snapshot payload size large enough that reading the file clearly exceeds `STALE_META_READ_BOUND_BYTES`.
+        const SNAPSHOT_PAD_BYTES: usize = 256 * 1024;
+        /// Checkpoint staleness age in seconds used to force rejection.
+        const STALE_AGE_SECS: u64 = 3600;
+        /// Staleness bound in seconds passed to `meter_jobs`.
+        const STALE_BOUND_SECS: u64 = 600;
+        /// Read cap in bytes passed to `meter_jobs`.
+        const SNAPSHOT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+        let dir = std::env::temp_dir().join(format!("waits-stale-meter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("land-meter.json");
+        let pad = "x".repeat(SNAPSHOT_PAD_BYTES);
+        std::fs::write(&path, serde_json::json!({"v": 1, "jobs": {}, "pad": pad}).to_string()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(SystemTime::now() - std::time::Duration::from_secs(STALE_AGE_SECS)),
+            )
+            .unwrap();
+
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let err = meter_jobs(&path, SNAPSHOT_MAX_BYTES, STALE_BOUND_SECS).unwrap_err();
+        let b1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("stale"), "expected stale rejection: {err}");
+        assert!(
+            b1.saturating_sub(b0) < STALE_META_READ_BOUND_BYTES,
+            "stale snapshot must be rejected without reading its body: delta={}",
+            b1.saturating_sub(b0)
+        );
     }
 }

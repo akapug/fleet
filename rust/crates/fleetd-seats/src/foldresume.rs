@@ -29,7 +29,6 @@ pub const ERRORED: &str = "ERRORED";
 pub const PANE_HOST_KEY: &str = "seats.pane_host";
 pub const AUTO_COMPACT_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
 pub const MODEL_WINDOWS_KEY: &str = "seat.model_windows";
-pub const PROMPT_KEY: &str = "seats.presence_prompt_s";
 pub const SETTLE_KEY: &str = "seats.presence_settle_s";
 
 pub fn not_idle(turn: Option<&str>) -> String {
@@ -56,8 +55,6 @@ pub trait Verbs {
     /// The context window the live process resolved (the autocompact gauge's `window`), or `None`.
     fn process_window(&self, row: &Row, config_home: Option<&str>) -> Option<i64>;
     fn observed_context(&self, record: &Map<String, Value>, session: &str) -> Option<i64>;
-    /// The epoch of the newest proven owner prompt in `transcript` (presence.owner_prompted_at), or `None`.
-    fn owner_prompt_at(&self, transcript: &str) -> Option<f64>;
     /// A ported family's live target, proved by its adapter (foldport.live_target_record).
     fn port_target(
         &self,
@@ -795,7 +792,6 @@ fn type_into_empty(
     text: &str,
     before_send: Check<'_>,
     after_draft: Check<'_>,
-    transcript: Option<&str>,
 ) -> Result<(), String> {
     let counts = host::draft_counts(agent_of(host, handle).as_deref());
     let refusal = || -> Result<(), String> {
@@ -817,14 +813,10 @@ fn type_into_empty(
     custody(after_draft)?;
     if !counts {
         let settings = verbs.settings();
-        let (prompt_s, settle_s) = match (settings.number(PROMPT_KEY), settings.number(SETTLE_KEY)) {
-            (Ok(prompt), Ok(settle)) => (prompt, settle),
-            (Err(err), _) | (_, Err(err)) => return Err(format!("HostError: {err}")),
-        };
-        let owner_prompt_at = transcript.filter(|_| prompt_s > 0.0).and_then(|path| verbs.owner_prompt_at(path));
+        let settle_s = settings.number(SETTLE_KEY).map_err(|err| format!("HostError: {err}"))?;
         let mut read = || host.draft(handle).unwrap_or(Err(HostError::unreadable("no draft slot")));
         let mut sleep = |seconds: f64| verbs.sleep(seconds);
-        let person = host::attended(&mut read, owner_prompt_at, Some(prompt_s), settle_s, verbs.now(), &mut sleep);
+        let person = host::attended(&mut read, settle_s, &mut sleep);
         if let Some(why) = person {
             return Err(format!("a person is present in its pane ({why})"));
         }
@@ -832,8 +824,8 @@ fn type_into_empty(
     host.send(handle, text, true).map_err(|err| unsent(&err, "pane send not confirmed (HostError)"))
 }
 
-fn unsent(err: &HostError, prior: &str) -> String {
-    if err.code() == Some(crate::cliprompt::ASKING) { err.to_string() } else { prior.to_owned() }
+fn unsent(err: &HostError, fallback: &str) -> String {
+    if err.code() == Some(crate::cliprompt::ASKING) { err.to_string() } else { fallback.to_owned() }
 }
 
 fn guarded_send(host: &dyn PaneHost, target: &Target, expected: &str, text: &str) -> Result<(), String> {
@@ -844,18 +836,16 @@ fn guarded_send(host: &dyn PaneHost, target: &Target, expected: &str, text: &str
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn submit_line(
     verbs: &dyn Verbs,
     target: &Target,
     text: &str,
     before_send: Check<'_>,
     after_draft: Check<'_>,
-    transcript: Option<&str>,
 ) -> Result<(), String> {
     let host = verbs.host(&target.host).map_err(|err| format!("HostError: {err}"))?;
     if !host.conditional_send() {
-        return type_into_empty(verbs, &*host, &target.pane, text, before_send, after_draft, transcript);
+        return type_into_empty(verbs, &*host, &target.pane, text, before_send, after_draft);
     }
     let read = host.draft(&target.pane);
     if host.reads_composer() && matches!(read, Some(Ok((_, DraftState::Missing)))) {
@@ -903,7 +893,7 @@ fn continue_delivery(
         final_check()?;
         return guarded_send(host, target, "", CONTINUE_LINE);
     }
-    type_into_empty(verbs, host, &target.pane, CONTINUE_LINE, ready, final_check, None)
+    type_into_empty(verbs, host, &target.pane, CONTINUE_LINE, ready, final_check)
 }
 
 /// The hold gate every typer shares (holdtell.refuse): a held seat is told once and typed nothing.
@@ -1197,7 +1187,7 @@ pub fn request(
     };
     refuse_held(verbs, seat)?;
     let line = resume_line(target, new_session)?;
-    submit_line(verbs, target, &line, &ready, &files_unchanged, Some(&target.source)).map_err(Error::refused)
+    submit_line(verbs, target, &line, &ready, &files_unchanged).map_err(Error::refused)
 }
 
 #[cfg(test)]

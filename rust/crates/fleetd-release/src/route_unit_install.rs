@@ -9,14 +9,14 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::release_follower::{CurrentFollowSettings, LIVE_LINK};
+use crate::release_follower::{ReleaseFollowerSettings, LIVE_LINK};
 use crate::route_units::{render_route_units, RenderTarget};
 use crate::ReleaseError;
 
 /// Run only on the follower's selected green release, under its existing follow lock. With `apply` false nothing is
 /// written: the line names the fragments a refresh would rewrite and the ones it would leave.
 pub(crate) fn refresh(
-    s: &CurrentFollowSettings,
+    s: &ReleaseFollowerSettings,
     release: &Path,
     global: &Path,
     now: u64,
@@ -177,8 +177,8 @@ fn own_service(text: &str, unit: &str, estates: &[&Path]) -> bool {
     let path = Path::new(dir);
     let marker = format!("# fleet route unit: {unit}.service\n");
     let generated = text.strip_prefix(&marker);
-    if let (Some(body), Some(current)) = (generated, estates.first()) {
-        if current.join(LIVE_LINK).as_os_str() == path.as_os_str() {
+    if let (Some(body), Some(follower_estate)) = (generated, estates.first()) {
+        if follower_estate.join(LIVE_LINK).as_os_str() == path.as_os_str() {
             return body.starts_with(&format!(
                 "[Unit]\nDescription={unit} for release pair {dir}\n"
             ));
@@ -190,10 +190,10 @@ fn own_service(text: &str, unit: &str, estates: &[&Path]) -> bool {
     let release_dir = sha.len() == 40
         && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     if release_dir && generated.is_none() {
-        if let Some(current) = estates.first() {
-            if current.join("releases").join(sha).as_os_str() == path.as_os_str()
+        if let Some(follower_estate) = estates.first() {
+            if follower_estate.join("releases").join(sha).as_os_str() == path.as_os_str()
                 && text.starts_with(&format!("[Unit]\nDescription={unit} "))
-                && runs_in_estate(text, current)
+                && runs_in_estate(text, follower_estate)
             {
                 return true;
             }
@@ -530,7 +530,7 @@ fn rewrite_pinned_resident(text: &str, estate: &Path) -> Option<String> {
 }
 
 pub(crate) fn refresh_resident_units(
-    s: &CurrentFollowSettings,
+    s: &ReleaseFollowerSettings,
     release: &Path,
     apply: bool,
 ) -> Result<String, String> {

@@ -33,6 +33,7 @@ export const descriptor: RungDescriptor = {
     "setting:state_claim.exists_verbs",
     "setting:state_claim.absent_verbs",
     "setting:state_claim.has_no_verbs",
+    "setting:state_claim.stuck_verbs",
     "setting:state_claim.subject_words",
     "setting:state_claim.hedge_words",
     "setting:state_claim.sentence_chars",
@@ -214,6 +215,7 @@ const LISTS: readonly (readonly [string, string, boolean])[] = [
   ["state_claim.exists_verbs", "exists", true],
   ["state_claim.absent_verbs", "exists", false],
   ["state_claim.has_no_verbs", "exists", false],
+  ["state_claim.stuck_verbs", "stuck", true],
 ];
 
 function truthy(value: Json | null | undefined): boolean {

@@ -30,13 +30,42 @@ const STATE_SUBDIR: &str = "export-follow";
 const STATE_FILE: &str = "state.json";
 const LOCK_FILE: &str = "run.lock";
 const CANARY_STATE_REL: &str = ".state/release-canary.json";
-const CURRENT_FOLLOW_STATE: &str = "follow-state.json";
-const CURRENT_FOLLOW_ACTIVATION: &str = "follow-activation.json";
-const CURRENT_WATCH_S_KEY: &str = "release.follow.watch_s";
-const DEFAULT_CURRENT_WATCH_S: u64 = 1200;
+const FOLLOWER_STATE_FILE: &str = "follow-state.json";
+const FOLLOWER_ACTIVATION_FILE: &str = "follow-activation.json";
+const FOLLOW_WATCH_S_KEY: &str = "release.follow.watch_s";
+const WATCH_S_LEGACY_KEY: &str = "release.follow.watch_s";
+const DEFAULT_FOLLOW_WATCH_S: u64 = 1200;
 const REVIEW_SCRIPT: &str = "staging/naive_review.py";
 const REVIEW_FINDINGS: &str = "staging/naive-review-findings.json";
 const DEFAULT_RECEIPTS_DIR: &str = "{global}/.state/goal-receipts";
+/// Seconds a started HARM-1 run has to file its receipt (its unit's RuntimeMaxSec): before then a pass starts no other run
+/// of that commit; after it, with still no receipt, the next pass starts one again.
+pub const HARM1_RUN_S: u64 = 7200;
+
+/// How the export follow starts a release's HARM-1 run, and asks whether it still runs. Each is a program's words; the
+/// pass adds the unit's name (and, to start one, its directory and command).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Harm1Launch {
+    pub start: Vec<String>,
+    /// Exits 0 while the unit named after it runs.
+    pub alive: Vec<String>,
+}
+
+impl Harm1Launch {
+    /// The release timer's: a transient user unit beside the timer's own (fleet.slice), so the run outlives the pass that
+    /// started it, bounded by HARM1_RUN_S and collected when it ends, passed or not; systemd refuses a second unit of one
+    /// commit's name while the first runs. It runs with the user manager's environment, as the timer's unit does.
+    pub fn systemd() -> Self {
+        let start = ["systemd-run", "--user", "--quiet", "--collect", "--slice=fleet.slice"].map(str::to_owned).into_iter()
+            .chain([format!("--property=RuntimeMaxSec={HARM1_RUN_S}")]).collect();
+        Self { start, alive: ["systemctl", "--user", "is-active", "--quiet"].map(str::to_owned).to_vec() }
+    }
+}
+const HARM1_RUN_FILE: &str = "harm1-run.json";
+/// Seconds the pass waits on systemd to answer whether a run's unit is active, and to start one: both are a user-manager
+/// call that answers at once, so a bound past this is a stuck manager, which the next pass asks again.
+const HARM1_ASK_S: u64 = 15;
+const HARM1_START_S: u64 = 30;
 const MINTED_ACTIONS: [&str; 3] = ["deploy", "hotfix", "promote"];
 const CANARY_TERMINAL: [&str; 4] = ["rolled-back", "superseded", "complete", "disabled"];
 
@@ -77,6 +106,8 @@ pub struct ExportFollowRunOpts {
     pub public_repo: Option<String>,
     pub as_json: bool,
     pub fab_home: Option<PathBuf>,
+    /// How a pass starts the HARM-1 run of its release ([`Harm1Launch::systemd`]); None starts none.
+    pub harm1_launch: Option<Harm1Launch>,
 }
 
 fn fab_state_dir(fab_home: Option<&Path>) -> Option<PathBuf> {
@@ -242,24 +273,27 @@ fn canary_hold_check(
     Ok(rows)
 }
 
-fn is_current_estate_present(dir: &Path, door_cfg: &DoorSettings) -> bool {
+fn is_follower_estate_present(dir: &Path, door_cfg: &DoorSettings) -> bool {
     fs::symlink_metadata(dir.join(crate::release_follower::LIVE_LINK)).is_ok()
         || dir.join(&door_cfg.releases_dir).is_dir()
-        || fs::symlink_metadata(dir.join(CURRENT_FOLLOW_STATE)).is_ok()
-        || fs::symlink_metadata(dir.join(CURRENT_FOLLOW_ACTIVATION)).is_ok()
+        || fs::symlink_metadata(dir.join(FOLLOWER_STATE_FILE)).is_ok()
+        || fs::symlink_metadata(dir.join(FOLLOWER_ACTIVATION_FILE)).is_ok()
 }
 
-fn resolve_current_estate(cfg: &BTreeMap<String, Value>, global: &Path, estate: &Path, door_cfg: &DoorSettings) -> Option<PathBuf> {
-    if let Some(raw) = cfg.get(crate::release_follower::ESTATE_ROOT_KEY).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+fn resolve_follower_estate(cfg: &BTreeMap<String, Value>, global: &Path, estate: &Path, door_cfg: &DoorSettings) -> Option<PathBuf> {
+    use crate::release_follower::{ESTATE_ROOT_DEFAULT, ESTATE_ROOT_KEY, ESTATE_ROOT_LEGACY_KEY};
+    if let Some(raw) = cfg.get(ESTATE_ROOT_KEY)
+        .or_else(|| cfg.get(ESTATE_ROOT_LEGACY_KEY))
+        .and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(expand_path(raw, global));
-        return is_current_estate_present(&p, door_cfg).then_some(p);
+        return is_follower_estate_present(&p, door_cfg).then_some(p);
     }
     let under_estate = estate.join("runtime");
-    if is_current_estate_present(&under_estate, door_cfg) {
+    if is_follower_estate_present(&under_estate, door_cfg) {
         return Some(under_estate);
     }
-    let default_root = PathBuf::from(expand_path(crate::release_follower::ESTATE_ROOT_DEFAULT, global));
-    is_current_estate_present(&default_root, door_cfg).then_some(default_root)
+    let default_root = PathBuf::from(expand_path(ESTATE_ROOT_DEFAULT, global));
+    is_follower_estate_present(&default_root, door_cfg).then_some(default_root)
 }
 
 fn follow_link_sha(link: &Path) -> Option<(String, PathBuf)> {
@@ -319,14 +353,14 @@ fn resolve_release_dir(
     sha: &str,
     follower_live: bool,
 ) -> Option<PathBuf> {
-    let prior = Channel::Prod.releases_root(estate, door_cfg).join(sha);
-    let current = follower_estate.map(|g5| g5.join(&door_cfg.releases_dir).join(sha));
+    let door_dir = Channel::Prod.releases_root(estate, door_cfg).join(sha);
+    let follower_dir = follower_estate.map(|g5| g5.join(&door_cfg.releases_dir).join(sha));
     if follower_live {
-        if let Some(p) = current.filter(|p| p.is_dir()) { return Some(p); }
-        return prior.is_dir().then_some(prior);
+        if let Some(p) = follower_dir.filter(|p| p.is_dir()) { return Some(p); }
+        return door_dir.is_dir().then_some(door_dir);
     }
-    if prior.is_dir() { return Some(prior); }
-    current.filter(|p| p.is_dir())
+    if door_dir.is_dir() { return Some(door_dir); }
+    follower_dir.filter(|p| p.is_dir())
 }
 
 enum FlipHold {
@@ -342,7 +376,7 @@ enum FlipHold {
 
 fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u64) -> FlipHold {
     let hex = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| is_hex40(s)).map(str::to_owned);
-    let activation = match read_regular(&follower_estate.join(CURRENT_FOLLOW_ACTIVATION)) {
+    let activation = match read_regular(&follower_estate.join(FOLLOWER_ACTIVATION_FILE)) {
         Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
             Ok(Value::Null) => None,
             Ok(a) => Some(a),
@@ -366,7 +400,7 @@ fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u6
             from => settled = from,
         }
     }
-    let raw = match read_regular(&follower_estate.join(CURRENT_FOLLOW_STATE)) {
+    let raw = match read_regular(&follower_estate.join(FOLLOWER_STATE_FILE)) {
         Ok(b) => Some(b),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return FlipHold::Whole(format!("release follow state unreadable ({e})")),
@@ -383,7 +417,9 @@ fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u6
         match obj.get("watch") {
             None | Some(Value::Null) => {}
             Some(Value::Object(w)) => {
-                let watch_s = cfg.get(CURRENT_WATCH_S_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_CURRENT_WATCH_S);
+                let watch_s = cfg.get(FOLLOW_WATCH_S_KEY)
+                    .or_else(|| cfg.get(WATCH_S_LEGACY_KEY))
+                    .and_then(Value::as_u64).unwrap_or(DEFAULT_FOLLOW_WATCH_S);
                 if watch_s > 0 {
                     let Some(armed_at) = parse_ts_u64(w.get("armed_at").filter(|v| v.is_number())) else {
                         return FlipHold::Whole("post-flip watch armed_at unreadable".to_owned());
@@ -424,8 +460,8 @@ fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u6
     }
 }
 
-fn current_confirmed_deploy(follower_estate: &Path, live: &str) -> Result<Option<String>, String> {
-    let state_path = follower_estate.join(CURRENT_FOLLOW_STATE);
+fn follower_confirmed_deploy(follower_estate: &Path, live: &str) -> Result<Option<String>, String> {
+    let state_path = follower_estate.join(FOLLOWER_STATE_FILE);
     let raw = match read_regular(&state_path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -521,8 +557,7 @@ fn resolve_home_repo(release_dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn harm1_gate(cfg: &BTreeMap<String, Value>, global: &Path, repo: &Path, sha: &str) -> Result<Harm1Pass, String> {
-    let dir = cfg.get("bones.goal.receipts_dir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_RECEIPTS_DIR);
-    let dir = expand_path(dir, global);
+    let dir = harm1_store(cfg, global);
     read_harm1_receipt(&Path::new(&dir).join(sha).join("harm1.json"), sha).map_err(|why| {
         format!(
             "the public cut of {} waits for HARM-1: {why}. Run it on fab with: cd {} && sh scripts/harm1-wrong-allows --commit {sha} --keep {dir}",
@@ -530,6 +565,86 @@ fn harm1_gate(cfg: &BTreeMap<String, Value>, global: &Path, repo: &Path, sha: &s
             repo.display()
         )
     })
+}
+
+/// The store [`harm1_gate`] reads: `bones.goal.receipts_dir`, expanded, or the shipped store when it is empty.
+fn harm1_store(cfg: &BTreeMap<String, Value>, global: &Path) -> String {
+    let dir = cfg.get("bones.goal.receipts_dir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_RECEIPTS_DIR);
+    expand_path(dir, global)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Harm1Run {
+    sha: String,
+    unit: String,
+    at: u64,
+}
+
+enum Harm1Start {
+    Pending(String),
+    Refused(String),
+}
+
+/// The run [`harm1_gate`] waits for, started by the release timer's pass: when the commit it would cut has no receipt
+/// at all, `opts.harm1_launch` starts `sh scripts/harm1-wrong-allows --commit SHA --keep STORE` in the release's home
+/// repo as a unit named by the commit, and its receipt lets the next pass cut. A receipt there, passed or not, starts
+/// nothing: one that does not pass stops the cut until someone reads why. Within [`HARM1_RUN_S`] of a start of this
+/// commit nothing starts beside it: its unit is under way, or it ended with no receipt, which the refusal says with the
+/// unit's journal. While the commit's unit runs nothing starts, whatever the record says (a release superseded mid-run
+/// and back, or another release's start in the record): one run per commit, and a superseded run is left to finish. Past that with still no receipt, the next pass starts it again: a missed or lost run is caught up.
+/// Only a recorded start or a confirmed active unit within its recorded bound is pending.
+/// None leaves the gate refusal unchanged (including a dry run or an inaccessible receipt).
+fn start_harm1(launch: Option<&Harm1Launch>, dry_run: bool, store: &str, state_dir: &Path, repo: &Path, sha: &str, now_secs: u64) -> Option<Harm1Start> {
+    use Harm1Start::{Pending, Refused};
+    let launch = launch.filter(|l| !l.start.is_empty() && !dry_run)?;
+    if !fs::symlink_metadata(Path::new(store).join(sha).join("harm1.json")).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return None;
+    }
+    let path = state_dir.join(HARM1_RUN_FILE);
+    let last = read_regular(&path).ok().and_then(|raw| serde_json::from_slice::<Harm1Run>(&raw).ok());
+    let unit = format!("fleet-harm1-{sha}");
+    // The unit is named by the commit, so this asks about this commit's run whatever the record holds: a release that was
+    // superseded and came back, or a record another release's start replaced, still finds its own run under way.
+    let runs = launch.alive.split_first().is_some_and(|(prog, rest)| {
+        let mut cmd = Command::new(prog);
+        cmd.args(rest).arg(&unit);
+        child::bounded(&mut cmd, None, Duration::from_secs(HARM1_ASK_S)).is_ok_and(|ran| ran.ok())
+    });
+    let previous = last.filter(|r| r.sha == sha);
+    if let Some(run) = previous.as_ref().filter(|r| now_secs < r.at.saturating_add(HARM1_RUN_S)) {
+        if run.unit != unit || run.at > now_secs {
+            return Some(Refused(format!("its HARM-1 start record does not establish the age of unit {unit}")));
+        }
+        let ago = now_secs - run.at;
+        let again = run.at.saturating_add(HARM1_RUN_S).saturating_sub(now_secs);
+        return Some(if runs {
+            Pending(format!("its HARM-1 run, unit {unit}, is under way ({ago} s since it started); the next pass reads its receipt"))
+        } else {
+            Refused(format!("its HARM-1 run, unit {unit}, ended {ago} s after its start without filing a receipt (journalctl --user -u {unit}); the next pass starts it again in {again} s"))
+        });
+    }
+    if runs {
+        return Some(Refused(format!("its HARM-1 run, unit {unit}, is under way but its start is unknown or overdue")));
+    }
+    let mut words: Vec<String> = launch.start.clone();
+    words.extend([format!("--unit={unit}"), format!("--working-directory={}", repo.display()), "--".to_owned()]);
+    words.extend(["sh", "scripts/harm1-wrong-allows", "--commit", sha, "--keep", store].map(str::to_owned));
+    let mut cmd = Command::new(&words[0]);
+    cmd.args(&words[1..]).current_dir(repo);
+    match child::bounded(&mut cmd, None, Duration::from_secs(HARM1_START_S)) {
+        Ok(ran) if ran.ok() => {}
+        Ok(ran) => return Some(Refused(format!("its HARM-1 run did not start ({} exited {:?}: {}); the next pass tries again", words[0], ran.code(), ran.err_text().trim()))),
+        Err(e) => return Some(Refused(format!("its HARM-1 run did not start ({}: {e}); the next pass tries again", words[0]))),
+    }
+    let record = serde_json::to_vec(&Harm1Run { sha: sha.to_owned(), unit: unit.clone(), at: now_secs }).unwrap_or_default();
+    if let Err(e) = replace_atomic(&path, &record, ReplaceOptions { mode: 0o600 }) {
+        return Some(Refused(format!("started its HARM-1 run, unit {unit} (its start record did not write: {e})")));
+    }
+    // A successful retry must not hide the missed deadline on this pass.
+    if previous.is_some() {
+        return Some(Refused(format!("its previous HARM-1 receipt is overdue; restarted unit {unit}")));
+    }
+    Some(Pending(format!("started its HARM-1 run, unit {unit}; the next pass reads its receipt")))
 }
 
 /// [`harm1_gate`] for a cut that names any rev of `repo`: the full commit it judged beside the pass.
@@ -1107,7 +1222,7 @@ where
     if !repo_path.is_dir() {
         return record_and_answer("off", &format!("no export repo at {repo_str} (bones.goal.export_repo)"), now_secs, json!({}), ExportFollowResult::unchecked(Some(&repo_str), None, "off"), (0, Vec::new()), opts);
     }
-    let follower_estate = resolve_current_estate(&cfg, global, estate, door_cfg);
+    let follower_estate = resolve_follower_estate(&cfg, global, estate, door_cfg);
     let Some(live) = resolve_live_release(estate, follower_estate.as_deref(), door_cfg) else {
         return record_and_answer("none", &format!("no release is live on {} (neither front nor current selects one)", estate.display()), now_secs, json!({}), ExportFollowResult::unchecked(Some(&repo_str), None, "none"), (0, Vec::new()), opts);
     };
@@ -1145,7 +1260,7 @@ where
         let Some(dir) = resolve_release_dir(estate, Some(g5), door_cfg, &live.sha, true) else {
             return record_and_answer("none", &format!("the live release {} is no release on {}", &live.sha[..12], g5.display()), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
         };
-        match current_confirmed_deploy(g5, &live.sha) {
+        match follower_confirmed_deploy(g5, &live.sha) {
             Ok(Some(newest)) if newest == live.sha => (live.sha, dir, "the live release"),
             Ok(Some(newest)) => {
                 return record_and_answer("none", &format!("the newest confirmed deploy {} is not the live release {}; an export waits for a confirmed deploy", &newest[..12], &live.sha[..12]), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
@@ -1239,10 +1354,22 @@ where
         Ok(r) => r,
         Err(why) => return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why.clone()]), opts),
     };
-    // Never saved as the cursor's refused source: the receipt, once filed, lets the next pass go on.
+    // Never saved as the cursor's refused source: the receipt, once filed, lets the next pass go on, and the timer's
+    // pass starts the run that files it (start_harm1).
     let harm1 = match harm1_gate(&cfg, global, &home_repo, &target_sha) {
         Ok(pass) => pass,
-        Err(why) => return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why.clone()]), opts),
+        Err(why) => {
+            let started = start_harm1(opts.harm1_launch.as_ref(), opts.dry_run, &harm1_store(&cfg, global), &state_dir, &home_repo, &target_sha, now_secs);
+            let why = match started {
+                Some(Harm1Start::Pending(note)) if opts.timer => {
+                    let wait = format!("waiting for HARM-1 for {}: {note}", &target_sha[..12]);
+                    return record_and_answer("deferred", &wait, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "deferred"), (0, Vec::new()), opts);
+                }
+                Some(Harm1Start::Pending(note) | Harm1Start::Refused(note)) => format!("{why}; {note}"),
+                None => why,
+            };
+            return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why.clone()]), opts);
+        }
     };
     if let Err(hold) = canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, hold_target) {
         return record_and_answer("deferred", &format!("{hold}; the export waits for it to close"), now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "deferred"), (0, Vec::new()), opts);
@@ -1372,7 +1499,7 @@ pub fn export_follow_status(
         Ok(c) => c,
         Err(why) => return CliAnswer::refuse(3, format!("fab export follow: UNKNOWN \u{2014} {why}")),
     };
-    let follower_estate = resolve_current_estate(&cfg, global, estate, door_cfg);
+    let follower_estate = resolve_follower_estate(&cfg, global, estate, door_cfg);
     let live = resolve_live_release(estate, follower_estate.as_deref(), door_cfg).map(|l| l.sha);
     let cand = pinned_candidate(&cfg);
     let (target, noun) = match &cand {

@@ -28,10 +28,27 @@ pub fn running_release_root() -> Option<PathBuf> {
 }
 
 pub fn resolve_culture_dir(global: &Path, name: &str, release_root: Option<&Path>) -> Option<PathBuf> {
+    resolve_culture_dir_with_doc(global, name, release_root, None)
+}
+
+fn resolve_culture_dir_with_doc(
+    global: &Path,
+    name: &str,
+    release_root: Option<&Path>,
+    known_own_doc: Option<Option<&Value>>,
+) -> Option<PathBuf> {
     if !catalog::is_valid_culture_name(name) { return None; }
     let rel = release_root.map(Path::to_path_buf).or_else(running_release_root);
     if let Some(p) = rel.as_ref().map(|r| r.join("culture").join(name)).filter(|p| p.is_dir()) { return Some(p); }
-    let installed = read_file_shared(&global.join(CONFIG)).0
+    let loaded;
+    let doc = match known_own_doc {
+        Some(opt) => opt,
+        None => {
+            loaded = read_file_shared(&global.join(CONFIG)).0;
+            loaded.as_deref()
+        }
+    };
+    let installed = doc
         .and_then(|d| d.get("culture.installed_dir").and_then(Value::as_str).map(str::trim)
             .filter(|s| !s.is_empty() && !matches!(*s, "." | "..") && !s.contains(['/', '\\'])).map(str::to_owned))
         .unwrap_or_else(|| "cultures".to_string());
@@ -41,7 +58,17 @@ pub fn resolve_culture_dir(global: &Path, name: &str, release_root: Option<&Path
 }
 
 pub fn resolve_culture_part(global: &Path, name: &str, kind: &str, release_root: Option<&Path>) -> Option<PathBuf> {
-    let dir = resolve_culture_dir(global, name, release_root)?;
+    resolve_culture_part_with_doc(global, name, kind, release_root, None)
+}
+
+fn resolve_culture_part_with_doc(
+    global: &Path,
+    name: &str,
+    kind: &str,
+    release_root: Option<&Path>,
+    known_own_doc: Option<Option<&Value>>,
+) -> Option<PathBuf> {
+    let dir = resolve_culture_dir_with_doc(global, name, release_root, known_own_doc)?;
     let rel = match read_file_shared(&dir.join("culture.json")) {
         (Some(doc), None) => doc.get("carries")?.get(kind)?.as_str().map(str::trim).filter(|s| !s.is_empty())
             .map(Path::new).filter(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))?.to_path_buf(),
@@ -52,7 +79,16 @@ pub fn resolve_culture_part(global: &Path, name: &str, kind: &str, release_root:
 }
 
 pub(crate) fn read_culture_settings_in(global: &Path, name: &str, release_root: Option<&Path>) -> Option<Arc<Value>> {
-    read_file_shared(&resolve_culture_part(global, name, "settings", release_root)?).0
+    read_file_shared(&resolve_culture_part_with_doc(global, name, "settings", release_root, None)?).0
+}
+
+fn read_culture_settings_with_doc(
+    global: &Path,
+    name: &str,
+    release_root: Option<&Path>,
+    own_doc: Option<&Value>,
+) -> Option<Arc<Value>> {
+    read_file_shared(&resolve_culture_part_with_doc(global, name, "settings", release_root, Some(own_doc))?).0
 }
 
 pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key, edited from the list it reads live; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
@@ -159,11 +195,8 @@ impl Product {
 
     /// The wall every time comparison in this crate reads: the 2 s racy window (`is_racy`), `--until` expiry, recency and the JIT horizon.
     pub fn now_secs() -> f64 {
-        #[cfg(feature = "test-support")]
-        {
-            if let Some(ns) = fleetd_infra::time::unix_now_ns() {
-                return ns as f64 / 1e9;
-            }
+        if let Some(ns) = fleetd_infra::time::unix_now_ns() {
+            return ns as f64 / 1e9;
         }
         UtcTimestamp::now()
             .map(UtcTimestamp::as_unix_f64)
@@ -326,7 +359,7 @@ impl Product {
                 Some((n, d)) => (n.as_str(), d.as_deref()),
                 None => {
                     let n = self.culture_name(own_doc);
-                    cult_owned = (n.clone(), read_culture_settings_in(&self.state_root, &n, self.release_root.as_deref()));
+                    cult_owned = (n.clone(), read_culture_settings_with_doc(&self.state_root, &n, self.release_root.as_deref(), own_doc));
                     (cult_owned.0.as_str(), cult_owned.1.as_deref())
                 }
             };
@@ -879,5 +912,29 @@ mod ledger_stream_tooth {
         let after = std::fs::read_to_string(&victim).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(after, "keep\n", "record_refusal_once must never append through symlink");
+    }
+
+    #[test]
+    fn racy_lookup_reads_settings_json_once_not_twice_for_culture_dir() {
+        let d = std::env::temp_dir().join(format!("g5products-racy-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let pad = "a".repeat(8192);
+        let body = val::dumps_compact(&val::map(vec![
+            ("console.port", Value::Int("0".into())),
+            ("unused.pad", Value::Str(pad)),
+        ]));
+        let len = body.len() as u64;
+        std::fs::write(d.join(CONFIG), &body).unwrap();
+        let product = Product::fleet(&d, None, Catalog::shipped_fleet());
+        let before = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let got = product.lookup("bones.poll_s", None);
+        let delta = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(before);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(got.is_some(), "bones.poll_s must resolve to default");
+        assert!(
+            delta < len * 2,
+            "single lookup over fresh racy settings.json ({len} B) read {delta} B; resolve_culture_dir must reuse own_doc instead of re-reading settings.json"
+        );
     }
 }

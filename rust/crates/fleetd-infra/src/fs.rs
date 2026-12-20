@@ -451,6 +451,18 @@ impl HeldDirectory {
         }
     }
 
+    /// Create a fresh plain child directory with `mode` and hold it: an entry already at that name is `AlreadyExists`,
+    /// never reused, so the directory held is the one this call made (it is opened without following a link).
+    pub fn create_fresh_dir_child(&self, name: &std::ffi::OsStr, mode: u32) -> io::Result<Self> {
+        at::mkdirat(&self.0, name, mode)?;
+        self.open_dir_child(name)
+    }
+
+    /// Move one plain child of this directory to `to_name` in `to`, never replacing an entry there (`AlreadyExists`).
+    pub fn rename_child_noreplace(&self, name: &std::ffi::OsStr, to: &HeldDirectory, to_name: &std::ffi::OsStr) -> io::Result<()> {
+        at::rename_noreplace(&self.0, name, &to.0, to_name)
+    }
+
     /// Open a plain child directory, creating it if absent. A link at that name is never followed.
     pub fn open_or_create_dir_child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
         match self.open_dir_child(name) {
@@ -1586,7 +1598,7 @@ mod tests {
     #[test]
     fn shared_target_follows_only_a_link_to_a_regular_file() {
         let scratch = Scratch::new();
-        let (file, dir) = (scratch.0.join("prior.json"), scratch.0.join("dir"));
+        let (file, dir) = (scratch.0.join("target.json"), scratch.0.join("dir"));
         fs::write(&file, b"{}").unwrap();
         fs::create_dir(&dir).unwrap();
         for (name, to) in [("file-link", &file), ("dir-link", &dir), ("dangling", &scratch.0.join("gone"))] {
@@ -1610,7 +1622,7 @@ mod tests {
         let real_global = fs::canonicalize(&global).unwrap();
         symlink(global.join("registry.json"), front.join("registry.json")).unwrap();
         assert_eq!(shared_target(&front.join("registry.json")).unwrap(), real_global.join("registry.json"),
-            "a fresh node's registry link names prior's registry, not an error");
+            "a fresh node's registry link names the global registry, not an error");
         symlink("../../.state/actors.json", front.join(".state/actors.json")).unwrap();
         assert_eq!(shared_target(&front.join(".state/actors.json")).unwrap(), real_global.join(".state/actors.json"),
             "a relative link resolves against its own directory");

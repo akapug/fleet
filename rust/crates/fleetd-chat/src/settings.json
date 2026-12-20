@@ -85,7 +85,7 @@
       "type": "text",
       "default": "{global}/artifacts/fleet/runtime/live/docs/fleet/CONSTITUTION.md",
       "empty_ok": true,
-      "doc": "the constitution the SessionStart join banner points a seat at, read the same way as chat.join_guide_path. {global} reads as <fleet home>/_global and ~ expands. A path with no file there, or empty, leaves the pointer out of the banner. The text is docs/fleet/CONSTITUTION.md."
+      "doc": "the constitution the SessionStart join banner points a seat at, read the same way as chat.join_guide_path. {global} reads as <fleet home>/_global and ~ expands. A path with no file there, or empty, leaves the pointer out of the banner. The text is docs/fleet/CONSTITUTION.md (v4 draft)."
     },
     "chat.dm_ask_words": {
       "type": "words",
@@ -781,14 +781,14 @@
       "default": [],
       "empty_ok": true,
       "not_a_switch": "empty: every seat reads chat.broadcast_budget_bytes",
-      "doc": "seat=N words: the broadcast budget (chat.broadcast_budget_bytes) of one seat, which wins over the global for it. 0 delivers a seat's broadcasts as the held-back line alone ('+N broadcast rows held back... fleet chat read --room R'). For a seat whose context is paid by the token. A word whose N does not parse names nothing."
+      "doc": "seat=N words: the broadcast budget (chat.broadcast_budget_bytes) of one seat, which wins over the global for it. 0 delivers a seat's broadcasts as the held-back line alone ('+N broadcast rows held back... fleet chat read --room R'). For a seat whose context is paid by the token. A word whose N does not parse names nothing (fleetd-chat wake.rs seat_word)."
     },
     "chat.row_bytes_by_seat": {
       "type": "words",
       "default": [],
       "empty_ok": true,
       "not_a_switch": "empty: a row keeps the 200-byte clip and an ask to its seat chat.act_row_chars",
-      "doc": "seat=N words: the UTF-8 bytes of EVERY row's body the delivery line carries to that seat, [ACT] asks to it included (it wins over chat.act_row_chars and the 200-byte clip), never under 120. A cut row ends with the command that prints it whole ([fleet chat read --id <id> --full]). For a seat whose context is paid by the token. Read by fleetd-chat wake.rs delivery_line."
+      "doc": "seat=N words: the UTF-8 bytes of EVERY row's body the delivery line carries to that seat, [ACT] asks to it included (it wins over chat.act_row_chars and the 200-byte clip), never under 120. A cut row ends with the command that prints it whole ([fleet chat read --id <id> --full]). For a seat whose context is paid by the token. Read by fleetd-chat wake.rs delivery_line (the tool boundary and the wake line)."
     },
     "chat.broadcast_budget_bytes": {
       "default": 700,
@@ -820,7 +820,7 @@
     },
     "chat.owed_compact_dead_rows": {
       "default": 4096,
-      "doc": "Owed rows the resident's owed index keeps cleared in its columns before it rebuilds them: it rebuilds once the cleared rows pass both this and the rows still owed, so its arrays hold at most about twice the rows owed, and the ids of the rows it drops leave its spill (an anonymous file beside the index's checkpoint). Lower holds less and rebuilds more often.",
+      "doc": "Owed rows the resident's owed index keeps cleared in its columns before it compacts them: it compacts once the cleared rows pass both this and the rows still owed, so its arrays hold at most about twice the rows owed, and the ids of the rows it drops leave its spill (an anonymous file beside the index's checkpoint). Lower holds less and compacts more often.",
       "max": 10000000,
       "min": 1,
       "type": "int"
@@ -896,7 +896,7 @@
         "never",
         "off"
       ],
-      "doc": "What fleetd does with `fleet chat search`'s index. auto: its keeper builds a missing index from the room logs once a search asks for it, resumes from each room's mark after a restart, and deletes and rebuilds one that will not open or answer as a database or carries another schema, while search reads whole whatever the index cannot answer. never: a healthy index is kept up, but a missing or broken one is left as it is and search reads every room whole. off: no keeper runs and search reads every room whole. Read at fleetd's start for off; per fold otherwise."
+      "doc": "What fleetd does with `fleet chat search`'s index. auto: its keeper builds a missing index from the room logs once a search asks for it, resumes from each room's mark after a restart, and deletes and recreates one that will not open or answer as a database or carries another schema, while search reads whole whatever the index cannot answer. never: a healthy index is kept up, but a missing or broken one is left as it is and search reads every room whole. off: no keeper runs and search reads every room whole. Read at fleetd's start for off; per fold otherwise."
     },
     "chat.search_index_settle_ms": {
       "type": "int",
@@ -1049,6 +1049,13 @@
       "default": "register-session-vetoes",
       "doc": "The directory, under fleetd's state root's .state, holding one disown veto per session: a disowned session's implicit joins are refused until a named join clears it. A name, never a path."
     },
+    "seats.session_veto_history_kept": {
+      "default": 8,
+      "doc": "how many audit events (disowned / admitted, newest kept) one session's veto record keeps. AUDIT ONLY: the record's `active` flag is separate and is never evicted by this count, so a veto stands until a named admission clears it (read by seat_lifecycle_runtime.veto_session)",
+      "max": 64,
+      "min": 1,
+      "type": "int"
+    },
     "chat.durable_dir": {
       "type": "text",
       "default": "chat-durable",
@@ -1062,7 +1069,7 @@
         "ack",
         "redacted"
       ],
-      "doc": "The RAM state families under <chat>/state whose files the resident keeps a durable copy of in <state root>/<chat.durable_dir>/.positions.json and puts back at the front's start while the boot restore is owed: every seat's read positions, its acks and the rooms' redaction ledgers, which the journal does not carry. A family left out is lost at a reboot; the index families (rowindex, roomindex, rowhome) rebuild and are never kept. Read per pass."
+      "doc": "The RAM state families under <chat>/state whose files the resident keeps a durable copy of in <state root>/<chat.durable_dir>/.positions.json and puts back at the front's start while the boot restore is owed (rust/crates/fleetd-chat/src/positionkeep.rs FAMILIES): every seat's read positions, its acks and the rooms' redaction ledgers, which the journal does not carry. A family left out is lost at a reboot; the index families (rowindex, roomindex, rowhome) regenerate on start and are never kept. Read per pass."
     },
     "chat.positions_keep_every_s": {
       "type": "int",
@@ -1118,7 +1125,7 @@
       "default": true,
       "type": "bool",
       "scope": "project",
-      "doc": "whether committing a fleet/example-project P0/P1 claim, handoff or priority escalation prepares one owner-grounded blind converge meld; reconciliation is best effort, keyed by canonical task id, and a row carrying meld:off is excluded",
+      "doc": "whether committing a fleet P0/P1 claim, handoff or priority escalation prepares one owner-grounded blind converge meld; reconciliation is best effort, keyed by canonical task id, and a row carrying meld:off is excluded",
       "authority": {
         "steers_nothing": "whether a fleet-row mutation opens a converge meld room; routing of a row"
       }
@@ -1181,6 +1188,28 @@
       "type": "int",
       "authority": {
         "steers_nothing": "how long a converge meld's first round stays blind; its parties' own conversation"
+      }
+    },
+    "meld.coordinate_stall_m": {
+      "default": 30,
+      "doc": "minutes a coordinate meld (`fleet chat meld invite PEERS TOPIC --kind coordinate`) may sit quiet before its first stall wake is due, counting from its last move; a stall wake asks only the invited seats still owing DONE. Stamped into the seed's NORMS as stall=<m>m, so a room keeps the bound it opened with (read by the meld door at each coordinate invite and by the meeting timer at each look)",
+      "max": 1440,
+      "min": 1,
+      "scope": "project",
+      "type": "int",
+      "authority": {
+        "steers_nothing": "how long a coordinate meld may sit quiet before a wake; its parties' own conversation"
+      }
+    },
+    "meld.coordinate_abandon_h": {
+      "default": 24,
+      "doc": "hours a coordinate meld may sit quiet before it reads abandoned, whatever its seats still owe; stamped into the seed's NORMS as abandon=<h>h, so a room keeps the bound it opened with (read by the meld door at each coordinate invite and by the meeting timer at each look)",
+      "max": 720,
+      "min": 1,
+      "scope": "project",
+      "type": "int",
+      "authority": {
+        "steers_nothing": "how long a quiet coordinate meld reads abandoned; its parties' own conversation"
       }
     },
     "meld.round_pack": {
@@ -1642,7 +1671,7 @@
     "chat.wait.persistent_cursor": {
       "type": "bool",
       "default": true,
-      "doc": "Keep each ring chat.wait offers on disk (<state root>/.state/wake-rings/<seat key>.json) until chat.rung confirms it, so a front restart between the offer and the confirmation neither rings the consumed rows again nor loses the ones that arrived after the offer: the seat's wake cursors advance only on that confirmation. false keeps rings in the front's memory only (rollback)."
+      "doc": "Keep each ring chat.wait offers on disk (<state root>/.state/wake-rings/<seat key>.json) until chat.rung confirms it, so a front restart between the offer and the confirmation neither rings the consumed rows again nor loses the ones that arrived after the offer: the seat's wake cursors advance only on that confirmation (owner feature ask, PLAN.md: a wake advances a per-seat cursor only after the seat's next turn consumes it). false keeps rings in the front's memory only (rollback)."
     },
     "chat.reach_s": {
       "type": "int",

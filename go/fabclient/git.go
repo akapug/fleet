@@ -398,6 +398,14 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 		if len(known) == 0 {
 			held = Outermost(listed, heldList)
 		}
+	} else if most, ok := NumIntOK(check["ancestor_haves_max"]); ok && most > 0 && !holdsAncestor(repo, tip, known) {
+		base, err := heldAncestor(b, project, repoID, repo, tip, most)
+		if err != nil {
+			return "", err
+		}
+		if base != "" {
+			known = append(known, base)
+		}
 	}
 	scratch, err := os.MkdirTemp("", "fabc-")
 	if err != nil {
@@ -446,6 +454,57 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 		return "", fmt.Errorf("fabd source.put reply carried no tree")
 	}
 	return Str(tree), nil
+}
+
+// ancestorProbeSteps is the doubling sample a check may ask about: tip~1, ~2, ~4 ... ~2**15 (client.py ancestors_of's 16);
+// fabd's source.ancestor_haves_max (the reply's ancestor_haves_max) bounds how many of them one check names.
+const ancestorProbeSteps = 16
+
+// holdsAncestor reports whether a have this checkout holds is an ancestor of tip. One `git merge-base
+// --independent` keeps every have no other commit given reaches; tip itself is never below a held have (fabd would
+// hold tip), so a kept have is no ancestor of tip, and only the haves it drops are asked one by one. A failed read
+// answers true: today's bundle, never a wrong one.
+func holdsAncestor(repo, tip string, known []string) bool {
+	if len(known) == 0 {
+		return false
+	}
+	out, err := git(repo, true, nil, append([]string{"merge-base", "--independent", tip}, known...)...)
+	if err != nil {
+		return true
+	}
+	kept := strings.Fields(out)
+	for _, have := range known {
+		if slices.Contains(kept, have) {
+			continue
+		}
+		if _, err := git(repo, true, nil, "merge-base", "--is-ancestor", have, tip); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// heldAncestor asks fabd which of tip's sampled first-parent ancestors it holds (source.check's objects), at most most of
+// them, and returns the nearest held, or "" when it holds none or reads no objects (a fabd that answers no objects_held).
+func heldAncestor(b *Binding, project, repoID, repo, tip string, most int64) (string, error) {
+	bases, err := AncestorsOf(repo, tip, ancestorProbeSteps)
+	if err != nil || len(bases) == 0 {
+		return "", err
+	}
+	if int64(len(bases)) > most {
+		bases = bases[:most]
+	}
+	reply, err := sourceCheck(b, project, repoID, tip, bases)
+	if err != nil {
+		return "", err
+	}
+	heldList, _ := reply["objects_held"].([]any)
+	for _, base := range bases {
+		if slices.Contains(heldList, any(base)) {
+			return base, nil
+		}
+	}
+	return "", nil
 }
 
 var haveShape = regexp.MustCompile(`\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z`)

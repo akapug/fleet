@@ -179,10 +179,7 @@ func Snapshot(repo string) (tip, tree string, err error) {
 	return snapshotAt(repo, at)
 }
 
-// SnapshotSafe is Snapshot then ShallowSafe, reading HEAD, its tree, the git dir and the shallow flag in one git start:
-// on a loaded hub each git start is 10-25 ms, and a `fab test` from an agent's dirty checkout paid seven of them before
-// its first fabd call (11-10, staging/fabtrip_probe.py).
-func SnapshotSafe(repo string) (tip, tree string, err error) {
+func SnapshotSafe(repo string, held func(string) (bool, error)) (tip, tree string, err error) {
 	at, err := headOf(repo)
 	if err != nil {
 		return "", "", err
@@ -190,7 +187,10 @@ func SnapshotSafe(repo string) (tip, tree string, err error) {
 	if tip, tree, err = snapshotAt(repo, at); err != nil || !at.shallow {
 		return tip, tree, err
 	}
-	safe, err := shallowCommit(repo, tip, tree)
+	if tip != at.commit {
+		held = nil // a dirty snapshot is a new commit whose parent the bundle cannot carry: fabd never holds it
+	}
+	safe, err := heldOrSnapshot(repo, tip, tree, held)
 	return safe, tree, err
 }
 
@@ -275,14 +275,38 @@ func stampOf(repo, rev string) (map[string]string, error) {
 	}, nil
 }
 
-// ShallowSafe is client.py's shallow_safe: tip, or from a shallow checkout one parentless commit of tree, stamped as
-// tip is. A shallow checkout's commits name parents it doesn't hold, and a bundle carries no shallow boundary, so
-// fabd's mirror took them as broken history and every ship to a node failed (11-08, a a private project worktree: 'Failed to
-// traverse parents of commit'). A job needs the tree, never history the checkout lacks.
-func ShallowSafe(repo, tip, tree string) (string, error) {
+// ShallowSafe is client.py's shallow_safe: tip, or from a shallow checkout one parentless commit of tree, stamped
+// as tip is. A shallow checkout's commits name parents it doesn't hold, and a bundle carries no shallow boundary,
+// so fabd's mirror took them as broken history and every ship to a node failed. A job needs the tree, never
+// history the checkout lacks.
+func ShallowSafe(repo, tip, tree string, held func(string) (bool, error)) (string, error) {
 	shallow, err := git(repo, true, nil, "rev-parse", "--is-shallow-repository")
 	if err != nil || shallow != "true" {
 		return tip, err
+	}
+	return heldOrSnapshot(repo, tip, tree, held)
+}
+
+// Held asks fabd whether it already holds tip (source.check, the question ShipSource asks first), for ShallowSafe.
+func Held(b *Binding, project, repoID string) func(string) (bool, error) {
+	return func(tip string) (bool, error) {
+		check, err := CallRetrying(b, proto.Request{Op: "source.check", Fields: map[string]any{
+			"project": project, "repo": repoID, "tip": tip,
+		}}, "")
+		if err != nil {
+			return false, err
+		}
+		return Str(check["tree"]) != "", nil
+	}
+}
+
+func heldOrSnapshot(repo, tip, tree string, held func(string) (bool, error)) (string, error) {
+	if held != nil {
+		// An unanswered question falls back to the snapshot: ShipSource asks fabd next and reports its transport error
+		// with the exit code a caller retries on.
+		if ok, err := held(tip); err == nil && ok {
+			return tip, nil
+		}
 	}
 	return shallowCommit(repo, tip, tree)
 }
@@ -325,9 +349,8 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 	known := HeldCommits(repo, haves)
 	var held []string
 	if limit, ok := NumIntOK(check["object_haves_max"]); ok && limit > 0 && len(known) == 0 {
-		// No have in this checkout: its own ancestors are asked (a checkout behind every newest tip, 11-30: each upload
-		// shipped 76 MB of history fabd held), and with none held (a fresh one-commit copy of a known tree) what fabd
-		// already holds of the tree stays out of the upload.
+		// No have in this checkout: its own ancestors are asked, and with none held (a fresh one-commit copy of a known
+		// tree) what fabd already holds of the tree stays out of the upload.
 		bases, err := AncestorsOf(repo, tip, 16)
 		if err != nil {
 			return "", err
@@ -364,6 +387,14 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 		}
 		if len(known) == 0 {
 			held = Outermost(listed, heldList)
+		}
+	} else if most, ok := NumIntOK(check["ancestor_haves_max"]); ok && most > 0 && !holdsAncestor(repo, tip, known) {
+		base, err := heldAncestor(b, project, repoID, repo, tip, most)
+		if err != nil {
+			return "", err
+		}
+		if base != "" {
+			known = append(known, base)
 		}
 	}
 	scratch, err := os.MkdirTemp("", "fabc-")
@@ -428,6 +459,66 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 var haveShape = regexp.MustCompile(`\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z`)
 
 // AncestorsOf is client.py's ancestors_of: tip's first-parent ancestors 1, 2, 4, ... 2**(most-1) back, nearest first.
+// ancestorProbeSteps is the doubling sample a check may ask about: tip~1, ~2, ~4 ... ~2**15 (client.py ancestors_of's 16);
+// fabd's source.ancestor_haves_max (the reply's ancestor_haves_max) bounds how many of them one check names.
+const ancestorProbeSteps = 16
+
+// holdsAncestor reports whether a have this checkout holds is an ancestor of tip. One `git merge-base
+// --independent` keeps every have no other commit given reaches; tip itself is never below a held have (fabd would
+// hold tip), so a kept have is no ancestor of tip, and only the haves it drops are asked one by one. A failed read
+// answers true: today's bundle, never a wrong one.
+func holdsAncestor(repo, tip string, known []string) bool {
+	if len(known) == 0 {
+		return false
+	}
+	out, err := git(repo, true, nil, append([]string{"merge-base", "--independent", tip}, known...)...)
+	if err != nil {
+		return true
+	}
+	kept := strings.Fields(out)
+	for _, have := range known {
+		if slices.Contains(kept, have) {
+			continue
+		}
+		if _, err := git(repo, true, nil, "merge-base", "--is-ancestor", have, tip); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// heldAncestor asks fabd which of tip's sampled first-parent ancestors it holds (source.check's objects), at most most of
+// them, and returns the nearest held, or "" when it holds none or reads no objects (a fabd that answers no objects_held).
+func heldAncestor(b *Binding, project, repoID, repo, tip string, most int64) (string, error) {
+	bases, err := AncestorsOf(repo, tip, ancestorProbeSteps)
+	if err != nil || len(bases) == 0 {
+		return "", err
+	}
+	if int64(len(bases)) > most {
+		bases = bases[:most]
+	}
+	asked := make([]any, 0, len(bases))
+	for _, base := range bases {
+		asked = append(asked, base)
+	}
+	reply, err := CallRetrying(b, proto.Request{Op: "source.check", Fields: map[string]any{
+		"project": project, "repo": repoID, "tip": tip, "objects": asked,
+	}}, "")
+	if err != nil {
+		return "", err
+	}
+	var heldList []any
+	if list, ok := reply["objects_held"].([]any); ok {
+		heldList = list
+	}
+	for _, base := range bases {
+		if containsAny(heldList, base) {
+			return base, nil
+		}
+	}
+	return "", nil
+}
+
 func AncestorsOf(repo, tip string, most int) ([]string, error) {
 	out, err := git(repo, true, nil, "rev-list", "--first-parent", "--skip=1", "--max-count="+strconv.Itoa(1<<(most-1)), tip)
 	if err != nil {
@@ -494,8 +585,8 @@ func Outermost(listed [][3]string, held []any) []string {
 	return out
 }
 
-// HeldCommits is client.py's held_commits: the haves this checkout holds as commits, in their order, from one
-// `git cat-file --batch-check`. Until 11-09 each was its own git process, 32 of them on every upload.
+// HeldCommits is client.py's held_commits: the haves this checkout holds as commits, in their order, from one `git
+// cat-file --batch-check`.
 func HeldCommits(repo string, haves []any) []string {
 	asked := make([]string, 0, len(haves))
 	var input strings.Builder

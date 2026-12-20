@@ -90,6 +90,22 @@ pub fn measured_repo(fleet_home: &Path, tree: Option<&Path>) -> Option<PathBuf> 
     tree.map(release_home)
 }
 
+/// The trunk keeper's own record of the checkout `repo` measures: the `trunk-keeper.json` the keeper writes in that
+/// checkout's land state (keeper/state.rs `STATE` under lander `repo_state_dir`, beside its `flakes.jsonl`).
+/// `fab_home` is the caller's own fab home; None reads the process's (`$FAB_HOME`).
+pub fn keeper_record_path(fab_home: Option<&Path>, fleet_home: &Path, repo: &Path) -> Option<PathBuf> {
+    let fab = fab_home.map(Path::to_owned).or_else(fleetd_infra::fabhome::fab_home)?;
+    Some(crate::land::lander::repo_state_dir(&fab, &crate::land::lander::train_root(repo, fleet_home)).join(crate::keeper::state::STATE))
+}
+
+/// The trunk keeper's own record of `repo`, at `now`: [`keeper_record_path`] when the keeper last wrote it within
+/// `retain_s` (a stopped keeper is not a reading), else None.
+pub fn keeper_record(fab_home: Option<&Path>, fleet_home: &Path, repo: &Path, now: f64, retain_s: f64) -> Option<PathBuf> {
+    let record = keeper_record_path(fab_home, fleet_home, repo)?;
+    let written = std::fs::metadata(&record).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+    (now - written <= retain_s).then_some(record)
+}
+
 pub fn lead(fleet_home: &Path, fab_home: &Path, tree: Option<&Path>) -> Option<String> {
     match measured_repo(fleet_home, tree) {
         Some(repo) => escalation_seat(fleet_home, fab_home, &repo),

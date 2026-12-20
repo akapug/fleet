@@ -962,7 +962,7 @@ mod tests {
     use super::extract_py_imports;
 
     #[test]
-    fn imports_come_in_the_order_priors_breadth_first_walk_yields_them() {
+    fn imports_come_in_the_order_breadth_first_walk_yields_them() {
         let text = "import os\nif x:\n    from app import extra\nelif y:\n    import app.b\nelse:\n    import app.c\ntry:\n    import app.d\nexcept E:\n    import app.e\nfinally:\n    import app.f\ndef f(a,\n      b):\n    import app.g\nfrom app import extra\n";
         let got: Vec<(usize, String)> = extract_py_imports("app/main.py", text);
         let want: Vec<(usize, String)> = [(1, "os"), (17, "app"), (17, "app.extra"), (3, "app"), (3, "app.extra"), (9, "app.d"), (13, "app.f"),

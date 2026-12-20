@@ -18,6 +18,9 @@ CHOICES = {
     'MIT': ('MIT',),
     'MIT/Apache-2.0': ('MIT',),
     'Apache-2.0 OR MIT': ('MIT',),
+    'Apache-2.0 OR ISC OR MIT': ('MIT',),
+    'Apache-2.0 AND ISC': ('Apache-2.0', 'ISC'),
+    'ISC': ('ISC',),
     'MIT OR Apache-2.0': ('MIT',),
     'MIT OR Apache-2.0 OR BSD-1-Clause': ('MIT',),
     'BSD-2-Clause OR Apache-2.0 OR MIT': ('MIT',),
@@ -32,10 +35,11 @@ CHOICES = {
     'CC0-1.0 OR MIT-0 OR Apache-2.0': ('Apache-2.0',),
 }
 FILES = {
-    'MIT': ('LICENSE-MIT', 'LICENSE-MIT.md', 'LICENSE'),
+    'MIT': ('LICENSE-MIT', 'LICENSE-MIT.md', 'license-mit', 'LICENSE'),
     'BSD-2-Clause': ('LICENSE',),
     'BSD-3-Clause': ('LICENSE',),
-    'Apache-2.0': ('LICENSE-APACHE', 'LICENSE_A2'),
+    'Apache-2.0': ('LICENSE-APACHE', 'LICENSE_A2', 'LICENSE-BoringSSL'),
+    'ISC': ('LICENSE-ISC', 'LICENSE-other-bits', 'LICENSE', 'LICENSE.txt'),
     'Unicode-3.0': ('LICENSE-UNICODE',),
 }
 MARKERS = {
@@ -43,6 +47,7 @@ MARKERS = {
     'BSD-2-Clause': ('Redistribution and use', 'POSSIBILITY OF SUCH DAMAGE'),
     'BSD-3-Clause': ('Redistribution and use', 'POSSIBILITY OF SUCH DAMAGE'),
     'Apache-2.0': ('Apache License', 'END OF TERMS AND CONDITIONS'),
+    'ISC': ('Permission to use, copy, modify, and/or distribute this software', 'THE SOFTWARE IS PROVIDED "AS IS"'),
     'Unicode-3.0': ('UNICODE LICENSE V3', 'authorization of the copyright holder'),
 }
 

@@ -326,13 +326,16 @@ pub fn render_judgment(event: Event, judgment: &Judgment, cfg: &AdapterConfig) -
     }
 }
 
-/// Whether a Claude call's answer owes its session a name: a prompt or a session start of the main thread, whose session is
-/// titled by fleet's own carry message. A start names its session; a copy or a fork made inside the running process has none
-/// to carry, so Claude Code titles it from its first message, the carry's after a compaction. Any other title is a person's.
-pub(crate) fn titled_by_carry(event: Event, payload: &Object) -> bool {
-    matches!(event, Event::UserPromptSubmit | Event::SessionStart)
-        && payload.get("session_title").and_then(Value::as_str).is_some_and(|title| title.starts_with(crate::powercompact::CARRY_TAG))
-        && !payload.get("agent_id").is_some_and(json::truthy)
+/// The title a Claude call's main session reads now, at a prompt or a session start (Claude Code sends it with both), and
+/// whether fleet's own carry message gave it. A start names its session; a copy or a fork made inside the running process has
+/// none to carry, so Claude Code titles it from its first message, the carry's after a compaction. Whether the title owes the
+/// seat its name is duty 2's rule ([`fleetd_seats::duty::owed_session_title`]). A subagent's call has no title to give.
+pub(crate) fn main_session_title(event: Event, payload: &Object) -> Option<(&str, bool)> {
+    if !matches!(event, Event::UserPromptSubmit | Event::SessionStart) || payload.get("agent_id").is_some_and(json::truthy) {
+        return None;
+    }
+    let title = payload.get("session_title").and_then(Value::as_str)?;
+    Some((title, title.starts_with(crate::powercompact::CARRY_TAG)))
 }
 
 /// `action`, a Claude answer of `event`, with `title` as the session's name (Claude Code's `sessionTitle`, the same as a
@@ -1422,28 +1425,34 @@ pub(crate) fn unknown_tool(payload: &Object) -> Option<&str> {
 }
 
 /// The refusal of a call whose arguments the adapter could not put in the rules' fields. Answering it
-/// `hook_unavailable`, as a `run_command` with no CommandLine is, would let the client run it with no write rule asked.
+/// `hook_unavailable` would let the client run it with no write or command rule asked.
 pub(crate) fn unread_write(payload: &Object) -> Option<String> {
     let why = non_empty_str(payload, UNREAD_WRITE)?;
     Some(format!("{why}: no rule can judge it, so it is held. Send the call again with each argument it takes."))
 }
 
-/// agy's own write tools, `write_file {Path, Content, Overwrite}` and `edit_file {Path, Target, Replacement}` or `{Path, Edits: [{Target, Replacement}]}`, under the names and fields the write rules are bound to: the name, and whether every argument read.
+/// agy's own write tools under the names and fields the write rules are bound to:
+/// - `write_file {Path, Content, Overwrite}` -> `Write`
+/// - `edit_file {Path, Target, Replacement}` -> `Edit` or `{Path, Edits: [{Target, Replacement}]}` -> `MultiEdit`
+/// - `write_to_file {TargetFile, CodeContent}` -> `Write`
+/// - `replace_file_content {TargetFile, TargetContent, ReplacementContent}` -> `Edit`
+/// - `multi_replace_file_content {TargetFile, ReplacementChunks: [{TargetContent, ReplacementContent}]}` -> `MultiEdit`
+/// - `notebook_edit {NotebookPath | Path | TargetFile | notebook_path, NewSource?}` -> `NotebookEdit`
+///
+/// Returns the rule-facing name and whether every required argument read. None for any other tool.
 fn agy_write(tool: &str, given: &mut Object) -> Option<(&'static str, Result<(), String>)> {
     let name = match tool {
-        "write_file" => "Write",
+        "write_file" | "write_to_file" => "Write",
         "edit_file" if given.get("Edits").is_some_and(|edits| !edits.is_null()) => "MultiEdit",
-        "edit_file" => "Edit",
+        "edit_file" | "replace_file_content" => "Edit",
+        "multi_replace_file_content" => "MultiEdit",
+        "notebook_edit" => "NotebookEdit",
         _ => return None,
     };
     Some((name, agy_write_fields(tool, name, given)))
 }
 
 fn agy_write_fields(tool: &str, name: &str, given: &mut Object) -> Result<(), String> {
-    // The path agy writes is `Path`: a `file_path` the agent sent beside it names nothing.
-    given.remove("file_path");
-    let path = non_empty_str(given, "Path").map(str::to_string).ok_or_else(|| format!("{tool} has no Path"))?;
-    given.insert("file_path".to_string(), Value::String(path));
     // The texts move and are not copied: a second copy would put a large write over the payload fact's cap, and an
     // answer past that cap leaves the call unchecked.
     let text = |from: &mut Object, agys: &str, rules: &str| match from.remove(agys) {
@@ -1453,20 +1462,69 @@ fn agy_write_fields(tool: &str, name: &str, given: &mut Object) -> Result<(), St
         }
         _ => Err(format!("{tool} has no {agys}")),
     };
-    let edit = |from: &mut Object| text(from, "Target", "old_string").and_then(|()| text(from, "Replacement", "new_string"));
-    match name {
-        "Write" => text(given, "Content", "content"),
-        "Edit" => edit(given),
+    if name == "NotebookEdit" {
+        given.remove("file_path");
+        let path = non_empty_str(given, "NotebookPath")
+            .or_else(|| non_empty_str(given, "Path"))
+            .or_else(|| non_empty_str(given, "TargetFile"))
+            .or_else(|| non_empty_str(given, "notebook_path"))
+            .map(str::to_string)
+            .ok_or_else(|| format!("{tool} has no NotebookPath"))?;
+        given.insert("notebook_path".to_string(), Value::String(path));
+        let new_source = if given.get("new_source").is_some_and(Value::is_string) {
+            None
+        } else {
+            ["NewSource", "CodeContent", "Content"]
+                .iter()
+                .find_map(|key| given.remove(*key).filter(Value::is_string))
+        };
+        if let Some(src) = new_source {
+            given.insert("new_source".to_string(), src);
+        }
+        return Ok(());
+    }
+    // The path agy writes is its own path key (`Path` or `TargetFile`): a `file_path` the agent sent beside it names nothing.
+    given.remove("file_path");
+    let path_key = match tool {
+        "write_to_file" | "replace_file_content" | "multi_replace_file_content" => "TargetFile",
+        _ => "Path",
+    };
+    let path = non_empty_str(given, path_key)
+        .map(str::to_string)
+        .ok_or_else(|| format!("{tool} has no {path_key}"))?;
+    given.insert("file_path".to_string(), Value::String(path));
+    match (tool, name) {
+        ("write_file", "Write") => text(given, "Content", "content"),
+        ("write_to_file", "Write") => match given.remove("CodeContent").or_else(|| given.remove("Content")) {
+            Some(content @ Value::String(_)) => {
+                given.insert("content".to_string(), content);
+                Ok(())
+            }
+            _ => Err(format!("{tool} has no CodeContent")),
+        },
+        ("edit_file", "Edit") => text(given, "Target", "old_string").and_then(|()| text(given, "Replacement", "new_string")),
+        ("replace_file_content", "Edit") => {
+            text(given, "TargetContent", "old_string").and_then(|()| text(given, "ReplacementContent", "new_string"))
+        }
         _ => {
-            let listed = match given.remove("Edits") {
-                Some(Value::String(text)) => json::decode::<Value>(text.as_bytes()).map_err(|_| format!("{tool} has Edits that do not read as JSON"))?,
+            let (list_key, old_key, new_key) = if tool == "multi_replace_file_content" {
+                ("ReplacementChunks", "TargetContent", "ReplacementContent")
+            } else {
+                ("Edits", "Target", "Replacement")
+            };
+            let listed = match given.remove(list_key) {
+                Some(Value::String(raw)) => json::decode::<Value>(raw.as_bytes())
+                    .map_err(|_| format!("{tool} has {list_key} that do not read as JSON"))?,
                 other => other.unwrap_or(Value::Null),
             };
             let Value::Array(mut edits) = listed else {
-                return Err(format!("{tool} has Edits that are no list"));
+                return Err(format!("{tool} has {list_key} that are no list"));
             };
             for row in &mut edits {
-                edit(row.as_object_mut().ok_or_else(|| format!("{tool} has Edits that hold something other than an edit"))?)?;
+                let obj = row
+                    .as_object_mut()
+                    .ok_or_else(|| format!("{tool} has {list_key} that hold something other than an edit"))?;
+                text(obj, old_key, "old_string").and_then(|()| text(obj, new_key, "new_string"))?;
             }
             given.insert("edits".to_string(), Value::Array(edits));
             Ok(())
@@ -1503,8 +1561,21 @@ fn agy_request(spoken: &str, payload: &Object) -> Result<(Event, Object), String
         let args = match call.get("args") {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(m)) => m.clone(),
-            // Held below for its missing Path: unanswered, the write would run unchecked.
-            Some(_) if matches!(tool.as_str(), "write_file" | "edit_file") => Map::new(),
+            // Held below for its missing Path / CommandLine: unanswered, the write or command would run unchecked.
+            Some(_)
+                if matches!(
+                    tool.as_str(),
+                    "run_command"
+                        | "write_file"
+                        | "edit_file"
+                        | "write_to_file"
+                        | "replace_file_content"
+                        | "multi_replace_file_content"
+                        | "notebook_edit"
+                ) =>
+            {
+                Map::new()
+            }
             Some(_) => return Err("toolCall.args is not an object".to_string()),
         };
         let mut given = args.clone();
@@ -1512,23 +1583,60 @@ fn agy_request(spoken: &str, payload: &Object) -> Result<(Event, Object), String
         let mapped = match tool.as_str() {
             "run_command" => "Bash".to_string(),
             "read_file" | "view_file" => "Read".to_string(),
+            "invoke_subagent" => "Agent".to_string(),
+            "send_message" => "SendMessage".to_string(),
             _ => written.as_ref().map_or_else(|| tool.clone(), |(name, _)| (*name).to_string()),
         };
         if let Some((_, Err(why))) = written {
             out.insert(UNREAD_WRITE.to_string(), Value::String(why));
         }
         if mapped == "Bash" {
-            let line = args
-                .get("CommandLine")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("a {tool} call with no CommandLine"))?;
-            given.insert("command".to_string(), Value::String(line.to_string()));
-        } else if mapped == "Read" && given.get("file_path").and_then(Value::as_str).is_none() {
+            given.remove("command");
+            match args.get("CommandLine").and_then(Value::as_str) {
+                Some(line) => {
+                    given.insert("command".to_string(), Value::String(line.to_string()));
+                }
+                None => {
+                    out.insert(UNREAD_WRITE.to_string(), Value::String(format!("{tool} has no CommandLine")));
+                }
+            }
+        } else if mapped == "Read" {
             let path = non_empty_str(&args, "Path")
                 .or_else(|| non_empty_str(&args, "AbsolutePath"))
                 .or_else(|| non_empty_str(&args, "path"));
             if let Some(p) = path {
                 given.insert("file_path".to_string(), Value::String(p.to_string()));
+            }
+        } else if mapped == "Agent" {
+            // Map agy's `invoke_subagent` fields (`Prompt`, `Role`, `TypeName`, `Model`) into Claude's `Agent` fields
+            // so spawn rules (`subagent-cap`, `class-brief`, `door-notes`, `fable-spawn`, `spawn-wip`) see them.
+            given.remove("prompt");
+            given.remove("description");
+            given.remove("subagent_type");
+            given.remove("model");
+            if let Some(prompt @ Value::String(_)) = given.remove("Prompt") {
+                given.insert("prompt".to_string(), prompt);
+            }
+            if let Some(role @ Value::String(_)) = given.remove("Role") {
+                given.insert("description".to_string(), role);
+            }
+            if let Some(kind @ Value::String(_)) = given.remove("TypeName") {
+                given.insert("subagent_type".to_string(), kind);
+            }
+            if let Some(model @ Value::String(_)) = given.remove("Model") {
+                given.insert("model".to_string(), model);
+            }
+        } else if mapped == "SendMessage" {
+            // Map agy's `send_message` fields (`Recipient`, `Message`) into Claude's `SendMessage` fields (`to`,
+            // `message`) so message and resume-cap rules (`subagent-cap`, `door-notes`) see them.
+            given.remove("to");
+            given.remove("recipient");
+            given.remove("message");
+            if let Some(to @ Value::String(_)) = given.remove("Recipient") {
+                given.insert("to".to_string(), to);
+            }
+            if let Some(msg @ Value::String(_)) = given.remove("Message") {
+                given.insert("message".to_string(), msg);
             }
         }
         out.insert("tool_name".to_string(), Value::String(mapped));
@@ -1575,7 +1683,7 @@ fn agy_notice(content: &str) -> String {
     body.trim().to_string()
 }
 
-fn extract_user_request_words(content: &str) -> String {
+pub(crate) fn extract_user_request_words(content: &str) -> String {
     const OPEN: &str = "<USER_REQUEST>";
     const CLOSE: &str = "</USER_REQUEST>";
     let Some(start_idx) = content.find(OPEN) else {
@@ -1738,6 +1846,93 @@ fn py_json_obj(pairs: &[(&str, Value)]) -> String {
         map.insert((*k).to_string(), v.clone());
     }
     encode_json(&Value::Object(map))
+}
+
+/// Bounded tail read window for AGY `CHECKPOINT` compaction-boundary detection (4 MiB).
+const AGY_CHECKPOINT_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Observation of AGY's `transcript.jsonl` compaction checkpoints (`type == "CHECKPOINT"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgyTranscriptCheckpoint {
+    /// Transcript was readable: newest `CHECKPOINT` step index (if any in the tail),
+    /// newest step index observed, earliest complete step index observed when truncated,
+    /// and whether the tail was truncated before BOF.
+    Read {
+        latest_checkpoint: Option<i64>,
+        latest_step: Option<i64>,
+        earliest_step: Option<i64>,
+        truncated: bool,
+    },
+    /// Transcript path was named in the payload, but could not be read (fail-safe: re-deliver).
+    Unread,
+}
+
+/// Inspect the AGY transcript named by `transcriptPath` or `transcript_path` (if any) for the
+/// latest `CHECKPOINT` compaction step. Returns `None` when the payload names no transcript path.
+pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscriptCheckpoint> {
+    let raw = non_empty_str(payload, "transcriptPath")
+        .or_else(|| non_empty_str(payload, "transcript_path"))?;
+    let normalized = fleetd_tasks::lane_census::normalize_agy_transcript_path(raw);
+    let Ok(tail) = crate::transcript_tail::read_tail_default(
+        Path::new(normalized.as_ref()),
+        AGY_CHECKPOINT_TAIL_BYTES,
+    ) else {
+        return Some(AgyTranscriptCheckpoint::Unread);
+    };
+    let raw_slice = tail.as_slice();
+    let slice = if tail.truncated {
+        match raw_slice.iter().position(|&b| b == b'\n') {
+            Some(nl) => &raw_slice[nl + 1..],
+            None => &[],
+        }
+    } else {
+        raw_slice
+    };
+    let mut latest_checkpoint: Option<i64> = None;
+    let mut latest_step: Option<i64> = None;
+    for line in slice.rsplit(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let has_cp = line.windows(b"CHECKPOINT".len()).any(|w| w == b"CHECKPOINT");
+        if latest_step.is_some() && !has_cp {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let step = obj.get("step_index").and_then(Value::as_i64);
+        if latest_step.is_none() {
+            latest_step = step;
+        }
+        if has_cp
+            && obj.get("type").and_then(Value::as_str) == Some("CHECKPOINT")
+            && step.is_some()
+        {
+            latest_checkpoint = step;
+            if latest_step.is_some() {
+                break;
+            }
+        }
+    }
+    let earliest_step = if tail.truncated {
+        slice.split(|&b| b == b'\n').find_map(|line| {
+            if line.is_empty() {
+                return None;
+            }
+            serde_json::from_slice::<Value>(line)
+                .ok()
+                .and_then(|v| v.get("step_index").and_then(Value::as_i64))
+        })
+    } else {
+        None
+    };
+    Some(AgyTranscriptCheckpoint::Read {
+        latest_checkpoint,
+        latest_step,
+        earliest_step,
+        truncated: tail.truncated,
+    })
 }
 
 impl AdapterRuntime {

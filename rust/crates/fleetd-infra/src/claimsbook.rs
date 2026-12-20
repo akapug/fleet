@@ -92,7 +92,7 @@ mod tests {
     /// and a settings file that does not read are each an Err, so a reader says UNKNOWN.
     #[test]
     fn the_book_is_where_the_settings_put_it_or_an_error() {
-        let root = std::env::temp_dir().join(format!("current-claimsbook-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-claimsbook-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("chat")).unwrap();
         let at = |doc: &str| {

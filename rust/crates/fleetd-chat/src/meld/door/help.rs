@@ -71,7 +71,7 @@ impl Door<'_> {
             kv("read", if read.is_empty() { "nothing cited".to_string() } else { read.join("; ") }),
             kv("turns", turns.unwrap_or_else(|| "unreported".into())),
         ]);
-        let (_room, mut out) = self.invite(&args[0], &topic, Some(&room), None, None, Some("help"), false, false, None)?;
+        let (_room, mut out) = self.invite(&args[0], &topic, Some(&room), None, None, Some("help"), false, false, None, false)?;
         out.lines.push(t("help_asked", &[kv("spent", spent + 1)]));
         Ok(out)
     }

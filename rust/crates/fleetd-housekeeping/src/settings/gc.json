@@ -126,9 +126,9 @@
     "trash.reap_apply": {
       "type": "bool",
       "default": false,
-      "doc": "Arms nothing since 90b5c184b5: every trash deletion is bound to a reviewed dry manifest and its sha256 (`fleet gc --step trash-reap --apply --manifest PATH --manifest-sha256 HEX`), and the resident's scheduled pass only lists what it would delete and writes that dry manifest, whatever this reads. Kept so a settings file that still names it reads; to be retired.",
-      "off_because": "superseded by the reviewed manifest binding (90b5c184b5): it arms nothing on or off",
-      "off_class": "superseded",
+      "doc": "Whether the resident's scheduled `trash-reap` pass deletes (fleetd-housekeeping gc_trash.rs apply_own_pass), and then only positively released waste: never a work gc room (its collect.json, worktree or admin; work gc collects into the trash only rooms it did not remove), never an entry holding git history (a .git directory, a HEAD or packed-refs file); those stay, with their reason, for a reviewed apply, and take no slot of trash.per_pass. On, each scheduled pass writes its dry manifest per root, its writer hashing every byte, then applies bound to it: the file must hash to that digest and name the same root and read time, and each listed entry is re-qualified (same identity, still past the bound, unchanged inside since the dry read, held by no process, not fenced); an entry it does not list is never touched. The apply stops before its next entry once gcloop.step_cpu_budget_s CPU-s have gone into it, or at trash.per_pass; the rest wait for the next pass. Off, the scheduled pass only lists. An asked `fleet gc --step trash-reap --apply` needs a reviewed manifest whatever this reads (`--manifest PATH --manifest-sha256 HEX`).",
+      "off_because": "a scheduled pass that deletes unattended; a host turns it on after reading its dry passes",
+      "off_class": "deliberate",
       "flip_row": "task/22364",
       "until": "2026-12-15",
       "on_test": "tests/fleetd/test_gcloop.py"

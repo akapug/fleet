@@ -644,13 +644,13 @@ fn is_agent_more(line: &str) -> bool {
     after.trim_end() == "more"
 }
 
-fn pane_status(lines: &[&str]) -> Option<String> {
-    let edge_tail = lines.last().map(|l| l.trim().trim_matches('─').is_empty()).unwrap_or(false);
+fn pane_status(lines: &[&str], chrome: &PaneChrome) -> Option<String> {
+    let chrome_tail = lines.last().is_some_and(|l| chrome.is_chrome(l));
     let mut selector = false;
     let mut saw_list = false;
     let mut errored = false;
-    let mut found: Option<&str> = None;
-    for line in lines.iter().rev() {
+    let mut found: Option<(usize, &str)> = None;
+    for (at, line) in lines.iter().enumerate().rev() {
         if is_agent_selector(line) {
             selector = true;
             saw_list = true;
@@ -658,18 +658,21 @@ fn pane_status(lines: &[&str]) -> Option<String> {
         }
         let entry = is_agent_entry(line);
         let more = is_agent_more(line);
-        if entry || more || line.trim().trim_matches('─').is_empty() {
+        if entry || more || chrome.is_chrome(line) {
             saw_list = saw_list || entry || more;
             errored = errored || error_screen(line).is_some();
             continue;
         }
-        found = Some(line);
+        found = Some((at, line));
         break;
     }
-    if let Some(line) = found {
+    if let Some((at, line)) = found {
+        if !errored && boxed_composer(line, lines.get(at + 1).copied()) {
+            return None;
+        }
         let composer = is_composer(line);
-        return Some(if selector || (saw_list && !errored && composer) || edge_tail {
-            (*line).to_owned()
+        return Some(if selector || (saw_list && !errored && composer) || chrome_tail {
+            line.to_owned()
         } else {
             (*lines.last().unwrap()).to_owned()
         });
@@ -684,10 +687,12 @@ fn is_overlay(tail: &str) -> bool {
     l.contains("expanded subagent list") || l.contains("expanded builder list") || l.contains("subagent panel")
 }
 
-pub fn pane_mark(tail: &str, prompts: &[crate::cliprompt::Prompt]) -> Option<(String, String)> {
+pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)> {
+    let prompts = &settings.prompts;
     let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() { return None; }
-    let last = pane_status(&lines)?;
+    // AT ITS EMPTY PROMPT: the turn reader's own reader decides first, so no bar under the box is ever the row found.
+    if lines.is_empty() || crate::cliprompt::at_idle_prompt(tail, &settings.idle).is_some() { return None; }
+    let last = pane_status(&lines, &settings.chrome)?;
     let collapsed = last.split_whitespace().collect::<Vec<_>>().join(" ");
     let head: String = collapsed.chars().take(120).collect();
     if let Some(name) = error_screen(&last) {
@@ -715,6 +720,7 @@ pub fn pane_mark(tail: &str, prompts: &[crate::cliprompt::Prompt]) -> Option<(St
 }
 
 pub use fleetd_bones::seat_passes::spinner_stale;
+use fleetd_bones::seat_passes::{boxed_composer, PaneChrome};
 
 
 pub const ROWS_PER_SEAT: usize = 512;
@@ -1833,11 +1839,16 @@ pub struct PaneSettings {
     pub prompts: Vec<crate::cliprompt::Prompt>,
     pub prompt_stall_s: f64,
     pub prompt_repeat_s: f64,
+    /// `seats.pane_chrome_patterns`: the status bars a CLI draws under its composer, skipped as the box edge is.
+    pub chrome: PaneChrome,
+    /// The seat's CLI's `seats.vendor_cli_idle_marker` patterns (crate::cliprompt `markers_for`): a tail at that empty
+    /// prompt is between turns whatever bar is under it. None: the rows decide, as before.
+    pub idle: Vec<String>,
 }
 
 impl Default for PaneSettings {
     fn default() -> Self {
-        PaneSettings { pane_every_s: 60.0, pane_min_s: 600.0, prompts: Vec::new(), prompt_stall_s: 300.0, prompt_repeat_s: 900.0 }
+        PaneSettings { pane_every_s: 60.0, pane_min_s: 600.0, prompts: Vec::new(), prompt_stall_s: 60.0, prompt_repeat_s: 900.0, chrome: PaneChrome::default(), idle: Vec::new() }
     }
 }
 
@@ -1892,7 +1903,7 @@ where
             ..Default::default()
         };
     };
-    let marked = pane_mark(&tail, &settings.prompts);
+    let marked = pane_mark(&tail, settings);
     let shown = marked.as_ref().and_then(|(kind, _)| {
         if kind == "prompt" { crate::cliprompt::asking(&tail, &settings.prompts) } else { None }
     });
@@ -1963,7 +1974,7 @@ where
                 };
             };
             if again != tail {
-                return match pane_mark(&again, &settings.prompts) {
+                return match pane_mark(&again, settings) {
                     None => {
                         watch.stuck.remove(seat);
                         benign("a prompt is on the pane")
@@ -2437,21 +2448,8 @@ pub struct WallReset {
     pub passed: bool,
 }
 
-pub(crate) fn strip_ansi(line: &str) -> String {
-    let (bytes, mut out, mut i) = (line.as_bytes(), String::with_capacity(line.len()), 0);
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) { i += 1; }
-            i = (i + 1).min(bytes.len());
-        } else {
-            let ch = line[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
+/// The one ANSI stripper (fleetd_bones), shared with the empty-prompt reader.
+pub(crate) use fleetd_bones::seat_passes::strip_ansi;
 
 /// This box's IANA zone (`TZ` if valid IANA with `/`, else `/etc/localtime` realpath after `/zoneinfo/`), or `None`.
 pub fn local_zone(tz_env: Option<&str>, localtime_path: &std::path::Path) -> Option<String> {
@@ -2922,8 +2920,17 @@ mod prompt_block_tests {
         ["Yes, proceed"].iter().filter_map(|r| crate::cliprompt::Prompt::parse(r)).collect()
     }
 
+    /// The shipped `seats.vendor_cli_idle_marker` words.
+    fn idle_words() -> Vec<String> {
+        serde_json::from_value(crate::duty::shipped_defaults()[crate::cliprompt::IDLE_KEY].clone()).unwrap()
+    }
+
+    /// A Devin seat's pane settings: the shipped chrome and Devin's shipped empty-prompt marker.
     fn pane_settings() -> PaneSettings {
-        PaneSettings { pane_every_s: 0.0, pane_min_s: 600.0, prompts: rows(), prompt_stall_s: 300.0, prompt_repeat_s: 900.0 }
+        PaneSettings {
+            pane_every_s: 0.0, pane_min_s: 600.0, prompts: rows(), prompt_stall_s: 300.0, prompt_repeat_s: 900.0, chrome: PaneChrome::default(),
+            idle: crate::cliprompt::markers_for(&idle_words(), Some("devin")),
+        }
     }
 
     fn read(watch: &mut PaneWatch, tail: &str, at: f64, settings: &PaneSettings) -> PaneRecord {
@@ -2984,6 +2991,34 @@ mod prompt_block_tests {
             "a menu remnant behind a live spinner is the pane working, not blocked: {got:?}");
     }
 
+    /// TOOTH (the SHIPPED seats.blocking_prompts): an unapproved start's pane at a folder-trust page (both wordings) or the
+    /// bypass-permissions warning reads blocked and fires after seats.prompt_stall_s, and the typer the sensor would answer
+    /// through is never called: no key is sent from the shipped defaults.
+    #[test]
+    fn shipped_trust_and_bypass_pages_read_blocked_and_never_reach_the_typer() {
+        const BYPASS: &str = "WARNING: Claude Code running in Bypass Permissions mode\n\n \u{276f} 1. No, exit\n   2. Yes, I accept\n\n enter to confirm \u{b7} esc to cancel\n";
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let shipped: Vec<crate::cliprompt::Prompt> = doc["keys"][crate::cliprompt::KEY]["default"].as_array().unwrap().iter()
+            .filter_map(|r| r.as_str()).filter_map(crate::cliprompt::Prompt::parse).collect();
+        assert!(shipped.len() > 8, "the shipped table was read: {}", shipped.len());
+        for (page, said) in [
+            (crate::cliprompt::tests::CLAUDE_TRUST, "Quick safety check"),
+            (crate::cliprompt::tests::CLAUDE_TRUST_NARROW, "Quick safety check"),
+            ("\u{2502} Do you trust the files in this folder? \u{2502}\n", "Do you trust the files"),
+            (BYPASS, "Bypass Permissions mode"),
+        ] {
+            let settings = PaneSettings { prompts: shipped.clone(), ..pane_settings() };
+            let typed = std::cell::Cell::new(0);
+            let mut answer = |_: &str, _: &crate::cliprompt::Prompt| { typed.set(typed.get() + 1); Ok(String::new()) };
+            let mut watch = PaneWatch::default();
+            let first = read_answer(&mut watch, page, 1000.0, &settings, &mut answer);
+            assert!(first.reading.as_deref().is_some_and(|r| r.contains("blocked at a CLI prompt") && r.contains(said)), "{said}: {first:?}");
+            let past = read_answer(&mut watch, page, 1000.0 + settings.prompt_stall_s + 1.0, &settings, &mut answer);
+            assert_eq!(past.firing, Some(true), "{said}: held past seats.prompt_stall_s it pages: {past:?}");
+            assert_eq!(typed.get(), 0, "{said}: the sensor never typed");
+        }
+    }
+
     /// TOOTH: a quiet pane with nothing owed to the seat is not even read (the owed-first order), and an empty table
     /// reads the same screen frozen, never blocked.
     #[test]
@@ -3003,6 +3038,82 @@ mod prompt_block_tests {
             "an empty table is the rollback: nothing reads blocked: {first:?}");
     }
 
+    const DEVIN_TITLE: &str = "──────── Rearm fleet seat, check inbox and tasks… ─";
+    const DEVIN_EDGE: &str = "───────────────────────────────────────────────────";
+    const DEVIN_BAR: &str = "SWE-2.1 Medium · bypass · 176 subagents ↓  ctrl+o …";
+
+    /// TOOTH: the CLI's status bar under its input box is chrome, as the box edge is, so the composer row above it
+    /// decides. Idle and working read healthy; a tail that is only the bar and edges, or a `❭` row no box edge closes
+    /// (a past turn's echo), still reads frozen.
+    #[test]
+    fn a_cli_status_bar_under_the_input_box_is_chrome_and_the_composer_decides() {
+        let shipped = crate::duty::shipped_defaults()[fleetd_bones::seat_passes::PANE_CHROME_KEY].clone();
+        assert_eq!(shipped, serde_json::json!(fleetd_bones::seat_passes::PANE_CHROME_SHIPPED), "the catalog ships the bars the reader's default holds");
+        let unset = PaneSettings { chrome: PaneChrome::new(&[] as &[&str]), idle: Vec::new(), ..pane_settings() };
+        let idle_unset = format!("{DEVIN_TITLE}\n❭ Ask Devin to build features, fix bugs, or work …\n{DEVIN_EDGE}\n{DEVIN_BAR}\n");
+        assert!(pane_mark(&idle_unset, &unset).is_some_and(|(k, _)| k == "frozen"), "an empty seats.pane_chrome_patterns is the rollback: the bar decides again");
+        let idle = format!("● …/some/worktree/path\n{DEVIN_TITLE}\n❭ Ask Devin to build features, fix bugs, or work …\n{DEVIN_EDGE}\n{DEVIN_BAR}\n");
+        assert_eq!(pane_mark(&idle, &pane_settings()), None, "a Devin pane between turns at its composer is healthy");
+        let working = format!("⠀⣠ Running tools · 50s (esc twice to interrupt)\n{DEVIN_TITLE}\n❭ Guide Devin while it works\n{DEVIN_EDGE}\n{DEVIN_BAR}\n");
+        let busy = pane_mark(&working, &pane_settings());
+        assert!(busy.is_none() || busy.as_ref().is_some_and(|(k, _)| k == "busy"), "a working Devin pane reads busy or healthy: {busy:?}");
+        // The rate-limit banner is no pane error screen (Devin's walls are duty 2's wall reader's, seats.vendor_cli_limit_regex),
+        // so above the same composer it reads as the composer does.
+        let limited = format!("     for higher limits, or switch to a different\n     model. Your limit will reset in 57 seconds (at\n     07:56 UTC). Send a message to retry\n{DEVIN_TITLE}\n❭ Ask Devin to build features, fix bugs, or work …\n{DEVIN_EDGE}\n{DEVIN_BAR}\n");
+        assert!(error_screen("     model. Your limit will reset in 57 seconds (at").is_none(), "the banner is no error screen");
+        assert_eq!(pane_mark(&limited, &pane_settings()), None, "the composer under the banner decides");
+        let bare = format!("{DEVIN_EDGE}\n{DEVIN_BAR}\n");
+        assert!(pane_mark(&bare, &pane_settings()).is_some_and(|(k, _)| k == "frozen"), "only the bar and an edge is still frozen");
+        let echo = format!("❭ continue\n{DEVIN_BAR}\n");
+        assert!(pane_mark(&echo, &pane_settings()).is_some_and(|(k, w)| k == "frozen" && w.contains("❭ continue")), "a `❭` row no box edge closes is not the composer");
+        // Claude Code's own tails read as before: its composer, and a frozen row above its status line.
+        assert_eq!(pane_mark("work output\n\u{276f} \n⏵⏵ bypass permissions on · 2 shells", &pane_settings()), None);
+        assert!(pane_mark("just sitting here", &pane_settings()).is_some_and(|(k, _)| k == "frozen"));
+    }
+
+    const DEVIN_IDLE_1219: &str = concat!(
+        " ● ~/dev/example/worktrees/seats/devin-seat\n",
+        "────────────────────────── Initialize fleet seat and report reposi… ─\n",
+        "❭ Ask Devin to build features, fix bugs, or work on your code\n",
+        "──────────────────────────────────────────────────────────────────────\n",
+        "SWE-2 Flash High · bypass                                  ctrl+o to expand edits\n",
+    );
+    /// The same pane mid-turn: Devin's composer reads `❭ Guide Devin while it works`, never its empty prompt.
+    const DEVIN_TURN_1219: &str = concat!(
+        " ● Reading shell 3b3c33\n",
+        "⠋⠀ Thinking · 12s (esc twice to interrupt)\n",
+        "──────────────────────────────────────────────────────────────────────\n",
+        "❭ Guide Devin while it works\n",
+        "──────────────────────────────────────────────────────────────────────\n",
+        "SWE-2 Flash High · bypass                                  ctrl+o to expand edits\n",
+    );
+    /// A pane whose last row above the bar is no prompt at all: still frozen.
+    const DEVIN_STALE_1219: &str = "some output that stopped\nSWE-2 Flash High · bypass                                  ctrl+o to expand edits\n";
+
+    /// TOOTH. Its bar had one `·` and no subagents count, so no seats.pane_chrome_patterns row matched it and the bar
+    /// was the row the reader found. A pane whose bottom rows show its CLI's empty prompt
+    /// (seats.vendor_cli_idle_marker, read by crate::cliprompt::at_idle_prompt, the turn reader's own) is between turns
+    /// whatever bar the CLI draws under it; a turn in flight never reads as that prompt, and a pane with no prompt is
+    /// frozen.
+    #[test]
+    fn a_devin_pane_at_its_empty_prompt_reads_between_turns_whatever_bar_is_under_it() {
+        let devin = crate::cliprompt::markers_for(&idle_words(), Some("devin"));
+        assert!(crate::cliprompt::at_idle_prompt(DEVIN_IDLE_1219, &devin).is_some(), "the shared reader sees the empty prompt: {devin:?}");
+        assert_eq!(pane_mark(DEVIN_IDLE_1219, &pane_settings()), None, "a Devin pane at its empty prompt is between turns");
+        assert!(crate::cliprompt::at_idle_prompt(DEVIN_TURN_1219, &devin).is_none(), "a turn in flight is not the empty prompt");
+        let turn = pane_mark(DEVIN_TURN_1219, &pane_settings());
+        assert!(turn.as_ref().is_none_or(|(k, _)| k == "busy"), "a working Devin pane reads busy or healthy, never frozen: {turn:?}");
+        assert!(pane_mark(DEVIN_STALE_1219, &pane_settings()).is_some_and(|(k, w)| k == "frozen" && w.contains("some output that stopped")),
+            "a pane with no prompt above its bar is still frozen");
+        // The class: at the empty prompt the bar's shape no longer decides.
+        let unset = PaneSettings { chrome: PaneChrome::new(&[] as &[&str]), ..pane_settings() };
+        assert_eq!(pane_mark(DEVIN_IDLE_1219, &unset), None, "the empty prompt decides, whatever bar is under it");
+        let neither = PaneSettings { idle: Vec::new(), ..unset };
+        assert!(pane_mark(DEVIN_IDLE_1219, &neither).is_some_and(|(k, _)| k == "frozen"), "no marker and no chrome: the bar is the row found");
+        // Another CLI's seat is read against its own word only: Devin's prompt on a grok seat's pane is no grok prompt.
+        assert!(crate::cliprompt::markers_for(&idle_words(), Some("grok")).iter().all(|m| !m.contains("Ask Devin")));
+    }
+
     /// TOOTH: a working seat's pane tail is a spinner line, the composer `❯`, then the input box's bottom edge — and the box edge is the last non-empty row, so `pane_status` fell back to `lines.last()` and the seat paged as frozen with no prompt while it was taking turns.
     #[test]
     fn a_pane_ending_at_the_input_box_edge_is_judged_by_the_row_found_not_the_edge() {
@@ -3010,15 +3121,15 @@ mod prompt_block_tests {
         let edge = "─".repeat(40);
         let tail = format!("{spinner}\n\u{276f}\n{edge}");
         assert!(is_composer("\u{276f}"), "the composer row itself");
-        let mark = pane_mark(&tail, &rows());
+        let mark = pane_mark(&tail, &pane_settings());
         assert!(mark.is_none(), "the pane ends at its composer with the input box edge under it, so it is healthy: {mark:?}");
         // The same tail WITHOUT the composer — genuinely frozen — still pages: the edge is chrome, not the cure.
         let frozen_tail = format!("{edge}\n{edge}");
-        let frozen = pane_mark(&frozen_tail, &rows());
+        let frozen = pane_mark(&frozen_tail, &pane_settings());
         assert!(frozen.is_some(), "a pane that is only the input box edge is still frozen: {frozen:?}");
         // A frozen row ABOVE a real spinner is still busy — the fallback must not resurrect a stale last row.
         let busy_tail = format!("Error: something broke\n{spinner}\n\u{276f}\n{edge}");
-        let busy = pane_mark(&busy_tail, &rows());
+        let busy = pane_mark(&busy_tail, &pane_settings());
         assert!(busy.is_none() || busy.as_ref().is_some_and(|(k, _)| k == "busy"),
             "the spinner under the composer reads busy or healthy, never frozen: {busy:?}");
     }
@@ -3031,7 +3142,7 @@ mod prompt_block_tests {
         assert!(answered.answer.is_some() && named.answer.is_none(), "the fixture rows: {answered:?} {named:?}");
         let settings = PaneSettings {
             pane_every_s: 0.0, pane_min_s: 600.0,
-            prompts: vec![answered, named.clone()], prompt_stall_s: 300.0, prompt_repeat_s: 900.0,
+            prompts: vec![answered, named.clone()], prompt_stall_s: 300.0, prompt_repeat_s: 900.0, chrome: PaneChrome::default(), idle: Vec::new(),
         };
         let typed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let log = typed.clone();

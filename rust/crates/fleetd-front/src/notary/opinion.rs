@@ -392,6 +392,10 @@ pub struct Window {
     cursor: Cursor,
     since: Option<f64>,
     genesis: Option<bool>,
+    #[serde(default)]
+    max_t_known: bool,
+    #[serde(default)]
+    max_t: Option<f64>,
     pub entries: Vec<Entry>,
     #[serde(skip)]
     checkpoint: Option<PathBuf>,
@@ -425,10 +429,14 @@ impl Window {
             self.resume(path);
         }
         let mut fh = open(path)?;
-        let whole = !(self.since.is_some_and(|s| floor >= s) && self.path == path && self.cursor.look(&mut fh, limits.tail_bytes).is_ok_and(|l| l != Look::Recut));
+        let covered = self.since.is_some_and(|s| floor >= s)
+            || (self.max_t_known && self.max_t.is_none_or(|m| floor > m));
+        let whole = !(covered && self.path == path && self.cursor.look(&mut fh, limits.tail_bytes).is_ok_and(|l| l != Look::Recut));
         if whole {
             self.entries.clear();
             (self.cursor.done, self.genesis) = (0, None);
+            self.max_t_known = true;
+            self.max_t = None;
         } else {
             self.entries.retain(|e| e.t >= floor);
         }
@@ -441,6 +449,14 @@ impl Window {
                 self.genesis.get_or_insert(text(&row, "k") == Some("g"));
                 if text(&row, "k") == Some("e") {
                     let e = Entry::of(&row, limits.text_keep).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "KeyError"))?;
+                    if self.max_t_known {
+                        if e.t.is_finite() {
+                            self.max_t = Some(self.max_t.map_or(e.t, |m| m.max(e.t)));
+                        } else {
+                            self.max_t_known = false;
+                            self.max_t = None;
+                        }
+                    }
                     if e.t >= floor {
                         self.entries.push(e);
                     }
@@ -537,5 +553,68 @@ mod hardening_tests {
         let res = post(&url, "{}", Duration::from_secs(5));
         let _ = srv.join();
         assert!(res.is_err(), "oversized embedder HTTP reply must be rejected");
+    }
+
+    #[test]
+    fn window_reuses_cursor_when_floor_moves_earlier_but_stays_after_max_entry_t() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-notary-window-maxt-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("notary.jsonl");
+        let ckpt = dir.join("window.ckpt");
+        let g = serde_json::json!({"k": "g", "seq": 0, "log": "l1", "pk": "00", "t": 50.0}).to_string();
+        let e1 = serde_json::json!({"k": "e", "seq": 1, "t": 100.0, "body": {"tool": "Read", "call": "c1", "input": "{\"file_path\":\"a\"}"}}).to_string();
+        let e2 = serde_json::json!({"k": "e", "seq": 2, "t": 200.0, "body": {"tool": "Read", "call": "c2", "input": "{\"file_path\":\"b\"}"}}).to_string();
+        std::fs::write(&log, format!("{g}\n{e1}\n{e2}\n")).unwrap();
+
+        let limits = Limits::read(&|_| None, &dir);
+        let mut w = Window::new(Some(ckpt.clone()));
+        assert!(w.read(&log, Some(1000.0), &limits).unwrap());
+        assert!(w.entries.is_empty());
+        assert_eq!(w.parsed, 3, "initial cold scan parses genesis + 2 entries");
+
+        // Earlier floor (500.0 < 1000.0) that is still > max_t (200.0): must NOT rescan from byte 0.
+        assert!(w.read(&log, Some(500.0), &limits).unwrap());
+        assert!(w.entries.is_empty());
+        assert_eq!(w.parsed, 3, "earlier floor past max_t must parse 0 lines");
+
+        // Fresh Window resumed from checkpoint preserves max_t and still parses 0 lines for floor 400.0.
+        let mut resumed = Window::new(Some(ckpt.clone()));
+        assert!(resumed.read(&log, Some(400.0), &limits).unwrap());
+        assert!(resumed.entries.is_empty());
+        assert_eq!(resumed.parsed, 0, "resumed checkpoint must reuse EOF cursor when floor > max_t");
+
+        // Append a new entry at t=600.0: only the 1 appended line is parsed.
+        let e3 = serde_json::json!({"k": "e", "seq": 3, "t": 600.0, "body": {"tool": "Read", "call": "c3", "input": "{\"file_path\":\"c\"}"}}).to_string();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(f, "{e3}").unwrap();
+        }
+        assert!(resumed.read(&log, Some(400.0), &limits).unwrap());
+        assert_eq!(resumed.parsed, 1, "append must parse only the new line");
+        assert_eq!(resumed.entries.len(), 1);
+        assert_eq!(resumed.entries[0].seq, 3);
+
+        // Moving floor to 150.0 (<= max_t and < since=400.0) MUST rescan from byte 0 so seq 2 (t=200.0) is included.
+        assert!(resumed.read(&log, Some(150.0), &limits).unwrap());
+        assert_eq!(resumed.parsed, 5, "floor <= max_t must rescan full file (1 + 4 lines)");
+        let seqs: Vec<i64> = resumed.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![2, 3]);
+
+        // Legacy checkpoint without max_t_known / max_t deserializes cleanly and falls back safely.
+        let mut legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(&ckpt).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("max_t_known");
+        legacy.as_object_mut().unwrap().remove("max_t");
+        std::fs::write(&ckpt, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut from_legacy = Window::new(Some(ckpt));
+        assert!(from_legacy.read(&log, Some(150.0), &limits).unwrap());
+        assert_eq!(from_legacy.entries.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 3]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

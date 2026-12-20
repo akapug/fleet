@@ -56,6 +56,7 @@ pub mod netlink;
 pub mod notary_chain;
 #[cfg(unix)]
 pub mod notary_receipt;
+pub mod owner_wait;
 pub mod ownerwords;
 pub mod panetyped;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

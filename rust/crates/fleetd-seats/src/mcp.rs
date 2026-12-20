@@ -11,7 +11,200 @@
 use crate::pytext::truthy;
 use crate::recipe::Settings;
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Maximum entries retained in [`MCP_DOC_CACHE`].
+const MCP_DOC_CACHE_MAX_ENTRIES: usize = 256;
+/// Maximum estimated resident heap bytes retained in [`MCP_DOC_CACHE`] (16 MiB).
+const MCP_DOC_CACHE_MAX_BYTES: usize = 16 << 20;
+/// Maximum raw document bytes eligible for caching (4 MiB).
+const MCP_DOC_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
+/// Racy-clean guard window in nanoseconds (2s): files modified within this window are read fresh
+/// and never served from or inserted into [`MCP_DOC_CACHE`].
+const MCP_DOC_RACY_NS: i128 = 2_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct McpFileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    mode: u32,
+    uid: u32,
+}
+
+impl McpFileStamp {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+                ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+                mode: meta.mode(),
+                uid: meta.uid(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                dev: 0,
+                ino: 0,
+                len: meta.len(),
+                mtime_ns: 0,
+                ctime_ns: 0,
+                mode: 0,
+                uid: 0,
+            }
+        }
+    }
+
+    fn settled(&self) -> bool {
+        #[cfg(unix)]
+        {
+            fleetd_infra::time::unix_now_ns()
+                .is_some_and(|now| now - self.mtime_ns.max(self.ctime_ns) > MCP_DOC_RACY_NS)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+struct CachedMcpDoc {
+    tick: u64,
+    stamp: McpFileStamp,
+    doc: Arc<Map<String, Value>>,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct McpDocCache {
+    tick: u64,
+    bytes: usize,
+    entries: BTreeMap<PathBuf, CachedMcpDoc>,
+}
+
+impl McpDocCache {
+    fn remove_path(&mut self, path: &Path) {
+        if let Some(old) = self.entries.remove(path) {
+            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        stamp: McpFileStamp,
+        doc: Arc<Map<String, Value>>,
+        raw_bytes: usize,
+    ) {
+        if raw_bytes > MCP_DOC_CACHE_MAX_ITEM_BYTES {
+            self.remove_path(&path);
+            return;
+        }
+        // Account for parsed serde_json Map overhead (~2x raw JSON bytes) + path + entry metadata.
+        let approx_bytes = path
+            .as_os_str()
+            .len()
+            .saturating_add(raw_bytes.saturating_mul(2))
+            .saturating_add(128);
+        if approx_bytes > MCP_DOC_CACHE_MAX_BYTES {
+            self.remove_path(&path);
+            return;
+        }
+        self.remove_path(&path);
+        while self.entries.len() >= MCP_DOC_CACHE_MAX_ENTRIES
+            || self.bytes.saturating_add(approx_bytes) > MCP_DOC_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove_path(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.bytes = self.bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            path,
+            CachedMcpDoc { tick, stamp, doc, approx_bytes },
+        );
+    }
+}
+
+static MCP_DOC_CACHE: OnceLock<Mutex<McpDocCache>> = OnceLock::new();
+
+fn mcp_doc_cache() -> &'static Mutex<McpDocCache> {
+    MCP_DOC_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![doc_cache_census()]));
+        Mutex::new(McpDocCache::default())
+    })
+}
+
+/// Heap-census reading for `mcp.rs:MCP_DOC_CACHE` (reported via `fleetd_infra::heap::registered`).
+pub fn doc_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "seats.mcp.doc_cache",
+        "mcp.rs:MCP_DOC_CACHE",
+        "stat-keyed confined MCP document cache",
+    )
+    .bound(MCP_DOC_CACHE_MAX_ENTRIES)
+    .bound_bytes(MCP_DOC_CACHE_MAX_BYTES as u64);
+    let Some(cache) = MCP_DOC_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(cache, |r, st| r.entries(st.entries.len()).bytes(st.bytes as u64))
+}
+
+/// Verify via `lstat` (`symlink_metadata`) that `path` is absolute, normal (no `..`/`.`), has
+/// zero symlink ancestors from `/`, and ends at a regular non-symlink file, returning
+/// `(stamp, settled)`. Any symlink, missing file, non-regular file, or permission error returns
+/// `None` so the caller evicts any cached entry and falls through to `confined_read`.
+fn confined_settled_stamp(path: &Path) -> Option<(McpFileStamp, bool)> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let name = path.file_name()?;
+    if name.as_bytes().is_empty() {
+        return None;
+    }
+    let parent = path.parent()?;
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if !meta.file_type().is_dir() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let stamp = McpFileStamp::from_meta(&meta);
+    let settled = stamp.settled();
+    Some((stamp, settled))
+}
 
 /// `NAME`: an MCP server name.
 pub fn valid_server(name: &str) -> bool {
@@ -23,10 +216,43 @@ pub const RESTRICTIONS: [&str; 3] = ["disabledMcpServers", "deniedMcpServers", "
 pub const HOME_KEY: &str = "mcp.home_inventories";
 
 /// One document read: `document(path, limit, missing=)`.
-fn document(path: &Path, limit: u64, missing: bool) -> Result<Map<String, Value>, String> {
-    let raw = match confined_read(path, limit) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && missing => return Ok(Map::new()),
+///
+/// Backed by [`MCP_DOC_CACHE`] (racy-clean, stat-keyed, ancestor-symlink-verified, bounded, registered
+/// in `fleetd_infra::heap`): warm reads across 100+ seats sharing a config home incur zero disk reads
+/// while any symlink, edit, truncation, chmod, or limit violation fails closed through `confined_read_with_meta`.
+fn document(path: &Path, limit: u64, missing: bool) -> Result<Arc<Map<String, Value>>, String> {
+    let pre = confined_settled_stamp(path);
+    match pre {
+        Some((stamp, settled)) => {
+            if stamp.len > limit {
+                if let Ok(mut c) = mcp_doc_cache().lock() {
+                    c.remove_path(path);
+                }
+            } else if settled {
+                if let Ok(mut c) = mcp_doc_cache().lock() {
+                    if c.entries.get(path).is_some_and(|e| e.stamp == stamp) {
+                        c.tick = c.tick.wrapping_add(1);
+                        let tick = c.tick;
+                        if let Some(entry) = c.entries.get_mut(path) {
+                            entry.tick = tick;
+                            return Ok(Arc::clone(&entry.doc));
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            if let Ok(mut c) = mcp_doc_cache().lock() {
+                c.remove_path(path);
+            }
+        }
+    }
+
+    let (raw, meta) = match confined_read_with_meta(path, limit) {
+        Ok(got) => got,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && missing => {
+            return Ok(Arc::new(Map::new()));
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err("MCP document is absent".to_owned())
         }
@@ -35,14 +261,25 @@ fn document(path: &Path, limit: u64, missing: bool) -> Result<Map<String, Value>
     };
     let value: Value =
         serde_json::from_slice(&raw).map_err(|_| "MCP document could not be read".to_owned())?;
-    match value {
-        Value::Object(map) => Ok(map),
-        _ => Err("MCP document is not an object".to_owned()),
+    let map = match value {
+        Value::Object(map) => map,
+        _ => return Err("MCP document is not an object".to_owned()),
+    };
+    let doc = Arc::new(map);
+    let post_stamp = McpFileStamp::from_meta(&meta);
+    if pre == Some((post_stamp, true))
+        && post_stamp.len == raw.len() as u64
+        && confined_settled_stamp(path) == Some((post_stamp, true))
+    {
+        if let Ok(mut c) = mcp_doc_cache().lock() {
+            c.insert(path.to_path_buf(), post_stamp, Arc::clone(&doc), raw.len());
+        }
     }
+    Ok(doc)
 }
 
 /// `regular()`: an absolute, `..`-free path read through held directory handles, no component followed.
-fn confined_read(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+fn confined_read_with_meta(path: &Path, limit: u64) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     if !path.is_absolute() {
@@ -54,7 +291,8 @@ fn confined_read(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     };
     let held = fleetd_infra::fs::HeldDirectory::open(parent)?;
     let file = held.open_read(name)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let mut out = Vec::new();
@@ -65,7 +303,7 @@ fn confined_read(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
             "MCP document exceeds its byte bound",
         ));
     }
-    Ok(out)
+    Ok((out, meta))
 }
 
 fn setting_words(settings: &dyn Settings, key: &str) -> Vec<String> {
@@ -255,11 +493,11 @@ pub fn inventory(
 ) -> Result<Inventory, String> {
     let config_home = record.get("config_home").and_then(Value::as_str);
     let (named, _how) = explicit(record, config_home, settings, global);
-    let mut sources: Vec<Map<String, Value>> = Vec::new();
-    let mut restricting: Vec<Map<String, Value>> = Vec::new();
+    let mut sources: Vec<Arc<Map<String, Value>>> = Vec::new();
+    let mut restricting: Vec<Arc<Map<String, Value>>> = Vec::new();
     let mut declared: Option<Map<String, Value>> = None;
     let mut named_servers: Option<Map<String, Value>> = None;
-    let mut named_source: Option<Map<String, Value>> = None;
+    let mut named_source: Option<Arc<Map<String, Value>>> = None;
     if let Some(path) = &named {
         let source = document(path, limit, false)?;
         let servers = source.get("mcpServers").cloned().unwrap_or(Value::Object(Map::new()));
@@ -281,18 +519,24 @@ pub fn inventory(
         }
         for source in &settings_sources {
             let plugins = match source.get("enabledPlugins") {
-                Some(Value::Object(map)) => map.clone(),
-                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(map)) => Some(map),
+                None | Some(Value::Null) => None,
                 _ => return Err("MCP plugin settings are not an object".to_owned()),
             };
-            let mut on: Vec<&String> = plugins.iter().filter(|(_, on)| on.as_bool() == Some(true)).map(|(name, _)| name).collect();
-            on.sort();
-            for plugin in on {
-                if plugin_servers(&home, plugin, limit)? {
-                    return Err(format!(
-                        "MCP plugin {plugin} carries its own server, which a strict launch drops: declare a complete \
-                         inventory for this config home (mcp.home_inventories) or the seat (mcp_inventory)"
-                    ));
+            if let Some(plugins) = plugins {
+                let mut on: Vec<&String> = plugins
+                    .iter()
+                    .filter(|(_, on)| on.as_bool() == Some(true))
+                    .map(|(name, _)| name)
+                    .collect();
+                on.sort();
+                for plugin in on {
+                    if plugin_servers(&home, plugin, limit)? {
+                        return Err(format!(
+                            "MCP plugin {plugin} carries its own server, which a strict launch drops: declare a complete \
+                             inventory for this config home (mcp.home_inventories) or the seat (mcp_inventory)"
+                        ));
+                    }
                 }
             }
         }
@@ -302,20 +546,20 @@ pub fn inventory(
             return Err("MCP project scope needs an explicit complete mcp_inventory".to_owned());
         }
         let projects = match user.get("projects") {
-            Some(Value::Object(map)) => map.clone(),
-            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => Some(map),
+            None | Some(Value::Null) => None,
             _ => return Err("MCP local scopes are not an object".to_owned()),
         };
         let mut seen: Vec<String> = Vec::new();
-        let mut locals: Vec<Map<String, Value>> = Vec::new();
+        let mut locals: Vec<Arc<Map<String, Value>>> = Vec::new();
         for path in [cwd.to_string_lossy().to_string(), project_root.to_string_lossy().to_string()] {
             if seen.contains(&path) {
                 continue;
             }
             seen.push(path.clone());
-            match projects.get(&path) {
-                Some(Value::Object(local)) => locals.push(local.clone()),
-                None | Some(Value::Null) => locals.push(Map::new()),
+            match projects.and_then(|p| p.get(&path)) {
+                Some(Value::Object(local)) => locals.push(Arc::new(local.clone())),
+                None | Some(Value::Null) => locals.push(Arc::new(Map::new())),
                 _ => return Err("MCP local scope is not an object".to_owned()),
             }
         }
@@ -326,7 +570,7 @@ pub fn inventory(
         }
         restricting.extend(locals.iter().cloned());
         restricting.extend(settings_sources.iter().cloned());
-        restricting.push(user.clone());
+        restricting.push(Arc::clone(&user));
         sources.push(user);
         sources.push(project);
         sources.extend(locals);
@@ -335,7 +579,7 @@ pub fn inventory(
         if let Some(source) = named_source {
             restricting.push(source);
         }
-        sources.insert(0, Map::from_iter([("mcpServers".to_owned(), Value::Object(named))]));
+        sources.insert(0, Arc::new(Map::from_iter([("mcpServers".to_owned(), Value::Object(named))])));
     }
     let mut out: Map<String, Value> = Map::new();
     for source in &sources {
@@ -362,10 +606,169 @@ pub fn inventory(
         }
     }
     let had_raw = named.is_some() || !out.is_empty();
-    let restriction_sources: Vec<&Map<String, Value>> = restricting.iter().collect();
+    let restriction_sources: Vec<&Map<String, Value>> = restricting.iter().map(Arc::as_ref).collect();
     restrict(&mut out, &restriction_sources)?;
     if named.is_none() && out.values().any(|def| def.get("headersHelper").is_some()) {
         return Err("MCP dynamic headers need an explicit complete mcp_inventory".to_owned());
     }
     Ok(Inventory { servers: out, had_raw })
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::recipe::Lookup;
+    use serde_json::json;
+    use std::fs;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct EmptySettings;
+    impl Settings for EmptySettings {
+        fn setting(&self, _key: &str) -> Lookup {
+            Lookup::Absent
+        }
+    }
+
+    fn thread_rchar() -> u64 {
+        let raw = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("rchar:") {
+                if let Ok(v) = rest.trim().parse::<u64>() {
+                    return v;
+                }
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn mcp_inventory_caches_settled_documents_and_fails_closed_on_edit_symlink_and_oversize() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("mcp-doc-cache-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let cwd = root.join("work");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        // Realistic ~320 KB .claude.json + ~32 KB settings.json (matching live fleet-claude-home).
+        let claude_path = home.join(".claude.json");
+        let settings_path = home.join("settings.json");
+        let pad_claude = "p".repeat(320_000);
+        let claude_v1 = json!({
+            "oauthAccount": {"emailAddress": "Test@Example.com"},
+            "mcpServers": {"alpha": {"command": "alpha-bin"}},
+            "padding": pad_claude
+        })
+        .to_string();
+        let pad_settings = "s".repeat(32_000);
+        let settings_v1 = json!({
+            "disabledMcpServers": [],
+            "padding": pad_settings
+        })
+        .to_string();
+        fs::write(&claude_path, &claude_v1).unwrap();
+        fs::write(&settings_path, &settings_v1).unwrap();
+
+        let rec = json!({
+            "seat": "alpha",
+            "harness": "claude-native",
+            "config_home": home.to_string_lossy(),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let limit: u64 = 1 << 20;
+
+        // Advance test clock past MCP_DOC_RACY_NS (2s) so mtime and ctime are settled.
+        let settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+
+        // Cold read fills cache.
+        let cold = inventory(&rec, &cwd, limit, &EmptySettings, &root).unwrap();
+        assert!(cold.servers.contains_key("alpha"));
+        assert_eq!(home_account(&rec, limit).unwrap().as_deref(), Some("test@example.com"));
+
+        // 20 warm reads across seats sharing this config home must NOT re-read ~13.4 MB from disk.
+        let b0 = thread_rchar();
+        for _ in 0..20 {
+            let warm = inventory(&rec, &cwd, limit, &EmptySettings, &root).unwrap();
+            assert!(warm.servers.contains_key("alpha"));
+            assert_eq!(home_account(&rec, limit).unwrap().as_deref(), Some("test@example.com"));
+        }
+        let warm_rchar = thread_rchar().saturating_sub(b0);
+        assert!(
+            warm_rchar < 256_000,
+            "20 warm mcp::inventory + home_account calls must hit cache (< 256 KB), got {warm_rchar} B"
+        );
+
+        // Editing .claude.json invalidates immediately even with fresh mtime.
+        drop(settled);
+        let claude_v2 = json!({
+            "oauthAccount": {"emailAddress": "second@example.com"},
+            "mcpServers": {"beta": {"command": "beta-bin"}},
+            "padding": pad_claude
+        })
+        .to_string();
+        fs::write(&claude_path, &claude_v2).unwrap();
+        let updated = inventory(&rec, &cwd, limit, &EmptySettings, &root).unwrap();
+        assert!(updated.servers.contains_key("beta") && !updated.servers.contains_key("alpha"));
+        assert_eq!(home_account(&rec, limit).unwrap().as_deref(), Some("second@example.com"));
+
+        // Lowering limit below cached/file size must still fail closed.
+        let settled2 = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let _ = inventory(&rec, &cwd, limit, &EmptySettings, &root).unwrap();
+        let err_limit = inventory(&rec, &cwd, 1024, &EmptySettings, &root)
+            .expect_err("document exceeding limit must fail closed");
+        assert!(err_limit.contains("could not be read"), "{err_limit}");
+        drop(settled2);
+
+        // Truncating to invalid JSON fails closed.
+        fs::write(&claude_path, b"{").unwrap();
+        let err_trunc = inventory(&rec, &cwd, limit, &EmptySettings, &root)
+            .expect_err("truncated JSON must fail closed");
+        assert!(err_trunc.contains("could not be read"), "{err_trunc}");
+
+        // Replacing .claude.json with a symlink must fail closed (never serve cached copy).
+        let outside = root.join("outside.json");
+        fs::write(&outside, &claude_v2).unwrap();
+        fs::write(&claude_path, &claude_v2).unwrap();
+        let settled3 = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let _ = inventory(&rec, &cwd, limit, &EmptySettings, &root).unwrap();
+        fs::remove_file(&claude_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &claude_path).unwrap();
+        let err_link = inventory(&rec, &cwd, limit, &EmptySettings, &root)
+            .expect_err("symlinked .claude.json must fail closed");
+        assert!(err_link.contains("could not be read"), "{err_link}");
+        drop(settled3);
+
+        // Replacing a cached ancestor directory with a symlink must also fail closed.
+        let nested_dir = root.join("nested");
+        let nested_sub = nested_dir.join("sub");
+        fs::create_dir_all(&nested_sub).unwrap();
+        let nested_inv = nested_sub.join("inv.json");
+        fs::write(&nested_inv, r#"{"mcpServers": {"nested": {"command": "n"}}}"#).unwrap();
+        let settled4 = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let mut nested_rec = rec.clone();
+        nested_rec.insert("mcp_inventory".into(), json!(nested_inv.to_string_lossy()));
+        let got_nested = inventory(&nested_rec, &cwd, limit, &EmptySettings, &root).unwrap();
+        assert!(got_nested.servers.contains_key("nested"));
+        let moved_sub = root.join("moved-sub");
+        fs::rename(&nested_sub, &moved_sub).unwrap();
+        std::os::unix::fs::symlink(&moved_sub, &nested_sub).unwrap();
+        let err_anc = inventory(&nested_rec, &cwd, limit, &EmptySettings, &root)
+            .expect_err("ancestor replaced with symlink must fail closed, never serve cached doc");
+        assert!(err_anc.contains("could not be read"), "{err_anc}");
+        drop(settled4);
+
+        // Heap census registration check.
+        let registered = fleetd_infra::heap::registered();
+        let reading = registered
+            .iter()
+            .find(|r| r.owner == "seats.mcp.doc_cache")
+            .expect("seats.mcp.doc_cache must be registered in fleetd_infra::heap");
+        assert_eq!(reading.bound, Some(MCP_DOC_CACHE_MAX_ENTRIES));
+        assert_eq!(reading.bound_bytes, Some(MCP_DOC_CACHE_MAX_BYTES as u64));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

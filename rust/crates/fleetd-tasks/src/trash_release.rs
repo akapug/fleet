@@ -1,0 +1,515 @@
+//! Work gc collects a room into the trash only when it could not remove it (`workgc` `remove_landed` refused: a commit
+//! only pushed, not on the trunk; an AUTO_MERGE tree; a store lock), and its `collect.json` is best-effort, so no room
+//! there is released by its label. The unattended trash reap (fleetd-housekeeping `gc_trash::released`) takes such a room
+//! only with a receipt written here, after work gc proves the room again as it lies in the trash:
+//!
+//! - the entry holds exactly `collect.json`, `worktree` and `admin`; the admin holds only what a finished linked
+//!   worktree leaves (`retire`'s set) plus `AUTO_MERGE`, no per-worktree ref, no lock, no sparse or other state;
+//! - its repository's common store reads, with no git lock in it;
+//! - every commit the room names (its HEAD, both sides of each private HEAD reflog line, ORIG_HEAD) is a commit there,
+//!   and AUTO_MERGE a tree;
+//! - the checkout is clean against that HEAD (index and tree), with no untracked file, no submodule, and no ignored file but
+//!   a regenerable cache (`work.regenerable_ignored`, `work.regenerable_suffixes`), exactly as `retire` asks of a live room;
+//!   a keepsake gets no receipt;
+//! - every commit and the AUTO_MERGE tree is pinned under `refs/rescue/trash/<entry>/<oid>` in one create-or-verify ref
+//!   transaction, and the pins read back.
+//!
+//! The clock is read before the proof (`read_at_ns`), and the receipt binds the entry's real path, the room and
+//! collection its `collect.json` names, the identity of `worktree` and `admin` and the digests of the admin's HEAD,
+//! reflog, ORIG_HEAD, AUTO_MERGE and index. It lives beside the trash-reap records (`<fleet global>/.state/trash-releases`),
+//! never inside the entry, so writing it changes neither the entry's age nor anything under it; the reap
+//! (`verify`) checks the same binding and that every pin still resolves, and keeps the entry if any node under it
+//! changed after `read_at_ns`.
+
+use crate::git::{Git, How};
+use crate::retire;
+use crate::settings::Settings;
+use fleetd_infra::crypto::sha256_hex;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Where receipts live, under the fleet global directory (beside `.state/trash-reap`).
+pub const RECEIPTS: &str = ".state/trash-releases";
+/// The receipt schema.
+pub const SCHEMA: u64 = 1;
+/// The rescue namespace of a trashed room's pins.
+pub const PIN_NAMESPACE: &str = "refs/rescue/trash";
+/// The admin files whose bytes a receipt binds.
+const DIGESTED: [&str; 5] = ["HEAD", "ORIG_HEAD", "AUTO_MERGE", "index", "logs/HEAD"];
+/// The most bytes one admin file or collect.json may hold for the proof.
+const SMALL: u64 = 64 << 20;
+/// A tick between the clock read and the proof, so a later change carries a later ctime.
+const READ_TICK: Duration = Duration::from_millis(20);
+
+/// The receipt path of one trash entry, keyed by its real path.
+pub fn receipt_path(global: &Path, entry_real: &str) -> PathBuf {
+    global.join(RECEIPTS).join(format!("{}.json", &sha256_hex(entry_real.as_bytes())[..32]))
+}
+
+/// The wall clock in ns since the epoch.
+pub fn wall_ns() -> i128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
+}
+
+/// What a proof of one trashed room read; a receipt is this, written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proof {
+    pub entry: String,
+    pub name: String,
+    pub room: String,
+    pub repo: String,
+    pub collected_at: i64,
+    pub common: String,
+    pub head: String,
+    pub roots: BTreeSet<String>,
+    pub trees: BTreeSet<String>,
+    pub ids: Vec<(u64, u64)>,
+    pub digests: BTreeMap<String, String>,
+    pub read_at_ns: i128,
+}
+
+impl Proof {
+    fn prefix(&self) -> String {
+        format!("{PIN_NAMESPACE}/{}/", self.name)
+    }
+
+    fn pins(&self) -> Vec<(String, String)> {
+        self.roots.iter().chain(&self.trees).map(|o| (format!("{}{o}", self.prefix()), o.clone())).collect()
+    }
+
+    fn json(&self) -> Value {
+        json!({"schema": SCHEMA, "entry": self.entry, "name": self.name, "room": self.room, "repo": self.repo,
+               "collected_at": self.collected_at, "common": self.common, "head": self.head, "roots": self.roots,
+               "trees": self.trees, "ids": self.ids, "digests": self.digests, "read_at_ns": self.read_at_ns as i64,
+               "pins": self.prefix()})
+    }
+
+    fn from_json(v: &Value) -> Option<Proof> {
+        if v["schema"].as_u64() != Some(SCHEMA) {
+            return None;
+        }
+        let whole = |s: &str| retire::oid(s, 40) || retire::oid(s, 64);
+        let set = |k: &str| v[k].as_array()?.iter().map(|x| x.as_str().filter(|s| whole(s)).map(str::to_owned)).collect::<Option<BTreeSet<_>>>();
+        let ids = v["ids"].as_array()?.iter().map(|p| Some((p[0].as_u64()?, p[1].as_u64()?))).collect::<Option<Vec<_>>>()?;
+        let digests = v["digests"].as_object()?.iter().map(|(k, d)| Some((k.clone(), d.as_str()?.to_owned()))).collect::<Option<BTreeMap<_, _>>>()?;
+        let (head, roots) = (v["head"].as_str().filter(|s| whole(s))?.to_owned(), set("roots")?);
+        if !roots.contains(&head) {
+            return None;
+        }
+        Some(Proof {
+            entry: v["entry"].as_str()?.to_owned(), name: v["name"].as_str()?.to_owned(), room: v["room"].as_str()?.to_owned(),
+            repo: v["repo"].as_str()?.to_owned(), collected_at: v["collected_at"].as_i64()?, common: v["common"].as_str()?.to_owned(),
+            head, roots, trees: set("trees")?, ids, digests,
+            read_at_ns: v["read_at_ns"].as_i64().filter(|n| *n > 0)? as i128,
+        })
+    }
+}
+
+fn small(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match retire::read_small(path, SMALL, false) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} cannot be read ({})", path.display(), crate::text::strerror(&e))),
+    }
+}
+
+fn names(dir: &Path) -> Result<BTreeSet<String>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{} cannot be listed ({})", dir.display(), crate::text::strerror(&e)))?;
+    rd.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()).map_err(|e| format!("{} cannot be listed ({e})", dir.display()))).collect()
+}
+
+/// A plain directory (never a link) and its (device, inode).
+fn plain_dir(p: &Path) -> Result<(u64, u64), String> {
+    let md = std::fs::symlink_metadata(p).map_err(|e| format!("{} cannot be read ({})", p.display(), crate::text::strerror(&e)))?;
+    if !md.file_type().is_dir() {
+        return Err(format!("{} is not a plain directory", p.display()));
+    }
+    Ok((md.dev(), md.ino()))
+}
+
+/// Git over one trashed room: its admin as GIT_DIR, its repository's common store, its checkout as the work tree, read
+/// from the room and the repository only (no system or global config), never taking an optional lock.
+struct RoomGit<'a> {
+    git: Git,
+    env: [(&'a str, &'a str); 6],
+}
+
+impl<'a> RoomGit<'a> {
+    fn new(timeout: Duration, admin: &'a str, common: &'a str, worktree: &'a str) -> Self {
+        RoomGit { git: Git { timeout }, env: [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_ATTR_NOSYSTEM", "1"),
+                                             ("GIT_DIR", admin), ("GIT_COMMON_DIR", common), ("GIT_WORK_TREE", worktree)] }
+    }
+
+    /// (exit code, stdout); a word on stderr or a git that did not finish is Err.
+    fn call(&self, cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<(i32, String), String> {
+        let ran = self.git.call(cwd, args, How { stdin, raw: true, read: true, unset: &crate::vcs::SELECTION_ENV, env: &self.env });
+        if ran.code < 0 || ran.code > 1 || !ran.err.is_empty() {
+            return Err(format!("git {} did not answer ({})", args[0], if ran.err.is_empty() { format!("exit {}", ran.code) } else { ran.err }));
+        }
+        Ok((ran.code, ran.out))
+    }
+
+    /// Only diff commands have a meaningful exit 1. Never treat a failed inventory as empty.
+    fn inventory(&self, cwd: &Path, args: &[&str]) -> Result<String, String> {
+        let (code, records) = self.call(cwd, args, None)?;
+        if code != 0 || (!records.is_empty() && !records.ends_with('\0')) {
+            return Err(format!("git {} inventory failed or was truncated", args[0]));
+        }
+        Ok(records)
+    }
+
+    fn quiet(&self, cwd: &Path, args: &[&str], what: &str) -> Result<(), String> {
+        match self.call(cwd, args, None)? {
+            (0, _) => Ok(()),
+            _ => Err(what.to_owned()),
+        }
+    }
+}
+
+/// Prove one trashed room releasable, reading only; `read_at_ns` is the clock read before it. Err is why it keeps.
+pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proof, String> {
+    let caps = &settings.retire;
+    let real = std::fs::canonicalize(entry).map_err(|e| format!("{} cannot be resolved ({})", entry.display(), crate::text::strerror(&e)))?;
+    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if names(&real)? != BTreeSet::from(["admin".to_owned(), "collect.json".to_owned(), "worktree".to_owned()]) {
+        return Err("the entry holds more or less than collect.json, worktree and admin".into());
+    }
+    let (admin, worktree) = (real.join("admin"), real.join("worktree"));
+    let ids = vec![plain_dir(&worktree)?, plain_dir(&admin)?];
+    let doc: Value = serde_json::from_slice(&small(&real.join("collect.json"))?.ok_or("collect.json is gone")?)
+        .map_err(|_| "collect.json is not JSON".to_owned())?;
+    let (room, repo, collected_at) = match (doc["room"].as_str(), doc["repo"].as_str(), doc["collected_at"].as_i64()) {
+        (Some(r), Some(p), Some(at)) if doc["record_only"] == json!(false) => (r.to_owned(), p.to_owned(), at),
+        _ => return Err("collect.json names no room, repository and collection time of a whole room".into()),
+    };
+    // The admin holds only what a finished linked worktree leaves, and AUTO_MERGE, whose tree is pinned.
+    let known: BTreeSet<&str> = retire::ADMIN_PLAIN.iter().chain(retire::ADMIN_FIXED.iter()).chain(["AUTO_MERGE"].iter()).copied().collect();
+    if let Some(odd) = names(&admin)?.into_iter().find(|n| !known.contains(n.as_str())) {
+        return Err(format!("its admin holds per-worktree state no proof covers: {odd}"));
+    }
+    if admin.join("refs").exists() && !tree_files(&admin.join("refs"))?.is_empty() {
+        return Err("its admin holds per-worktree refs".into());
+    }
+    if admin.join("logs").exists() && tree_files(&admin.join("logs"))? != vec![PathBuf::from("HEAD")] {
+        return Err("its admin holds reflogs other than HEAD's".into());
+    }
+    let git = Git { timeout: caps.git_timeout };
+    let asked = git.call(Path::new(&repo), &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         How { read: true, unset: &crate::vcs::SELECTION_ENV, env: &[("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null")], ..How::default() });
+    if !asked.ok() || asked.out.is_empty() {
+        return Err(format!("its repository {repo} does not read ({})", asked.err));
+    }
+    let common = asked.out.trim().to_owned();
+    if let Some(lock) = retire::STORE_LOCKS.iter().find(|l| Path::new(&common).join(l).exists()) {
+        return Err(format!("the common store has an active git lock ({lock})"));
+    }
+    // The commits the room names.
+    let head_raw = String::from_utf8_lossy(&small(&admin.join("HEAD"))?.ok_or("its HEAD is gone")?).trim().to_owned();
+    let log = small(&admin.join("logs/HEAD"))?.unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+    if !log.is_empty() && !log.ends_with('\n') {
+        return Err("its HEAD reflog is truncated".into());
+    }
+    let len = if head_raw.len() == 64 || log.lines().next().is_some_and(|l| l.split(' ').next().is_some_and(|o| o.len() == 64)) { 64 } else { 40 };
+    let mut roots = BTreeSet::new();
+    let mut last = None;
+    for line in log.lines() {
+        let (old, new) = retire::reflog_line(line, len).ok_or("its HEAD reflog has a line that does not read")?;
+        for o in [old, new.clone()] {
+            if o.bytes().any(|b| b != b'0') {
+                roots.insert(o);
+            }
+        }
+        last = Some(new);
+    }
+    if roots.len() as u64 > caps.record_cap {
+        return Err("its root inventory passes work.proposal_record_cap".into());
+    }
+    let head = if head_raw.starts_with("ref: ") {
+        last.clone().ok_or("its HEAD names a branch and its reflog names no commit")?
+    } else if retire::oid(&head_raw, len) {
+        head_raw.clone()
+    } else {
+        return Err("its HEAD does not read".into());
+    };
+    if last.as_ref().is_some_and(|l| *l != head) {
+        return Err("its HEAD is not the commit its reflog ends at".into());
+    }
+    roots.insert(head.clone());
+    let one_oid = |f: &str| -> Result<Option<String>, String> {
+        match small(&admin.join(f))? {
+            None => Ok(None),
+            Some(b) => {
+                let t = String::from_utf8_lossy(&b).trim().to_owned();
+                if retire::oid(&t, len) { Ok(Some(t)) } else { Err(format!("its {f} does not read")) }
+            }
+        }
+    };
+    if let Some(o) = one_oid("ORIG_HEAD")? {
+        roots.insert(o);
+    }
+    let trees: BTreeSet<String> = one_oid("AUTO_MERGE")?.into_iter().collect();
+    let (a, c, w) = (admin.to_string_lossy().into_owned(), common.clone(), worktree.to_string_lossy().into_owned());
+    let rg = RoomGit::new(caps.git_timeout, &a, &c, &w);
+    // Each is the object it must be in the common store.
+    let want: String = roots.iter().map(|o| format!("{o} commit\n")).chain(trees.iter().map(|o| format!("{o} tree\n"))).collect();
+    let ask: String = roots.iter().chain(&trees).map(|o| format!("{o}\n")).collect();
+    let (_, typed) = rg.call(&worktree, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(ask.as_bytes()))?;
+    let mut got: Vec<&str> = typed.lines().collect();
+    let mut wanted: Vec<&str> = want.lines().collect();
+    got.sort_unstable();
+    wanted.sort_unstable();
+    if got != wanted {
+        return Err("a commit or tree it names is not whole in its repository".into());
+    }
+    // The checkout is clean against its HEAD, as retire asks of a live room.
+    rg.quiet(&worktree, &["diff-index", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none", &head, "--"], "its index differs from its HEAD")?;
+    rg.quiet(&worktree, &["diff-files", "--quiet", "--no-ext-diff", "--ignore-submodules=none"], "its checkout differs from its index")?;
+    // As in retire::snapshot, diff-files alone cannot see edits hidden by index flags.
+    // Unlike a live sparse room, no skipped path is proved here. No undo blobs are pinned either.
+    let staged = rg.inventory(&worktree, &["ls-files", "-v", "--stage", "-z"])?;
+    for record in staged.split_terminator('\0') {
+        let meta = record.strip_prefix("H ").ok_or("unsupported index flag: assume-unchanged, skip-worktree or unmerged")?;
+        if meta.starts_with("160000 ") {
+            return Err("it holds a submodule".into());
+        }
+    }
+    if !rg.inventory(&worktree, &["ls-files", "--resolve-undo", "-z"])?.is_empty() {
+        return Err("its index holds unpinned resolve-undo objects".into());
+    }
+    let untracked = rg.inventory(&worktree, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if !untracked.is_empty() {
+        return Err("it holds untracked files".into());
+    }
+    let ignored = rg.inventory(&worktree, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
+    for rec in ignored.split('\0').filter(|r| !r.is_empty()) {
+        let parts: Vec<&str> = rec.trim_end_matches('/').split('/').collect();
+        let cache = parts.iter().any(|p| caps.regenerable.iter().any(|c| c == p));
+        let suffix = !rec.ends_with('/') && caps.regenerable_suffixes.iter().any(|s| !s.is_empty() && rec.ends_with(s.as_str()));
+        if !cache && !suffix {
+            return Err(format!("ignored files are not in git; keepsake retained: {rec}"));
+        }
+    }
+    let mut digests = BTreeMap::new();
+    for f in DIGESTED {
+        digests.insert(f.to_owned(), small(&admin.join(f))?.map(|b| sha256_hex(&b)).unwrap_or_default());
+    }
+    Ok(Proof { entry: real.to_string_lossy().into_owned(), name, room, repo, collected_at, common, head, roots, trees, ids, digests, read_at_ns })
+}
+
+/// Every file under `dir`, relative to it, links never followed.
+fn tree_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        for name in names(&p)? {
+            let child = p.join(&name);
+            let md = std::fs::symlink_metadata(&child).map_err(|e| format!("{} cannot be read ({e})", child.display()))?;
+            if md.file_type().is_dir() { stack.push(child) } else { out.push(child.strip_prefix(dir).unwrap_or(&child).to_path_buf()) }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The pins under the entry's prefix now, `{ref: oid}`.
+fn pins_now(timeout: Duration, p: &Proof) -> Result<BTreeMap<String, String>, String> {
+    let env = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_DIR", p.common.as_str())];
+    let ran = Git { timeout }.call(Path::new(&p.common), &["for-each-ref", "--format=%(refname) %(objectname) %(symref)", &p.prefix()],
+                                    How { raw: true, read: true, unset: &crate::vcs::SELECTION_ENV, env: &env, ..How::default() });
+    if !ran.ok() || !ran.err.is_empty() {
+        return Err(format!("its pins do not read ({})", ran.err));
+    }
+    let mut out = BTreeMap::new();
+    for line in ran.out.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        if f.len() != 3 || !f[2].is_empty() {
+            return Err(format!("a pin under {} is symbolic or does not read", p.prefix()));
+        }
+        out.insert(f[0].to_owned(), f[1].to_owned());
+    }
+    Ok(out)
+}
+
+/// One create-or-verify transaction for every pin; a collision never overwrites.
+fn pin(timeout: Duration, p: &Proof) -> Result<(), String> {
+    let existing = pins_now(timeout, p)?;
+    let mut lines = vec!["start".to_owned()];
+    for (name, oid) in p.pins() {
+        let verb = match existing.get(&name) {
+            Some(at) if *at != oid => return Err(format!("a pin collides: {name}")),
+            Some(_) => "verify",
+            None => "create",
+        };
+        lines.extend(["option no-deref".to_owned(), format!("{verb} {name} {oid}")]);
+    }
+    lines.extend(["prepare".to_owned(), "commit".to_owned()]);
+    let payload = lines.join("\n") + "\n";
+    let env = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_DIR", p.common.as_str())];
+    let ran = Git { timeout }.call(Path::new(&p.common), &["update-ref", "--stdin"],
+                                    How { stdin: Some(payload.as_bytes()), unset: &crate::vcs::SELECTION_ENV, env: &env, ..How::default() });
+    if !ran.ok() {
+        return Err(format!("the pin transaction did not commit ({})", ran.err));
+    }
+    Ok(())
+}
+
+/// Whether every pin a proof names resolves to its object, and nothing else sits under its prefix.
+fn pinned(timeout: Duration, p: &Proof) -> Result<(), String> {
+    let want: BTreeMap<String, String> = p.pins().into_iter().collect();
+    if pins_now(timeout, p)? != want {
+        return Err(format!("its pins under {} are not the commits it names", p.prefix()));
+    }
+    // A ref can still print the right oid after a blob has gone missing. Check the named
+    // snapshots (not their entire ancestry) locally, both at release and before reaping.
+    let input = want.values().map(|oid| format!("{oid}\n")).collect::<String>();
+    let env = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_DIR", p.common.as_str()),
+               ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_NO_LAZY_FETCH", "1")];
+    let checked = Git { timeout }.call(Path::new(&p.common),
+        &["rev-list", "--objects", "--no-walk=unsorted", "--missing=error", "--count", "--stdin"],
+        How { stdin: Some(input.as_bytes()), read: true, unset: &crate::vcs::SELECTION_ENV, env: &env, ..How::default() });
+    if !checked.ok() || !checked.err.is_empty() || !matches!(checked.out.parse::<u64>(), Ok(1..)) {
+        return Err(format!("the snapshots pinned under {} are not all readable", p.prefix()));
+    }
+    Ok(())
+}
+
+/// Release one trashed room: prove it, pin what it names, prove it again unchanged, and write its receipt last. Err is why
+/// it keeps; nothing is written then but pins, which only keep objects.
+pub fn release(settings: &Settings, global: &Path, entry: &Path) -> Result<Proof, String> {
+    let read_at_ns = wall_ns();
+    std::thread::sleep(READ_TICK);
+    let p = prove(settings, entry, read_at_ns)?;
+    let timeout = settings.retire.git_timeout;
+    pin(timeout, &p)?;
+    pinned(timeout, &p)?;
+    if prove(settings, entry, read_at_ns)? != p {
+        return Err("it changed while its commits were pinned".into());
+    }
+    let path = receipt_path(global, &p.entry);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("the receipt directory cannot be made ({e})"))?;
+    }
+    let mut bytes = fleetd_infra::json::encode(&p.json()).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    fleetd_infra::fs::replace_atomic(&path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("the receipt cannot be written ({e:?})"))?;
+    Ok(p)
+}
+
+/// The reap's check (fleetd-housekeeping `gc_trash::released`): the entry's receipt reads, is bound to this entry as it
+/// lies now (real path, room and collection, `worktree` and `admin` identity, the admin digests), and every pin it names
+/// still resolves. -> the receipt's `read_at_ns`, past which no node under the entry may have changed. Err is why it keeps.
+pub fn verify(global: &Path, entry: &Path, timeout: Duration) -> Result<i128, String> {
+    let real = std::fs::canonicalize(entry).map_err(|e| format!("{} cannot be resolved ({e})", entry.display()))?;
+    let real_s = real.to_string_lossy().into_owned();
+    let raw = small(&receipt_path(global, &real_s))?.ok_or("no release receipt")?;
+    let p = serde_json::from_slice::<Value>(&raw).ok().as_ref().and_then(Proof::from_json).ok_or("its release receipt does not read")?;
+    if p.entry != real_s || Some(p.name.as_str()) != real.file_name().and_then(|n| n.to_str()) {
+        return Err("its release receipt names another entry".into());
+    }
+    let doc: Value = serde_json::from_slice(&small(&real.join("collect.json"))?.ok_or("collect.json is gone")?).map_err(|_| "collect.json is not JSON".to_owned())?;
+    if doc["room"].as_str() != Some(p.room.as_str()) || doc["repo"].as_str() != Some(p.repo.as_str()) || doc["collected_at"].as_i64() != Some(p.collected_at) {
+        return Err("its release receipt names another room or collection".into());
+    }
+    if vec![plain_dir(&real.join("worktree"))?, plain_dir(&real.join("admin"))?] != p.ids {
+        return Err("its worktree or admin is not the one its receipt names".into());
+    }
+    for f in DIGESTED {
+        let now = small(&real.join("admin").join(f))?.map(|b| sha256_hex(&b)).unwrap_or_default();
+        if p.digests.get(f) != Some(&now) {
+            return Err(format!("its admin {f} changed since its release receipt"));
+        }
+    }
+    pinned(timeout, &p)?;
+    Ok(p.read_at_ns)
+}
+
+/// What one release pass did.
+#[derive(Debug, Default)]
+pub struct Released {
+    pub lines: Vec<String>,
+    /// Entries released this pass (live), or that would be (dry).
+    pub released: Vec<String>,
+    pub kept: usize,
+    pub errors: usize,
+}
+
+/// Release up to `cap` trashed rooms in work gc's trash (the configured one and every per-mount trash it registered) that
+/// hold no valid receipt yet, oldest first. A dry pass (`live` false) proves and names, writing no pin and no receipt.
+pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize) -> Released {
+    let mut out = Released::default();
+    let trash = match crate::workgc::trash_root(&settings.gc_trash_dir) {
+        Ok(t) => t,
+        Err(e) => {
+            out.errors += 1;
+            out.lines.push(format!("trash-release: {e}"));
+            return out;
+        }
+    };
+    let timeout = settings.retire.git_timeout;
+    let mut tried = 0usize;
+    for (_, entries) in crate::workgc::trash_entries(&trash.dir) {
+        for (_, entry) in entries {
+            if verify(global, &entry, timeout).is_ok() {
+                continue;
+            }
+            if tried >= cap {
+                out.lines.push(format!("trash-release: {cap} entries tried this pass; the rest wait for the next"));
+                return out;
+            }
+            tried += 1;
+            let got = if live { release(settings, global, &entry) } else { prove(settings, &entry, wall_ns()) };
+            match got {
+                Ok(p) => {
+                    out.lines.push(format!("trash-release: {} {} ({} pinned under {})", if live { "RELEASED" } else { "[DRY] would release" },
+                                           entry.display(), p.roots.len() + p.trees.len(), p.prefix()));
+                    out.released.push(entry.to_string_lossy().into_owned());
+                }
+                Err(why) => {
+                    out.kept += 1;
+                    out.lines.push(format!("trash-release: KEPT {}: {why}", entry.display()));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receipt() -> Value {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        json!({"schema": SCHEMA, "entry": "/t/room-1", "name": "room-1", "room": "/w/room", "repo": "/w/repo", "collected_at": 1,
+               "common": "/w/repo/.git", "head": a, "roots": [a, b], "trees": [], "ids": [[1, 2], [1, 3]],
+               "digests": {"HEAD": ""}, "read_at_ns": 5, "pins": "refs/rescue/trash/room-1/"})
+    }
+
+    #[test]
+    fn a_whole_receipt_reads() {
+        assert!(Proof::from_json(&receipt()).is_some());
+    }
+
+    #[test]
+    fn a_malformed_or_incomplete_pin_set_is_no_receipt() {
+        for (key, bad) in [("roots", json!(["a".repeat(40), "zz"])), ("roots", json!(["a".repeat(40), 7])), ("roots", json!(["a".repeat(40), "B".repeat(40)])),
+                           ("trees", json!(["c".repeat(39)])), ("trees", json!("c".repeat(40))), ("roots", json!([]))] {
+            let mut v = receipt();
+            v[key] = bad.clone();
+            assert!(Proof::from_json(&v).is_none(), "{key} = {bad} must not read as a receipt");
+        }
+    }
+
+    #[test]
+    fn a_head_the_pins_do_not_name_is_no_receipt() {
+        let mut v = receipt();
+        v["head"] = json!("c".repeat(40));
+        assert!(Proof::from_json(&v).is_none(), "a HEAD outside the pinned roots must not read as a receipt");
+        v["head"] = json!("not an id");
+        assert!(Proof::from_json(&v).is_none());
+    }
+}

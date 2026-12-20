@@ -20,7 +20,7 @@ pub struct Got {
 
 /// The step over the fleet override under `fleet_global` and, when named, fab's under `fab_global` (`<fab home>/_global`).
 pub fn run(fleet_global: &Path, fab_global: &Path, now: f64, live: bool) -> Got {
-    let mut products = vec![Product::fleet(fleet_global, None, Catalog::shipped_fleet())];
+    let mut products = vec![Product::fleet(fleet_global, None, Catalog::shipped_fleet_arc())];
     if let Some(fab_home) = fab_global.parent().filter(|_| !fab_global.as_os_str().is_empty()) {
         products.push(Product::fab(fab_home, Some(fleet_global), Catalog::shipped_fab()));
     }

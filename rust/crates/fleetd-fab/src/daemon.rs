@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const PRIOR_SOCKET_REL: &str = "run/fabd.sock";
-pub const PRIOR_BRIDGE_REL: &str = "run/bridge.sock";
+pub const DEFAULT_SOCKET_REL: &str = "run/fabd.sock";
+pub const DEFAULT_BRIDGE_REL: &str = "run/bridge.sock";
 /// Readiness poll step for the accept thread binding `fabd.sock`, and the cap it waits (`DEFAULT_STARTUP_WAIT_MS`
 /// in the crate root, a named default rather than the 5 s literal that a loaded node outran).
 const BIND_POLL: Duration = Duration::from_millis(5);
@@ -384,6 +384,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     cfg.job_wait_poll_ms = n;
                 }
             }
+            "service.stop_drain_s" => {
+                let secs = v.as_u64().filter(|s| Instant::now().checked_add(Duration::from_secs(*s)).is_some())
+                    .ok_or_else(|| format!("policy.{k} must be a representable whole number of seconds >= 0"))?;
+                cfg.extra.insert(k.to_owned(), Value::from(secs));
+            }
             "service.drain_s" | "drain_wait_s" => {
                 if let Some(n) = value_u64(v) {
                     cfg.drain_wait_s = n;
@@ -437,6 +442,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "source.object_haves_max" | "object_haves_max" => {
                 if let Some(n) = value_usize(v) {
                     cfg.object_haves_max = n;
+                }
+            }
+            "source.ancestor_haves_max" | "ancestor_haves_max" => {
+                if let Some(n) = value_usize(v) {
+                    cfg.ancestor_haves_max = n;
                 }
             }
             "client.pack_threads" | "pack_threads" => {
@@ -753,11 +763,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "placement.admit_by_measured_idle" | "placement.measured_idle_hosts" | "placement.busy_from_proc_stat"
             | "placement.stretch_exact_asks" | "placement.overcommit_kinds" | "placement.grant_lent_load" | "placement.grant_within_load"
             | "placement.learned_claim_max_factor" => {}
-            // Retired by the fab placement rebuild's wave 2 C+D: the gate floor, the p0 hold and its preempt. Reserves lend
-            // and land work takes the land reserve first; none of these lands in `extra`.
+            // Retired (crate::reserves): the gate floor, the p0 hold and its
+            // preempt. Reserves lend and land work takes the land reserve first; none of these lands in `extra`.
             k if crate::reserves::retired(k) => {}
-            // Retired by the fab placement rebuild's wave 2 E+G: one resize round and one pin patience replaced
-            // job.idle_claim_window_s, job.grow_past_placed, placement.exact_p0_yield_after_s and
+            // Retired (grant_release::retired): one resize round and one pin
+            // patience replaced job.idle_claim_window_s, job.grow_past_placed, placement.exact_p0_yield_after_s and
             // node.pinned_drain_patience_s; none lands in `extra`.
             k if crate::grant_release::retired(k) => {}
             "node.pinned_drain_max_hold_s" if !v.is_u64() => return Err(format!("policy.{k} must be a nonnegative whole number (0: unlimited)")),
@@ -765,6 +775,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             // read live from `extra` or a `config.set`.
             k if crate::reserves::validate(k, v).is_some() => {
                 crate::reserves::validate(k, v).unwrap_or(Ok(()))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
+            // crate::light_node: fit-tier and node-class history settings, read live from `extra` or a `config.set`.
+            k if crate::light_node::validate(k, v).is_some() => {
+                crate::light_node::validate(k, v).unwrap_or(Ok(()))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             "node.reboot_refuse_transient_listeners" => { cfg.reboot_refuse_transient_listeners = v.as_bool().ok_or_else(|| "policy.node.reboot_refuse_transient_listeners must be true or false".to_owned())?; }
@@ -861,9 +876,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "node.gc_timeout_s" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // node_runner reads these from cfg.extra (DEFAULT_LIFELINE_ADOPT_GRACE_S, DEFAULT_LOG_STREAM_POLL_MS).
             "node.lifeline_adopt_grace_s" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            // node_runner reads these from cfg.extra (DEFAULT_ADOPT_PROBE_RETRIES, DEFAULT_ADOPT_SSH_PER_NODE, DEFAULT_SHIP_TRIES).
+            // node_runner reads these from cfg.extra (DEFAULT_ADOPT_PROBE_RETRIES, DEFAULT_ADOPT_SSH_PER_NODE, DEFAULT_SHIP_TRIES,
+            // DEFAULT_SHIP_LINK_TRIES, DEFAULT_SHIP_LINK_WAIT_MS).
             "node.adopt_probe_retries" => { v.as_u64().filter(|n| *n <= 10).ok_or_else(|| format!("policy.{k} must be a whole number from 0 to 10"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            "node.adopt_ssh_per_node" | "node.ship_tries" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            "node.ship_link_wait_ms" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            "node.adopt_ssh_per_node" | "node.ship_tries" | "node.ship_link_tries" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // engine reads it from cfg.extra (DEFAULT_ATTEMPT_HISTORY_MAX); 0 keeps none.
             // node_runner reads it from cfg.extra (DEFAULT_MAX_ARGV_BYTES): the most bytes a remote job's command may hold.
             "job.max_argv_bytes" | "job.wall_extend_max_min" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
@@ -1001,7 +1018,7 @@ pub fn load_fab_config(
     cfg.settings_overlay = settings_override.map(Path::to_path_buf);
     cfg.socket_path = socket_override
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| state_root.join(PRIOR_SOCKET_REL));
+        .unwrap_or_else(|| state_root.join(DEFAULT_SOCKET_REL));
     let fabd_json = state_root.join(DEFAULT_CONFIG_FILE_NAME);
     match fleetd_infra::fs::read_regular(&fabd_json) {
         Ok(raw) => {
@@ -1063,7 +1080,7 @@ fn cmd_init(
             "state_root": root.display().to_string(),
             "socket": socket_override
                 .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| root.join(PRIOR_SOCKET_REL))
+                .unwrap_or_else(|| root.join(DEFAULT_SOCKET_REL))
                 .display()
                 .to_string(),
             "existing": true,
@@ -1071,7 +1088,7 @@ fn cmd_init(
     }
     let sock_path = socket_override
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.join(PRIOR_SOCKET_REL));
+        .unwrap_or_else(|| root.join(DEFAULT_SOCKET_REL));
 
     std::fs::create_dir_all(root).map_err(|e| format!("fabd: mkdir {}: {e}", root.display()))?;
     crate::sqlite_store::SqliteStore::initialize(root, name).map_err(|e| format!("fabd: init: {e}"))?;
@@ -1336,7 +1353,7 @@ pub fn ensure_inventory_nodes(
         let mut changed = false;
         for spec in specs.iter().filter(|s| existing.contains(&s.host)) {
             if let Some(node) = guard.snapshot_mut().nodes.get_mut(&spec.host) {
-                changed |= fill_from_inventory(node, spec);
+                changed |= refresh_from_inventory(node, spec);
             }
         }
         if changed {
@@ -1387,9 +1404,8 @@ pub fn ensure_inventory_nodes(
     Ok(())
 }
 
-/// The inventory's facts for a node whose record lacks them (cores, speed, RAM, disk, tmpfs, its node paths and
-/// capabilities); a fact the record already has stays. True when any changed.
-fn fill_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryNodeSpec) -> bool {
+/// The inventory's facts for a node fabd already holds.
+fn refresh_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryNodeSpec) -> bool {
     let before = node.clone();
     if node.total_cores == 0 {
         node.total_cores = spec.total_cores;
@@ -1397,8 +1413,8 @@ fn fill_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryNode
     if node.catalog_speed_milli.is_none() {
         node.catalog_speed_milli = spec.catalog_speed_milli;
     }
-    if node.memory_total_bytes == 0 {
-        node.memory_total_bytes = spec.ram_gb.map_or(0, |gb| gb.saturating_mul(crate::BYTES_PER_GIB));
+    if let Some(gb) = spec.ram_gb.filter(|gb| *gb > 0) {
+        node.memory_total_bytes = gb.saturating_mul(crate::BYTES_PER_GIB);
     }
     if node.disk_total_bytes == 0 {
         node.disk_total_bytes = spec.disk_free_gb.map_or(0, |gb| gb.saturating_mul(crate::BYTES_PER_GIB));
@@ -1406,22 +1422,71 @@ fn fill_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryNode
     if node.tmp_tmpfs_mb.is_none() {
         node.tmp_tmpfs_mb = spec.tmp_tmpfs_mb;
     }
-    let facts = [
-        ("reserve_ram_gb", spec.reserve_ram_gb.map(|r| json!(r))),
-        ("node_root", spec.node_root.clone().map(Value::String)),
-        ("hot_dir", spec.hot_dir.clone().map(Value::String)),
-        ("capabilities", spec.capabilities.clone()),
-    ];
-    for (key, value) in facts {
+    for (key, value) in [("node_root", spec.node_root.clone()), ("hot_dir", spec.hot_dir.clone())] {
         if let Some(value) = value {
-            node.extra.entry(key.to_owned()).or_insert(value);
+            node.extra.entry(key.to_owned()).or_insert(Value::String(value));
         }
     }
-    match spec.reserve_threads {
-        Some(t) => { node.extra.insert("reserve_threads".to_owned(), json!(t)); }
-        None => { node.extra.remove("reserve_threads"); }
+    if let Some(mut caps) = spec.capabilities.clone() {
+        if let (Some(stated), Some(had)) = (caps.as_object_mut(), node.extra.get("capabilities").and_then(Value::as_object)) {
+            for kind in crate::probe::PROBE_CAPABILITIES {
+                if let Some(reading) = had.get(kind) {
+                    stated.insert(kind.to_owned(), reading.clone());
+                }
+            }
+        }
+        node.extra.insert("capabilities".to_owned(), caps);
+    }
+    let reserve = [
+        ("reserve_ram_gb", spec.reserve_ram_gb.map(|r| json!(r))),
+        ("reserve_threads", spec.reserve_threads.map(|t| json!(t))),
+    ];
+    for (key, value) in reserve {
+        match value {
+            Some(v) => { node.extra.insert(key.to_owned(), v); }
+            None => { node.extra.remove(key); }
+        }
     }
     *node != before
+}
+
+/// How often a serving fabd re-reads its node inventory.
+pub const INVENTORY_RELOAD_EVERY: Duration = Duration::from_secs(30);
+
+pub fn spawn_inventory_reload(
+    root: &Path,
+    svc: &Arc<FabService>,
+    nodes_file_override: Option<&Path>,
+    every: Duration,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let (root, nodes_file) = (root.to_path_buf(), nodes_file_override.map(Path::to_path_buf));
+    let weak = Arc::downgrade(svc);
+    std::thread::Builder::new().name("fabd-inventory".into()).spawn(move || {
+        let mut said: Option<String> = None;
+        loop {
+            let until = Instant::now() + every;
+            loop {
+                if weak.upgrade().is_none_or(|s| s.is_draining()) {
+                    return;
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(250)));
+            }
+            let Some(svc) = weak.upgrade() else { return };
+            match ensure_inventory_nodes(&root, &svc, nodes_file.as_deref()) {
+                Ok(()) => said = None,
+                Err(e) => {
+                    if said.as_deref() != Some(e.as_str()) {
+                        eprintln!("fabd: inventory reload: {e}; the node records stay as they were");
+                    }
+                    said = Some(e);
+                }
+            }
+        }
+    })
 }
 
 /// The domain admin fabd acts as for its own registrations: one the fab database names, never a hardcoded "root".
@@ -1472,7 +1537,7 @@ fn cmd_check(
         let raw = fleetd_infra::fs::read_regular(&state_path).map_err(|e| format!("fabd: check: read {}: {e}", state_path.display()))?;
         let _: crate::store::StoreSnapshot = serde_json::from_slice(&raw).map_err(|e| format!("fabd: check: parse {}: {e}", state_path.display()))?;
     }
-    let prior_domain = if sqlite_present {
+    let sqlite_domain = if sqlite_present {
         let _ = fleetd_infra::fs::open_no_follow(&sqlite_path, std::fs::OpenOptions::new().read(true), true)
             .map_err(|e| format!("fabd: check: open {}: {e}", sqlite_path.display()))?;
         Some(crate::sqlite_store::check_domain(root).map_err(|e| format!("fabd: check: {e}"))?)
@@ -1490,7 +1555,7 @@ fn cmd_check(
         "node_ssh_config": eff_ssh_cfg.map(|p| p.display().to_string()),
         "config_path": config_path.display().to_string(), "lock_path": lock_path.display().to_string(),
         "lock_exists": lock_exists, "lock_held": lock_held, "state_json_present": state_json_present,
-        "sqlite_present": sqlite_present, "admin_token_present": admin_token_present, "prior_domain": prior_domain,
+        "sqlite_present": sqlite_present, "admin_token_present": admin_token_present, "prior_domain": sqlite_domain,
     }))
 }
 
@@ -1534,6 +1599,8 @@ fn cmd_serve(
     let svc = Arc::new(FabService::open(cfg).map_err(|e| format!("fabd: start: {e}"))?);
     ensure_local_node(&svc)?;
     ensure_inventory_nodes(root, &svc, nodes_file_override.as_deref())?;
+    spawn_inventory_reload(root, &svc, nodes_file_override.as_deref(), INVENTORY_RELOAD_EVERY)
+        .map_err(|e| format!("fabd: spawn inventory reload thread: {e}"))?;
     let epoch = svc.writer_epoch().map_err(|e| format!("fabd: epoch: {e}"))?;
 
     let gateway_daemon = if let Some(gcfg) = gw_cfg {
@@ -1637,7 +1704,8 @@ fn cmd_serve(
     if let Err(e) = signals.wait() {
         eprintln!("fabd: signals: {e}; draining");
     }
-    svc.begin_drain();
+    let stop_s = svc.config().extra.get("service.stop_drain_s").and_then(Value::as_u64).unwrap_or(crate::DEFAULT_STOP_DRAIN_S);
+    svc.drain_listeners(Instant::now().checked_add(Duration::from_secs(stop_s)));
     let joined = handle
         .join()
         .map_err(|_| "fabd: accept thread panicked during drain".to_owned())?;

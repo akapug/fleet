@@ -3,6 +3,7 @@ package fabd
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -19,12 +20,6 @@ import (
 // persists past the process.
 var ending atomic.Bool
 
-// EndShared is called by a client a signal is ending: its remaining calls (a
-// cancel, the log it prints) share no master. The signal that ended this client
-// usually ended the shared master too (a unit stop signals its whole cgroup),
-// so a dial with ControlMaster=auto would start a fresh one that persists
-// ControlPersist seconds past the client. 12-02 17:51 PT: the trunk keeper's
-// stop waited 71 s in final-sigterm on such a master.
 func EndShared() {
 	ending.Store(true)
 }
@@ -70,11 +65,6 @@ func masterName(identity string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-// routeSource is transport.py's _route_source: the local address this host's
-// route to the door leaves from, or "" — a UDP connect picks the route and
-// sends nothing. A var so a test can move the route. 11-11 2:45pm PT: docking
-// the hub moved the route to the door from wifi to the wire, and clients hung
-// on masters made on the old route.
 var routeSource = func(host, port string) string {
 	conn, err := net.Dial("udp", net.JoinHostPort(host, port))
 	if err != nil {
@@ -108,7 +98,7 @@ func sshArgv(door *Door, path string) []string {
 		"-o", "HostKeyAlias=" + door.Alias,
 		"-o", fmt.Sprintf("ConnectTimeout=%d", door.SSHConnectTimeoutS),
 		"-o", "LogLevel=ERROR",
-		// OpenSSH 10 marks interactive traffic DSCP EF; a wifi hop that drops EF stalls the banner (11-11 hub undocked).
+		// OpenSSH 10 marks interactive traffic DSCP EF; a wifi hop that drops EF stalls the banner.
 		"-o", "IPQoS=" + firstNonEmpty(door.IPQoS, defaultIPQoS),
 	}
 	// A master whose peer stopped answering ends itself, and every channel on it, within interval x count seconds.
@@ -310,11 +300,32 @@ func (g *gateway) why() (string, *Refused) {
 	return tail, nil
 }
 
-// silentEnd names a channel that ended with nothing on ssh's stderr: which layer ended it and what that means. ssh says
-// nothing when it exits 255 as a channel on a shared master whose connection dropped (the master's own "closed by remote
-// host" goes to the stderr of the call that made it), and nothing at LogLevel=ERROR when its keepalive gives up. Any other
-// rc is the door's gateway command ending the channel without fabd's answer. 11-14: `fab gc NODE` said only "gateway
-// channel closed (rc 255)" when a restart of the door's fabd dropped every channel mid-call (task/12200).
+// doorClosed uses the diagnostic already collected by callFailure before hello.
+// Both bridges also return 75 for pump failures, and door_bridge.rs for a stalled
+// handshake. Only a missing or refused socket proves there was no listener.
+func (g *gateway) doorClosed(msg string) bool {
+	if g == nil {
+		return false
+	}
+	switch g.exitCode() {
+	case 75:
+		_, reason, ok := strings.Cut(msg, "fabd is not answering: ")
+		return ok && (strings.Contains(reason, "Connection refused") || strings.Contains(reason, "No such file or directory"))
+	case 255:
+		return strings.HasSuffix(msg, "Connection refused")
+	}
+	return false
+}
+
+// closedDoor marks err, a hello's no-answer on gw, Closed when gw.doorClosed: the door's fabd is between processes.
+func closedDoor(gw *gateway, err error) error {
+	var un *Unreachable
+	if errors.As(err, &un) && gw.doorClosed(un.Msg) {
+		un.Closed = true
+	}
+	return err
+}
+
 func (g *gateway) silentEnd() string {
 	rc := g.exitCode()
 	after := fmt.Sprintf("%ds", int64(time.Since(g.started).Round(time.Second)/time.Second))

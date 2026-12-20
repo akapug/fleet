@@ -9766,9 +9766,9 @@
 {"id":"skill_doc:contrib/cultures/starfleet/skills/starfleet/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"contrib/cultures/starfleet/skills/starfleet/SKILL.md","status":"kept_as_is"}
 {"id":"skill_doc:contrib/cultures/startup-company/skills/startup-company/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"contrib/cultures/startup-company/skills/startup-company/SKILL.md","status":"kept_as_is"}
 {"id":"skill_doc:culture/plain/skills/plain-probe/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"culture/plain/skills/plain-probe/SKILL.md","status":"pending"}
-{"id":"skill_doc:examples/cultures/wave/skills/integrate/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"examples/cultures/wave/skills/integrate/SKILL.md","status":"kept_as_is"}
-{"id":"skill_doc:examples/cultures/wave/skills/slice/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"examples/cultures/wave/skills/slice/SKILL.md","status":"kept_as_is"}
-{"id":"skill_doc:examples/cultures/wave/skills/wave/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"examples/cultures/wave/skills/wave/SKILL.md","status":"kept_as_is"}
+{"id":"skill_doc:examples/cultures/wave/skills/integrate/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"examples/cultures/wave/skills/integrate/SKILL.md","status":"pending"}
+{"id":"skill_doc:examples/cultures/wave/skills/slice/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"examples/cultures/wave/skills/slice/SKILL.md","status":"pending"}
+{"id":"skill_doc:examples/cultures/wave/skills/wave/SKILL.md","current_duty":"11-store-settings","class":"skill_doc","source":"examples/cultures/wave/skills/wave/SKILL.md","status":"pending"}
 {"id":"env_var:APPDATA","current_duty":"02-seats-sessions","class":"env_var","source":"fleetd/seats/hosts/orca.py","status":"pending"}
 {"id":"env_var:BUILDERS_RUNNER_TOKEN","current_duty":"04-gates-land-judge","class":"env_var","source":"scripts/builders_runner.py","status":"pending"}
 {"id":"env_var:BURNDOWN_CONFIG","current_duty":"13-gc-health-housekeeping","class":"env_var","source":"scripts/burndown.py","status":"pending"}

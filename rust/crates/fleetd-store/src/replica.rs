@@ -832,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn item_names_follow_priors_grammar() {
+    fn item_names_follow_store_and_settings_grammar() {
         assert!(item_ok("store/fleet-global/premises/a.md"));
         assert!(item_ok("store/project/alpha/premises/a.md"));
         assert!(item_ok("store/adopted-project/alpha/dir-memory/a.md"));
@@ -872,7 +872,7 @@ mod tests {
     #[test]
     fn replica_answer_does_not_hold_held_mutex_across_disk_reads() {
         let dir = std::env::temp_dir().join(format!(
-            "current-replica-busy-lock-{}",
+            "fleet-replica-busy-lock-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -920,7 +920,7 @@ mod tests {
     #[test]
     fn replica_new_resolves_composed_fab_home_and_expands_pinned_fab_home() {
         let dir = std::env::temp_dir().join(format!(
-            "current-replica-fabhome-cure-{}",
+            "fleet-replica-fabhome-cure-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn a_store_file_moved_away_and_put_back_unchanged_is_reported_present_again() {
         let dir = std::env::temp_dir().join(format!(
-            "current-replica-back-unchanged-{}",
+            "fleet-replica-back-unchanged-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

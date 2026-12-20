@@ -45,6 +45,12 @@ pub const NATIVE: &str = "anthropic";
 const READ_STATUSES: [&str; 2] = ["allowed", "blocked"];
 /// The organization refusal: an owner decision, never a lapsed token a keepalive would renew.
 const ORG_REFUSED: [&str; 2] = ["oauth_not_allowed_for_organization", "not allowed for organization"];
+
+/// The client's own sign-in-expiry warning: a login ending is the owner's renewal to make, never a keepalive failure the fleet can fix.
+fn signin_end_words(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("this sign-in") && t.contains("end")
+}
 /// The native history's tail the pace series is read from: past a week of one host's readings.
 const HISTORY_TAIL_BYTES: u64 = 8 << 20;
 const HOUR: f64 = 3600.0;
@@ -1007,8 +1013,17 @@ impl Pass {
         let (ran, said) = match home {
             None => (false, Some("no home holds the login the host read".to_owned())),
             Some(home) => match self.start(&client, home, timeout) {
-                Ok(()) => (true, None),
-                Err(why) => (false, Some(why)),
+                Ok(()) => {
+                    // A start that answers rc=0 renews what a sign-in-end warning held ended: the owner re-logged in.
+                    entry["login_ends"] = Value::Null;
+                    (true, None)
+                }
+                Err(why) => {
+                    if signin_end_words(&why) {
+                        entry["login_ends"] = json!(why);
+                    }
+                    (false, Some(why))
+                }
             },
         };
         entry["host"] = json!({"windows": [], "buckets": [], "observed_at": null, "retry_at": null, "expires_at": expires_at,
@@ -1317,10 +1332,13 @@ fn judged(rec: Option<&Value>, now: f64, bound_s: f64, actives: &BTreeMap<String
             let retired = retire.is_some_and(|(seats, retired_s)| {
                 !seats.contains(&email.to_lowercase()) && age.is_some_and(|a| a > retired_s)
             });
+            let seatless = retire.is_some_and(|(seats, _)| !seats.contains(&email.to_lowercase()));
             if seated.is_some_and(|on| !on.contains(&email.to_lowercase())) {
                 (UNUSED, format!("{label} unused (no seat runs on it, outside the pool), {last}: {why}{}", keepalive_missed(entry)))
             } else if retired {
                 (UNUSED, format!("{label} unused (no seat runs on it, retired past accounts.unused_retired_days), {last}: {why}{}", keepalive_missed(entry)))
+            } else if seatless && truthy(entry.get("login_ends")) {
+                (UNUSED, format!("{label} unused (no seat runs on it, its sign-in ends: renewing the login is the owner's call), {last}: {why}"))
             } else {
                 (STALE, format!("{label} STALE, {last}: {why}{}", keepalive_missed(entry)))
             }
@@ -1455,7 +1473,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_usageread_tick_refuses_corrupt_record_overwrite() {
-        let dir = std::env::temp_dir().join(format!("current-audit18-usageread-rec-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-audit18-usageread-rec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Settings::empty();
         let path = record_path(&s, &dir);
@@ -1480,7 +1498,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_usageread_watch_refuses_corrupt_alarm_overwrite() {
-        let dir = std::env::temp_dir().join(format!("current-audit18-usageread-alarm-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-audit18-usageread-alarm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".state")).unwrap();
         let alarm_path = dir.join(".state").join(ALARM_NAME);
@@ -1506,7 +1524,7 @@ mod audit18_fail_open_state_tests {
 mod summary_words {
     #[test]
     fn a_record_of_another_version_is_not_a_reader_that_never_ran() {
-        let dir = std::env::temp_dir().join(format!("current-usage-summary-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-usage-summary-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(super::RECORD_NAME);
         std::fs::write(&path, serde_json::to_string(&serde_json::json!({"v": 2, "accounts": {}})).unwrap()).unwrap();

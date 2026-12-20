@@ -1,8 +1,5 @@
 package main
 
-// The old runner's spellings this client serves (client.py's _old_form, cmd_nodes): `fab kill [HOST] JOB` and
-// `fab artifacts [HOST] JOB` name a host the way gen 1's runner did, and fabd knows where its job is; `fab nodes` is each
-// node as a probe finds it now. Until 12-02 these three ran the Python client (fabd/client.py through bin/fabc).
 
 import (
 	"errors"
@@ -19,9 +16,6 @@ const nodesUsage = "usage: fab nodes [--json] [--client-root DIR]: each node as 
 	" shared browsers dir (node.browsers_dir), the ones --require browser=<engine>-<build> asks for, and the data" +
 	" volumes its inventory declares, the ones --volume NAME asks for.\n"
 
-// cmdOldForm is client.py's _old_form: `fab kill|artifacts [HOST] JOB` is `fab job cancel|artifacts JOB`. The binding words
-// go after the job, --json is dropped (`fab job get` prints JSON anyway), and a leading HOST is dropped. A kill under the
-// runner dialect holds its zero to the job's end, as gen 1's kill did (withdrawalStands).
 func cmdOldForm(verb string, argv []string) int {
 	var head []string
 	for _, name := range []string{"--client-root", "--project", "--key", "--generation"} {
@@ -42,10 +36,6 @@ func cmdOldForm(verb string, argv []string) int {
 	return cmdJobWaiting(line, verb == "cancel" && fabd.RunnerDialect())
 }
 
-// withdrawalStands is client.py's _withdrawal_stands: legacy kill's zero means the job is ended, not just
-// CANCEL_REQUESTED (gen 1 landfast._withdrawn). It waits at most one wait.max_ms window on job.wait; an unread or
-// unfinished cancellation, an UNKNOWN job, and a LAND candidate (its logical operation can move to another candidate, so
-// this job's end proves nothing) are not established. No node or process is addressed: fabd's job record decides.
 func withdrawalStands(b *fabd.Binding, project, job string) (bool, error) {
 	deadline := time.Now().Add(time.Duration(fabd.ShippedWaitMaxMS()) * time.Millisecond)
 	var seen any
@@ -210,6 +200,9 @@ func hotWord(row map[string]any) string {
 		return "-"
 	}
 	word := fabd.PyStr(hot["mount"])
+	if row["hot_io_memory"] == true {
+		word = "in memory"
+	}
 	if fabd.Str(hot["state"]) == "misplaced" {
 		word += "!MISPLACED"
 	}

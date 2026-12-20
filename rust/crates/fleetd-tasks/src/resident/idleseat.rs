@@ -7,7 +7,7 @@
 //!   `idle-seat/<seat>@<since>` on itself, due at once, once per empty stretch.
 //!   remedy `idle-seat-wake` the seat's one DM; each stale claim offered beside it tells its holder in one line.
 
-use super::{secs, values, Rows, Tell};
+use super::{secs, values_arc, Rows, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
 use fleetd_bones::seat_passes::format_span;
@@ -18,7 +18,7 @@ use fleetd_bones::{Bones, Opener};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub type Half = Arc<dyn Fn(&mut Ctx) -> Outcome + Send + Sync>;
 
@@ -420,6 +420,47 @@ struct Watch {
 
 type Held = Arc<Mutex<Watch>>;
 
+type ViewMap = BTreeMap<String, Arc<fleetd_bones::bnw::Row>>;
+
+/// Cached `IdleIndex` keyed by the exact `Arc<ViewMap>` allocation (held as `Weak` and upgraded for strong
+/// `Arc::ptr_eq`, preventing both ABA pointer reuse and stale `ViewMap` heap pinning) plus `include_stale`.
+struct CachedIndex {
+    rows: Weak<ViewMap>,
+    include_stale: bool,
+    index: IdleIndex,
+}
+
+fn resolve_idle_index<'a, F>(
+    rows_fn: &Rows,
+    cache: &'a mut Option<CachedIndex>,
+    include_stale: bool,
+    build: F,
+) -> Option<&'a IdleIndex>
+where
+    F: FnOnce(&ViewMap, bool) -> IdleIndex,
+{
+    let rows = match rows_fn() {
+        Ok(r) => r,
+        Err(_) => {
+            *cache = None;
+            return None;
+        }
+    };
+    let hit = cache.as_ref().is_some_and(|c| {
+        c.include_stale == include_stale
+            && c.rows.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, &rows))
+    });
+    if !hit {
+        let index = build(&rows, include_stale);
+        *cache = Some(CachedIndex {
+            rows: Arc::downgrade(&rows),
+            include_stale,
+            index,
+        });
+    }
+    cache.as_ref().map(|c| &c.index)
+}
+
 struct Tick {
     watch: Held,
     seats: Seats,
@@ -429,12 +470,13 @@ struct Tick {
     half: Option<Half>,
     clock: Option<Clock>,
     acks: Option<BlockerAcks>,
+    cached_index: Option<CachedIndex>,
 }
 
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = now_secs(self.clock.as_ref(), ctx.now);
-        let k = match Knobs::of(&values(&self.root)) {
+        let k = match Knobs::of(&values_arc(&self.root)) {
             Ok(k) => k,
             Err(why) => return Outcome::Failed(why),
         };
@@ -443,7 +485,7 @@ impl Body for Tick {
             return Outcome::Unchanged;
         }
         let seats = (self.seats)().unwrap_or_default();
-        let index = (self.rows)().ok().map(|rows| IdleIndex::build_maps(&rows, k.stale_s.is_some()));
+        let index = resolve_idle_index(&self.rows, &mut self.cached_index, k.stale_s.is_some(), IdleIndex::build_maps);
         let mut candidates = BTreeSet::new();
         let mut w = hold(&self.watch);
         for (seat, facts) in &seats {
@@ -451,7 +493,7 @@ impl Body for Tick {
                 Ok(s) if s != UNKNOWN => s,
                 _ => continue, // unread: no evidence either way
             };
-            let (held, rows, why) = match &index {
+            let (held, rows, why) = match index {
                 Some(ix) => {
                     let (held, rows) = ix.unclaimed(seat, k.row_limit, facts.project.as_deref());
                     (Some(held), rows, None)
@@ -462,7 +504,6 @@ impl Body for Tick {
             if listening && !not_a_build_slot(facts.role.as_deref()) {
                 let empty = held == Some(0);
                 let has_waiting = index
-                    .as_ref()
                     .is_some_and(|ix| ix.has_waiting_rows(seat, facts.project.as_deref()));
                 if empty || has_waiting {
                     candidates.insert(seat.clone());
@@ -477,7 +518,7 @@ impl Body for Tick {
         let mut evicted_undercap = Vec::new();
         // Filter to build-slot candidates before reading headroom: when no Listening worker is empty or has waiting
         // rows and no seat is being carried in `w.undercap`, skip the planner headroom read entirely.
-        if let Some(ix) = index.as_ref() {
+        if let Some(ix) = index {
             if candidates.is_empty() && w.undercap.is_empty() {
                 w.undercap_wakes.clear();
                 w.undercap_last_woken.clear();
@@ -601,7 +642,7 @@ struct Wake {
 impl Body for Wake {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = now_secs(self.clock.as_ref(), ctx.now);
-        let k = match Knobs::of(&values(&self.root)) {
+        let k = match Knobs::of(&values_arc(&self.root)) {
             Ok(k) if k.enabled => k,
             Ok(_) => return Outcome::Unchanged,
             Err(why) => return Outcome::Failed(why),
@@ -806,7 +847,7 @@ impl Body for Query {
 }
 
 fn wake(root: &std::path::Path, tell: &Tell, clock: Option<&Clock>, b: &Breach) -> Answer {
-    let retry = super::safe_duration(Knobs::of(&values(root)).map_or(60.0, |k| k.retry_s));
+    let retry = super::safe_duration(Knobs::of(&values_arc(root)).map_or(60.0, |k| k.retry_s));
     let seat = b.args.get("seat").and_then(Value::as_str).unwrap_or("");
     if b.args.get("kind").and_then(Value::as_str) == Some("under_cap") {
         let waiting: Vec<(String, Option<String>)> = b
@@ -905,7 +946,7 @@ pub fn mount_with_acks(
     bones.project("idle-seat", 8, mount(Vec::new(), false, doc, Box::new(Query(reader))))?;
     let sub = Wake { watch: Arc::clone(&watch), opener: bones.opener(), root: root.clone(), clock: clock.clone(), acks: acks.clone() };
     bones.mount(SUB, mount(vec![Input::Job(TICK.into())], false, "each idle worker seat with room and rows opens idle-seat/<seat>@<since>", Box::new(sub)))?;
-    let tick = Tick { watch, seats, rows, headroom, root, half, clock, acks };
+    let tick = Tick { watch, seats, rows, headroom, root, half, clock, acks, cached_index: None };
     bones.mount(TICK, mount(Vec::new(), true, "each seat's state, held rows and the rows it could take, every bones.idleseat.look_s", Box::new(tick)))
 }
 
@@ -983,6 +1024,111 @@ mod idleseat_zero_clone_tests {
         assert_eq!(Arc::strong_count(&shared), 2, "tick must drop its transient Arc clone immediately");
         bones.stop();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idleseat_index_cache_hits_unchanged_arc_and_invalidates_on_change_stale_flip_and_drop() {
+        let make_row = |v: Value| -> Arc<Map<String, Value>> {
+            let Value::Object(m) = v else { unreachable!() };
+            Arc::new(m)
+        };
+        let mut raw1: ViewMap = BTreeMap::new();
+        raw1.insert(
+            "task/1".to_owned(),
+            make_row(json!({"id": "task/1", "status": "open", "project": "alpha", "ts": 1_700_000_000.0})),
+        );
+        raw1.insert(
+            "task/2".to_owned(),
+            make_row(json!({
+                "id": "task/2",
+                "status": "in_progress",
+                "project": "alpha",
+                "owner": "other-seat",
+                "touched": {"ts": 1_700_000_000.0},
+            })),
+        );
+        let shared1 = Arc::new(raw1);
+        let current: Arc<Mutex<Result<Arc<ViewMap>, String>>> = Arc::new(Mutex::new(Ok(Arc::clone(&shared1))));
+        let current_ref = Arc::clone(&current);
+        let rows_fn: Rows = Arc::new(move || current_ref.lock().unwrap().clone());
+
+        let mut cache: Option<CachedIndex> = None;
+        let mut builds = 0usize;
+
+        {
+            let ix = resolve_idle_index(&rows_fn, &mut cache, true, |rows, stale| {
+                builds += 1;
+                IdleIndex::build_maps(rows, stale)
+            })
+            .expect("first build must succeed");
+            assert_eq!(builds, 1);
+            assert_eq!(ix.unclaimed("idle-a", 5, Some("alpha")), (0, vec!["task/1".to_owned()]));
+            assert_eq!(
+                ix.stale_claims("idle-a", 5, Some("alpha"), Some(1_700_000_500.0)).len(),
+                1
+            );
+        }
+        assert_eq!(Arc::strong_count(&shared1), 2, "cache must hold Weak, never pinning ViewMap");
+
+        // Second pass with identical Arc + include_stale hits the cache with 0 rebuilds.
+        {
+            let ix = resolve_idle_index(&rows_fn, &mut cache, true, |rows, stale| {
+                builds += 1;
+                IdleIndex::build_maps(rows, stale)
+            })
+            .expect("cached hit must succeed");
+            assert_eq!(builds, 1, "unchanged Arc<ViewMap> must not rebuild IdleIndex");
+            assert_eq!(ix.unclaimed("idle-a", 5, Some("alpha")), (0, vec!["task/1".to_owned()]));
+        }
+
+        // Flipping include_stale invalidates the cached index even on the same Arc.
+        {
+            let ix = resolve_idle_index(&rows_fn, &mut cache, false, |rows, stale| {
+                builds += 1;
+                IdleIndex::build_maps(rows, stale)
+            })
+            .expect("stale-flag flip must rebuild");
+            assert_eq!(builds, 2);
+            assert!(ix.stale_claims("idle-a", 5, Some("alpha"), Some(1_700_000_500.0)).is_empty());
+        }
+
+        // Drop shared1 completely before allocating shared2 (ABA safety via Weak).
+        *current.lock().unwrap() = Err("swapping".to_owned());
+        drop(shared1);
+        let mut raw2: ViewMap = BTreeMap::new();
+        raw2.insert(
+            "task/3".to_owned(),
+            make_row(json!({"id": "task/3", "status": "open", "project": "alpha", "ts": 1_700_000_010.0})),
+        );
+        let shared2 = Arc::new(raw2);
+        *current.lock().unwrap() = Ok(Arc::clone(&shared2));
+
+        {
+            let ix = resolve_idle_index(&rows_fn, &mut cache, false, |rows, stale| {
+                builds += 1;
+                IdleIndex::build_maps(rows, stale)
+            })
+            .expect("new Arc after drop must rebuild");
+            assert_eq!(builds, 3, "new Arc<ViewMap> must invalidate cache even after prior Arc dropped");
+            assert_eq!(ix.unclaimed("idle-a", 5, Some("alpha")), (0, vec!["task/3".to_owned()]));
+        }
+
+        // Unreadable task fold clears cache and returns None; recovery rebuilds cleanly.
+        *current.lock().unwrap() = Err("fold unavailable".to_owned());
+        assert!(resolve_idle_index(&rows_fn, &mut cache, false, |rows, stale| {
+            builds += 1;
+            IdleIndex::build_maps(rows, stale)
+        })
+        .is_none());
+        assert_eq!(builds, 3);
+
+        *current.lock().unwrap() = Ok(Arc::clone(&shared2));
+        assert!(resolve_idle_index(&rows_fn, &mut cache, false, |rows, stale| {
+            builds += 1;
+            IdleIndex::build_maps(rows, stale)
+        })
+        .is_some());
+        assert_eq!(builds, 4);
     }
 }
 

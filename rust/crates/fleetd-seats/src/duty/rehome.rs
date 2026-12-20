@@ -2,7 +2,33 @@ use super::*;
 
 const RENAME_USAGE: &str = crate::rename::USAGE;
 
-const REHOME_USAGE: &str = "usage: fleet seat rehome <seat> --config-home DIR [--pin-until TIME --because WORDS] [--dry-run] [--no-session]";
+const REHOME_USAGE: &str = "usage: fleet seat rehome <seat> --config-home DIR [--pin-until TIME --because WORDS] [--approve-start] [--dry-run] [--no-session]\n  --approve-start lets the seat's next start trust its worktree and its repository and accept bypass-permissions in that home";
+
+/// A setting as the rehome reads it: the fold's facts when this duty carries them, else the host's settings.
+fn rehome_setting(duty: &SeatsDuty, key: &str) -> Option<Value> {
+    if duty.fact_settings.is_some() { duty.fold_setting(key) } else {
+        crate::host::Settings::get(&DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root }, key).ok()
+    }
+}
+
+/// Why `record` is project-homed under THE POOL-SEAT LAW, or None for a pool seat.
+fn pool_law(duty: &SeatsDuty, record: &Map<String, Value>) -> Option<String> {
+    let setting = |key: &str| rehome_setting(duty, key);
+    crate::rehome::project_homed(record, &crate::rehome::homed_projects(setting("capacity.homed_pools").as_ref()),
+                                 &crate::rehome::words(setting("switchrule.excluded_homes").as_ref()))
+}
+
+/// The `fleet seat rehome` line that puts `seat`'s record on a home [`seat_rehome`] admits, for a refusal to print: any DIR
+/// for a project-homed seat; the fleet home itself for a pool seat (named outright, so the line runs as printed); else DIR
+/// under the pin a pool seat off the fleet home needs. A start that refuses a record with no home prints it.
+pub(super) fn rehome_line(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> String {
+    let fleet_home = crate::rehome::fleet_home(rehome_setting(duty, "accounts.fleet_home_path").as_ref(), &duty.global_dir);
+    match (pool_law(duty, record), fleet_home) {
+        (Some(_), _) => format!("fleet seat rehome {seat} --config-home DIR"),
+        (None, Some(home)) => format!("fleet seat rehome {seat} --config-home {}", crate::recipe::quote(&home.to_string_lossy())),
+        (None, None) => format!("fleet seat rehome {seat} --config-home DIR --pin-until TIME --because WORDS"),
+    }
+}
 
 pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     const USAGE: &str = REHOME_USAGE;
@@ -10,6 +36,7 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     // leave the DIR as a positional word.
     let (mut words, mut target, mut dry, mut carry) = (Vec::<String>::new(), None::<String>, false, true);
     let (mut pin_until, mut because) = (None::<String>, None::<String>);
+    let mut approve = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -29,6 +56,7 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
             }
             "--dry-run" => { dry = true; i += 1; }
             "--no-session" => { carry = false; i += 1; }
+            "--approve-start" => { approve = true; i += 1; }
             other if other.starts_with("--") => return CliAnswer::refuse(2, format!("fleet seat rehome: {other} is not a flag it takes")),
             other => { words.push(other.to_owned()); i += 1; }
         }
@@ -52,17 +80,17 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     let Ok(Some(mut record)) = register.get_map(seat) else {
         return CliAnswer::refuse(1, format!("fleet seat rehome: {seat} has no record, so it has no credential home to move"));
     };
-    let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
-    if !matches!(harness, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY) {
+    // A Claude seat to every start (`claude_harness`: a record naming no harness, or `claude`, is one) reads its home from
+    // this record, so only a vendor CLI is refused here, and its harness is a word the add below takes.
+    if !claude_harness(&record) {
+        let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
+        let family = crate::seatwords::registered_family(seat, &record).unwrap_or("WORD");
         return CliAnswer::refuse(1, format!(
-            "fleet seat rehome: {seat} runs {harness} and starts from no credential home; `fleet seat add {seat} --harness {harness} --config-home DIR --replace` records how it starts"));
+            "fleet seat rehome: {seat} runs {harness} and starts from no credential home; `fleet seat add {seat} --harness {harness} --family {family} --config-home DIR --replace` records how it starts"));
     }
     let before = record.get("config_home").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    let setting = |key: &str| if duty.fact_settings.is_some() { duty.fold_setting(key) } else {
-        crate::host::Settings::get(&DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root }, key).ok()
-    };
-    let homed = crate::rehome::project_homed(&record, &crate::rehome::homed_projects(setting("capacity.homed_pools").as_ref()),
-                                             &crate::rehome::words(setting("switchrule.excluded_homes").as_ref()));
+    let setting = |key: &str| rehome_setting(duty, key);
+    let homed = pool_law(duty, &record);
     if before.as_deref() == Some(target.as_str()) {
         // A pin left from when the seat was a pool seat: once it is project-homed the pin guards nothing, and at its end
         // autoswitch would move the seat onto the fleet home. Only the record changes, and only autoswitch reads the pin,
@@ -113,6 +141,13 @@ switchrule.excluded_homes account), so it lives on the fleet home {fleet_said}. 
         crate::lifecycle::epoch_ts(*u).unwrap_or_else(|| u.to_string())));
     let shown = before.clone().unwrap_or_else(|| "(none)".into());
     record.insert("config_home".into(), Value::String(target.clone()));
+    if approve {
+        // The operator's approval, bound to this home and the seat's own worktree: the one stamp a start's permission seed reads.
+        let Some(wt) = record.get("worktree").and_then(Value::as_str).filter(|s| Path::new(s).is_absolute()).map(str::to_owned) else {
+            return CliAnswer::refuse(1, format!("fleet seat rehome: --approve-start binds {target} to {seat}'s worktree, and the record names none; nothing moved"));
+        };
+        record.insert("minted_home".into(), crate::home::approval_stamp(&target, &wt));
+    }
     // The cwd the next start opens, and the folder fleet approved when it minted this home for the seat (if it did).
     let minted = crate::home::minted_cwd(&record);
     let cwd = minted.clone().or_else(|| record.get("worktree").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from));
@@ -245,19 +280,38 @@ fn copy_tree_longer(src: &Path, dst: &Path) -> std::io::Result<usize> {
 }
 
 pub(super) fn seat_rename(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
-    let (words, flags) = match parse(rest, &["--apply", "--dry-run"]) {
+    let (words, flags) = match parse(rest, &["--apply", "--dry-run", "--migrate-keyed"]) {
         Scan::Help => return CliAnswer::refuse(2, RENAME_USAGE.into()),
         Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat rename: {flag} is not a flag it takes")),
         Scan::Words(words, flags) => (words, flags),
     };
+    if flags.contains("--migrate-keyed") {
+        if !words.is_empty() { return CliAnswer::refuse(2, RENAME_USAGE.into()); }
+        let apply = flags.contains("--apply") && !flags.contains("--dry-run");
+        let held = identity::capability_set(identity::Subject::Context(call.caller.unwrap_or(&Value::Null)));
+        if apply && !identity::has_capability(held.as_ref(), crate::rename::MANAGE) {
+            return CliAnswer::refuse(1, format!("fleet seat rename --migrate-keyed: refused - --apply needs the capability {}; nothing was written", crate::rename::MANAGE));
+        }
+        return match crate::rename::migrate_keyed(&duty.global_dir, apply) {
+            Ok(lines) => CliAnswer::out(0, lines),
+            Err(why) => CliAnswer::refuse(1, format!("fleet seat rename --migrate-keyed: refused - {why}")),
+        };
+    }
     if words.len() != 2 || !words.iter().all(|w| record::valid_name(w)) { return CliAnswer::refuse(2, RENAME_USAGE.into()); }
     let (old, new) = (words[0].as_str(), words[1].as_str());
     let who = call.caller_text("name").unwrap_or("").to_owned();
     let held = identity::capability_set(identity::Subject::Context(call.caller.unwrap_or(&Value::Null)));
     let manage = identity::has_capability(held.as_ref(), crate::rename::MANAGE);
     let register = duty.register();
+    // THE OLD NAME'S KEY LINKS FOLLOW ITS PROCESS: a live one's FLEETD_KEY_FILE names the old link, so the verb is told what
+    // the duty's own census reads (the reading a relaunch trusts); a record that does not read leaves it UNKNOWN, links kept.
+    let process = match register.get_map(old) {
+        Ok(Some(record)) => duty.process_gone(old, &record, &duty.walk_census()).0,
+        _ => crate::wake::relaunch::ProcessGone::Unknown,
+    };
     let mut rename = crate::rename::Rename::new(&register, &duty.global_dir, old, new, who, manage, duty.seams.clone())
-        .with_caller(call.caller);
+        .with_caller(call.caller)
+        .with_process(process);
     let plan = match rename.plan() {
         Ok(plan) => plan,
         Err(crate::rename::PlanStop::Refused(why)) => return CliAnswer::refuse(1, format!("fleet seat rename {old} {new}: refused - {why}; nothing was written")),

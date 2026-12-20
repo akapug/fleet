@@ -21,7 +21,7 @@ pub(crate) mod walls;
 #[cfg(test)]
 mod tests;
 
-use proxylog::{answer, cred as cred_of, credential_ids, expand, io_kind, key_hold, limit_kind, minute, model_of, oauth_ids, read_range, second,
+use proxylog::{answer, cred as cred_of, credentials_or_oauth, expand, io_kind, key_hold, limit_kind, minute, model_of, read_range, second,
                stamp, window_offset, Kind, Run, Units, KEY_FILE, OVERLOAD as OVERLOAD_KIND};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -272,10 +272,7 @@ pub(crate) fn sources(dirs: &[PathBuf], seats_root: &Path, log_name: &str, provi
         }
         if let Some(proxy) = &proxy {
             let config = proxy.join(KEY_FILE);
-            let (mut ids, mut kind, why) = credential_ids(&config);
-            if kind == "none" {
-                (ids, kind) = (oauth_ids(&config), "oauth");
-            }
+            let (ids, kind, why) = credentials_or_oauth(&config);
             if !ids.is_empty() {
                 add(&mut by_path, kind, proxy.join(log_name).to_string_lossy().into_owned(), &ids, &seat, &rec, Some(proxy.to_string_lossy().into_owned()));
                 seen = true;

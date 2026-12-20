@@ -272,6 +272,28 @@ fn api_keys(text: &str) -> Vec<String> {
     out
 }
 
+/// Read `config` once and return either its `api-key` credential ids (`kind == "key"`) or, if none, its `auth-dir`
+/// OAuth login ids (`kind == "oauth"`), matching `credential_ids` followed by `oauth_ids` without a second read.
+pub(crate) fn credentials_or_oauth(config: &Path) -> (Vec<String>, &'static str, Option<String>) {
+    let text = match fleetd_infra::fs::read_no_follow(config, 1 << 20, false) {
+        Ok((raw, _)) => String::from_utf8_lossy(&raw).into_owned(),
+        Err(e) => return (Vec::new(), "unread", Some(format!("config {} did not read ({})", config.display(), io_kind(&e)))),
+    };
+    let ids: BTreeSet<String> = api_keys(&text).iter().filter(|k| !k.is_empty()).map(|k| cred(k)).collect();
+    if !ids.is_empty() {
+        return (ids.into_iter().collect(), "key", None);
+    }
+    let Some(dir) = top_scalar(&text, "auth-dir") else {
+        return (Vec::new(), "oauth", None);
+    };
+    let Ok(names) = std::fs::read_dir(expand(&dir)) else {
+        return (Vec::new(), "oauth", None);
+    };
+    let oauth: BTreeSet<String> = names.flatten().filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".json") && !n.starts_with('.')).map(|n| cred(&n)).collect();
+    (oauth.into_iter().collect(), "oauth", None)
+}
+
 pub(crate) fn credential_ids(config: &Path) -> (Vec<String>, &'static str, Option<String>) {
     let text = match fleetd_infra::fs::read_no_follow(config, 1 << 20, false) {
         Ok((raw, _)) => String::from_utf8_lossy(&raw).into_owned(),
@@ -281,6 +303,7 @@ pub(crate) fn credential_ids(config: &Path) -> (Vec<String>, &'static str, Optio
     if ids.is_empty() { (Vec::new(), "none", None) } else { (ids.into_iter().collect(), "key", None) }
 }
 
+#[allow(dead_code)]
 pub(crate) fn oauth_ids(config: &Path) -> Vec<String> {
     let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(config, 1 << 20, false) else { return Vec::new() };
     let Some(dir) = top_scalar(&String::from_utf8_lossy(&raw), "auth-dir") else { return Vec::new() };

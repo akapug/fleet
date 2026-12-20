@@ -203,7 +203,7 @@ pub(crate) fn task_call(
     let mut say = Say::default();
     if argv::asks_help(args) {
         say.out(if verb == "standdown" {
-            "usage: fab task standdown ID REASON... --until WHEN\nHold a native task until a future duration or UTC date/timestamp without changing its state."
+            STANDDOWN_USAGE
         } else {
             TASK_USAGE
         });
@@ -246,7 +246,11 @@ pub(crate) fn task_call(
     .map_err(TaskError::Unavailable)
 }
 
-fn leg_flags(verb: &str) -> &'static [&'static str] {
+/// What `fab task standdown --help` prints: standdown's own page, which TASK_USAGE does not carry.
+pub(crate) const STANDDOWN_USAGE: &str =
+    "usage: fab task standdown ID REASON... --until WHEN\nHold a native task until a future duration or UTC date/timestamp without changing its state.";
+
+pub(crate) fn leg_flags(verb: &str) -> &'static [&'static str] {
     match verb {
         "show" => &["json", "project", "ledger"],
         "list" => &["json", "all", "owner", "mine", "project", "all_projects", "evidence"],
@@ -533,7 +537,7 @@ fn list(
         say.out(&format!("no {open}records{whose}. {FIRST_RECORD}"));
         return say;
     }
-    for rec in rows {
+    for &rec in &rows {
         let shown = shown_state(record, rec, now);
         let d = if shown == STALE {
             "-".to_owned()
@@ -546,11 +550,26 @@ fn list(
         say.out(&format!("{:<3} {:<12} {:<9} {:<16} {:<18} {:<36} {}",
             nonempty(rec, "priority", "-"), s(rec, "id"), shown, text::cut(s(rec, "owner"), 16), d, next_cell(rec), list_title(rec)));
     }
-    for rec in listed {
+    for &rec in &listed {
         let field = |key: &str| rec.get(key).filter(|v| truthy(v)).map(plain).unwrap_or_default();
         let dash = |v: String| if v.is_empty() { "-".to_owned() } else { v };
         say.out(&format!("{:<3} {:<12} {:<9} {:<16} {:<18} {:<36} {}",
             dash(field("priority")), dash(field("id")), dash(field("status")), text::cut(&field("owner"), 16), "-", next_cell(rec), text::cut(&field("title"), 70)));
+    }
+    if verb == "list" {
+        // --all changes which rows are shown, not which of them count as open.
+        let label = record.settings.roadmap_label.as_str();
+        let native = rows.into_iter().filter(|r| !closed(r));
+        let union = listed.into_iter().filter(|r| legacy::open(r));
+        let (mut open, mut excluding) = (0usize, 0usize);
+        for row in native.chain(union) {
+            open += 1;
+            if label.is_empty() || !row.get("labels").and_then(Value::as_array)
+                .is_some_and(|labels| labels.iter().any(|l| l.as_str() == Some(label))) {
+                excluding += 1;
+            }
+        }
+        say.out(&format!("{open} open, {excluding} excluding roadmap"));
     }
     say
 }
@@ -864,6 +883,15 @@ fn add(
             if !about.is_empty() {
                 say.out(&format!("  retag with fab task update {} --project NAME --because TEXT", s(&row, "id")));
             }
+            if let Some(offer) = crate::duetruth::offer(record.records(), s(&row, "owner"), 10) {
+                let (n, median) = offer;
+                let word = crate::duetruth::dur_word(median);
+                say.out(&format!(
+                    "  due offer: {}'s last {n} closed row{} took a median of {word}; --due {word} lands near it",
+                    s(&row, "owner"),
+                    if n == 1 { "" } else { "s" }
+                ));
+            }
             say
         }
     }
@@ -1007,21 +1035,27 @@ pub(crate) enum Done {
     Unchanged(String),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller, raw_caller: Option<&Value>, roster: &dyn Roster, cwd: Option<&str>, door: Door) -> Result<Say, TaskError> {
-    let (opts, text): (&[Opt], bool) = match verb {
+pub(crate) fn fenced_opts(verb: &str) -> (&'static [Opt], bool) {
+    match verb {
         "update" => (&crate::update::OPTS, false),
         "standdown" => (&[Opt("--until", "until", true, true)], true),
         "claim" => (&[Opt("--because", "because", true, false), Opt("--force", "force", false, false),
             Opt("--reason", "reason", true, false), Opt("--apply", "apply", false, false)], false),
         "comment" => (&[], true),
-        "close" => (&[Opt("--open-children-stay", "open_children_stay", false, false), Opt("--repo", "repo", true, false)], true),
+        "close" => (&[Opt("--open-children-stay", "open_children_stay", false, false), Opt("--repo", "repo", true, false),
+            Opt("--cause", "cause", true, false)], true),
         _ => (&[Opt("--evidence", "evidence", true, true), Opt("--close", "close", false, false),
-            Opt("--open-children-stay", "open_children_stay", false, false), Opt("--repo", "repo", true, false)], false),
-    };
+            Opt("--open-children-stay", "open_children_stay", false, false), Opt("--repo", "repo", true, false),
+            Opt("--cause", "cause", true, false)], false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller, raw_caller: Option<&Value>, roster: &dyn Roster, cwd: Option<&str>, door: Door) -> Result<Say, TaskError> {
+    let (opts, text) = fenced_opts(verb);
     // update's choices are the record's settings, as they read at this call (main read them off the record).
     let settings = t.with_record(|r| Ok(r.settings.clone()))?;
-    let appends: &[&str] = if verb == "update" { &crate::update::LABEL_APPENDS } else { &[] };
+    let appends: &[&str] = if verb == "update" { &crate::update::UPDATE_APPENDS } else { &[] };
     let mut got = match argv::parse_with_appends(args, opts, text, appends, &|dest, value| {
         (verb == "update").then(|| crate::update::refused_choice(&settings, dest, value)).flatten()
     }) {
@@ -1075,6 +1109,12 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         return claim_forced(t, say, &id, by, &got);
     }
     let fold = (verb == "close").then(|| text::fold_named(&got.text.join(" "))).flatten().map(|target| fold_verdict(t, &st, &target, None));
+    if verb == "update" && !crate::update::ref_asked(&got).is_empty() {
+        let may = native.as_ref().map(|row| crate::update::may_correct(t.root(), &st, row, by)).unwrap_or(false);
+        if !may {
+            return Ok(say.fail(2, &format!("fab task update: only the row's owner, its project's lead or the integrator may correct {id}'s ref")));
+        }
+    }
     let note = amend_note(verb, &got);
     let Some(row) = (match home {
         Home::Legacy => rows.as_ref().and_then(|u| u.get(&id)),
@@ -1087,8 +1127,15 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     let decision = if !st.strict_close || !closing {
         None
     } else if !open {
-        // Even an idempotent retry must not close a row reopened before the writer lock.
-        Some(close::Decision { row, proposal: None, way_out: String::new(), lead_word: None })
+        // Even an idempotent retry must not close a row reopened before the writer lock. A retry of this seat's own saved
+        // close, note for note, owes no fresh commit proof when that close was zero-commit: only the exact saved note and
+        // closer count, so a retry can never swap in new evidence.
+        let saved = row.get("closed").is_some_and(|c| {
+            c.get("by").and_then(Value::as_str) == Some(by) && c.get("why").and_then(Value::as_str) == Some(note.as_str())
+        });
+        let reason = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let zero_commit = saved && (reason == "measured" || reason.starts_with("measured ") || reason.starts_with("duplicate-of ") || reason.starts_with("owner-withdrawn \""));
+        Some(close::Decision { row, proposal: None, way_out: String::new(), lead_word: None, zero_commit })
     } else {
         match close::decide(t, &st, row, caller, by, &note) {
             Ok(d) => Some(d),
@@ -1104,8 +1151,10 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
             Some(_) => Purpose::Close,
         };
         let cites_in = if decision.is_some() { close::own_words(row, &note) } else { note.clone() };
-        match commit_proof(t.root(), row, &cites_in, cwd, flag(&got.opts, "repo"), &st, &git, purpose) {
+        match commit_proof(t, row, &cites_in, cwd, flag(&got.opts, "repo"), &st, &git, purpose) {
             Ok(Some(proof)) => Some(proof),
+            // Every cited token was a posted chat row: a close the zero-commit door already passed owes no commit.
+            Ok(None) if decision.as_ref().is_some_and(|d| d.zero_commit) => None,
             Ok(None) => return Ok(say.fail(2, &format!("fab task {verb}: no verified commit"))),
             Err(why) => return Ok(say.fail(2, &format!("fab task {verb}: {why}"))),
         }
@@ -1139,7 +1188,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                         crate::update::standdown(record, &id, by, &got, caller.project_id)
                     }
                     "update" => crate::update::update(record, &id, by, &got, caller.project_id, roster),
-                    _ => amend(record, verb, &id, by, &got, caller, recheck, roster, &mut auth_refusal, fold, proof, decision.as_ref(), observed_rank, closed_rank),
+                    _ => amend(record, verb, &id, by, &got, caller, recheck, roster, &mut auth_refusal, fold, proof, decision.as_ref(), observed_rank, closed_rank, door),
                 }?;
                 let wrote = matches!(done, Done::Wrote(_));
                 Ok((done, wrote))
@@ -1447,7 +1496,7 @@ fn amend(
     record: &mut Record, verb: &str, id: &str, by: &str, got: &argv::Parsed, caller: &Caller,
     recheck_caller: Option<&Value>, roster: &dyn Roster, auth_refusal: &mut Option<Refusal>,
     fold: Option<Result<(), String>>, proof: Option<Value>, decision: Option<&close::Decision<'_>>,
-    observed_rank: &'static str, closed_rank: &'static str,
+    observed_rank: &'static str, closed_rank: &'static str, door: Door,
 ) -> Result<Done, String> {
     let note = amend_note(verb, got);
     let closing = verb == "close" || switch(&got.opts, "close");
@@ -1469,6 +1518,25 @@ fn amend(
         if let Some(d) = decision { d.check(&current, false)?; }
         let now = now();
         let mut row = current.clone();
+        let cause = flag(&got.opts, "cause");
+        if cause.is_some() && !closing {
+            return Err("--cause is read only on a close (close, or observed --close)".to_owned());
+        }
+        if closing && door == Door::Cli {
+            if let Some(bad) = cause.filter(|c| !crate::duetruth::cause_ok(c)) {
+                return Err(format!("--cause {bad} is not one of {}; a late close says why in one of them", crate::duetruth::CAUSES.join(", ")));
+            }
+            if cause.is_none() && crate::duetruth::owes_cause(&row, now) {
+                let due = f(&row, "due").map_or_else(String::new, |d| format!(" (due {})", iso(d)));
+                return Err(format!(
+                    "{id} closes late{due}; say why in one of {} — fab task {verb} {id} ... --cause WORD",
+                    crate::duetruth::CAUSES.join(", ")
+                ));
+            }
+            if cause.is_some() && !crate::duetruth::owes_cause(&row, now) {
+                return Err("--cause names why a close that lands late went over; this row's close is not late".to_owned());
+            }
+        }
         let message;
         if let Some(proposal) = decision.and_then(|d| d.proposal.as_ref()) {
             if row.get("criteria_goal").is_some_and(truthy) {
@@ -1548,6 +1616,9 @@ fn amend(
                     close::settle(&mut row, decision);
                     row.insert("state".into(), Value::from("done"));
                     row.insert("closed".into(), json!({"why": note, "by": by, "at": now, "rank": closed_rank}));
+                    if let Some(truth) = crate::duetruth::of(&row, now, cause) {
+                        row.insert("due_truth".into(), truth);
+                    }
                     if verb == "close" {
                         if let Some(proof) = &proof {
                             row.insert("closed_commit".into(), proof.clone());

@@ -45,8 +45,6 @@ func QueueSummary(doc map[string]any) string {
 	return reason + "; " + waited + "; " + retry + "; placement ETA unknown"
 }
 
-// CallerWaitsLine is fabd/client.py's caller_waits_line: the lead's one line of queued jobs a --host pin or
-// FAB_EXCLUDE_HOSTS holds, and the oldest wait; "" when none.
 func CallerWaitsLine(reply map[string]any) string {
 	waits, _ := reply["caller_waits"].(map[string]any)
 	if NumInt(waits["jobs"]) == 0 {
@@ -56,10 +54,6 @@ func CallerWaitsLine(reply map[string]any) string {
 		NumInt(waits["jobs"]), NumInt(waits["oldest_s"]))
 }
 
-// GcClassLines is fabd/client.py's gc_class_lines: one node's per-class reap bytes from its last gc pass, named by the
-// node, or UNKNOWN when it has no reading. The engine records last_gc_classes per node apart from the capped tail, so a
-// busy pass's per-class bytes reach the reader whole; a node with no class reading says UNKNOWN rather than dropping out
-// of the table (task/12287).
 func GcClassLines(node map[string]any) []string {
 	host := PyStr(node["host"])
 	gc, hasGc := node["gc"].(map[string]any)
@@ -91,8 +85,6 @@ func GcClassLines(node map[string]any) []string {
 	return []string{fmt.Sprintf("  %s gc classes: %s", host, strings.Join(parts, "; "))}
 }
 
-// ShareLines is fabd/client.py's share_lines: fab status and fab capacity's per-project share block (fabd
-// engine.share_readout) and its SHARE-ALARM line; nil when no project has work queued or running.
 func ShareLines(reply map[string]any) []string {
 	shares, _ := reply["shares"].(map[string]any)
 	projects, _ := shares["projects"].([]any)
@@ -117,8 +109,6 @@ func ShareLines(reply map[string]any) []string {
 	return out
 }
 
-// SizeLines is fabd/client.py's size_lines: fab status and fab capacity's learned sizes (fabd/kinduse.py), each
-// job kind asking past fab.learn_factor times its use; nil when none does.
 func SizeLines(reply map[string]any) []string {
 	rows, _ := reply["sizes"].([]any)
 	left, _ := reply["sizes_unmetered"].(map[string]any)
@@ -131,8 +121,6 @@ func SizeLines(reply map[string]any) []string {
 		out = append(out, fmt.Sprintf("  %s: asks %d, used %s over %d runs: useful max %d (kind %s)", PyStr(row["label"]),
 			NumInt(row["asks"]), gNum(row["used"]), NumInt(row["runs"]), NumInt(row["useful"]), PyStr(row["kind"])))
 	}
-	// Kinds with a run the meter could not see (fabd/kinduse.py Book.left_out): not read out or sized by use until
-	// fab.learn_samples covered runs in a row retire the count (Book.learn).
 	if NumInt(left["kinds"]) > 0 {
 		var why []string
 		marks, _ := left["why"].([]any)
@@ -181,10 +169,21 @@ func Follow(b *Binding, project, jobID string, quiet bool) (map[string]any, erro
 // FollowSeeing is Follow that hands each job doc it reads to see (client.py's
 // follow(..., see=)), before the terminal check; nil sees nothing.
 func FollowSeeing(b *Binding, project, jobID string, quiet bool, see func(map[string]any)) (map[string]any, error) {
+	return FollowSeeingVia(b, project, jobID, quiet, see, CallFollowing)
+}
+
+// FollowSeeingVia follows with a caller-supplied wait transport. Job rendering
+// and the last seen revision remain owned by the follower.
+//
+// Every job.wait of one follow rides one job.wait.mux stream (FollowScope): one gateway channel, so one ssh client
+// and one forced door bridge, for the whole job rather than one per revision.
+func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, proto.Request) (map[string]any, error)) (map[string]any, error) {
+	b, end := FollowScope(b, project)
+	defer end()
 	var seen any // nil sends "seen_revision":null, as client.py does
 	var lastLine, saidNote, saidOverrun string
 	for {
-		reply, err := CallFollowing(b, proto.Request{Op: "job.wait", Fields: map[string]any{
+		reply, err := wait(b, proto.Request{Op: "job.wait", Fields: map[string]any{
 			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
 		}})
 		if err != nil {
@@ -193,6 +192,9 @@ func FollowSeeing(b *Binding, project, jobID string, quiet bool, see func(map[st
 		job, ok := reply["job"].(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("fabd job.wait reply carried no job object")
+		}
+		if Str(job["job_id"]) != jobID {
+			return nil, foreignRecord(jobID, job["job_id"])
 		}
 		revision, ok := job["revision"]
 		if !ok {
@@ -258,6 +260,15 @@ func FollowSeeing(b *Binding, project, jobID string, quiet bool, see func(map[st
 	}
 }
 
+func foreignRecord(asked string, named any) *Unreachable {
+	got := "a record with no job id"
+	if id := Str(named); id != "" {
+		got = id + "'s record"
+	}
+	return &Unreachable{Msg: fmt.Sprintf("job.wait %s: fabd answered with %s, not this job's; %s's outcome is UNKNOWN"+
+		" to this client, and `fab job wait %s` follows it again", asked, got, asked, asked)}
+}
+
 // PrintLog is _print_log: page job.log until eof or an empty page, writing
 // each page's base64-decoded text RAW to out — the job's own bytes, never
 // re-encoded.
@@ -293,16 +304,11 @@ func PrintLog(b *Binding, project, jobID string, out io.Writer) error {
 	}
 }
 
-// PrintWholeLog is PrintLog for a caller that reads the job's output as its
-// result (`fab test` after its follow, and a cancellation's settlement): fabd
-// stores only the last log.tail_bytes of a finished job, so when the stored
-// copy is short of the log's total the whole file is paged from the job's
-// node (job.log node:true) instead. 11-15 job_73b661fdaf9733cae74bcd86 wrote
-// 1,378,361 bytes; the stored copy held the last 1,048,576, the push rung read
-// 460 of its 770 PUSH-START lines, and refused "TREE AUDITS NEVER STARTED
-// before job exited 0" for modules that had run. When the node no longer
-// answers for the file, the stored copy is printed and warn names the bytes
-// it lacks, so a reader never takes a cut log for a whole one.
+// PrintWholeLog is PrintLog for a caller that reads the job's output as its result (`fab test` after its follow,
+// and a cancellation's settlement): fabd stores only the last log.tail_bytes of a finished job, so when the stored
+// copy is short of the log's total the whole file is paged from the job's node (job.log node:true) instead. When
+// the node no longer answers for the file, the stored copy is printed and warn names the bytes it lacks, so a
+// reader never takes a cut log for a whole one.
 func PrintWholeLog(b *Binding, project, jobID string, out, warn io.Writer) error {
 	first, err := CallRetrying(b, proto.Request{Op: "job.log", Fields: map[string]any{
 		"project": project, "job": jobID, "offset": 0, "limit": logPageLimit,
@@ -411,12 +417,6 @@ func ExitFor(job map[string]any) int {
 	return UnknownExit()
 }
 
-// DialectEnv and UnknownExitEnv are what the front's hop (fabd/routewrap.py)
-// sets on a call the old release's readers parse (client.py DIALECT_ENV,
-// UNKNOWN_EXIT_ENV): "runner" makes this client say the old runner's lines
-// too, and the exit an unread result ends on is the setting
-// fabd_route.unknown_exit (the old release's LOST_EXIT, 90; this client's
-// own is 94).
 const (
 	DialectEnv     = "FABD_DIALECT"
 	UnknownExitEnv = "FABD_EXIT_UNKNOWN"
@@ -451,7 +451,6 @@ func LostFooter(jobID, node string) string {
 	if node == "" {
 		node = "fabd"
 	}
-	// Loss may precede every placement/banner observation; gen 1 node_of still needs the logical host to withdraw it.
 	return fmt.Sprintf("fab: exit=%d  LOG: %s:~/fab/logs/%s.log  id=%s", UnknownExit(), node, jobID, jobID)
 }
 
@@ -530,15 +529,11 @@ func (r *RunnerLines) See(job map[string]any) {
 	}
 }
 
-// ExitFooter is client.py's exit_footer: the `fab test` exit line
-// "fab: exit=N  LOG: NODE:fabd/JOB  id=JOB", or "" when the job names no
-// command exit. It is the old runner's last stdout line, and the old
-// release's readers bind a command's own exit to it alone, never to the
-// client's exit code, which also carries the client's refusals: its
-// landfast reads `^fab: exit=(-?\d+)\s+LOG: ` and calls a run with no such
-// line UNKNOWN (11-07: ClockDAG's declared gate, OVERALL=1 twice, refused
-// both times as unread). Printed only when the record's exit_code is the
-// exit this client returns, so a job lost without one stays UNKNOWN.
+// ExitFooter is client.py's exit_footer: the `fab test` exit line "fab: exit=N LOG: NODE:fabd/JOB id=JOB", or ""
+// when the job names no command exit. It is the old runner's last stdout line, and the old release's readers bind
+// a command's own exit to it alone, never to the client's exit code, which also carries the client's refusals: its
+// landfast reads `^fab: exit=(-?\d+)\s+LOG: ` and calls a run with no such line UNKNOWN. Printed only when the
+// record's exit_code is the exit this client returns, so a job lost without one stays UNKNOWN.
 func ExitFooter(job map[string]any) string {
 	code, ok := NumIntOK(job["exit_code"])
 	if !ok || int64(ExitFor(job)) != code {

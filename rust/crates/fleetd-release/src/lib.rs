@@ -198,6 +198,11 @@ pub struct ReleaseSettings {
     pub export_pieces: export_pieces::ExportPiecesSettings,
     #[serde(default)]
     pub lag: releaselag::LagSettings,
+    /// How the export follow starts a release's HARM-1 run and asks whether it still runs
+    /// (export::follow::Harm1Launch::systemd, set by the release timer's own process); None starts none, so a pass served
+    /// anywhere else only says the run is owed.
+    #[serde(skip)]
+    pub harm1_launch: Option<export::follow::Harm1Launch>,
 }
 
 impl ReleaseSettings {
@@ -225,6 +230,7 @@ impl Default for ReleaseSettings {
             canary: canary::CanarySettings::default(),
             export_pieces: export_pieces::ExportPiecesSettings::default(),
             lag: releaselag::LagSettings::default(),
+            harm1_launch: None,
         }
     }
 }

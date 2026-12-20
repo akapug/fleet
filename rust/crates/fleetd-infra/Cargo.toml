@@ -15,7 +15,8 @@ test-support = []
 [dependencies]
 blake3 = { version = "=1.8.5", default-features = false, features = ["pure"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "fast"] }
-serde = { version = "1", features = ["derive"] }
+# rc: unified here once for every crate (fleetd-tasks serializes Arc/Rc); prevents serde hash splits on `-p` builds.
+serde = { version = "1", features = ["derive", "rc"] }
 # float_roundtrip: an exact float parse, so a record read and rewritten keeps every float it does not own to the bit
 # (measured on duty 8's custody book: 2,543 of 20,000 wall-clock ends drifted one read and write without it; tooth
 # fleetd-tasks tests/custody.rs a_wall_clock_end_reads_back_to_the_bit). Here once: features unify for every crate.
@@ -31,3 +32,7 @@ toml = "=0.8.23"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
+
+[dev-dependencies]
+# Self dev-dep keeps fleetd-infra's test-build feature set unified with `--workspace` for warm-slot reuse.
+fleetd-infra = { path = ".", features = ["test-support"] }

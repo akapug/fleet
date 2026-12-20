@@ -177,9 +177,24 @@ pub struct Actuator {
     read: Option<Read>,
     effect: Option<Effect>,
     record: Option<Record>,
+    /// The seat paths the front knows, so a stored holder name is read as the seat it is now ([`Self::same_seat`]).
+    domain: Option<crate::custodyserve::Domain>,
 }
 
 impl Actuator {
+    /// Whether a stored holder name and a seat name are one seat today (`SeatsDuty::same_seat`): a renamed holder still
+    /// matches its rows. An unreadable chat setting or record is the string comparison.
+    fn same_seat(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        let domain = self.domain.clone().or_else(|| {
+            let st = Settings::load(&self.root).ok()?;
+            Some(crate::custodyserve::Domain { state_root: self.root.clone(), chat_dir: self.root.join(&st.chat_dir) })
+        });
+        domain.is_some_and(|d| d.seats(&self.root).same_seat(a, b))
+    }
+
     pub fn open(root: &Path, settings: &Settings) -> Actuator {
         Actuator {
             root: root.to_path_buf(),
@@ -187,7 +202,14 @@ impl Actuator {
             read: None,
             effect: None,
             record: None,
+            domain: None,
         }
+    }
+
+    /// Bind the seat domain: where the seat records, roster and rest state live.
+    pub fn with_domain(mut self, domain: crate::custodyserve::Domain) -> Actuator {
+        self.domain = Some(domain);
+        self
     }
 
     pub fn reading(
@@ -349,12 +371,23 @@ impl Actuator {
     }
 
     fn refresh_with(&self, doc: &mut Value, raw: &Value) -> Result<Value, Refused> {
+        let protected = crate::custody::protected_row_ids(doc);
         let mut seat_revs = Map::new();
         for (kind, key, stamp) in [("row", "rows", "id"), ("seat", "seats", "name")] {
             for (ident, body) in raw[key].as_object().into_iter().flatten() {
                 let Some(body) = body.as_object() else {
                     return Err(refused(UNKNOWN, format!("malformed {kind}")));
                 };
+                if kind == "row"
+                    && !protected.contains(ident.as_str())
+                    && crate::custody::is_finished_row_body(body)
+                {
+                    if nested_obj_mut(doc, "bodies", "row")?.remove(ident).is_some() {
+                        let rev = noun_rev_opt(doc, "row", ident).map_or(1, |r| r + 1);
+                        nested_obj_mut(doc, "nouns", "row")?.insert(ident.to_owned(), Value::from(rev));
+                    }
+                    continue;
+                }
                 let mut folded = body.clone();
                 folded.insert(stamp.to_owned(), Value::String(ident.clone()));
                 if kind == "seat" {
@@ -366,6 +399,7 @@ impl Actuator {
                 }
             }
         }
+        crate::custody::prune_finished_bodies(doc);
         let snap = self.snapshot_of(doc, raw)?;
         self.publish_status(doc, raw, &snap, &seat_revs)?;
         Ok(snap)
@@ -855,7 +889,7 @@ impl Actuator {
                     let resting = ["parked", "walled", "resting", "desired_down"].iter().any(|k| truthy(&owner[k]));
                     if !resting {
                         let running = owner["running_rows"].as_array().is_some_and(|r| r.iter().any(|x| x.as_str() == Some(row_id)));
-                        let claimed = row["owner"].as_str() == Some(seat) || running || truthy(&row["first_commit"]);
+                        let claimed = row["owner"].as_str().is_some_and(|holder| self.same_seat(holder, seat)) || running || truthy(&row["first_commit"]);
                         if pending.is_some() && !claimed && now - pending.as_ref().and_then(|r| r["at"].as_f64()).unwrap_or(now) >= g {
                             reason = Some("lease_window_expired");
                         }
@@ -2113,10 +2147,27 @@ fn row_ready(row: &Value, seat: &str, moving: bool) -> Result<(), Refused> {
 }
 
 pub fn row_reason(row: &Value, seat: &str) -> Result<Option<(String, bool)>, &'static str> {
+    if let Some(hold) = row_hold(row, Some(seat))? {
+        return Ok(Some(hold));
+    }
+    let owner = py_str(&row["owner"]);
+    if !owner.eq_ignore_ascii_case(seat) {
+        return Ok(Some((format!("owned by {}", if owner.is_empty() { "nobody" } else { owner.as_str() }), false)));
+    }
+    Ok(None)
+}
+
+/// The lead checks work before proposing an owner. No claim (even the current holder's)
+/// can be reused, and an unread blocker is not evidence of readiness.
+pub fn clear_for_offer(row: &Value) -> bool {
+    matches!(row_hold(row, None), Ok(None))
+}
+
+fn row_hold(row: &Value, seat: Option<&str>) -> Result<Option<(String, bool)>, &'static str> {
     let refs: Vec<&str> = row["refs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     for &r in &refs {
         if let Some(holder) = r.strip_prefix("claimed:") {
-            if !holder.eq_ignore_ascii_case(seat) {
+            if !seat.is_some_and(|name| holder.eq_ignore_ascii_case(name)) {
                 return Ok(Some((format!("leased to {holder}"), false)));
             }
         }
@@ -2136,10 +2187,6 @@ pub fn row_reason(row: &Value, seat: &str) -> Result<Option<(String, bool)>, &'s
     }
     if let Some((why, unknown)) = row_block(row).map_err(|()| "row ownership or blocker schema unread")? {
         return Ok(Some((format!("blocked ({why})"), unknown)));
-    }
-    let owner = py_str(&row["owner"]);
-    if !owner.eq_ignore_ascii_case(seat) {
-        return Ok(Some((format!("owned by {}", if owner.is_empty() { "nobody" } else { owner.as_str() }), false)));
     }
     Ok(None)
 }

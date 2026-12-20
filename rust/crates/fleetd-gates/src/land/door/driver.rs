@@ -9,8 +9,9 @@ use std::fmt;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 
 const SELECTION_ENV: [&str; 8] = [
     "GIT_DIR",
@@ -58,6 +59,8 @@ pub enum PublishResult {
     },
     DescendantMismatch,
     TreeMismatch,
+    /// The destination ref could not be read after the push.
+    Unconfirmed { accepted: bool, reason: String },
     Error(String),
 }
 
@@ -78,6 +81,8 @@ pub enum DoorPublishResult {
     },
     DescendantMismatch,
     TreeMismatch,
+    /// As PublishResult::Unconfirmed, for a push through the door.
+    Unconfirmed { accepted: bool, reason: String },
     Error(String),
 }
 
@@ -168,17 +173,21 @@ fn valid_target_ref(target_ref: &str) -> bool {
         .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
 }
 
-fn git_cmd(repo: &Path, args: &[&str]) -> Command {
+fn git_with_inherited_config(repo: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(fleetd_infra::child::QUIET_GIT)
         .arg("-C")
         .arg(repo)
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
+        .args(args);
     for name in SELECTION_ENV {
         cmd.env_remove(name);
     }
+    cmd
+}
+
+fn git_cmd(repo: &Path, args: &[&str]) -> Command {
+    let mut cmd = git_with_inherited_config(repo, args);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
     cmd
 }
 
@@ -186,6 +195,9 @@ struct GitOut {
     code: i32,
     stdout: Vec<u8>,
     stderr: String,
+    /// The call missed its deadline and was killed: a push that timed out may
+    /// still have been accepted, so its nonzero exit is never a plain failure.
+    timed_out: bool,
 }
 
 struct ChildGuard(Option<std::process::Child>);
@@ -275,6 +287,7 @@ fn run_git(repo: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Git
         code: output.status.code().unwrap_or(-1),
         stdout: output.stdout,
         stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        timed_out: false,
     })
 }
 
@@ -438,11 +451,11 @@ pub fn compute_selection_digest(
     selection_paths: &[&str],
     toolchain_paths: &[&str],
     gate_env_digest: &str,
-    prior_commit_pin: &str,
+    manifest_commit_pin: &str,
 ) -> Result<String, String> {
-    if !is_sha1_40(prior_commit_pin) {
+    if !is_sha1_40(manifest_commit_pin) {
         return Err(format!(
-            "prior_commit_pin must be a 40-char lowercase hex SHA-1, got {prior_commit_pin:?}"
+            "manifest_commit_pin must be a 40-char lowercase hex SHA-1, got {manifest_commit_pin:?}"
         ));
     }
     if !is_git_oid(tree_oid) {
@@ -455,7 +468,7 @@ pub fn compute_selection_digest(
 
     let mut payload = Vec::with_capacity(512);
     push_len_prefixed(&mut payload, DIGEST_DOMAIN);
-    push_len_prefixed(&mut payload, prior_commit_pin);
+    push_len_prefixed(&mut payload, manifest_commit_pin);
     push_len_prefixed(&mut payload, gate_env_digest);
     push_entries(&mut payload, "selection", &selection);
     push_entries(&mut payload, "toolchain", &toolchain);
@@ -613,32 +626,51 @@ fn is_https_remote(dest_repo: &Path) -> bool {
         .is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))
 }
 
+fn git_timeout(key: &str, max: u64, default: u64) -> Duration {
+    let s = std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| (1..=max).contains(&v))
+        .unwrap_or(default);
+    Duration::from_secs(s)
+}
+
+fn remote_git_timeout() -> Duration {
+    git_timeout("LAND_DOOR_GIT_S", 3600, 120)
+}
+
+// One budget per canonical observation, including any fetch for ancestry.
+fn readback_timeout() -> Duration {
+    git_timeout("LAND_PUSH_READBACK_S", 60, 10)
+}
+
 fn run_git_remote(
     repo: &Path,
     dest_repo: &Path,
     args: &[&str],
+    timeout: Duration,
 ) -> Result<GitOut, String> {
-    if !is_https_remote(dest_repo) {
-        return run_git(repo, args, None);
-    }
-    let mut cmd = Command::new("git");
-    cmd.args(fleetd_infra::child::QUIET_GIT)
-        .arg("-C")
-        .arg(repo)
-        .args(args);
-    for name in SELECTION_ENV {
-        cmd.env_remove(name);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = cmd
-        .output()
+    // Only HTTP(S) inherits the credential helper. Bound other transports too.
+    let mut cmd = if is_https_remote(dest_repo) {
+        git_with_inherited_config(repo, args)
+    } else {
+        git_cmd(repo, args)
+    };
+    let bounded = fleetd_infra::child::bounded(&mut cmd, None, timeout)
         .map_err(|e| format!("failed to run git {:?}: {e}", args))?;
+    if bounded.status.is_none() {
+        return Ok(GitOut {
+            code: -1,
+            stdout: bounded.out,
+            stderr: format!("timed out after {}s", timeout.as_secs()),
+            timed_out: true,
+        });
+    }
     Ok(GitOut {
-        code: output.status.code().unwrap_or(-1),
-        stdout: output.stdout,
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        code: bounded.status.and_then(|s| s.code()).unwrap_or(-1),
+        stdout: bounded.out,
+        stderr: String::from_utf8_lossy(&bounded.err).trim().to_owned(),
+        timed_out: false,
     })
 }
 
@@ -678,7 +710,12 @@ fn valid_remote_dest(p: &Path) -> Result<&str, String> {
     Ok(s)
 }
 
-fn read_ref_oid(dest_repo: &Path, work_repo: &Path, target_ref: &str) -> Result<String, String> {
+fn read_ref_oid(
+    dest_repo: &Path,
+    work_repo: &Path,
+    target_ref: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     if is_local_git_repo(dest_repo) {
         return rev_parse_verify(dest_repo, &format!("{target_ref}^{{commit}}"));
     }
@@ -687,6 +724,7 @@ fn read_ref_oid(dest_repo: &Path, work_repo: &Path, target_ref: &str) -> Result<
         work_repo,
         dest_repo,
         &["ls-remote", "--refs", "--end-of-options", dest_str, target_ref],
+        timeout,
     )?;
     if out.code != 0 {
         return Err(format!("git ls-remote failed: {}", out.stderr));
@@ -768,6 +806,73 @@ pub fn kick_release_follow_via(systemctl: &str) -> Result<(), String> {
             answer.err_text().trim()
         ))
     }
+}
+
+/// Parameters for persisting a v1 NOTARY receipt after a green trunk publish.
+#[derive(Clone, Debug)]
+pub struct LandReceipt<'a> {
+    pub base: &'a str,
+    pub head: &'a str,
+    pub expected_tree: Option<&'a str>,
+    pub trunk_ref: &'a str,
+    pub destination: &'a str,
+    pub entry: &'a str,
+    pub policy: &'a str,
+    pub verdict: &'a str,
+    pub modules: Vec<String>,
+    pub ran: Vec<String>,
+    pub at: f64,
+}
+
+/// Write a v1 NOTARY receipt (`<git-common-dir>/fleet-push-verdicts/<head>.json`) for a published
+/// trunk commit using the shared `pushtests::retry::keep_verdict` path (`<fab_home>/_global/push-verdict.key`).
+/// Resolves `base^{tree}` and `head^{tree}` directly from `work_repo` and fails closed if `expected_tree`
+/// disagrees with `head^{tree}`.
+pub fn write_land_receipt(
+    work_repo: &Path,
+    fleet_home: &Path,
+    fab_home: &Path,
+    receipt: &LandReceipt<'_>,
+) -> Result<std::path::PathBuf, String> {
+    if !is_git_oid(receipt.base) {
+        return Err(format!("invalid base OID: {:?}", receipt.base));
+    }
+    if !is_git_oid(receipt.head) {
+        return Err(format!("invalid head OID: {:?}", receipt.head));
+    }
+    if !valid_target_ref(receipt.trunk_ref) {
+        return Err(format!("invalid trunk_ref: {:?}", receipt.trunk_ref));
+    }
+    if !receipt.at.is_finite() {
+        return Err("receipt timestamp must be finite".to_owned());
+    }
+    let base_tree = rev_parse_verify(work_repo, &format!("{}^{{tree}}", receipt.base))?;
+    let head_tree = rev_parse_verify(work_repo, &format!("{}^{{tree}}", receipt.head))?;
+    if let Some(expected) = receipt.expected_tree {
+        if expected != head_tree {
+            return Err(format!(
+                "head {} tree is {head_tree}, expected {expected}",
+                receipt.head
+            ));
+        }
+    }
+    let stored = super::super::pushtests::retry::StoredVerdict {
+        base: receipt.base.to_owned(),
+        head: receipt.head.to_owned(),
+        base_tree,
+        tree: head_tree,
+        verdict: receipt.verdict.to_owned(),
+        reds: Vec::new(),
+        moved: false,
+        at: receipt.at,
+        modules: receipt.modules.clone(),
+        ran: receipt.ran.clone(),
+        destination: receipt.destination.to_owned(),
+        trunk_ref: receipt.trunk_ref.to_owned(),
+        entry: receipt.entry.to_owned(),
+        policy: receipt.policy.to_owned(),
+    };
+    super::super::pushtests::retry::keep_verdict(work_repo, fleet_home, fab_home, &stored)
 }
 
 /// Publish `composed_commit` onto `target_ref` using strict fast-forward expected-old CAS.
@@ -884,7 +989,7 @@ fn publish_fast_forward_cas_inner<F: FnOnce()>(
         Err(e) => return PublishResult::Error(e),
     }
 
-    let observed_base = match read_ref_oid(dest_repo, work_repo, target_ref) {
+    let observed_base = match read_ref_oid(dest_repo, work_repo, target_ref, remote_git_timeout()) {
         Ok(oid) => oid,
         Err(e) => return PublishResult::Error(e),
     };
@@ -912,7 +1017,7 @@ fn publish_fast_forward_cas_inner<F: FnOnce()>(
             Err(e) => return PublishResult::Error(e),
         };
         if upd.code != 0 {
-            if let Ok(live) = read_ref_oid(dest_repo, work_repo, target_ref) {
+            if let Ok(live) = read_ref_oid(dest_repo, work_repo, target_ref, readback_timeout()) {
                 if live != expected_base {
                     return PublishResult::CasMoved {
                         expected_base: expected_base.to_owned(),
@@ -932,35 +1037,84 @@ fn publish_fast_forward_cas_inner<F: FnOnce()>(
             work_repo,
             dest_repo,
             &["push", "-q", "--end-of-options", dest_str, &refspec],
+            remote_git_timeout(),
         ) {
             Ok(out) => out,
             Err(e) => return PublishResult::Error(e),
         };
         if pushed.code != 0 {
-            if let Ok(live) = read_ref_oid(dest_repo, work_repo, target_ref) {
-                if live != expected_base {
+            match read_ref_oid(dest_repo, work_repo, target_ref, readback_timeout()) {
+                // The push reported failure but the ref already holds the tip: it landed.
+                Ok(live) if live == composed_commit => {
+                    return PublishResult::Published {
+                        commit: composed_commit.to_owned(),
+                        tree: expected_tree.to_owned(),
+                        base: expected_base.to_owned(),
+                    };
+                }
+                Ok(live) if live != expected_base => {
                     return PublishResult::CasMoved {
                         expected_base: expected_base.to_owned(),
                         observed_base: live,
                     };
                 }
+                // A killed push may still have been accepted: when the ref cannot
+                // be re-read the outcome is unconfirmed, never a false "unchanged".
+                Err(e) if pushed.timed_out => {
+                    return PublishResult::Unconfirmed {
+                        accepted: false,
+                        reason: format!(
+                            "git push timed out ({}); the ref could not be re-read: {e}",
+                            pushed.stderr
+                        ),
+                    };
+                }
+                _ => {
+                    return PublishResult::Error(format!("git push failed: {}", pushed.stderr));
+                }
             }
-            return PublishResult::Error(format!("git push failed: {}", pushed.stderr));
         }
     }
 
-    match read_ref_oid(dest_repo, work_repo, target_ref) {
-        Ok(live) if live == composed_commit => PublishResult::Published {
+    match verify_accepted(dest_repo, work_repo, target_ref, expected_base, composed_commit) {
+        Ok(None) => PublishResult::Published {
             commit: composed_commit.to_owned(),
             tree: expected_tree.to_owned(),
             base: expected_base.to_owned(),
         },
-        Ok(live) => PublishResult::Error(format!(
+        Ok(Some(live)) => PublishResult::Error(format!(
             "post-publish ref verification mismatch for {target_ref}: observed {live}, expected {composed_commit}"
         )),
-        Err(e) => PublishResult::Error(format!(
-            "post-publish ref verification read failed for {target_ref}: {e}"
-        )),
+        Err(e) => PublishResult::Unconfirmed {
+            accepted: true,
+            reason: format!("post-publish ref verification read failed for {target_ref}: {e}"),
+        },
+    }
+}
+
+/// Return a proven mismatch, or None for a verified publication. An advanced
+/// remote ref needs ancestry proof: leave that fetch to the caller's reconcile.
+fn verify_accepted(
+    dest: &Path,
+    work: &Path,
+    target: &str,
+    base: &str,
+    commit: &str,
+) -> Result<Option<String>, String> {
+    if is_local_git_repo(dest) {
+        return match reconcile_post_crash(dest, target, base, commit)? {
+            ReconcileOutcome::AlreadyPublished { .. } => Ok(None),
+            ReconcileOutcome::Moved { live_oid } => Ok(Some(live_oid)),
+            ReconcileOutcome::PendingSafeToRetry => Ok(Some(base.to_owned())),
+        };
+    }
+    let live = read_ref_oid(dest, work, target, readback_timeout())?;
+    if live == commit {
+        Ok(None)
+    } else if live == base {
+        Ok(Some(live))
+    } else {
+        Err(format!("ancestry of {live} not yet verified"))
     }
 }
 
@@ -1015,7 +1169,7 @@ pub fn publish_via_door_url(
         Err(e) => return DoorPublishResult::Error(e),
     }
 
-    let observed_base = match read_ref_oid(dest_repo, work_repo, target_ref) {
+    let observed_base = match read_ref_oid(dest_repo, work_repo, target_ref, remote_git_timeout()) {
         Ok(oid) => oid,
         Err(e) => return DoorPublishResult::Error(e),
     };
@@ -1031,44 +1185,56 @@ pub fn publish_via_door_url(
         work_repo,
         door_url,
         &["push", "-q", "--end-of-options", door_str, &refspec],
+        remote_git_timeout(),
     ) {
         Ok(out) => out,
         Err(e) => return DoorPublishResult::Error(e),
     };
     if pushed.code != 0 {
-        if let Ok(live) = read_ref_oid(dest_repo, work_repo, target_ref) {
-            if live != expected_base {
+        match read_ref_oid(dest_repo, work_repo, target_ref, readback_timeout()) {
+            // The push reported failure but the canonical ref already holds the
+            // tip: it landed.
+            Ok(live) if live == composed_commit => {
+                return DoorPublishResult::Published {
+                    commit: composed_commit.to_owned(),
+                    tree: expected_tree.to_owned(),
+                    base: expected_base.to_owned(),
+                };
+            }
+            Ok(live) if live != expected_base => {
                 return DoorPublishResult::CasMoved {
                     expected_base: expected_base.to_owned(),
                     observed_base: live,
                 };
             }
-        }
-        return DoorPublishResult::Error(format!("git push via door failed: {}", pushed.stderr));
-    }
-
-    if door_url != dest_repo {
-        let live = match read_ref_oid(dest_repo, work_repo, target_ref) {
-            Ok(oid) => oid,
-            Err(e) => return DoorPublishResult::Error(e),
-        };
-        if live != composed_commit {
-            let is_anc = if is_local_git_repo(dest_repo) {
-                run_git(
-                    dest_repo,
-                    &["merge-base", "--is-ancestor", composed_commit, &live],
-                    None,
-                )
-                .map(|o| o.code == 0)
-                .unwrap_or(false)
-            } else {
-                false
-            };
-            if !is_anc {
-                return DoorPublishResult::DoorMismatch {
-                    observed_base: live,
+            // A killed push may still have been accepted: when the ref cannot
+            // be re-read the outcome is unconfirmed, never a false "unchanged".
+            Err(e) if pushed.timed_out => {
+                return DoorPublishResult::Unconfirmed {
+                    accepted: false,
+                    reason: format!(
+                        "git push via door timed out ({}); the ref could not be re-read: {e}",
+                        pushed.stderr
+                    ),
                 };
             }
+            _ => {
+                return DoorPublishResult::Error(format!(
+                    "git push via door failed: {}",
+                    pushed.stderr
+                ));
+            }
+        }
+    }
+
+    match verify_accepted(dest_repo, work_repo, target_ref, expected_base, composed_commit) {
+        Ok(None) => {}
+        Ok(Some(observed_base)) => return DoorPublishResult::DoorMismatch { observed_base },
+        Err(e) => {
+            return DoorPublishResult::Unconfirmed {
+                accepted: true,
+                reason: format!("post-publish ref verification read failed for {target_ref}: {e}"),
+            };
         }
     }
 
@@ -1196,7 +1362,7 @@ pub fn reconcile_post_crash(
 }
 
 /// Reconcile an in-flight publish intent against either a local bare repo or a remote URL
-/// (using `work_repo` for `ls-remote` / ancestry inspection when `dest_repo` is not local).
+/// (using `work_repo` for a single fetch and ancestry inspection for nonlocal destinations).
 /// An error leaves the intent pending; no outcome has been proved.
 pub fn reconcile_post_crash_with_work(
     dest_repo: &Path,
@@ -1231,25 +1397,41 @@ pub fn reconcile_post_crash_with_work(
     if !valid_target_ref(target_ref) {
         return Err(format!("invalid target_ref: {target_ref:?}").into());
     }
-    let live_oid = read_ref_oid(dest_repo, work, target_ref)?;
+    // A second ls-remote may hang just like the first. Fetch the ref and its
+    // history together. Never read shared FETCH_HEAD: another fetch in this
+    // checkout could substitute an unrelated commit between fetch and proof.
+    let dest_str = valid_remote_dest(dest_repo)?;
+    let nonce = random_bytes::<16>().map_err(|e| format!("cannot name reconcile ref: {e}"))?;
+    let probe = format!("refs/land-reconcile/{}", hex_encode(&nonce));
+    let refspec = format!("{target_ref}:{probe}");
+    let fetch = run_git_remote(
+        work,
+        dest_repo,
+        &[
+            "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+            "--end-of-options", dest_str, &refspec,
+        ],
+        readback_timeout(),
+    )
+    .map_err(|_| "git fetch did not complete".to_owned())?;
+    // Clean up even when fetch timed out after writing the ref or verification failed.
+    let observed = if fetch.code == 0 {
+        rev_parse_verify(work, &format!("{probe}^{{commit}}"))
+    } else {
+        Err(format!("git fetch exited {}; publish intent still pending", fetch.code))
+    };
+    let cleanup = run_git(work, &["update-ref", "-d", &probe], None)?;
+    let live_oid = observed?;
+    if cleanup.code != 0 {
+        return Err(format!("could not remove temporary reconcile ref {probe}").into());
+    }
     if live_oid == intent_composed_commit {
         return Ok(ReconcileOutcome::AlreadyPublished { live_oid });
     }
     if live_oid == intent_expected_base {
         return Ok(ReconcileOutcome::PendingSafeToRetry);
     }
-    let dest_str = valid_remote_dest(dest_repo)?;
-    let fetch = run_git_remote(
-        work,
-        dest_repo,
-        &["fetch", "-q", "--end-of-options", dest_str, target_ref],
-    );
-    // Only a successful fetch can support a negative, and only if the probe starts non-shallow.
-    let non_shallow_before_probe = if matches!(&fetch, Ok(out) if out.code == 0) {
-        require_non_shallow_history(work)
-    } else {
-        Ok(()) // The classifier never accepts a negative after a failed fetch.
-    };
+    let non_shallow_before_probe = require_non_shallow_history(work);
     let ancestry = run_git(
         work,
         &[
@@ -1260,7 +1442,7 @@ pub fn reconcile_post_crash_with_work(
         ],
         None,
     );
-    classify_remote_ancestry(live_oid, fetch, ancestry, |oid| {
+    classify_remote_ancestry(live_oid, Ok(fetch), ancestry, |oid| {
         non_shallow_before_probe?;
         require_readable_live_history(work, oid)
     })
@@ -1327,6 +1509,7 @@ mod tests {
             code,
             stdout: Vec::new(),
             stderr: stderr.to_owned(),
+            timed_out: false,
         })
     }
 
@@ -1453,10 +1636,24 @@ mod tests {
         };
         git_ok(&scratch.0, &["init", "-q", "-b", "main", "origin"]);
         let base = commit(&origin, "base");
-        let live_oid = commit(&origin, "live");
+        let composed = commit(&origin, "composed");
         git_ok(&scratch.0, &["clone", "-q", &url, "full"]);
+        let live_oid = commit(&origin, "live");
         git_ok(&scratch.0, &["clone", "-q", "--depth=1", &url, "shallow"]);
         let unpublished = commit(&full, "unpublished in full");
+        // Canonical advanced before recovery; publication is still proven by
+        // the fetched history, never by the checkout's divergent HEAD.
+        assert!(verify_accepted(Path::new(&url), &full, main, &base, &composed).is_err());
+        assert_eq!(
+            reconcile_post_crash_with_work(Path::new(&url), Some(&full), main, &base, &composed)
+                .unwrap(),
+            ReconcileOutcome::AlreadyPublished {
+                live_oid: live_oid.clone()
+            }
+        );
+        let refs = run_git(&full, &["for-each-ref", "refs/land-reconcile/"], None).unwrap();
+        assert_eq!(refs.code, 0);
+        assert!(refs.stdout.is_empty());
         let shallow_unpublished = commit(&shallow, "unpublished in shallow");
 
         assert!(require_readable_live_history(&origin, &unpublished)

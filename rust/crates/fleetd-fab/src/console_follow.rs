@@ -210,13 +210,13 @@ pub enum JournalConfirm {
     Corrupt(String),
 }
 
-fn current_selected_release(estate: &Path) -> Option<(PathBuf, String)> {
+fn follower_selected_release(estate: &Path) -> Option<(PathBuf, String)> {
     let estate_canon = fs::canonicalize(estate).ok()?;
-    let runtime_root = estate_canon.join("runtime");
-    let current_releases = fs::canonicalize(estate.join("runtime").join("releases"))
+    let follower_root = estate_canon.join("runtime");
+    let follower_releases = fs::canonicalize(estate.join("runtime").join("releases"))
         .ok()
-        .filter(|p| p.is_dir() && p.parent() == Some(runtime_root.as_path()))?;
-    let prior_releases = fs::canonicalize(estate.join("releases"))
+        .filter(|p| p.is_dir() && p.parent() == Some(follower_root.as_path()))?;
+    let legacy_releases = fs::canonicalize(estate.join("releases"))
         .ok()
         .filter(|p| p.is_dir() && p.parent() == Some(estate_canon.as_path()));
     for name in ["front", "current", "runtime/live"] {
@@ -224,19 +224,19 @@ fn current_selected_release(estate: &Path) -> Option<(PathBuf, String)> {
         if !resolved.is_dir() {
             continue;
         }
-        if resolved.parent() == Some(current_releases.as_path()) {
+        if resolved.parent() == Some(follower_releases.as_path()) {
             if let Some(sha) = resolved.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
-                return Some((runtime_root, sha.to_string()));
+                return Some((follower_root, sha.to_string()));
             }
         }
-        if prior_releases.as_deref() == resolved.parent() {
+        if legacy_releases.as_deref() == resolved.parent() {
             return None;
         }
     }
     None
 }
 
-fn parse_current_ts_value(v: &Value) -> RestartTs {
+fn parse_follower_ts_value(v: &Value) -> RestartTs {
     match v {
         Value::Null => RestartTs::Absent,
         Value::Number(n) => match n.as_f64().filter(|t| t.is_finite() && *t >= 0.0) {
@@ -252,18 +252,18 @@ fn parse_current_ts_value(v: &Value) -> RestartTs {
     }
 }
 
-fn parse_current_flip_ts(state: &Map<String, Value>) -> RestartTs {
+fn parse_follower_flip_ts(state: &Map<String, Value>) -> RestartTs {
     match state.get("last_flip_at") {
-        Some(v) if !v.is_null() => parse_current_ts_value(v),
+        Some(v) if !v.is_null() => parse_follower_ts_value(v),
         _ => match state.get("watch").and_then(Value::as_object).and_then(|w| w.get("armed_at")) {
-            Some(v) => parse_current_ts_value(v),
+            Some(v) => parse_follower_ts_value(v),
             None => RestartTs::Absent,
         },
     }
 }
 
-fn confirmed_current(runtime_root: &Path, live_sha: &str) -> JournalConfirm {
-    let activation_path = runtime_root.join("follow-activation.json");
+fn confirmed_follower(follower_root: &Path, live_sha: &str) -> JournalConfirm {
+    let activation_path = follower_root.join("follow-activation.json");
     match read_regular(&activation_path) {
         Ok(bytes) => {
             let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
@@ -278,7 +278,7 @@ fn confirmed_current(runtime_root: &Path, live_sha: &str) -> JournalConfirm {
             return JournalConfirm::Corrupt(format!("unreadable runtime/follow-activation.json: {e}"));
         }
     }
-    let state_path = runtime_root.join("follow-state.json");
+    let state_path = follower_root.join("follow-state.json");
     let bytes = match read_regular(&state_path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return JournalConfirm::None,
@@ -324,12 +324,12 @@ fn confirmed_current(runtime_root: &Path, live_sha: &str) -> JournalConfirm {
     let Some(commit) = commit else {
         return JournalConfirm::None;
     };
-    JournalConfirm::Row { commit: Some(commit), ts: parse_current_flip_ts(&state) }
+    JournalConfirm::Row { commit: Some(commit), ts: parse_follower_flip_ts(&state) }
 }
 
 pub fn confirmed_journal(estate: &Path) -> JournalConfirm {
-    if let Some((runtime_root, live_sha)) = current_selected_release(estate) {
-        return confirmed_current(&runtime_root, &live_sha);
+    if let Some((follower_root, live_sha)) = follower_selected_release(estate) {
+        return confirmed_follower(&follower_root, &live_sha);
     }
     let path = estate.join("journal.jsonl");
     let bytes = match read_regular(&path) {
@@ -653,7 +653,7 @@ fn due_inner(
     };
     let (done, ts) = match confirmed_journal(estate) {
         JournalConfirm::Corrupt(why) => {
-            let source = if why.contains("runtime/") {
+            let source = if why.contains("follow-activation.json") || why.contains("follow-state.json") {
                 "release deploy state"
             } else {
                 "the door's journal.jsonl"

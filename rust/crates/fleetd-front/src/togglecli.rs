@@ -139,7 +139,7 @@ pub fn seat_toggle(global: &Path, caps: Option<&BTreeSet<String>>, who: &str, ar
         }
     }
     if words.len() > 2 { return usage("name one switch and on|off"); }
-    let product = Product::fleet(global, None, Catalog::shipped_fleet());
+    let product = Product::fleet(global, None, Catalog::shipped_fleet_arc());
     let name = words.first().map(String::as_str);
     let action = words.get(1).map(String::as_str).unwrap_or("inspect");
     serve(&product, caps, who, name, action, because.as_deref())

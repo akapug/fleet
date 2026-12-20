@@ -472,6 +472,8 @@ pub struct RemoteAnswer {
     pub compute_usage: Option<Value>,
     /// `browsers <engine>-<build>...` or `browsers -` (`[]`): Playwright browser builds in `node.browsers_dir`; `None` unread.
     pub browsers: Option<Vec<String>>,
+    /// `power_ac 1|0|-`: on mains power (or no battery), on battery, unread (crate::light_node::POWER_AC_KEY).
+    pub power_ac: Option<bool>,
 }
 
 pub fn compute_usage(lines: &[&str]) -> Option<Value> {
@@ -518,11 +520,15 @@ fn io_counter(word: &str) -> Option<u64> {
     word.parse().ok()
 }
 
+fn valid_counter_boot(boot: &str) -> bool {
+    !boot.is_empty() && boot != "-" && !boot.contains(char::is_whitespace)
+}
+
 // Both rates must be differenced against the same Linux major:minor, boot and node clock, not hub time.
 fn io_stamp(device: &str, boot: &str, ms: &str) -> Option<(String, String, u64)> {
     let (major, minor) = device.split_once(':')?;
     if !(1..4096).contains(&io_counter(major)?) || io_counter(minor)? >= 1 << 20
-        || boot.is_empty() || boot == "-" || boot.contains(char::is_whitespace) { return None; }
+        || !valid_counter_boot(boot) { return None; }
     Some((device.to_owned(), boot.to_owned(), io_counter(ms)?))
 }
 
@@ -657,6 +663,7 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 io_pressure_full_pct, memory_pressure_full_pct, stall_source,
                 compute_usage: compute_usage(&tags),
                 browsers: parse_browsers(&tags),
+                power_ac: match tagged(&tags, "power_ac").as_deref() { Some(["1"]) => Some(true), Some(["0"]) => Some(false), _ => None },
             })
         }
     }
@@ -807,16 +814,41 @@ pub(crate) fn boot_id_of(node: &NodeRecord) -> Option<String> {
     node.extra.get("boot_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-fn bind_boot(node: &mut NodeRecord, boot: &str) {
+pub(crate) fn bind_boot(node: &mut NodeRecord, boot: &str) {
     let bound = boot_id_of(node);
-    if boot.is_empty() || bound.as_deref() == Some(boot) { return; }
+    if boot.is_empty() { return; }
     let fence = node.extra.get("fence").and_then(Value::as_i64).filter(|f| *f > 0);
+    if bound.as_deref() == Some(boot) {
+        if fence.is_none() { node.extra.insert("fence".to_owned(), json!(1)); }
+        return;
+    }
     let fence = if bound.is_some() { fence.unwrap_or(1) + 1 } else { fence.unwrap_or(1) };
     node.extra.insert("boot_id".to_owned(), json!(boot));
     node.extra.insert("fence".to_owned(), json!(fence));
 }
 
+// Keep the remote answer's clock and generation beside, not inside, node.list's compute_usage.
+const COMPUTE_STAMP_KEY: &str = "compute_stamp";
+
+pub(crate) fn compute_cpu_sample(node: &NodeRecord) -> Option<Value> {
+    let stamp = node.extra.get(COMPUTE_STAMP_KEY)?;
+    let sampled_at_ms = stamp["at_ms"].as_u64().filter(|ms| *ms > 0)?;
+    let fence = stamp["fence"].as_i64().filter(|f| *f > 0)?;
+    if node.extra.get("fence")?.as_i64()? != fence || !valid_counter_boot(node.extra.get("boot_id")?.as_str()?) { return None; }
+    let cpu_usec = node.extra.get(COMPUTE_USAGE_KEY)?["total"]["cpu_usec"].as_u64()?;
+    Some(json!({"cpu_usec": cpu_usec, "sampled_at_ms": sampled_at_ms, "fence": fence}))
+}
+
 pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
+    if !matches!(outcome, ProbeOutcome::Skipped) {
+        node.extra.remove(COMPUTE_STAMP_KEY);
+        // Keep the latest observation truthful (NO_ANSWER), without treating a timeout as proof of recovery.
+        if matches!(outcome, ProbeOutcome::TimedOut { .. }) && unreachable(node) {
+            remember_unreachable(node);
+        } else {
+            node.extra.remove(PRIOR_UNREACHABLE);
+        }
+    }
     if matches!(outcome, ProbeOutcome::Answered(a) if a.hot_io_memory && a.hot_io.is_none()) {
         node.extra.insert("hot_io_memory".into(), json!(true));
     } else if !matches!(outcome, ProbeOutcome::Skipped) {
@@ -855,6 +887,16 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
             }
             if let Some(mem) = answer.mem_avail_bytes.filter(|&b| b > 0) {
                 node.memory_available_bytes = mem;
+                node.extra.insert(crate::light_node::MEMORY_READ_KEY.to_owned(), json!(answer.at_ms));
+            } else {
+                // A missing or zero sample invalidates light-node admission and recall immediately.
+                // Preserve the legacy inventory value for nodes without an interactive floor.
+                node.extra.remove(crate::light_node::MEMORY_READ_KEY);
+            }
+            // A light node's ac_only reads this answer's power, never an older one (crate::light_node).
+            match answer.power_ac {
+                Some(ac) => { node.extra.insert(crate::light_node::POWER_AC_KEY.to_owned(), json!(ac)); }
+                None => { node.extra.remove(crate::light_node::POWER_AC_KEY); }
             }
             // The hot disk as this probe measured it replaces the inventory's static disk_free_gb; an answer that read
             // none marks the figure unread, and placement refuses the node's disk rather than trust the static one.
@@ -888,7 +930,13 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
             node.memory_pressure_full_pct = answer.memory_pressure_full_pct;
             node.stall_source = answer.stall_source.clone();
             match &answer.compute_usage {
-                Some(cu) => { node.extra.insert(COMPUTE_USAGE_KEY.to_owned(), cu.clone()); }
+                Some(cu) => {
+                    node.extra.insert(COMPUTE_USAGE_KEY.to_owned(), cu.clone());
+                    if valid_counter_boot(&answer.boot_id) {
+                        let stamp = json!({"at_ms": answer.at_ms, "fence": node.extra.get("fence")});
+                        node.extra.insert(COMPUTE_STAMP_KEY.to_owned(), stamp);
+                    }
+                }
                 None => { node.extra.remove(COMPUTE_USAGE_KEY); }
             }
             match &answer.browsers {
@@ -923,11 +971,20 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
     }
 }
 
-/// The node's last probe failed outright (UNREACHABLE: ssh refused or found no route, or the probe exited nonzero). A
-/// probe that only ran out of time (NO_ANSWER) is no such evidence: a busy node or a sweep's shared deadline reads so
-/// too. A node never probed, or whose probe was skipped, says nothing.
+pub(crate) const PRIOR_UNREACHABLE: &str = "prior_unreachable";
+
+/// Carry the placement refusal without inventing a fresh probe or changing administrative status.
+pub(crate) fn remember_unreachable(node: &mut NodeRecord) {
+    node.extra.insert(PRIOR_UNREACHABLE.into(), json!(true));
+}
+
+/// Only a hard failure fences placement. Timeout, registration and restart prove neither outage nor recovery.
 pub fn unreachable(node: &NodeRecord) -> bool {
-    node.extra.get("probe_state").and_then(Value::as_str) == Some("UNREACHABLE")
+    match node.extra.get("probe_state").and_then(Value::as_str) {
+        Some("UNREACHABLE") => true,
+        Some("UP") => false,
+        _ => node.extra.get(PRIOR_UNREACHABLE).and_then(Value::as_bool) == Some(true),
+    }
 }
 
 /// A probe that did not answer leaves no stall reading: a stale calm figure would let placement refuse a stalled
@@ -1335,8 +1392,9 @@ impl NodeProbeRunner {
                 if observed_before.as_ref().is_some_and(|before| before == node) {
                     return answered.then(Instant::now);
                 }
-                let pressure_changed = observed_before.as_ref().is_some_and(|before| {
-                    before.cpu_pressure_some_pct != node.cpu_pressure_some_pct
+                let placement_changed = observed_before.as_ref().is_some_and(|before| {
+                    unreachable(before) != unreachable(node)
+                        || before.cpu_pressure_some_pct != node.cpu_pressure_some_pct
                         || before.io_pressure_full_pct != node.io_pressure_full_pct
                         || before.memory_pressure_full_pct != node.memory_pressure_full_pct
                         || before.stall_source != node.stall_source
@@ -1344,7 +1402,7 @@ impl NodeProbeRunner {
                 });
                 if guard.commit().is_ok() {
                     let published_at = answered.then(Instant::now);
-                    if local || caps_changed || pressure_changed { engine.ring_dispatch(); }
+                    if local || caps_changed || placement_changed { engine.ring_dispatch(); }
                     return published_at;
                 } else if let (Some(before), Some(node)) = (observed_before, guard.snapshot_mut().nodes.get_mut(host)) {
                     // Do not let placement use a pressure reading that was never published.
@@ -1708,7 +1766,7 @@ mod remote_probe_tests {
     }
 
     #[test]
-    fn remote_stall_psi_reads_fab_slices_first_then_node_wide_as_prior_did() {
+    fn remote_stall_psi_reads_fab_slices_first_then_node_wide() {
         let lines = |s: &'static str| s.lines().collect::<Vec<&str>>();
         let both = lines("io_psi_full_avg60 1.00\nmem_psi_full_avg60 2.00\nfab_io_psi_full_avg60 93.79 0.00\nfab_mem_psi_full_avg60 0.00 -\n");
         assert_eq!(remote_stall_psi(&both, "fab"), (Some(93.79), Some(0.0), Some("fab".to_owned())), "the highest fab slice; '-' unread");
@@ -1822,8 +1880,8 @@ mod remote_probe_tests {
         fs::write(nested.join("io.pressure"), psi("84.00", "83.79")).unwrap();
         let nested_out = run("fab-build-heavy.slice");
         let tags: Vec<&str> = nested_out.lines().skip(2).collect();
-        let prior = StallScope { scope: "fab".into(), host_io_bar: 0.0 };
-        assert_eq!(remote_stall_psi(&tags, &prior), (Some(83.79), None, Some("fab".to_owned())));
+        let bar_off = StallScope { scope: "fab".into(), host_io_bar: 0.0 };
+        assert_eq!(remote_stall_psi(&tags, &bar_off), (Some(83.79), None, Some("fab".to_owned())));
         assert_eq!(remote_stall_psi(&tags, "fab"), (Some(83.79), None, Some("fab".to_owned())), "the shipped host bar is off: the slice decides");
         let bar25 = StallScope { scope: "fab".into(), host_io_bar: 25.0 };
         assert_eq!(remote_stall_psi(&tags, &bar25), (Some(89.5), None, Some("host".to_owned())), "the host's 89.5 is past a bar of 25 and above the slice");
@@ -1910,7 +1968,7 @@ mod remote_probe_tests {
         assert_eq!(remote_stall_psi(&stalled, &bar25), (Some(27.0), Some(0.0), Some("host".to_owned())), "host 27 past a bar of 25: stalled");
         let busy = lines("io_psi_full_avg60 15.00\nmem_psi_full_avg60 0.00\nfab_io_psi_full_avg60 3.00\nfab_mem_psi_full_avg60 0.00\n");
         assert_eq!(remote_stall_psi(&busy, &bar25), (Some(3.0), Some(0.0), Some("fab".to_owned())), "host 15 under its bar: the slice's calm 3");
-        assert_eq!(remote_stall_psi(&stalled, "fab"), (Some(3.0), Some(0.0), Some("fab".to_owned())), "the shipped bar 0: off, prior's reading");
+        assert_eq!(remote_stall_psi(&stalled, "fab"), (Some(3.0), Some(0.0), Some("fab".to_owned())), "the shipped bar 0: off, slice reading");
         assert_eq!(remote_stall_psi(&busy, "node"), (Some(15.0), Some(0.0), Some("node".to_owned())), "scope node reads the host at the slice bar");
         // An attempt stalling alone is still excluded; the host bar never touches memory.
         let alone = lines("io_psi_full_avg60 0.40\nmem_psi_full_avg60 0.40\nfab_io_psi_full_avg60 0.00\nfab_mem_psi_full_avg60 38.00\nfab_att_mem_psi_full_avg60 53.00 0.00\n");
@@ -1980,6 +2038,68 @@ mod remote_probe_tests {
         assert_eq!(exclude_self_stall(Some(38.0), &[], Some(0.4)), Some(38.0), "no attempt figures: the slice stands");
         assert_eq!(exclude_self_stall(Some(0.0), &[0.0], Some(0.4)), Some(0.0));
         assert_eq!(exclude_self_stall(None, &[53.0, 0.0], Some(0.4)), None);
+    }
+
+    #[test]
+    fn compute_cpu_sample_keeps_answer_milliseconds_and_restarts_at_a_new_fence() {
+        let mut node: NodeRecord = serde_json::from_value(json!({
+            "host": "node-a", "total_cores": 32, "status": "online", "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
+        })).unwrap();
+        let parse = |boot: &str, cpu: u64, at_ms| {
+            let out = ssh_ok(&format!("{boot}\n0\ncompute user {cpu} -\ncompute docker 0 -\n"));
+            let ProbeOutcome::Answered(mut a) = remote_outcome(Some(&Ok(out)), 1, 1000, "fab") else { panic!() };
+            a.at_ms = at_ms;
+            ProbeOutcome::Answered(a)
+        };
+        apply_probe_outcome(&mut node, &parse("boot-a", 42, 1234));
+        let first = Some(json!({"cpu_usec":42, "sampled_at_ms":1234, "fence":1}));
+        assert_eq!(compute_cpu_sample(&node), first);
+        let mut node: NodeRecord = serde_json::from_value(json!(node)).unwrap();
+        apply_probe_outcome(&mut node, &ProbeOutcome::Skipped);
+        assert_eq!(compute_cpu_sample(&node), first);
+        apply_probe_outcome(&mut node, &parse("boot-b", 0, 1987));
+        assert_eq!(compute_cpu_sample(&node), Some(json!({"cpu_usec":0, "sampled_at_ms":1987, "fence":2})));
+        node.extra.insert("fence".into(), json!(3));
+        assert_eq!(compute_cpu_sample(&node), None);
+        node.extra.remove(COMPUTE_STAMP_KEY);
+        assert_eq!(compute_cpu_sample(&node), None, "legacy counter without a binding");
+    }
+
+    #[test]
+    fn compute_cpu_sample_binds_initial_fence_when_boot_id_was_registered_without_one() {
+        let mut node: NodeRecord = serde_json::from_value(json!({
+            "host": "node-a", "total_cores": 32, "status": "online", "labels": {}, "last_seen_ms": 1000,
+            "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0, "boot_id": "boot-a"
+        })).unwrap();
+        let out = ssh_ok("boot-a\n0\ncompute user 42 -\ncompute docker 8 -\n");
+        let ProbeOutcome::Answered(mut answer) = remote_outcome(Some(&Ok(out)), 1, 1000, "fab") else { panic!() };
+        answer.at_ms = 1234;
+        apply_probe_outcome(&mut node, &ProbeOutcome::Answered(answer));
+        assert_eq!(node.extra.get("fence"), Some(&json!(1)));
+        assert_eq!(compute_cpu_sample(&node), Some(json!({"cpu_usec": 50, "sampled_at_ms": 1234, "fence": 1})));
+    }
+
+    #[test]
+    fn compute_cpu_sample_rejects_missing_malformed_bootless_local_and_failed_readings() {
+        let mut node: NodeRecord = serde_json::from_value(json!({
+            "host": "node-a", "total_cores": 32, "status": "online", "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
+        })).unwrap();
+        let parse = |s| remote_outcome(Some(&Ok(ssh_ok(s))), 1, 1000, "fab");
+        let good = parse("boot-a\n0\ncompute user 11 1\ncompute docker 12 2\n");
+        let ProbeOutcome::Answered(mut bootless) = good.clone() else { panic!() };
+        bootless.boot_id.clear();
+        for outcome in [
+            parse("boot-a\n0\n"), parse("boot-a\n0\ncompute user bad 1\ncompute docker 12 2\n"),
+            ProbeOutcome::Answered(bootless), remote_outcome(None, 1000, 1000, "fab"), parse(""),
+            ProbeOutcome::Measured(serde_json::from_value(json!({
+                "host":"node-a", "measured_at_ms":9876, "cgroup_weight":CgroupWeightReading::unknown(None)
+            })).unwrap()),
+        ] {
+            apply_probe_outcome(&mut node, &good);
+            assert!(compute_cpu_sample(&node).is_some());
+            apply_probe_outcome(&mut node, &outcome);
+            assert_eq!(compute_cpu_sample(&node), None, "{outcome:?}");
+        }
     }
 
     #[test]
@@ -2201,6 +2321,34 @@ mod remote_probe_tests {
             apply_probe_outcome(&mut node, &other);
             assert!(!node.extra.contains_key("hot_io_memory"), "stale memory label after {other:?}");
         }
+    }
+
+    #[test]
+    fn power_requires_a_readable_supply_census_or_positive_mains() {
+        let root = std::env::temp_dir().join(format!("fleetd-probe-power-{}-{}", std::process::id(), now_ms()));
+        let supplies = root.join("class/power_supply");
+        let probe = || {
+            let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab.slice\n{}", crate::node_runner::PROBE_SH))
+                .env("FABD_SYS_ROOT", &root).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, "fab") else { panic!() };
+            a.power_ac
+        };
+        assert_eq!(probe(), None, "missing power class is not proof of mains");
+        fs::create_dir_all(&supplies).unwrap();
+        assert_eq!(probe(), Some(true), "readable empty class on a desktop");
+        fs::create_dir(supplies.join("BAT0")).unwrap();
+        assert_eq!(probe(), None, "unreadable battery type");
+        fs::write(supplies.join("BAT0/type"), "Battery\n").unwrap();
+        fs::create_dir(supplies.join("AC")).unwrap();
+        fs::write(supplies.join("AC/type"), "Mains\n").unwrap();
+        fs::write(supplies.join("AC/online"), "0\n").unwrap();
+        assert_eq!(probe(), Some(false));
+        fs::create_dir(supplies.join("USB")).unwrap();
+        fs::write(supplies.join("USB/type"), "USB\n").unwrap();
+        fs::write(supplies.join("USB/online"), "1\n").unwrap();
+        assert_eq!(probe(), Some(true));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// fab's jobs may use only nodes with CPUs there, so PROBE_SH run over its tree answers what those hold.

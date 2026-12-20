@@ -1,6 +1,6 @@
 
 use super::block::{self as meldblock};
-use super::{converge, meeting, standing};
+use super::{converge, coordinate, meeting, standing};
 use crate::agreement::{self, RoomRecord};
 use crate::postop::{Poster, Refused};
 use crate::render::{Line, Row};
@@ -14,11 +14,13 @@ use std::sync::OnceLock;
 type R<T> = Result<T, Refused>;
 
 mod contests;
+mod dissent;
 mod help;
 mod pack;
 mod pair;
 mod rapid;
 mod stallwake;
+pub use dissent::lines as dissent_lines;
 pub use rapid::{commit_check as rapid_commit_check, lines as rapid_melds_lines, wait as rapid_wait};
 pub use stallwake::Watch;
 /// `review(tip, peers)`: each peer's review eligibility (the seat domain's answer).
@@ -425,6 +427,7 @@ struct St {
     own_done: bool,
     own_spoke: bool,
     converge: bool,
+    coordinate: bool,
     blind: Option<i64>,
     revealed: bool,
     revealed_by: Option<String>,
@@ -452,6 +455,7 @@ impl Door<'_> {
             role: if convener.as_deref() == Some(seat) { "convener" } else { "joiner" },
             accept: convener.iter().chain(invited.iter()).filter(|s| *s != seat).cloned().collect(),
             converge: converge::is_converge(&seed),
+            coordinate: coordinate::is_coordinate(&seed),
             blind: converge::blind_window(&seed),
             convener,
             invited,
@@ -759,6 +763,20 @@ impl Door<'_> {
         }
     }
 
+    /// `_team_norms` for a coordinate meld: the meeting style and quote rule still stamp, but the stall/abandon bounds
+    /// are the kind's own (`meld.coordinate_*`) and the ` kind=coordinate` mark rides the NORMS stamp.
+    fn coordinate_norms(&self) -> meeting::Norms {
+        let s = self.poster.settings;
+        meeting::Norms {
+            style: Some(s.text(meeting::STYLE)),
+            stall_m: Some(s.int(coordinate::SETTING_STALL)),
+            abandon_h: Some(s.int(coordinate::SETTING_ABANDON)),
+            quote: Some(s.flag(meeting::QUOTE)),
+            kind: Some(coordinate::KIND.to_string()),
+            ..meeting::Norms::default()
+        }
+    }
+
     fn seed_norms(&self, seed: &str) -> meeting::Norms {
         let fallback = if meeting::norms_search(seed).is_some() { meeting::Norms::default() } else { self.team_norms() };
         meeting::read_norms(seed, &fallback)
@@ -766,6 +784,35 @@ impl Door<'_> {
 
     fn review_tip(&self, st: &St) -> Option<String> {
         (!st.seed.is_empty()).then(|| self.seed_norms(&st.seed).tip).flatten()
+    }
+
+    /// The tip a next line names to close or land on, and what it is (`about`, said in the line): the tip of the newest
+    /// AGREED close at this epoch, read as the countersign reads it (`closes`), never the invite's --tip once one exists.
+    /// With no AGREED the invite tip is named as only that, and `agreed` is false: it is no land target. A meld invited on
+    /// X and AGREED on Y names Y and says X was the invite; AGREED closes on different tips are said too.
+    fn next_tip(&self, room: &Room, st: &St) -> NextTip {
+        let invite = self.review_tip(st);
+        let agreed: Vec<(usize, String, String)> = closes(room, Some(st.epoch))
+            .into_values()
+            .filter_map(|(i, from, b)| {
+                let b = b.filter(|b| b.get("outcome").map(String::as_str) == Some("AGREED"))?;
+                Some((i, from, meldblock::code_tip(b.get("tip").map(String::as_str))?))
+            })
+            .collect();
+        let Some((_, _, newest)) = agreed.iter().max_by_key(|a| a.0) else {
+            // The line reads as it always has (the invite tip, no label): what changes is that no land line offers it.
+            return NextTip { tip: invite, agreed: false, about: String::new() };
+        };
+        let mut why = Vec::new();
+        if let Some(x) = invite.as_deref().filter(|x| *x != newest) {
+            why.push(t("next_tip_moved", &[kv("invite", short(x))]));
+        }
+        if agreed.iter().any(|a| a.2 != *newest) {
+            let seats: Vec<String> = agreed.iter().map(|(_, s, tip)| format!("{} on {}", safe(s), short(tip))).collect();
+            why.push(t("next_tip_split", &[kv("seats", seats.join(", "))]));
+        }
+        let about = if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) };
+        NextTip { tip: Some(newest.clone()), agreed: true, about }
     }
 
     /// The agreement record for `room` (`agreementops.room_record`), None when it can't be read.
@@ -830,6 +877,9 @@ impl Door<'_> {
         if matches!(life.state.as_str(), "abandoned" | "stalled") {
             return life.state;
         }
+        if st.coordinate && status == "done" {
+            return "coordinate_wait".into();
+        }
         if st.blind.is_some() && matches!(status, "invited" | "active") {
             let (sealed, revealed) = converge::state(&self.converge_rows(room), st.epoch, &self.blind_parties(st));
             if !revealed {
@@ -865,13 +915,15 @@ impl Door<'_> {
     /// `_next`: the one `next:` line every recv, say, agree, invite and join ends with.
     fn next(&self, room_name: &str, room: &Room, st: &St, idx: usize, key: Option<&str>) -> String {
         let key = key.map_or_else(|| self.next_key(room_name, room, st, idx), str::to_string);
-        let tip = self.review_tip(st);
+        let NextTip { tip, agreed, about } = self.next_tip(room, st);
+        // A land line names an AGREED tip or none: the invite tip alone is no land target.
+        let key = if !agreed && matches!(key.as_str(), "sealed_review" | "landed_review" | "unknown_review") { "unagreed_review".into() } else { key };
         let open: BTreeSet<String> = st.accept.difference(&st.done).cloned().collect();
         let who = if !open.is_empty() { sorted(&open) } else if !st.accept.is_empty() { sorted(&st.accept) } else { st.invited.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect() };
         let agree = tip.as_deref().map(|tip| meldblock::agree_command(room_name, tip, st.role == "convener", &st.invited)).unwrap_or_default();
         let who = names(&who, ", ");
         t_next(&key, &[kv("via", &self.via), kv("room", room_name), kv("who", if who.is_empty() { "the peer".into() } else { who }),
-                       kv("tip", tip.as_deref().unwrap_or("SHA")), kv("agree", agree)])
+                       kv("tip", tip.as_deref().unwrap_or("SHA")), kv("agree", agree), kv("about", about)])
     }
 
     /// `_members`: who is in this seat's epoch.
@@ -948,6 +1000,29 @@ fn protocol(s: &Said, seat: &str, epoch: i64) -> bool {
     door == Some(epoch)
 }
 
+/// What `Door::next_tip` reads: the tip a next line names, whether a close AGREED it, and the words that say what it is.
+struct NextTip {
+    tip: Option<String>,
+    agreed: bool,
+    about: String,
+}
+
+/// Each seat's newest [DONE] at `epoch` (any epoch with None), keyed by its casefolded name: (its row, the seat, its outcome
+/// block). A later close with no block, or another outcome, withdraws the seat's earlier AGREED, as the countersign reads it.
+fn closes(room: &Room, epoch: Option<i64>) -> BTreeMap<String, (usize, String, Option<meldblock::Outcome>)> {
+    let mut last = BTreeMap::new();
+    for (i, s) in room.said.iter().enumerate() {
+        let Some(s) = s.as_ref().filter(|s| s.marker == Some("DONE") && epoch.is_none_or(|e| s.epoch == Some(e))) else { continue };
+        last.insert(cf(&s.from), (i, s.from.clone(), meldblock::parse_outcome(&s.text).0));
+    }
+    last
+}
+
+/// A tip as a line names it beside another: its first 12 hex.
+fn short(tip: &str) -> &str {
+    tip.get(..12).unwrap_or(tip)
+}
+
 struct Chunk {
     rc: Option<i64>,
     lines: Vec<String>,
@@ -988,7 +1063,8 @@ impl Door<'_> {
             if kind == "departed" {
                 return t("departed_open", &c(vec![]));
             }
-            return t("closed_open", &c(vec![kv("rest", t(if closing { "countersigns" } else { "standup_goes_on" }, &[]))]));
+            let rest = if st.coordinate { "coordinate_rest" } else if closing { "countersigns" } else { "standup_goes_on" };
+            return t("closed_open", &c(vec![kv("rest", t(rest, &[]))]));
         }
         let tail = if closing {
             t("sealed", &c(vec![kv("outcome", self.sealed_outcome(room_name, room, st))]))
@@ -1000,6 +1076,9 @@ impl Door<'_> {
 
     /// `_sealed_outcome`: what a sealed meld agreed, in the words `status` uses.
     fn sealed_outcome(&self, room_name: &str, room: &Room, st: &St) -> String {
+        if st.coordinate {
+            return t("sealed_coordinate", &[]);
+        }
         let life = self.life(room_name, room, st);
         if life.state == "agreed" {
             return t("sealed_agreed", &[]);
@@ -1059,7 +1138,7 @@ impl Door<'_> {
         } else if st.own_done {
             let open: Vec<String> = st.accept.difference(&st.done).cloned().collect();
             let who = if open.is_empty() { "?".into() } else { names(&open, ", ") };
-            let mut out = vec![t("closing", &[c[0].clone(), c[1].clone(), kv("who", who)])];
+            let mut out = vec![t(if st.coordinate { "closing_coordinate" } else { "closing" }, &[c[0].clone(), c[1].clone(), kv("who", who)])];
             if late > 0 {
                 out.push(t("late", &[kv("n", late)]));
             }
@@ -1407,7 +1486,7 @@ impl Door<'_> {
 
     /// `_invite`: the seed and the invite row, signed by the convener's client.
     #[allow(clippy::too_many_arguments)]
-    fn invite(&self, peers: &str, topic: &str, into: Option<&str>, ring: Option<&str>, tip: Option<&str>, ask: Option<&str>, converging: bool, blind: bool, topic_tag: Option<&str>) -> R<(String, Answer)> {
+    fn invite(&self, peers: &str, topic: &str, into: Option<&str>, ring: Option<&str>, tip: Option<&str>, ask: Option<&str>, converging: bool, blind: bool, topic_tag: Option<&str>, coordinate: bool) -> R<(String, Answer)> {
         let seat = self.seat.clone();
         let mut invited: Vec<String> = Vec::new();
         for raw in peers.replace(',', " ").split_whitespace() {
@@ -1444,7 +1523,7 @@ impl Door<'_> {
             format!("meld-{epoch}-{}", if cut.is_empty() { "topic" } else { cut })
         }, str::to_string);
         let shown: Vec<String> = invited.iter().map(|p| safe(p)).collect();
-        let team = self.team_norms();
+        let team = if coordinate { self.coordinate_norms() } else { self.team_norms() };
         let window = blind.then(|| self.poster.settings.int(converge::SETTING_WINDOW));
         let mut norms = meeting::stamp(&team, tip, ask, converging, window);
         if let Some(tag) = topic_tag {
@@ -1453,7 +1532,7 @@ impl Door<'_> {
         let ring_text: String = ring.map(|r| r.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()).unwrap_or_default();
         let c = [kv("via", &self.via), kv("room", &room), kv("epoch", epoch), kv("topic", &topic), kv("seat", &seat), kv("invited", invited.join(",")),
                  kv("peers", shown.join(",")), kv("ring", &ring_text), kv("norms", &norms), kv("window", window.unwrap_or(0))];
-        let later = t(if is_pair(&room) { "seed_pair" } else { "seed_design" }, &[]);
+        let later = t(if coordinate { "seed_coordinate" } else if is_pair(&room) { "seed_pair" } else { "seed_design" }, &[]);
         let mut seed = t("seed", &[c.as_slice(), &[kv("later", later)]].concat());
         if converging {
             let participants: Vec<PyJson> = std::iter::once(&seat).chain(invited.iter()).map(|p| self.participant(p)).collect();
@@ -1470,6 +1549,9 @@ impl Door<'_> {
         }
         if converging {
             row += &t(if blind { "converge_blind_row" } else { "converge_row" }, &c);
+        }
+        if coordinate {
+            row += &t("coordinate_row", &c);
         }
         if behind {
             row += &stale.iter().map(|l| format!(" || {l}")).collect::<String>();
@@ -1494,6 +1576,9 @@ impl Door<'_> {
         let mut lines = vec![t("invited", &c)];
         if converging {
             lines.push(t(if blind { "converge_blind_invited" } else { "converge_invited" }, &c));
+        }
+        if coordinate {
+            lines.push(t("coordinate_invited", &c));
         }
         lines.extend(wake);
         lines.extend(unknown);
@@ -1665,6 +1750,10 @@ impl Door<'_> {
     /// `_done_refusal`: a closing line with a block is read by the one parser the agreement reads it with, in every room,
     /// and a room named for a task owes one. A design meld closes with no block.
     fn done_refusal(&self, room: &str, text: &str, seed: &str, at: Option<(i64, &Room)>) -> Option<String> {
+        // A coordinate meld's DONE is the whole answer: no outcome block is owed, whatever room it was invited into.
+        if coordinate::is_coordinate(seed) {
+            return None;
+        }
         let (parsed, why) = meldblock::parse_outcome(text);
         let why = why.unwrap_or_default();
         let chain = seed.contains("(chain ") || seed.contains("opening-chain=");
@@ -2054,13 +2143,14 @@ impl Door<'_> {
     /// `_countersign`: a bare `agree ROOM TIP` joins the AGREED another seat's DONE already stands on, in that close's words.
     fn countersign(&self, room: &Room, epoch: Option<i64>, tip: &str, room_name: &str, reviewers: &[String]) -> R<String> {
         let want = meldblock::outcome_tip(Some(tip));
-        let mut last: BTreeMap<String, Option<meldblock::Outcome>> = BTreeMap::new();
-        for s in room.said() {
-            if cf(&s.from) != cf(&self.seat) && s.marker == Some("DONE") && epoch.is_none_or(|e| s.epoch == Some(e)) {
-                last.insert(cf(&s.from), meldblock::parse_outcome(&s.text).0);
-            }
-        }
-        let standing: Vec<&meldblock::Outcome> = last.values().flatten().filter(|b| b.get("outcome").map(String::as_str) == Some("AGREED")).collect();
+        let me = cf(&self.seat);
+        let last = closes(room, epoch);
+        let standing: Vec<&meldblock::Outcome> = last
+            .iter()
+            .filter(|(seat, _)| **seat != me)
+            .filter_map(|(_, (_, _, b))| b.as_ref())
+            .filter(|b| b.get("outcome").map(String::as_str) == Some("AGREED"))
+            .collect();
         if let Some(b) = standing.iter().rev().find(|b| b.get("tip") == want.as_ref()) {
             let get = |k: &str| b.get(k).cloned().unwrap_or_default();
             if get("falsifiers").is_empty() {
@@ -2166,7 +2256,7 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
         let norms = meeting::read_norms(&seed, &fallback);
         let record = agreement::room_record_with(store, &store.global_dir, &agreement::TargetContext::default(), &room_name, false).ok();
         let life = meeting::lifecycle(&spoken, &parties, now, &norms, record.as_ref());
-        if matches!(life.state.as_str(), "agreed" | "abandoned") {
+        if matches!(life.state.as_str(), "agreed" | "abandoned" | "closed") {
             continue;
         }
         if life.owed.iter().any(|s| s == seat) {
@@ -2282,7 +2372,7 @@ fn verb_flags(verb: &str) -> Option<(&'static [&'static str], &'static [&'static
         "standing" => (&[], &[], Some(1), &["--say"]),
         "pull" => (&[], &[], Some(2), &[]),
         "advise" => (&[], &["--class", "--hold-class"], Some(2), &[]),
-        "invite" => (&["--threshold", "--question", "--converge", "--no-converge", "--blind"], &["--into", "--ring", "--tip", "--topic"], Some(1), &[]),
+        "invite" => (&["--threshold", "--question", "--converge", "--no-converge", "--blind"], &["--into", "--ring", "--tip", "--topic", "--kind"], Some(1), &[]),
         "say" => (&[], &["--marker", "--class", "--hold-class", "--project", "--fabd-repo"], Some(1), &[]),
         "join" | "status" | "leave" => (&[], &[], None, &[]),
         "recv" => (&[], &["--timeout"], None, &[]),
@@ -2346,7 +2436,7 @@ pub fn invite_converge_blind(
         review: &review,
     };
     let (invited_room, out) = door
-        .invite(peers, topic, Some(room), None, None, None, true, true, None)
+        .invite(peers, topic, Some(room), None, None, None, true, true, None, false)
         .map_err(|r| r.text)?;
     let post_rows: Vec<Map<String, Value>> = out
         .posts
@@ -2441,6 +2531,9 @@ impl Door<'_> {
             return self.pull(&args[1], &args[2], &args[3..].join(" "));
         }
         if verb == "invite" && args.iter().position(|a| a == "--into").and_then(|i| args.get(i + 1)).is_some_and(|r| standing::is_standing_room(r)) {
+            if args.iter().any(|a| a == "--kind") {
+                return Err(self.refuse("kind_standing", &[kv("kind", coordinate::KIND)]));
+            }
             if args.iter().any(|a| a == "--converge" || a == "--blind") {
                 return Err(self.refuse("converge_standing", &[]));
             }
@@ -2512,7 +2605,19 @@ impl Door<'_> {
         let blind = switch(&mut args, "--blind");
         let explicit = switch(&mut args, "--converge");
         let no_converge = switch(&mut args, "--no-converge");
-        let converging = !no_converge || explicit;
+        let kind = flag(&mut args, "--kind");
+        let coordinate = match kind.as_deref() {
+            None => false,
+            Some(k) if k == coordinate::KIND => true,
+            Some(other) => return Err(self.refuse("kind_unknown", &[kv("kind", other), kv("kinds", coordinate::KIND)])),
+        };
+        if coordinate && (explicit || no_converge || blind) {
+            return Err(self.refuse("kind_converge_conflict", &[kv("kind", coordinate::KIND)]));
+        }
+        if coordinate && tip.is_some() {
+            return Err(self.refuse("kind_no_tip", &[kv("kind", coordinate::KIND)]));
+        }
+        let converging = !coordinate && (!no_converge || explicit);
         if converging && no_converge {
             return Err(self.refuse("converge_conflict", &[]));
         }
@@ -2534,7 +2639,7 @@ impl Door<'_> {
         let Some(peers) = args.get(1) else {
             return Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() });
         };
-        let (room, mut out) = self.invite(peers, &args[2..].join(" "), into.as_deref(), ring.as_deref(), tip.as_deref(), None, converging, blind, topic_tag.as_deref())?;
+        let (room, mut out) = self.invite(peers, &args[2..].join(" "), into.as_deref(), ring.as_deref(), tip.as_deref(), None, converging, blind, topic_tag.as_deref(), coordinate)?;
         if wait {
             out.recv_after = Some(room);
         }

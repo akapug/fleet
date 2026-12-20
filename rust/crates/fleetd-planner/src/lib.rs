@@ -47,6 +47,7 @@ pub mod modes;
 pub mod moneyread;
 pub mod orcaread;
 pub mod overrides;
+pub mod offboard;
 pub mod offpeak;
 pub mod pace;
 pub mod plan;
@@ -382,6 +383,12 @@ impl Planner {
             Ok(Value::from(held.as_ref().map(|w| w.notes(args.as_str().unwrap_or_default(), now)).unwrap_or_default()))
         });
         out.push((width::NOTES_FACT.to_string(), notes));
+        let held = self.width.get().cloned();
+        let owing: FactReader = Arc::new(move |_: &Value, _: &Value| {
+            let now = UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+            Ok(Value::from(held.as_ref().map(|w| w.owing(now)).unwrap_or_default()))
+        });
+        out.push((width::OWING_FACT.to_string(), owing));
         out
     }
 }

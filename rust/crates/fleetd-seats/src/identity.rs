@@ -1601,7 +1601,7 @@ impl SeatKey {
         const MAX_KEY_BYTES: u64 = 64 << 10;
         let (bytes, _) = fleetd_infra::fs::read_no_follow(path, MAX_KEY_BYTES, false)
             .map_err(|err| Error::unreadable(format!("key file: {err}")))?;
-        let doc: serde_json::Value = fleetd_infra::json::decode(&bytes)
+        let doc: serde_json::Value = fleetd_infra::json::decode_strict(&bytes)
             .map_err(|err| Error::unreadable(format!("key file: {err}")))?;
         let seed_hex = doc
             .get("seed_hex")
@@ -2043,5 +2043,98 @@ mod hardening_w2_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audit14_strict_json_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "audit14-seatkey-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn audit14_seat_key_load_rejects_duplicate_json_keys() {
+        let tmp = Scratch::new("dup-keys");
+        let seed_a = "11".repeat(64);
+        let seed_b = "22".repeat(64);
+        let pub_a = "aa".repeat(32);
+        let pub_b = "bb".repeat(32);
+
+        // Positive control: valid key file loads cleanly.
+        let clean = tmp.path().join("clean.json");
+        let clean_json = serde_json::to_string(&serde_json::json!({
+            "seed_hex": seed_a,
+            "public_key_hex": pub_a,
+        }))
+        .unwrap();
+        std::fs::write(&clean, &clean_json).unwrap();
+        let ok_key = SeatKey::load(&clean).expect("positive control: valid seat key must load");
+        assert_eq!(ok_key.public_hex(), pub_a);
+
+        assert!(clean_json.starts_with('{'));
+        let seed_b_q = serde_json::to_string(&seed_b).unwrap();
+        let pub_b_q = serde_json::to_string(&pub_b).unwrap();
+
+        // Case A: duplicate `seed_hex`.
+        let dup_seed = tmp.path().join("dup-seed.json");
+        let dup_seed_json = ["{\"seed_hex\":", &seed_b_q, ",", &clean_json[1..]].concat();
+        std::fs::write(&dup_seed, dup_seed_json).unwrap();
+        let res_seed = SeatKey::load(&dup_seed);
+        assert!(
+            res_seed.is_err(),
+            "SeatKey::load must reject duplicate `seed_hex`, got {res_seed:?}"
+        );
+
+        // Case B: duplicate `public_key_hex`.
+        let dup_pub = tmp.path().join("dup-pub.json");
+        let dup_pub_json = ["{\"public_key_hex\":", &pub_b_q, ",", &clean_json[1..]].concat();
+        std::fs::write(&dup_pub, dup_pub_json).unwrap();
+        let res_pub = SeatKey::load(&dup_pub);
+        assert!(
+            res_pub.is_err(),
+            "SeatKey::load must reject duplicate `public_key_hex`, got {res_pub:?}"
+        );
+
+        // Case C: JSON-escaped duplicate key (`"pub\u006cic_key_hex"` collides with `"public_key_hex"`).
+        let dup_escaped = tmp.path().join("dup-escaped.json");
+        let dup_escaped_json = [
+            "{\"pub\\u006cic_key_hex\":",
+            &pub_b_q,
+            ",",
+            &clean_json[1..],
+        ]
+        .concat();
+        std::fs::write(&dup_escaped, dup_escaped_json).unwrap();
+        let res_escaped = SeatKey::load(&dup_escaped);
+        assert!(
+            res_escaped.is_err(),
+            "SeatKey::load must reject JSON-escaped duplicate `public_key_hex`, got {res_escaped:?}"
+        );
     }
 }

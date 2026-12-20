@@ -40,6 +40,12 @@ pub struct Room {
     pub prev: Result<BTreeMap<String, Value>, String>,
     pub gone: BTreeSet<String>,
     pub unread: Vec<String>,
+    /// The pools `capacity.offboarded_meters` removed, each with its record (offboard.rs): the surfaces name them once.
+    pub offboarded: Vec<crate::offboard::Dropped>,
+    /// The pane-host accounts no seat ever drew, set aside by `capacity.hide_unused_accounts` (offboard.rs drop_unused).
+    pub unused_accounts: Vec<String>,
+    /// Live active ambient account name from a fresh Orca `agy-usage.json`, when present.
+    pub agy_ambient_account: Option<String>,
 }
 
 impl Room {
@@ -59,7 +65,8 @@ impl Room {
             Ok(s) => s,
             Err(why) => {
                 let why = format!("settings unread ({why})");
-                return Room { pools: Err(why.clone()), memos: Err(("UNKNOWN", why.clone())), prev: Err(why.clone()), gone: BTreeSet::new(), unread: vec![why] };
+                return Room { pools: Err(why.clone()), memos: Err(("UNKNOWN", why.clone())), prev: Err(why.clone()), gone: BTreeSet::new(), unread: vec![why],
+                              offboarded: Vec::new(), unused_accounts: Vec::new(), agy_ambient_account: None };
             }
         };
         let bound = |k: &str| s.number(k).unwrap_or_default() as u64;
@@ -94,6 +101,11 @@ impl Room {
                     .collect()
             }
         };
+        // A pane-host account no seat ever drew is not a pool (offboard.rs): read the register only when the setting is on.
+        let register = s.flag("capacity.hide_unused_accounts").then(|| crate::capacity::read_register_with_front(root, s).ok()).flatten();
+        let named: Vec<String> = vendor.0.iter().chain(stated.iter()).filter_map(|r| r["name"].as_str().map(str::to_owned)).collect();
+        let (pane_rooms, unused_accounts) = crate::offboard::drop_unused(pane.0, register.as_ref(), &named, s);
+        let pane = (pane_rooms, pane.1);
         let (pools, mut unread) = match crate::pools::assemble(published, pane, vendor, stated, now) {
             Ok((pools, why)) => (Ok(pools), why),
             Err(why) => (Err(why), Vec::new()),
@@ -102,6 +114,11 @@ impl Room {
             Some(pre) => pre,
             None => crate::agymeter::load(root, s),
         };
+        let agy_ambient_account = agy_loaded
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|doc| crate::agymeter::ambient_account(doc, s, now));
         let pools = match agy_loaded {
             Ok(Some(doc)) => match pools {
                 Ok(p) => Ok(crate::agymeter::account_pools(p, &doc, s, now)),
@@ -122,9 +139,14 @@ impl Room {
             }
         };
         let pools = pools.map(|p| crate::pools::burst_paced(p, s, now));
+        // A cancelled meter leaves the pool list every reader of this Room judges: the board, the modes, the lane plan.
+        let (pools, offboarded) = match pools {
+            Ok(p) => { let (keep, gone) = crate::offboard::drop_pools(p, s); (Ok(keep), gone) }
+            Err(why) => (Err(why), Vec::new()),
+        };
         unread.extend(stated_why.into_iter().filter(|w| !w.is_empty()));
-        let prev = ledger(&s.path(root, "planner.modes_ledger"), bound("planner.modes_tail_bytes"), s);
-        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread }
+        let prev = modes_ledger(root, s);
+        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account }
     }
 
     /// The memos that are fresh at `now` (`stopguard.slots_memo_s`), sorted by seat, or the state and why none is.
@@ -271,6 +293,11 @@ pub(crate) fn fold_appended<T: Clone + Default>(cache: &Mutex<Vec<LineCursor<T>>
     while held.len() >= LEDGER_CACHE_CAP { held.remove(0); }
     held.push(cur);
     Ok(Some((state, len)))
+}
+
+/// The modes ledger's newest row per family (`planner.modes_ledger`), as the board's holds and the API-credit fallback read it.
+pub(crate) fn modes_ledger(root: &Path, s: &Settings) -> Result<BTreeMap<String, Value>, String> {
+    ledger(&s.path(root, "planner.modes_ledger"), s.number("planner.modes_tail_bytes").unwrap_or_default() as u64, s)
 }
 
 /// The modes ledger's last row per family, read WHOLE (`fold_appended`), so a family whose last row is old keeps
@@ -456,25 +483,53 @@ pub fn look_modes(inputs: &Inputs, room: &Room, now: f64) -> Option<BTreeMap<Str
     Some(modes::modes_with_roster(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, s, now))
 }
 
+type ModeMap = BTreeMap<String, modes::Mode>;
+type ModesRead = Result<(ModeMap, Option<f64>), String>;
+
+/// The planning modes at `now` with what the offboard records and the never-drawn rule took out of the same Room's pool list:
+/// the pools dropped and the accounts seen, for the surfaces that print the pools from another read (`fleet creds`).
+pub fn modes_with_notes_at(root: &Path, now: f64) -> (Result<ModeMap, String>, Vec<crate::offboard::Dropped>, Vec<String>) {
+    let (modes, room) = read_modes_room(root, now, false);
+    (modes.map(|(modes, _)| modes), room.offboarded, room.unused_accounts)
+}
+
 /// The planning modes at `now`, including any explicitly labelled recent history.
 pub fn modes_at(root: &Path, now: f64) -> Result<BTreeMap<String, modes::Mode>, String> {
+    modes_sample_at(root, now).map(|(modes, _)| modes)
+}
+
+/// The same shared read as modes_at, plus the last instant it can witness live branch execution.
+/// Missing pools and planning-only history must not page an author or clear an existing page.
+pub fn modes_sample_at(root: &Path, now: f64) -> Result<(BTreeMap<String, modes::Mode>, Option<f64>), String> {
     read_modes(root, now, false)
 }
 
 /// A planning estimate is not evidence for resting or lifting a seat.
 pub(crate) fn switch_modes_at(root: &Path, now: f64) -> Result<BTreeMap<String, modes::Mode>, String> {
-    read_modes(root, now, true)
+    read_modes(root, now, true).map(|(modes, _)| modes)
 }
 
-fn read_modes(root: &Path, now: f64, switching: bool) -> Result<BTreeMap<String, modes::Mode>, String> {
+fn read_modes(root: &Path, now: f64, switching: bool) -> ModesRead {
+    read_modes_room(root, now, switching).0
+}
+
+fn read_modes_room(root: &Path, now: f64, switching: bool) -> (ModesRead, Room) {
     let (inputs, shared) = Inputs::load_with_shared(root, now);
+    // A surviving external meter can still supply modes when the published
+    // record failed. It cannot vouch for the missing families or their promises.
+    let until = shared.as_ref().filter(|r| r.agy_doc.is_ok()).and_then(|r| r.publication_fresh_until.as_ref().ok().copied());
     let room = Room::load_with_shared(root, &inputs.settings, now, shared);
-    if switching {
-        if let Some(note) = room.pools.as_deref().unwrap_or_default().iter().find_map(|p| p.room.get("last_good_note").and_then(Value::as_str)) {
-            return Err(format!("planning only: {note}"));
+    let read = {
+        let pools = room.pools.as_deref().unwrap_or_default();
+        let history = pools.iter().find_map(|p| p.room.get("last_good_note").and_then(Value::as_str));
+        match (switching, history) {
+            (true, Some(note)) => Err(format!("planning only: {note}")),
+            _ => look_modes(&inputs, &room, now)
+                .ok_or_else(|| format!("settings unread ({})", inputs.settings.as_ref().err().cloned().unwrap_or_default()))
+                .map(|modes| (modes, until.filter(|_| !pools.is_empty() && history.is_none()))),
         }
-    }
-    look_modes(&inputs, &room, now).ok_or_else(|| format!("settings unread ({})", inputs.settings.as_ref().err().cloned().unwrap_or_default()))
+    };
+    (read, room)
 }
 
 struct Look<'a> {
@@ -530,10 +585,9 @@ impl<'a> Look<'a> {
             Some(json!({"family": family_word(family, s), "running": (!counts.is_empty()).then(|| counts.iter().sum::<i64>()),
                         "budget": budget, "why": why}))
         });
-        let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
         Map::from_iter([
             ("at".into(), json!(now)), ("seat".into(), json!(seat)), ("running".into(), running), ("limit".into(), limit),
-            ("limit_why".into(), limit_why), ("own".into(), own_pools(inputs, pools, seat, s)), ("family_lanes".into(), family_lanes.unwrap_or(Value::Null)), ("mode".into(), mode),
+            ("limit_why".into(), limit_why), ("own".into(), own_pools(inputs, room, seat, s)), ("family_lanes".into(), family_lanes.unwrap_or(Value::Null)), ("mode".into(), mode),
             ("mode_why".into(), mode_why), ("meter".into(), Value::Null), ("seat_record".into(), record),
         ])
     }
@@ -566,7 +620,7 @@ pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>]) -> Vec<Sp
                                                        running: m.running, refused: r.as_deref() }).collect()
 }
 
-fn spend_evidence(record: Option<&Value>, family: Option<&str>, s: &Settings) -> (bool, bool, Option<String>, Option<String>) {
+fn spend_evidence(record: Option<&Value>, family: Option<&str>, agy_ambient: Option<&str>, s: &Settings) -> (bool, bool, Option<String>, Option<String>) {
     let Some(rec) = record.filter(|r| r.is_object() && !r.get("error").is_some_and(truthy)) else {
         return (false, false, None, None);
     };
@@ -584,6 +638,9 @@ fn spend_evidence(record: Option<&Value>, family: Option<&str>, s: &Settings) ->
     };
     let account = agy.then(|| {
         let cmd = rec["agent_cmd"].as_str().map(str::trim).filter(|c| !c.is_empty())?;
+        if let Some(live) = agy_ambient.filter(|a| !a.is_empty() && crate::autoswitch::agy::runs_ambient(cmd)) {
+            return Some(live.to_owned());
+        }
         let accts = crate::autoswitch::agy::accounts(&s.words("autoswitch.agy_accounts"));
         crate::autoswitch::agy::account_of(&accts, cmd).map(|a| a.name.clone())
     }).flatten();
@@ -637,9 +694,10 @@ pub(crate) fn spend_roster(inputs: &Inputs, room: &Room, s: &Settings) -> Option
         let known = record.and_then(Value::as_object).filter(|o| !o.get("error").is_some_and(truthy));
         let family = known.and_then(|o| text(o.get("family"))).or_else(|| memo.and_then(|m| m.family.clone()));
         let project = known.and_then(|o| text(o.get("project"))).or_else(|| memo.and_then(|m| m.project.clone()));
-        let (parked, down, antigravity_group, account) = spend_evidence(record, family.as_deref(), s);
+        let (parked, down, antigravity_group, account) = spend_evidence(record, family.as_deref(), room.agy_ambient_account.as_deref(), s);
+        let model = known.and_then(|o| text(o.get("model")).or_else(|| text(o.get("upstream_model"))));
         out.push(RosterSeat { name: name.to_owned(), family, project, parked, down, gone: room.gone.contains(name),
-                              antigravity_group, account });
+                              antigravity_group, account, model });
     }
     Some(out)
 }
@@ -652,35 +710,86 @@ fn seat_row(m: &Memo, s: &Settings, verdicts: &BTreeMap<String, Result<String, S
 }
 
 fn room_json(p: &Pool) -> Value {
+    // `reset_walk` rides along (its accounts' refills and strand_pct, nothing else): the homed-waste clause reads the
+    // room a homed pool's refill would strand from the same rows the modes judge (facts::homed_waste).
+    let walk = p.room.get("reset_walk").filter(|w| w.is_object()).map(|w| json!({
+        "accounts": w["accounts"].as_array().into_iter().flatten().map(|a| json!({
+            "label": a["label"], "reset_at": a["reset_at"], "size": a["size"], "strand_pct": a["strand_pct"], "used_pct": a["used_pct"],
+        })).collect::<Vec<Value>>(),
+        "through": w["through"], "known": w["known"],
+    }));
     json!({"name": p.name, "family": p.family, "scope": p.scope, "left_pct": p.remaining_pct, "capacity_pct": p.capacity_pct,
            "credit_pct": p.credit_pct, "quota_known": p.quota_known, "burn_pct_h": p.burn_pct_h, "reset_h": p.reset_h,
-           "pace_reset_h": p.pace_reset_h, "act": p.spent.then_some("spent"), "says": p.says})
+           "pace_reset_h": p.pace_reset_h, "act": p.spent.then_some("spent"), "says": p.says, "reset_walk": walk})
 }
 
-fn own_pools(inputs: &Inputs, pools: &[Pool], seat: &str, s: &Settings) -> Value {
+fn own_pools(inputs: &Inputs, room: &Room, seat: &str, s: &Settings) -> Value {
     let Ok(family) = inputs.family_of(seat) else { return Value::Null };
+    let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
     let want = family_word(&family, s);
-    if want == "antigravity" {
-        let rec = inputs.register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.record.as_ref());
-        let (parked, down, antigravity_group, account) = spend_evidence(rec, Some(&family), s);
-        let rs = RosterSeat {
+    let rec = inputs.register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.record.as_ref());
+    let seat_project = rec.and_then(|r| r["project"].as_str()).filter(|p| !p.is_empty());
+    let agy_seat = (want == "antigravity").then(|| {
+        let (parked, down, antigravity_group, account) =
+            spend_evidence(rec, Some(&family), room.agy_ambient_account.as_deref(), s);
+        RosterSeat {
             name: seat.to_owned(),
             family: Some(family.clone()),
-            project: rec.and_then(|r| r["project"].as_str()).map(str::to_owned),
+            project: seat_project.map(str::to_owned),
             parked,
             down,
             gone: false,
             antigravity_group,
             account,
-        };
+            model: rec.and_then(|r| r["model"].as_str().or_else(|| r["upstream_model"].as_str())).map(str::to_owned),
+        }
+    });
+    if let Some(rs) = &agy_seat {
         let seat_pool = rec.and_then(|r| r["pool"].as_str());
-        if let Ok(bound) = modes::agy_seat_bound_pool(&rs, seat_pool, pools, s) {
-            if modes::agy_pool_takeability_ok(bound) {
+        if let Ok(bound) = modes::agy_seat_bound_pool(rs, seat_pool, pools, s) {
+            if modes::agy_pool_takeability_ok(bound) || bound.quota_known {
                 return json!({"kind": "pools", "family": want, "rooms": [room_json(bound)]});
             }
         }
     }
-    let mine: Vec<Value> = pools.iter().filter(|p| family_word(&p.family, s) == want).map(room_json).collect();
+    let family_pools: Vec<&Pool> = pools.iter().filter(|p| family_word(&p.family, s) == want).collect();
+    let homed_mine: Vec<&Pool> = family_pools
+        .iter()
+        .copied()
+        .filter(|p| p.homed && seat_project.is_some() && p.project.as_deref() == seat_project)
+        .collect();
+    let mut selected: Vec<&Pool> = if !homed_mine.is_empty() {
+        homed_mine
+    } else {
+        let primary: Vec<&Pool> = family_pools
+            .iter()
+            .copied()
+            .filter(|p| !p.homed && matches!(p.scope.as_deref(), None | Some("shared")))
+            .collect();
+        if !primary.is_empty() {
+            primary
+        } else {
+            family_pools
+                .iter()
+                .copied()
+                .filter(|p| !p.homed && (p.project.is_none() || p.project.as_deref() == seat_project))
+                .collect()
+        }
+    };
+    if let Some(rs) = &agy_seat {
+        if rs.account.as_deref().is_some_and(|a| !a.is_empty()) {
+            let accounts = modes::pool_accounts(s);
+            let kept: Vec<&Pool> = selected
+                .iter()
+                .copied()
+                .filter(|p| modes::draws(rs, p, &accounts) != Some(false))
+                .collect();
+            if !kept.is_empty() {
+                selected = kept;
+            }
+        }
+    }
+    let mine: Vec<Value> = selected.into_iter().map(room_json).collect();
     if mine.is_empty() {
         return Value::Null;
     }
@@ -688,9 +797,20 @@ fn own_pools(inputs: &Inputs, pools: &[Pool], seat: &str, s: &Settings) -> Value
 }
 
 pub(crate) fn wall(reading: &Value) -> Option<String> {
-    let spent: Vec<String> = reading["own"]["rooms"]
-        .as_array()?
+    let rooms = reading["own"]["rooms"].as_array()?;
+    let has_primary = rooms.iter().any(|r| r["scope"].as_str() != Some("detail"));
+    let active: Vec<&Value> = rooms
         .iter()
+        .filter(|r| !has_primary || r["scope"].as_str() != Some("detail"))
+        .collect();
+    if reading["own"]["family"].as_str() == Some("antigravity")
+        && active.len() > 1
+        && active.iter().any(|r| r["act"] != "spent" && r["left_pct"].as_f64().is_some_and(|l| l > 0.0))
+    {
+        return None;
+    }
+    let spent: Vec<String> = active
+        .into_iter()
         .filter(|r| r["act"] == "spent" || r["left_pct"].as_f64().is_some_and(|l| l <= 0.0))
         .map(|r| {
             let reset = r["pace_reset_h"].as_f64().map_or_else(|| "UNKNOWN".to_owned(), hours);
@@ -702,6 +822,42 @@ pub(crate) fn wall(reading: &Value) -> Option<String> {
 
 pub fn line(reading: &Value) -> String {
     line_with_wall(reading, wall(reading).as_deref())
+}
+
+/// The homed project's own pool as the reading carries it: `capacity.homed_pools` words
+/// (`pool=FAMILY:ACCOUNT:project=PROJECT`) name the pools a project is homed on, so the reading's `pools.rooms` rows
+/// whose name is one of them are the lead's own. Each row is the room as `room_json` wrote it (name, left_pct,
+/// capacity_pct, reset_h, reset_walk), so the walk's stranded points are read here, never recomputed.
+pub fn homed_pools<'a>(reading: &'a Value, homed: &BTreeMap<String, String>, project: Option<&str>) -> Vec<(&'a str, &'a Value)> {
+    let Some(project) = project.filter(|p| !p.is_empty()) else { return Vec::new() };
+    let rows = reading["pools"]["rooms"].as_array().map(Vec::as_slice).unwrap_or_default();
+    rows.iter().filter_map(|r| {
+        let name = r["name"].as_str()?;
+        (homed.get(name).is_some_and(|p| p == project)).then_some((name, r))
+    }).collect()
+}
+
+/// What one homed pool strands at its soonest refill, the same figure the mode line prints (`ends: ... waste:`): the
+/// walk's `strand_pct` of each account times its size, at the soonest dated refill: (points, at, whose refill). None when
+/// the walk dated no refill or carries no stranded points.
+pub fn refill_waste(room: &Value) -> Option<(f64, f64, String)> {
+    let walk = room.get("reset_walk")?;
+    walk["accounts"].as_array()?.iter()
+        .filter_map(|a| Some((a["reset_at"].as_f64()?, a["strand_pct"].as_f64()? * a["size"].as_f64().unwrap_or(1.0), a["label"].as_str()?.to_owned())))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .filter(|(_, pct, _)| *pct > 0.0)
+        .map(|(at, pct, who)| (pct, at, who))
+}
+
+/// The lanes a pool's stranded room pays for over the hours left to spend it, at one lane's measured rate: the mode's own
+/// arithmetic (`Mode::refill_waste`), read from a pool row instead of a judged mode: points / hours left / %/h per lane,
+/// rounded up, at least one. None when the refill has passed, the room has no capacity, or no rate is measured.
+pub fn waste_lanes(points: f64, at: f64, now: f64, capacity_pct: Option<f64>, rate_pct_h: Option<f64>) -> Option<i64> {
+    let to_refill = (at - now) / 3600.0;
+    let cap = capacity_pct.filter(|c| *c > 0.0)?;
+    let rate = rate_pct_h.filter(|r| *r > 0.0)?;
+    if to_refill <= 0.0 || points <= 0.0 || points > cap { return None; }
+    Some((points / to_refill / rate).ceil().max(1.0) as i64)
 }
 
 /// The same line for the hosted fact, which carries the wall text instead of the underlying pools.
@@ -1061,19 +1217,28 @@ pub use fleetd_tasks::resident::idleseat::SeatHeadroom;
 /// the shared read, 0 for a seat whose API-credit key is gated (crate::apicredit), and any expiring API credit unlocked
 /// for end-of-cycle drain (`drain_usd`).
 pub fn headroom(inputs: &Inputs, room: &Room, root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, SeatHeadroom>, String> {
-    let raw = seat_headroom(&shared_read(inputs, room, root, now))?;
-    let mut out = BTreeMap::new();
-    for (seat, mut entry) in raw {
-        if inputs.credit_gate(&seat).is_some() {
+    let mut out = seat_headroom(&shared_read(inputs, room, root, now))?;
+    credit_headroom(&mut out, &inputs.credit, &inputs.register);
+    Ok(out)
+}
+
+// A seat-specific key wins even if the family cannot be read. Otherwise a family read error
+// can hide a fallback binding: neither headroom reader may advertise those lanes to a wake.
+fn credit_headroom(out: &mut BTreeMap<String, SeatHeadroom>, credit: &crate::apicredit::Credit,
+                   register: &Result<BTreeMap<String, crate::capacity::Seat>, String>) {
+    let has_fallback = !credit.fallbacks.is_empty() || !credit.broken.is_empty();
+    for (seat, entry) in out {
+        let family = register.as_ref().and_then(|r| r.get(seat).map(|s| s.family.as_deref()).transpose());
+        let unknown = family.is_err() && has_fallback && !credit.accounts.contains_key(seat);
+        let family = family.unwrap_or(None);
+        if unknown || credit.gate(seat, family).is_some() {
             entry.free_lanes = Some(0);
             entry.cap = Some(0);
             entry.drain_usd = None;
         } else {
-            entry.drain_usd = inputs.credit_drain_usd(&seat);
+            entry.drain_usd = credit.drain_usd(seat, family);
         }
-        out.insert(seat, entry);
     }
-    Ok(out)
 }
 
 /// Fast path for `timer:kernel:tick:idle-seat`'s headroom closure: reads only `settings.json`, the fresh slots memos
@@ -1098,24 +1263,51 @@ pub fn headroom_at(root: &Path, now: f64) -> Result<std::collections::BTreeMap<S
     let doc = json!({"seats_room": {"state": "ok", "seats": seats}});
     let mut out = seat_headroom(&doc)?;
     let credit = crate::apicredit::Credit::load(root, &s, now);
-    if !credit.accounts.is_empty() {
-        let mut register = crate::capacity::read_register_with_current(root, &s);
+    if !credit.is_empty() {
+        let mut register = crate::capacity::read_register_with_front(root, &s);
         if let Ok(ref mut seats) = register {
             crate::capacity::check_recorded_families(seats, &s);
         }
-        for (seat, entry) in out.iter_mut() {
-            let family = register
-                .as_ref()
-                .ok()
-                .and_then(|r| r.get(seat))
-                .and_then(|s| s.family.as_deref().ok());
-            if credit.gate(seat, family).is_some() {
-                entry.free_lanes = Some(0);
-                entry.cap = Some(0);
-                entry.drain_usd = None;
-            } else {
-                entry.drain_usd = credit.drain_usd(seat, family);
+        credit_headroom(&mut out, &credit, &register);
+    }
+    Ok(out)
+}
+
+/// The api-credit gate of each of `seats` that a `fallback_of=` key names (`apicredit::Credit::fallback_gate`), each seat's
+/// family read from the register as [`headroom_at`] reads it, for the seat park that rests a fallback seat while its key is
+/// held and ends that rest when it opens (fleetd-seats reservepark.rs, THE FALLBACK). A seat no fallback key names is
+/// absent; a seat whose family does not read is `Unread`, since its key is then unknown. Err: the settings or the register
+/// did not read, so no binding is known. No budget word naming `fallback_of` reads nothing more.
+pub fn fallback_gates(root: &Path, seats: &[String], now: f64) -> Result<BTreeMap<String, fleetd_seats::reservepark::Gate>, String> {
+    use fleetd_seats::reservepark::Gate;
+    let s = Settings::load(root).map_err(|e| format!("the settings did not read ({e})"))?;
+    if !s.words(crate::apicredit::BUDGETS_KEY).iter().any(|w| w.contains("fallback_of")) {
+        return Ok(BTreeMap::new());
+    }
+    let credit = crate::apicredit::Credit::load(root, &s, now);
+    let mut register = crate::capacity::read_register_with_front(root, &s).map_err(|e| format!("the seat register did not read ({e})"))?;
+    crate::capacity::check_recorded_families(&mut register, &s);
+    let mut out = BTreeMap::new();
+    for seat in seats {
+        let family = match register.get(seat).map(|r| r.family.as_deref()) {
+            Some(Err(why)) => {
+                if credit.fallback_gate(seat, None).is_none() {
+                    out.insert(seat.clone(), Gate::Unread(format!("its family does not read ({why}), so its api-credit key is unknown")));
+                    continue;
+                }
+                None
             }
+            Some(Ok(f)) => Some(f),
+            None => None,
+        };
+        match credit.fallback_gate(seat, family) {
+            Some(Some(why)) => {
+                out.insert(seat.clone(), Gate::Held(why));
+            }
+            Some(None) => {
+                out.insert(seat.clone(), Gate::Open);
+            }
+            None => {}
         }
     }
     Ok(out)
@@ -1274,6 +1466,349 @@ mod v1_tests {
         writer.submit(Box::new(move || { ran_c.store(true, std::sync::atomic::Ordering::SeqCst); })).unwrap();
         assert!(writer.idle(Duration::from_secs(2)), "NativeWriter did not finish follow-up job after panic");
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "follow-up job never executed after panic recovery");
+    }
+
+    #[test]
+    fn wall_ignores_spent_detail_sibling_when_primary_pool_has_headroom() {
+        // Exact live native-capacity-*.json shape for fleet-neon (acct2 active at 98%, stale detail acct1 at 0%).
+        let live_neon = json!({
+            "seat": "fleet-neon",
+            "running": {"count": 2, "waiting": 0, "working": 2, "why": null},
+            "limit": 10,
+            "limit_why": null,
+            "mode": null,
+            "own": {
+                "kind": "pools",
+                "family": "antigravity",
+                "rooms": [
+                    {"name": "gemini models pool acct1", "family": "antigravity", "scope": "detail",
+                     "left_pct": 0.0, "capacity_pct": 100.0, "quota_known": true, "pace_reset_h": null, "act": null},
+                    {"name": "claude and gpt models pool", "family": "antigravity", "scope": "detail",
+                     "left_pct": 100.0, "capacity_pct": 100.0, "quota_known": true, "pace_reset_h": null, "act": null},
+                    {"name": "gemini models pool", "family": "antigravity", "scope": "shared",
+                     "left_pct": 98.0, "capacity_pct": 100.0, "quota_known": true, "pace_reset_h": 3.5, "act": null},
+                    {"name": "gemini models pool acct2", "family": "antigravity", "scope": "shared",
+                     "left_pct": 98.0, "capacity_pct": 100.0, "quota_known": true, "pace_reset_h": 160.8, "act": null},
+                ]
+            }
+        });
+        assert_eq!(wall(&live_neon), None, "stale detail acct1 must not falsely wall fleet-neon");
+        assert!(!line(&live_neon).contains("at its wall"), "{}", line(&live_neon));
+
+        // Exact live codex shape: unselected detail free account at 0% beside shared codex pool at 108.67%.
+        let live_codex = json!({
+            "own": {
+                "kind": "pools",
+                "family": "codex",
+                "rooms": [
+                    {"name": "codex free d…@example.com", "family": "codex", "scope": "detail",
+                     "left_pct": 0.0, "pace_reset_h": null, "act": null},
+                    {"name": "codex pool", "family": "codex", "scope": "shared",
+                     "left_pct": 108.67, "pace_reset_h": 4.3, "act": null},
+                ]
+            }
+        });
+        assert_eq!(wall(&live_codex), None, "detail free account must not wall shared codex pool");
+
+        // Multi-account antigravity shared failover: one spent shared sibling beside healthy shared sibling -> no wall.
+        let agy_failover = json!({
+            "own": {
+                "kind": "pools",
+                "family": "antigravity",
+                "rooms": [
+                    {"name": "gemini models pool acct1", "family": "antigravity", "scope": "shared",
+                     "left_pct": 0.0, "pace_reset_h": 70.6, "act": null},
+                    {"name": "gemini models pool acct2", "family": "antigravity", "scope": "shared",
+                     "left_pct": 98.0, "pace_reset_h": 160.8, "act": null},
+                ]
+            }
+        });
+        assert_eq!(wall(&agy_failover), None, "healthy failover account in antigravity pool prevents false wall");
+
+        // Fail-closed: when ALL shared antigravity accounts are spent -> wall MUST fire.
+        let agy_all_spent = json!({
+            "own": {
+                "kind": "pools",
+                "family": "antigravity",
+                "rooms": [
+                    {"name": "gemini models pool acct1", "family": "antigravity", "scope": "shared",
+                     "left_pct": 0.0, "pace_reset_h": 70.6, "act": null},
+                    {"name": "gemini models pool acct2", "family": "antigravity", "scope": "shared",
+                     "left_pct": 0.0, "pace_reset_h": 160.8, "act": null},
+                ]
+            }
+        });
+        let all_spent_msg = wall(&agy_all_spent).expect("all antigravity accounts spent must wall");
+        assert!(all_spent_msg.contains("gemini models pool acct1 spent"), "{all_spent_msg}");
+        assert!(all_spent_msg.contains("gemini models pool acct2 spent"), "{all_spent_msg}");
+
+        // Fail-closed: when the seat's ONLY bound room is a spent detail room -> wall MUST fire.
+        let bound_detail_spent = json!({
+            "own": {
+                "kind": "pools",
+                "family": "antigravity",
+                "rooms": [
+                    {"name": "gemini models pool acct1", "family": "antigravity", "scope": "detail",
+                     "left_pct": 0.0, "pace_reset_h": 70.6, "act": null},
+                ]
+            }
+        });
+        let bound_msg = wall(&bound_detail_spent).expect("seat bound to spent detail account must wall");
+        assert!(bound_msg.contains("gemini models pool acct1 spent"), "{bound_msg}");
+    }
+
+    #[test]
+    fn own_pools_live_agy_orca_acct2_and_bound_spent_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("g5agy-wall-reading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join(".state");
+        let seats_dir = dir.join("seats");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&seats_dir).unwrap();
+        let now = 1_797_743_200.0;
+
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({
+                "capacity.provider_families": ["gemini-agy=antigravity"],
+                "capacity.pool_accounts": [
+                    "gemini models pool=acct1",
+                    "claude and gpt models pool=acct1"
+                ],
+                "autoswitch.agy_accounts": [
+                    "acct1=",
+                    "acct2=HOME=/tmp/agy-acct2"
+                ],
+                "autoswitch.agy_usage_max_age_s": 1200
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            state.join("even-pace.json"),
+            json!({
+                "v": 5, "ts": now - 30.0, "fresh_until": now + 3600.0, "valid_until": now + 3600.0,
+                "config": "0000000000000000000000000000000000000000000000000000000000000000",
+                "policy": {"account_classes": ["max"], "v": 1, "wall_min_hours": 4},
+                "families": {},
+                "pools": [
+                    {"name": "gemini models pool acct1", "family": "antigravity", "scope": "detail",
+                     "pool_id": "m-acct1", "quota_group": "gemini models", "account": "acct1",
+                     "state": "UNKNOWN", "quota_known": true, "takeability_known": true,
+                     "remaining_pct": 0.0, "capacity_pct": 100.0, "ts": now - 30.0, "why": null},
+                    {"name": "claude and gpt models pool", "family": "antigravity", "scope": "detail",
+                     "pool_id": "m-cg", "quota_group": "claude and gpt models", "account": null,
+                     "state": "UNKNOWN", "quota_known": true, "takeability_known": true,
+                     "remaining_pct": 100.0, "capacity_pct": 100.0, "ts": now - 30.0, "why": null},
+                    {"name": "gemini models pool", "family": "antigravity", "scope": "shared",
+                     "pool_id": "gemini models pool", "quota_group": "gemini models", "account": null,
+                     "state": "AHEAD", "quota_known": true, "takeability_known": true,
+                     "remaining_pct": 98.0, "capacity_pct": 100.0, "next_reset_at": now + 160.0 * 3600.0,
+                     "ts": now - 30.0, "why": null},
+                    {"name": "codex free d…@example.com", "family": "codex", "scope": "detail",
+                     "pool_id": "m-cfree", "state": "UNKNOWN", "quota_known": true, "takeability_known": true,
+                     "remaining_pct": 0.0, "capacity_pct": 100.0, "ts": now - 30.0, "why": null},
+                    {"name": "codex pool", "family": "codex", "scope": "shared",
+                     "pool_id": "codex pool", "state": "AHEAD", "quota_known": true, "takeability_known": true,
+                     "remaining_pct": 108.67, "capacity_pct": 118.63, "next_reset_at": now + 160.0 * 3600.0,
+                     "ts": now - 30.0, "why": null},
+                    {"name": "team-a-claude", "family": "anthropic", "scope": "detail",
+                     "homed": true, "project": "proj-a", "pool_id": "team-a-claude",
+                     "state": "SPENT", "quota_known": true, "takeability_known": true,
+                     "remaining_pct": 0.0, "capacity_pct": 100.0, "next_reset_at": now + 2.0 * 3600.0,
+                     "ts": now - 30.0, "why": null},
+                    {"name": "claude max pool", "family": "anthropic", "scope": "shared",
+                     "pool_id": "claude max pool", "state": "AHEAD", "quota_known": true, "takeability_known": true,
+                     "remaining_pct": 40.0, "capacity_pct": 400.0, "next_reset_at": now + 24.0 * 3600.0,
+                     "ts": now - 30.0, "why": null},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            state.join("agy-usage.json"),
+            json!({
+                "v": 1,
+                "at": now - 20.0,
+                "bucket": "gemini-weekly",
+                "source": "orca",
+                "active_account_id": "96be303c-d499-4cb2-8781-aef604628126",
+                "accounts": [
+                    {"account_id": "1afee242-dc6b-40f4-9e82-6b2d0a595975", "ambient": false,
+                     "group": "Gemini Models", "name": "acct1", "read_at": now - 20.0,
+                     "remaining": 0.0, "resets_at": now + 70.0 * 3600.0, "why": null},
+                    {"account_id": "96be303c-d499-4cb2-8781-aef604628126", "ambient": true,
+                     "group": "Gemini Models", "name": "acct2", "read_at": now - 20.0,
+                     "remaining": 0.98, "resets_at": now + 160.0 * 3600.0, "why": null},
+                ],
+                "history": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        for (seat, rec) in [
+            ("fleet-neon", json!({"seat": "fleet-neon", "family": "gemini-agy", "project": "proj-main",
+                                  "agent_cmd": "/usr/local/bin/agy --model gemini-4-neon-high"})),
+            ("fleet-neon-unbound", json!({"seat": "fleet-neon-unbound", "family": "gemini-agy", "project": "proj-main"})),
+            ("fleet-codex", json!({"seat": "fleet-codex", "family": "codex", "project": "proj-main"})),
+            ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
+            ("fleet-claude", json!({"seat": "fleet-claude", "family": "anthropic", "project": "proj-main"})),
+        ] {
+            std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
+        }
+
+        let inputs = Inputs::load(&dir, now);
+        let room = Room::load(&dir, &inputs.settings, now);
+        let census = json!({"live": 1, "why": null, "parts": {"working": 1, "waiting": 0}});
+
+        // 1. Live fleet-neon on ambient Orca acct2 (98% left): no false wall, bound to acct2!
+        let r_neon = read(&inputs, &room, &dir, "fleet-neon", &census, now);
+        assert_eq!(wall(&r_neon), None, "fleet-neon on acct2 must not be walled: {r_neon}");
+        let neon_rooms = r_neon["own"]["rooms"].as_array().unwrap();
+        assert_eq!(neon_rooms.len(), 1, "fleet-neon should bind its live acct2 pool: {neon_rooms:?}");
+        assert_eq!(neon_rooms[0]["name"], "gemini models pool acct2");
+
+        // 2. Unbound antigravity seat (no agent_cmd): excludes detail acct1, no false wall!
+        let r_unbound = read(&inputs, &room, &dir, "fleet-neon-unbound", &census, now);
+        assert_eq!(wall(&r_unbound), None, "unbound agy seat must not be walled by detail acct1: {r_unbound}");
+        let unbound_names: Vec<&str> = r_unbound["own"]["rooms"].as_array().unwrap()
+            .iter().filter_map(|r| r["name"].as_str()).collect();
+        assert!(!unbound_names.contains(&"gemini models pool acct1"), "detail acct1 leaked: {unbound_names:?}");
+
+        // 3. Codex seat: excludes detail free account, no false wall!
+        let r_codex = read(&inputs, &room, &dir, "fleet-codex", &census, now);
+        assert_eq!(wall(&r_codex), None, "codex seat must not be walled by detail free acct: {r_codex}");
+        let codex_names: Vec<&str> = r_codex["own"]["rooms"].as_array().unwrap()
+            .iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(codex_names, vec!["codex pool"]);
+
+        // 4. Homed Claude seat whose homed team pool IS spent: fail-closed wall!
+        let r_pa = read(&inputs, &room, &dir, "proj-a-claude", &census, now);
+        let pa_wall = wall(&r_pa).expect("homed seat on spent team pool must report wall");
+        assert!(pa_wall.contains("team-a-claude spent"), "{pa_wall}");
+
+        // 5. Non-homed Claude seat: gets claude max pool only, NOT team-a-claude!
+        let r_cl = read(&inputs, &room, &dir, "fleet-claude", &census, now);
+        assert_eq!(wall(&r_cl), None, "non-homed claude seat must not be walled by foreign homed pool: {r_cl}");
+        let cl_names: Vec<&str> = r_cl["own"]["rooms"].as_array().unwrap()
+            .iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(cl_names, vec!["claude max pool"]);
+
+        // 6. Bound Antigravity seat pinned to spent acct1 (explicit HOME=) MUST still fail-closed!
+        let dir2 = std::env::temp_dir().join(format!("g5agy-wall-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(dir2.join(".state")).unwrap();
+        std::fs::create_dir_all(dir2.join("seats")).unwrap();
+        std::fs::write(
+            dir2.join("settings.json"),
+            json!({
+                "capacity.provider_families": ["gemini-agy=antigravity"],
+                "capacity.pool_accounts": [
+                    "gemini models pool acct1=acct1",
+                    "gemini models pool acct2=acct2"
+                ],
+                "autoswitch.agy_accounts": [
+                    "acct1=HOME=/tmp/agy-acct1",
+                    "acct2="
+                ],
+                "autoswitch.agy_usage_max_age_s": 1200
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.join(".state/agy-usage.json"),
+            json!({
+                "v": 1, "at": now - 20.0, "bucket": "gemini-weekly", "source": "orca",
+                "active_account_id": "id-acct2",
+                "accounts": [
+                    {"account_id": "id-acct1", "ambient": false, "group": "Gemini Models",
+                     "name": "acct1", "read_at": now - 20.0, "remaining": 0.0,
+                     "resets_at": now + 70.0 * 3600.0, "why": null},
+                    {"account_id": "id-acct2", "ambient": true, "group": "Gemini Models",
+                     "name": "acct2", "read_at": now - 20.0, "remaining": 0.98,
+                     "resets_at": now + 160.0 * 3600.0, "why": null},
+                ],
+                "history": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.join("seats/pinned-acct1.json"),
+            json!({"seat": "pinned-acct1", "family": "gemini-agy", "project": "proj-main",
+                   "agent_cmd": "env HOME=/tmp/agy-acct1 /usr/local/bin/agy --model gemini-4-neon-high"})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.join("seats/ambient-acct2.json"),
+            json!({"seat": "ambient-acct2", "family": "gemini-agy", "project": "proj-main",
+                   "agent_cmd": "/usr/local/bin/agy --model gemini-4-neon-high"})
+                .to_string(),
+        )
+        .unwrap();
+        let inputs2 = Inputs::load(&dir2, now);
+        let room2 = Room::load(&dir2, &inputs2.settings, now);
+        let r_pinned = read(&inputs2, &room2, &dir2, "pinned-acct1", &census, now);
+        let pinned_wall = wall(&r_pinned).expect("seat explicitly bound to spent acct1 must fail-closed with wall");
+        assert!(pinned_wall.contains("gemini models pool acct1 spent"), "{pinned_wall}");
+        let r_amb2 = read(&inputs2, &room2, &dir2, "ambient-acct2", &census, now);
+        assert_eq!(wall(&r_amb2), None, "seat running on healthy acct2 must not wall: {r_amb2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn agy_seat_bound_pool_binds_unique_account_without_group_and_refuses_ambiguous_groups() {
+        let mut doc = serde_json::Map::new();
+        doc.insert("capacity.provider_families".into(), json!(["gemini-agy=antigravity"]));
+        doc.insert("capacity.pool_accounts".into(), json!(["gemini models pool=acct1"]));
+        let s = Settings::from_doc(doc);
+        let now = 1_797_743_200.0;
+        let mk = |name: &str, scope: &str, group: &str, acct: &str, left: f64| {
+            crate::pools::from_room(
+                &json!({"name": name, "family": "antigravity", "scope": scope, "quota_group": group,
+                        "account": acct, "state": "READ", "left_pct": left, "capacity_pct": 100.0,
+                        "takeability_known": true}),
+                now,
+            )
+            .unwrap()
+        };
+        let p_acct1_detail = mk("gemini models pool acct1", "detail", "gemini models", "acct1", 0.0);
+        let p_acct2 = mk("gemini models pool acct2", "shared", "gemini models", "acct2", 98.0);
+        let p_cg_acct2 = mk("claude and gpt models pool acct2", "shared", "claude and gpt models", "acct2", 100.0);
+
+        let seat_acct2 = RosterSeat {
+            name: "fleet-neon".into(),
+            family: Some("gemini-agy".into()),
+            project: Some("proj-main".into()),
+            antigravity_group: None,
+            account: Some("acct2".into()),
+            ..RosterSeat::default()
+        };
+        // Unique account match without antigravity_group binds cleanly.
+        let acct_pair = [p_acct1_detail.clone(), p_acct2.clone()];
+        let bound = modes::agy_seat_bound_pool(&seat_acct2, None, &acct_pair, &s).unwrap();
+        assert_eq!(bound.name, "gemini models pool acct2");
+
+        // Ambiguous across two shared quota groups for the same account stays UNKNOWN (never guesses group).
+        let ambig = [p_acct2, p_cg_acct2];
+        assert_eq!(
+            modes::agy_seat_bound_pool(&seat_acct2, None, &ambig, &s).unwrap_err(),
+            modes::AGY_UNBOUND_WHY
+        );
+
+        // Unique detail account match for acct1 still binds (fail-closed for pinned acct1).
+        let seat_acct1 = RosterSeat { account: Some("acct1".into()), ..seat_acct2 };
+        let only1 = [p_acct1_detail];
+        let bound1 = modes::agy_seat_bound_pool(&seat_acct1, None, &only1, &s).unwrap();
+        assert_eq!(bound1.name, "gemini models pool acct1");
     }
 
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 const ADOPT_USAGE: &str = "usage: fleet seat add <seat> --adopt-launch PATH [--provider P] [--upstream-model M] [--model M] [--plan P] [--replace] [--dry-run]";
-const ADD_USAGE: &str = "usage: fleet seat add <seat> --harness claude-native|claude-proxy|vendor-cli [--project P] [--family F] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--cli CLI | --agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R] [--room R] [--config-home DIR] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]";
+const ADD_USAGE: &str = "usage: fleet seat add <seat> --harness claude-native|claude-proxy|vendor-cli --family F [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--cli CLI | --agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository and accept bypass-permissions in that home; without it a named home is seeded with preferences only";
 
 const ADD_VALUED: [&str; 33] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
@@ -95,6 +95,7 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         return adopt_launch(duty, seat, path, &flags);
     }
     if !flags.contains_key("--harness") { return CliAnswer::refuse(2, ADD_USAGE.into()); }
+    if let Some(refusal) = family_refusal(seat, flags.get("--family").map(String::as_str)) { return CliAnswer::refuse(2, refusal); }
     if flags.contains_key("--mint-proxy") || flags.contains_key("--upstream-key-file") {
         // A seat's proxy config is one file written by `fleet secrets render-proxy` (its key read from the vault), never a
         // mint beside the record: the rendered folder is read as the seat's record on its first read, as an old seat's is.
@@ -133,11 +134,6 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         Ok(fields) => record.extend(fields),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat add: {err}")),
     }
-    if let Some(family) = record.get("family").and_then(Value::as_str) {
-        if !valid_family(family) {
-            return CliAnswer::refuse(2, format!("fleet seat add: --family {family:?} is not a family word (lowercase letters, digits, - and _, up to 32)"));
-        }
-    }
     let cwd = record.remove("cwd").and_then(|v| v.as_str().map(str::to_owned));
     let worktree = cwd
         .or_else(|| record.get("worktree").and_then(Value::as_str).map(str::to_owned))
@@ -168,21 +164,53 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
     };
     let register = duty.register();
     let replace = flags.contains_key("--replace");
-    if flags.contains_key("--dry-run") {
-        // Preserve the read-only plan: inspect occupancy without importing folders or
-        // running the new-name admission pass. Only --replace can plan over a held seat.
-        match register.add_slot(seat) {
-            Ok(record::AddSlot::Held) if !replace => {
-                return CliAnswer::refuse(1, format!("fleet seat add: {seat} already has a record; --replace overwrites it"));
-            }
-            Ok(_) => {}
-            Err(err) => return CliAnswer::refuse(1, format!("fleet seat add: {err}")),
+    // Occupancy, read without importing a folder or running the new-name admission pass (a plan writes nothing, and the
+    // write below reads it again inside the seat's fence). Only --replace goes past a held seat.
+    let slot = match register.add_slot(seat) {
+        Ok(record::AddSlot::Held) if !replace => {
+            return CliAnswer::refuse(1, format!("fleet seat add: {seat} already has a record; --replace overwrites it"));
         }
-        return CliAnswer::out(0, vec![format!(
+        Ok(slot) => slot,
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat add: {err}")),
+    };
+    // A CLAUDE SEAT STARTS ON A HOME OF ITS OWN, so an add that names none is refused here, plan and add alike, rather
+    // than recorded for its start to refuse. A folder that already names the seat's home (a proxy's, whose home is
+    // `<folder>/claude`) supplies it, as the add below writes the folder's facts under its own words.
+    let folder_home = matches!(&slot, record::AddSlot::Folder(base) if base.get("config_home").and_then(Value::as_str).is_some_and(|h| !h.trim().is_empty()));
+    if let Some(harness) = homeless_claude(&record).filter(|_| !folder_home) {
+        return CliAnswer::refuse(1, format!(
+            "fleet seat add: REFUSED - {seat}: record names no config home, and a {harness} seat starts only on a home of its own; name it with --config-home DIR (an absolute directory). Nothing was recorded"));
+    }
+    // EXPLICIT APPROVAL, bound to this home and this worktree: the permission seed (folder trust, bypass acceptance) of a start
+    // reads only this stamp (`home::minted_cwd`), so a named home gets preferences alone unless the operator says so.
+    if flags.contains_key("--approve-start") {
+        let named = |key: &str| record.get(key).and_then(Value::as_str).filter(|s| Path::new(s).is_absolute()).map(str::to_owned);
+        let (Some(home), Some(wt)) = (named("config_home"), named("worktree")) else {
+            return CliAnswer::refuse(1, "fleet seat add: --approve-start binds a home to a worktree, so it needs an absolute --config-home and --cwd. Nothing was recorded".into());
+        };
+        record.insert("minted_home".into(), crate::home::approval_stamp(&home, &wt));
+    }
+    // A model named at enrolment is this seat's start model (start_args::start_model), unlike one a launch or an in-pane
+    // switch recorded, which never chooses.
+    if record.get("model").and_then(Value::as_str).is_some_and(|m| !m.is_empty()) {
+        record.insert("model_source".into(), json!(start_args::ENROLLED_MODEL));
+    }
+    if flags.contains_key("--dry-run") {
+        // The plan names every piece the add makes beside the record, each from the gate the add itself reads.
+        let mut lines = vec![format!(
             "fleet seat add {seat} - plan (nothing recorded): harness {} on {}",
             record.get("harness").and_then(Value::as_str).unwrap_or(""),
             record.get("pane_host").and_then(Value::as_str).unwrap_or(""),
-        )]);
+        )];
+        if let Some(bytes) = optin {
+            lines.push(format!("  power compaction: opted in at add, max_carry_bytes {bytes} ({OPTIN_BYTES_KEY})"));
+        }
+        lines.push(format!("  {}", match start_settings_map(&duty.global_dir) {
+            Ok(map) => crate::keycheck::add_plan(&duty.global_dir, &|key| map.get(key).cloned().unwrap_or(Value::Null), &duty.proc_root, seat, &record),
+            Err(why) => format!("signing key: not known before the add (the settings did not read: {why}); the seat_keys pass after the add decides"),
+        }));
+        lines.extend(agentmint_plan_on_add(duty, &register, seat, &record).into_iter().map(|line| format!("  {line}")));
+        return CliAnswer::out(0, lines);
     }
     record.insert("ts".into(), json!(record::now_ts()));
     match record::admit_new_seat_mode(&duty.global_dir, &register, seat, &mut record, false, replace) {
@@ -221,7 +249,7 @@ fn scan_add(rest: &[String]) -> Result<AddScan, String> {
             if seen.contains_key(word) { return Err(format!("{word} wants one value")); }
             seen.insert(word.to_owned(), value.clone());
             i += 2;
-        } else if word == "--replace" || word == "--dry-run" || word == "--mint-proxy" {
+        } else if word == "--replace" || word == "--dry-run" || word == "--mint-proxy" || word == "--approve-start" {
             seen.insert(word.to_owned(), String::new());
             i += 1;
         } else if word.starts_with("--") {
@@ -234,5 +262,14 @@ fn scan_add(rest: &[String]) -> Result<AddScan, String> {
     Ok(AddScan::Words(words, seen))
 }
 
-/// `tokensource.valid_family` for a `--family` word.
-use crate::recipe::is_family_word as valid_family;
+/// What `--family` must say, in the refusal of an add that does not say it.
+const FAMILY_FORM: &str = "--family WORD names the model family the seat is (claude, codex, gemini, grok, ...): lowercase letters, digits, - and _, up to 32, never `unknown` and never the seat's own name; nothing reads it from the harness, the model or the billing";
+
+fn family_refusal(seat: &str, family: Option<&str>) -> Option<String> {
+    let why = match family {
+        Some(word) if crate::seatwords::names_a_family(seat, word) => return None,
+        Some(word) => format!("--family {word:?} names no family"),
+        None => "it names no --family".to_owned(),
+    };
+    Some(format!("fleet seat add: REFUSED - {seat}: {why}; {FAMILY_FORM}. Nothing was recorded"))
+}

@@ -13,8 +13,8 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
-const gateUsage = "usage: fab gate [run] [--repo DIR] [--plan] [--json] | list [--limit N] [--json] | show RECEIPT [--json]\nlist and show read the shared receipt ledger here (gateread.go); a gate run is the release's fab front (fabd/gate.py), which writes that ledger. Native observed TEST runs/history are fab ci run and fab ci.\n"
-const ciUsage = "usage: fab ci [--limit N] [--before ROW] [--json] | show JOB | run [native fab test options]\nReads native job history, not a keeper verdict; an empty or incomplete page never means green. Use fab ci trunk through the release front for the canonical trunk keeper (land/keeper.py). Old ledger imports are not implemented.\n"
+const gateUsage = "usage: fab gate [run] [--repo DIR] [--plan] [--json] | list [--limit N] [--json] | show RECEIPT [--json]\nlist and show read the shared receipt ledger here (gateread.go); a gate run is the release's fab front (fleetd-gates gate_run.rs; the node's bin/fab-gate-mint mints the receipt), which writes that ledger. Native observed TEST runs/history are fab ci run and fab ci.\n"
+const ciUsage = "usage: fab ci [--limit N] [--before ROW] [--json] | show JOB | run [native fab test options]\nReads native job history, not a keeper verdict; an empty or incomplete page never means green. Use fab ci trunk through the release front for the canonical trunk keeper (fleetd tick ci_trunk, fleetd-gates keeper). Old ledger imports are not implemented.\n"
 const deriveUsage = "usage: fab derive [--limit N] [--before ROW] [--json] | status OP [--json]\nReads native LAND jobs/operations without upgrading job success, old receipts or absent review evidence into LANDED.\n"
 const cellUsage = "usage: fab cell status | join|send --profile NAME [transport arguments]\nOptional explicit FAB_CELL_BIN (legacy MELD_CELL_BIN) transport; never discovers a signer or reads credentials. No transport means OFF, not an attestation.\n"
 const modulesUsage = "usage: fab modules [view] [--repo DIR] [--tip REF] [--json]\nTracked Python module census, not the old ownership/debt registry.\n"
@@ -32,7 +32,7 @@ func cmdGate(args []string) int {
 	}
 	// A clients-only try copy must not silently replace the canonical gate's
 	// receipt semantics with TEST jobs when its release script is absent.
-	return die("fab gate: use the release's fab front for the canonical declared gate and shared receipt ledger (fabd/gate.py); observed TEST runs/history are fab ci run and fab ci")
+	return die("fab gate: use the release's fab front for the canonical declared gate and shared receipt ledger (fleetd-gates gate_run.rs); observed TEST runs/history are fab ci run and fab ci")
 }
 
 func cmdCI(args []string) int {
@@ -44,7 +44,7 @@ func cmdCI(args []string) int {
 			// Observed TEST execution stays distinct from declared gate receipts.
 			return cmdTestObserved(args[1:], "TEST", true)
 		case "trunk":
-			return die("fab ci trunk: use the release's fab front, which serves the canonical trunk keeper (land/keeper.py); bare fab ci reads TEST history")
+			return die("fab ci trunk: use the release's fab front, which serves the canonical trunk keeper (fleetd tick ci_trunk, fleetd-gates keeper); bare fab ci reads TEST history")
 		}
 	}
 	return gateJobs(args, "TEST")
@@ -144,8 +144,6 @@ func gateShow(args []string) int {
 	return cmdJob(append([]string{"get"}, args...))
 }
 
-// Inspections call the authenticated native selector/patch owner. They never
-// import candidate code or gen1, and cannot submit jobs, sign, or move refs.
 func cmdInspect(verb string, args []string) int {
 	if verb == "modules" && len(args) > 0 && args[0] == "view" {
 		args = args[1:]

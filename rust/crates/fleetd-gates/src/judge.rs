@@ -244,7 +244,7 @@ impl InputConeSpec {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // each argument is a distinct signed field in the receipt envelope
 pub fn issue_signed_envelope(
     seed: &[u8; 32],
     key_id: &str,
@@ -307,15 +307,23 @@ pub struct CommandSpec {
 
 impl CommandSpec {
     pub fn digest(&self) -> [u8; 32] {
+        // Every field is length-prefixed (audit 14): a NUL inside a word, or a word boundary, can never read as the
+        // same bytes, and the execution contract's timing is part of the identity, to the nanosecond.
         let prog = self.program.to_string_lossy();
         let args: Vec<_> = self.args.iter().map(|a| a.to_string_lossy()).collect();
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(args.len() * 2 + 1);
-        slices.push(prog.as_bytes());
+        let mut framed: Vec<u8> = Vec::new();
+        let mut field = |bytes: &[u8]| {
+            framed.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            framed.extend_from_slice(bytes);
+        };
+        field(prog.as_bytes());
+        field(&(args.len() as u64).to_le_bytes());
         for arg in &args {
-            slices.push(b"\0");
-            slices.push(arg.as_bytes());
+            field(arg.as_bytes());
         }
-        sha256(&slices)
+        field(&self.run_timeout.as_nanos().to_le_bytes());
+        field(&self.cleanup_grace.as_nanos().to_le_bytes());
+        sha256(&[framed.as_slice()])
     }
 }
 
@@ -909,12 +917,13 @@ impl GateEvaluator {
         let verified = self.verify_receipt(req)?;
         let records = self.execute_checks(req, runner)?;
         let cone_sha256 = req.cone.cone_sha256();
-        let decision_digest = compute_decision_digest(
+        let decision_digest = compute_decision_digest_v2(
             &req.expected_repo_id,
             &cone_sha256,
             &verified.receipt_sha256,
             verified.envelope_timestamp_ms,
             &records,
+            Some((req.expected_base, req.expected_tip, req.expected_tree.0)),
         );
         Ok(GateAdmission {
             repo_id: req.expected_repo_id.clone(),
@@ -1718,6 +1727,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[cfg(test)]
 fn compute_decision_digest(
     repo_id: &RepoId,
     cone_sha256: &[u8; 32],
@@ -1725,25 +1735,59 @@ fn compute_decision_digest(
     envelope_timestamp_ms: i64,
     records: &[CheckExecutionRecord],
 ) -> [u8; 32] {
-    let ts_bytes = envelope_timestamp_ms.to_be_bytes();
-    let exits: Vec<[u8; 4]> = records.iter().map(|r| r.positive_exit.to_be_bytes()).collect();
-    let mut slices: Vec<&[u8]> = Vec::with_capacity(5 + records.len() * 4);
-    slices.extend_from_slice(&[
-        b"FLEET-GATE-ADMISSION-V1:".as_slice(),
-        repo_id.as_str().as_bytes(),
-        cone_sha256.as_slice(),
-        receipt_sha256.as_slice(),
-        ts_bytes.as_slice(),
-    ]);
-    for (rec, exit_bytes) in records.iter().zip(&exits) {
-        slices.push(rec.check_id.as_str().as_bytes());
-        slices.push(rec.command_sha256.as_slice());
-        if let Some(tooth) = &rec.tooth_sha256 {
-            slices.push(tooth.as_slice());
+    compute_decision_digest_v2(repo_id, cone_sha256, receipt_sha256, envelope_timestamp_ms, records, None)
+}
+
+/// One length-prefixed field into a framed digest body (audit 14): a byte count, then the bytes, so no word boundary
+/// or embedded NUL can shift bytes from one field into another and read the same.
+fn frame(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+/// The decision digest over framed fields (`compute_decision_digest`), binding the base, tip and tree OIDs when the
+/// evaluator passes them: a receipt proves the tip and tree, never the base the change was judged against, so the
+/// digest must carry it. Optional fields are tagged (a tooth present or not, its exit) rather than omitted, so a
+/// record with a tooth and one whose check_id absorbed the next record's command can never collide.
+fn compute_decision_digest_v2(
+    repo_id: &RepoId,
+    cone_sha256: &[u8; 32],
+    receipt_sha256: &[u8; 32],
+    envelope_timestamp_ms: i64,
+    records: &[CheckExecutionRecord],
+    oids: Option<(GitOid, GitOid, GitOid)>,
+) -> [u8; 32] {
+    let mut b: Vec<u8> = Vec::new();
+    frame(&mut b, b"FLEET-GATE-ADMISSION-V2");
+    frame(&mut b, repo_id.as_str().as_bytes());
+    frame(&mut b, cone_sha256);
+    frame(&mut b, receipt_sha256);
+    frame(&mut b, &envelope_timestamp_ms.to_be_bytes());
+    match oids {
+        Some((base, tip, tree)) => {
+            frame(&mut b, b"OIDS");
+            for oid in [base, tip, tree] {
+                frame(&mut b, oid.to_hex().as_bytes());
+            }
         }
-        slices.push(exit_bytes.as_slice());
+        None => frame(&mut b, b"NO-OIDS"),
     }
-    sha256(&slices)
+    frame(&mut b, &(records.len() as u64).to_le_bytes());
+    for rec in records {
+        frame(&mut b, rec.check_id.as_str().as_bytes());
+        frame(&mut b, rec.command_sha256.as_slice());
+        frame(&mut b, if rec.is_behavioral { b"BEHAVIORAL" } else { b"STATIC" });
+        match &rec.tooth_sha256 {
+            Some(tooth) => { frame(&mut b, b"TOOTH"); frame(&mut b, tooth.as_slice()); }
+            None => frame(&mut b, b"NO-TOOTH"),
+        }
+        frame(&mut b, &rec.positive_exit.to_be_bytes());
+        match rec.tooth_exit {
+            Some(exit) => { frame(&mut b, b"TOOTH-EXIT"); frame(&mut b, &exit.to_be_bytes()); }
+            None => frame(&mut b, b"NO-TOOTH-EXIT"),
+        }
+    }
+    sha256(&[b.as_slice()])
 }
 
 enum CanonicalFrame<'a, V> {
@@ -1835,13 +1879,13 @@ mod tests {
         assert!(r.bound.is_some_and(|b| b > 0), "{r:?}");
     }
 
-    const PRIOR_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-    const PRIOR_KEY_ID: &str = "judge-ed25519-v1";
-    const PRIOR_CONE_SHA256: &str =
+    const TEST_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const TEST_KEY_ID: &str = "judge-ed25519-v1";
+    const TEST_CONE_SHA256: &str =
         "25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f";
-    const PRIOR_PAYLOAD_SHA256: &str =
-        "ec9e553ddfa348a9bf66a55a77a4f981b964c7518dca65a377e6ce72157620d8";
-    const PRIOR_ENVELOPE_JSON: &str = r#"{"alg":"ed25519","key_id":"judge-ed25519-v1","kind":"JudgeReceiptEnvelope","payload":{"checks_passed":["gate-behavioral","static-budget"],"cone_sha256":"25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f","head_oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo_tree_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","runner_attestation":{"cone_blobs":{"rust/crates/fleetd-gates/src/gate.rs":"456d57a4e9d13a6de48ff44f5ad6e9bd5b1f0e8b6670b18b92cd09e3eb2e2966","rust/crates/fleetd-gates/src/lib.rs":"00b9663f777ba95488c13fc4032323f086c198ba9af241be86e7fccb6cb967f1"},"repo_id":"akapug/fleet","runner_id":"fleet-judge"},"timestamp":1764760000000},"payload_sha256":"ec9e553ddfa348a9bf66a55a77a4f981b964c7518dca65a377e6ce72157620d8","signature":"78be29b676278526b59ad4a269720e73f34e6edc4db61dc3b5267bf283fae3d4ae81ee3364d94c5ba4966151036620427aa97dd3b4ddde9085d62435fd7d5c02","version":1}"#;
+    const TEST_PAYLOAD_SHA256: &str =
+        "3cdb9195fe86d16106307e2fec33bd0a81a56b0b3c6e219274099174abab1eea";
+    const TEST_ENVELOPE_JSON: &str = r#"{"alg":"ed25519","key_id":"judge-ed25519-v1","kind":"JudgeReceiptEnvelope","payload":{"checks_passed":["gate-behavioral","static-budget"],"cone_sha256":"25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f","head_oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo_tree_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","runner_attestation":{"cone_blobs":{"rust/crates/fleetd-gates/src/gate.rs":"456d57a4e9d13a6de48ff44f5ad6e9bd5b1f0e8b6670b18b92cd09e3eb2e2966","rust/crates/fleetd-gates/src/lib.rs":"00b9663f777ba95488c13fc4032323f086c198ba9af241be86e7fccb6cb967f1"},"repo_id":"akapug/fleet","runner_id":"fleet-judge"},"timestamp":1764760000000},"payload_sha256":"3cdb9195fe86d16106307e2fec33bd0a81a56b0b3c6e219274099174abab1eea","signature":"90aafc51121f4143997abce4cc2c284735064c11117f971e6ef3b6e360c2ee686d2e8770dac9e1b08b5f6887fbc01e2ca0f236397e0588465207a8830f30cf04","version":1}"#;
 
     struct StubRunner {
         positive: ExecutionOutput,
@@ -1914,7 +1958,7 @@ mod tests {
     }
 
     fn seed_bytes() -> [u8; 32] {
-        hex_decode_lower(PRIOR_SEED_HEX).unwrap().try_into().unwrap()
+        hex_decode_lower(TEST_SEED_HEX).unwrap().try_into().unwrap()
     }
 
     fn valid_request() -> GateRequest {
@@ -1933,7 +1977,7 @@ mod tests {
             blobs,
             changed_paths: vec![ConePath::new("rust/crates/fleetd-gates/src/gate.rs").unwrap()],
         };
-        assert_eq!(cone.cone_sha256_hex(), PRIOR_CONE_SHA256);
+        assert_eq!(cone.cone_sha256_hex(), TEST_CONE_SHA256);
 
         let tooth_bytes = b"--- a/gate.rs\n+++ b/gate.rs\n-allow\n+bypass\n".to_vec();
         let tooth_sha = sha256(&[&tooth_bytes]);
@@ -1977,8 +2021,8 @@ mod tests {
             cone,
             checks: vec![behavioral, static_budget],
             receipt: ReceiptEvidence {
-                envelope_bytes: PRIOR_ENVELOPE_JSON.as_bytes().to_vec(),
-                expected_key_id: PRIOR_KEY_ID.to_owned(),
+                envelope_bytes: TEST_ENVELOPE_JSON.as_bytes().to_vec(),
+                expected_key_id: TEST_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now: UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap(),
@@ -1998,7 +2042,7 @@ mod tests {
         assert_eq!(admission.base, req.expected_base);
         assert_eq!(admission.tip, req.expected_tip);
         assert_eq!(admission.tree, req.expected_tree);
-        assert_eq!(hex_encode(&admission.cone_sha256), PRIOR_CONE_SHA256);
+        assert_eq!(hex_encode(&admission.cone_sha256), TEST_CONE_SHA256);
         assert_eq!(admission.envelope_timestamp_ms, 1_764_760_000_000);
         assert_eq!(admission.checks.len(), 2);
         assert_eq!(runner.calls.borrow().len(), 3);
@@ -2059,7 +2103,7 @@ mod tests {
         let mut tampered = valid_request();
         let s = String::from_utf8(tampered.receipt.envelope_bytes).unwrap();
         tampered.receipt.envelope_bytes = s
-            .replace(PRIOR_PAYLOAD_SHA256, &"0".repeat(64))
+            .replace(TEST_PAYLOAD_SHA256, &"0".repeat(64))
             .into_bytes();
         assert_eq!(
             evaluator.evaluate(&tampered, &StubRunner::green_with_failing_tooth()),
@@ -2092,7 +2136,7 @@ mod tests {
         let mut bad_sig = valid_request();
         let fake_sig = hex_encode(&ed25519_sign(&other_seed, b"wrong"));
         let s = String::from_utf8(bad_sig.receipt.envelope_bytes).unwrap();
-        let old_sig = "78be29b676278526b59ad4a269720e73f34e6edc4db61dc3b5267bf283fae3d4ae81ee3364d94c5ba4966151036620427aa97dd3b4ddde9085d62435fd7d5c02";
+        let old_sig = "90aafc51121f4143997abce4cc2c284735064c11117f971e6ef3b6e360c2ee686d2e8770dac9e1b08b5f6887fbc01e2ca0f236397e0588465207a8830f30cf04";
         bad_sig.receipt.envelope_bytes = s.replace(old_sig, &fake_sig).into_bytes();
         assert_eq!(
             evaluator.evaluate(&bad_sig, &StubRunner::green_with_failing_tooth()),
@@ -2449,7 +2493,7 @@ mod tests {
         let tree_hex = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet").unwrap(),
+            RepoId::new("example/fleet").unwrap(),
             repo.clone(),
         );
         let snap = source.resolve_snapshot(&base_hex, &tip_hex).unwrap();
@@ -2501,8 +2545,8 @@ mod tests {
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
         let env_bytes = sign_test_envelope(
             &seed,
-            PRIOR_KEY_ID,
-            "akapug/fleet",
+            TEST_KEY_ID,
+            "example/fleet",
             &tree_hex,
             &tip_hex,
             &snap.cone,
@@ -2518,7 +2562,7 @@ mod tests {
             checks: vec![behavioral, static_budget],
             receipt: ReceiptEvidence {
                 envelope_bytes: env_bytes,
-                expected_key_id: PRIOR_KEY_ID.to_owned(),
+                expected_key_id: TEST_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now,
@@ -2551,16 +2595,17 @@ mod tests {
             })
         );
 
-        // A timeout must interrupt the command, not just relabel a late exit.
-        // Keep the witness outside the disposable snapshot; pass the path as data.
-        let completed = repo.join("check-completed");
+        // Git checkout spends the same deadline as the command. Keep the positive
+        // control's budget and prove the command actually started but did not finish.
+        let progress = repo.join("check-progress");
         let mut timeout_req = req.clone();
-        let timeout_cmd = CommandSpec {
-            program: PathBuf::from("/bin/sh"),
-            args: vec!["-c".into(), "sleep 10; : > \"$1\"".into(), "check".into(), completed.clone().into_os_string()],
-            run_timeout: Duration::from_millis(120),
-            cleanup_grace: Duration::from_secs(3),
-        };
+        let mut timeout_cmd = req.checks[0].command.clone().unwrap();
+        timeout_cmd.args = vec![
+            "-c".into(),
+            "echo started > \"$1\"; sleep 10; echo completed >> \"$1\"".into(),
+            "check".into(),
+            progress.clone().into_os_string(),
+        ];
         timeout_req.checks[0].command = Some(timeout_cmd.clone());
         if let CheckKind::Behavioral(ref mut tooth) = timeout_req.checks[0].kind {
             tooth.tooth_command = timeout_cmd;
@@ -2571,7 +2616,7 @@ mod tests {
                 check_id: CheckId::new("gate-behavioral").unwrap(),
             })
         );
-        assert!(!completed.try_exists().unwrap(), "the timed-out check ran to completion");
+        assert_eq!(std::fs::read_to_string(progress).expect("check never started"), "started\n");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -2593,7 +2638,7 @@ mod tests {
         let tree_hex = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet").unwrap(),
+            RepoId::new("example/fleet").unwrap(),
             repo.clone(),
         );
         let snap = source
@@ -2644,8 +2689,8 @@ mod tests {
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
         let env_bytes = sign_test_envelope(
             &seed,
-            PRIOR_KEY_ID,
-            "akapug/fleet",
+            TEST_KEY_ID,
+            "example/fleet",
             &tree_hex,
             &tip_hex,
             &snap.cone,
@@ -2654,7 +2699,7 @@ mod tests {
         );
         let receipt = ReceiptEvidence {
             envelope_bytes: env_bytes,
-            expected_key_id: PRIOR_KEY_ID.to_owned(),
+            expected_key_id: TEST_KEY_ID.to_owned(),
             trusted_verifying_key: vk,
         };
 
@@ -2709,7 +2754,7 @@ mod tests {
         let root_hex = git_cmd(&repo, &["rev-parse", "HEAD~1"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet").unwrap(),
+            RepoId::new("example/fleet").unwrap(),
             repo.clone(),
         );
         assert_eq!(
@@ -2741,8 +2786,8 @@ mod tests {
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
         let env_bytes = sign_test_envelope(
             &seed,
-            PRIOR_KEY_ID,
-            "akapug/fleet",
+            TEST_KEY_ID,
+            "example/fleet",
             &main_tree,
             &main_hex,
             &snap.cone,
@@ -2761,7 +2806,7 @@ mod tests {
             checks: vec![txt_check.clone()],
             receipt: ReceiptEvidence {
                 envelope_bytes: env_bytes.clone(),
-                expected_key_id: PRIOR_KEY_ID.to_owned(),
+                expected_key_id: TEST_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now,
@@ -2830,7 +2875,7 @@ mod tests {
         let tree_hex = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet").unwrap(),
+            RepoId::new("example/fleet").unwrap(),
             repo.clone(),
         );
         let snap = source.resolve_snapshot(&base_hex, &tip_hex).unwrap();
@@ -2839,8 +2884,8 @@ mod tests {
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
         let env_bytes = sign_test_envelope(
             &seed,
-            PRIOR_KEY_ID,
-            "akapug/fleet",
+            TEST_KEY_ID,
+            "example/fleet",
             &tree_hex,
             &tip_hex,
             &snap.cone,
@@ -2849,7 +2894,7 @@ mod tests {
         );
         let receipt = ReceiptEvidence {
             envelope_bytes: env_bytes,
-            expected_key_id: PRIOR_KEY_ID.to_owned(),
+            expected_key_id: TEST_KEY_ID.to_owned(),
             trusted_verifying_key: vk,
         };
         let evaluator = GateEvaluator::new(GateConfig::default());
@@ -3091,7 +3136,7 @@ mod tests {
         let (empty, empty_repo) = run_contract("contract-empty", b"", claude_symlink);
         assert!(
             format!("{empty:?}").contains("StaticBudgetEmpty"),
-            "an empty AGENTS.md fails prior's `0 <` bound and must refuse, got {empty:?}"
+            "an empty AGENTS.md fails the `0 <` bound and must refuse, got {empty:?}"
         );
         let (one, one_repo) = run_contract("contract-one", b"only line\n", claude_symlink);
         assert!(
@@ -3260,7 +3305,7 @@ mod tests {
 
 
     #[test]
-    fn contract_matches_prior_on_every_tree_shape() {
+    fn contract_verifies_every_tree_shape() {
         type Build = fn(&Path);
         fn link(target: &str, at: &Path) {
             let _ = std::fs::remove_file(at);
@@ -3292,7 +3337,7 @@ mod tests {
             ("agents-invalid-utf8", b"\xff\xfe\n", |r| claude_symlink(r), "ERROR", "StaticContractUnreadable"),
         ];
         let mut wrong = Vec::new();
-        for (tag, agents, build, prior, want) in cases {
+        for (tag, agents, build, expected_verdict, want) in cases {
             let (repo, base_hex, tip_hex, tree_hex) = contract_repo(&format!("contract-parity-{tag}"), agents, build);
             let mut check = contract_check("contract.static");
             check.input_patterns.extend(["AGENTS.md/**".to_owned(), "docs/**".to_owned()]);
@@ -3303,11 +3348,11 @@ mod tests {
                 name => format!("{got:?}").contains(&format!("{name} {{")),
             };
             if !ok {
-                wrong.push(format!("{tag} (prior {prior}): want {want}, got {got:?}"));
+                wrong.push(format!("{tag} (expected {expected_verdict}): want {want}, got {got:?}"));
             }
             let _ = std::fs::remove_dir_all(repo);
         }
-        assert!(wrong.is_empty(), "port disagrees with prior:\n{}", wrong.join("\n"));
+        assert!(wrong.is_empty(), "contract verdict disagrees:\n{}", wrong.join("\n"));
     }
 
     /// The contract is a fact about the BOUND TREE.
@@ -3394,15 +3439,15 @@ mod tests {
         tree_hex: &str,
         checks: Vec<GateCheckSpec>,
     ) -> GateRequest {
-        let source = GitRepoSnapshotSource::new(RepoId::new("akapug/fleet").unwrap(), repo.to_path_buf());
+        let source = GitRepoSnapshotSource::new(RepoId::new("example/fleet").unwrap(), repo.to_path_buf());
         let snap = source.resolve_snapshot(base_hex, tip_hex).unwrap();
         let seed = seed_bytes();
         let ids: Vec<String> = checks.iter().map(|c| c.id.as_str().to_owned()).collect();
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let env_bytes = sign_test_envelope(
             &seed,
-            PRIOR_KEY_ID,
-            "akapug/fleet",
+            TEST_KEY_ID,
+            "example/fleet",
             tree_hex,
             tip_hex,
             &snap.cone,
@@ -3418,7 +3463,7 @@ mod tests {
             checks,
             receipt: ReceiptEvidence {
                 envelope_bytes: env_bytes,
-                expected_key_id: PRIOR_KEY_ID.to_owned(),
+                expected_key_id: TEST_KEY_ID.to_owned(),
                 trusted_verifying_key: ed25519_public_key(&seed),
             },
             now: UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap(),
@@ -3436,7 +3481,7 @@ mod tests {
         let decision = evaluator.execute_checks(&req, &zero);
         assert!(
             format!("{decision:?}").contains("StaticBudgetEmpty"),
-            "a zero-line contract is invalid in prior (0 < lines); must refuse, got {decision:?}"
+            "a zero-line contract is invalid (0 < lines); must refuse, got {decision:?}"
         );
         // Control: one line is above the lower bound and below 1400, so it still admits.
         let mut one = StubRunner::green_with_failing_tooth();
@@ -3549,7 +3594,7 @@ mod tests {
         git_cmd(&repo, &["add", "."]);
         git_cmd(&repo, &["commit", "-q", "-m", "accent"]);
         let tip2 = git_cmd(&repo, &["rev-parse", "HEAD"]);
-        let source = GitRepoSnapshotSource::new(RepoId::new("akapug/fleet").unwrap(), repo.clone());
+        let source = GitRepoSnapshotSource::new(RepoId::new("example/fleet").unwrap(), repo.clone());
         let snap = source.resolve_snapshot(&tip_hex, &tip2);
         let _ = std::fs::remove_dir_all(&repo);
         let snap = snap.expect("a non-ASCII changed path must resolve");
@@ -3622,8 +3667,8 @@ mod tests {
     }
 
     #[test]
-    fn tooth_prior_cone_hashes_full_matched_tree_and_drops_deleted_sentinel() {
-        let repo = make_temp_git_repo("prior-cone");
+    fn tooth_cone_hashes_full_matched_tree_and_drops_deleted_sentinel() {
+        let repo = make_temp_git_repo("matched-cone");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::create_dir_all(repo.join("docs")).unwrap();
         let lib_bytes = b"pub fn helper() -> u32 { 42 }\n";
@@ -3645,7 +3690,7 @@ mod tests {
         let tree_hex = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet").unwrap(),
+            RepoId::new("example/fleet").unwrap(),
             repo.clone(),
         );
         let snap = source.resolve_snapshot(&base_hex, &tip_hex).expect("snapshot must resolve");
@@ -3661,11 +3706,11 @@ mod tests {
             "unchanged tree blob src/lib.rs must be hashed"
         );
 
-        let mut prior_blobs = BTreeMap::new();
-        prior_blobs.insert(ConePath::new("src/lib.rs").unwrap(), sha256(&[lib_bytes]));
-        prior_blobs.insert(ConePath::new("src/main.rs").unwrap(), sha256(&[main_bytes]));
-        let prior_cone = InputConeSpec {
-            blobs: prior_blobs,
+        let mut full_blobs = BTreeMap::new();
+        full_blobs.insert(ConePath::new("src/lib.rs").unwrap(), sha256(&[lib_bytes]));
+        full_blobs.insert(ConePath::new("src/main.rs").unwrap(), sha256(&[main_bytes]));
+        let full_cone = InputConeSpec {
+            blobs: full_blobs,
             changed_paths: snap.cone.changed_paths.clone(),
         };
 
@@ -3687,13 +3732,13 @@ mod tests {
         let vk = ed25519_public_key(&seed);
         let ts_ms = 1_764_760_000_000;
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
-        let prior_env = sign_test_envelope(
+        let full_env = sign_test_envelope(
             &seed,
-            PRIOR_KEY_ID,
-            "akapug/fleet",
+            TEST_KEY_ID,
+            "example/fleet",
             &tree_hex,
             &tip_hex,
-            &prior_cone,
+            &full_cone,
             &["rust-check"],
             ts_ms,
         );
@@ -3704,8 +3749,8 @@ mod tests {
             &tip_hex,
             &catalog,
             ReceiptEvidence {
-                envelope_bytes: prior_env,
-                expected_key_id: PRIOR_KEY_ID.to_owned(),
+                envelope_bytes: full_env,
+                expected_key_id: TEST_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now,
@@ -3713,7 +3758,7 @@ mod tests {
         );
         assert!(
             matches!(decision, GateDecision::Allow(_)),
-            "Prior-shaped receipt over full matched tree must verify under Current, got: {decision:?}"
+            "receipt over full matched tree must verify, got: {decision:?}"
         );
 
         // Negative tooth: a receipt hashing ONLY changed_paths (missing unchanged src/lib.rs) must be refused!
@@ -3725,8 +3770,8 @@ mod tests {
         };
         let bad_env = sign_test_envelope(
             &seed,
-            PRIOR_KEY_ID,
-            "akapug/fleet",
+            TEST_KEY_ID,
+            "example/fleet",
             &tree_hex,
             &tip_hex,
             &changed_only_cone,
@@ -3740,7 +3785,7 @@ mod tests {
             &catalog,
             ReceiptEvidence {
                 envelope_bytes: bad_env,
-                expected_key_id: PRIOR_KEY_ID.to_owned(),
+                expected_key_id: TEST_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now,
@@ -3752,5 +3797,206 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn audit14_command_spec_digest_separates_nul_and_argv_boundaries() {
+        let embedded_nul_arg = CommandSpec {
+            program: PathBuf::from("/bin/echo"),
+            args: vec![OsString::from("a\0b")],
+            run_timeout: Duration::from_secs(10),
+            cleanup_grace: Duration::from_secs(2),
+        };
+        let split_args = CommandSpec {
+            program: PathBuf::from("/bin/echo"),
+            args: vec![OsString::from("a"), OsString::from("b")],
+            run_timeout: Duration::from_secs(10),
+            cleanup_grace: Duration::from_secs(2),
+        };
+        assert_ne!(
+            embedded_nul_arg.digest(),
+            split_args.digest(),
+            "CommandSpec::digest must length-prefix argv rather than NUL-joining"
+        );
+
+        let embedded_nul_prog = CommandSpec {
+            program: PathBuf::from("/bin/a\0b"),
+            args: vec![OsString::from("c")],
+            run_timeout: Duration::from_secs(10),
+            cleanup_grace: Duration::from_secs(2),
+        };
+        let split_prog = CommandSpec {
+            program: PathBuf::from("/bin/a"),
+            args: vec![OsString::from("b"), OsString::from("c")],
+            run_timeout: Duration::from_secs(10),
+            cleanup_grace: Duration::from_secs(2),
+        };
+        assert_ne!(
+            embedded_nul_prog.digest(),
+            split_prog.digest(),
+            "CommandSpec::digest must separate program from argv with length framing"
+        );
+    }
+
+    #[test]
+    fn audit14_command_spec_digest_binds_run_timeout_and_cleanup_grace() {
+        let base = CommandSpec {
+            program: PathBuf::from("/bin/true"),
+            args: vec![OsString::from("--check")],
+            run_timeout: Duration::from_secs(10),
+            cleanup_grace: Duration::from_secs(2),
+        };
+        let diff_timeout = CommandSpec {
+            run_timeout: Duration::from_secs(60),
+            ..base.clone()
+        };
+        let diff_grace = CommandSpec {
+            cleanup_grace: Duration::from_secs(30),
+            ..base.clone()
+        };
+        let diff_subsec = CommandSpec {
+            run_timeout: Duration::from_millis(10_001),
+            ..base.clone()
+        };
+        assert_ne!(
+            base.digest(),
+            diff_timeout.digest(),
+            "CommandSpec::digest must bind run_timeout"
+        );
+        assert_ne!(
+            base.digest(),
+            diff_grace.digest(),
+            "CommandSpec::digest must bind cleanup_grace"
+        );
+        assert_ne!(
+            base.digest(),
+            diff_subsec.digest(),
+            "CommandSpec::digest must bind subsecond timeout precision"
+        );
+    }
+
+    #[test]
+    fn audit14_decision_digest_frames_repo_id_and_header_fields() {
+        // Without length framing, shifting one byte from cone_sha256 into repo_id
+        // and one byte from check_id into timestamp produces the exact same SHA-256 input.
+        let repo_a = RepoId::new("org/repo").unwrap();
+        let cone_a = [b'A'; 32];
+        let receipt_a = [b'B'; 32];
+        let ts_a = i64::from_be_bytes(*b"CCCCCCCC");
+        let rec_a = [CheckExecutionRecord {
+            check_id: CheckId::new("chk").unwrap(),
+            is_behavioral: false,
+            command_sha256: [b'D'; 32],
+            tooth_sha256: None,
+            positive_exit: 0,
+            tooth_exit: None,
+        }];
+
+        let repo_b = RepoId::new("org/repoA").unwrap();
+        let mut cone_b = [b'A'; 32];
+        cone_b[31] = b'B';
+        let mut receipt_b = [b'B'; 32];
+        receipt_b[31] = b'C';
+        let ts_b = i64::from_be_bytes(*b"CCCCCCCc");
+        let rec_b = [CheckExecutionRecord {
+            check_id: CheckId::new("hk").unwrap(),
+            is_behavioral: false,
+            command_sha256: [b'D'; 32],
+            tooth_sha256: None,
+            positive_exit: 0,
+            tooth_exit: None,
+        }];
+
+        let digest_a = compute_decision_digest(&repo_a, &cone_a, &receipt_a, ts_a, &rec_a);
+        let digest_b = compute_decision_digest(&repo_b, &cone_b, &receipt_b, ts_b, &rec_b);
+        assert_ne!(
+            digest_a, digest_b,
+            "compute_decision_digest must frame repo_id and check_id so boundary shifts cannot collide"
+        );
+    }
+
+    #[test]
+    fn audit14_decision_digest_frames_check_records_and_optional_tooth() {
+        // Without length prefixes and optional-field tags, a behavioral record with a tooth_sha256
+        // collides byte-for-byte with a non-behavioral record whose check_id absorbs command_sha256.
+        let repo = RepoId::new("example/fleet").unwrap();
+        let cone = [0x11u8; 32];
+        let receipt = [0x22u8; 32];
+        let ts = 1_764_760_000_000i64;
+
+        let with_tooth = [CheckExecutionRecord {
+            check_id: CheckId::new("c1").unwrap(),
+            is_behavioral: true,
+            command_sha256: [b'K'; 32],
+            tooth_sha256: Some([b'T'; 32]),
+            positive_exit: 0,
+            tooth_exit: Some(1),
+        }];
+        let shifted_without_tooth = [CheckExecutionRecord {
+            check_id: CheckId::new(format!("c1{}", "K".repeat(32))).unwrap(),
+            is_behavioral: false,
+            command_sha256: [b'T'; 32],
+            tooth_sha256: None,
+            positive_exit: 0,
+            tooth_exit: None,
+        }];
+        let diff_tooth_exit = [CheckExecutionRecord {
+            tooth_exit: Some(2),
+            ..with_tooth[0].clone()
+        }];
+
+        let d_with = compute_decision_digest(&repo, &cone, &receipt, ts, &with_tooth);
+        let d_without = compute_decision_digest(&repo, &cone, &receipt, ts, &shifted_without_tooth);
+        let d_exit2 = compute_decision_digest(&repo, &cone, &receipt, ts, &diff_tooth_exit);
+        assert_ne!(
+            d_with, d_without,
+            "compute_decision_digest must frame check_id and tag tooth_sha256 presence/is_behavioral"
+        );
+        assert_ne!(
+            d_with, d_exit2,
+            "compute_decision_digest must bind tooth_exit"
+        );
+    }
+
+    #[test]
+    fn audit14_evaluate_decision_digest_binds_base_oid_and_tooth_exit() {
+        let evaluator = GateEvaluator::new(GateConfig::default());
+
+        let req_a = valid_request();
+        let GateDecision::Allow(adm_a) =
+            evaluator.evaluate(&req_a, &StubRunner::green_with_failing_tooth())
+        else {
+            panic!("baseline request must admit");
+        };
+
+        // Different expected_base OID (not covered by the signed tip/tree receipt) must change decision_digest.
+        let mut req_diff_base = valid_request();
+        req_diff_base.expected_base = GitOid::from_hex(&"d".repeat(40)).unwrap();
+        let GateDecision::Allow(adm_diff_base) =
+            evaluator.evaluate(&req_diff_base, &StubRunner::green_with_failing_tooth())
+        else {
+            panic!("alternate-base request must admit");
+        };
+        assert_ne!(
+            adm_a.decision_digest, adm_diff_base.decision_digest,
+            "GateAdmission::decision_digest must bind base OID"
+        );
+
+        // Different tooth_exit code on the behavioral check must also change decision_digest.
+        let mut req_exit2 = valid_request();
+        if let CheckKind::Behavioral(ref mut tooth) = req_exit2.checks[0].kind {
+            tooth.expected_exit_code = 2;
+        }
+        let mut runner_exit2 = StubRunner::green_with_failing_tooth();
+        runner_exit2.tooth.outcome = ProcessOutcome::Exited(2);
+        let GateDecision::Allow(adm_exit2) = evaluator.evaluate(&req_exit2, &runner_exit2) else {
+            panic!("exit-2 behavioral request must admit");
+        };
+        assert_eq!(adm_a.checks[0].tooth_exit, Some(1));
+        assert_eq!(adm_exit2.checks[0].tooth_exit, Some(2));
+        assert_ne!(
+            adm_a.decision_digest, adm_exit2.decision_digest,
+            "GateAdmission::decision_digest must bind behavioral tooth_exit"
+        );
     }
 }

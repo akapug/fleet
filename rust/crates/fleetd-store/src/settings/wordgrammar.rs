@@ -6,7 +6,7 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 4] = ["capword", "family_lanes", "plan_lanes", "outward_allowed"];
+pub(crate) const GRAMMARS: [&str; 5] = ["capword", "family_lanes", "plan_lanes", "outward_allowed", "train_priority"];
 
 const WORD_UNTIL: [&str; 2] = ["valid_until", "until"];
 
@@ -91,6 +91,7 @@ fn form(grammar: &str) -> &'static str {
         "capword" => "<seat-or-family>=<N>[:valid_until=YYYY-MM-DD][:premise=<store-id>]",
         "family_lanes" => "<family>=<N>[:split=<seat>/<w>+<seat>/<w>...][:basis=<slug>][:floor=<N>][:ceiling=<N>][:override=<who>][:valid_until=YYYY-MM-DD][:premise=<store-id>]",
         "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
+        "train_priority" => "<lane/... or 7-64 lowercase hex>@<zoned ISO instant> (e.g. lane/fix@2026-12-14T22:04Z)",
         _ => "<family>=<N>[:basis=<slug>]",
     }
 }
@@ -310,11 +311,46 @@ fn outward_allowed_why(word: &str) -> Option<String> {
     }
 }
 
+/// scripts/land lead_entries: minute precision or seconds, with a mandatory zone.
+/// Keep its whole-second precision; expiry is the reader's decision, not a write error.
+/// Reject invalid offsets even though the reader would do arithmetic on them.
+fn train_instant_ok(when: &str) -> bool {
+    let Some((day, time)) = when.split_once('T') else { return false };
+    let Some(at) = time.find(['Z', 'z', '+', '-']) else { return false };
+    let (clock, zone) = time.split_at(at);
+    let clock = match clock.split_once('.') {
+        Some((hms, frac)) if hms.len() == 8 && !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => hms,
+        Some(_) => return false,
+        None => clock,
+    };
+    let seconds = if clock.len() == 5 { ":00" } else { "" };
+    let mut zone = zone.to_owned();
+    if zone.len() == 5 && zone.is_ascii() { // ±HHMM → ±HH:MM
+        zone.insert(3, ':');
+    }
+    rfc3339_with_offset_ok(&format!("{day}T{clock}{seconds}{zone}"))
+}
+
+fn train_priority_why(entry: &str) -> Option<String> {
+    let compact = entry.replace([' ', '\t', '\r', '\n'], "");
+    let (word, when) = compact.split_once('@').unwrap_or((&compact, ""));
+    let lane = word.strip_prefix("lane/").is_some_and(|name| {
+        name.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+    });
+    let tip = (7..=64).contains(&word.len()) && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !lane && !tip {
+        return Some("names no lane or tip".into());
+    }
+    (!train_instant_ok(when)).then(|| "names no instant with its zone".into())
+}
+
 pub fn word_error(grammar: &str, word: &str) -> Option<String> {
     match grammar {
         "capword" => capword_why(word),
         "family_lanes" => family_lanes_why(word),
         "outward_allowed" => outward_allowed_why(word),
+        "train_priority" => train_priority_why(word),
         _ => plan_lanes_why(word),
     }
 }
@@ -414,7 +450,9 @@ pub fn refusal(key: &str, entry: Option<&Value>, old: &Value, new: &Value) -> Op
             _ => Vec::new(),
         }
     };
-    let standing = texts(Some(old));
+    // The train reads the replacement as an ordered list. A previously ignored
+    // entry must not survive as the only priority when a valid word is removed.
+    let standing = if grammar == "train_priority" { Vec::new() } else { texts(Some(old)) };
     let sentinels = texts(entry.and_then(|e| e.get("default")));
     let bad: Vec<String> = items
         .iter()

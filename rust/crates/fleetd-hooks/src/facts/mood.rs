@@ -26,8 +26,6 @@ use fleetd_infra::json::truthy;
 
 /// One seat's check-in or ask mark, read whole.
 const SEAT_FILE_MAX_BYTES: u64 = 1 << 20;
-/// One history file (the live one or its `.1` roll), read whole.
-const HISTORY_MAX_BYTES: u64 = 32 << 20;
 /// `mood_ask.KEEP_ASKS`.
 const KEEP_ASKS: usize = 8;
 /// Bounded number of mood history files cached in memory (`seat-mood.jsonl` + `.1` per estate).
@@ -73,67 +71,82 @@ struct MoodFileEntry {
 }
 
 impl MoodFileEntry {
-    fn fold_bytes(&mut self, data: &[u8]) {
-        let mut consumed = 0usize;
-        for raw in data.split_inclusive(|b| *b == b'\n') {
-            if !raw.ends_with(b"\n") {
-                break;
-            }
-            consumed += raw.len();
-            self.line_count += 1;
-            let line_no = self.line_count;
-            let Ok(text) = std::str::from_utf8(raw) else { continue };
-            let row = match fleetd_infra::json::decode::<Value>(text.trim_end().as_bytes()) {
-                Ok(row) => row,
-                Err(_) => {
-                    if self.bad_lines.len() < MAX_BAD_LINES {
-                        self.bad_lines.push((line_no, text.to_ascii_lowercase()));
-                    } else {
-                        self.bad_overflow = true;
-                    }
-                    continue;
-                }
-            };
-            let Some(map) = row.as_object() else { continue };
-            if map.get("kind").is_some_and(truthy) {
-                continue;
-            }
-            let Some(seat_lc) = map.get("seat").and_then(Value::as_str).map(str::to_lowercase) else {
-                continue;
-            };
-            if matches!(self.per_seat.get(&seat_lc), Some(Err(_))) {
-                continue;
-            }
-            let at = match map.get("ts") {
-                Some(Value::String(s)) => match UtcTimestamp::parse_utc_seconds(s) {
-                    Some(t) => json!(t.as_unix_f64() as i64),
-                    None => {
-                        self.per_seat.insert(seat_lc, Err((line_no, "ts")));
-                        continue;
-                    }
-                },
-                _ => match map.get("at") {
-                    Some(at @ Value::Number(_)) => at.clone(),
-                    _ => continue,
-                },
-            };
-            self.per_seat.insert(seat_lc, Ok((row, at)));
-        }
-        if consumed > 0 {
-            self.offset += consumed as u64;
-            let keep = &data[..consumed];
-            if keep.len() >= MOOD_VERIFY_BYTES {
-                self.tail_bytes = keep[keep.len() - MOOD_VERIFY_BYTES..].to_vec();
-            } else {
-                let mut merged = self.tail_bytes.clone();
-                merged.extend_from_slice(keep);
-                if merged.len() > MOOD_VERIFY_BYTES {
-                    let drop_n = merged.len() - MOOD_VERIFY_BYTES;
-                    merged.drain(..drop_n);
-                }
-                self.tail_bytes = merged;
+    fn fold_line(&mut self, raw: &[u8]) {
+        self.line_count += 1;
+        let line_no = self.line_count;
+        self.offset = self.offset.saturating_add(raw.len() as u64);
+        if raw.len() >= MOOD_VERIFY_BYTES {
+            self.tail_bytes = raw[raw.len() - MOOD_VERIFY_BYTES..].to_vec();
+        } else {
+            self.tail_bytes.extend_from_slice(raw);
+            if self.tail_bytes.len() > MOOD_VERIFY_BYTES {
+                let drop_n = self.tail_bytes.len() - MOOD_VERIFY_BYTES;
+                self.tail_bytes.drain(..drop_n);
             }
         }
+        let Ok(text) = std::str::from_utf8(raw) else { return };
+        let row = match fleetd_infra::json::decode::<Value>(text.trim_end().as_bytes()) {
+            Ok(row) => row,
+            Err(_) => {
+                if self.bad_lines.len() < MAX_BAD_LINES {
+                    self.bad_lines.push((line_no, text.to_ascii_lowercase()));
+                } else {
+                    self.bad_overflow = true;
+                }
+                return;
+            }
+        };
+        let Some(map) = row.as_object() else { return };
+        if map.get("kind").is_some_and(truthy) {
+            return;
+        }
+        let Some(seat_lc) = map.get("seat").and_then(Value::as_str).map(str::to_lowercase) else {
+            return;
+        };
+        if matches!(self.per_seat.get(&seat_lc), Some(Err(_))) {
+            return;
+        }
+        let at = match map.get("ts") {
+            Some(Value::String(s)) => match UtcTimestamp::parse_utc_seconds(s) {
+                Some(t) => json!(t.as_unix_f64() as i64),
+                None => {
+                    self.per_seat.insert(seat_lc, Err((line_no, "ts")));
+                    return;
+                }
+            },
+            _ => match map.get("at") {
+                Some(at @ Value::Number(_)) => at.clone(),
+                _ => return,
+            },
+        };
+        self.per_seat.insert(seat_lc, Ok((row, at)));
+    }
+
+    fn fold_stream(&mut self, file: &fs::File, from: u64) -> std::io::Result<u64> {
+        let mut reader = file;
+        reader.seek(SeekFrom::Start(from))?;
+        let mut total = 0u64;
+        let mut saw_over_long = false;
+        fleetd_infra::lines::Lines::new(reader, from).for_each(|line| {
+            total = total.saturating_add(line.len);
+            if !line.terminated {
+                return;
+            }
+            if line.over_long {
+                self.line_count += 1;
+                self.offset = line.at.saturating_add(line.len);
+                saw_over_long = true;
+                return;
+            }
+            self.fold_line(line.raw());
+        })?;
+        if saw_over_long && self.offset > 0 {
+            let keep = self.offset.min(MOOD_VERIFY_BYTES as u64);
+            if let Ok(tail) = fleetd_infra::lines::read_span(file, self.offset - keep, keep) {
+                self.tail_bytes = tail;
+            }
+        }
+        Ok(total)
     }
 
     fn query(&self, key: &str, last: &mut Option<(Value, Value)>) -> Result<(), &'static str> {
@@ -419,46 +432,68 @@ fn seat_file(path: &Path) -> Result<Option<Value>, ()> {
     }
 }
 
-/// Uncached full-file fallback for `last_rows` (used on symlink error paths or corrupt-line overflow).
+/// Uncached streaming fallback for `last_rows` (used on non-regular/symlink paths or corrupt-line overflow).
 fn last_rows_uncached(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Result<(), &'static str> {
-    let bytes = match read_no_follow(path, HISTORY_MAX_BYTES, false) {
-        Ok((bytes, _)) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    // fail-open-allow: mood.checkin skips absent/symlinked/transiently unreadable history (never following symlinks) and defers only on non-regular/invalid files
+    let file = match open_no_follow(path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || fleetd_infra::fs::is_symlink_error(&e) => {
+            return Ok(())
+        }
         Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput) => {
             return Err("history")
         }
         Err(_) => return Ok(()),
     };
+    let meta = match file.metadata() {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Err("history"),
+        Err(_) => return Ok(()),
+    };
     let needle = format!("\"{key}\"");
-    for raw in bytes.split_inclusive(|b| *b == b'\n') {
-        if !raw.ends_with(b"\n") {
-            continue;
+    let mut deferred: Option<&'static str> = None;
+    let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+        if deferred.is_some() || !line.terminated || line.over_long {
+            return;
         }
-        let Ok(text) = std::str::from_utf8(raw) else { continue };
+        let Ok(text) = std::str::from_utf8(line.raw()) else { return };
         let row = match fleetd_infra::json::decode::<Value>(text.trim_end().as_bytes()) {
             Ok(row) => row,
-            Err(_) if text.to_ascii_lowercase().contains(&needle) => return Err("history"),
-            Err(_) => continue,
+            Err(_) if text.to_ascii_lowercase().contains(&needle) => {
+                deferred = Some("history");
+                return;
+            }
+            Err(_) => return,
         };
-        let Some(map) = row.as_object() else { continue };
+        let Some(map) = row.as_object() else { return };
         if map.get("kind").is_some_and(truthy) {
-            continue;
+            return;
         }
         if map.get("seat").and_then(Value::as_str).map(str::to_lowercase).as_deref() != Some(key) {
-            continue;
+            return;
         }
         let at = match map.get("ts") {
             Some(Value::String(s)) => match UtcTimestamp::parse_utc_seconds(s) {
                 Some(t) => json!(t.as_unix_f64() as i64),
-                None => return Err("ts"),
+                None => {
+                    deferred = Some("ts");
+                    return;
+                }
             },
             _ => match map.get("at") {
                 Some(at @ Value::Number(_)) => at.clone(),
-                _ => continue,
+                _ => return,
             },
         };
         *last = Some((row.clone(), at));
+    });
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&file);
     }
+    if let Some(why) = deferred {
+        return Err(why);
+    }
+    let _ = read;
     Ok(())
 }
 
@@ -481,16 +516,10 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
         }
         return last_rows_uncached(path, key, last);
     }
-    if meta.len() > HISTORY_MAX_BYTES {
-        if let Ok(mut c) = mood_history_cache().lock() {
-            c.remove(path);
-        }
-        return Err("history");
-    }
     let (stamp, settled) = meta_stamp_and_settled(&meta);
     // A cold start (the cache is process memory; a front swap drops it) seeds the fold from its checkpoint when the
     // cursor proves against the live file: a file the checkpoint already covers answers with no further read, a grown
-    // file folds forward from the cursor through the append path below, and anything else falls to the whole read.
+    // file folds forward from the cursor through the append path below, and anything else falls to the streaming read.
     if mood_history_cache().lock().ok().is_some_and(|c| c.get(path).is_none()) {
         if let Some(seed) = fold_ckpt_seed(path, stamp, settled) {
             let arc = Arc::new(seed);
@@ -515,22 +544,22 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
         {
             let mut opts = OpenOptions::new();
             opts.read(true);
-            // fail-open-allow: incremental append fast path only; any failure falls through to read_no_follow which enforces symlink/size refusal
-            if let Ok(mut fh) = open_no_follow(path, &mut opts, false) {
+            // fail-open-allow: incremental append fast path only; any failure falls through to open_no_follow below which enforces symlink/file-type refusal
+            if let Ok(mut fh) = open_no_follow(path, &mut opts, true) {
                 if let Ok(fm) = fh.metadata() {
-                    if fm.is_file() && fm.dev() == stamp.0 && fm.ino() == stamp.1 && fm.len() <= HISTORY_MAX_BYTES && fm.len() > entry.offset {
+                    if fm.is_file() && fm.dev() == stamp.0 && fm.ino() == stamp.1 && fm.len() > entry.offset {
                         let verify_len = entry.tail_bytes.len();
                         let verify_start = entry.offset.saturating_sub(verify_len as u64);
                         let mut verify_buf = vec![0u8; verify_len];
-                        if fh.seek(SeekFrom::Start(verify_start)).is_ok() && fh.read_exact(&mut verify_buf).is_ok() && verify_buf == entry.tail_bytes {
+                        if fh.seek(SeekFrom::Start(verify_start)).is_ok()
+                            && fh.read_exact(&mut verify_buf).is_ok()
+                            && verify_buf == entry.tail_bytes
+                        {
                             note_history_bytes(verify_len as u64);
-                            let mut appended = Vec::new();
-                            let to_read = fm.len() - entry.offset;
-                            if fh.by_ref().take(to_read).read_to_end(&mut appended).is_ok() {
-                                note_history_bytes(appended.len() as u64);
+                            let mut updated = (**entry).clone();
+                            if let Ok(appended_bytes) = updated.fold_stream(&fh, entry.offset) {
+                                note_history_bytes(appended_bytes);
                                 let (new_stamp, new_settled) = meta_stamp_and_settled(&fm);
-                                let mut updated = (**entry).clone();
-                                updated.fold_bytes(&appended);
                                 updated.stamp = new_stamp;
                                 updated.settled = new_settled;
                                 if !updated.bad_overflow {
@@ -548,9 +577,10 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
             }
         }
     }
-    let (bytes, _) = match read_no_follow(path, HISTORY_MAX_BYTES, false) {
-        Ok(pair) => pair,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    // fail-open-allow: mood.checkin skips absent/symlinked/transiently unreadable history (never following symlinks) and defers only on non-regular/invalid files
+    let file = match open_no_follow(path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || fleetd_infra::fs::is_symlink_error(&e) => {
             if let Ok(mut c) = mood_history_cache().lock() {
                 c.remove(path);
             }
@@ -561,14 +591,14 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
         }
         Err(_) => return Ok(()),
     };
-    let post = fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .map(|m| meta_stamp_and_settled(&m));
-    let (post_stamp, post_settled) = post.unwrap_or((stamp, false));
+    let opened_meta = match file.metadata() {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Err("history"),
+        Err(_) => return Ok(()),
+    };
     let mut entry = MoodFileEntry {
-        stamp: post_stamp,
-        settled: post_settled && post_stamp == stamp,
+        stamp,
+        settled: false,
         offset: 0,
         tail_bytes: Vec::new(),
         line_count: 0,
@@ -576,8 +606,19 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
         bad_lines: Vec::new(),
         bad_overflow: false,
     };
-    note_history_bytes(bytes.len() as u64);
-    entry.fold_bytes(&bytes);
+    let read_res = entry.fold_stream(&file, 0);
+    if opened_meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&file);
+    }
+    let Ok(bytes_read) = read_res else { return Ok(()) };
+    note_history_bytes(bytes_read);
+    let post = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| meta_stamp_and_settled(&m));
+    let (post_stamp, post_settled) = post.unwrap_or((stamp, false));
+    entry.stamp = post_stamp;
+    entry.settled = post_settled && post_stamp == stamp;
     if entry.bad_overflow {
         if let Ok(mut c) = mood_history_cache().lock() {
             c.remove(path);
@@ -862,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mark_is_priors_bytes() {
+    fn the_mark_writes_canonical_bytes() {
         let dir = tmp("mark");
         mark_asked(&dir, "Peer-Seat", &json!(1764800000.25)).unwrap();
         let path = dir.join("seat-mood/peer-seat.asked");
@@ -974,6 +1015,41 @@ mod tests {
         assert_eq!(fourth["last"], json!({"word": "w499", "lane": "lane/x", "at": 1797458400}), "{fourth}");
         assert_eq!(HISTORY_BYTES_READ.get(), cut.len() as u64, "a truncated history falls back to the whole read");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_checkin_streams_history_over_32_mib_cap() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let dir = tmp("over32m");
+        let state = dir.join(".state");
+        std::fs::create_dir_all(state.join("seat-mood")).unwrap();
+        let history = state.join("seat-mood.jsonl");
+        let mut f = std::fs::File::create(&history).unwrap();
+        f.set_len(32 << 20).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let row = json!({"seat": "seat-a", "word": "content", "lane": "lane/stream", "ts": "2026-12-17T00:00:00Z"});
+        writeln!(f, "\n{row}").unwrap();
+        drop(f);
+
+        let payload = serde_json::Map::new();
+        let scalars = super::super::Scalars::from_payload_with_seat(crate::Event::UserPromptSubmit, &payload, None);
+        let mut ctx = LiveFactContext::new(
+            dir.clone(),
+            dir.clone(),
+            scalars,
+            payload,
+            Default::default(),
+            std::collections::BTreeMap::new(),
+            super::super::FactCaps::default(),
+            None,
+        );
+        ctx.now_epoch = 100.0;
+        let got = read_checkin(&ctx, &json!("seat-a")).unwrap();
+        mood_history_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&history);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.get("not_moved").is_none(), "history over 32 MiB must stream, not defer: {got}");
+        assert_eq!(got["last"]["word"], json!("content"), "missing trailing check-in: {got}");
+        assert_eq!(got["last"]["lane"], json!("lane/stream"), "missing trailing lane: {got}");
     }
 
     #[test]

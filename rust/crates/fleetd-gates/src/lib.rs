@@ -19,6 +19,7 @@ pub mod land;
 pub(crate) mod land_lease;
 pub mod pushhook;
 pub mod runner;
+pub mod switch_arrivals;
 pub mod watch;
 
 use fleetd_infra::crypto::{hex_decode_lower, hex_encode, sha256};

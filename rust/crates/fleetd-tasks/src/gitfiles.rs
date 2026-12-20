@@ -6,7 +6,7 @@
 //!
 //! - `worktree list --porcelain -z`: the main worktree and each `<common>/worktrees/<id>`, linked ones by path;
 //! - `config --local -z --list`: `<common>/config` in git's grammar;
-//! - `rev-parse --verify -q REF` and `show-ref --verify --quiet REF`: a loose ref, else `packed-refs`;
+//! - `rev-parse --verify -q REF` and `show-ref --verify --quiet|--hash REF`: a loose ref, else `packed-refs`;
 //! - `check-ref-format REF`: git's refname rules;
 //! - `remote`: the remotes the repository's config names;
 //! - `rev-parse --abbrev-ref --symbolic-full-name REF`: git's shortest unambiguous spelling.
@@ -14,18 +14,21 @@
 //! Each answer is git's own bytes, or None: a shape this reader does not hold whole is declined and git answers it. A
 //! decline is never wrong; an answer that differs from git's is, and tests/gitfiles.rs holds every answer to git's on the
 //! same repositories. Declined: a repository named through the environment, one this user does not own, any
-//! `extensions.*` (reftable, sha256, worktree config, partial clone), `core.bare`, `core.worktree`, an include, a
+//! `extensions.*` except `worktreeConfig` without a worktree file and format-0 `worktreePruneExpire`,
+//! `core.bare`, `core.worktree`, an include, a
 //! config git would refuse or this grammar does not hold, a legacy remotes file, a remote or ambiguity setting in the
 //! global or system config, a per-worktree ref, a symbolic ref where a branch is asked, a relative or prunable linked
 //! worktree, an object store with alternates, a link where a file is read, and any file past `work.git_file_bytes`
 //! (0 declines everything: the rollback).
 
 use crate::git::{How, Ran};
-use std::collections::BTreeSet;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The environment that points git at another repository, store, namespace or config (vcs.rs SELECTION_ENV and the
 /// rest git reads for these questions): set in the resident, it declines every answer.
@@ -48,6 +51,16 @@ pub fn answer(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
     if cap == 0 || how.stdin.is_some() || STEERING_ENV.iter().any(|k| std::env::var_os(k).is_some() && !how.unset.contains(k)) {
         return None;
     }
+    if let ["check-ref-format", name] = args {
+        if !std::fs::metadata(cwd).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+        return Some(Ran {
+            code: if refname_ok(name.as_bytes()) { 0 } else { 1 },
+            out: String::new(),
+            err: String::new(),
+        });
+    }
     let repo = Repo::open(cwd, cap)?;
     let (code, out) = match args {
         ["worktree", "list", "--porcelain", "-z"] => (0, repo.worktrees()?),
@@ -61,7 +74,11 @@ pub fn answer(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
             Some(_) => return None,
             None => (1, String::new()),
         },
-        ["check-ref-format", name] => (if refname_ok(name.as_bytes()) { 0 } else { 1 }, String::new()),
+        ["show-ref", "--verify", "--hash", name] if name.starts_with("refs/") => match repo.resolve(name)? {
+            Some(sha) if repo.has_object(&sha)? => (0, format!("{sha}\n")),
+            // Unlike --quiet, a missing ref is fatal and Git supplies the diagnostic.
+            _ => return None,
+        },
         ["remote"] => (0, repo.remotes()?),
         ["rev-parse", "--abbrev-ref", "--symbolic-full-name", name] if name.starts_with("refs/") => (0, format!("{}\n", repo.abbrev(name)?)),
         _ => return None,
@@ -100,6 +117,285 @@ fn full_sha(s: &str) -> bool {
 /// One parsed config file: (section, subsection, key) lowercased as git spells them in a listing, and the value (None for
 /// a key written with no `=`), in file order.
 type Entries = Vec<(String, Option<String>)>;
+type PackedMap = HashMap<String, String>;
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+const NS_PER_SEC: i128 = 1_000_000_000;
+const SETTLE_NS: i128 = 2 * NS_PER_SEC;
+const PATH_KEY_COPIES: usize = 2; // PathBuf key held in both `entries` and `order`
+const PACKED_REFS_CACHE_MAX: usize = 16;
+const PACKED_REFS_CACHE_MAX_BYTES: usize = 32 << 20;
+const CONFIG_CACHE_MAX: usize = 32;
+const CONFIG_CACHE_MAX_BYTES: usize = 8 << 20;
+
+fn settled_regular_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_ns = i128::from(meta.mtime()).checked_mul(NS_PER_SEC)?.checked_add(i128::from(meta.mtime_nsec()))?;
+    let ctime_ns = i128::from(meta.ctime()).checked_mul(NS_PER_SEC)?.checked_add(i128::from(meta.ctime_nsec()))?;
+    let now = fleetd_infra::time::unix_now_ns()?;
+    (now - mtime_ns.max(ctime_ns) >= SETTLE_NS).then_some((
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ))
+}
+
+struct BoundedCache<V> {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<PathBuf, (u64, FileStamp, usize, Arc<V>)>,
+    order: BTreeMap<u64, PathBuf>,
+}
+
+impl<V> Default for BoundedCache<V> {
+    fn default() -> Self {
+        Self { tick: 0, total_bytes: 0, entries: HashMap::new(), order: BTreeMap::new() }
+    }
+}
+
+impl<V> BoundedCache<V> {
+    fn remove(&mut self, path: &Path) {
+        if let Some((old_tick, _, old_bytes, _)) = self.entries.remove(path) {
+            self.order.remove(&old_tick);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+    }
+
+    fn get(&mut self, path: &Path, stamp: FileStamp) -> Option<Arc<V>> {
+        let (old_tick, cached_stamp, _, val) = self.entries.get(path)?;
+        if *cached_stamp != stamp {
+            return None;
+        }
+        let prev = *old_tick;
+        let hit = Arc::clone(val);
+        self.tick = self.tick.wrapping_add(1);
+        let next = self.tick;
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.0 = next;
+        }
+        if let Some(p) = self.order.remove(&prev) {
+            self.order.insert(next, p);
+        }
+        Some(hit)
+    }
+
+    fn put(&mut self, path: PathBuf, stamp: FileStamp, cost: usize, val: Arc<V>, max_entries: usize, max_bytes: usize) {
+        self.remove(&path);
+        if max_entries == 0 || cost > max_bytes / 2 {
+            return;
+        }
+        while self.entries.len() >= max_entries || self.total_bytes.saturating_add(cost) > max_bytes {
+            let Some((_, oldest)) = self.order.pop_first() else { break };
+            if let Some((_, _, old_bytes, _)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.order.insert(tick, path.clone());
+        self.entries.insert(path, (tick, stamp, cost, val));
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+    }
+}
+
+static PACKED_REFS_CACHE: OnceLock<Mutex<BoundedCache<PackedMap>>> = OnceLock::new();
+static CONFIG_CACHE: OnceLock<Mutex<BoundedCache<Entries>>> = OnceLock::new();
+
+fn packed_refs_cache() -> &'static Mutex<BoundedCache<PackedMap>> {
+    PACKED_REFS_CACHE.get_or_init(Default::default)
+}
+
+fn config_cache() -> &'static Mutex<BoundedCache<Entries>> {
+    CONFIG_CACHE.get_or_init(Default::default)
+}
+
+/// Non-blocking heap census readings for `gitfiles`'s bounded `packed-refs` and `.git/config` caches.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::Reading;
+    let mut out = Vec::new();
+    if let Some(c) = PACKED_REFS_CACHE.get() {
+        out.push(
+            Reading::new(
+                "tasks.gitfiles.packed_refs",
+                "gitfiles.rs:PACKED_REFS_CACHE",
+                "PACKED_REFS_CACHE_MAX / PACKED_REFS_CACHE_MAX_BYTES",
+            )
+            .bound(PACKED_REFS_CACHE_MAX)
+            .bound_bytes(PACKED_REFS_CACHE_MAX_BYTES as u64)
+            .read(c, |r, held| r.entries(held.entries.len()).bytes(held.total_bytes as u64)),
+        );
+    }
+    if let Some(c) = CONFIG_CACHE.get() {
+        out.push(
+            Reading::new(
+                "tasks.gitfiles.config",
+                "gitfiles.rs:CONFIG_CACHE",
+                "CONFIG_CACHE_MAX / CONFIG_CACHE_MAX_BYTES",
+            )
+            .bound(CONFIG_CACHE_MAX)
+            .bound_bytes(CONFIG_CACHE_MAX_BYTES as u64)
+            .read(c, |r, held| r.entries(held.entries.len()).bytes(held.total_bytes as u64)),
+        );
+    }
+    out
+}
+
+fn parse_packed_refs(body: &str) -> Option<PackedMap> {
+    let mut lines = body.lines();
+    if body.starts_with('#') {
+        lines.next()?.strip_prefix("# pack-refs with:")?;
+    }
+    let mut map = HashMap::new();
+    for line in lines {
+        if let Some(peeled) = line.strip_prefix('^') {
+            if !full_sha(peeled) {
+                return None;
+            }
+            continue;
+        }
+        let (sha, refname) = line.split_once(' ')?;
+        if !full_sha(sha) {
+            return None;
+        }
+        map.entry(refname.to_owned()).or_insert_with(|| sha.to_owned());
+    }
+    Some(map)
+}
+
+fn packed_map_bytes(path: &Path, map: &PackedMap) -> usize {
+    let entries_b: usize = map
+        .iter()
+        .map(|(k, v)| k.capacity().saturating_add(v.capacity()).saturating_add(std::mem::size_of::<(String, String)>() + 16))
+        .sum();
+    path.as_os_str().len().saturating_mul(PATH_KEY_COPIES).saturating_add(entries_b).saturating_add(128)
+}
+
+fn config_entries_bytes(path: &Path, entries: &Entries) -> usize {
+    let items_b: usize = entries
+        .iter()
+        .map(|(k, v)| {
+            k.capacity()
+                .saturating_add(v.as_ref().map_or(0, String::capacity))
+                .saturating_add(std::mem::size_of::<(String, Option<String>)>())
+        })
+        .sum();
+    path.as_os_str().len().saturating_mul(PATH_KEY_COPIES).saturating_add(items_b).saturating_add(128)
+}
+
+/// Load and parse `<common>/packed-refs` through the bounded settled-stat cache.
+/// Returns `Some(Some(map))` when present and valid, `Some(None)` when absent, and `None` to decline fail-closed.
+fn load_packed_refs(path: &Path, cap: usize) -> Option<Option<Arc<PackedMap>>> {
+    let pre = match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            if !m.file_type().is_file() || m.len() > cap as u64 {
+                if let Ok(mut g) = packed_refs_cache().lock() {
+                    g.remove(path);
+                }
+                return None;
+            }
+            settled_regular_stamp(&m)
+        }
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            if let Ok(mut g) = packed_refs_cache().lock() {
+                g.remove(path);
+            }
+            return Some(None);
+        }
+        Err(_) => return None,
+    };
+    if let Some(stamp) = pre {
+        if let Ok(mut g) = packed_refs_cache().lock() {
+            if let Some(hit) = g.get(path, stamp) {
+                return Some(Some(hit));
+            }
+        }
+    }
+    let Some(body) = text(path, cap).ok()? else {
+        if let Ok(mut g) = packed_refs_cache().lock() {
+            g.remove(path);
+        }
+        return Some(None);
+    };
+    let Some(map) = parse_packed_refs(&body) else {
+        if let Ok(mut g) = packed_refs_cache().lock() {
+            g.remove(path);
+        }
+        return None;
+    };
+    let arc = Arc::new(map);
+    if let Some(stamp) = pre {
+        let still_same = std::fs::symlink_metadata(path)
+            .ok()
+            .and_then(|m| settled_regular_stamp(&m))
+            .is_some_and(|s| s == stamp);
+        if still_same {
+            let cost = packed_map_bytes(path, &arc);
+            if let Ok(mut g) = packed_refs_cache().lock() {
+                g.put(path.to_path_buf(), stamp, cost, Arc::clone(&arc), PACKED_REFS_CACHE_MAX, PACKED_REFS_CACHE_MAX_BYTES);
+            }
+        }
+    } else if let Ok(mut g) = packed_refs_cache().lock() {
+        g.remove(path);
+    }
+    Some(Some(arc))
+}
+
+/// Load and parse `<common>/config` through the bounded settled-stat cache; None declines fail-closed.
+fn load_config(path: &Path, cap: usize) -> Option<Arc<Entries>> {
+    let pre = match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            if !m.file_type().is_file() || m.len() > cap as u64 {
+                if let Ok(mut g) = config_cache().lock() {
+                    g.remove(path);
+                }
+                return None;
+            }
+            settled_regular_stamp(&m)
+        }
+        Err(_) => {
+            if let Ok(mut g) = config_cache().lock() {
+                g.remove(path);
+            }
+            return None;
+        }
+    };
+    if let Some(stamp) = pre {
+        if let Ok(mut g) = config_cache().lock() {
+            if let Some(hit) = g.get(path, stamp) {
+                return Some(hit);
+            }
+        }
+    }
+    let body = text(path, cap).ok()??;
+    let Some(entries) = parse_config(&body) else {
+        if let Ok(mut g) = config_cache().lock() {
+            g.remove(path);
+        }
+        return None;
+    };
+    let arc = Arc::new(entries);
+    if let Some(stamp) = pre {
+        let still_same = std::fs::symlink_metadata(path)
+            .ok()
+            .and_then(|m| settled_regular_stamp(&m))
+            .is_some_and(|s| s == stamp);
+        if still_same {
+            let cost = config_entries_bytes(path, &arc);
+            if let Ok(mut g) = config_cache().lock() {
+                g.put(path.to_path_buf(), stamp, cost, Arc::clone(&arc), CONFIG_CACHE_MAX, CONFIG_CACHE_MAX_BYTES);
+            }
+        }
+    } else if let Ok(mut g) = config_cache().lock() {
+        g.remove(path);
+    }
+    Some(arc)
+}
 
 struct Repo {
     /// The checkout's own gitdir and the common dir it shares.
@@ -107,8 +403,11 @@ struct Repo {
     common: PathBuf,
     /// The main worktree's top: the common dir's parent, its `.git` stripped.
     top: PathBuf,
-    config: Entries,
+    config: Arc<Entries>,
     cap: usize,
+    /// Per-call memo over `<common>/packed-refs` so even inside the 2 s racy settle window,
+    /// `worktrees()` over hundreds of packed worktrees or `abbrev()`'s 12 probes read it at most once.
+    packed_refs: OnceCell<Option<Option<Arc<PackedMap>>>>,
 }
 
 impl Repo {
@@ -124,18 +423,35 @@ impl Repo {
         if gitdir == common && real != top {
             return None;
         }
-        let config = parse_config(&text(&common.join("config"), cap).ok()??)?;
-        for (key, value) in &config {
-            let v = value.as_deref().unwrap_or("true").to_ascii_lowercase();
-            let refused = key.starts_with("extensions.")
-                || key.starts_with("include.")
-                || key.starts_with("includeif.")
-                || key == "core.worktree"
-                || key == "core.warnambiguousrefs"
-                || (key == "core.bare" && !matches!(v.as_str(), "false" | "no" | "off" | "0"))
-                || (key == "core.repositoryformatversion" && !matches!(v.as_str(), "0" | "1"));
-            if refused {
-                return None;
+        let config = load_config(&common.join("config"), cap)?;
+        let mut worktree_config = false;
+        let mut format_one = false;
+        let mut prune_extension = false;
+        for (key, value) in config.iter() {
+            match key.as_str() {
+                "core.repositoryformatversion" => format_one = match value.as_deref()? {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                },
+                "extensions.worktreeconfig" => worktree_config = true,
+                "extensions.worktreepruneexpire" => prune_extension = true,
+                "core.worktree" | "core.warnambiguousrefs" => return None,
+                "core.bare" if !matches!(value.as_deref()?.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0") => return None,
+                k if k.starts_with("extensions.") || k.starts_with("include.") || k.starts_with("includeif.") => return None,
+                _ => {}
+            }
+        }
+        // Only gc.worktreePruneExpire is known to Git. Format 0 ignores the unknown
+        // extension; format 1 rejects it even if the version comes later in the file.
+        if format_one && prune_extension {
+            return None;
+        }
+        // Fail closed when per-worktree config is enabled AND `<gitdir>/config.worktree` exists (or cannot be statted).
+        if worktree_config {
+            match std::fs::symlink_metadata(gitdir.join("config.worktree")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
             }
         }
         for legacy in ["remotes", "branches"] {
@@ -146,7 +462,7 @@ impl Repo {
         if small(&common.join("objects/info/alternates"), cap).ok()?.is_some() {
             return None;
         }
-        Some(Repo { gitdir, common, top, config, cap })
+        Some(Repo { gitdir, common, top, config, cap, packed_refs: OnceCell::new() })
     }
 
     /// git config --local -z --list: `key`, a newline and `value`, NUL-ended, or `key` NUL-ended for a key with no value, in
@@ -186,29 +502,11 @@ impl Repo {
 
     /// The object `packed-refs` names for `name`; Some(None) when it holds none.
     fn packed(&self, name: &str) -> Option<Option<String>> {
-        let Some(body) = text(&self.common.join("packed-refs"), self.cap).ok()? else {
-            return Some(None);
-        };
-        let mut lines = body.lines();
-        if body.starts_with('#') {
-            lines.next()?.strip_prefix("# pack-refs with:")?;
-        }
-        for line in lines {
-            if let Some(peeled) = line.strip_prefix('^') {
-                if !full_sha(peeled) {
-                    return None;
-                }
-                continue;
-            }
-            let (sha, refname) = line.split_once(' ')?;
-            if !full_sha(sha) {
-                return None;
-            }
-            if refname == name {
-                return Some(Some(sha.to_owned()));
-            }
-        }
-        Some(None)
+        let loaded = self
+            .packed_refs
+            .get_or_init(|| load_packed_refs(&self.common.join("packed-refs"), self.cap))
+            .as_ref()?;
+        Some(loaded.as_ref().and_then(|map| map.get(name).cloned()))
     }
 
     /// Whether the object store holds `sha`: a loose object, or an entry of a pack's v2 index. None declines.
@@ -460,7 +758,7 @@ pub fn refname_ok(name: &[u8]) -> bool {
 }
 
 /// git config.c's grammar over one file, or None for anything it would refuse or this reader does not hold.
-fn parse_config(body: &str) -> Option<Entries> {
+pub(crate) fn parse_config(body: &str) -> Option<Entries> {
     let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let chars: Vec<char> = body.chars().collect();
     let (mut i, mut section, mut out) = (0usize, None::<String>, Vec::new());
@@ -636,8 +934,9 @@ mod hardening_tests {
             gitdir: common.clone(),
             common: common.clone(),
             top: dir.clone(),
-            config: Vec::new(),
+            config: std::sync::Arc::new(Vec::new()),
             cap: 65_536,
+            packed_refs: std::cell::OnceCell::new(),
         };
         assert_eq!(repo.has_object(""), None);
         assert_eq!(repo.has_object("a"), None);

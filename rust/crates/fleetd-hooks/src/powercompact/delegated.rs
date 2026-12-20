@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use fleetd_chat::names::{canonical, recipient_matches};
 use fleetd_chat::address::declared_act;
-use fleetd_chat::pending::{ack_acts, epoch as chat_epoch, is_ask, recipients, ASK_CLOSE};
+use fleetd_chat::pending::{ack_acts_shared, epoch as chat_epoch, is_ask, recipients, ASK_CLOSE};
 use fleetd_chat::readop::rooms as chat_rooms;
 use fleetd_chat::render::{ack_ids, py_str as chat_str, truthy as chat_truthy, Row};
 use fleetd_chat::roster::roster_checked;
@@ -30,6 +30,7 @@ const RECHECK_ALL: &str = "fleet chat pending, fab task list, fab status";
 const LANDED_REF: &str = "refs/remotes/origin/main";
 const MAX_FILE_TAIL_BYTES: usize = 2 * 1024 * 1024;
 const TAIL_PROBE_BYTES: usize = 64;
+const TAIL_RACY_S: f64 = 2.0;
 /// The setting that bounds the tail cache by estimated heap bytes (0 = cache nothing; every carry re-reads its tails).
 pub const TAIL_CACHE_BYTES_SETTING: &str = "compaction.delegated_tail_cache_bytes";
 pub const DEFAULT_TAIL_CACHE_BYTES: usize = 24 * 1024 * 1024;
@@ -97,8 +98,31 @@ fn tail_probe(file: &File, end: u64) -> std::io::Result<Vec<u8>> {
 
 type TailRows = Arc<Vec<Arc<Row>>>;
 type TailKey = (PathBuf, usize, Keep);
-struct TailEntry { dev: u64, ino: u64, end: u64, probe: Vec<u8>, begins: Arc<Vec<u64>>, rows: TailRows, used: u64, cost: usize }
+struct TailEntry {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    end: u64,
+    probe: Vec<u8>,
+    begins: Arc<Vec<u64>>,
+    rows: TailRows,
+    used: u64,
+    cost: usize,
+}
 fleetd_infra::heap_size!(TailEntry; probe, begins, rows);
+
+fn meta_ns(meta: &std::fs::Metadata) -> (i128, i128) {
+    let mtime = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    (mtime, ctime)
+}
+
+fn stat_settled(mtime_ns: i128, ctime_ns: i128, now_wall: f64) -> bool {
+    let latest = (mtime_ns.max(ctime_ns) as f64) * 1e-9;
+    now_wall - latest >= TAIL_RACY_S
+}
 /// The tail cache: least recently used first out once its entries' estimated bytes pass the budget.
 #[derive(Default)]
 struct TailCache { tick: u64, bytes: usize, map: HashMap<TailKey, TailEntry> }
@@ -132,10 +156,38 @@ impl Tails<'_> {
         let (cache, cap) = (self.cache, self.cap);
         let key = (path.to_path_buf(), max_bytes, keep);
         let drop_key = || { if let Ok(mut c) = cache.lock() { c.forget(&key); } Arc::new(Vec::new()) };
+        // Fast path: settled unchanged regular file -> 0 opens, 0 preads across all 180+ rooms.
+        if let Ok(smeta) = std::fs::symlink_metadata(path) {
+            if smeta.file_type().is_file() {
+                let (sdev, sino, ssize) = (smeta.dev(), smeta.ino(), smeta.len());
+                let (smtime, sctime) = meta_ns(&smeta);
+                let sstart = ssize.saturating_sub(max_bytes as u64);
+                let now_wall = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+                if stat_settled(smtime, sctime, now_wall) {
+                    if let Ok(mut c) = cache.lock() {
+                        c.shrink(cap, 0);
+                        c.tick += 1;
+                        let tick = c.tick;
+                        if let Some(e) = c.map.get_mut(&key) {
+                            if (e.dev, e.ino, e.size, e.mtime_ns, e.ctime_ns) == (sdev, sino, ssize, smtime, sctime)
+                                && e.end == ssize
+                                && (sstart == 0 || e.begins.first().is_none_or(|&b| b > sstart))
+                            {
+                                e.used = tick;
+                                return Arc::clone(&e.rows);
+                            }
+                        }
+                    }
+                }
+            } else {
+                return drop_key();
+            }
+        }
         let Ok(file) = open_no_follow(path, OpenOptions::new().read(true), true) else { return drop_key(); };
         let Ok(meta) = file.metadata() else { return drop_key(); };
         if !meta.is_file() { return drop_key(); }
         let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+        let (mtime_ns, ctime_ns) = meta_ns(&meta);
         let start = size.saturating_sub(max_bytes as u64);
         let held = cache.lock().ok().and_then(|mut c| {
             c.shrink(cap, 0);
@@ -150,7 +202,18 @@ impl Tails<'_> {
         let (mut at, mut prev, mut reused_probe) = (start, None, None);
         if let Some((held_end, held_probe, held_begins, held_rows)) = held {
             if tail_probe(&file, held_end).ok().as_deref() == Some(held_probe.as_slice()) {
-                if held_end == size && (start == 0 || held_begins.first().is_none_or(|&b| b > start)) { return held_rows; }
+                if held_end == size && (start == 0 || held_begins.first().is_none_or(|&b| b > start)) {
+                    if let Ok(mut c) = cache.lock() {
+                        if let Some(e) = c.map.get_mut(&key) {
+                            if (e.dev, e.ino, e.end) == (dev, ino, held_end) {
+                                e.size = size;
+                                e.mtime_ns = mtime_ns;
+                                e.ctime_ns = ctime_ns;
+                            }
+                        }
+                    }
+                    return held_rows;
+                }
                 (at, prev, reused_probe) = (held_end, Some((held_begins, held_rows)), Some(held_probe));
             }
         }
@@ -186,14 +249,14 @@ impl Tails<'_> {
                 }
             }
         }
-        let mut entry = TailEntry { dev, ino, end, probe, begins: Arc::new(kept_begins), rows: Arc::new(kept_rows), used: 0, cost: 0 };
+        let mut entry = TailEntry { dev, ino, size, mtime_ns, ctime_ns, end, probe, begins: Arc::new(kept_begins), rows: Arc::new(kept_rows), used: 0, cost: 0 };
         let cost = std::mem::size_of::<TailEntry>() + key.0.heap_bytes() + entry.heap_bytes();
         entry.cost = cost;
         let rows = Arc::clone(&entry.rows);
         if let Ok(mut c) = cache.lock() {
-            let fresh = !c.map.contains_key(&key);
             c.forget(&key);
-            if fresh {
+            // Only sweep vanished paths when nearing capacity instead of O(N^2) stat() on every fresh room insert.
+            if c.bytes.saturating_add(cost) > cap {
                 let gone: Vec<TailKey> = c.map.keys().filter(|k| !k.0.exists()).cloned().collect();
                 gone.iter().for_each(|k| c.forget(k));
             }
@@ -431,9 +494,10 @@ fn collect_chat(
     let (mut asks, mut machine_closes, mut acks, mut withdrawn) = (BTreeMap::<String, AskRow>::new(), BTreeMap::<(String, String), ChatClose>::new(), BTreeMap::<(String, String), ChatClose>::new(), BTreeSet::<String>::new());
     for room in &lanes {
         let rows = tails.rows(&store.room_path(room), MAX_FILE_TAIL_BYTES, Keep::Chat);
-        let (mut acts, _) = ack_acts(&store, room);
+        let (sidecar_acts, _) = ack_acts_shared(&store, room);
+        let mut inline_acts: Vec<Arc<Row>> = Vec::new();
         for row in rows.iter() {
-            if chat_truthy(row.get("ack")) { acts.push((**row).clone()); continue; }
+            if chat_truthy(row.get("ack")) { inline_acts.push(Arc::clone(row)); continue; }
             let from = row.get("from").and_then(Value::as_str).unwrap_or("");
             if from.eq_ignore_ascii_case(ASK_CLOSE) {
                 if let Some(c) = row.get("closes").and_then(Value::as_object) {
@@ -457,7 +521,7 @@ fn collect_chat(
             ask_ids.insert(rid.to_string());
             asks.entry(rid.to_string()).or_insert(AskRow { ts: chat_epoch(row.get("ts")).map_or(0.0, |e| e as f64), text: row.get("text").and_then(Value::as_str).unwrap_or("").to_string(), targets });
         }
-        for act in &acts {
+        for act in sidecar_acts.iter().chain(inline_acts.iter().map(Arc::as_ref)) {
             let actor = act.get("from").and_then(Value::as_str).unwrap_or("").trim();
             if actor.is_empty() { continue; }
             let actor_cf = canonical(actor).unwrap_or_else(|| actor.to_ascii_lowercase());
@@ -976,6 +1040,76 @@ mod tests {
             GitRun::OutOfTime => panic!("git envchk timed out"),
             GitRun::Failed => panic!("git envchk failed to spawn"),
         }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn g2_tails_rows_settled_fast_path_skips_reads_and_invalidates_on_append_or_shrink() {
+        let td = tmp_dir("settled-fast-path");
+        let log = td.join("room.jsonl");
+        {
+            let mut f = std::fs::File::create(&log).unwrap();
+            let pad = "a".repeat(1200);
+            for i in 0..260 {
+                writeln!(
+                    f,
+                    "{}",
+                    serde_json::json!({"id": format!("r-{i}"), "from": "seat-a", "ack": true, "acks": [format!("a-{i}")], "text": &pad, "ts": "2026-12-18T12:00:00Z"})
+                )
+                .unwrap();
+            }
+        }
+        let file_len = std::fs::metadata(&log).unwrap().len();
+        assert!(file_len > 300_000);
+        let cache = Mutex::new(TailCache::default());
+        let tails = Tails { cache: &cache, cap: DEFAULT_TAIL_CACHE_BYTES };
+
+        // Cold load.
+        let first = tails.rows(&log, MAX_FILE_TAIL_BYTES, Keep::Chat);
+        assert_eq!(first.len(), 260);
+
+        // Advance clock past the 2s settle window so repeated calls hit the 0-read settled stat fast path.
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        for _ in 0..10 {
+            let hit = tails.rows(&log, MAX_FILE_TAIL_BYTES, Keep::Chat);
+            assert_eq!(hit.len(), 260);
+        }
+        let settled_bytes = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        assert!(
+            settled_bytes < 2048,
+            "10 settled unchanged Tails::rows calls must read 0 file bytes, read {settled_bytes} B"
+        );
+
+        // Append 1 new row: incremental delta read must be >10x smaller than file_len.
+        {
+            let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({"id": "r-new", "from": "seat-a", "ack": true, "acks": ["a-new"], "text": "newly appended", "ts": "2026-12-18T12:01:00Z"})
+            )
+            .unwrap();
+        }
+        let r1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let grew = tails.rows(&log, MAX_FILE_TAIL_BYTES, Keep::Chat);
+        let append_bytes = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r1);
+        assert_eq!(grew.len(), 261);
+        assert!(
+            append_bytes * 10 < file_len,
+            "append Tails::rows must read <1/10 of file ({file_len} B), read {append_bytes} B"
+        );
+
+        // Truncate/rewrite: cache must invalidate and reload fresh rows.
+        std::fs::write(
+            &log,
+            "{\"id\":\"r-reset\",\"from\":\"seat-a\",\"ack\":true,\"acks\":[\"a-reset\"],\"text\":\"reset\",\"ts\":\"2026-12-18T12:02:00Z\"}\n",
+        )
+        .unwrap();
+        let shrunk = tails.rows(&log, MAX_FILE_TAIL_BYTES, Keep::Chat);
+        assert_eq!(shrunk.len(), 1);
+        assert_eq!(shrunk[0].get("text").and_then(Value::as_str), Some("reset"));
+
         let _ = std::fs::remove_dir_all(&td);
     }
 }

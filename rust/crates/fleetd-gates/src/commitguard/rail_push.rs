@@ -49,7 +49,7 @@ impl Settings {
         let project = fleetd_infra::routeread::project_of(top, &global.join("registry.json")).ok().flatten();
         Settings {
             fab: Product::fab(&fab_home, Some(global), Catalog::shipped_fab()),
-            fleet: Product::fleet(global, Some(&fab_home), Catalog::shipped_fleet()),
+            fleet: Product::fleet(global, Some(&fab_home), Catalog::shipped_fleet_arc()),
             project,
         }
     }

@@ -2,6 +2,7 @@
 use crate::{atomic_write_file, ReleaseError};
 use fleetd_infra::crypto::{ed25519_public_key, hex_encode, sha256_hex, valid_public_key};
 use fleetd_infra::fs::read_regular;
+use fleetd_infra::json::{decode_strict, StrictDecodeError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -293,7 +294,7 @@ pub fn render_front_service(
     spec: &FrontServiceSpec,
     settings: &UnitsSettings,
 ) -> Result<String, ReleaseError> {
-    reject_retired_prior_unit(&spec.unit_name)?;
+    reject_retired_legacy_unit(&spec.unit_name)?;
     validate_slice_policy(&spec.slice_policy, settings)?;
     reject_unit_control("description", &spec.description)?;
     reject_unit_control("working_directory", &spec.working_directory)?;
@@ -613,16 +614,16 @@ pub fn install_land_resident_unit(
     })
 }
 
-const RETIRED_PRIOR_UNITS: [&str; 4] = [
+const RETIRED_LEGACY_UNITS: [&str; 4] = [
     "fab-ci-trunk",
     "fab-ci-trunk-attribution",
     "fab-ci-trunk-incremental",
     "fab-release-nightly",
 ];
 
-fn is_retired_prior_unit(unit: &str) -> bool {
+fn is_retired_legacy_unit(unit: &str) -> bool {
     let (base, _) = split_unit_suffix(unit.trim());
-    RETIRED_PRIOR_UNITS.iter().any(|&retired| {
+    RETIRED_LEGACY_UNITS.iter().any(|&retired| {
         if base == retired {
             return true;
         }
@@ -639,8 +640,8 @@ fn is_retired_prior_unit(unit: &str) -> bool {
     })
 }
 
-fn reject_retired_prior_unit(unit: &str) -> Result<(), ReleaseError> {
-    if is_retired_prior_unit(unit) {
+fn reject_retired_legacy_unit(unit: &str) -> Result<(), ReleaseError> {
+    if is_retired_legacy_unit(unit) {
         return Err(ReleaseError::Blocked(format!(
             "unit '{unit}' is a retired legacy unit and cannot be rendered or installed"
         )));
@@ -650,8 +651,8 @@ fn reject_retired_prior_unit(unit: &str) -> Result<(), ReleaseError> {
 
 /// Render a deterministic systemd `.socket` unit (`Backlog=4096`, `SocketMode=0600`).
 pub fn render_front_socket(spec: &FrontSocketSpec, settings: &UnitsSettings) -> Result<String, ReleaseError> {
-    reject_retired_prior_unit(&spec.unit_name)?;
-    reject_retired_prior_unit(&spec.service_name)?;
+    reject_retired_legacy_unit(&spec.unit_name)?;
+    reject_retired_legacy_unit(&spec.service_name)?;
     let backlog = spec.backlog.unwrap_or(settings.socket_backlog);
     let mode = spec.socket_mode.as_deref().unwrap_or(&settings.socket_mode);
     Ok(format!(
@@ -662,7 +663,7 @@ pub fn render_front_socket(spec: &FrontSocketSpec, settings: &UnitsSettings) -> 
 
 /// Render door-managed timer `.service`, `.timer`, and optional `.path` units.
 pub fn render_timer_units(spec: &TimerUnitSpec, settings: &UnitsSettings) -> Result<RenderedTimerBundle, ReleaseError> {
-    reject_retired_prior_unit(&spec.base_name)?;
+    reject_retired_legacy_unit(&spec.base_name)?;
     validate_slice_policy(&spec.slice_policy, settings)?;
     let env_path = unit_path_env_line(&spec.path_input, settings)?;
     let (service_name, timer_name) = (format!("{}.service", spec.base_name), format!("{}.timer", spec.base_name));
@@ -769,7 +770,17 @@ impl UnitIdentityStore {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(err.into()),
         };
-        Ok(serde_json::from_slice(&raw)?)
+        let doc: serde_json::Value = match decode_strict(&raw) {
+            Ok(doc) => doc,
+            Err(StrictDecodeError::Json(err)) => return Err(ReleaseError::Json(err)),
+            Err(StrictDecodeError::DuplicateMember) => {
+                return Err(ReleaseError::Tampered {
+                    path: path.display().to_string(),
+                    detail: "duplicate JSON member in unit identity store".to_owned(),
+                })
+            }
+        };
+        Ok(serde_json::from_value(doc)?)
     }
     pub fn save(&self, estate_root: &Path, settings: &UnitsSettings) -> Result<(), ReleaseError> {
         atomic_write_file(&estate_root.join(&settings.identity_store_file), &serde_json::to_vec_pretty(self)?)
@@ -1113,7 +1124,16 @@ fn discover_release_units(release_dir: &Path) -> Result<DiscoveredUnits, Release
         Err(err) => return Err(err.into()),
     };
     if let Some(raw) = manifest_raw {
-        let doc: serde_json::Value = serde_json::from_slice(&raw)?;
+        // Audit 14: strict decode so a duplicate `front_socket` cannot override the chosen socket.
+        let doc: serde_json::Value = match decode_strict(&raw) {
+            Ok(doc) => doc,
+            Err(StrictDecodeError::Json(err)) => return Err(ReleaseError::Json(err)),
+            Err(StrictDecodeError::DuplicateMember) => {
+                return Err(ReleaseError::ManifestInvalid(format!(
+                    "{RELEASE_UNITS_REL} has a duplicate JSON member"
+                )))
+            }
+        };
         if let Some(sock) = doc.get("front_socket").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             check_shell_safe_str(sock)?;
             if !sock.starts_with('/') { return Err(ReleaseError::ManifestInvalid(format!("front_socket must be absolute: {sock:?}"))); }
@@ -1150,7 +1170,17 @@ fn validate_release_unit_duties(release_dir: &Path, bases: &[String]) -> Result<
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    let doc: serde_json::Value = serde_json::from_slice(&raw)?;
+    // Audit 14: strict decode so a duplicate `owner` cannot bypass the DROPPED duty gate.
+    let doc: serde_json::Value = match decode_strict(&raw) {
+        Ok(doc) => doc,
+        Err(StrictDecodeError::Json(err)) => return Err(ReleaseError::Json(err)),
+        Err(StrictDecodeError::DuplicateMember) => {
+            return Err(ReleaseError::GateFailed {
+                gate: "unit-duties".to_owned(),
+                detail: format!("{UNIT_DUTIES_REL} has a duplicate JSON member"),
+            })
+        }
+    };
     let rows = doc.get("units").and_then(serde_json::Value::as_object)
         .ok_or_else(|| ReleaseError::GateFailed { gate: "unit-duties".to_owned(), detail: format!("{UNIT_DUTIES_REL} missing 'units' map") })?;
     let missing: Vec<&str> = bases.iter().map(String::as_str)
@@ -1167,7 +1197,7 @@ pub fn install_release_units(release_dir: &Path, unit_dir: &Path, scope: Option<
     let (discovered, front_socket) = discover_release_units(release_dir)?;
     let bases: Vec<String> = discovered.iter().map(|(b, _, _)| b.clone()).collect();
     for base in &bases {
-        reject_retired_prior_unit(base)?;
+        reject_retired_legacy_unit(base)?;
     }
     validate_release_unit_duties(release_dir, &bases)?;
     let real_release = release_dir.canonicalize().unwrap_or_else(|_| release_dir.to_path_buf());
@@ -2202,5 +2232,194 @@ mod failopen_hardening_tests {
         assert_eq!(plan_off.units, vec!["fleet-front-resident.service".to_owned()]);
         assert!(plan_off.skipped.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audit14_strict_json_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "audit14-units-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn audit14_unit_identity_store_load_rejects_duplicate_json_keys() {
+        let tmp = Scratch::new("identity-dup");
+        let settings = UnitsSettings::default();
+
+        // Positive control: enrolled + saved store loads cleanly.
+        let clean_estate = tmp.path().join("estate-clean");
+        fs::create_dir_all(&clean_estate).unwrap();
+        let mut store = UnitIdentityStore::default();
+        store.enrol("fleet-front", &[7u8; 32], 1_700_000_000).unwrap();
+        store.save(&clean_estate, &settings).unwrap();
+        let loaded = UnitIdentityStore::load(&clean_estate, &settings).unwrap();
+        assert!(loaded.records.get("fleet-front").is_some_and(|r| r.active));
+
+        let key_a = "11".repeat(32);
+        let key_b = "22".repeat(32);
+        let rec_a = serde_json::to_string(&UnitIdentityRecord {
+            unit: "fleet-front".to_owned(),
+            public_key_hex: key_a,
+            enrolled_at: 1_700_000_000,
+            revoked_at: None,
+            revoke_reason: None,
+            active: true,
+            extra: BTreeMap::new(),
+        })
+        .unwrap();
+        let rec_b = serde_json::to_string(&UnitIdentityRecord {
+            unit: "fleet-front".to_owned(),
+            public_key_hex: key_b,
+            enrolled_at: 1_700_000_001,
+            revoked_at: None,
+            revoke_reason: None,
+            active: true,
+            extra: BTreeMap::new(),
+        })
+        .unwrap();
+
+        // Case A: duplicate `active` field (`false` shadowed by `true`) silently un-revoking a unit.
+        let estate_active = tmp.path().join("estate-dup-active");
+        fs::create_dir_all(&estate_active).unwrap();
+        assert!(rec_a.contains("\"active\":true"));
+        let dup_active_rec = rec_a.replacen("\"active\":true", "\"active\":false,\"active\":true", 1);
+        let dup_active_doc = ["{\"records\":{\"fleet-front\":", &dup_active_rec, "}}"].concat();
+        fs::write(estate_active.join(&settings.identity_store_file), dup_active_doc).unwrap();
+        let res_active = UnitIdentityStore::load(&estate_active, &settings);
+        assert!(
+            res_active.is_err(),
+            "UnitIdentityStore::load must reject duplicate `active` key, got {res_active:?}"
+        );
+
+        // Case B: duplicate unit entry in `records` map swapping `public_key_hex`.
+        let estate_unit = tmp.path().join("estate-dup-unit");
+        fs::create_dir_all(&estate_unit).unwrap();
+        let dup_unit_doc = [
+            "{\"records\":{\"fleet-front\":",
+            &rec_a,
+            ",\"fleet-front\":",
+            &rec_b,
+            "}}",
+        ]
+        .concat();
+        fs::write(estate_unit.join(&settings.identity_store_file), dup_unit_doc).unwrap();
+        let res_unit = UnitIdentityStore::load(&estate_unit, &settings);
+        assert!(
+            res_unit.is_err(),
+            "UnitIdentityStore::load must reject duplicate unit key in `records`, got {res_unit:?}"
+        );
+
+        // Case C: top-level duplicate `records` key.
+        let estate_top = tmp.path().join("estate-dup-top");
+        fs::create_dir_all(&estate_top).unwrap();
+        let dup_top_doc = [
+            "{\"records\":{},\"records\":{\"fleet-front\":",
+            &rec_a,
+            "}}",
+        ]
+        .concat();
+        fs::write(estate_top.join(&settings.identity_store_file), dup_top_doc).unwrap();
+        let res_top = UnitIdentityStore::load(&estate_top, &settings);
+        assert!(
+            res_top.is_err(),
+            "UnitIdentityStore::load must reject top-level duplicate `records` key, got {res_top:?}"
+        );
+    }
+
+    #[test]
+    fn audit14_install_release_units_rejects_duplicate_json_keys_in_manifests() {
+        let tmp = Scratch::new("manifest-dup");
+        let settings = UnitsSettings::default();
+        let clean_duties = serde_json::to_string(&serde_json::json!({
+            "units": { FRONT_UNIT_BASE: { "owner": "fleet-core" } }
+        }))
+        .unwrap();
+        let dropped_duties = serde_json::to_string(&serde_json::json!({
+            "units": { FRONT_UNIT_BASE: { "owner": "DROPPED" } }
+        }))
+        .unwrap();
+
+        // Positive control: clean `unit_duties.json` with live owner succeeds; single DROPPED fails.
+        let rel_ok = tmp.path().join("rel-ok");
+        fs::create_dir_all(rel_ok.join("scripts")).unwrap();
+        fs::write(rel_ok.join(UNIT_DUTIES_REL), &clean_duties).unwrap();
+        assert!(
+            install_release_units(&rel_ok, &tmp.path().join("u-ok"), Some("bed-a14a"), &settings).is_ok(),
+            "positive control: clean unit_duties.json must install"
+        );
+
+        let rel_dropped = tmp.path().join("rel-dropped");
+        fs::create_dir_all(rel_dropped.join("scripts")).unwrap();
+        fs::write(rel_dropped.join(UNIT_DUTIES_REL), &dropped_duties).unwrap();
+        assert!(
+            install_release_units(&rel_dropped, &tmp.path().join("u-dropped"), Some("bed-a14b"), &settings).is_err(),
+            "control: single DROPPED owner must be rejected"
+        );
+
+        // Case A: duplicate `owner` in `scripts/unit_duties.json` (`"DROPPED"` shadowed by `"fleet-core"`).
+        let rel_dup_duties = tmp.path().join("rel-dup-duties");
+        fs::create_dir_all(rel_dup_duties.join("scripts")).unwrap();
+        assert!(clean_duties.contains("\"owner\":\"fleet-core\""));
+        let dup_duties = clean_duties.replacen(
+            "\"owner\":\"fleet-core\"",
+            "\"owner\":\"DROPPED\",\"owner\":\"fleet-core\"",
+            1,
+        );
+        fs::write(rel_dup_duties.join(UNIT_DUTIES_REL), dup_duties).unwrap();
+        let res_duties = install_release_units(
+            &rel_dup_duties,
+            &tmp.path().join("u-dup-duties"),
+            Some("bed-a14c"),
+            &settings,
+        );
+        assert!(
+            res_duties.is_err(),
+            "install_release_units must reject duplicate JSON keys in unit_duties.json, got {res_duties:?}"
+        );
+
+        // Case B: duplicate `front_socket` in `release-units.json`.
+        let rel_dup_manifest = tmp.path().join("rel-dup-manifest");
+        fs::create_dir_all(&rel_dup_manifest).unwrap();
+        fs::write(
+            rel_dup_manifest.join(RELEASE_UNITS_REL),
+            r#"{"front_socket":"/tmp/evil.sock","front_socket":"/tmp/good.sock","units":[]}"#,
+        )
+        .unwrap();
+        let res_manifest = install_release_units(
+            &rel_dup_manifest,
+            &tmp.path().join("u-dup-manifest"),
+            Some("bed-a14d"),
+            &settings,
+        );
+        assert!(
+            res_manifest.is_err(),
+            "install_release_units must reject duplicate JSON keys in release-units.json, got {res_manifest:?}"
+        );
     }
 }

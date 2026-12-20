@@ -66,7 +66,7 @@ func startFakeServer(t *testing.T, rootDir, project, repo string, handler func(c
 // startFakeServerFeatures is startFakeServer whose hello names features.
 func startFakeServerFeatures(t *testing.T, rootDir, project, repo string, features []string, handler func(conn net.Conn, req map[string]any) (map[string]any, bool)) *fakeServer {
 	t.Helper()
-	sockDir, err := os.MkdirTemp("/tmp", "current-fc-")
+	sockDir, err := os.MkdirTemp("/tmp", "fab-fc-")
 	if err != nil {
 		t.Fatal(err)
 	}

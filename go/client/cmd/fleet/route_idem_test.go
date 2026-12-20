@@ -1,14 +1,5 @@
 package main
 
-// Litany #29: the front's transport-drop retry asks routes.json whether a
-// verb is idempotent, and the resident asks fleetd/seats/ops.py `writes`.
-// The two tables disagreed: `fleet seat mood kudos` (a write) routed under
-// the `fleet seat mood` read, so a dropped connection was retried and the
-// sticker could be given twice; and `fleet accounts store --retire --apply`,
-// `fleet accounts short add|alias|bind` and `fleet seat face` wrote while
-// the resident classified them reads. These pin the front's half against the
-// shipped table: the spellings below must classify the way ops.writes does
-// (tests/fleetd/test_ops_writes.py holds the resident's half).
 
 import (
 	"os"
@@ -53,6 +44,7 @@ func TestTransportDropRetryFollowsTheWritesTable(t *testing.T) {
 		{[]string{"seat", "mood", "set"}, false, "set records a check-in"},
 		{[]string{"seat", "mood", "kudos", "seat-a", "nice"}, false, "kudos gives a sticker once"},
 		{[]string{"seat", "face", "(^_^)"}, false, "face claims a glyph once"},
+		{[]string{"seat", "type", "peer", "--text", "hi"}, false, "type submits a line into a pane once"},
 		{[]string{"accounts", "store", "--retire", "--apply"}, false, "--retire --apply renames files"},
 		{[]string{"accounts", "short", "add", "a@b.c"}, false, "add writes the shortname table"},
 		{[]string{"accounts", "short", "alias", "s", "l"}, false, "alias writes the shortname table"},

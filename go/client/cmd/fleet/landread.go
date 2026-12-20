@@ -1,22 +1,11 @@
 package main
 
-// fleet land's reads, served here: the help ask, answered with no Python, and the two ledger reads that write nothing, `report` (the land run record, land_runs.jsonl) and `trains` (the
-// land train station's ledger, trains.jsonl, and its open window). Ported from land/lander.py (_main, _usage, report,
-// _print_report, show_trains, _show_open_train, trunk_of, _push_target_url, project_root, _announce_exit),
-// land/pushhook/landmerge.py (trunk_destination, trunk_remote, declared_trunk, and fleetd/workread_landed.py's declaration),
-// land/pushhook/git.py base_branch, land/reads.py (rows_of, state_dir, train_root), fleetd/gitident.py (project_identity,
-// repo_state_dir), land/stationlock.py (folder) and land/pushtrain.py Station.trains, so a read of either ledger runs no
-// Python (the Rust-sole switch's live replay counted 34 such calls in 8 shapes as Python on the hub, 12-02). The output is
-// the Python reader's, byte for byte: tests/land/test_land_read_native.py holds every shape against land/lander.py on one
-// fixture estate.
-//
-// Every other argv is land/lander.py's, exec'd with it whole (landNativeRead): the land and every spelling that writes,
-// `fab land`'s fabd forms, gen 1's folded spellings, a subverb the lander does not know and every usage refusal. This file
-// takes only the argv it serves and refuses nothing; no native failure falls back to Python.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -37,14 +26,12 @@ import (
 	"github.com/akapug/fleet/client/internal/pyval"
 )
 
-// land/lander.py's exit codes (RC_OK, RC_REFUSED, RC_USAGE).
 const (
 	landOK      = 0
 	landRefused = 1
 	landUsageRC = 2
 )
 
-// landUsageText is land/lander.py USAGE, every %s the spelling.
 const landUsageText = "usage: %s [--apply] [--fix] [--via-fabd] [--past-jam ROW]... [--json] [--repo DIR]\n" +
 	"       %s report [--json] [--repo DIR]\n" +
 	"       %s revert SHA --because TEXT [--apply] [--json] [--repo DIR]\n" +
@@ -55,7 +42,6 @@ const landUsageText = "usage: %s [--apply] [--fix] [--via-fabd] [--past-jam ROW]
 	"       %s withdraw TIP --because TEXT [--json] [--repo DIR]\n" +
 	"Merges main into the lane, pushes through the hook's push-tests rung, which holds a land redder than main, and fast-forwards the shared checkout. No read gates it; the lane's read comes after the land. Past the red-minutes cap (land.red_minutes_cap_per_day), it halts ordinary lands only for an owned open keeper episode without its witnessed main-cure exception; --fix is the cure path. Without --apply it stops before the push. `revert SHA` undoes one landed commit (SHA must be on the trunk), pushes the plain revert and records it; never a force push. --via-fabd delegates to the configured fabd LAND job, testing and advancing its composed candidate. `batch` lands several READY tips (lane, branch or sha) or patch files as ONE change: composed on main's tip as one land train, one push-tests rung on the union, a member the rung's failure names dropped and named, each member's commits kept; no worktree is needed. `check` names every land guard this lane's tip would trip, in each guard's own words with its cure, and the guards it did not run with why; it writes nothing and never refuses. `on-main TIP` states, with evidence, that a delivered conflict's lane content is already on main by another path (the commit that carries it and the files); it lands nothing, and `--withdraw` reopens the duty when a later finding shows the evidence was wrong. `trains` shows the newest land train records of this trunk's station (who drove, each train's lanes, head, outcome and rung jobs, each member's outcome: landed, refused with its failing tests, dropped or requeued with why); it writes nothing. `withdraw TIP` takes a queued ticket (a land still waiting, or one whose process was stopped) out of the land train's queue so no train carries it, with a ledger record of who and why; a ticket already riding a train is refused, and `revert` is the cure if it lands."
 
-// landFabUsage is land/lander.py FAB_USAGE, `fab land`'s own page.
 const landFabUsage = "usage: fab land [--apply] [--fix] [--via-fabd] [--past-jam ROW]... [--json] [--repo DIR]   (this checkout's lane, as `fleet land`)\n" +
 	"       fab land report [--json] [--repo DIR]\n" +
 	"       fab land revert SHA --because TEXT [--apply] [--json] [--repo DIR]\n" +
@@ -63,8 +49,6 @@ const landFabUsage = "usage: fab land [--apply] [--fix] [--via-fabd] [--past-jam
 	"       fab land --tip SHA | --ref REF [...] | fab land status|resume OP | fab land log [--limit N]   (fabd's land)\n" +
 	"A project whose fabd.route says land is landed by fabd: `fab land` hands its tip there."
 
-// The words land/lander.py reads off the front of the argv for `fab land`'s fabd forms (FABD_SUBS, FABD_FLAGS, FABD_BOUND):
-// a fabd form is the lander's, read or not.
 var (
 	landFabdSubs  = []string{"status", "resume", "log"}
 	landFabdFlags = []string{"--tip", "--ref"}
@@ -73,11 +57,10 @@ var (
 
 const landTrainsLast = 10
 
-// serveLand answers the spellings this file reads, and execs the release's lander, with the argv whole, for every other one.
 func serveLand(args []string, call routeCall) routeOutcome {
-	read := landNativeRead(call.verb, args, os.Getenv)
+	read := landNativeRead(call.verb, args, os.Getenv, call.release)
 	if read == nil {
-		return serveScript(args, call)
+		return landNotServed(args, call)
 	}
 	rc := read()
 	landAnnounceExit(rc, call.verb)
@@ -97,7 +80,6 @@ func landHelpWord(args []string) bool {
 	return len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help")
 }
 
-// landUsage is land/lander.py _usage for the spellings routed here.
 func landUsage(spelling string) string {
 	if spelling == "fab land" {
 		return landFabUsage
@@ -105,7 +87,6 @@ func landUsage(spelling string) string {
 	return strings.ReplaceAll(landUsageText, "%s", spelling)
 }
 
-// landAnnounceExit is land/lander.py _announce_exit: a run that did not succeed says its own exit status as its last line.
 func landAnnounceExit(rc int, spelling string) {
 	if rc == 0 {
 		return
@@ -121,7 +102,6 @@ func landAnnounceExit(rc int, spelling string) {
 		"after it) sees the pipeline's own status 0, not this one: read THIS line, never a pipe's exit code\n", spelling, rc, why)
 }
 
-// landFabd is land/lander.py's test for `fab land`'s fabd forms: a fabd subverb or flag, or a bound fabd without --via-fabd.
 func landFabd(argv []string, getenv func(string) string) bool {
 	if len(argv) > 0 && landIn(landFabdSubs, argv[0]) {
 		return true
@@ -142,12 +122,7 @@ func landFabd(argv []string, getenv func(string) string) bool {
 	return false
 }
 
-// landNativeRead is the answer land/lander.py _main gives this argv when it is one this file serves: a help ask of
-// `fleet land` or `fab land`, or a well-formed `report` or `trains`. Every other argv is nil, and the front execs the lander
-// with it whole: the land and every spelling that writes, `fab land`'s fabd forms, gen 1's folded spellings (fleet
-// plainland, fab landmerge), a subverb the lander does not know, and every usage refusal, which the lander words itself.
-// Nothing is refused here.
-func landNativeRead(spelling string, argv []string, getenv func(string) string) func() int {
+func landNativeRead(spelling string, argv []string, getenv func(string) string, release string) func() int {
 	if spelling != "fleet land" && spelling != "fab land" {
 		return nil
 	}
@@ -178,7 +153,7 @@ func landNativeRead(spelling string, argv []string, getenv func(string) string) 
 		}
 	}
 	if sub == "report" {
-		return func() int { return landReport(landWhere(repo), asJSON, spelling) }
+		return func() int { return landReport(landWhere(repo), asJSON, spelling, release) }
 	}
 	if !landDigits(last) {
 		return nil
@@ -233,12 +208,9 @@ func landNormpath(p string) string {
 
 // ------------------------------------------------------------------------------------------- git, as the lander asks it
 
-// landSelectionEnv is land/reads.py SELECTION_ENV: the repository selection a git read of the lane must not inherit.
 var landSelectionEnv = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"}
 
-// landGit runs one `git -C where ARGS`: rc (-1 when git did not run), stdout and stderr. scrub drops the selection
-// variables (land/reads.py run); without it the caller's whole environment is git's (land/pushhook/git.py text).
 func landGit(where string, scrub bool, args ...string) (int, string, string) {
 	cmd := exec.Command("git", append([]string{"-C", where}, args...)...)
 	if scrub {
@@ -265,13 +237,11 @@ func landGit(where string, scrub bool, args ...string) (int, string, string) {
 	return 0, out.String(), errb.String()
 }
 
-// landText is land/pushhook/git.py text: stripped, in the caller's environment.
 func landText(where string, args ...string) (int, string, string) {
 	rc, out, err := landGit(where, false, args...)
 	return rc, landStrip(out), landStrip(err)
 }
 
-// landRead is land/reads.py git: stdout less one trailing newline, the selection variables dropped.
 func landRead(where string, args ...string) (int, string) {
 	rc, out, _ := landGit(where, true, args...)
 	return rc, strings.TrimSuffix(out, "\n")
@@ -280,7 +250,6 @@ func landRead(where string, args ...string) (int, string) {
 // landStrip is str.strip().
 func landStrip(s string) string { return strings.TrimFunc(s, pyval.Space) }
 
-// landProjectRoot is land/lander.py project_root.
 func landProjectRoot(where string) string {
 	if rc, common := landRead(where, "rev-parse", "--path-format=absolute", "--git-common-dir"); rc == 0 && filepath.Base(common) == ".git" {
 		return filepath.Dir(common)
@@ -291,7 +260,6 @@ func landProjectRoot(where string) string {
 	return landNormpath(where)
 }
 
-// landBaseBranch is land/pushhook/git.py base_branch.
 func landBaseBranch(root string) string {
 	if rc, _, _ := landText(root, "rev-parse", "--verify", "-q", "refs/heads/main"); rc == 0 {
 		return "main"
@@ -309,8 +277,6 @@ func landBaseBranch(root string) string {
 	return "main"
 }
 
-// landDeclaration is fleetd/workread_landed.py NativeLanded.declaration as land/pushhook/landmerge.py asks it (each key
-// its own --get-all read): remote and branch, nil for none; an error for a declaration that does not read.
 func landDeclaration(root string) (remote, branch *string, err error) {
 	keys := []string{"fab.trunkref", "fab.trunkremote", "fab.trunkurl"}
 	type answer struct {
@@ -334,7 +300,7 @@ func landDeclaration(root string) (remote, branch *string, err error) {
 		declared = declared || a.rc != 1 || a.out != "" || a.err != ""
 	}
 	if !declared {
-		current = read([]string{"helm.trunkref", "helm.trunkremote", "helm.trunkurl"})
+		current = read([]string{"fleet.trunkref", "fleet.trunkremote", "fleet.trunkurl"})
 	}
 	values := make([]*string, len(keys))
 	for i, a := range current {
@@ -390,8 +356,6 @@ func landDeclaration(root string) (remote, branch *string, err error) {
 	return &r, branch, nil
 }
 
-// landTrunkOf is land/lander.py trunk_of (with landmerge.trunk_destination and trunk_remote): the remote and branch a land
-// pushes to, or why it can never push.
 func landTrunkOf(where string) (remote, branch, stop string) {
 	declRemote, declBranch, err := landDeclaration(where)
 	destination := ""
@@ -440,7 +404,6 @@ func landTrunkOf(where string) (remote, branch, stop string) {
 	return remote, branch, ""
 }
 
-// landPushURL is land/lander.py _push_target_url: the one URL `git push REMOTE` writes to, else why not.
 func landPushURL(where, remote string) (string, string) {
 	rc, urls := landRead(where, "remote", "get-url", "--push", "--all", remote)
 	var targets []string
@@ -459,8 +422,6 @@ func landPushURL(where, remote string) (string, string) {
 
 // ------------------------------------------------------------------------------------------- ledgers
 
-// landRowsOf is land/reads.py rows_of: the complete JSON object lines of an append-only ledger, oldest first; a missing
-// ledger is none, one that does not read is why.
 func landRowsOf(path string) ([]*pyval.Obj, string) {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -480,7 +441,6 @@ func landRowsOf(path string) ([]*pyval.Obj, string) {
 	return rows, ""
 }
 
-// landLoadObj is land/pushtrain.py _load: one JSON object file, nil when it does not read as one.
 func landLoadObj(path string) *pyval.Obj {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -527,7 +487,6 @@ func landExists(p string) bool {
 	return err == nil
 }
 
-// landCommonGitdir is fleetd/gitident.py _common_gitdir: the shared .git directory from the files, "" when none reads.
 func landCommonGitdir(root string) string {
 	real := landRealpath(root)
 	dot := filepath.Join(real, ".git")
@@ -581,7 +540,6 @@ func landReadHead(path string) (string, error) {
 	return string(buf[:n]), nil
 }
 
-// landOriginURL is fleetd/gitident.py _origin_url: remote.origin.url from <common>/config, "" when absent.
 func landOriginURL(common string) string {
 	raw, err := os.ReadFile(filepath.Join(common, "config"))
 	if err != nil {
@@ -607,7 +565,6 @@ var (
 	landRemoteSCP    = regexp.MustCompile(`^[\p{L}\p{N}_.+-]+@([^:]+):(.+)$`)
 )
 
-// landNormalizeRemote is fleetd/gitident.py _normalize_remote.
 func landNormalizeRemote(url string) string {
 	u := landStrip(url)
 	if u == "" {
@@ -645,7 +602,6 @@ func landExpandUser(p string) string {
 	return strings.TrimRight(home, "/") + p[1:]
 }
 
-// landProjectIdentity is fleetd/gitident.py project_identity.
 func landProjectIdentity(root string) string {
 	real := landRealpath(root)
 	common := landCommonGitdir(real)
@@ -660,8 +616,6 @@ func landProjectIdentity(root string) string {
 	return real
 }
 
-// landRepoStateDir is fleetd/gitident.py repo_state_dir: the identity-keyed dir, else the legacy basename dir its
-// .repo-id names this repository by.
 func landRepoStateDir(fabHome, root string) string {
 	base := filepath.Base(strings.TrimRight(root, "/"))
 	sum := sha256.Sum256([]byte(landProjectIdentity(root)))
@@ -687,7 +641,6 @@ func landRepoStateDir(fabHome, root string) string {
 	return keyed
 }
 
-// landRegistered is land/reads.py _registered: the registered checkouts' real paths.
 func landRegistered(fleetHome string) []string {
 	raw, err := os.ReadFile(filepath.Join(fleetHome, "_global", "registry.json"))
 	if err != nil {
@@ -718,7 +671,6 @@ func landRegistered(fleetHome string) []string {
 	return out
 }
 
-// landTrainRoot is land/reads.py train_root: the checkout whose ledgers hold root's reads.
 func landTrainRoot(root string) string {
 	real := landRealpath(root)
 	ceilings := map[string]bool{}
@@ -785,7 +737,6 @@ func landNum(v any) (float64, bool) {
 	return 0, false
 }
 
-// landMedian is land/lander.py _median: the middle element as it is, or the mean of the two middle ones (a float).
 func landMedian(xs []any) any {
 	if len(xs) == 0 {
 		return nil
@@ -837,7 +788,6 @@ func landNumber(v any) bool {
 
 const landReportWindow = 7 * 86400
 
-// landReportOf is land/lander.py report: what the land record says over the last week.
 func landReportOf(rows []*pyval.Obj, now float64) *pyval.Obj {
 	var lands []*pyval.Obj
 	for _, r := range rows {
@@ -853,7 +803,7 @@ func landReportOf(rows []*pyval.Obj, now float64) *pyval.Obj {
 	outcomes := map[string]int{}
 	phases := map[string][]any{}
 	var walls, ready, cpus, selves, kids []any
-	gen3, over := 0, 0
+	prior, over := 0, 0
 	for _, r := range lands {
 		raw := "UNKNOWN"
 		if pyval.Truth(r.Get("outcome")) {
@@ -887,7 +837,7 @@ func landReportOf(rows []*pyval.Obj, now float64) *pyval.Obj {
 	}
 	for _, r := range lands {
 		if pyval.Equal(r.Get("gen"), landInt(3)) {
-			gen3++
+			prior++
 			if landNumber(r.Get("cpu_s")) {
 				cpus = append(cpus, r.Get("cpu_s"))
 			}
@@ -928,7 +878,7 @@ func landReportOf(rows []*pyval.Obj, now float64) *pyval.Obj {
 	got.Set("window_s", landInt(landReportWindow))
 	got.Set("runs", landInt(len(lands)))
 	got.Set("outcomes", outs)
-	got.Set("gen3", landInt(gen3))
+	got.Set("prior", landInt(prior))
 	got.Set("hub_cpu_p50_s", landMedian(cpus))
 	got.Set("hub_cpu_max_s", landMax(cpus))
 	got.Set("self_cpu_p50_s", landMedian(selves))
@@ -956,10 +906,9 @@ func landCount(v any) int64 {
 	return 0
 }
 
-// landPrintReport is land/lander.py _print_report.
 func landPrintReport(got *pyval.Obj) {
 	fmt.Printf("land record, last %gh: %d runs (%d by fleet 0.1)\n", float64(landReportWindow)/3600.0, landCount(got.Get("runs")),
-		landCount(got.Get("gen3")))
+		landCount(got.Get("prior")))
 	outs := got.Get("outcomes").(*pyval.Obj)
 	for _, w := range outs.Keys {
 		fmt.Printf("  %s: %d\n", w, landCount(outs.Vals[w]))
@@ -988,9 +937,28 @@ func landDumps(v any) string {
 	return pyval.Dumps(v, pyval.Opts{SortKeys: true, ASCII: true, Spaced: true})
 }
 
+// currentReportFabHome asks this release's local Rust helper, not the running front. The
+// report works without a socket or a seat key, and never guesses the old Fleet home on failure.
+func currentReportFabHome(release string) (string, error) {
+	if !filepath.IsAbs(release) {
+		return "", errors.New("no absolute release directory for the land report")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cliCallTimeout)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, filepath.Join(release, "bin", "fleetd"), "land-door", "report-fab-home").Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve Fab home with the release: %w", err)
+	}
+	var home string
+	if json.Unmarshal(raw, &home) != nil || !filepath.IsAbs(home) {
+		return "", errors.New("release returned no absolute Fab home")
+	}
+	return home, nil
+}
+
 // landReport is `SPELLING report`.
-func landReport(where string, asJSON bool, spelling string) int {
-	fabHome, err := envhome.FabHome()
+func landReport(where string, asJSON bool, spelling, release string) int {
+	fabHome, err := currentReportFabHome(release)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s report: %v\n", spelling, err)
 		return landUsageRC
@@ -1023,7 +991,6 @@ func landReport(where string, asJSON bool, spelling string) int {
 
 // ------------------------------------------------------------------------------------------- trains
 
-// landSafe is land/stationlock.py _safe.
 func landSafe(name string) string {
 	var b strings.Builder
 	for _, r := range name {
@@ -1039,13 +1006,11 @@ func landSafe(name string) string {
 	return b.String()
 }
 
-// landStation is land/stationlock.py destination: one station folder per exact push URL and trunk branch.
 func landStation(fabHome, url, branch string) string {
 	sum := sha256.Sum256([]byte(url + "\x00" + branch))
 	return filepath.Join(fabHome, "_global", ".state", "landfast", "train", landSafe(branch)+"-"+hex.EncodeToString(sum[:])[:16])
 }
 
-// landPidStart is land/inflight.py pid_start: the kernel start time of pid, nil when it is gone or unreadable.
 func landPidStart(pid any) any {
 	raw, err := os.ReadFile(filepath.Join("/proc", pyval.Str(pid), "stat"))
 	if err != nil {
@@ -1076,7 +1041,6 @@ func landPidInt(v any) bool {
 	return false
 }
 
-// landClockDayHM is fleetd/pk.py clock_day_hm: MM-DD HH:MMZ.
 func landClockDayHM(v any) string {
 	if !pyval.Truth(v) {
 		v = landInt(0)
@@ -1136,7 +1100,6 @@ func landJoin(v any, sep string) string {
 	return s
 }
 
-// landTrains is `SPELLING trains`: land/lander.py show_trains over the station's ledger and open window.
 func landTrains(where string, last int, asJSON bool, spelling string) int {
 	remote, branch, stop := landTrunkOf(where)
 	url := ""
@@ -1215,8 +1178,12 @@ func landTrains(where string, last int, asJSON bool, spelling string) int {
 			for _, s := range landIter(decision.Get("shown")) {
 				shown := landObj(s)
 				if pyval.Equal(shown.Get("id"), decision.Get("choice")) {
-					fmt.Printf("  %s chose %s: %s\n", pyval.Str(decision.Get("point")), pyval.Str(shown.Get("id")),
-						pyval.Str(shown.Get("why")))
+					source := ""
+					if pyval.Truth(shown.Get("source")) {
+						source = " (" + pyval.Str(shown.Get("source")) + ")"
+					}
+					fmt.Printf("  %s chose %s: %s%s\n", pyval.Str(decision.Get("point")), pyval.Str(shown.Get("id")),
+						pyval.Str(shown.Get("why")), source)
 					break
 				}
 			}
@@ -1255,7 +1222,6 @@ func landTrains(where string, last int, asJSON bool, spelling string) int {
 	return landOK
 }
 
-// landShowOpenTrain is land/lander.py _show_open_train: the hold driving a train now, or a driver gone without its record.
 func landShowOpenTrain(row *pyval.Obj) {
 	state := "its driver is gone and wrote no record"
 	if pyval.Truth(row.Get("alive")) {

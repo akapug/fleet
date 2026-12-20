@@ -1,4 +1,6 @@
 
+use super::preread::full_tip;
+use fleetd_chat::names::recipient_matches;
 use fleetd_infra::json::truthy;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -25,6 +27,7 @@ pub(crate) fn resolve<'a>(rows: &'a Rows, prefix: &str) -> Result<&'a Value, Str
 const ROW_FIELDS: &[&str] = &[
     "id", "ts", "recipient", "lane", "slot", "tip", "kind", "sender", "deadline_s", "supersedes", "chain_root",
     "repo_id", "repo_root", "task", "status", "superseded_by", "polarity", "verdict_ref", "reviewed_tip",
+    "land_ticket", "author_family", "reviewer_family",
     "delivery_ref", "patch_tip", "operation_key", "unit_parent", "unit_key", "unit_caller", "unit_address",
 ];
 
@@ -91,12 +94,60 @@ fn keep(row: &mut Value, record: Value) {
     }
 }
 
+fn direct_reader(row: &Value, ev: &Value) -> bool {
+    let reader = ev["sender"].as_str().unwrap_or_default();
+    recipient_matches(reader, row["recipient"].as_str().unwrap_or_default())
+        && !recipient_matches(reader, row["sender"].as_str().unwrap_or_default())
+        && !["reviewer_model", "reviewer_run", "advisory", "discharges_model_run"].iter().any(|k| truthy(&ev[*k]))
+}
+
+fn exact_patch(row: &Value, patch: &Value) -> bool {
+    patch.as_str().is_some_and(full_tip) && patch != &row["tip"]
+}
+
+// Check both the writer and replay: model attribution must not disappear in the projection.
+pub(super) fn check_land_read(row: &Value, ev: &Value) -> Result<(), &'static str> {
+    if !direct_reader(row, ev) {
+        return Err("a land review must be recorded by its recipient, not a proxy or model");
+    }
+    if !row["tip"].as_str().is_some_and(full_tip) || ev["reviewed_tip"] != row["tip"] {
+        return Err("a land review requires the full reviewed tip");
+    }
+    if !ev["patch_tip"].is_null() && (ev["polarity"] != "fix" || !exact_patch(row, &ev["patch_tip"])) {
+        return Err("only a FIX can name a patch, with a full commit ID distinct from the reviewed tip");
+    }
+    Ok(())
+}
+
+pub(super) fn check_verification(row: &Value, ev: &Value) -> Result<(), &'static str> {
+    if !recipient_matches(ev["sender"].as_str().unwrap_or_default(), row["sender"].as_str().unwrap_or_default()) {
+        return Err("only the dispatch sender can verify the patch");
+    }
+    if row["kind"] != "review" || row["status"] != "verdict" || row["polarity"] != "fix"
+        || ["retracted", "cancelled_after_read", "superseded_by", "close_reason"].iter().any(|k| truthy(&row[*k]))
+        || !recipient_matches(row["verdict_sender"].as_str().unwrap_or_default(), row["recipient"].as_str().unwrap_or_default())
+        || !row["tip"].as_str().is_some_and(full_tip) || row["reviewed_tip"] != row["tip"]
+        || !exact_patch(row, &ev["patch_tip"]) || ev["patch_tip"] != row["patch_tip"]
+    {
+        return Err("expected the full patch ID of a standing recipient FIX on the exact tip");
+    }
+    if !one_line(&ev["evidence"], 4096) || ev["evidence"].as_str().unwrap_or_default().trim().is_empty()
+        || ev["ts"].as_str().and_then(fleetd_infra::time::strict_ts_epoch).is_none()
+    {
+        return Err("expected dated, nonblank verification evidence (up to 4096 characters)");
+    }
+    Ok(())
+}
+
 fn read(row: &mut Value, ev: &Value, advisory: bool) {
     if !truthy(&ev["polarity"]) {
         if let Some(record) = unbound(row, ev, true) {
             keep(row, record);
         }
         return;
+    }
+    if !advisory && (truthy(&row["land_ticket"]) || truthy(&ev["patch_tip"])) && direct_reader(row, ev) {
+        row["verdict_sender"] = ev["sender"].clone();
     }
     row["status"] = "verdict".into();
     row["polarity"] = ev["polarity"].clone();
@@ -128,7 +179,23 @@ pub(crate) fn apply_event(rows: &mut Rows, ev: &Value) {
         && (matches!(event, "dispatch" | "retarget") || (ev["event"].is_null() && !rows.contains_key(id)))
     {
         let row = rows.entry(id.to_owned()).or_insert_with(|| json!({"id":id, "status":"open", "seq":0}));
+        // A replacement ask cannot inherit the previous seat's read or ticket.
+        let reset_read = truthy(&row["land_ticket"]) || truthy(&ev["land_ticket"]) || truthy(&row["verdict_sender"]);
+        if let Some(fields) = row.as_object_mut() {
+            for key in ["author_verification", "verdict_sender", "land_ticket", "author_family", "reviewer_family"] {
+                fields.remove(key);
+            }
+            if reset_read {
+                for key in ["polarity", "reviewed_tip", "verdict_ref", "verdict_ts", "patch_tip", "basis", "findings",
+                    "finding_tasks", "findings_standalone", "retracted", "cancelled_after_read"] {
+                    fields.remove(key);
+                }
+                if fields.get("status").is_some_and(|s| s == "verdict") { fields.insert("status".into(), "open".into()); }
+            }
+        }
         for &key in ROW_FIELDS {
+            // A ticket's read comes only from a checked verdict event, never inline ask fields.
+            if reset_read && matches!(key, "polarity" | "reviewed_tip" | "verdict_ref" | "patch_tip") { continue; }
             if let Some(value) = ev.get(key) {
                 if key != "superseded_by" || truthy(value) {
                     row[key] = short(value);
@@ -170,10 +237,11 @@ pub(crate) fn apply_event(rows: &mut Rows, ev: &Value) {
     };
     // A late ordinary cancellation marks the read but neither changes its word nor consumes a sequence.
     if event == "cancel" && verdict && !truthy(&row["close_reason"]) {
+        row.as_object_mut().unwrap().remove("author_verification");
         row["cancelled_after_read"] = true.into();
     }
     let clean = verdict && event == "hold" && truthy(&ev["source_clean_tip"]) && ev["source_clean_tip"] == row["reviewed_tip"];
-    let terminal = closed_by.is_some() || matches!(event, "close" | "verdict-retract" | "mr-closure-evidence")
+    let terminal = closed_by.is_some() || matches!(event, "close" | "author-verification" | "verdict-retract" | "mr-closure-evidence")
         || clean || (event == "cancel" && advisory);
     if ended && !terminal {
         return;
@@ -200,16 +268,28 @@ pub(crate) fn apply_event(rows: &mut Rows, ev: &Value) {
             if !open || row["tip"] != ev["reviewed_tip"].as_str().unwrap_or_default().to_lowercase() {
                 return;
             }
+            if truthy(&row["land_ticket"]) && check_land_read(row, ev).is_err() { return; }
             read(row, ev, false);
         }
         "advisory-read" if open && (ev["answers_row"] == id || truthy(&ev["discharges_model_run"])) => {
+            if truthy(&row["land_ticket"]) { return; }
             read(row, ev, true);
         }
         "unbound-verdict" if open || held => {
             let Some(record) = unbound(row, ev, false) else { return };
             keep(row, record);
         }
-        "verdict-retract" => row["retracted"] = true.into(),
+        "author-verification" => {
+            if ev["seq"] != next || !row["author_verification"].is_null() || check_verification(row, ev).is_err() {
+                return;
+            }
+            row["author_verification"] = json!({"patch_tip":ev["patch_tip"], "sender":ev["sender"],
+                "ts":ev["ts"], "evidence":ev["evidence"]});
+        }
+        "verdict-retract" => {
+            row.as_object_mut().unwrap().remove("author_verification");
+            row["retracted"] = true.into();
+        }
         "close" => {
             if ev["seq"] != next {
                 return;
@@ -219,7 +299,9 @@ pub(crate) fn apply_event(rows: &mut Rows, ev: &Value) {
             }
             row["close_reason"] = short(&ev["close_reason"]);
         }
-        "retip" if truthy(&ev["tip"]) => row["tip"] = ev["tip"].clone(),
+        // An attempted ticket never moves. A different commit gets a new ticket,
+        // not a verdict attributed to the old attempt's reviewer and clock.
+        "retip" if truthy(&ev["tip"]) && !truthy(&row["land_ticket"]) => row["tip"] = ev["tip"].clone(),
         _ => {
             if let Some(reason) = closed_by {
                 row["status"] = "closed".into();
@@ -274,6 +356,7 @@ mod tests {
 
     #[test]
     fn only_close_requires_exact_next_count() {
+        // Among the original delivery, notification and close events below.
         let row = replay(&[
             json!({"id":"a", "event":"delivered", "seq":14, "delivery_ref":"receipt"}),
             json!({"id":"a", "event":"notify-failed"}),
@@ -407,6 +490,41 @@ mod tests {
         assert_eq!(records[0]["reviewed_tip"], OTHER);
         assert_eq!(records[0]["findings"], json!(["issue"]));
         assert!(records[0].get("event").is_none());
+    }
+
+    #[test]
+    fn land_replay_rejects_proxies_and_invalidates_stale_verification() {
+        let ask = json!({"event":"dispatch","id":"a","kind":"review","sender":"author","recipient":"seat-x",
+            "tip":TIP,"land_ticket":"T","author_family":"one","reviewer_family":"two"});
+        let fix = json!({"event":"verdict","id":"a","sender":"seat-x","reviewed_tip":TIP,"polarity":"fix","patch_tip":OTHER});
+        let verify = json!({"event":"author-verification","id":"a","seq":2,"ts":TS,"sender":"author","patch_tip":OTHER,"evidence":"tested"});
+        for (key, value) in [("sender", "other"), ("reviewer_model", "model"), ("reviewer_run", "run"),
+            ("patch_tip", TIP), ("patch_tip", "short"), ("reviewed_tip", "aaa"), ("event", "advisory-read")] {
+            let mut bad = fix.clone();
+            bad[key] = json!(value);
+            bad["answers_row"] = json!("a");
+            assert_eq!(replay(&[ask.clone(), bad, verify.clone()])["status"], "open", "{key}");
+        }
+        let moved = replay(&[ask.clone(), json!({"event":"retip", "id":"a", "tip":OTHER})]);
+        assert_eq!(moved["tip"], TIP);
+        let events = [ask, fix, verify];
+        let row = replay(&events);
+        assert_eq!(row["author_verification"]["patch_tip"], OTHER);
+        assert_eq!(row["land_ticket"], "T");
+        assert_eq!(row["author_family"], "one");
+        assert_eq!(row["reviewer_family"], "two");
+        for op in ["verdict-retract", "cancel", "retarget"] {
+            let mut history = events.to_vec();
+            history.push(json!({"event":op,"id":"a","recipient":"other"}));
+            history.push(events[2].clone());
+            let row = replay(&history);
+            assert!(row.get("author_verification").is_none(), "{row}");
+            if op == "retarget" {
+                for key in ["land_ticket", "author_family", "reviewer_family", "patch_tip", "verdict_sender", "polarity"] {
+                    assert!(row.get(key).is_none(), "{row}");
+                }
+            }
+        }
     }
 
     #[test]

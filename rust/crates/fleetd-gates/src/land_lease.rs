@@ -193,7 +193,7 @@ pub(crate) fn serve(args: &[String], fleet_home: &Path, fab_home: &Path, seat: &
     let suffix = if extra.is_empty() { String::new() } else { format!(": {extra}") };
 
     let global = fleet_home.join("_global");
-    let product = Product::fleet(&global, Some(fab_home), Catalog::shipped_fleet());
+    let product = Product::fleet(&global, Some(fab_home), Catalog::shipped_fleet_arc());
     let (said, because, dropped_pre) = match &sub {
         Sub::Pass { to, .. } => {
             match roster.known(to) {
@@ -280,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_matches_prior() {
+    fn parse_args_validates_pass_and_release_flags() {
         assert_eq!(parse_args(&w(&[])), Err("name pass SEAT or release".to_owned()));
         assert_eq!(parse_args(&w(&["bogus"])), Err("unknown subverb 'bogus'".to_owned()));
         assert_eq!(parse_args(&w(&["pass"])), Err("pass names the seat it hands the lease to".to_owned()));

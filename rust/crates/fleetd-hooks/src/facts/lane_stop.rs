@@ -10,8 +10,8 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use fleetd_bones::sensors;
-use fleetd_infra::crypto::{blake2b_hex, sha256_hex};
-use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::crypto::{blake2b_hex, hex_decode_lower, hex_encode, sha256_hex};
+use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::time::{civil_from_days, UtcTimestamp};
 use fleetd_store::store_jit::FileSig;
 use serde_json::{json, Map, Value};
@@ -467,11 +467,8 @@ fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
             resolved_seat(ctx)
         } else {
             session_seat_in_roster(rows, sid).or_else(|| {
-                super::seat::seat_of(None, &ctx.environ, None, &ctx.state_root, &ctx.chat_dir(), &ctx.global_dir).or_else(|| {
-                    read_json_opt(&ctx.state_root.join("sessions").join(format!("{sid}.json")))
-                        .ok()
-                        .flatten()
-                        .and_then(|d| d.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+                super::seat::seat_of(None, &ctx.environ, None, &ctx.state_root, &ctx.chat_dir(), &ctx.global_dir, ctx.front_state_root()).or_else(|| {
+                    super::seat::session_record_seat(&ctx.state_root, sid).map(|frozen| super::seat::current_name(&ctx.global_dir, ctx.front_state_root(), frozen))
                 })
             })
         }
@@ -737,6 +734,11 @@ fn read_stop_check(ctx: &LiveFactContext, kind: &str) -> Result<Value, String> {
 }
 
 fn read_chat_inbox(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    read_chat_inbox_with(ctx, &fleetd_seats::census::RealProc::default())
+}
+
+/// [`read_chat_inbox`] over the process table `proc` its live-waiter read walks.
+pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::census::ProcFs) -> Result<Value, String> {
     let Some(seat) = resolved_seat(ctx) else { return Ok(stop_ok()) };
     let rec = ctx.stop_reads.as_deref();
     let store = stop_store(ctx);
@@ -770,9 +772,19 @@ fn read_chat_inbox(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
         return Ok(stop_ok());
     }
     let now = ctx.now_epoch;
+    let live = read.unread.is_empty() && !rows.is_empty() && {
+        let register = fleetd_seats::record::Register::new(ctx.front_state_root().join("seats"), ctx.global_dir.join("seats"))
+            .with_global_dir(ctx.global_dir.clone());
+        live_waiter(ctx, proc, &seat, &register).ok().flatten().is_some()
+    };
     if let Some(rec) = rec {
         rec.raw("now", json!(now));
-        rec.flag("waiter", false);
+        rec.flag("waiter", live);
+    }
+    if live && beacon_covers(ctx, &store, &rows, &seat, now) {
+        return Ok(stop_ok());
+    }
+    if let Some(rec) = rec {
         rec.holding("inbox");
     }
     let setting = |k: &str, d: u64| ctx.settings.get(k).and_then(Value::as_u64).unwrap_or(d).max(1) as usize;
@@ -802,6 +814,17 @@ fn read_chat_inbox(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
         hold.push_str(&format!("Unread state UNKNOWN: {} did not read, so rows to you may be waiting there: `fleet chat read --dm --seat {seat}` and `fleet chat read --caught-up`", read.unread.join("; ")));
     }
     Ok(json!({ "status": "ok", "hold": hold, "reason": null, "latch": inbox_latch_args(&latch, &ids, &seat, session, &whole) }))
+}
+
+fn beacon_covers(ctx: &LiveFactContext, store: &fleetd_chat::store::ChatStore, rows: &[(String, Map<String, Value>)], seat: &str, now: f64) -> bool {
+    let Some(bound) = ctx.settings.get("seats.inbox_note_max_age_s").and_then(Value::as_f64) else { return false };
+    let scope = fleetd_chat::deliverable::seat_scope(store, seat, now as i64);
+    let chat_settings = fleetd_chat::settings::Settings::new(&ctx.global_dir);
+    !rows.is_empty() && rows.iter().all(|(room, row)| {
+        let at = row.get("ts").and_then(Value::as_str).and_then(fleetd_chat::readop::parse_ts_epoch);
+        at.is_some_and(|at| now - (at as f64) < bound)
+            && fleetd_chat::deliverable::deliverable(&chat_settings, row, seat, room, &scope, false, true)
+    })
 }
 
 fn inbox_row_line(room: &str, row: &Map<String, Value>, now: f64, width: usize) -> (String, bool) {
@@ -880,15 +903,67 @@ pub const BEACON_LATCH: &str = "stopbeacon";
 /// one hold this Stop is owed already said, so the re-stop passes and only a fresh ask holds again.
 pub const MOOD_LATCH: &str = "stopmood";
 
+fn live_waiter(
+    ctx: &LiveFactContext,
+    proc: &dyn fleetd_seats::census::ProcFs,
+    seat: &str,
+    register: &fleetd_seats::record::Register,
+) -> std::io::Result<Option<(i32, u64)>> {
+    let proc_root = proc.root_hint().unwrap_or(&ctx.state_root);
+    let memo_key = (proc_root.to_path_buf(), seat.to_ascii_lowercase());
+    let cached = ctx
+        .waiter_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&memo_key)
+        .cloned();
+    if let Some(hit) = cached {
+        match hit {
+            Ok(Some((pid, start))) => {
+                if matches!(proc.stat(pid), Ok(Some(s)) if s.starttime == start) {
+                    return Ok(Some((pid, start)));
+                }
+                ctx.waiter_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&memo_key);
+            }
+            Ok(None) => return Ok(None),
+            Err((kind, msg)) => return Err(std::io::Error::new(kind, msg)),
+        }
+    }
+    let chat_settings = fleetd_chat::settings::Settings::new(&ctx.global_dir);
+    let standing_pids = fleetd_chat::beacons::registered_waits(
+        &fleetd_chat::beacons::registry_dir(&ctx.global_dir),
+        seat,
+        ctx.now_epoch,
+        proc_root,
+        &chat_settings,
+    );
+    let hint_pids: Vec<(i32, u64)> = standing_pids
+        .iter()
+        .filter_map(|&(pid, start)| Some((i32::try_from(pid).ok()?, start?)))
+        .collect();
+    let res = fleetd_seats::census::seat_waiter_with_hints(proc, proc_root, seat, &hint_pids, std::time::Duration::ZERO, || register.walk_options());
+    let stored = match &res {
+        Ok(v) => Ok(*v),
+        Err(e) => Err((e.kind(), e.to_string())),
+    };
+    ctx.waiter_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(memo_key, stored);
+    res
+}
+
 fn read_chat_beacon(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     read_chat_beacon_with(ctx, &fleetd_seats::census::RealProc::default())
 }
 
 pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::census::ProcFs) -> Result<Value, String> {
-    let proc_root = proc.root_hint().unwrap_or(&ctx.state_root);
     let Some(seat) = resolved_seat(ctx) else { return Ok(stop_ok()) };
     let rec = ctx.stop_reads.as_deref();
-    let stamped = super::seat::chat_name(&ctx.environ);
+    let stamped = super::seat::chat_name(&ctx.environ, &ctx.global_dir, ctx.front_state_root());
     if let Some(rec) = rec { rec.word("stamped", stamped.as_deref()); }
     let Some(stamped) = stamped.filter(|s| !s.is_empty() && s.eq_ignore_ascii_case(&seat)) else { return Ok(stop_ok()) };
     let store = stop_store(ctx);
@@ -918,29 +993,7 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
     let arm = PathBuf::from(format!("{}.arm", latch.display()));
     let word = |p: &Path| read_regular(p).ok().map(|b| String::from_utf8_lossy(&b).trim().to_string());
     let (last, last_epoch) = (word(&latch), word(&arm));
-    let chat_settings = fleetd_chat::settings::Settings::new(&ctx.global_dir);
-    let standing_pids = fleetd_chat::beacons::registered_waits(
-        &fleetd_chat::beacons::registry_dir(&ctx.global_dir),
-        &stamped,
-        ctx.now_epoch,
-        proc_root,
-        &chat_settings,
-    );
-    // Stop gate MUST NOT trust a cached negative miss (`neg_ttl = Duration::ZERO`): a waiter
-    // armed milliseconds before Stop must be observed immediately. Registered PIDs are live-verified
-    // first so steady-state Stops avoid full /proc scans.
-    let hint_pids: Vec<(i32, u64)> = standing_pids
-        .iter()
-        .filter_map(|&(pid, start)| Some((i32::try_from(pid).ok()?, start?)))
-        .collect();
-    let Ok(waiter) = fleetd_seats::census::seat_waiter_with_hints(
-        proc,
-        proc_root,
-        &stamped,
-        &hint_pids,
-        std::time::Duration::ZERO,
-        || register.walk_options(),
-    ) else {
+    let Ok(waiter) = live_waiter(ctx, proc, &stamped, &register) else {
         return Ok(stop_not_moved("stop.beacon_proc_unreadable"));
     };
     let newest = waiter.is_none().then(|| newest_arm(&ctx.global_dir, &seat)).flatten();
@@ -1209,8 +1262,12 @@ pub(crate) fn build_reply_index_v2(ctx: &LiveFactContext) -> Arc<(Vec<Value>, Ma
             return data;
         }
     }
-    let mut rows = sm::rows_of(&roots, &files, false, ctx.now_epoch);
-    let until = rows
+    let racy = fleetd_store::store_jit::racy_s(&ctx.global_dir);
+    // Reuse the store's per-file stat-keyed Arc<StoreEntry> cache (already gate-linked) so a
+    // project switch or single-file edit never re-reads the full multi-MB premise/heuristic store.
+    let read = sm::rows_of_read_shared(&ctx.global_dir, &roots, &files, racy, ctx.now_epoch);
+    let until = read
+        .rows
         .iter()
         .filter_map(|e| {
             let v = e.valid_until.trim();
@@ -1219,8 +1276,7 @@ pub(crate) fn build_reply_index_v2(ctx: &LiveFactContext) -> Arc<(Vec<Value>, Ma
         .filter_map(fleetd_store::time::iso_epoch)
         .filter(|t| *t > ctx.now_epoch)
         .fold(f64::INFINITY, f64::min);
-    sr::link_gates(&mut rows, ctx.now_epoch);
-    let mut opted: Vec<_> = rows.into_iter().filter(|e| {
+    let mut opted: Vec<_> = read.rows.into_iter().filter(|e| {
         let rs = sm::routes(&e.keywords);
         sr::jit_candidate(e) && !sm::expired(e, ctx.now_epoch) && e.injects_into(project.as_deref(), true)
             && rs.contains("arrival.reply") && !rs.iter().any(|r| r.starts_with("sensor."))
@@ -1242,8 +1298,7 @@ pub(crate) fn build_reply_index_v2(ctx: &LiveFactContext) -> Arc<(Vec<Value>, Ma
     }).collect();
     let data = Arc::new((entries, df_counts.into_iter().map(|(k, v)| (k, json!(v))).collect()));
     let wall = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(ctx.now_epoch);
-    let racy = fleetd_store::store_jit::racy_s(&ctx.global_dir);
-    if sigs.iter().chain(words.iter()).all(|sig| wall - sig.changed_s() >= racy) {
+    if !read.unverified && sigs.iter().chain(words.iter()).all(|sig| wall - sig.changed_s() >= racy) {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         held.retain(|h| h.lens != lens);
         lru_push(&mut held, REPLY_INDEX_CACHE_CAP, HeldReplyIndex { lens, roots, files: sigs, words, until, data: Arc::clone(&data) });
@@ -1386,9 +1441,24 @@ fn read_registry_project(ctx: &LiveFactContext, args: &Value) -> Result<Value, S
     Ok(args.as_str().and_then(|c| project_for_cwd(ctx, c)).map_or(Value::Null, Value::String))
 }
 
+/// The checkout fleet measures as its own (`landmeter.measured_repo`): `land.meter.repo`, else `keeper_lag.repo`, else the
+/// `home_repo` of the release at `release_root`; None when none names one. One owner for the SubagentStart fence
+/// (chains.rs) and `saguide.own_projects`.
+pub(crate) fn measured_repo(settings: &BTreeMap<String, Value>, release_root: Option<&Path>) -> Option<String> {
+    let named = ["land.meter.repo", "keeper_lag.repo"].into_iter().find_map(|k| settings.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()));
+    named.map(str::to_string).or_else(|| {
+        let raw = read_regular(&release_root?.join("artifact-manifest.json")).ok()?;
+        serde_json::from_slice::<Value>(&raw).ok()?.get("home_repo")?.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+    })
+}
+
+/// `saguide.own_projects`: the floor (`inject::DEFAULT_OWN_PROJECTS`) plus the registry project of [`measured_repo`] for
+/// the release this process runs from, never the caller's project: a seat working in another repo does not make it
+/// fleet's own, and fleet's checkout stays its own from any cwd. Nothing measured: the floor alone.
 fn read_saguide_own_projects(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let mut own = BTreeSet::from(["dev".to_string()]);
-    if let Some(p) = ctx.scalars.cwd.as_deref().and_then(|c| project_for_cwd(ctx, c)) { own.insert(p); }
+    let mut own: BTreeSet<String> = crate::inject::DEFAULT_OWN_PROJECTS.iter().map(|p| (*p).to_string()).collect();
+    let release = super::state_claim::running_release_root();
+    if let Some(p) = measured_repo(&ctx.settings, release.as_deref()).and_then(|r| project_for_cwd(ctx, &r)) { own.insert(p); }
     Ok(Value::Array(own.into_iter().map(Value::String).collect()))
 }
 
@@ -2065,8 +2135,35 @@ fn read_pane_composer(ctx: &LiveFactContext, args: &Value) -> Result<Value, Stri
     })
 }
 
+/// `pane.present`: why a person is in the pane the send targets, or null when the send may go.
+///
+/// Every failure keeps the presence answer this fact read: the setting off or unread, a caller the host
+/// named no pane for, a target mounted, absent or named twice, a host with no strict parked query, or a
+/// host that did not build — the host the SETTINGS name (`seats.pane_host`, `seats.orca_exe`, …), never
+/// a default host or one this process merely runs under. The file's `present` field is the presence answer and never the waiver — a
+/// precomputed file names no host and no caller, so it cannot enforce the precondition.
 fn read_pane_present(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    Ok(read_pane_meta(ctx, args).and_then(|m| m.get("present").cloned()).unwrap_or(Value::Null))
+    let answer = read_pane_meta(ctx, args).and_then(|m| m.get("present").cloned()).unwrap_or(Value::Null);
+    let Some(handle) = args.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()) else {
+        return Ok(answer);
+    };
+    let settings = fleetd_seats::host::MapSettings(&ctx.settings);
+    // The shape the rule judged from the argv (`ordinary_text`: static text with an explicit Enter). Its
+    // text is the argv's own and never comes here; only the SHAPE stands in for conjunct 2.
+    let relay = args.as_array().and_then(|a| a.get(2)).and_then(Value::as_bool).filter(|ordinary| *ordinary)
+        .map(|_| fleetd_seats::host::Relay::judged());
+    let named = ctx.environ.get(fleetd_seats::host::PANE_ENV).map(String::as_str).map(str::trim).filter(|h| !h.is_empty()).unwrap_or_default();
+    let Some(caller) = fleetd_seats::host::Caller::new(named) else { return Ok(answer) };
+    // Conjuncts 1-3 are host-free and refuse before any host read is spent. Conjunct 4 — the strict
+    // parked proof — is the host's own read: a host that proves nothing parked is NOT proof, and the
+    // caller keeps the presence answer. The host is the one the SETTINGS name (`host_of` reads its exe,
+    // runner and timeouts from that map), never a default host or one this process merely runs under.
+    if !fleetd_seats::host::relay_candidate(fleetd_seats::host::parked_relay_enabled(&settings), relay.as_ref(), Some(&caller), handle) {
+        return Ok(answer);
+    }
+    let Ok(Some(host)) = fleetd_seats::host::shared_for(&ctx.settings) else { return Ok(answer) };
+    let waives = fleetd_seats::host::parked_relay_waives(true, relay.as_ref(), Some(&caller), handle, host.parked(handle));
+    Ok(if waives { Value::Null } else { answer })
 }
 
 fn read_pane_custody(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -2139,6 +2236,8 @@ struct FrictionFileIndex {
     ino: u64,
     offset: u64,
     entries: std::collections::HashMap<(String, String), Vec<i64>>,
+    /// The last up-to-FRICTION_VERIFY_BYTES bytes ending at `offset`: the resume proof of the generation's checkpoint.
+    tail: Vec<u8>,
     /// When it was last counted, in the index's own order.
     used: u64,
 }
@@ -2146,9 +2245,10 @@ struct FrictionFileIndex {
 impl FrictionFileIndex {
     /// What this file's index holds: each (guard, reason) and the room its stamps take.
     fn bytes(&self) -> usize {
-        self.entries.iter().map(|((guard, reason), at)| {
-            std::mem::size_of::<((String, String), Vec<i64>)>() + guard.len() + reason.len() + at.capacity() * std::mem::size_of::<i64>()
-        }).sum()
+        self.tail.len()
+            + self.entries.iter().map(|((guard, reason), at)| {
+                std::mem::size_of::<((String, String), Vec<i64>)>() + guard.len() + reason.len() + at.capacity() * std::mem::size_of::<i64>()
+            }).sum::<usize>()
     }
 }
 
@@ -2162,6 +2262,136 @@ struct FrictionIndex {
 }
 
 static FRICTION_INDEX: LazyLock<Mutex<FrictionIndex>> = LazyLock::new(Mutex::default);
+
+/// Friction ledger bytes this process read from `friction.jsonl*` files (whole folds, append tails and resume
+/// proofs): the meter the cross-restart cursor is measured against (the shape of mood.rs's HISTORY_BYTES_READ).
+#[cfg(not(test))]
+static FRICTION_BYTES_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// The fold is synchronous, so a test thread measures only its own reads.
+#[cfg(test)]
+thread_local! {
+    static FRICTION_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_friction_bytes(n: u64) {
+    #[cfg(not(test))]
+    FRICTION_BYTES_READ.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    FRICTION_BYTES_READ.set(FRICTION_BYTES_READ.get().wrapping_add(n));
+}
+
+const FRICTION_CKPT_SCHEMA: i64 = 1;
+const FRICTION_CKPT_KIND: &str = "friction-index-fold";
+/// A checkpoint bigger than this is no checkpoint (the fold keeps stamps, never rows; past it the whole read is the answer).
+const FRICTION_CKPT_MAX_BYTES: u64 = 16 << 20;
+/// Checkpoint writes per generation file, gated as mood.rs's CKPT_WRITE_EVERY_S (300 s).
+const FRICTION_CKPT_WRITE_EVERY_S: f64 = 300.0;
+/// Tail overlap verified before trusting append-only growth of a generation (mood.rs's MOOD_VERIFY_BYTES).
+const FRICTION_VERIFY_BYTES: usize = 4096;
+
+fn friction_ckpt_path(ledger: &Path) -> PathBuf {
+    let mut name = ledger.as_os_str().to_owned();
+    name.push(".ckpt");
+    PathBuf::from(name)
+}
+
+fn hexu(v: Option<&Value>) -> Option<u64> {
+    u64::from_str_radix(v?.as_str()?, 16).ok()
+}
+
+/// Serialize a file's index as its checkpoint doc: the cursor and the state the fold needs to resume (never the
+/// rows: `tail` re-proves the prefix, the stamps carry the fold forward).
+fn friction_ckpt_doc(entry: &FrictionFileIndex) -> Value {
+    let stamps: Vec<Value> = entry
+        .entries
+        .iter()
+        .map(|((guard, reason), ats)| json!([guard, reason, ats]))
+        .collect();
+    json!({
+        "schema": FRICTION_CKPT_SCHEMA,
+        "kind": FRICTION_CKPT_KIND,
+        "dev": format!("{:x}", entry.dev),
+        "ino": format!("{:x}", entry.ino),
+        "offset": format!("{:x}", entry.offset),
+        "tail": hex_encode(&entry.tail),
+        "stamps": stamps,
+    })
+}
+
+static FRICTION_CKPT_WRITES: OnceLock<Mutex<std::collections::HashMap<PathBuf, (f64, u64)>>> = OnceLock::new();
+
+/// Write the entry's checkpoint beside its generation file, at most one write per FRICTION_CKPT_WRITE_EVERY_S a file
+/// (and none when the cursor has not moved since the last): a cold fold writes its first checkpoint ungated.
+fn maybe_write_friction_ckpt(path: &Path, entry: &FrictionFileIndex) {
+    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+    {
+        let Ok(writes) = FRICTION_CKPT_WRITES.get_or_init(Default::default).lock() else { return };
+        if let Some((at, offset)) = writes.get(path) {
+            if *offset == entry.offset || now - at < FRICTION_CKPT_WRITE_EVERY_S {
+                return;
+            }
+        }
+    }
+    let Ok(bytes) = fleetd_infra::json::encode(&friction_ckpt_doc(entry)) else { return };
+    if bytes.len() as u64 > FRICTION_CKPT_MAX_BYTES {
+        return;
+    }
+    if replace_atomic(&friction_ckpt_path(path), &bytes, ReplaceOptions { mode: 0o644 }).is_ok() {
+        if let Ok(mut writes) = FRICTION_CKPT_WRITES.get_or_init(Default::default).lock() {
+            writes.insert(path.to_path_buf(), (now, entry.offset));
+        }
+    }
+}
+
+/// Seed a file's index from its generation's checkpoint when the cursor proves against the live file: same device
+/// and inode, the file at least as long as the offset, and the bytes ending at the offset exactly the checkpointed
+/// tail window. Anything less — no checkpoint, a rotated or replaced file, a truncated or rewritten generation, a
+/// corrupted doc — is None, and the caller falls back to the whole read of this one file. The proof re-reads at most
+/// FRICTION_VERIFY_BYTES.
+fn friction_ckpt_seed(file: &mut fs::File, path: &Path, dev: u64, ino: u64, len: u64) -> Option<FrictionFileIndex> {
+    let (bytes, _) = read_no_follow(&friction_ckpt_path(path), FRICTION_CKPT_MAX_BYTES, false).ok()?;
+    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
+    let m = doc.as_object()?;
+    if m.get("schema").and_then(Value::as_i64) != Some(FRICTION_CKPT_SCHEMA)
+        || m.get("kind").and_then(Value::as_str) != Some(FRICTION_CKPT_KIND)
+    {
+        return None;
+    }
+    if hexu(m.get("dev"))? != dev || hexu(m.get("ino"))? != ino {
+        return None;
+    }
+    let offset = hexu(m.get("offset"))?;
+    if offset > len {
+        return None;
+    }
+    let tail = hex_decode_lower(m.get("tail")?.as_str()?)?;
+    if tail.len() as u64 > offset {
+        return None;
+    }
+    if !tail.is_empty() {
+        let mut proof = vec![0u8; tail.len()];
+        if file.seek(SeekFrom::Start(offset - tail.len() as u64)).is_err() || file.read_exact(&mut proof).is_err() {
+            return None;
+        }
+        note_friction_bytes(tail.len() as u64);
+        if proof != tail {
+            return None;
+        }
+    }
+    let mut entries = std::collections::HashMap::new();
+    for cell in m.get("stamps")?.as_array()? {
+        let cell = cell.as_array()?;
+        if cell.len() != 3 {
+            return None;
+        }
+        let guard = cell[0].as_str()?.to_owned();
+        let reason = cell[1].as_str()?.to_owned();
+        let ats: Vec<i64> = cell[2].as_array()?.iter().map(Value::as_i64).collect::<Option<Vec<i64>>>()?;
+        entries.insert((guard, reason), ats);
+    }
+    Some(FrictionFileIndex { dev, ino, offset, entries, tail, used: 0 })
+}
 
 fn parse_friction_into(
     file: &mut fs::File,
@@ -2186,6 +2416,11 @@ fn parse_friction_into(
             break;
         }
         pos += n as u64;
+        index.tail.extend_from_slice(&line);
+        if index.tail.len() > FRICTION_VERIFY_BYTES {
+            let over = index.tail.len() - FRICTION_VERIFY_BYTES;
+            index.tail.drain(..over);
+        }
         let Ok(text) = std::str::from_utf8(&line) else { continue };
         let Ok(row) = serde_json::from_str::<Value>(text) else { continue };
         let (Some(g), Some(r)) = (
@@ -2204,6 +2439,7 @@ fn parse_friction_into(
         }
     }
     index.offset = pos;
+    note_friction_bytes(pos - start);
     if file_len >= fleetd_infra::fs::COLD_FADVISE_BYTES && pos > start {
         if start == 0 {
             fleetd_infra::fs::fadvise_dontneed(file);
@@ -2244,6 +2480,16 @@ impl FrictionIndex {
             *entry = FrictionFileIndex { dev, ino, ..FrictionFileIndex::default() };
         }
         entry.used = self.counted;
+        // A cold start (the index is process memory; a front swap drops it) seeds the fold from the generation's
+        // checkpoint when the cursor proves against the live file: a file the checkpoint already covers answers with
+        // no further read, a grown file folds forward from the cursor through the append path below, and anything
+        // else falls to this file's whole read — never another generation's.
+        if entry.offset == 0 && entry.entries.is_empty() && len > 0 {
+            if let Some(seed) = friction_ckpt_seed(&mut file, path, dev, ino, len) {
+                *entry = seed;
+                entry.used = self.counted;
+            }
+        }
         if len > entry.offset {
             let start = entry.offset;
             if let Err(e) = parse_friction_into(&mut file, start, len, entry, path) {
@@ -2251,6 +2497,9 @@ impl FrictionIndex {
                 self.files.remove(path);
                 return Err(e);
             }
+        }
+        if entry.offset > 0 {
+            maybe_write_friction_ckpt(path, entry);
         }
         let key = (guard.to_owned(), reason.to_owned());
         let count = entry
@@ -2839,6 +3088,89 @@ mod pkill_reach_security_tests {
     }
 
     #[test]
+    fn a_cold_restart_resumes_friction_counts_from_each_generations_checkpoint() {
+        use std::io::Write as _;
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let tmp = std::env::temp_dir().join(format!("fleetd-hooks-friction-resume-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".state")).unwrap();
+        let (live, dated) = (tmp.join(".state/friction.jsonl"), tmp.join(".state/friction.jsonl.2026-12-11"));
+        let pad = "p".repeat(200);
+        let rows = |day: &str, n: usize| {
+            let mut body = String::new();
+            for i in 0..n {
+                let hit = i % 100 == 0;
+                body.push_str(&json!({
+                    "guard": if hit { "fable_spawn" } else { "other_guard" },
+                    "reason": if hit { "bypass" } else { "noise" },
+                    "ts": format!("{day}T12:00:00Z"),
+                    "pad": pad,
+                }).to_string());
+                body.push('\n');
+            }
+            body
+        };
+        // Live generation: 20 hits spread over 2000 rows; yesterday's: 15 over 1500. The 48 h window covers both.
+        let live_body = rows("2026-12-12", 2000);
+        let dated_body = rows("2026-12-11", 1500);
+        fs::write(&live, &live_body).unwrap();
+        fs::write(&dated, &dated_body).unwrap();
+        let corpus = live_body.len() as u64 + dated_body.len() as u64;
+        let now = fleetd_infra::time::strict_ts_epoch("2026-12-12T13:05:00Z").unwrap();
+        let window = 2 * 86400;
+        // A restart is process memory dropped: the exact paths of this fixture leave the index, nothing else
+        // (a parallel test's entries must survive).
+        let forget = || {
+            let mut index = FRICTION_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+            index.files.remove(&live);
+            index.files.remove(&dated);
+            drop(index);
+            FRICTION_BYTES_READ.set(0);
+        };
+
+        // The first cold read folds both generations whole and leaves a checkpoint beside each.
+        FRICTION_BYTES_READ.set(0);
+        let first = count_friction_passes(&tmp, "fable_spawn", "bypass", window, now, 7, FRICTION_TAIL_MAX_BYTES).unwrap();
+        assert_eq!(first, 35);
+        let whole = FRICTION_BYTES_READ.get();
+        assert!(whole >= corpus, "the first cold read folds the corpus whole: {whole} of {corpus} B");
+        for path in [&live, &dated] {
+            let mut ckpt = path.as_os_str().to_owned();
+            ckpt.push(".ckpt");
+            assert!(Path::new(&ckpt).is_file(), "a cold fold checkpoints {} for the next start", path.display());
+        }
+
+        // A restart resumes every generation at its cursor: same answer, and the bytes read are the tail proofs,
+        // never the corpus again.
+        forget();
+        let second = count_friction_passes(&tmp, "fable_spawn", "bypass", window, now, 7, FRICTION_TAIL_MAX_BYTES).unwrap();
+        assert_eq!(second, 35, "the resumed index answers what the whole-read index answered");
+        let reread = FRICTION_BYTES_READ.get();
+        assert!(reread * 10 < corpus, "a cold restart read {reread} of {corpus} B: the corpus again");
+
+        // Rows appended to one generation fold forward from its cursor; the untouched generation still proofs.
+        let mut f = OpenOptions::new().append(true).open(&live).unwrap();
+        writeln!(f, "{}", json!({"guard": "fable_spawn", "reason": "bypass", "ts": "2026-12-12T12:30:00Z", "pad": pad})).unwrap();
+        drop(f);
+        forget();
+        let third = count_friction_passes(&tmp, "fable_spawn", "bypass", window, now, 7, FRICTION_TAIL_MAX_BYTES).unwrap();
+        assert_eq!(third, 36);
+        let tail_read = FRICTION_BYTES_READ.get();
+        assert!(tail_read < corpus / 10, "the append folded forward reads proofs and new rows only: {tail_read} B of {corpus}");
+
+        // A truncated generation is no resume — it alone is read whole again; the other generation's cursor proves.
+        let cut: String = dated_body.lines().take(500).map(|l| format!("{l}\n")).collect();
+        fs::write(&dated, &cut).unwrap();
+        forget();
+        let fourth = count_friction_passes(&tmp, "fable_spawn", "bypass", window, now, 7, FRICTION_TAIL_MAX_BYTES).unwrap();
+        assert_eq!(fourth, 26, "15 hits of 1500 rows, cut to the first 500 rows keeps 5 hits: {fourth}");
+        let reread = FRICTION_BYTES_READ.get();
+        assert!(reread >= cut.len() as u64, "the truncated generation is read whole: {reread} of {} B", cut.len());
+        assert!(reread < cut.len() as u64 + corpus / 10, "only the truncated generation is read whole: {reread} B");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn the_friction_index_stays_under_its_one_limit_while_every_count_stays_whole() {
         use std::io::Write as _;
         let tmp = std::env::temp_dir().join(format!("fleetd-hooks-friction-limit-{}", std::process::id()));
@@ -3044,5 +3376,81 @@ mod pkill_reach_security_tests {
         let q = parse_pkill_argv(&argv, current_euid()).expect("parse_pkill_argv -g 0 -s 0");
         assert_eq!(q.pgid, own_pgid.map(|p| vec![p]));
         assert_eq!(q.sid, own_sid.map(|s| vec![s]));
+    }
+
+    #[test]
+    fn g2_build_reply_index_v2_reuses_shared_store_cache_across_single_edit() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("g5-reply-idx-shared-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let prem_dir = dir.join("heuristics");
+        fs::create_dir_all(&prem_dir).unwrap();
+        let body_pad = "word ".repeat(400);
+        let past = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(15))
+            .unwrap();
+        let mut total_bytes = 0u64;
+        for i in 0..220 {
+            let p = prem_dir.join(format!("reply-{i:04}.md"));
+            let content = format!(
+                "---\nname: heuristic-reply-{i:04}\nmetadata:\n  type: heuristic\n  id: reply-{i:04}\n  statement: Check reply probe {i}\n  gloss: Check reply probe {i}\n  confidence: 0.90\n  load_class: jit\n  status: live\n  keywords: route:arrival.reply, reply-probe-{i}\n  project: \"*\"\n  stated_ts: 2026-12-01T00:00:00Z\n  last_updated: 2026-12-01T00:00:00Z\n---\n\n{body_pad}\n"
+            );
+            total_bytes += content.len() as u64;
+            fs::write(&p, &content).unwrap();
+            let f = fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(past).unwrap();
+        }
+        assert!(total_bytes > 500_000, "fixture store must exceed 500 KB, got {total_bytes}");
+
+        // Shift test clock past the 2s settle window so per-file parsed entries enter the shared store cache
+        // even though ctime was just set.
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
+        let make_ctx = |cwd: Option<&str>| {
+            let mut payload = Map::new();
+            if let Some(c) = cwd {
+                payload.insert("cwd".into(), Value::String(c.to_string()));
+            }
+            let scalars = Scalars::from_payload_with_seat(crate::Event::Stop, &payload, None);
+            LiveFactContext::new(
+                dir.clone(),
+                dir.clone(),
+                scalars,
+                payload,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                FactCaps::default(),
+                None,
+            )
+        };
+
+        // Cold load populates shared per-file store cache.
+        let idx1 = build_reply_index_v2(&make_ctx(None));
+        assert_eq!(idx1.0.len(), 220);
+
+        // Edit 1 file: HeldReplyIndex misses, but rows_of_read_shared re-reads ONLY the 1 edited file (>10x drop)!
+        let edited = prem_dir.join("reply-0000.md");
+        fs::write(
+            &edited,
+            format!(
+                "---\nname: heuristic-reply-0000\nmetadata:\n  type: heuristic\n  id: reply-0000\n  statement: Updated single heuristic\n  gloss: Updated single heuristic\n  confidence: 0.95\n  load_class: jit\n  status: live\n  keywords: route:arrival.reply, updated-probe\n  project: \"*\"\n  stated_ts: 2026-12-01T00:00:00Z\n  last_updated: 2026-12-02T00:00:00Z\n---\n\n{body_pad}\n"
+            ),
+        )
+        .unwrap();
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let idx2 = build_reply_index_v2(&make_ctx(None));
+        let edit_bytes = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        assert_eq!(idx2.0.len(), 220);
+        assert!(
+            idx2.0.iter().any(|e| e.get("line").and_then(Value::as_str).is_some_and(|l| l.contains("Updated single heuristic"))),
+            "edited heuristic must appear in rebuilt reply index"
+        );
+        assert!(
+            edit_bytes * 10 < total_bytes,
+            "1-file edit rebuild must read <1/10 of store ({total_bytes} B), read {edit_bytes} B"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

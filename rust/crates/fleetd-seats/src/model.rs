@@ -490,7 +490,7 @@ fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, 
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let register = duty.register();
     let holds = DutyHolds { duty, register: &register, waking: None };
-    let gated = Gated::new(host, Some(&holds), Some(hs.number("seats.presence_prompt_s").unwrap_or(300.0)), hs.number("seats.presence_settle_s").unwrap_or(2.0))
+    let gated = Gated::new(host, Some(&holds), hs.number("seats.presence_settle_s").unwrap_or(2.0))
         .with_harness(text(record, "harness"));
     match gated.type_into(seat, &handle, &format!("/model {model}"), &mut sleep) {
         Typed::Sent => {}
@@ -1106,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_model_id_is_refused_the_way_prior_refuses_it() {
+    fn a_bad_model_id_is_refused_with_usage() {
         let e = Estate::new("bad");
         e.turn(false);
         let before = e.record();
@@ -1219,7 +1219,7 @@ mod tests {
         impl crate::host::Settings for EmptyList {
             fn get(&self, _key: &str) -> Result<Value, String> { Ok(json!([])) }
         }
-        let dir = std::env::temp_dir().join(format!("current-fold-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-fold-settings-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let fold = EmptyList;

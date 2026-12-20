@@ -10,6 +10,88 @@ pub const DEFAULT_METER_FILE: &str = "resource-use.json";
 const NODE_EXECUTOR: &str = "fab-nodes";
 const LABEL_CHARS: usize = 120;
 
+/// Live half of the capacity meter. Only site totals and node labels enter this
+/// projection. No job IDs, commands, project names or history reads under the store lock.
+#[derive(Default)]
+pub(crate) struct LiveNode {
+    samples: usize,
+    busy: f64,
+}
+
+impl LiveNode {
+    pub(crate) fn observe(&mut self, cores: f64) {
+        if cores.is_finite() && cores >= 0.0 {
+            self.samples += 1;
+            self.busy += cores;
+        }
+    }
+}
+
+pub(crate) struct LiveMeter {
+    factor: Option<f64>,
+    max_wait: Option<u64>,
+    oldest: u64,
+    queued: usize,
+    alarm: bool,
+    nodes: Vec<Value>,
+    lines: Vec<String>,
+}
+
+impl LiveMeter {
+    pub(crate) fn new<'a>(setting: impl Fn(&str) -> Option<&'a Value>) -> Self {
+        // The shipped placement defaults. Invalid overrides cannot prove an alarm.
+        let factor = setting("placement.meter_factor").map_or(Some(2.0), Value::as_f64)
+            .filter(|f| f.is_finite() && *f >= 1.0);
+        let max_wait = setting("placement.meter_queue_max_s").map_or(Some(600), Value::as_u64).filter(|s| *s > 0);
+        Self { factor, max_wait, oldest: 0, queued: 0, alarm: false, nodes: Vec::new(), lines: Vec::new() }
+    }
+
+    pub(crate) fn wait(&mut self, seconds: u64) {
+        self.queued += 1;
+        self.oldest = self.oldest.max(seconds);
+    }
+
+    pub(crate) fn node(&mut self, host: &str, executor: &str, jobs: usize, held: u64, live: &LiveNode) {
+        let used = (jobs > 0 && jobs == live.samples && live.busy.is_finite()).then_some(live.busy);
+        let red = used.zip(self.factor).is_some_and(|(busy, factor)| {
+            // A strict crossing must exceed roundoff from summing nonnegative
+            // samples and multiplying by the factor, regardless of job order.
+            let claimed = held as f64;
+            claimed - factor * busy > claimed * jobs as f64 * f64::EPSILON
+        });
+        self.alarm |= red;
+        let state = if used.is_some() { "LIVE" } else { "UNKNOWN" };
+        self.nodes.push(json!({
+            "node": host, "executor": executor, "jobs": jobs, "state": state,
+            "claimed": {"cores": held}, "used": {"cores": used}, "busy_samples": live.samples,
+        }));
+        let reading = used.map_or_else(|| "?".to_owned(), |v| format!("{v:.2}"));
+        let mark = if red { "RED" } else { state };
+        self.lines.push(format!("  {host} {mark} held/used {held}/{reading} cores, {}/{jobs} jobs measured", live.samples));
+    }
+
+    pub(crate) fn finish(self, scope: &str, visible: usize) -> Value {
+        let queue_state = match self.max_wait {
+            Some(limit) if self.oldest >= limit => "RED",
+            Some(_) => "OK",
+            None => "UNKNOWN",
+        };
+        // Without completed-kind coverage, a live alarm is evidence but quiet is not a pass.
+        let state = if self.alarm || queue_state == "RED" { "RED" } else { "UNKNOWN" };
+        let mut lines = vec![
+            format!("RESOURCE METER {state}: live cores and site queue; completed runs unknown"),
+            format!("  queue {queue_state}: {}, oldest {}s, {visible} visible", self.queued, self.oldest),
+        ];
+        lines.extend(self.lines);
+        json!({
+            "scope": scope, "state": state, "factor": self.factor, "live_core_alarm": self.alarm,
+            "queue": {"count": self.queued, "visible": visible, "oldest_s": self.oldest,
+                      "max_s": self.max_wait, "state": queue_state},
+            "nodes": self.nodes, "kinds": [], "live_kinds": [], "lines": lines,
+        })
+    }
+}
+
 /// One finished run as the meter keeps it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeterRun {
@@ -75,20 +157,35 @@ pub fn path_of(data_dir: &Path, setting: Option<&Value>) -> Option<PathBuf> {
 }
 
 pub fn fold(doc: &mut Value, run: &MeterRun, runs_kept: usize, max_rows: usize) {
+    let _ = fold_changed(doc, run, runs_kept, max_rows);
+}
+
+fn fold_changed(doc: &mut Value, run: &MeterRun, runs_kept: usize, max_rows: usize) -> bool {
+    let mut changed = false;
     if doc.get("v").and_then(Value::as_u64) != Some(1) || !doc.get("rows").is_some_and(Value::is_object) {
         *doc = json!({ "v": 1, "rows": {} });
+        changed = true;
     }
-    let Some(rows) = doc.get_mut("rows").and_then(Value::as_object_mut) else { return };
-    let row = rows.entry(run.key()).or_insert_with(|| json!({
+    let Some(rows) = doc.get_mut("rows").and_then(Value::as_object_mut) else { return changed };
+    let key = run.key();
+    if rows
+        .get(&key)
+        .and_then(|existing| existing.get("samples"))
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|s| s.get("job").and_then(Value::as_str) == Some(run.job.as_str())))
+    {
+        return changed;
+    }
+    let row = rows.entry(key).or_insert_with(|| json!({
         "project": run.project, "repo": run.repo, "kind": run.kind, "executor": run.executor, "node": run.node,
         "label": run.label, "samples": [],
     }));
     if !row.is_object() { *row = json!({ "samples": [] }); }
-    let Some(obj) = row.as_object_mut() else { return };
+    let Some(obj) = row.as_object_mut() else { return changed };
     let samples = obj.entry("samples").or_insert_with(|| json!([]));
     if !samples.is_array() { *samples = json!([]); }
-    let Some(list) = samples.as_array_mut() else { return };
-    if list.iter().any(|s| s.get("job").and_then(Value::as_str) == Some(run.job.as_str())) { return; }
+    let Some(list) = samples.as_array_mut() else { return changed };
+    if list.iter().any(|s| s.get("job").and_then(Value::as_str) == Some(run.job.as_str())) { return changed; }
     list.push(run.sample());
     let keep = runs_kept.max(1);
     if list.len() > keep { list.drain(..list.len() - keep); }
@@ -100,6 +197,7 @@ pub fn fold(doc: &mut Value, run: &MeterRun, runs_kept: usize, max_rows: usize) 
         by_seen.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, k) in by_seen.into_iter().take(rows.len() - limit) { rows.remove(&k); }
     }
+    true
 }
 
 /// Read the meter file at `path`, fold `run` in, and write it back whole (write-then-rename at `mode`).
@@ -120,7 +218,10 @@ pub fn learn(path: &Path, run: &MeterRun, runs_kept: usize, max_rows: usize, mod
     if !known {
         return Err(format!("not a v 1 meter document (v {}), left as it is", doc.get("v").map_or_else(|| "none".to_owned(), Value::to_string)));
     }
-    fold(&mut doc, run, runs_kept, max_rows);
+    let changed = fold_changed(&mut doc, run, runs_kept, max_rows);
+    if !changed && !missing {
+        return Ok(());
+    }
     let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
     fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode })
         .map_err(|e| format!("{e:?}"))
@@ -129,6 +230,58 @@ pub fn learn(path: &Path, run: &MeterRun, runs_kept: usize, max_rows: usize, mod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_live_windows_can_prove_a_core_alarm() {
+        let mut live = LiveNode::default();
+        let read = |live: &LiveNode, factor: &Value| {
+            let mut meter = LiveMeter::new(|k| (k == "placement.meter_factor").then_some(factor));
+            meter.node("n1", NODE_EXECUTOR, 2, 8, live);
+            meter.finish("all", 0)
+        };
+        live.observe(1.0);
+        let partial = read(&live, &json!(2));
+        assert_eq!(partial["state"], "UNKNOWN");
+        assert_eq!(partial["nodes"][0]["busy_samples"], 1);
+        assert_eq!(partial.pointer("/nodes/0/used/cores"), Some(&Value::Null));
+        live.observe(0.0); // Measured zero counts; an absent sample above did not.
+        let full = read(&live, &json!(2));
+        assert_eq!(full["nodes"][0]["used"]["cores"], 1.0);
+        assert_eq!(full["live_core_alarm"], true);
+        assert_eq!(full["state"], "RED");
+        for factor in [json!(8), json!(0), Value::Null] {
+            let quiet = read(&live, &factor);
+            assert_eq!(quiet["live_core_alarm"], false);
+            assert_eq!(quiet["state"], "UNKNOWN", "no completed history");
+        }
+    }
+
+    #[test]
+    fn live_core_alarm_is_strict_at_the_boundary_in_any_job_order() {
+        for (last, expected) in [(0.2, "UNKNOWN"), (0.19, "RED"), (0.21, "UNKNOWN")] {
+            for observations in [[0.7, 0.6, last], [0.7, last, 0.6], [last, 0.6, 0.7]] {
+                let mut live = LiveNode::default();
+                for cores in observations { live.observe(cores); }
+                let mut meter = LiveMeter::new(|_| None);
+                meter.node("n1", NODE_EXECUTOR, observations.len(), 3, &live);
+                let report = meter.finish("all", 0);
+                assert_eq!(report["state"], expected, "{observations:?}: {report}");
+            }
+        }
+    }
+
+    #[test]
+    fn queue_alarm_obeys_the_configured_boundary_without_terminal_history() {
+        let max = json!(42);
+        for (age, state) in [(41, "UNKNOWN"), (42, "RED")] {
+            let mut meter = LiveMeter::new(|k| (k == "placement.meter_queue_max_s").then_some(&max));
+            meter.wait(age);
+            meter.wait(1);
+            let doc = meter.finish("granted", 0);
+            assert_eq!(doc["queue"]["oldest_s"], age);
+            assert_eq!(doc["state"], state);
+        }
+    }
 
     fn run(job: &str, node: &str, at: f64) -> MeterRun {
         MeterRun {
@@ -169,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_joins_priors_row_for_its_kind_and_node_once_and_rows_stay_bounded() {
+    fn a_run_joins_prior_row_for_its_kind_and_node_once_and_rows_stay_bounded() {
         let mut doc = json!({ "v": 1, "witness": { "since": 1 }, "rows": {
             r#"["prj_a", "rep_b", "k1", "fab-nodes", "node-a"]"#: { "project": "prj_a", "repo": "rep_b", "kind": "k1",
                 "executor": "fab-nodes", "node": "node-a", "seen": 10, "samples": [{ "job": "prior_job", "at": 10, "used": { "cores": 1.0 } }] }
@@ -207,6 +360,33 @@ mod tests {
             assert!(learn(&path, &run("j3", "node-a", 3.0), 3, 512, 0o600).is_err(), "{}", String::from_utf8_lossy(other));
             assert_eq!(std::fs::read(&path).unwrap(), other, "left as it is");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_job_skips_disk_rewrite() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = std::env::temp_dir().join(format!("fleetd-meter-noop-{}-{}", std::process::id(), crate::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DEFAULT_METER_FILE);
+        learn(&path, &run("j1", "node-a", 10.0), 3, 512, 0o600).unwrap();
+        let ino_before = std::fs::metadata(&path).unwrap().ino();
+        let bytes_before = std::fs::read(&path).unwrap();
+
+        // Duplicate job id must skip serialization and atomic replacement (0 disk writes).
+        learn(&path, &run("j1", "node-a", 11.0), 3, 512, 0o600).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino_before, "duplicate job must not rewrite meter file");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+
+        // A distinct job id still folds and persists normally.
+        learn(&path, &run("j2", "node-a", 12.0), 3, 512, 0o600).unwrap();
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), ino_before, "new job must persist atomically");
+        let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let row = &doc["rows"][r#"["prj_a", "rep_b", "k1", "fab-nodes", "node-a"]"#];
+        assert_eq!(row["samples"].as_array().unwrap().len(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1037,7 +1037,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn prior_41f4d344ef98_first_byte_find_and_prompt_memo_verb_reevaluation() {
+    fn first_byte_find_and_prompt_memo_verb_reevaluation() {
         // (a) Exact equivalence with .windows().position() across needles and offsets.
         let hay = b"aab-pid-1x\npid-1\n--pid-pid-1";
         let naive = |needle: &[u8], from: usize| {

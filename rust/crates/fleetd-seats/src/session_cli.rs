@@ -516,7 +516,9 @@ fn session_ask(global: &Path, rest: &[String]) -> CliAnswer {
         0,
         vec![
             format!("expert for '{domain}': {sid} (handoff {handoff})"),
-            format!("claude --resume {sid} -p {q_json}"),
+            // The ask runs on a fork of the expert's session, never a plain resume, which would write the expert's own
+            // transcript; `fleet expert ask` also refuses a cold session by name.
+            format!("fleet expert ask {sid} {q_json}"),
         ],
     )
 }
@@ -543,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_verbs_bare_unknown_and_help_match_prior_contract() {
+    fn cut_verbs_bare_unknown_and_help_match_cli_contract() {
         let root = scratch("cut");
         let global = root.join("_global");
 
@@ -638,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn session_ask_selects_freshest_claude_expert_and_writes_classifier_matches_prior() {
+    fn session_ask_selects_freshest_claude_expert_and_writes_classifier() {
         let root = scratch("ask");
         let global = root.join("_global");
 
@@ -670,7 +672,7 @@ mod tests {
             hit.lines,
             vec![
                 "expert for 'seats': sid-2 (handoff h.md)",
-                "claude --resume sid-2 -p \"why?\""
+                "fleet expert ask sid-2 \"why?\""
             ]
         );
 

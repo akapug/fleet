@@ -582,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn modules_fold_matches_prior_spellings() {
+    fn modules_fold_matches_expected_spellings() {
         for args in [&[][..], &["view"], &["pieces"], &["pieces", "--json"]] {
             assert!(modules_answer(&w(args)).is_ok(), "{args:?}");
         }
@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn toolkit_verbs_and_routes_match_prior() {
+    fn toolkit_verbs_and_routes_match_catalog() {
         assert_eq!(
             verbs_in("`fleet chat meld` and `fab task show --json`, `fleetd x`, `lab`"),
             vec!["fleet chat meld", "fab task show"]

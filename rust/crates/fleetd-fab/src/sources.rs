@@ -743,6 +743,8 @@ impl SourceStore {
         }
     }
 
+    /// `objects` are what the client asks the store holds: on a miss the reply's `objects_held` names those of the first max(object_haves_max, ancestor_haves_max) it holds, in the asked order.
+    #[allow(clippy::too_many_arguments)]
     pub fn source_check(
         &self,
         project: &str,
@@ -750,6 +752,8 @@ impl SourceStore {
         rev: &str,
         pack_threads: u32,
         object_haves_max: usize,
+        ancestor_haves_max: usize,
+        objects: &[String],
     ) -> Result<Value, FabError> {
         let bare = self.bare_repo_dir(project, repo)?;
         let path = self.source_path(project, repo, rev)?;
@@ -759,7 +763,32 @@ impl SourceStore {
         let origin = if tree.is_some() { "store" } else { "miss" };
         // Only a miss uploads, so only a miss reads the haves (a job submit's check of a held tip pays nothing).
         let haves = if tree.is_none() { Self::held_tips(&bare, "git", SOURCE_GIT_TIMEOUT) } else { Vec::new() };
-        Ok(json!({ "project": project, "repo": repo, "rev": rev, "present": present, "size_bytes": size, "tree": tree, "origin": origin, "haves": haves, "pack_threads": pack_threads, "object_haves_max": object_haves_max }))
+        let mut reply = json!({ "project": project, "repo": repo, "rev": rev, "present": present, "size_bytes": size, "tree": tree, "origin": origin, "haves": haves, "pack_threads": pack_threads, "object_haves_max": object_haves_max, "ancestor_haves_max": ancestor_haves_max });
+        if tree.is_none() && !objects.is_empty() {
+            let asked = &objects[..objects.len().min(object_haves_max.max(ancestor_haves_max))];
+            reply["objects_held"] = json!(Self::objects_held(&bare, asked, "git", SOURCE_GIT_TIMEOUT));
+        }
+        Ok(reply)
+    }
+
+    fn objects_held(bare: &Path, asked: &[String], git_exe: &str, timeout: Duration) -> Vec<String> {
+        let asked: Vec<&str> = asked.iter().map(String::as_str)
+            .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+        if asked.is_empty() || !bare.join("HEAD").exists() {
+            return Vec::new();
+        }
+        let input: String = asked.iter().map(|id| format!("{id}\n")).collect();
+        let mut cmd = Command::new(git_exe);
+        cmd.arg("--git-dir").arg(bare).args(["cat-file", "--batch-check"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_TERMINAL_PROMPT", "0");
+        match fleetd_infra::child::capped(&mut cmd, Some(input.as_bytes()), timeout, SOURCE_GIT_MAX_BYTES) {
+            Ok(out) if out.finished() && out.ok() => out.out_text().lines()
+                .filter_map(|line| line.split_once(' ').filter(|(_, rest)| !rest.starts_with("missing")).map(|(id, _)| id))
+                .filter(|id| asked.contains(id))
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn held_tips(bare: &Path, git_exe: &str, timeout: Duration) -> Vec<String> {
@@ -871,13 +900,13 @@ impl SourceStore {
         Ok((dir.join(d), dir.join(format!("{d}.part"))))
     }
 
-    fn prior_blob_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
+    fn sharded_blob_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
         let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
         let dir = self.inputs_dir.join(p).join("blobs").join(&d[..2]);
         Ok((dir.join(d), dir.join(format!("{d}.part"))))
     }
 
-    fn prior_tar_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
+    fn legacy_tar_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
         let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
         let dir = self.inputs_dir.join(p);
         Ok((dir.join(format!("{d}.tar")), dir.join(format!("{d}.tar.part"))))
@@ -896,35 +925,35 @@ impl SourceStore {
     }
 
     fn resolve_existing_blob(&self, project: &str, digest: &str, include_tar: bool) -> Result<Option<(PathBuf, u64)>, FabError> {
-        let (current_final, _) = self.blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&current_final)? {
-            return Ok(Some((current_final, meta.len())));
+        let (primary_final, _) = self.blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&primary_final)? {
+            return Ok(Some((primary_final, meta.len())));
         }
-        let (prior_blob, _) = self.prior_blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&prior_blob)? {
-            return Ok(Some((prior_blob, meta.len())));
+        let (sharded_blob, _) = self.sharded_blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&sharded_blob)? {
+            return Ok(Some((sharded_blob, meta.len())));
         }
         if include_tar {
-            let (prior_tar, _) = self.prior_tar_paths(project, digest)?;
-            if let Some(meta) = Self::regular_file_meta(&prior_tar)? {
-                return Ok(Some((prior_tar, meta.len())));
+            let (legacy_tar, _) = self.legacy_tar_paths(project, digest)?;
+            if let Some(meta) = Self::regular_file_meta(&legacy_tar)? {
+                return Ok(Some((legacy_tar, meta.len())));
             }
         }
         Ok(None)
     }
 
     fn resolve_existing_part(&self, project: &str, digest: &str, include_tar: bool) -> Result<Option<u64>, FabError> {
-        let (_, current_part) = self.blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&current_part)? {
+        let (_, primary_part) = self.blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&primary_part)? {
             return Ok(Some(meta.len()));
         }
-        let (_, prior_blob_part) = self.prior_blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&prior_blob_part)? {
+        let (_, sharded_blob_part) = self.sharded_blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&sharded_blob_part)? {
             return Ok(Some(meta.len()));
         }
         if include_tar {
-            let (_, prior_tar_part) = self.prior_tar_paths(project, digest)?;
-            if let Some(meta) = Self::regular_file_meta(&prior_tar_part)? {
+            let (_, legacy_tar_part) = self.legacy_tar_paths(project, digest)?;
+            if let Some(meta) = Self::regular_file_meta(&legacy_tar_part)? {
                 return Ok(Some(meta.len()));
             }
         }
@@ -1052,7 +1081,7 @@ impl SourceStore {
         Ok(self.inputs_dir.join(p).join("manifests").join(format!("{d}.json")))
     }
 
-    fn prior_manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
+    fn legacy_manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
         let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
         Ok(self.inputs_dir.join(p).join(format!("{d}.manifest")))
     }
@@ -1062,7 +1091,7 @@ impl SourceStore {
         if Self::regular_file_meta(&primary)?.is_some() {
             return Ok(Some(primary));
         }
-        let legacy = self.prior_manifest_path(project, digest)?;
+        let legacy = self.legacy_manifest_path(project, digest)?;
         if Self::regular_file_meta(&legacy)?.is_some() {
             return Ok(Some(legacy));
         }
@@ -1159,14 +1188,14 @@ impl SourceStore {
             self.check_input_size(meta.len())?;
             if self.touch(project, sha256, &final_path, meta.len())? { return Ok(json!({ "held": true })); }
         }
-        let (prior_tar, prior_tar_part) = self.prior_tar_paths(project, sha256)?;
-        if let Some(meta) = Self::regular_file_meta(&prior_tar)? {
+        let (legacy_tar, legacy_tar_part) = self.legacy_tar_paths(project, sha256)?;
+        if let Some(meta) = Self::regular_file_meta(&legacy_tar)? {
             self.check_input_size(meta.len())?;
-            if self.touch(project, sha256, &prior_tar, meta.len())? { return Ok(json!({ "held": true })); }
+            if self.touch(project, sha256, &legacy_tar, meta.len())? { return Ok(json!({ "held": true })); }
         }
         let have = if let Some(meta) = Self::regular_file_meta(&part_path)? {
             meta.len()
-        } else if let Some(meta) = Self::regular_file_meta(&prior_tar_part)? {
+        } else if let Some(meta) = Self::regular_file_meta(&legacy_tar_part)? {
             meta.len()
         } else {
             0
@@ -1636,7 +1665,7 @@ mod source_haves_tests {
         store.source_put("p", "r", &parent, &full_bytes).expect("first upload");
 
         // What fabclient ShipSource does: ask, then bundle the tip past every have its checkout holds.
-        let check = store.source_check("p", "r", &child, 1, 0).unwrap();
+        let check = store.source_check("p", "r", &child, 1, 0, 0, &[]).unwrap();
         assert!(check["tree"].is_null(), "the child is not held yet: {check}");
         let haves: Vec<String> = check["haves"].as_array().expect("haves is a list").iter().filter_map(|h| h.as_str().map(str::to_owned)).collect();
         assert_eq!(haves, vec![parent.clone()], "source.check must name the tips the store holds");
@@ -1657,11 +1686,62 @@ mod source_haves_tests {
         assert_eq!(put["tree"], json!(git(&work, &["rev-parse", &format!("{child}^{{tree}}")])));
 
         // A held tip asks for nothing, and the next miss names both tips, newest first.
-        assert_eq!(store.source_check("p", "r", &child, 1, 0).unwrap()["haves"], json!([]));
-        let miss = store.source_check("p", "r", &"0".repeat(40), 1, 0).unwrap();
+        assert_eq!(store.source_check("p", "r", &child, 1, 0, 0, &[]).unwrap()["haves"], json!([]));
+        let miss = store.source_check("p", "r", &"0".repeat(40), 1, 0, 0, &[]).unwrap();
         let named: Vec<&str> = miss["haves"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(named.len(), 2, "{miss}");
         assert!(named.contains(&child.as_str()) && named.contains(&parent.as_str()), "{miss}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    // It answers that now, bounded by its settings.
+    #[test]
+    fn source_check_answers_which_asked_ancestors_the_store_holds() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("fab-source-ancestors-{}-{nanos}", std::process::id()));
+        let work = dir.join("work");
+        fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "--quiet"]);
+        let store = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 20, 0o600).unwrap();
+        let put = |name: &str, rev: &str| {
+            let bundle = dir.join(format!("{name}.bundle"));
+            git(&work, &["update-ref", &format!("refs/fabc/{name}"), rev]);
+            git(&work, &["bundle", "create", "--quiet", bundle.to_str().unwrap(), &format!("refs/fabc/{name}")]);
+            store.source_put("p", "r", rev, &fs::read(&bundle).unwrap()).expect("upload");
+        };
+        // The old ancestor, committed long ago, so every later tip outranks it among the haves.
+        fs::write(work.join("old.txt"), "old\n").unwrap();
+        git(&work, &["add", "old.txt"]);
+        let old_tree = git(&work, &["write-tree"]);
+        let dated = Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"]).arg(&work)
+            .args(["commit-tree", "-m", "old", &old_tree]).output().expect("git runs");
+        assert!(dated.status.success(), "{}", String::from_utf8_lossy(&dated.stderr));
+        let old = String::from_utf8_lossy(&dated.stdout).trim().to_owned();
+        put("old", &old);
+        // More unrelated tips than one check names, each newer than the ancestor.
+        for n in 0..SOURCE_HAVES_MAX + 1 {
+            fs::write(work.join("old.txt"), format!("unrelated {n}\n")).unwrap();
+            git(&work, &["add", "old.txt"]);
+            let tree = git(&work, &["write-tree"]);
+            let tip = git(&work, &["commit-tree", "-m", &format!("unrelated {n}"), &tree]);
+            put(&format!("unrelated-{n}"), &tip);
+        }
+        let child = git(&work, &["commit-tree", "-p", &old, "-m", "child", &old_tree]);
+        let grandchild = git(&work, &["commit-tree", "-p", &child, "-m", "grandchild", &old_tree]);
+
+        let asked = vec![child.clone(), old.clone(), "not-a-sha".to_owned(), "0".repeat(40)];
+        let check = store.source_check("p", "r", &grandchild, 1, 0, 16, &asked).unwrap();
+        let haves: Vec<&str> = check["haves"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(haves.len(), SOURCE_HAVES_MAX, "{check}");
+        assert!(!haves.contains(&old.as_str()), "the ancestor is outside the newest haves: {check}");
+        assert_eq!(check["objects_held"], json!([old]), "the store names the asked ancestor it holds: {check}");
+        assert_eq!(check["ancestor_haves_max"], json!(16));
+        // The settings bound what is read: one asked object, the child, which the store lacks.
+        let bounded = store.source_check("p", "r", &grandchild, 1, 0, 1, &asked).unwrap();
+        assert_eq!(bounded["objects_held"], json!([]), "{bounded}");
+        // Asked nothing, it answers no objects_held; a held tip reads nothing.
+        assert!(store.source_check("p", "r", &grandchild, 1, 0, 16, &[]).unwrap().get("objects_held").is_none());
+        assert!(store.source_check("p", "r", &old, 1, 0, 16, &asked).unwrap().get("objects_held").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -2251,7 +2331,7 @@ mod input_index_teeth {
         let s = open(&dir, 100);
         let held = m.clone();
         s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held.clone())])));
-        let path = s.prior_manifest_path("p", &m).unwrap();
+        let path = s.legacy_manifest_path("p", &m).unwrap();
         let away = dir.join("temporarily-unavailable");
         fs::rename(&path, &away).unwrap();
         let evicted = put(&s, &[b'b'; 60]);
@@ -2293,8 +2373,8 @@ mod input_index_teeth {
         open(&dir, 120).read_blob("p", &a).expect("a is the oldest file, and now the last used");
         let s = open(&dir, 120);
         for d in [&a, &b, &c, &d] { assert!(has(&s, d), "both layouts resolve after a restart"); }
-        assert_eq!(put(&s, &[b'1'; 30]), b, "the prior-layout blob, least recently used, goes first");
-        assert_eq!(put(&s, &[b'2'; 30]), c, "then the prior tar");
+        assert_eq!(put(&s, &[b'1'; 30]), b, "the sharded-layout blob, least recently used, goes first");
+        assert_eq!(put(&s, &[b'2'; 30]), c, "then the legacy tar");
         let s = open(&dir, 120);
         assert_eq!(put(&s, &[b'3'; 30]), d, "then, after another restart, the older primary blob");
         assert_eq!(put(&s, &[b'4'; 30]), a, "a, read before the first restart, outlived them all");

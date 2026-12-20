@@ -1,8 +1,5 @@
 package main
 
-// `fleet inject`: fleetd's cli.run serves it (fleetd/injectverb.py) with the prompt hook's own function calls. Only the
-// stdin read lives here: the text comes on stdin when the call names none inline, read when stdin holds a body within the
-// window the store's reads use (store.options, setting argv.stdin_body_window_ms), and never from a terminal.
 
 import (
 	"encoding/json"
@@ -12,6 +9,7 @@ import (
 	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
+	"github.com/akapug/fleet/client/internal/sock"
 )
 
 // injectValued are the flags whose next word is their value, never the text.
@@ -41,7 +39,7 @@ func serveInject(args []string, call routeCall) routeOutcome {
 		return routeOutcome{miss: err}
 	}
 	if !resp.OK {
-		return routeOutcome{miss: fmt.Errorf("stdin readiness settings: %s", resp.Text())}
+		return routeOutcome{miss: frontRefusalErrText(resp, fmt.Sprintf("stdin readiness settings: %s", resp.Text()))}
 	}
 	var setting struct {
 		Value *int `json:"stdin_window_ms"`
@@ -60,5 +58,7 @@ func serveInject(args []string, call routeCall) routeOutcome {
 		}
 		text = string(raw)
 	}
-	return serveCLIText(&text, "inject")(args, call)
+	outcome := serveCLIText(&text, "inject")(args, call)
+	outcome.miss = sock.AfterRequest(outcome.miss) // store.options already ran and stdin may be spent
+	return outcome
 }

@@ -23,6 +23,8 @@ pub const SUB_OWING: &str = "timer:kernel:sub:lane-owing";
 pub const POST_UNDER: &str = "width-post";
 pub const POST_OWING: &str = "lane-owing-post";
 pub const NOTES_FACT: &str = "width.notes";
+/// The fact that serves the open lane deficits to the hook rules (`WidthState::owing_facts`).
+pub const OWING_FACT: &str = "width.owing";
 const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
 const SHARED: &str = "shared";
 const TAKEABLE: [&str; 2] = ["BEHIND", "ON PACE"];
@@ -143,22 +145,33 @@ impl Owned {
     }
 }
 
-struct Holds {
+struct Holds<'a> {
+    root: &'a Path,
+    project: &'a str,
+    settings: &'a Settings,
     states: Vec<String>,
     umbrellas: BTreeSet<String>,
     standdown: Option<f64>,
     now: f64,
 }
 
-impl Holds {
+impl Holds<'_> {
     fn reason(&self, id: &str, row: &Row, seat: &str) -> Option<(String, bool)> {
         reason(row, seat)
             .or_else(|| {
+                fleetd_bones::seat_passes::awaiting_close_confirmation(row, self.project, seat)
+                    .then(|| ("waiting for the project lead to confirm closure".to_owned(), false))
+            })
+            .or_else(|| {
                 let placed = row.get("placed").and_then(Value::as_object)?;
-                let state = placed.get("state").and_then(Value::as_str)?;
-                self.states.iter().any(|w| w == state).then(|| {
-                    (format!("placement {state}: {}", placed.get("why").map(py).unwrap_or_default()), false)
-                })
+                let state = placed.get("state").and_then(Value::as_str).filter(|st| self.states.iter().any(|w| w == st))?;
+                let why = placed.get("why").map(py).unwrap_or_default();
+                // A hold for the one seat that can run the row lasts as long as that seat's rest, never longer.
+                match placed.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    None => Some((format!("placement {state}: {why}"), false)),
+                    Some(waits) => rests(self.root, self.settings, waits, self.now)
+                        .map(|how| (format!("placement {state} for {waits}, which rests ({how}): {why}"), false)),
+                }
             })
             .or_else(|| self.umbrellas.contains(id).then(|| ("an umbrella: its open children carry the work".to_owned(), false)))
             .or_else(|| {
@@ -246,6 +259,12 @@ impl Reader {
 
     fn raw(&self, seat: &str, now: f64, s: &Settings, union: &Fold) -> Reading {
         let mut doc = Reading { seat: seat.to_owned(), ..Reading::default() };
+        // A resting seat's free lanes are no capacity: it owes no row and is under no width, so no obligation opens on it
+        // and nothing is paged to its lead in its name.
+        if let Some(how) = rests(&self.root, s, seat, now) {
+            doc.why = Some(format!("{seat} rests ({how}); its lanes are no capacity"));
+            return doc;
+        }
         let memo_s = s.number("stopguard.slots_memo_s").unwrap_or_default();
         let (memo, why, state) = fleetd_tasks::custodyserve::slots_memo(&self.root, seat, now, memo_s);
         doc.memo = state;
@@ -256,6 +275,8 @@ impl Reader {
         doc.available = int(&memo["free"]);
         doc.running = int(&memo["running"]);
         doc.effective = int(&memo["effective"]);
+        bound_by_measured_ceiling(&mut doc, &self.root, now, s);
+        bound_by_pace_cut(&mut doc, &self.root, now, s);
         let label = memo["project"].as_str().filter(|l| !l.is_empty());
         let project = label.and_then(|l| fleetd_tasks::custodyserve::project_key(&self.root, Some(l)));
         let lead = match &project {
@@ -289,7 +310,7 @@ impl Reader {
         };
         let standdown = s.flag("capacity.width_hold_standdown")
             .then(|| s.number("tasks.standdown.principal_lift_max_h").unwrap_or_default() * 3600.0);
-        let holds = Holds { states: s.words("capacity.width_hold_states"), umbrellas, standdown, now };
+        let holds = Holds { root: &self.root, project: &project, settings: s, states: s.words("capacity.width_hold_states"), umbrellas, standdown, now };
         let rows: Vec<(&String, &Row)> = mine.iter().filter_map(|id| union.rows.get_key_value(id)).map(|(k, r)| (k, &**r)).collect();
         let mut resolver = ProjectResolver::new(&self.root, &union.routed.homes);
         let is_lead = lead.as_deref().is_some_and(|l| fold(l) == fold(seat));
@@ -513,6 +534,40 @@ fn reason(row: &Row, seat: &str) -> Option<(String, bool)> {
     }
 }
 
+/// The width a seat can actually run is the narrower of its qualified width and the measured ceiling the board published for
+/// it (`seat-facts.json` `lanes_ceiling`, the same reading the spawn door binds by, [`crate::capacity::Inputs::spawn_limit`]).
+/// A seat at that ceiling owes no lane: the memo's free slots count the qualified width the planner withheld, so they and the
+/// width text are clamped here, at the one reader every width clause, deficit and owing row is built from. An unread, stale or
+/// fallback ceiling is not published, so it changes nothing; off with [`crate::capacity::MEASURED_BINDS_KEY`] false.
+fn bound_by_measured_ceiling(doc: &mut Reading, root: &Path, now: f64, s: &Settings) {
+    if s.get(crate::capacity::MEASURED_BINDS_KEY) == Value::Bool(false) {
+        return;
+    }
+    let Some(running) = doc.running else { return };
+    let Some(ceiling) = crate::usagefold::published_ceilings(root, now).get(&doc.seat).and_then(|(lanes, _)| i64::try_from(*lanes).ok()) else { return };
+    if doc.effective.is_some_and(|e| e <= ceiling) || crate::capacity::seat_word_stands(root, s, &doc.seat, now) {
+        return;
+    }
+    clamp_to(doc, running, ceiling);
+}
+
+/// The lane cut the main-seat pace made and that stands now bounds the width of the seat it was made for, its own word
+/// included: the pace is the one actuator that may (the ambient measured ceiling never does, [`bound_by_measured_ceiling`]).
+fn bound_by_pace_cut(doc: &mut Reading, root: &Path, now: f64, s: &Settings) {
+    let Some(running) = doc.running else { return };
+    let Some(cut) = crate::autoswitch::pace_trims_with(root, s, now).ok().and_then(|c| c.get(&doc.seat).and_then(|(lanes, _)| i64::try_from(*lanes).ok())) else { return };
+    if doc.effective.is_some_and(|e| e <= cut) {
+        return;
+    }
+    clamp_to(doc, running, cut);
+}
+
+fn clamp_to(doc: &mut Reading, running: i64, ceiling: i64) {
+    doc.effective = Some(ceiling);
+    let room = (ceiling - running).max(0);
+    doc.available = Some(doc.available.map_or(room, |a| a.min(room)));
+}
+
 fn nowork(doc: &Reading, held: &[(&String, &Row)], seat: &str, holds: &Holds) -> Option<NoWork> {
     let running = doc.running?;
     let below = match doc.available {
@@ -619,6 +674,11 @@ impl Width {
     /// `q:width` projection answers.
     pub fn query(&self, now: f64) -> Vec<String> {
         hold(&self.state).query(now)
+    }
+
+    /// The open lane deficits at `now`, as the `width.owing` fact serves them.
+    pub fn owing(&self, now: f64) -> Vec<Value> {
+        hold(&self.state).owing_facts(now)
     }
 
     pub fn notes(&self, seat: &str, now: f64) -> Vec<String> {
@@ -751,9 +811,33 @@ impl Kind {
     }
 }
 
-/// Whether the width's nags may page `seat` now: the one seat-eligibility call both nags make, read at delivery.
+/// Whether the width's nags may page `seat` now: the one seat-eligibility call both nags make, read at delivery, and the
+/// same [`rests`] the reading asks before it counts a lane. Settings that do not read leave the rest folder at its default.
 fn may_page(root: &Path, seat: &str, now: f64) -> bool {
-    !crate::autoswitch::resting(root, seat, now)
+    let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
+    rests(root, &s, seat, now).is_none()
+}
+
+/// How `seat` rests, or None when it works: a standing rest record or one that will not read, a standing archive or one
+/// that will not read (each holds, as every waker reads it), or the desired-down mark on its register record (`fleet seat
+/// down`). The seat domain's one law, the one chat's rest route reads (fleetd-seats `wake::read::rest_record_in`,
+/// `wake::rest::over` and `wake::rest::down_of`), never a copy. `seats.rest_dir` comes from `s` and the record through the
+/// register's stat-checked cache, so a turn's state line rereads neither the settings file nor an unchanged record.
+fn rests(root: &Path, s: &Settings, seat: &str, now: f64) -> Option<String> {
+    use fleetd_seats::lifecycle::{rest_dir_at, REST_DIR_KEY};
+    use fleetd_seats::wake::{read::rest_record_in, rest, Reader};
+    match rest_record_in(&rest_dir_at(root, s.get(REST_DIR_KEY).as_str()), seat) {
+        Reader::Read(rec) if !rest::over(&rec, now) => return Some(rest::phrase(&rec)),
+        Reader::Unknown(why) => return Some(format!("a rest record that will not read ({why})")),
+        Reader::Read(_) | Reader::Absent => {}
+    }
+    match fleetd_seats::record::archive_live(root, seat) {
+        Ok((None, None)) => {}
+        Ok((Some(rec), _)) => return Some(fleetd_seats::record::archive_phrase(&rec)),
+        Ok((None, Some(err))) | Err(err) => return Some(format!("an archive record that will not read ({err})")),
+    }
+    let record = crate::capacity::register_record(root, s, seat)?;
+    rest::down_of(record.as_object()?).map(|down| rest::describe_down(&down))
 }
 
 fn micros(t: f64) -> i64 {
@@ -798,7 +882,7 @@ pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
         if !s.flag("bones.idleseat.enabled") {
             return Outcome::Unchanged;
         }
-        let names: Vec<String> = match crate::capacity::read_register_with_current(&w.root, &s) {
+        let names: Vec<String> = match crate::capacity::read_register_with_front(&w.root, &s) {
             Ok(register) => register.into_iter().filter(|(_, seat)| seat.gone.is_none()).map(|(name, _)| name).collect(),
             Err(why) => return Outcome::Failed(format!("the seat register did not read: {why}")),
         };
@@ -975,6 +1059,95 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn ceiling_fixture(tag: &str, ceiling: Option<u64>) -> (PathBuf, Reading) {
+        ceiling_with_words(tag, ceiling, &["claude=2"])
+    }
+
+    fn ceiling_with_words(tag: &str, ceiling: Option<u64>, words: &[&str]) -> (PathBuf, Reading) {
+        ceiling_and_cut(tag, ceiling, words, None)
+    }
+
+    /// The fixture with the main-seat pace's lane cut `cut` = (lanes, seconds from now) standing in the pass's state file.
+    fn ceiling_and_cut(tag: &str, ceiling: Option<u64>, words: &[&str], cut: Option<(u64, f64)>) -> (PathBuf, Reading) {
+        let root = std::env::temp_dir().join(format!("g5-width-ceil-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        let (state, proj) = (root.join(".state"), root.join("proj-p"));
+        std::fs::create_dir_all(state.join("rulehost")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let now = 1_796_000_000.0f64;
+        std::fs::write(root.join("settings.json"), json!({"stopguard.slots_memo_s": 300, "capacity.width_ready_statuses": ["open"],
+            "subagent_cap.by_family": words}).to_string()).unwrap();
+        std::fs::write(root.join("registry.json"), json!({"projects": {"p": {"path": proj.to_string_lossy()}}}).to_string()).unwrap();
+        std::fs::write(state.join("stopguard-slots-seat-a.json"), json!({"v": 1, "seat": "seat-a", "at": now - 5.0, "free": 1, "running": 1, "effective": 2, "project": "p", "family": "claude"}).to_string()).unwrap();
+        if let Some((lanes, secs)) = cut {
+            std::fs::write(state.join("autoswitch.json"), json!({"agy_pace_trim": {"seat-a": {"lanes": lanes, "until": now + secs}}}).to_string()).unwrap();
+        }
+        let seat = json!({"lanes_cap": 2, "lanes_used": 1, "lanes_ceiling": ceiling, "ceiling_source": "mode claude SIP: 1 lane for 7 seats"});
+        std::fs::write(state.join("rulehost/seat-facts.json"), json!({"v": 1, "at": now - 5.0, "max_age_s": 900.0, "seats": {"seat-a": seat}}).to_string()).unwrap();
+        let mut rows = BTreeMap::new();
+        for n in 1..=3 {
+            let id = format!("task/{n}");
+            rows.insert(id.clone(), Arc::new(json!({"id": id, "owner": "seat-a", "status": "open", "project": "p", "ts": 1_795_000_000.0}).as_object().unwrap().clone()));
+        }
+        let union = Union { rows: Arc::new(rows), routed: Arc::new(Routed::default()) };
+        let tasks: Tasks = Arc::new(move || Ok(union.clone()));
+        let reader = Reader::new(&root, Some(tasks));
+        let s = Settings::load(&root).unwrap();
+        let doc = reader.reading("seat-a", now, &s, &reader.union());
+        (root, doc)
+    }
+
+    #[test]
+    fn a_seat_at_its_measured_ceiling_owes_no_lane_though_its_qualified_width_is_wider() {
+        let (root, doc) = ceiling_fixture("at", Some(1));
+        assert_eq!(lanes::width_text(doc.running, doc.effective), "1/1", "{doc:?}");
+        assert_eq!((doc.available, doc.owing.clone()), (Some(0), None), "{doc:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_seat_below_its_measured_ceiling_still_owes_the_difference() {
+        let (root, doc) = ceiling_fixture("below", Some(2));
+        assert_eq!(lanes::width_text(doc.running, doc.effective), "1/2", "{doc:?}");
+        assert!(doc.owing.is_some(), "{doc:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_standing_seat_word_exempts_width_from_the_measured_ceiling_like_spawn() {
+        let (root, doc) = ceiling_with_words("own", Some(1), &["claude=2", "seat-a=2"]);
+        assert_eq!((doc.effective, doc.available), (Some(2), Some(1)), "{doc:?}");
+        assert!(doc.owing.is_some(), "{doc:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The pace's own cut is no ambient ceiling: it bounds the width of a seat with its own word, and only while it stands.
+    #[test]
+    fn a_pace_cut_bounds_width_even_over_a_standing_seat_word_until_it_lapses() {
+        let (root, doc) = ceiling_and_cut("cut", None, &["claude=2", "seat-a=4"], Some((1, 600.0)));
+        assert_eq!((doc.effective, doc.available), (Some(1), Some(0)), "{doc:?}");
+        let _ = std::fs::remove_dir_all(&root);
+        let (root, doc) = ceiling_and_cut("lapsed", None, &["claude=2", "seat-a=4"], Some((1, -1.0)));
+        assert_eq!(doc.effective, Some(2), "{doc:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_expired_seat_word_does_not_exempt_width_from_the_measured_ceiling() {
+        let (root, doc) = ceiling_with_words("expired", Some(1), &["claude=2", "seat-a=2:valid_until=2025-01-01"]);
+        assert_eq!((doc.effective, doc.available), (Some(1), Some(0)), "{doc:?}");
+        assert!(doc.owing.is_none(), "{doc:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unpublished_ceiling_leaves_the_qualified_width() {
+        let (root, doc) = ceiling_fixture("none", None);
+        assert_eq!(lanes::width_text(doc.running, doc.effective), "1/2", "{doc:?}");
+        assert!(doc.owing.is_some(), "{doc:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn width_notes_warm_calls_do_not_reread_settings_registry_or_pools() {

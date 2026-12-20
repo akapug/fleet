@@ -624,6 +624,161 @@ fill_now(){ df -Pk -- "$H" 2>/dev/null | awk -v fill="$FILL_CAP" -v floor_mb="$F
     printf "%d %d %.0f\n", (p == int(p) ? p : int(p) + 1), e, gap; found = 1 }
   END { if (!found) print -1, fill, 0 }'; }
 pressure(){ [ "$P" -ge "$EFF" ] || [ "$GAP_KIB" -gt 0 ]; }
+CM_PCT="${16:-0}"; CM_COLD="${17:-}"; CM_SUB="${18:-}"; CM_NODE="${19:-}"; CM_KEEP_PM="${20:-100}"; CM_MAX_GB="${21:-0}"; CM_MAX_N="${22:-0}"
+CM_DOC="${23:-}"
+for CM_V in CM_PCT CM_KEEP_PM CM_MAX_GB CM_MAX_N; do case "${!CM_V}" in ''|*[!0-9]*) printf -v "$CM_V" 0;; esac; done
+MD="$R/hot/mirrors"
+if [ -n "$CM_DOC" ] && [ "$(cat -- "$R/state/disk.json" 2>/dev/null)" != "$CM_DOC" ]; then
+  if ! { mkdir -p -- "$R/state" && printf '%s\n' "$CM_DOC" > "$R/state/disk.json.$$" && mv -f -- "$R/state/disk.json.$$" "$R/state/disk.json"; }; then
+    rm -f -- "$R/state/disk.json.$$"; echo "cold: could not keep the disk policy at $R/state/disk.json"
+  fi
+fi
+cm_pct(){ df -Pk -- "$1" 2>/dev/null | awk 'NR==2 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && ($3 + $4) > 0 { p = $3 * 100 / ($3 + $4); printf "%d\n", (p == int(p) ? p : int(p) + 1); f = 1 } END { if (!f) print -1 }'; }
+# One pass over the worktrees: the newest alternates naming each mirror, and the mirrors a live attempt's worktree names.
+declare -A CM_ALT=() CM_LIVE=()
+cm_scan(){ local CM_A CM_J CM_K CM_T CM_LINE
+  CM_ALT=(); CM_LIVE=()
+  for CM_A in "$R"/hot/jobs/*/wt/.git/objects/info/alternates; do
+    [ -f "$CM_A" ] || continue
+    CM_J=${CM_A#"$R/hot/jobs/"}; CM_J=${CM_J%%/*}
+    CM_T=$(stat -c %Y -- "$CM_A" 2>/dev/null) || CM_T=$NOW
+    while IFS= read -r CM_LINE; do
+      case "$CM_LINE" in */mirrors/*.git/objects) ;; *) continue;; esac
+      CM_K=${CM_LINE%.git/objects}; CM_K=${CM_K##*/}
+      [ "${CM_ALT[$CM_K]:-0}" -ge "$CM_T" ] || CM_ALT[$CM_K]=$CM_T
+      att_live "$CM_J" && CM_LIVE[$CM_K]=1
+    done < "$CM_A"
+  done; }
+if [ -d "$MD" ] && [ ! -L "$MD" ]; then
+  for CM_M in "$MD"/*.git; do
+    [ -L "$CM_M" ] && [ ! -d "$CM_M" ] || continue
+    CM_K=${CM_M##*/}; CM_K=${CM_K%.git}; CM_T=$(readlink -- "$CM_M")
+    if ( exec 8>>"$CM_M.lock" && flock -n 8 && [ -L "$CM_M" ] && [ ! -d "$CM_M" ] && rm -f -- "$CM_M" ); then
+      echo "cold: dropped mirror link $CM_K: its cold copy $CM_T is gone; the next push fetches it into the hot store"
+    else echo "cold: left mirror link $CM_K to the missing $CM_T: its lock is held"; fi
+  done
+  cm_scan
+  for CM_M in "$MD"/*.git.cold-aside.*; do
+    [ -d "$CM_M" ] && [ ! -L "$CM_M" ] || continue
+    # A stop between the two hot renames leaves the original here and no replacement. Recover under the push lock.
+    CM_ID=${CM_M##*.}; CM_HOT=${CM_M%.cold-aside.*}; CM_K=${CM_HOT##*/}; CM_K=${CM_K%.git}
+    case "$CM_ID" in ''|*[!0-9]*) continue;; esac
+    case "$CM_K" in ''|.*|*[!A-Za-z0-9._-]*) continue;; esac
+    [ "$CM_M" = "$MD/$CM_K.git.cold-aside.$CM_ID" ] || continue
+    CM_RC=0
+    (
+      exec 8>>"$CM_HOT.lock" || exit 1
+      flock -n 8 || exit 75
+      if [ ! -e "$CM_HOT" ] && [ ! -L "$CM_HOT" ]; then
+        mv -T -- "$CM_M" "$CM_HOT" || exit 1
+        echo "cold: restored mirror $CM_K after an interrupted swap"
+      elif [ -f "$CM_HOT/HEAD" ] && [ -z "${CM_LIVE[$CM_K]:-}" ]; then
+        rm -rf -- "$CM_M" || exit 1
+        echo "cold: removed the old hot copy of mirror $CM_K"
+      fi
+    ) || CM_RC=$?
+    if [ "$CM_RC" = 75 ]; then echo "cold: kept mirror $CM_K aside: a push holds it"
+    elif [ "$CM_RC" != 0 ]; then
+      FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="cold: cannot recover mirror $CM_K"
+    fi
+  done
+fi
+# A partial listing or two failed hash runs must not compare equal. Keep only a digest of the sorted file hashes.
+cm_print(){ ( set -o pipefail; find "$1" -printf '%P %s %T@\0' | sort -z | cksum ) 2>/dev/null; }
+cm_sums(){ ( set -o pipefail; cd -- "$1" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum ) 2>/dev/null; }
+# Move one idle mirror $1 of $2 bytes into $DROOT. 0: moved.
+cm_move(){
+  local CM_K=$1 CM_SZ=$2 CM_M="$MD/$1.git" CM_MR CM_D CM_PART CM_FP CM_AS CM_LNK CM_FD
+  CM_MR=$(realpath -e -- "$CM_M") || { echo "cold: left mirror $CM_K: it does not resolve"; return 1; }
+  CM_D="$DROOT$CM_MR"; CM_PART="$CM_D.fab-disk-partial"
+  if ! mkdir -p -- "${CM_D%/*}"; then echo "cold: left mirror $CM_K: cannot make ${CM_D%/*}"; FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="cold: cannot make ${CM_D%/*}"; return 1; fi
+  local CM_SRC CM_DST CM_AFTER
+  if ! rm -rf -- "$CM_PART" || ! CM_FP=$(cm_print "$CM_M") || [ -z "$CM_FP" ] ||
+     ! cp -a -- "$CM_M" "$CM_PART" || ! CM_SRC=$(cm_sums "$CM_M") || ! CM_DST=$(cm_sums "$CM_PART") ||
+     [ -z "$CM_SRC" ] || [ "$CM_SRC" != "$CM_DST" ]; then
+    rm -rf -- "$CM_PART"; echo "cold: left mirror $CM_K: the copy to $CM_PART failed or does not read back the same"
+    FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="cold: the copy of mirror $CM_K failed"; return 1
+  fi
+  exec {CM_FD}>>"$CM_M.lock" || { rm -rf -- "$CM_PART"; echo "cold: left mirror $CM_K: its lock does not open"; return 1; }
+  if ! flock -n "$CM_FD"; then exec {CM_FD}>&-; rm -rf -- "$CM_PART"; echo "cold: kept mirror $CM_K: a push holds it"; return 1; fi
+  cm_scan
+  if ! CM_AFTER=$(cm_print "$CM_M"); then
+    exec {CM_FD}>&-; rm -rf -- "$CM_PART"; echo "cold: kept mirror $CM_K: source recheck failed"
+    FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="cold: cannot recheck mirror $CM_K"; return 1
+  fi
+  if [ "$CM_AFTER" != "$CM_FP" ] || [ -n "${CM_LIVE[$CM_K]:-}" ]; then
+    exec {CM_FD}>&-; rm -rf -- "$CM_PART"; echo "cold: kept mirror $CM_K: written or taken by a job during the copy; the copy was dropped"; return 1
+  fi
+  CM_AS="$CM_M.cold-aside.$$"; CM_LNK="$CM_M.cold-link.$$"
+  # Only retire a stale cold cache after the new copy and the locked source both passed verification.
+  if ! { rm -rf -- "$CM_D" && mv -T -- "$CM_PART" "$CM_D" && ln -s -- "$CM_D" "$CM_LNK" && mv -T -- "$CM_M" "$CM_AS" && mv -T -- "$CM_LNK" "$CM_M"; }; then
+    { [ -e "$CM_M" ] || [ -L "$CM_M" ]; } || mv -T -- "$CM_AS" "$CM_M" 2>/dev/null
+    rm -f -- "$CM_LNK"; exec {CM_FD}>&-
+    echo "cold: left mirror $CM_K: the swap to its cold copy failed"; FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="cold: the swap of mirror $CM_K failed"; return 1
+  fi
+  exec {CM_FD}>&-
+  printf '{"source":"%s","dest":"%s","bytes":%s,"rollback":"rm %s (the next push fetches it into the hot store)","time":%s}\n' "$CM_M" "$CM_D" "$CM_SZ" "$CM_M" "$NOW" >> "$DROOT/MANIFEST.jsonl"
+  cm_scan
+  if [ -n "${CM_LIVE[$CM_K]:-}" ]; then echo "cold: mirror $CM_K's old hot copy stays at $CM_AS until no live job reads it"
+  else rm -rf -- "$CM_AS"; fi
+  echo "cold: moved mirror $CM_K ($CM_SZ bytes) to $CM_D"
+}
+if [ "$CM_PCT" -gt 0 ] && [ -d "$MD" ] && [ ! -L "$MD" ]; then
+  CM_P=$(cm_pct "$H"); CM_WHY=; CM_CR=; CM_MOVED=0; CM_MOVED_B=0
+  case "$CM_COLD" in "~/"*) CM_COLD="$HOME/${CM_COLD#"~/"}";; esac
+  if [ "$CM_P" -lt 0 ]; then echo "cold: UNKNOWN, df of $H unreadable; no mirror moved"
+  elif [ "$CM_P" -lt "$CM_PCT" ]; then echo "cold: hot storage $CM_P% under $CM_PCT%; no mirror moved"
+  else
+    case "$CM_COLD" in
+      '') CM_WHY="no cold tier declared for this node ([node.disk.cold] path)";;
+      /*) ;;
+      *) CM_WHY="the cold tier $CM_COLD is no absolute path";;
+    esac
+    case "$CM_SUB/$CM_NODE" in */|/*|*..*|*/*/*|*[!A-Za-z0-9._/-]*) [ -n "$CM_WHY" ] || CM_WHY="disk.cold_subdir '$CM_SUB' or node '$CM_NODE' is no plain name";; esac
+    if [ -z "$CM_WHY" ]; then
+      if [ -L "$CM_COLD" ] || [ ! -d "$CM_COLD" ] || ! CM_CR=$(realpath -e -- "$CM_COLD" 2>/dev/null); then
+        CM_WHY="the cold tier $CM_COLD is not a directory (not mounted?)"
+      else
+        CM_CST=$(stat -c '%d %m' -- "$CM_CR" 2>/dev/null)
+        if [ "${CM_CST#* }" != "$CM_CR" ]; then CM_WHY="the cold tier $CM_COLD is not a mount point (it sits on ${CM_CST#* }); nothing is written under an unmounted directory"
+        elif [ "${CM_CST%% *}" = "$(stat -c %d -- "$H/" 2>/dev/null)" ]; then CM_WHY="the cold tier $CM_COLD is on the hot store's filesystem, so a move frees nothing"; fi
+      fi
+    fi
+    if [ -n "$CM_WHY" ]; then echo "cold: no mirror moved: $CM_WHY"
+    else
+      DROOT="$CM_CR/$CM_SUB/$CM_NODE"
+      CM_ROWS=$(mktemp) || { echo "gc: 1 reap(s) FAILED: cold: no temp file"; exit 1; }
+      for CM_M in "$MD"/*.git; do
+        [ -d "$CM_M" ] && [ ! -L "$CM_M" ] || continue
+        CM_K=${CM_M##*/}; CM_K=${CM_K%.git}
+        case "$CM_K" in ''|.*|*[!A-Za-z0-9._-]*) continue;; esac
+        CM_LU=$(find "$CM_M" -xdev -printf '%T@\n' 2>/dev/null | sort -rn | head -n 1); CM_LU=${CM_LU%.*}; CM_LU=${CM_LU:-$NOW}
+        [ "${CM_ALT[$CM_K]:-0}" -le "$CM_LU" ] || CM_LU=${CM_ALT[$CM_K]}
+        printf '%s\t%s\n' "$CM_LU" "$CM_K" >> "$CM_ROWS"
+      done
+      while IFS="$TAB" read -r CM_LU CM_K; do
+        [ "$CM_P" -ge "$CM_PCT" ] || break
+        if [ "$CM_MAX_N" -gt 0 ] && [ "$CM_MOVED" -ge "$CM_MAX_N" ]; then echo "cold: this pass's move budget is spent (disk.max_moves_per_run $CM_MAX_N)"; break; fi
+        if [ -n "${CM_LIVE[$CM_K]:-}" ]; then echo "cold: kept mirror $CM_K: a live job reads it"; continue; fi
+        if [ "$CM_LU" -gt "$CUT" ]; then echo "cold: kept mirror $CM_K: used within ${IDLE_S}s"; continue; fi
+        CM_SZ=$(du -sb -- "$MD/$CM_K.git" 2>/dev/null | awk '{print $1}'); CM_SZ=${CM_SZ:-0}
+        if [ "$CM_MAX_GB" -gt 0 ] && [ $((CM_MOVED_B + CM_SZ)) -gt $((CM_MAX_GB * 1073741824)) ]; then
+          echo "cold: kept mirror $CM_K: this pass's move budget is spent (disk.max_move_gb_per_run $CM_MAX_GB)"; continue
+        fi
+        read -r CM_CSZ CM_CFREE <<< "$(df -Pk -- "$CM_CR" 2>/dev/null | awk 'NR==2 {print $2, $4}')"
+        case "$CM_CSZ$CM_CFREE" in ''|*[!0-9]*) echo "cold: no mirror moved: df of the cold tier $CM_CR unreadable"; break;; esac
+        if [ $(((CM_CFREE * 1024 - CM_SZ) * 1000)) -lt $((CM_KEEP_PM * CM_CSZ * 1024)) ]; then
+          echo "cold: kept mirror $CM_K: the cold tier has $((CM_CFREE >> 20))G free; the copy would leave less than $CM_KEEP_PM/1000 of it (disk.cold_keep_free_frac)"; continue
+        fi
+        if cm_move "$CM_K" "$CM_SZ"; then
+          CM_MOVED=$((CM_MOVED + 1)); CM_MOVED_B=$((CM_MOVED_B + CM_SZ)); FREED_ALL=$((FREED_ALL + CM_SZ)); CM_P=$(cm_pct "$H")
+        fi
+      done < <(sort -n -- "$CM_ROWS")
+      rm -f -- "$CM_ROWS"
+      echo "cold: moved $CM_MOVED mirror(s), $CM_MOVED_B bytes to $DROOT; hot storage now $CM_P% (line $CM_PCT%)"
+    fi
+  fi
+fi
 # The whole store's size is read only there: it tells a store that fills its disk from a disk full of something else.
 STORE_B=-1
 if [ "$FILL_CAP" -gt 0 ]; then

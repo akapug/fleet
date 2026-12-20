@@ -243,10 +243,10 @@ pub fn lines(rec: Option<&Value>, why: Option<&str>) -> Vec<String> {
             let Some(monthly) = got.get("monthly").and_then(Value::as_object) else { continue };
             let pairs: Vec<String> = PLANS
                 .iter()
-                .filter_map(|p| monthly.get(*p).and_then(Value::as_i64).map(|v| format!("{p}={v}")))
+                .filter_map(|p| monthly.get(*p).and_then(Value::as_i64).map(|v| format!("{p} {v}")))
                 .collect();
             if !pairs.is_empty() {
-                out.push(format!("    {model:<28} {}", pairs.join("  ")));
+                out.push(format!("    {model:<28} {}", pairs.join(", ")));
             }
         }
     }

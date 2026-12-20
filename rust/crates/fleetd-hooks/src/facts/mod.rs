@@ -237,6 +237,9 @@ impl FactCaps {
     }
 }
 
+type WaiterMemoKey = (PathBuf, String);
+type WaiterMemoVal = Result<Option<(i32, u64)>, (std::io::ErrorKind, String)>;
+
 /// Shared read-only context for one hook call's live fact readers.
 pub struct LiveFactContext {
     pub global_dir: PathBuf,
@@ -277,6 +280,8 @@ pub struct LiveFactContext {
     /// Per-call memo of `beacon.stopped` so `beacon.wake_state` can verify the `beacon-stopped` latch
     /// without re-reading `.stopped.json`.
     pub(crate) beacon_stopped_cache: std::sync::Mutex<Option<(String, Value)>>,
+    /// Per-call memo of `live_waiter` so `chat.inbox` and `chat.beacon` inside one Stop share one `/proc` walk.
+    pub(crate) waiter_cache: std::sync::Mutex<HashMap<WaiterMemoKey, WaiterMemoVal>>,
     shell_cache: OnceLock<Result<ShellRead, String>>,
 }
 
@@ -319,6 +324,7 @@ impl LiveFactContext {
             fallback_root: Arc::new(OnceLock::new()),
             tasks: Arc::new(OnceLock::new()),
             beacon_stopped_cache: std::sync::Mutex::new(None),
+            waiter_cache: std::sync::Mutex::new(HashMap::new()),
             shell_cache: OnceLock::new(),
         }
     }
@@ -940,6 +946,9 @@ impl FactBase {
         .with_fallback_root(Arc::clone(&self.fallback_root))
         .with_tasks(Arc::clone(&self.tasks));
         ctx.git_bin = self.git_bin.clone();
+        if let Some(at) = call.asked_at() {
+            ctx.now_epoch = at;
+        }
         let ctx = Arc::new(ctx);
         let mut host = CallFactHost::with_live_readers(Arc::clone(&ctx));
         // Another duty's fact reads the call's payload too (the census: its session's transcript), when it is asked.

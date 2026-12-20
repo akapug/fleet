@@ -178,13 +178,16 @@ pub(crate) fn op_sign(op: &str) -> &'static str {
     }
 }
 
-const METRICS: [(&str, &[&str]); 2] = [
+const METRICS: [(&str, &[&str]); 3] = [
     (
         "codex-pool",
         &["bonus_credits", "longest_pct", "reset_credits"],
     ),
     ("native", &["longest_pct", "window_5h_pct"]),
+    ("proxy", &["refusals"]),
 ];
+/// The cap a rule over proxy seats writes: one `capacity.refusal_step_lanes` under the seat's width (probe.rs).
+pub(crate) const STEP: &str = "step";
 
 pub fn parse_rule(word: &str) -> Result<Value, String> {
     const REQUIRED: [&str; 7] = ["name", "target", "source", "metric", "op", "value", "cap"];
@@ -224,7 +227,7 @@ pub fn parse_rule(word: &str) -> Result<Value, String> {
     }
     let Some((_, metrics)) = METRICS.iter().find(|(s, _)| *s == get("source")) else {
         return Err(format!(
-            "the source {:?} is none of codex-pool, native",
+            "the source {:?} is none of codex-pool, native, proxy",
             get("source")
         ));
     };
@@ -254,12 +257,21 @@ pub fn parse_rule(word: &str) -> Result<Value, String> {
             .filter(|n| *n >= -1 && n.to_string() == raw)
             .map(Value::from)
     };
-    let cap = count(&get("cap")).ok_or_else(|| {
-        format!(
-            "the cap {:?} is no whole number >= -1 nor 'default'",
-            get("cap")
-        )
-    })?;
+    // `step` reads a width only the proxy source's group target names; any other rule takes a count.
+    let stepped = get("target") == crate::probe::PROXY_SEATS;
+    if stepped != (get("source") == "proxy") {
+        return Err(format!("the target {} reads the source proxy, and the source proxy reads only the target {}", crate::probe::PROXY_SEATS, crate::probe::PROXY_SEATS));
+    }
+    let cap = if stepped {
+        (get("cap") == STEP).then(|| Value::from(STEP)).ok_or_else(|| format!("the cap {:?} over {} is not '{STEP}'", get("cap"), crate::probe::PROXY_SEATS))?
+    } else {
+        count(&get("cap")).ok_or_else(|| {
+            format!(
+                "the cap {:?} is no whole number >= -1 nor 'default'",
+                get("cap")
+            )
+        })?
+    };
     let restore = match c.get("restore") {
         None => Value::from("default"),
         Some(_) => count(&get("restore")).ok_or_else(|| {

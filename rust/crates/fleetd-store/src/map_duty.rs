@@ -33,6 +33,12 @@ impl MapDuty {
         ));
         Self { index }
     }
+
+    /// The resident index this duty answers `fleet map` from, for a composition that binds the same reader into another
+    /// surface (the console's Map page and Home tile), never a second index.
+    pub fn index(&self) -> Arc<MapIndex> {
+        Arc::clone(&self.index)
+    }
 }
 
 impl Duty for MapDuty {
@@ -70,6 +76,11 @@ impl Duty for MapDuty {
             .unwrap_or("");
         let answer: CliAnswer = map_index::cli::handle(&self.index, &args, cwd);
         Ok(answer.to_value())
+    }
+
+    /// The concrete duty, so the composition can lend its index to the console (`MapDuty::index`).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     /// The front is stopping: the index starts no more warm or refresh threads.

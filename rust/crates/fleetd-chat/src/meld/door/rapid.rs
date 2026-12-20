@@ -628,6 +628,28 @@ fn records_path(store: &ChatStore) -> std::path::PathBuf {
     store.fleet_global().join(".state").join(RECORDS)
 }
 
+/// The parsed end records, oldest first; an absent or unreadable file reads as empty — the same
+/// fail-open `lines` has always had.
+pub(super) fn records(store: &ChatStore) -> Vec<Map<String, Value>> {
+    let path = records_path(store);
+    match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            text.lines()
+                .filter(|l| l.trim_start().starts_with('{'))
+                .map(|l| {
+                    serde_json::from_str::<Value>(l)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .ok_or(())
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_default()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 /// `record_of`: the one end record of an ended rapid meld.
 pub fn record_of(room: &str, st: &Rapid) -> Value {
     let mut sorted: Vec<&(String, Party)> = st.parties.iter().collect();
@@ -712,18 +734,23 @@ pub fn close(store: &ChatStore, room: &str, st: &Rapid, plane: &WakePlane) -> Re
     Ok(rec)
 }
 
-/// `look`: the meeting timer's call for a room written or due (stallwake.Watch): close a rapid meld past its end that nobody closed.
-pub fn look(store: &ChatStore, room: &str, now: f64, plane: &WakePlane) -> Result<Option<f64>, String> {
-    let Ok(rows) = rows_or_refuse(store, room) else { return Ok(None) };
-    let Ok(member) = members(store, room, &rows) else { return Ok(None) };
-    let Some(st) = fold(&rows, now, &*member) else { return Ok(None) };
+/// Shared room-rows entry point for `stallwake::Watch::pass_once`: borrows already-read rows with zero clone,
+/// short-circuiting immediately when the room contains no `rapid`-tagged rows (skipping `members()` and full
+/// standing/meeting folds). -> `(when to look again, whether an end row was posted)`.
+pub(super) fn look_rows(store: &ChatStore, room: &str, rows: &[Row], now: f64, plane: &WakePlane) -> Result<(Option<f64>, bool), String> {
+    if !rows.iter().any(|r| r.contains_key(FIELD)) {
+        return Ok((None, false));
+    }
+    let Ok(member) = members(store, room, rows) else { return Ok((None, false)) };
+    let Some(st) = fold(rows, now, &*member) else { return Ok((None, false)) };
     if st.outcome.is_some() {
         if st.recorded.is_none() {
             close(store, room, &st, plane)?;
+            return Ok((None, true));
         }
-        return Ok(None);
+        return Ok((None, false));
     }
-    Ok(Some(st.until as f64))
+    Ok((Some(st.until as f64), false))
 }
 
 /// `is_room`: a room a rapid meld can run in, by its name alone.
@@ -781,23 +808,7 @@ pub fn lines(store: &ChatStore, args: &[String]) -> Vec<String> {
         };
         last = n.max(1) as usize;
     }
-    let path = records_path(store);
-    let mut recs: Vec<Map<String, Value>> = match fleetd_infra::fs::read_regular(&path) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            text.lines()
-                .filter(|l| l.trim_start().starts_with('{'))
-                .map(|l| {
-                    serde_json::from_str::<Value>(l)
-                        .ok()
-                        .and_then(|v| v.as_object().cloned())
-                        .ok_or(())
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap_or_default()
-        }
-        Err(_) => Vec::new(),
-    };
+    let mut recs = records(store);
     let start = recs.len().saturating_sub(last);
     recs.drain(..start);
     recs.reverse();

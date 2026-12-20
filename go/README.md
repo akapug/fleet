@@ -10,7 +10,7 @@ This folder holds the Go code behind `fleet` and `fab`.
 Build it from the root of the repository. It needs Go 1.23 or later and no downloads:
 
 ```sh
-sh scripts/build-kept-fleet go/client "$PWD/out/fleetc"
+( out="$PWD/out" && cd go/client && go build -o "$out/fleetc" ./cmd/fleet )
 ```
 
 `scripts/stage-fleetd --client` does this for you during an install.

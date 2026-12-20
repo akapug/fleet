@@ -14,7 +14,7 @@ use super::val::{self, Value};
 use super::wordgrammar;
 
 mod rename;
-pub use rename::SeatSetting;
+pub use rename::{Grant, GrantAnswer, SeatSetting};
 
 enum Expected<'a> {
     ScopedWords(&'a Value),
@@ -65,8 +65,28 @@ fn edit_words(canon: &str, standing: &Value, keyed: Option<(&Value, &Value)>, ed
         return Err(format!("{canon} reads {}, not a list of words: write it whole", val::repr_py(standing)));
     };
     let mut words = had.to_vec();
-    let mut idle = Vec::new();
+    // On subagent_cap.by_family a bare (no '=') --drop NAME takes out NAME's word(s) whatever their count, beside
+    // --add or other drops too. Same name matcher as scoped::drop_word (word_name, casefolded); a name matching no
+    // word keeps itself, so it refuses.
+    let mut expanded: Vec<String> = Vec::new();
     for w in edit.drop {
+        let mut hit = false;
+        if canon == scoped::BY_FAMILY && !w.contains('=') {
+            let want = fleetd_infra::attribution::py_casefold(w);
+            for v in &words {
+                let text = val::str_py(v);
+                if scoped::word_name(&text).is_some_and(|h| fleetd_infra::attribution::py_casefold(h) == want) {
+                    expanded.push(text);
+                    hit = true;
+                }
+            }
+        }
+        if !hit {
+            expanded.push(w.clone());
+        }
+    }
+    let mut idle = Vec::new();
+    for w in &expanded {
         let before = words.len();
         words.retain(|v| v.as_str() != Some(w.as_str()));
         if words.len() == before {
@@ -92,7 +112,7 @@ fn edit_words(canon: &str, standing: &Value, keyed: Option<(&Value, &Value)>, ed
     let name = |w: &str| w.split_once('=').map(|(n, _)| n.trim().to_owned());
     let base = strs(beneath);
     let mut rows = strs(raw);
-    for (w, add) in edit.drop.iter().map(|w| (w, false)).chain(edit.add.iter().map(|w| (w, true))) {
+    for (w, add) in expanded.iter().map(|w| (w, false)).chain(edit.add.iter().map(|w| (w, true))) {
         let n = name(w);
         rows.retain(|r| match &n {
             Some(n) => name(r).as_ref() != Some(n),
@@ -184,6 +204,21 @@ pub enum WriteResult {
     VersionConflict,
     AdmitDenied(String),
     UnknownKey(String),
+}
+
+/// Single-word mutation on a `words`-typed setting, executed atomically under `<override>.lock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordOp {
+    Add,
+    Remove,
+}
+
+/// Resulting list from [`Product::apply_word_op`], whether the override changed or was already idempotent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordApply {
+    pub changed: bool,
+    pub old_words: Vec<String>,
+    pub new_words: Vec<String>,
 }
 
 enum WriteErr {
@@ -333,6 +368,155 @@ impl Product {
     ) -> WriteResult {
         self.set_key_inner(key, value, who, opts, admit, None)
             .unwrap_or_else(WriteErr::into_result)
+    }
+
+    /// Atomically add or remove a single word on a `words`-typed setting under `<override>.lock`.
+    /// Preserves all concurrent words already present, validates `word_grammar` and catalog laws fail-closed,
+    /// and is idempotent when the word is already present (`Add`) or absent (`Remove`).
+    pub fn apply_word_op(
+        &self,
+        key: &str,
+        op: WordOp,
+        word: &str,
+        who: &str,
+        opts: &SetOpts<'_>,
+        admit: &dyn Fn(&str) -> Result<(), String>,
+    ) -> Result<WordApply, String> {
+        self.apply_word_op_inner(key, op, word, who, opts, admit).map_err(|e| match e {
+            WriteErr::Refused(why) | WriteErr::AdmitDenied(why) => why,
+            WriteErr::UnknownKey(k) => format!("{k} is not a settings key"),
+            WriteErr::VersionConflict => "version conflict".to_string(),
+        })
+    }
+
+    fn apply_word_op_inner(
+        &self,
+        key: &str,
+        op: WordOp,
+        word: &str,
+        who: &str,
+        opts: &SetOpts<'_>,
+        admit: &dyn Fn(&str) -> Result<(), String>,
+    ) -> Result<WordApply, WriteErr> {
+        let canon = self.cat.resolve_key(key).ok_or_else(|| WriteErr::UnknownKey(key.to_string()))?;
+        let entry = self.cat.entry(canon).ok_or_else(|| WriteErr::UnknownKey(key.to_string()))?;
+        if opts.because.trim().is_empty() {
+            return Err(WriteErr::Refused("settings writes need --because".to_string()));
+        }
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "words" {
+            return Err(WriteErr::Refused(format!(
+                "{canon} is type {}, not a words list — add/remove only applies to words settings",
+                val::repr_py(&Value::Str(kind.to_string()))
+            )));
+        }
+        if word.trim().is_empty() {
+            return Err(WriteErr::Refused(format!("{canon} word must be non-empty")));
+        }
+        if op == WordOp::Add {
+            if let Some(grammar) = entry.get("word_grammar").and_then(Value::as_str) {
+                let is_sentinel = entry
+                    .get("default")
+                    .and_then(val::as_list)
+                    .is_some_and(|xs| xs.iter().any(|w| w.as_str() == Some(word)));
+                if !is_sentinel {
+                    if let Some(why) = wordgrammar::refused_word(grammar, word) {
+                        return Err(WriteErr::Refused(format!(
+                            "{canon}'s reader would read this word malformed: {why}"
+                        )));
+                    }
+                }
+            }
+        }
+        if !opts.ends_elsewhere && opts.until.is_none_or(|u| u.trim().is_empty()) {
+            let words = self.lookup(TEMPORARY_WORDS, None).map(|(v, _)| v);
+            if let Some(phrase) = words.as_ref().and_then(val::as_list).and_then(|w| temporary_phrase(opts.because, w)) {
+                return Err(WriteErr::Refused(format!(
+                    "the reason reads as temporary ({phrase:?}, one of {TEMPORARY_WORDS}), so the write names its end: \
+                     add --until TIME (30m, 2h, 1d or an ISO UTC instant) and the clock reverts it then; if the change is \
+                     meant to stand, say so in --because without those words"
+                )));
+            }
+        }
+        if let Some(proj) = opts.project {
+            if let Some(why) = products::check_project_name(proj) {
+                return Err(WriteErr::Refused(why));
+            }
+            if !self.cat.is_project_scoped(canon) {
+                return Err(WriteErr::Refused(format!("{canon} is host-scoped, not a project setting")));
+            }
+        }
+        admit(canon).map_err(WriteErr::AdmitDenied)?;
+
+        let (target, _guard) = self.lock_override(opts.project, opts.expected_version)?;
+        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file()) {
+            return Err(WriteErr::Refused(format!(
+                "override file {} is a symlink or not a regular file",
+                target.display()
+            )));
+        }
+        let mut pairs = read_override_pairs(&target)?;
+        // A list written with --until ends by its record; rewriting it with no record would keep it for good.
+        if pairs.iter().any(|(k, v)| k == timed::RECORDS && v.get(canon).is_some()) {
+            return Err(WriteErr::Refused(format!(
+                "{canon} holds a timed write (--until): a one-word edit would end its timer and keep the list for good; \
+                 nothing written: let it end or revert it, then press again"
+            )));
+        }
+        let now = Self::now_secs();
+        let (old_val, _) = self
+            .lookup_at(canon, opts.project, now)
+            .unwrap_or_else(|| (Value::Null, "default".to_string()));
+        let Value::Array(ref old_items) = old_val else {
+            return Err(WriteErr::Refused(format!(
+                "{canon} live value is not a words list ({}); refusing to mutate",
+                val::repr_py(&old_val)
+            )));
+        };
+        let mut old_words = Vec::with_capacity(old_items.len());
+        for item in old_items {
+            let Some(s) = item.as_str() else {
+                return Err(WriteErr::Refused(format!(
+                    "{canon} live value contains a non-string entry ({}); refusing to mutate",
+                    val::repr_py(item)
+                )));
+            };
+            old_words.push(s.to_string());
+        }
+
+        let mut new_words = old_words.clone();
+        match op {
+            WordOp::Add => {
+                if !new_words.iter().any(|w| w == word) {
+                    new_words.push(word.to_string());
+                }
+            }
+            WordOp::Remove => {
+                new_words.retain(|w| w != word);
+            }
+        }
+        let new_val = Value::Array(new_words.iter().cloned().map(Value::Str).collect());
+
+        if let Some(why) = catalog::value_error(canon, &new_val, entry, Some(&self.state_root))
+            .or_else(|| catalog::write_error(canon, &new_val, entry))
+            .or_else(|| wordgrammar::refusal(canon, Some(entry), &old_val, &new_val))
+        {
+            return Err(WriteErr::Refused(why));
+        }
+
+        if old_words == new_words {
+            return Ok(WordApply { changed: false, old_words, new_words });
+        }
+
+        strip_legacy_aliases(&mut pairs, entry);
+        let previous_raw = val::map_remove(&mut pairs, canon);
+        pairs.push((canon.to_string(), new_val.clone()));
+        timed::record(&mut pairs, canon, &new_val, previous_raw.as_ref(), None);
+
+        self.record_ledger_row("set", canon, [old_val, new_val], (who, opts.because, opts.project), Some(None))?;
+        write_override_pairs(&target, pairs)?;
+        let _ = self.bump_version().map_err(WriteErr::Refused)?;
+        Ok(WordApply { changed: true, old_words, new_words })
     }
 
     fn set_key_inner(
@@ -1003,5 +1187,52 @@ mod lapse_tests {
         );
         let _ = fs::remove_dir_all(&d);
         assert!(matches!(res, WriteResult::Wrote { .. }), "hub.dead_trigger_ignore must be settable via fleet settings set, got: {res:?}");
+    }
+
+    #[test]
+    fn apply_word_op_appends_removes_dedups_and_enforces_word_grammar_fail_closed() {
+        let d = std::env::temp_dir().join(format!("g5prodwrite-wordop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let global = d.join("_global");
+        fs::create_dir_all(&global).unwrap();
+        let product = Product::fleet(&global, None, catalog::Catalog::shipped_fleet());
+        let opts = SetOpts { because: "owner decision card decide:deadbeef", ends_elsewhere: true, ..Default::default() };
+
+        let word_b = "push:akapug/repo-b@2026-12-30T13:00:00Z";
+        let word_a = "push:akapug/repo-a@2026-12-30T13:00:00Z";
+
+        // Malformed outward word -> refused fail-closed before any write.
+        let err_outward = product.apply_word_op("judge.outward_allowed", WordOp::Add, "wordB", "owner", &opts, &|_| Ok(())).unwrap_err();
+        assert!(err_outward.contains("malformed"), "{err_outward}");
+
+        // Seed wordB first, then add wordA -> both preserved in order.
+        let r1 = product.apply_word_op("judge.outward_allowed", WordOp::Add, word_b, "owner", &opts, &|_| Ok(())).unwrap();
+        assert_eq!(r1, WordApply { changed: true, old_words: vec![], new_words: vec![word_b.into()] });
+        let r2 = product.apply_word_op("judge.outward_allowed", WordOp::Add, word_a, "owner", &opts, &|_| Ok(())).unwrap();
+        assert_eq!(r2, WordApply { changed: true, old_words: vec![word_b.into()], new_words: vec![word_b.into(), word_a.into()] });
+
+        // Duplicate word -> idempotent and writes no extra ledger row.
+        let ledger_before = fs::read_to_string(product.changes_path()).unwrap().lines().count();
+        let r3 = product.apply_word_op("judge.outward_allowed", WordOp::Add, word_a, "owner", &opts, &|_| Ok(())).unwrap();
+        assert_eq!(r3, WordApply { changed: false, old_words: vec![word_b.into(), word_a.into()], new_words: vec![word_b.into(), word_a.into()] });
+        assert_eq!(fs::read_to_string(product.changes_path()).unwrap().lines().count(), ledger_before);
+
+        // Remove wordB -> preserves wordA; removing absent word -> idempotent.
+        let r4 = product.apply_word_op("judge.outward_allowed", WordOp::Remove, word_b, "owner", &opts, &|_| Ok(())).unwrap();
+        assert_eq!(r4, WordApply { changed: true, old_words: vec![word_b.into(), word_a.into()], new_words: vec![word_a.into()] });
+        let r5 = product.apply_word_op("judge.outward_allowed", WordOp::Remove, word_b, "owner", &opts, &|_| Ok(())).unwrap();
+        assert_eq!(r5, WordApply { changed: false, old_words: vec![word_a.into()], new_words: vec![word_a.into()] });
+
+        // Non-list setting -> refused fail-closed.
+        let err_non_list = product.apply_word_op("console.host_name", WordOp::Add, "alpha", "owner", &opts, &|_| Ok(())).unwrap_err();
+        assert!(err_non_list.contains("not a words list"), "{err_non_list}");
+
+        // word_grammar enforcement -> invalid capword refused fail-closed, valid capword accepted.
+        let err_wg = product.apply_word_op("subagent_cap.by_family", WordOp::Add, "not-a-capword", "owner", &opts, &|_| Ok(())).unwrap_err();
+        assert!(err_wg.contains("malformed"), "{err_wg}");
+        let ok_wg = product.apply_word_op("subagent_cap.by_family", WordOp::Add, "seat-a=2", "owner", &opts, &|_| Ok(())).unwrap();
+        assert!(ok_wg.new_words.contains(&"seat-a=2".to_string()));
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

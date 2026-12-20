@@ -469,7 +469,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn torn_and_undecodable_are_named_as_prior_names_them() {
+    fn torn_and_undecodable_faults_are_classified() {
         let got = parse(b"{\"id\":\"a\"}\nnot json\n");
         assert_eq!((got.rows.len(), got.fault.as_deref()), (1, Some("torn-rows")));
         assert_eq!(got.ends, vec![11]);

@@ -54,7 +54,7 @@ func TestRealFabdSlowLinkDataHostTimeoutResume(t *testing.T) {
 		t.Skip("FABD_REAL_TREE not set (pass --input carrying fabd/ to qualify against real isolated fabd)")
 	}
 
-	base, err := os.MkdirTemp("/tmp", "current-slowlink-")
+	base, err := os.MkdirTemp("/tmp", "fab-slowlink-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "slowlink",
                check=True, stdin=subprocess.DEVNULL, capture_output=True)
 with open(ident + ".pub") as f:
     pub = f.read()
-pr = client.call(admin, {"op": "admin.principal.add", "name": "slowlink", "public_key": pub, "fleet": "current"})
+pr = client.call(admin, {"op": "admin.principal.add", "name": "slowlink", "public_key": pub, "fleet": "test-fleet"})
 client.call(admin, {"op": "admin.grant.add", "principal": pr["principal"], "project": "p",
                     "capabilities": ["*"], "repos": ["r"]})
 with open(os.path.join(client_dir, "fabd-client.json"), "w") as f:

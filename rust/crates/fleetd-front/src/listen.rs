@@ -123,6 +123,48 @@ pub fn lay_shared_state(global: &Path, state_root: &Path) -> Vec<String> {
     split
 }
 
+pub fn lay_private_chat(global: &Path, state_root: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut targets = vec![global.join("chat")];
+    let link = state_root.join("chat");
+    if fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(to) = fs::read_link(&link) {
+            targets.push(if to.is_absolute() { to } else { state_root.join(to) });
+        }
+    } else if state_root != global {
+        targets.push(link);
+    }
+    let me = fleetd_infra::peer::effective_uid();
+    for dir in targets {
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(e) = DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+                    notes.push(format!("{}: {e}", dir.display()));
+                }
+            }
+            Err(e) => notes.push(format!("{}: {e}", dir.display())),
+            Ok(m) if !m.is_dir() => notes.push(format!("{} is not a directory: left as it is", dir.display())),
+            Ok(m) if m.uid() != me => notes.push(format!("{} belongs to uid {}: left as it is", dir.display(), m.uid())),
+            Ok(m) if m.mode() & 0o077 != 0 => {
+                use std::os::unix::fs::PermissionsExt;
+                let was = m.mode() & 0o777;
+                match fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
+                    Ok(()) => notes.push(format!("{} was {was:04o}: made private (0700)", dir.display())),
+                    Err(e) => notes.push(format!("{} is {was:04o} and would not be made private: {e}", dir.display())),
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    notes
+}
+
 pub const ALIAS_LINKS: [&str; 2] = ["fleetd-seat.sock", "fleetd-seat-pilot.sock"];
 
 /// The socket path beneath a checked state root, its `run/` made private if absent and the seat socket aliases laid
@@ -257,6 +299,28 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     #[test]
+    fn the_chat_store_is_laid_private_and_a_looser_own_dir_is_tightened() {
+        let base = std::env::temp_dir().join(format!("lay-chat-private-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
+        let global = base.join("_global");
+        let root = global.join("fleetd-front");
+        let rooms = base.join("rooms");
+        fs::create_dir_all(global.join("chat")).unwrap();
+        fs::set_permissions(global.join("chat"), fs::Permissions::from_mode(0o775)).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&rooms, root.join("chat")).unwrap();
+        let notes = lay_private_chat(&global, &root);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&global.join("chat")), 0o700, "{notes:?}");
+        assert_eq!(mode(&rooms), 0o700, "the rooms a dangling chat link names are made private: {notes:?}");
+        assert!(notes.iter().any(|n| n.contains("0775") && n.contains("0700")), "a tightened dir is named: {notes:?}");
+        fs::set_permissions(&rooms, fs::Permissions::from_mode(0o755)).unwrap();
+        lay_private_chat(&global, &root);
+        assert_eq!(mode(&rooms), 0o700, "rooms remade 0755 are tightened");
+        assert!(lay_private_chat(&global, &root).is_empty(), "a private store is left alone and says nothing");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_fresh_state_root_links_the_shared_state_and_a_real_dir_is_named_never_moved() {
         let base = std::env::temp_dir().join(format!("g5-lay-shared-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
         let global = base.join("_global");
@@ -307,7 +371,7 @@ mod tests {
         assert_eq!(
             global,
             Path::new("/h/_global"),
-            "prior's registry.json and premises/ live here"
+            "registry.json and premises/ live here"
         );
         let (state, global) = roots(env(&[("HOME", "/u"), ("FLEETD_STATE_ROOT", "/s")])).unwrap();
         assert_eq!(

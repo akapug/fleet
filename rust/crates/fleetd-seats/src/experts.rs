@@ -3,6 +3,11 @@
 //! Every read-modify-write holds the sibling `session-experts.json.lock` for `handoff.experts_lock_wait_s`, reads the file
 //! strictly ([`read_strict`]: a registry that will not parse is refused, never rewritten as `{}`, which would erase every
 //! other expert) and replaces it whole (fleetd_infra::fs::replace_atomic). A busy registry writes nothing.
+//!
+//! Served: `expert list | for-files | expire | build | rebuild | open | ask | ask --status | ask --dry-run`, and `session
+//! experts` bare, `--register`, `--refresh`, `--retire`, `--drift-apply`. A live `ask` runs on a fork of the session
+//! ([`crate::expert_fork`]), never on the session itself. Refused by name with nothing written (rc 2): `open --at` (the
+//! elder door), `open --apply` on the Claude --bg host, a cross-family `ask`, and `build --session`.
 
 use crate::pytext::{clip, epoch_ts, py_repr, truthy};
 use fleetd_infra::duty::CliAnswer;
@@ -18,7 +23,7 @@ use std::time::{Duration, Instant};
 pub const FILE: &str = "session-experts.json";
 pub const BUSY_RC: i32 = 75;
 
-pub const USAGE: &str = "usage: fleet expert list [--json]\n       fleet expert ask <topic> <question...> [--repo PATH] [--family FAMILY] [--reply-to SEAT] [--sync] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--json]\n       fleet expert open <topic> [--repo PATH] [--family FAMILY] [--at SHA] [--apply] [--json]\n       fleet expert build <topic> [--session SID] [--repo PATH] [--files F1,F2] [--rows R1,R2] [--tasks T1,T2] [--seat NAME] [--limit N] [--dry-run] [--json]\n       fleet expert for-files <path...> [--json]\n       fleet expert expire [--topic TOPIC] [--apply] [--json]\n       fleet expert rebuild <topic> [--repo PATH] [--dry-run] [--json]";
+pub const USAGE: &str = "usage: fleet expert list [--json]\n       fleet expert ask <topic|session> <question...> [--repo PATH] [--family FAMILY] [--cold] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--json]\n       fleet expert open <topic> [--repo PATH] [--family FAMILY] [--at SHA] [--apply] [--json]\n       fleet expert build <topic> [--session SID] [--repo PATH] [--files F1,F2] [--rows R1,R2] [--tasks T1,T2] [--seat NAME] [--limit N] [--dry-run] [--json]\n       fleet expert for-files <path...> [--json]\n       fleet expert expire [--topic TOPIC] [--apply] [--json]\n       fleet expert rebuild <topic> [--repo PATH] [--dry-run] [--json]";
 pub const SESSION_USAGE: &str = "usage: fleet session experts [--register <sid> --domain D [--note N] [--face G]] [--refresh <sid>] [--retire <sid> [--to <sid2>]] [--drift-apply '<row json>']";
 pub const SESSION_WRITES: [&str; 4] = ["--register", "--refresh", "--retire", "--drift-apply"];
 
@@ -71,6 +76,16 @@ pub struct Knobs {
     pub cv_tmpdir: Option<String>,
     pub(crate) ask_model: String,
     pub(crate) ask_timeout_s: f64,
+    /// `experts.ask_warm_ttl_s`: the ceiling on the prompt-cache TTL a session is judged warm against.
+    pub(crate) ask_warm_ttl_s: f64,
+    /// `seats.claude_exe`: the Claude Code program a fork runs.
+    pub(crate) claude_exe: String,
+    /// `experts.ask_allowed_tools`: the tools an ask's fork may run; it is refused every other call.
+    pub(crate) ask_allowed_tools: Vec<String>,
+    /// `experts.ask_stream_keep_kib`: how much of a fork's stream-json tail is kept beside its ask record, in KiB.
+    pub(crate) ask_stream_keep_kib: usize,
+    /// `door.hook_homes`: the Claude config homes a session id's transcript is looked up under.
+    pub(crate) hook_homes: Vec<String>,
 }
 
 impl Knobs {
@@ -108,6 +123,43 @@ impl Knobs {
                 t
             }
         };
+        let ask_warm_ttl_s = match get("experts.ask_warm_ttl_s") {
+            Ok(Value::Null) | Err(_) => 3600.0,
+            Ok(_) => {
+                let t = num("experts.ask_warm_ttl_s")?;
+                if t <= 0.0 {
+                    return Err(format!("experts.ask_warm_ttl_s must be positive ({t})"));
+                }
+                t
+            }
+        };
+        let claude_exe = match get("seats.claude_exe") {
+            Ok(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+            Ok(Value::String(_)) | Ok(Value::Null) | Err(_) => "claude".to_owned(),
+            Ok(other) => return Err(format!("seats.claude_exe is not text ({other})")),
+        };
+        let ask_allowed_tools = match get("experts.ask_allowed_tools")? {
+            Value::Array(words) => words.iter()
+                .map(|w| w.as_str().filter(|t| allowed_tool_word(t)).map(str::to_owned)
+                    .ok_or_else(|| format!("experts.ask_allowed_tools holds {w}, no tool name (a name, or a name and its rule in parentheses)")))
+                .collect::<Result<Vec<String>, String>>()?,
+            other => return Err(format!("experts.ask_allowed_tools is not a list of tool names ({other})")),
+        };
+        let ask_stream_keep_kib = match get("experts.ask_stream_keep_kib") {
+            Ok(Value::Null) | Err(_) => 256,
+            Ok(_) => {
+                let k = num("experts.ask_stream_keep_kib")?;
+                if k < 0.0 || k.fract() != 0.0 {
+                    return Err(format!("experts.ask_stream_keep_kib must be a whole number of KiB, 0 or more ({k})"));
+                }
+                k as usize
+            }
+        };
+        let hook_homes = match get("door.hook_homes") {
+            Ok(Value::Array(words)) => words.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            Ok(Value::String(s)) => s.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).map(str::to_owned).collect(),
+            _ => Vec::new(),
+        };
         Ok(Knobs {
             expiry: Expiry {
                 idle_s: num("experts.idle_expire_s")?.trunc(),
@@ -124,8 +176,19 @@ impl Knobs {
             cv_tmpdir: tmpdir,
             ask_model,
             ask_timeout_s,
+            ask_warm_ttl_s,
+            claude_exe,
+            ask_allowed_tools,
+            ask_stream_keep_kib,
+            hook_homes,
         })
     }
+}
+
+/// A word `experts.ask_allowed_tools` may hold: a tool name (letters, digits, `_`), alone or with a rule in parentheses.
+fn allowed_tool_word(word: &str) -> bool {
+    let (name, rule) = word.split_once('(').map_or((word, None), |(n, r)| (n, Some(r)));
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && rule.is_none_or(|r| r.ends_with(')'))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -518,7 +581,7 @@ fn claude(config_home: Option<&str>, args: &[&str], what: &str) -> Result<fleetd
     let mut cmd = Command::new("claude");
     cmd.args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("FLEET_CHAT_NAME").env_remove("FLEETD_KEY_FILE");
     if let Some(dir) = config_home {
-        cmd.env("CLAUDE_CONFIG_DIR", dir);
+        crate::sessions_catalog::pin_claude_home(&mut cmd, dir);
     }
     let done = fleetd_infra::child::bounded(&mut cmd, Some(b""), CLAUDE_TIMEOUT).map_err(|e| format!("{what} failed ({e})"))?;
     if !done.finished() {
@@ -864,6 +927,53 @@ pub struct Ctx<'a> {
     pub seed_rows: Option<&'a SeedRowReader>,
     /// `expert build --tasks`: the task reader, bound by the front, same rule.
     pub seed_tasks: Option<&'a SeedTaskReader>,
+    /// The live Claude processes holding a session and the config home each runs in, read from the process census (each
+    /// one's own `CLAUDE_CONFIG_DIR`, else its HOME's `.claude`). Every config home may share one `projects/` folder, so
+    /// where a transcript lies does not by itself say whose login the session uses. Unbound, no census was read.
+    pub session_home: Option<Box<SessionHomeReader<'a>>>,
+}
+
+/// [`Ctx::session_home`]: a session id to every live process holding it, in census order (empty when none does), or why
+/// the census did not read whole.
+pub type SessionHomeReader<'a> = dyn Fn(&str) -> Result<Vec<Holder>, String> + 'a;
+
+/// One live process holding a session: its pid, the config home it runs in or why that home is unproven, and its argv
+/// (`/proc/<pid>/cmdline`) or why that did not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: i32,
+    pub home: Result<String, String>,
+    pub argv: Result<Vec<String>, String>,
+}
+
+/// Every live Claude process whose own hook filed session `sid`, in census order, each with its config home (its
+/// `CLAUDE_CONFIG_DIR`, else its HOME's `.claude`) or why that home is unproven, and its argv as `argv` reads it; Err when
+/// the census did not read whole, since a process it missed may hold the session.
+pub fn live_holders(census: &crate::census::Census, sid: &str, argv: &dyn Fn(i32) -> Result<Vec<String>, String>) -> Result<Vec<Holder>, String> {
+    if !census.complete() {
+        let unread: Vec<String> = census.unreadable().iter().map(|(source, why)| format!("{source:?}: {why}")).collect();
+        return Err(format!("{} source(s) unread [{}], {} skip(s), {} pid(s) unclassified", unread.len(), unread.join("; "), census.skipped.len(), census.unclassified.len()));
+    }
+    Ok(census.rows.iter()
+        .filter(|r| r.cli == "claude" && r.session.as_deref() == Some(sid))
+        .map(|r| Holder {
+            pid: r.pid,
+            argv: argv(r.pid),
+            home: match (r.attribution, r.home.as_deref().filter(|h| !h.is_empty())) {
+                // The census files a session two processes hold under the oldest alone; the others' homes are unseen.
+                (_, Some(_)) if r.session_shared => Err("another live process holds this session too, and the census names only the oldest".to_owned()),
+                ("env" | "default", Some(home)) => Ok(home.to_owned()),
+                (how, _) => Err(format!("its config home is unattributed ({how})")),
+            },
+        })
+        .collect())
+}
+
+/// A process's argv from `<proc_root>/<pid>/cmdline` (the census's own reader), or why it did not read.
+pub fn proc_argv(proc_root: &Path, pid: i32) -> Result<Vec<String>, String> {
+    use crate::census::ProcFs;
+    let raw = crate::census::RealProc { root: proc_root.to_path_buf() }.file(pid, "cmdline").map_err(|e| format!("its cmdline did not read ({e})"))?;
+    Ok(raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect())
 }
 
 struct Args {
@@ -1265,14 +1375,38 @@ fn ask_status(ctx: &Ctx<'_>, a: &Args, ask_id: &str) -> CliAnswer {
     let Some(path) = ask_record_path(ctx.global, ask_id) else {
         return refused(2, format!("fleet expert ask --status: invalid ask_id {}", py_repr(ask_id)));
     };
-    let rec: Value = match fleetd_infra::fs::read_regular(&path) {
+    let read_ask_record = |path: &Path| -> std::io::Result<Value> {
+        let bytes = fleetd_infra::fs::read_regular(path)?;
+        fleetd_infra::json::decode(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+    };
+    let rec = match read_ask_record(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return refused(1, format!("fleet expert ask --status: unknown ask_id {}", py_repr(ask_id))),
         Err(e) => return refused(1, format!("fleet expert ask --status: unreadable record {ask_id}: {e}")),
-        Ok(bytes) => match fleetd_infra::json::decode(&bytes) {
-            Ok(v) => v,
-            Err(e) => return refused(1, format!("fleet expert ask --status: unreadable record {ask_id}: {e}")),
-        },
+        Ok(rec) => rec,
     };
+    // The worker holds the running inode through terminal replacement. If it released that inode, re-read
+    // the path: the answer may have replaced our first read while we were checking the lock. Older records
+    // have only the resident identity, as in crate::foldjob.
+    let mut rec = rec;
+    if rec["status"] == "running" {
+        if rec["worker_lock"] == true {
+            match LockGuard::try_existing(&path) {
+                Ok(_guard) => {
+                    rec = match read_ask_record(&path) {
+                        Ok(value) => value,
+                        Err(e) => return refused(1, format!("fleet expert ask --status: unreadable record {ask_id}: {e}")),
+                    };
+                    if rec["status"] == "running" {
+                        rec["status"] = json!("lost");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return refused(1, format!("fleet expert ask --status: cannot check worker for {ask_id}: {e}")),
+            }
+        } else if !owner_alive(&rec) {
+            rec["status"] = json!("lost");
+        }
+    }
     if a.flag("--json") {
         return json_answer(&rec);
     }
@@ -1281,35 +1415,65 @@ fn ask_status(ctx: &Ctx<'_>, a: &Args, ask_id: &str) -> CliAnswer {
     let field = |k: &str| crate::pytext::py_str(rec.get(k));
     let mut lines = vec![format!("fleet expert ask {}: {} (topic={topic}, sid={}, elapsed={elapsed})", field("ask_id"), field("status"), sid12(&s_of(&rec, "sid")))];
     match s_of(&rec, "status").as_str() {
-        "done" if !s_of(&rec, "answer").is_empty() => lines.extend(s_of(&rec, "answer").lines().map(str::to_owned)),
-        "error" if !s_of(&rec, "error").is_empty() => lines.push(format!("  error: {}", s_of(&rec, "error"))),
+        "done" if !s_of(&rec, "answer").is_empty() => {
+            lines.extend(s_of(&rec, "answer").lines().map(str::to_owned));
+            let usage = |key: &str| rec["first_usage"].get(key).and_then(Value::as_i64).unwrap_or(0);
+            lines.push(format!("  first request: cache read {}, cache write {}, input {}; the author's transcript {}",
+                usage("cache_read_input_tokens"), usage("cache_creation_input_tokens"), usage("input_tokens"),
+                if rec["author_untouched"].as_bool() == Some(true) { "is untouched" } else { "CHANGED under the ask" }));
+        }
+        "error" if !s_of(&rec, "error").is_empty() => {
+            lines.push(format!("  error: {}", s_of(&rec, "error")));
+            if rec["author_untouched"].as_bool() == Some(false) {
+                lines.push("  the author's transcript CHANGED under the ask".to_owned());
+            }
+        }
+        "running" => lines.push(format!("  the fork is running, up to {}s (experts.ask_timeout_s)", field("timeout_s"))),
+        "lost" => lines.push("  lost: the fork ended without a terminal record".to_owned()),
         _ => lines.push(format!("  out_file: {}", field("out_file"))),
+    }
+    if let Some(stream) = rec.get("stream").and_then(Value::as_str) {
+        lines.push(format!("  stream: {stream}"));
     }
     CliAnswer::out(0, lines)
 }
 
+/// Whether the resident that started a running ask (its pid and start time) is still alive.
+fn owner_alive(rec: &Value) -> bool {
+    let pid = rec.get("owner_pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok());
+    let start = rec.get("owner_start").and_then(Value::as_i64);
+    matches!((pid, start), (Some(pid), Some(start)) if fleetd_infra::proc::process_starttime(pid) == Some(start))
+}
+
+const ASK_USAGE: &str = "usage: fleet expert ask <topic|session> <question...> [--repo PATH] [--family FAMILY] [--cold] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--json]";
+
 fn ask_open(ctx: &Ctx<'_>, k: &Knobs, sub: &str, rest: &[String]) -> CliAnswer {
-    let usage = format!("usage: fleet expert {sub} <topic>{} [--repo PATH] [--family FAMILY] [--dry-run] [--json]", if sub == "ask" { " <question...>" } else { "" });
-    let Some(a) = parse(rest, &["--repo", "--family", "--at", "--status", "--reply-to"], &["--dry-run", "--apply", "--json", "--sync", "--async"], &[]) else {
+    if sub == "ask" {
+        let Some(a) = parse(rest, &["--repo", "--family", "--status"], &["--dry-run", "--json", "--cold"], &[]) else {
+            return refused(2, ASK_USAGE);
+        };
+        if let Some(id) = a.val("--status") {
+            return ask_status(ctx, &a, id);
+        }
+        return ask(ctx, k, &a);
+    }
+    let usage = "usage: fleet expert open <topic> [--repo PATH] [--family FAMILY] [--dry-run] [--json]";
+    let Some(a) = parse(rest, &["--repo", "--family", "--at"], &["--dry-run", "--apply", "--json"], &[]) else {
         return refused(2, usage);
     };
-    if let Some(id) = a.val("--status").filter(|_| sub == "ask") {
-        return ask_status(ctx, &a, id);
-    }
-    if sub == "open" && a.val("--at").is_some() {
+    if a.val("--at").is_some() {
         return refused(2, "fleet expert open --at: opening an expert at a historical commit is not supported in fleet 0.1 yet; use `fleet elder` to read a commit's session; nothing ran");
     }
-    if (sub == "ask" && a.words.len() < 2) || (sub == "open" && a.words.len() != 1) {
+    if a.words.len() != 1 {
         return refused(2, usage);
     }
     let topic = a.words[0].clone();
-    let question = a.words[1..].join(" ");
     let table = match read(ctx.global) {
         Ok(t) => t,
-        Err(why) => return refused(1, format!("fleet expert {sub}: {why}")),
+        Err(why) => return refused(1, format!("fleet expert open: {why}")),
     };
     let Some((sid, row)) = find_expert(&table, &topic) else {
-        return refused(1, format!("fleet expert {sub}: no expert registered for topic {} (run `fleet expert list` or `fleet expert build`)", py_repr(&topic)));
+        return refused(1, format!("fleet expert open: no expert registered for topic {} (run `fleet expert list` or `fleet expert build`)", py_repr(&topic)));
     };
     let repo = a.val("--repo").or_else(|| text(&row, "repo")).map(str::to_owned).or_else(|| ctx.cwd.clone());
     let plan = decide_strategy(k, &row, repo.as_deref(), a.val("--family"), ctx.now);
@@ -1317,68 +1481,340 @@ fn ask_open(ctx: &Ctx<'_>, k: &Knobs, sub: &str, rest: &[String]) -> CliAnswer {
     let diff_lines = plan["diff"].get("lines").and_then(Value::as_i64).unwrap_or(0);
     let bg = mode != "bounded-pack" && k.expiry.bg_host && is_claude_harness(&row);
     let dry = a.flag("--dry-run");
-    if sub == "open" {
-        if bg && a.flag("--apply") && !dry {
-            return refused(2, "fleet expert open --apply: waking the expert on the Claude --bg host (experts.claude_bg_host) is not supported in fleet 0.1 yet; resume it with the line `fleet expert open TOPIC` prints; nothing ran");
-        }
-        let cmd = if mode == "bounded-pack" {
-            format!("seed {} with bounded cv pack ({} tokens) for topic {}", a.val("--family").unwrap_or(""), k.cross_family_pack_tokens, py_repr(&topic))
-        } else if bg {
-            format!("claude --resume {sid} --bg")
-        } else {
-            format!("claude --resume {sid} --fork-session")
-        };
-        if !dry {
-            if let Err(why) = touch_used(ctx.global, k.expiry.lock_wait_s, &sid, "warm", ctx.now) {
-                return refused(1, format!("fleet expert open: {why}"));
-            }
-        }
-        let mut payload = json!({"topic": topic, "sid": sid, "mode": mode, "reason": reason, "built_at_commit": opt(row.get("built_at_commit")),
-            "head": plan["head"].clone(), "diff_lines": diff_lines, "cmd": cmd});
-        if bg {
-            payload["host"] = json!("claude-bg");
-            payload["bg_id"] = json!(clip(&sid, 8));
-            payload["attach_cmd"] = json!(format!("claude attach {}", clip(&sid, 8)));
-        }
-        if a.flag("--json") {
-            return json_answer(&payload);
-        }
-        let mut lines = vec![format!("fleet expert open {} -> {} [{mode}: {reason}]", py_repr(&topic), sid12(&sid)), format!("  {cmd}")];
-        if bg {
-            lines.push(format!("  attach: claude attach {}", clip(&sid, 8)));
-        }
-        if let Some(stat) = plan["diff"].get("stat").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            lines.push(format!("  diff since {}:", text(&row, "built_at_commit").map_or_else(|| "?".to_owned(), |s| clip(s, 12))));
-            lines.extend(stat.lines().map(str::to_owned));
-        }
-        return CliAnswer::out(0, lines);
+    if bg && a.flag("--apply") && !dry {
+        return refused(2, "fleet expert open --apply: waking the expert on the Claude --bg host (experts.claude_bg_host) is not supported in fleet 0.1 yet; resume it with the line `fleet expert open TOPIC` prints; nothing ran");
     }
-    // sub == "ask": the plan and the prompt it would send. The model turn itself is not served here yet.
+    let cmd = if mode == "bounded-pack" {
+        format!("seed {} with bounded cv pack ({} tokens) for topic {}", a.val("--family").unwrap_or(""), k.cross_family_pack_tokens, py_repr(&topic))
+    } else if bg {
+        format!("claude --resume {sid} --bg")
+    } else {
+        format!("claude --resume {sid} --fork-session")
+    };
     if !dry {
-        return refused(2, format!("fleet expert ask: running the model turn is not supported in fleet 0.1 yet; `fleet expert open {topic}` prints the resume line and --dry-run shows the plan; nothing ran"));
+        if let Err(why) = touch_used(ctx.global, k.expiry.lock_wait_s, &sid, "warm", ctx.now) {
+            return refused(1, format!("fleet expert open: {why}"));
+        }
     }
-    let mut prompt = question.clone();
-    if let Some(patch) = plan["diff"].get("patch").and_then(Value::as_str).filter(|p| mode == "resume-with-diff" && !p.is_empty()) {
-        prompt = format!("Context update — commits landed since your snapshot ({}..{}):\n{}\n\nDiff:\n{patch}\n\nQuestion:\n{question}",
-            clip(text(&row, "built_at_commit").unwrap_or(""), 12), clip(plan["head"].as_str().unwrap_or(""), 12), s_of(&plan["diff"], "stat"));
-    }
-    let chars = prompt.chars().count();
-    let mut payload = json!({
-        "topic": topic, "sid": sid, "mode": mode, "reason": reason,
-        "prompt_chars": chars, "diff_lines": diff_lines,
-        "model": k.ask_model, "timeout_s": k.ask_timeout_s,
-    });
+    let mut payload = json!({"topic": topic, "sid": sid, "mode": mode, "reason": reason, "built_at_commit": opt(row.get("built_at_commit")),
+        "head": plan["head"].clone(), "diff_lines": diff_lines, "cmd": cmd});
     if bg {
         payload["host"] = json!("claude-bg");
+        payload["bg_id"] = json!(clip(&sid, 8));
+        payload["attach_cmd"] = json!(format!("claude attach {}", clip(&sid, 8)));
     }
     if a.flag("--json") {
         return json_answer(&payload);
     }
-    CliAnswer::out(0, vec![format!("fleet expert ask (dry-run) {} -> {} [{mode}: {reason}] prompt={chars} chars", py_repr(&topic), sid12(&sid))])
+    let mut lines = vec![format!("fleet expert open {} -> {} [{mode}: {reason}]", py_repr(&topic), sid12(&sid)), format!("  {cmd}")];
+    if bg {
+        lines.push(format!("  attach: claude attach {}", clip(&sid, 8)));
+    }
+    if let Some(stat) = plan["diff"].get("stat").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        lines.push(format!("  diff since {}:", text(&row, "built_at_commit").map_or_else(|| "?".to_owned(), |s| clip(s, 12))));
+        lines.extend(stat.lines().map(str::to_owned));
+    }
+    CliAnswer::out(0, lines)
 }
 
-/// Whether `fleet expert <args>` writes the registry (the front's attempts-memo classifier): a build or rebuild, an
-/// applied expire, and an open, each unless it is a dry run or a help ask.
+/// `fleet expert ask <topic|session> <question...>`: the question asked on a fork of the session a registered topic names, or
+/// of the session id given, while that session may still be working ([`crate::expert_fork`]). A cold session is refused by
+/// name, with its age, unless --cold is given; --dry-run shows the plan and runs nothing.
+fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
+    if a.words.len() < 2 {
+        return refused(2, ASK_USAGE);
+    }
+    let target = a.words[0].clone();
+    let question = a.words[1..].join(" ");
+    let table = match read(ctx.global) {
+        Ok(t) => t,
+        Err(why) => return refused(1, format!("fleet expert ask: {why}")),
+    };
+    let homes = crate::home::config_homes(&k.hook_homes, ctx.global.parent().unwrap_or(ctx.global));
+    // A registered topic names its expert's session; any other word is read as a session id.
+    let (sid, row) = match find_expert(&table, &target) {
+        Some((sid, row)) => (sid, Some(row)),
+        None if crate::expert_fork::valid_session(&target) => (target.clone(), None),
+        None => return refused(1, format!("fleet expert ask: no expert registered for topic {} and it is no session id (run `fleet expert list`)", py_repr(&target))),
+    };
+    let transcript = crate::expert_fork::locate(&homes, &sid).or_else(|why| {
+        row.as_ref().and_then(|r| text(r, "transcript")).map(PathBuf::from).filter(|p| p.is_file()).ok_or(why)
+    });
+    if let (None, Err(why)) = (&row, &transcript) {
+        return refused(1, format!("fleet expert ask: no expert registered for topic {} and {why}", py_repr(&target)));
+    }
+    let (mode, reason, plan) = match &row {
+        Some(row) => {
+            let repo = a.val("--repo").or_else(|| text(row, "repo")).map(str::to_owned).or_else(|| ctx.cwd.clone());
+            let plan = decide_strategy(k, row, repo.as_deref(), a.val("--family"), ctx.now);
+            (s_of(&plan, "mode"), s_of(&plan, "reason"), plan)
+        }
+        None => ("fork".to_owned(), "a session id, not a registered expert".to_owned(), json!({"diff": null})),
+    };
+    let diff_lines = plan["diff"].get("lines").and_then(Value::as_i64).unwrap_or(0);
+    let mut prompt = question.clone();
+    if let (Some(row), Some(patch)) = (&row, plan["diff"].get("patch").and_then(Value::as_str).filter(|p| mode == "resume-with-diff" && !p.is_empty())) {
+        prompt = format!("Context update — commits landed since your snapshot ({}..{}):\n{}\n\nDiff:\n{patch}\n\nQuestion:\n{question}",
+            clip(text(row, "built_at_commit").unwrap_or(""), 12), clip(plan["head"].as_str().unwrap_or(""), 12), s_of(&plan["diff"], "stat"));
+    }
+    let warmth = transcript.as_ref().ok().and_then(|t| crate::expert_fork::read_warmth(t, ctx.now, k.ask_warm_ttl_s).ok());
+    let live = match ctx.session_home.as_ref() {
+        Some(read) => read(sid.as_str()),
+        None => Err("no process census is bound to this call".to_owned()),
+    };
+    let launch = live.as_ref().map_or_else(|_| Ok((Vec::new(), None)), |holders| ask_launch(holders));
+    let owner = ask_home(live, transcript.as_ref().ok().map(PathBuf::as_path), &homes);
+    let (config_home, config_home_via) = match &owner {
+        Ok((home, via)) => (Some(home.clone()), Some(*via)),
+        Err(_) => (None, None),
+    };
+    let (launch_words, launch_pid) = launch.as_ref().map_or_else(|_| (Vec::new(), None), |(words, pid)| (words.clone(), *pid));
+    let mut run = crate::expert_fork::Run {
+        claude_exe: k.claude_exe.clone(),
+        config_home,
+        cwd: warmth.as_ref().and_then(|w| w.cwd.clone()).or_else(|| ctx.cwd.clone()),
+        // The live process's own model (it names a window, such as `[1m]`, its transcript's records do not), else the
+        // transcript's, else the setting.
+        model: crate::expert_fork::launch_model(&launch_words)
+            .or_else(|| warmth.as_ref().and_then(|w| w.model.clone()))
+            .unwrap_or_else(|| k.ask_model.clone()),
+        launch: launch_words,
+        allowed_tools: k.ask_allowed_tools.clone(),
+        settings_file: PathBuf::new(),
+        stream_file: PathBuf::new(),
+        stream_keep_bytes: k.ask_stream_keep_kib.saturating_mul(1024),
+        timeout_s: k.ask_timeout_s,
+    };
+    let label = if row.is_some() { py_repr(&target) } else { sid.clone() };
+    let heat = match &warmth {
+        Some(w) => match w.age_s {
+            Some(age) => format!("{} session, last request {age:.0}s ago of a {:.0}s cache TTL", if w.warm { "warm" } else { "cold" }, w.ttl_s),
+            None => "cold session, no model request on record".to_owned(),
+        },
+        None => "no transcript".to_owned(),
+    };
+    let chars = prompt.chars().count();
+    let mut payload = json!({
+        "topic": row.as_ref().map(|_| target.clone()), "sid": sid, "mode": mode, "reason": reason,
+        "prompt_chars": chars, "diff_lines": diff_lines,
+        "model": run.model, "timeout_s": k.ask_timeout_s,
+        "transcript": transcript.as_ref().ok().map(|t| t.display().to_string()),
+        "warm": warmth.as_ref().map(|w| w.warm), "cache_age_s": warmth.as_ref().and_then(|w| w.age_s),
+        "ttl_s": warmth.as_ref().map(|w| w.ttl_s), "context_tokens": warmth.as_ref().map(|w| w.context_tokens),
+        "cmd": run.line(&sid),
+        "config_home": run.config_home, "config_home_via": config_home_via, "claude_exe": run.claude_exe,
+        "config_home_refused": owner.as_ref().err(),
+        "launch_flags": crate::expert_fork::launch_flags(&run.launch), "launch_pid": launch_pid, "launch_refused": launch.as_ref().err(),
+        "permission_mode": "default", "allowed_tools": run.allowed_tools,
+    });
+    if a.flag("--dry-run") {
+        if a.flag("--json") {
+            return json_answer(&payload);
+        }
+        return CliAnswer::out(0, vec![format!("fleet expert ask (dry-run) {label} -> {} [{mode}: {reason}] prompt={chars} chars, {heat}", sid12(&sid))]);
+    }
+    if mode == "bounded-pack" {
+        return refused(2, format!("fleet expert ask: {reason}; asking another family from a bounded pack is not supported in fleet 0.1 yet, and this verb forks Claude sessions only; nothing ran"));
+    }
+    let transcript = match transcript {
+        Ok(t) => t,
+        Err(why) => return refused(1, format!("fleet expert ask: {why}; nothing ran")),
+    };
+    let Some(warmth) = warmth else {
+        return refused(1, format!("fleet expert ask: {} did not read; nothing ran", transcript.display()));
+    };
+    if !warmth.warm && !a.flag("--cold") {
+        let age = warmth.age_s.map_or_else(|| "no model request is on record".to_owned(), |s| format!("its last request was {s:.0}s ago"));
+        return refused(1, format!("fleet expert ask: session {sid} is cold: {age}, past the {:.0}s prompt-cache TTL (experts.ask_warm_ttl_s), so a fork would pay for its whole context again ({} tokens); pass --cold to ask anyway; nothing ran", warmth.ttl_s, warmth.context_tokens));
+    }
+    if let Err(why) = &owner {
+        return refused(1, format!("fleet expert ask: {why}; nothing ran"));
+    }
+    if let Err(why) = &launch {
+        return refused(1, format!("fleet expert ask: {why}; nothing ran"));
+    }
+    // The fork runs in the background under the ask's record, and the ask answers its id at once: a fork of a large
+    // session runs for minutes, past the front's handler deadline (the fold job's shape, crate::foldjob::Jobs::start).
+    let ask_id = crate::fold::uuid4();
+    payload["ask_id"] = json!(ask_id);
+    payload["asked_at"] = json!(epoch_ts(ctx.now));
+    payload["status"] = json!("running");
+    payload["owner_pid"] = json!(std::process::id());
+    payload["owner_start"] = json!(fleetd_infra::proc::process_starttime(std::process::id()));
+    let Some(path) = ask_record_path(ctx.global, &ask_id) else {
+        return refused(1, "fleet expert ask: invalid generated ask id; nothing ran");
+    };
+    payload["worker_lock"] = json!(true);
+    if let Err(why) = write_ask_record(ctx.global, &ask_id, &payload) {
+        return refused(1, format!("fleet expert ask: its record did not write ({why}); nothing ran"));
+    }
+    let worker = match LockGuard::try_existing(&path) {
+        Ok(guard) => guard,
+        Err(e) => return refused(1, format!("fleet expert ask: cannot hold its record ({e}); nothing ran")),
+    };
+    let (global, id, mut done) = (ctx.global.to_path_buf(), ask_id.clone(), payload.clone());
+    // The fork's fenced settings live beside its record while it runs (crate::expert_fork::fork_settings), and the tail
+    // of its stream stays there after it ends.
+    run.settings_file = path.with_extension("settings.json");
+    run.stream_file = path.with_extension("stream.jsonl");
+    let fork = run.clone();
+    let fork_sid = sid.clone();
+    let started = std::thread::Builder::new().name(format!("expert-ask-{}", clip(&ask_id, 8))).spawn(move || {
+        let _worker = worker;
+        let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::expert_fork::ask(&transcript, &fork_sid, &prompt, &fork, &id)))
+            .unwrap_or_else(|_| Err("the fork's thread panicked".to_owned().into()));
+        match asked {
+            Ok(ans) => {
+                done["status"] = json!("done");
+                done["answer"] = json!(ans.text);
+                done["elapsed_s"] = json!(ans.elapsed_s);
+                done["prep_s"] = json!(ans.prep_s);
+                done["first_usage"] = ans.first_usage;
+                done["fork_session"] = json!(ans.fork_session);
+                done["author_untouched"] = json!(ans.author_untouched);
+            }
+            Err(failed) => {
+                done["status"] = json!("error");
+                done["error"] = json!(failed.why);
+                // A fork that ran and then failed still says whether the author's transcript held.
+                if let Some(held) = failed.author_untouched {
+                    done["author_untouched"] = json!(held);
+                }
+            }
+        }
+        if fork.stream_file.is_file() {
+            done["stream"] = json!(fork.stream_file.display().to_string());
+        }
+        // Even if replacement fails, dropping the worker lock tells status this fork ended.
+        if let Err(why) = write_ask_record(&global, &id, &done) {
+            eprintln!("fleet expert ask {id}: terminal record did not write: {why}");
+        }
+    });
+    match started {
+        Ok(handle) => keep_ask(&ask_id, handle),
+        Err(e) => {
+            payload["status"] = json!("error");
+            payload["error"] = json!(format!("the fork's thread did not start: {e}"));
+            let _ = write_ask_record(ctx.global, &ask_id, &payload);
+            return refused(1, format!("fleet expert ask: the fork's thread did not start ({e}); nothing ran"));
+        }
+    }
+    if a.flag("--json") {
+        return json_answer(&payload);
+    }
+    CliAnswer::out(0, vec![
+        format!("fleet expert ask {label} -> {} [fork of a {heat}] model={}: asked as {ask_id}", sid12(&sid), run.model),
+        format!("  the fork runs under the resident for up to {:.0}s (experts.ask_timeout_s); `fleet expert ask --status {ask_id}` reads its answer", k.ask_timeout_s),
+    ])
+}
+
+/// An ask's fork thread is detached; tests keep its handle so [`join_ask`] can wait for it.
+#[cfg(not(test))]
+fn keep_ask(_ask_id: &str, _handle: std::thread::JoinHandle<()>) {}
+
+#[cfg(test)]
+static ASK_THREADS: std::sync::Mutex<BTreeMap<String, std::thread::JoinHandle<()>>> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn keep_ask(ask_id: &str, handle: std::thread::JoinHandle<()>) {
+    ASK_THREADS.lock().unwrap_or_else(|p| p.into_inner()).insert(ask_id.to_owned(), handle);
+}
+
+/// Tests: wait for the fork the ask `ask_id` started to end and its record to be written.
+#[cfg(test)]
+pub(crate) fn join_ask(ask_id: &str) {
+    let handle = ASK_THREADS.lock().unwrap_or_else(|p| p.into_inner()).remove(ask_id);
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+/// The launch flags a fork of a session carries ([`crate::expert_fork::launch_words`]): those the live processes holding
+/// it were started with, with the pid read, or why they are unproven. A holder whose argv did not read, or holders started
+/// with different flags, refuse: a fork without the live session's flags may compact it instead of answering. No live
+/// holder: none, and no pid.
+fn ask_launch(holders: &[Holder]) -> Result<(Vec<String>, Option<i32>), String> {
+    let mut unread: Vec<String> = holders.iter().filter_map(|h| h.argv.as_ref().err().map(|why| format!("pid {}: {why}", h.pid))).collect();
+    if !unread.is_empty() {
+        unread.sort();
+        return Err(format!("a live process holds this session but the flags it was started with did not read ({})", unread.join("; ")));
+    }
+    let mut seen: Vec<(Vec<String>, i32)> = holders.iter()
+        .filter_map(|h| h.argv.as_ref().ok().map(|argv| (crate::expert_fork::launch_words(argv), h.pid)))
+        .collect();
+    seen.sort();
+    seen.dedup_by(|a, b| a.0 == b.0);
+    match seen.len() {
+        0 => Ok((Vec::new(), None)),
+        1 => Ok(seen.pop().map_or((Vec::new(), None), |(words, pid)| (words, Some(pid)))),
+        n => {
+            let pids: Vec<String> = seen.iter().map(|(_, pid)| pid.to_string()).collect();
+            Err(format!("live processes hold this session started with {n} different sets of flags (pids {})", pids.join(", ")))
+        }
+    }
+}
+
+/// The Claude config home a fork of a session signs in from, and how it was proven, or why it is not. A fork runs only in
+/// a home that owns the session, never a default one:
+/// - the census did not read whole: unknown, refused (a process it missed may hold the session);
+/// - live processes hold the session: the one home they all run in, read from each; a holder whose home is unproven, or
+///   two distinct homes in any census order, refuse;
+/// - no live process holds it: the one configured home whose `projects/` folder really holds the transcript. Homes
+///   commonly link `projects/` to one shared folder, and a folder two homes share names no owner.
+fn ask_home(live: Result<Vec<Holder>, String>, transcript: Option<&Path>, homes: &[PathBuf]) -> Result<(String, &'static str), String> {
+    let holders = live.map_err(|why| format!("the process census did not read whole ({why}), so whether a live process holds this session is unknown"))?;
+    let mut unproven: Vec<String> = holders.iter().filter_map(|h| h.home.as_ref().err().map(|why| format!("pid {}: {why}", h.pid))).collect();
+    if !unproven.is_empty() {
+        unproven.sort();
+        return Err(format!("a live process holds this session but its config home is unproven ({})", unproven.join("; ")));
+    }
+    let mut seen: Vec<String> = holders.into_iter().filter_map(|h| h.home.ok()).collect();
+    seen.sort();
+    seen.dedup();
+    let mut reals: Vec<PathBuf> = Vec::new();
+    seen.retain(|h| {
+        let real = std::fs::canonicalize(h).unwrap_or_else(|_| PathBuf::from(h));
+        let fresh = !reals.contains(&real);
+        reals.push(real);
+        fresh
+    });
+    match seen.len() {
+        0 => {}
+        1 => return Ok((seen.remove(0), "live process")),
+        n => return Err(format!("live processes hold this session in {n} config homes ({}), so its login home is unproven", seen.join(", "))),
+    }
+    let Some(transcript) = transcript else {
+        return Err("no live process holds this session and no transcript names its home".to_owned());
+    };
+    let real = std::fs::canonicalize(transcript).map_err(|e| format!("{}: {e}", transcript.display()))?;
+    let Some(folder) = real.parent().and_then(Path::parent) else {
+        return Err(format!("{} lies in no projects folder", real.display()));
+    };
+    let mut owners: Vec<String> = homes.iter()
+        .filter(|h| std::fs::canonicalize(h.join("projects")).is_ok_and(|p| p == folder))
+        .map(|h| h.display().to_string())
+        .collect();
+    owners.sort();
+    match owners.len() {
+        1 => Ok((owners.remove(0), "transcript path")),
+        0 => Err(format!("no live process holds this session and its transcript {} lies under no configured home's projects folder (door.hook_homes)", real.display())),
+        n => Err(format!("no live process holds this session and its transcript's projects folder {} is shared by a link between {n} config homes ({}), so it names no owner", folder.display(), owners.join(", "))),
+    }
+}
+
+/// The ask's record under `<global>/.state/experts/asks/<ask_id>.json`, which `ask --status` reads.
+fn write_ask_record(global: &Path, ask_id: &str, payload: &Value) -> Result<(), String> {
+    let path = ask_record_path(global, ask_id).ok_or_else(|| format!("invalid ask_id {ask_id}"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let doc = serde_json::to_string_pretty(payload).map_err(|e| e.to_string())?;
+    fleetd_infra::fs::replace_atomic(&path, doc.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Whether `fleet expert <args>` writes (the front's attempts-memo classifier): a build or rebuild, an applied expire and
+/// an open write the registry; a live ask writes its record and starts a fork of a model turn, so a retried call never
+/// pays for a second fork. None of them when a dry run or a help ask.
 pub fn writes(args: &[String]) -> bool {
     let has = |f: &str| args.iter().any(|w| w == f);
     if HELP.iter().any(|h| has(h)) || has("--dry-run") {
@@ -1386,6 +1822,7 @@ pub fn writes(args: &[String]) -> bool {
     }
     match args.first().map(String::as_str) {
         Some("build" | "rebuild" | "open") => true,
+        Some("ask") => !has("--status"),
         Some("expire") => has("--apply"),
         _ => false,
     }
@@ -1710,7 +2147,7 @@ mod tests {
         if let (Ok(k), Some(cv)) = (knobs.as_mut(), cv) {
             k.cv_exe = cv.display().to_string();
         }
-        Ctx { global, knobs, cwd: None, now, state_root: Some(state_root), seed_rows: rows, seed_tasks: tasks }
+        Ctx { global, knobs, cwd: None, now, state_root: Some(state_root), seed_rows: rows, seed_tasks: tasks, session_home: None }
     }
 
     fn rows_reader(rows: Vec<(&'static str, &'static str, &'static str, &'static str, &'static str)>) -> SeedRowReader {
@@ -1904,11 +2341,15 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         std::fs::write(registry_path(&global), r#"{"s1":{"domain":"land","topic":"land","state":"archived"}}"#).unwrap();
         let before = std::fs::read(registry_path(&global)).unwrap();
         let c = ctx(&global, None, 1_800_000_000.0);
-        for w in [&["ask", "land", "why?"][..], &["open", "land", "--at", "abc"][..]] {
-            let a = serve(&c, &words(w));
-            assert_eq!(a.rc, 2, "{w:?}: {a:?}");
-            assert!(a.notes[0].contains("not supported in fleet 0.1 yet"), "{w:?}: {a:?}");
-        }
+        let at = serve(&c, &words(&["open", "land", "--at", "abc"]));
+        assert_eq!(at.rc, 2, "{at:?}");
+        assert!(at.notes[0].contains("not supported in fleet 0.1 yet"), "{at:?}");
+        // A live ask of an expert whose session has no transcript under any config home refuses by name, running nothing.
+        let ask = serve(&c, &words(&["ask", "land", "why?"]));
+        assert_eq!(ask.rc, 1, "{ask:?}");
+        assert!(ask.notes[0].contains("no transcript of session s1") && ask.notes[0].contains("nothing ran"), "{ask:?}");
+        // The flags the detached worker took are gone: an unknown flag is the usage.
+        assert_eq!(serve(&c, &words(&["ask", "land", "why?", "--reply-to", "x"])).rc, 2);
         // `--session` is a read this verb does not run yet, and refuses by name rather than folding one.
         let session = serve(&c, &words(&["build", "x", "--session", "abc"]));
         assert_eq!(session.rc, 2, "{session:?}");
@@ -1930,10 +2371,569 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         assert!(bad_task.notes[0].contains("not a valid task id"), "{bad_task:?}");
         assert_eq!(std::fs::read(registry_path(&global)).unwrap(), before, "a seed refusal wrote nothing");
         let plan = serve(&c, &words(&["ask", "land", "why?", "--dry-run"]));
-        assert_eq!(plan.lines, vec!["fleet expert ask (dry-run) 'land' -> s1 [resume: no built_at_commit stamp; resuming archived session] prompt=4 chars".to_owned()]);
+        assert_eq!(plan.lines, vec!["fleet expert ask (dry-run) 'land' -> s1 [resume: no built_at_commit stamp; resuming archived session] prompt=4 chars, no transcript".to_owned()]);
         assert_eq!(std::fs::read(registry_path(&global)).unwrap(), before);
         assert_eq!(serve(&c, &words(&[])).rc, 0, "bare is the usage");
         assert_eq!(serve(&c, &words(&["nope"])).rc, 2);
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    /// A session's transcript under a scratch fleet home's Claude config home, whose last line is a record the author is
+    /// still writing. Answers (fleet-claude-home, transcript, the epoch second of its last request).
+    fn author_session(global: &Path, sid: &str) -> (PathBuf, PathBuf, f64) {
+        let home = global.parent().unwrap().join("fleet-claude-home");
+        let project = home.join("projects").join("-w");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = global.parent().unwrap().join("w");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let t = project.join(format!("{sid}.jsonl"));
+        let lines = [
+            json!({"type": "user", "cwd": cwd.display().to_string(), "sessionId": sid, "message": {"role": "user", "content": "remember PERSIMMON"}}).to_string(),
+            json!({"type": "assistant", "timestamp": "2026-12-18T09:00:00Z", "cwd": cwd.display().to_string(), "sessionId": sid, "message": {"model": "claude-test-1",
+                "usage": {"input_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 36348, "cache_creation": {"ephemeral_1h_input_tokens": 36348, "ephemeral_5m_input_tokens": 0}}}}).to_string(),
+        ];
+        std::fs::write(&t, format!("{}\n{}", lines.join("\n"), r#"{"type":"assistant","partial"#)).unwrap();
+        let at = parse_iso(Some(&json!("2026-12-18T09:00:00Z"))).unwrap();
+        (std::fs::canonicalize(&home).unwrap(), std::fs::canonicalize(&t).unwrap(), at)
+    }
+
+    /// A Claude Code double that logs what it was run with into `dir` and, like Claude Code, appends to the transcript it
+    /// resumed unless it runs as an unsaved fork (`--fork-session --no-session-persistence`): if an ask ever resumed the
+    /// author's session without both, the author's bytes would change.
+    fn fake_claude(dir: &Path) -> PathBuf {
+        fake_claude_gated(dir, None)
+    }
+
+    /// The stream a fork that answers PERSIMMON prints.
+    const ANSWERS: &str = r#"{"type":"system","subtype":"init","session_id":"f-new"}
+{"type":"assistant","message":{"model":"claude-test-1","usage":{"input_tokens":2,"cache_read_input_tokens":36348,"cache_creation_input_tokens":3646}}}
+{"type":"result","subtype":"success","is_error":false,"result":"PERSIMMON","session_id":"f-new"}"#;
+
+    /// [`fake_claude`] that, once it has logged its argv, waits for a writer to open the fifo `gate` before it answers.
+    fn fake_claude_gated(dir: &Path, gate: Option<&Path>) -> PathBuf {
+        fake_claude_with(dir, gate, ANSWERS, false)
+    }
+
+    /// [`fake_claude_gated`] that prints `stream` as its stream-json, and with `writes_anyway` appends a record naming
+    /// its own fork id to the transcript it resumed even as an unsaved fork, as a Claude Code that broke that contract would.
+    fn fake_claude_with(dir: &Path, gate: Option<&Path>, stream: &str, writes_anyway: bool) -> PathBuf {
+        let path = dir.join("fake-claude");
+        let wait = gate.map_or_else(String::new, |g| format!("cat '{}' > /dev/null\n", g.display()));
+        let mut script = format!(r#"#!/bin/sh
+d='{}'
+printf '%s\n' "$@" > "$d/args"
+{wait}
+printf '%s' "$CLAUDE_CONFIG_DIR" > "$d/config"
+printf '%s' "$CLAUDE_SECURESTORAGE_CONFIG_DIR" > "$d/securestorage"
+pwd > "$d/cwd"
+cat > "$d/stdin"
+prev=""; sid=""; forked=0; unsaved=0
+for a in "$@"; do [ "$prev" = "--resume" ] && sid="$a"; [ "$prev" = "--settings" ] && cp "$a" "$d/settings"; [ "$a" = "--fork-session" ] && forked=1; [ "$a" = "--no-session-persistence" ] && unsaved=1; prev="$a"; done
+f=$(ls "$CLAUDE_CONFIG_DIR"/projects/*/"$sid.jsonl")
+ls "$(dirname "$f")" > "$d/dir"
+if [ "$forked$unsaved" != 11 ] || [ {} = 1 ]; then printf '{{"type":"user","sessionId":"f-new","note":"appended by the resume"}}\n' >> "$f"; fi
+cp "$f" "$d/seen"
+cat <<'STREAM'
+"#, dir.display(), u8::from(writes_anyway));
+        script.push_str(stream);
+        script.push_str("\nSTREAM\n");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The verbs' context with `claude` as Claude Code, over a census that read whole and finds no live process holding
+    /// any session.
+    fn ctx_with_claude(global: &Path, claude: &Path, now: f64) -> Ctx<'static> {
+        let mut c = ctx(global, None, now);
+        c.session_home = Some(Box::new(|_: &str| Ok(Vec::new())));
+        if let Ok(k) = c.knobs.as_mut() {
+            k.claude_exe = claude.display().to_string();
+        }
+        c
+    }
+
+    #[test]
+    fn ask_answers_on_a_fork_and_leaves_the_author_transcript_unchanged() {
+        let global = scratch("askfork");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000001";
+        let (home, transcript, last) = author_session(&global, sid);
+        let before = std::fs::read(&transcript).unwrap();
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let c = ctx_with_claude(&global, &claude, last + 60.0);
+
+        let plan = serve(&c, &words(&["ask", sid, "what word?", "--dry-run", "--json"]));
+        assert_eq!(plan.rc, 0, "{plan:?}");
+        let doc: Value = serde_json::from_str(&plan.lines.join("\n")).unwrap();
+        assert_eq!((doc["warm"].clone(), doc["model"].clone(), doc["ttl_s"].clone()), (json!(true), json!("claude-test-1"), json!(3600.0)), "{doc}");
+        // No live process holds it, and its projects folder is one home's own: that home is proven.
+        assert_eq!((doc["config_home"].as_str(), doc["config_home_via"].as_str()), (Some(home.display().to_string().as_str()), Some("transcript path")), "{doc}");
+        assert!(!logs.join("args").exists(), "a dry run runs nothing");
+
+        let asked = serve(&c, &words(&["ask", sid, "what", "word?"]));
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        let ask_id = settle(&asked);
+        let answered = serve(&c, &words(&["ask", "--status", &ask_id]));
+        assert!(answered.lines.iter().any(|l| l == "PERSIMMON"), "{answered:?}");
+        assert!(answered.lines.iter().any(|l| l.contains("cache read 36348") && l.contains("the author's transcript is untouched")), "{answered:?}");
+        assert!(answered.lines.last().is_some_and(|l| l.starts_with("  stream: ") && l.ends_with(".stream.jsonl")), "{answered:?}");
+
+        // The guard: the author's transcript is byte for byte what it was, and nothing was left beside it.
+        assert_eq!(std::fs::read(&transcript).unwrap(), before, "the ask changed the author's transcript");
+        let left: Vec<_> = std::fs::read_dir(transcript.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![transcript.file_name().unwrap().to_owned()], "the ask left a file beside the author's transcript");
+        // What the double was run with: an unsaved fork of a copy named by the ask's id (never the author's own id), the
+        // author's model, home and cwd, the question on stdin, and a copy of only the author's complete lines.
+        let args: Vec<String> = std::fs::read_to_string(logs.join("args")).unwrap().lines().map(str::to_owned).collect();
+        let resumed = args[args.iter().position(|a| a == "--resume").unwrap() + 1].clone();
+        assert_eq!(resumed, ask_id, "the ask resumed something other than its own copy");
+        for want in ["-p", "--fork-session", "--no-session-persistence", "claude-test-1", "stream-json"] {
+            assert!(args.iter().any(|a| a == want), "{want} missing from {args:?}");
+        }
+        assert_eq!(std::fs::read_to_string(logs.join("config")).unwrap(), home.display().to_string());
+        assert_eq!(std::fs::read_to_string(logs.join("securestorage")).unwrap(), home.display().to_string(), "the credential store rides with the config dir");
+        assert_eq!(std::fs::read_to_string(logs.join("stdin")).unwrap(), "what word?");
+        let complete = &before[..=before.iter().rposition(|b| *b == b'\n').unwrap()];
+        assert_eq!(std::fs::read(logs.join("seen")).unwrap(), complete, "the copy is not the author's complete lines");
+        // The record `ask --status` reads is named by the ask's id.
+        let status = serve(&c, &words(&["ask", "--status", &ask_id]));
+        assert_eq!(status.rc, 0, "{status:?}");
+        assert!(status.lines[0].contains(": done") && status.lines.iter().any(|l| l == "PERSIMMON"), "{status:?}");
+        // A registered topic naming the same session asks the same way.
+        let mut registry = serde_json::Map::new();
+        registry.insert(sid.to_string(), json!({"domain": "land", "topic": "land", "state": "warm"}));
+        std::fs::write(registry_path(&global), serde_json::Value::Object(registry).to_string()).unwrap();
+        let by_topic = serve(&c, &words(&["ask", "land", "what word?"]));
+        assert_eq!(by_topic.rc, 0, "{by_topic:?}");
+        settle(&by_topic);
+        assert!(by_topic.lines[0].starts_with("fleet expert ask 'land' -> a1b2c3d4-000"), "{by_topic:?}");
+        assert_eq!(std::fs::read(&transcript).unwrap(), before);
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+
+    #[test]
+    fn an_ask_whose_fork_ends_with_no_answer_fails_by_name_and_keeps_the_forks_stream() {
+        // A fork that exits with success but writes no text (its last reply only thought) must not read as a done ask with
+        // an empty answer: it fails, saying how its stream ended, and the stream is kept beside the record to read after.
+        let global = scratch("askempty");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000021";
+        let (_, _, last) = author_session(&global, sid);
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let silent = r#"{"type":"system","subtype":"init","session_id":"f-new"}
+{"type":"assistant","message":{"id":"m-1","model":"claude-test-1","content":[{"type":"tool_use","name":"Bash","input":{}}],"usage":{"input_tokens":2,"cache_read_input_tokens":36348,"cache_creation_input_tokens":3646}}}
+{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"an expert ask fork may run only: Read, Grep, Glob"}]}}
+{"type":"assistant","message":{"id":"m-2","model":"claude-test-1","content":[{"type":"thinking","thinking":""}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"","num_turns":2,"stop_reason":"end_turn","session_id":"f-new"}"#;
+        let claude = fake_claude_with(&logs, None, silent, false);
+        let c = ctx_with_claude(&global, &claude, last + 60.0);
+        let ask_id = settle(&serve(&c, &words(&["ask", sid, "what word?", "--json"])));
+        let rec = status_of(&c, &ask_id);
+        assert_eq!(rec["status"].as_str(), Some("error"), "an empty answer read as done: {rec}");
+        let why = rec["error"].as_str().unwrap_or_default();
+        assert!(why.contains("no answer") && why.contains("thinking") && why.contains("1 tool call came back as an error") && why.contains("2 turns"), "{why}");
+        let kept = std::fs::read_to_string(rec["stream"].as_str().expect("the record names the kept stream")).unwrap();
+        assert!(kept.contains(r#""result":"""#) && kept.lines().count() == 5, "{kept}");
+        let text = serve(&c, &words(&["ask", "--status", &ask_id]));
+        assert!(text.lines.iter().any(|l| l.contains("stream: ")), "{text:?}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn an_ask_forks_a_copy_so_a_writing_fork_never_reaches_the_author_and_a_failed_fork_still_says_so() {
+        // The fork resumes a copy of the author's complete records under the ask's id, never the author's own id: a Claude
+        // Code that wrote into the session it resumed writes into the copy, and the author's file holds.
+        let global = scratch("askcopy");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000031";
+        let (_, transcript, last) = author_session(&global, sid);
+        let before = std::fs::read(&transcript).unwrap();
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let writes = fake_claude_with(&logs, None, ANSWERS, true);
+        let c = ctx_with_claude(&global, &writes, last + 60.0);
+        let ask_id = settle(&serve(&c, &words(&["ask", sid, "what word?", "--json"])));
+        let rec = status_of(&c, &ask_id);
+        assert_eq!((rec["status"].as_str(), rec["answer"].as_str(), rec["author_untouched"].as_bool()), (Some("done"), Some("PERSIMMON"), Some(true)), "{rec}");
+        let args: Vec<String> = std::fs::read_to_string(logs.join("args")).unwrap().lines().map(str::to_owned).collect();
+        let at = args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(args[at..at + 4], ["--resume", ask_id.as_str(), "--fork-session", "--no-session-persistence"], "{args:?}");
+        let seen = std::fs::read_to_string(logs.join("dir")).unwrap();
+        assert!(seen.lines().any(|l| l == format!("{ask_id}.jsonl")), "the fork saw no copy beside the author's transcript: {seen}");
+        assert_eq!(std::fs::read(&transcript).unwrap(), before, "a fork that writes reached the author's transcript");
+        let left: Vec<_> = std::fs::read_dir(transcript.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![transcript.file_name().unwrap().to_owned()], "the fork's copy was left behind");
+
+        // A fork that touched the author's file and then failed still records it, and the status says so.
+        let bad = logs.join("fake-claude-bad");
+        let (touch, init) = (json!({"type": "user", "sessionId": "f-bad"}).to_string(), json!({"type": "system", "subtype": "init", "session_id": "f-bad"}).to_string());
+        std::fs::write(&bad, format!("#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{touch}' >> '{}'\nprintf '%s\\n' '{init}'\nexit 3\n", transcript.display())).unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let c = ctx_with_claude(&global, &bad, last + 60.0);
+        let ask_id = settle(&serve(&c, &words(&["ask", sid, "what word?", "--json"])));
+        let rec = status_of(&c, &ask_id);
+        assert_eq!((rec["status"].as_str(), rec["author_untouched"].as_bool()), (Some("error"), Some(false)), "a failed fork that touched the author went unseen: {rec}");
+        let text = serve(&c, &words(&["ask", "--status", &ask_id]));
+        assert!(text.lines.iter().any(|l| l.contains("CHANGED under the ask")), "{text:?}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+
+    /// Wait for the fork a live ask started (its id read from the --json payload or the text answer's first line) to end,
+    /// and answer its id.
+    fn settle(asked: &CliAnswer) -> String {
+        let id = match serde_json::from_str::<Value>(&asked.lines.join("\n")) {
+            Ok(doc) => doc["ask_id"].as_str().unwrap_or_default().to_owned(),
+            Err(_) => asked.lines.first().and_then(|l| l.split("asked as ").nth(1)).unwrap_or_default().to_owned(),
+        };
+        assert!(!id.is_empty(), "the ask named no id: {asked:?}");
+        join_ask(&id);
+        id
+    }
+
+    /// The answer an ask started in the background ends with, once its fork has ended: `ask --status` read whole.
+    fn status_of(c: &Ctx<'_>, ask_id: &str) -> Value {
+        let status = serve(c, &words(&["ask", "--status", ask_id, "--json"]));
+        assert_eq!(status.rc, 0, "{status:?}");
+        serde_json::from_str(&status.lines.join("\n")).unwrap()
+    }
+
+    #[test]
+    fn ask_answers_with_its_id_at_once_and_status_reads_the_fork_when_it_ends() {
+        // A fork of a large session runs for minutes; the ask must hand back its id while the fork still runs, never
+        // hold the caller (and the front's handler) until it ends. The double waits on a fifo nobody writes until the
+        // test has read the ask's answer, so a verb that waits for the fork can only return once the watchdog below
+        // gives up on it and opens the fifo itself.
+        check_ask_completion("askasync", false);
+    }
+
+    #[test]
+    fn ask_status_stops_reporting_running_when_the_terminal_write_fails() {
+        check_ask_completion("askwritefail", true);
+    }
+
+    fn check_ask_completion(tag: &str, fail_write: bool) {
+        let global = scratch(tag);
+        let sid = "a1b2c3d4-0000-4000-8000-000000000011";
+        let (_, transcript, last) = author_session(&global, sid);
+        let before = std::fs::read(&transcript).unwrap();
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let gate = logs.join("gate");
+        assert!(Command::new("mkfifo").arg(&gate).status().unwrap().success());
+        let claude = fake_claude_gated(&logs, Some(&gate));
+        let c = ctx_with_claude(&global, &claude, last + 60.0);
+
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let gave_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (fifo, flag) = (gate.clone(), Arc::clone(&gave_up));
+        std::thread::spawn(move || {
+            if wait.recv_timeout(Duration::from_secs(10)).is_err() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            // Opening the fifo for writing lets the double read its end of file and answer.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        });
+
+        let asked = serve(&c, &words(&["ask", sid, "what word?", "--json"]));
+        assert!(!gave_up.load(std::sync::atomic::Ordering::SeqCst), "the ask held its caller until the fork ended: {asked:?}");
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        let doc: Value = serde_json::from_str(&asked.lines.join("\n")).unwrap();
+        let ask_id = doc["ask_id"].as_str().expect("the ask names its id").to_owned();
+        assert_eq!(doc["status"].as_str(), Some("running"), "{doc}");
+        let running = status_of(&c, &ask_id);
+        assert_eq!(running["status"].as_str(), Some("running"), "{running}");
+
+        if fail_write {
+            // Keep the original running record, but make its atomic replacement fail even as root.
+            let path = ask_record_path(&global, &ask_id).unwrap();
+            let saved = path.with_extension("saved");
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            go.send(()).unwrap();
+            join_ask(&ask_id);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(saved, path).unwrap();
+            assert!(owner_alive(&running));
+            assert_eq!(status_of(&c, &ask_id)["status"], "lost");
+            let text = serve(&c, &words(&["ask", "--status", &ask_id]));
+            assert!(text.lines.iter().any(|l| l.contains("lost") && l.contains("record")), "{text:?}");
+            let _ = std::fs::remove_dir_all(global.parent().unwrap());
+            return;
+        }
+        go.send(()).unwrap();
+        join_ask(&ask_id);
+        let done = status_of(&c, &ask_id);
+        assert_eq!((done["status"].as_str(), done["answer"].as_str()), (Some("done"), Some("PERSIMMON")), "{done}");
+        assert_eq!(done["first_usage"]["cache_read_input_tokens"].as_i64(), Some(36348), "{done}");
+        assert_eq!(done["author_untouched"].as_bool(), Some(true), "{done}");
+        let text = serve(&c, &words(&["ask", "--status", &ask_id]));
+        assert!(text.lines.iter().any(|l| l == "PERSIMMON") && text.lines.iter().any(|l| l.contains("cache read 36348")), "{text:?}");
+        assert_eq!(std::fs::read(&transcript).unwrap(), before, "the ask changed the author's transcript");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn ask_forks_with_the_live_processs_launch_flags() {
+        // The live session runs with its own settings (an auto-compact window above the home's), permission mode and
+        // MCP servers. A fork without them is another Claude Code: under the home's smaller window it compacts the
+        // whole session as its first request instead of answering. The fork carries the flags the live process was
+        // started with, read from its argv, and none of the words that name that process's own run.
+        let global = scratch("asklaunch");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000012";
+        let (home, _, last) = author_session(&global, sid);
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let mut c = ctx_with_claude(&global, &claude, last + 60.0);
+        let settings = r#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"700000"}}"#;
+        let argv: Vec<String> = [
+            "/opt/claude/versions/9.9.9", "--settings", settings, "--permission-mode", "bypassPermissions", "--model", "claude-test-1[1m]",
+            "--name", "lead (o_o)", "--resume", "e0100b44-0000-4000-8000-000000000000", "Back after a restart.",
+            "--disallowedTools", "EnterPlanMode", "Artifact", "--strict-mcp-config", "--mcp-config", "/srv/mcp/lead/servers.json",
+        ].map(str::to_owned).to_vec();
+        let live = (home.display().to_string(), argv);
+        c.session_home = Some(Box::new(move |s: &str| Ok(if s == sid { vec![Holder { pid: 101, home: Ok(live.0.clone()), argv: Ok(live.1.clone()) }] } else { Vec::new() })));
+
+        // The plan names the carried flags but never prints their values: a --settings document may carry secrets.
+        let plan = serve(&c, &words(&["ask", sid, "what word?", "--dry-run", "--json"]));
+        assert_eq!(plan.rc, 0, "{plan:?}");
+        let shown = plan.lines.join("\n");
+        assert!(!shown.contains("700000") && !shown.contains("/srv/mcp/lead"), "the plan printed a launch value: {shown}");
+        let doc: Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(doc["launch_flags"], json!(["--settings", "--model", "--disallowedTools", "--strict-mcp-config", "--mcp-config"]), "{doc}");
+
+        let asked = serve(&c, &words(&["ask", sid, "what word?", "--json"]));
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        settle(&asked);
+        let args: Vec<String> = std::fs::read_to_string(logs.join("args")).unwrap().lines().map(str::to_owned).collect();
+        let carried: Vec<String> = [
+            "--model", "claude-test-1[1m]", "--disallowedTools", "EnterPlanMode", "Artifact", "--strict-mcp-config", "--mcp-config", "/srv/mcp/lead/servers.json",
+        ].map(str::to_owned).to_vec();
+        assert_eq!(args.get(..carried.len()), Some(&carried[..]), "the fork did not start with the live process's flags: {args:?}");
+        // The live session's settings ride in the fork's own settings document, its env (the auto-compact window) whole.
+        assert_eq!(args.get(carried.len()).map(String::as_str), Some("--settings"), "{args:?}");
+        let fenced: Value = serde_json::from_str(&std::fs::read_to_string(logs.join("settings")).unwrap()).unwrap();
+        assert_eq!(fenced["env"], json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "700000"}), "{fenced}");
+        for gone in ["--name", "lead (o_o)", "e0100b44-0000-4000-8000-000000000000", "Back after a restart.", "/opt/claude/versions/9.9.9"] {
+            assert!(!args.iter().any(|a| a == gone), "{gone} rode into the fork: {args:?}");
+        }
+        assert_eq!(args.iter().filter(|a| *a == "--model").count(), 1, "two models named: {args:?}");
+        for want in ["-p", "--fork-session", "--no-session-persistence", "stream-json"] {
+            assert!(args.iter().any(|a| a == want), "{want} missing from {args:?}");
+        }
+
+        // A live holder whose argv did not read leaves the fork's flags unproven: refused, and nothing runs.
+        let _ = std::fs::remove_file(logs.join("args"));
+        let own = home.display().to_string();
+        c.session_home = Some(Box::new(move |_: &str| Ok(vec![Holder { pid: 4243, home: Ok(own.clone()), argv: Err("Permission denied".to_owned()) }])));
+        let refused = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_ne!(refused.rc, 0, "{refused:?}");
+        assert!(!logs.join("args").exists(), "a fork ran without the live process's flags: {refused:?}");
+        let note = refused.notes.join("\n");
+        assert!(note.contains("pid 4243") && note.contains("Permission denied") && note.contains("nothing ran"), "{note}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn ask_fork_never_runs_with_the_authors_permission_bypass() {
+        // A question to a session must not be able to write files, run commands or post through MCP in the author's
+        // folder, however the author runs. The fork's argv carries no bypass of the author's, it runs in the default
+        // permission mode with only experts.ask_allowed_tools allowed, and its settings carry a PreToolUse fence that
+        // refuses every other tool: the home's own allow rules (Bash(touch:*) on this estate) would let a default-mode
+        // fork run them.
+        let global = scratch("askfence");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000013";
+        let (home, _, last) = author_session(&global, sid);
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let mut c = ctx_with_claude(&global, &claude, last + 60.0);
+        let settings = r#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"700000"},"permissions":{"defaultMode":"bypassPermissions","allow":["Bash(touch:*)"]}}"#;
+        let argv: Vec<String> = [
+            "/opt/claude", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--settings", settings,
+            "--permission-mode", "bypassPermissions", "--allowedTools", "Bash", "Write", "--permission-mode=bypassPermissions",
+            "--model", "claude-test-1",
+        ].map(str::to_owned).to_vec();
+        let live = (home.display().to_string(), argv);
+        c.session_home = Some(Box::new(move |_: &str| Ok(vec![Holder { pid: 101, home: Ok(live.0.clone()), argv: Ok(live.1.clone()) }])));
+
+        let asked = serve(&c, &words(&["ask", sid, "what word?", "--json"]));
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        let ask_id = settle(&asked);
+        let args: Vec<String> = std::fs::read_to_string(logs.join("args")).unwrap().lines().map(str::to_owned).collect();
+        for gone in ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode=bypassPermissions", "bypassPermissions", "Bash", "Write"] {
+            assert!(!args.iter().any(|a| a == gone), "{gone} rode into the fork: {args:?}");
+        }
+        let mode = args.iter().position(|a| a == "--permission-mode").expect("the fork names its permission mode");
+        assert_eq!(args[mode + 1], "default", "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--permission-mode").count(), 1, "{args:?}");
+        let allowed = args.iter().position(|a| a == "--allowedTools").expect("the fork names the tools it may run");
+        assert_eq!(args[allowed + 1..allowed + 4], ["Read", "Grep", "Glob"], "{args:?}");
+        assert_eq!(args[allowed + 4], "-p", "{args:?}");
+
+        // Its settings document: the author's env, the default mode, no bypass, and the fence as a PreToolUse hook.
+        let fenced = std::fs::read_to_string(logs.join("settings")).unwrap();
+        assert!(!fenced.contains("bypassPermissions"), "{fenced}");
+        let doc: Value = serde_json::from_str(&fenced).unwrap();
+        assert_eq!(doc["permissions"]["defaultMode"].as_str(), Some("default"), "{doc}");
+        assert_eq!(doc["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"].as_str(), Some("700000"), "{doc}");
+        let hook = doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().expect("a fence hook").to_owned();
+        assert_eq!(doc["hooks"]["PreToolUse"][0]["matcher"].as_str(), Some("*"), "{doc}");
+        // The fence, run as Claude Code runs a hook: a Read goes on, a Bash or an MCP post is refused (exit 2).
+        let run_hook = |input: &str| {
+            let mut child = Command::new("sh").arg("-c").arg(&hook).stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), input.as_bytes()).unwrap();
+            child.wait_with_output().unwrap().status.code()
+        };
+        assert_eq!(run_hook(r#"{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/x"}}"#), Some(0));
+        assert_eq!(run_hook(r#"{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"touch /x"}}"#), Some(2));
+        assert_eq!(run_hook(r#"{"session_id":"s","tool_name":"mcp__chat__post","tool_input":{"text":"\"tool_name\":\"Read\""}}"#), Some(2));
+        assert_eq!(run_hook(r#"{"session_id":"s","tool_name":"ReadMcpResourceTool","tool_input":{}}"#), Some(2));
+        // The settings file lived only while the fork ran.
+        let left = global.join(".state").join("experts").join("asks").join(format!("{ask_id}.settings.json"));
+        assert!(!left.exists(), "the fork's settings were left behind");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn ask_forks_in_the_home_its_live_session_runs_in_when_every_home_shares_one_projects_folder() {
+        // The estate's homes each link `projects/` to one folder, so the transcript is found under the first home the
+        // lookup names, which is not the home the session signs in from. The live process names its own home.
+        let global = scratch("askhome");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000009";
+        let (own_home, _, last) = author_session(&global, sid);
+        let root = global.parent().unwrap();
+        // The projects folder really lies in the first home; the session's own home links to it, as every home does.
+        let first = std::fs::canonicalize(root).unwrap().join("first-home");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::rename(own_home.join("projects"), first.join("projects")).unwrap();
+        std::os::unix::fs::symlink(first.join("projects"), own_home.join("projects")).unwrap();
+        let own = own_home.display().to_string();
+        let other = first.display().to_string();
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let mut c = ctx_with_claude(&global, &claude, last + 60.0);
+        if let Ok(k) = c.knobs.as_mut() {
+            k.hook_homes = vec![other.clone(), own.clone()];
+        }
+        let live = own.clone();
+        c.session_home = Some(Box::new(move |s: &str| Ok(if s == sid { vec![Holder { pid: 101, home: Ok(live.clone()), argv: Ok(Vec::new()) }] } else { Vec::new() })));
+
+        let asked = serve(&c, &words(&["ask", sid, "what word?", "--json"]));
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        settle(&asked);
+        let doc: Value = serde_json::from_str(&asked.lines.join("\n")).unwrap();
+        assert!(doc["transcript"].as_str().unwrap().starts_with(&other), "the lookup found the shared copy first: {doc}");
+        assert_eq!(std::fs::read_to_string(logs.join("config")).unwrap(), own, "the fork ran under another home's login");
+        assert_eq!(std::fs::read_to_string(logs.join("securestorage")).unwrap(), own, "the credential store rode another home");
+        // The record names the home, how it was read and the program, so the next failure says whose login it used.
+        assert_eq!((doc["config_home"].as_str(), doc["config_home_via"].as_str()), (Some(own.as_str()), Some("live process")), "{doc}");
+        assert_eq!(doc["claude_exe"].as_str(), Some(claude.display().to_string().as_str()), "{doc}");
+        let ran = |logs: &Path| ["args", "config", "securestorage", "stdin"].iter().any(|f| logs.join(f).exists());
+        let clear = |logs: &Path| ["args", "config", "securestorage", "stdin", "cwd", "seen"].iter().for_each(|f| { let _ = std::fs::remove_file(logs.join(f)); });
+        clear(&logs);
+
+        // Two live processes hold the session in two homes: ownership is unproven, so no fork runs, whichever order the
+        // census lists them in, and the refusal names both homes in one order.
+        let mut notes = Vec::new();
+        for seen in [vec![own.clone(), other.clone()], vec![other.clone(), own.clone()]] {
+            let holders: Vec<Holder> = seen.into_iter().zip([101, 102]).map(|(home, pid)| Holder { pid, home: Ok(home), argv: Ok(Vec::new()) }).collect();
+            c.session_home = Some(Box::new(move |_: &str| Ok(holders.clone())));
+            let refused = serve(&c, &words(&["ask", sid, "what word?"]));
+            assert_ne!(refused.rc, 0, "{refused:?}");
+            assert!(!ran(&logs), "a fork ran with two live homes: {refused:?}");
+            notes.push(refused.notes.join("\n"));
+        }
+        assert_eq!(notes[0], notes[1], "the refusal depends on the census order");
+        let (lo, hi) = if other < own { (&other, &own) } else { (&own, &other) };
+        assert!(notes[0].contains(&format!("{lo}, {hi}")), "{}", notes[0]);
+
+        // No live process, and the transcript's projects folder is shared by a link between two homes: refused, no fork,
+        // and never the default home.
+        c.session_home = Some(Box::new(|_: &str| Ok(Vec::new())));
+        let refused = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_ne!(refused.rc, 0, "{refused:?}");
+        assert!(!ran(&logs), "a fork ran with no proven home: {refused:?}");
+        let note = refused.notes.join("\n");
+        assert!(note.contains("shared") && note.contains(&own) && note.contains(&other), "{note}");
+        let plan = serve(&c, &words(&["ask", sid, "what word?", "--dry-run", "--json"]));
+        let doc: Value = serde_json::from_str(&plan.lines.join("\n")).unwrap();
+        assert_eq!((doc["config_home"].clone(), doc["config_home_refused"].is_string()), (Value::Null, true), "{doc}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ask_refuses_when_a_live_holders_home_or_the_census_did_not_read() {
+        // The transcript lies in one home's own projects folder, which alone would prove that home: a live holder whose
+        // home is unread, or a census that did not read, must still refuse rather than fall through to it.
+        let global = scratch("askunread");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000010";
+        let (_, _, last) = author_session(&global, sid);
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let mut c = ctx_with_claude(&global, &claude, last + 60.0);
+        let ran = |logs: &Path| ["args", "config", "securestorage", "stdin"].iter().any(|f| logs.join(f).exists());
+
+        c.session_home = Some(Box::new(|_: &str| Ok(vec![Holder { pid: 4242, home: Err("its config home is unattributed (home-unproven)".to_owned()), argv: Ok(Vec::new()) }])));
+        let unattributed = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_ne!(unattributed.rc, 0, "{unattributed:?}");
+        assert!(!ran(&logs), "a fork ran beside a holder whose home is unread: {unattributed:?}");
+        let note = unattributed.notes.join("\n");
+        assert!(note.contains("pid 4242") && note.contains("unattributed") && note.contains("nothing ran"), "{note}");
+
+        c.session_home = Some(Box::new(|_: &str| Err("1 source(s) unread [ProcListing: denied]".to_owned())));
+        let unread = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_ne!(unread.rc, 0, "{unread:?}");
+        assert!(!ran(&logs), "a fork ran on a census that did not read: {unread:?}");
+        let note = unread.notes.join("\n");
+        assert!(note.contains("census did not read") && note.contains("ProcListing: denied"), "{note}");
+
+        // Unbound is no census read at all: refused the same way.
+        c.session_home = None;
+        let unbound = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_ne!(unbound.rc, 0, "{unbound:?}");
+        assert!(!ran(&logs), "{unbound:?}");
+
+        // The control: the census read whole and no process holds it, so the transcript's own home is proven.
+        c.session_home = Some(Box::new(|_: &str| Ok(Vec::new())));
+        let asked = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        settle(&asked);
+        assert!(ran(&logs));
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn ask_refuses_a_cold_session_by_name_unless_told_cold() {
+        let global = scratch("askcold");
+        let sid = "a1b2c3d4-0000-4000-8000-000000000002";
+        let (_, transcript, last) = author_session(&global, sid);
+        let before = std::fs::read(&transcript).unwrap();
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let claude = fake_claude(&logs);
+        let c = ctx_with_claude(&global, &claude, last + 3601.0);
+        let cold = serve(&c, &words(&["ask", sid, "what word?"]));
+        assert_eq!(cold.rc, 1, "{cold:?}");
+        let note = &cold.notes[0];
+        assert!(note.contains(&format!("session {sid} is cold")) && note.contains("3601s ago") && note.contains("3600s prompt-cache TTL") && note.contains("--cold"), "{note}");
+        assert!(note.contains("36350 tokens"), "{note}");
+        assert!(!logs.join("args").exists(), "a cold refusal runs nothing");
+        // An unknown word that is no topic and has no transcript refuses by name.
+        let none = serve(&c, &words(&["ask", "no-such-session", "q"]));
+        assert_eq!(none.rc, 1, "{none:?}");
+        assert!(none.notes[0].contains("no transcript of session no-such-session"), "{none:?}");
+        let forced = serve(&c, &words(&["ask", sid, "what word?", "--cold"]));
+        assert_eq!(forced.rc, 0, "{forced:?}");
+        assert!(forced.lines[0].contains("[fork of a cold session, last request 3601s ago of a 3600s cache TTL]"), "{forced:?}");
+        settle(&forced);
+        assert_eq!(std::fs::read(&transcript).unwrap(), before);
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
@@ -1977,6 +2977,9 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         assert!(writes(&words(&["expire", "--apply"])));
         assert!(!writes(&words(&["expire"])));
         assert!(writes(&words(&["open", "t"])));
+        assert!(writes(&words(&["ask", "t", "why?"])));
+        assert!(!writes(&words(&["ask", "t", "why?", "--dry-run"])));
+        assert!(!writes(&words(&["ask", "--status", "abcd"])));
         assert!(!writes(&words(&["list"])));
         assert!(session_writes(&words(&["--register", "x", "--domain", "d"])));
         assert!(!session_writes(&[]));
@@ -2060,6 +3063,11 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
             cv_tmpdir: None,
             ask_model: "claude-opus-5-5".into(),
             ask_timeout_s: 180.0,
+            ask_warm_ttl_s: 3600.0,
+            ask_allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
+            ask_stream_keep_kib: 256,
+            claude_exe: "claude".into(),
+            hook_homes: Vec::new(),
         };
         let (sid, _, _) = build_topic_session(&knobs, "--evil-flag", None, &out_dir, 4, DEFAULT_HARNESS).unwrap();
         assert_eq!(sid, "s-opt");
@@ -2091,6 +3099,7 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
                     "console.sessions_all" => json!(50),
                     "experts.ask_model" => json!("claude-opus-5-5"),
                     "experts.ask_timeout_s" => json!(180),
+                    "experts.ask_allowed_tools" => json!(["Read", "Grep", "Glob"]),
                     other => return Err(format!("unexpected key {other}")),
                 })
             }
@@ -2099,6 +3108,11 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
         assert!(Knobs::read(&get_with("handoff.experts_lock_wait_s", "inf")).is_err());
         assert!(Knobs::read(&get_with("experts.ask_timeout_s", "0")).is_err());
         let base = get_with("", "");
+        // A tool list that names no tool (a shell word, a non-list) is an error naming the key, never a wider fork.
+        for bad in [json!(["Read", "rm -rf /"]), json!(["Bash(git log:*"]), json!("Read"), json!([1])] {
+            let read = Knobs::read(&|key: &str| if key == "experts.ask_allowed_tools" { Ok(bad.clone()) } else { base(key) });
+            assert!(read.as_ref().is_err_and(|e| e.contains("experts.ask_allowed_tools")), "{bad} read as {read:?}");
+        }
         let custom = Knobs::read(&|key: &str| match key {
             "experts.ask_model" => Ok(json!("claude-sonnet-4-6")),
             "experts.ask_timeout_s" => Ok(json!(95)),
@@ -2107,11 +3121,12 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
         .expect("read custom ask knobs");
         assert_eq!(custom.ask_model, "claude-sonnet-4-6");
         assert_eq!(custom.ask_timeout_s, 95.0);
+        assert_eq!(custom.ask_allowed_tools, ["Read", "Grep", "Glob"]);
         let dry_global = scratch_dir("ask-knobs-json");
         let reg = registry_path(&dry_global);
         std::fs::create_dir_all(reg.parent().unwrap()).unwrap();
         std::fs::write(&reg, r#"{"s1":{"domain":"land","topic":"land","state":"archived"}}"#).unwrap();
-        let dry_ctx = Ctx { global: &dry_global, cwd: None, now: 1_800_000_000.0, knobs: Ok(custom), state_root: None, seed_rows: None, seed_tasks: None };
+        let dry_ctx = Ctx { global: &dry_global, cwd: None, now: 1_800_000_000.0, knobs: Ok(custom), state_root: None, seed_rows: None, seed_tasks: None, session_home: None };
         let dry_args: Vec<String> = ["ask", "land", "why?", "--dry-run", "--json"].into_iter().map(str::to_owned).collect();
         let dry_json = serve(&dry_ctx, &dry_args);
         assert_eq!(dry_json.rc, 0, "{dry_json:?}");

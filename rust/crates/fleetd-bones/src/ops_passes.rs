@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub fn canonical_json(v: &Value) -> Result<String, String> {
@@ -28,6 +28,9 @@ fn fmt_commas(n: i64) -> String {
     out.chars().rev().collect()
 }
 
+// ============================================================================
+// 1. ROLLOUT (`rollout.rs`)
+// ============================================================================
 
 pub mod rollout {
     use super::*;
@@ -54,6 +57,7 @@ pub mod rollout {
             match self { Self::Ok { .. } => RolloutTri::Ok, _ => RolloutTri::Unknown }
         }
 
+        /// Rendered status line (the words `fleet q rollout` prints after `old-generation routes: `).
         pub fn render(&self) -> String {
             match self {
                 Self::Ok { count, .. } => count.to_string(),
@@ -183,6 +187,75 @@ pub mod fabbind {
     pub struct FabProbeResult { pub at: f64, pub ok: Option<bool>, pub line: String }
     #[derive(Clone, Debug, PartialEq)]
     pub struct FabItem { pub item: String, pub state: String, pub reading: String, pub bar: String }
+
+    fn read_json_file(path: &Path) -> Option<Value> {
+        let bytes = fleetd_infra::fs::read_regular(path).ok()?;
+        fleetd_infra::json::decode(&bytes).ok()
+    }
+
+    /// The registered checkout the shell probe runs from: `stack.fab.probe_cwd` when set, else the checkout of the
+    /// git project `console.fabd_client_root` is bound to in `<global>/registry.json`. UNKNOWN's why when neither
+    /// names one: never guess a project from a directory's basename, and never run from the home directory.
+    pub fn probe_checkout(global: &Path, probe_cwd: &str) -> Result<PathBuf, String> {
+        let named = probe_cwd.trim();
+        if !named.is_empty() {
+            let path = PathBuf::from(named);
+            return if path.is_dir() { Ok(path) } else { Err(format!("stack.fab.probe_cwd {named} is not a directory")) };
+        }
+        let settings = read_json_file(&global.join("settings.json")).unwrap_or(Value::Null);
+        let client_root = settings.get("console.fabd_client_root").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if client_root.is_empty() {
+            return Err("fleetd is bound to no fabd client (console.fabd_client_root is empty), so it names no project checkout; set stack.fab.probe_cwd".to_owned());
+        }
+        let registry = read_json_file(&global.join("registry.json")).ok_or_else(|| format!("the fleet registry did not read ({}), so no project checkout is known; set stack.fab.probe_cwd", global.join("registry.json").display()))?;
+        let Some(projects) = registry.get("projects").and_then(Value::as_object) else {
+            return Err("the fleet registry names no project map; set stack.fab.probe_cwd".to_owned());
+        };
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let target = canonical(&PathBuf::from(client_root));
+        let mut matches: Vec<PathBuf> = Vec::new();
+        for (key, row) in projects {
+            let Some(obj) = row.as_object() else { continue };
+            if obj.get("kind").and_then(Value::as_str) != Some("git") || obj.get("retired").and_then(Value::as_bool) == Some(true) { continue; }
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+            if !path.is_empty() && canonical(&PathBuf::from(path)) == target {
+                matches.push(PathBuf::from(path));
+            }
+            let _ = key;
+        }
+        match matches.len() {
+            1 if matches[0].is_dir() => Ok(matches[0].clone()),
+            1 => Err("the project fleetd's fabd client root is bound to has no checkout in the fleet registry; set stack.fab.probe_cwd".to_owned()),
+            n => Err(format!("fleetd's fabd client root matches {n} registered projects, so it names no unique checkout; set stack.fab.probe_cwd")),
+        }
+    }
+
+    pub fn probe(global: &Path, probe_cwd: &str, timeout_s: f64) -> (Option<bool>, String) {
+        let cwd = match probe_checkout(global, probe_cwd) {
+            Ok(c) => c,
+            Err(why) => return (None, format!("the probe could not ask: {why} (UNKNOWN, not broken)")),
+        };
+        let mut cmd = std::process::Command::new("fab");
+        cmd.arg("whoami").current_dir(&cwd).stdin(std::process::Stdio::null());
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("FABD_") { cmd.env_remove(&k); }
+        }
+        match fleetd_infra::child::capped(&mut cmd, None, fleetd_infra::time::safe_duration_secs(timeout_s.max(1.0)), 1 << 20) {
+            Err(e) => (None, format!("`fab whoami` did not start: {e} (UNKNOWN, not broken)")),
+            Ok(g) if !g.finished() => (None, format!("`fab whoami` did not answer in {timeout_s}s (UNKNOWN: a probe that did not answer is no proof the stack is broken)")),
+            Ok(g) => {
+                let text = if g.err.is_empty() { g.out_text() } else { g.err_text() };
+                let line: String = text.lines().next().unwrap_or("").chars().take(160).collect();
+                if g.ok() {
+                    (Some(true), format!("`fab whoami` answered from {}", cwd.display()))
+                } else if text.contains(NO_CHECKOUT) {
+                    (None, format!("`fab whoami` ran from {}, no registered project's checkout, so it never asked fabd: {line} (UNKNOWN, not broken)", cwd.display()))
+                } else {
+                    (Some(false), line)
+                }
+            }
+        }
+    }
 
     fn load_seen(path: &Path) -> Result<Option<FabSeenDoc>, String> {
         match fleetd_infra::fs::read_regular(path) {
@@ -705,7 +778,7 @@ mod prod_panic_audit_tests {
     fn audit18_fabbind_corrupt_state_not_wiped() {
         use super::fabbind;
 
-        let dir = std::env::temp_dir().join(format!("current-audit18-fabbind-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-audit18-fabbind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(fabbind::SEEN_FILE);

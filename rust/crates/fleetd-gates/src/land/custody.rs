@@ -650,7 +650,7 @@ mod hardening_w4_tests {
     #[test]
     fn is_name_rejects_dot_traversal_and_leading_dash() {
         assert!(is_name("origin", 128));
-        assert!(is_name("fleet-main-neon", 128));
+        assert!(is_name("fleet-worker-1", 128));
         assert!(is_name("my.remote_1", 128));
         for bad in [".", "..", "-v", "--all", "--upload-pack"] {
             assert!(!is_name(bad, 128), "is_name must reject {bad:?}");

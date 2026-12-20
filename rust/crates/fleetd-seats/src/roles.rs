@@ -99,9 +99,32 @@ fn fill_slots(text: &str, mut fill: impl FnMut(&str) -> Result<Option<String>, S
     Ok(out)
 }
 
+/// Maximum byte size of a culture manifest or roles catalog file read through `filecache`.
+const ROLES_FILE_MAX_BYTES: u64 = 4 << 20;
+/// Maximum cached parsed role catalogs held by `roles::load`.
+const ROLES_CACHE_MAX: usize = 16;
+
+type RolesCacheEntry = (PathBuf, std::sync::Arc<[u8]>, std::sync::Arc<Catalog>);
+static ROLES_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<RolesCacheEntry>>> = std::sync::OnceLock::new();
+
+fn roles_cache() -> &'static std::sync::Mutex<Vec<RolesCacheEntry>> {
+    ROLES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new("seats.roles.catalog_cache", "roles.rs:ROLES_CACHE", "parsed roles catalog cache")
+                .bound(ROLES_CACHE_MAX);
+            let Some(held) = ROLES_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        std::sync::Mutex::new(Vec::new())
+    })
+}
+
 /// The catalog file a culture carries (its manifest's `carries.roles`), None when it carries no roles.
 pub fn catalog_path(culture: &Path) -> Result<Option<PathBuf>, String> {
-    match fleetd_infra::fs::read_regular(&culture.join("culture.json")) {
+    match fleetd_infra::filecache::read_bounded(&culture.join("culture.json"), ROLES_FILE_MAX_BYTES) {
         Ok(bytes) => {
             let doc: Value = fleetd_infra::json::decode(&bytes).map_err(|e| format!("{}: {e}", culture.join("culture.json").display()))?;
             match doc.get("carries").and_then(|c| c.get("roles")) {
@@ -167,10 +190,28 @@ pub fn parse(doc: &Value) -> Result<Catalog, String> {
 
 pub fn load(culture: &Path) -> Result<Option<Catalog>, String> {
     let Some(path) = catalog_path(culture)? else { return Ok(None) };
-    match fleetd_infra::fs::read_regular(&path) {
+    match fleetd_infra::filecache::read_bounded(&path, ROLES_FILE_MAX_BYTES) {
         Ok(bytes) => {
+            if let Ok(mut held) = roles_cache().lock() {
+                if let Some(pos) = held.iter().position(|(p, b, _)| *p == path && std::sync::Arc::ptr_eq(b, &bytes)) {
+                    let hit = std::sync::Arc::clone(&held[pos].2);
+                    if pos + 1 < held.len() {
+                        let entry = held.remove(pos);
+                        held.push(entry);
+                    }
+                    return Ok(Some((*hit).clone()));
+                }
+            }
             let doc: Value = fleetd_infra::json::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            parse(&doc).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+            let parsed = parse(&doc).map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Ok(mut held) = roles_cache().lock() {
+                held.retain(|(p, _, _)| *p != path);
+                while held.len() >= ROLES_CACHE_MAX {
+                    held.remove(0);
+                }
+                held.push((path, bytes, std::sync::Arc::new(parsed.clone())));
+            }
+            Ok(Some(parsed))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(Catalog::default())),
         Err(e) => Err(format!("{}: {e}", path.display())),

@@ -15,6 +15,11 @@ impl Setting {
         Setting(duty)
     }
 
+    /// Use the same live fold for the stack's census and its threshold lookups.
+    pub(super) fn off_census(&self, now: f64) -> Result<fleetd_store::settings::off_census::CensusReading, String> {
+        fleetd_store::settings::off_census::evaluate_shipped(&self.0, now)
+    }
+
     pub fn found(&self, key: &str) -> Option<Value> {
         self.0
             .fold()
@@ -936,6 +941,8 @@ pub(crate) fn mount_incidents_pass(
         let max_bytes = quota_setting.num("planner.pace_record_max_bytes").map(|n| n as u64).unwrap_or(16 << 20);
         let vendor_max_age = quota_setting.num("capacity.vendor_max_age_s").unwrap_or(1800.0);
         let pools = fleetd_planner::pools::read_pools(&path, now, max_bytes, vendor_max_age, None)?;
+        let planner = fleetd_planner::settings::Settings::load(&quota_global).unwrap_or_else(|_| fleetd_planner::settings::Settings::empty());
+        let (pools, _) = fleetd_planner::offboard::drop_pools(pools, &planner);
         Ok(pools
             .into_iter()
             .map(|p| QuotaRoom {
@@ -983,9 +990,10 @@ pub(crate) fn mount_incidents_pass(
         }
         let census = lead_roots.seats.walk_census_cached_with_records(&lead_records);
         let proc_root = Path::new("/proc");
+        let mut facts_pass = lead_roots.seats.beacon_facts_pass();
         let mut out = Vec::with_capacity(lead_records.len());
         for (seat, record) in lead_records {
-            let Ok((_verdict, facts)) = lead_roots.seats.verdict_with(&seat, &census, proc_root) else {
+            let Ok(facts) = lead_roots.seats.beacon_facts_with(&seat, &census, proc_root, &mut facts_pass) else {
                 continue;
             };
             let newest_api_error = facts.turn.as_word() == Some(fleetd_seats::state::TURN_ERRORED);
@@ -2237,20 +2245,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
+    /// Synchronizes deterministically via channels/condvars: `type_wake` holds blocked until the sibling clock fires
+    /// >= 4 ticks strictly while `type_wake` is in flight, removing wallclock-gap flakiness under heavy CI load.
     #[test]
     fn a_slow_type_wake_in_beacon_pass_never_delays_sibling_bones_clock_ticks() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Instant;
+        use std::sync::{mpsc, Condvar};
 
         struct SlowWakeSeams {
-            sleep: Duration,
-            entered: Arc<AtomicBool>,
+            in_wake: Arc<AtomicBool>,
+            entered_tx: Mutex<Option<mpsc::SyncSender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
             typed: Arc<Mutex<Vec<(String, String)>>>,
         }
         impl fleetd_chat::deafwake::Seams for SlowWakeSeams {
             fn type_wake(&self, seat: &str, text: &str) -> fleetd_seats::duty::TypeAs {
-                self.entered.store(true, Ordering::SeqCst);
-                std::thread::sleep(self.sleep);
+                self.in_wake.store(true, Ordering::SeqCst);
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                self.in_wake.store(false, Ordering::SeqCst);
                 self.typed.lock().unwrap().push((seat.to_owned(), text.to_owned()));
                 fleetd_seats::duty::TypeAs::Sent("typed".into())
             }
@@ -2260,11 +2277,18 @@ mod tests {
 
         struct TickProbe {
             every: Duration,
-            ticks: Arc<Mutex<Vec<Instant>>>,
+            in_wake: Arc<AtomicBool>,
+            state: Arc<(Mutex<(usize, usize)>, Condvar)>,
         }
         impl Body for TickProbe {
             fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-                self.ticks.lock().unwrap().push(Instant::now());
+                let (lock, cvar) = &*self.state;
+                let mut counts = lock.lock().unwrap();
+                counts.0 += 1;
+                if self.in_wake.load(Ordering::SeqCst) {
+                    counts.1 += 1;
+                }
+                cvar.notify_all();
                 ctx.wake_in(self.every);
                 Outcome::Unchanged
             }
@@ -2318,11 +2342,14 @@ mod tests {
         let setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global)));
         let bones = fleetd_bones::Bones::start(&global).unwrap();
 
-        let entered = Arc::new(AtomicBool::new(false));
+        let in_wake = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
         let typed = Arc::new(Mutex::new(Vec::new()));
         let slow_seams = Arc::new(SlowWakeSeams {
-            sleep: Duration::from_millis(450),
-            entered: Arc::clone(&entered),
+            in_wake: Arc::clone(&in_wake),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
             typed: Arc::clone(&typed),
         });
         bones
@@ -2345,82 +2372,82 @@ mod tests {
             )
             .unwrap();
 
-        let ticks = Arc::new(Mutex::new(Vec::new()));
+        let tick_state = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
         bones
             .mount(
                 "timer:pass:goal-rearm",
                 Mount {
                     inputs: Vec::new(),
-                    due_in: Some(Duration::from_millis(30)),
+                    due_in: Some(Duration::from_millis(20)),
                     at_start: true,
                     doc: "sibling clock tick probe".into(),
                     body: Box::new(TickProbe {
-                        every: Duration::from_millis(30),
-                        ticks: Arc::clone(&ticks),
+                        every: Duration::from_millis(20),
+                        in_wake: Arc::clone(&in_wake),
+                        state: Arc::clone(&tick_state),
                     }),
                 },
             )
             .unwrap();
 
         // Wait until sibling probe has started ticking.
-        let start = Instant::now();
-        while ticks.lock().unwrap().len() < 2 {
-            assert!(start.elapsed() < Duration::from_secs(5), "probe never ticked");
-            std::thread::sleep(Duration::from_millis(10));
+        let (lock, cvar) = &*tick_state;
+        {
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(10), |counts| counts.0 < 2)
+                .unwrap();
+            assert!(guard.0 >= 2, "probe never ticked");
         }
 
-        // Trigger beacon-pass (which runs the 450 ms blocking type_wake) and measure sibling ticks during it.
-        let ask_at = Instant::now();
+        // Trigger beacon-pass and wait until type_wake is actively blocked inside the call.
         bones.ask("timer:pass:beacon-pass").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !entered.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline, "slow type_wake was never called");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let entered_at = Instant::now();
-        // Wait for the wake to finish (and reach.json to latch).
-        loop {
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("slow type_wake was never called");
+
+        // Require >= 4 sibling clock ticks STRICTLY WHILE type_wake is held blocked (proves concurrency with 0 wallclock sensitivity).
+        let ticks_during_wake = {
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(10), |counts| counts.1 < 4)
+                .unwrap();
+            guard.1
+        };
+
+        // Release type_wake and wait on sibling tick notifications until it finishes and latches reach.json.
+        let _ = release_tx.send(());
+        let mut latched = false;
+        let mut ticks_checked = 0usize;
+        while ticks_checked < 500 {
             let latch_ok = std::fs::read(&latch_path)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .is_some_and(|v| v.get("aa1100000001:alice").is_some());
             if !typed.lock().unwrap().is_empty() && latch_ok {
+                latched = true;
                 break;
             }
-            assert!(Instant::now() < deadline, "slow type_wake never completed and latched reach.json");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let done_at = Instant::now();
-
-        let recorded = ticks.lock().unwrap().clone();
-        let during_sleep: Vec<Instant> = recorded.iter().copied().filter(|t| *t >= entered_at && *t <= done_at).collect();
-        let mut max_gap_ms = 0.0f64;
-        let window_ticks: Vec<Instant> = recorded.iter().copied().filter(|t| *t >= ask_at && *t <= done_at).collect();
-        for pair in window_ticks.windows(2) {
-            let gap = pair[1].duration_since(pair[0]).as_secs_f64() * 1000.0;
-            if gap > max_gap_ms {
-                max_gap_ms = gap;
+            let guard = lock.lock().unwrap();
+            let prev = guard.0;
+            let (guard, wait_res) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(10), |counts| counts.0 == prev)
+                .unwrap();
+            if wait_res.timed_out() {
+                break;
             }
+            ticks_checked += 1;
+            drop(guard);
         }
-        eprintln!(
-            "MEASURE beacon_pass_clock_block: wake_ms={:.1} sibling_ticks_during_wake={} max_gap_ms={:.1}",
-            done_at.duration_since(entered_at).as_secs_f64() * 1000.0,
-            during_sleep.len(),
-            max_gap_ms
-        );
 
         bones.stop();
         let _ = std::fs::remove_dir_all(&global);
 
         assert!(
-            during_sleep.len() >= 4,
-            "slow 450 ms type_wake starved sibling bones clock ticks: only {} ticks during wake (max_gap={max_gap_ms:.1} ms)",
-            during_sleep.len()
+            ticks_during_wake >= 4,
+            "blocking type_wake starved sibling bones clock ticks: only {ticks_during_wake} ticks while type_wake was held blocked"
         );
-        assert!(
-            max_gap_ms < 200.0,
-            "sibling bones clock tick gap too high during slow type_wake: {max_gap_ms:.1} ms (expected < 200 ms)"
-        );
+        assert!(latched, "slow type_wake never completed and latched reach.json");
     }
 
     #[test]

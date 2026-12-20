@@ -1205,7 +1205,7 @@ mod tests {
 
     #[test]
     fn a_partial_row_still_counts_against_the_cap() {
-        const CHILD: &str = "CURRENT_RECORDER_PARTIAL_ROW_CHILD";
+        const CHILD: &str = "FLEET_RECORDER_PARTIAL_ROW_CHILD";
         if std::env::var_os(CHILD).is_none() {
             // Limit only the child, not the parallel test harness; surface EFBIG instead of SIGXFSZ.
             // Pipe its report so the limit applies to the journal, not an inherited Fab log file.

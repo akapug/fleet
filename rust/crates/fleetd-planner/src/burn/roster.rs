@@ -458,10 +458,10 @@ fn describe_down(rec: &Py) -> String {
 }
 
 
-/// The register's seats as duty 2 records them (crate::capacity::read_register_with_current), with the settings it was read under.
+/// The register's seats as duty 2 records them (crate::capacity::read_register_with_front), with the settings it was read under.
 fn register_of(call: &Verb) -> Result<(Settings, BTreeMap<String, crate::capacity::Seat>), String> {
     let settings = Settings::load(call.state_root)?;
-    let mut register = crate::capacity::read_register_with_current(call.state_root, &settings)?;
+    let mut register = crate::capacity::read_register_with_front(call.state_root, &settings)?;
     crate::capacity::check_recorded_families(&mut register, &settings);
     Ok((settings, register))
 }
@@ -504,7 +504,7 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
             "fleet burn roster --offer --apply: the rent-out offer's DM door has no 0.1 owner yet, so nothing was sent; `fleet burn roster --offer` prints the seats an offer would go to",
         );
     }
-    let register = match crate::capacity::read_register_with_current(call.state_root, settings) {
+    let register = match crate::capacity::read_register_with_front(call.state_root, settings) {
         Ok(r) => r,
         Err(why) => return Read::Answer(Answer { lines: Vec::new(), notes: vec![format!("fleet burn roster: UNKNOWN: {why}")], rc: 1 }),
     };

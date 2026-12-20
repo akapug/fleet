@@ -19,6 +19,12 @@ pub struct Seat<'a> {
     pub parked: bool,
 }
 
+/// Each live working seat's constant lane count (`lane_plan.seat_floor_lanes`); a null setting restores the shipped number.
+pub fn seat_floor_lanes(s: &Settings) -> i64 {
+    let number = |key: &str| s.number(key).or_else(|| Settings::empty().number(key));
+    number("lane_plan.seat_floor_lanes").filter(|n| *n >= 0.0 && n.fract() == 0.0).map_or(0, |n| n as i64)
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Ceiling {
     pub cap: Option<i64>,
@@ -106,7 +112,7 @@ pub fn seat_caps(seats: &[Seat<'_>], pools: Result<(), &str>, modes: &BTreeMap<S
     }
     let number = |key: &str| s.number(key).or_else(|| Settings::empty().number(key));
     let floor = number("capacity.lead_lane_floor").filter(|n| *n >= 0.0 && n.fract() == 0.0).map_or(0, |n| n as i64);
-    let seat_floor = number("lane_plan.seat_floor_lanes").filter(|n| *n >= 0.0 && n.fract() == 0.0).map_or(0, |n| n as i64);
+    let seat_floor = seat_floor_lanes(s);
     for (key, (rows, share)) in groups {
         let (budget, evidence) = match (&key, share) {
             (Group::Key(label), Share::Key(pool)) => {
@@ -178,6 +184,39 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
         }
     }
     out
+}
+
+/// The working seats the planner places on each pool by family, whatever draw a proxy log proves: the pool a seat's own
+/// ceiling reads (`mode_row`, the mapping `seat_caps` uses), and, per family word, the seats of a family no published pool
+/// meters (the ones `seat_caps` gives the authorized cap). A pool's own proven `seats` and its pacing are not read from here.
+#[derive(Default)]
+pub struct Declared {
+    pub by_pool: BTreeMap<String, Vec<String>>,
+    pub unmetered: BTreeMap<String, Vec<String>>,
+}
+
+pub fn declared_seats(seats: &[Seat<'_>], pools: Result<(), &str>, modes: &BTreeMap<String, Mode>, budgets: &Value, s: &Settings) -> Declared {
+    let mut out = Declared::default();
+    let keyed = budget_pools(budgets);
+    for seat in seats.iter().filter(|x| !keyed.contains_key(x.name)) {
+        let Some(family) = seat.family.filter(|f| !f.is_empty()) else { continue };
+        match mode_row(seat, family, modes, s) {
+            Some((_, row)) => out.by_pool.entry(row.pool).or_default().push(seat.name.to_owned()),
+            None if pools.is_ok() => out.unmetered.entry(family_word(family, s)).or_default().push(seat.name.to_owned()),
+            None => {}
+        }
+    }
+    for names in out.by_pool.values_mut().chain(out.unmetered.values_mut()) {
+        names.sort();
+    }
+    out
+}
+
+/// The room an unmetered family's declared seats sit in: no meter reads it, so every meter field is null.
+pub fn unmetered_room(family: &str, seats: &[String]) -> Value {
+    json!({"name": format!("{family} pool (unmetered)"), "family": family, "unmetered": true, "quota_known": false,
+           "left_pct": null, "reset_h": null, "burn_pct_h": null, "capacity_pct": null, "seats": [], "declared_seats": seats,
+           "says": format!("no meter reads the {family} pool; its declared seats are placed by family only")})
 }
 
 fn water_fill<'a>(rows: &[&Seat<'a>], budget: i64, burst: impl Fn(&str) -> bool) -> BTreeMap<&'a str, i64> {
@@ -411,7 +450,7 @@ mod tests {
             let s = Settings::from_doc(serde_json::Map::from_iter([("capacity.lead_lane_floor".into(), floor)]));
             seat_caps(&seats, Ok(()), modes, &Value::Null, &s)["b"].cap
         };
-        assert_eq!(read(&modes, Value::Null), Some(2));
+        assert_eq!(read(&modes, Value::Null), Some(2)); // null restores the shipped floor
         assert_eq!(read(&modes, json!(0)), Some(0));
         assert_eq!(read(&modes, json!(8)), Some(3));
         modes.get_mut("codex").unwrap().basis = "default rate".into();

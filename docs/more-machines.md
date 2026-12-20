@@ -86,7 +86,12 @@ Set `threads` and `ram_gb` to what machine B actually has. Fab places jobs on it
 
 `fab init-local` wrote that file with only the `"local"` executor; keep the `"local"` row and add the rest.
 
-One setting to know about: Fab wants about 58 GB free on a node's hot disk before it places a job there (`node.min_free_gb` 25 plus `node.expected_disk_gb` 32). If machine B has less free, lower them in `"policy"`, for example `{"node.min_free_gb": 5, "node.expected_disk_gb": 4}`; a job that cannot place says so in its status line (`disk_blocked: ... under the ... placement floor`).
+Free space on the node's hot disk must meet both limits:
+
+- The default placement floor is 57 GiB: `node.min_free_gb` (25) plus `node.expected_disk_gb` (32).
+- The job also needs room for its scratch space, the same 25 GiB minimum and a 1 GiB reserve. For example, a first job with no scratch estimate or explicit request gets a 32 GiB scratch allowance by default, so it needs **58 GiB** free.
+
+If a job waits, read its `disk_blocked` status line. It names the placement floor or the job's scratch requirement. If machine B has a smaller disk, you can lower the defaults in `"policy"`, for example `{"node.min_free_gb": 5, "node.expected_disk_gb": 4}`. That lowers the floor to 9 GiB, but the job still needs room for scratch space and the reserve.
 
 Restart `fabd` on machine A: find the running one with `pgrep -af 'fabd --state-root'` and stop it with `kill`, then start it again from the shell that has the profile lines:
 
@@ -126,6 +131,8 @@ fleet settings set console.tailnet_peers LAPTOP --because "my laptop"
 Both values must be tailnet addresses; anything else is refused at the next start with the reason in `fleetd`'s output (`console not served on the tailnet (refused: ...)`), and the console stays on `127.0.0.1`. Restart `fleetd`, then on the laptop open `http://A:7433/`. That address is read-only by default. Any tailnet device not named in `console.tailnet_peers` gets `403`.
 
 For a personal laptop or phone, the owner must also enroll its Tailscale `login/stable-node-ID` in `console.owner_devices`. Use `console.worker_devices` to exclude every registered Fab worker (`SSH-alias/stable-node-ID`) and other shared machines. Do not enroll a machine that runs agents. An IP address alone never grants write access. On an enrolled device open **On You**, then press **Sign in on this device**. Device sessions last up to 90 days and renew with use. To end this browser session, press **Sign out** on **Home** or **On You**. Signing out leaves the device enrolled. Remove its entry from `console.owner_devices` to stop further sign-ins and writes. The owner form uses the existing settings allowlist; a customized `console.write_routes` does not automatically gain owner actions. If the local Tailscale daemon, device identity or complete local Fab register cannot be verified, the console stays read-only. The hub still requires its separate owner sign-in.
+
+Over plain HTTP the tailnet console is read-only for writes that need a secure origin. The console can also serve the same door over TLS on its own unprivileged port, `console.tls_port` (7443), so the sign-in and the writes work from a phone: `console.tls` (off by default) turns it on, with `console.tls_cert` and `console.tls_key` naming the PEM certificate chain and its key. It is refused unless `console.tailnet_bind` and `console.tailnet_peers` are set (a TLS console is a tailnet console only), and on that door the browser's Host and Origin must be exactly `https://<tailnet name>:7443`. On a Tailscale network `tailscale cert <your tailnet name>` issues a certificate the browser trusts. The door serves `:7443`, not `:443`.
 
 ## What this guide was tested on
 

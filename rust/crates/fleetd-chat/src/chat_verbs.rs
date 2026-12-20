@@ -79,7 +79,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn standup_and_council_match_prior_folded_contract() {
+    fn standup_and_council_match_folded_contract() {
         let help = serve_standup(&["--help".into()]);
         assert_eq!(help.rc, 0);
         assert_eq!(help.lines.len(), 2);

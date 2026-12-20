@@ -23,7 +23,7 @@ func startFakeServerWithFeatures(
 	handler func(conn net.Conn, req map[string]any) (map[string]any, bool),
 ) *fakeServer {
 	t.Helper()
-	sockDir, err := os.MkdirTemp("/tmp", "current-r1-")
+	sockDir, err := os.MkdirTemp("/tmp", "fab-r1-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +585,7 @@ func TestRow1FabCapacityJSONObjectAndNodesArrayParity(t *testing.T) {
 			t.Fatalf("%s capacity --json queued=%#v, want 1-element array", via, doc["queued"])
 		}
 		if fabclient.NumInt(doc["total_cores"]) != 32 {
-			t.Fatalf("%s capacity --json lost current total_cores field: %#v", via, doc)
+			t.Fatalf("%s capacity --json lost total_cores field: %#v", via, doc)
 		}
 		if lastCapReq["project"] != "demo" {
 			t.Fatalf("%s capacity.read project=%v, want demo", via, lastCapReq["project"])
@@ -596,24 +596,23 @@ func TestRow1FabCapacityJSONObjectAndNodesArrayParity(t *testing.T) {
 		}
 	}
 
-	// 2. --check exit codes: OK -> 0, RED -> 2, missing -> 3.
-	code, _, stderr := captureRun([]string{"capacity", "--json", "--check", "--client-root", rootDir})
-	if code != 0 {
-		t.Fatalf("capacity --check OK exit=%d stderr=%q", code, stderr)
-	}
-	mu.Lock()
-	meterState = "RED"
-	mu.Unlock()
-	code, _, stderr = captureRun([]string{"capacity", "--json", "--check", "--client-root", rootDir})
-	if code != 2 {
-		t.Fatalf("capacity --check RED exit=%d want 2 stderr=%q", code, stderr)
-	}
-	mu.Lock()
-	meterState = ""
-	mu.Unlock()
-	code, _, stderr = captureRun([]string{"capacity", "--json", "--check", "--client-root", rootDir})
-	if code != 3 {
-		t.Fatalf("capacity --check missing meter exit=%d want 3 stderr=%q", code, stderr)
+	// 2. The text and JSON checks agree, including incomplete and absent readings.
+	for _, arm := range []struct {
+		state string
+		want  int
+	}{{"OK", 0}, {"RED", 2}, {"UNKNOWN", 3}, {"", 3}} {
+		mu.Lock()
+		meterState = arm.state
+		mu.Unlock()
+		for _, format := range []string{"--json", "--meter"} {
+			code, out, errOut := captureRun([]string{"capacity", format, "--check", "--client-root", rootDir})
+			if code != arm.want {
+				t.Fatalf("capacity %s --check %q exit=%d want %d stderr=%q", format, arm.state, code, arm.want, errOut)
+			}
+			if format == "--meter" && arm.state != "" && !strings.Contains(out, "METER "+arm.state) {
+				t.Fatalf("lost server meter line: %q", out)
+			}
+		}
 	}
 
 	// 3. Plain text `fab capacity` succeeds and prints host/state.

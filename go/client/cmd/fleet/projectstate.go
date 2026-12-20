@@ -24,7 +24,7 @@ func projectState(verb string, args []string, out, errOut io.Writer) int {
 	fs.SetOutput(errOut)
 	path := fs.String("sock", "", "explicit fleetd socket")
 	keyPath := fs.String("key-file", "", "explicit caller key")
-	timeoutMS := fs.Int("timeout", 2000, "per-call deadline milliseconds")
+	timeoutMS := fs.Int("timeout", -1, "per-call deadline milliseconds (default: the op's client.op_deadline_ms)")
 	if fs.Parse(args) != nil {
 		return 2
 	}
@@ -49,7 +49,7 @@ func projectState(verb string, args []string, out, errOut io.Writer) int {
 		fields["key"] = tail[1]
 		fields["rel"] = tail[2]
 	}
-	if op == "" || !filepath.IsAbs(*path) || !filepath.IsAbs(*keyPath) || *timeoutMS <= 0 {
+	if op == "" || !filepath.IsAbs(*path) || !filepath.IsAbs(*keyPath) || *timeoutMS < -1 || *timeoutMS == 0 {
 		fmt.Fprintln(errOut, "basic read only: team KEY | roots plan KEY | roots path KEY REL; explicit --sock ABS --key-file ABS required; migration/copy/rollback/team mutation/roster/allocation unavailable")
 		return 2
 	}
@@ -58,7 +58,7 @@ func projectState(verb string, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "UNKNOWN: identity binding unavailable")
 		return 1
 	}
-	timeout := time.Duration(*timeoutMS) * time.Millisecond
+	timeout := time.Duration(opTimeoutMs(*path, op, *timeoutMS)) * time.Millisecond
 	client, err := sock.DialKeyForOp(*path, op, timeout, key)
 	if err != nil {
 		fmt.Fprintln(errOut, "UNKNOWN: project service unavailable")

@@ -6,7 +6,7 @@ use crate::keeper::mainstate::{self, Lands};
 use fleetd_bones::clock::{hold, Body, Ctx, Mount, Outcome};
 use fleetd_bones::heal::g;
 use fleetd_bones::kernel::secs;
-use fleetd_bones::land_passes::{lands_past, main_green, main_red_run, verdict_age, LandsState, MainState};
+use fleetd_bones::land_passes::{green, lands_past, red_run, verdict_age, JudgedRow, LandsState, MainState};
 use fleetd_bones::stack_pass::layers::{MainStatus, MainVerdict};
 use fleetd_bones::tails::py_str;
 use fleetd_bones::work_passes::clock_day_hm;
@@ -20,6 +20,8 @@ use std::time::SystemTime;
 
 const RELIEF: &str = "while main is unjudged, land your READY tips as one batch: fleet land batch TIP|PATCH TIP|PATCH... \
                       --apply (one change on main for them all, one push rung on their union)";
+
+const REDS_NAMED: usize = 4;
 
 /// CPython's float `a // b` (floatobject.c `_float_div_mod`), never a bare `floor(a / b)`.
 fn floordiv(a: f64, b: f64) -> f64 {
@@ -86,11 +88,46 @@ pub(crate) fn spans(rows: impl IntoIterator<Item = (f64, (u64, u64))>, start: f6
     (red, unknown, covered, episodes)
 }
 
-fn stale_head(main: &MainState, lands: &LandsState, bounds: Option<&Map<String, Value>>, now: f64) -> Option<String> {
-    let (last, bounds) = (main.published.last().filter(|l| !l.gap && l.tip.as_deref().is_some_and(|t| !t.is_empty()))?, bounds?);
+/// While main is ahead of the judged tip (the newest row is `mainstate::view`'s `stale, judging`), the keeper's last
+/// completed judgment of that tip and when main first moved past it. Counts alone cannot establish a readable
+/// publication: a forked main_order can still charge (0, 0). Require a matching completed verdict and use the
+/// current unmasked grade, including its red names, never a cached colour inferred from the span counters.
+fn judging(main: &MainState) -> Option<(&JudgedRow, f64)> {
+    let last = main.published.last().filter(|l| l.stale && !l.gap)?;
+    let current = main.unmasked.as_ref().filter(|r| matches!(r.colour.as_str(), "GREEN" | "RED"))?;
+    let mut since = last.at;
+    for row in main.published.iter().rev() {
+        if row.gap || row.tip != last.tip { return None; }
+        if !row.stale {
+            return (row.tip == current.tip && row.published_at == current.published_at
+                && row.colour == current.colour && row.charged() == current.charged()).then_some((current, since));
+        }
+        since = since.min(row.at);
+    }
+    None
+}
+
+/// The verdict main's head reads: the newest row, or while the keeper judges a newer main, its last completed judgment.
+fn head_row(main: &MainState) -> Option<&JudgedRow> {
+    judging(main).map(|(row, _)| row).or_else(|| main.published.last())
+}
+
+/// `mainstate::freshness` of the verdict the head reads: lands counted past the judged tip by the newest row (unread
+/// when the lands fold never saw main take it), the age from the judgment's own publication, never from a stale row's
+/// fold time, which every move of main resets.
+fn head_freshness(main: &MainState, lands: &LandsState, bounds: Option<&Map<String, Value>>, now: f64) -> Option<mainstate::Fresh> {
+    let last = main.published.last()?;
     let counted = match lands_past(Some(lands), last) { Ok(n) => Lands::Count(n as u64), Err(why) => Lands::Unread(why) };
-    let judged = super::freshness_judged(main, last);
-    let fact = mainstate::freshness(&judged, now, Some(bounds), &counted);
+    let judged = match judging(main) {
+        Some((row, _)) => serde_json::json!({"sha": row.tip, "published_at": row.at}),
+        None => super::freshness_judged(main, last),
+    };
+    Some(mainstate::freshness(&judged, now, bounds, &counted))
+}
+
+fn stale_head(main: &MainState, lands: &LandsState, bounds: Option<&Map<String, Value>>, now: f64) -> Option<String> {
+    main.published.last().filter(|l| !l.gap && l.tip.as_deref().is_some_and(|t| !t.is_empty()))?;
+    let fact = head_freshness(main, lands, Some(bounds?), now)?;
     (fact.state != "fresh").then(|| mainstate::parenthetical(&fact))
 }
 
@@ -100,16 +137,24 @@ pub fn main_lines(main: &MainState, lands: &LandsState, args: &[String], now: f6
         Some(i) => py_float(args.get(i + 1).ok_or("IndexError: list index out of range")?)?,
     };
     let stale = stale_head(main, lands, bounds, now);
-    let head = match (main.published.last(), &stale, main_red_run(main)) {
+    let judging = judging(main);
+    let reads = head_row(main);
+    let head = match (main.published.last(), &stale, reads.and_then(red_run)) {
         (None, _, _) => "main UNKNOWN: no keeper verdict read yet".to_string(),
         (Some(_), Some(stale), _) => format!("main UNKNOWN ({stale})"),
         (Some(last), None, Some((since, tip))) => {
-            let named = if last.reds.is_empty() { String::new() } else {
-                let more = if last.reds.len() > 4 { format!(" \u{2026}+{}", last.reds.len() - 4) } else { String::new() };
-                format!("; red: {}{more}", last.reds[..last.reds.len().min(4)].join(", "))
+            let reds = &reads.unwrap_or(last).reds;
+            let named = if reds.is_empty() { String::new() } else {
+                let more = if reds.len() > REDS_NAMED { format!(" \u{2026}+{}", reds.len() - REDS_NAMED) } else { String::new() };
+                format!("; red: {}{more}", reds[..reds.len().min(REDS_NAMED)].join(", "))
             };
             format!("main RED since {} ({} min), first red verdict at {}{named} (culprits: fleet q episodes)",
                 clock_day_hm(Some(since)), min_d(now - since)?, head12(tip.as_deref().unwrap_or("")))
+        }
+        (Some(last), None, None) if judging.is_some_and(|(row, _)| green(row)) => {
+            let (row, since) = judging.unwrap_or((last, now));
+            format!("main green at {} (judging {}, {} min)", head12(row.tip.as_deref().unwrap_or("")),
+                head12(last.main_tip.as_deref().unwrap_or("")), min_d(now - since)?)
         }
         (Some(last), None, None) => {
             let why = match last.why.as_deref().filter(|w| !w.is_empty()) {
@@ -118,7 +163,7 @@ pub fn main_lines(main: &MainState, lands: &LandsState, args: &[String], now: f6
                 None if last.gap => "a gap in the keeper's record since".to_string(),
                 None => format!("keeper verdict {} old", pk_span(now - last.at)),
             };
-            let colour = if main_green(main).is_some() { "green" } else { "UNKNOWN" };
+            let colour = if green(last) { "green" } else { "UNKNOWN" };
             format!("main {colour} at {} ({why})", head12(last.tip.as_deref().unwrap_or("")))
         }
     };
@@ -305,18 +350,14 @@ pub fn stack_main_verdict(
             None => "no trunk keeper verdict read yet".into(),
         });
     };
-    let status = if let Some((since, _)) = main_red_run(main) {
+    let reads = head_row(main).unwrap_or(last);
+    let status = if let Some((since, _)) = red_run(reads) {
         MainStatus::Red {
             since,
             verdict_age: verdict_age(main, Some(lands), now).unwrap_or_else(|| "verdict age unread".into()),
         }
-    } else if main_green(main).is_some() {
-        let counted = match lands_past(Some(lands), last) {
-            Ok(n) => Lands::Count(n as u64),
-            Err(why) => Lands::Unread(why),
-        };
-        let judged = super::freshness_judged(main, last);
-        let fact = mainstate::freshness(&judged, now, bounds, &counted);
+    } else if green(reads) {
+        let fact = head_freshness(main, lands, bounds, now).ok_or("no trunk keeper verdict read yet")?;
         match fact.state {
             "fresh" => MainStatus::Green,
             "stale" | "broken" => MainStatus::StaleGreen {
@@ -342,7 +383,7 @@ pub fn stack_main_verdict(
             }),
         }
     };
-    Ok(MainVerdict { status, verdict_at: last.at, source })
+    Ok(MainVerdict { status, verdict_at: reads.at, source })
 }
 
 /// Read the stack's `main` verdict from the shared keeper watch `Held`, reading fab's freshness bounds before locking.
@@ -468,5 +509,132 @@ mod stack_main_tests {
         main_apply(&mut st, now, 86_400.0, unk);
         let v = stack_main_verdict(&st, &lands, Some(&b), "tk.json".into(), None, now).unwrap();
         assert!(matches!(v.status, MainStatus::Unread { ref why } if why.contains("2 unread")), "{v:?}");
+    }
+}
+
+#[cfg(test)]
+mod judging_tests {
+    //! While the keeper judges a newer main, `fleet q main` reads its last completed judgment, graded by that
+    //! judgment's own freshness.
+    use super::*;
+    use serde_json::json;
+
+    const T: f64 = 1_797_000_000.0;
+    const DAY: f64 = 86_400.0;
+
+    fn sha(c: char) -> String {
+        c.to_string().repeat(40)
+    }
+
+    fn record(c: char, at: f64, red: &[&str]) -> Map<String, Value> {
+        json!({"judged": {"sha": sha(c), "tree": sha('e'), "by": "keeper", "at": at, "published_at": at, "whole": true,
+            "suite": true, "green": red.is_empty(), "modules": 10, "red": red, "unread": [], "new": [],
+            "main_order": {"version": 1, "frontier": [sha(c)]}}})
+        .as_object()
+        .cloned()
+        .unwrap()
+    }
+
+    fn bounds() -> Map<String, Value> {
+        json!({mainstate::STALE_S: 1800, mainstate::BROKEN_S: 3600, mainstate::UNJUDGED_MAX: 3}).as_object().cloned().unwrap()
+    }
+
+    /// Main took A at `arrived`, then each of `moves` (tip, at): the lands fold `fleet q main` counts lands past A by.
+    fn lands(arrived: f64, moves: &[(char, f64)]) -> LandsState {
+        let rows: Vec<Value> = moves.iter().map(|(c, at)| json!({"at": at, "old": null, "new": sha(*c), "kind": "push", "n": 1,
+            "commits": [], "sessions": [], "models": []})).collect();
+        serde_json::from_value(json!({"lands": rows, "seen": {}, "release": null, "flip": null, "arrived": {sha('a'): arrived},
+            "arrived_ref": null, "behind": null, "called": {}})).unwrap()
+    }
+
+    /// Folds A's publication at its own time, then the same record once per later move of main, as the record source does.
+    fn fold(publication: &Map<String, Value>, published: f64, moves: &[(char, f64)]) -> Land {
+        let mut land = Land { current_tip: Some(sha('a')), ..Land::default() };
+        land.fold_record(publication, published, DAY);
+        for (c, at) in moves {
+            land.current_tip = Some(sha(*c));
+            land.fold_record(publication, *at, DAY);
+        }
+        land
+    }
+
+    fn head(land: &Land, lands: &LandsState) -> String {
+        main_lines(&land.main, lands, &[], T, Some(&bounds())).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_green_judgment_reads_green_while_the_keeper_judges_a_newer_main() {
+        let moves = [('b', T - 300.0), ('c', T - 120.0)];
+        let land = fold(&record('a', T - 600.0, &[]), T - 600.0, &moves);
+        let lands = lands(T - 700.0, &moves);
+        // The lag runs from main's first move past A (5 min), not from the newest move (2 min).
+        assert_eq!(head(&land, &lands), "main green at aaaaaaaaaaaa (judging cccccccccccc, 5 min)");
+        let lines = main_lines(&land.main, &lands, &[], T, Some(&bounds())).unwrap();
+        assert_eq!(lines[1], "over 24h: red 0 min in 0 episode(s), unknown 0 min, covered 10 of 1440 min");
+        assert_eq!(lines.len(), 2, "no relief line while the judgment is fresh: {lines:?}");
+        let stack = stack_main_verdict(&land.main, &lands, Some(&bounds()), "tk.json".into(), None, T).unwrap();
+        assert_eq!(stack.status, MainStatus::Green, "the stack reads the same truth");
+    }
+
+    #[test]
+    fn a_judgment_past_the_keepers_freshness_bounds_reads_unknown_while_judging() {
+        // 40 min old, over tasks.trunk_keeper.verdict_stale_s (30 min).
+        let moves = [('b', T - 300.0), ('c', T - 120.0)];
+        let land = fold(&record('a', T - 2400.0, &[]), T - 2400.0, &moves);
+        let got = head(&land, &lands(T - 2500.0, &moves));
+        assert!(got.starts_with("main UNKNOWN (40m"), "{got}");
+        // Four lands past A, over tasks.trunk_keeper.unjudged_lands_max (3).
+        let moves = [('b', T - 400.0), ('c', T - 300.0), ('d', T - 200.0), ('f', T - 100.0)];
+        let land = fold(&record('a', T - 600.0, &[]), T - 600.0, &moves);
+        let got = head(&land, &lands(T - 700.0, &moves));
+        assert!(got.starts_with("main UNKNOWN (") && got.contains("4 land(s) unjudged"), "{got}");
+        // Lands the fold never saw main take: unread, never green.
+        let got = head(&land, &LandsState::default());
+        assert!(got.starts_with("main UNKNOWN ("), "{got}");
+    }
+
+    #[test]
+    fn a_red_judgment_stays_red_while_the_keeper_judges_a_newer_main() {
+        let moves = [('b', T - 300.0)];
+        let mut land = fold(&record('a', T - 600.0, &["mod.test_x"]), T - 600.0, &moves);
+        let lands = lands(T - 700.0, &moves);
+        let got = head(&land, &lands);
+        assert!(got.starts_with("main RED since ") && got.contains("first red verdict at aaaaaaaaaaaa; red: mod.test_x"), "{got}");
+        land.fold_record(&record('a', T - 600.0, &["mod.test_y"]), T - 120.0, DAY);
+        let got = head(&land, &lands);
+        assert!(got.contains("red: mod.test_y") && !got.contains("mod.test_x"), "{got}");
+    }
+
+    #[test]
+    fn a_fork_reported_while_already_judging_cannot_borrow_the_previous_green() {
+        let moves = [('b', T - 300.0)];
+        let mut publication = record('a', T - 600.0, &[]);
+        let mut land = fold(&publication, T - 600.0, &moves);
+        let lands = lands(T - 700.0, &moves);
+        assert!(head(&land, &lands).starts_with("main green at"));
+        // Neither the judged SHA nor the red/unread counts change, but the verdict is no longer trustworthy.
+        publication["judged"]["main_order"]["frontier"] = json!([sha('a'), sha('d')]);
+        land.fold_record(&publication, T - 120.0, DAY);
+        let got = head(&land, &lands);
+        assert!(got.starts_with("main UNKNOWN"), "{got}");
+        let stack = stack_main_verdict(&land.main, &lands, Some(&bounds()), "tk.json".into(), None, T).unwrap();
+        assert!(matches!(stack.status, MainStatus::Unread { .. }), "{stack:?}");
+    }
+
+    #[test]
+    fn an_incomplete_publication_or_no_completed_judgment_stays_unknown() {
+        let moves = [('b', T - 300.0)];
+        let mut land = fold(&record('a', T - 600.0, &[]), T - 600.0, &[]);
+        let mut torn = record('a', T - 600.0, &[]);
+        torn["judged"].as_object_mut().unwrap().remove("tree");
+        land.current_tip = Some(sha('b'));
+        land.fold_record(&torn, T - 300.0, DAY);
+        let got = head(&land, &lands(T - 700.0, &moves));
+        assert_eq!(got, format!("main UNKNOWN at aaaaaaaaaaaa (stale, judging {})", sha('b')));
+        // The first record read already names an older tip: nothing completed was read behind it.
+        let mut land = Land { current_tip: Some(sha('b')), ..Land::default() };
+        land.fold_record(&record('a', T - 600.0, &[]), T - 300.0, DAY);
+        let got = head(&land, &lands(T - 700.0, &moves));
+        assert_eq!(got, format!("main UNKNOWN at aaaaaaaaaaaa (stale, judging {})", sha('b')));
     }
 }

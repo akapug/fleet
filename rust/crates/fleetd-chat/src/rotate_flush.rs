@@ -941,7 +941,7 @@ fn is_event_id(id: &str) -> bool {
     id.len() == 12 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn strip_prior_tail(text: &str) -> (&str, Option<String>) {
+fn strip_journal_tail(text: &str) -> (&str, Option<String>) {
     let mut s = text;
     let mut event_id: Option<String> = None;
     loop {
@@ -1012,7 +1012,7 @@ fn decode_record_to_row(ts: &str, body_lines: &[String]) -> ChatRow {
         }
     }
 
-    let (clean, event_id) = strip_prior_tail(&joined);
+    let (clean, event_id) = strip_journal_tail(&joined);
     let (from, text) = if let Some((f, t)) = clean.split_once(": ") {
         (f.to_string(), t.to_string())
     } else {
@@ -1258,7 +1258,7 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         }
         let id_key = row.id.as_deref().filter(|id| !id.is_empty()).map(str::to_owned);
         let unsigned_key = row.ksig.is_none().then(|| {
-            let clean_text = row.text.as_deref().map(|t| strip_prior_tail(t).0).unwrap_or("");
+            let clean_text = row.text.as_deref().map(|t| strip_journal_tail(t).0).unwrap_or("");
             format!("{}|{}|{}", row.ts, row.from, clean_text)
         });
         let rows = by_room.entry(room.clone()).or_default();
@@ -1961,8 +1961,8 @@ mod flush_crash_tooth {
             }
             f.flush().unwrap();
         }
-        // Sleep past statkey's 2s racy window so settled room stat proofs can be cached.
-        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        // Shift thread-local clock past statkey's 2s racy window so settled room stat proofs can be cached.
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
         let first = log_flush(&store, Some("2026-12-11"), None).unwrap();
         assert_eq!(first.rooms_flushed, 8);
         assert_eq!(first.rows_flushed, 800);

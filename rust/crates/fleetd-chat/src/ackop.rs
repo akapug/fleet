@@ -59,6 +59,13 @@ pub struct RowAnswer {
     pub ts: Option<String>,
 }
 
+/// Result of settling an addressed row when an agent adds a reaction (`chat.react`).
+pub(crate) struct ReactAck {
+    pub acked: bool,
+    pub note: Option<String>,
+    pub warn: Option<String>,
+}
+
 pub struct Acker<'a> {
     pub store: &'a ChatStore,
     pub settings: &'a Settings,
@@ -716,6 +723,133 @@ impl Acker<'_> {
         Ok((out, skipped, told))
     }
 
+    /// Validate evidence pairs (`reply`, `sha`, `task`) against the same shape and authorship checks as `chat.ack`.
+    pub(crate) fn validate_evidence(&self, ev: &[(String, String)], seat: &str) -> Result<(), String> {
+        let mine = mine_names(self.store, seat);
+        self.checked_evidence(ev, &mine)
+    }
+
+    /// Settle an addressed row as `done` on an additive reaction (`chat.react`), reusing `chat.ack`'s
+    /// addressee check, `chat.ack_done_needs_evidence` guard, `record_with_shadow`, and `tell_asker`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ack_on_react(
+        &self,
+        room: &str,
+        target: &Row,
+        emoji: &str,
+        seat: &str,
+        session: Option<&str>,
+        evidence: &[(String, String)],
+        wake: Option<&WakePlane>,
+    ) -> Result<ReactAck, String> {
+        let mine = mine_names(self.store, seat);
+        let (known, rfailed) = roster::roster_checked(self.store);
+        let now = crate::readop::now_epoch();
+        let mut keys: BTreeMap<String, String> = known.keys().filter_map(|k| canonical(k).map(|c| (c, k.clone()))).collect();
+        for k in known.keys() {
+            for old in roster::alias_names(k, &known, now) {
+                if let Some(c) = canonical(&old) {
+                    keys.entry(c).or_insert(old);
+                }
+            }
+        }
+        let aliases = roster::aliases_for(self.store, seat);
+        for alias in &aliases {
+            if let Some(c) = canonical(alias) {
+                keys.entry(c).or_insert_with(|| alias.clone());
+            }
+        }
+        let recips = recipients(target, &keys, false);
+        let dm_lane_implied = room.starts_with(DM_PREFIX)
+            && !truthy(target.get("dm"))
+            && !(truthy(target.get("ack")) || truthy(target.get("react")) || truthy(target.get("ambient")))
+            && !mine.iter().any(|n| recipient_matches(rstr_or(target, "from", ""), n))
+            && {
+                let my_lanes: BTreeSet<String> = aliases.iter().map(|n| dm_room(n)).collect();
+                crate::readop::dm_lane_allowed_for(self.store, &my_lanes, room)
+                    || crate::readop::is_dm_recipient(&aliases, target)
+            };
+        if !dm_lane_implied {
+            if recips.is_empty() {
+                let note = rfailed.then(|| "roster unreadable; ack skipped".to_owned());
+                return Ok(ReactAck { acked: false, note, warn: None });
+            }
+            if crate::pending::foreign(&recips, &mine) {
+                return Ok(ReactAck { acked: false, note: None, warn: None });
+            }
+        }
+        let sc = delivery::seat_scope(self.store, seat);
+        let mut asked = mine.clone();
+        for n in deliverable::seat_names(seat, &sc) {
+            if !n.is_empty() && !asked.contains(&n) { asked.push(n); }
+        }
+        let needs = self.settings.flag("chat.ack_done_needs_evidence");
+        let is_evidenced_act = needs
+            && address::declared_act(rstr_or(target, "text", ""))
+            && !is_machine(rstr_or(target, "from", ""))
+            && (dm_lane_implied || is_ask(target, &asked));
+        let aid = row_id(target);
+        if is_evidenced_act && evidence.is_empty() {
+            return Ok(ReactAck {
+                acked: false,
+                note: Some(format!(
+                    "[ACT] ask {} still needs evidence (--sha/--task/--reply) to close done",
+                    short_id(&aid)
+                )),
+                warn: None,
+            });
+        }
+        let (words, note_text) = if !evidence.is_empty() {
+            self.checked_evidence(evidence, &mine)?;
+            let w = evidence_words(evidence);
+            let n = format!("evidence: {w}; react {emoji}");
+            (w, n)
+        } else {
+            (String::new(), format!("react {emoji}"))
+        };
+        let delegated = delivery::delegate_marked(self.settings, self.store, session);
+        let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
+        let lock = self.store.room_lock(room).map_err(|e| format!("the ack in #{room} was not recorded (room lock: {e})"))?;
+        let ((acts, _), legacy_acks) = (
+            ack_acts(self.store, room),
+            crate::span_index::legacy_ack_rows_for_ids_path(&self.store.room_path(room), std::slice::from_ref(&aid))
+                .unwrap_or_default(),
+        );
+        let mut latest: Option<Row> = None;
+        for x in legacy_acks.iter().chain(acts.iter()) {
+            let from = rstr_or(x, "from", "");
+            if mine.iter().any(|n| recipient_matches(from, n)) && ack_ids(x).iter().any(|a| a == &aid) {
+                latest = Some(x.clone());
+            }
+        }
+        let already = latest.is_some_and(|p| {
+            rstr(&p, "ackstate") == Some("done")
+                && rstr(&p, "session").map(str::to_string) == stamp
+                && rstr_or(&p, "text", "") == note_text
+        });
+        if !already {
+            let keys_slice = [aid.clone()];
+            let act = Act {
+                seat,
+                keys: &keys_slice,
+                state: "done",
+                session: stamp.as_ref().and(session),
+                note: Some(&note_text),
+                evidence: (!evidence.is_empty()).then_some(evidence),
+            };
+            record_with_shadow(self.store, room, &act, None).map_err(|e| {
+                format!("the ack of {} in #{room} was not recorded ({})", short_id(&aid), crate::readop::py_exc_name(&e))
+            })?;
+        }
+        drop(lock);
+        let warn = if is_evidenced_act {
+            tell_asker(self.store, seat, room, target, &words, wake)
+        } else {
+            None
+        };
+        Ok(ReactAck { acked: true, note: None, warn })
+    }
+
     #[allow(clippy::type_complexity)]
     fn lines(
         &self, results: Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, skipped: Vec<Skip>,
@@ -762,7 +896,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ack_words_read_as_priors() {
+    fn ack_words_parse_numbers_and_evidence_flags() {
         assert_eq!(number("[3]"), Some("3".into()));
         assert_eq!(number("12"), Some("12".into()));
         assert_eq!(number("aaaaaaaa"), None);

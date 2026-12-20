@@ -121,6 +121,11 @@ pub fn codex(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         let entries = per.get(&label).cloned().unwrap_or_default();
         let worth: f64 = entries.iter().filter_map(|p| n(&p["value_tokens"])).sum();
         let mut acct = bound_account(&rec, &label, &key, wins, &pool, usable, plan_actionable(&rec, now), None, Value::Object(credits), vec![], weight, selected, end);
+        // Only the normalized baseline uses this calibration, not an authored weight or a detail pool's fixed unit.
+        if selected != Some(false) && weight.is_some() && rec["effective_plan"]["state"] == "baseline" && rec["weight_source"] == "carried" {
+            acct["weight_source"] = json!("carried");
+            acct["weight_carried_age_s"] = rec["weight_carried_age_s"].clone();
+        }
         if pane { acct["size_why"] = rec["size_why"].clone(); }
         // The owner names a promised reset by the account's login (its email); only its one-way digest is carried —
         // the runway account's login_digest, else the bound row's email digested here — and the pool publishes
@@ -194,12 +199,19 @@ fn kimi_unread(error: &Value) -> String {
 fn devin_free(cfg: &Cfg, rec: &Value, now: f64) -> (Vec<String>, Vec<String>) {
     let strings = |v: &Value| arr(v).iter().filter_map(|s| s.as_str().map(str::to_owned)).collect::<Vec<_>>();
     if rec.get("free_families").is_some() || rec.get("free_seats").is_some() { return (strings(&rec["free_families"]), strings(&rec["free_seats"])); }
+    let words = devin_free_words(cfg, now);
+    (strings(&rec["families"]).into_iter().filter(|f| words.contains(f)).collect(), vec![])
+}
+
+/// The words of `evenpace.devin_free_families` in force today (`word`, or `word=YYYY-MM-DD` through that UTC day), the
+/// dates stripped: the families and models that spend Devin's free meter. Each Devin pool carries them (`meter_models`),
+/// so a seat lands on the meter its own model spends (crate::modes `meter_draws`).
+fn devin_free_words(cfg: &Cfg, now: f64) -> Vec<String> {
     let day = super::day(now);
-    let free = |f: &str| cfg.devin_free_families.iter().find_map(|w| {
+    cfg.devin_free_families.iter().filter_map(|w| {
         let (name, until) = w.split_once('=').unwrap_or((w, ""));
-        (name.trim() == f).then(|| until.trim().is_empty() || day.as_str() <= until.trim())
-    }).unwrap_or(false);
-    (strings(&rec["families"]).into_iter().filter(|f| free(f)).collect(), vec![])
+        (until.trim().is_empty() || day.as_str() <= until.trim()).then(|| name.trim().to_owned())
+    }).filter(|n| !n.is_empty()).collect()
 }
 
 pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
@@ -214,6 +226,7 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         let paid_meters = crate::meters::money_record_meters(rec, &paid_rows, now, cfg.max_age_s, None);
         let can = crate::meters::can_work(&paid_meters, now);
         let (paid_wall, proven) = ((ok && can["paid"]["can"] == false).then(|| text(&can["paid"]["why"])), rec["plan_proven"] == true);
+        let paid_until = paid_wall.as_ref().and_then(|_| n(&can["paid"]["until"])).filter(|u| *u > now);
         let row = bind_plan(rec, rec["plan_member"].clone(), proven, &facts.policies, now, json!({"class": rec["plan"]}));
         let policy = row["effective_plan"].clone();
         let mut history = week.get(&key).cloned().unwrap_or_default();
@@ -225,6 +238,12 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         facts.series.insert(key.clone(), history.clone());
         let (rate, why) = paced_rate(cfg, &history, now, ok, "Devin reading stale or absent");
         let (free_fams, free_seats) = devin_free(cfg, rec, now);
+        // One account split by model: each meter's pool names its catalog pool word and the free words in force, so a seat
+        // reads the meter its model spends even under a name the reader's credential directories do not carry.
+        let (split, meter_models) = (!free_fams.is_empty() || !free_seats.is_empty(), devin_free_words(cfg, now));
+        let paid_seats: Vec<String> = arr(&rec["seats"]).iter().filter_map(Value::as_str)
+            .filter(|s| !free_seats.iter().any(|f| f == s)).map(str::to_owned).collect();
+        let free_drawn = free_seats.clone();
         let paid: Vec<Value> = arr(&rec["families"]).iter().filter(|f| !free_fams.contains(&text(f))).cloned().collect();
         let status = rec["status"].as_str().unwrap_or_default();
         let (mut usable, mut reason) = (match (ok, status) { (true, "ok") if proven => Some(true), (true, "exhausted") => Some(false), _ => None }, None);
@@ -249,6 +268,10 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
             let mut acct = bound_account(&row, &format!("devin {key}"), &key, wins, &name, usable, actionable, reason, json!({}), paid, None, Some(true),
                 evidence_until(cfg, &history, now, n(&rec["measured_at"]), cfg.max_age_s));
             acct["refill_eligible"] = json!(ok && proven && status == "exhausted");
+            if !paid_seats.is_empty() { acct["drawn_by"] = json!(paid_seats); }
+            if split { acct["meter"] = json!("paid"); acct["meter_models"] = json!(meter_models); }
+            // A paid meter at 100% with its reset ahead walls the account until that reset: the reader's wall, dated.
+            if let Some(until) = paid_until { acct["walled_until"] = json!(until); }
             out.push(acct);
         }
         if !free_fams.is_empty() || !free_seats.is_empty() {
@@ -265,6 +288,16 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
                 &format!("{name} (free-limit meter)"), fusable, actionable, fwall, json!({}), families.into_iter().map(Value::from).collect(), None, Some(true),
                 evidence_until(cfg, &fpoints, now, n(&rec["measured_at"]), cfg.max_age_s));
             acct["pace_hours"] = json!(1.0); acct["refill_eligible"] = json!(false);
+            if !free_drawn.is_empty() { acct["drawn_by"] = json!(free_drawn); }
+            acct["meter"] = json!(crate::modes::FREE_METER);
+            acct["meter_models"] = json!(meter_models);
+            // Devin's status answer dates no free-limit reset; the meter catalog's row states the rule that dates it, said in
+            // place of UNKNOWN.
+            if freset.is_none() {
+                if let Some(row) = facts.devin_meters.iter().find(|r| r.field == DEVIN_FREE) { acct["reset_rule"] = json!(row.reset_rule()); }
+            }
+            // The free-limit meter is Devin's own refusal line with its stated reset: a wall until then, never a low reading.
+            if let (Some(false), Some(until)) = (fusable, freset) { acct["walled_until"] = json!(until); }
             out.push(acct);
         }
     }

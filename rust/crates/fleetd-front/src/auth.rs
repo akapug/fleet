@@ -4,11 +4,31 @@ use fleetd_seats::identity::store::{bootstrap, shared, shared::Shared, write, St
 use fleetd_seats::identity::{self as seats, Deny};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const RACY_WINDOW_NS: i128 = 2_000_000_000;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW_OFFSET_NS: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
+    static TEST_DENY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn unix_now_ns() -> Option<i128> {
+    let base = fleetd_infra::time::unix_now_ns()?;
+    #[cfg(test)]
+    {
+        Some(base.saturating_add(TEST_NOW_OFFSET_NS.with(std::cell::Cell::get)))
+    }
+    #[cfg(not(test))]
+    {
+        Some(base)
+    }
+}
 
 pub const PROOF_PREFIX: &[u8] = b"fleetd-seat-auth/1\0";
 
@@ -87,21 +107,82 @@ impl Stamp {
             dev: m.dev(),
             ino: m.ino(),
             size: m.size(),
-            mtime_ns: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
-            ctime_ns: m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128,
+            mtime_ns: i128::from(m.mtime())
+                .saturating_mul(1_000_000_000)
+                .saturating_add(i128::from(m.mtime_nsec())),
+            ctime_ns: i128::from(m.ctime())
+                .saturating_mul(1_000_000_000)
+                .saturating_add(i128::from(m.ctime_nsec())),
         })
+    }
+
+    fn settled(self, now_ns: i128) -> bool {
+        let latest = self.mtime_ns.max(self.ctime_ns);
+        latest <= now_ns && now_ns.saturating_sub(latest) >= RACY_WINDOW_NS
     }
 }
 
 /// What one read of the store holds.
 struct Snapshot {
-    /// The store's change count and the deny policy this copy was read under; None for one never read.
-    under: Option<(u64, Deny)>,
+    /// The store's change count and the deny policy's monotonic generation this copy was read under;
+    /// None for one never read.
+    under: Option<(u64, u64)>,
     by_key: HashMap<String, Arc<Identity>>,
+    /// Every identity's display name (`Roster::known` in O(1)).
+    known_names: HashSet<String>,
+    /// Seated identities by exact name: `Some(id)` when unique, `None` when ambiguous (`Identities::by_name` in O(1)).
+    by_name_seat: HashMap<String, Option<Arc<Identity>>>,
+    /// Seated identities' stored display spelling keyed by lowercased name (`Roster::seat_label` in O(1)).
+    seat_label_lower: HashMap<String, String>,
     /// Whether the store read; one that did not holds no one and knows no name (UNKNOWN).
     read: bool,
     /// When this copy was read: one that did not read is read again [`UNREAD_RETRY`] after it.
     at: Instant,
+}
+
+impl Snapshot {
+    fn empty(under: Option<(u64, u64)>) -> Self {
+        Self {
+            under,
+            by_key: HashMap::new(),
+            known_names: HashSet::new(),
+            by_name_seat: HashMap::new(),
+            seat_label_lower: HashMap::new(),
+            read: false,
+            at: Instant::now(),
+        }
+    }
+
+    fn from_by_key(under: Option<(u64, u64)>, by_key: HashMap<String, Arc<Identity>>) -> Self {
+        let mut known_names = HashSet::with_capacity(by_key.len());
+        let mut by_name_seat: HashMap<String, Option<Arc<Identity>>> = HashMap::with_capacity(by_key.len());
+        let mut seat_label_lower: HashMap<String, String> = HashMap::with_capacity(by_key.len());
+        for id in by_key.values() {
+            if let Some(name) = id.name.as_ref() {
+                known_names.insert(name.clone());
+                if id.seat_id.as_deref().is_some_and(|s| !s.is_empty()) {
+                    by_name_seat
+                        .entry(name.clone())
+                        .and_modify(|slot| *slot = None)
+                        .or_insert_with(|| Some(Arc::clone(id)));
+                    if !name.is_empty() {
+                        seat_label_lower
+                            .entry(name.to_lowercase())
+                            .or_insert_with(|| name.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            under,
+            by_key,
+            known_names,
+            by_name_seat,
+            seat_label_lower,
+            read: true,
+            at: Instant::now(),
+        }
+    }
 }
 
 pub const UNREAD_RETRY: Duration = Duration::from_secs(3);
@@ -110,9 +191,10 @@ pub struct Identities {
     store: Option<Arc<Shared>>,
     seed: PathBuf,
     global: PathBuf,
+    settings_path: PathBuf,
     domain_id: Mutex<Option<String>>,
     seeded: Mutex<Option<Stamp>>,
-    policy: Mutex<(Option<Stamp>, Deny)>,
+    policy: Mutex<(Option<Stamp>, u64, Arc<Deny>)>,
     held: Mutex<Arc<Snapshot>>,
 }
 
@@ -136,10 +218,11 @@ impl Identities {
             store,
             seed,
             global: global.to_path_buf(),
+            settings_path: global.join(crate::settings::SETTINGS_FILE),
             domain_id: Mutex::new(None),
             seeded: Mutex::new(None),
-            policy: Mutex::new((None, Deny::All)),
-            held: Mutex::new(Arc::new(Snapshot { under: None, by_key: HashMap::new(), read: false, at: Instant::now() })),
+            policy: Mutex::new((None, 0, Arc::new(Deny::All))),
+            held: Mutex::new(Arc::new(Snapshot::empty(None))),
         }
     }
 
@@ -149,25 +232,35 @@ impl Identities {
             return Arc::clone(&self.held.lock().unwrap_or_else(|e| e.into_inner()));
         };
         self.import(store);
-        let deny = self.deny();
-        let under = Some((store.changes(), deny.clone()));
+        let (policy_gen, deny) = self.deny_with_gen();
+        let under = Some((store.changes(), policy_gen));
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         // A copy is reread when what it is keyed on moved, or when it did not read and its retry is due (fail closed
         // until then: an unread copy proves no one).
         if held.under != under || (!held.read && held.at.elapsed() >= UNREAD_RETRY) {
-            *held = Arc::new(read(store, under));
+            *held = Arc::new(read(store, under, &deny));
         }
         Arc::clone(&held)
     }
 
-    fn deny(&self) -> Deny {
-        let path = self.global.join(crate::settings::SETTINGS_FILE);
-        let stamp = Stamp::of(&path);
+    fn deny_with_gen(&self) -> (u64, Arc<Deny>) {
+        let stamp = Stamp::of(&self.settings_path);
+        let settled = stamp
+            .zip(unix_now_ns())
+            .is_some_and(|(s, now)| s.settled(now));
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        if policy.0 != stamp || stamp.is_none() {
-            *policy = (stamp, seats::deny_policy(seats::flat_deny_read(&self.global)));
+        if settled && policy.0 == stamp {
+            return (policy.1, Arc::clone(&policy.2));
         }
-        policy.1.clone()
+        #[cfg(test)]
+        TEST_DENY_READS.with(|c| c.set(c.get() + 1));
+        let next = seats::deny_policy(seats::flat_deny_read(&self.global));
+        if *policy.2 != next {
+            policy.1 = policy.1.wrapping_add(1);
+            policy.2 = Arc::new(next);
+        }
+        policy.0 = if settled { stamp } else { None };
+        (policy.1, Arc::clone(&policy.2))
     }
 
     /// Import the seed's rows the store does not hold yet, once each time the seed moves.
@@ -239,9 +332,16 @@ impl Identities {
         matches!(self.check_parked(id), ParkedAuth::Confirmed)
     }
 
-    /// Current number of cached identity entries in the loaded snapshot (does not reread).
-    pub(crate) fn len(&self) -> usize {
-        self.held.lock().unwrap_or_else(|e| e.into_inner()).by_key.len()
+    /// Current entry counts across the loaded snapshot's lookup tables (does not reread):
+    /// `(by_key, known_names, by_name_seat, seat_label_lower)`.
+    pub(crate) fn census_counts(&self) -> (usize, usize, usize, usize) {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            held.by_key.len(),
+            held.known_names.len(),
+            held.by_name_seat.len(),
+            held.seat_label_lower.len(),
+        )
     }
 
     pub fn generation(&self) -> Option<u64> {
@@ -273,13 +373,10 @@ impl Identities {
 
     /// The one identity named `name` holding a seat, or None when none or several do.
     pub fn by_name(&self, name: &str) -> Option<Arc<Identity>> {
-        let held = self.current();
-        let mut named = held
-            .by_key
-            .values()
-            .filter(|id| id.name.as_deref() == Some(name) && id.seat_id.as_deref().is_some_and(|s| !s.is_empty()));
-        let one = named.next()?;
-        named.next().is_none().then(|| Arc::clone(one))
+        self.current()
+            .by_name_seat
+            .get(name)
+            .and_then(|slot| slot.as_ref().map(Arc::clone))
     }
 
     pub fn confirmed(&self) -> bool { self.current().read }
@@ -336,7 +433,7 @@ fn adopt_export(store: &Shared, path: &Path) -> usize {
     }
 }
 
-pub fn prior_export_beside(state_root: &Path, home: Option<&Path>) -> Option<PathBuf> {
+pub fn legacy_export_beside(state_root: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let global = home?.join(".fleet").join("_global");
     let root = global.join(crate::listen::DEFAULT_ROOT_DIR);
     let same = |a: &Path, b: &Path| std::fs::canonicalize(a).ok().is_some_and(|a| Some(a) == std::fs::canonicalize(b).ok());
@@ -368,8 +465,10 @@ fn confined_under(root: &Path, rel: &Path) -> Option<PathBuf> {
     Some(cur)
 }
 
-pub fn seed_from_prior(state_root: &Path, store: &Shared, home: Option<&Path>) -> usize {
-    match prior_export_beside(state_root, home) {
+/// The one-time seed: a cold store imports a sibling export beside it (`legacy_export_beside`) before the front serves. The
+/// caller asks only while the store is cold, so a warm home reads the export file never again. Answers how many it wrote.
+pub fn seed_from_legacy(state_root: &Path, store: &Shared, home: Option<&Path>) -> usize {
+    match legacy_export_beside(state_root, home) {
         Some(path) if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) => {
             adopt_export(store, &path)
         }
@@ -378,28 +477,25 @@ pub fn seed_from_prior(state_root: &Path, store: &Shared, home: Option<&Path>) -
 }
 
 /// One read of the store under `under`'s deny policy, as the front's rows.
-fn read(store: &Shared, under: Option<(u64, Deny)>) -> Snapshot {
-    let deny = under.as_ref().map_or(Deny::All, |(_, deny)| deny.clone());
-    match store.read(|s| Ok(seats::identities_from_store(s, &deny))) {
-        Ok(Ok(map)) => Snapshot {
-            under,
-            by_key: map
+fn read(store: &Shared, under: Option<(u64, u64)>, deny: &Deny) -> Snapshot {
+    match store.read(|s| Ok(seats::identities_from_store(s, deny))) {
+        Ok(Ok(map)) => {
+            let by_key: HashMap<String, Arc<Identity>> = map
                 .into_iter()
                 .filter_map(|(key, row)| {
                     let identity: Identity = serde_json::from_value(row.context(&key)).ok()?;
                     Some((key, Arc::new(identity)))
                 })
-                .collect(),
-            read: true,
-            at: Instant::now(),
-        },
+                .collect();
+            Snapshot::from_by_key(under, by_key)
+        }
         Ok(Err(e)) => {
             eprintln!("fleetd: identity store: {e}; no caller is proved until it reads");
-            Snapshot { under, by_key: HashMap::new(), read: false, at: Instant::now() }
+            Snapshot::empty(under)
         }
         Err(e) => {
             eprintln!("fleetd: identity store: {}; no caller is proved until it reads", e.text());
-            Snapshot { under, by_key: HashMap::new(), read: false, at: Instant::now() }
+            Snapshot::empty(under)
         }
     }
 }
@@ -407,16 +503,17 @@ fn read(store: &Shared, under: Option<(u64, Deny)>) -> Snapshot {
 impl fleetd_infra::duty::Roster for Identities {
     fn known(&self, name: &str) -> Option<bool> {
         let held = self.current();
-        held.read.then(|| held.by_key.values().any(|id| id.name.as_deref() == Some(name)))
+        held.read.then(|| held.known_names.contains(name))
     }
 
     fn seat_label(&self, name: &str) -> Option<Option<String>> {
-        let want = name.to_lowercase();
         let held = self.current();
         held.read.then(|| {
-            held.by_key.values().filter(|id| id.seat_id.as_deref().is_some_and(|s| !s.is_empty())).find_map(|id| {
-                id.name.as_ref().filter(|label| !want.is_empty() && label.to_lowercase() == want).cloned()
-            })
+            if name.is_empty() {
+                None
+            } else {
+                held.seat_label_lower.get(&name.to_lowercase()).cloned()
+            }
         })
     }
 
@@ -443,7 +540,8 @@ impl fleetd_infra::duty::Roster for Identities {
         };
         let mut context = write::Context::from_caller(caller).map_err(refused)?;
         let held: BTreeSet<String> = context.capabilities.into_iter().collect();
-        context.capabilities = seats::effective(&held, &self.deny()).into_iter().collect();
+        let (_, deny) = self.deny_with_gen();
+        context.capabilities = seats::effective(&held, &deny).into_iter().collect();
         store.read(|s| {
             write::recheck(s, &context, capability)?;
             publish();
@@ -478,11 +576,19 @@ mod tests {
     fn age_held(ids: &Identities, by: Duration) {
         let mut held = ids.held.lock().unwrap_or_else(|e| e.into_inner());
         let at = held.at.checked_sub(by).expect("monotonic uptime covers UNREAD_RETRY");
-        *held = Arc::new(Snapshot { under: held.under.clone(), by_key: held.by_key.clone(), read: held.read, at });
+        *held = Arc::new(Snapshot {
+            under: held.under,
+            by_key: held.by_key.clone(),
+            known_names: held.known_names.clone(),
+            by_name_seat: held.by_name_seat.clone(),
+            seat_label_lower: held.seat_label_lower.clone(),
+            read: held.read,
+            at,
+        });
     }
 
     #[test]
-    fn the_proof_bytes_are_priors() {
+    fn the_proof_bytes_match_wire_format() {
         assert_eq!(proof_message("d", "c", "k"), b"fleetd-seat-auth/1\0d\0c\0k".to_vec());
     }
 
@@ -535,7 +641,7 @@ mod tests {
         // Positive control: the row with a principal proves, and its principal_id is present.
         let got = prove(seed_a, &key_a).expect("the row with a principal is proved");
         assert_eq!((got.principal_id.as_str(), got.name.as_deref()), ("pa", Some("seat-a")));
-        assert!(prove(seed_n, &key_n).is_none(), "a row without a principal proves no one, as prior skips it");
+        assert!(prove(seed_n, &key_n).is_none(), "a row without a principal proves no one and is skipped");
         drop(ids);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -573,16 +679,16 @@ mod tests {
     }
 
     #[test]
-    fn vuln5_prior_export_beside_and_seed_refuse_intermediate_symlink_escape() {
+    fn vuln5_legacy_export_beside_and_seed_refuse_intermediate_symlink_escape() {
         let base = std::env::temp_dir().join(format!("g5authsym{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
         let home = base.join("home");
-        let prior_global = home.join(".fleet").join("_global");
-        let prior_root = prior_global.join(crate::listen::DEFAULT_ROOT_DIR);
+        let legacy_global = home.join(".fleet").join("_global");
+        let legacy_root = legacy_global.join(crate::listen::DEFAULT_ROOT_DIR);
         let outside = base.join("outside");
-        let state_root = base.join("current-state");
-        for d in [&prior_root, &outside, &state_root] {
+        let state_root = base.join("front-state");
+        for d in [&legacy_root, &outside, &state_root] {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).unwrap();
         }
         let attacker_seed = [42u8; 32];
@@ -591,19 +697,19 @@ mod tests {
             "public_key_hex": attacker_key, "principal_id": "p-evil", "name": "evil", "capabilities": ["identity.add"]
         }]});
         std::fs::write(outside.join("keys.json"), fleetd_infra::json::encode(&export).unwrap()).unwrap();
-        std::os::unix::fs::symlink(&outside, prior_root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, legacy_root.join("sub")).unwrap();
         std::fs::write(
-            prior_global.join(crate::settings::SETTINGS_FILE),
+            legacy_global.join(crate::settings::SETTINGS_FILE),
             r#"{"fleetd.rust_keys_export_path": "sub/keys.json"}"#,
         )
         .unwrap();
 
         assert!(
-            prior_export_beside(&state_root, Some(&home)).is_none(),
-            "intermediate symlink under prior root must not resolve as a confined export"
+            legacy_export_beside(&state_root, Some(&home)).is_none(),
+            "intermediate symlink under legacy root must not resolve as a confined export"
         );
         let store = shared::at(&state_root).unwrap();
-        assert_eq!(seed_from_prior(&state_root, &store, Some(&home)), 0, "symlinked export must import 0 keys");
+        assert_eq!(seed_from_legacy(&state_root, &store, Some(&home)), 0, "symlinked export must import 0 keys");
         let ids = Identities::open(Arc::clone(&store), state_root.join("identities.json"), &state_root);
         let sig = hex_encode(&ed25519_sign(&attacker_seed, &proof_message("dom", "ch", &attacker_key)));
         assert!(ids.authenticate("dom", "ch", &json!({"key": attacker_key, "sig": sig})).is_none());
@@ -742,6 +848,84 @@ mod tests {
             "revoked incarnation must not authenticate"
         );
         assert!(!ids.is_live(&proved), "revoked incarnation must not be live");
+        drop(ids);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn auth_indexes_and_deny_policy_cache_hit_when_settled_and_invalidate_on_edit() {
+        use fleetd_infra::duty::Roster;
+        let dir = std::env::temp_dir().join(format!("g5authcache{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let settings_file = dir.join(crate::settings::SETTINGS_FILE);
+        std::fs::write(&settings_file, br#"{"seats.denied_capabilities": []}"#).unwrap();
+
+        let (k1, k2, k3) = (
+            hex_encode(&ed25519_public_key(&[61u8; 32])),
+            hex_encode(&ed25519_public_key(&[62u8; 32])),
+            hex_encode(&ed25519_public_key(&[63u8; 32])),
+        );
+        let ids_path = dir.join("ids.json");
+        let doc = json!({"generation": 1, "keys": [
+            {"public_key_hex": k1, "principal_id": "p1", "project_id": "proj", "session_id": "s1",
+             "seat_id": "seat-u", "incarnation_id": "i1", "team_id": "team", "name": "Unique-Seat",
+             "capabilities": ["events.append"]},
+            {"public_key_hex": k2, "principal_id": "p2", "project_id": "proj", "session_id": "s2",
+             "seat_id": "seat-d1", "incarnation_id": "i2", "team_id": "team", "name": "Dup-Seat",
+             "capabilities": ["events.append"]},
+            {"public_key_hex": k3, "principal_id": "p3", "project_id": "proj2", "session_id": "s3",
+             "seat_id": "seat-d2", "incarnation_id": "i3", "team_id": "team2", "name": "Dup-Seat",
+             "capabilities": ["events.append"]}
+        ]});
+        std::fs::write(&ids_path, fleetd_infra::json::encode(&doc).unwrap()).unwrap();
+
+        let store = shared::at(&dir).unwrap();
+        let ids = Identities::open(Arc::clone(&store), ids_path, &dir);
+
+        // Advance thread-local settle clock past 2s without sleeping.
+        let prev = TEST_NOW_OFFSET_NS.with(|c| {
+            let old = c.get();
+            c.set(old.saturating_add(5_000_000_000));
+            old
+        });
+        struct ResetOffset(i128);
+        impl Drop for ResetOffset {
+            fn drop(&mut self) {
+                TEST_NOW_OFFSET_NS.with(|c| c.set(self.0));
+            }
+        }
+        let _reset = ResetOffset(prev);
+
+        // First call populates deny cache + indexed snapshot; all three keys must be imported
+        // (Dup-Seat lives in two distinct projects so both pass the per-project unique label index).
+        let unique = ids.by_name("Unique-Seat").expect("unique seated name resolves");
+        assert_eq!(unique.capabilities, vec!["events.append".to_string()]);
+        assert!(ids.by_key(&k1).is_some() && ids.by_key(&k2).is_some() && ids.by_key(&k3).is_some());
+        assert_eq!(ids.census_counts().0, 3);
+        assert!(ids.by_name("Dup-Seat").is_none(), "ambiguous seated name must return None");
+        assert_eq!(ids.known("Dup-Seat"), Some(true));
+        assert_eq!(ids.seat_label("unique-seat"), Some(Some("Unique-Seat".to_string())));
+
+        let reads_after_warm = TEST_DENY_READS.with(std::cell::Cell::get);
+        for _ in 0..5 {
+            assert!(ids.by_name("Unique-Seat").is_some());
+            assert_eq!(ids.known("Unique-Seat"), Some(true));
+            assert_eq!(ids.seat_label("UNIQUE-SEAT"), Some(Some("Unique-Seat".to_string())));
+        }
+        assert_eq!(
+            TEST_DENY_READS.with(std::cell::Cell::get),
+            reads_after_warm,
+            "settled settings.json must not be re-read on warm auth lookups"
+        );
+
+        // Editing settings.json invalidates deny policy immediately and strips capability.
+        std::fs::write(&settings_file, br#"{"seats.denied_capabilities": ["events.append"]}"#).unwrap();
+        let after_deny = ids.by_name("Unique-Seat").expect("seat still present");
+        assert!(after_deny.capabilities.is_empty(), "updated deny policy must take effect immediately");
+        assert!(TEST_DENY_READS.with(std::cell::Cell::get) > reads_after_warm);
+
         drop(ids);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();

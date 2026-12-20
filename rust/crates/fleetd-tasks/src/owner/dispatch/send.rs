@@ -33,6 +33,9 @@ struct Ask<'a> {
     task: Option<&'a str>,
     parent: Option<&'a str>,
     deadline: Option<u64>,
+    land: Option<(&'a str, &'a str)>, // ticket id, author named by the tip
+    auto: bool,     // the bench names the reader
+    to_named: bool, // the sender means the recipient it named
 }
 
 fn parse<'a>(tasks: &Tasks, args: &'a [String], body: Option<&str>) -> Result<Ask<'a>, Say> {
@@ -45,8 +48,9 @@ fn parse<'a>(tasks: &Tasks, args: &'a [String], body: Option<&str>) -> Result<As
             break;
         }
         let value = match word {
-            "--new-work" => "yes",
-            "--kind" | "--ref" | "--deadline-s" | "--repo" | "--task" | "--supersedes" | "--unit" => rest
+            "--new-work" | "--to-named" => "yes",
+            "--kind" | "--ref" | "--deadline-s" | "--repo" | "--task" | "--supersedes" | "--unit"
+            | "--land-ticket" | "--land-author" => rest
                 .next()
                 .filter(|v| !v.starts_with("--") && !v.is_empty())
                 .ok_or_else(|| refused(2, &format!("{word} needs a value")))?,
@@ -150,7 +154,24 @@ fn parse<'a>(tasks: &Tasks, args: &'a [String], body: Option<&str>) -> Result<As
         }
         return Err(refused(1, "unit authority is not bound; nothing recorded"));
     }
+    let land = match (get("--land-ticket"), get("--land-author")) {
+        (None, None) => None,
+        (Some(ticket), Some(author)) if args[0] == "send" && display == "auto" && kind == "review"
+            && parent.is_none() && deadline.is_none() && get("--task").is_none()
+            && get("--repo").is_some_and(|p| Path::new(p).is_absolute() && p.len() <= 1000)
+            && ticket.split('-').count() == 3 && ticket.split('-').all(|s| !s.is_empty()
+                && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u64>().is_ok()) => Some((ticket, author)),
+        _ => return Err(refused(2, "land preflight requires send auto --kind review --new-work --repo PATH --land-ticket ID --land-author SEAT")),
+    };
+    let auto = args[0] == "send" && display == "auto";
+    if auto && land.is_none() && (kind != "review" || parent.is_some()
+        || !get("--repo").is_some_and(|p| Path::new(p).is_absolute() && p.len() <= 1000)) {
+        return Err(refused(2, "send auto requires --kind review --new-work --repo ABSOLUTE_PATH"));
+    }
     Ok(Ask {
+        auto,
+        to_named: get("--to-named").is_some(),
+        land,
         recipient,
         slot,
         lane,
@@ -192,6 +213,12 @@ struct Dispatch<'a> {
     supersedes: Option<&'a str>,
     chain_root: &'a str,
     task: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    land_ticket: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author_family: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewer_family: Option<&'a str>,
 }
 
 fn world(root: &Path, product: &Product, repo: &str) -> Option<String> {
@@ -223,7 +250,7 @@ fn world(root: &Path, product: &Product, repo: &str) -> Option<String> {
     val::to_serde(&setting).as_str().map(str::to_owned)
 }
 
-fn audience(t: &Tasks, a: &Ask<'_>, product: &Product, repo: Option<&str>) -> Result<(), String> {
+fn audience(t: &Tasks, recipient: &str, product: &Product, repo: Option<&str>) -> Result<(), String> {
     let (setting, _) = product
         .lookup(dispatchaudience::ROUTES_KEY, None)
         .ok_or("dispatch routes unavailable")?;
@@ -232,7 +259,7 @@ fn audience(t: &Tasks, a: &Ask<'_>, product: &Product, repo: Option<&str>) -> Re
     // A split front keeps the seat register in its state root, not beside fleet settings.
     let domain = t.custody_domain();
     let state = domain.as_ref().map_or(t.root(), |d| d.state_root.as_path());
-    let record = fleetd_seats::record::record_read(state, a.recipient);
+    let record = fleetd_seats::record::record_read(state, recipient);
     let register = match &record {
         Ok(Some(r)) => SeatRegister::Read(SeatRoute {
             family: r.get("family").and_then(Value::as_str),
@@ -242,12 +269,12 @@ fn audience(t: &Tasks, a: &Ask<'_>, product: &Product, repo: Option<&str>) -> Re
         Ok(None) => SeatRegister::Blank,
         Err(_) => SeatRegister::Unread("seat register unavailable"),
     };
-    if dispatchaudience::check(a.recipient, &routes, register, None, None, None).is_ok() {
+    if dispatchaudience::check(recipient, &routes, register, None, None, None).is_ok() {
         return Ok(());
     }
     let project = repo.and_then(|r| world(t.root(), product, r));
     // No advertised-public proof is bound here: an unverified tip stays private.
-    dispatchaudience::check(a.recipient, &routes, register, project.as_deref(), repo, None)
+    dispatchaudience::check(recipient, &routes, register, project.as_deref(), repo, None)
 }
 
 // The same chain lock, verified fold and publication-time authority as cancellation. The callback never does chat I/O.
@@ -310,6 +337,59 @@ fn line(ledger: &Ledger, row: &impl Serialize) -> Result<Vec<u8>, Say> {
     ledger.line(row).map_err(|e| refused(1, &unavailable(e)))
 }
 
+/// The reader family a pair names for an author family, if any (`land.read.pairs`).
+fn preferred_family(product: &Product, author_family: &str) -> Option<String> {
+    let pairs: Vec<String> = product.lookup("land.read.pairs", None)
+        .and_then(|(v, _)| serde_json::from_value(val::to_serde(&v)).ok()).unwrap_or_default();
+    pairs.iter().filter_map(|s| s.split_once('='))
+        .find_map(|(from, to)| (from == author_family).then(|| to.to_owned()))
+}
+
+/// The seat register's row for a seat, read where the audience check reads it.
+fn seat_record(t: &Tasks, seat: &str) -> Option<serde_json::Map<String, Value>> {
+    let domain = t.custody_domain();
+    let state = domain.as_ref().map_or(t.root(), |d| d.state_root.as_path());
+    fleetd_seats::record::record_read(state, seat).ok().flatten()
+}
+
+/// A review ask names its project's authored lead, and the setting has not turned the redirect off.
+fn redirects(t: &Tasks, product: &Product, sender: &str, recipient: &str) -> bool {
+    let on = product.lookup("dispatch.review_lead_redirect", None)
+        .and_then(|(v, _)| val::to_serde(&v).as_bool()).unwrap_or(true);
+    on && seat_record(t, sender)
+        .and_then(|r| r.get("project").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|project| fleetd_seats::duty::project_lead(t.root(), &project).ok().flatten())
+        .is_some_and(|lead| lead == recipient)
+}
+
+/// Whether the named lead already is the reader the pairs choose; a lead of unknown family stays the reader.
+fn lead_is_reader(t: &Tasks, lead: &str, author_family: &str, preferred: Option<&str>) -> bool {
+    let Some(family) = seat_record(t, lead).and_then(|r| fleetd_seats::seatwords::registered_family(lead, &r).map(str::to_owned))
+    else { return true };
+    match preferred {
+        Some(p) => family == p,
+        None => family != author_family,
+    }
+}
+
+/// The one reader pick: a free reader of the paired family first, never the author's family, ties by tip.
+fn pick_reader<'b>(t: &Tasks, call: &Call<'_>, product: &Product, a: &mut Ask<'b>,
+                   bench: &'b fleetd_chat::meld::review::LandBench, preferred: Option<String>,
+                   skip: &[&str]) -> Option<(&'b str, &'b str)> {
+    let mut readers: Vec<_> = bench.readers.iter().collect();
+    readers.sort_by_cached_key(|(name, family, busy)| (*busy, Some(family) != preferred.as_ref(),
+        sha256_hex(format!("{}:{name}", a.tip).as_bytes())));
+    for (name, family, _) in readers {
+        if skip.contains(&name.as_str()) || family == &bench.author_family
+            || call.roster.known(name) != Some(true) { continue; }
+        if audience(t, name, product, a.repo).is_ok() {
+            a.recipient = name;
+            return Some((bench.author_family.as_str(), family.as_str()));
+        }
+    }
+    None
+}
+
 pub(in crate::owner) fn run(
     t: &Tasks,
     call: &Call<'_>,
@@ -320,12 +400,46 @@ pub(in crate::owner) fn run(
         return Err(Refusal::with("AUTH_DENIED", "a dispatch needs an enrolled seat"));
     };
     call.roster.authorize(caller, "events.append")?;
-    let a = match parse(t, args, body) {
+    let mut a = match parse(t, args, body) {
         Ok(a) => a,
         Err(reply) => return Ok(reply),
     };
     let product = Product::fab(&fabhome::for_global(t.root()), Some(t.root()), Catalog::shipped_fab());
-    let deadline_key = if a.kind == "build" {
+    let mut bench = None;
+    let mut families = None;
+    let mut moved = None;
+    let lead_ask = a.land.is_none() && !a.auto && a.kind == "review" && !a.to_named && a.slot.is_none()
+        && redirects(t, &product, sender, a.recipient);
+    if a.land.is_some() || a.auto || lead_ask {
+        // A land or auto ask must find a reader; a redirect falls back to the lead it was given.
+        let must = !lead_ask;
+        if must && (call.caller_text("project_id").is_none_or(|p| p.trim().is_empty())
+            || a.land.is_some_and(|(_, author)| sender != author)) {
+            return Ok(refused(1, "land author or signed project UNKNOWN"));
+        }
+        // Never hold the dispatch lock over the seat census or an audience check.
+        let got = match &t.land_bench {
+            Some(read) => t.with_review_rows(|_, held| held).and_then(|held| read(sender, a.tip, &held)),
+            None => Err("review bench unavailable".to_owned()),
+        };
+        match got {
+            Ok(b) => {
+                let b = &*bench.insert(b);
+                let preferred = preferred_family(&product, &b.author_family);
+                if must || !lead_is_reader(t, a.recipient, &b.author_family, preferred.as_deref()) {
+                    let was = a.recipient;
+                    families = pick_reader(t, call, &product, &mut a, b, preferred, &[sender, if must { "" } else { was }]);
+                    if !must && families.is_some() { moved = Some(was); }
+                }
+            }
+            Err(why) if must => return Ok(refused(1, &why)),
+            Err(_) => {}
+        }
+        if must && families.is_none() { return Ok(refused(1, "no eligible cross-family reader")); }
+    }
+    let deadline_key = if a.land.is_some() {
+        "land.read.deadline_s"
+    } else if a.kind == "build" {
         "dispatches.build_deadline_s"
     } else {
         "dispatches.default_deadline_s"
@@ -359,10 +473,15 @@ pub(in crate::owner) fn run(
     let repo = parent.map_or(a.repo, |p| p["repo_root"].as_str());
     let repo_id = parent.map_or(a.repo, |p| p["repo_id"].as_str());
     let task = parent.map_or(a.task, |p| p["task"].as_str());
-    if let Err(why) = audience(t, &a, &product, repo) {
+    if let Err(why) = audience(t, a.recipient, &product, repo) {
         return Ok(refused(1, &why));
     }
-    let id = hex_encode(&random_bytes::<16>().map_err(|e| Refusal::with("owner_unavailable", e.to_string()))?);
+    // A ticket has one stable row even if retargeting later clears its review
+    // provenance. Keep the ordinary dispatch id width and indexed lookup.
+    let id = match (a.land, repo_id) {
+        (Some((ticket, _)), Some(root)) => sha256_hex(format!("land-read:{ticket}:{root}").as_bytes())[..32].to_owned(),
+        _ => hex_encode(&random_bytes::<16>().map_err(|e| Refusal::with("owner_unavailable", e.to_string()))?),
+    };
     let hash = &sha256_hex(a.message.as_bytes())[..32];
     let parent_id = parent.map(|p| text(p, "id"));
     let chain_root = parent
@@ -376,8 +495,17 @@ pub(in crate::owner) fn run(
                 return Err(refused(1, "dispatch parent changed; nothing recorded"));
             }
         }
-        if let Some(existing) = rows.values().find(|r| {
-            r["status"] == "open"
+        // A delivery acknowledgement can race a second send, and the first reader may
+        // already have answered. Neither is permission to redispatch the same ticket.
+        if let Some((ticket, _)) = a.land {
+            if let Some(row) = rows.get(&id) {
+                if row["sender"] != sender || row["tip"] != a.tip || row["land_ticket"] != ticket || row["repo_id"].as_str() != repo_id {
+                    return Err(refused(1, "land ticket already bound to another dispatch"));
+                }
+                return Err(say_line(&format!("land ticket {ticket} already recorded as dispatch {}", text(row, "id"))));
+            }
+        } else if let Some(existing) = rows.values().find(|r| {
+            r["land_ticket"].is_null() && r["status"] == "open"
                 && !truthy(&r["superseded_by"])
                 && truthy(&r["delivery_ref"])
                 && !text(r, "operation_key").starts_with("unit:")
@@ -429,6 +557,9 @@ pub(in crate::owner) fn run(
             supersedes: parent_id,
             chain_root,
             task,
+            land_ticket: a.land.map(|(ticket, _)| ticket),
+            author_family: families.map(|pair| pair.0),
+            reviewer_family: families.map(|pair| pair.1),
         };
         let mut bytes = line(ledger, &row)?;
         if let Some(parent) = parent {
@@ -469,6 +600,9 @@ pub(in crate::owner) fn run(
         a.lane,
         short(a.tip)
     ));
+    if let Some(lead) = moved {
+        say.out(&format!("the lead is not the default reader; sent to {} (land.read.pairs); --to-named keeps {lead}", a.recipient));
+    }
     match t.chat.dispatch_ask(&room, &note, &format!("send:{id}")) {
         Ok(receipt) if !receipt.is_empty() => {
             let ack = publish(t, call, bounds, |_, ledger| {
@@ -493,4 +627,148 @@ pub(in crate::owner) fn run(
         )),
     }
     Ok(say)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetd_chat::meld::review::LandBench;
+    use fleetd_infra::duty::Roster;
+    use serde_json::json;
+    use std::{fs, sync::Arc, time::Duration};
+
+    struct Enrolled;
+    impl Roster for Enrolled {
+        fn known(&self, _: &str) -> Option<bool> { Some(true) }
+        fn with_authorized(&self, _: &Value, cap: &str, publish: &mut dyn FnMut()) -> Result<(), Refusal> {
+            assert_eq!(cap, "events.append");
+            publish();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn land_ticket_is_idempotent_even_before_delivery_but_retries_have_their_own_read() {
+        let root = std::env::temp_dir().join(format!("read-ticket-{}", crate::owner::new_id().unwrap()));
+        fs::create_dir_all(root.join("seats")).unwrap();
+        for (name, family) in [("seat-a", "one"), ("seat-b", "two")] {
+            fs::write(root.join(format!("seats/{name}.json")), json!({"family":family,"model":"fixture"}).to_string()).unwrap();
+        }
+        let tasks = Tasks::open(&root).with_land_bench(Arc::new(|_, tip, _| Ok(LandBench {
+            author_family: "one".into(),
+            readers: if tip.starts_with('b') { vec![] } else { vec![("seat-b".into(), "two".into(), false)] },
+        })));
+        let caller = json!({"name":"seat-a","seat_id":"a","project_id":"p"});
+        let request = json!({});
+        let call = Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(&caller),
+            roster: &Enrolled, deadline: Instant::now() + Duration::from_secs(10) };
+        let send = |ticket: &str, author: &str, tip: &str| {
+            let args = ["send", "auto", "lane/a", "read", "--kind", "review", "--new-work", "--ref", tip,
+                "--repo", "/repo", "--land-ticket", ticket, "--land-author", author].map(String::from);
+            run(&tasks, &call, &args, None).unwrap()
+        };
+        let tip = "a".repeat(40);
+        assert_ne!(send("1-2-3", "seat-b", &tip).code, 0);
+        assert_ne!(send("1-2-3", "seat-a", &"b".repeat(40)).code, 0);
+        for ticket in ["1-2-3", "1-2-3", "4-5-6"] {
+            let result = send(ticket, "seat-a", &tip);
+            assert_eq!(result.code, 0, "{}", result.stderr());
+        }
+        assert_ne!(send("1-2-3", "seat-a", &"c".repeat(40)).code, 0);
+        let rows = Tasks::open(&root).with_dispatch_rows(Clone::clone).unwrap();
+        assert_eq!(rows.len(), 2);
+        for r in rows.values() {
+            assert_eq!(r["tip"], tip);
+            assert_eq!(r["recipient"], "seat-b");
+            assert_eq!(r["author_family"], "one");
+            assert_eq!(r["reviewer_family"], "two");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A hub with a project whose authored lead shares the author's family; the paired family has one reader.
+    fn hub(tag: &str) -> (std::path::PathBuf, Tasks) {
+        let base = std::env::temp_dir().join(format!("{tag}-{}", crate::owner::new_id().unwrap()));
+        let (root, repo) = (base.join(".fleet/_global"), base.join("repos/alpha"));
+        for d in [&root.join("seats"), &repo, &base.join(".fab/_global")] { fs::create_dir_all(d).unwrap(); }
+        let repo_s = repo.to_string_lossy().into_owned();
+        fs::write(root.join("registry.json"), json!({"version":1,"projects":{"alpha":{"name":"alpha","path":repo_s}}}).to_string()).unwrap();
+        fs::write(base.join(".fab/_global/registry-authored.json"), json!({"version":1,"projects":{}}).to_string()).unwrap();
+        for (name, family) in [("seat-a", "claude"), ("seat-lead", "claude"), ("seat-b", "codex")] {
+            fs::write(root.join(format!("seats/{name}.json")),
+                json!({"family":family,"model":"fixture","project":"alpha"}).to_string()).unwrap();
+        }
+        let members = [json!({"seat":"seat-lead","family":"claude","role":"lead"})];
+        let policy = fleetd_seats::team::home_policy(&root).unwrap();
+        fleetd_seats::team::write_team(&root, &fleetd_seats::team::TeamWrite { key: "alpha", expect: 0, members: &members,
+            by: "owner", reason: "fixture", no_lead: false, apply: true, lock_wait: Duration::ZERO }, &policy)
+            .unwrap_or_else(|e| panic!("fixture team: {e:?}"));
+        let tasks = Tasks::open(&root).with_land_bench(Arc::new(|_, _, _| Ok(LandBench {
+            author_family: "claude".into(),
+            readers: vec![("seat-lead".into(), "claude".into(), false), ("seat-b".into(), "codex".into(), false)],
+        })));
+        (base, tasks)
+    }
+
+    fn ask(tasks: &Tasks, words: &[&str]) -> (Say, Vec<Value>) {
+        let caller = json!({"name":"seat-a","seat_id":"a","project_id":"p"});
+        let request = json!({});
+        let call = Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(&caller),
+            roster: &Enrolled, deadline: Instant::now() + Duration::from_secs(10) };
+        let tip = "d".repeat(40);
+        let args: Vec<String> = ["send", words[0], "lane/a", "read", "--kind", "review", "--new-work", "--ref", &tip, "--repo", "/repo"]
+            .iter().chain(&words[1..]).map(|s| s.to_string()).collect();
+        let said = run(tasks, &call, &args, None).unwrap();
+        let rows = tasks.with_dispatch_rows(Clone::clone).unwrap().into_values().collect();
+        (said, rows)
+    }
+
+    #[test]
+    fn a_review_naming_the_lead_goes_to_the_paired_reader_unless_the_sender_means_the_lead() {
+        let (base, tasks) = hub("lead-redirect");
+        let (said, rows) = ask(&tasks, &["seat-lead"]);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["recipient"], "seat-b");
+        assert_eq!(rows[0]["reviewer_family"], "codex");
+        assert!(said.stdout().contains("the lead is not the default reader; sent to seat-b (land.read.pairs)"), "{}", said.stdout());
+        fs::remove_dir_all(base).unwrap();
+
+        let (base, tasks) = hub("lead-named");
+        let (said, rows) = ask(&tasks, &["seat-lead", "--to-named"]);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows[0]["recipient"], "seat-lead", "--to-named keeps the recipient");
+        assert!(rows[0].get("reviewer_family").is_none_or(Value::is_null));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_rejected_reader_keeps_the_named_lead_but_auto_still_refuses() {
+        let (base, tasks) = hub("lead-fallback");
+        fs::write(tasks.root().join("seats/seat-b.json"),
+            json!({"family":"codex","model":"openrouter/free","project":"alpha"}).to_string()).unwrap();
+        let (auto, rows) = ask(&tasks, &["auto"]);
+        assert!(auto.stderr().contains("no eligible cross-family reader"), "{}", auto.stderr());
+        assert!(rows.is_empty());
+
+        let (said, rows) = ask(&tasks, &["seat-lead"]);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["recipient"], "seat-lead");
+        assert!(rows[0].get("reviewer_family").is_none_or(Value::is_null));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn send_auto_without_a_land_ticket_records_the_paired_reader() {
+        let (base, tasks) = hub("auto-open");
+        let (said, rows) = ask(&tasks, &["auto"]);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["recipient"], "seat-b");
+        assert_eq!(rows[0]["author_family"], "claude");
+        assert_eq!(rows[0]["reviewer_family"], "codex");
+        assert!(rows[0].get("land_ticket").is_none_or(Value::is_null));
+        fs::remove_dir_all(base).unwrap();
+    }
 }

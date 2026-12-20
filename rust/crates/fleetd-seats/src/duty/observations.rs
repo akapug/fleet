@@ -1245,20 +1245,6 @@ impl SeatsDuty {
         Ok(None)
     }
 
-    /// The process census as `seat` reads it: the walk, with the processes a former name of the seat still names filed
-    /// under it ([`crate::census::Census::adopt_former_names`]). Every read that decides whether the seat's own process
-    /// runs, and which process a stop ends, reads this one. A former name a seat record still holds is that seat's own,
-    /// never adopted.
-    pub(crate) fn seat_census(&self, seat: &str) -> crate::census::Census {
-        let mut census = self.walk_census();
-        let register = self.register();
-        let former: Vec<String> = record::former_names(&self.global_dir, seat, &self.roster_view()).into_iter()
-            .filter(|old| matches!(register.get_map(old), Ok(None)))
-            .collect();
-        census.adopt_former_names(seat, &former);
-        census
-    }
-
     pub(super) fn resolve_record_with_lineage(
         &self,
         register: &Register,
@@ -1288,7 +1274,7 @@ impl SeatsDuty {
     }
 
     /// The last read before a stop cannot reuse a pane list or screen from before a new turn started.
-    pub(super) fn verdict_with_fresh_panes(&self, seat: &str) -> Result<(crate::state::Verdict, crate::state::Facts), String> {
+    pub(crate) fn verdict_with_fresh_panes(&self, seat: &str) -> Result<(crate::state::Verdict, crate::state::Facts), String> {
         self.verdict_with_panes(seat, &self.walk_census(), &self.proc_root, true)
     }
 
@@ -1557,7 +1543,7 @@ mod beacon_facts_parity_tests {
 
     #[test]
     fn beacon_facts_with_and_mid_turn_with_match_verdict_with() {
-        let root = std::env::temp_dir().join(format!("current-beacon-facts-parity-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleetd-beacon-facts-parity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let proc_dir = root.join("proc");
@@ -1589,7 +1575,7 @@ mod beacon_facts_parity_tests {
 
     #[test]
     fn beacon_facts_with_reads_clock_per_seat_not_pass_start_clock() {
-        let root = std::env::temp_dir().join(format!("current-beacon-facts-clock-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleetd-beacon-facts-clock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let proc_dir = root.join("proc");
@@ -1629,6 +1615,49 @@ mod beacon_facts_parity_tests {
             crate::Fact::word(crate::state::TURN_BETWEEN),
             "beacon_facts_with must read wall clock per seat, not pass-start clock: {fast:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn beacon_facts_with_matches_verdict_with_on_turn_errored() {
+        let root = std::env::temp_dir().join(format!("fleet-beacon-facts-errored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let proc_dir = root.join("proc");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        let session = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let reg = Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        let Value::Object(mut rec) = json!({
+            "seat": "lead-seat",
+            "harness": "claude",
+            "session": session,
+            "ts": "2026-12-13T16:00:00Z",
+        }) else { unreachable!() };
+        record::put_map(&reg, "lead-seat", &mut rec).unwrap();
+
+        let now = UtcTimestamp::now().unwrap().as_unix_f64();
+        let counters = crate::gather::counters_path(&global, session);
+        std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
+        std::fs::write(
+            &counters,
+            json!({
+                "turn-ended-at": now - 5.0,
+                "turn-ended-error": "API 529 overloaded",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let duty = SeatsDuty::new(&global, &global, None);
+        let census = crate::census::Census::default();
+        let mut pass = duty.beacon_facts_pass();
+
+        let (_, full) = duty.verdict_with("lead-seat", &census, &proc_dir).unwrap();
+        let fast = duty.beacon_facts_with("lead-seat", &census, &proc_dir, &mut pass).unwrap();
+        assert_eq!(full.turn.as_word(), Some(crate::state::TURN_ERRORED));
+        assert_eq!(fast.turn, full.turn);
+        assert_eq!(fast.turn_detail, full.details.get("turn").cloned());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

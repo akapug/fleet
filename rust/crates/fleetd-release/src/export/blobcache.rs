@@ -40,8 +40,10 @@ pub const VERDICT_CACHE_MAX_ENTRIES: usize = 262_144;
 /// Secondary byte ceiling per verdict cache (16 MiB) so heap census carries a finite byte bound.
 pub const VERDICT_CACHE_MAX_BYTES: usize = 16 << 20;
 
-/// Maximum number of cached `ExportMode::Check` outcomes.
+/// Maximum number of cached `ExportMode::Check` outcomes in process memory.
 pub const CHECK_CACHE_MAX_ENTRIES: usize = 16;
+/// Maximum number of cached `ExportMode::Check` outcomes persisted on disk.
+pub(crate) const CHECK_CACHE_DISK_MAX_ENTRIES: usize = 256;
 /// Maximum approximate bytes held by cached `ExportMode::Check` outcomes (4 MiB).
 pub const CHECK_CACHE_MAX_BYTES: usize = 4 << 20;
 
@@ -52,7 +54,7 @@ pub(crate) fn clamp_verdict_cache_entries(raw: u64) -> usize {
 /// Read `export.verdict_cache_entries` from the fleet settings under `global` (shipped default on unread).
 pub(crate) fn verdict_cache_entries_from_global(global: &Path) -> usize {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
-    Product::fleet(global, None, Catalog::shipped_fleet())
+    Product::fleet(global, None, Catalog::shipped_fleet_arc())
         .lookup(K_VERDICT_CACHE_ENTRIES, None)
         .and_then(|(v, _)| serde_json::from_str::<serde_json::Value>(&fleetd_infra::pyjson::dumps(&v)).ok())
         .and_then(|v| v.as_u64())
@@ -337,6 +339,56 @@ impl CheckCacheKey {
             limits_sig: (limits.memory_max_bytes, limits.low_priority, limits.timeout_s),
         })
     }
+
+    /// Deterministic SHA-256 digest over every field of this key plus `program` (the running
+    /// binary's SHA-256 identity) for disk-persisted check outcomes.
+    pub(crate) fn digest_with_program(&self, program: &str) -> String {
+        let mut buf = Vec::with_capacity(512);
+        push_len_prefixed(&mut buf, b"export-check-outcome-disk-v1");
+        push_len_prefixed(&mut buf, self.repo_key.as_os_str().as_encoded_bytes());
+        push_len_prefixed(&mut buf, self.commit.as_bytes());
+        push_len_prefixed(&mut buf, self.names_path.as_os_str().as_encoded_bytes());
+        push_opt_bytes(&mut buf, self.names_sha256.as_deref().map(str::as_bytes));
+        push_len_prefixed(&mut buf, self.needles_path.as_os_str().as_encoded_bytes());
+        push_opt_bytes(&mut buf, self.needles_sha256.as_deref().map(str::as_bytes));
+        push_opt_bytes(&mut buf, self.patterns_setting.as_deref().map(str::as_bytes));
+        push_opt_bytes(&mut buf, self.pull_label.as_deref().map(str::as_bytes));
+        push_opt_bytes(&mut buf, self.home_env.as_deref().map(str::as_bytes));
+        push_opt_bytes(&mut buf, self.path_env.as_deref().map(str::as_bytes));
+        let (mem, low, timeout) = self.limits_sig;
+        match mem {
+            Some(v) => {
+                buf.push(1);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.push(u8::from(low));
+        match timeout {
+            Some(v) => {
+                buf.push(1);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        push_len_prefixed(&mut buf, program.as_bytes());
+        sha256_hex(&buf)
+    }
+}
+
+/// Returns `true` when `outcome` is a deterministic check-only result that is safe to cache in
+/// memory or on disk. Never caches writes, transient reach-census unavailability, or unreadable
+/// list refusals so retries and missing-list failures always report UNKNOWN live.
+pub(crate) fn is_cacheable_check_outcome(outcome: &ExportOutcome) -> bool {
+    !outcome.written
+        && !outcome.refusals.iter().any(|r| {
+            matches!(
+                r.class,
+                ScrubClass::ReachUnavailable
+                    | ScrubClass::PrivateNamesUnknown
+                    | ScrubClass::PrivateNeedlesUnknown
+            )
+        })
 }
 
 struct CheckSlot {
@@ -420,16 +472,7 @@ impl CheckCache {
     }
 
     pub(crate) fn insert(&mut self, key: CheckCacheKey, outcome: ExportOutcome) {
-        // Never cache transient reach-census unavailability or unreadable/empty list verdicts so
-        // retries and missing-list failures always report UNKNOWN live.
-        if outcome.refusals.iter().any(|r| {
-            matches!(
-                r.class,
-                ScrubClass::ReachUnavailable
-                    | ScrubClass::PrivateNamesUnknown
-                    | ScrubClass::PrivateNeedlesUnknown
-            )
-        }) {
+        if !is_cacheable_check_outcome(&outcome) {
             return;
         }
         let approx = outcome_approx_bytes(&outcome);
@@ -872,20 +915,49 @@ pub(crate) fn read_git_blobs_cached(
     Ok(out)
 }
 
-pub(crate) fn check_cache_get(key: &CheckCacheKey) -> Option<ExportOutcome> {
+pub(crate) fn check_cache_get(
+    key: &CheckCacheKey,
+    disk: Option<&super::verdictdisk::VerdictDisk>,
+) -> Option<ExportOutcome> {
+    {
+        let mut cache = global_caches()
+            .checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = cache.get(key) {
+            return Some(hit);
+        }
+    }
+    let disk_hit = disk?.check_get(key)?;
     let mut cache = global_caches()
         .checks
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    cache.get(key)
+    cache.insert(key.clone(), disk_hit.clone());
+    Some(disk_hit)
 }
 
-pub(crate) fn check_cache_put(key: CheckCacheKey, outcome: ExportOutcome) {
-    let mut cache = global_caches()
-        .checks
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    cache.insert(key, outcome);
+pub(crate) fn check_cache_put(
+    key: CheckCacheKey,
+    outcome: ExportOutcome,
+    max_entries: usize,
+    disk: Option<&super::verdictdisk::VerdictDisk>,
+) {
+    if !is_cacheable_check_outcome(&outcome) {
+        return;
+    }
+    {
+        let mut cache = global_caches()
+            .checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.insert(key.clone(), outcome.clone());
+    }
+    if max_entries > 0 {
+        if let Some(disk) = disk {
+            disk.check_insert(&key, &outcome, max_entries);
+        }
+    }
 }
 
 pub(crate) fn scrub_verdict_get_many(

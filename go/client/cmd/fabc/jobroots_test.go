@@ -9,10 +9,9 @@ import (
 	"testing"
 
 	"github.com/akapug/fleet/client/internal/fabd"
+	"github.com/akapug/fleet/client/internal/jobroot"
 )
 
-// TestRememberJobRootRecordsTheSubmitsBinding is task/12228: a job submitted through a shared box root under a project
-// binding is recorded with that root and binding, in fabd/routewrap.py's job-roots shape, newest last.
 func TestRememberJobRootRecordsTheSubmitsBinding(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("FAB_HOME", home)
@@ -42,7 +41,7 @@ func TestRememberJobRootRecordsTheSubmitsBinding(t *testing.T) {
 }
 
 // TestRememberJobRootUnboundAndCapped: a submit with no project binding records an empty binding, and the cache keeps
-// only the newest jobRootsCacheMax jobs.
+// only the newest jobroot.Max jobs.
 func TestRememberJobRootUnboundAndCapped(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("FAB_HOME", home)
@@ -54,7 +53,7 @@ func TestRememberJobRootUnboundAndCapped(t *testing.T) {
 	}
 	var b strings.Builder
 	b.WriteString("{")
-	for i := 0; i < jobRootsCacheMax; i++ {
+	for i := 0; i < jobroot.Max; i++ {
 		if i > 0 {
 			b.WriteString(", ")
 		}
@@ -65,12 +64,12 @@ func TestRememberJobRootUnboundAndCapped(t *testing.T) {
 		t.Fatal(err)
 	}
 	rememberJobRoot("job_new", "", &fabd.Binding{Project: "own", Repo: "own"})
-	entries := readJobRoots(path)
-	if len(entries) != jobRootsCacheMax || entries[0].key != "job_1" || entries[len(entries)-1].key != "job_new" {
-		t.Fatalf("cap or order wrong: %d entries, first %q last %q", len(entries), entries[0].key, entries[len(entries)-1].key)
+	entries := jobroot.Read(path)
+	if len(entries) != jobroot.Max || entries[0].Key != "job_1" || entries[len(entries)-1].Key != "job_new" {
+		t.Fatalf("cap or order wrong: %d entries, first %q last %q", len(entries), entries[0].Key, entries[len(entries)-1].Key)
 	}
 	var last map[string]any
-	if err := json.Unmarshal(entries[len(entries)-1].value, &last); err != nil {
+	if err := json.Unmarshal(entries[len(entries)-1].Value, &last); err != nil {
 		t.Fatal(err)
 	}
 	if last["root"] != "/own" || len(last["bound"].(map[string]any)) != 0 {

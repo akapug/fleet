@@ -44,6 +44,147 @@ fn record_stat_at(path: &Path, now: f64) -> Option<(RecordStamp, bool)> {
     Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), settled))
 }
 
+/// Tick-local memoized wrapper over [`DutyRecipeSettings`], avoiding repeated `settings.json` stat +
+/// `lapsed_keys` scans across dozens of seats within a single clock pass.
+struct CachedRecipeSettings<'a> {
+    inner: DutyRecipeSettings<'a>,
+    memo: std::cell::RefCell<BTreeMap<String, crate::recipe::Lookup>>,
+}
+
+impl<'a> CachedRecipeSettings<'a> {
+    fn new(global: &'a Path) -> Self {
+        Self { inner: DutyRecipeSettings { global }, memo: std::cell::RefCell::new(BTreeMap::new()) }
+    }
+}
+
+impl crate::recipe::Settings for CachedRecipeSettings<'_> {
+    fn setting(&self, key: &str) -> crate::recipe::Lookup {
+        if let Some(hit) = self.memo.borrow().get(key) {
+            return hit.clone();
+        }
+        let got = self.inner.setting(key);
+        self.memo.borrow_mut().insert(key.to_owned(), got.clone());
+        got
+    }
+}
+
+/// Validate `lifecycle::episode` over only the three keys it inspects (`wall_park`, `harness`, `seat`),
+/// avoiding cloning the full seat record map on every tick.
+fn episode_for_record(record: &Map<String, Value>) -> Result<Option<crate::lifecycle::Episode>, String> {
+    let Some(held) = record.get(crate::lifecycle::PARK_FIELD) else {
+        return Ok(None);
+    };
+    let mut mini = Map::with_capacity(3);
+    mini.insert(crate::lifecycle::PARK_FIELD.to_owned(), held.clone());
+    if let Some(h) = record.get("harness") {
+        mini.insert("harness".to_owned(), h.clone());
+    }
+    if let Some(s) = record.get("seat") {
+        mini.insert("seat".to_owned(), s.clone());
+    }
+    crate::lifecycle::episode(&Value::Object(mini))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuietObserveKey {
+    screen_len: usize,
+    screen_sha256: String,
+    pattern: Option<String>,
+    turn_end: Option<&'static str>,
+    zone: Option<String>,
+    tail_lines: Option<i64>,
+}
+
+fn quiet_observe_cache() -> &'static std::sync::Mutex<BTreeMap<(PathBuf, String), QuietObserveKey>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<(PathBuf, String), QuietObserveKey>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn quiet_observe_key(
+    record: &Map<String, Value>,
+    settings: &dyn crate::recipe::Settings,
+    screen: &str,
+) -> Option<QuietObserveKey> {
+    let pattern = crate::recipe::wall_regex(record, settings).ok()?;
+    let zone = crate::recipe::wall_zone(record, settings).ok()?;
+    let tail_lines = match settings.setting("seats.wall_tail_lines") {
+        crate::recipe::Lookup::Value(v) => v.as_i64(),
+        crate::recipe::Lookup::Absent => None,
+        crate::recipe::Lookup::Unreadable(_) => return None,
+    };
+    Some(QuietObserveKey {
+        screen_len: screen.len(),
+        screen_sha256: fleetd_infra::crypto::sha256_hex(screen.as_bytes()),
+        pattern,
+        turn_end: crate::recipe::turn_end(record),
+        zone,
+        tail_lines,
+    })
+}
+
+fn prune_quiet_observe_cache(state_root: &Path, live_names: &BTreeSet<String>) {
+    if let Ok(mut cache) = quiet_observe_cache().lock() {
+        cache.retain(|(root, seat), _| root.as_path() != state_root || live_names.contains(seat));
+    }
+}
+
+fn quiet_observe_hit(state_root: &Path, seat: &str, key: &QuietObserveKey) -> bool {
+    quiet_observe_cache()
+        .lock()
+        .ok()
+        .is_some_and(|cache| cache.get(&(state_root.to_path_buf(), seat.to_owned())) == Some(key))
+}
+
+fn quiet_observe_store(state_root: &Path, seat: &str, key: QuietObserveKey) {
+    if let Ok(mut cache) = quiet_observe_cache().lock() {
+        let map_key = (state_root.to_path_buf(), seat.to_owned());
+        while cache.len() >= RECORD_CACHE_CAP && !cache.contains_key(&map_key) {
+            let Some(first) = cache.keys().next().cloned() else { break };
+            cache.remove(&first);
+        }
+        cache.insert(map_key, key);
+    }
+}
+
+fn quiet_observe_evict(state_root: &Path, seat: &str) {
+    if let Ok(mut cache) = quiet_observe_cache().lock() {
+        cache.remove(&(state_root.to_path_buf(), seat.to_owned()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_and_owe(
+    watcher: &mut crate::health::WallWatcher,
+    owing: &mut crate::wallturn::Owing,
+    seat: &str,
+    record: &Map<String, Value>,
+    settings: &dyn crate::recipe::Settings,
+    screen: &str,
+    now: f64,
+    knobs: &crate::wallturn::Knobs,
+    meter: crate::health::Meter<'_>,
+) -> Option<f64> {
+    watcher.observe(seat, record, settings, screen, now, Some(meter)).and_then(|reset| {
+        let (at, banner) = (reset.at?, reset.banner?);
+        let digest = &fleetd_infra::crypto::sha256_hex(banner.as_bytes())[..16];
+        owing.owe(seat, &format!("wall|{}|{digest}", at as i64), at, knobs.tolerance_s, now, knobs);
+        Some(at)
+    })
+}
+
+fn door_needs_waker(door: &crate::walldoor::Door, now: f64) -> bool {
+    let Some(held) = door.held() else { return false };
+    held.values().any(|entry| {
+        entry.as_object().is_some_and(|e| {
+            e.get("resumed").is_none_or(Value::is_null)
+                && e.get("released").is_none_or(Value::is_null)
+                && e.get("stopped").and_then(Value::as_bool) != Some(true)
+                && e.get("resume_at").and_then(Value::as_f64).is_some_and(|at| now >= at)
+        })
+    })
+}
+
 /// The wall memory keeps only the seats the register still names. A seat the register no longer names has no turn
 /// the pass could take.
 pub(super) fn forget_gone_seats(walls: &mut (crate::health::WallWatcher, crate::wallturn::Owing), names: &BTreeSet<String>) {
@@ -448,7 +589,7 @@ impl SeatsDuty {
     pub fn wall_turns(&self, now: f64, pager: Option<&crate::wallturn::Pager<'_>>, fleet_held: Option<&dyn Fn() -> Option<bool>>) -> Vec<String> {
         use crate::wallturn::{Knobs, Owing, Waker};
         if self.walls.is_poisoned() { return vec!["wall turns: the wall memory is poisoned".into()]; }
-        let rsettings = DutyRecipeSettings { global: &self.global_dir };
+        let rsettings = CachedRecipeSettings::new(&self.global_dir);
         let knobs = Knobs::read(&rsettings);
         let register = self.register();
         let names = match register.names() {
@@ -462,6 +603,8 @@ impl SeatsDuty {
         if let Ok(mut cache) = self.seat_records.lock() {
             cache.retain_names(&register, &names);
         }
+        prune_quiet_observe_cache(&self.state_root, &names);
+        let fs_now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
         // Detect the pane host and list alive panes lazily ONLY when a seat actually needs them (due owed turn,
         // active `wall_park`, or an active `vendor-cli` seat with a handle): avoids unconditional Orca IPC,
         // daemon.log reads, and /proc reads every 5s when zero active vendor-cli seats exist.
@@ -470,7 +613,7 @@ impl SeatsDuty {
         let mut max_age_slot: Option<f64> = None;
         let mut lines = Vec::new();
         for seat in names {
-            let Ok(Some(record)) = self.cached_seat_record(&register, &seat) else { continue };
+            let Ok(Some(record)) = self.cached_seat_record_at(&register, &seat, fs_now) else { continue };
             let due_owed = match self.walls.lock() {
                 Ok(mut w) => w.1.owed.get(&seat).is_some_and(|o| !o.done && now >= o.next_at).then(|| w.1.owed.remove(&seat)).flatten(),
                 Err(_) => return vec!["wall turns: the wall memory is poisoned".into()],
@@ -479,7 +622,7 @@ impl SeatsDuty {
                 let host = host_slot.get_or_insert_with(|| {
                     crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten()
                 });
-                let duty_waker = host.as_ref().map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings, now, waking: None });
+                let duty_waker = host.as_ref().map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings.inner, now, waking: None });
                 let waker = duty_waker.as_ref().map(|w| w as &dyn Waker);
                 let mut one = Owing { owed: BTreeMap::from([(seat.clone(), entry)]) };
                 if let Some((status, detail, lead)) = one.continue_owed(&seat, &record, now, &knobs, waker, pager) {
@@ -488,21 +631,43 @@ impl SeatsDuty {
                 if let (Some(updated), Ok(mut w)) = (one.owed.remove(&seat), self.walls.lock()) { w.1.owed.entry(seat.clone()).or_insert(updated); }
             }
             let record = if record.contains_key(crate::lifecycle::PARK_FIELD) {
-                let host = host_slot.get_or_insert_with(|| {
-                    crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten()
-                });
-                let duty_waker = host.as_ref().map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings, now, waking: None });
-                let seams = ParkSeams::new(self, &register, fleet_held, duty_waker, pager, now);
-                match self.wall_park_due(&seams, &seat, &record, now).or_else(|| self.wall_park_ran_past(&seams, &seat, &record, now)) {
-                    Some(line) => {
-                        lines.push(line);
-                        if let Ok(mut cache) = self.seat_records.lock() {
-                            cache.invalidate(&register.own_path(&seat));
-                        }
-                        let Ok(Some(fresh)) = register.get_map(&seat) else { continue };
-                        Arc::new(fresh)
+                let record = self.heal_renamed_park(&register, &seat, record, &mut lines);
+                match episode_for_record(&record) {
+                    Err(why) => {
+                        lines.push(format!("{seat}: {why}"));
+                        record
                     }
-                    None => record,
+                    Ok(None) => record,
+                    Ok(Some(held)) if !matches!(held.phase.as_str(), "parked" | "wake_due") => record,
+                    Ok(Some(held)) => {
+                        let reset_at = record
+                            .get(crate::lifecycle::PARK_FIELD)
+                            .and_then(|p| p.get("reset_at"))
+                            .and_then(Value::as_f64);
+                        let host = host_slot.get_or_insert_with(|| {
+                            crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten()
+                        });
+                        let duty_waker = host.as_ref().map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings.inner, now, waking: None });
+                        let seams = ParkSeams::new(self, &register, fleet_held, duty_waker, pager, now);
+                        let action = if reset_at.is_some_and(|at| now >= at) {
+                            self.wall_park_due_held(&seams, &seat, &held, now)
+                        } else if reset_at.is_some_and(|at| now < at) {
+                            self.wall_park_ran_past_held(&seams, &seat, &held, now)
+                        } else {
+                            None
+                        };
+                        match action {
+                            Some(line) => {
+                                lines.push(line);
+                                if let Ok(mut cache) = self.seat_records.lock() {
+                                    cache.invalidate(&register.own_path(&seat));
+                                }
+                                let Ok(Some(fresh)) = register.get_map(&seat) else { continue };
+                                Arc::new(fresh)
+                            }
+                            None => record,
+                        }
+                    }
                 }
             } else {
                 record
@@ -535,12 +700,23 @@ impl SeatsDuty {
                 Ok(mut w) => {
                     let (watcher, owing) = &mut *w;
                     let meter = |window: &str| self.meter_reset(&seat, &record, window, now);
-                    watcher.observe(&seat, &record, &rsettings, &screen, now, Some(&meter)).and_then(|reset| {
-                        let (at, banner) = (reset.at?, reset.banner?);
-                        let digest = &fleetd_infra::crypto::sha256_hex(banner.as_bytes())[..16];
-                        owing.owe(&seat, &format!("wall|{}|{digest}", at as i64), at, knobs.tolerance_s, now, &knobs);
-                        Some(at)
-                    })
+                    if watcher.notified.contains_key(&seat) {
+                        quiet_observe_evict(&self.state_root, &seat);
+                        observe_and_owe(watcher, owing, &seat, &record, &rsettings, &screen, now, &knobs, &meter)
+                    } else if let Some(k) = quiet_observe_key(&record, &rsettings, &screen) {
+                        if quiet_observe_hit(&self.state_root, &seat, &k) {
+                            None
+                        } else if crate::health::current_wall(&record, &rsettings, &screen, now, Some(&meter)).banner.is_none() {
+                            quiet_observe_store(&self.state_root, &seat, k);
+                            None
+                        } else {
+                            quiet_observe_evict(&self.state_root, &seat);
+                            observe_and_owe(watcher, owing, &seat, &record, &rsettings, &screen, now, &knobs, &meter)
+                        }
+                    } else {
+                        quiet_observe_evict(&self.state_root, &seat);
+                        observe_and_owe(watcher, owing, &seat, &record, &rsettings, &screen, now, &knobs, &meter)
+                    }
                 }
                 Err(_) => return vec!["wall turns: the wall memory is poisoned".into()],
             };
@@ -550,12 +726,47 @@ impl SeatsDuty {
                     cache.invalidate(&register.own_path(&seat));
                 }
                 let Ok(Some(fresh)) = register.get_map(&seat) else { continue };
-                let duty_waker = host_slot.as_ref().and_then(|h| h.as_ref()).map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings, now, waking: None });
+                let duty_waker = host_slot.as_ref().and_then(|h| h.as_ref()).map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings.inner, now, waking: None });
                 let seams = ParkSeams::new(self, &register, fleet_held, duty_waker, pager, now);
                 lines.extend(self.wall_park_observe(&seams, &seat, &fresh, at, now));
             }
         }
         lines
+    }
+
+    /// A rename made before the rename re-bound the wall episode left an ENDED one bound to the seat's former name, which
+    /// custody reads UNKNOWN ([`crate::lifecycle::heal_renamed_episode`]). This pass re-binds it, under the seat's custody
+    /// fence over the record as it stands then, when the rename lineage and roster ([`record::former_names`]) own that name
+    /// as this seat's. The lineage is read only for a record already in that shape. -> the record the rest of the pass reads.
+    fn heal_renamed_park(&self, register: &Register, seat: &str, record: Arc<Map<String, Value>>, lines: &mut Vec<String>) -> Arc<Map<String, Value>> {
+        let mut former: Option<Vec<String>> = None;
+        let mut is_former = |name: &str| {
+            former.get_or_insert_with(|| record::former_names(&self.global_dir, seat, &self.roster_view())).iter().any(|n| n.eq_ignore_ascii_case(name))
+        };
+        if crate::lifecycle::heal_renamed_episode(&record, &mut is_former).is_none() { return record; }
+        type Healed = (String, Map<String, Value>);
+        let healed = (|| -> Result<Option<Healed>, crate::Error> {
+            let _fence = self.chat_dir.as_deref().map(|chat| record::enter_custody(chat, seat)).transpose()?;
+            let Some(mut fresh) = register.get_map(seat)? else { return Ok(None) };
+            let Some((was, held)) = crate::lifecycle::heal_renamed_episode(&fresh, &mut is_former) else { return Ok(None) };
+            fresh.insert(crate::lifecycle::PARK_FIELD.into(), Value::Object(held));
+            record::put_map(register, seat, &mut fresh)?;
+            Ok(Some((was, fresh)))
+        })();
+        if let Ok(mut cache) = self.seat_records.lock() {
+            cache.invalidate(&register.own_path(seat));
+        }
+        match healed {
+            Ok(Some((was, fresh))) => {
+                lines.push(format!("{seat}: its ended wall episode, bound to its former name {was}, re-bound to {seat}"));
+                Arc::new(fresh)
+            }
+            Ok(None) => record,
+            Err(err) => {
+                lines.push(format!("{seat}: its ended wall episode, bound to a former name, did not re-bind: {err}"));
+                record
+            }
+        }
     }
 
     pub fn wall_door_look_s(&self) -> f64 {
@@ -569,7 +780,7 @@ impl SeatsDuty {
     pub fn wall_door_turn(&self, door: &crate::walldoor::Door, seams: &crate::walldoor::Seams<'_>, ended: &dyn Fn(&Map<String, Value>) -> Option<Value>, meter: &crate::walldoor::MeterFn<'_>, now: f64) -> Vec<String> {
         use crate::health::{ledger_reading, turn_reading, ApiSettings, ApiState, LedgerInput, MainBinding};
         use crate::recipe::{Lookup, Settings};
-        let rsettings = DutyRecipeSettings { global: &self.global_dir };
+        let rsettings = CachedRecipeSettings::new(&self.global_dir);
         let num = |key: &str, fallback: f64| match rsettings.setting(key) {
             Lookup::Value(Value::Number(n)) => n.as_f64().unwrap_or(fallback),
             _ => fallback,
@@ -584,8 +795,12 @@ impl SeatsDuty {
         }
         let min_s = num(crate::walldoor::MIN_KEY, 1800.0);
         let register = self.register();
-        let host = crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten();
-        let waker = host.as_ref().map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings, now, waking: None });
+        let host = if seams.waker.is_none() && door_needs_waker(door, now) {
+            crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten()
+        } else {
+            None
+        };
+        let waker = host.as_ref().map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings.inner, now, waking: None });
         let seams = crate::walldoor::Seams {
             waker: waker.as_ref().map(|w| w as &dyn crate::wallturn::Waker).or(seams.waker),
             ..*seams
@@ -601,8 +816,9 @@ impl SeatsDuty {
                 return lines;
             }
         };
+        let fs_now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
         for seat in names {
-            let Ok(Some(record)) = register.get_map(&seat) else { continue };
+            let Ok(Some(record)) = self.cached_seat_record_at(&register, &seat, fs_now) else { continue };
             if ["retired", "archived"].iter().any(|k| record.get(*k).is_some_and(|v| !v.is_null() && v != &json!(false))) { continue; }
             let resting = match crate::wake::read::rest_record(&self.global_dir, &seat) {
                 crate::wake::Reader::Read(r) if !crate::wake::rest::over(&r, now) => Some(crate::wake::rest::phrase(&r)),
@@ -661,9 +877,10 @@ impl SeatsDuty {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn wall_park_due(&self, seams: &ParkSeams<'_>, seat: &str, record: &Map<String, Value>, now: f64) -> Option<String> {
-        use crate::lifecycle::{episode, PARK_FIELD};
-        let held = match episode(&Value::Object(record.clone())) {
+        use crate::lifecycle::PARK_FIELD;
+        let held = match episode_for_record(record) {
             Ok(Some(held)) => held,
             Ok(None) => return None,
             Err(why) => return Some(format!("{seat}: {why}")),
@@ -672,6 +889,10 @@ impl SeatsDuty {
         if !matches!(held.phase.as_str(), "parked" | "wake_due") || !due {
             return None;
         }
+        self.wall_park_due_held(seams, seat, &held, now)
+    }
+
+    fn wall_park_due_held(&self, seams: &ParkSeams<'_>, seat: &str, held: &crate::lifecycle::Episode, now: f64) -> Option<String> {
         let clock = move || now;
         let life = crate::wallpark::Lifecycle::new(seams, &clock);
         let caller = crate::wallpark::Caller::worker();
@@ -682,16 +903,7 @@ impl SeatsDuty {
         })
     }
 
-    /// A live park whose reset is still ahead, over a seat that shows progress after it ([`crate::wallpark::Lifecycle::ran_past`]),
-    /// closed as the worker's `wall-wake` caller -> the line it leaves in the mount's log (the episode's tombstone,
-    /// `lifted` and `ran_past_at`, is the durable record). A seat with no proof after its park is left as it stands, silently.
-    fn wall_park_ran_past(&self, seams: &ParkSeams<'_>, seat: &str, record: &Map<String, Value>, now: f64) -> Option<String> {
-        use crate::lifecycle::{episode, PARK_FIELD};
-        let held = episode(&Value::Object(record.clone())).ok().flatten()?;
-        let ahead = record.get(PARK_FIELD).and_then(|p| p.get("reset_at")).and_then(Value::as_f64).is_some_and(|at| now < at);
-        if !matches!(held.phase.as_str(), "parked" | "wake_due") || !ahead {
-            return None;
-        }
+    fn wall_park_ran_past_held(&self, seams: &ParkSeams<'_>, seat: &str, held: &crate::lifecycle::Episode, now: f64) -> Option<String> {
         let clock = move || now;
         let life = crate::wallpark::Lifecycle::new(seams, &clock);
         match life.ran_past(&crate::wallpark::Caller::worker(), seat, &held.id) {
@@ -894,5 +1106,62 @@ mod seat_record_cache_tests {
         assert!(!duty.seat_records.lock().unwrap().entries.contains_key(&reg.own_path("beta")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_observe_cache_hits_on_unchanged_screen_and_invalidates_on_change_or_prune() {
+        let dir = std::env::temp_dir().join(format!("g5-quiet-observe-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("global");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let rsettings = CachedRecipeSettings::new(&global);
+        let record = json!({
+            "seat": "vendor-a",
+            "harness": "vendor-cli",
+            "cli": "vendor-a",
+            "family": "alpha",
+            "limit_regex": "(?i:weekly limit)",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let quiet_screen = "all clear\nready for next task\n";
+        let key1 = quiet_observe_key(&record, &rsettings, quiet_screen).expect("quiet key");
+        assert!(!quiet_observe_hit(&state, "vendor-a", &key1));
+        quiet_observe_store(&state, "vendor-a", key1.clone());
+        assert!(quiet_observe_hit(&state, "vendor-a", &key1));
+
+        // Any change in screen text produces a distinct key and misses immediately.
+        let banner_screen = "You hit your weekly limit. Resets at 5:00 PM UTC.\n";
+        let key2 = quiet_observe_key(&record, &rsettings, banner_screen).expect("banner key");
+        assert_ne!(key1, key2);
+        assert!(!quiet_observe_hit(&state, "vendor-a", &key2));
+
+        // Pruning live names removes departed seats from the bounded cache.
+        let live: BTreeSet<String> = ["other-seat".to_owned()].into_iter().collect();
+        prune_quiet_observe_cache(&state, &live);
+        assert!(!quiet_observe_hit(&state, "vendor-a", &key1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn episode_for_record_validates_minimal_projection_and_rejects_corrupt_park() {
+        let plain = json!({"seat": "alpha", "harness": "native"}).as_object().unwrap().clone();
+        assert!(episode_for_record(&plain).unwrap().is_none());
+
+        let corrupt = json!({
+            "seat": "alpha",
+            "harness": "native",
+            "wall_park": {"phase": "bogus"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(episode_for_record(&corrupt).is_err());
     }
 }

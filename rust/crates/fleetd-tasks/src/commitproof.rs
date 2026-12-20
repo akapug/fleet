@@ -4,13 +4,153 @@
 //! checkout's own trunk, and every other check still stands. It is checked before the project's repos, so the override is
 //! the first and often only lookup, and the refusal names it.
 
-use crate::git::{Git, How, Ran};
+use crate::git::{has_git_bin_override, Git, How, Ran};
 use crate::record::{s, Row};
 use crate::text;
 use crate::vcs::{self, Repo, SELECTION_ENV};
 use crate::{kept::Kept, vcs::Caps};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const COMMIT_META_CAP: usize = 512;
+const COMMIT_META_MAX_BYTES: usize = 4 << 20;
+const COMMIT_MSG_ITEM_MAX: usize = 64 << 10;
+
+type TouchedCacheKey = (PathBuf, String, bool);
+type TouchedCacheVal = (u64, usize, Vec<String>);
+type MessageCacheKey = (PathBuf, String);
+type MessageCacheVal = (u64, usize, String);
+type FileStamp = Option<(i64, u32, u64, u64)>;
+type TrunkRefStamp = [FileStamp; 11];
+type TrunkRefVal = (u64, usize, TrunkRefStamp, String);
+
+#[derive(Default)]
+struct CommitMetaCache {
+    seq: u64,
+    bytes: usize,
+    touched: HashMap<TouchedCacheKey, TouchedCacheVal>,
+    messages: HashMap<MessageCacheKey, MessageCacheVal>,
+    trunk_refs: HashMap<PathBuf, TrunkRefVal>,
+}
+
+impl CommitMetaCache {
+    fn entry_count(&self) -> usize {
+        self.touched.len() + self.messages.len() + self.trunk_refs.len()
+    }
+
+    fn evict_for(&mut self, needed: usize) {
+        while self.entry_count() >= COMMIT_META_CAP
+            || self.bytes.saturating_add(needed) > COMMIT_META_MAX_BYTES
+        {
+            let old_t = self.touched.iter().min_by_key(|(_, (s, _, _))| *s).map(|(k, (s, _, _))| (*s, k.clone()));
+            let old_m = self.messages.iter().min_by_key(|(_, (s, _, _))| *s).map(|(k, (s, _, _))| (*s, k.clone()));
+            let old_r = self.trunk_refs.iter().min_by_key(|(_, (s, _, _, _))| *s).map(|(k, (s, _, _, _))| (*s, k.clone()));
+            let best = [
+                old_t.as_ref().map(|(s, _)| (*s, 0u8)),
+                old_m.as_ref().map(|(s, _)| (*s, 1u8)),
+                old_r.as_ref().map(|(s, _)| (*s, 2u8)),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(s, _)| *s);
+            match best {
+                Some((_, 0)) => {
+                    if let Some((_, kt)) = old_t {
+                        if let Some((_, b, _)) = self.touched.remove(&kt) {
+                            self.bytes = self.bytes.saturating_sub(b);
+                        }
+                    }
+                }
+                Some((_, 1)) => {
+                    if let Some((_, km)) = old_m {
+                        if let Some((_, b, _)) = self.messages.remove(&km) {
+                            self.bytes = self.bytes.saturating_sub(b);
+                        }
+                    }
+                }
+                Some((_, 2)) => {
+                    if let Some((_, kr)) = old_r {
+                        if let Some((_, b, _, _)) = self.trunk_refs.remove(&kr) {
+                            self.bytes = self.bytes.saturating_sub(b);
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+static COMMIT_META_CACHE: OnceLock<Mutex<CommitMetaCache>> = OnceLock::new();
+
+fn commit_meta_cache() -> &'static Mutex<CommitMetaCache> {
+    COMMIT_META_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.commitproof.commit_meta_cache",
+                "commitproof.rs:COMMIT_META_CACHE",
+                "immutable commit touched-files, message, and stat-keyed trunk_ref cache",
+            )
+            .bound(COMMIT_META_CAP)
+            .bound_bytes(COMMIT_META_MAX_BYTES as u64);
+            let Some(held) = COMMIT_META_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                r.entries(c.entry_count()).bytes(c.bytes as u64)
+            })])
+        });
+        Mutex::new(CommitMetaCache::default())
+    })
+}
+
+fn path_stamp(path: &Path) -> FileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let (sec, nsec, len, ino) = (m.mtime(), m.mtime_nsec() as u32, m.len(), m.ino());
+    #[cfg(not(unix))]
+    let (sec, nsec, len, ino) = (0, 0, m.len(), 0);
+    Some((sec, nsec, len, ino))
+}
+
+const TRUNK_CONFIG_MAX_BYTES: u64 = 64 * 1024;
+
+fn trunk_ref_stamp(git_dir: &Path, common: &Path) -> Option<TrunkRefStamp> {
+    let cfg_path = common.join("config");
+    let meta = std::fs::symlink_metadata(&cfg_path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > TRUNK_CONFIG_MAX_BYTES {
+        return None;
+    }
+    // fail-open-allow: unreadable git config declines trunk_ref cache and falls through to git
+    let raw = std::fs::read(&cfg_path).ok()?;
+    if raw.windows(8).any(|w| w.eq_ignore_ascii_case(b"[include")) {
+        return None;
+    }
+    Some([
+        path_stamp(&cfg_path),
+        path_stamp(&git_dir.join("config.worktree")),
+        path_stamp(&common.join("packed-refs")),
+        path_stamp(&common.join("refs/heads")),
+        path_stamp(&common.join("refs/remotes")),
+        path_stamp(&common.join("refs/remotes/origin")),
+        path_stamp(&common.join("refs/remotes/origin/HEAD")),
+        path_stamp(&common.join("refs/heads/main")),
+        path_stamp(&common.join("refs/heads/master")),
+        path_stamp(&common.join("refs/remotes/origin/main")),
+        path_stamp(&common.join("refs/remotes/origin/master")),
+    ])
+}
+
+fn common_cache_key(repo: &Path) -> PathBuf {
+    fleetd_infra::revlist_cache::gitdirs_no_spawn(repo)
+        .map(|(_, common)| common)
+        .unwrap_or_else(|| std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf()))
+}
 
 pub(crate) const EXTRA_REPOS_KEY: &str = "tasks.commit_proof.extra_repos";
 
@@ -20,7 +160,7 @@ const ACCEPTED: &str = "A close citing a commit is accepted when every sha it na
 
 const UNHELD: &str = "could not be checked in any repository";
 
-fn path_ref(text: &str) -> bool {
+pub(crate) fn path_ref(text: &str) -> bool {
     let b = text.as_bytes();
     if b.is_empty() || b[0] == b'/' || b[0] == b'~' || text.contains("://") {
         return false;
@@ -202,8 +342,9 @@ fn bare_lane(raw: &str, require_prefix: bool) -> Option<String> {
     (!require_prefix && !t.is_empty()).then(|| t.to_owned())
 }
 
-/// Bare lane names declared on the task row (`lane`, `branch`, or `lane/*` entries in `refs`).
-pub(crate) fn row_lanes(row: &Row) -> Vec<String> {
+/// Bare lane names declared on the task row (`lane`, `branch`, or `lane/*` entries in `refs`). Public: the front's
+/// threads mount reads the lanes the rows record (an unfiled lane a row records is filed).
+pub fn row_lanes(row: &Row) -> Vec<String> {
     let mut out = Vec::new();
     let mut add = |name: Option<String>| {
         if let Some(n) = name {
@@ -300,8 +441,16 @@ fn claim_repos_and_lanes(
         }
     }
     if let Some(id) = row_id {
+        let mut seen_common: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for checkout in registered_checkouts(projects) {
-            let cfg_lanes = git_config_task_lanes(&checkout, id);
+            let Some((_, common)) = vcs::common_of(&checkout) else { continue };
+            if !seen_common.insert(common.clone()) {
+                continue;
+            }
+            let cfg_lanes: Vec<String> = crate::paused::lane_bindings(&common)
+                .into_iter()
+                .filter_map(|(lane, task)| (task == id).then_some(lane))
+                .collect();
             if !cfg_lanes.is_empty() {
                 push_repo(checkout);
                 for l in cfg_lanes {
@@ -606,6 +755,22 @@ fn prove(tokens: &[String], repos: &[Where], paths: &[String], fit: Fit<'_>, git
     Err(format!("commit-citation proof: {} {UNHELD} this close could read: {where_}. {accepted}", named.join(", ")))
 }
 
+fn is_chat_row_id(chat_dir: &Path, token: &str) -> bool {
+    use fleetd_chat::locate::locate_rows;
+    use fleetd_chat::render::is_row_id;
+    use fleetd_chat::store::ChatStore;
+    if !is_row_id(token) {
+        return false;
+    }
+    let store = ChatStore::new(chat_dir.to_path_buf(), chat_dir.to_path_buf());
+    let ids = vec![token.to_owned()];
+    locate_rows(&store, &ids, "the commit-citation door").first().is_some_and(Result::is_ok)
+}
+
+pub(crate) fn chat_row_tokens(chat_dir: &Path, tokens: &[String]) -> Vec<String> {
+    tokens.iter().filter(|t| is_chat_row_id(chat_dir, t)).cloned().collect()
+}
+
 enum Verdict {
     Ok(Value),
     Refused(String),
@@ -632,10 +797,26 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
     };
     let mut touched: Vec<String> = Vec::new();
     for (token, sha) in &shas {
-        let anc = git.call(repo, &["merge-base", "--is-ancestor", sha, &trunk_sha], How { unset: &SELECTION_ENV, ..How::default() });
-        match anc.code {
-            0 => {}
-            1 => {
+        let is_anc = if has_git_bin_override() {
+            let anc = git.call(repo, &["merge-base", "--is-ancestor", sha, &trunk_sha], How { unset: &SELECTION_ENV, ..How::default() });
+            match anc.code {
+                0 => Ok(true),
+                1 => Ok(false),
+                _ => Err(said(&anc)),
+            }
+        } else {
+            fleetd_infra::revlist_cache::is_ancestor(repo, sha, &trunk_sha, || {
+                let anc = git.call(repo, &["merge-base", "--is-ancestor", sha, &trunk_sha], How { unset: &SELECTION_ENV, ..How::default() });
+                match anc.code {
+                    0 => Ok(true),
+                    1 => Ok(false),
+                    _ => Err(said(&anc)),
+                }
+            })
+        };
+        match is_anc {
+            Ok(true) => {}
+            Ok(false) => {
                 return Verdict::Refused(format!(
                     "{} is not on the trunk: {} is not an ancestor of {} ({})",
                     text::repr(token),
@@ -644,7 +825,7 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
                     &trunk_sha[..trunk_sha.len().min(12)]
                 ))
             }
-            _ => return Verdict::Refused(format!("whether {} is on the trunk does not read: {}", text::repr(token), said(&anc))),
+            Err(why) => return Verdict::Refused(format!("whether {} is on the trunk does not read: {why}", text::repr(token))),
         }
     }
     let mut lane_hits = None;
@@ -739,14 +920,53 @@ fn resolve(repo: &Path, token: &str, git: &Git) -> Result<String, String> {
 }
 
 fn trunk(repo: &Path, git: &Git) -> Result<(String, String), String> {
-    let mut kept = Kept::new(crate::kept::Bounds { buffer: 0, watch_max: 0, kept_for: std::time::Duration::ZERO, kept_bytes: 0, file_bytes: 0 });
-    let Some((_, common)) = vcs::common_of(repo) else {
+    let Some((git_dir, common)) = vcs::common_of(repo) else {
         return Err(format!("{} is no readable checkout", repo.display()));
     };
-    let walk = Git { timeout: git.timeout };
-    let mut r = Repo::new(&mut kept, git, &walk, repo.to_path_buf(), common, Caps { sequence: 0, twin_window: 0, cherry: 0 }, 0);
-    let reference = r.trunk_ref().map_err(|e| format!("the trunk does not read here: {e}"))?;
-    let spec = format!("{}^{{commit}}", vcs::trunk_ref_full(&reference).unwrap_or_else(|| reference.clone()));
+    let stamp = (!has_git_bin_override()).then(|| trunk_ref_stamp(&git_dir, &common)).flatten();
+    let cached_ref = stamp.and_then(|st| {
+        let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+        let hit = c.trunk_refs.get(&common).and_then(|(_, _, s, r)| (*s == st).then(|| r.clone()));
+        if hit.is_some() {
+            c.seq = c.seq.wrapping_add(1);
+            let seq = c.seq;
+            if let Some(slot) = c.trunk_refs.get_mut(&common) {
+                slot.0 = seq;
+            }
+        }
+        hit
+    });
+    let reference = match cached_ref {
+        Some(r) => r,
+        None => {
+            let mut kept = Kept::new(crate::kept::Bounds { buffer: 0, watch_max: 0, kept_for: std::time::Duration::ZERO, kept_bytes: 0, file_bytes: 0 });
+            let walk = Git { timeout: git.timeout };
+            let mut r = Repo::new(&mut kept, git, &walk, repo.to_path_buf(), common.clone(), Caps { sequence: 0, twin_window: 0, cherry: 0 }, 0);
+            let reference = r.trunk_ref().map_err(|e| format!("the trunk does not read here: {e}"))?;
+            if let Some(st) = stamp {
+                let item_bytes = common.as_os_str().len() + reference.len() + 128;
+                let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+                if let Some((_, old_b, _, _)) = c.trunk_refs.remove(&common) {
+                    c.bytes = c.bytes.saturating_sub(old_b);
+                }
+                c.evict_for(item_bytes);
+                c.seq = c.seq.wrapping_add(1);
+                let seq = c.seq;
+                c.bytes = c.bytes.saturating_add(item_bytes);
+                c.trunk_refs.insert(common, (seq, item_bytes, st, reference.clone()));
+            }
+            reference
+        }
+    };
+    let full_ref = vcs::trunk_ref_full(&reference).unwrap_or_else(|| reference.clone());
+    if !has_git_bin_override() {
+        if let Some(sha) = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(repo, &full_ref) {
+            if full_sha(&sha) {
+                return Ok((reference, sha));
+            }
+        }
+    }
+    let spec = format!("{full_ref}^{{commit}}");
     let ran = git.call(repo, &["rev-parse", "--verify", "-q", &spec], How { unset: &SELECTION_ENV, ..How::default() });
     let sha = ran.out.trim();
     if ran.code == 0 && full_sha(sha) {
@@ -768,6 +988,13 @@ fn branch_trunk(repo: &Path, branch: &str, git: &Git) -> Result<(String, String)
     };
     let mut last = (branch.to_owned(), Ran { code: 1, out: String::new(), err: String::new() });
     for cand in &candidates {
+        if !has_git_bin_override() {
+            if let Some(sha) = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(repo, cand) {
+                if full_sha(&sha) {
+                    return Ok((cand.clone(), sha));
+                }
+            }
+        }
         let spec = format!("{cand}^{{commit}}");
         let ran = git.call(repo, &["rev-parse", "--verify", "-q", &spec], How { unset: &SELECTION_ENV, ..How::default() });
         let sha = ran.out.trim();
@@ -780,6 +1007,18 @@ fn branch_trunk(repo: &Path, branch: &str, git: &Git) -> Result<(String, String)
 }
 
 fn touched_files(repo: &Path, sha: &str, strict: bool, git: &Git) -> Result<Vec<String>, String> {
+    let cache_key = (!has_git_bin_override() && full_sha(sha)).then(|| (common_cache_key(repo), sha.to_owned(), strict));
+    if let Some(key) = &cache_key {
+        let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(files) = c.touched.get(key).map(|(_, _, f)| f.clone()) {
+            c.seq = c.seq.wrapping_add(1);
+            let seq = c.seq;
+            if let Some(slot) = c.touched.get_mut(key) {
+                slot.0 = seq;
+            }
+            return Ok(files);
+        }
+    }
     let how = How { unset: &SELECTION_ENV, ..How::default() };
     let ran = if strict {
         // Exact filenames (including whitespace), both sides of a rename. A shallow boundary is not a root
@@ -792,18 +1031,70 @@ fn touched_files(repo: &Path, sha: &str, strict: bool, git: &Git) -> Result<Vec<
     if ran.code != 0 {
         return Err(format!("the files {} changed do not read: {}", &sha[..sha.len().min(12)], said(&ran)));
     }
-    if strict {
-        return Ok(ran.out.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect());
+    let files: Vec<String> = if strict {
+        ran.out.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect()
+    } else {
+        ran.out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    };
+    if let Some(key) = cache_key {
+        let entry_bytes: usize = files.iter().map(|p| p.len() + 24).sum::<usize>() + 96;
+        if entry_bytes <= COMMIT_META_MAX_BYTES / 4 {
+            let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, old_b, _)) = c.touched.remove(&key) {
+                c.bytes = c.bytes.saturating_sub(old_b);
+            }
+            c.evict_for(entry_bytes);
+            c.seq = c.seq.wrapping_add(1);
+            let seq = c.seq;
+            c.bytes = c.bytes.saturating_add(entry_bytes);
+            c.touched.insert(key, (seq, entry_bytes, files.clone()));
+        }
     }
-    Ok(ran.out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+    Ok(files)
 }
 
 fn message_cites(repo: &Path, sha: &str, row_id: &str, git: &Git) -> bool {
-    let ran = git.call(repo, &["log", "-1", "--format=%B", sha], How { unset: &SELECTION_ENV, ..How::default() });
-    if ran.code != 0 {
-        return false;
-    }
-    ran.out
+    let cache_key = (!has_git_bin_override() && full_sha(sha)).then(|| (common_cache_key(repo), sha.to_owned()));
+    let body = if let Some(key) = &cache_key {
+        let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(msg) = c.messages.get(key).map(|(_, _, m)| m.clone()) {
+            c.seq = c.seq.wrapping_add(1);
+            let seq = c.seq;
+            if let Some(slot) = c.messages.get_mut(key) {
+                slot.0 = seq;
+            }
+            Some(msg)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let text = match body {
+        Some(msg) => msg,
+        None => {
+            let ran = git.call(repo, &["log", "-1", "--format=%B", sha], How { unset: &SELECTION_ENV, ..How::default() });
+            if ran.code != 0 {
+                return false;
+            }
+            if let Some(key) = cache_key {
+                if ran.out.len() <= COMMIT_MSG_ITEM_MAX {
+                    let entry_bytes = ran.out.len() + 96;
+                    let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some((_, old_b, _)) = c.messages.remove(&key) {
+                        c.bytes = c.bytes.saturating_sub(old_b);
+                    }
+                    c.evict_for(entry_bytes);
+                    c.seq = c.seq.wrapping_add(1);
+                    let seq = c.seq;
+                    c.bytes = c.bytes.saturating_add(entry_bytes);
+                    c.messages.insert(key, (seq, entry_bytes, ran.out.clone()));
+                }
+            }
+            ran.out
+        }
+    };
+    text
         .split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-'))
         .any(|tok| tok == row_id)
 }
@@ -841,7 +1132,7 @@ pub(crate) enum Purpose {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_proof(
-    root: &Path,
+    t: &crate::Tasks,
     row: &Row,
     note: &str,
     cwd: Option<&str>,
@@ -853,6 +1144,37 @@ pub(crate) fn commit_proof(
     let tokens = text::cited(note);
     if tokens.is_empty() {
         return Ok(None);
+    }
+    let chat_dir = t
+        .custody_domain()
+        .map(|d| d.chat_dir)
+        .unwrap_or_else(|| t.root().join("chat"));
+    let chat_tokens = chat_row_tokens(&chat_dir, &tokens);
+    let tokens: Vec<String> = tokens.into_iter().filter(|tok| !chat_tokens.contains(tok)).collect();
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    let root = t.root();
+    let (paths, fit) = match purpose {
+        Purpose::Observation => (named_paths(row), Fit::Observation(row.get("id").and_then(Value::as_str))),
+        Purpose::Close | Purpose::LeadReview => {
+            let (paths, lanes) = close_scope(row);
+            let fit = if matches!(purpose, Purpose::LeadReview) && paths.is_empty() && lanes.is_empty() {
+                Fit::LeadReview
+            } else {
+                Fit::Close(lanes)
+            };
+            (paths, fit)
+        }
+    };
+    if let Some(dir) = override_repo
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .and_then(|d| normalize_checkout(PathBuf::from(d)))
+    {
+        if let Verdict::Ok(record) = prove_in(&dir, &tokens, &paths, None, &fit, git) {
+            return Ok(Some(record));
+        }
     }
     let project = tagged_project(row);
     let fab_home = fab_home_for(root, &st.union_fab_home);
@@ -866,18 +1188,6 @@ pub(crate) fn commit_proof(
         &st.claims_file,
         &st.commit_proof_lane_repos,
     );
-    let (paths, fit) = match purpose {
-        Purpose::Observation => (named_paths(row), Fit::Observation(row.get("id").and_then(Value::as_str))),
-        Purpose::Close | Purpose::LeadReview => {
-            let (paths, lanes) = close_scope(row);
-            let fit = if matches!(purpose, Purpose::LeadReview) && paths.is_empty() && lanes.is_empty() {
-                Fit::LeadReview
-            } else {
-                Fit::Close(lanes)
-            };
-            (paths, fit)
-        }
-    };
     match prove(&tokens, &repos, &paths, fit, git) {
         Ok(proof) => Ok(proof),
         Err(why) => {
@@ -915,29 +1225,29 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
         timed, val,
     };
 
-    let outer = std::env::temp_dir().join(format!("g5commitproof-ovr-{}", std::process::id()));
+    let outer = std::env::temp_dir().join(format!("fleetd-commitproof-ovr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&outer);
     let sandbox = outer.join("sandbox");
     let root = sandbox.join(".fleet").join("_global");
     let fab_home = sandbox.join(".fab");
     let fake_home = outer.join("host-home");
     let host_fab = fake_home.join(".fab");
-    let prior = outer.join("fleet-main");
-    let current = outer.join("fleet");
+    let primary = outer.join("alpha-repo");
+    let extra = outer.join("beta-repo");
     let poison = outer.join("host-poison");
-    for d in [&root, &fab_home, &host_fab, &prior, &current, &poison] {
+    for d in [&root, &fab_home, &host_fab, &primary, &extra, &poison] {
         std::fs::create_dir_all(d).unwrap();
     }
     let reg = serde_json::json!({
         "version": 1,
         "projects": {
-            "fleet-main": {"name": "fleet-main", "path": prior.display().to_string()},
-            "fleet": {"name": "fleet", "path": current.display().to_string()},
+            "alpha-repo": {"name": "alpha-repo", "path": primary.display().to_string()},
+            "beta-repo": {"name": "beta-repo", "path": extra.display().to_string()},
             "host-poison": {"name": "host-poison", "path": poison.display().to_string()}
         }
     });
     std::fs::write(root.join("registry.json"), serde_json::to_vec(&reg).unwrap()).unwrap();
-    let row: Row = serde_json::json!({"id": "task/23821", "about": "fleet-main"})
+    let row: Row = serde_json::json!({"id": "task/23821", "about": "alpha-repo"})
         .as_object()
         .unwrap()
         .clone();
@@ -948,7 +1258,7 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
         EXTRA_REPOS_KEY,
         val::Value::Array(vec![val::Value::Str("host-poison@main".to_owned())]),
         "seat-a",
-        &SetOpts { project: Some("fleet-main"), because: "host poison fixture", ..Default::default() },
+        &SetOpts { project: Some("alpha-repo"), because: "host poison fixture", ..Default::default() },
         &|_| Ok(()),
     );
     assert!(matches!(poison_write, WriteResult::Wrote { .. }), "{poison_write:?}");
@@ -971,32 +1281,32 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
         "explicit tasks.fab_home (union_fab_home) must take precedence over env FAB_HOME"
     );
     let (clean_repos, unread) =
-        project_repos(&root, &resolved_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &resolved_fab, &row, Some("alpha-repo"), None, None, "chat/.claims.json", &[]);
     assert!(unread.is_none(), "{unread:?}");
     let clean_paths: Vec<&Path> = clean_repos.iter().map(|w| w.path.as_path()).collect();
-    assert_eq!(clean_paths, vec![prior.as_path()], "host $HOME/.fab override must not leak: {clean_paths:?}");
+    assert_eq!(clean_paths, vec![primary.as_path()], "host $HOME/.fab override must not leak: {clean_paths:?}");
 
     // (a) Active project override written through the real settings door resolves through `project_repos`.
     let fab = Product::fab(&resolved_fab, Some(&root), Catalog::shipped_fab());
     let wrote = fab.set_key(
         EXTRA_REPOS_KEY,
         val::Value::Array(vec![
-            val::Value::Str("fleet@main".to_owned()),
+            val::Value::Str("beta-repo@main".to_owned()),
             val::Value::Str("nosuchrepo@main".to_owned()),
         ]),
         "seat-a",
-        &SetOpts { project: Some("fleet-main"), because: "declare current checkout", ..Default::default() },
+        &SetOpts { project: Some("alpha-repo"), because: "declare extra checkout", ..Default::default() },
         &|_| Ok(()),
     );
     assert!(matches!(wrote, WriteResult::Wrote { .. }), "{wrote:?}");
     let (active_repos, _) =
-        project_repos(&root, &resolved_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &resolved_fab, &row, Some("alpha-repo"), None, None, "chat/.claims.json", &[]);
     let active_pairs: Vec<(&Path, Option<&str>)> =
         active_repos.iter().map(|w| (w.path.as_path(), w.branch.as_deref())).collect();
     assert_eq!(
         active_pairs,
-        vec![(prior.as_path(), None), (current.as_path(), Some("main"))],
-        "active project override must resolve current@main and ignore unresolvable specs: {active_pairs:?}"
+        vec![(primary.as_path(), None), (extra.as_path(), Some("main"))],
+        "active project override must resolve beta-repo@main and ignore unresolvable specs: {active_pairs:?}"
     );
 
     // (b) Expired `--until` project override MUST NOT resolve (fails if raw-reading doc.get instead of Product::lookup).
@@ -1005,11 +1315,11 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
     let timed_product = Product::fab(&timed_fab, Some(&root), Catalog::shipped_fab());
     let timed_write = timed_product.set_key(
         EXTRA_REPOS_KEY,
-        val::Value::Array(vec![val::Value::Str("fleet@main".to_owned())]),
+        val::Value::Array(vec![val::Value::Str("beta-repo@main".to_owned())]),
         "seat-a",
         &SetOpts {
-            project: Some("fleet-main"),
-            because: "temporary current extra repo",
+            project: Some("alpha-repo"),
+            because: "temporary extra repo",
             until: Some("1h"),
             ..Default::default()
         },
@@ -1017,20 +1327,20 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
     );
     assert!(matches!(timed_write, WriteResult::Wrote { .. }), "{timed_write:?}");
     let (live_timed, _) =
-        project_repos(&root, &timed_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &timed_fab, &row, Some("alpha-repo"), None, None, "chat/.claims.json", &[]);
     assert!(
-        live_timed.iter().any(|w| w.path == current && w.branch.as_deref() == Some("main")),
+        live_timed.iter().any(|w| w.path == extra && w.branch.as_deref() == Some("main")),
         "unexpired --until override must resolve"
     );
-    let ovr_path = timed_product.project_override_path("fleet-main").unwrap();
+    let ovr_path = timed_product.project_override_path("alpha-repo").unwrap();
     let mut ovr_doc: Value = serde_json::from_slice(&std::fs::read(&ovr_path).unwrap()).unwrap();
     ovr_doc[timed::RECORDS][EXTRA_REPOS_KEY]["until"] = serde_json::json!(1_577_836_800.0);
     std::fs::write(&ovr_path, serde_json::to_vec(&ovr_doc).unwrap()).unwrap();
     let (expired_repos, _) =
-        project_repos(&root, &timed_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &timed_fab, &row, Some("alpha-repo"), None, None, "chat/.claims.json", &[]);
     assert!(
-        !expired_repos.iter().any(|w| w.path == current),
-        "expired --until override must NOT resolve current: {:?}",
+        !expired_repos.iter().any(|w| w.path == extra),
+        "expired --until override must NOT resolve beta-repo: {:?}",
         expired_repos.iter().map(|w| &w.path).collect::<Vec<_>>()
     );
 
@@ -1040,48 +1350,48 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
     let fallback_product = Product::fab(&host_fallback_fab, Some(&root), Catalog::shipped_fab());
     let host_wrote = fallback_product.set_key(
         EXTRA_REPOS_KEY,
-        val::Value::Array(vec![val::Value::Str("fleet@main".to_owned())]),
+        val::Value::Array(vec![val::Value::Str("beta-repo@main".to_owned())]),
         "seat-a",
         &SetOpts { project: None, because: "host-level extra repo fallback", ..Default::default() },
         &|_| Ok(()),
     );
     assert!(matches!(host_wrote, WriteResult::Wrote { .. }), "{host_wrote:?}");
     let (fallback_repos, _) =
-        project_repos(&root, &host_fallback_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &host_fallback_fab, &row, Some("alpha-repo"), None, None, "chat/.claims.json", &[]);
     assert!(
-        fallback_repos.iter().any(|w| w.path == current && w.branch.as_deref() == Some("main")),
+        fallback_repos.iter().any(|w| w.path == extra && w.branch.as_deref() == Some("main")),
         "host-level fab override must resolve when no project override is set"
     );
     let lane_wrote = fallback_product.set_key(
         LANE_REPOS_KEY,
-        val::Value::Array(vec![val::Value::Str("lane/current-=fleet".to_owned())]),
+        val::Value::Array(vec![val::Value::Str("lane/beta-=beta-repo".to_owned())]),
         "seat-a",
-        &SetOpts { project: Some("fleet-main"), because: "project-scoped lane_repos override", ..Default::default() },
+        &SetOpts { project: Some("alpha-repo"), because: "project-scoped lane_repos override", ..Default::default() },
         &|_| Ok(()),
     );
     assert!(matches!(lane_wrote, WriteResult::Wrote { .. }), "{lane_wrote:?}");
-    let lane_row: Row = serde_json::json!({"id": "task/23822", "about": "fleet-main", "lane": "current-cure"})
+    let lane_row: Row = serde_json::json!({"id": "task/23822", "about": "alpha-repo", "lane": "beta-cure"})
         .as_object()
         .unwrap()
         .clone();
     let (lane_repos, _) =
-        project_repos(&root, &host_fallback_fab, &lane_row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &host_fallback_fab, &lane_row, Some("alpha-repo"), None, None, "chat/.claims.json", &[]);
     assert!(
-        lane_repos.iter().any(|w| w.path == current && w.branch.is_none()),
-        "project-scoped lane_repos fab override must resolve current for matching lane"
+        lane_repos.iter().any(|w| w.path == extra && w.branch.is_none()),
+        "project-scoped lane_repos fab override must resolve beta-repo for matching lane"
     );
 
     // Dedup when both `<root>/<project>/settings.json` and fab override declare the same spec, plus traversal fail-closed.
-    std::fs::create_dir_all(root.join("fleet-main")).unwrap();
+    std::fs::create_dir_all(root.join("alpha-repo")).unwrap();
     std::fs::write(
-        root.join("fleet-main").join("settings.json"),
-        r#"{"tasks.commit_proof.extra_repos":["fleet@main"]}"#,
+        root.join("alpha-repo").join("settings.json"),
+        r#"{"tasks.commit_proof.extra_repos":["beta-repo@main"]}"#,
     )
     .unwrap();
     let (dedup_repos, _) =
-        project_repos(&root, &resolved_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &resolved_fab, &row, Some("alpha-repo"), None, None, "chat/.claims.json", &[]);
     assert_eq!(
-        dedup_repos.iter().filter(|w| w.path == current).count(),
+        dedup_repos.iter().filter(|w| w.path == extra).count(),
         1,
         "a spec declared in both root and fab override must not duplicate"
     );
@@ -1116,6 +1426,19 @@ mod close_tests {
             repo
         }
 
+        /// A chat row named `id` in the test checkout's chat dir, so `commit_proof` can ask the chat store about it.
+        fn chat_room(&self, id: &str) {
+            let dir = self.0.join("chat");
+            fs::create_dir_all(&dir).unwrap();
+            // The row is built with serde_json, never a format string: a JSON document in a format string is the
+            // base crate's job (checks/run flags it), and serde_json quotes and escapes for us.
+            fs::write(
+                dir.join("meld.jsonl"),
+                format!("{}\n", serde_json::to_string(&json!({"id": id, "from": "tester", "text": format!("row {id}")})).unwrap()),
+            )
+            .unwrap();
+        }
+
         fn git(&self, args: &[&str]) -> String {
             let git = Git { timeout: std::time::Duration::from_secs(20) };
             let ran = git.call(&self.0, args, How {
@@ -1138,9 +1461,34 @@ mod close_tests {
         fn check(&self, row: &Row, note: &str, strict: bool) -> Result<Option<Value>, String> {
             let st = Settings::from_values(&Row::new()).unwrap();
             let git = Git { timeout: st.git_timeout };
+            let t = crate::Tasks::open(&self.0);
             let purpose = if strict { Purpose::Close } else { Purpose::Observation };
-            commit_proof(&self.0, row, note, None, self.0.to_str(), &st, &git, purpose)
+            commit_proof(&t, row, note, None, self.0.to_str(), &st, &git, purpose)
         }
+    }
+
+    #[test]
+    fn a_criterion_naming_a_chat_row_id_is_not_read_as_a_commit_citation() {
+        let repo = Checkout::new("chatid");
+        let hit = repo.change("src/a.rs", "cure");
+        let id = "4a21498908";
+        repo.chat_room(id);
+        let row = Row::from_iter([
+            ("id".to_owned(), json!("task/24159")),
+            ("criteria".to_owned(), json!([format!("cure {id} already fits task/23967")])),
+            ("refs".to_owned(), json!(["src/a.rs"])),
+        ]);
+        // The criterion's own id resolves in the chat store: the door reads no commit citation from it.
+        assert_eq!(repo.check(&row, &format!("cure {id} already fits task/23967"), true).unwrap(), None);
+        let absent = "beefdead99";
+        assert!(repo.check(&row, &format!("cure {absent} already fits task/23967"), true).is_err());
+        // A real commit on the trunk still proves with a chat id cited beside it.
+        let proof = repo.check(&row, &format!("cure {id} landed {hit}"), true).unwrap();
+        assert_eq!(proof.unwrap()["shas"], json!([hit]));
+        assert_eq!(repo.check(&row, &format!("cure chat:{id}"), true).unwrap(), None);
+        // A hex-shaped token that names no room and is not on any trunk is still refused by name.
+        let row2 = Row::from_iter([("id".to_owned(), json!("task/1")), ("refs".to_owned(), json!(["src/a.rs"]))]);
+        assert!(repo.check(&row2, absent, true).unwrap_err().contains(absent));
     }
 
     #[test]
@@ -1239,5 +1587,65 @@ mod hardening_w3_tests {
             "resolve_extra_repo must reject `..` traversal spec, got {escaped:?}"
         );
         assert_eq!(allowed, Some(sibling), "normal sibling repo must still resolve");
+    }
+
+    #[test]
+    fn part13q_commitproof_caches_trunk_ancestry_touched_and_message() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fleet-commitproof-p13q-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"])
+                .arg(&dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        run(&["add", "src/lib.rs"]);
+        run(&["commit", "-q", "-m", "fix(core): ship task/24093"]);
+        let sha = run(&["rev-parse", "HEAD"]);
+        let git = Git { timeout: std::time::Duration::from_secs(5) };
+
+        let e0 = crate::git::thread_git_execs();
+        assert_eq!(trunk(&dir, &git).unwrap().1, sha);
+        let e1 = crate::git::thread_git_execs();
+        assert!(e1 >= e0, "cold trunk() populates trunk_ref cache");
+        assert_eq!(trunk(&dir, &git).unwrap().1, sha);
+        let e1b = crate::git::thread_git_execs();
+        assert_eq!(e1b - e1, 0, "warm trunk() must resolve trunk_ref and refs/heads/main without spawning git");
+
+        let f1 = touched_files(&dir, &sha, true, &git).unwrap();
+        let e2 = crate::git::thread_git_execs();
+        let f2 = touched_files(&dir, &sha, true, &git).unwrap();
+        let e3 = crate::git::thread_git_execs();
+        assert_eq!(f1, vec!["src/lib.rs".to_owned()]);
+        assert_eq!(f2, f1);
+        assert_eq!(e2 - e1b, 1, "cold touched_files spawns 1 git log");
+        assert_eq!(e3 - e2, 0, "warm touched_files must spawn 0 git");
+
+        assert!(message_cites(&dir, &sha, "task/24093", &git));
+        let e4 = crate::git::thread_git_execs();
+        assert!(message_cites(&dir, &sha, "task/24093", &git));
+        let e5 = crate::git::thread_git_execs();
+        assert_eq!(e4 - e3, 1, "cold message_cites spawns 1 git log");
+        assert_eq!(e5 - e4, 0, "warm message_cites must spawn 0 git");
+
+        assert!(
+            fleetd_infra::heap::registered()
+                .iter()
+                .any(|r| r.owner == "tasks.commitproof.commit_meta_cache"),
+            "commit_meta_cache must register with heap census"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

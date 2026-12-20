@@ -95,6 +95,9 @@ fn opted_out(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn
     })
 }
 
+/// `model_source` of a model named at enrolment (`fleet seat add --model M`): the operator's choice for this seat.
+pub const ENROLLED_MODEL: &str = "add";
+
 pub fn start_model(
     record: &serde_json::Map<String, serde_json::Value>,
     settings: &dyn Settings,
@@ -111,6 +114,11 @@ pub fn start_model(
     }
     if let Some(opted) = opted_out(record, settings) {
         return Some(opted);
+    }
+    if text("model_source") == Some(ENROLLED_MODEL) {
+        if let Some(enrolled) = text("model").map(str::trim).filter(|m| !m.is_empty()) {
+            return Some(enrolled.to_owned());
+        }
     }
     // A name table that does not read binds no model here; the start's own guard (`named_model_guard`) refuses on it.
     if let [named] = crate::recipe::named(settings, record).unwrap_or_default().as_slice() {

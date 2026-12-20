@@ -589,8 +589,14 @@ impl Land {
             (sha.to_string(), text(v.get("colour")).unwrap_or_default(), text(v.get("why")), text(v.get("provenance")))
         };
         let unread_n = |row: Option<&Value>| row.and_then(|r| r.get("unread")).and_then(Value::as_array).map(|a| a.len() as u64);
-        let mut changed = false;
         let view = mainstate::view(judged, None, None);
+        // The stale fact can be byte-identical across a change in ancestry, provenance or the red set.
+        // Keep the keeper's own grade even when record_events deduplicated that masked fact.
+        let unmasked = self.main.published.last().filter(|row| row.stale).map(|_| judged_row(&view, judged));
+        let mut changed = self.main.unmasked != unmasked;
+        if changed {
+            self.main.unmasked = unmasked;
+        }
         let current_whole = whole_view(&view);
         let mut whole_emitted = false;
         if !current_whole {

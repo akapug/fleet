@@ -8,9 +8,23 @@ use std::time::Duration;
 /// A reply past this is not a model answer; it is a stream that failed to end.
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 
+/// A completed POST's declared `Content-Type` (empty when the reply named none) and body.
+pub struct Reply {
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
 /// POST `body` to `url` with `headers` (each `Name: value`, no CR/LF — a header is one line or it is refused
 /// before any socket opens), answering the reply's body on HTTP 200 and an error for anything else.
 pub fn post(url: &str, body: &str, headers: &[(String, String)], timeout: Duration) -> std::io::Result<Vec<u8>> {
+    post_reply(url, body, headers, timeout).map(|r| r.body)
+}
+
+pub fn post_reply(url: &str, body: &str, headers: &[(String, String)], timeout: Duration) -> std::io::Result<Reply> {
+    post_reply_bytes(url, "application/json", body.as_bytes(), headers, timeout)
+}
+
+pub fn post_reply_bytes(url: &str, content_type: &str, body: &[u8], headers: &[(String, String)], timeout: Duration) -> std::io::Result<Reply> {
     let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, why.to_string());
     // One budget for the request, name lookup, connect and all socket I/O.
     let deadline = Deadline::after(timeout).ok_or_else(|| bad("invalid HTTP timeout"))?;
@@ -19,10 +33,11 @@ pub fn post(url: &str, body: &str, headers: &[(String, String)], timeout: Durati
     if host.is_empty()
         || host.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#'))
         || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || content_type.bytes().any(|b| b == b'\r' || b == b'\n')
     {
-        return Err(bad("invalid endpoint url"));
+        return Err(bad("invalid endpoint url or content type"));
     }
-    let mut head = format!("POST {path} HTTP/1.0\r\nHost: {host}\r\nContent-Type: application/json\r\n");
+    let mut head = format!("POST {path} HTTP/1.0\r\nHost: {host}\r\nContent-Type: {content_type}\r\n");
     for (name, value) in headers {
         if name.is_empty()
             || name.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':')
@@ -32,7 +47,7 @@ pub fn post(url: &str, body: &str, headers: &[(String, String)], timeout: Durati
         }
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    head.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let remaining = || match deadline.remaining() {
         Duration::ZERO => Err(io::Error::from(ErrorKind::TimedOut)),
         left => Ok(left),
@@ -40,7 +55,12 @@ pub fn post(url: &str, body: &str, headers: &[(String, String)], timeout: Durati
     let address = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
     let addr = resolve(address, deadline)?;
     let mut s = TcpStream::connect_timeout(&addr, remaining()?)?;
-    let mut pending = head.as_bytes();
+    // One buffer for head and body, as before: a peer that answers after the head alone must not
+    // find the body still unwritten — its early close would surface as a write error instead of the
+    // reply it already sent.
+    let mut request = head.into_bytes();
+    request.extend_from_slice(body);
+    let mut pending = request.as_slice();
     while !pending.is_empty() {
         s.set_write_timeout(Some(remaining()?))?;
         match s.write(pending) {
@@ -53,6 +73,7 @@ pub fn post(url: &str, body: &str, headers: &[(String, String)], timeout: Durati
     let mut reply = Vec::new();
     let mut header_end = None;
     let mut expected: Option<usize> = None;
+    let mut content_type = String::new();
     let mut buf = [0; 8192];
     loop {
         s.set_read_timeout(Some(remaining()?))?;
@@ -80,6 +101,10 @@ pub fn post(url: &str, body: &str, headers: &[(String, String)], timeout: Durati
             }
             for line in lines {
                 let Some((name, value)) = line.split_once(':') else { continue };
+                if content_type.is_empty() && name.eq_ignore_ascii_case("content-type") {
+                    content_type = value.trim().to_owned();
+                    continue;
+                }
                 if !name.eq_ignore_ascii_case("content-length") { continue; }
                 let len = value.trim().parse::<usize>().map_err(|_| bad("invalid content length"))?;
                 if len > MAX_REPLY_BYTES - split - 4 { return Err(bad("http reply too large")); }
@@ -97,7 +122,7 @@ pub fn post(url: &str, body: &str, headers: &[(String, String)], timeout: Durati
         if reply.len() < len { return Err(ErrorKind::UnexpectedEof.into()); }
         reply.truncate(len);
     }
-    Ok(reply[split + 4..].to_vec())
+    Ok(Reply { content_type, body: reply[split + 4..].to_vec() })
 }
 
 // The OS resolver has no deadline. Numeric endpoints need no worker. For names, bound both the

@@ -29,6 +29,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("runnext.tick_top", "3"),
     ("runnext.tick_pairs", "5"),
     ("runnext.pair_skip_seats", "[]"),
+    // Work moves down the tier list: the always-on seats are paired before a frontier seat (planlead.rs `match_pairs`).
+    ("runnext.tier_fill", "true"),
+    ("capacity.teammate_families", r#"["savant","qwen4","devin"]"#),
+    // How long a row the tick offered is not offered again (0 keeps no memory).
+    ("runnext.pair_repeat_s", "43200"),
     ("tasks.priorities", r#"["P0","P1","P2","P3"]"#),
     ("runnext.task_statuses", r#"["open"]"#),
     ("runnext.tick_seat", r#""""#),
@@ -91,8 +96,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "capacity.rules",
-        r#"["name=codex-credit-floor:target=codex:source=codex-pool:metric=bonus_credits:op=lte:value=20900:cap=1:restore=default","name=native-5h-ceiling:target=native-seats:source=native:metric=window_5h_pct:op=gte:value=80:cap=0:restore=default:account=own"]"#,
+        r#"["name=codex-credit-floor:target=codex:source=codex-pool:metric=bonus_credits:op=lte:value=20900:cap=1:restore=default","name=native-5h-ceiling:target=native-seats:source=native:metric=window_5h_pct:op=gte:value=80:cap=0:restore=default:account=own","name=proxy-refusal-step:target=proxy-seats:source=proxy:metric=refusals:op=gte:value=5:cap=step"]"#,
     ),
+    // The proxy source's window and the lanes its rule steps a refused seat down (probe.rs step_down).
+    ("capacity.refusal_window_min", "30"),
+    ("capacity.refusal_step_lanes", "1"),
     ("seats.native_family", r#""claude""#),
     ("seats.native_harness", r#""claude-native""#),
     ("seats.proxy_dead_wall", "true"),
@@ -107,7 +115,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("clock.zone", r#""America/Los_Angeles""#),
     ("clock.zoneinfo_dir", r#""/usr/share/zoneinfo""#),
     ("planner.seats_dir", r#""seats""#),
-    ("planner.current_seats_dir", r#""fleetd-front/seats""#),
+    ("planner.front_seats_dir", r#""fleetd-front/seats""#),
     ("planner.catalog_file", r#""seat-catalog.json""#),
     ("planner.pace_record", r#"".state/even-pace.json""#),
     ("planner.slots_dir", r#"".state""#),
@@ -180,10 +188,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.api_credit_budgets", r#"[]"#),
     ("capacity.api_credit_bank_days", "7"),
     ("capacity.api_credit_drain_days", "3"),
+    ("capacity.api_credit_fallback_modes", r#"["WALLED"]"#),
     ("capacity.hard_reserve_margin_pct", "5"),
     ("capacity.bind_only_spent_pools", "true"),
     ("capacity.unspent_still_window_s", "7200"),
     ("capacity.mode_per_pool", "true"),
+    ("capacity.unmetered_pool_rooms", "true"),
     ("capacity.pool_accounts", "[]"),
     ("capacity.mode.overspend_share", "1.25"),
     ("capacity.mode.unknown_hold_s", "600"),
@@ -194,11 +204,16 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.mode.min_hold_escape_pct", "10"),
     // How long the reading must say a new mode, at every pass, before the mode moves (modes.rs judge), and the most lanes a
     // family's count moves in that time, up or down (modes.rs step_lanes). A wall, an empty pool and a reserve move at
-    // once; a room that jumps past capacity.mode.min_hold_escape_pct moves both at once and says why. An hour, and two
+    // once; a room that moved past capacity.mode.min_hold_escape_pct since the last edge moves the mode at once, and one
+    // that ROSE past it since the last row (a refill, a reset) moves the lanes at once, each said; a drain never skips the
+    // lane step. An hour, and two
     // lanes: a two-hour burn that swings either side of break-even moves the mode at most once an hour, and a family's
     // lanes ramp 10 -> 0 over five hours, never in one pass.
     ("capacity.mode_min_dwell_s", "3600"),
     ("capacity.lane_step_max", "2"),
+    ("capacity.mode.refill_waste_pct", "10"),
+    ("capacity.mode.refill_waste_within_h", "24"),
+    ("capacity.mode.refill_waste_max_age_s", "1800"),
     ("lane_plan.pass_s", "600"),
     ("capacity.mode.notice_quiet_s", "3600"),
     ("capacity.promised_resets", r#"["none"]"#),
@@ -209,6 +224,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.needs_work_min", "1"),
     ("capacity.lead_lane_floor", "2"),
     ("lane_plan.seat_floor_lanes", "1"),
+    ("capacity.measured_ceiling_binds", "true"),
     ("capacity.held_statuses", r#"["open", "in_progress"]"#),
     ("capacity.baseload_families", r#"["anthropic", "codex"]"#),
     ("capacity.presence_floor", r#"["none"]"#),
@@ -377,6 +393,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // The board folds a pool that does not read and whose newest reading is older than this (or whose every seat is
     // retired) into one line, its UNKNOWN mode with it (board.rs fold_unread); 0 folds none.
     ("capacity.board.fold_unread_s", "86400"),
+    // Meters the owner cancelled (`meter=why`): every capacity surface drops them and names them once (offboard.rs).
+    ("capacity.offboarded_meters", r#"[]"#),
+    // A pane-host account no seat record ever drew is an account seen, not a fleet pool (offboard.rs drop_unused).
+    ("capacity.hide_unused_accounts", "true"),
     ("evenpace.reset_tolerance_s", "300"),
     ("usagestated.lock_wait_s", "30.0"),
     ("usagestated.lock_poll_s", "0.005"),
@@ -393,7 +413,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.chat_room", r#""alerts""#),
     ("autoswitch.chain_warn_s", "259200"),
     ("autoswitch.login_end_leave_s", "21600"),
-    ("autoswitch.push_alarm_classes", r#"["verify","headroom"]"#),
+    ("autoswitch.push_alarm_classes", r#"["verify","headroom","account_question"]"#),
     ("autoswitch.push_title", r#""fleet autoswitch""#),
     ("autoswitch.off_home_gauge_max", r#"4"#),
     ("autoswitch.off_home_move", r#"true"#),
@@ -474,6 +494,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.account_copy_auto_send", "false"),
     // Seats and projects that question is never answered for, whatever else holds: ones with an account of their own, or customer data.
     ("autoswitch.account_copy_never", "[]"),
+    // How many rows of a refused account question's screen the state file keeps, as the next cure's fixture. 0 keeps none.
+    ("autoswitch.account_question_rows_max", "24"),
     // How long after the fleet home moved each pass still looks for that question: Claude Code asks at a seat's next
     // message, which can come hours after the switch was recorded. 0 looks only until the switch is recorded.
     ("autoswitch.account_question_look_s", "86400"),
@@ -542,6 +564,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("codexpace.window_h", "6"),
     ("codexpace.weight_span_s", "604800"),
     ("codexpace.weight_min_delta_pct", "3"),
+    ("codexpace.weight_carry_max_age_s", "604800"),
     ("codexpace.restore_fraction", "0.5"),
     ("codexpace.top_seats_s", "10800"),
     ("codexpace.top_seats", "3"),
@@ -591,6 +614,39 @@ fn settings_cache() -> &'static std::sync::Mutex<Vec<SettingsEntry>> {
     CACHE.get_or_init(Default::default)
 }
 
+/// `file` with each keyed words setting (`"keyed": true` in the shipped catalog, the same law fleetd-seats' `read_settings_cached` and the store's resolver apply) merged over its shipped default by word, as `fleet settings get` answers it: an override of one word never takes the others off the list.
+fn by_word(file: &std::sync::Arc<Map<String, Value>>) -> std::sync::Arc<Map<String, Value>> {
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    let mut map = (**file).clone();
+    for (key, default) in DEFAULTS {
+        let Ok(decoded) = fleetd_infra::json::decode::<Value>(default.as_bytes()) else { continue };
+        let Some(base) = words(&decoded) else { continue };
+        let Some(over) = map.get(*key).and_then(words) else { continue };
+        if !keyed(key) {
+            continue;
+        }
+        map.insert((*key).to_owned(), fleetd_infra::settings_keyed::merge_words(&base, &over).into());
+    }
+    std::sync::Arc::new(map)
+}
+
+/// Whether `key` is a keyed words setting: `"keyed": true` on its entry in the shipped fleet catalog (the same list
+/// `fleet settings get` answers over).
+fn keyed(key: &str) -> bool {
+    static KEYED: std::sync::OnceLock<std::collections::BTreeSet<String>> = std::sync::OnceLock::new();
+    KEYED
+        .get_or_init(|| {
+            let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+            catalog
+                .all_key_names()
+                .into_iter()
+                // The catalog holds duty 11's own value type (PyJson), not serde_json's.
+                .filter(|k| catalog.entry(k).is_some_and(|e| e.get("keyed") == Some(&fleetd_store::settings::val::Value::Bool(true))))
+                .collect()
+        })
+        .contains(key)
+}
+
 impl Settings {
     /// The overrides at `root`. An absent file is no override; a file that does not read is an error the caller says as
     /// UNKNOWN, never a silent fall back to the defaults.
@@ -619,10 +675,11 @@ impl Settings {
         }
         match fleetd_infra::fs::read_no_follow(&path, OVERRIDES_MAX_BYTES, false) {
             Ok((bytes, _)) => {
-                let doc = std::sync::Arc::new(
+                let raw = std::sync::Arc::new(
                     fleetd_infra::json::decode::<Map<String, Value>>(&bytes)
                         .map_err(|e| format!("{OVERRIDES} does not read: {e}"))?,
                 );
+                let doc = by_word(&raw);
                 if let Some((stamp, true)) = stat {
                     let mut held = settings_cache().lock().unwrap_or_else(|e| e.into_inner());
                     held.retain(|(p, _, _)| p != &path);
@@ -643,7 +700,7 @@ impl Settings {
     }
 
     pub fn from_doc(doc: Map<String, Value>) -> Settings {
-        Settings { doc: std::sync::Arc::new(doc) }
+        Settings { doc: by_word(&std::sync::Arc::new(doc)) }
     }
 
     /// A key's value: the override, else its default (Null for a key this duty does not declare).
@@ -693,6 +750,18 @@ impl Settings {
     }
 }
 
+/// The file exactly as written, never the merge a reader answers: the write path replaces the whole file, so it reads
+/// and writes the words on disk (the same rule the seats cure left its writer under).
+fn read_doc_raw(root: &Path) -> Result<Map<String, Value>, String> {
+    let path = root.join(OVERRIDES);
+    match fleetd_infra::fs::read_no_follow(&path, OVERRIDES_MAX_BYTES, false) {
+        Ok((bytes, _)) => fleetd_infra::json::decode::<Map<String, Value>>(&bytes)
+            .map_err(|e| format!("{OVERRIDES} does not read: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(format!("{OVERRIDES} does not read: {e}")),
+    }
+}
+
 pub fn write_words(
     root: &Path,
     key: &str,
@@ -719,7 +788,9 @@ pub fn write_words(
     let lock = root.join(format!("{OVERRIDES}.lock"));
     let _held = LockGuard::exclusive_until(&lock, deadline, fleetd_infra::time::safe_duration_secs(poll_s))
         .map_err(|e| format!("the settings lock {} was not taken: {e}", lock.display()))?;
-    let mut doc = (*Settings::load(root)?.doc).clone();
+    // The file as written, never the merge a reader answers: this function replaces the whole file, so writing back a
+    // merged map would expand every keyed list the file never held.
+    let mut doc = read_doc_raw(root)?;
     let held = Settings::from_doc(doc.clone()).words(key);
     if held != before {
         return Err(format!(
@@ -859,7 +930,7 @@ fn planner_defaults_have_catalog_entries() {
         "keyspend.cutoff_rows",
         "planner.accounts_file",
         "planner.catalog_file",
-        "planner.current_seats_dir",
+        "planner.front_seats_dir",
         "planner.keyspend_record",
         "planner.meters_catalog",
         "planner.meters_catalog_max_bytes",
@@ -998,5 +1069,46 @@ mod hardening_w2_tests {
         let res = ledger_rows(&dir, "test.words");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err(), "ledger_rows must refuse symlinked ledger");
+    }
+}
+
+#[cfg(test)]
+mod keyed_override_teeth {
+    use super::*;
+
+    #[test]
+    fn a_one_word_provider_families_override_keeps_the_planners_other_words() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-14044-keyed-override-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(OVERRIDES),
+            json!({
+                "capacity.provider_families": ["gemini-agy=gemini-pro"],
+                "capacity.hard_reserve": ["zai=20"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let s = Settings::load(&dir).unwrap();
+        // The override's word takes its value and keeps its place; every other word of the shipped list stands.
+        assert_eq!(
+            s.words("capacity.provider_families"),
+            vec![
+                "anthropic=claude",
+                "codex=codex",
+                "openai=codex",
+                "devin=devin",
+                "gemini-agy=gemini-pro",
+            ],
+            "a one-word override of capacity.provider_families must leave the planner's other words in force"
+        );
+        // Another keyed key reads its own override's word over its shipped default, same merge.
+        assert_eq!(s.words("capacity.hard_reserve"), vec!["zai=20"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

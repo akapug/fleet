@@ -137,31 +137,131 @@ fn health_rx() -> &'static HealthRegexes {
     })
 }
 
-fn pane_status<'a>(lines: &[&'a str]) -> Option<&'a str> {
+/// `seats.pane_chrome_patterns`: the rows a CLI draws under its composer that are never the pane's state ([`PaneChrome`]).
+pub const PANE_CHROME_KEY: &str = "seats.pane_chrome_patterns";
+
+/// The shipped `seats.pane_chrome_patterns` (fleetd-store shipped_fleet.json carries the same words; a fleetd-seats
+/// test holds the two equal): Devin's status bar under its input box, `<model> · <mode>[· <N> subagents
+/// ↓][<hint>]`, read off live panes as `SWE-2.1 Medium · bypass · 176 subagents ↓ ctrl+o …`, while subagents run as
+/// `SWE-2 Flash Medium · bypass · 22 subagents (7 running) · 2 shells ↓`, and with no subagents as `SWE-2 Flash
+/// High · bypass ctrl+o to expand edits`: the first row names the subagents count, the second the mode a seat runs
+/// Devin in. At its empty prompt the bar no longer matters ([`at_idle_prompt`]); mid-turn it still does.
+pub const PANE_CHROME_SHIPPED: [&str; 2] = [r"^\s*[^\s·│|─][^·│|─]*·[^·│|─]*·\s*\d+ subagents?\b", r"^\s*[^\s·│|─][^·│|─]*·\s*bypass\b"];
+
+/// Devin's composer mark (U+276D): its composer row is `❭ <placeholder or typed line>` inside the input box.
+pub const COMPOSER_LEAD: char = '\u{276d}';
+
+#[derive(Clone, Debug)]
+pub struct PaneChrome {
+    bars: Vec<Regex>,
+}
+
+impl PaneChrome {
+    /// The chrome `patterns` name (Python `re` dialect, as every pattern a setting holds).
+    pub fn new<S: AsRef<str>>(patterns: &[S]) -> Self {
+        PaneChrome { bars: patterns.iter().filter_map(|p| fleetd_infra::regex::python(p.as_ref()).ok()).collect() }
+    }
+
+    /// The shipped patterns, compiled once.
+    pub fn shipped() -> &'static PaneChrome {
+        static SHIPPED: OnceLock<PaneChrome> = OnceLock::new();
+        SHIPPED.get_or_init(|| PaneChrome::new(&PANE_CHROME_SHIPPED))
+    }
+
+    /// Whether `line` is chrome: the box edge, or a status bar.
+    pub fn is_chrome(&self, line: &str) -> bool {
+        is_box_edge(line) || self.bars.iter().any(|bar| bar.is_match(line))
+    }
+}
+
+impl Default for PaneChrome {
+    fn default() -> Self {
+        PaneChrome::shipped().clone()
+    }
+}
+
+/// The input box's edge: a row of `─` and padding only.
+pub fn is_box_edge(line: &str) -> bool {
+    line.trim().trim_matches('─').is_empty()
+}
+
+/// A composer row inside its input box: led by [`COMPOSER_LEAD`], the box's edge right under it. A `❭` row no edge closes
+/// is a past turn's echo or a menu's cursor row (Devin's resume question draws `❭ 1 Session's original directory`), never
+/// the composer.
+pub fn boxed_composer(row: &str, below: Option<&str>) -> bool {
+    row.trim_start().starts_with(COMPOSER_LEAD) && below.is_some_and(is_box_edge)
+}
+
+/// The bottom non-blank rows an empty prompt is looked for in: a CLI's composer and the rule and footer rows around it
+/// (Devin: title rule, `❭` row, rule, model footer). A prompt quoted higher on the screen is not the CLI's own.
+const IDLE_WINDOW: usize = 4;
+/// The rows a word that ends in `\Z` is read against: it holds itself to the screen's last row, so it may name rows above
+/// the composer. Grok's composer and footer read the same idle and mid-turn; the row over them says which.
+const ANCHORED_WINDOW: usize = 12;
+
+/// `line` with its CSI escape sequences removed.
+pub fn strip_ansi(line: &str) -> String {
+    let (bytes, mut out, mut i) = (line.as_bytes(), String::with_capacity(line.len()), 0);
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) { i += 1; }
+            i = (i + 1).min(bytes.len());
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// THE ONE EMPTY-PROMPT READER (`seats.vendor_cli_idle_marker`, fleetd-seats cliprompt `idle_markers`): the first
+/// row of the first marker that matches `tail`'s bottom [`IDLE_WINDOW`] non-blank rows ([`ANCHORED_WINDOW`] for a
+/// word that ends in `\Z`; ANSI stripped), else None. The turn reader and both pane readers ([`pane_mark_with`],
+/// fleetd-seats health `pane_mark`) ask it, so a pane at its CLI's empty prompt is between turns whatever bar the
+/// CLI draws under it. A marker that does not compile matches nothing.
+pub fn at_idle_prompt(tail: &str, markers: &[String]) -> Option<String> {
+    if markers.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<String> = tail.lines().rev().map(strip_ansi).filter(|l| !l.trim().is_empty()).take(ANCHORED_WINDOW).collect();
+    rows.reverse();
+    markers.iter().find_map(|m| {
+        let window = if m.ends_with("\\Z") { ANCHORED_WINDOW } else { IDLE_WINDOW };
+        let bottom = rows[rows.len().saturating_sub(window)..].join("\n");
+        let hit = fleetd_infra::regex::python(m).ok()?.find(&bottom)?.as_str().lines().next().unwrap_or_default().trim().to_owned();
+        Some(hit)
+    })
+}
+
+fn pane_status<'a>(lines: &[&'a str], chrome: &PaneChrome) -> Option<&'a str> {
     let rx = health_rx();
-    let edge_tail = lines.last().map(|l| l.trim().trim_matches('─').is_empty()).unwrap_or(false);
+    let chrome_tail = lines.last().is_some_and(|l| chrome.is_chrome(l));
     let mut selector = false;
     let mut saw_list = false;
     let mut errored = false;
-    let mut found: Option<&'a str> = None;
-    for &line in lines.iter().rev() {
+    let mut found: Option<(usize, &'a str)> = None;
+    for (at, &line) in lines.iter().enumerate().rev() {
         if rx.agent_selector.is_match(line) {
             selector = true;
             saw_list = true;
             continue;
         }
         let is_entry = rx.agent_entry.is_match(line) || rx.agent_more.is_match(line);
-        let is_rule = line.trim().trim_matches('─').is_empty();
-        if is_entry || is_rule {
+        if is_entry || chrome.is_chrome(line) {
             saw_list |= is_entry;
             errored |= rx.error_screens.iter().any(|(_, p)| p.is_match(line));
             continue;
         }
-        found = Some(line);
+        found = Some((at, line));
         break;
     }
-    if let Some(line) = found {
-        return Some(if selector || (saw_list && !errored && rx.composer.is_match(line)) || edge_tail {
+    if let Some((at, line)) = found {
+        if !errored && boxed_composer(line, lines.get(at + 1).copied()) {
+            return None;
+        }
+        return Some(if selector || (saw_list && !errored && rx.composer.is_match(line)) || chrome_tail {
             line
         } else {
             lines.last().copied().unwrap_or(line)
@@ -170,13 +270,19 @@ fn pane_status<'a>(lines: &[&'a str]) -> Option<&'a str> {
     if saw_list { None } else { lines.last().copied() }
 }
 
-/// Classify a pane tail into error, busy-spinner, frozen, or healthy (`None`).
+/// Classify a pane tail into error, busy-spinner, frozen, or healthy (`None`), the shipped chrome skipped.
 pub fn pane_mark(tail: &str) -> Option<PaneMark> {
+    pane_mark_with(tail, PaneChrome::shipped(), &[])
+}
+
+/// [`pane_mark`] with the chrome `seats.pane_chrome_patterns` names and the seat's CLI's `seats.vendor_cli_idle_marker`
+/// patterns: a tail at that empty prompt ([`at_idle_prompt`]) is healthy before any row is weighed.
+fn pane_mark_with(tail: &str, chrome: &PaneChrome, idle: &[String]) -> Option<PaneMark> {
     let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() {
+    if lines.is_empty() || at_idle_prompt(tail, idle).is_some() {
         return None;
     }
-    let last = pane_status(&lines)?;
+    let last = pane_status(&lines, chrome)?;
     let rx = health_rx();
     for (name, pat) in &rx.error_screens {
         if pat.is_match(last) {
@@ -890,7 +996,7 @@ impl ApiWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{pane_mark, seathealth_page_text};
+    use super::{at_idle_prompt, pane_mark, pane_mark_with, seathealth_page_text, PaneChrome};
 
     #[test]
     fn seathealth_page_text_write_sensor_guides_disk_write_not_idle_pane() {
@@ -905,6 +1011,60 @@ mod tests {
         assert!(msg.ends_with("`fleet q seat-health` names every broken seat."), "{msg}");
         assert!(!msg.contains("Rows are owed to it"), "write page fell through to pane default: {msg}");
         assert!(!msg.contains("pane will not take a turn"), "write page fell through to pane default: {msg}");
+    }
+
+    const DEVIN_TITLE: &str = "──────── Rearm fleet seat, check inbox and tasks… ─";
+    const DEVIN_EDGE: &str = "───────────────────────────────────────────────────";
+    const DEVIN_BAR: &str = "SWE-2.1 Medium · bypass · 176 subagents ↓  ctrl+o …";
+
+    /// TOOTH: the bar under the input box is chrome, as the box edge is; the composer row above it decides, and a tail
+    /// of only the bar and an edge is frozen.
+    #[test]
+    fn a_cli_status_bar_under_the_input_box_is_chrome_and_the_composer_decides() {
+        let idle = format!("● …/some/worktree/path\n{DEVIN_TITLE}\n❭ Ask Devin to build features, fix bugs, or work …\n{DEVIN_EDGE}\n{DEVIN_BAR}\n");
+        assert_eq!(pane_mark(&idle), None, "a Devin pane between turns at its composer is healthy");
+        let working = format!("⠀⣠ Running tools · 50s (esc twice to interrupt)\n{DEVIN_TITLE}\n❭ Guide Devin while it works\n{DEVIN_EDGE}\n{DEVIN_BAR}\n");
+        let busy = pane_mark(&working);
+        assert!(busy.is_none() || busy.as_ref().is_some_and(|m| m.kind.as_str() == "busy"), "a working Devin pane reads busy or healthy: {busy:?}");
+        let bare = format!("{DEVIN_EDGE}\n{DEVIN_BAR}\n");
+        assert!(pane_mark(&bare).is_some_and(|m| m.kind.as_str() == "frozen"), "only the bar and an edge is still frozen");
+        let echo = format!("❭ continue\n{DEVIN_BAR}\n");
+        assert!(pane_mark(&echo).is_some_and(|m| m.kind.as_str() == "frozen"), "a `❭` row no box edge closes is not the composer");
+    }
+
+    const DEVIN_IDLE_1219: &str = concat!(
+        " ● ~/dev/example/worktrees/seats/devin-seat\n",
+        "────────────────────────── Initialize fleet seat and report reposi… ─\n",
+        "❭ Ask Devin to build features, fix bugs, or work on your code\n",
+        "──────────────────────────────────────────────────────────────────────\n",
+        "SWE-2 Flash High · bypass                                  ctrl+o to expand edits\n",
+    );
+    /// The same pane mid-turn: Devin's composer reads `❭ Guide Devin while it works`, never its empty prompt.
+    const DEVIN_TURN_1219: &str = concat!(
+        " ● Reading shell 3b3c33\n",
+        "⠋⠀ Thinking · 12s (esc twice to interrupt)\n",
+        "──────────────────────────────────────────────────────────────────────\n",
+        "❭ Guide Devin while it works\n",
+        "──────────────────────────────────────────────────────────────────────\n",
+        "SWE-2 Flash High · bypass                                  ctrl+o to expand edits\n",
+    );
+    /// A pane whose last row above the bar is no prompt at all: still frozen.
+    const DEVIN_STALE_1219: &str = "some output that stopped\nSWE-2 Flash High · bypass                                  ctrl+o to expand edits\n";
+
+    /// TOOTH.
+    #[test]
+    fn a_devin_pane_at_its_empty_prompt_reads_between_turns_whatever_bar_is_under_it() {
+        assert_eq!(pane_mark(DEVIN_IDLE_1219), None, "a Devin pane at its empty prompt is between turns");
+        let turn = pane_mark(DEVIN_TURN_1219);
+        assert!(turn.as_ref().is_none_or(|m| m.kind.as_str() == "busy"), "a working Devin pane reads busy or healthy, never frozen: {turn:?}");
+        assert!(pane_mark(DEVIN_STALE_1219).is_some_and(|m| m.kind.as_str() == "frozen"), "a pane with no prompt above its bar is still frozen");
+        // The class: at the empty prompt the bar's shape no longer decides.
+        let devin = ["\u{276d} Ask Devin".to_owned()];
+        let unset = PaneChrome::new(&[] as &[&str]);
+        assert_eq!(pane_mark_with(DEVIN_IDLE_1219, &unset, &devin), None, "the empty prompt decides, whatever bar is under it");
+        assert!(pane_mark_with(DEVIN_IDLE_1219, &unset, &[]).is_some_and(|m| m.kind.as_str() == "frozen"), "no marker and no chrome: the bar is the row found");
+        assert!(at_idle_prompt(DEVIN_TURN_1219, &devin).is_none(), "a turn in flight is never the empty prompt");
+        assert!(pane_mark_with(DEVIN_STALE_1219, &unset, &devin).is_some_and(|m| m.kind.as_str() == "frozen"), "no prompt, still frozen");
     }
 
     /// TOOTH: a working seat's pane tail is a spinner line, the composer `❯`, then the input box's bottom edge — and the box edge is the last non-empty row, so `pane_status` fell back to `lines.last()` and the seat paged as frozen with no prompt while it was taking turns.

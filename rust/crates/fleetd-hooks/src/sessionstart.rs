@@ -20,10 +20,6 @@ pub(crate) const SIDECHAIN_RULE: &str = "the parent alone arms the bare-seat wai
 const SEATS_ONLY: &str = "the seat's own conversation only; the parent alone arms the bare-seat waiter; helpers do not arm, replace, or stop it; use only existing authorized role addresses";
 const PROJECT_BEACON: &str = "If your project runs its own beacon or wake monitor, arm that too; this line covers only the fleet chat waiter.";
 const CV_LINE: &str = "cv: `cv search QUERY`, `cv show <id>`, `cv cat <id> <tool_use_id>`, `cv pack`, `cv splice`; `cv --help`.";
-/// The real shipping command that enrolls a seat. The binary is named by its full path: it is not always on a seat's PATH.
-fn enroll() -> String {
-    format!("{} tick seat_keys --enrol-missing --apply", fleetd_seats::duty::fleetd_word())
-}
 const SEEN_TTL_S: u64 = 7 * 86_400;
 const COUNTERS_LOCK_WAIT: Duration = Duration::from_secs(1);
 const COUNTERS_LOCK_STEP: Duration = Duration::from_millis(5);
@@ -291,7 +287,7 @@ pub fn answer(a: &Answering<'_>) -> Value {
     };
     let legacy = if enrolled.is_none() && source == "compact" { bound_seat(session, &roster, a.caller.chat_name.as_deref()) } else { None };
     let (Some(seam), true) = (a.seam, enrolled.is_some() || legacy.is_some()) else {
-        return json!({"line": unenrolled_banner(a.caller)});
+        return json!({"line": unenrolled_banner(a.caller, a.global_dir, a.settings)});
     };
     let key_seat_name = enrolled
         .map(|s| s.name.clone())
@@ -376,7 +372,7 @@ fn seat_for_session(session: &str, roster: &Map<String, Value>) -> Option<String
     current.first().or(historical.first()).map(|s| (*s).clone())
 }
 
-fn unenrolled_banner(caller: &Caller) -> String {
+fn unenrolled_banner(caller: &Caller, global_dir: &Path, settings: &BTreeMap<String, Value>) -> String {
     let who = caller.chat_name.as_ref().map_or_else(|| "this seat".to_string(), |s| format!("seat '{s}'"));
     let state = match caller.seat {
         KeySeat::NoKey => "it has no seat key (FLEETD_KEY_FILE is unset)",
@@ -385,7 +381,7 @@ fn unenrolled_banner(caller: &Caller) -> String {
     };
     format!(
         "[fleet chat] {who} is not enrolled with this fleetd: {state}, so it joined no room and its hooks answer without a seat. Enroll it: {}.",
-        enroll()
+        fleetd_seats::keycheck::check_command(&|key| settings.get(key).cloned(), global_dir.parent().unwrap_or(global_dir))
     )
 }
 

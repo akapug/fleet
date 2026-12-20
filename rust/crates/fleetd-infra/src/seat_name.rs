@@ -32,7 +32,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rule_refuses_the_two_path_words_and_keeps_every_prior_name() {
+    fn the_rule_refuses_the_two_path_words_and_keeps_valid_seat_names() {
         for ok in ["a", "a.b", ".hidden-ok", "-x", "_", "...", "a..b", "Seat-A_1", &"x".repeat(64)] {
             assert!(valid_name(ok), "{ok:?}");
         }

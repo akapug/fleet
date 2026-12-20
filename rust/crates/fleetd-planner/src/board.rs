@@ -55,7 +55,7 @@ const SOURCE_COL: usize = 34;
 const SHARED: &str = "shared";
 /// The ceiling of a seat the ceilings were not read for: a gone seat `--all` lists shares no pool's lanes.
 const CEILING_GONE: &str = "the seat is gone or retired: it shares no pool's lanes";
-const BEACON_UNREAD: &str = "beacon unread (the beacon registry is not read by the capacity board in fleet 0.1 yet)";
+const BEACON_UNREAD: &str = "beacon unread: the beacon verdict did not read, and the seat-reachability column owes this seat's";
 const NOT_BOUND: &str = "not bound on this front";
 
 pub fn serve(call: &Verb, rest: &[String]) -> CliAnswer {
@@ -116,7 +116,7 @@ fn board(
         .map_err(|why| format!("the seat roster did not read ({why})"))?;
     // The merged room can read from another layer when the publication is missing. Keep the latter's status
     // for the no-meter fallback, from the same snapshot the door and modes use.
-    let publication_why = shared.as_ref().and_then(|r| r.published_pools.as_ref().err().or(r.publication_stale.as_ref())).cloned();
+    let publication_why = shared.as_ref().and_then(|r| r.publication_fresh_until.as_ref().err()).cloned();
     let mut room = Room::load_with_shared(call.state_root, &inputs.settings, now, shared);
     // A negative count is unread, not spare capacity. Normalize once before modes, key headroom and project totals.
     if let Ok(memos) = &mut room.memos {
@@ -132,6 +132,7 @@ fn board(
     }
     let mut unread: Vec<String> = [inputs.register.as_ref().err(), inputs.catalog.as_ref().err()].into_iter().flatten().cloned().collect();
     unread.extend(inputs.clock.zone_note.clone());
+    if let Some(why) = &inputs.pace_unread { unread.push(format!("pace lane cuts: {why}")); }
     unread.extend(room.unread.iter().cloned());
     let fresh = room.fresh(s, now);
     if let Err((_, why)) = &fresh {
@@ -207,8 +208,11 @@ fn board(
         .map_or(crate::proxy429::DEFAULT_WINDOW_MIN, |n| n as i64);
     let proxy_status: BTreeMap<&str, Result<Option<String>, String>> = visible.iter().map(|(x, _, _)| (x.name.as_str(), no_proxy(x))).collect();
     let proxy_names: Vec<String> = proxy_status.iter().filter(|(_, r)| matches!(r, Ok(None))).map(|(n, _)| (*n).to_owned()).collect();
-    let reached_map = if proxy_names.is_empty() { BTreeMap::new() } else { crate::proxy429::read_many(call.state_root, &proxy_names, now, window_min) };
-    let widths_map = if proxy_names.is_empty() { BTreeMap::new() } else { crate::proxy429::widths(call.state_root, s, &proxy_names, now) };
+    let (reached_map, widths_map) = if proxy_names.is_empty() {
+        (BTreeMap::new(), BTreeMap::new())
+    } else {
+        crate::proxy429::read_many_and_widths(call.state_root, s, &proxy_names, now, window_min)
+    };
     let budget_seats: Vec<(String, Option<Value>)> = visible.iter().map(|(x, _, _)| (x.name.clone(), x.record.clone())).collect();
     let usage_fold = match usage_slot {
         Some(m) => crate::usagefold::fold_minutes(call.state_root, s, now, &mut m.lock().unwrap_or_else(|p| p.into_inner())),
@@ -241,7 +245,10 @@ fn board(
     }).collect();
     let publication = room.pools.as_ref().err().or(publication_why.as_ref()).map_or(Ok(()), |why| Err(why.as_str()));
     let ceilings = crate::ceilings::seat_caps(&ceiling_seats, publication, &modes, &budgets, s);
-    let model_tail = s.number("seats.transcript_tail_bytes").filter(|n| *n > 0.0).map(|n| n as usize);
+    let publish_facts = want.is_none() && !all;
+    let model_tail = publish_facts
+        .then(|| s.number("seats.transcript_tail_bytes").filter(|n| *n > 0.0).map(|n| n as usize))
+        .flatten();
     let mut seat_models: BTreeMap<String, String> = BTreeMap::new();
     for (seat, word, live_why) in visible {
         let name = seat.name.as_str();
@@ -292,17 +299,31 @@ fn board(
                 _ => None,
             },
         };
+        let seat_project = resolver.place(seat, &memos);
+        let ready: ReadyRows = open.as_ref().ok().map(|rows| {
+            let ready_statuses = s.words("capacity.width_ready_statuses");
+            rows.iter().filter(|r| {
+                let Some(row) = r.as_object() else { return false };
+                // The same status word the page's own open rows were selected by (open_status over record::status_word), never a
+                // bare field read: a union row's status is folded, not raw.
+                let owned = row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(name));
+                open_status(row, &ready_statuses)
+                    && owned
+                    && resolver.canonical(row.get("project").and_then(Value::as_str).unwrap_or_default()) == seat_project
+                    && !fleetd_bones::seat_passes::awaiting_close_confirmation(row, &seat_project, name)
+                    && fleetd_tasks::actuator::row_reason(r, name).is_ok_and(|why| why.is_none())
+            }).count() as i64
+        });
         let (load, load_why, load_more) = match &rested {
             Some(r) => ("PARKED".to_owned(), r.clone(), None),
             None if stalled.is_some() => ("STALLED".to_owned(), stalled.clone().unwrap_or_default(), None),
-            None => load_verdict(running, available, held, &th, uncapped, ceiling.cap),
+            None => load_verdict_ready(running, available, held, &th, uncapped, ceiling.cap, ready),
         };
         let reached_429 = match proxy_status.get(name) {
             Some(Ok(Some(why))) => crate::proxy429::no_proxy_value(name, why.as_str(), window_min),
             Some(Err(why)) => crate::proxy429::unknown_value(Some(name), why.as_str(), window_min),
             _ => reached_map.get(name).cloned().unwrap_or_else(|| crate::proxy429::unknown_value(Some(name), "no reached-429 reading", window_min)),
         };
-        let seat_project = resolver.place(seat, &memos);
         let mut row = json!({
             "seat": name, "project": &seat_project, "family": family, "registered_family": registered_family,
             "role": seat.record.as_ref().map(|r| r["role"].clone()),
@@ -337,7 +358,10 @@ fn board(
                         row["beacon_why"] = json!(why);
                     }
                 }
-                _ => row["beacon_why"] = json!(BEACON_UNREAD),
+                _ => {
+                    row["beacon"] = json!(Value::Null);
+                    row["beacon_why"] = json!(BEACON_UNREAD);
+                }
             },
         }
         // Present only when an off-word names the seat, so a board with none answers byte for byte as before.
@@ -390,7 +414,17 @@ fn board(
     let extra_rooms = meters::keyspend_allowance_rooms(call.state_root, s, now);
     let pools_val = match &room.pools {
         Ok(_) => {
-            let mut r: Vec<Value> = shown.iter().map(|p| Value::Object(p.room.clone())).collect();
+            // The seats the planner places on each pool by family (crate::ceilings::declared_seats), beside the room's own
+            // proven draw, which the pacing keeps reading alone; a family with seats and no meter gets its own unmetered room.
+            let declared = crate::ceilings::declared_seats(&ceiling_seats, publication, &modes, &budgets, s);
+            let mut r: Vec<Value> = shown.iter().map(|p| {
+                let mut room = p.room.clone();
+                room.insert("declared_seats".into(), json!(declared.by_pool.get(&p.name).map_or(&[][..], Vec::as_slice)));
+                Value::Object(room)
+            }).collect();
+            if s.flag("capacity.unmetered_pool_rooms") {
+                r.extend(declared.unmetered.iter().map(|(family, names)| crate::ceilings::unmetered_room(family, names)));
+            }
             r.extend(extra_rooms);
             json!({"rooms": r, "unread": pools.len() - shown.len(), "why": null})
         }
@@ -402,7 +436,8 @@ fn board(
         "pools": pools_val,
         "modes": modes.values().map(modes::Mode::to_json).collect::<Vec<_>>(),
         "mode_lines": room.pools.as_ref().ok().map(|_| modes.values()
-            .filter(|m| !folded_modes.iter().any(|f| f.family == m.family)).map(modes::Mode::line).collect::<Vec<_>>()),
+            .filter(|m| !folded_modes.iter().any(|f| f.family == m.family))
+            .flat_map(modes::Mode::lines).collect::<Vec<_>>()),
         "pool_lines": match &room.pools {
             Ok(_) => {
                 // Keep account-local events, but use the mode's judgement exactly once for the
@@ -437,11 +472,15 @@ break-even is {even} (the raw reading's verdict stays beside it)", m.family, cra
                     lines.extend(m.events.iter().filter(|(kind, _)| kind == "overspend").map(|(_, why)| format!("    OVERSPEND: {why}")));
                 }
                 lines.extend(folded_line(&folded, folded_modes.len(), s));
+                lines.extend(crate::offboard::offboarded_line(&room.offboarded));
+                lines.extend(crate::offboard::unused_line(&room.unused_accounts));
                 lines
             }
             Err(why) => vec![format!("  pools UNKNOWN: {why}")],
         },
         "budgets": budgets,
+        "key429": key429_read(call.state_root),
+        "go_limits": go_limits_read(call.state_root, s, now),
         "family_lanes": family_rows(call, inputs, s, &groups, room.pools.as_deref().ok(), pace),
         "spend_notes": meters::keyspend_notes(call.state_root, s, now),
     });
@@ -453,13 +492,19 @@ break-even is {even} (the raw reading's verdict stays beside it)", m.family, cra
     if !folded.is_empty() {
         doc["folded"] = json!(folded.iter().map(|(p, why)| json!({"pool": p.name, "family": p.family, "why": why})).collect::<Vec<_>>());
     }
+    if !room.offboarded.is_empty() {
+        doc["offboarded"] = json!(room.offboarded.iter().map(crate::offboard::Dropped::to_json).collect::<Vec<_>>());
+    }
+    if !room.unused_accounts.is_empty() {
+        doc["accounts_seen"] = json!(room.unused_accounts);
+    }
     if let Some(uf) = usage_fold { doc["usage_fold"] = uf; }
     // Present only when a RED or lapsed seat word names a seat the board does not show: a board with none answers as before.
     if !exemptions_elsewhere.is_empty() {
         doc["exemptions_elsewhere"] = json!(exemptions_elsewhere);
     }
     if want.is_none() && !all {
-        crate::usagefold::publish_seat_facts(call.state_root, &doc, now, &|name| seat_models.get(name).cloned());
+        crate::usagefold::publish_seat_facts(call.state_root, &doc, now, s, &|name| seat_models.get(name).cloned());
     }
     Ok(doc)
 }
@@ -677,6 +722,26 @@ pub fn thresholds(s: &Settings) -> Thresholds {
 
 pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
                     effective: Option<i64>) -> (String, String, Option<i64>) {
+    load_verdict_ready(running, available, held, th, uncapped, effective, None)
+}
+
+/// The words for a start offer of zero: what the raw custody count was made of, so the reader sees why nothing starts.
+fn capped_why(ready: ReadyRows, held: i64, running: i64) -> String {
+    match ready {
+        Some(n) => format!("{n} of the {held} held rows are eligible to start (owned, same project, ready, unblocked), {running} run now"),
+        None => "startable rows were not counted".to_owned(),
+    }
+}
+
+/// The eligible rows a seat could actually start, when the caller counted them: owned, same project, in a ready status, with no blocker and no open close proposal waiting on the lead (`width.rs` counts the same rows).
+pub type ReadyRows = Option<i64>;
+
+/// [`load_verdict`] capped by what the seat can start: a waiting row that is BLOCKED, another project's, or waiting
+/// on a close is no reason to start a helper. The start count and IDLE LANES are capped by `ready`, while
+/// `waiting`, `room`, overload and the returned `more` keep the raw custody counts. An unread count is never zero:
+/// `None` changes nothing.
+pub fn load_verdict_ready(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
+                          effective: Option<i64>, ready: ReadyRows) -> (String, String, Option<i64>) {
     let (mut available, mut basis) = (available, String::new());
     if let (true, None, Some(r), Some(w)) = (uncapped, available, running, th.uncapped_width.filter(|w| *w > 0)) {
         available = Some((w - r).max(0));
@@ -695,11 +760,20 @@ pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i
     let more = (room >= need).then_some(room);
     let over = held > can_run + margin;
     let s = |n: i64| if n == 1 { "" } else { "s" };
+    // What may be started: never more than the free lanes, the waiting rows, or the ready rows (when counted). The
+    // waiting count stays raw in its words; only the start offer is capped, and the cap says why.
+    let startable = ready.map(|r| r.max(0).min(available).min(waiting.max(0)));
     if available > 0 && waiting >= idle {
         let tail = if over { format!("; hand off {}", held - can_run) } else if more.is_some() { format!("; room for {room} more rows") } else { String::new() };
         let rows = if waiting != 1 { "rows wait" } else { "row waits" };
-        return ("IDLE LANES".into(), format!("{waiting} held {rows} with {available} subagent{} free; start {}{tail}{basis}", s(available),
-                                             available.min(waiting)), more);
+        match startable {
+            Some(0) => return ("OK".into(), format!("{waiting} held {rows} with {available} subagent{} free, but none of them is startable ({}{basis}); start nothing{tail}",
+                                                  s(available), capped_why(ready, held, running)), None),
+            Some(n) => return ("IDLE LANES".into(), format!("{waiting} held {rows} with {available} subagent{} free; start {}{}{tail}{basis}", s(available),
+                                                           n, if n < available.min(waiting.max(0)) { format!(" (capped by {n} startable rows)") } else { String::new() }), more),
+            None => return ("IDLE LANES".into(), format!("{waiting} held {rows} with {available} subagent{} free; start {}{tail}{basis}", s(available),
+                                                         available.min(waiting)), more),
+        }
     }
     if over {
         return ("OVERLOADED".into(), format!("holds {held} rows, runs at most {can_run}; hand off {}{basis}", held - can_run), None);
@@ -807,6 +881,33 @@ fn total_text(totals: &Value, key: &str) -> String {
     }
 }
 
+fn key429_read(state_root: &std::path::Path) -> Value {
+    let mut out = Map::new();
+    match crate::key429::read_memo(state_root) {
+        Ok(memo) => {
+            out.extend(memo);
+            out.insert("why".to_owned(), Value::Null);
+        }
+        Err(why) => {
+            out.insert("keys".to_owned(), Value::Null);
+            out.insert("why".to_owned(), Value::from(why));
+        }
+    }
+    Value::Object(out)
+}
+
+fn go_limits_read(state_root: &std::path::Path, s: &Settings, now: f64) -> Value {
+    let (rec, why) = crate::golimits::read(state_root, s, now);
+    json!({ "record": rec, "why": why })
+}
+
+fn key429_memo(read: &Value) -> Result<&Map<String, Value>, &str> {
+    match read["why"].as_str() {
+        Some(why) => Err(why),
+        None => read.as_object().filter(|m| m.get("keys").is_some_and(Value::is_array)).ok_or("the key 429 record did not read"),
+    }
+}
+
 fn lines(got: &Value, s: &Settings) -> Vec<String> {
     let strs = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let mut out = vec![HEAD.to_owned()];
@@ -817,6 +918,7 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
     out.extend(strs(&got["pool_lines"]));
     out.extend(strs(&got["spend_notes"]).into_iter().map(|n| format!("  key spend {n}")));
     out.extend(crate::keybudget::lines(&got["budgets"]));
+    out.extend(crate::key429::lines(key429_memo(&got["key429"]), got["at"].as_f64().unwrap_or(0.0), s.number("bones.key429.stale_s").unwrap_or(300.0)));
     // The usage fold's own counts, in words: how many request rows it read and how many it excluded, by class, so no
     // reader takes a bare total for a measured one. An all-invalid window says it measured nothing rather than 0.
     let uf = &got["usage_fold"];
@@ -833,6 +935,11 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
     }
     out.extend(strs(&got["api_credit"]["lines"]));
     out.extend(crate::familyboard::lines(got["family_lanes"].as_array().map(Vec::as_slice).unwrap_or_default()));
+    let go_limits = &got["go_limits"];
+    out.extend(crate::golimits::lines(
+        go_limits.get("record").filter(|r| !r.is_null()),
+        go_limits["why"].as_str(),
+    ));
     let projects = got["projects"].as_object().cloned().unwrap_or_default();
     if projects.is_empty() {
         out.push("  no seats to show".into());
@@ -966,6 +1073,31 @@ mod wave3_hardening_tests {
     use super::*;
 
     #[test]
+    fn a_blocked_only_waiting_list_offers_no_start() {
+        let th = Thresholds { own: Some(0), margin: Some(2), idle: Some(1), need: Some(1), uncapped_width: None };
+        // 0 running, 1 free lane, 4 held (2 waiting once the seat's own 2 are counted), none of them startable.
+        let held_th = Thresholds { own: Some(2), ..th };
+        let (word, why, more) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(0));
+        assert_eq!(word, "OK", "no startable row is no idle lane: {why}");
+        assert!(!why.contains("start 1"), "{why}");
+        assert!(why.contains("2 held") && why.contains("0 of the 4 held rows"), "the raw count stays said: {why}");
+        assert_eq!(more, None);
+        // One free lane, two startable rows: start exactly one, and say the cap.
+        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &held_th, false, None, Some(2));
+        assert_eq!(word, "IDLE LANES");
+        // One free lane is the binding limit here, not the ready rows: start one, no ready cap said.
+        assert!(why.contains("start 1") && !why.contains("start 2"), "{why}");
+        assert!(!why.contains("capped by"), "the lanes, not the rows, cap it: {why}");
+        // Two free lanes, two startable rows: no cap is said (the tail after the count may be empty).
+        let (_, why, _) = load_verdict_ready(Some(0), Some(2), Some(4), &held_th, false, None, Some(2));
+        assert!(why.contains("start 2") && !why.contains("capped by"), "{why}");
+        // An uncounted reading (None) is not zero: the words are as before.
+        let (word, why, _) = load_verdict(Some(0), Some(1), Some(4), &th, false, None);
+        assert_eq!(word, "IDLE LANES");
+        assert!(why.contains("start 1"), "{why}");
+    }
+
+    #[test]
     fn wave3_no_proxy_rejects_non_regular_config_yaml_and_hidden_sum_saturates() {
         let dir = std::env::temp_dir().join(format!("g5-board-w3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -996,5 +1128,111 @@ mod wave3_hardening_tests {
             rendered.iter().any(|l| l.contains("hidden:")),
             "hidden summary must saturate without i64 overflow: {rendered:?}"
         );
+    }
+
+    #[test]
+    fn board_all_skips_unused_seat_model_transcript_reads() {
+        use std::io::Write;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-board-seatmodel-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat_dir = root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+
+        let now = 1_800_000_000.0;
+        let mut roster = Map::new();
+        let mut live_map = BTreeMap::new();
+        let pad = "x".repeat(480);
+
+        for i in 0..12 {
+            let seat = format!("seat-{i:02}");
+            let sid = format!("sess-{i:02}");
+            let home = root.join(format!("homes/{seat}"));
+            let proj = home.join("projects/p");
+            std::fs::create_dir_all(&proj).unwrap();
+            let tx = proj.join(format!("{sid}.jsonl"));
+            {
+                let mut f = std::fs::File::create(&tx).unwrap();
+                let mut written = 0usize;
+                let user_line = format!("{}\n", json!({"type": "user", "text": pad}));
+                while written < (384 << 10) {
+                    f.write_all(user_line.as_bytes()).unwrap();
+                    written += user_line.len();
+                }
+                let model_line = format!(
+                    "{}\n",
+                    json!({
+                        "type": "assistant",
+                        "message": {
+                            "model": format!("claude-opus-4-6-{i:02}"),
+                            "role": "assistant",
+                            "content": []
+                        }
+                    })
+                );
+                f.write_all(model_line.as_bytes()).unwrap();
+                f.flush().unwrap();
+            }
+            let rec = json!({
+                "seat": seat,
+                "harness": "claude-native",
+                "family": "claude",
+                "project": "fleet",
+                "config_home": home.to_string_lossy(),
+                "session": sid,
+            });
+            std::fs::write(root.join(format!("seats/{seat}.json")), rec.to_string()).unwrap();
+            roster.insert(seat.clone(), json!({"seat": seat, "project": "fleet"}));
+            live_map.insert(seat, Ok("Working".to_owned()));
+        }
+        std::fs::write(chat_dir.join(".roster.json"), Value::Object(roster).to_string()).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"proxy429.journal": false}).to_string()).unwrap();
+
+        let sources = Sources {
+            chat_dir: Some(chat_dir),
+            live: Some(Arc::new(move |_| live_map.clone())),
+            ..Sources::default()
+        };
+        let verb = crate::Verb {
+            state_root: &root,
+            caller: Default::default(),
+            stdin: None,
+            now,
+            sources: &sources,
+            deadline: None,
+        };
+
+        // `--json --all` never publishes seat-facts.json, so it must NOT read 12 x 256 KiB = 3 MiB of transcripts.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("thread rchar");
+        let ans_all = serve(&verb, &["--json".into(), "--all".into()]);
+        let all_rchar = fleetd_infra::proc::thread_read_bytes().expect("thread rchar").saturating_sub(r0);
+        assert_eq!(ans_all.rc, 0, "board --json --all failed: {:?}", ans_all.lines);
+        eprintln!("[METRIC board_all_12seats_rchar] all_rchar={all_rchar}B");
+        assert!(
+            all_rchar < 512 * 1024,
+            "board --json --all must skip unused seat_model transcript reads; read {all_rchar} B (12 x 256 KiB = 3 MiB)"
+        );
+        assert!(
+            !root.join(".state/rulehost/seat-facts.json").exists(),
+            "--all board must not publish seat-facts.json"
+        );
+
+        // Unfiltered `--json` DOES publish seat-facts.json with transcript-derived models.
+        let ans_plain = serve(&verb, &["--json".into()]);
+        assert_eq!(ans_plain.rc, 0, "board --json failed: {:?}", ans_plain.lines);
+        let facts_raw = std::fs::read_to_string(root.join(".state/rulehost/seat-facts.json"))
+            .expect("unfiltered board must publish seat-facts.json");
+        assert!(
+            facts_raw.contains("claude-opus-4-6-00"),
+            "unfiltered board must still publish transcript served_model into seat-facts.json: {facts_raw}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

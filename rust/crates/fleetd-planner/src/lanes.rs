@@ -244,7 +244,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn idle_rounds_halves_to_even_as_prior_round_does() {
+    fn idle_rounds_halves_to_even() {
         let text = hub_text(&json!({"idle_pct": 12.5, "load1": null, "cores": null}));
         assert!(text.starts_with("hub 12% idle"), "{text}");
         let text = hub_text(&json!({"idle_pct": 13.5, "load1": null, "cores": null}));

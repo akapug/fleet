@@ -1,7 +1,8 @@
 //! The release follower's land driver step.
 //!
 //! On every follow tick with no activation pending, the lander the live release ships (scripts/stage-fleetd:
-//! <release>/lander/{land,land-lock-adopt,land-census}) is compared by git blob with what the driver runs, read from
+//! <release>/lander/{land,land-lock-adopt}; land-census and the land board's land-flow ride beside them, read by no step here)
+//! is compared by git blob with what the driver runs, read from
 //! driver.pid, /proc and its unit's drop-in: files only, no process. When either differs and the driver's is one this
 //! release's history holds, the release's own scripts/land --handover moves the lock to it, and the driver is read back.
 //! The handover runs in a transient unit of its own, outside the follower's, so a follower that is killed or times out
@@ -12,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::release_follower::{short, CurrentFollowSettings, Host};
+use crate::release_follower::{short, ReleaseFollowerSettings, Host};
 
 /// The step's settings (catalog keys release.follow.land_repin*).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +54,14 @@ pub struct LandRepin {
     /// The (land, land-lock-adopt) blobs a driver was last seen running as its release shipped them: another lander since
     /// then is a hand's choice (a rollback), left until a release ships another one.
     #[serde(default, skip_serializing_if = "Option::is_none")] settled: Option<(String, String)>,
+    /// The ordinary-repin hold: when the automatic handover deferred to let the gate ahead finish (None when it did not,
+    /// or it is over). A (target, ticket_count, until) at the tick_clock.now() the deferring decision began on. The bound never
+    /// moves: churn (a new gate ahead, another driver) cannot renew it, and the wait is honored only while this tick's
+    /// decision is still ordinary and the target is still the live release — either failing drops the hold and proceeds at
+    /// once. A successful readback clears it, as does settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")] deferred: Option<(String, u64, u64)>,
 }
+
 
 /// scripts/land --handover's exit when another handover holds handover.lock.
 const BUSY_EXIT: i32 = 7;
@@ -136,17 +144,30 @@ impl Driver {
     }
 }
 
-/// One tick's step. -> what it adds to the follow line (empty when the driver runs the release's lander). save persists
-/// the state before the handover starts, so a follower that dies in it has still spent the try.
-pub(crate) fn converge(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut LandRepin, live: &str, save: &mut dyn FnMut(&LandRepin) -> Result<(), String>) -> String {
+/// `ordinary_at` is the decision time only for this invocation's ordinary pick of the live release.
+/// Save before starting the handover so a follower that dies in it has still spent the try.
+pub(crate) fn converge(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut LandRepin, live: &str, ordinary_at: Option<u64>, save: &mut dyn FnMut(&LandRepin) -> Result<(), String>) -> String {
     if !s.enabled || !s.land_repin.enabled { return String::new(); }
-    match step(s, host, state, live, save) {
+    match step(s, host, state, live, ordinary_at, save) {
         Ok(said) | Err(said) if said.is_empty() => said,
         Ok(said) | Err(said) => format!("; land driver: {said}"),
     }
 }
 
-fn step(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut LandRepin, live: &str, save: &mut dyn FnMut(&LandRepin) -> Result<(), String>) -> Result<String, String> {
+/// The most of an `ahead.<pid>.ids` file read: one line of ticket ids, a train's worth (fab_alarm's bound).
+const AHEAD_IDS_MAX_BYTES: u64 = 65536;
+
+/// The gate ahead scripts/land composed for `pid` and is still holding: the same files its own `stack_riding` reads
+/// (`ahead.<pid>.ids`, a live pid, no `.drop` beside it). -> the ids, empty when nothing stands. The read is regular and
+/// bounded; a missing or unreadable file grants nothing (as fab_alarm's reader, which defaults it).
+fn gate_ahead_ids(q: &Path, pid: u32) -> Vec<String> {
+    let file = q.join(format!("ahead.{pid}.ids"));
+    if q.join(format!("ahead.{pid}.drop")).exists() || !fleetd_infra::proc::pid_alive(pid) { return Vec::new(); }
+    let Ok((body, _)) = fleetd_infra::fs::read_no_follow(&file, AHEAD_IDS_MAX_BYTES, false) else { return Vec::new() };
+    String::from_utf8_lossy(&body).split_whitespace().map(str::to_owned).collect()
+}
+
+fn step(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut LandRepin, live: &str, ordinary_at: Option<u64>, save: &mut dyn FnMut(&LandRepin) -> Result<(), String>) -> Result<String, String> {
     // LAND_QUEUE_DIR: the directory of the ledger the lander writes beside its driver.pid and lock.
     let q = s.land_runs.parent().ok_or("release.follow.land_runs names no queue directory")?;
     let Some(now) = read_driver(q, &s.unit_dir)? else { return Ok(String::new()) };
@@ -155,8 +176,10 @@ fn step(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut LandRepin, l
     let wanted = (land.clone(), adopt.clone());
     let differs = now.differs(&land, &adopt);
     if differs.is_empty() {
+        // Settlement clears any hold: the driver runs the release's lander again, nothing is owed.
         state.settled = Some(wanted);
         state.why = None;
+        state.deferred = None;
         return Ok(String::new());
     }
     let runs = format!("pid {} runs {}, release {} ships {}", now.pid, short(&now.land), short(live), short(&land));
@@ -181,6 +204,27 @@ fn step(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut LandRepin, l
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return busy(),
         Err(e) => return Err(format!("{runs}; handover.lock: {e}")),
     }
+    // Check after the handover lock. A busy handover or a retry must not start a second wait.
+    if let Some(at) = ordinary_at {
+        if let Some((target, count, until)) = &state.deferred {
+            if target == live && at < *until {
+                return Ok(format!("{runs}; the gate ahead of {count} ticket(s) on pid {} has {} s left of its tick, so the handover to release {} waits one tick",
+                    now.pid, until - at, short(live)));
+            }
+        } else if state.tries == 0 && now.holds_lock {
+            let count = gate_ahead_ids(q, now.pid).len();
+            if count > 0 {
+                let until = at.saturating_add(crate::release_follower::TICK_S);
+                state.deferred = Some((live.to_owned(), count as u64, until));
+                save(state)?;
+                return Ok(format!("{runs}; the gate ahead of {count} ticket(s) on pid {} has {} s left of its tick, so this handover defers one tick; release {} is the target",
+                    now.pid, until - at, short(live)));
+            }
+        }
+    }
+    // Once we proceed, consume any remaining wait but retain its marker until settlement. Even
+    // exit 7 (which refunds the try) must not let a later ordinary tick renew an interrupted wait.
+    if let Some((_, _, until)) = &mut state.deferred { *until = 0; }
     state.tries += 1;
     save(state)?;
     let (code, out) = host.run(&handover_argv(s, q, &release.join(SHIPPED_LAND)), &s.repo);
@@ -202,6 +246,9 @@ fn step(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut LandRepin, l
     };
     if ok(&read) {
         (state.settled, state.why) = (Some(wanted), None);
+        // A successful readback settles this repin: the hold that deferred it is over, so it is cleared here rather than
+        // waiting for the driver to be read as equal again on a later tick.
+        state.deferred = None;
         return Ok(format!("handed over from {} to {}: {after}", short(&now.land), short(&land)));
     }
     // The page carries the reason, never the command's output (it can name a private remote); the follow line keeps both.
@@ -225,7 +272,7 @@ fn exit_means(code: i32) -> String {
 }
 
 /// The release's own scripts/land --handover, from the checkout the driver works in, in a unit of its own.
-fn handover_argv(s: &CurrentFollowSettings, q: &Path, land: &Path) -> Vec<String> {
+fn handover_argv(s: &ReleaseFollowerSettings, q: &Path, land: &Path) -> Vec<String> {
     ["systemd-run", "--user", "--quiet", "--wait", "--collect", "--pipe", &format!("--unit={HANDOVER_UNIT}"),
         "-p", &format!("RuntimeMaxSec={}", s.land_repin.timeout_s), &format!("--working-directory={}", s.repo.display()),
         "-E", "PATH", "-E", "LAND_HANDOVER_APPLY=1", "-E", &format!("LAND_QUEUE_DIR={}", q.display()),
@@ -233,7 +280,7 @@ fn handover_argv(s: &CurrentFollowSettings, q: &Path, land: &Path) -> Vec<String
 }
 
 /// One page a release, retried only while it did not post.
-fn page(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut LandRepin, live: &str, land: &str, why: &str) -> String {
+fn page(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut LandRepin, live: &str, land: &str, why: &str) -> String {
     if state.paged.as_deref() == Some(live) { return String::new(); }
     let seat = s.land_repin.page_seat.trim();
     if seat.is_empty() { return "; nobody paged: land.red_cap.lead and release.lag_page_seat name no seat".to_owned(); }

@@ -21,7 +21,7 @@ use rusqlite::{params, Connection};
 use crate::settings::catalog::Catalog;
 use crate::settings::products::Product;
 use crate::settings::val;
-use crate::store_model::{load_all_rows, StoreEntry};
+use crate::store_model::{load_all_rows_shared, StoreEntry};
 use crate::store_scope::RegistryLens;
 
 mod boxmap;
@@ -2398,7 +2398,7 @@ impl MapIndex {
         let fleet = Product::fleet(
             &fleet_global,
             std::env::var_os("FAB_HOME").as_deref().map(Path::new),
-            Catalog::shipped_fleet(),
+            Catalog::shipped_fleet_arc(),
         );
         let registry = RegistryLens::new(&fleet_global);
         Self {
@@ -2851,7 +2851,11 @@ impl MapIndex {
             return ReaderOutcome::Timeout;
         }
         let floor = self.floor(terms);
-        let entries: Vec<StoreEntry> = load_all_rows(&self.fleet_global, region.or(project), crate::time::now());
+        let entries = load_all_rows_shared(
+            &self.fleet_global,
+            region.or(project),
+            crate::time::now(),
+        );
         let mut hits = Vec::new();
         for e in &entries {
             if Instant::now() > until {
@@ -3056,7 +3060,7 @@ impl MapIndex {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // the source's fold, terms, deadline and its two row filters
     fn read_md<F, K>(
         &self,
         source: &str,
@@ -4204,7 +4208,11 @@ impl MapIndex {
         // 4. store
         {
             let b = Instant::now();
-            let entries = load_all_rows(&self.fleet_global, project, crate::time::now());
+            let entries = load_all_rows_shared(
+                &self.fleet_global,
+                project,
+                crate::time::now(),
+            );
             let mut by: BTreeMap<String, usize> = BTreeMap::new();
             for e in entries {
                 let t = if e.entry_type.is_empty() { "?" } else { e.entry_type.as_str() };
@@ -4503,10 +4511,14 @@ impl MapIndex {
         // 3. store
         {
             let target_scope = format!("project:{project}");
-            let es: Vec<StoreEntry> = load_all_rows(&self.fleet_global, Some(project), crate::time::now())
-                .into_iter()
-                .filter(|e| e.scope == target_scope)
-                .collect();
+            let es = load_all_rows_shared(
+                &self.fleet_global,
+                Some(project),
+                crate::time::now(),
+            )
+            .into_iter()
+            .filter(|e| e.scope == target_scope)
+            .collect::<Vec<_>>();
             let pinned = es.iter().filter(|e| e.load_class == "always").count();
             let line = format!(
                 "  store fleet store list --project {project} {} project entries, {pinned} pinned",

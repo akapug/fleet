@@ -406,10 +406,16 @@ impl NodeRunnerClaims {
     }
 
     pub fn memory_claimed(&self, host: &str, exclude_key: &str) -> MemoryClaimSummary {
-        if !self.policy.memory_claims { return MemoryClaimSummary { rest_bytes: 0, whole_bytes: 0, claimers: 0 }; }
+        self.claimed_for_admission(host, exclude_key, false)
+    }
+
+    // Plain asks on a build box are not learned claims. A light node's per-job cap is
+    // a reservation even at an equal ask, independent of the learned-claims switch.
+    fn claimed_for_admission(&self, host: &str, exclude_key: &str, light: bool) -> MemoryClaimSummary {
+        if !light && !self.policy.memory_claims { return MemoryClaimSummary { rest_bytes: 0, whole_bytes: 0, claimers: 0 }; }
         let (mut rest_bytes, mut whole_bytes, mut claimers) = (0u64, 0u64, 0usize);
         for (key, e) in &self.memory_needs {
-            if e.host == host && key != exclude_key && e.need_bytes > e.ask_bytes {
+            if e.host == host && key != exclude_key && (light || e.need_bytes > e.ask_bytes) {
                 claimers += 1;
                 whole_bytes = whole_bytes.saturating_add(e.need_bytes);
                 let rem = if self.policy.memory_claims_used { self.memory_used.get(key).map_or(e.need_bytes, |&u| e.need_bytes.saturating_sub(u)) } else { e.need_bytes };
@@ -420,15 +426,17 @@ impl NodeRunnerClaims {
     }
 
     pub fn check_memory_admission(&self, host: &str, exclude_key: &str, need_bytes: u64, live_free_bytes: u64, slice_budget_bytes: Option<u64>) -> Result<MemoryClaimSummary, String> {
-        self.check_memory_admission_with_need(host, exclude_key, need_bytes, need_bytes, None, live_free_bytes, slice_budget_bytes)
+        self.check_memory_admission_with_need(host, exclude_key, need_bytes, need_bytes, None, live_free_bytes, slice_budget_bytes, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn check_memory_admission_with_need(&self, host: &str, exclude_key: &str, ask_bytes: u64, need_bytes: u64, memory_family: Option<&str>, live_free_bytes: u64, slice_budget_bytes: Option<u64>) -> Result<MemoryClaimSummary, String> {
-        let c = self.memory_claimed(host, exclude_key);
-        let floor = (self.policy.mem_floor_gb * GIB as f64) as u64;
+    /// `floor_bytes`: the node's own free-RAM floor (a light node's memory_floor_gb, crate::light_node), else the policy's.
+    pub(crate) fn check_memory_admission_with_need(&self, host: &str, exclude_key: &str, ask_bytes: u64, need_bytes: u64, memory_family: Option<&str>, live_free_bytes: u64, slice_budget_bytes: Option<u64>, floor_bytes: Option<u64>) -> Result<MemoryClaimSummary, String> {
+        let light = floor_bytes.is_some();
+        let c = if light { self.claimed_for_admission(host, exclude_key, true) } else { self.memory_claimed(host, exclude_key) };
+        let floor = floor_bytes.unwrap_or((self.policy.mem_floor_gb * GIB as f64) as u64);
         let under_free = live_free_bytes < need_bytes.saturating_add(c.rest_bytes).saturating_add(floor);
-        let over_slice = c.claimers > 0 && slice_budget_bytes.is_some_and(|b| need_bytes.saturating_add(c.whole_bytes) > b);
+        let over_slice = (light || c.claimers > 0) && slice_budget_bytes.is_some_and(|b| need_bytes.saturating_add(c.whole_bytes) > b);
         if under_free || over_slice {
             let need_gb = format_gb(need_bytes);
             let qual = if need_bytes > ask_bytes {
@@ -1257,6 +1265,23 @@ _fab_mem_avail() {
 
 pub(crate) const PROBE_SH: &str = concat!(compute_slice_path_sh!(), hot_io_sh!(), mem_avail_sh!(), r#"cat /proc/sys/kernel/random/boot_id && cat /proc/loadavg && {
 _fab_mem_avail 2>/dev/null || :
+# Mains power for a light node's ac_only (crate::light_node::POWER_AC_KEY): 1 when a Mains or USB supply reads online, or
+# a readable census proves no battery or input supply; 0 on battery; - unread.
+PA=- PS_DIR="${FABD_SYS_ROOT:-/sys}/class/power_supply"
+if [ -d "$PS_DIR" ] && [ -r "$PS_DIR" ] && [ -x "$PS_DIR" ]; then
+  DESKTOP=1
+  for S in "$PS_DIR"/*; do
+    [ "$S" != "$PS_DIR/*" ] || continue
+    T=; read -r T 2>/dev/null <"$S/type" || T=
+    case "$T" in
+      Battery|Unknown|'') DESKTOP=0;;
+      Mains|USB) DESKTOP=0; O=; read -r O 2>/dev/null <"$S/online" || O=
+        case "$O" in 1) PA=1;; 0) [ "$PA" = 1 ] || PA=0;; esac;;
+    esac
+  done
+  [ "$DESKTOP" = 0 ] || PA=1
+fi
+printf 'power_ac %s\n' "$PA"
 H="${R:-$HOME}/hot"; [ -e "$H" ] || H="${R:-$HOME}"
 D=$(df -Pk -- "$H" 2>/dev/null | awk 'NR==2 {print $2, $4}'); printf 'hot_disk_kb %s\n' "${D:--}"
 _fab_hot_io "$H" 2>/dev/null || :
@@ -1403,7 +1428,6 @@ printf '%s\n' "$SZ"
 tail -c "+$((OFF + 1))" -- "$F" | head -c "$LIM"
 "#;
 const REQUIRE_PROBE_SH: &str = r#"echo "REQ-PROBE:$*""#;
-const CANCEL_SH: &str = r#"echo "CANCEL:$1""#;
 
 fn probe_script(compute_slice: &str, docker_slice: &str, browsers_dir: &str) -> String {
     let bd = if valid_browsers_dir(browsers_dir) { browsers_dir } else { "" };
@@ -1588,11 +1612,6 @@ impl NodeRunner {
         }
     }
 
-    pub fn cancel(&self, host: &str, key: &str) -> Result<SshOutput, FabError> {
-        valid_remote_key(key)?;
-        self.ssh(host, CANCEL_SH, &[key], SshCallOpts::default())
-    }
-
     pub fn place_probe(&self, hosts: &[String], requires: &[String], timeout: Option<Duration>) -> BTreeMap<String, Result<SshOutput, FabError>> {
         let (cfg, watches, reqs) = (Arc::clone(&self.cfg), Arc::clone(&self.watches), requires.to_vec());
         let (script, limit) = placement_probe_script(&cfg.compute_slice, &cfg.docker_slice, &cfg.browsers_dir);
@@ -1674,7 +1693,7 @@ done
 # launch witness (DOCKER_WITNESS) before it runs. fabd's observe probe reads the witness, and the job's CPU readings, which
 # miss that work, never shrink its grant (unmetered). Routing, not a boundary: an absolute docker path or the API socket
 # is never witnessed. What it creates (a container, network or volume) carries the job, its attempt and this node root as
-# labels, which node gc's class docker removes it by once that attempt is over (prior nodejob.docker_launch; a caller's own
+# labels, which node gc's class docker removes it by once that attempt is over (nodejob.docker_launch; a caller's own
 # fab.keep-until label holds an object longer).
 case ",$6," in *,docker,*)
   _FD=$(command -v docker 2>/dev/null) || _FD=
@@ -1743,6 +1762,16 @@ if [ "${FAB_ISOLATED_TOOLCHAIN:-}" = warm-rust-v1 ]; then
   WARM_RUSTUP=$RUSTUP_HOME
 fi
 [ -d "$R" ] && A+=(--tmpfs "$R")
+# A mirror node gc moved to the node's cold tier (disk.cold_mirrors_pct) is a link at its hot path: the directory its cold
+# copy sits in is hidden like the node root, so the job sees only its own repository's mirror, bound back below.
+declare -A CMH=()
+for m in "$R"/hot/mirrors/*.git; do
+  [ -L "$m" ] || continue
+  c=$(readlink -f -- "$m") && [ -d "$c" ] || continue
+  c=${c%/*}
+  [ -n "$c" ] && [ -z "${CMH[$c]:-}" ] || continue
+  CMH[$c]=1; A+=(--tmpfs "$c")
+done
 [ -d "$R/runtime" ] && A+=(--ro-bind "$R/runtime" "$R/runtime")
 [ -d "$R/link-slots" ] && A+=(--ro-bind "$R/link-slots" "$R/link-slots")  # a job locks a slot, never removes one
 [ -d "$R/hot/mirrors/$4.git" ] && A+=(--ro-bind "$R/hot/mirrors/$4.git" "$R/hot/mirrors/$4.git")
@@ -1783,11 +1812,13 @@ for p in "${FAB_JOB_SCRATCH:-}" "${FAB_JOB_DURABLE:-}" "$PWD" "$HOME" "${TMPDIR:
 done
 if [ -n "$T" ]; then
   A+=(--perms 0700 --size "$((FAB_JOB_TMPFS_MB * 1048576))" --tmpfs "$T")
-  # Ephemeral build/tool caches default to $HOME/.cache on the hot disk and are deleted at job exit anyway;
-  # route them onto the job's RAM tmpfs when the submitter did not name another.
-  [ -n "${GOCACHE:-}" ] || A+=(--setenv GOCACHE "$T/gocache")
-  if [ "${FAB_HOME_PROFILE:-}" = isolated-v1 ] && [ "${XDG_CACHE_HOME:-}" = "${HOME:-}/.cache" ]; then
-    A+=(--setenv XDG_CACHE_HOME "$T/xdg-cache")
+  # Isolated-home build/tool caches default to $HOME/.cache on the hot disk and are deleted at job exit anyway;
+  # route them onto the job's RAM tmpfs when unoverridden. Open-home jobs keep their persistent ~/.cache.
+  if [ "${FAB_HOME_PROFILE:-}" = isolated-v1 ]; then
+    [ -n "${GOCACHE:-}" ] || A+=(--setenv GOCACHE "$T/gocache")
+    if [ "${XDG_CACHE_HOME:-}" = "${HOME:-}/.cache" ]; then
+      A+=(--setenv XDG_CACHE_HOME "$T/xdg-cache")
+    fi
   fi
 fi
 if [ -n "${FAB_JOB_SCRATCH:-}" ] && [ -n "${FAB_INPUT_DIR:-}" ] && [ "$FAB_INPUT_DIR" = "$FAB_JOB_SCRATCH/input/data" ] && [ -d "$FAB_INPUT_DIR" ]; then
@@ -1979,6 +2010,43 @@ pub(crate) fn sandbox_hide(setting: Option<&Value>, fallback: Option<&Value>, st
     items.join(":")
 }
 
+/// Project `config.set` and the launch path use the same decoder. Only the job's
+/// own sandbox resolves the tool name; it is never a command on the scheduler.
+pub(crate) fn failure_debug(doc: &Value) -> Result<Option<(&str, u64)>, FabError> {
+    let Some(fab) = doc.get("fab") else { return Ok(None) };
+    let fab = fab.as_object().ok_or_else(|| FabError::bad_request("fab must be an object"))?;
+    let Some(test) = fab.get("test") else { return Ok(None) };
+    let test = test.as_object().ok_or_else(|| FabError::bad_request("fab.test must be an object"))?;
+    let enabled = match test.get("failure_debug") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| FabError::bad_request("fab.test.failure_debug must be true or false"))?,
+    };
+    let cap = match test.get("failure_debug_cap_s") {
+        None => 60,
+        Some(v) => v.as_u64().filter(|s| (1..=3600).contains(s))
+            .ok_or_else(|| FabError::bad_request("fab.test.failure_debug_cap_s must be 1..3600 seconds"))?,
+    };
+    let tool = match test.get("failure_debug_bin") {
+        None => "fab-test-debug",
+        Some(v) => v.as_str().filter(|s| s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.len() <= 255
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+            .ok_or_else(|| FabError::bad_request("fab.test.failure_debug_bin must be one executable name on PATH"))?,
+    };
+    Ok(enabled.then_some((tool, cap)))
+}
+
+/// `build_sandbox_argv` ends in the untouched command. Insert the debugger there,
+/// never outside the sandbox, and skip it rather than exceed the existing frame budget.
+pub(crate) fn with_failure_debug(boxed: &mut Vec<String>, argc: usize, tool: &str, cap: u64, deadline: u64, config: &FabConfig) {
+    let prefix = ["bash".into(), "-c".into(), include_str!("failure_debug.sh").into(),
+        "fab-failure-debug".into(), tool.into(), cap.to_string(), deadline.to_string()];
+    let bytes = boxed.iter().chain(&prefix).map(|a| a.len() as u64 + 1).sum::<u64>();
+    if bytes <= extra_u64(config, "job.max_argv_bytes", DEFAULT_MAX_ARGV_BYTES) {
+        let at = boxed.len() - argc;
+        boxed.splice(at..at, prefix);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn box_node_argv(
     sandbox: &str,
@@ -2074,6 +2142,10 @@ pub(crate) fn configured_browsers_dir(cfg: &FabConfig) -> Option<String> {
 }
 const DEFAULT_LAUNCH_TIMEOUT_S: u64 = 900;
 const DEFAULT_SHIP_TRIES: u64 = 2;
+/// node.ship_link_tries: the pushes one ship may make while the ssh link to the node is refused at connect (a link drop: a
+/// cable moved, a switch restarted), and node.ship_link_wait_ms the wait before each next push. 6 x 5 s rides out a ~25 s drop.
+const DEFAULT_SHIP_LINK_TRIES: u64 = 6;
+const DEFAULT_SHIP_LINK_WAIT_MS: u64 = 5000;
 const DEFAULT_SSH_CONNECT_TIMEOUT_S: u64 = 10;
 /// `ssh.server_alive_interval_s` x `ssh.server_alive_count_max`: an attempt's session that stops answering ends (exit
 /// 255, node quarantine) instead of holding the job RUNNING to its timeout. 0 leaves ssh's own setting.
@@ -3777,7 +3849,7 @@ fn remote_receive_pack_cmd(wait_out: bool) -> String {
     let lock = GATE_LOCK_CMD;
     let wait = if wait_out { format!("{lock} -w 30 9; ") } else { String::new() };
     let body = format!(
-        r#"M="$1"; case "$M" in /*) ;; *) M="$HOME/$M";; esac; mkdir -p "${{M%/*}}" || exit 1; exec 9>>"$M.lock"; if [ ! -f "$M/HEAD" ]; then {lock} -w 30 9 || exit 1; if [ ! -f "$M/HEAD" ]; then GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q --bare --template= "$M" >&2 || exit 1; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$M" config core.fsync loose-object,pack,pack-metadata,reference >&2 || true; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$M" config core.fsyncMethod fsync >&2 || true; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$M" config gc.auto 0 >&2 || true; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$M" config receive.autogc false >&2 || true; fi; fi; {wait}{lock} -s -w 30 9 || exit 1; exec env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git receive-pack "$M""#
+        r#"M="$1"; case "$M" in /*) ;; *) M="$HOME/$M";; esac; mkdir -p "${{M%/*}}" || exit 1; exec 9>>"$M.lock"; if [ ! -f "$M/HEAD" ]; then {lock} -w 30 9 || exit 1; if [ ! -f "$M/HEAD" ]; then if [ -L "$M" ] && [ ! -e "$M" ]; then rm -f -- "$M" || exit 1; fi; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q --bare --template= "$M" >&2 || exit 1; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$M" config core.fsync loose-object,pack,pack-metadata,reference >&2 || true; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$M" config core.fsyncMethod fsync >&2 || true; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$M" config gc.auto 0 >&2 || true; GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$M" config receive.autogc false >&2 || true; fi; fi; {wait}{lock} -s -w 30 9 || exit 1; exec env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git receive-pack "$M""#
     );
     format!("bash -c {} _", shell_quote(&body))
 }
@@ -3844,6 +3916,13 @@ struct RunningRemote {
 
 /// A push refused because another was landing the same pack in the same mirror (two jobs of one commit on one node): git
 /// will not put its `tmp_objdir-incoming-*` pack files beside that push's different ones. The objects are there already.
+/// The ssh link was refused at connect (no route, unreachable, timed out, refused, reset before the node answered): the push
+/// never reached the node's receive-pack, so pushing again after a wait is safe.
+fn ship_link_dropped(stderr: &str) -> bool {
+    stderr.lines().any(|l| l.starts_with("ssh: connect to host") || l.contains("Network is unreachable")
+        || l.contains("kex_exchange_identification") || l.starts_with("Connection closed by") || l.starts_with("Connection reset by"))
+}
+
 fn ship_lost_pack_race(stderr: &str) -> bool {
     stderr.lines().any(|l| l.contains("/tmp_objdir-incoming-") && l.contains("/objects/pack/pack-"))
 }
@@ -3883,9 +3962,12 @@ fn parse_node_attempt(line: &str) -> Option<NodeAttempt> {
 }
 
 pub struct NodeRunnerExecutor {
+    // Set under active, the same lock that registers each ssh child.
+    handing_off: AtomicBool,
+    session_wake: Condvar,
     walls: std::sync::OnceLock<WallLookup>,
     results_dir: PathBuf, inputs_dir: PathBuf, timeout_secs: u64, poll: Duration, cfg: NodeRunnerConfig, ssh: Vec<String>,
-    launch_timeout: Duration, ship_tries: u32, kill_grace_s: String, adopt_grace_s: String, log_stream_poll_ms: String, resize_min_interval_s: String, test_shard_timeout_s: String, max_argv_bytes: u64, max_artifact_bytes: usize, max_log_bytes: usize, artifact_error_exit: i32, cpu_weight_per_core: u64, cpu_quota_percent_per_core: u64,
+    launch_timeout: Duration, ship_tries: u32, ship_link_tries: u32, ship_link_wait: Duration, kill_grace_s: String, adopt_grace_s: String, log_stream_poll_ms: String, resize_min_interval_s: String, test_shard_timeout_s: String, max_argv_bytes: u64, max_artifact_bytes: usize, max_log_bytes: usize, artifact_error_exit: i32, cpu_weight_per_core: u64, cpu_quota_percent_per_core: u64,
     cpu_share: CpuShare, io_weight_held: u64, io_weight_elastic: u64,
     gate_isolation: bool, compute_slice: String, node_reserve: Mutex<HashMap<String, (u32, u64, u64)>>, slots: SlotSettings,
     executor_ids: BTreeSet<String>, per_executor_roots: BTreeMap<String, String>,
@@ -3953,11 +4035,14 @@ impl NodeRunnerExecutor {
         let own_dial = dial_argv(config, &nr_cfg.ssh_cmd);
         let ssh_shared = shared_dial(&own_dial, ssh_control_dir(&config.data_dir).as_deref(), extra_u64(config, "ssh.persist_s", DEFAULT_SSH_PERSIST_S));
         let exec = Self {
+            handing_off: AtomicBool::new(false), session_wake: Condvar::new(),
             walls: Default::default(),
             results_dir: config.data_dir.join("results"), inputs_dir: config.data_dir.join("inputs"), timeout_secs: config.default_job_timeout_secs,
             poll: Duration::from_millis(config.executor_poll_ms), ssh: own_dial,
             launch_timeout: Duration::from_secs(extra_u64(config, "launch.timeout_s", DEFAULT_LAUNCH_TIMEOUT_S).max(1)),
             ship_tries: u32::try_from(extra_u64(config, "node.ship_tries", DEFAULT_SHIP_TRIES).max(1)).unwrap_or(u32::MAX),
+            ship_link_tries: u32::try_from(extra_u64(config, "node.ship_link_tries", DEFAULT_SHIP_LINK_TRIES).max(1)).unwrap_or(u32::MAX),
+            ship_link_wait: Duration::from_millis(extra_u64(config, "node.ship_link_wait_ms", DEFAULT_SHIP_LINK_WAIT_MS)),
             kill_grace_s: extra_u64(config, "node.kill_grace_s", DEFAULT_KILL_GRACE_S).to_string(),
             adopt_grace_s: extra_u64(config, "node.lifeline_adopt_grace_s", DEFAULT_LIFELINE_ADOPT_GRACE_S).to_string(),
             log_stream_poll_ms: extra_u64(config, "node.log_stream_poll_ms", DEFAULT_LOG_STREAM_POLL_MS).max(1).to_string(),
@@ -4144,7 +4229,10 @@ impl NodeRunnerExecutor {
             let expired = wall_expired();
             let done = {
                 let mut guard = self.lock_active()?;
-                let Some(entry) = guard.get_mut(&req.attempt_id) else { break };
+                let Some(entry) = guard.get_mut(&req.attempt_id) else {
+                    if self.handing_off.load(Ordering::SeqCst) { return Err(FabError::draining("attempt.handoff", false)); }
+                    break;
+                };
                 if entry.cancelled { cancelled = true; }
                 match entry.child.try_wait()? {
                     Some(status) => {
@@ -4175,7 +4263,10 @@ impl NodeRunnerExecutor {
                 if timed_out { let _ = self.remote_cancel(&req.host, node_root, &req.attempt_id); }
                 break;
             }
-            thread::sleep(self.poll);
+            // Recheck membership under the lock so a handoff between poll and wait is not missed.
+            let _wait = self.session_wake.wait_timeout_while(self.lock_active()?, self.poll, |active| {
+                active.contains_key(&req.attempt_id)
+            }).unwrap_or_else(|e| e.into_inner());
         }
         drop(lifeline);
         if overrun {
@@ -4223,6 +4314,7 @@ impl NodeRunnerExecutor {
         let deadline = Instant::now() + self.launch_timeout;
 
         let refspec = format!("+{resolved_tip}:refs/fab/{}", req.attempt_id);
+        let (mut raced, mut dropped) = (0u32, 0u32);
         for tried in 1.. {
             let rp_arg = format!("--receive-pack={}", remote_receive_pack_cmd(tried > 1));
             let mut push_cmd = Command::new("git");
@@ -4254,9 +4346,24 @@ impl NodeRunnerExecutor {
             }
             let (push_out_s, push_err_s) = (joined(push_out), joined(push_err));
             if push_status.is_some_and(|s| s.success()) { break; }
-            if tried >= self.ship_tries || !ship_lost_pack_race(&push_err_s) {
+            // A link refused at connect goes again after node.ship_link_wait_ms, up to node.ship_link_tries pushes; a lost pack
+            // race at once, up to node.ship_tries; any other refusal is final.
+            let again = if ship_link_dropped(&push_err_s) { dropped += 1; dropped < self.ship_link_tries }
+                else if ship_lost_pack_race(&push_err_s) { raced += 1; raced < self.ship_tries }
+                else { false };
+            if !again {
                 let detail = if !push_err_s.trim().is_empty() { push_err_s.trim() } else { push_out_s.trim() };
                 return Err(FabError::new(ErrorCode::Unavailable, format!("ssh ship tip push failed on {}: {detail}", req.host)));
+            }
+            if ship_link_dropped(&push_err_s) {
+                let until = Instant::now() + self.ship_link_wait;
+                while Instant::now() < until {
+                    if self.is_launch_cancelled(&req.attempt_id) { return Ok(None); }
+                    if Instant::now() >= deadline {
+                        return Err(FabError::new(ErrorCode::Unavailable, format!("ssh ship tip timed out on {} after {:?}", req.host, self.launch_timeout)));
+                    }
+                    thread::sleep(self.poll.min(Duration::from_millis(50)));
+                }
             }
         }
 
@@ -5223,6 +5330,40 @@ fn whole_reply(h: Option<thread::JoinHandle<Drained>>, host: &str) -> Result<Str
 }
 
 #[cfg(test)]
+mod cold_mirror_tests {
+    use super::remote_receive_pack_cmd;
+    use std::process::Command;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+        Command::new("git").current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"]).args(args).output().unwrap()
+    }
+
+    /// A mirror node gc moved to the cold tier is a link at its hot path; with the cold copy gone (the tier unmounted) the
+    /// link dangles until the next gc pass drops it. A push in between makes the mirror again in the hot store instead of
+    /// failing on the dangling path.
+    #[test]
+    fn a_push_into_a_dangling_mirror_link_makes_the_mirror_in_the_hot_store() {
+        let dir = std::env::temp_dir().join(format!("rp-dangling-{}-{}", std::process::id(), crate::now_ms()));
+        let (work, mirrors) = (dir.join("work"), dir.join("hot/mirrors"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&mirrors).unwrap();
+        let m = mirrors.join("k.git");
+        std::os::unix::fs::symlink(dir.join("gone/k.git"), &m).unwrap();
+        assert!(git(&work, &["init", "-q"]).status.success());
+        std::fs::write(work.join("f"), "x").unwrap();
+        assert!(git(&work, &["add", "f"]).status.success() && git(&work, &["commit", "-qm", "one"]).status.success());
+        let rp = format!("--receive-pack={}", remote_receive_pack_cmd(false));
+        let out = git(&work, &["push", "-q", &rp, m.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let meta = std::fs::symlink_metadata(&m).unwrap();
+        assert!(meta.is_dir(), "the mirror is a directory in the hot store again");
+        assert!(git(&m, &["rev-parse", "refs/heads/main"]).status.success());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod whole_reply_tests {
     use super::*;
 
@@ -5244,6 +5385,20 @@ fn stop_group(child: &mut Child) {
 }
 
 impl Executor for NodeRunnerExecutor {
+    fn handoff_remote_attempts(&self) {
+        // Stop only our isolated ssh client (also unblocks a stalled stdin write). EOF
+        // starts node.lifeline_adopt_grace_s. Never issue remote_cancel on this path.
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        self.handing_off.store(true, Ordering::SeqCst);
+        active.retain(|_, session| {
+            // A real exit or explicit cancellation still belongs to the worker.
+            if session.cancelled || matches!(session.child.try_wait(), Ok(Some(_))) { return true; }
+            stop_group(&mut session.child);
+            false
+        });
+        self.session_wake.notify_all();
+    }
+
     fn bind_wall_lookup(&self, lookup: WallLookup) { let _ = self.walls.set(lookup); }
 
     fn sandbox_node_root(&self, host: &str) -> Option<String> { Some(self.node_root_for(host)) }
@@ -5374,6 +5529,7 @@ impl Executor for NodeRunnerExecutor {
                     cancelled: true, overrun: false, reserved_cpus: Vec::new(), cpu_s: None,
                 });
             }
+            if self.handing_off.load(Ordering::SeqCst) { return Err(FabError::draining("attempt.handoff", false)); }
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
@@ -5444,6 +5600,7 @@ impl Executor for NodeRunnerExecutor {
         fleetd_infra::isolation::configure_child_isolation(&mut cmd, &[], None)?;
         let lifeline = {
             let mut guard = self.lock_active()?;
+            if self.handing_off.load(Ordering::SeqCst) { return Err(FabError::draining("attempt.handoff", false)); }
             let mut child = cmd.spawn().map_err(|e| FabError::new(ErrorCode::Unavailable, format!("ssh spawn failed for {}: {e}", req.host)))?;
             let stdin = child.stdin.take();
             guard.insert(req.attempt_id.clone(), RunningRemote {
@@ -5880,6 +6037,10 @@ impl CompositeExecutor {
 }
 
 impl Executor for CompositeExecutor {
+    fn handoff_remote_attempts(&self) {
+        if let Some(remote) = &self.remote { remote.handoff_remote_attempts(); }
+    }
+
     fn bind_wall_lookup(&self, lookup: WallLookup) {
         if let Some(remote) = &self.remote { remote.bind_wall_lookup(lookup.clone()); }
         self.local.bind_wall_lookup(lookup);
@@ -6670,7 +6831,7 @@ mod er_disk_io_writes_tests {
         fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
         let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
 
-        let run = |extra_env: &[(&str, &str)], grants: &str| {
+        let run = |extra_env: &[(&str, Option<&str>)], grants: &str| {
             let mut cmd = Command::new("bash");
             cmd.args(["-c", SANDBOX_SH, "fabd-sandbox", node_root.to_str().unwrap(), "", "", "repo", "shared", grants, "true"])
                 .current_dir(&scratch)
@@ -6682,7 +6843,12 @@ mod er_disk_io_writes_tests {
                 .env("XDG_CACHE_HOME", home.join(".cache"))
                 .env("FAB_JOB_TMPFS_MB", "4096")
                 .env_remove("GOCACHE");
-            for (k, v) in extra_env { cmd.env(k, v); }
+            for (k, v) in extra_env {
+                match v {
+                    Some(val) => { cmd.env(k, val); }
+                    None => { cmd.env_remove(k); }
+                }
+            }
             let out = cmd.output().unwrap();
             assert!(out.status.success(), "{out:?}");
             String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect::<Vec<_>>()
@@ -6694,16 +6860,24 @@ mod er_disk_io_writes_tests {
         assert!(argv.windows(3).any(|w| w == ["--setenv", "GOCACHE", go_cache.as_str()]), "{argv:?}");
         assert!(argv.windows(3).any(|w| w == ["--setenv", "XDG_CACHE_HOME", xdg_cache.as_str()]), "{argv:?}");
 
-        let kept = run(&[("GOCACHE", "/custom/go"), ("XDG_CACHE_HOME", "/custom/xdg")], "");
+        let kept = run(&[("GOCACHE", Some("/custom/go")), ("XDG_CACHE_HOME", Some("/custom/xdg"))], "");
         assert!(!kept.windows(2).any(|w| w == ["--setenv", "GOCACHE"]), "explicit GOCACHE preserved: {kept:?}");
         assert!(!kept.windows(2).any(|w| w == ["--setenv", "XDG_CACHE_HOME"]), "explicit XDG_CACHE_HOME preserved: {kept:?}");
 
-        let no_tmpfs = run(&[("FAB_JOB_TMPFS_MB", "0")], "");
+        for open_profile in [None, Some(OPEN_HOME_MARKER)] {
+            let open_home = run(&[("FAB_HOME_PROFILE", open_profile)], "");
+            assert!(open_home.windows(2).any(|w| w == ["--tmpfs", t_str]), "open-home still mounts tmpfs: {open_home:?}");
+            assert!(!open_home.windows(2).any(|w| w == ["--setenv", "GOCACHE"]), "open-home preserves ~/.cache/go-build: {open_home:?}");
+            assert!(!open_home.windows(2).any(|w| w == ["--setenv", "XDG_CACHE_HOME"]), "open-home preserves XDG_CACHE_HOME: {open_home:?}");
+        }
+
+        let no_tmpfs = run(&[("FAB_JOB_TMPFS_MB", Some("0"))], "");
         assert!(!no_tmpfs.windows(2).any(|w| w == ["--setenv", "GOCACHE"]), "no tmpfs leaves GOCACHE alone: {no_tmpfs:?}");
         assert!(!no_tmpfs.windows(2).any(|w| w == ["--setenv", "XDG_CACHE_HOME"]), "no tmpfs leaves XDG_CACHE_HOME alone: {no_tmpfs:?}");
 
         let um = run(&[], "user-manager");
         assert!(!um.windows(2).any(|w| w == ["--setenv", "GOCACHE"]), "user-manager has no tmpfs: {um:?}");
+        assert!(!um.windows(2).any(|w| w == ["--setenv", "XDG_CACHE_HOME"]), "user-manager has no tmpfs: {um:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

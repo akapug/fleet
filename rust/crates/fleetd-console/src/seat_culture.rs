@@ -1,4 +1,5 @@
 
+use crate::backing::{settled_dir_stamp, settled_link_stamp, FileStamp};
 use crate::seat_card::{badge, non_empty_len, read_file_bounded, read_json_doc, str_opt, SettingsRead};
 use fleetd_seats::seathooks::{HookRows, OPENCODE_PLUGIN};
 use serde_json::{Map, Value};
@@ -6,7 +7,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const HUB_CACHE_MAX_ENTRIES: usize = 16;
 
 /// Live waiter state for one seat's beacon badge.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -23,16 +26,77 @@ pub enum WaiterState {
 }
 
 /// Pre-read canonical skills-hub snapshot shared across all seats in one render.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HubSnapshot {
     real: Option<PathBuf>,
     names: BTreeSet<String>,
 }
 
+struct CachedHub {
+    path: PathBuf,
+    link_stamp: FileStamp,
+    dir_stamp: FileStamp,
+    snap: Option<HubSnapshot>,
+}
+
+static HUB_CACHE: OnceLock<Mutex<Vec<CachedHub>>> = OnceLock::new();
+
+fn hub_cache() -> &'static Mutex<Vec<CachedHub>> {
+    HUB_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "console.seat_culture.hub_cache",
+                "seat_culture.rs:HUB_CACHE",
+                "stat-keyed skills-hub directory snapshot cache",
+            )
+            .bound(HUB_CACHE_MAX_ENTRIES);
+            let Some(held) = HUB_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
 impl HubSnapshot {
     pub(crate) fn load(hub: &Path) -> Option<Self> {
-        let names = read_skill_names(hub).ok()?;
-        (!names.is_empty()).then(|| Self { real: fs::canonicalize(hub).ok(), names })
+        Self::load_counted(hub).0
+    }
+
+    fn load_counted(hub: &Path) -> (Option<Self>, bool) {
+        let stamps = settled_link_stamp(hub).zip(settled_dir_stamp(hub));
+        if let Some((link_stamp, dir_stamp)) = stamps {
+            if let Ok(mut held) = hub_cache().lock() {
+                if let Some(pos) = held
+                    .iter()
+                    .position(|e| e.path == hub && e.link_stamp == link_stamp && e.dir_stamp == dir_stamp)
+                {
+                    let snap = held[pos].snap.clone();
+                    if pos + 1 < held.len() {
+                        let hit = held.remove(pos);
+                        held.push(hit);
+                    }
+                    return (snap, true);
+                }
+            }
+        }
+        let snap = read_skill_names(hub)
+            .ok()
+            .and_then(|names| (!names.is_empty()).then(|| Self { real: fs::canonicalize(hub).ok(), names }));
+        if let Some((link_stamp, dir_stamp)) = stamps {
+            if settled_link_stamp(hub) == Some(link_stamp) && settled_dir_stamp(hub) == Some(dir_stamp) {
+                if let Ok(mut held) = hub_cache().lock() {
+                    held.retain(|e| e.path != hub);
+                    while held.len() >= HUB_CACHE_MAX_ENTRIES {
+                        held.remove(0);
+                    }
+                    held.push(CachedHub { path: hub.to_path_buf(), link_stamp, dir_stamp, snap: snap.clone() });
+                }
+            }
+        }
+        (snap, false)
     }
 }
 
@@ -866,5 +930,53 @@ fn mcp_files(ctx: &McpCtx<'_>, dir: Option<&Path>, settings_missing: bool) -> Va
         badge("red", format!("no settings.json or mcp.json in config_home{}", assistant_suffix(false, ctx.culture)))
     } else {
         badge("yellow", format!("no MCP servers configured{}", assistant_suffix(false, ctx.culture)))
+    }
+}
+
+#[cfg(test)]
+mod hub_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn hub_snapshot_caches_settled_dir_and_invalidates_on_skill_add_or_remove() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("fleet-hub-cache-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for name in ["alpha", "beta", "gamma"] {
+            let d = root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("SKILL.md"), "# skill\n").unwrap();
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+
+        let (cold, hit0) = HubSnapshot::load_counted(&root);
+        assert!(!hit0, "first load must populate cache");
+        let cold_snap = cold.expect("hub snapshot");
+        assert_eq!(cold_snap.names.len(), 3);
+
+        let (warm, hit1) = HubSnapshot::load_counted(&root);
+        assert!(hit1, "repeat load on unchanged settled hub must hit cache");
+        assert_eq!(warm, Some(cold_snap.clone()));
+
+        // Adding a skill directory changes hub mtime/ctime -> immediate invalidation.
+        let delta = root.join("delta");
+        fs::create_dir_all(&delta).unwrap();
+        fs::write(delta.join("SKILL.md"), "# delta\n").unwrap();
+        // Bump hub mtime forward in case coarse FS tick matched creation time.
+        let (after_add, hit2) = HubSnapshot::load_counted(&root);
+        assert!(!hit2, "adding a skill must miss the stale cache entry");
+        let after_add_snap = after_add.expect("updated hub snapshot");
+        assert_eq!(after_add_snap.names.len(), 4);
+        assert!(after_add_snap.names.contains("delta"));
+
+        fs::remove_dir_all(&delta).unwrap();
+        let (after_rm, _) = HubSnapshot::load_counted(&root);
+        assert_eq!(after_rm.expect("post-remove snapshot").names.len(), 3);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

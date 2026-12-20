@@ -192,7 +192,7 @@ impl LandBridge for GateLandBridge {
         };
 
         let expected_base_ref = opt_str(params, "base_ref").map(str::to_owned);
-        let now = parse_now_timestamp(params)?;
+        let now = server_timestamp()?;
 
         let outcome = self
             .coordinator
@@ -552,7 +552,7 @@ impl GateLandBridge {
             .to_owned();
         let key_id = req_str(params, "key_id")?.to_owned();
         let envelope_bytes = parse_envelope_bytes(params)?;
-        let now = parse_now_timestamp(params)?;
+        let now = server_timestamp()?;
         let attempt = params.get("attempt").and_then(Value::as_str).unwrap_or("default").to_owned();
         let outcome = self
             .coordinator
@@ -733,7 +733,7 @@ impl GateLandBridge {
         let expected_declaration_version = merge_declaration_version(params, expected_declaration_version)?;
         let key_id = req_str(params, "key_id")?.to_owned();
         let envelope_bytes = parse_envelope_bytes(params)?;
-        let now = parse_now_timestamp(params)?;
+        let now = server_timestamp()?;
         let attempt = params.get("attempt").and_then(Value::as_str).unwrap_or("pr-merge").to_owned();
         let outcome = self
             .coordinator
@@ -863,8 +863,7 @@ fn parse_envelope_bytes(params: &Value) -> Result<Vec<u8>, FabError> {
     Err(FabError::bad_request("expected 'envelope_json' or 'envelope_hex' field"))
 }
 
-fn parse_now_timestamp(params: &Value) -> Result<UtcTimestamp, FabError> {
-    if let Some(secs) = params.get("now_unix_secs").and_then(Value::as_i64) { return UtcTimestamp::from_unix_parts(secs, 0).ok_or_else(|| FabError::bad_request("invalid now_unix_secs")); }
+fn server_timestamp() -> Result<UtcTimestamp, FabError> {
     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     UtcTimestamp::from_unix_parts(dur.as_secs() as i64, dur.subsec_nanos()).ok_or_else(|| FabError::internal("system clock out of range"))
 }
@@ -940,9 +939,12 @@ fn map_gate_refusal(refusal: &GateRefusal) -> FabError {
 pub fn finish_audits(directory: &Path, evidence: Option<&Map<String, Value>>) -> Option<String> {
     let evidence = evidence.filter(|m| !m.is_empty())?;
     let result = directory.join("audit-result.json");
-    if !result.exists() { return None; }
     let err = (|| -> Result<(), String> {
-        let bytes = read_regular(&result).map_err(|e| e.to_string())?;
+        let bytes = match read_regular(&result) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
         let raw = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
         let receipt: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let mut merged = evidence.clone();

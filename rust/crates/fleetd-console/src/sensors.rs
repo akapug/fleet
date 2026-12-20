@@ -1,5 +1,8 @@
 
-use crate::backing::{read_json_document, PageData, ReadError, ReadLimits, SourceReport};
+use crate::backing::{
+    read_cached_append_tail_bytes, read_cached_bounded_bytes, read_json_document, PageData,
+    ReadError, ReadLimits, SourceReport,
+};
 use crate::owner_reads::mask_identity;
 use fleetd_infra::fs::read_no_follow;
 use fleetd_infra::time::UtcTimestamp;
@@ -8,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HOOK_ORDER: &[&str] = &[
@@ -73,10 +77,25 @@ fn meta_stamp(path: &Path) -> Option<u64> {
     Some(mtime ^ meta.len().rotate_left(17))
 }
 
-fn read_opt(path: &Path, max_bytes: u64, tail: bool) -> Result<Option<(Vec<u8>, bool)>, String> {
-    match read_no_follow(path, max_bytes, tail) {
-        Ok(got) => Ok(Some(got)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+type OptBytes = Option<(Arc<[u8]>, bool)>;
+
+fn read_opt(path: &Path, max_bytes: u64, tail: bool) -> Result<OptBytes, String> {
+    let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    if tail {
+        return match read_cached_append_tail_bytes(path, cap) {
+            Ok((bytes, start)) => Ok(Some((bytes, start > 0))),
+            Err(ReadError::NotFound) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    match read_cached_bounded_bytes(path, cap) {
+        Ok(bytes) => Ok(Some((bytes, false))),
+        Err(ReadError::NotFound) => Ok(None),
+        Err(ReadError::TooLarge) => match read_no_follow(path, max_bytes, false) {
+            Ok((bytes, cut)) => Ok(Some((Arc::from(bytes), cut))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        },
         Err(e) => Err(e.to_string()),
     }
 }
@@ -637,7 +656,7 @@ fn notary_reading(seat: &str, now: f64, signing_seats: Option<&Value>) -> Value 
         .and_then(Value::as_array)
         .and_then(|rows| rows.iter().find(|r| r.get("seat").and_then(Value::as_str) == Some(seat)))
     else {
-        return unk_reading("notary", verb, "notary:status", "notary is off on this seat's proxy (notary.enabled)");
+        return unk_reading("notary", verb, "notary:status", "no notary log for this seat (notary.enabled off on proxy and no hook notary log)");
     };
     let rc = row.get("rc").and_then(Value::as_i64);
     let line = crate::backing::notary_summary_line(row);

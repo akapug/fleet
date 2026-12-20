@@ -58,6 +58,12 @@ pub struct MeterRow {
 }
 
 impl MeterRow {
+    /// The reset this row's catalog entry states, said where a reading dates none: its window and what dates it
+    /// (`hourly window, dated by Devin's own refusal line ... (meter catalog devin/free-limit)`).
+    pub fn reset_rule(&self) -> String {
+        format!("{} window, dated by {} (meter catalog {}/{})", self.window, self.reset, self.provider, self.name)
+    }
+
     pub fn joins_keyspend_entry(&self, entry: &Map<String, Value>) -> bool {
         keyspend_entry_joins(entry, &self.provider, &self.reader, &self.name, &self.was_named)
     }
@@ -225,7 +231,7 @@ fn reading(row: &MeterRow, now: f64, m: Measurement, max_age_s: f64) -> Value {
         "source": m.source.clone().unwrap_or_else(|| row.source.clone()),
         "state": state, "used_pct": used,
         "left_pct": used.map(|u| ((100.0 - u).max(0.0) * 10.0).round() / 10.0),
-        "reset_at": m.reset_at, "read_at": m.read_at, "age_s": age, "stale": stale, "why": why,
+        "reset_at": m.reset_at, "reset_rule": row.reset_rule(), "read_at": m.read_at, "age_s": age, "stale": stale, "why": why,
         "next_probe_at": probe, "awaiting_probe": walled_then.is_some(), "last_used_pct": walled_then,
     });
     if let Some(note) = &row.note {
@@ -327,7 +333,7 @@ fn keyspend_readings(
     };
     let at = doc.get("at").and_then(Value::as_f64);
     let next_probe = at.map(|a| a + sample_s);
-    let max_age_s = 3.0 * sample_s;
+    let max_age_s = 3.0 * sample_s; // three missed key-429 passes
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for (cred, key) in keys {
         let Some(entry) = key.as_object() else { continue };
@@ -892,7 +898,7 @@ pub fn meter_word(m: &Value, now: f64) -> String {
         m["used_pct"]
             .as_f64()
             .map_or(0.0, |u| (u * 10.0).round() / 10.0),
-        reset_word(m["reset_at"].as_f64(), now),
+        reset_word(m["reset_at"].as_f64(), m["reset_rule"].as_str(), now),
         m["age_s"]
             .as_f64()
             .map_or("at an unknown time".into(), span),
@@ -905,9 +911,9 @@ pub fn meter_word(m: &Value, now: f64) -> String {
     )
 }
 
-fn reset_word(at: Option<f64>, now: f64) -> String {
+fn reset_word(at: Option<f64>, rule: Option<&str>, now: f64) -> String {
     let Some(at) = at else {
-        return "reset UNKNOWN".into();
+        return rule.filter(|r| !r.is_empty()).map_or_else(|| "reset UNKNOWN".into(), |r| format!("reset undated: {r}"));
     };
     let left = at - now;
     if left <= 0.0 {
@@ -1041,14 +1047,14 @@ mod capboard_reader {
 
     #[test]
     fn a_register_seat_off_the_chat_roster_names_its_budgets_provider() {
-        let root = std::env::temp_dir().join(format!("current-capboard-register-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-capboard-register-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("seats")).unwrap();
         std::fs::write(root.join("settings.json"), "{}").unwrap();
         std::fs::write(root.join("seats/s9.json"), serde_json::to_string(&json!({"v": 1, "seat": "s9", "provider": "morph",
             "upstream_model": "dsv4", "harness": "claude-proxy"})).unwrap()).unwrap();
         let s = Settings::load(&root).unwrap();
-        let register = crate::capacity::read_register_with_current(&root, &s).unwrap();
+        let register = crate::capacity::read_register_with_front(&root, &s).unwrap();
         let (_seats, providers) = crate::creds::register_seats(&register);
         let _ = std::fs::remove_dir_all(&root);
         let now = 1_800_000_030.0;

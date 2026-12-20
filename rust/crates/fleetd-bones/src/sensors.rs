@@ -69,6 +69,7 @@ fn look_settings(hub: &crate::stack_pass::look::Hub) -> crate::stack_pass::look:
 pub fn from_stack(
     hub: &crate::stack_pass::look::Held,
     s: &crate::settings::Settings,
+    global_dir: &std::path::Path,
 ) -> (Rows, BTreeMap<String, Check>) {
     use crate::stack_pass::{fmt_g, view, P99_MIN_SAMPLES};
     let ground = Arc::clone(hub);
@@ -254,6 +255,31 @@ pub fn from_stack(
                             held.unwrap_or(0)
                         ),
                     )
+                }),
+                windows: None,
+            },
+        );
+    }
+    {
+        let hub = Arc::clone(&ground);
+        let state_dir = global_dir.join(".state");
+        let shell_seen_s = crate::settings::value(&s.values, "stack.fab.shell_seen_s").ok().and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(600.0);
+        checks.insert(
+            "fab.fab_client_binds".to_string(),
+            Check {
+                version: "fab-bind-1".into(),
+                doc: "fleetd's `fab whoami` probe from a registered checkout against what seats' own fab calls answered inside stack.fab.shell_seen_s".into(),
+                compare: Box::new(move |_, now| {
+                    let h = hold(&hub);
+                    let Some((_, (ok, _line))) = h.layers.fab_bind.as_ref().and_then(|t| t.good.as_ref()) else {
+                        return (None, "no probe of the shell binding held".into());
+                    };
+                    let Some(ok) = *ok else { return (None, "no probe of the shell binding held".into()); };
+                    let (seen, words) = crate::ops_passes::fabbind::seen(&state_dir, now, shell_seen_s);
+                    match seen {
+                        Some(seen) => (Some(seen == ok), words),
+                        None => (None, words),
+                    }
                 }),
                 windows: None,
             },

@@ -722,8 +722,8 @@ mod tests {
     }
 
     #[test]
-    fn harness_session_matches_prior_validation_and_namespace_rules() {
-        let td = TempDir::new("harness-prior-rules");
+    fn harness_session_enforces_validation_and_namespace_rules() {
+        let td = TempDir::new("harness-session-rules");
         let home = td.path.join("home");
         let proc = td.path.join("proc");
         fs::create_dir_all(home.join("sessions")).unwrap();
@@ -928,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn hook_session_matches_prior_and_separates_states() {
+    fn hook_session_reads_binding_and_separates_states() {
         let td = TempDir::new("hook-session");
         let state_dir = td.path.join("state");
         fs::create_dir_all(state_dir.join("harness-sessions")).unwrap();
@@ -1125,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn census_policy_keeps_prior_action_and_pins_declared_divergences() {
+    fn census_policy_maps_lookup_and_pins_declared_divergences() {
         let td = TempDir::new("census-policy");
         let home = td.path.join("home");
         fs::create_dir_all(home.join("sessions")).unwrap();

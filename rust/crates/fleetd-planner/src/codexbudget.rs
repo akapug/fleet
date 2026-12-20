@@ -738,7 +738,7 @@ fn bind_row(row: &Value, policies: &Result<(), String>, now: f64) -> Value {
 }
 
 fn runway_account(
-    pace_cfg: &PaceCfg, weight_min_delta: f64, entry: &Value, series: &[(f64, Value)],
+    pace_cfg: &PaceCfg, (weight_min_delta, carry_max_s): (f64, f64), entry: &Value, series: &[(f64, Value)],
     ledger: Option<&LedgerView<'_>>, now: f64, policies: &Result<(), String>,
 ) -> Value {
     let (label, member, proven) = (entry["label"].as_str().unwrap_or_default(), entry["member"].as_str().unwrap_or_default(), entry["proven"] == true);
@@ -806,21 +806,39 @@ fn runway_account(
     }
     let cal_series: Vec<(f64, Value)> = series.iter().filter(|(at, row)| row["plan_epoch"] == rec["effective_plan"]["epoch"]
         && num(rec["effective_plan"].get("effective_from")).is_none_or(|f| *at >= f)).cloned().collect();
-    let calibration = segment(pace_cfg, &codex_points(&cal_series, wlabel));
-    if let (Some(lg), Some(first), Some(last)) = (ledger, calibration.first(), calibration.last()) {
-        let (delta, spent) = (last.1 - first.1, lg.on(label, first.0, last.0));
-        if delta >= weight_min_delta && spent > 0.0 {
-            rec["tokens_per_pct"] = json!(spent / delta);
-            rec["weight_source"] = json!("measured");
-            let (failed_n, failed_tokens) = lg.on_failed(label, first.0, last.0);
-            if failed_n > 0 {
-                rec["tokens_per_pct_kept"] = json!((spent - failed_tokens) / delta);
-                rec["failed_share_of_spend"] = json!(round(failed_tokens / spent, 4));
+    // A reset ends the segment, so the week's first readings move under weight_min_delta and measure nothing; the member's last
+    // measured weight is carried across the reset (same plan epoch only, at most carry_max_s old) until its new segment measures it.
+    let cal_points = codex_points(&cal_series, wlabel);
+    let mut seg = segment(pace_cfg, &cal_points);
+    let mut before = cal_points.len() - seg.len();
+    if let Some(lg) = ledger {
+        loop {
+            if let (Some(first), Some(last)) = (seg.first(), seg.last()) {
+                let carried = before + seg.len() < cal_points.len();
+                if carried && now - last.0 > carry_max_s { break; }
+                let (delta, spent) = (last.1 - first.1, lg.on(label, first.0, last.0));
+                if delta >= weight_min_delta && spent > 0.0 {
+                    rec["tokens_per_pct"] = json!(spent / delta);
+                    rec["weight_source"] = json!(if carried { "carried" } else { "measured" });
+                    if carried { rec["weight_carried_age_s"] = json!(round(now - last.0, 0)); }
+                    let (failed_n, failed_tokens) = lg.on_failed(label, first.0, last.0);
+                    if failed_n > 0 {
+                        rec["tokens_per_pct_kept"] = json!((spent - failed_tokens) / delta);
+                        rec["failed_share_of_spend"] = json!(round(failed_tokens / spent, 4));
+                    }
+                    break;
+                }
             }
+            if before == 0 || carry_max_s <= 0.0 { break; }
+            seg = segment(pace_cfg, &cal_points[..before]);
+            before -= seg.len();
         }
     }
     rec
 }
+
+/// A weight this account's own spend measured: this epoch's segment, or the last one carried across a reset.
+pub(crate) fn own_weight(a: &Value) -> bool { matches!(a["weight_source"].as_str(), Some("measured" | "carried")) }
 
 fn borrow_weights(accounts: &mut [Value], now: f64) {
     let mut by_plan: BTreeMap<String, Vec<f64>> = BTreeMap::new();
@@ -921,7 +939,7 @@ fn build_credits(pace_cfg: &PaceCfg, zone: &Zone, accounts: &[Value], fleet: &Va
         };
         if held <= 0 { continue; }
         let tpp = num(a.get("tokens_per_pct")).filter(|t| *t > 0.0);
-        let week = (authority && a["weight_source"] == "measured").then_some(tpp).flatten().map(|t| 100.0 * t);
+        let week = (authority && own_weight(a)).then_some(tpp).flatten().map(|t| 100.0 * t);
         let (usable, uwhy) = if authority { credit_usable(a) } else { (None, Some(format!("value unknown: {}", plan_reason(a)))) };
         let first_h = if a["state"] == "walled" { Some(0.0) }
             else { week.zip(rate).zip(num(a.get("used_pct"))).zip(tpp).map(|(((_, r), u), t)| (100.0 - u) * t / r) };
@@ -1066,6 +1084,7 @@ fn read_runway(
         s.number("codexpace.top_seats_s").unwrap_or(10_800.0).max(1.0), s.number("codexpace.top_seats").unwrap_or(3.0).max(0.0) as usize,
         s.number("codexpace.top_seat_min_share").unwrap_or(0.05), s.number("codexpace.restore_fraction").unwrap_or(0.5),
     );
+    let carry_max_s = s.number("codexpace.weight_carry_max_age_s").unwrap_or(604_800.0).max(0.0);
     let mut ordered: Vec<&Value> = lines.iter().filter(|l| l.is_object() && num(l.get("ts")).is_some()).collect();
     ordered.sort_by(|a, b| num(a.get("ts")).unwrap_or(0.0).total_cmp(&num(b.get("ts")).unwrap_or(0.0)));
     let mut series: BTreeMap<String, Vec<(f64, Value)>> = BTreeMap::new();
@@ -1089,7 +1108,7 @@ fn read_runway(
     }
     let empty_s = Vec::new();
     let mut accounts: Vec<Value> = order.iter().filter_map(|m| entries.get(m).map(|e| (m, e)))
-        .map(|(m, entry)| runway_account(&pace_cfg, weight_min_delta, entry, series.get(m).unwrap_or(&empty_s), codex_ledger.as_ref(), now, policies))
+        .map(|(m, entry)| runway_account(&pace_cfg, (weight_min_delta, carry_max_s), entry, series.get(m).unwrap_or(&empty_s), codex_ledger.as_ref(), now, policies))
         .collect();
     borrow_weights(&mut accounts, now);
 
@@ -1419,16 +1438,34 @@ impl Budget {
         let max_bytes = s.number("codexpace.history_max_bytes").unwrap_or(4_194_304.0).max(1024.0) as u64;
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > max_bytes) {
             let (keep_s, line_ts) = (s.number("codexpace.history_keep_s").unwrap_or(691_200.0), num(line.get("ts")).unwrap_or(0.0));
-            let (bytes, _) = read_no_follow(&path, max_bytes.saturating_mul(4).max(16 << 20), false)
+            let file = open_no_follow(&path, OpenOptions::new().read(true), true)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
+            let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{}: not a regular file", path.display()));
+            }
             let mut kept = Vec::new();
-            for raw in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+                if line.over_long {
+                    return;
+                }
+                let raw = line.bytes().strip_suffix(b"\r").unwrap_or(line.bytes());
+                if raw.is_empty() {
+                    return;
+                }
                 if let Ok(row) = decode::<Value>(raw) {
                     if row.is_object() && num(row.get("ts")).unwrap_or(0.0) >= line_ts - keep_s {
-                        if let Ok(mut enc) = encode(&row) { enc.push(b'\n'); kept.extend_from_slice(&enc); }
+                        if let Ok(mut enc) = encode(&row) {
+                            enc.push(b'\n');
+                            kept.extend_from_slice(&enc);
+                        }
                     }
                 }
+            });
+            if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+                fleetd_infra::fs::fadvise_dontneed(&file);
             }
+            read.map_err(|e| format!("{}: {e}", path.display()))?;
             replace_atomic(&path, &kept, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let mut bytes = encode(line).map_err(|e| format!("encode history line: {e}"))?;
@@ -1993,5 +2030,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&fresh_dir);
         let _ = std::fs::remove_dir_all(&pace_dir);
+    }
+
+    #[test]
+    fn append_history_streams_and_trims_over_16_mib_cap() {
+        let dir = std::env::temp_dir().join(format!("t13639-codexbudget-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let history = dir.join(".state").join(HISTORY_NAME);
+        let mut f = std::fs::File::create(&history).unwrap();
+        f.set_len((16 << 20) + 1024).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let fresh = json!({"v": V, "id": "codex-budget:fresh", "ts": 1_800_000_000.0, "accounts": []});
+        writeln!(f, "\n{fresh}").unwrap();
+        drop(f);
+
+        let budget = Budget::new(&dir, None, Arc::new(|_, _, _, _| unreachable!()));
+        let new_line = json!({"v": V, "id": "codex-budget:new", "ts": 1_800_000_060.0, "accounts": []});
+        let res = budget.append_history(&Settings::empty(), &new_line);
+        let trimmed = fleetd_infra::fs::read_regular(&history).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(res.is_ok(), "append_history over 16 MiB must stream and trim, not fail: {res:?}");
+        let body = String::from_utf8_lossy(&trimmed);
+        assert!(trimmed.len() < 4096, "history should trim down from >16 MiB, got {} B", trimmed.len());
+        assert!(body.contains("codex-budget:fresh"), "kept recent row missing: {body}");
+        assert!(body.contains("codex-budget:new"), "appended row missing: {body}");
+    }
+
+    #[test]
+    fn a_weekly_reset_carries_the_last_measured_weight_so_a_mixed_pool_stays_sized() {
+        let (t0, hour, reset1, reset2) = (1_000_000.0_f64, 3600.0, 1_000_000.0 + 60.0 * 3600.0, 1_000_000.0 + 60.0 * 3600.0 + 604_800.0);
+        let mut fold = UsageState { bucket_s: 60, ..UsageState::default() };
+        for (who, tokens) in [("team@example.com", 6_000_000.0), ("pro@example.com", 60_000_000.0)] {
+            fold.buckets.entry(t0 as i64 + 30 * 3600).or_default().1.insert(("codex".into(), who.into(), "s".into()), tokens);
+        }
+        let none = BTreeSet::new();
+        let view = LedgerView { state: Some(&fold), family: None, drop_accounts: &none };
+        let entry = |who: &str, plan: &str| json!({"label": who, "member": format!("{:0>16x}", who.len() * 7 + who.as_bytes()[0] as usize), "proven": true, "plan": plan, "state": "ok",
+            "windows": [{"label": "7d", "seconds": 604_800, "used_percent": 1.0, "reset_at": reset2}]});
+        let pt = |at: f64, used: f64, reset: f64| (at, json!({"windows": [{"label": "7d", "used_percent": used, "reset_at": reset}]}));
+        let mut series: Vec<(f64, Value)> = (0..60).map(|i| pt(t0 + i as f64 * hour, i as f64, reset1)).collect();
+        series.push(pt(reset1 + 60.0, 0.0, reset2));
+        series.push(pt(reset1 + 3600.0, 1.0, reset2));
+        let now = reset1 + 3700.0;
+        let cfg = PaceCfg::of(&Settings::from_doc(serde_json::Map::new()));
+        let rows = |carry: f64| -> Vec<Value> {
+            [("team@example.com", "team"), ("pro@example.com", "pro")].iter()
+                .map(|(w, p)| runway_account(&cfg, (3.0, carry), &entry(w, p), &series, Some(&view), now, &Ok(()))).collect()
+        };
+        let members = |recs: &[Value]| -> Vec<Value> {
+            recs.iter().map(|r| json!({"key": r["account"], "plan": r["plan"], "effective_plan": r["effective_plan"],
+                "capacity_weight": r["tokens_per_pct"], "weight_source": r["weight_source"]})).collect()
+        };
+        let weights = BTreeMap::new();
+        // today's behaviour (carry off): nothing measures, the pool refuses.
+        let off = rows(0.0);
+        assert!(off.iter().all(|r| r["tokens_per_pct"].is_null()), "{off:?}");
+        let (sz, why) = crate::publisher::kernel::sizes(&members(&off), &weights);
+        assert!(sz.is_empty() && why.as_deref().is_some_and(|w| w.contains("mixed plan sizes unproven")), "{why:?}");
+        // the cure: each member carries its own last weight, marked carried with its age, and the pool is sized by them.
+        let on = rows(604_800.0);
+        assert!(on.iter().all(|r| r["weight_source"] == "carried" && r["weight_carried_age_s"].as_f64().unwrap() > 0.0), "{on:?}");
+        let tpp = |i: usize| on[i]["tokens_per_pct"].as_f64().unwrap();
+        assert!((tpp(0) - 6_000_000.0 / 59.0).abs() < 1.0 && (tpp(1) - 60_000_000.0 / 59.0).abs() < 1.0, "{on:?}");
+        let (sz, why) = crate::publisher::kernel::sizes(&members(&on), &weights);
+        assert!(why.is_none() && sz.len() == 2, "{why:?} {sz:?}");
+        // too old to carry: the weight is dropped, never invented.
+        assert!(rows(60.0).iter().all(|r| r["tokens_per_pct"].is_null()));
+        // a member with no history never gets a weight.
+        let fresh = runway_account(&cfg, (3.0, 604_800.0), &entry("new@example.com", "team"), &series[60..], Some(&view), now, &Ok(()));
+        assert!(fresh["tokens_per_pct"].is_null() && fresh["weight_source"].is_null(), "{fresh:?}");
     }
 }

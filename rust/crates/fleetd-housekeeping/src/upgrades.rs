@@ -1,11 +1,13 @@
-//! Dependency upgrade registry reader, local release-watch pass (decoupled from `seats.do_not_track`),
+//! Dependency upgrade registry reader, release-watch pass (decoupled from `seats.do_not_track`),
 //! and overdue old-Orca-daemon notifier.
 //!
 //! Reads `upgrades.dependencies` (`<name>=<json>` keyed rows) so any site or operator can list its own
-//! dependencies with `owner`, `new_version`, `what_to_read`, `rehearsal`, `act`, `check`, and `way_back`.
-//! Local release-tag signals (e.g. `seats.orca_release_tag_file`, `upstream_watch.versions_dir`, and
-//! `<global>/.state/upgrades/releases/<dep>`) make zero external telemetry calls, so they run under
-//! `seats.do_not_track = true` and file one deduplicated row per new release with its owner.
+//! dependencies with `owner`, `new_version`, optional `release_source`, `what_to_read`, `rehearsal`,
+//! `act`, `check`, and `way_back`.
+//! Release detection checks local override tags (`<global>/.state/upgrades/releases/<dep>`), structured
+//! `release_source` probes (`github:<owner>/<repo>`, `npm:<pkg>`, `file:<path>`, `versions_dir:<path>`
+//! over credential-free bounded HTTP), and legacy `orca` / `claude-code` signals, decoupled from
+//! `seats.do_not_track`, filing one deduplicated row per new release with its owner.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,6 +38,8 @@ pub struct DependencySpec {
     pub name: String,
     pub owner: String,
     pub new_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_source: Option<String>,
     pub what_to_read: String,
     pub rehearsal: String,
     pub act: String,
@@ -63,6 +67,10 @@ pub fn parse_dependencies(words: &[String]) -> Vec<DependencySpec> {
         let field = |k: &str| obj.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
         let owner = field("owner");
         let new_version = field("new_version");
+        let release_source = {
+            let raw = field("release_source");
+            (!raw.is_empty()).then_some(raw)
+        };
         let what_to_read = field("what_to_read");
         let rehearsal = field("rehearsal");
         let act = field("act");
@@ -81,6 +89,7 @@ pub fn parse_dependencies(words: &[String]) -> Vec<DependencySpec> {
             name: name.to_owned(),
             owner: if owner.is_empty() { "lead".to_owned() } else { owner },
             new_version,
+            release_source,
             what_to_read,
             rehearsal,
             act,
@@ -108,11 +117,16 @@ pub fn state_path_under(fleet_global: &Path) -> PathBuf {
     fleet_global.join(".state").join("upgrades").join("state.json")
 }
 
+fn strip_version_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']).trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn read_tag_file(path: &Path) -> Option<String> {
     let (bytes, _) = read_no_follow(path, TAG_MAX_BYTES, false).ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    let line = text.lines().next()?.trim().trim_start_matches('v').trim();
-    (!line.is_empty()).then(|| line.to_owned())
+    let line = text.lines().next()?;
+    strip_version_prefix(line)
 }
 
 fn newest_semver_in_dir(dir: &Path) -> Option<String> {
@@ -129,10 +143,121 @@ fn newest_semver_in_dir(dir: &Path) -> Option<String> {
     best.map(|(_, v)| v)
 }
 
-fn observed_release(fleet_global: &Path, settings: &Settings, dep: &DependencySpec) -> Option<String> {
+fn valid_github_repo(repo: &str) -> Option<(&str, &str)> {
+    let (owner, name) = repo.split_once('/')?;
+    if name.contains('/') {
+        return None;
+    }
+    let ok = |s: &str| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (ok(owner) && ok(name)).then_some((owner, name))
+}
+
+fn valid_npm_pkg(pkg: &str) -> bool {
+    if pkg.is_empty() || pkg.contains("..") || pkg.starts_with('/') || pkg.ends_with('/') {
+        return false;
+    }
+    let slash_count = pkg.bytes().filter(|b| *b == b'/').count();
+    if slash_count > 1 || (slash_count == 1 && !pkg.starts_with('@')) {
+        return false;
+    }
+    pkg.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'-' | b'_' | b'.'))
+}
+
+/// Probe a structured `release_source` (`github:<owner>/<repo>`, `npm:<pkg>`, `file:<path>`,
+/// or `versions_dir:<path>`) using the injected bounded credential-free HTTP fetcher.
+pub fn probe_release_source<F>(
+    source: &str,
+    timeout_s: i64,
+    max_bytes: usize,
+    http_get: &F,
+) -> Option<String>
+where
+    F: Fn(&str, i64, usize) -> Result<String, String>,
+{
+    let source = source.trim();
+    if let Some(repo) = source.strip_prefix("github:") {
+        let (owner, name) = valid_github_repo(repo.trim())?;
+        let release_url = format!("https://api.github.com/repos/{owner}/{name}/releases/latest");
+        if let Some(tag) = http_get(&release_url, timeout_s, max_bytes)
+            .ok()
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+            .and_then(|val| val.get("tag_name").and_then(Value::as_str).and_then(strip_version_prefix))
+        {
+            return Some(tag);
+        }
+        let tags_url = format!("https://api.github.com/repos/{owner}/{name}/tags?per_page=1");
+        return http_get(&tags_url, timeout_s, max_bytes)
+            .ok()
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+            .and_then(|val| {
+                val.as_array()?
+                    .first()
+                    .and_then(|entry| entry.get("name"))
+                    .and_then(Value::as_str)
+                    .and_then(strip_version_prefix)
+            });
+    }
+    if let Some(pkg) = source.strip_prefix("npm:") {
+        let pkg = pkg.trim();
+        if !valid_npm_pkg(pkg) {
+            return None;
+        }
+        let url = format!("https://registry.npmjs.org/{pkg}/latest");
+        let body = http_get(&url, timeout_s, max_bytes).ok()?;
+        let Value::Object(map) = serde_json::from_str::<Value>(&body).ok()? else {
+            return None;
+        };
+        return map
+            .get("version")
+            .and_then(Value::as_str)
+            .and_then(strip_version_prefix);
+    }
+    if let Some(path) = source.strip_prefix("file:") {
+        let path = path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        let expanded = expand_path(path, None);
+        return read_tag_file(&expanded);
+    }
+    if let Some(dir) = source.strip_prefix("versions_dir:") {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            return None;
+        }
+        let expanded = expand_path(dir, None);
+        return newest_semver_in_dir(&expanded);
+    }
+    None
+}
+
+fn observed_release<F>(
+    fleet_global: &Path,
+    settings: &Settings,
+    dep: &DependencySpec,
+    http_get: &F,
+) -> Option<String>
+where
+    F: Fn(&str, i64, usize) -> Result<String, String>,
+{
     let local_file = fleet_global.join(".state").join("upgrades").join("releases").join(&dep.name);
     if let Some(tag) = read_tag_file(&local_file) {
         return Some(tag);
+    }
+    if let Some(src) = dep.release_source.as_deref() {
+        let timeout_s = settings.int("upstream_watch.fetch_timeout_s").clamp(1, 600);
+        let max_bytes = settings
+            .int("upstream_watch.fetch_max_bytes")
+            .clamp(4096, 16_777_216) as usize;
+        if let Some(tag) = probe_release_source(src, timeout_s, max_bytes, http_get) {
+            return Some(tag);
+        }
     }
     if dep.name == "orca" {
         let raw = settings.text(ORCA_TAG_KEY);
@@ -177,20 +302,24 @@ fn save_state(state_path: &Path, state: &Map<String, Value>) -> Result<(), Strin
         .map_err(|e| format!("write upgrades state ({e})"))
 }
 
-/// Run the local dependency-release pass across `upgrades.dependencies` (decoupled from `seats.do_not_track`).
+/// Run the dependency-release pass across `upgrades.dependencies` (decoupled from `seats.do_not_track`)
+/// with an injectable bounded HTTP fetcher for `release_source` probes.
 /// Posts one deterministic keyed row per newly observed release and persists the filed cursor atomically.
-pub fn run_dependencies_pass<P>(
+/// Performs zero filesystem writes (no state dir or lock file) when no new release or overdue daemon is present.
+pub fn run_dependencies_pass<F, P>(
     fleet_global: &Path,
     dry_run: bool,
     now_s: i64,
+    http_get: F,
     poster: P,
 ) -> Vec<ReportRow>
 where
+    F: Fn(&str, i64, usize) -> Result<String, String>,
     P: Fn(&str, &str) -> Result<Option<String>, String>,
 {
     let day = day_at(now_s);
     let settings = Settings::load(fleet_global);
-    let deps = parse_dependencies(&settings.words(DEPENDENCIES_KEY));
+    let deps = parse_dependencies(&settings.words_raw(DEPENDENCIES_KEY));
     let lead_seat = settings.text(LEAD_SEAT_KEY);
     let lag_days = settings.int(LAG_DAYS_KEY).max(0) as u64;
 
@@ -210,15 +339,94 @@ where
     }
 
     let state_path = state_path_under(fleet_global);
-    let lock_path = PathBuf::from(format!("{}.lock", state_path.display()));
-    let _guard = if dry_run {
-        None
-    } else {
+    let observed: Vec<(&DependencySpec, String)> = deps
+        .iter()
+        .filter_map(|dep| observed_release(fleet_global, &settings, dep, &http_get).map(|v| (dep, v)))
+        .collect();
+
+    // Read existing state read-only first so an idle pass (no new releases) creates no state dir or lock file.
+    let pre_state = match load_state(&state_path) {
+        Ok(s) => s,
+        Err(why) => {
+            return vec![ReportRow {
+                watch: Some("upgrades".into()),
+                day: Some(day),
+                stage: "dependencies".into(),
+                outcome: "failed".into(),
+                posted: false,
+                deduped: false,
+                row: None,
+                key: None,
+                text: None,
+                why: Some(why),
+            }];
+        }
+    };
+    let pre_filed = pre_state
+        .get("filed_releases")
+        .and_then(Value::as_object);
+    let needs_post = observed.iter().any(|(dep, version)| {
+        pre_filed
+            .and_then(|m| m.get(&dep.name))
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("version").and_then(Value::as_str))
+            != Some(version.as_str())
+    });
+
+    let mut rows = Vec::new();
+    if !observed.is_empty() && (dry_run || !needs_post) {
+        let mut filed_releases = pre_filed.cloned().unwrap_or_default();
+        for (dep, version) in &observed {
+            let key = format!("upgrades:release:{}:{version}", dep.name);
+            let prior = filed_releases
+                .get(&dep.name)
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("version").and_then(Value::as_str));
+            if prior == Some(version.as_str()) {
+                let prior_row = filed_releases
+                    .get(&dep.name)
+                    .and_then(|m| m.get("row").and_then(Value::as_str))
+                    .map(str::to_owned);
+                rows.push(ReportRow {
+                    watch: Some("upgrades".into()),
+                    day: Some(day.clone()),
+                    stage: dep.name.clone(),
+                    outcome: "verified_idle".into(),
+                    posted: false,
+                    deduped: true,
+                    row: prior_row,
+                    key: Some(key),
+                    text: None,
+                    why: Some(format!("{} {version} already filed", dep.name)),
+                });
+                continue;
+            }
+            let owner = resolve_owner(&dep.owner, &lead_seat);
+            let text = format!(
+                "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
+                dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
+            );
+            filed_releases.insert(dep.name.clone(), json!({"version": version}));
+            rows.push(ReportRow {
+                watch: Some("upgrades".into()),
+                day: Some(day.clone()),
+                stage: dep.name.clone(),
+                outcome: "updated".into(),
+                posted: false,
+                deduped: false,
+                row: None,
+                key: Some(key),
+                text: Some(text),
+                why: Some("dry run: no row or state written".into()),
+            });
+        }
+    } else if !observed.is_empty() {
+        let lock_path = PathBuf::from(format!("{}.lock", state_path.display()));
         if let Some(parent) = lock_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        match LockGuard::try_exclusive(&lock_path) {
-            Ok(g) => Some(g),
+        let _guard = match LockGuard::try_exclusive(&lock_path) {
+            Ok(g) => g,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 return vec![ReportRow {
                     watch: Some("upgrades".into()),
@@ -247,155 +455,133 @@ where
                     why: Some(format!("upgrades lock failed ({e})")),
                 }];
             }
-        }
-    };
-
-    let mut state = match load_state(&state_path) {
-        Ok(s) => s,
-        Err(why) => {
-            return vec![ReportRow {
-                watch: Some("upgrades".into()),
-                day: Some(day),
-                stage: "dependencies".into(),
-                outcome: "failed".into(),
-                posted: false,
-                deduped: false,
-                row: None,
-                key: None,
-                text: None,
-                why: Some(why),
-            }];
-        }
-    };
-
-    let mut filed_releases = state
-        .get("filed_releases")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut rows = Vec::new();
-    let mut changed = false;
-
-    for dep in &deps {
-        let Some(version) = observed_release(fleet_global, &settings, dep) else {
-            continue;
         };
-        let key = format!("upgrades:release:{}:{version}", dep.name);
-        let prior = filed_releases
-            .get(&dep.name)
-            .and_then(Value::as_object)
-            .and_then(|m| m.get("version").and_then(Value::as_str));
-        if prior == Some(version.as_str()) {
-            let prior_row = filed_releases
-                .get(&dep.name)
-                .and_then(|m| m.get("row").and_then(Value::as_str))
-                .map(str::to_owned);
-            rows.push(ReportRow {
-                watch: Some("upgrades".into()),
-                day: Some(day.clone()),
-                stage: dep.name.clone(),
-                outcome: "verified_idle".into(),
-                posted: false,
-                deduped: true,
-                row: prior_row,
-                key: Some(key),
-                text: None,
-                why: Some(format!("{} {version} already filed", dep.name)),
-            });
-            continue;
-        }
-        let owner = resolve_owner(&dep.owner, &lead_seat);
-        let text = format!(
-            "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
-            dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
-        );
-        if dry_run {
-            rows.push(ReportRow {
-                watch: Some("upgrades".into()),
-                day: Some(day.clone()),
-                stage: dep.name.clone(),
-                outcome: "updated".into(),
-                posted: false,
-                deduped: false,
-                row: None,
-                key: Some(key),
-                text: Some(text),
-                why: Some("dry run: no row or state written".into()),
-            });
-            continue;
-        }
-        match poster(&text, &key) {
-            Ok(Some(row_id)) if !row_id.is_empty() => {
-                filed_releases.insert(
-                    dep.name.clone(),
-                    json!({"version": version, "row": row_id, "owner": owner, "at": now_s, "key": key}),
-                );
-                changed = true;
-                rows.push(ReportRow {
+
+        let mut state = match load_state(&state_path) {
+            Ok(s) => s,
+            Err(why) => {
+                return vec![ReportRow {
                     watch: Some("upgrades".into()),
-                    day: Some(day.clone()),
-                    stage: dep.name.clone(),
-                    outcome: "updated".into(),
-                    posted: true,
-                    deduped: false,
-                    row: Some(row_id),
-                    key: Some(key),
-                    text: Some(text),
-                    why: None,
-                });
-            }
-            other => {
-                let why = other
-                    .err()
-                    .unwrap_or_else(|| "the machine row returned no id; no cursor advanced".into());
-                rows.push(ReportRow {
-                    watch: Some("upgrades".into()),
-                    day: Some(day.clone()),
-                    stage: dep.name.clone(),
-                    outcome: "post_failed".into(),
+                    day: Some(day),
+                    stage: "dependencies".into(),
+                    outcome: "failed".into(),
                     posted: false,
                     deduped: false,
                     row: None,
-                    key: Some(key),
-                    text: Some(text),
+                    key: None,
+                    text: None,
                     why: Some(why),
+                }];
+            }
+        };
+
+        let mut filed_releases = state
+            .get("filed_releases")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut changed = false;
+
+        for (dep, version) in &observed {
+            let key = format!("upgrades:release:{}:{version}", dep.name);
+            let prior = filed_releases
+                .get(&dep.name)
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("version").and_then(Value::as_str));
+            if prior == Some(version.as_str()) {
+                let prior_row = filed_releases
+                    .get(&dep.name)
+                    .and_then(|m| m.get("row").and_then(Value::as_str))
+                    .map(str::to_owned);
+                rows.push(ReportRow {
+                    watch: Some("upgrades".into()),
+                    day: Some(day.clone()),
+                    stage: dep.name.clone(),
+                    outcome: "verified_idle".into(),
+                    posted: false,
+                    deduped: true,
+                    row: prior_row,
+                    key: Some(key),
+                    text: None,
+                    why: Some(format!("{} {version} already filed", dep.name)),
+                });
+                continue;
+            }
+            let owner = resolve_owner(&dep.owner, &lead_seat);
+            let text = format!(
+                "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
+                dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
+            );
+            match poster(&text, &key) {
+                Ok(Some(row_id)) if !row_id.is_empty() => {
+                    filed_releases.insert(
+                        dep.name.clone(),
+                        json!({"version": version, "row": row_id, "owner": owner, "at": now_s, "key": key}),
+                    );
+                    changed = true;
+                    rows.push(ReportRow {
+                        watch: Some("upgrades".into()),
+                        day: Some(day.clone()),
+                        stage: dep.name.clone(),
+                        outcome: "updated".into(),
+                        posted: true,
+                        deduped: false,
+                        row: Some(row_id),
+                        key: Some(key),
+                        text: Some(text),
+                        why: None,
+                    });
+                }
+                other => {
+                    let why = other
+                        .err()
+                        .unwrap_or_else(|| "the machine row returned no id; no cursor advanced".into());
+                    rows.push(ReportRow {
+                        watch: Some("upgrades".into()),
+                        day: Some(day.clone()),
+                        stage: dep.name.clone(),
+                        outcome: "post_failed".into(),
+                        posted: false,
+                        deduped: false,
+                        row: None,
+                        key: Some(key),
+                        text: Some(text),
+                        why: Some(why),
+                    });
+                }
+            }
+        }
+
+        if changed {
+            state.insert("schema".into(), json!(1));
+            state.insert("filed_releases".into(), Value::Object(filed_releases));
+            if let Err(e) = save_state(&state_path, &state) {
+                rows.push(ReportRow {
+                    watch: Some("upgrades".into()),
+                    day: Some(day.clone()),
+                    stage: "dependencies".into(),
+                    outcome: "state_failed".into(),
+                    posted: false,
+                    deduped: false,
+                    row: None,
+                    key: None,
+                    text: None,
+                    why: Some(e),
                 });
             }
         }
     }
 
-    if changed {
-        state.insert("schema".into(), json!(1));
-        state.insert("filed_releases".into(), Value::Object(filed_releases));
-        if let Err(e) = save_state(&state_path, &state) {
-            rows.push(ReportRow {
-                watch: Some("upgrades".into()),
-                day: Some(day.clone()),
-                stage: "dependencies".into(),
-                outcome: "state_failed".into(),
-                posted: false,
-                deduped: false,
-                row: None,
-                key: None,
-                text: None,
-                why: Some(e),
-            });
-        }
-    }
-
-    // Release the lock before calling notify_overdue_old_daemons (which takes its own lock).
-    drop(_guard);
-
-    // If registered seats exist under `<fleet_global>/seats`, also check for seats stuck on an old Orca daemon
-    // past `seats.version_lag_days` and notify the `orca` upgrades owner (skipped in dry-run).
-    if !dry_run && fleet_global.join("seats").is_dir() {
-        let orca_owner = deps
-            .iter()
-            .find(|d| d.name == "orca")
-            .map(|d| resolve_owner(&d.owner, &lead_seat))
-            .unwrap_or_else(|| resolve_owner("lead", &lead_seat));
-        let seat_pids = read_seat_pids(&fleet_global.join("seats"));
+    // Check registered seats under `<fleet_global>/fleetd-front/{seats,harness-sessions}` (and legacy `<fleet_global>/seats`)
+    // for seats stuck on an old Orca daemon past `seats.version_lag_days`, taking the lock only when overdue seats exist.
+    if !dry_run {
+        let seat_pids = read_seat_pids_under(fleet_global);
         if !seat_pids.is_empty() {
+            let orca_owner = deps
+                .iter()
+                .find(|d| d.name == "orca")
+                .map(|d| resolve_owner(&d.owner, &lead_seat))
+                .unwrap_or_else(|| resolve_owner("lead", &lead_seat));
             let tag_raw = settings.text(ORCA_TAG_KEY);
             let tag_path = (!tag_raw.trim().is_empty()).then(|| expand_path(tag_raw.trim(), None));
             let proc_root = Path::new("/proc");
@@ -413,9 +599,12 @@ where
                 release_tag_file: tag_path.as_deref(),
             };
             let report = fleetd_seats::versionlag::read_old_daemon_seats(&look, &seat_pids, now_s as f64, lag_days);
-            let mut post_mut = |t: &str, k: &str| poster(t, k);
-            if let Ok(summary) = notify_overdue_old_daemons(fleet_global, &report, &orca_owner, now_s, &mut post_mut) {
-                if summary.filed > 0 {
+            let overdue_count = report.get("overdue_count").and_then(Value::as_u64).unwrap_or(0);
+            if overdue_count > 0 {
+                let mut post_mut = |t: &str, k: &str| poster(t, k);
+                if notify_overdue_old_daemons(fleet_global, &report, &orca_owner, now_s, &mut post_mut)
+                    .is_ok_and(|summary| summary.filed > 0)
+                {
                     rows.push(ReportRow {
                         watch: Some("upgrades".into()),
                         day: Some(day.clone()),
@@ -444,7 +633,7 @@ where
             row: None,
             key: None,
             text: None,
-            why: Some("no new local dependency releases observed".into()),
+            why: Some("no new dependency releases observed".into()),
         });
     }
     rows
@@ -533,6 +722,35 @@ where
     Ok(summary)
 }
 
+/// Discover live `(seat, pid)` pairs under `<fleet_global>`, preferring `<fleet_global>/fleetd-front/seats`
+/// (`session_pid` or `pid`), then `<fleet_global>/fleetd-front/harness-sessions`, then legacy `<fleet_global>/seats`,
+/// verifying PID liveness against `/proc`.
+pub fn read_seat_pids_under(fleet_global: &Path) -> Vec<(String, u32)> {
+    read_seat_pids_under_proc(fleet_global, Path::new("/proc"))
+}
+
+/// Discover live `(seat, pid)` pairs under `<fleet_global>` against `proc_root` (`/proc` in production,
+/// or a synthetic procfs root in tests). Dead or PID-reused entries are skipped; among multiple live
+/// `harness-sessions/*.json` entries for one seat, the highest `at` timestamp wins (tie-broken by highest PID).
+pub fn read_seat_pids_under_proc(fleet_global: &Path, proc_root: &Path) -> Vec<(String, u32)> {
+    let mut by_seat: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let front = fleet_global.join("fleetd-front");
+    for (seat, pid) in read_seat_pids(&front.join("seats")) {
+        if proc_root.join(pid.to_string()).is_dir() {
+            by_seat.entry(seat).or_insert(pid);
+        }
+    }
+    for (seat, pid) in read_harness_session_pids(&front.join("harness-sessions"), proc_root) {
+        by_seat.entry(seat).or_insert(pid);
+    }
+    for (seat, pid) in read_seat_pids(&fleet_global.join("seats")) {
+        if proc_root.join(pid.to_string()).is_dir() {
+            by_seat.entry(seat).or_insert(pid);
+        }
+    }
+    by_seat.into_iter().collect()
+}
+
 fn read_seat_pids(seats_dir: &Path) -> Vec<(String, u32)> {
     let Ok(entries) = fs::read_dir(seats_dir) else { return Vec::new() };
     let mut out = Vec::new();
@@ -545,9 +763,93 @@ fn read_seat_pids(seats_dir: &Path) -> Vec<(String, u32)> {
         let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else { continue };
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
         let seat = map.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&stem).to_owned();
-        if let Some(pid) = map.get("session_pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0) {
+        let pid = map
+            .get("session_pid")
+            .and_then(Value::as_u64)
+            .or_else(|| map.get("pid").and_then(Value::as_u64))
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| *p > 0);
+        if let Some(pid) = pid {
             out.push((seat, pid));
         }
     }
     out
+}
+
+fn json_start_ticks(map: &Map<String, Value>) -> Option<String> {
+    match map.get("start") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(Value::Number(n)) => n.as_u64().map(|v| v.to_string()),
+        _ => None,
+    }
+}
+
+fn proc_start_ticks(proc_root: &Path, pid: u32) -> Option<String> {
+    let stat_path = proc_root.join(pid.to_string()).join("stat");
+    let (bytes, _) = read_no_follow(&stat_path, 4096, false).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let after = text.rsplit_once(')')?.1;
+    let ticks = after.split_whitespace().nth(19)?.trim();
+    (!ticks.is_empty()).then(|| ticks.to_owned())
+}
+
+fn harness_session_pid_alive(proc_root: &Path, pid: u32, expected_start: Option<&str>) -> bool {
+    if !proc_root.join(pid.to_string()).is_dir() {
+        return false;
+    }
+    if let Some(expected) = expected_start.map(str::trim).filter(|s| !s.is_empty()) {
+        if proc_start_ticks(proc_root, pid).is_some_and(|actual| actual != expected) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_harness_session_pids(hs_dir: &Path, proc_root: &Path) -> Vec<(String, u32)> {
+    let Ok(entries) = fs::read_dir(hs_dir) else { return Vec::new() };
+    let mut best: std::collections::BTreeMap<String, (f64, u32)> = std::collections::BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok((bytes, _)) = read_no_follow(&path, 256 * 1024, false) else { continue };
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let Some(seat) = map.get("seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(pid) = map
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+            .or_else(|| path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()))
+            .filter(|p| *p > 0)
+        else {
+            continue;
+        };
+        let start = json_start_ticks(&map);
+        if !harness_session_pid_alive(proc_root, pid, start.as_deref()) {
+            continue;
+        }
+        let at = map
+            .get("at")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NEG_INFINITY);
+        let replace = match best.get(seat) {
+            None => true,
+            Some(&(best_at, best_pid)) => match at.total_cmp(&best_at) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => pid > best_pid,
+                std::cmp::Ordering::Less => false,
+            },
+        };
+        if replace {
+            best.insert(seat.to_owned(), (at, pid));
+        }
+    }
+    best.into_iter().map(|(seat, (_, pid))| (seat, pid)).collect()
 }

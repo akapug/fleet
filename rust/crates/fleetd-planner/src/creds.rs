@@ -115,7 +115,7 @@ fn meter_inputs<'a>(call: &Verb, s: &Settings, pools: &'a [Pool], pools_why: Opt
         rooms_why: pools_why.map(str::to_owned),
         ..meters::Held::default()
     };
-    match crate::capacity::read_register_with_current(call.state_root, s) {
+    match crate::capacity::read_register_with_front(call.state_root, s) {
         Ok(register) => {
             let (seats, providers) = register_seats(&register);
             held.providers = providers;
@@ -164,6 +164,10 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
         s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64,
         s.number("vendorread.max_age_s").unwrap_or(2400.0), Some(&says),
     ) { Ok(p) => (p, None), Err(why) => (Vec::new(), Some(why)) };
+    // What was offboarded or set aside is one Room's reading (the board's and the modes'), named once below; these
+    // calls only keep the printed lists in step with it.
+    let (modes_read, offboarded, accounts_seen) = crate::reading::modes_with_notes_at(call.state_root, call.now);
+    let (pools, _) = crate::offboard::drop_pools(pools, &s);
     let usage_record = meters::expand(&s.text("planner.usage_record"));
     let (mut accounts, record, reader) = match read_accounts(&usage_record) {
         Ok((a, record)) => {
@@ -198,12 +202,14 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
     let credit = crate::apicredit::Credit::load(call.state_root, &s, call.now);
     let longtail_rec = orcaread::load(call.state_root, &s);
     let (longtail, longtail_why) = orcaread::pools(longtail_rec.as_ref(), &s, call.now);
+    let (longtail, _) = crate::offboard::drop_rooms(longtail, &s);
+    let longtail = crate::offboard::without_set_aside(longtail, &accounts_seen);
     let longtail_reader = orcaread::summary(&s, longtail_rec.as_ref(), call.now);
     let held_out = orcaread::held_out(longtail_rec.as_ref(), call.now);
     // The planner's own reading (reading::modes_at: the board's pools, the fresh seats and the modes ledger's holds), never
     // a second judgement here with no ledger: that one restamped its `since` at every call and, with no hold, could say
     // SIP with 0 lanes while the resident held MIDDLE with 1.
-    let (family_modes, modes_why) = match crate::reading::modes_at(call.state_root, call.now) {
+    let (family_modes, modes_why) = match modes_read {
         Ok(m) => (m, None),
         Err(why) => (BTreeMap::new(), Some(why)),
     };
@@ -218,6 +224,7 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
             "api_credit": credit.json(),
             "longtail": longtail, "longtail_reader": longtail_reader, "longtail_why": longtail_why,
             "held_out_logins": held_out, "family_modes": modes_doc, "family_modes_why": family_modes_why,
+            "offboarded": offboarded.iter().map(crate::offboard::Dropped::to_json).collect::<Vec<_>>(), "accounts_seen": accounts_seen,
         });
         return CliAnswer::out(0, vec![String::from_utf8_lossy(&fleetd_infra::json::encode(&doc).unwrap_or_default()).into()]);
     }
@@ -228,8 +235,10 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
     }
     match &family_modes_why {
         Some(why) => out.push(format!("family modes: UNKNOWN ({why})")),
-        None => out.extend(std::iter::once("family modes:".to_owned()).chain(family_modes.values().map(|m| m.line()))),
+        None => out.extend(std::iter::once("family modes:".to_owned()).chain(family_modes.values().flat_map(crate::modes::Mode::lines))),
     }
+    out.extend(crate::offboard::offboarded_line(&offboarded));
+    out.extend(crate::offboard::unused_line(&accounts_seen));
     match &meters_why {
         Some(why) => out.push(format!("provider meters UNREAD ({why})")),
         None => out.extend(meters::lines(&provider_meters, call.now)),

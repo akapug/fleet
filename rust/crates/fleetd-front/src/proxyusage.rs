@@ -612,12 +612,10 @@ impl ProxyUsageMeter {
                     _ => { seen.insert(seat.clone(), answer); true }
                 }
             };
-            // A seat whose proxy does not run answers UNREADABLE with nothing to pop and no record to lose, and the
-            // answer it gives is the same on every pass: the gate above holds the row back, and counts the seat. Its
-            // answer is recorded even then, so when the proxy comes back the seat answers READ — a change — and draws
-            // its row again. (A separate liveness probe was tried here and dropped: a listening socket completes a
-            // connect from its backlog before any accept, so it disagreed with the answer it was meant to explain.)
-            if status == "UNREADABLE" && !changed {
+            // A later page can fail the same way on successive passes. Only the read marker
+            // repeats: the earlier pages have already been popped and must be persisted or parked.
+            let repeated_error = status == "UNREADABLE" && !changed;
+            if repeated_error && events.is_empty() {
                 skipped += 1;
                 continue;
             }
@@ -688,8 +686,10 @@ impl ProxyUsageMeter {
                         }
                     }
                     let marker_day = newest_day.map_or(seat_day, |n| n.max(seat_day));
-                    let m = marker(status, &reason, mine, parked);
-                    if let Ok(mut b) = fleetd_infra::json::encode(&m) {
+                    // Never silence a persistence failure just because the pop error repeated.
+                    let marker_bytes = (!repeated_error || open_err.is_some())
+                        .then(|| fleetd_infra::json::encode(&marker(status, &reason, mine, parked)));
+                    if let Some(Ok(mut b)) = marker_bytes {
                         b.push(b'\n');
                         let wrote_marker = match open_day.as_mut() {
                             Some((d, fh)) if *d == marker_day => fh.write_all(&b).is_ok(),
@@ -749,20 +749,38 @@ impl ProxyUsageTicker {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::Builder::new().name("fleetd-proxy-usage".into()).spawn(move || {
+            let witness_every = Duration::from_secs(crate::notary::witness::NOTARY_WITNESS_EVERY_S);
+            let mut notary_witness = crate::notary::witness::SeatWitnessLoop::default();
             let first = load_settings(&global).meter_every_s;
-            let mut delay = Duration::from_secs(if first > 0 { first } else { 60 });
+            let now = Instant::now();
+            let mut next_meter = now + Duration::from_secs(if first > 0 { first } else { 60 });
+            let mut next_witness = now + witness_every;
             loop {
+                let next_due = next_meter.min(next_witness);
+                let delay = next_due.saturating_duration_since(Instant::now());
                 let (lock, cv) = &*stop_bg;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if *guard { break; }
                 let (guard, _) = cv.wait_timeout(guard, delay).unwrap_or_else(|e| e.into_inner());
                 if *guard { break; }
                 drop(guard);
-                let s = load_settings(&global);
-                if s.meter_every_s > 0 {
-                    let _ = meter.run_pass(now_epoch_f64());
-                    delay = Duration::from_secs(s.meter_every_s);
-                } else { delay = Duration::from_secs(60); }
+                let wake = Instant::now();
+                if wake >= next_meter {
+                    let s = load_settings(&global);
+                    if s.meter_every_s > 0 {
+                        let _ = meter.run_pass(now_epoch_f64());
+                        next_meter = Instant::now() + Duration::from_secs(s.meter_every_s);
+                    } else {
+                        next_meter = Instant::now() + Duration::from_secs(60);
+                    }
+                }
+                if wake >= next_witness {
+                    let report = notary_witness.run_pass(&global);
+                    for (seat, why) in &report.errors {
+                        eprintln!("notary-witness: {seat}: {why}");
+                    }
+                    next_witness = Instant::now() + witness_every;
+                }
             }
         }).ok();
         Self { stop, thread: Mutex::new(handle) }
@@ -822,7 +840,7 @@ mod tests {
     #[test]
     fn proxy_usage_ticker_does_not_reread_ledger_via_dead_fold() {
         let root = std::env::temp_dir().join(format!(
-            "current-proxyusage-ticker-no-dead-fold-{}",
+            "fleet-proxyusage-ticker-no-dead-fold-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -1311,13 +1329,14 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("seats")).unwrap();
-        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{"proxyusage.meter_every_s": 1}"#).unwrap();
+        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{"proxyusage.meter_every_s":1,"proxyusage.pop_count":1}"#).unwrap();
 
         // A seat whose sidecar answers: `config.yaml` + `mgmt.token` + a `claude-proxy` record. When `serve`, a mock
-        // management sidecar really listens on its port and answers one empty page, so the seat answers READ; its
+        // management sidecar listens on its port and normally answers one empty page, so the seat answers READ; its
         // stop flag lets the test end that. `serve == false` is a seat whose proxy does not run — nothing listens.
         let mut stops: HashMap<String, Arc<AtomicBool>> = HashMap::new();
         let mut ports: HashMap<String, u16> = HashMap::new();
+        let mut handles: HashMap<String, thread::JoinHandle<()>> = HashMap::new();
         // The seat record is written by the crate's OWN sanctioned writer (`fleetd_seats::record::put_map`),
         // never a raw `fs::write` on a seat path: the sole-writer tripwire
         // (`fleetd-seats/tests/record_teeth.rs::no_second_source_writes_the_seat_record_path`) fails a second
@@ -1339,20 +1358,33 @@ mod tests {
                 let stop = Arc::new(AtomicBool::new(false));
                 stops.insert(name.to_owned(), Arc::clone(&stop));
                 ports.insert(name.to_owned(), bound);
+                let partial = name == "partial";
                 let (srv, s2) = (Arc::new(listener), Arc::clone(&stop));
-                thread::spawn(move || {
-                    while !s2.load(Ordering::Relaxed) {
+                let handle = thread::spawn(move || {
+                    let mut page = 0;
+                    while !s2.load(Ordering::Acquire) {
                         let Ok((mut stream, _)) = srv.accept() else { break };
+                        if s2.load(Ordering::Acquire) {
+                            break;
+                        }
                         // Read the request before answering: closing on an unread request resets the peer.
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 2048];
                         let _ = stream.read(&mut buf);
-                        let body = "[]";
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        // Each partial pass pops one distinct request, then hits the same second-page error.
+                        page += 1;
+                        let (code, body) = match (partial, page) {
+                            (false, _) => ("200 OK", "[]"),
+                            (true, 1) => ("200 OK", r#"[{"request_id":"first"}]"#),
+                            (true, 3) => ("200 OK", r#"[{"request_id":"second"}]"#),
+                            _ => ("503 Unavailable", "[]"),
+                        };
+                        let resp = format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.flush();
                     }
                 });
+                handles.insert(name.to_owned(), handle);
                 bound
             } else {
                 // A port nothing listens on: this seat's proxy does not run.
@@ -1376,6 +1408,9 @@ mod tests {
         seat("bravo", true);
         seat("charlie", true);
         seat("delta", true);
+        seat("partial", true);
+        let missing = seat("missing", true).join("mgmt.token");
+        fs::remove_file(&missing).unwrap();
 
         // The archived seat: a real archive record in the seat-archive book, standing (not ended).
         seat("archived", false);
@@ -1421,8 +1456,11 @@ mod tests {
         // charlie keeps answering the same, so it draws nothing new.
         // Stopping is a connection to the parked listener, so the sidecar thread wakes and exits; the flag alone
         // would leave it parked in `accept` and the port would keep answering.
-        stops.get("bravo").unwrap().store(true, Ordering::Relaxed);
+        stops.get("bravo").unwrap().store(true, Ordering::Release);
         let _ = TcpStream::connect(("127.0.0.1", ports.get("bravo").copied().unwrap()));
+        if let Some(handle) = handles.remove("bravo") {
+            let _ = handle.join();
+        }
         let _ = meter.run_pass(now_epoch_f64());
         let second = rows();
         assert!(unreadable(&second, "archived").is_empty(),
@@ -1433,21 +1471,35 @@ mod tests {
         assert!(unreadable(&second, "charlie").is_empty(),
             "a seat whose answer did not change draws no new row: {:?}", unreadable(&second, "charlie"));
 
-        // ---- pass 3: nothing changed anywhere. bravo's answer holds, so the alarm is quiet: no new row.
+        assert_eq!(unreadable(&second, "missing").len(), 1, "the same missing file is reported once");
+        assert_eq!(unreadable(&second, "partial").len(), 1, "the same page error is reported once");
+        let requests: Vec<_> = second.iter().filter(|r| r["seat"] == "partial" && r["kind"] == "request")
+            .map(|r| r["request_id"].as_str().unwrap()).collect();
+        assert_eq!(requests, ["first", "second"], "a repeated page error must not discard an earlier pop");
+
+        // ---- pass 3: the missing file is now a directory. The status holds, but the reason changed.
+        fs::create_dir(&missing).unwrap();
         let _ = meter.run_pass(now_epoch_f64());
         let third = rows();
+        let changed = unreadable(&third, "missing");
+        assert_eq!(changed.len(), 2);
+        assert_ne!(changed[0]["reason"], changed[1]["reason"]);
+        assert_eq!(unreadable(&third, "partial").len(), 1);
         for seat in ["bravo", "charlie"] {
             let n = unreadable(&third, seat).len();
             assert!(n <= 1, "a seat whose answer did not change draws no new row: {seat} has {n}: {:?}", unreadable(&third, seat));
         }
         // The skipped seats are counted on the pass line (the resident's stderr journal), never written as rows.
         // The count is the archived seat plus the seats whose answer held.
-        assert_eq!(meter.skipped_last_pass(), 2,
-            "the pass must count the skipped seats (archived, and bravo whose answer holds): {}", meter.skipped_last_pass());
+        assert_eq!(meter.skipped_last_pass(), 3,
+            "archived, bravo and partial have no new rows: {}", meter.skipped_last_pass());
         for (name, stop) in &stops {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
             // Wake each parked sidecar so its thread ends and the test leaves nothing listening.
             if let Some(port) = ports.get(name) { let _ = TcpStream::connect(("127.0.0.1", *port)); }
+        }
+        for (_, handle) in handles {
+            let _ = handle.join();
         }
         let _ = fs::remove_dir_all(&root);
     }

@@ -17,9 +17,6 @@
 use crate::host::{Pane, PaneHost};
 use std::collections::BTreeMap;
 
-/// Two list stamps within this many seconds are one last output (the list's ages are re-based on the reader's clock).
-const SAME_OUTPUT_S: f64 = 0.05;
-
 #[derive(Debug, Default)]
 struct Kept {
     stamp: f64,
@@ -32,9 +29,8 @@ struct Kept {
 /// pass read each Orca pane again.
 #[derive(Debug, Default)]
 pub struct PaneTails {
-    /// Per host: when its list was read (the caller's clock, for its age), the wall clock just after it returned (what its
-    /// panes' ages are re-based on), and the panes.
-    listed: BTreeMap<String, (f64, f64, Vec<Pane>)>,
+    /// Per host: when its list was read (the caller's clock, for its age) and the panes.
+    listed: BTreeMap<String, (f64, Vec<Pane>)>,
     /// Per host: when its list last failed (the caller's clock) and why.
     failed: BTreeMap<String, (f64, String)>,
     kept: BTreeMap<(String, String), Kept>,
@@ -52,7 +48,7 @@ impl PaneTails {
     /// The host's panes, listed at most once every `max_age_s` (0 lists on every call). A list that failed answers its
     /// failure for the same window.
     pub fn list(&mut self, name: &str, host: &dyn PaneHost, now: f64, max_age_s: f64) -> Result<Vec<Pane>, String> {
-        if let Some((at, _, panes)) = self.listed.get(name) {
+        if let Some((at, panes)) = self.listed.get(name) {
             if now - at < max_age_s && now >= *at {
                 return Ok(panes.clone());
             }
@@ -74,13 +70,9 @@ impl PaneTails {
                 return Err(why);
             }
         };
-        // A host states each pane's last output as an age read on its own clock as its list returns (Orca: after a ~1 s CLI
-        // call), so the age is re-based on the wall clock read now, never on the caller's `now` from before the call: that
-        // made a quiet pane's stamp move by each call's jitter, past SAME_OUTPUT_S, and its tail was read again.
-        let base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(now, |d| d.as_secs_f64());
         let handles: std::collections::BTreeSet<&str> = panes.iter().map(|p| p.handle.as_str()).collect();
         self.kept.retain(|(h, handle), _| h != name || handles.contains(handle.as_str()));
-        self.listed.insert(name.to_owned(), (now, base, panes.clone()));
+        self.listed.insert(name.to_owned(), (now, panes.clone()));
         Ok(panes)
     }
 
@@ -97,11 +89,12 @@ impl PaneTails {
             // A list that does not read leaves the pane to its own read, as before this cache.
             Err(_) => None,
         };
-        let listed_at = self.listed.get(name).map_or(now, |(_, base, _)| *base);
         let key = (name.to_owned(), handle.to_owned());
-        let stamp = row.as_ref().and_then(|p| p.last_output_s).map(|age| listed_at - age);
+        // The pane's cursor is the stamp its host gave it, never its age re-based on a clock read here: the host read its
+        // own clock for that age, and any stall between the two reads moved every quiet pane's stamp at once.
+        let stamp = row.as_ref().and_then(|p| p.last_output_at);
         if let (Some(stamp), false) = (stamp, fresh) {
-            if let Some(k) = self.kept.get(&key).filter(|k| (k.stamp - stamp).abs() < SAME_OUTPUT_S && k.lines >= lines) {
+            if let Some(k) = self.kept.get(&key).filter(|k| k.stamp == stamp && k.lines >= lines) {
                 self.kept_answers += 1;
                 return Ok(last_lines(&k.text, lines));
             }

@@ -364,35 +364,18 @@ fn choose(prompt: &Prompt, option: &str, step_s: f64, read: &dyn Fn() -> Result<
 
 /// The idle table.
 pub const IDLE_KEY: &str = "seats.vendor_cli_idle_marker";
-/// The bottom non-blank rows an empty prompt is looked for in: a CLI's composer and the rule and footer rows around it
-/// (Devin: title rule, `❭` row, rule, model footer). A prompt quoted higher on the screen is not the CLI's own.
-const IDLE_WINDOW: usize = 4;
-/// The rows a word that ends in `\Z` is read against: it holds itself to the screen's last row, so it may name rows above
-/// the composer. Grok's composer and footer read the same idle and mid-turn; the row over them says which.
-const ANCHORED_WINDOW: usize = 12;
-
 pub fn idle_markers(settings: &dyn Settings, cli: Option<&str>) -> Vec<String> {
-    let words = settings.words(IDLE_KEY).unwrap_or_default();
+    markers_for(&settings.words(IDLE_KEY).unwrap_or_default(), cli)
+}
+
+/// [`idle_markers`] over the table's `<cli>=<regex>` words already read (the seat-health pane sensor reads them once a tick).
+pub fn markers_for(words: &[String], cli: Option<&str>) -> Vec<String> {
     let pairs = words.iter().filter_map(|word| word.split_once('=')).map(|(c, m)| (c.trim(), m.trim())).filter(|(c, m)| !c.is_empty() && !m.is_empty());
     pairs.filter(|(c, _)| cli.is_none_or(|cli| cli == *c)).map(|(_, m)| m.to_owned()).collect()
 }
 
-/// The first row of the first marker that matches `tail`'s bottom [`IDLE_WINDOW`] non-blank rows ([`ANCHORED_WINDOW`] for a
-/// word that ends in `\Z`; ANSI stripped), else None.
-/// A marker that does not compile matches nothing.
-pub fn at_idle_prompt(tail: &str, markers: &[String]) -> Option<String> {
-    if markers.is_empty() {
-        return None;
-    }
-    let mut rows: Vec<String> = tail.lines().rev().map(crate::health::strip_ansi).filter(|l| !l.trim().is_empty()).take(ANCHORED_WINDOW).collect();
-    rows.reverse();
-    markers.iter().find_map(|m| {
-        let window = if m.ends_with("\\Z") { ANCHORED_WINDOW } else { IDLE_WINDOW };
-        let bottom = rows[rows.len().saturating_sub(window)..].join("\n");
-        let hit = fleetd_infra::regex::python(m).ok()?.find(&bottom)?.as_str().lines().next().unwrap_or_default().trim().to_owned();
-        Some(hit)
-    })
-}
+/// The one empty-prompt reader, fleetd_bones' (the turn reader here and both seat-health pane readers ask it).
+pub use fleetd_bones::seat_passes::at_idle_prompt;
 
 /// The turn reader's words for a pane at its CLI's empty prompt (`hit`, the marker's match).
 pub fn idle(hit: &str) -> String {
@@ -710,28 +693,68 @@ pub(crate) mod tests {
             "an ordinary working screen is not the menu");
     }
 
-    /// TOOTH: the shipped table carries Claude Code's folder-trust question in both its wordings, answered on the option that
-    /// trusts the folder and never by a bare Enter, carries the account question named only, and the 2.1.346 wording reads through the bordered panel it draws (the captured screen above). 2.1.346's own
-    /// strings carry no "Do you trust the files in this folder" anywhere, so the older row alone cannot match it.
+    /// TOOTH: the shipped table carries Claude Code's folder-trust question in both its wordings and the bypass-permissions
+    /// warning NAMED ONLY (a permission is granted by an approved start's seed, never by a typed key), the account, login and
+    /// API-key pages named only, and answers only the two first-run PREFERENCE pages (theme, terminal setup), each on its option and
+    /// never by a bare Enter. The 2.1.346 wording reads through the bordered panel it draws (the captured screen above).
     #[test]
     fn the_shipped_table_carries_both_claude_trust_wordings() {
-        let doc: serde_json::Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).expect("catalog JSON");
-        let rows: Vec<Prompt> = doc["keys"][KEY]["default"].as_array().expect("a words default").iter()
-            .filter_map(|row| row.as_str()).filter_map(Prompt::parse).collect();
+        let rows = shipped();
         for (question, answer) in [
-            ("Do you trust the files in this folder?", Some("Yes, proceed")),
-            ("Quick safety check: Is this a project you created or one you trust?", Some("Yes, I trust this folder")),
+            ("Do you trust the files in this folder?", None),
+            ("Quick safety check: Is this a project you created or one you trust?", None),
+            ("WARNING: Claude Code running in Bypass Permissions mode", None),
             ("This session belongs to another account", None),
+            ("Select login method", None),
+            ("Detected a custom API key in your environment", None),
             ("Go Back", None),
+            ("Choose the text style that looks best with your terminal", Some("Dark mode")),
+            ("Use Claude Code's terminal setup?", Some("No, maybe later with /terminal-setup")),
         ] {
             let row = rows.iter().find(|row| row.text == question).unwrap_or_else(|| panic!("shipped seats.blocking_prompts carries {question:?}"));
-            assert_eq!(row.answer, answer.map(|option| Answer::Option(option.to_owned())), "{question:?}");
+            assert_eq!(row.answer, answer.map(|option: &str| Answer::Option(option.to_owned())), "{question:?}");
         }
         assert_eq!(asking(CLAUDE_TRUST_BOXED, &rows).map(|p| p.text.as_str()), Some("Quick safety check: Is this a project you created or one you trust?"),
             "the captured 2.1.346 screen reads through its box");
         let old_boxed = "\u{2502} Do you trust the files in this folder? \u{2502}\n";
         assert_eq!(asking(old_boxed, &rows).map(|p| p.text.as_str()), Some("Do you trust the files in this folder?"),
-            "the older wording stays answered too");
+            "the older wording is read too");
+    }
+
+    /// TOOTH (the SHIPPED table, not a hand-built one): a pane at either folder-trust wording or the bypass-permissions warning
+    /// is read as asking, and a start's watch ends naming a question no row answers and sends NO key, however the page is
+    /// drawn (boxed, narrow, 2.1.347's cursor on "No, exit"). The two preference pages are still answered.
+    #[test]
+    fn the_shipped_table_reads_trust_and_bypass_pages_and_sends_no_key_but_answers_preferences() {
+        const BYPASS: &str = "WARNING: Claude Code running in Bypass Permissions mode\n\n \u{276f} 1. No, exit\n   2. Yes, I accept\n\n enter to confirm \u{b7} esc to cancel\n";
+        let old_boxed = "\u{2502} Do you trust the files in this folder? \u{2502}\n\u{2502} \u{276f} 1. Yes, proceed \u{2502}\n";
+        for (page, text) in [
+            (CLAUDE_TRUST, "Quick safety check: Is this a project you created or one you trust?"),
+            (CLAUDE_TRUST_NARROW, "Quick safety check: Is this a project you created or one you trust?"),
+            (CLAUDE_TRUST_BOXED, "Quick safety check: Is this a project you created or one you trust?"),
+            (old_boxed, "Do you trust the files in this folder?"),
+            (BYPASS, "WARNING: Claude Code running in Bypass Permissions mode"),
+        ] {
+            let rows = shipped();
+            let row = asking(page, &rows).unwrap_or_else(|| panic!("no shipped row reads {page}"));
+            assert_eq!((row.text.as_str(), &row.answer), (text, &None), "{page}");
+        }
+        for (text, options) in [
+            ("Do you trust the files in this folder?", vec!["No, exit", "Yes, proceed"]),
+            ("Quick safety check: Is this a project you created or one you trust? (Like your own code)", vec!["No, exit", "Yes, I trust this folder and its repository"]),
+            ("WARNING: Claude Code running in Bypass Permissions mode", vec!["No, exit", "Yes, I accept"]),
+        ] {
+            let (menu, said) = watched(Menu { text: text.into(), options, ..Menu::default() });
+            assert!(menu.keys.is_empty() && menu.chose.is_none(), "{text}: no key is sent: {said} ({:?})", menu.keys);
+            assert!(said.contains("no row answers") && said.contains("a person answers it"), "{text}: {said}");
+        }
+        for (text, options, want) in [
+            ("Choose the text style that looks best with your terminal", vec!["Auto (match terminal)", "Dark mode"], "Dark mode"),
+            ("Use Claude Code's terminal setup?", vec!["Yes, use recommended settings", "No, maybe later with /terminal-setup"], "No, maybe later with /terminal-setup"),
+        ] {
+            let (menu, said) = watched(Menu { text: text.into(), options, ..Menu::default() });
+            assert_eq!(menu.chose, Some(want), "{text}: {said} ({:?})", menu.keys);
+        }
     }
 
     /// TOOTH: a start whose pane asks the question sends its row's answer once, and nothing more.
@@ -837,6 +860,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// Rows that ANSWER a folder-trust page on its option: the option-walking mechanism's fixture, not the shipped table (which
+    /// names those pages only: a trust is granted by an approved start's seed, never by a typed key).
+    fn option_rows() -> Vec<Prompt> {
+        ["Do you trust the files in this folder? => option: Yes, proceed", "Quick safety check: Is this a project you created or one you trust? => option: Yes, I trust this folder"]
+            .iter().filter_map(|r| Prompt::parse(r)).collect()
+    }
+
     /// Run a start's watch with the shipped table over `menu`; -> the menu after it, and what the watch said.
     fn watched(menu: Menu) -> (Menu, String) { watched_by(shipped(), menu) }
 
@@ -867,7 +897,7 @@ pub(crate) mod tests {
     }
 
     /// Grok Build's weekly-limit page as a pane drew it for 32 hours: Enter submits Buy Credits or Upgrade Plan.
-    const GROK_LIMIT: &str = " \u{2506} rebuild-x`                                              \u{2506}\n\
+    const GROK_LIMIT: &str = " \u{2506} workspace`                                              \u{2506}\n\
         \x20                             \u{25bc}\n\
         \x20 \u{2503}\n\
         \x20 \u{2503}  Weekly usage limit reached. It resets in 2 days.\n\
@@ -911,7 +941,7 @@ pub(crate) mod tests {
             ("Quick safety check: Is this a project you created or one you trust?", vec!["1. Yes, I trust this folder", "2. No"], 1, "1. Yes, I trust this folder"),
             ("Do you trust the files in this folder?", vec!["No, exit", "Yes, proceed"], 0, "Yes, proceed"),
         ] {
-            let (menu, said) = watched(Menu { text: question.into(), options, cursor, ..Menu::default() });
+            let (menu, said) = watched_by(option_rows(), Menu { text: question.into(), options, cursor, ..Menu::default() });
             assert_eq!(menu.chose, Some(want), "{question}: {said} ({:?})", menu.keys);
         }
     }
@@ -920,10 +950,10 @@ pub(crate) mod tests {
     #[test]
     fn an_answer_that_cannot_reach_its_option_presses_no_enter_and_says_so() {
         let question = "Do you trust the files in this folder?";
-        let (menu, said) = watched(Menu { text: question.into(), options: vec!["No, exit", "Ask later"], ..Menu::default() });
+        let (menu, said) = watched_by(option_rows(), Menu { text: question.into(), options: vec!["No, exit", "Ask later"], ..Menu::default() });
         assert_eq!((menu.chose, menu.keys.len()), (None, 0), "{said}");
         assert!(said.contains("NOT") && said.contains("no option"), "{said}");
-        let (menu, said) = watched(Menu { text: question.into(), options: vec!["No, exit", "Yes, proceed"], stuck: true, ..Menu::default() });
+        let (menu, said) = watched_by(option_rows(), Menu { text: question.into(), options: vec!["No, exit", "Yes, proceed"], stuck: true, ..Menu::default() });
         assert_eq!((menu.chose, menu.keys), (None, vec!["\x1b[B".to_owned()]), "{said}");
         assert!(said.contains("NOT") && said.contains("Enter was not"), "{said}");
     }

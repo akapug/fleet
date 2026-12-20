@@ -251,7 +251,14 @@ fn read_extra_tiles(store: &BackingStore, settings: &ConsoleSettings, live: &Liv
         let rows = d.get("nodes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
         let up: Vec<&Value> = rows.iter().filter(|r| str_of(r, "state") == "UP").collect();
         let free: f64 = up.iter().filter_map(|r| r.get("free").and_then(|f| f.get("cores")).and_then(Value::as_f64)).sum();
-        json!({"state": "ok", "up": up.len(), "total": rows.len(), "free_cores": free, "queued": d.get("queued").and_then(Value::as_array).map_or(0, Vec::len)})
+        // The queue is fab's count, never a guessed zero and never the readable row list's length (that list holds only
+        // what this binding may read): read_nodes folds it from the vitals document's fab_queue; an unread one carries
+        // its why. `queued` is inserted only when the queue read ok and carries a number, so an UNKNOWN queue leaves it
+        // out (the tile says "queued unknown") rather than disagreeing with its own HTML by saying 0.
+        let queue = d.get("queue").cloned().unwrap_or_else(|| json!({"state": "UNKNOWN", "why": "no fab queue read on this console"}));
+        let mut nodes = json!({"state": "ok", "up": up.len(), "total": rows.len(), "free_cores": free, "queue": queue});
+        if let Some(c) = queue.get("queued").filter(|_| queue["state"] == "ok") { nodes["queued"] = c.clone(); }
+        nodes
     }));
 }
 
@@ -393,7 +400,11 @@ pub(crate) fn draw_home(data: &PageData, door: Option<&str>) -> String {
         (mood_counts(&m["counts"]), format!("of the roster's {} seats: {} stale, {} no reading; each seat's face and its capability dots on the Agent roster", n(&m["seats"]), n(&m["stale"]), n(&m["no_reading"])), low > 0)
     }));
     tiles.push_str(&opt_tile("/settings", "Settings", &f["settings"], |s| (n(&s["not_default"]).to_string(), format!("of fleet's {} keys not at their default; fab's are on Settings too", n(&s["keys"])), false)));
-    tiles.push_str(&later_tile("/nodes", "Nodes", &f["nodes"], "no machine has reported yet", |nd| { let (up, tot) = (n(&nd["up"]), n(&nd["total"])); (format!("{up} of {tot}"), format!("{:.0} cores free, {} queued", nd["free_cores"].as_f64().unwrap_or(0.0), n(&nd["queued"])), up < tot) }));
+    tiles.push_str(&later_tile("/nodes", "Nodes", &f["nodes"], "no machine has reported yet", |nd| {
+        let (up, tot) = (n(&nd["up"]), n(&nd["total"]));
+        let queued = crate::pages_b2::queue_count_words(&nd["queue"]);
+        (format!("{up} of {tot}"), format!("{:.0} cores free, {queued}", nd["free_cores"].as_f64().unwrap_or(0.0)), up < tot)
+    }));
 
     let mut cards = String::new();
     if let Some(down) = f.get("down").and_then(Value::as_array) {

@@ -5,13 +5,13 @@ use super::{git, homes, job, repogate, select, Push, RungSettings, Said, Unit};
 use crate::gate_reuse::PINNED_GIT;
 use fleetd_infra::crypto::{random_bytes, sha256_hex};
 use fleetd_infra::fs::{read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const CANDIDATES: usize = 8;
+const CANDIDATES: usize = 8; // partial candidates, newest first
 const MAX_BYTES: u64 = 1 << 20;
 const BOUND: Duration = Duration::from_secs(10);
 const PRIVATE: ReplaceOptions = ReplaceOptions { mode: 0o600 };
@@ -82,35 +82,58 @@ pub struct StoredVerdict {
     pub policy: String,
 }
 
+/// Write an authenticated v1 NOTARY receipt to the project's shared verdict store and carry its
+/// `(base, head)` commits into the project's store repo. Signed with `<fab_home>/_global/push-verdict.key`
+/// and the canonical `fleetd_infra::notary_receipt::sign_mac` format so both `check_verdict` and
+/// `fleetd_infra::notary_receipt::read` (`fleet notary SHA`, `/landed`, `/signing`) verify the same file.
 pub fn keep_verdict(
     root: &Path,
     fleet_home: &Path,
     fab_home: &Path,
     v: &StoredVerdict,
 ) -> Result<PathBuf, String> {
+    use fleetd_infra::notary_receipt;
+    use fleetd_infra::pyjson::{self, PyJson};
+
     if !git::is_oid(&v.base) || !git::is_oid(&v.head) {
         return Err("verdict base and head must be full object ids".to_owned());
     }
+    if !v.at.is_finite() {
+        return Err("verdict timestamp must be finite".to_owned());
+    }
     let folder = verdict_store(root, fleet_home).ok_or_else(|| "verdict store unavailable".to_owned())?;
-    let key = repogate::host_verdict_key(fab_home)?;
-    let mut doc = Map::new();
-    doc.insert("base".into(), json!(v.base));
-    doc.insert("head".into(), json!(v.head));
-    doc.insert("base_tree".into(), json!(v.base_tree));
-    doc.insert("tree".into(), json!(v.tree));
-    doc.insert("verdict".into(), json!(v.verdict));
-    doc.insert("reds".into(), json!(v.reds));
-    doc.insert("moved".into(), json!(v.moved));
-    doc.insert("at".into(), json!(v.at));
-    doc.insert("modules".into(), json!(v.modules));
-    doc.insert("ran".into(), json!(v.ran));
-    doc.insert("destination".into(), json!(v.destination));
-    doc.insert("trunk_ref".into(), json!(v.trunk_ref));
-    doc.insert("entry".into(), json!(v.entry));
-    doc.insert("policy".into(), json!(v.policy));
-    let mac = repogate::receipt_mac(&key, &doc);
-    doc.insert("mac".into(), json!(mac));
-    let bytes = serde_json::to_vec(&Value::Object(doc)).map_err(|e| e.to_string())?;
+    let key = notary_receipt::ensure_secret(fab_home)?;
+    let remote = if v.destination.is_empty() { "origin" } else { v.destination.as_str() };
+    let executor = format!(
+        "fab:{}",
+        if v.entry.is_empty() { "push-tests" } else { v.entry.as_str() }
+    );
+    let str_array = |items: &[String]| PyJson::Array(items.iter().map(|s| PyJson::str(s)).collect());
+    let mut pairs = vec![
+        ("v".to_owned(), PyJson::int(1)),
+        ("remote".into(), PyJson::str(remote)),
+        ("ref".into(), PyJson::str(&v.trunk_ref)),
+        ("base".into(), PyJson::str(&v.base)),
+        ("head".into(), PyJson::str(&v.head)),
+        ("base_tree".into(), PyJson::str(&v.base_tree)),
+        ("tree".into(), PyJson::str(&v.tree)),
+        ("verdict".into(), PyJson::str(&v.verdict)),
+        ("reds".into(), str_array(&v.reds)),
+        ("moved".into(), PyJson::Bool(v.moved)),
+        ("at".into(), PyJson::Float(v.at)),
+        ("modules".into(), str_array(&v.modules)),
+        ("ran".into(), str_array(&v.ran)),
+        ("executor".into(), PyJson::str(&executor)),
+        ("destination".into(), PyJson::str(&v.destination)),
+        ("trunk_ref".into(), PyJson::str(&v.trunk_ref)),
+        ("entry".into(), PyJson::str(&v.entry)),
+        ("policy".into(), PyJson::str(&v.policy)),
+    ];
+    let body = PyJson::Object(pairs.clone());
+    let mac = notary_receipt::sign_mac(&key, &body);
+    pairs.push(("mac".into(), PyJson::str(&mac)));
+    let text = pyjson::dumps_spaced_utf8(&PyJson::Object(pairs));
+    let bytes = text.as_bytes();
     if bytes.len() as u64 > VERDICT_BYTES {
         return Err("verdict exceeds size cap".to_owned());
     }
@@ -118,10 +141,12 @@ pub fn keep_verdict(
     // Carry the two commits it names to the project's store so another clone's rung can read their trees.
     let _ = carry_commits(root, fleet_home, &[&v.base, &v.head], true);
     let path = folder.join(format!("{}.json", v.head));
-    replace_atomic(&path, &bytes, PRIVATE).map_err(|e| format!("write {}: {e}", path.display()))?;
+    replace_atomic(&path, bytes, PRIVATE).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
 
+/// Authenticate a stored verdict `<sha>.json` from the project's shared verdict store, carrying any
+/// missing commits from the canonical store repo ONLY after MAC, policy, and age verify.
 #[allow(clippy::too_many_arguments)]
 pub fn check_verdict(
     root: &Path,
@@ -135,6 +160,9 @@ pub fn check_verdict(
     now: f64,
     sha: &str,
 ) -> Option<StoredVerdict> {
+    use fleetd_infra::notary_receipt;
+    use fleetd_infra::pyjson::{self, PyJson};
+
     if !git::is_oid(sha) {
         return None;
     }
@@ -145,15 +173,17 @@ pub fn check_verdict(
     if cut {
         return None;
     }
-    let Value::Object(doc) = serde_json::from_slice::<Value>(&raw).ok()? else {
-        return None;
-    };
-    let key = repogate::host_verdict_key(fab_home).ok()?;
-    let mac = doc.get("mac").and_then(Value::as_str)?;
-    let want = repogate::receipt_mac(&key, &doc);
+    let text = std::str::from_utf8(&raw).ok()?;
+    let py_doc = pyjson::loads(text)?;
+    let key = notary_receipt::secret(fab_home)?;
+    let mac = py_doc.get("mac").and_then(PyJson::as_str)?;
+    let want = notary_receipt::sign_mac(&key, &py_doc);
     if !repogate::constant_time_eq(mac.as_bytes(), want.as_bytes()) {
         return None;
     }
+    let Value::Object(doc) = serde_json::from_str::<Value>(text).ok()? else {
+        return None;
+    };
     let get_str = |k: &str| doc.get(k).and_then(Value::as_str).map(str::to_owned);
     let get_vec = |k: &str| {
         doc.get(k)

@@ -15,7 +15,7 @@ pub use budgets::{merge_duty_budgets, parse_budget_admissions, BudgetClause};
 use keyed_json::{merge_keyed_json, SHIPPED_CATALOGS};
 pub use mod_decls::{merge_mod_decls, mod_decl_ident};
 
-pub const DEFAULT_PRIOR_PIN_FIELD: &str = "prior_commit";
+pub(super) const DEFAULT_MANIFEST_PIN_FIELD: &str = "prior_commit";
 /// The budget admissions' directory: the companion record of checks/budgets.json (checks/settings.json admissions_dir).
 pub const DEFAULT_BUDGET_ADMISSIONS: &str = "checks/admissions/budget";
 
@@ -37,7 +37,7 @@ pub enum MergeRule {
     /// JSON object keyed by member name, optionally with a named map of individually keyed entries.
     KeyedJson { entries_field: Option<String> },
     /// Manifest JSON holding a pinned 40-hex lowercase `prior_commit` SHA.
-    ManifestGen3Pin { pin_field: String },
+    ManifestCommitPin { pin_field: String },
     /// `checks/budgets.json`: backed duty-budget raises compose against the companion budget admissions, whose three
     /// sides are read under `admissions_path` (each a JSONL rendering of the side's admission files).
     DutyBudgets { admissions_path: String },
@@ -94,7 +94,7 @@ impl MergePolicy {
         Self { rules }
     }
 
-    pub fn default_current() -> Self {
+    pub fn default_policy() -> Self {
         Self {
             rules: vec![
                 PolicyRule {
@@ -123,8 +123,8 @@ impl MergePolicy {
                 },
                 PolicyRule {
                     pattern: "ledger/manifest.json".to_string(),
-                    rule: MergeRule::ManifestGen3Pin {
-                        pin_field: DEFAULT_PRIOR_PIN_FIELD.to_string(),
+                    rule: MergeRule::ManifestCommitPin {
+                        pin_field: DEFAULT_MANIFEST_PIN_FIELD.to_string(),
                     },
                 },
                 PolicyRule {
@@ -181,7 +181,7 @@ impl MergePolicy {
                         .then(|| require_non_empty_string(map, "entries_field", idx))
                         .transpose()?,
                 },
-                "manifest_prior_pin" => MergeRule::ManifestGen3Pin {
+                "manifest_prior_pin" => MergeRule::ManifestCommitPin {
                     pin_field: require_non_empty_string(map, "pin_field", idx)?,
                 },
                 "duty_budgets_json" => MergeRule::DutyBudgets {
@@ -236,7 +236,7 @@ impl MergePolicy {
             MergeRule::KeyedJson { entries_field } => {
                 merge_keyed_json(Sides { base, ours, theirs }, entries_field.as_deref())
             }
-            MergeRule::ManifestGen3Pin { pin_field } => {
+            MergeRule::ManifestCommitPin { pin_field } => {
                 merge_manifest_pin_field(base, ours, theirs, pin_field)
             }
             MergeRule::DutyBudgets { admissions_path } => match sides(admissions_path) {
@@ -396,15 +396,15 @@ pub fn merge_keyed_jsonl(key_field: &str, base: &str, ours: &str, theirs: &str) 
 
 /// Validate `prior_commit` in a manifest JSON document is an exact 40-hex lowercase SHA.
 pub fn validate_prior_commit_pin(manifest_json: &str) -> Result<String, String> {
-    validate_manifest_pin_field(manifest_json, DEFAULT_PRIOR_PIN_FIELD)
+    validate_manifest_pin_field(manifest_json, DEFAULT_MANIFEST_PIN_FIELD)
 }
 
 /// Validate and 3-way merge `prior_commit` across `base`, `ours`, and `theirs` manifests.
 pub fn merge_manifest_prior_pin(base: &str, ours: &str, theirs: &str) -> MergeOutcome {
-    merge_manifest_pin_field(base, ours, theirs, DEFAULT_PRIOR_PIN_FIELD)
+    merge_manifest_pin_field(base, ours, theirs, DEFAULT_MANIFEST_PIN_FIELD)
 }
 
-fn validate_manifest_pin_field(manifest_json: &str, pin_field: &str) -> Result<String, String> {
+pub(super) fn validate_manifest_pin_field(manifest_json: &str, pin_field: &str) -> Result<String, String> {
     let doc = fleetd_infra::json::decode_strict(manifest_json.as_bytes())
         .map_err(|err| format!("manifest_prior_pin: invalid JSON: {err}"))?;
     let obj = doc
@@ -613,7 +613,7 @@ mod hardening_w4_tests {
 
     #[test]
     fn safe_path_rejects_backslash_nul_and_control_chars() {
-        let policy = MergePolicy::default_current();
+        let policy = MergePolicy::default_policy();
         for bad in [
             "foo\\..\\src/lib.rs",
             "ledger/duty\0.jsonl",
@@ -642,20 +642,21 @@ mod hardening_w4_tests {
 
         let valid_sha = "b0f0e5a84707898a87b882ee447718ba296e6ab9";
         let dup_manifest = format!(
-            "{},\"prior_commit\":\"{valid_sha}\"}}",
-            json!({"prior_commit": "invalid"})
+            "{},\"{}\":\"{valid_sha}\"}}",
+            json!({DEFAULT_MANIFEST_PIN_FIELD: "invalid"})
                 .to_string()
-                .trim_end_matches('}')
+                .trim_end_matches('}'),
+            DEFAULT_MANIFEST_PIN_FIELD
         );
         assert!(
-            validate_prior_commit_pin(&dup_manifest).is_err(),
-            "manifest_prior_pin must refuse duplicate prior_commit keys"
+            validate_manifest_pin_field(&dup_manifest, DEFAULT_MANIFEST_PIN_FIELD).is_err(),
+            "manifest pin validator must refuse duplicate pin keys"
         );
 
-        let zero_manifest = json!({"prior_commit": "0".repeat(40)}).to_string();
+        let zero_manifest = json!({DEFAULT_MANIFEST_PIN_FIELD: "0".repeat(40)}).to_string();
         assert!(
-            validate_prior_commit_pin(&zero_manifest).is_err(),
-            "manifest_prior_pin must refuse all-zero SHA"
+            validate_manifest_pin_field(&zero_manifest, DEFAULT_MANIFEST_PIN_FIELD).is_err(),
+            "manifest pin validator must refuse all-zero SHA"
         );
     }
 }

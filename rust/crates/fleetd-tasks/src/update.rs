@@ -9,7 +9,7 @@ use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(crate) const OPTS: [Opt; 7] = [
+pub(crate) const OPTS: [Opt; 8] = [
     Opt("--priority", "priority", true, false),
     Opt("--project", "project", true, false),
     Opt("--due", "due", true, false),
@@ -17,10 +17,14 @@ pub(crate) const OPTS: [Opt; 7] = [
     Opt("--add-label", "add_label", true, false),
     Opt("--remove-label", "remove_label", true, false),
     Opt("--because", "because", true, false),
+    Opt("--ref", "ref", true, false),
 ];
 
-/// Repeatable option dests parsed by `fab task update`.
-pub(crate) const LABEL_APPENDS: [&str; 2] = ["add_label", "remove_label"];
+/// Every repeatable option dest `fab task update` parses: the label edits AND the ref paths. `scan` collects an
+/// append dest into a list (`push_field`) and any other dest into a scalar; `label_lists` reads `add_label`/
+/// `remove_label` as a list, so a label edit parsed without its append dest reads as no edit at all. One set names
+/// both, so a verb call cannot drop one while keeping the other.
+pub(crate) const UPDATE_APPENDS: [&str; 3] = ["add_label", "remove_label", "ref"];
 
 /// Maximum length of a user task/goal label.
 const LABEL_MAX: usize = 64;
@@ -46,6 +50,11 @@ pub(crate) fn clock_asked(got: &Parsed) -> bool {
 
 pub(crate) fn labels_asked(got: &Parsed) -> bool {
     got.opts.contains_key("add_label") || got.opts.contains_key("remove_label")
+}
+
+/// The rows the ref leg asks for: the paths `--ref` named, in order. Empty when the leg is not asked.
+pub(crate) fn ref_asked(got: &Parsed) -> Vec<String> {
+    got.opts.get("ref").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
 fn clean_label(raw: &str, qa_label: &str) -> Result<String, String> {
@@ -121,12 +130,17 @@ pub(crate) fn label_args(got: &Parsed) -> (Vec<String>, Vec<String>) {
 
 pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), String> {
     let labels = labels_asked(got);
+    let refs = ref_asked(got);
     let asked = ["priority", "project", "due", "recheck"]
         .iter()
         .filter(|k| got.opts.contains_key(**k))
         .count()
-        + usize::from(labels);
+        + usize::from(labels)
+        + usize::from(!refs.is_empty());
     if asked != 1 {
+        if !refs.is_empty() {
+            return Err("update takes exactly one of --priority, --project, --due, --recheck, label edits (--add-label/--remove-label), or --ref PATH".into());
+        }
         if labels {
             return Err("update takes exactly one of --priority, --project, --due, --recheck, or label edits (--add-label/--remove-label)".into());
         }
@@ -138,6 +152,42 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
     let why = because(got);
     if clock_asked(got) && why.is_empty() {
         return Err("--due or --recheck needs --because TEXT naming why the clock moves".into());
+    }
+    if !refs.is_empty() {
+        if why.is_empty() {
+            return Err("--ref needs --because TEXT naming why the row's ref is corrected".into());
+        }
+        let mut paths: Vec<String> = Vec::new();
+        for raw in &refs {
+            // The same shape a row's own `--ref` takes at `add` (verbs.rs admit_with_authority: `field`, under the
+            // record's `tasks.field_max`), so a correction cannot write a ref the row never could have carried.
+            let path = crate::text::field(raw.trim());
+            if path.chars().count() > settings.field_max {
+                return Err(format!(
+                    "--ref carries {} characters, over the {}-character bound (tasks.field_max)",
+                    path.chars().count(),
+                    settings.field_max
+                ));
+            }
+            if path.is_empty() {
+                return Err("--ref names the repo-relative path the row corrected its ref to".into());
+            }
+            if !crate::commitproof::path_ref(&path) {
+                return Err(format!(
+                    "--ref {} names no path a commit can touch: a correction answers the commit door, which reads a row's \
+                     refs as repo-relative paths (a slash and a final extension, no scheme, no leading `/` or `~`). The \
+                     other refs a row carries (a claimed:SEAT holder, a lane/NAME) stand as they are.",
+                    crate::text::repr(raw.trim())
+                ));
+            }
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        if paths.len() > crate::verbs::REFS_MAX {
+            return Err(format!("a ref correction names {} paths, the most a record holds is {}", paths.len(), crate::verbs::REFS_MAX));
+        }
+        got.opts.insert("ref".into(), Value::Array(paths.into_iter().map(Value::from).collect()));
     }
     if let Some(rank) = flag(&got.opts, "priority") {
         if settings.exception_priorities.iter().any(|p| p == rank) && why.is_empty() {
@@ -256,7 +306,28 @@ pub(crate) fn update(
     record.locked(|r| {
         let current = editable_row(r, id, scope)?.clone();
         let now = crate::clock::now();
-        let (mut row, note, message) = if clock_asked(got) {
+        let (mut row, note, message) = if !ref_asked(got).is_empty() {
+            if !may_correct(r.root(), &r.settings, &current, by) {
+                return Err("only the row's owner, its project's lead or the integrator may correct its ref".into());
+            }
+            if closed(&current) {
+                return Err(format!("{} is {}; its ref is stopped", s(&current, "id"), s(&current, "state")));
+            }
+            let paths = ref_asked(got);
+            let Some((mut row, old)) = ref_fields(&current, &paths) else {
+                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+            };
+            let shown = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(", ") };
+            row.insert(
+                "ref_correction".into(),
+                json!({"from": old, "to": paths, "by": by, "at": now, "because": why}),
+            );
+            (
+                row,
+                format!("ref {} -> {}: {why}", shown(&old), shown(&paths)),
+                format!("corrected {id}'s ref to {}", shown(&paths)),
+            )
+        } else if clock_asked(got) {
             let row = match clock_fields(r, &current, got, by, &why, now, roster) {
                 Ok(row) => row,
                 Err(Stop::Same(line)) => return Ok(Done::Unchanged(line)),
@@ -300,6 +371,89 @@ pub(crate) fn update(
     })
 }
 
+/// fleetd-front `lanefill_held_out_why`'s WAIT_RE — the one reading of "the moved clock names an external
+/// wait": a wait/held/parked/pending word + on/for/behind/until (blocked + on/by/behind), an optional
+/// article and an optional "reply/answer/word from", then the name. `find_iter` over the because; the
+/// match's last word is the name.
+fn wait_names(because: &str) -> Vec<String> {
+    static WAIT: std::sync::OnceLock<fleetd_infra::regex::Regex> = std::sync::OnceLock::new();
+    let re = WAIT.get_or_init(|| {
+        fleetd_infra::regex::python(
+            r"(?i)\b(?:(?:waits?|waiting|held|holds?|holding|parked|pending)\s+(?:on|for|behind|until)|blocked\s+(?:on|by|behind))\s+(?:(?:a|an|the)\s+)?(?:reply\s+from\s+|answer\s+from\s+|word\s+from\s+)?[A-Za-z][A-Za-z0-9_'-]*",
+        ).expect("a fixed pattern")
+    });
+    re.find_iter(because).filter_map(|m| {
+        // "not "/"never " ahead of the wait phrase is a denial, not a wait (land_cited's reading):
+        // "Not waiting on Ember" records no wait on Ember, while "knot waiting on Zed" or
+        // "whenever waiting on Zed" is not negated because a word boundary is required.
+        let head = because[..m.start()].trim_end();
+        let negated = head.len() < m.start()
+            && head
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("not") || w.eq_ignore_ascii_case("never"));
+        if negated {
+            return None;
+        }
+        m.as_str().split_whitespace().last().map(str::to_owned)
+    }).collect()
+}
+
+/// The possessive the wait phrase may carry ("neon's read") names the person, not a different word.
+fn wait_person_name(raw: &str) -> String {
+    let mut name = raw;
+    if let Some(t) = name.strip_suffix("'s").or_else(|| name.strip_suffix("’s")) {
+        name = t;
+    } else if let Some(t) = name.strip_suffix('\'').or_else(|| name.strip_suffix('’')) {
+        name = t;
+    }
+    name.to_owned()
+}
+
+fn criterion_names(row: &Row, name: &str) -> bool {
+    let needle = name.to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    row.get("criteria").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_str)
+        .any(|c| {
+            let hay = c.to_lowercase();
+            hay.match_indices(&needle).any(|(at, _)| {
+                !hay[..at].ends_with(word) && !hay[at + needle.len()..].starts_with(word)
+            })
+        })
+}
+
+fn clock_wait_refusal(row: &Row, because: &str, roster: &dyn Roster) -> Option<String> {
+    for raw in wait_names(because) {
+        let name = wait_person_name(&raw);
+        if name.len() < 2 {
+            continue;
+        }
+        match roster.seat_label(&name) {
+            // A seat may hold the wait; an unread roster never reads "no seat" on a guess.
+            Some(Some(_)) | None => continue,
+            Some(None) => {}
+        }
+        if criterion_names(row, &name) {
+            continue;
+        }
+        let person = (name.starts_with(|c: char| c.is_ascii_uppercase())
+            && name.chars().any(|c| c.is_ascii_lowercase()))
+            || roster.known(&name) == Some(true);
+        if person {
+            return Some(format!(
+                "a clock move cannot make {} wait on {}: {} is not a seat and the row's criterion does not name them — \
+                 wait on the seat that carries it, or have the criterion name {}",
+                s(row, "id"), name, name, name
+            ));
+        }
+    }
+    None
+}
+
 fn clock_fields(
     r: &Record,
     row: &Row,
@@ -322,6 +476,9 @@ fn clock_fields(
         }
     }
     let mut new = goals::revised(r, row, &fields, by, roster, now, false, &mut Vec::new())?;
+    if let Some(refusal) = clock_wait_refusal(row, why, roster) {
+        return Err(Stop::No(refusal));
+    }
     new.insert("rev".into(), row.get("rev").cloned().unwrap_or(Value::Null));
     let pick = |rec: &Row| -> Map<String, Value> {
         ["due", "recheck_s", "touched"].iter().map(|k| ((*k).to_owned(), rec.get(*k).cloned().unwrap_or(Value::Null))).collect()
@@ -376,6 +533,40 @@ pub(crate) fn move_fields(row: &Row, target: &str, by: &str, now: f64, why: &str
     Some((new, old))
 }
 
+pub(crate) fn may_correct(root: &Path, st: &Settings, row: &Row, by: &str) -> bool {
+    crate::handoff::may_move(root, st, row, by)
+}
+
+/// The row whose `refs` this ref correction leaves: the old PATH refs (the ones the commit door reads) replaced by `paths`,
+/// and every other ref the row carries (a `claimed:SEAT` holder, a `lane/NAME`) left as it is. None when the row already
+/// names exactly these paths and nothing else, so an ask it already holds writes nothing.
+pub(crate) fn ref_fields(row: &Row, paths: &[String]) -> Option<(Row, Vec<String>)> {
+    let mut held: Vec<String> = Vec::new();
+    let mut carried: Vec<Value> = Vec::new();
+    for held_ref in row.get("refs").and_then(Value::as_array).into_iter().flatten() {
+        match held_ref {
+            Value::String(t) if crate::commitproof::path_ref(t) => {
+                if !held.contains(t) {
+                    held.push(t.clone());
+                }
+            }
+            other => carried.push(other.clone()),
+        }
+    }
+    let wanted: Vec<Value> = paths.iter().cloned().map(Value::from).collect();
+    if held == paths {
+        return None;
+    }
+    let mut refs = wanted;
+    refs.extend(carried);
+    if refs.len() > crate::verbs::REFS_MAX {
+        return None;
+    }
+    let mut new = row.clone();
+    new.insert("refs".into(), Value::Array(refs));
+    Some((new, held))
+}
+
 /// Apply validated `--add-label` / `--remove-label` mutations idempotently with a `label_update` witness and audit note.
 /// Returns `None` when the row's labels already match the request (no-op).
 pub(crate) fn label_fields(
@@ -423,4 +614,25 @@ pub(crate) fn label_fields(
         format!("labels {}: {why}", summary.join(" "))
     };
     Some((new, note))
+}
+
+#[cfg(test)]
+mod wait_guard_tests {
+    use super::{wait_names, wait_person_name};
+
+    #[test]
+    fn wait_person_name_strips_curly_apostrophe_without_utf8_panic() {
+        assert_eq!(wait_person_name("Chris’"), "Chris");
+        assert_eq!(wait_person_name("Chris'"), "Chris");
+        assert_eq!(wait_person_name("Ember’s"), "Ember");
+        assert_eq!(wait_person_name("Ember's"), "Ember");
+    }
+
+    #[test]
+    fn wait_names_requires_word_boundary_for_negation() {
+        assert_eq!(wait_names("not waiting on Zed"), Vec::<String>::new());
+        assert_eq!(wait_names("never held for Zed"), Vec::<String>::new());
+        assert_eq!(wait_names("knot waiting on Zed"), vec!["Zed".to_owned()]);
+        assert_eq!(wait_names("whenever waiting on Zed"), vec!["Zed".to_owned()]);
+    }
 }

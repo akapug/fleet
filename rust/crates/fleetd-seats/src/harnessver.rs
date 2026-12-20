@@ -380,10 +380,19 @@ pub fn behind_phrase(reading: &Value) -> Option<String> {
     Some(format!("behind: runs {}, installed {}", word("running"), word("installed")))
 }
 
+/// Maximum byte size of `seat-harness.json` read by cached `readings`.
+const HARNESS_RECORD_MAX_BYTES: u64 = 4 << 20;
+
 /// Every seat's last reading, from the record (`{}` when the record is absent or will not read: no reading is not a
 /// reading of "current").
 pub fn readings(global: &Path) -> BTreeMap<String, Value> {
-    let Ok(Some(doc)) = read_record(&global.join(".state").join(RECORD)) else { return BTreeMap::new() };
+    let path = global.join(".state").join(RECORD);
+    let Ok(bytes) = fleetd_infra::filecache::read_bounded(&path, HARNESS_RECORD_MAX_BYTES) else {
+        return BTreeMap::new();
+    };
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else {
+        return BTreeMap::new();
+    };
     doc.get("readings").and_then(Value::as_object).cloned().unwrap_or_default().into_iter().collect()
 }
 

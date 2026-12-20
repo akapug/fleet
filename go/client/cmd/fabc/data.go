@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -514,11 +515,90 @@ func envNumber(name string, def float64, whole bool) float64 {
 	return max(value, 0)
 }
 
+// diskFree is client.py's disk_free: the bytes an unprivileged writer can still put on path's filesystem (statfs f_bavail,
+// df's Avail). A var so a test can stand a fake filesystem in.
+var diskFree = func(path string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
+// sizeWords is client.py's _size.
+func sizeWords(n int64) string {
+	if n >= 1<<30 || n <= -(1<<30) {
+		return fmt.Sprintf("%.2f GiB", float64(n)/float64(1<<30))
+	}
+	return fmt.Sprintf("%.1f MiB", float64(n)/float64(1<<20))
+}
+
+// artifactRoom is client.py's artifact_room: the most bytes one fetch into base may write and the words naming
+// that bound, or a refusal line when no byte fits. fabd sends no size ahead of the stream, so the bound is the
+// disk's free space less client.artifact_cushion_bytes, read before the first byte, and client.artifact_max_bytes
+// when that is lower (0: no cap); both are door settings (the door's own, else client-settings.json's).
+func artifactRoom(b *fabd.Binding, base, jobID string) (int64, string, string) {
+	cushion, limit := fabd.ArtifactCushionBytes(b), fabd.ArtifactMaxBytes(b)
+	where, err := filepath.Abs(base)
+	if err != nil {
+		where = base
+	}
+	free, err := diskFree(base)
+	if err != nil {
+		return 0, "", fmt.Sprintf("artifact delivery REFUSED for %s: the free space of %s does not read (%v)", jobID, where, err)
+	}
+	room := free - cushion
+	if room <= 0 {
+		return 0, "", fmt.Sprintf("artifact delivery REFUSED for %s: %s has %s free and client.artifact_cushion_bytes keeps %s"+
+			" free, so no byte of it fits; free space there, set FAB_ARTIFACT_DIR to a disk with room, or lower the setting",
+			jobID, where, sizeWords(free), sizeWords(cushion))
+	}
+	if limit > 0 && limit < room {
+		return limit, "over client.artifact_max_bytes " + sizeWords(limit), ""
+	}
+	return room, fmt.Sprintf("%s has %s free and client.artifact_cushion_bytes keeps %s free", where, sizeWords(free),
+		sizeWords(cushion)), ""
+}
+
+// tarPayload is the bytes a delivery's regular files hold, read from its headers alone.
+func tarPayload(tarPath string) (int64, error) {
+	stream, err := os.Open(tarPath)
+	if err != nil {
+		return 0, err
+	}
+	defer stream.Close()
+	reader := tar.NewReader(stream)
+	var total int64
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			return total, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if header.Typeflag == tar.TypeReg {
+			if header.Size < 0 {
+				return 0, fmt.Errorf("artifact %q has negative size %d", header.Name, header.Size)
+			}
+			if header.Size > math.MaxInt64-total {
+				return 0, fmt.Errorf("artifact payload size overflows int64 at %q", header.Name)
+			}
+			total += header.Size
+		}
+	}
+}
+
 // fetchArtifactsOnce is one fetch (client.py _fetch_artifacts_once): (delivered, true), or (_, false) when the stream was
 // cut or damaged and quiet asks the caller to try again; its errors are then the caller's one line, not each file's.
 func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(string), quiet bool) (bool, bool) {
 	fail := func(err error) (bool, bool) {
 		errf("artifact delivery FAILED for %s: %v", jobID, err)
+		return false, true
+	}
+	most, bound, refusal := artifactRoom(b, base, jobID)
+	if refusal != "" {
+		errf("%s", refusal)
 		return false, true
 	}
 	retry := func(err error) (bool, bool) {
@@ -534,12 +614,31 @@ func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(s
 	defer os.RemoveAll(scratch)
 	tarPath := filepath.Join(scratch, "artifacts.tar")
 	request := proto.Request{Op: "job.artifacts", Fields: map[string]any{"project": project, "job": jobID}}
-	if _, err := fabd.CallSink(b, request, tarPath, dataTimeout); err != nil {
+	if _, err := fabd.CallSink(b, request, tarPath, most, dataTimeout); err != nil {
 		var refused *fabd.Refused
+		var full *fabd.SinkFull
+		if errors.As(err, &full) {
+			errf("artifact delivery STOPPED for %s at %s: %s; the partial download was deleted. Free space, set"+
+				" FAB_ARTIFACT_DIR to a disk with room, or raise the setting", jobID, sizeWords(most), bound)
+			return false, true
+		}
 		if errors.As(err, &refused) {
 			return fail(err)
 		}
 		return retry(err)
+	}
+	// Unpacking writes the files again beside the tar: they too keep the cushion.
+	need, err := tarPayload(tarPath)
+	if err != nil {
+		return retry(err)
+	}
+	if left, bound, refusal := artifactRoom(b, scratch, jobID); refusal != "" || need > left {
+		if refusal == "" {
+			refusal = fmt.Sprintf("artifact delivery REFUSED for %s: its files hold %s and unpacking them would pass %s;"+
+				" the download was deleted", jobID, sizeWords(need), bound)
+		}
+		errf("%s", refusal)
+		return false, true
 	}
 	if err := extractData(tarPath, scratch); err != nil {
 		return retry(err)

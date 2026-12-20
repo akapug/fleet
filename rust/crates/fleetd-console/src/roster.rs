@@ -1,7 +1,10 @@
 //! Live `/team` (process tree + exact-session child census) and `/roster` (9 capability dots +
 //! autofold + can-work + last-turn + code-mode + live children) enrichment over the single `SeatWalk` pass.
 
-use crate::backing::{open_read, read_cached_bounded_bytes, read_cached_tail_bytes, PageData, ReadError};
+use crate::backing::{
+    open_read, read_cached_bounded_bytes, read_cached_tail_bytes, settled_dir_stamp, settled_file_stamp, FileStamp,
+    PageData, ReadError,
+};
 use crate::seat_walk::{ChildCensus, RosterSources};
 use fleetd_chat::store::{seat_key, ChatStore};
 use fleetd_infra::time::UtcTimestamp;
@@ -29,6 +32,10 @@ const EPOCH_MS_FLOOR: f64 = 1e12;
 const RULES_CACHE_MAX_FILES: usize = 1024;
 const RULES_CACHE_MAX_EVENTS_PER_FILE: usize = 65_536;
 const RULES_CACHE_MAX_BYTES: usize = 16 << 20;
+const MEMO_SEATS_CACHE_MAX: usize = 32;
+const MEMO_SLOTS_DIR_CACHE_MAX: usize = 32;
+const MEMO_SLOT_FILE_CACHE_MAX: usize = 512;
+const STOP_SLOTS_MAX_FILES: usize = 512;
 
 fn now_s() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
 fn age_since(now: f64, at: f64) -> u64 { if now.is_finite() && at.is_finite() { (now - at).max(0.0) as u64 } else { 0 } }
@@ -126,30 +133,193 @@ fn read_json_obj(path: &Path, max_bytes: u64) -> Result<Option<Map<String, Value
 }
 
 type SeatMemo = (Option<i64>, Option<i64>, Option<i64>);
+type ParsedSeatsRow = (Option<f64>, String, SeatMemo);
+type ParsedSlotRow = (f64, String, SeatMemo);
+type SlotFileEntry = (String, PathBuf);
+type CachedSlotDir = (u64, FileStamp, Vec<SlotFileEntry>);
+
+#[derive(Default)]
+struct MemoCache {
+    tick: u64,
+    seats_jsonl: HashMap<PathBuf, (u64, FileStamp, Vec<ParsedSeatsRow>)>,
+    slots_dirs: HashMap<PathBuf, CachedSlotDir>,
+    slot_files: HashMap<PathBuf, (u64, FileStamp, Option<ParsedSlotRow>)>,
+}
+
+impl MemoCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn bound_map<V>(map: &mut HashMap<PathBuf, (u64, FileStamp, V)>, max: usize) {
+        while map.len() >= max {
+            let Some(oldest) = map.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+}
+
+static MEMO_CACHE: OnceLock<Mutex<MemoCache>> = OnceLock::new();
+
+fn memo_cache() -> &'static Mutex<MemoCache> {
+    MEMO_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let bound = MEMO_SEATS_CACHE_MAX + MEMO_SLOTS_DIR_CACHE_MAX + MEMO_SLOT_FILE_CACHE_MAX;
+            let r = Reading::new("console.roster.memo_cache", "roster.rs:MEMO_CACHE", "stat-keyed seats.jsonl and stopguard-slots cache")
+                .bound(bound);
+            let Some(held) = MEMO_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.seats_jsonl.len() + c.slots_dirs.len() + c.slot_files.len()))])
+        });
+        Mutex::new(MemoCache::default())
+    })
+}
+
+fn parsed_seats_jsonl(path: &Path) -> Vec<ParsedSeatsRow> {
+    let stamp = settled_file_stamp(path);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = memo_cache().lock() {
+            if c.seats_jsonl.get(path).is_some_and(|(_, s, _)| *s == st) {
+                let tick = c.next_tick();
+                if let Some(entry) = c.seats_jsonl.get_mut(path) {
+                    entry.0 = tick;
+                    return entry.2.clone();
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    if let Ok(lines) = read_tail_lines(path, MAX_TAIL_BYTES) {
+        for line in lines {
+            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
+            let Some(seat) = non_empty_any(&obj, &["seat", "name", "from"]) else { continue };
+            let (room, cap, run) = (
+                obj.get("room").and_then(Value::as_i64),
+                obj.get("cap").and_then(Value::as_i64),
+                obj.get("running").and_then(Value::as_i64),
+            );
+            if room.is_some() || cap.is_some() || run.is_some() {
+                rows.push((field_epoch_s(&obj, &["at"]), seat.to_owned(), (room, cap, run)));
+            }
+        }
+    }
+    if let Some(st) = stamp {
+        if settled_file_stamp(path) == Some(st) {
+            if let Ok(mut c) = memo_cache().lock() {
+                MemoCache::bound_map(&mut c.seats_jsonl, MEMO_SEATS_CACHE_MAX);
+                let tick = c.next_tick();
+                c.seats_jsonl.insert(path.to_path_buf(), (tick, st, rows.clone()));
+            }
+        }
+    }
+    rows
+}
+
+fn list_stopguard_slot_files(state_dir: &Path) -> Vec<(String, PathBuf)> {
+    let stamp = settled_dir_stamp(state_dir);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = memo_cache().lock() {
+            if c.slots_dirs.get(state_dir).is_some_and(|(_, s, _)| *s == st) {
+                let tick = c.next_tick();
+                if let Some(entry) = c.slots_dirs.get_mut(state_dir) {
+                    entry.0 = tick;
+                    return entry.2.clone();
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(state_dir) {
+        for entry in entries
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|s| s.starts_with("stopguard-slots-") && s.ends_with(".json")))
+            .take(STOP_SLOTS_MAX_FILES)
+        {
+            let fname = entry.file_name();
+            let stem = fname
+                .to_str()
+                .and_then(|s| s.strip_prefix("stopguard-slots-"))
+                .and_then(|s| s.strip_suffix(".json"))
+                .unwrap_or("")
+                .to_owned();
+            files.push((stem, entry.path()));
+        }
+    }
+    if let Some(st) = stamp {
+        if settled_dir_stamp(state_dir) == Some(st) {
+            if let Ok(mut c) = memo_cache().lock() {
+                MemoCache::bound_map(&mut c.slots_dirs, MEMO_SLOTS_DIR_CACHE_MAX);
+                let tick = c.next_tick();
+                c.slots_dirs.insert(state_dir.to_path_buf(), (tick, st, files.clone()));
+            }
+        }
+    }
+    files
+}
+
+fn parsed_slot_file(path: &Path, stem: &str) -> Option<ParsedSlotRow> {
+    let stamp = settled_file_stamp(path);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = memo_cache().lock() {
+            if c.slot_files.get(path).is_some_and(|(_, s, _)| *s == st) {
+                let tick = c.next_tick();
+                if let Some(entry) = c.slot_files.get_mut(path) {
+                    entry.0 = tick;
+                    return entry.2.clone();
+                }
+            }
+        }
+    }
+    let parsed = (|| -> Option<ParsedSlotRow> {
+        let obj = read_json_obj(path, MAX_SETTINGS_BYTES).ok()??;
+        if obj.get("v").and_then(Value::as_i64) != Some(1) {
+            return None;
+        }
+        let at = field_epoch_s(&obj, &["at"])?;
+        let seat = non_empty(&obj, "seat").unwrap_or(stem);
+        if seat.is_empty() {
+            return None;
+        }
+        let (room, cap, run) = (
+            obj.get("free").or_else(|| obj.get("room")).and_then(Value::as_i64),
+            obj.get("effective").or_else(|| obj.get("cap")).and_then(Value::as_i64),
+            obj.get("running").and_then(Value::as_i64),
+        );
+        (room.is_some() || cap.is_some() || run.is_some()).then(|| (at, seat.to_owned(), (room, cap, run)))
+    })();
+    if let Some(st) = stamp {
+        if settled_file_stamp(path) == Some(st) {
+            if let Ok(mut c) = memo_cache().lock() {
+                MemoCache::bound_map(&mut c.slot_files, MEMO_SLOT_FILE_CACHE_MAX);
+                let tick = c.next_tick();
+                c.slot_files.insert(path.to_path_buf(), (tick, st, parsed.clone()));
+            }
+        }
+    }
+    parsed
+}
 
 /// Free-slots memos from legacy `<chat_dir>/seats.jsonl` and live `<global>/.state/stopguard-slots-<seat>.json`.
 fn read_seats_memos(global_dir: Option<&Path>, chat_dir: &Path, now: f64, fresh_s: f64) -> HashMap<String, SeatMemo> {
     let mut out = HashMap::new();
-    if let Ok(lines) = read_tail_lines(&chat_dir.join("seats.jsonl"), MAX_TAIL_BYTES) {
-        for line in lines {
-            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
-            if field_epoch_s(&obj, &["at"]).is_some_and(|t| now - t > fresh_s) { continue; }
-            let Some(seat) = non_empty_any(&obj, &["seat", "name", "from"]) else { continue };
-            let (room, cap, run) = (obj.get("room").and_then(Value::as_i64), obj.get("cap").and_then(Value::as_i64), obj.get("running").and_then(Value::as_i64));
-            if room.is_some() || cap.is_some() || run.is_some() { out.insert(seat.to_owned(), (room, cap, run)); }
+    for (at, seat, memo) in parsed_seats_jsonl(&chat_dir.join("seats.jsonl")) {
+        if at.is_some_and(|t| now - t > fresh_s) {
+            continue;
         }
+        out.insert(seat, memo);
     }
-    if let Some(entries) = global_dir.and_then(|g| fs::read_dir(g.join(".state")).ok()) {
-        for entry in entries.flatten().filter(|e| e.file_name().to_str().is_some_and(|s| s.starts_with("stopguard-slots-") && s.ends_with(".json"))).take(512) {
-            let fname = entry.file_name();
-            let stem = fname.to_str().and_then(|s| s.strip_prefix("stopguard-slots-")).and_then(|s| s.strip_suffix(".json")).unwrap_or("");
-            let Ok(Some(obj)) = read_json_obj(&entry.path(), MAX_SETTINGS_BYTES) else { continue };
-            if obj.get("v").and_then(Value::as_i64) != Some(1) { continue; }
-            if field_epoch_s(&obj, &["at"]).is_none_or(|t| !(0.0..fresh_s).contains(&(now - t))) { continue; }
-            let seat = non_empty(&obj, "seat").unwrap_or(stem);
-            if seat.is_empty() { continue; }
-            let (room, cap, run) = (obj.get("free").or_else(|| obj.get("room")).and_then(Value::as_i64), obj.get("effective").or_else(|| obj.get("cap")).and_then(Value::as_i64), obj.get("running").and_then(Value::as_i64));
-            if room.is_some() || cap.is_some() || run.is_some() { out.insert(seat.to_owned(), (room, cap, run)); }
+    if let Some(g) = global_dir {
+        for (stem, path) in list_stopguard_slot_files(&g.join(".state")) {
+            let Some((at, seat, memo)) = parsed_slot_file(&path, &stem) else { continue };
+            if !(0.0..fresh_s).contains(&(now - at)) {
+                continue;
+            }
+            out.insert(seat, memo);
         }
     }
     out
@@ -1369,5 +1539,73 @@ mod seat_check_tests {
         unread.state = "unknown".into();
         let doc = seat_check_doc(&unread, "alpha");
         assert_eq!(doc["state"], "unknown", "{doc}");
+    }
+
+    #[test]
+    fn read_seats_memos_caches_warm_reads_and_invalidates_on_file_or_dir_change() {
+        let root = std::env::temp_dir().join(format!("fleet-roster-memo-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let chat = root.join("chat");
+        let state = root.join("global/.state");
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let now = 1_700_000_000.0;
+        let mut seats_jsonl = String::new();
+        for i in 0..256 {
+            seats_jsonl.push_str(&serde_json::to_string(&json!({
+                "seat": format!("legacy-{i}"),
+                "at": now - 10.0,
+                "room": 1,
+                "cap": 4,
+                "running": 3,
+                "pad": "a".repeat(256),
+            })).unwrap());
+            seats_jsonl.push('\n');
+        }
+        fs::write(chat.join("seats.jsonl"), &seats_jsonl).unwrap();
+        fs::write(
+            state.join("stopguard-slots-alpha.json"),
+            serde_json::to_vec(&json!({"v": 1, "at": now - 5.0, "seat": "alpha", "free": 2, "effective": 5, "running": 3})).unwrap(),
+        )
+        .unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        let cold = read_seats_memos(Some(&root.join("global")), &chat, now, MEMO_FRESH_S);
+        assert_eq!(cold.get("alpha"), Some(&(Some(2), Some(5), Some(3))));
+        assert_eq!(cold.get("legacy-0"), Some(&(Some(1), Some(4), Some(3))));
+
+        #[cfg(target_os = "linux")]
+        let rchar_now = || -> u64 {
+            fs::read_to_string("/proc/thread-self/io")
+                .expect("read /proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+        #[cfg(target_os = "linux")]
+        let before = rchar_now();
+        for _ in 0..16 {
+            let warm = read_seats_memos(Some(&root.join("global")), &chat, now, MEMO_FRESH_S);
+            assert_eq!(warm, cold);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let delta = rchar_now().saturating_sub(before);
+            assert!(delta < 4096, "16 warm read_seats_memos passes should read ~0 bytes, moved {delta}");
+        }
+
+        // Dynamic freshness still ages out entries as `now` advances without re-reading disk.
+        let expired = read_seats_memos(Some(&root.join("global")), &chat, now + MEMO_FRESH_S + 100.0, MEMO_FRESH_S);
+        assert!(expired.is_empty(), "expired memos must be filtered even from cache: {expired:?}");
+
+        // Adding a new stopguard-slots file immediately invalidates the dir cache.
+        fs::write(
+            state.join("stopguard-slots-beta.json"),
+            serde_json::to_vec(&json!({"v": 1, "at": now - 1.0, "seat": "beta", "free": 4, "effective": 6, "running": 2})).unwrap(),
+        )
+        .unwrap();
+        let updated = read_seats_memos(Some(&root.join("global")), &chat, now, MEMO_FRESH_S);
+        assert_eq!(updated.get("beta"), Some(&(Some(4), Some(6), Some(2))));
+        let _ = fs::remove_dir_all(&root);
     }
 }

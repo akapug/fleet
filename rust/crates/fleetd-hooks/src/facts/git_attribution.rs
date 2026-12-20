@@ -141,14 +141,7 @@ enum LocalDest {
 }
 
 fn config_needs_ls_remote(cfg_path: &Path) -> bool {
-    match fleetd_infra::fs::read_regular(cfg_path) {
-        Ok(bytes) => {
-            let low = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-            low.contains("hiderefs") || low.contains("[include")
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
+    super::git::config_needs_ls_remote(cfg_path)
 }
 
 fn for_each_ref_prefixes(patterns: &[&str]) -> Option<Vec<String>> {
@@ -604,6 +597,9 @@ pub(crate) fn read_git_rev_parse(ctx: Option<&LiveFactContext>, args: &Value) ->
     let Ok(budget) = Budget::from_seconds(secs, ctx.and_then(|c| c.deadline), LOCAL_DEADLINE_RESERVE) else {
         return Ok(Value::Null);
     };
+    if let Some(sha) = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(Path::new(at), rev) {
+        return Ok(json!({ "rc": 0, "out": format!("{sha}\n") }));
+    }
     let spec = format!("{rev}^{{commit}}");
     Ok(match run_attr_git_budget(at, &["rev-parse", "--verify", "--end-of-options", &spec], None, budget) {
         Ok((rc, out)) => json!({ "rc": rc, "out": out }),
@@ -694,7 +690,13 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
         }
     }
     match live_commits(at, &destination, budget, &["refs/*"]) {
-        Ok(commits) => Ok(json!({ "ok": true, "commits": commits, "target": target, "destination": destination })),
+        Ok(commits) => {
+            // Only the published commits that bound this push: every tip of a busy remote outgrows the answer cap.
+            let commits = ctx
+                .and_then(|c| attribution_clean::bound_for_push(c, at, named.as_deref(), &commits, budget))
+                .unwrap_or(commits);
+            Ok(json!({ "ok": true, "commits": commits, "target": target, "destination": destination }))
+        }
         Err(LiveErr::Truncated) => Err("git.published_tips output truncated".into()),
         Err(LiveErr::Unreadable) => {
             let tracking = tracking_commits(at, &target, &destination, budget);

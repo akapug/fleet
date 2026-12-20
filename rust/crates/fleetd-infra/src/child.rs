@@ -9,11 +9,12 @@
 
 use crate::time::Deadline;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::panic::Location;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ const POLL: Duration = Duration::from_millis(5);
 const ETXTBSY_RETRY_WAIT: Duration = Duration::from_millis(5);
 const ETXTBSY_RETRY_BUDGET: Duration = Duration::from_millis(500);
 
+type IoCounters = (Option<u64>, Option<u64>);
 type ReapTally = (u64, Option<u64>, Option<u64>);
 static REAPED_CHILDREN: Mutex<Option<BTreeMap<(String, String), ReapTally>>> = Mutex::new(None);
 
@@ -181,6 +183,173 @@ pub fn reaped_children() -> Vec<ReapedChild> {
     }
 }
 
+/// Isolated check children by caller label: cumulative isolated runs, measured rchar/wchar bytes (captured from each
+/// transient check service's `/proc/$$/io` receipt), count of isolated runs whose receipt was unavailable, and explicit
+/// direct-fallback runs (whose I/O is already folded into the parent resident's `/proc/<pid>/io` by the kernel and is
+/// never double-billed into `runs`/`rchar`/`wchar`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckChildIo {
+    pub label: String,
+    pub runs: u64,
+    pub rchar: u64,
+    pub wchar: u64,
+    pub unknown_io: u64,
+    pub fallback_runs: u64,
+    pub last_fallback_reason: Option<&'static str>,
+}
+
+static CHECK_CHILDREN: Mutex<Option<BTreeMap<String, CheckChildIo>>> = Mutex::new(None);
+#[cfg(target_os = "linux")]
+static CHECK_SLICE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn record_check_io(label: &str, rchar: Option<u64>, wchar: Option<u64>) {
+    let mut guard = CHECK_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(BTreeMap::new);
+    let row = map.entry(label.to_string()).or_insert_with(|| CheckChildIo {
+        label: label.to_string(),
+        ..CheckChildIo::default()
+    });
+    row.runs = row.runs.saturating_add(1);
+    match (rchar, wchar) {
+        (Some(r), Some(w)) => {
+            row.rchar = row.rchar.saturating_add(r);
+            row.wchar = row.wchar.saturating_add(w);
+        }
+        _ => {
+            row.unknown_io = row.unknown_io.saturating_add(1);
+        }
+    }
+}
+
+fn record_check_fallback(label: &str, reason: &'static str) {
+    let mut guard = CHECK_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(BTreeMap::new);
+    let row = map.entry(label.to_string()).or_insert_with(|| CheckChildIo {
+        label: label.to_string(),
+        ..CheckChildIo::default()
+    });
+    row.fallback_runs = row.fallback_runs.saturating_add(1);
+    row.last_fallback_reason = Some(reason);
+}
+
+/// Cumulative check-child I/O counters, sorted by label.
+pub fn check_children() -> Vec<CheckChildIo> {
+    match CHECK_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(map) => map.values().cloned().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Environment policy for [`capped_in_slice`].
+pub enum IsolatedEnv<'a> {
+    /// Start with a clean environment containing only these `(key, value)` pairs (`Command::env_clear().envs(...)`).
+    Exact(&'a [(OsString, OsString)]),
+    /// Inherit the current process's environment with these `(key, value)` overrides applied (`Command::envs(...)`).
+    InheritWith(&'a [(OsString, OsString)]),
+}
+
+/// Default and catalog bounds for [`CheckSlicePolicy`] (`fleetd.check_slice_*` in `shipped_fleet.json`).
+const CHECK_SLICE_RUNTIME_GRACE_DEFAULT_S: u64 = 5;
+const CHECK_SLICE_RUNTIME_GRACE_MIN_S: u64 = 1;
+const CHECK_SLICE_RUNTIME_GRACE_MAX_S: u64 = 60;
+const CHECK_SLICE_RUNTIME_MIN_DEFAULT_S: u64 = 6;
+const CHECK_SLICE_RUNTIME_MIN_MIN_S: u64 = 1;
+const CHECK_SLICE_RUNTIME_MIN_MAX_S: u64 = 120;
+const CHECK_SLICE_STOP_TIMEOUT_DEFAULT_S: u64 = 5;
+const CHECK_SLICE_STOP_TIMEOUT_MIN_S: u64 = 1;
+const CHECK_SLICE_STOP_TIMEOUT_MAX_S: u64 = 60;
+const CHECK_SLICE_UNIT_STOP_WAIT_DEFAULT_S: u64 = 2;
+const CHECK_SLICE_UNIT_STOP_WAIT_MIN_S: u64 = 1;
+const CHECK_SLICE_UNIT_STOP_WAIT_MAX_S: u64 = 30;
+
+/// Transient user-systemd service timeout policy for [`capped_in_slice`].
+/// Defaults match the shipped `fleetd.check_slice_*` settings catalog entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckSlicePolicy {
+    /// Headroom above caller timeout for `RuntimeMaxSec` (`fleetd.check_slice_runtime_grace_s`).
+    pub runtime_grace_s: u64,
+    /// Minimum `RuntimeMaxSec` passed to systemd (`fleetd.check_slice_runtime_min_s`).
+    pub runtime_min_s: u64,
+    /// `TimeoutStopSec` (seconds) passed to systemd (`fleetd.check_slice_stop_timeout_s`).
+    pub stop_timeout_s: u64,
+    /// Wall wait (seconds) bounding each `systemctl --user kill|stop` call (`fleetd.check_slice_unit_stop_wait_s`).
+    pub unit_stop_wait_s: u64,
+}
+
+impl Default for CheckSlicePolicy {
+    fn default() -> Self {
+        Self {
+            runtime_grace_s: CHECK_SLICE_RUNTIME_GRACE_DEFAULT_S,
+            runtime_min_s: CHECK_SLICE_RUNTIME_MIN_DEFAULT_S,
+            stop_timeout_s: CHECK_SLICE_STOP_TIMEOUT_DEFAULT_S,
+            unit_stop_wait_s: CHECK_SLICE_UNIT_STOP_WAIT_DEFAULT_S,
+        }
+    }
+}
+
+impl CheckSlicePolicy {
+    /// Build a bounded policy from optional setting values, falling back to shipped catalog defaults.
+    pub fn from_options(
+        runtime_grace_s: Option<u64>,
+        runtime_min_s: Option<u64>,
+        stop_timeout_s: Option<u64>,
+        unit_stop_wait_s: Option<u64>,
+    ) -> Self {
+        let def = Self::default();
+        Self {
+            runtime_grace_s: runtime_grace_s.unwrap_or(def.runtime_grace_s),
+            runtime_min_s: runtime_min_s.unwrap_or(def.runtime_min_s),
+            stop_timeout_s: stop_timeout_s.unwrap_or(def.stop_timeout_s),
+            unit_stop_wait_s: unit_stop_wait_s.unwrap_or(def.unit_stop_wait_s),
+        }
+        .sanitized()
+    }
+
+    /// Clamp every field to its shipped catalog range.
+    fn sanitized(self) -> Self {
+        Self {
+            runtime_grace_s: self
+                .runtime_grace_s
+                .clamp(CHECK_SLICE_RUNTIME_GRACE_MIN_S, CHECK_SLICE_RUNTIME_GRACE_MAX_S),
+            runtime_min_s: self
+                .runtime_min_s
+                .clamp(CHECK_SLICE_RUNTIME_MIN_MIN_S, CHECK_SLICE_RUNTIME_MIN_MAX_S),
+            stop_timeout_s: self
+                .stop_timeout_s
+                .clamp(CHECK_SLICE_STOP_TIMEOUT_MIN_S, CHECK_SLICE_STOP_TIMEOUT_MAX_S),
+            unit_stop_wait_s: self
+                .unit_stop_wait_s
+                .clamp(CHECK_SLICE_UNIT_STOP_WAIT_MIN_S, CHECK_SLICE_UNIT_STOP_WAIT_MAX_S),
+        }
+    }
+
+    /// Wall wait duration for `systemctl --user` cleanup calls.
+    #[cfg(target_os = "linux")]
+    fn unit_stop_wait(self) -> Duration {
+        Duration::from_secs(self.sanitized().unit_stop_wait_s)
+    }
+}
+
+/// Options for running a bounded check in an isolated transient user systemd service ([`capped_in_slice`]).
+pub struct CheckSliceOpts<'a> {
+    /// Target user systemd slice (e.g. `"fleet-checks.slice"`). Empty string disables isolation and runs directly.
+    pub slice: &'a str,
+    /// Fixed caller label for [`check_children`] accounting (e.g. `"editcheck"`, `"tick-release-export-check"`).
+    pub label: &'a str,
+    /// Working directory for the command.
+    pub cwd: &'a Path,
+    /// Environment passed to the check command.
+    pub env: IsolatedEnv<'a>,
+    /// Optional stdin bytes piped to the check command.
+    pub stdin: Option<&'a [u8]>,
+    /// Hard wall timeout.
+    pub timeout: Duration,
+    /// Maximum bytes captured from each of stdout and stderr.
+    pub cap: usize,
+    /// Transient unit timeout policy (defaults match `fleetd.check_slice_*` settings).
+    pub policy: CheckSlicePolicy,
+}
+
 /// The runner is the sole waiter. Open immediately after spawn: on Linux the zombie's io
 /// file can become root-owned. The descriptor pins this proc entry, but read nothing until
 /// WNOWAIT confirms exit, even if poll reported an error. A missed open stays unknown.
@@ -201,14 +370,14 @@ fn exited_io(child: &mut Child, file: Option<std::fs::File>) -> (Option<u64>, Op
 }
 
 impl Reap {
-    fn wait_and_note(self, mut child: Child) -> io::Result<ExitStatus> {
+    fn wait_and_note(self, mut child: Child) -> io::Result<(ExitStatus, IoCounters)> {
         #[cfg(target_os = "linux")]
         let counters = exited_io(&mut child, self.io);
         #[cfg(not(target_os = "linux"))]
         let counters = (None, None);
         let status = child.wait()?;
         note_reaped_child(&self.program, self.subcommand.as_deref(), counters);
-        Ok(status)
+        Ok((status, counters))
     }
 }
 
@@ -267,6 +436,16 @@ pub fn bounded(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
 /// `fleetd fold-child` does).
 #[track_caller]
 pub fn capped(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, cap: usize) -> io::Result<Bounded> {
+    capped_inner(cmd, stdin, timeout, cap).map(|(answer, _)| answer)
+}
+
+#[track_caller]
+fn capped_inner(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    cap: usize,
+) -> io::Result<(Bounded, IoCounters)> {
     let pending = take_pending_subcommand();
     let deadline = Deadline::after(timeout).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unrepresentable child deadline"))?;
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -297,9 +476,398 @@ pub fn capped(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, cap: u
         }
         capped_threads(child, stdin, deadline, cap, reap)
     };
-    let answer = run()?;
+    let (answer, counters) = run()?;
     if let (Some(start), Some(input)) = (batch, stdin) { note_batch(start, cmd, input, &answer); }
+    Ok((answer, counters))
+}
+
+/// Run a bounded check in a transient user systemd service under `opts.slice` so its child I/O is NOT folded into
+/// this process's `/proc/<pid>/io` on `wait()`, while capturing its exact `rchar`/`wchar` from `/proc/$$/io` into
+/// [`check_children`]. Falls back cleanly to direct [`capped`] when `opts.slice` is empty or `systemd-run --user` is
+/// unavailable, counting the fallback in `CheckChildIo::fallback_runs` without double-billing direct child I/O into
+/// isolated `runs`/`rchar`/`wchar` (since the kernel already folds direct child I/O into the parent resident).
+#[track_caller]
+pub fn capped_in_slice(
+    program: &OsStr,
+    args: &[OsString],
+    opts: &CheckSliceOpts<'_>,
+) -> io::Result<Bounded> {
+    #[cfg(target_os = "linux")]
+    {
+        capped_in_slice_with_sd(systemd_run_for_slice(opts.slice), program, args, opts)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        capped_direct_for_check(program, args, opts, "non_linux")
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn capped_in_slice_with_sd(
+    sd_bin: Result<PathBuf, &'static str>,
+    program: &OsStr,
+    args: &[OsString],
+    opts: &CheckSliceOpts<'_>,
+) -> io::Result<Bounded> {
+    match sd_bin {
+        Ok(bin) => match try_capped_in_slice(&bin, program, args, opts) {
+            Ok(res) => res,
+            Err(reason) => capped_direct_for_check(program, args, opts, reason),
+        },
+        Err(reason) => capped_direct_for_check(program, args, opts, reason),
+    }
+}
+
+#[track_caller]
+fn capped_direct_for_check(
+    program: &OsStr,
+    args: &[OsString],
+    opts: &CheckSliceOpts<'_>,
+    reason: &'static str,
+) -> io::Result<Bounded> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(opts.cwd);
+    match opts.env {
+        IsolatedEnv::Exact(pairs) => {
+            cmd.env_clear();
+            for (k, v) in pairs {
+                cmd.env(k, v);
+            }
+        }
+        IsolatedEnv::InheritWith(pairs) => {
+            for (k, v) in pairs {
+                cmd.env(k, v);
+            }
+        }
+    }
+    set_pending_subcommand(opts.label.to_string());
+    let answer = capped(&mut cmd, opts.stdin, opts.timeout, opts.cap)?;
+    record_check_fallback(opts.label, reason);
     Ok(answer)
+}
+
+#[cfg(target_os = "linux")]
+fn valid_slice_name(slice: &str) -> bool {
+    !slice.is_empty()
+        && slice.ends_with(".slice")
+        && !slice.starts_with('-')
+        && !slice.contains('/')
+        && slice
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+#[cfg(target_os = "linux")]
+fn find_executable(program: &OsStr) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |p: &Path| {
+        std::fs::metadata(p)
+            .ok()
+            .is_some_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    };
+    if program.as_bytes().contains(&b'/') {
+        let p = Path::new(program);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(p)
+        };
+        return is_exec(&abs).then_some(abs);
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(program);
+        if is_exec(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_run_for_slice(slice: &str) -> Result<PathBuf, &'static str> {
+    use std::os::unix::fs::FileTypeExt;
+    if slice.is_empty() {
+        return Err("empty_slice");
+    }
+    if !valid_slice_name(slice) {
+        return Err("invalid_slice");
+    }
+    let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return Err("no_user_bus");
+    };
+    let sock = Path::new(&xdg).join("systemd").join("private");
+    if !std::fs::metadata(&sock).ok().is_some_and(|m| m.file_type().is_socket()) {
+        return Err("no_user_bus");
+    }
+    if !Path::new("/usr/bin/env").is_file() || !Path::new("/bin/sh").is_file() {
+        return Err("no_systemd_run");
+    }
+    find_executable(OsStr::new("systemd-run")).ok_or("no_systemd_run")
+}
+
+#[cfg(target_os = "linux")]
+const UNIT_LABEL_MAX_CHARS: usize = 48;
+#[cfg(target_os = "linux")]
+const WRAPPER_SCRIPT_INIT_CAP: usize = 512;
+
+#[cfg(target_os = "linux")]
+fn sanitize_unit_label(label: &str) -> String {
+    let clean: String = label
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' { b as char } else { '-' })
+        .take(UNIT_LABEL_MAX_CHARS)
+        .collect();
+    if clean.is_empty() { "check".to_string() } else { clean }
+}
+
+#[cfg(target_os = "linux")]
+struct CheckScratchDir {
+    path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl CheckScratchDir {
+    fn create(label: &str, seq: u64) -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base.join(format!(
+            "fleet-check-{}-{}-{seq}",
+            sanitize_unit_label(label),
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&path)?;
+        Ok(Self { path })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CheckScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn push_sh_single_quoted(buf: &mut Vec<u8>, raw: &[u8]) -> bool {
+    if raw.contains(&0) {
+        return false;
+    }
+    buf.push(b'\'');
+    for &b in raw {
+        if b == b'\'' {
+            buf.extend_from_slice(b"'\\''");
+        } else {
+            buf.push(b);
+        }
+    }
+    buf.push(b'\'');
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn build_check_wrapper_script(
+    started_path: &Path,
+    io_path: &Path,
+    abs_cwd: &Path,
+    env: &[(OsString, OsString)],
+    resolved_program: &Path,
+    args: &[OsString],
+) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut script = Vec::with_capacity(WRAPPER_SCRIPT_INIT_CAP);
+    script.extend_from_slice(b"#!/bin/sh\n: > ");
+    if !push_sh_single_quoted(&mut script, started_path.as_os_str().as_bytes()) {
+        return None;
+    }
+    script.extend_from_slice(b"\ncd ");
+    if !push_sh_single_quoted(&mut script, abs_cwd.as_os_str().as_bytes()) {
+        return None;
+    }
+    script.extend_from_slice(b" || exit 126\n/usr/bin/env -i");
+    for (k, v) in env {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        if kb.is_empty() || kb.contains(&b'=') || kb.contains(&0) || vb.contains(&0) {
+            return None;
+        }
+        let mut kv = Vec::with_capacity(kb.len() + 1 + vb.len());
+        kv.extend_from_slice(kb);
+        kv.push(b'=');
+        kv.extend_from_slice(vb);
+        script.push(b' ');
+        if !push_sh_single_quoted(&mut script, &kv) {
+            return None;
+        }
+    }
+    script.extend_from_slice(b" /bin/sh -c 'exec \"$@\"' _ ");
+    if !push_sh_single_quoted(&mut script, resolved_program.as_os_str().as_bytes()) {
+        return None;
+    }
+    for arg in args {
+        script.push(b' ');
+        if !push_sh_single_quoted(&mut script, arg.as_bytes()) {
+            return None;
+        }
+    }
+    script.extend_from_slice(
+        b"\nrc=$?\nwhile IFS= read -r l; do printf '%s\\n' \"$l\"; done < /proc/$$/io > ",
+    );
+    if !push_sh_single_quoted(&mut script, io_path.as_os_str().as_bytes()) {
+        return None;
+    }
+    script.extend_from_slice(b" 2>/dev/null || :\nexit \"$rc\"\n");
+    Some(script)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_io_text(text: &str) -> (Option<u64>, Option<u64>) {
+    (
+        crate::proc::io_counter(text, "rchar:"),
+        crate::proc::io_counter(text, "wchar:"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_check_io_receipt(path: &Path) -> (Option<u64>, Option<u64>) {
+    let Ok((bytes, _)) = crate::fs::read_no_follow(path, 8192, false) else {
+        return (None, None);
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return (None, None);
+    };
+    parse_proc_io_text(text)
+}
+
+#[cfg(target_os = "linux")]
+fn stop_transient_unit(unit: &str, stop_wait: Duration) {
+    let Some(systemctl) = find_executable(OsStr::new("systemctl")) else {
+        return;
+    };
+    let _ = stop_transient_unit_with(&systemctl, unit, stop_wait);
+}
+
+#[cfg(target_os = "linux")]
+fn stop_transient_unit_with(systemctl: &Path, unit: &str, stop_wait: Duration) -> (bool, bool) {
+    let mut kill = Command::new(systemctl);
+    kill.args(["--user", "kill", "--kill-whom=all", "--signal=SIGKILL", unit]);
+    let kill_done = capped(&mut kill, None, stop_wait, 1024).is_ok_and(|b| b.finished());
+    let mut stop = Command::new(systemctl);
+    stop.args(["--user", "stop", unit]);
+    let stop_done = capped(&mut stop, None, stop_wait, 1024).is_ok_and(|b| b.finished());
+    (kill_done, stop_done)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_slice_program(program: &OsStr) -> Option<PathBuf> {
+    let p = Path::new(program);
+    if p == Path::new("/proc/self/exe") || p == Path::new("/proc/thread-self/exe") {
+        return Some(PathBuf::from(format!("/proc/{}/exe", std::process::id())));
+    }
+    find_executable(program)
+}
+
+/// Attempt to run inside a transient user systemd service. Returns `Err(reason)` if setup or systemd launch
+/// itself failed before the check started, signalling the caller to fall back to direct [`capped`].
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn try_capped_in_slice(
+    systemd_run_bin: &Path,
+    program: &OsStr,
+    args: &[OsString],
+    opts: &CheckSliceOpts<'_>,
+) -> Result<io::Result<Bounded>, &'static str> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let abs_cwd = if opts.cwd.is_absolute() {
+        opts.cwd.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|_| "setup_failed")?.join(opts.cwd)
+    };
+    if !abs_cwd.is_dir() {
+        return Ok(Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "working directory does not exist",
+        )));
+    }
+    let resolved_program = resolve_slice_program(program).ok_or("setup_failed")?;
+    let seq = CHECK_SLICE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scratch = CheckScratchDir::create(opts.label, seq).map_err(|_| "setup_failed")?;
+    let started_path = scratch.path.join("started");
+    let io_path = scratch.path.join("io");
+    let run_sh_path = scratch.path.join("run.sh");
+
+    let effective_env: Vec<(OsString, OsString)> = match opts.env {
+        IsolatedEnv::Exact(pairs) => pairs.to_vec(),
+        IsolatedEnv::InheritWith(overrides) => {
+            let mut merged: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+            for (k, v) in overrides {
+                merged.insert(k.clone(), v.clone());
+            }
+            merged.into_iter().collect()
+        }
+    };
+    let script = build_check_wrapper_script(
+        &started_path,
+        &io_path,
+        &abs_cwd,
+        &effective_env,
+        &resolved_program,
+        args,
+    )
+    .ok_or("setup_failed")?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&run_sh_path)
+        .map_err(|_| "setup_failed")?;
+    file.write_all(&script).map_err(|_| "setup_failed")?;
+    drop(file);
+
+    let policy = opts.policy.sanitized();
+    let unit = format!(
+        "fleet-check-{}-{}-{seq}.service",
+        sanitize_unit_label(opts.label),
+        std::process::id()
+    );
+    let runtime_max_s = opts
+        .timeout
+        .as_secs()
+        .saturating_add(policy.runtime_grace_s)
+        .max(policy.runtime_min_s);
+    let mut sd = Command::new(systemd_run_bin);
+    sd.args(["--user", "--wait", "--pipe", "--quiet", "--collect"]);
+    sd.arg(format!("--slice={}", opts.slice));
+    sd.arg(format!("--unit={unit}"));
+    sd.arg("--working-directory=/");
+    sd.arg("--property=KillMode=control-group");
+    sd.arg(format!("--property=TimeoutStopSec={}", policy.stop_timeout_s));
+    sd.arg(format!("--property=RuntimeMaxSec={runtime_max_s}"));
+    sd.arg("--");
+    sd.arg("/bin/sh");
+    sd.arg(&run_sh_path);
+
+    set_pending_subcommand(format!("slice:{}", opts.label));
+    let answer = capped(&mut sd, opts.stdin, opts.timeout, opts.cap).map_err(|_| "spawn_failed")?;
+    if !answer.finished() {
+        stop_transient_unit(&unit, policy.unit_stop_wait());
+        let (rchar, wchar) = read_check_io_receipt(&io_path);
+        record_check_io(opts.label, rchar, wchar);
+        return Ok(Ok(answer));
+    }
+    if !started_path.exists() {
+        return Err("unit_not_started");
+    }
+    let (rchar, wchar) = read_check_io_receipt(&io_path);
+    record_check_io(opts.label, rchar, wchar);
+    Ok(Ok(answer))
 }
 
 #[cfg(target_os = "linux")]
@@ -329,7 +897,14 @@ fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
 /// Drain pipes, feed stdin, and wait for child exit in one poll(2) loop on Linux: zero helper threads,
 /// zero 5 ms polling sleeps, while keeping the leader unreaped until its pipes close or the deadline hits.
 #[cfg(target_os = "linux")]
-fn capped_poll(mut child: Child, pidfd: std::os::fd::OwnedFd, stdin: Option<&[u8]>, deadline: Deadline, cap: usize, reap: Reap) -> io::Result<Bounded> {
+fn capped_poll(
+    mut child: Child,
+    pidfd: std::os::fd::OwnedFd,
+    stdin: Option<&[u8]>,
+    deadline: Deadline,
+    cap: usize,
+    reap: Reap,
+) -> io::Result<(Bounded, IoCounters)> {
     use std::os::fd::AsRawFd;
     let mut in_pipe = stdin.filter(|b| !b.is_empty()).and_then(|_| child.stdin.take());
     if in_pipe.is_none() { drop(child.stdin.take()); }
@@ -406,10 +981,10 @@ fn capped_poll(mut child: Child, pidfd: std::os::fd::OwnedFd, stdin: Option<&[u8
     }
     if !exited || out_pipe.is_some() || err_pipe.is_some() || in_pipe.is_some() {
         stop(&mut child);
-        return Ok(Bounded { status: None, out: Vec::new(), err: Vec::new() });
+        return Ok((Bounded { status: None, out: Vec::new(), err: Vec::new() }, (None, None)));
     }
-    let status = reap.wait_and_note(child)?;
-    Ok(Bounded { status: Some(status), out, err })
+    let (status, counters) = reap.wait_and_note(child)?;
+    Ok((Bounded { status: Some(status), out, err }, counters))
 }
 
 #[cfg(target_os = "linux")]
@@ -429,7 +1004,13 @@ fn drain_nonblocking<R: Read>(pipe: &mut Option<R>, dst: &mut Vec<u8>, cap: usiz
     }
 }
 
-fn capped_threads(mut child: Child, stdin: Option<&[u8]>, deadline: Deadline, cap: usize, reap: Reap) -> io::Result<Bounded> {
+fn capped_threads(
+    mut child: Child,
+    stdin: Option<&[u8]>,
+    deadline: Deadline,
+    cap: usize,
+    reap: Reap,
+) -> io::Result<(Bounded, IoCounters)> {
     // Written beside the reads, so input larger than the pipe never blocks the bound; dropped, it closes stdin.
     let feed = stdin.zip(child.stdin.take()).map(|(bytes, mut pipe)| {
         let bytes = bytes.to_vec();
@@ -449,10 +1030,13 @@ fn capped_threads(mut child: Child, stdin: Option<&[u8]>, deadline: Deadline, ca
         if deadline.is_expired() { exited = false; break; }
         std::thread::sleep(POLL.min(deadline.remaining()));
     }
-    if !exited { stop(&mut child); return Ok(Bounded { status: None, out: Vec::new(), err: Vec::new() }); }
-    let status = reap.wait_and_note(child)?;
+    if !exited {
+        stop(&mut child);
+        return Ok((Bounded { status: None, out: Vec::new(), err: Vec::new() }, (None, None)));
+    }
+    let (status, counters) = reap.wait_and_note(child)?;
     if let Some(feed) = feed { let _ = feed.join(); }
-    Ok(Bounded { status: Some(status), out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default() })
+    Ok((Bounded { status: Some(status), out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default() }, counters))
 }
 
 fn drain<R: Read + Send + 'static>(pipe: Option<R>, cap: usize) -> JoinHandle<Vec<u8>> {
@@ -549,7 +1133,7 @@ mod tests {
             io: std::fs::File::open(format!("/proc/{}/io", child.id())).ok(),
         };
         let deadline = Deadline::after(Duration::from_secs(10)).unwrap();
-        let got = capped_threads(child, Some(b"hello\n"), deadline, 32, reap).unwrap();
+        let (got, _) = capped_threads(child, Some(b"hello\n"), deadline, 32, reap).unwrap();
         assert_eq!(got.out, b"hello");
         let row = reaped_children().into_iter().find(|r| r.0 == label).unwrap();
         assert!(row.3.is_some_and(|r| r >= 6));
@@ -687,5 +1271,403 @@ mod tests {
         let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
         assert_eq!(fields[2], stat.split(' ').next().unwrap(), "the child leads its own process group: {stat}");
         assert_eq!(cgroup.trim_end(), std::fs::read_to_string("/proc/self/cgroup").unwrap().trim_end(), "the child left its caller's cgroup");
+    }
+
+    #[test]
+    fn capped_in_slice_fallback_preserves_streams_env_and_records_check_io() {
+        let dir = scratch("slice-fallback");
+        let label = "test-slice-fallback";
+        let env = vec![
+            (OsString::from("FOO"), OsString::from("a$b${HOME}\nline2")),
+            (OsString::from("EMPTY"), OsString::from("")),
+        ];
+        let script = "in=$(cat); printf 'in=%s|foo=%s|empty=%s|pwd=%s|home=%s' \"$in\" \"$FOO\" \"$EMPTY\" \"$PWD\" \"${HOME-unset}\"; printf 'err-line' >&2; exit 7";
+        let args = vec![OsString::from("-c"), OsString::from(script)];
+        let opts = CheckSliceOpts {
+            slice: "",
+            label,
+            cwd: &dir,
+            env: IsolatedEnv::Exact(&env),
+            stdin: Some(b"hello-in"),
+            timeout: Duration::from_secs(10),
+            cap: 1 << 16,
+            policy: CheckSlicePolicy::default(),
+        };
+        let got = capped_in_slice(OsStr::new("sh"), &args, &opts).unwrap();
+        assert_eq!(got.code(), Some(7), "{got:?}");
+        assert_eq!(got.err_text(), "err-line");
+        let want = format!("in=hello-in|foo=a$b${{HOME}}\nline2|empty=|pwd={}|home=unset", dir.display());
+        assert_eq!(got.out_text(), want);
+        let row = check_children().into_iter().find(|r| r.label == label).expect("recorded fallback row");
+        assert_eq!(row.runs, 0, "direct fallback must not bill isolated runs: {row:?}");
+        assert_eq!(row.rchar, 0, "direct fallback must not double-bill rchar: {row:?}");
+        assert_eq!(row.wchar, 0, "direct fallback must not double-bill wchar: {row:?}");
+        assert_eq!(row.unknown_io, 0, "direct fallback must not bump unknown_io: {row:?}");
+        assert_eq!(row.fallback_runs, 1, "direct fallback must increment fallback_runs: {row:?}");
+        assert_eq!(row.last_fallback_reason, Some("empty_slice"), "{row:?}");
+
+        // Invalid slice name also falls back cleanly without double-billing isolated counters.
+        let bad_label = "test-slice-invalid";
+        let bad_opts = CheckSliceOpts {
+            slice: "../evil.slice",
+            label: bad_label,
+            cwd: &dir,
+            env: IsolatedEnv::Exact(&env),
+            stdin: Some(b"hi"),
+            timeout: Duration::from_secs(10),
+            cap: 1 << 16,
+            policy: CheckSlicePolicy::default(),
+        };
+        let bad_got = capped_in_slice(OsStr::new("sh"), &args, &bad_opts).unwrap();
+        assert_eq!(bad_got.code(), Some(7), "{bad_got:?}");
+        let bad_row = check_children().into_iter().find(|r| r.label == bad_label).expect("recorded invalid fallback");
+        assert_eq!((bad_row.runs, bad_row.rchar, bad_row.wchar, bad_row.fallback_runs), (0, 0, 0, 1), "{bad_row:?}");
+        assert_eq!(bad_row.last_fallback_reason, Some("invalid_slice"), "{bad_row:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn check_wrapper_script_captures_proc_io_and_preserves_dollar_env() {
+        let dir = scratch("wrapper-script");
+        let started = dir.join("started");
+        let io_file = dir.join("io");
+        let run_sh = dir.join("run.sh");
+        let env = vec![
+            (OsString::from("VAL"), OsString::from("lit$HOME/${USER}/'q'")),
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        ];
+        let args = vec![
+            OsString::from("-c"),
+            OsString::from("in=$(cat); printf '%s|%s' \"$in\" \"$VAL\"; dd if=/dev/zero bs=65536 count=16 of=/dev/null 2>/dev/null; exit 4"),
+        ];
+        let script = build_check_wrapper_script(
+            &started,
+            &io_file,
+            &dir,
+            &env,
+            Path::new("/bin/sh"),
+            &args,
+        )
+        .expect("script built");
+        std::fs::write(&run_sh, &script).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&run_sh);
+        let got = bounded(&mut cmd, Some(b"pipe-data"), Duration::from_secs(10)).unwrap();
+        assert_eq!(got.code(), Some(4), "{got:?}");
+        assert_eq!(got.out_text(), "pipe-data|lit$HOME/${USER}/'q'");
+        assert!(started.exists(), "started marker created");
+        let (rchar, wchar) = read_check_io_receipt(&io_file);
+        assert!(rchar.is_some_and(|r| r >= 1 << 20), "expected >= 1 MiB rchar, got {rchar:?}");
+        assert!(wchar.is_some_and(|w| w >= 1 << 20), "expected >= 1 MiB wchar, got {wchar:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_proc_io_and_record_check_io_handle_missing_receipts() {
+        let sample = "rchar: 4194304\nwchar: 1048576\nsyscr: 10\nsyscw: 5\n";
+        assert_eq!(parse_proc_io_text(sample), (Some(4_194_304), Some(1_048_576)));
+        assert_eq!(parse_proc_io_text("corrupt"), (None, None));
+        let label = "test-record-check-io";
+        record_check_io(label, Some(100), Some(40));
+        record_check_io(label, None, None);
+        record_check_io(label, Some(250), Some(60));
+        let row = check_children().into_iter().find(|r| r.label == label).unwrap();
+        assert_eq!(row.runs, 3);
+        assert_eq!(row.rchar, 350);
+        assert_eq!(row.wchar, 100);
+        assert_eq!(row.unknown_io, 1);
+    }
+
+    /// Integration tooth: proves a 4 MiB child read in `capped_in_slice("fleet-checks.slice")` does NOT fold into
+    /// parent `/proc/self/io` (`< 256 KiB` delta) while `check_children()` bills `>= 4 MiB` (whereas direct
+    /// `capped()` folds `>= 4 MiB` into parent `/proc/self/io`).
+    #[test]
+    fn capped_in_slice_isolates_child_io_from_parent_proc_io() {
+        let Ok(_) = systemd_run_for_slice("fleet-checks.slice") else {
+            eprintln!("skipping live systemd-run isolation tooth: no user systemd bus");
+            return;
+        };
+        let self_rchar = || -> u64 {
+            let text = std::fs::read_to_string("/proc/self/io").unwrap();
+            crate::proc::io_counter(&text, "rchar:").unwrap()
+        };
+        let dir = scratch("slice-io-iso");
+        let label = "test-slice-io-iso";
+        let env = vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+        let args = vec![
+            OsString::from("-c"),
+            OsString::from("dd if=/dev/zero bs=1048576 count=4 of=/dev/null 2>/dev/null; printf ok"),
+        ];
+        // Baseline proof (RED without isolation): direct `capped()` folds >= 4 MiB into parent /proc/self/io.
+        let mut direct = Command::new("/bin/sh");
+        direct.args(&args).current_dir(&dir);
+        let before_direct = self_rchar();
+        let d_got = capped(&mut direct, None, Duration::from_secs(10), 1024).unwrap();
+        let direct_delta = self_rchar().saturating_sub(before_direct);
+        assert!(d_got.ok() && d_got.out_text() == "ok", "{d_got:?}");
+        assert!(direct_delta >= 4 << 20, "expected direct capped() to fold >= 4 MiB into parent, got {direct_delta}");
+
+        // GREEN with `capped_in_slice`: parent /proc/self/io gains < 256 KiB while check_children() bills >= 4 MiB.
+        // Retry once if a sibling test thread reaped a large child inside the same 30 ms window.
+        let mut best_iso_delta = u64::MAX;
+        for _ in 0..2 {
+            let before_iso = self_rchar();
+            let opts = CheckSliceOpts {
+                slice: "fleet-checks.slice",
+                label,
+                cwd: &dir,
+                env: IsolatedEnv::Exact(&env),
+                stdin: None,
+                timeout: Duration::from_secs(15),
+                cap: 1024,
+                policy: CheckSlicePolicy::default(),
+            };
+            let got = capped_in_slice(OsStr::new("sh"), &args, &opts).unwrap();
+            let iso_delta = self_rchar().saturating_sub(before_iso);
+            assert!(got.ok() && got.out_text() == "ok", "{got:?}");
+            best_iso_delta = best_iso_delta.min(iso_delta);
+            if best_iso_delta < 256 << 10 {
+                break;
+            }
+        }
+        assert!(
+            best_iso_delta < 256 << 10,
+            "isolated check folded {best_iso_delta} B into parent /proc/self/io (expected < 256 KiB; direct was {direct_delta} B)"
+        );
+        let row = check_children().into_iter().find(|r| r.label == label).expect("billed in check_children");
+        assert!(row.runs >= 1 && row.rchar >= 4 << 20, "expected >= 4 MiB billed in check_children, got {row:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn try_capped_in_slice_passes_exact_systemd_flags_and_falls_back_when_unit_never_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("fake-sd-run");
+        let argv_log = dir.join("argv.log");
+        let fake_ok = dir.join("fake-systemd-run-ok");
+        let fake_ok_src = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+            argv_log.display()
+        );
+        std::fs::write(&fake_ok, fake_ok_src).unwrap();
+        std::fs::set_permissions(&fake_ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let label = "test-fake-sd-run";
+        let env = vec![
+            (OsString::from("KEEP"), OsString::from("a$b${HOME}")),
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        ];
+        let args = vec![
+            OsString::from("-c"),
+            OsString::from("in=$(cat); printf '%s|%s' \"$in\" \"$KEEP\"; dd if=/dev/zero bs=65536 count=16 of=/dev/null 2>/dev/null; exit 5"),
+        ];
+        let opts = CheckSliceOpts {
+            slice: "fleet-checks.slice",
+            label,
+            cwd: &dir,
+            env: IsolatedEnv::Exact(&env),
+            stdin: Some(b"from-stdin"),
+            timeout: Duration::from_secs(10),
+            cap: 1 << 16,
+            policy: CheckSlicePolicy::default(),
+        };
+        let got = try_capped_in_slice(&fake_ok, OsStr::new("sh"), &args, &opts)
+            .expect("fake systemd-run launched wrapper")
+            .unwrap();
+        assert_eq!(got.code(), Some(5), "{got:?}");
+        assert_eq!(got.out_text(), "from-stdin|a$b${HOME}");
+
+        let logged: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        for required in [
+            "--user",
+            "--wait",
+            "--pipe",
+            "--quiet",
+            "--collect",
+            "--slice=fleet-checks.slice",
+            "--working-directory=/",
+            "--property=KillMode=control-group",
+            "--property=TimeoutStopSec=5",
+            "--property=RuntimeMaxSec=15",
+            "--",
+            "/bin/sh",
+        ] {
+            assert!(logged.iter().any(|a| a == required), "missing {required} in {logged:?}");
+        }
+        assert!(
+            logged.iter().any(|a| a.starts_with("--unit=fleet-check-test-fake-sd-run-")),
+            "missing unique unit name in {logged:?}"
+        );
+        let row = check_children().into_iter().find(|r| r.label == label).expect("recorded check io");
+        assert!(row.runs >= 1 && row.rchar >= 1 << 20 && row.wchar >= 1 << 20, "{row:?}");
+
+        // Mode 2: systemd-run fails before starting run.sh (no started marker) -> returns Err("unit_not_started")
+        // and capped_in_slice_with_sd falls back cleanly without double-billing isolated counters.
+        let fake_fail = dir.join("fake-systemd-run-fail");
+        std::fs::write(&fake_fail, "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_fail, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let res = try_capped_in_slice(&fake_fail, OsStr::new("sh"), &args, &opts);
+        assert_eq!(res.err(), Some("unit_not_started"), "failed unit launch must report unit_not_started");
+
+        let fb_label = "test-fake-sd-fail-fallback";
+        let fb_opts = CheckSliceOpts { label: fb_label, ..opts };
+        let fb_got = capped_in_slice_with_sd(Ok(fake_fail), OsStr::new("sh"), &args, &fb_opts).unwrap();
+        assert_eq!(fb_got.code(), Some(5), "{fb_got:?}");
+        assert_eq!(fb_got.out_text(), "from-stdin|a$b${HOME}");
+        let fb_row = check_children().into_iter().find(|r| r.label == fb_label).expect("recorded unit_not_started fallback");
+        assert_eq!((fb_row.runs, fb_row.rchar, fb_row.wchar, fb_row.fallback_runs), (0, 0, 0, 1), "{fb_row:?}");
+        assert_eq!(fb_row.last_fallback_reason, Some("unit_not_started"), "{fb_row:?}");
+
+        // Mode 3: missing systemd-run binary -> spawn_failed fallback without double-billing.
+        let spawn_label = "test-fake-sd-spawn-fail";
+        let spawn_opts = CheckSliceOpts { label: spawn_label, ..fb_opts };
+        let spawn_got = capped_in_slice_with_sd(Ok(dir.join("no-such-systemd-run")), OsStr::new("sh"), &args, &spawn_opts).unwrap();
+        assert_eq!(spawn_got.code(), Some(5), "{spawn_got:?}");
+        let spawn_row = check_children().into_iter().find(|r| r.label == spawn_label).expect("recorded spawn_failed fallback");
+        assert_eq!((spawn_row.runs, spawn_row.rchar, spawn_row.wchar, spawn_row.fallback_runs), (0, 0, 0, 1), "{spawn_row:?}");
+        assert_eq!(spawn_row.last_fallback_reason, Some("spawn_failed"), "{spawn_row:?}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn try_capped_in_slice_honors_custom_policy_and_stop_wait() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("custom-policy");
+        let argv_log = dir.join("argv.log");
+        let fake_ok = dir.join("fake-systemd-run-policy");
+        let fake_ok_src = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+            argv_log.display()
+        );
+        std::fs::write(&fake_ok, fake_ok_src).unwrap();
+        std::fs::set_permissions(&fake_ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let clamped = CheckSlicePolicy::from_options(Some(0), Some(999), None, Some(0));
+        assert_eq!(
+            clamped,
+            CheckSlicePolicy {
+                runtime_grace_s: 1,
+                runtime_min_s: 120,
+                stop_timeout_s: 5,
+                unit_stop_wait_s: 1,
+            }
+        );
+        assert_eq!(clamped.unit_stop_wait(), Duration::from_secs(1));
+
+        let policy = CheckSlicePolicy {
+            runtime_grace_s: 12,
+            runtime_min_s: 25,
+            stop_timeout_s: 9,
+            unit_stop_wait_s: 1,
+        };
+        let env = vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+        let args = vec![OsString::from("-c"), OsString::from("printf ok")];
+
+        // Case 1: timeout 10s + grace 12s = 22s < min 25s -> RuntimeMaxSec=25, TimeoutStopSec=9.
+        let opts_min = CheckSliceOpts {
+            slice: "fleet-checks.slice",
+            label: "test-custom-policy-min",
+            cwd: &dir,
+            env: IsolatedEnv::Exact(&env),
+            stdin: None,
+            timeout: Duration::from_secs(10),
+            cap: 1024,
+            policy,
+        };
+        let got = try_capped_in_slice(&fake_ok, OsStr::new("sh"), &args, &opts_min)
+            .expect("custom policy min launched")
+            .unwrap();
+        assert!(got.ok() && got.out_text() == "ok", "{got:?}");
+        let logged: Vec<String> = std::fs::read_to_string(&argv_log).unwrap().lines().map(str::to_string).collect();
+        assert!(logged.iter().any(|a| a == "--property=TimeoutStopSec=9"), "expected TimeoutStopSec=9 in {logged:?}");
+        assert!(logged.iter().any(|a| a == "--property=RuntimeMaxSec=25"), "expected RuntimeMaxSec=25 in {logged:?}");
+
+        // Case 2: timeout 30s + grace 12s = 42s > min 25s -> RuntimeMaxSec=42.
+        let opts_grace = CheckSliceOpts {
+            timeout: Duration::from_secs(30),
+            label: "test-custom-policy-grace",
+            ..opts_min
+        };
+        let got2 = try_capped_in_slice(&fake_ok, OsStr::new("sh"), &args, &opts_grace)
+            .expect("custom policy grace launched")
+            .unwrap();
+        assert!(got2.ok() && got2.out_text() == "ok", "{got2:?}");
+        let logged2: Vec<String> = std::fs::read_to_string(&argv_log).unwrap().lines().map(str::to_string).collect();
+        assert!(logged2.iter().any(|a| a == "--property=RuntimeMaxSec=42"), "expected RuntimeMaxSec=42 in {logged2:?}");
+
+        // Case 3: stop_transient_unit_with passes exact systemctl kill+stop calls and enforces stop_wait on a hung call.
+        let ctl_log = dir.join("ctl.log");
+        let fake_ctl_ok = dir.join("fake-systemctl-ok");
+        std::fs::write(&fake_ctl_ok, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", ctl_log.display())).unwrap();
+        std::fs::set_permissions(&fake_ctl_ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(stop_transient_unit_with(&fake_ctl_ok, "fleet-check-test.service", policy.unit_stop_wait()), (true, true));
+        let ctl_lines: Vec<String> = std::fs::read_to_string(&ctl_log).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(
+            ctl_lines,
+            vec![
+                "--user kill --kill-whom=all --signal=SIGKILL fleet-check-test.service".to_string(),
+                "--user stop fleet-check-test.service".to_string(),
+            ]
+        );
+
+        let late_marker = dir.join("late");
+        let fake_ctl_hang = dir.join("fake-systemctl-hang");
+        std::fs::write(&fake_ctl_hang, format!("#!/bin/sh\nsleep 10\n: > '{}'\n", late_marker.display())).unwrap();
+        std::fs::set_permissions(&fake_ctl_hang, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            stop_transient_unit_with(&fake_ctl_hang, "fleet-check-test.service", Duration::from_millis(120)),
+            (false, false)
+        );
+        assert!(!late_marker.exists(), "stop_wait must kill hung systemctl before late marker");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn try_capped_in_slice_resolves_proc_self_exe_to_parent_image_not_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("self-exe-wrapper");
+        let fake_ok = dir.join("fake-systemd-run-ok");
+        std::fs::write(
+            &fake_ok,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let test_name = "child::tests::try_capped_in_slice_resolves_proc_self_exe_to_parent_image_not_sh";
+        let args = vec![
+            OsString::from("--list"),
+            OsString::from("--exact"),
+            OsString::from(test_name),
+        ];
+        let env = vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+        let opts = CheckSliceOpts {
+            slice: "fleet-checks.slice",
+            label: "test-self-exe",
+            cwd: &dir,
+            env: IsolatedEnv::Exact(&env),
+            stdin: None,
+            timeout: Duration::from_secs(10),
+            cap: 1 << 16,
+            policy: CheckSlicePolicy::default(),
+        };
+        for self_path in ["/proc/self/exe", "/proc/thread-self/exe"] {
+            let got = try_capped_in_slice(&fake_ok, OsStr::new(self_path), &args, &opts)
+                .expect("wrapper launched")
+                .unwrap();
+            assert_eq!(got.code(), Some(0), "{self_path} must exec parent binary, not /bin/sh: {got:?}");
+            assert!(
+                got.out_text().contains(test_name),
+                "{self_path} output did not come from parent test binary: {}",
+                got.out_text()
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

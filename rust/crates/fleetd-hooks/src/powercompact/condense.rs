@@ -1,14 +1,17 @@
 //! Portions of tool-outcome hint extraction and `[WITHDRAWN]` tombstoning are adapted from
 //! `sig-cv` (`obs_mask.rs:181-371`, `session_seed.rs:330-344, 416-460`, `assumptions.rs:8, 139-167`),
+//! and the structural observation trim of Part 3 is adapted from `sig-cv` (`obs_trim.rs:1-520`),
 //! dual-licensed under MIT OR Apache-2.0:
 //!   Copyright (c) 2026 Ember Arlynx, Alif Jakir, and Contributors (MIT / Apache-2.0).
 
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use serde_json::{json, Map, Value};
 
@@ -26,6 +29,16 @@ const MAX_WITHDRAW_REASON_CHARS: usize = 120;
 pub const MIN_KEEP_COMMANDS: usize = 5;
 /// Maximum trailing transcript bytes scanned for transcript-embedded withdrawal events.
 const TRANSCRIPT_WITHDRAW_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+/// Streaming read buffer size for transcript withdrawal scans (avoids multi-MiB Vec doubling).
+const WITHDRAWAL_SCAN_BUF_BYTES: usize = 64 << 10;
+/// Anchor length hashed at head and before `complete_end` to verify append-only transcript integrity.
+const WITHDRAWAL_ANCHOR_BYTES: u64 = 256;
+/// Maximum cached transcripts in the bounded LRU withdrawal scanner.
+const WITHDRAWAL_CACHE_MAX_ENTRIES: usize = 64;
+/// Maximum cached withdrawal sidecars in the bounded LRU sidecar cache.
+const WITHDRAWAL_SIDECAR_CACHE_MAX_ENTRIES: usize = 64;
+/// Same-second racy-mtime window before trusting a stat stamp without probing bytes.
+const WITHDRAWAL_RACY_S: f64 = 2.0;
 /// Canonical tombstone prefix for withdrawn statements (`sig-cv assumptions.rs`).
 pub const WITHDRAWN_TOMBSTONE_PREFIX: &str = "[WITHDRAWN]";
 
@@ -319,6 +332,461 @@ pub fn format_condensed_tool_call(command: Option<&str>, raw_bytes: usize, outco
     }
 }
 
+// --- Part 1b: Superseded reads (sig-cv `turns.rs` `NormalizedSession::superseded_read_turns`) -------------------------
+//
+// A read of a file that was later read or written again is superseded: only the latest view of each file needs to
+// survive a compaction, so the earlier read drops out of the working tail entirely. Adapted from sig-cv
+// `turns.rs:60-95` (MIT OR Apache-2.0, Copyright (c) 2026 Ember Arlynx, Alif Jakir, and Contributors); fleet
+// adaptation: the tail carries condensed one-line commands rather than typed turns, so the touch is parsed back
+// out of the `Read <path>` / `Edit <path>` command shape [`summarize_tool_use`] writes.
+
+/// The `(is_read, path)` a condensed file-tool command touches, or None when the command is not a file tool.
+/// Read-class tools (`Read`, `read_file`) mark the touch a read; write-class tools (`Edit`, `Write`, `MultiEdit`,
+/// `NotebookEdit`, `edit_file`, `write_file`) a write. The path is the whole remainder of the command line, since
+/// [`summarize_tool_use`] renders `{tool} {path}` and paths may carry spaces.
+pub fn file_tool_touch(command: &str) -> Option<(bool, &str)> {
+    let (tool, path) = command.split_once(' ')?;
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    match tool {
+        "Read" | "read_file" => Some((true, path)),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file" => Some((false, path)),
+        _ => None,
+    }
+}
+
+/// Drops every `tool_result` tail item whose condensed command is a read of a file a later item reads or writes
+/// again (sig-cv `superseded_read_turns`): the latest view of each file is what a successor needs, the superseded
+/// read is noise. Non-read commands, reads of files never touched again, and items without a command survive
+/// untouched. Order of the survivors is preserved.
+pub fn drop_superseded_reads(items: &mut Vec<Value>) {
+    use std::collections::HashMap;
+    // The last tail position that touches each path, any touch class.
+    let mut last_touch: HashMap<String, usize> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(command) = item.get("command").and_then(Value::as_str) else { continue };
+        if let Some((_, path)) = file_tool_touch(command) {
+            last_touch.insert(path.to_owned(), idx);
+        }
+    }
+    let mut idx = 0usize;
+    items.retain(|item| {
+        let keep = match item.get("command").and_then(Value::as_str).and_then(|c| file_tool_touch(c)) {
+            Some((true, path)) => last_touch.get(path).is_some_and(|&last| last == idx),
+            _ => true,
+        };
+        idx += 1;
+        keep
+    });
+}
+// A large tool result keeps its SHAPE instead of collapsing to the 72-char hint alone: every top-level key, every
+// error field and the first+last items of each array survive while bulk is replaced by `[... N items elided...]`
+// markers; JSON Lines are treated as an array of records; other text keeps its head, tail and failure lines. Fleet
+// adaptation: sig-v2's markers point at a CAS digest (`-> sig blob get <blake3>`); fleetd-hooks has no retrievable
+// blob store, so the markers carry no blob-get suffix. Trimming is a pure function of the observation and the
+// configuration, so the same output always renders to the same bytes.
+
+/// Raw outputs at or under this size keep only the 72-char hint path; larger ones are structurally trimmed.
+pub const STRUCT_TRIM_MIN_RAW_BYTES: usize = 6 * 1024;
+/// Default size a large observation is trimmed towards inside a condensed tail item.
+pub const DEFAULT_STRUCT_TRIM_TARGET_BYTES: usize = 2 * 1024;
+
+/// Array items kept under an error field, front and back (`sig-cv obs_trim.rs:21-22`).
+const ERROR_KEEP_HEAD_ITEMS: usize = 8;
+const ERROR_KEEP_TAIL_ITEMS: usize = 4;
+/// Longest log line kept whole.
+const MAX_LOG_LINE_BYTES: usize = 400;
+
+/// Configuration for the structural trim (`sig-cv obs_trim.rs:28-44`), sized for a condensed carry tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObsTrimConfig {
+    /// Observations at or under this size are left alone; larger ones are trimmed towards it.
+    pub target_bytes: usize,
+    /// Leading items kept from each array.
+    pub keep_head_items: usize,
+    /// Trailing items kept from each array.
+    pub keep_tail_items: usize,
+    /// Longest string value kept whole.
+    pub max_string_bytes: usize,
+    /// Longest string kept whole under an error field.
+    pub max_error_string_bytes: usize,
+    /// Leading and trailing lines kept from a plain-text log.
+    pub keep_head_lines: usize,
+    pub keep_tail_lines: usize,
+    /// Failure-reporting lines kept from the middle of a log.
+    pub keep_signal_lines: usize,
+}
+
+impl Default for ObsTrimConfig {
+    fn default() -> Self {
+        Self {
+            target_bytes: DEFAULT_STRUCT_TRIM_TARGET_BYTES,
+            keep_head_items: 2,
+            keep_tail_items: 1,
+            max_string_bytes: 512,
+            max_error_string_bytes: 2_048,
+            keep_head_lines: 12,
+            keep_tail_lines: 20,
+            keep_signal_lines: 24,
+        }
+    }
+}
+
+/// Which shape one trimmed observation had (`sig-cv obs_trim.rs:61-67`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObsTrimFormat {
+    Json,
+    JsonLines,
+    Log,
+}
+
+/// A trimmed observation and what was removed from it (`sig-cv obs_trim.rs:69-83`, without the CAS digest).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrimmedObservation {
+    pub text: String,
+    pub format: ObsTrimFormat,
+    pub raw_bytes: u64,
+    pub trimmed_bytes: u64,
+    pub elided_array_items: u64,
+    /// Objects and arrays replaced whole because they sat too deep.
+    pub elided_containers: u64,
+    pub elided_string_bytes: u64,
+    pub elided_lines: u64,
+}
+
+/// Keys whose values explain a failure and are kept as intact as possible (`sig-cv obs_trim.rs:86-109`).
+fn is_error_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "error"
+            | "errors"
+            | "err"
+            | "message"
+            | "msg"
+            | "stderr"
+            | "reason"
+            | "detail"
+            | "details"
+            | "code"
+            | "status"
+            | "exit_code"
+            | "exitcode"
+            | "failure"
+            | "failures"
+            | "panic"
+            | "traceback"
+            | "stack"
+            | "diagnostics"
+    )
+}
+
+fn floor_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+#[derive(Clone, Copy)]
+struct TrimLevel {
+    head: usize,
+    tail: usize,
+    max_string: usize,
+    /// Containers at this depth or deeper are replaced by a one-line marker.
+    max_depth: usize,
+}
+
+#[derive(Default)]
+struct Elided {
+    items: u64,
+    containers: u64,
+    string_bytes: u64,
+}
+
+struct Trimmer {
+    level: TrimLevel,
+    max_error_string: usize,
+    elided: Elided,
+}
+
+impl Trimmer {
+    fn items_marker(count: usize) -> Value {
+        Value::String(format!("[... {count} items elided ...]"))
+    }
+
+    fn string(&mut self, text: &str, in_error: bool) -> String {
+        let limit = if in_error { self.max_error_string.max(self.level.max_string) } else { self.level.max_string };
+        if text.len() <= limit {
+            return text.to_owned();
+        }
+        let head_end = floor_boundary(text, limit - limit / 3);
+        let tail_start = ceil_boundary(text, text.len() - limit / 3);
+        let dropped = tail_start.saturating_sub(head_end);
+        self.elided.string_bytes += dropped as u64;
+        format!("{}[... {dropped} bytes elided ...]{}", &text[..head_end], &text[tail_start.max(head_end)..])
+    }
+
+    /// Keep the paths to diagnostics even inside a record that would otherwise disappear.
+    fn diagnostics(&mut self, value: &Value) -> Option<Value> {
+        match value {
+            Value::Object(fields) => {
+                let mut kept = Map::new();
+                for (key, child) in fields {
+                    let diagnostic = if is_error_key(key) {
+                        self.value(child, 0, true)
+                    } else {
+                        match self.diagnostics(child) {
+                            Some(d) => d,
+                            None => continue,
+                        }
+                    };
+                    kept.insert(key.clone(), diagnostic);
+                }
+                (!kept.is_empty()).then_some(Value::Object(kept))
+            }
+            Value::Array(items) => {
+                let kept: Vec<Value> = items.iter().filter_map(|item| self.diagnostics(item)).collect();
+                (!kept.is_empty()).then_some(Value::Array(kept))
+            }
+            _ => None,
+        }
+    }
+
+    fn value(&mut self, value: &Value, depth: usize, in_error: bool) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.string(text, in_error)),
+            Value::Array(items) => {
+                if !in_error && depth >= self.level.max_depth && !items.is_empty() {
+                    self.elided.containers += 1;
+                    if let Some(diagnostics) = self.diagnostics(value) {
+                        return diagnostics;
+                    }
+                    self.elided.items += items.len() as u64;
+                    return Self::items_marker(items.len());
+                }
+                let (head, tail) =
+                    if in_error { (ERROR_KEEP_HEAD_ITEMS, ERROR_KEEP_TAIL_ITEMS) } else { (self.level.head, self.level.tail) };
+                if items.len() <= head.saturating_add(tail).saturating_add(1) {
+                    return Value::Array(items.iter().map(|item| self.value(item, depth + 1, in_error)).collect());
+                }
+                let mut kept = Vec::with_capacity(head + tail + 1);
+                for item in &items[..head] {
+                    kept.push(self.value(item, depth + 1, in_error));
+                }
+                let mut dropped = 0;
+                for item in &items[head..items.len() - tail] {
+                    if let Some(diagnostic) = self.diagnostics(item) {
+                        if dropped > 0 {
+                            kept.push(Self::items_marker(dropped));
+                            dropped = 0;
+                        }
+                        kept.push(diagnostic);
+                    } else {
+                        dropped += 1;
+                        self.elided.items += 1;
+                    }
+                }
+                if dropped > 0 {
+                    kept.push(Self::items_marker(dropped));
+                }
+                for item in &items[items.len() - tail..] {
+                    kept.push(self.value(item, depth + 1, in_error));
+                }
+                Value::Array(kept)
+            }
+            Value::Object(fields) => {
+                if !in_error && depth >= self.level.max_depth && !fields.is_empty() {
+                    self.elided.containers += 1;
+                    if let Some(diagnostics) = self.diagnostics(value) {
+                        return diagnostics;
+                    }
+                    return Value::String(format!("[object with {} keys elided ...]", fields.len()));
+                }
+                let mut kept = Map::new();
+                for (key, child) in fields {
+                    let child_in_error = in_error || is_error_key(key);
+                    kept.insert(key.clone(), self.value(child, depth + 1, child_in_error));
+                }
+                Value::Object(kept)
+            }
+            scalar => scalar.clone(),
+        }
+    }
+}
+
+/// Successively harder settings; the first whose output fits the target is used (`sig-cv obs_trim.rs:282-322`).
+fn trim_levels(cfg: &ObsTrimConfig) -> [TrimLevel; 6] {
+    let string = cfg.max_string_bytes.max(64);
+    [
+        TrimLevel { head: cfg.keep_head_items, tail: cfg.keep_tail_items, max_string: string, max_depth: usize::MAX },
+        TrimLevel { head: 1, tail: 1, max_string: (string / 2).max(64), max_depth: usize::MAX },
+        TrimLevel { head: 1, tail: 0, max_string: (string / 4).max(64), max_depth: usize::MAX },
+        TrimLevel { head: 1, tail: 0, max_string: (string / 4).max(64), max_depth: 4 },
+        TrimLevel { head: 1, tail: 0, max_string: 64, max_depth: 2 },
+        TrimLevel { head: 1, tail: 0, max_string: 64, max_depth: 1 },
+    ]
+}
+
+fn trim_values(values: &[Value], as_lines: bool, raw: &str, cfg: &ObsTrimConfig) -> TrimmedObservation {
+    let mut best: Option<(String, Elided)> = None;
+    for level in trim_levels(cfg) {
+        let mut trimmer = Trimmer { level, max_error_string: cfg.max_error_string_bytes, elided: Elided::default() };
+        let text = if as_lines {
+            let records = Value::Array(values.to_vec());
+            match trimmer.value(&records, 0, false) {
+                Value::Array(lines) => lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+                other => other.to_string(),
+            }
+        } else {
+            trimmer.value(&values[0], 0, false).to_string()
+        };
+        let fits = text.len() <= cfg.target_bytes;
+        best = Some((text, trimmer.elided));
+        if fits {
+            break;
+        }
+    }
+    let (text, elided) = best.unwrap_or_default();
+    TrimmedObservation {
+        trimmed_bytes: text.len() as u64,
+        text,
+        format: if as_lines { ObsTrimFormat::JsonLines } else { ObsTrimFormat::Json },
+        raw_bytes: raw.len() as u64,
+        elided_array_items: elided.items,
+        elided_containers: elided.containers,
+        elided_string_bytes: elided.string_bytes,
+        elided_lines: 0,
+    }
+}
+
+/// Trims a JSON object, array, string, or JSON Lines stream larger than `cfg.target_bytes`
+/// (`sig-cv obs_trim.rs:376-401`). Returns `None` when `raw` already fits, or is not JSON of either form. The result
+/// is valid JSON (one value per line for JSON Lines) with object keys in sorted order.
+pub fn trim_large_json_observation(raw: &str, cfg: &ObsTrimConfig) -> Option<TrimmedObservation> {
+    if raw.len() <= cfg.target_bytes {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if !trimmed.starts_with(['{', '[', '"']) {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Some(trim_values(&[value], false, raw, cfg));
+    }
+    let mut records = Vec::new();
+    for line in trimmed.lines().filter(|line| !line.trim().is_empty()) {
+        records.push(serde_json::from_str::<Value>(line).ok()?);
+    }
+    (records.len() >= 2).then(|| trim_values(&records, true, raw, cfg))
+}
+
+fn is_signal_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["error", "panic", "fail", "fatal", "exception", "traceback", "denied", "timed out"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn clip_log_line(line: &str) -> &str {
+    &line[..floor_boundary(line, MAX_LOG_LINE_BYTES)]
+}
+
+fn render_log(lines: &[&str], head: usize, tail: usize, signals: usize) -> (String, u64) {
+    let tail_start = lines.len().saturating_sub(tail).max(head.min(lines.len()));
+    let mut keep = vec![false; lines.len()];
+    for flag in keep.iter_mut().take(head) {
+        *flag = true;
+    }
+    for flag in keep.iter_mut().skip(tail_start) {
+        *flag = true;
+    }
+    let mut budget = signals;
+    for (index, line) in lines.iter().enumerate() {
+        if budget == 0 {
+            break;
+        }
+        if !keep[index] && is_signal_line(line) {
+            keep[index] = true;
+            budget -= 1;
+        }
+    }
+    let mut out = String::new();
+    let (mut gap, mut dropped) = (0u64, 0u64);
+    for (index, line) in lines.iter().enumerate() {
+        if !keep[index] {
+            gap += 1;
+            continue;
+        }
+        if gap > 0 {
+            out.push_str(&format!("[... {gap} lines elided ...]\n"));
+            dropped += gap;
+            gap = 0;
+        }
+        out.push_str(clip_log_line(line));
+        out.push('\n');
+    }
+    if gap > 0 {
+        out.push_str(&format!("[... {gap} lines elided ...]\n"));
+        dropped += gap;
+    }
+    (out, dropped)
+}
+
+/// Trims plain text larger than `cfg.target_bytes` as a log: the head, the tail and the lines reporting a failure
+/// are kept, each clipped to a fixed width (`sig-cv obs_trim.rs:474-509`).
+pub fn trim_large_log_observation(raw: &str, cfg: &ObsTrimConfig) -> Option<TrimmedObservation> {
+    if raw.len() <= cfg.target_bytes {
+        return None;
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let (mut head, mut tail, mut signals) = (cfg.keep_head_lines.max(1), cfg.keep_tail_lines.max(1), cfg.keep_signal_lines);
+    loop {
+        let (text, elided_lines) = render_log(&lines, head, tail, signals);
+        if text.len() <= cfg.target_bytes || (head == 1 && tail == 1 && signals == 0) {
+            return Some(TrimmedObservation {
+                trimmed_bytes: text.len() as u64,
+                text,
+                format: ObsTrimFormat::Log,
+                raw_bytes: raw.len() as u64,
+                elided_array_items: 0,
+                elided_containers: 0,
+                elided_string_bytes: 0,
+                elided_lines,
+            });
+        }
+        head = (head / 2).max(1);
+        tail = (tail / 2).max(1);
+        signals /= 2;
+    }
+}
+
+/// Trims an observation larger than `cfg.target_bytes`: as JSON when it is JSON, as a log otherwise
+/// (`sig-cv obs_trim.rs:511-520`). Returns `None` when it already fits.
+pub fn trim_large_observation(raw: &str, cfg: &ObsTrimConfig) -> Option<TrimmedObservation> {
+    trim_large_json_observation(raw, cfg).or_else(|| trim_large_log_observation(raw, cfg))
+}
+
+/// The condensation path's structural trim: a raw tool output larger than [`STRUCT_TRIM_MIN_RAW_BYTES`] keeps its
+/// shape beside the 72-char outcome hint, trimmed towards [`ObsTrimConfig::default`]; smaller outputs keep only the
+/// hint. Returns `None` when the output is small enough that the hint already carries all surviving structure.
+pub fn struct_trim_tool_output(raw: &str) -> Option<TrimmedObservation> {
+    if raw.len() < STRUCT_TRIM_MIN_RAW_BYTES {
+        return None;
+    }
+    trim_large_observation(raw, &ObsTrimConfig::default())
+}
+
 // --- Part 2: Recorded Withdrawn Statements --------------------------------------------------------------------------
 
 /// One recorded statement withdrawal event (unified with `owner-words.withdrawn.jsonl`).
@@ -364,7 +832,11 @@ pub fn record_withdrawal(global_dir: &Path, session: &str, event: &Withdrawal) -
         row["superseded_by"] = json!(event.superseded_by.trim());
     }
     let line = format!("{}\n", fleetd_infra::pyjson::dumps_value(&row, None, true));
-    append_jsonl_line(&path, &line)
+    let res = append_jsonl_line(&path, &line);
+    if res.is_ok() {
+        invalidate_sidecar_cache(&path);
+    }
+    res
 }
 
 /// Appends one recorded `"restore"` event to `<global>/.state/powercompact/<session>.withdrawn.jsonl`.
@@ -381,86 +853,676 @@ pub fn record_restore(global_dir: &Path, session: &str, id: &str, by: &str, at: 
         "at": at.trim(),
     });
     let line = format!("{}\n", fleetd_infra::pyjson::dumps_value(&row, None, true));
-    append_jsonl_line(&path, &line)
+    let res = append_jsonl_line(&path, &line);
+    if res.is_ok() {
+        invalidate_sidecar_cache(&path);
+    }
+    res
 }
 
-/// Applies one JSONL line from a withdrawal sidecar or transcript to `out`.
-pub(super) fn apply_withdrawal_line(line: &str, out: &mut BTreeMap<String, Withdrawal>, require_type: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_meta(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+
+    fn is_settled(self, now_wall: f64) -> bool {
+        let mtime_s = self.mtime as f64 + self.mtime_nsec as f64 * 1e-9;
+        let ctime_s = self.ctime as f64 + self.ctime_nsec as f64 * 1e-9;
+        now_wall - mtime_s.max(ctime_s) >= WITHDRAWAL_RACY_S
+    }
+}
+
+fn wall_now_s() -> f64 {
+    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedWithdrawalOp {
+    Withdraw(Withdrawal),
+    Restore { id: String, by: String, at: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexedWithdrawalEvent {
+    line_start: u64,
+    op: ParsedWithdrawalOp,
+}
+
+#[derive(Clone)]
+struct TranscriptWithdrawalEntry {
+    tick: u64,
+    stamp: FileStamp,
+    window_start: u64,
+    complete_end: u64,
+    anchor_head: String,
+    anchor_tail: String,
+    events: Vec<IndexedWithdrawalEvent>,
+    eof_event: Option<IndexedWithdrawalEvent>,
+}
+
+#[derive(Default)]
+struct TranscriptWithdrawalCache {
+    tick: u64,
+    entries: HashMap<PathBuf, TranscriptWithdrawalEntry>,
+}
+
+impl TranscriptWithdrawalCache {
+    fn touch_get(&mut self, path: &Path) -> Option<TranscriptWithdrawalEntry> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(path)?;
+        entry.tick = tick;
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, path: PathBuf, mut entry: TranscriptWithdrawalEntry) {
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        if !self.entries.contains_key(&path) && self.entries.len() >= WITHDRAWAL_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(path, entry);
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+}
+
+fn transcript_withdrawal_cache() -> &'static Mutex<TranscriptWithdrawalCache> {
+    static CACHE: OnceLock<Mutex<TranscriptWithdrawalCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[derive(Clone)]
+struct SidecarEntry {
+    tick: u64,
+    stamp: FileStamp,
+    events: Vec<ParsedWithdrawalOp>,
+}
+
+#[derive(Default)]
+struct SidecarCache {
+    tick: u64,
+    entries: HashMap<PathBuf, SidecarEntry>,
+}
+
+impl SidecarCache {
+    fn get_matching(&mut self, path: &Path, stamp: FileStamp) -> Option<Vec<ParsedWithdrawalOp>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        entry.tick = tick;
+        Some(entry.events.clone())
+    }
+
+    fn insert(&mut self, path: PathBuf, stamp: FileStamp, events: Vec<ParsedWithdrawalOp>) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if !self.entries.contains_key(&path) && self.entries.len() >= WITHDRAWAL_SIDECAR_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(path, SidecarEntry { tick, stamp, events });
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+}
+
+fn sidecar_cache() -> &'static Mutex<SidecarCache> {
+    static CACHE: OnceLock<Mutex<SidecarCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn invalidate_sidecar_cache(path: &Path) {
+    sidecar_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let limit = haystack.len() - rest.len();
+    let mut i = 0;
+    while i < limit {
+        if haystack[i] == first && haystack[i + 1..i + 1 + rest.len()] == *rest {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_withdrawal_line(line: &str, require_type: bool) -> Option<ParsedWithdrawalOp> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return;
+        return None;
     }
     if require_type && !trimmed.contains("withdrawal") {
-        return;
+        return None;
     }
     let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(trimmed.as_bytes()) else {
-        return;
+        return None;
     };
     if require_type {
         if obj.get("isSidechain").is_some_and(truthy) {
-            return;
+            return None;
         }
         if !matches!(obj.get("type").and_then(Value::as_str), Some("withdrawal" | "statement_withdrawal")) {
-            return;
+            return None;
         }
     }
-    let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
+    let id = obj.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let by = obj.get("by").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let at = obj.get("at").and_then(Value::as_str).unwrap_or("").trim().to_owned();
     match obj.get("act").and_then(Value::as_str) {
-        Some("withdraw") => {
-            out.insert(
-                id.to_owned(),
-                Withdrawal {
-                    id: id.to_owned(),
-                    by: obj.get("by").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-                    at: obj.get("at").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-                    because: obj.get("because").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-                    superseded_by: obj.get("superseded_by").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-                },
-            );
+        Some("withdraw") => Some(ParsedWithdrawalOp::Withdraw(Withdrawal {
+            id: id.to_owned(),
+            by,
+            at,
+            because: obj.get("because").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+            superseded_by: obj.get("superseded_by").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+        })),
+        Some("restore") => Some(ParsedWithdrawalOp::Restore {
+            id: id.to_owned(),
+            by,
+            at,
+        }),
+        _ => None,
+    }
+}
+
+fn apply_withdrawal_op(op: &ParsedWithdrawalOp, out: &mut BTreeMap<String, Withdrawal>) {
+    match op {
+        ParsedWithdrawalOp::Withdraw(ev) => {
+            out.insert(ev.id.clone(), ev.clone());
         }
-        Some("restore") => {
+        ParsedWithdrawalOp::Restore { id, .. } => {
             out.remove(id);
         }
-        _ => {}
     }
 }
 
 fn read_withdrawal_sidecar(path: &Path, out: &mut BTreeMap<String, Withdrawal>) {
+    let now_wall = wall_now_s();
+    let stat = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {
+            let stamp = FileStamp::from_meta(&m);
+            Some((stamp, stamp.is_settled(now_wall)))
+        }
+        _ => {
+            invalidate_sidecar_cache(path);
+            return;
+        }
+    };
+    if let Some((stamp, true)) = stat {
+        let hit = sidecar_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_matching(path, stamp);
+        if let Some(ops) = hit {
+            for op in &ops {
+                apply_withdrawal_op(op, out);
+            }
+            return;
+        }
+    }
     let bytes = match read_regular(path) {
         Ok(b) => b,
-        Err(_) => return,
+        Err(_) => {
+            invalidate_sidecar_cache(path);
+            return;
+        }
     };
+    let mut ops = Vec::new();
     for line in String::from_utf8_lossy(&bytes).lines() {
-        apply_withdrawal_line(line, out, false);
+        if let Some(op) = parse_withdrawal_line(line, false) {
+            apply_withdrawal_op(&op, out);
+            ops.push(op);
+        }
+    }
+    if let Some((stamp, true)) = stat {
+        let still_same = fs::symlink_metadata(path)
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .is_some_and(|m| FileStamp::from_meta(&m) == stamp);
+        if still_same {
+            sidecar_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.to_path_buf(), stamp, ops);
+        }
     }
 }
 
-fn read_transcript_withdrawals_tail(transcript: &str, scan_bytes: u64, out: &mut BTreeMap<String, Withdrawal>) {
-    if transcript.is_empty() || scan_bytes == 0 {
-        return;
+fn read_anchor_hash(fh: &mut File, offset: u64, len: u64, bytes_read: &mut u64) -> Option<String> {
+    if len == 0 {
+        return Some(String::new());
     }
+    let mut buf = vec![0u8; len as usize];
+    fh.seek(SeekFrom::Start(offset)).ok()?;
+    fh.read_exact(&mut buf).ok()?;
+    *bytes_read = bytes_read.saturating_add(len);
+    Some(sha256_hex(&buf))
+}
+
+fn compute_anchors(fh: &mut File, complete_end: u64, bytes_read: &mut u64) -> Option<(String, String)> {
+    if complete_end == 0 {
+        return Some((String::new(), String::new()));
+    }
+    let head_len = complete_end.min(WITHDRAWAL_ANCHOR_BYTES);
+    let head = read_anchor_hash(fh, 0, head_len, bytes_read)?;
+    if complete_end <= WITHDRAWAL_ANCHOR_BYTES {
+        return Some((head.clone(), head));
+    }
+    let tail_off = complete_end.saturating_sub(WITHDRAWAL_ANCHOR_BYTES);
+    let tail = read_anchor_hash(fh, tail_off, WITHDRAWAL_ANCHOR_BYTES, bytes_read)?;
+    Some((head, tail))
+}
+
+fn verify_anchors(fh: &mut File, entry: &TranscriptWithdrawalEntry, bytes_read: &mut u64) -> bool {
+    if entry.complete_end == 0 {
+        return false;
+    }
+    let head_len = entry.complete_end.min(WITHDRAWAL_ANCHOR_BYTES);
+    let Some(head) = read_anchor_hash(fh, 0, head_len, bytes_read) else {
+        return false;
+    };
+    if head != entry.anchor_head {
+        return false;
+    }
+    if entry.complete_end <= WITHDRAWAL_ANCHOR_BYTES {
+        return head == entry.anchor_tail;
+    }
+    let tail_off = entry.complete_end.saturating_sub(WITHDRAWAL_ANCHOR_BYTES);
+    let Some(tail) = read_anchor_hash(fh, tail_off, WITHDRAWAL_ANCHOR_BYTES, bytes_read) else {
+        return false;
+    };
+    tail == entry.anchor_tail
+}
+
+fn stream_scan_withdrawals(
+    fh: &mut File,
+    read_from: u64,
+    read_end: u64,
+    skip_start_offset: Option<u64>,
+    bytes_read: &mut u64,
+) -> Option<(Vec<IndexedWithdrawalEvent>, Option<IndexedWithdrawalEvent>, Option<u64>)> {
+    if read_from >= read_end {
+        return Some((Vec::new(), None, None));
+    }
+    fh.seek(SeekFrom::Start(read_from)).ok()?;
+    let to_read = read_end - read_from;
+    let mut reader = BufReader::with_capacity(WITHDRAWAL_SCAN_BUF_BYTES, Read::by_ref(fh).take(to_read));
+    let mut line_buf = Vec::new();
+    let mut cur_offset = read_from;
+    let mut complete_end: Option<u64> = None;
+    let mut events = Vec::new();
+    let mut eof_event = None;
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        *bytes_read = bytes_read.saturating_add(n as u64);
+        let line_start = cur_offset;
+        cur_offset += n as u64;
+        let has_nl = line_buf.ends_with(b"\n");
+        if has_nl {
+            complete_end = Some(cur_offset);
+        }
+        if skip_start_offset.is_some_and(|s| line_start <= s) {
+            continue;
+        }
+        if !contains_bytes(&line_buf, b"withdrawal") {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line_buf);
+        let Some(op) = parse_withdrawal_line(&line, true) else {
+            continue;
+        };
+        let indexed = IndexedWithdrawalEvent { line_start, op };
+        if has_nl {
+            events.push(indexed);
+        } else {
+            eof_event = Some(indexed);
+        }
+    }
+    Some((events, eof_event, complete_end))
+}
+
+fn scan_slice_withdrawals(
+    buf: &[u8],
+    read_from: u64,
+    skip_start_offset: Option<u64>,
+) -> (Vec<IndexedWithdrawalEvent>, Option<IndexedWithdrawalEvent>, Option<u64>) {
+    if buf.is_empty() {
+        return (Vec::new(), None, None);
+    }
+    let mut cur_offset = read_from;
+    let mut complete_end: Option<u64> = None;
+    let mut events = Vec::new();
+    let mut eof_event = None;
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let nl_rel = buf[pos..].iter().position(|&b| b == b'\n');
+        let (end, has_nl) = match nl_rel {
+            Some(rel) => (pos + rel + 1, true),
+            None => (buf.len(), false),
+        };
+        let line_buf = &buf[pos..end];
+        let line_start = cur_offset;
+        cur_offset += line_buf.len() as u64;
+        pos = end;
+        if has_nl {
+            complete_end = Some(cur_offset);
+        }
+        if skip_start_offset.is_some_and(|s| line_start <= s) {
+            continue;
+        }
+        if !contains_bytes(line_buf, b"withdrawal") {
+            continue;
+        }
+        let line = String::from_utf8_lossy(line_buf);
+        let Some(op) = parse_withdrawal_line(&line, true) else {
+            continue;
+        };
+        let indexed = IndexedWithdrawalEvent { line_start, op };
+        if has_nl {
+            events.push(indexed);
+        } else {
+            eof_event = Some(indexed);
+        }
+    }
+    (events, eof_event, complete_end)
+}
+
+fn compute_anchors_from_tail(
+    tail: &crate::transcript_tail::TailRead,
+    complete_end: u64,
+) -> Option<(String, String)> {
+    if complete_end == 0 {
+        return Some((String::new(), String::new()));
+    }
+    if tail.file_start != 0 || complete_end > tail.size {
+        return None;
+    }
+    let slice = tail.as_slice();
+    let head_len = complete_end.min(WITHDRAWAL_ANCHOR_BYTES) as usize;
+    if slice.len() < head_len {
+        return None;
+    }
+    let head = sha256_hex(&slice[..head_len]);
+    if complete_end <= WITHDRAWAL_ANCHOR_BYTES {
+        return Some((head.clone(), head));
+    }
+    let tail_off = complete_end.saturating_sub(WITHDRAWAL_ANCHOR_BYTES) as usize;
+    let tail_end = complete_end as usize;
+    if slice.len() < tail_end {
+        return None;
+    }
+    let tail_hash = sha256_hex(&slice[tail_off..tail_end]);
+    Some((head, tail_hash))
+}
+
+fn filter_window_ops(
+    events: &[IndexedWithdrawalEvent],
+    eof_event: Option<&IndexedWithdrawalEvent>,
+    start: u64,
+) -> Vec<ParsedWithdrawalOp> {
+    let keep = |ev: &IndexedWithdrawalEvent| start == 0 || ev.line_start > start;
+    let mut out = Vec::new();
+    for ev in events {
+        if keep(ev) {
+            out.push(ev.op.clone());
+        }
+    }
+    if let Some(ev) = eof_event.filter(|e| keep(e)) {
+        out.push(ev.op.clone());
+    }
+    out
+}
+
+/// Scans `transcript`'s trailing `scan_bytes` for non-sidechain withdrawal/restore events using a
+/// bounded incremental LRU cache (stat-validated on unchanged settled files, anchor-validated on
+/// appends/racy writes, and 64 KiB streaming on cold misses). Returns `(events, bytes_read)`.
+fn scan_transcript_withdrawals_at(
+    transcript: &str,
+    scan_bytes: u64,
+    now_wall: f64,
+) -> (Vec<ParsedWithdrawalOp>, u64) {
+    scan_transcript_withdrawals_with_tail(transcript, scan_bytes, now_wall, None)
+}
+
+fn scan_transcript_withdrawals_with_tail(
+    transcript: &str,
+    scan_bytes: u64,
+    now_wall: f64,
+    settings: Option<&BTreeMap<String, Value>>,
+) -> (Vec<ParsedWithdrawalOp>, u64) {
+    if transcript.is_empty() || scan_bytes == 0 {
+        return (Vec::new(), 0);
+    }
+    let path = PathBuf::from(transcript);
+    let meta = match fs::metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            transcript_withdrawal_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+            return (Vec::new(), 0);
+        }
+    };
+    let stamp = FileStamp::from_meta(&meta);
+    let size = stamp.size;
+    let start = size.saturating_sub(scan_bytes);
+    let settled = stamp.is_settled(now_wall);
+
+    let cached = transcript_withdrawal_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .touch_get(&path);
+
+    // Fast path 1: settled unchanged file already covered by cached window -> 0 bytes read, 0 opens.
+    if let Some(entry) = cached.as_ref().filter(|e| settled && e.stamp == stamp && e.window_start <= start) {
+        return (filter_window_ops(&entry.events, entry.eof_event.as_ref(), start), 0);
+    }
+
+    let warm_target = settings
+        .filter(|s| crate::transcript_tail::hold_bytes(s) > 0)
+        .and_then(|_| fleetd_infra::fs::shared_target(&path).ok());
+
     let mut fh = match super::attach::open_transcript(transcript) {
         Ok(f) => f,
-        Err(_) => return,
+        Err(_) => {
+            transcript_withdrawal_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+            return (Vec::new(), 0);
+        }
     };
-    let size = match fh.seek(SeekFrom::End(0)) {
-        Ok(s) => s,
-        Err(_) => return,
+    let fmeta = match fh.metadata() {
+        Ok(m) if m.is_file() => m,
+        _ => return (Vec::new(), 0),
     };
-    let start = size.saturating_sub(scan_bytes);
-    let mut raw = Vec::new();
-    if fh.seek(SeekFrom::Start(start)).is_err() || fh.take(scan_bytes).read_to_end(&mut raw).is_err() {
-        return;
+    let fstamp = FileStamp::from_meta(&fmeta);
+    let fsize = fstamp.size;
+    let fstart = fsize.saturating_sub(scan_bytes);
+    let mut bytes_read = 0u64;
+
+    if let Some(mut entry) = cached {
+        let same_file = entry.stamp.dev == fstamp.dev && entry.stamp.ino == fstamp.ino;
+        if same_file && entry.window_start <= fstart {
+            // Fast path 2: racy unchanged file with no trailing partial line -> verify <=512 B anchors.
+            if fsize == entry.stamp.size && entry.complete_end == fsize && entry.eof_event.is_none() {
+                if fsize == 0 || verify_anchors(&mut fh, &entry, &mut bytes_read) {
+                    entry.stamp = fstamp;
+                    let out = filter_window_ops(&entry.events, None, fstart);
+                    transcript_withdrawal_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(path, entry);
+                    return (out, bytes_read);
+                }
+            } else if entry.complete_end > 0
+                && fsize >= entry.complete_end
+                && entry.complete_end >= fstart
+                && verify_anchors(&mut fh, &entry, &mut bytes_read)
+            {
+                // Fast path 3: append-only growth (or trailing partial line refresh) -> prefer
+                // already-warm `transcript_tail` bytes in memory, else stream only the delta.
+                let warm_tail = warm_target.as_deref().and_then(|t| {
+                    let s = settings?;
+                    let want = fsize - entry.complete_end;
+                    if want == 0 {
+                        return None;
+                    }
+                    let tail = crate::transcript_tail::read_tail_if_warm(t, want, s)?;
+                    ((tail.dev, tail.ino) == (fstamp.dev, fstamp.ino)
+                        && tail.size == fsize
+                        && tail.file_start <= entry.complete_end)
+                        .then_some(tail)
+                });
+                let scanned = if let Some(ref tail) = warm_tail {
+                    let slice_off = (entry.complete_end - tail.file_start) as usize;
+                    Some(scan_slice_withdrawals(&tail.as_slice()[slice_off..], entry.complete_end, None))
+                } else {
+                    stream_scan_withdrawals(&mut fh, entry.complete_end, fsize, None, &mut bytes_read)
+                };
+                if let Some((new_events, new_eof, new_complete)) = scanned {
+                    let advanced = new_complete.is_some_and(|c| c > entry.complete_end);
+                    let next_complete = new_complete.unwrap_or(entry.complete_end);
+                    let next_anchors = if advanced {
+                        warm_tail
+                            .as_ref()
+                            .and_then(|t| compute_anchors_from_tail(t, next_complete))
+                            .or_else(|| compute_anchors(&mut fh, next_complete, &mut bytes_read))
+                    } else {
+                        Some((entry.anchor_head.clone(), entry.anchor_tail.clone()))
+                    };
+                    if let Some((head, tail)) = next_anchors {
+                        entry.events.extend(new_events);
+                        // Preserve wider cached windows (e.g. 16 MiB PreCompact) when a narrower caller
+                        // (e.g. 1 MiB prompt fallback) advances the file on append-only growth, so the next
+                        // wide call never invalidates and re-reads 16 MiB.
+                        let keep_start = entry
+                            .window_start
+                            .max(fsize.saturating_sub(TRANSCRIPT_WITHDRAW_SCAN_BYTES));
+                        if keep_start > 0 {
+                            entry.events.retain(|ev| ev.line_start > keep_start);
+                        }
+                        entry.window_start = keep_start;
+                        entry.complete_end = next_complete;
+                        entry.anchor_head = head;
+                        entry.anchor_tail = tail;
+                        entry.eof_event = new_eof;
+                        entry.stamp = fstamp;
+                        let out = filter_window_ops(&entry.events, entry.eof_event.as_ref(), fstart);
+                        transcript_withdrawal_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(path, entry);
+                        return (out, bytes_read);
+                    }
+                }
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&raw);
-    let mut lines = text.split('\n');
-    if start > 0 {
-        let _ = lines.next();
+
+    // Cold path / rewrite / truncation / window widen: prefer already-warm `transcript_tail`
+    // covering `[fstart..fsize)` in memory, else stream `[fstart..fsize)` in 64 KiB chunks.
+    let skip_opt = (fstart > 0).then_some(fstart);
+    let warm_cold_tail = warm_target.as_deref().and_then(|t| {
+        let s = settings?;
+        let want = fsize - fstart;
+        if want == 0 {
+            return None;
+        }
+        let tail = crate::transcript_tail::read_tail_if_warm(t, want, s)?;
+        ((tail.dev, tail.ino) == (fstamp.dev, fstamp.ino)
+            && tail.size == fsize
+            && tail.file_start <= fstart)
+            .then_some(tail)
+    });
+    let Some((events, eof_event, maybe_complete)) = (if let Some(ref tail) = warm_cold_tail {
+        let slice_off = (fstart - tail.file_start) as usize;
+        Some(scan_slice_withdrawals(&tail.as_slice()[slice_off..], fstart, skip_opt))
+    } else {
+        stream_scan_withdrawals(&mut fh, fstart, fsize, skip_opt, &mut bytes_read)
+    }) else {
+        return (Vec::new(), bytes_read);
+    };
+    let complete_end = maybe_complete.unwrap_or(0);
+    let out = filter_window_ops(&events, eof_event.as_ref(), fstart);
+    let anchors = warm_cold_tail
+        .as_ref()
+        .and_then(|t| compute_anchors_from_tail(t, complete_end))
+        .or_else(|| compute_anchors(&mut fh, complete_end, &mut bytes_read));
+    if let Some((anchor_head, anchor_tail)) = anchors {
+        let entry = TranscriptWithdrawalEntry {
+            tick: 0,
+            stamp: fstamp,
+            window_start: fstart,
+            complete_end,
+            anchor_head,
+            anchor_tail,
+            events,
+            eof_event,
+        };
+        transcript_withdrawal_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path, entry);
     }
-    for line in lines {
-        apply_withdrawal_line(line, out, true);
+    (out, bytes_read)
+}
+
+fn read_transcript_withdrawals_tail(
+    transcript: &str,
+    scan_bytes: u64,
+    settings: &BTreeMap<String, Value>,
+    out: &mut BTreeMap<String, Withdrawal>,
+) {
+    let (ops, _) = scan_transcript_withdrawals_with_tail(transcript, scan_bytes, wall_now_s(), Some(settings));
+    for op in &ops {
+        apply_withdrawal_op(op, out);
     }
 }
 
@@ -482,61 +1544,25 @@ pub(super) fn sync_transcript_withdrawals_bounded(
     if session.is_empty() || transcript.is_empty() || scan_bytes == 0 {
         return;
     }
-    let mut existing = BTreeMap::new();
-    read_withdrawal_sidecar(&session_withdrawn_path(global_dir, session), &mut existing);
-    let mut fh = match super::attach::open_transcript(transcript) {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    let size = match fh.seek(SeekFrom::End(0)) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let start = size.saturating_sub(scan_bytes);
-    let mut raw = Vec::new();
-    if fh.seek(SeekFrom::Start(start)).is_err() || fh.take(scan_bytes).read_to_end(&mut raw).is_err() {
+    let (ops, _) = scan_transcript_withdrawals_at(transcript, scan_bytes, wall_now_s());
+    if ops.is_empty() {
         return;
     }
-    let text = String::from_utf8_lossy(&raw);
-    let mut lines = text.split('\n');
-    if start > 0 {
-        let _ = lines.next();
-    }
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("withdrawal") {
-            continue;
-        }
-        let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(trimmed.as_bytes()) else {
-            continue;
-        };
-        if obj.get("isSidechain").is_some_and(truthy)
-            || !matches!(obj.get("type").and_then(Value::as_str), Some("withdrawal" | "statement_withdrawal"))
-        {
-            continue;
-        }
-        let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let by = obj.get("by").and_then(Value::as_str).unwrap_or("").trim();
-        let at = obj.get("at").and_then(Value::as_str).unwrap_or("").trim();
-        match obj.get("act").and_then(Value::as_str) {
-            Some("withdraw") => {
-                let ev = Withdrawal {
-                    id: id.to_owned(),
-                    by: by.to_owned(),
-                    at: at.to_owned(),
-                    because: obj.get("because").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-                    superseded_by: obj.get("superseded_by").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-                };
-                if existing.get(id) != Some(&ev) && record_withdrawal(global_dir, session, &ev).is_ok() {
-                    existing.insert(id.to_owned(), ev);
+    let mut existing = BTreeMap::new();
+    read_withdrawal_sidecar(&session_withdrawn_path(global_dir, session), &mut existing);
+    for op in ops {
+        match op {
+            ParsedWithdrawalOp::Withdraw(ev) => {
+                if existing.get(&ev.id) != Some(&ev) && record_withdrawal(global_dir, session, &ev).is_ok() {
+                    existing.insert(ev.id.clone(), ev);
                 }
             }
-            Some("restore") if existing.contains_key(id) && record_restore(global_dir, session, id, by, at).is_ok() => {
-                existing.remove(id);
+            ParsedWithdrawalOp::Restore { id, by, at }
+                if existing.contains_key(&id) && record_restore(global_dir, session, &id, &by, &at).is_ok() =>
+            {
+                existing.remove(&id);
             }
-            _ => {}
+            ParsedWithdrawalOp::Restore { .. } => {}
         }
     }
 }
@@ -579,7 +1605,7 @@ pub(super) fn active_withdrawals_bounded(
         read_withdrawal_sidecar(&session_withdrawn_path(global_dir, session), &mut out);
     }
     if let Some(t) = transcript {
-        read_transcript_withdrawals_tail(t, transcript_scan_bytes, &mut out);
+        read_transcript_withdrawals_tail(t, transcript_scan_bytes, settings, &mut out);
     }
     out
 }
@@ -776,6 +1802,134 @@ mod tests {
         );
     }
 
+    fn bulky_listing(rows: usize) -> String {
+        let results: Vec<Value> = (0..rows)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "path": format!("crates/module_{i}/src/lib.rs"),
+                    "snippet": "x".repeat(180),
+                    "tags": ["a", "b"],
+                })
+            })
+            .collect();
+        json!({
+            "ok": false,
+            "error": { "code": "partial_failure", "message": "3 partitions timed out", "failures": ["p1", "p2", "p3"] },
+            "cursor": "c_42",
+            "results": results,
+            "stats": { "scanned": rows, "elapsed_ms": 812 },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn large_json_listing_trims_under_target_and_keeps_its_shape() {
+        let raw = bulky_listing(200);
+        assert!(raw.len() > 40 * 1024, "{}", raw.len());
+        let cfg = ObsTrimConfig::default();
+        let trimmed = trim_large_json_observation(&raw, &cfg).unwrap();
+        assert!(trimmed.text.len() <= cfg.target_bytes, "{}", trimmed.text.len());
+        assert_eq!(trimmed.format, ObsTrimFormat::Json);
+        assert_eq!(trimmed.raw_bytes, raw.len() as u64);
+        assert_eq!(trimmed.trimmed_bytes, trimmed.text.len() as u64);
+
+        let before: Value = serde_json::from_str(&raw).unwrap();
+        let after: Value = serde_json::from_str(&trimmed.text).unwrap();
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&after), keys(&before));
+        assert_eq!(after["error"], before["error"]);
+        assert_eq!(after["stats"], before["stats"]);
+        assert_eq!(after["cursor"], "c_42");
+
+        let rows = after["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], before["results"][0]);
+        assert_eq!(rows[1], before["results"][1]);
+        assert_eq!(rows[2], json!(format!("[... {} items elided ...]", before["results"].as_array().unwrap().len() - 3)));
+        assert_eq!(rows[3], before["results"][199]);
+        // No blob-get suffix: fleet has no retrievable blob store.
+        assert!(!trimmed.text.contains("blob get"), "{}", trimmed.text);
+    }
+
+    #[test]
+    fn trim_is_deterministic_and_skips_what_already_fits() {
+        let raw = bulky_listing(200);
+        let cfg = ObsTrimConfig::default();
+        assert_eq!(trim_large_json_observation(&raw, &cfg), trim_large_json_observation(&raw, &cfg));
+        assert!(trim_large_json_observation(&bulky_listing(2), &cfg).is_none());
+        assert!(trim_large_observation("plain text", &cfg).is_none());
+    }
+
+    #[test]
+    fn long_strings_keep_both_ends_and_error_text_stays_whole() {
+        let stderr = format!("thread main panicked\n{}", "frame\n".repeat(400));
+        let raw = json!({
+            "stdout": format!("BEGIN{}END", "é".repeat(30_000)),
+            "stderr": stderr.clone(),
+            "exit_code": 101,
+        })
+        .to_string();
+        let cfg = ObsTrimConfig::default();
+        let trimmed = trim_large_json_observation(&raw, &cfg).unwrap();
+        let after: Value = serde_json::from_str(&trimmed.text).unwrap();
+        let stdout = after["stdout"].as_str().unwrap();
+        assert!(stdout.starts_with("BEGIN") && stdout.ends_with("END"), "{stdout}");
+        assert!(stdout.contains("bytes elided"), "{stdout}");
+        // stderr is an error key: kept as intact as the error budget allows, never reduced to nothing.
+        let kept_err = after["stderr"].as_str().unwrap();
+        assert!(kept_err.contains("thread main panicked"), "{kept_err}");
+        assert_eq!(after["exit_code"], json!(101));
+    }
+
+    #[test]
+    fn json_lines_trim_as_a_record_array() {
+        let mut lines = String::new();
+        for i in 0..120 {
+            lines.push_str(&json!({"seq": i, "kind": "note", "text": "y".repeat(120)}).to_string());
+            lines.push('\n');
+        }
+        let cfg = ObsTrimConfig::default();
+        let trimmed = trim_large_observation(&lines, &cfg).unwrap();
+        assert_eq!(trimmed.format, ObsTrimFormat::JsonLines);
+        assert!(trimmed.text.len() <= cfg.target_bytes, "{}", trimmed.text.len());
+        let out_lines: Vec<&str> = trimmed.text.lines().collect();
+        let first: Value = serde_json::from_str(out_lines[0]).unwrap();
+        assert_eq!(first["seq"], json!(0));
+        let last = out_lines.last().unwrap();
+        let last_rec: Value = serde_json::from_str(last).unwrap();
+        assert_eq!(last_rec["seq"], json!(119));
+        assert!(trimmed.text.contains("items elided"), "{}", trimmed.text);
+    }
+
+    #[test]
+    fn plain_log_keeps_head_tail_and_failure_lines() {
+        let mut log = String::new();
+        for i in 0..400 {
+            log.push_str(&format!("info: routine build step {i} done\n"));
+            if i == 200 {
+                log.push_str("error[E0308]: mismatched types in attach.rs\n");
+            }
+        }
+        let cfg = ObsTrimConfig::default();
+        let trimmed = trim_large_log_observation(&log, &cfg).unwrap();
+        assert_eq!(trimmed.format, ObsTrimFormat::Log);
+        assert!(trimmed.text.len() <= cfg.target_bytes, "{}", trimmed.text.len());
+        assert!(trimmed.text.contains("info: routine build step 0 done"), "head missing:\n{}", trimmed.text);
+        assert!(trimmed.text.contains("info: routine build step 399 done"), "tail missing:\n{}", trimmed.text);
+        assert!(trimmed.text.contains("error[E0308]: mismatched types"), "signal line missing:\n{}", trimmed.text);
+        assert!(trimmed.text.contains("lines elided"), "elision marker missing:\n{}", trimmed.text);
+        assert!(trimmed.elided_lines > 0);
+    }
+
+    #[test]
+    fn struct_trim_tool_output_only_fires_on_large_outputs() {
+        assert!(struct_trim_tool_output("small output").is_none());
+        assert!(struct_trim_tool_output(&"x".repeat(STRUCT_TRIM_MIN_RAW_BYTES - 1)).is_none());
+        let big = bulky_listing(100);
+        assert!(struct_trim_tool_output(&big).is_some());
+    }
+
     #[test]
     fn withdrawal_record_and_restore_round_trip() {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -812,6 +1966,242 @@ mod tests {
         record_restore(&dir, "sess-1", "u-1", "owner", "2026-12-16T20:01:00Z").unwrap();
         let restored = active_withdrawals(&dir, &settings, "sess-1", None);
         assert!(!restored.contains_key("u-1"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("g5-pc-condense-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn settled_wall_for(path: &Path) -> f64 {
+        let m = fs::metadata(path).unwrap();
+        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
+            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
+        changed + WITHDRAWAL_RACY_S + 10.0
+    }
+
+    #[test]
+    fn transcript_withdrawal_cache_avoids_reread_on_settled_and_racy_hits() {
+        let dir = test_dir("warm-hits");
+        let tp = dir.join("transcript.jsonl");
+        let filler = format!("{}\n", serde_json::json!({"type": "assistant", "text": "x".repeat(2048)}));
+        let mut body = filler.repeat(64);
+        body.push_str("{\"type\":\"withdrawal\",\"act\":\"withdraw\",\"id\":\"w-1\",\"by\":\"owner\",\"at\":\"2026-12-18T09:00:00Z\",\"because\":\"old\"}\n");
+        fs::write(&tp, &body).unwrap();
+        let tp_str = tp.to_string_lossy().into_owned();
+        let size = body.len() as u64;
+
+        // Cold scan reads the file + <=512 B anchors.
+        let racy_wall = settled_wall_for(&tp) - WITHDRAWAL_RACY_S - 10.0;
+        let (ops1, read1) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, racy_wall);
+        assert_eq!(ops1.len(), 1);
+        assert!(read1 >= size, "cold scan should read transcript ({read1} vs {size})");
+
+        // Racy repeat hit probes only <=512 B anchors, never re-reading the 130+ KiB file.
+        let (ops2, read2) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, racy_wall);
+        assert_eq!(ops2, ops1);
+        assert!(read2 <= WITHDRAWAL_ANCHOR_BYTES * 2, "racy hit must probe only anchors, read {read2} B");
+
+        // Settled repeat hit reads 0 bytes.
+        let settled_wall = settled_wall_for(&tp);
+        let (ops3, read3) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, settled_wall);
+        assert_eq!(ops3, ops1);
+        assert_eq!(read3, 0, "settled hit must read 0 bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_withdrawal_cache_scans_only_appended_delta_on_large_file() {
+        let dir = test_dir("append-delta");
+        let tp = dir.join("big.jsonl");
+        let chunk = format!("{}\n", serde_json::json!({"type": "assistant", "text": "a".repeat(4000)}));
+        let mut body = String::with_capacity(chunk.len() * 520);
+        for _ in 0..520 {
+            body.push_str(&chunk);
+        }
+        body.push_str("{\"type\":\"withdrawal\",\"act\":\"withdraw\",\"id\":\"w-1\",\"by\":\"owner\",\"at\":\"t1\",\"because\":\"b1\"}\n");
+        fs::write(&tp, &body).unwrap();
+        let tp_str = tp.to_string_lossy().into_owned();
+        let initial_len = body.len() as u64;
+        assert!(initial_len > 2_000_000, "fixture should exceed 2 MiB");
+
+        let wall = settled_wall_for(&tp);
+        let (ops1, read1) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, wall);
+        assert_eq!(ops1.len(), 1);
+        assert!(read1 >= initial_len);
+
+        // Append a small delta (restore w-1 + withdraw w-2): warm scan reads only delta + anchors.
+        let delta = concat!(
+            "{\"type\":\"withdrawal\",\"act\":\"restore\",\"id\":\"w-1\",\"by\":\"owner\",\"at\":\"t2\"}\n",
+            "{\"type\":\"statement_withdrawal\",\"act\":\"withdraw\",\"id\":\"w-2\",\"by\":\"owner\",\"at\":\"t3\",\"because\":\"b2\"}\n"
+        );
+        let mut fh = OpenOptions::new().append(true).open(&tp).unwrap();
+        fh.write_all(delta.as_bytes()).unwrap();
+        drop(fh);
+
+        let wall2 = settled_wall_for(&tp);
+        let (ops2, read2) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, wall2);
+        assert_eq!(ops2.len(), 3);
+        let max_expected = delta.len() as u64 + WITHDRAWAL_ANCHOR_BYTES * 4;
+        assert!(
+            read2 <= max_expected,
+            "incremental append on 2+ MiB file read {read2} B (expected <= {max_expected} B)"
+        );
+
+        let mut active = BTreeMap::new();
+        for op in &ops2 {
+            apply_withdrawal_op(op, &mut active);
+        }
+        assert!(!active.contains_key("w-1"));
+        assert!(active.contains_key("w-2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_withdrawal_cache_invalidates_on_rewrite_and_truncation() {
+        let dir = test_dir("invalidate");
+        let tp = dir.join("rewrite.jsonl");
+        let line1 = "{\"type\":\"withdrawal\",\"act\":\"withdraw\",\"id\":\"w-old\",\"by\":\"owner\",\"at\":\"t1\",\"because\":\"old\"}\n";
+        let pad = format!("{}\n", serde_json::json!({"type": "assistant", "text": "z".repeat(512)}));
+        let v1 = format!("{pad}{line1}");
+        fs::write(&tp, &v1).unwrap();
+        let tp_str = tp.to_string_lossy().into_owned();
+
+        let racy = settled_wall_for(&tp) - WITHDRAWAL_RACY_S - 10.0;
+        let (ops1, _) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, racy);
+        assert_eq!(ops1.len(), 1);
+
+        // Same-size in-place rewrite (different head/tail bytes) must invalidate on racy probe.
+        let line2 = "{\"type\":\"withdrawal\",\"act\":\"withdraw\",\"id\":\"w-new\",\"by\":\"owner\",\"at\":\"t1\",\"because\":\"new\"}\n";
+        assert_eq!(line1.len(), line2.len());
+        let v2 = format!("{pad}{line2}");
+        fs::write(&tp, &v2).unwrap();
+        let (ops2, read2) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, racy);
+        assert!(read2 >= v2.len() as u64, "rewrite must trigger full rescan");
+        let mut active = BTreeMap::new();
+        for op in &ops2 {
+            apply_withdrawal_op(op, &mut active);
+        }
+        assert!(!active.contains_key("w-old"));
+        assert!(active.contains_key("w-new"));
+
+        // Truncation must also invalidate cleanly.
+        fs::write(&tp, "").unwrap();
+        let (ops3, _) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, racy);
+        assert!(ops3.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_withdrawal_cache_matches_window_boundary_and_partial_eof_line() {
+        let dir = test_dir("boundary-eof");
+        let tp = dir.join("boundary.jsonl");
+        let w1 = "{\"type\":\"withdrawal\",\"act\":\"withdraw\",\"id\":\"w-early\",\"by\":\"owner\",\"at\":\"t1\",\"because\":\"early\"}\n";
+        let w2 = "{\"type\":\"withdrawal\",\"act\":\"withdraw\",\"id\":\"w-late\",\"by\":\"owner\",\"at\":\"t2\",\"because\":\"late\"}";
+        let body = format!("{w1}{w2}");
+        fs::write(&tp, &body).unwrap();
+        let tp_str = tp.to_string_lossy().into_owned();
+
+        // Trailing line without '\n' must still be returned immediately.
+        let wall = settled_wall_for(&tp);
+        let (ops1, _) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, wall);
+        assert_eq!(ops1.len(), 2);
+
+        // Complete the trailing line with '\n' and add a large tail so w-early ages out of a small window.
+        let tail = format!("\n{}\n", serde_json::json!({"type": "assistant", "text": "q".repeat(512)}));
+        let mut fh = OpenOptions::new().append(true).open(&tp).unwrap();
+        fh.write_all(tail.as_bytes()).unwrap();
+        drop(fh);
+
+        let total = fs::metadata(&tp).unwrap().len();
+        // Window covers w2 + tail (excludes w1 whose line_start == 0 <= start).
+        let window = total - (w1.len() as u64 - 1);
+        let wall2 = settled_wall_for(&tp);
+        let (ops2, _) = scan_transcript_withdrawals_at(&tp_str, window, wall2);
+        let mut active = BTreeMap::new();
+        for op in &ops2 {
+            apply_withdrawal_op(op, &mut active);
+        }
+        assert!(!active.contains_key("w-early"), "aged-out event must be excluded");
+        assert!(active.contains_key("w-late"), "completed EOF event inside window must be preserved");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_and_active_withdrawals_share_warm_cache_and_sidecar_invalidation() {
+        let dir = test_dir("sync-active");
+        let tp = dir.join("sess.jsonl");
+        let w = "{\"type\":\"withdrawal\",\"act\":\"withdraw\",\"id\":\"w-sync\",\"by\":\"owner\",\"at\":\"t1\",\"because\":\"mirrored\"}\n";
+        fs::write(&tp, w).unwrap();
+        let tp_str = tp.to_string_lossy().into_owned();
+        let settings = BTreeMap::new();
+
+        sync_transcript_withdrawals_bounded(&dir, "s-share", &tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES);
+        let active = active_withdrawals_bounded(&dir, &settings, "s-share", Some(&tp_str), TRANSCRIPT_WITHDRAW_SCAN_BYTES);
+        assert!(active.contains_key("w-sync"));
+
+        // Restoring through record_restore invalidates the sidecar cache immediately.
+        record_restore(&dir, "s-share", "w-sync", "owner", "t2").unwrap();
+        let after_restore = active_withdrawals_bounded(&dir, &settings, "s-share", None, TRANSCRIPT_WITHDRAW_SCAN_BYTES);
+        assert!(!after_restore.contains_key("w-sync"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g2_narrow_fallback_scan_preserves_wider_precompact_window_on_append() {
+        let dir = test_dir("wide-narrow-preserve");
+        let tp = dir.join("sess.jsonl");
+        let w_early = "{\"type\":\"withdrawal\",\"act\":\"withdraw\",\"id\":\"w-wide\",\"by\":\"owner\",\"at\":\"t1\",\"because\":\"keep across narrow\"}\n";
+        let pad = format!("{}\n", serde_json::json!({"type": "progress", "pad": "z".repeat(4000)}));
+        {
+            let mut f = File::create(&tp).unwrap();
+            f.write_all(w_early.as_bytes()).unwrap();
+            for _ in 0..340 {
+                f.write_all(pad.as_bytes()).unwrap();
+            }
+        }
+        let tp_str = tp.to_string_lossy().into_owned();
+        let file_len = fs::metadata(&tp).unwrap().len();
+        let narrow = 1024 * 1024;
+        assert!(file_len > narrow + 200_000);
+
+        // 1. Wide PreCompact scan caches [0..file_len).
+        let (ops_wide1, bytes_cold) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, settled_wall_for(&tp));
+        assert!(bytes_cold >= file_len);
+        assert!(ops_wide1.iter().any(|op| matches!(op, ParsedWithdrawalOp::Withdraw(w) if w.id == "w-wide")));
+
+        // 2. Append 1 line, then run narrow 1 MiB fallback scan: must NOT clobber wide window_start!
+        {
+            let mut f = OpenOptions::new().append(true).open(&tp).unwrap();
+            f.write_all(b"{\"type\":\"progress\",\"pad\":\"tiny-1\"}\n").unwrap();
+        }
+        let (ops_narrow, bytes_narrow) = scan_transcript_withdrawals_at(&tp_str, narrow, settled_wall_for(&tp));
+        assert!(ops_narrow.is_empty(), "narrow 1 MiB window must still filter out w-wide");
+        assert!(bytes_narrow * 10 < file_len, "narrow append scan must read delta only, got {bytes_narrow} B");
+
+        // 3. Append 1 more line, then run wide PreCompact scan again: must stay incremental (>10x drop) and still see w-wide!
+        {
+            let mut f = OpenOptions::new().append(true).open(&tp).unwrap();
+            f.write_all(b"{\"type\":\"progress\",\"pad\":\"tiny-2\"}\n").unwrap();
+        }
+        let (ops_wide2, bytes_wide2) = scan_transcript_withdrawals_at(&tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES, settled_wall_for(&tp));
+        assert!(
+            bytes_wide2 * 10 < file_len,
+            "second wide scan after narrow fallback must NOT re-read full {file_len} B, read {bytes_wide2} B"
+        );
+        assert!(
+            ops_wide2.iter().any(|op| matches!(op, ParsedWithdrawalOp::Withdraw(w) if w.id == "w-wide")),
+            "wide scan must still see w-wide preserved across narrow append"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

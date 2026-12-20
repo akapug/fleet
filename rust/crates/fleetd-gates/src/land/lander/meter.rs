@@ -1,5 +1,7 @@
 //! Duty 4's land meter: `fleet land meter [--json] [--days N] [--repo DIR]` and the pass the land service runs after each applied land settles.
 
+mod reviews;
+
 use super::super::git::{self, is_oid};
 use super::super::ports::Filing;
 use super::readycost;
@@ -18,8 +20,11 @@ const CITES_MAX_COMMITS: usize = 500;
 const CITES_KEY: &str = "trunk_cites";
 /// Minimum spacing between automatic dead-seat sweeps on the 2-minute resident clock pass (`meter_pass_clock`):
 /// the sweep walks `/proc` and reads seat verdicts for every open-task owner, and is documented as the daily sweep.
-/// Explicit `fleet land meter` CLI calls still sweep on demand.
+/// Explicit `fleet land meter` CLI calls still sweep on demand, and so does the first clock pass after any seat's rest
+/// record is written (`TaskDoor::rests_changed_since`), so an ordered rest's rows move within one `land.meter.every_s`.
 const DEAD_SEAT_SWEEP_CLOCK_INTERVAL_S: f64 = 1800.0;
+/// Seconds per minute for converting release-lag seconds to minutes.
+const SECS_PER_MIN: f64 = 60.0;
 
 /// Every whole `task/N` token in a commit message, each once, in the order written.
 pub(crate) fn task_tokens(message: &str) -> Vec<String> {
@@ -131,8 +136,9 @@ impl Lander {
 
 impl Lander {
     /// LEDGER FOLLOW-ON ITEM (2): the dead-seat sweep the meter's pass runs. Through duty 8's task door,
-    /// `fleetd_tasks::handoff::dead_seat_sweep`: every open task row whose owner seat reads Gone or Archived is handed
-    /// to its project lead through the bulk handoff, one notice per lead naming the reason. No latch and no cursor:
+    /// `fleetd_tasks::handoff::dead_seat_sweep`: every open task row whose owner seat reads Gone or Archived, or rests on
+    /// a person's order, is handed to its project lead through the bulk handoff, one notice per lead naming the reason;
+    /// when that rest ends, the rows the lead still holds from it go back to the seat. No latch and no cursor:
     /// the sweep is idempotent (a row already with its lead is not a dead seat's row), so the clock's `pass:landmeter`
     /// runs it on every pass (at start, on each land record row, every `land.meter.every_s`); a production front's land
     /// record turns over daily, so this reads as the daily sweep. Activation: the pass is duty 5's clock with NO land
@@ -140,10 +146,11 @@ impl Lander {
     /// itself is refused until the registry-bindings fix lands, and the sweep does not wait on it.
     ///
     /// A pass with no task door, or a door serving no sweep, says so and reports nothing. A pass that moved rows says
-    /// what it moved; a pass that moved none reads `{"swept": true}` and is silent (the meter's report is read every
-    /// day). The key is `swept`, not the keeper `ran` span's name: prior_hotfix_05c5688a945c's tooth bans any
-    /// non-comment `"ran"` line in this crate until the span is ported for real, and this report is unrelated to it.
-    /// A fault (the record did not read, a write refused) is `why`, which the pass reports as errors.dead_seat_sweep.
+    /// what it moved; a pass that moved none reads `{"swept": true}`, with `lines` naming each row it left and why when
+    /// there are any, else nothing more (the meter's report is read every day). The key is `swept`, not the keeper
+    /// `ran` span's name: prior_hotfix_05c5688a945c's tooth bans any non-comment `"ran"` line in this crate until the
+    /// span is ported for real, and this report is unrelated to it. A fault (the record did not read, a write refused)
+    /// is `why`, which the pass reports as errors.dead_seat_sweep.
     fn dead_seat_sweep(&self, at: f64, clock_pass: bool) -> Map<String, Value> {
         let mut said = Map::new();
         let Some(door) = self.tasks() else {
@@ -153,7 +160,8 @@ impl Lander {
         if clock_pass {
             let last = *self.last_dead_sweep.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(prev) = last {
-                if at >= prev && (at - prev) < DEAD_SEAT_SWEEP_CLOCK_INTERVAL_S {
+                // A rest written since the last sweep sweeps now: an ordered rest hands its rows over on this pass.
+                if at >= prev && (at - prev) < DEAD_SEAT_SWEEP_CLOCK_INTERVAL_S && !door.rests_changed_since(prev) {
                     said.insert("swept".into(), json!(true));
                     return said;
                 }
@@ -163,11 +171,15 @@ impl Lander {
             Err(why) => {
                 said.insert("why".into(), json!(why));
             }
-            Ok((0, _)) => {
+            Ok((0, lines)) => {
                 if clock_pass {
                     *self.last_dead_sweep.lock().unwrap_or_else(|p| p.into_inner()) = Some(at);
                 }
                 said.insert("swept".into(), json!(true));
+                // Why each row stayed (and what the door refused) reaches the report even when nothing moved.
+                if !lines.is_empty() {
+                    said.insert("lines".into(), json!(lines));
+                }
             }
             Ok((moved, lines)) => {
                 if clock_pass {
@@ -200,6 +212,9 @@ const RELEASE_LAG: &str = "release_lag_min";
 const LAG_KEY: &str = "release_lag";
 /// The follower's state file in its estate (fleetd-release release_follower.rs `follow-state.json`).
 const FOLLOW_STATE: &str = "follow-state.json";
+const DRIVER_LOG_KEY: &str = "release.follow.land_runs";
+const FOLLOW_ROOT_KEY: &str = "release.follow.estate_root";
+const FOLLOW_REPO_KEY: &str = "release.follow.repo";
 const NODE_WAIT: &str = "node_wait_s";
 const KEEPER_WALL_UNREAD: &str = "the trunk keeper's pass wall (a pass's start to its \
      publication): fleetd-gates keeper appends its verdict rows (<fab home>/<project>/.state/\
@@ -219,6 +234,7 @@ const STAGES: [(&str, &str, &str, Option<&str>); 6] = [
 #[derive(Clone, Debug)]
 pub(crate) struct MeterSettings {
     pub retain_days: i64,
+    pub read_deadline_s: i64,
     pub history_days: i64,
     pub history_rise_pct: f64,
     pub history_min_days: usize,
@@ -240,6 +256,7 @@ impl Default for MeterSettings {
     fn default() -> Self {
         MeterSettings {
             retain_days: 7,
+            read_deadline_s: 86_400,
             history_days: 7,
             history_rise_pct: 50.0,
             history_min_days: 3,
@@ -267,6 +284,9 @@ impl MeterSettings {
         let doc = super::cached_override_doc(fab_home).unwrap_or_default();
         let int = |key: &str, min: i64, max: i64| over(&doc, key, at).and_then(Value::as_i64).filter(|n| (min..=max).contains(n));
         let text = |key: &str| over(&doc, key, at).and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_owned);
+        if let Some(n) = int("land.read.deadline_s", 60, 604800) {
+            s.read_deadline_s = n;
+        }
         if let Some(n) = int("land.meter.retain_days", 1, 90) {
             s.retain_days = n;
         }
@@ -364,10 +384,10 @@ struct Landed {
 }
 
 /// One followed record: its cursor, the parsed rows read so far, and the file's stat key when last read.
-type Followed<T> = (Tail, Vec<T>, StatKey);
+type Followed<T> = (Tail, T, StatKey);
 
 /// Each land record's applied land rows, read once and followed by offset (`fleetd_infra::tail::Tail`): a pass reads only the rows appended since the one before; a record replaced, cut short, or rewritten in place at the same length is read afresh.
-static FOLLOWED: Mutex<BTreeMap<PathBuf, Followed<LandRow>>> = Mutex::new(BTreeMap::new());
+static FOLLOWED: Mutex<BTreeMap<PathBuf, Followed<Vec<LandRow>>>> = Mutex::new(BTreeMap::new());
 /// Records followed at once; past it the oldest-named is dropped and read afresh when next asked.
 const FOLLOWED_MAX: usize = 64;
 /// Bytes one read of a record takes at a time, so a long record is never one allocation.
@@ -395,14 +415,20 @@ struct ReuseRow {
     head: Value,
 }
 
-static FOLLOWED_REUSE: Mutex<BTreeMap<PathBuf, Followed<ReuseRow>>> = Mutex::new(BTreeMap::new());
+static FOLLOWED_REUSE: Mutex<BTreeMap<PathBuf, Followed<Vec<ReuseRow>>>> = Mutex::new(BTreeMap::new());
 
-/// Parsed pushed rows of `release.follow.land_runs`, followed by offset and stat key.
-static FOLLOWED_CURRENT_RUNS: Mutex<BTreeMap<PathBuf, Followed<PushedRow>>> = Mutex::new(BTreeMap::new());
+/// Parsed driver outcomes of `release.follow.land_runs`, followed by offset and stat key.
+static FOLLOWED_CURRENT_RUNS: Mutex<BTreeMap<PathBuf, Followed<reviews::Driver>>> = Mutex::new(BTreeMap::new());
+/// Parsed meter state (`land-meter.json`) cached by `(path, StatKey)` so unchanged passes read 0 bytes from disk.
+type StateCacheEntry = (StatKey, Map<String, Value>);
+static STATE_CACHE: Mutex<BTreeMap<PathBuf, StateCacheEntry>> = Mutex::new(BTreeMap::new());
+/// Parsed release-lag reading from `follow-state.json` cached by `(path, StatKey)` so unchanged passes read 0 bytes.
+type FollowLagCacheEntry = (StatKey, Result<(f64, f64), String>);
+static FOLLOW_STATE_CACHE: Mutex<BTreeMap<PathBuf, FollowLagCacheEntry>> = Mutex::new(BTreeMap::new());
 
-/// Memoized `commit_to_main` output keyed by `(repo_dir, trunk_head_oid, runs_path, runs_stat_key, oldest_sec)`
-/// so passes where neither the trunk ref nor `land_runs.jsonl` moved run 0 `git log` subprocesses.
-type CommitToMainKey = (PathBuf, String, PathBuf, (u64, u64, u64, i128, i128), i64);
+/// Memoized `commit_to_main` output keyed by `(repo_dir, trunk_head_oid, runs_path, runs_stat_key, window_row_count)`
+/// so passes where neither the trunk ref nor the active window of `land_runs.jsonl` moved run 0 `git log` subprocesses.
+type CommitToMainKey = (PathBuf, String, PathBuf, (u64, u64, u64, i128, i128), usize);
 type CommitToMainVal = (Vec<(f64, f64)>, usize);
 static COMMIT_TO_MAIN_CACHE: Mutex<BTreeMap<CommitToMainKey, CommitToMainVal>> = Mutex::new(BTreeMap::new());
 const COMMIT_TO_MAIN_CACHE_MAX: usize = 32;
@@ -464,6 +490,18 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
         Ok(m) => r.bound(m.cap).entries(m.kept.len()),
         Err(why) => r.bound(TRUNK_GRAPHS_KEPT).skipped(why),
     });
+    let r = Reading::new("gates.meter.state_cache", "land/lander/meter.rs:STATE_CACHE", "FOLLOWED_MAX")
+        .bound(FOLLOWED_MAX);
+    out.push(match peek(&STATE_CACHE) {
+        Ok(m) => r.entries(m.len()),
+        Err(why) => r.skipped(why),
+    });
+    let r = Reading::new("gates.meter.follow_state_cache", "land/lander/meter.rs:FOLLOW_STATE_CACHE", "FOLLOWED_MAX")
+        .bound(FOLLOWED_MAX);
+    out.push(match peek(&FOLLOW_STATE_CACHE) {
+        Ok(m) => r.entries(m.len()),
+        Err(why) => r.skipped(why),
+    });
     out
 }
 
@@ -480,11 +518,14 @@ fn reset_if_rewritten_in_place<T>(followed: &mut BTreeMap<PathBuf, Followed<T>>,
 }
 
 /// A land record's applied land rows, the bytes appended since the last pass alone read.
-fn land_rows<'a>(followed: &'a mut BTreeMap<PathBuf, Followed<LandRow>>, ledger: &Path) -> std::io::Result<&'a [LandRow]> {
+fn land_rows<'a>(followed: &'a mut BTreeMap<PathBuf, Followed<Vec<LandRow>>>, ledger: &Path) -> std::io::Result<&'a [LandRow]> {
     let Some(now) = fleetd_infra::tail::stat_key(ledger)? else {
         followed.remove(ledger);
         return Ok(&[]);
     };
+    if followed.get(ledger).is_some_and(|(tail, _, key)| *key == now && tail.at() == now.size) {
+        return Ok(followed.get(ledger).map_or(&[], |(_, rows, _)| rows.as_slice()));
+    }
     if !followed.contains_key(ledger) {
         while followed.len() >= FOLLOWED_MAX {
             let Some(first) = followed.keys().next().cloned() else { break };
@@ -554,6 +595,7 @@ fn land_row(line: &str) -> Option<LandRow> {
 
 #[derive(Default)]
 struct Records {
+    reviews: Option<Result<reviews::Evidence, String>>,
     moves: Vec<Move>,
     pushes: Vec<Push>,
     rung_logs: Vec<(f64, String)>,
@@ -838,13 +880,29 @@ impl Lander {
                 fleetd_infra::fs::replace_atomic(&state_path, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
                     .map_err(|e| e.to_string())
             });
-            if let Err(e) = kept {
-                errors.insert("state".into(), json!(format!("{}: {e}", state_path.display())));
+            match kept {
+                Ok(()) => match super::stat_no_follow(&state_path) {
+                    Ok(Some(key)) => cache_state(&state_path, key, state.clone()),
+                    Ok(None) | Err(_) => {
+                        STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&state_path);
+                    }
+                },
+                Err(e) => {
+                    STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&state_path);
+                    errors.insert("state".into(), json!(format!("{}: {e}", state_path.display())));
+                }
             }
         }
         let mut windows = Map::new();
         for (name, start) in [("24h".to_owned(), at - DAY), (format!("{days}d"), at - days as f64 * DAY)] {
-            windows.insert(name, Value::Object(window(&records, start, at)));
+            let mut counts = window(&records, start, at);
+            let reads = match records.reviews.as_ref() {
+                Some(Ok(evidence)) => evidence.summary(start, at, conf.read_deadline_s),
+                Some(Err(why)) => json!({"unknown": why}),
+                None => Value::Null,
+            };
+            counts.insert("reviews".into(), reads);
+            windows.insert(name, Value::Object(counts));
         }
         let landed = windows["24h"]["landed_lanes"].as_u64().filter(|&n| n > 0 && records.trunk_fault.is_none());
         let (reuse, reuse_fault) = reuse_summary(where_, &self.fleet_home, at - DAY, at, landed);
@@ -950,11 +1008,11 @@ impl Lander {
             }
         }
         use fleetd_store::settings::{catalog::Catalog, products::Product};
-        let fleet = Product::fleet(&global, Some(&self.fab_home), Catalog::shipped_fleet());
+        let fleet = Product::fleet(&global, Some(&self.fab_home), Catalog::shipped_fleet_arc());
         let path = |key: &str| expand(&fleet.lookup(key, None).and_then(|(v, _)| v.as_str().map(str::to_owned)).unwrap_or_default(), &global);
-        let runs = path("release.follow.land_runs");
-        let follow = path("release.follow.estate_root").join(FOLLOW_STATE);
-        let followed = path("release.follow.repo");
+        let runs = path(DRIVER_LOG_KEY);
+        let follow = path(FOLLOW_ROOT_KEY).join(FOLLOW_STATE);
+        let followed = path(FOLLOW_REPO_KEY);
         *self.current_follow.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((g_stat, f_stat, runs.clone(), follow.clone(), followed.clone()));
         (runs, follow, followed)
@@ -1005,11 +1063,14 @@ impl Lander {
                 followed.display(),
                 root.display()
             );
+            records.reviews = Some(Err(why.clone()));
             records.commit_fault = Some(why.clone());
             records.node_wait_fault = Some(why.clone());
             records.lag_fault = Some(why);
             return;
         }
+        records.reviews = Some(with_driver(&runs, |driver, _| driver.attempts(oldest))
+            .map(|attempts| reviews::Evidence::join(attempts, &root, self.tasks.as_deref())));
         match commit_to_main(where_, &runs, oldest, resolved_head, trunk_graphs_kept) {
             Ok((samples, unread)) => {
                 if samples.is_empty() && unread > 0 {
@@ -1019,7 +1080,7 @@ impl Lander {
             }
             Err(why) => records.commit_fault = Some(why),
         }
-        match (jobs, current_pushed_rows(&runs, oldest)) {
+        match (jobs, driver_pushed_rows(&runs, oldest)) {
             (_, Err(why)) => records.node_wait_fault = Some(why),
             (None, Ok(_)) => records.node_wait_fault = Some("no Fab job reader is bound to this pass (the clock's pass:landmeter reads fabd's job record)".into()),
             (Some(jobs), Ok((rows, _))) => (records.node_wait, records.node_wait_fault) = node_wait_samples(&rows, jobs),
@@ -1361,6 +1422,20 @@ fn band_rows(state: &Map<String, Value>, stage: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn cache_state(path: &Path, key: StatKey, state: Map<String, Value>) {
+    let mut cache = STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if !cache.contains_key(path) {
+        while cache.len() >= FOLLOWED_MAX {
+            let Some(first) = cache.keys().next().cloned() else { break };
+            cache.remove(&first);
+        }
+    }
+    cache.insert(path.to_path_buf(), (key, state));
+}
+
+/// The meter's own state, or a fresh one and why the kept one did not read (a state that does not read
+/// is started over, never the pass's failure). A latch of a version this meter does not know is dropped with it.
+/// Cached in memory by `(path, StatKey)` so unchanged passes read 0 bytes from disk.
 fn load_state(path: &Path) -> (Map<String, Value>, Option<String>) {
     let fresh = || {
         let mut m = Map::new();
@@ -1369,17 +1444,48 @@ fn load_state(path: &Path) -> (Map<String, Value>, Option<String>) {
         m.insert("latches".into(), json!({}));
         m
     };
+    let key = match super::stat_no_follow(path) {
+        Ok(Some(k)) => k,
+        Ok(None) => {
+            STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+            return (fresh(), None);
+        }
+        Err(e) => {
+            STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+            return (fresh(), Some(format!("{}: {e}", path.display())));
+        }
+    };
+    if let Some((cached_key, cached)) = STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+        if *cached_key == key {
+            return (cached.clone(), None);
+        }
+    }
     match fleetd_infra::fs::read_regular(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (fresh(), None),
-        Err(e) => (fresh(), Some(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+            (fresh(), None)
+        }
+        Err(e) => {
+            STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+            (fresh(), Some(format!("{}: {e}", path.display())))
+        }
         Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
             Ok(Value::Object(mut m)) if fleetd_infra::json::py_eq_int(m.get("v"), STATE_VERSION) => {
                 m.entry("band_rows").or_insert_with(|| json!({}));
                 m.entry("latches").or_insert_with(|| json!({}));
                 m.retain(|k, _| matches!(k.as_str(), "v" | "band_rows" | "latches" | CITES_KEY | LAG_KEY | "trunk_obs_daily"));
+                match super::stat_no_follow(path) {
+                    Ok(Some(after)) if after == key => cache_state(path, key, m.clone()),
+                    _ => {
+                        STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+                    }
+                }
                 (m, None)
             }
-            _ => (fresh(), Some(format!("{} does not read as a version {STATE_VERSION} land meter state; started over", path.display()))),
+            _ => {
+                STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+                (fresh(), Some(format!("{} does not read as a version {STATE_VERSION} land meter state; started over", path.display())))
+            }
         },
     }
 }
@@ -1434,30 +1540,22 @@ struct PushedRow {
     seat: Option<String>,
 }
 
-fn pushed_row(line: &str) -> Option<PushedRow> {
-    let Value::Object(row) = serde_json::from_str::<Value>(line).ok()? else { return None };
-    if row.get("outcome").and_then(Value::as_str) != Some("pushed") {
-        return None;
-    }
+fn pushed_row(row: &Value, at: f64, tip: &str) -> Option<PushedRow> {
     let oid = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| is_oid(s)).map(str::to_owned);
-    let at = row
-        .get("ts")
-        .and_then(Value::as_str)
-        .and_then(|ts| ts.get(..19))
-        .and_then(|ts| fleetd_infra::time::UtcTimestamp::parse_iso_utc(&format!("{ts}Z")))
-        .map(|u| u.as_unix_f64());
     let jobs = ["preflight_job", "pregate_job", "train_job"]
         .iter()
         .filter_map(|k| row.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
         .collect();
     let seat = row.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    match (at, oid("tip"), oid("base"), oid("detail")) {
-        (Some(at), Some(tip), Some(base), Some(main)) => Some(PushedRow { at, tip, base, main, jobs, seat }),
-        _ => None,
-    }
+    let main = crate::watch::lands::driver_main(row.as_object()?).filter(|s| is_oid(s))?;
+    Some(PushedRow { at, tip: tip.to_owned(), base: oid("base")?, main: main.to_owned(), jobs, seat })
 }
 
-fn current_pushed_rows(runs: &Path, oldest: f64) -> Result<(Vec<PushedRow>, StatKey), String> {
+fn driver_pushed_rows(runs: &Path, oldest: f64) -> Result<(Vec<PushedRow>, StatKey), String> {
+    with_driver(runs, |driver, key| (driver.pushed(oldest), key))
+}
+
+fn with_driver<T>(runs: &Path, read: impl FnOnce(&reviews::Driver, StatKey) -> T) -> Result<T, String> {
     let now = match fleetd_infra::tail::stat_key(runs) {
         Ok(Some(k)) => k,
         Ok(None) => {
@@ -1467,6 +1565,11 @@ fn current_pushed_rows(runs: &Path, oldest: f64) -> Result<(Vec<PushedRow>, Stat
         Err(e) => return Err(format!("{}: {e}", runs.display())),
     };
     let mut followed = FOLLOWED_CURRENT_RUNS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((tail, all, key)) = followed.get(runs) {
+        if *key == now && tail.at() == now.size {
+            return Ok(read(all, now));
+        }
+    }
     if !followed.contains_key(runs) {
         while followed.len() >= FOLLOWED_MAX {
             let Some(first) = followed.keys().next().cloned() else { break };
@@ -1476,7 +1579,7 @@ fn current_pushed_rows(runs: &Path, oldest: f64) -> Result<(Vec<PushedRow>, Stat
     reset_if_rewritten_in_place(&mut followed, runs, now);
     let (tail, all, key) = followed
         .entry(runs.to_path_buf())
-        .or_insert_with(|| (Tail::new(runs), Vec::new(), now));
+        .or_insert_with(|| (Tail::new(runs), reviews::Driver::default(), now));
     *key = now;
     loop {
         let delta = match tail.read(FOLLOW_CHUNK) {
@@ -1487,19 +1590,16 @@ fn current_pushed_rows(runs: &Path, oldest: f64) -> Result<(Vec<PushedRow>, Stat
             }
         };
         if delta.reset {
-            all.clear();
+            *all = reviews::Driver::default();
         }
         if delta.bytes.is_empty() {
             break;
         }
         for line in String::from_utf8_lossy(&delta.bytes).lines() {
-            if let Some(row) = pushed_row(line) {
-                all.push(row);
-            }
+            all.append(line);
         }
     }
-    let rows: Vec<PushedRow> = all.iter().filter(|r| r.at >= oldest).cloned().collect();
-    Ok((rows, now))
+    Ok(read(all, now))
 }
 
 pub fn trunk_lands(repo: &Path, fleet_home: &Path, fab_home: &Path, since: f64) -> Result<Vec<Value>, String> {
@@ -1508,7 +1608,7 @@ pub fn trunk_lands(repo: &Path, fleet_home: &Path, fab_home: &Path, since: f64) 
     let mut lands: HashMap<String, (f64, Option<String>)> = HashMap::new();
     let driver = crate::watch::lands::current_runs_path(&ledger, &root, fleet_home, fab_home);
     if let Some(runs) = &driver {
-        for row in current_pushed_rows(runs, since)?.0 {
+        for row in driver_pushed_rows(runs, since)?.0 {
             let land = lands.entry(row.main).or_insert((row.at, None));
             land.0 = land.0.min(row.at);
             land.1 = land.1.take().or(row.seat);
@@ -1698,14 +1798,86 @@ impl TrunkGraph {
         }
     }
 
+    fn on_main(&self, oid: &str) -> Option<usize> {
+        self.index.get(oid).and_then(|i| self.position.get(i)).copied()
+    }
+
+    fn covers_floor(&self, floor: &str) -> bool {
+        floor == self.floor || self.on_main(floor).is_some()
+    }
+
+    fn should_compact(&self, floor: &str) -> bool {
+        let Some(fk) = self.on_main(floor) else { return false };
+        (fk.saturating_mul(2) >= self.chain.len() && self.nodes.len() > 2_048)
+            || self.nodes.len() > TRUNK_GRAPH_NODES_MAX / 2
+    }
+
+    /// Drop commits already reachable from `floor` (an existing first-parent move on `self.chain`)
+    /// in memory with zero git calls so a sliding window stays bounded at ~1x window size.
+    fn rebase_floor(&mut self, floor: &str) -> bool {
+        let Some(fk) = self.on_main(floor) else { return false };
+        let shift = fk + 1;
+        let old_len = self.nodes.len();
+        let mut oids: Vec<Option<String>> = vec![None; old_len];
+        for (oid, &idx) in &self.index {
+            if idx < old_len {
+                oids[idx] = Some(oid.clone());
+            }
+        }
+        let mut remap: Vec<usize> = vec![UNSEEN; old_len];
+        let mut new_index = HashMap::new();
+        let mut new_nodes = Vec::new();
+        let mut new_arrival = Vec::new();
+        for (old_idx, arr) in self.arrival.iter().copied().enumerate() {
+            if arr == UNSEEN || arr <= fk {
+                continue;
+            }
+            let Some(oid) = oids[old_idx].take() else { continue };
+            let new_idx = new_nodes.len();
+            remap[old_idx] = new_idx;
+            new_index.insert(oid, new_idx);
+            new_nodes.push(self.nodes[old_idx].clone());
+            new_arrival.push(arr - shift);
+        }
+        let mut new_chain = Vec::with_capacity(self.chain.len().saturating_sub(shift));
+        let mut new_position = HashMap::with_capacity(self.chain.len().saturating_sub(shift));
+        for &old_m in &self.chain[shift..] {
+            let new_m = remap[old_m];
+            if new_m == UNSEEN {
+                return false;
+            }
+            new_position.insert(new_m, new_chain.len());
+            new_chain.push(new_m);
+        }
+        self.floor = floor.to_owned();
+        self.index = new_index;
+        self.nodes = new_nodes;
+        self.chain = new_chain;
+        self.position = new_position;
+        self.arrival = new_arrival;
+        true
+    }
+
     /// A pushed row's first authored time: the oldest author time among the commits its tip reaches that arrived after its
     /// `base` and by its `main` (main merged into the lane arrived earlier and is not its own); None while the trunk holds
     /// no such move.
+    #[cfg(test)]
     fn first_at(&self, row: &PushedRow) -> Option<f64> {
-        let on_main = |oid: &str| self.index.get(oid).and_then(|i| self.position.get(i)).copied();
-        // The floor sits before the first move the graph holds.
-        let base = if row.base == self.floor { Some(-1) } else { on_main(&row.base).map(|k| k as i64) };
-        let (Some(base), Some(main), Some(&tip)) = (base, on_main(&row.main), self.index.get(row.tip.as_str())) else { return None };
+        self.first_at_from(row, &self.floor)
+    }
+
+    /// Like `first_at`, evaluated as if the graph's floor were `floor` (either `self.floor` or a
+    /// newer first-parent move already on `self.chain`), giving exact parity with a cold read of `floor..head`.
+    fn first_at_from(&self, row: &PushedRow, floor: &str) -> Option<f64> {
+        let floor_k: i64 = if floor == self.floor { -1 } else { self.on_main(floor)? as i64 };
+        // The floor sits before the first move the window holds.
+        let base = if row.base == floor {
+            Some(floor_k)
+        } else {
+            self.on_main(&row.base).map(|k| k as i64).filter(|&k| k > floor_k)
+        };
+        let main = self.on_main(&row.main).filter(|&k| k as i64 > floor_k);
+        let (Some(base), Some(main), Some(&tip)) = (base, main, self.index.get(row.tip.as_str())) else { return None };
         let (mut first_at, mut seen, mut stack) = (None::<i64>, HashSet::new(), vec![tip]);
         while let Some(n) = stack.pop() {
             let k = self.arrival[n];
@@ -1726,7 +1898,7 @@ fn commit_to_main(
     resolved_head: Option<(&str, &str, &str)>,
     trunk_graphs_kept: usize,
 ) -> Result<(Vec<(f64, f64)>, usize), String> {
-    let (rows, runs_key) = current_pushed_rows(runs, oldest)?;
+    let (rows, runs_key) = driver_pushed_rows(runs, oldest)?;
     let Some(first) = rows.iter().min_by(|a, b| a.at.total_cmp(&b.at)) else { return Ok((Vec::new(), 0)) };
     let dir = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
     let (reference, head_oid, head_ok) = match resolved_head {
@@ -1746,7 +1918,7 @@ fn commit_to_main(
             head_oid.clone(),
             runs.to_path_buf(),
             (runs_key.dev, runs_key.ino, runs_key.size, runs_key.mtime_ns, runs_key.ctime_ns),
-            oldest.floor() as i64,
+            rows.len(),
         )
     });
     if let Some(ref ck) = cache_key {
@@ -1774,8 +1946,12 @@ fn commit_to_main(
         }
     }
     if !uncached_rows.is_empty() {
-        let kept = TRUNK_GRAPHS.lock().unwrap_or_else(|p| p.into_inner()).take(&dir).filter(|g| head_ok && g.floor == first.base);
-        let graph = match kept {
+        let kept = TRUNK_GRAPHS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take(&dir)
+            .filter(|g| head_ok && g.covers_floor(&first.base));
+        let mut graph = match kept {
             Some(g) if g.head == head_oid => g,
             Some(mut g) => {
                 let (past, floor) = (format!("^{}", g.head), format!("^{}", g.floor));
@@ -1790,7 +1966,7 @@ fn commit_to_main(
         };
         let mut row_cache = COMMIT_TO_MAIN_ROWS.lock().unwrap_or_else(|p| p.into_inner());
         for (idx, row) in &uncached_rows {
-            let first_at = graph.first_at(row);
+            let first_at = graph.first_at_from(row, &first.base);
             firsts[*idx] = first_at;
             if first_at.is_some() {
                 if row_cache.len() >= COMMIT_TO_MAIN_ROWS_MAX {
@@ -1798,6 +1974,10 @@ fn commit_to_main(
                 }
                 row_cache.insert(row_key(row), first_at);
             }
+        }
+        drop(row_cache);
+        if head_ok && graph.should_compact(&first.base) {
+            let _ = graph.rebase_floor(&first.base);
         }
         if head_ok && graph.nodes.len() <= TRUNK_GRAPH_NODES_MAX {
             let gone = TRUNK_GRAPHS.lock().unwrap_or_else(|p| p.into_inner()).keep(dir.clone(), graph, trunk_graphs_kept);
@@ -1821,29 +2001,81 @@ fn commit_to_main(
     Ok((samples, unread))
 }
 
-fn sample_release_lag(state: &mut Map<String, Value>, follow: &Path, keep: f64) -> Option<String> {
-    let mut ring: Vec<Value> = state.get(LAG_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
-    ring.retain(|s| s.get(0).and_then(Value::as_f64).is_some_and(|at| at >= keep) && s.get(1).and_then(Value::as_f64).is_some());
-    let fault = match fleetd_infra::fs::read_regular(follow) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!("{} does not exist: the release follower has kept no reading", follow.display())),
-        Err(e) => Some(format!("{}: {e}", follow.display())),
-        Ok(raw) => match serde_json::from_slice::<Value>(&raw).ok().and_then(|d| d.get("lag").cloned()) {
-            None => Some(format!("{} holds no release-lag reading (lag)", follow.display())),
-            Some(lag) if lag.get("state").and_then(Value::as_str) == Some("UNKNOWN") => Some(format!(
+fn read_follow_lag(follow: &Path) -> Result<(f64, f64), String> {
+    let key = match super::stat_no_follow(follow) {
+        Ok(Some(k)) => k,
+        Ok(None) => {
+            FOLLOW_STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(follow);
+            return Err(format!("{} does not exist: the release follower has kept no reading", follow.display()));
+        }
+        Err(e) => {
+            FOLLOW_STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(follow);
+            return Err(format!("{}: {e}", follow.display()));
+        }
+    };
+    if let Some((cached_key, cached)) = FOLLOW_STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(follow) {
+        if *cached_key == key {
+            return cached.clone();
+        }
+    }
+    let raw = match fleetd_infra::fs::read_regular(follow) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            FOLLOW_STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(follow);
+            return Err(format!("{} does not exist: the release follower has kept no reading", follow.display()));
+        }
+        Err(e) => {
+            FOLLOW_STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(follow);
+            return Err(format!("{}: {e}", follow.display()));
+        }
+    };
+    let parsed = match serde_json::from_slice::<Value>(&raw) {
+        Ok(doc) => match doc.get("lag") {
+            None => Err(format!("{} holds no release-lag reading (lag)", follow.display())),
+            Some(lag) if lag.get("state").and_then(Value::as_str) == Some("UNKNOWN") => Err(format!(
                 "the release follower's last reading ({}) is UNKNOWN: {}",
                 follow.display(),
                 lag.get("why").and_then(Value::as_str).unwrap_or("")
             )),
             Some(lag) => match (lag.get("at").and_then(Value::as_f64), lag.get("age_s").and_then(Value::as_f64)) {
-                (Some(at), Some(age)) if at.is_finite() && age.is_finite() && age >= 0.0 => {
-                    if at >= keep && !ring.iter().any(|s| s.get(0).and_then(Value::as_f64) == Some(at)) {
-                        ring.push(json!([at, age / 60.0]));
-                    }
-                    None
-                }
-                _ => Some(format!("the release follower's last reading ({}) carries no at and age_s", follow.display())),
+                (Some(at), Some(age)) if at.is_finite() && age.is_finite() && age >= 0.0 => Ok((at, age)),
+                _ => Err(format!("the release follower's last reading ({}) carries no at and age_s", follow.display())),
             },
         },
+        Err(_) => Err(format!("{} holds no release-lag reading (lag)", follow.display())),
+    };
+    match super::stat_no_follow(follow) {
+        Ok(Some(after)) if after == key => {
+            let mut cache = FOLLOW_STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if !cache.contains_key(follow) {
+                while cache.len() >= FOLLOWED_MAX {
+                    let Some(first) = cache.keys().next().cloned() else { break };
+                    cache.remove(&first);
+                }
+            }
+            cache.insert(follow.to_path_buf(), (key, parsed.clone()));
+        }
+        _ => {
+            FOLLOW_STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(follow);
+        }
+    }
+    parsed
+}
+
+/// RELEASE_LAG's sample this pass: the release follower's last reading (`follow`'s `lag`: `age_s`, how long the oldest
+/// main commit the live release does not hold has waited, at its `at`), kept in `state` once per reading, the ring cut
+/// to `keep`. -> why no sample was taken.
+fn sample_release_lag(state: &mut Map<String, Value>, follow: &Path, keep: f64) -> Option<String> {
+    let mut ring: Vec<Value> = state.get(LAG_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
+    ring.retain(|s| s.get(0).and_then(Value::as_f64).is_some_and(|at| at >= keep) && s.get(1).and_then(Value::as_f64).is_some());
+    let fault = match read_follow_lag(follow) {
+        Ok((at, age)) => {
+            if at >= keep && !ring.iter().any(|s| s.get(0).and_then(Value::as_f64) == Some(at)) {
+                ring.push(json!([at, age / SECS_PER_MIN]));
+            }
+            None
+        }
+        Err(why) => Some(why),
     };
     if ring.is_empty() {
         state.remove(LAG_KEY);
@@ -2298,11 +2530,14 @@ fn parse_reuse_row(line: &str) -> Option<ReuseRow> {
     Some(ReuseRow { at, has_job, rung_s, main_debt, clean, outcome, rerun, rerun_by, pair_off, selected, head })
 }
 
-fn reuse_rows<'a>(followed: &'a mut BTreeMap<PathBuf, Followed<ReuseRow>>, path: &Path) -> std::io::Result<&'a [ReuseRow]> {
+fn reuse_rows<'a>(followed: &'a mut BTreeMap<PathBuf, Followed<Vec<ReuseRow>>>, path: &Path) -> std::io::Result<&'a [ReuseRow]> {
     let Some(now) = fleetd_infra::tail::stat_key(path)? else {
         followed.remove(path);
         return Ok(&[]);
     };
+    if followed.get(path).is_some_and(|(tail, _, key)| *key == now && tail.at() == now.size) {
+        return Ok(followed.get(path).map_or(&[], |(_, rows, _)| rows.as_slice()));
+    }
     if !followed.contains_key(path) {
         while followed.len() >= FOLLOWED_MAX {
             let Some(first) = followed.keys().next().cloned() else { break };
@@ -2882,5 +3117,477 @@ mod tests {
         assert_eq!(heads, ["h0b", "h3", "h4"]);
         assert_eq!(held(&kept), [(dirs[1].clone(), "h1b".into()), (dirs[2].clone(), "h2-newer".into())]);
         assert_eq!(kept.cap, 2);
+    }
+
+    #[test]
+    fn load_state_caches_unchanged_file_and_invalidates_on_change_or_replacement() {
+        /// Upper bound on thread read bytes for a cached hit (only stat syscalls run; file bytes stay unread).
+        const CACHE_HIT_READ_BOUND_BYTES: u64 = 16 * 1024;
+        /// Sample count large enough that an uncached re-read clearly exceeds `CACHE_HIT_READ_BOUND_BYTES`.
+        const SEED_LAG_SAMPLES: usize = 6_000;
+
+        let dir = std::env::temp_dir().join(format!("meter-state-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("land-meter.json");
+        let lag: Vec<Value> = (0..SEED_LAG_SAMPLES)
+            .map(|i| json!([1_700_000_000.0 + i as f64, 1.5]))
+            .collect();
+        std::fs::write(
+            &path,
+            json!({"v": 1, "band_rows": {"r": ["task/1"]}, "latches": {}, "release_lag": lag}).to_string(),
+        )
+        .unwrap();
+
+        let (first, err) = load_state(&path);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(lag_ring(&first).len(), SEED_LAG_SAMPLES);
+
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let (second, err) = load_state(&path);
+        let b1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(second, first);
+        assert!(
+            b1.saturating_sub(b0) < CACHE_HIT_READ_BOUND_BYTES,
+            "second pass on unchanged state must hit cache with 0 file bytes read: delta={}",
+            b1.saturating_sub(b0)
+        );
+
+        // Overwrite with a new record: cache invalidates and reads updated content.
+        std::fs::write(
+            &path,
+            json!({"v": 1, "band_rows": {"r": ["task/2"]}, "latches": {}, "release_lag": [[1_700_009_000.0, 2.5]]}).to_string(),
+        )
+        .unwrap();
+        let (updated, err) = load_state(&path);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(updated["band_rows"]["r"], json!(["task/2"]));
+        assert_eq!(lag_ring(&updated), vec![(1_700_009_000.0, 2.5)]);
+
+        // Atomic replacement (new inode): cache invalidates and reads the new file.
+        let tmp = dir.join("land-meter.json.tmp");
+        std::fs::write(
+            &tmp,
+            json!({"v": 1, "band_rows": {"r": ["task/3"]}, "latches": {}}).to_string(),
+        )
+        .unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let (replaced, err) = load_state(&path);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(replaced["band_rows"]["r"], json!(["task/3"]));
+
+        // Removal clears cached state and returns fresh defaults.
+        std::fs::remove_file(&path).unwrap();
+        let (absent, err) = load_state(&path);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(absent["band_rows"], json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn driver_pushed_rows_cache_unchanged_follow_appends_and_reset_on_truncate_or_rotate() {
+        /// Upper bound on thread read bytes for unchanged or single-line append passes.
+        const DELTA_READ_BOUND_BYTES: u64 = 64 * 1024;
+        /// Initial row count large enough that a full re-read clearly exceeds `DELTA_READ_BOUND_BYTES`.
+        const INITIAL_ROWS: usize = 2_000;
+
+        let dir = std::env::temp_dir().join(format!("meter-runs-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runs = dir.join("land_runs.jsonl");
+        let make_row = |i: usize| -> String {
+            let tip = format!("{:040x}", i + 1);
+            let base = format!("{:040x}", i + 10_001);
+            let main = format!("{:040x}", i + 20_001);
+            json!({
+                "ts": "2026-12-18T12:00:00Z",
+                "outcome": "pushed",
+                "tip": tip,
+                "base": base,
+                "detail": main,
+                "seat": "seat-a"
+            })
+            .to_string()
+        };
+        let mut initial = String::new();
+        for i in 0..INITIAL_ROWS {
+            initial.push_str(&make_row(i));
+            initial.push('\n');
+        }
+        std::fs::write(&runs, &initial).unwrap();
+
+        let (first, _) = driver_pushed_rows(&runs, 0.0).unwrap();
+        assert_eq!(first.len(), INITIAL_ROWS);
+
+        // Second pass on unchanged file hits stat-key cache without opening or reading the file.
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let (second, _) = driver_pushed_rows(&runs, 0.0).unwrap();
+        let b1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        assert_eq!(second.len(), INITIAL_ROWS);
+        assert_eq!(second[0].tip, first[0].tip);
+        assert!(
+            b1.saturating_sub(b0) < DELTA_READ_BOUND_BYTES,
+            "unchanged pass must not re-read ledger: delta={}",
+            b1.saturating_sub(b0)
+        );
+
+        // Appending one row reads only the appended tail bytes incrementally.
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&runs).unwrap();
+        writeln!(f, "{}", make_row(INITIAL_ROWS)).unwrap();
+        drop(f);
+        let b2 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let (third, _) = driver_pushed_rows(&runs, 0.0).unwrap();
+        let b3 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        assert_eq!(third.len(), INITIAL_ROWS + 1);
+        assert!(
+            b3.saturating_sub(b2) < DELTA_READ_BOUND_BYTES,
+            "append pass must read only the new tail: delta={}",
+            b3.saturating_sub(b2)
+        );
+
+        // Truncation resets and re-reads cleanly.
+        std::fs::write(&runs, format!("{}\n", make_row(99_001))).unwrap();
+        let (truncated, _) = driver_pushed_rows(&runs, 0.0).unwrap();
+        assert_eq!(truncated.len(), 1);
+        assert_eq!(truncated[0].tip, format!("{:040x}", 99_002));
+
+        // Rotation / atomic replacement (new inode) resets and re-reads cleanly.
+        let tmp = dir.join("land_runs.jsonl.new");
+        std::fs::write(&tmp, format!("{}\n{}\n", make_row(88_001), make_row(88_002))).unwrap();
+        std::fs::rename(&tmp, &runs).unwrap();
+        let (rotated, _) = driver_pushed_rows(&runs, 0.0).unwrap();
+        assert_eq!(rotated.len(), 2);
+        assert_eq!(rotated[0].tip, format!("{:040x}", 88_002));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_release_lag_caches_unchanged_follow_state_and_refreshes_on_update() {
+        /// Upper bound on thread read bytes for a cached follow-state hit.
+        const CACHE_HIT_READ_BOUND_BYTES: u64 = 16 * 1024;
+        /// Padding size large enough that an uncached re-read clearly exceeds `CACHE_HIT_READ_BOUND_BYTES`.
+        const PAD_LEN: usize = 128 * 1024;
+
+        let dir = std::env::temp_dir().join(format!("meter-follow-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let follow = dir.join("follow-state.json");
+        let pad = "x".repeat(PAD_LEN);
+        std::fs::write(
+            &follow,
+            json!({"lag": {"at": 1_700_000_100.0, "age_s": 120.0}, "pad": pad}).to_string(),
+        )
+        .unwrap();
+
+        let mut state = Map::new();
+        assert!(sample_release_lag(&mut state, &follow, 1_700_000_000.0).is_none());
+        assert_eq!(lag_ring(&state), vec![(1_700_000_100.0, 2.0)]);
+
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        assert!(sample_release_lag(&mut state, &follow, 1_700_000_000.0).is_none());
+        let b1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        assert!(
+            b1.saturating_sub(b0) < CACHE_HIT_READ_BOUND_BYTES,
+            "unchanged follow-state must hit cache: delta={}",
+            b1.saturating_sub(b0)
+        );
+
+        // Replacing follow-state with a newer reading invalidates the cache and appends the new sample.
+        let tmp = dir.join("follow-state.json.tmp");
+        std::fs::write(
+            &tmp,
+            json!({"lag": {"at": 1_700_000_200.0, "age_s": 300.0}}).to_string(),
+        )
+        .unwrap();
+        std::fs::rename(&tmp, &follow).unwrap();
+        assert!(sample_release_lag(&mut state, &follow, 1_700_000_000.0).is_none());
+        assert_eq!(lag_ring(&state), vec![(1_700_000_100.0, 2.0), (1_700_000_200.0, 5.0)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_to_main_extends_incrementally_across_sliding_floor_and_older_fork_base_and_falls_back_on_rewind() {
+        use std::io::Write;
+        use std::process::Command;
+        use std::sync::Arc;
+
+        const HISTORY_MOVES: usize = 30;
+        const SLIDE_DROP: usize = 5;
+        const FORK_INDEX: usize = 10;
+        const REWIND_PARENT: usize = 24;
+        const START_AT: i64 = 1_700_000_000;
+        const STEP_S: i64 = 120;
+
+        let dir = std::env::temp_dir().join(format!(
+            "meter-sliding-floor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let sh = |cwd: &Path, line: &str| -> String {
+            let ran = Command::new("sh")
+                .args(["-c", line])
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                .env("GIT_COMMITTER_NAME", "tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{line}: {}", String::from_utf8_lossy(&ran.stderr));
+            String::from_utf8_lossy(&ran.stdout).trim().to_owned()
+        };
+        let iso = |at: i64| -> String {
+            let (y, mo, d) = fleetd_infra::time::civil_from_days(at.div_euclid(86400));
+            let s = at.rem_euclid(86400);
+            format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s % 3600 / 60, s % 60)
+        };
+        let make_row = |at: i64, lane: &str, tip: &str, base: &str, main: &str| -> String {
+            json!({
+                "ts": iso(at),
+                "outcome": "pushed",
+                "lane": lane,
+                "tip": tip,
+                "base": base,
+                "detail": main
+            })
+            .to_string()
+        };
+
+        sh(&repo, "git init -q -b main .");
+        let tree = sh(&repo, "git hash-object -t tree -w --stdin </dev/null");
+        let commit = |t: i64, parents: &[&str], msg: &str| -> String {
+            let mut p = String::new();
+            for par in parents {
+                p.push_str(" -p ");
+                p.push_str(par);
+            }
+            sh(
+                &repo,
+                &format!(
+                    "GIT_AUTHOR_DATE='{t} +0000' GIT_COMMITTER_DATE='{t} +0000' git commit-tree {tree}{p} -m '{msg}'"
+                ),
+            )
+        };
+
+        let floor0 = commit(START_AT, &[], "root");
+        let mut mains = vec![floor0.clone()];
+        let mut rows = Vec::new();
+        for i in 1..=HISTORY_MOVES {
+            let prev = mains[i - 1].clone();
+            let lane_at = START_AT + (i as i64) * STEP_S - 45;
+            let land_at = START_AT + (i as i64) * STEP_S;
+            let tip = commit(lane_at, &[&prev], &format!("lane-{i}"));
+            let merged = commit(land_at, &[&prev, &tip], &format!("merge-{i}"));
+            mains.push(merged.clone());
+            rows.push(make_row(land_at + 15, &format!("lane/m{i}"), &tip, &prev, &merged));
+        }
+        // Include a permanently unread row (like real train records) so `uncached_rows` stays non-empty.
+        let gone = "e".repeat(40);
+        rows.push(make_row(
+            START_AT + (HISTORY_MOVES as i64) * STEP_S + 20,
+            "lane/gone",
+            &gone,
+            &mains[HISTORY_MOVES - 1],
+            &gone,
+        ));
+        let head30 = mains[HISTORY_MOVES].clone();
+        sh(&repo, &format!("git update-ref refs/remotes/origin/main {head30}"));
+
+        let runs = dir.join("land_runs.jsonl");
+        std::fs::write(&runs, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+
+        let trace = dir.join("git-trace2.jsonl");
+        let env: Arc<[(String, String)]> =
+            vec![("GIT_TRACE2_EVENT".to_owned(), trace.to_string_lossy().into_owned())].into();
+        let topo_logs = || -> Vec<String> {
+            std::fs::read_to_string(&trace)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(r#""event":"start""#) && l.contains("--topo-order"))
+                .map(str::to_owned)
+                .collect()
+        };
+
+        // Pass 1 (cold): populates TRUNK_GRAPHS with floor = mains[0], head = mains[30].
+        let (cold1, unread1) = git::with_env(&env, || {
+            commit_to_main(&repo, &runs, 0.0, Some(("origin", "main", &head30)), 4)
+        })
+        .unwrap();
+        assert_eq!(cold1.len(), HISTORY_MOVES);
+        assert_eq!(unread1, 1);
+        let logs_after_1 = topo_logs().len();
+        assert_eq!(logs_after_1, 1, "cold pass runs one full topo-order log");
+
+        // Pass 2: slide oldest forward so rows 1..=SLIDE_DROP age out (first.base moves from
+        // mains[0] to mains[SLIDE_DROP]!) AND push a new train whose row.base is an OLDER fork
+        // base (mains[FORK_INDEX] != head30) plus a boundary row whose base predates the new floor.
+        let new_tip = commit(
+            START_AT + (HISTORY_MOVES as i64 + 1) * STEP_S - 60,
+            &[&mains[FORK_INDEX]],
+            "lane-31-older-fork",
+        );
+        let head31 = commit(
+            START_AT + (HISTORY_MOVES as i64 + 1) * STEP_S,
+            &[&head30, &new_tip],
+            "merge-31",
+        );
+        sh(&repo, &format!("git update-ref refs/remotes/origin/main {head31}"));
+        let boundary_tip = commit(
+            START_AT + (HISTORY_MOVES as i64 + 1) * STEP_S - 30,
+            &[&mains[2]],
+            "boundary-pre-floor",
+        );
+        let mut f = std::fs::OpenOptions::new().append(true).open(&runs).unwrap();
+        writeln!(
+            f,
+            "{}",
+            make_row(
+                START_AT + (HISTORY_MOVES as i64 + 1) * STEP_S + 15,
+                "lane/m31",
+                &new_tip,
+                &mains[FORK_INDEX],
+                &head31
+            )
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            make_row(
+                START_AT + (HISTORY_MOVES as i64 + 1) * STEP_S + 20,
+                "lane/boundary",
+                &boundary_tip,
+                &mains[2],
+                &head31
+            )
+        )
+        .unwrap();
+        drop(f);
+
+        let slid_oldest = (START_AT + ((SLIDE_DROP + 1) as i64) * STEP_S) as f64;
+        let (warm2, unread2) = git::with_env(&env, || {
+            commit_to_main(&repo, &runs, slid_oldest, Some(("origin", "main", &head31)), 4)
+        })
+        .unwrap();
+        let logs_after_2 = topo_logs();
+        assert_eq!(logs_after_2.len(), logs_after_1 + 1, "exactly one incremental log on train push");
+        let inc_log = logs_after_2.last().unwrap();
+        assert!(
+            inc_log.contains(&format!("^{head30}")),
+            "sliding floor + older fork base must still take incremental ^prev_head log, not cold rescan: {inc_log}"
+        );
+        assert!(
+            !inc_log.contains(&format!("{}..", mains[SLIDE_DROP])),
+            "must not run cold floor..ref rescan when new floor is already on kept graph: {inc_log}"
+        );
+
+        // Compare incremental output byte-for-byte with a fresh cold TrunkGraph read of slid_floor..head31.
+        let cold_graph = TrunkGraph::read(&repo, &mains[SLIDE_DROP], "refs/remotes/origin/main", &head31).unwrap();
+        let (slid_rows, _) = driver_pushed_rows(&runs, slid_oldest).unwrap();
+        let mut expected_samples = Vec::new();
+        let mut expected_unread = 0usize;
+        for row in &slid_rows {
+            match cold_graph.first_at(row) {
+                Some(t) => expected_samples.push((row.at, ((row.at - t) / 60.0).max(0.0))),
+                None => expected_unread += 1,
+            }
+        }
+        assert_eq!(warm2, expected_samples, "warm incremental result must match cold rescan exactly");
+        assert_eq!(unread2, expected_unread, "warm unread count must match cold rescan exactly");
+
+        // Prove in-memory `rebase_floor` drops pre-floor commits with 0 git calls and 100% exact parity.
+        let mut compacted = TrunkGraph::read(&repo, &floor0, "refs/remotes/origin/main", &head31).unwrap();
+        let before_nodes = compacted.nodes.len();
+        assert!(compacted.rebase_floor(&mains[SLIDE_DROP]), "rebase_floor must succeed for on-main floor");
+        assert_eq!(compacted.floor, mains[SLIDE_DROP]);
+        assert!(compacted.nodes.len() < before_nodes, "compaction must prune pre-floor commits");
+        for row in &slid_rows {
+            assert_eq!(compacted.first_at(row), cold_graph.first_at(row), "compacted graph parity");
+        }
+
+        // Prove incremental log returned >5x fewer commits/bytes than a cold full-window log.
+        let inc_out = git::run(
+            &repo,
+            &[
+                "log",
+                "--topo-order",
+                "--format=%H %at %P",
+                "refs/remotes/origin/main",
+                &format!("^{head30}"),
+                &format!("^{floor0}"),
+            ],
+            TRUNK_LOG_WAIT,
+            &[],
+        );
+        let cold_out = git::run(
+            &repo,
+            &[
+                "log",
+                "--topo-order",
+                "--format=%H %at %P",
+                &format!("{}..refs/remotes/origin/main", mains[SLIDE_DROP]),
+            ],
+            TRUNK_LOG_WAIT,
+            &[],
+        );
+        assert!(inc_out.ok() && cold_out.ok());
+        assert!(
+            cold_out.out.lines().count() > inc_out.out.lines().count() * 5,
+            "incremental commit count ({}) must be >5x smaller than cold ({})",
+            inc_out.out.lines().count(),
+            cold_out.out.lines().count()
+        );
+        assert!(
+            cold_out.out.len() > inc_out.out.len() * 5,
+            "incremental log bytes ({}) must be >5x smaller than cold ({})",
+            inc_out.out.len(),
+            cold_out.out.len()
+        );
+
+        // Pass 3: force-push / rewind origin/main so prev_head (head31) is no longer an ancestor.
+        let rewound_tip = commit(
+            START_AT + (HISTORY_MOVES as i64 + 2) * STEP_S - 40,
+            &[&mains[REWIND_PARENT]],
+            "rewound-lane",
+        );
+        let rewound_head = commit(
+            START_AT + (HISTORY_MOVES as i64 + 2) * STEP_S,
+            &[&mains[REWIND_PARENT], &rewound_tip],
+            "rewound-main",
+        );
+        sh(&repo, &format!("git update-ref refs/remotes/origin/main {rewound_head}"));
+        let mut f = std::fs::OpenOptions::new().append(true).open(&runs).unwrap();
+        writeln!(
+            f,
+            "{}",
+            make_row(
+                START_AT + (HISTORY_MOVES as i64 + 2) * STEP_S + 15,
+                "lane/rewound",
+                &rewound_tip,
+                &mains[REWIND_PARENT],
+                &rewound_head
+            )
+        )
+        .unwrap();
+        drop(f);
+        let (after_rewind, _) = git::with_env(&env, || {
+            commit_to_main(&repo, &runs, slid_oldest, Some(("origin", "main", &rewound_head)), 4)
+        })
+        .unwrap();
+        let rewound_cold = TrunkGraph::read(&repo, &mains[SLIDE_DROP], "refs/remotes/origin/main", &rewound_head).unwrap();
+        let (rewind_rows, _) = driver_pushed_rows(&runs, slid_oldest).unwrap();
+        let rewound_row = rewind_rows.last().unwrap();
+        let expected_last = rewound_cold.first_at(rewound_row).map(|t| (rewound_row.at, ((rewound_row.at - t) / 60.0).max(0.0))).unwrap();
+        assert_eq!(after_rewind.last().copied(), Some(expected_last), "rewind must fall back cleanly to cold read");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

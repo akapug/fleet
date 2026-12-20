@@ -101,6 +101,8 @@ pub struct Settings {
     pub effect_infra_retries: u32,
     pub queue_door: String,
     pub own_driver_remotes: Vec<String>,
+    /// `push.fix_focused` (default true): whether a `--fix` land uses focused open-episode test selection.
+    pub fix_focused: bool,
 }
 
 impl Default for Settings {
@@ -136,6 +138,7 @@ impl Default for Settings {
             effect_infra_retries: 2,
             queue_door: QUEUE_DOOR.to_owned(),
             own_driver_remotes: vec![DEFAULT_OWN_DRIVER_REMOTE.to_owned()],
+            fix_focused: true,
         }
     }
 }
@@ -289,6 +292,9 @@ impl Settings {
             if rows.iter().all(|v| v.is_string()) {
                 s.own_driver_remotes = rows.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
+        }
+        if let Some(on) = over(&doc, "push.fix_focused", at).and_then(Value::as_bool) {
+            s.fix_focused = on;
         }
         let next = fleetd_infra::settings_until::next_deadline(&doc, at);
         (s, next)
@@ -1403,7 +1409,7 @@ impl Lander {
             }
             let lease = format!("--force-with-lease=refs/heads/{branch}:{base}");
             self.andon(p.train.unwrap_or(std::slice::from_ref(&p.tip)))?;
-            let pushed = pinned_push(where_, p.url, &format!("{head}:refs/heads/{branch}"), &[lease.as_str()], p.seat, p.train.is_some(), queue, s.push_timeout);
+            let pushed = pinned_push_with_fix(where_, p.url, &format!("{head}:refs/heads/{branch}"), &[lease.as_str()], p.seat, p.train.is_some(), s.fix_focused, queue, s.push_timeout);
             Self::phase(row, if spent == 0 { "push" } else { "requalify" }, t, ());
             row.insert("push_rc".into(), json!(pushed.code));
             say.extend(pushed.lines.iter().cloned());
@@ -1485,6 +1491,33 @@ impl Lander {
                     // names this same destination; never overwrite a concurrent fetch or move its ref backward.
                     refresh_push_tracking(where_, repo, remote, branch, p.url, &current, s.git_timeout);
                     let root = project_root(where_);
+                    if writer_proved {
+                        if let Some(store) = super::pushtests::retry::verdict_store(&root, &self.fleet_home) {
+                            if !store.join(format!("{head}.json")).exists() {
+                                if let (Ok(bc), Ok(hc)) = (repo.commit(&base), repo.commit(&head)) {
+                                    let stored = super::pushtests::retry::StoredVerdict {
+                                        base: base.clone(),
+                                        head: head.clone(),
+                                        base_tree: bc.tree,
+                                        tree: hc.tree,
+                                        verdict: "PASS".to_owned(),
+                                        reds: Vec::new(),
+                                        moved: false,
+                                        at: now(),
+                                        modules: Vec::new(),
+                                        ran: Vec::new(),
+                                        destination: remote.to_owned(),
+                                        trunk_ref: format!("refs/heads/{branch}"),
+                                        entry: "land".to_owned(),
+                                        policy: "lander".to_owned(),
+                                    };
+                                    if let Err(why) = super::pushtests::retry::keep_verdict(&root, &self.fleet_home, &self.fab_home, &stored) {
+                                        eprintln!("fleet land: notary receipt write failed for {}: {why}", short(&head));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let t = Instant::now();
                     let (_, said) = shared_ff::fast_forward(
                         &root,
@@ -2344,9 +2377,18 @@ pub(crate) fn git_config_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
 /// Run `git push` pinned to the single resolved `url` so push, readback, and lock cannot diverge across `pushInsteadOf`, `insteadOf`, worktree/include config, or edits: the push names a fresh alias (a '/' in it, so no remote section or remotes file can name it) that this call's environment maps WHOLE to `url` by one `url.<url>.insteadOf`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pinned_push(where_: &Path, url: &str, refspec: &str, extra_args: &[&str], seat: Option<&str>, train: bool, queue: Duration, wall: Duration) -> git::Pushed {
+    pinned_push_with_fix(where_, url, refspec, extra_args, seat, train, true, queue, wall)
+}
+
+/// `pinned_push` carrying `push.fix_focused`: off names `FAB_PUSH_FIX=` empty so an inherited value cannot arm the fix door.
+#[allow(clippy::too_many_arguments)]
+fn pinned_push_with_fix(where_: &Path, url: &str, refspec: &str, extra_args: &[&str], seat: Option<&str>, train: bool, fix_focused: bool, queue: Duration, wall: Duration) -> git::Pushed {
     let alias = format!("fleet-lander-push/{}", fleetd_infra::crypto::hex_encode(&random16()));
     let instead_key = format!("url.{url}.insteadOf");
     let mut owned: Vec<(String, String)> = land_push_env(seat, train).into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    if !fix_focused {
+        owned.push(("FAB_PUSH_FIX".into(), String::new()));
+    }
     owned.extend(git_config_env(&[(&instead_key, &alias)]));
     let env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut args = vec!["push"];
@@ -3411,8 +3453,12 @@ impl Lander {
     pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
         use fleetd_infra::heap::{peek, shallow_hash, shallow_vec, take_sampled, HeapSize, Reading};
         let reading = Reading::new("gates.lander.stations", "land/lander.rs:Lander::stations", "repos x trunks");
-        let (repos, (stations, mut bytes)) = match (peek(&self.repos), peek(&self.stations)) {
-            (Ok(repos), Ok(stations)) => (repos.len(), (stations.values().cloned().collect::<Vec<Arc<Station>>>(), shallow_hash(&stations))),
+        let (repos, repo_list, (stations, mut bytes)) = match (peek(&self.repos), peek(&self.stations)) {
+            (Ok(repos), Ok(stations)) => (
+                repos.len(),
+                repos.values().cloned().collect::<Vec<Arc<Repo>>>(),
+                (stations.values().cloned().collect::<Vec<Arc<Station>>>(), shallow_hash(&stations)),
+            ),
             (Err(why), _) | (_, Err(why)) => return vec![reading.skipped(why)],
         };
         let mut entries = 0usize;
@@ -3429,7 +3475,18 @@ impl Lander {
             }
         }
         let reading = reading.entries(entries + repos + stations.len()).bytes(bytes as u64);
-        vec![if sampled { reading.estimate() } else { reading }]
+        let (mut cc_entries, mut cc_bytes) = (0usize, 0usize);
+        for r in &repo_list {
+            if let Some((n, b)) = r.commit_cache_stats() {
+                cc_entries += n;
+                cc_bytes += b;
+            }
+        }
+        let cc_reading = Reading::new("gates.lander.commit_cache", "land/git.rs:Repo::commits", "COMMIT_CACHE_MAX per repo")
+            .entries(cc_entries)
+            .bytes(cc_bytes as u64)
+            .bound(git::COMMIT_CACHE_MAX.saturating_mul(repo_list.len().max(1)));
+        vec![if sampled { reading.estimate() } else { reading }, cc_reading]
     }
 }
 

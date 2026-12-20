@@ -20,7 +20,6 @@ const DEFAULT_UPSTREAM_FRESH_S: f64 = 2400.0;
 const FUTURE_CLOCK_SLACK_S: f64 = 60.0;
 const MAX_SETTINGS_BYTES: u64 = 512 << 10;
 const MAX_REF_BYTES: u64 = 4096;
-const MAX_PACKED_REFS_BYTES: u64 = 8 << 20;
 const MAX_INDEX_BYTES: u64 = 16 << 20;
 const MAX_MANIFEST_BYTES: u64 = 4 << 20;
 const MAX_INDEX_ENTRIES: usize = 250_000;
@@ -319,27 +318,21 @@ fn resolve_git_ref(gitdir: &Path, ref_name: &str, depth: u8) -> Result<String, S
         Err(ReadError::NotFound) => {}
         Err(e) => return Err(format!("{}: {e}", loose.display())),
     }
-    let packed = gitdir.join("packed-refs");
-    let bytes = match read_cached_bounded_bytes(&packed, MAX_PACKED_REFS_BYTES as usize) {
-        Ok(v) => v,
-        Err(ReadError::NotFound) => {
-            return Err(format!("{ref_name} not found (no loose ref or packed-refs)"));
+    match fleetd_infra::revlist_cache::lookup_packed_ref_status(gitdir, ref_name) {
+        fleetd_infra::revlist_cache::PackedRefStatus::Resolved(oid) => Ok(oid),
+        fleetd_infra::revlist_cache::PackedRefStatus::Missing => {
+            Err(format!("{ref_name} not found (no loose ref or packed-refs)"))
         }
-        Err(e) => return Err(format!("{}: {e}", packed.display())),
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
-            continue;
+        fleetd_infra::revlist_cache::PackedRefStatus::Absent => {
+            Err(format!("{ref_name} absent from loose refs and packed-refs"))
         }
-        if let Some((oid, name)) = line.split_once(' ') {
-            if name == ref_name && is_git_oid(oid) {
-                return Ok(oid.to_owned());
-            }
+        fleetd_infra::revlist_cache::PackedRefStatus::PresentInvalid => {
+            Err(format!("{ref_name} has invalid oid in packed-refs"))
+        }
+        fleetd_infra::revlist_cache::PackedRefStatus::Unreadable => {
+            Err(format!("{}: unreadable packed-refs", gitdir.join("packed-refs").display()))
         }
     }
-    Err(format!("{ref_name} absent from loose refs and packed-refs"))
 }
 
 fn read_be_u16(raw: &[u8], off: usize) -> Option<u16> {
@@ -548,10 +541,8 @@ fn names_remote(gitdir: &Path, remote: &str) -> bool {
     if gitdir.join("refs").join("remotes").join(remote).exists() {
         return true;
     }
-    let packed = read_cached_bounded_bytes(&gitdir.join("packed-refs"), MAX_PACKED_REFS_BYTES as usize)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
-    packed.contains(&format!(" refs/remotes/{remote}/"))
+    fleetd_infra::revlist_cache::packed_refs_has_prefix(gitdir, &format!("refs/remotes/{remote}/"))
+        .unwrap_or(false)
 }
 
 fn shared_checkout_signal(global_dir: &Path, cfg: &SettingsView<'_>) -> (&'static str, String) {
@@ -900,6 +891,65 @@ mod readiness_cache_tests {
         );
 
         drop(settled);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packed_refs_over_4mb_uses_revlist_cache_instead_of_rereading_disk() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-readiness-packed-cache-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("checkout");
+        let gitdir = repo.join(".git");
+        fs::create_dir_all(gitdir.join("refs/heads")).unwrap();
+        let sha = "b".repeat(40);
+        fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(gitdir.join("refs/heads/main"), format!("{sha}\n")).unwrap();
+
+        // Build a > 4.5 MiB packed-refs (above backing.rs FILE_CACHE_MAX_ITEM_BYTES = 4 MiB)
+        // holding refs/remotes/origin/main (no loose refs/remotes/origin dir).
+        let mut packed = String::with_capacity(4_800_000);
+        packed.push_str("# pack-refs with: peeled fully-peeled sorted\n");
+        packed.push_str(&format!("{sha} refs/remotes/origin/main\n"));
+        for i in 0..60_000 {
+            packed.push_str(&format!("{sha} refs/heads/pad/branch-{i:06}-padding-text\n"));
+        }
+        assert!(packed.len() > 4_500_000, "packed-refs fixture must exceed 4 MiB: {}", packed.len());
+        fs::write(gitdir.join("packed-refs"), &packed).unwrap();
+
+        // Cold read resolves ref and remote presence.
+        assert_eq!(resolve_git_ref(&gitdir, "refs/remotes/origin/main", 0).unwrap(), sha);
+        assert!(names_remote(&gitdir, "origin"));
+        assert!(!names_remote(&gitdir, "other"));
+
+        // 5 warm reads of both resolve_git_ref + names_remote must hit revlist_cache PACKED_REFS_CACHE,
+        // NOT re-read ~45 MiB from disk!
+        let b0 = thread_rchar();
+        for _ in 0..5 {
+            assert_eq!(resolve_git_ref(&gitdir, "refs/remotes/origin/main", 0).unwrap(), sha);
+            assert!(names_remote(&gitdir, "origin"));
+            assert!(!names_remote(&gitdir, "other"));
+        }
+        let warm_rchar = thread_rchar().saturating_sub(b0);
+        assert!(
+            warm_rchar < 256_000,
+            "5 warm packed-refs (>4 MiB) lookups must hit revlist_cache PACKED_REFS_CACHE (< 256 KB), got {warm_rchar} B"
+        );
+
+        // Updating packed-refs invalidates immediately.
+        let sha2 = "c".repeat(40);
+        let updated = packed.replacen(&format!("{sha} refs/remotes/origin/main\n"), &format!("{sha2} refs/remotes/origin/main\n"), 1);
+        fs::write(gitdir.join("packed-refs"), &updated).unwrap();
+        let future = SystemTime::now() + Duration::from_secs(10);
+        fs::File::options().write(true).open(gitdir.join("packed-refs")).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(future)).unwrap();
+        assert_eq!(resolve_git_ref(&gitdir, "refs/remotes/origin/main", 0).unwrap(), sha2);
+
+        // Removing packed-refs fails closed with error.
+        fs::remove_file(gitdir.join("packed-refs")).unwrap();
+        assert!(resolve_git_ref(&gitdir, "refs/remotes/origin/main", 0).is_err());
+        assert!(!names_remote(&gitdir, "origin"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

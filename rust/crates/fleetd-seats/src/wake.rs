@@ -674,6 +674,18 @@ pub mod rest {
         record.ended.is_some() || record.until.is_some_and(|until| now >= until)
     }
 
+    /// Is this a rest a PERSON ordered that still stands at `now`? The owner's or a lead's `fleet seat rest`, `fleet
+    /// seat close`, the console's hold switch: not [`over`], and none the system set for itself — a derived rest (role
+    /// `derived`: the wall worker's park, a pool's hard reserve, the live-rest census), a pool wall (`kind` `wall`), or a
+    /// node drain's maintenance hold (it carries `crate::nodedrain::MAINTENANCE` and ends with the drain). The task sweep
+    /// hands an ordered-rest seat's open rows to its lead on this answer; a derived rest never moves them.
+    pub fn ordered(record: &RestRecord, now: f64) -> bool {
+        !over(record, now)
+            && record.role.as_deref() != Some("derived")
+            && record.kind.as_deref() != Some("wall")
+            && !record.rest.contains_key(crate::nodedrain::MAINTENANCE)
+    }
+
     pub fn phrase(record: &RestRecord) -> String {
         let until = record.until.map(|until| format!("; until {}", epoch_ts(until))).unwrap_or_default();
         format!(
@@ -1456,7 +1468,7 @@ pub mod rebind {
     pub fn proc_birth_identity(proc_root: &Path, pid: i32) -> Option<String> {
         let bytes = super::read::read_regular(&proc_root.join(pid.to_string()).join("stat")).ok()??;
         let mut parts = std::str::from_utf8(&bytes).ok()?.rsplit_once(')')?.1.split_whitespace();
-        (parts.next()? != "Z").then_some(format!("proc:{}", parts.nth(18)?.parse::<u64>().ok()?))
+        (!matches!(parts.next()?, "Z" | "X" | "x")).then_some(format!("proc:{}", parts.nth(18)?.parse::<u64>().ok()?))
     }
 
     /// A record's recorded pid proven gone: no such process, a zombie, or one born at another time than the record says.
@@ -1469,7 +1481,7 @@ pub mod rebind {
                 let text = String::from_utf8(bytes).ok()?;
                 let mut fields = text.rsplit_once(')')?.1.split_whitespace();
                 let state = fields.next()?;
-                if state == "Z" { true } else {
+                if matches!(state, "Z" | "X" | "x") { true } else {
                     let born = format!("proc:{}", fields.nth(18)?.parse::<u64>().ok()?);
                     rec.get("session_pid_identity").and_then(Value::as_str).is_some_and(|want| want != born)
                 }
@@ -2196,7 +2208,7 @@ pub mod relaunch {
         match stat_info(proc_root, mark.pid) {
             Err(std::io::ErrorKind::NotFound) => WriterState::Gone,
             Err(_) => WriterState::Unreadable,
-            Ok((s, _)) if s == "Z" => WriterState::Gone,
+            Ok((s, _)) if matches!(s.as_str(), "Z" | "X" | "x") => WriterState::Gone,
             Ok((_, actual)) if mark.born.is_some_and(|b| b != actual) => WriterState::Gone,
             Ok(_) => WriterState::Alive,
         }
@@ -2236,6 +2248,7 @@ pub mod relaunch {
         if census.rows.iter().any(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat)) || census.by_seat.get(seat).is_some_and(|p| !p.is_empty()) {
             return ProcessGone::Live;
         }
+        if census.names_unproven.contains_key(seat) { return ProcessGone::Unknown; }
         match boot::vendor_program(seat, record, census, proc_root).0 {
             crate::Fact::Word(w) if w == crate::state::RUNNING => return ProcessGone::Live,
             crate::Fact::Unknown => return ProcessGone::Unknown,
@@ -2270,6 +2283,7 @@ pub mod relaunch {
     /// Why [`process_gone`] read UNKNOWN, in its own order: the census, then a seatless vendor process no proof attributes, then /proc.
     pub fn unknown_why(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> String {
         if !census.complete() { return "its process census did not read complete".to_owned(); }
+        if let Some(why) = census.names_unproven.get(seat) { return why.clone(); }
         if let (crate::Fact::Unknown, why) = boot::vendor_program(seat, record, census, proc_root) {
             return why.unwrap_or_else(|| "a process no seat names may be this seat".to_owned());
         }

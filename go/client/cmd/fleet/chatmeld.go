@@ -40,7 +40,12 @@ type chatBlock struct {
 }
 
 // chatCommitRow signs one row fleetd built and commits it. It exits on anything but a written row: rows after it would read out of order.
-func chatCommitRow(t chatTransport, timeout time.Duration, row chatRow, patch ...json.RawMessage) {
+func chatCommitRow(t chatTransport, row chatRow, patch ...json.RawMessage) {
+	scope, _ := chatResolveFabScope(chatFabScope{})
+	chatCommitRowFor(t, row, scope, patch...)
+}
+
+func chatCommitRowFor(t chatTransport, row chatRow, scope chatFabScope, patch ...json.RawMessage) {
 	key, err := seatkey.Load(chatKeyPath(t.keyFile))
 	if err != nil {
 		chatNotStored(err.Error(), 2)
@@ -54,7 +59,7 @@ func chatCommitRow(t chatTransport, timeout time.Duration, row chatRow, patch ..
 		chatNotStored(err.Error(), 2)
 	}
 	commit := map[string]any{"row": row.Row, "room": row.Room, "sig": sig, "meld": true}
-	resp, err := chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "chat.post", Fields: commit})
+	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.post"), chatPatience, proto.Request{Op: "chat.post", Fields: commit})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fleetc: row %v: outcome UNKNOWN (not posted, not rejected): %v — read back before retrying\n", row.Row["id"], err)
 		os.Exit(2)
@@ -75,7 +80,7 @@ func chatCommitRow(t chatTransport, timeout time.Duration, row chatRow, patch ..
 		os.Exit(data.RC)
 	}
 	if row.Block == nil { // a fleetd that names no block before the post: say it after, as before
-		if !chatForwardBlock(t, timeout, data.Block, patch...) && len(patch) != 0 {
+		if !chatForwardBlockFor(t, data.Block, scope, patch...) && len(patch) != 0 {
 			os.Exit(2)
 		}
 	}
@@ -106,9 +111,118 @@ func chatFabTarget() (project, repo string) {
 	return project, repo
 }
 
+// chatFabScope names the fabd project/repo target for a meld agreement. When explicit is true, the caller
+// passed --project and/or --fabd-repo on the CLI to bind a foreign repository's existing fab source receipt.
+type chatFabScope struct {
+	project  string
+	repo     string
+	explicit bool
+}
+
+func chatValidFabTargetName(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	isAlnum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+	}
+	if !isAlnum(s[0]) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !isAlnum(b) && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// chatMeldTarget extracts explicit local foreign-repository target flags (--project, --fabd-repo)
+// before any `--` literal separator, leaving all other words untouched.
+func chatMeldTarget(args []string) ([]string, chatFabScope, error) {
+	kept := make([]string, 0, len(args))
+	var scope chatFabScope
+	var sawProject, sawRepo bool
+	for i := 0; i < len(args); i++ {
+		word := args[i]
+		if word == "--" {
+			kept = append(kept, args[i:]...)
+			break
+		}
+		var flagName, val string
+		switch {
+		case word == "--project":
+			if i+1 >= len(args) {
+				return nil, chatFabScope{}, fmt.Errorf("--project wants a project name")
+			}
+			i++
+			flagName, val = "--project", args[i]
+		case strings.HasPrefix(word, "--project="):
+			flagName, val = "--project", strings.TrimPrefix(word, "--project=")
+		case word == "--fabd-repo":
+			if i+1 >= len(args) {
+				return nil, chatFabScope{}, fmt.Errorf("--fabd-repo wants a repository name")
+			}
+			i++
+			flagName, val = "--fabd-repo", args[i]
+		case strings.HasPrefix(word, "--fabd-repo="):
+			flagName, val = "--fabd-repo", strings.TrimPrefix(word, "--fabd-repo=")
+		default:
+			kept = append(kept, word)
+			continue
+		}
+		if !chatValidFabTargetName(val) {
+			return nil, chatFabScope{}, fmt.Errorf("%s must name a valid fabd target, got %q", flagName, val)
+		}
+		if flagName == "--project" {
+			if sawProject {
+				return nil, chatFabScope{}, fmt.Errorf("--project may be given at most once")
+			}
+			sawProject = true
+			scope.project = val
+		} else {
+			if sawRepo {
+				return nil, chatFabScope{}, fmt.Errorf("--fabd-repo may be given at most once")
+			}
+			sawRepo = true
+			scope.repo = val
+		}
+		scope.explicit = true
+	}
+	return kept, scope, nil
+}
+
+// chatResolveFabScope resolves an optional explicit target using Fab's project/repository semantics:
+// --project P alone defaults repo to P (never leaking ambient FABD_REPO from another project);
+// --fabd-repo R alone inherits ambient project and refuses if none is bound.
+func chatResolveFabScope(scope chatFabScope) (chatFabScope, error) {
+	if !scope.explicit {
+		p, r := chatFabTarget()
+		return chatFabScope{project: p, repo: r}, nil
+	}
+	if scope.project != "" {
+		if scope.repo == "" {
+			scope.repo = scope.project
+		}
+		return scope, nil
+	}
+	p, _ := chatFabTarget()
+	if p == "" {
+		return chatFabScope{}, fmt.Errorf("--fabd-repo requires --project (or FABD_PROJECT / FABD_CLIENT_ROOT)")
+	}
+	scope.project = p
+	return scope, nil
+}
+
 // chatForwardBlock tells fleetd's agreement record what an already posted row said, for a fleetd that names no block before the post.
 // A block that doesn't reach fleetd is named on stderr, and the land door refuses for want of the record.
-func chatForwardBlock(t chatTransport, timeout time.Duration, block *chatBlock, patch ...json.RawMessage) bool {
+func chatForwardBlock(t chatTransport, block *chatBlock, patch ...json.RawMessage) bool {
+	scope, _ := chatResolveFabScope(chatFabScope{})
+	return chatForwardBlockFor(t, block, scope, patch...)
+}
+
+func chatForwardBlockFor(t chatTransport, block *chatBlock, scope chatFabScope, patch ...json.RawMessage) bool {
 	if block == nil {
 		if len(patch) != 0 {
 			fmt.Fprintln(os.Stderr, "fleet chat: explicit patch consent needs an outcome block on a commit")
@@ -116,7 +230,7 @@ func chatForwardBlock(t chatTransport, timeout time.Duration, block *chatBlock, 
 		}
 		return true
 	}
-	if err := chatHearBlock(t, timeout, block, patch...); err != nil {
+	if err := chatHearBlockFor(t, block, scope, patch...); err != nil {
 		fmt.Fprintln(os.Stderr, "fleet chat:", err)
 		return false
 	}
@@ -125,17 +239,21 @@ func chatForwardBlock(t chatTransport, timeout time.Duration, block *chatBlock, 
 
 // chatHearBlock has fleetd's agreement record hear one block, carrying only the caller's explicit patch consent.
 // It runs before the block's row posts when fleetd supplies that block: a refusal closes nothing.
-func chatHearBlock(t chatTransport, timeout time.Duration, block *chatBlock, patch ...json.RawMessage) error {
-	project, repo := chatFabTarget()
-	tree, err := chatTipTree(block.Tip, project, repo)
+func chatHearBlock(t chatTransport, block *chatBlock, patch ...json.RawMessage) error {
+	scope, _ := chatResolveFabScope(chatFabScope{})
+	return chatHearBlockFor(t, block, scope, patch...)
+}
+
+func chatHearBlockFor(t chatTransport, block *chatBlock, scope chatFabScope, patch ...json.RawMessage) error {
+	tree, err := chatTipTreeFor(block.Tip, scope)
 	if err != nil {
 		return err
 	}
-	fields, err := chatBlockFields(block, tree, project, repo, patch...)
+	fields, err := chatBlockFields(block, tree, scope.project, scope.repo, patch...)
 	if err != nil {
 		return err
 	}
-	resp, err := chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "meld.block", Fields: fields})
+	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "meld.block"), chatPatience, proto.Request{Op: "meld.block", Fields: fields})
 	if err != nil {
 		return fmt.Errorf("the block did not reach fleetd: %v", err)
 	}
@@ -143,6 +261,27 @@ func chatHearBlock(t chatTransport, timeout time.Duration, block *chatBlock, pat
 		return fmt.Errorf("fleetd refused this block: %s", resp.Text())
 	}
 	return nil
+}
+
+// chatTipTreeFor resolves tip's tree. When scope.explicit is true, it checks fabd's existing source
+// receipt for scope.project/scope.repo directly (never uploading and never bypassing a missing fab source).
+func chatTipTreeFor(tip string, scope chatFabScope) (string, error) {
+	if !scope.explicit {
+		return chatTipTree(tip, scope.project, scope.repo)
+	}
+	b, err := fabd.Bind("")
+	if err != nil {
+		return "", fmt.Errorf("fabd could not be asked for %s/%s (%v), so fleetd can't hear this block", scope.project, scope.repo, err)
+	}
+	tree, err := fabd.HeldTree(b, scope.project, scope.repo, tip)
+	if err != nil {
+		return "", fmt.Errorf("fabd's copy of %s/%s could not be read (%v), so fleetd can't hear this block", scope.project, scope.repo, err)
+	}
+	if tree == "" {
+		return "", fmt.Errorf("fabd's copy of %s/%s doesn't hold %s (`fab test --repo DIR --ref BRANCH` ships it), "+
+			"so fleetd can't hear this block", scope.project, scope.repo, tip)
+	}
+	return tree, nil
 }
 
 // chatTipTree names tip's tree from the checkout the line runs in, else from the copy fabd holds for this client's project and repo
@@ -193,12 +332,17 @@ func chatBlockFields(block *chatBlock, tree, project, repo string, patch ...json
 
 // chatHearFirst has fleetd hear every block a meld line owes before any of its rows post. On a failure nothing posts, the seat's side
 // stays open to run again, and the line exits 2 naming the one recipe (naive r5 task 12: it closed the side and exited 0).
-func chatHearFirst(t chatTransport, timeout time.Duration, rows []chatRow, patch ...json.RawMessage) int {
+func chatHearFirst(t chatTransport, rows []chatRow, patch ...json.RawMessage) int {
+	scope, _ := chatResolveFabScope(chatFabScope{})
+	return chatHearFirstFor(t, rows, scope, patch...)
+}
+
+func chatHearFirstFor(t chatTransport, rows []chatRow, scope chatFabScope, patch ...json.RawMessage) int {
 	for _, row := range rows {
 		if row.Block == nil {
 			continue
 		}
-		if err := chatHearBlock(t, timeout, row.Block, patch...); err != nil {
+		if err := chatHearBlockFor(t, row.Block, scope, patch...); err != nil {
 			if row.Block.Unheard != "" {
 				fmt.Fprintf(os.Stderr, "fleet chat: %v\n%s\n", err, row.Block.Unheard)
 				return 2
@@ -307,13 +451,26 @@ func runChatMeld(args []string) {
 		fmt.Fprintln(os.Stderr, "fleet chat:", err)
 		os.Exit(2)
 	}
+	args, target, err := chatMeldTarget(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fleet chat:", err)
+		os.Exit(2)
+	}
 	t := chatScan(args, map[string]bool{"--seat": true, "--room": true}, false)
 	if patch != nil && (len(t.rest) == 0 || (t.rest[0] != "agree" && t.rest[0] != "say")) {
 		fmt.Fprintln(os.Stderr, "fleet chat: --patch-metadata is explicit /2 consent on meld agree or say only")
 		os.Exit(2)
 	}
+	if target.explicit && (len(t.rest) == 0 || (t.rest[0] != "agree" && t.rest[0] != "say")) {
+		fmt.Fprintln(os.Stderr, "fleet chat: --project/--fabd-repo is explicit foreign target binding on meld agree or say only")
+		os.Exit(2)
+	}
+	resolved, err := chatResolveFabScope(target)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fleet chat:", err)
+		os.Exit(2)
+	}
 	chatMeldTakeBody(&t)
-	timeout := time.Duration(t.timeoutMs) * time.Millisecond
 	fields := map[string]any{"via": "meld", "args": t.rest, "client": chatClientFacts()}
 	if session := chatSession(); session != "" {
 		fields["session"] = session
@@ -336,15 +493,42 @@ func runChatMeld(args []string) {
 	chatMeasureShas(fields, t.rest)
 	chatMeasureStale(fields, t.rest)
 	if patch != nil {
-		os.Exit(chatMeldCall(t, timeout, fields, patch))
+		os.Exit(chatMeldCallWithScope(t, fields, resolved, patch))
 	}
-	os.Exit(chatMeldCall(t, timeout, fields))
+	os.Exit(chatMeldCallWithScope(t, fields, resolved))
 }
 
-func chatMeldCall(t chatTransport, timeout time.Duration, fields map[string]any, patch ...json.RawMessage) int {
+func chatMeldCall(t chatTransport, fields map[string]any, patch ...json.RawMessage) int {
+	words, _ := fields["args"].([]string)
+	kept, target, err := chatMeldTarget(words)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fleet chat:", err)
+		return 2
+	}
+	if target.explicit && (len(kept) == 0 || (kept[0] != "agree" && kept[0] != "say")) {
+		fmt.Fprintln(os.Stderr, "fleet chat: --project/--fabd-repo is explicit foreign target binding on meld agree or say only")
+		return 2
+	}
+	resolved, err := chatResolveFabScope(target)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fleet chat:", err)
+		return 2
+	}
+	if target.explicit {
+		copied := make(map[string]any, len(fields))
+		for k, v := range fields {
+			copied[k] = v
+		}
+		copied["args"] = kept
+		fields = copied
+	}
+	return chatMeldCallWithScope(t, fields, resolved, patch...)
+}
+
+func chatMeldCallWithScope(t chatTransport, fields map[string]any, scope chatFabScope, patch ...json.RawMessage) int {
 	words, _ := fields["args"].([]string)
 	says := len(words) > 0 && (words[0] == "say" || chatMeldStandingSays(words))
-	resp, err := chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "chat.meld", Fields: fields})
+	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.meld"), chatPatience, proto.Request{Op: "chat.meld", Fields: fields})
 	if err != nil {
 		if says {
 			chatNotStored("nothing was sent: "+err.Error(), 2)
@@ -386,7 +570,7 @@ func chatMeldCall(t chatTransport, timeout time.Duration, fields map[string]any,
 		chatPrint(data.chatAnswer)
 		chatNotStored(chatRefusedNote(data.Notes), data.RC)
 	}
-	if rc := chatHearFirst(t, timeout, data.Posts, patch...); rc != 0 {
+	if rc := chatHearFirstFor(t, data.Posts, scope, patch...); rc != 0 {
 		return rc
 	}
 	postPatch := patch
@@ -399,14 +583,14 @@ func chatMeldCall(t chatTransport, timeout time.Duration, fields map[string]any,
 		}
 	}
 	for _, row := range data.Posts {
-		chatCommitRow(t, timeout, row, postPatch...)
+		chatCommitRowFor(t, row, scope, postPatch...)
 	}
 	// Asked before the first line prints, while a `head` is still there to be seen, and only when a row was shown.
 	cut := ""
 	if len(data.Receipts) > 0 {
 		cut = chatFiltered()
 	}
-	data.Lines, data.Notes = chatFillCheckout(data.Lines), chatFillCheckout(data.Notes)
+	data.Lines, data.Notes = chatFillCheckoutFor(data.Lines, scope), chatFillCheckoutFor(data.Notes, scope)
 	chatPrint(data.chatAnswer)
 	chatMeldDeliver(t, data.Receipts, cut)
 	if data.RC == 0 && data.RapidWait != nil {
@@ -414,7 +598,7 @@ func chatMeldCall(t chatTransport, timeout time.Duration, fields map[string]any,
 	}
 	if data.RC == 0 && data.RecvAfter != nil {
 		fields["args"], fields["body"] = []string{"recv", data.RecvAfter.Room}, nil
-		return chatMeldCall(t, timeout, fields)
+		return chatMeldCall(t, fields)
 	}
 	return data.RC
 }
@@ -482,6 +666,11 @@ const chatCheckoutStep = "--repo <checkout> --tip "
 // in, when it holds the tip; else no --repo at all, when fabd holds the tip (a land of a held tip ships nothing); else the line stays
 // as fleetd said it (naive r11 #2: `fab land --repo <checkout>` sent a newcomer to work out which folder).
 func chatFillCheckout(lines []string) []string {
+	scope, _ := chatResolveFabScope(chatFabScope{})
+	return chatFillCheckoutFor(lines, scope)
+}
+
+func chatFillCheckoutFor(lines []string, scope chatFabScope) []string {
 	for i, line := range lines {
 		at := strings.Index(line, chatCheckoutStep)
 		if at < 0 || len(line) < at+len(chatCheckoutStep)+40 {
@@ -492,10 +681,14 @@ func chatFillCheckout(lines []string) []string {
 			continue
 		}
 		with := ""
-		if top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil &&
+		if scope.explicit {
+			if chatFabdHoldsTarget(tip, scope.project, scope.repo) {
+				with = "--tip "
+			}
+		} else if top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil &&
 			exec.Command("git", "cat-file", "-e", tip+"^{commit}").Run() == nil {
 			with = "--repo " + chatShellWord(strings.TrimSpace(string(top))) + " --tip "
-		} else if chatFabdHolds(tip) {
+		} else if chatFabdHoldsTarget(tip, scope.project, scope.repo) {
 			with = "--tip "
 		}
 		if with != "" {
@@ -508,6 +701,10 @@ func chatFillCheckout(lines []string) []string {
 // chatFabdHolds says whether fabd's copy for this client's project and repo holds tip; any failed read is no.
 func chatFabdHolds(tip string) bool {
 	project, repo := chatFabTarget()
+	return chatFabdHoldsTarget(tip, project, repo)
+}
+
+func chatFabdHoldsTarget(tip, project, repo string) bool {
 	if project == "" {
 		return false
 	}

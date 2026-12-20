@@ -82,6 +82,11 @@ pub fn account_of<'a>(accts: &'a [Account], cmd: &str) -> Option<&'a Account> {
     accts.iter().find(|a| a.home().map(norm) == named)
 }
 
+/// Whether `cmd` runs in the ambient home (parses cleanly and sets no leading `HOME=` env override).
+pub(crate) fn runs_ambient(cmd: &str) -> bool {
+    leading(cmd).is_ok_and(|(env, _)| !env.iter().any(|(k, _)| k == "HOME"))
+}
+
 pub fn binary_of(cmd: &str) -> Option<String> {
     let (_, tail) = leading(cmd).ok()?;
     tail.first().filter(|b| base(b) == "agy").cloned()
@@ -354,7 +359,10 @@ pub fn pass(p: &mut Pass) -> Vec<String> {
     if p.s.get("autoswitch.agy_enabled").as_bool() == Some(false) {
         return vec!["agy switch: off (autoswitch.agy_enabled)".into()];
     }
-    let seats: Vec<String> = p.s.words("autoswitch.agy_seats").into_iter().filter(|s| !s.trim().is_empty()).collect();
+    // A listed name a rename has moved on judges the seat it is called now: the list outlives the rename.
+    let renamed = fleetd_seats::record::current_names(&p.root);
+    let seats: Vec<String> = p.s.words("autoswitch.agy_seats").into_iter().filter(|s| !s.trim().is_empty())
+        .map(|s| renamed.get(&s.to_lowercase()).cloned().unwrap_or(s)).collect();
     if seats.is_empty() {
         return vec![];
     }
@@ -1190,6 +1198,9 @@ reset: it moves as at the floor")],
     lines
 }
 
+/// The state key the lane cuts of the main-seat pace are recorded under: `{seat: {lanes, until, at, burn, window, pool, why}}`.
+pub const PACE_TRIM_KEY: &str = "agy_pace_trim";
+
 /// What every pace rest's `because` starts with: how the pass knows a standing rest is its own.
 pub const PACE_HEAD: &str = "agy pace: ";
 
@@ -1233,7 +1244,41 @@ fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&st
     if standing.is_some() {
         return vec![format!("agy {seat} pace: it rests by another hand; the pace never writes over that rest")];
     }
-    match mp.verdict(seat, &p.s, p.now) {
+    let trim = p.get(PACE_TRIM_KEY)[seat].clone();
+    if trim["until"].as_f64().is_some_and(|u| u > p.now) {
+        let (lanes, until) = (trim["lanes"].as_i64().unwrap_or_default(), rule::short(trim["until"].as_f64()));
+        let Some(why) = mp.released(seat, &p.s, p.now) else {
+            return vec![format!("agy {seat} pace: its lanes stand cut to {lanes} until {until} (recorded: {})", trim["why"].as_str().unwrap_or_default())];
+        };
+        if p.dry {
+            return vec![format!("agy {seat} pace: {why}: WOULD end its lane cut")];
+        }
+        p.set_trim(seat, Value::Null);
+        let told = p.notify(seat, &format!("fleet-autoswitch: {seat}'s pace lane cut ended early: {why}."), "trim-lifted");
+        return vec![format!("agy {seat} pace: {why}: lane cut ended ({told})")];
+    }
+    if !trim.is_null() && !p.dry {
+        p.set_trim(seat, Value::Null);
+    }
+    // The seat's lanes as authorized with no pace cut applied (its own word or share): the burn is judged against that width,
+    // never against the cut this pass wrote last, so one burn judged twice cuts to the same count. A seat with no cap is
+    // judged at the lanes it runs.
+    let authorized = match crate::capacity::Inputs::load(&p.root, p.now).cap_before_ceilings(seat) {
+        Ok(crate::capacity::Limit::Lanes(n)) => i64::try_from(n).ok(),
+        Ok(crate::capacity::Limit::Uncapped) => mp.lanes,
+        _ => None,
+    };
+    match mp.verdict(seat, &p.s, p.now, authorized) {
+        crate::modes::Verdict::Trim { lanes, why } => {
+            let (window, b, w) = mp.burn.clone().unwrap_or_default();
+            let (until, n) = (p.now + w, format!("{lanes} lane{}", if lanes == 1 { "" } else { "s" }));
+            if p.dry {
+                return vec![format!("agy {seat} pace: {why}: WOULD trim it to {n} until {}", rule::short(Some(until)))];
+            }
+            p.set_trim(seat, json!({"lanes": lanes, "until": until, "at": p.now, "burn": b, "window": window, "pool": mp.pool, "why": why}));
+            let told = p.notify(seat, &format!("fleet-autoswitch: {why}; it keeps working, trimmed to {n} until {}.", rule::short(Some(until))), "trim");
+            vec![format!("agy {seat} pace: {why}: trimmed to {n} until {} ({told})", rule::short(Some(until)))]
+        }
         crate::modes::Verdict::Within(why) => vec![format!("agy {seat} pace: {why}")],
         crate::modes::Verdict::Unknown(why) => vec![format!("agy {seat} pace UNKNOWN: {why}: nothing rested")],
         crate::modes::Verdict::Rest { until, why } if p.dry => vec![format!("agy {seat} pace: {why}: WOULD rest it until {}", rule::short(Some(until)))],
@@ -1250,6 +1295,16 @@ fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&st
 }
 
 impl Pass<'_> {
+    fn set_trim(&mut self, seat: &str, entry: Value) {
+        let mut doc = self.get(PACE_TRIM_KEY).as_object().cloned().unwrap_or_default();
+        if entry.is_null() {
+            doc.remove(seat);
+        } else {
+            doc.insert(seat.into(), entry);
+        }
+        self.set(PACE_TRIM_KEY, Value::Object(doc));
+    }
+
     fn set_pace(&mut self, seat: &str, entry: Value) {
         let mut doc = self.get("agy_pace").as_object().cloned().unwrap_or_default();
         if entry.is_null() {

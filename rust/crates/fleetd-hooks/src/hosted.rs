@@ -36,15 +36,19 @@ pub const MUTATING_RUNGS: &[&str] = &[
 /// The tools that write a file by name.
 pub(crate) const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
+/// The shell tools whose command can write a file or run a mutating command.
+const SHELL_TOOLS: &[&str] = &["Bash", "Monitor"];
+
 /// Whether a rule that gave no answer leaves the other rules to judge the call: the run goes on, and the composer notes
-/// the rule that failed. Its own `cannot_decide` and its raise always do. On a write about to run (PreToolUse of
-/// [`EDIT_TOOLS`]) so does every other fault, a wall, a step or memory limit or a fact that did not read among them:
-/// the call's only other answer is none, and an unanswered write runs past the rules that would refuse it. The failed
-/// rule itself never refuses (setting `hooks.refuse_on_cannot_decide`). A call past its own deadline ends the run.
+/// the rule that failed. Its own `cannot_decide` and its raise always do. On a write or shell call about to run
+/// (`PreToolUse` of [`EDIT_TOOLS`] or [`SHELL_TOOLS`]) so does every other fault, a wall, a step or memory limit or a
+/// fact that did not read among them: the call's only other answer is none, and an unanswered write or command runs
+/// past the rules that would refuse it. The failed rule itself never refuses (setting `hooks.refuse_on_cannot_decide`).
+/// A call past its own deadline ends the run.
 fn leaves_the_others(event: Event, tool: Option<&str>, fault: Fault, why: &str) -> bool {
     matches!(fault, Fault::Threw | Fault::Rule)
         || (event == Event::PreToolUse
-            && tool.is_some_and(|tool| EDIT_TOOLS.contains(&tool))
+            && tool.is_some_and(|tool| EDIT_TOOLS.contains(&tool) || SHELL_TOOLS.contains(&tool))
             && !why.starts_with(crate::apart::LATE))
 }
 
@@ -672,10 +676,20 @@ impl Composition {
         let sweep = options.prior_art_sweep.as_str();
         let n = self.lines.len();
         let (suffix, pronoun) = if n == 1 { ("", "it") } else { ("s", "them") };
+        // Every owed line is NAMED beside the count, and a line whose rule shipped no paste text stands in its own name,
+        // so no count is ever the whole answer.
+        let names = self
+            .lines
+            .iter()
+            .map(|line| line.check.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut parts = vec![head.map(str::to_owned).unwrap_or_else(|| {
-            format!("[fleet brief-lines] REFUSED before send: this brief lacks {n} line{suffix}. Paste {pronoun}, fill each <...>, and send once:")
+            format!("[fleet brief-lines] REFUSED before send: this brief lacks {n} line{suffix}: {names}. Paste {pronoun}, fill each <...>, and send once:")
         })];
-        parts.extend(self.lines.iter().map(|line| line.paste.clone()));
+        parts.extend(self.lines.iter().map(|line| {
+            if line.paste.is_empty() { line.check.clone() } else { line.paste.clone() }
+        }));
         if !sweep.is_empty() && self.lines.iter().any(|line| PRIOR_ART_CHECKS.contains(&line.check.as_str())) {
             parts.push(format!(
                 "Sweep first: `{sweep}` (fleet checkout) lists unlanded lanes and existing crates on the topic \
@@ -850,7 +864,7 @@ fn exception_class(why: &str) -> &str {
     }
 }
 
-fn shell_quote(command: &str) -> String {
+pub(crate) fn shell_quote(command: &str) -> String {
     if !command.is_empty()
         && command
             .chars()

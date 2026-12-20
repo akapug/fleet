@@ -364,7 +364,7 @@ impl HousekeepingDuty {
         let duty = fleetd_seats::SeatsDuty::new(&self.global, &self.state_root, Some(self.chat_dir.clone()));
         let proc_root = Path::new("/proc");
         let census = census.get_or_init(|| {
-            fleetd_seats::census::walk(&fleetd_seats::census::RealProc { root: proc_root.to_path_buf() }, &duty.walk_options())
+            duty.by_current_names(fleetd_seats::census::walk(&fleetd_seats::census::RealProc { root: proc_root.to_path_buf() }, &duty.walk_options()))
         });
         duty.verdict_with(seat, census, proc_root).is_ok_and(|(_, f)| f.program.as_word() == Some(fleetd_seats::state::RUNNING))
     }
@@ -381,20 +381,28 @@ impl HousekeepingDuty {
                 None,
             )],
             Err(e) => vec![doctor::Check::unknown("record", format!("its record does not read: {e}"))],
-            Ok(Some(record)) => vec![
-                doctor::worktree_check(seat, record.get("worktree").and_then(Value::as_str)),
-                doctor::seat_skills_link_check(
-                    &record,
-                    settings,
-                    fleet_home,
-                    fab_global.as_deref(),
-                    None,
-                ),
-                doctor::project_check(seat, &record, &|| self.seat_runs(seat, &estate.census), &estate.projects, &|tree| {
-                    fleetd_store::ProjectLens::new(&self.global).project_for_cwd(tree)
-                }),
-                seat_health::seat_api_check(&self.global, seat, &record, now_s),
-            ],
+            Ok(Some(record)) => {
+                let mut checks = vec![
+                    doctor::worktree_check(seat, record.get("worktree").and_then(Value::as_str)),
+                    doctor::seat_skills_link_check(
+                        &record,
+                        settings,
+                        fleet_home,
+                        fab_global.as_deref(),
+                        None,
+                    ),
+                    doctor::project_check(seat, &record, &|| self.seat_runs(seat, &estate.census), &estate.projects, &|tree| {
+                        fleetd_store::ProjectLens::new(&self.global).project_for_cwd(tree)
+                    }),
+                    seat_health::seat_api_check(&self.global, seat, &record, now_s),
+                    doctor::effort_check(&record, settings, &self.global),
+                ];
+                // Shown only for a record that holds an episode: one with none keeps the card it had.
+                if record.contains_key(fleetd_seats::lifecycle::PARK_FIELD) {
+                    checks.push(doctor::wall_park_check(seat, &record));
+                }
+                checks
+            }
         };
         // Shown only when they have something to say: a seat no off-word or near-ended word names keeps the card it had.
         let words = [doctor::exemption_check(seat, exemptions), doctor::timed_words_check(seat, exemptions)];
@@ -429,7 +437,7 @@ impl HousekeepingDuty {
         post_machine(&self.chat_dir, &self.state_root, room, sender, text, Some(key))
     }
 
-    fn dispatch_prior(&self, call: &Call<'_>, refs: &[&str]) -> CommandOutput {
+    fn dispatch_cli(&self, call: &Call<'_>, refs: &[&str]) -> CommandOutput {
         let Some((&head, rest)) = refs.split_first() else {
             return CommandOutput::err(
                 2,
@@ -566,7 +574,7 @@ impl HousekeepingDuty {
                     }
                 }
                 let (names, unread) = self.expected_seats();
-                checks.extend(resident_growth::doctor_checks(&settings, &[], now_f, None));
+                checks.extend(resident_growth::doctor_checks_live(&settings, &self.state_root, &[], now_f));
                 let exemptions = self.exemptions(&settings, &|| ctx.units.clone(), now_f);
                 let estate = SeatEstate { projects: self.projects(), census: Default::default() };
                 let rows: Vec<(String, Vec<doctor::Check>)> = Self::with_exempted(names, &exemptions)
@@ -645,7 +653,7 @@ impl Duty for HousekeepingDuty {
             ));
         }
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-        let out = self.dispatch_prior(call, &refs);
+        let out = self.dispatch_cli(call, &refs);
         let answer = CliAnswer {
             lines: if out.stdout.is_empty() {
                 Vec::new()

@@ -114,28 +114,58 @@ fn ci_trunk(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 const CHECK_WORKER: &str = "--export-check-worker";
 static CHECK_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn check_slice_config(global: &Path) -> (String, fleetd_infra::child::CheckSlicePolicy) {
+    use fleetd_store::settings::{catalog::Catalog, products::Product};
+    let product = Product::fleet(global, None, Catalog::shipped_fleet_arc());
+    let get = |key: &str| {
+        product
+            .lookup(key, None)
+            .and_then(|(v, _)| serde_json::from_str::<Value>(&fleetd_infra::pyjson::dumps(&v)).ok())
+            .unwrap_or(Value::Null)
+    };
+    let slice = get("fleetd.check_slice").as_str().unwrap_or("").trim().to_string();
+    let policy = fleetd_infra::child::CheckSlicePolicy::from_options(
+        get("fleetd.check_slice_runtime_grace_s").as_u64(),
+        get("fleetd.check_slice_runtime_min_s").as_u64(),
+        get("fleetd.check_slice_stop_timeout_s").as_u64(),
+        get("fleetd.check_slice_unit_stop_wait_s").as_u64(),
+    );
+    (slice, policy)
+}
+
 pub(crate) fn export_check(global: &Path, args: &[String], left: Duration) -> Value {
-    #[cfg(target_os = "linux")]
-    let exe = std::path::PathBuf::from("/proc/self/exe");
-    #[cfg(not(target_os = "linux"))]
-    let exe = match std::env::current_exe() {
+    let exe = match fleetd_seats::duty::running_image() {
         Ok(p) => p,
         Err(_) => {
             let report = json!({"ok":false, "unmeasured":"export check could not locate executable"});
             return fleetd_infra::duty::CliAnswer::out(2, vec![report.to_string()]).to_value();
         }
     };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["tick", "release", CHECK_WORKER]).args(args).env("FLEETD_STATE_ROOT", global);
-    run_check_inner(&mut cmd, left, true)
+    let (slice, policy) = check_slice_config(global);
+    let mut argv: Vec<std::ffi::OsString> = vec!["tick".into(), "release".into(), CHECK_WORKER.into()];
+    argv.extend(args.iter().map(std::ffi::OsString::from));
+    let env = [(std::ffi::OsString::from("FLEETD_STATE_ROOT"), global.as_os_str().to_os_string())];
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    run_check_inner(exe.as_os_str(), &argv, &cwd, &env, &slice, policy, left, true)
 }
 
 #[cfg(test)]
-fn run_check(cmd: &mut std::process::Command, left: Duration) -> Value {
-    run_check_inner(cmd, left, false)
+fn run_check(program: &std::ffi::OsStr, args: &[std::ffi::OsString], left: Duration) -> Value {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    run_check_inner(program, args, &cwd, &[], "", fleetd_infra::child::CheckSlicePolicy::default(), left, false)
 }
 
-fn run_check_inner(cmd: &mut std::process::Command, left: Duration, self_exec: bool) -> Value {
+#[allow(clippy::too_many_arguments)]
+fn run_check_inner(
+    program: &std::ffi::OsStr,
+    args: &[std::ffi::OsString],
+    cwd: &Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    slice: &str,
+    policy: fleetd_infra::child::CheckSlicePolicy,
+    left: Duration,
+    self_exec: bool,
+) -> Value {
     let unmeasured = |why: &str| {
         let report = json!({"ok":false, "unmeasured":why});
         fleetd_infra::duty::CliAnswer::out(2, vec![report.to_string()]).to_value()
@@ -145,18 +175,48 @@ fn run_check_inner(cmd: &mut std::process::Command, left: Duration, self_exec: b
     let budget = left.mul_f64(0.95);
     if budget.is_zero() { return unmeasured("export check timed out"); }
     let cap = crate::settings::MAX_WIRE_FRAME_BYTES as usize;
-    // Name this child in the children table (meta 2:10am: the self-exec worker gets its own name). The argv[0]
-    // is the running executable for every self-exec; the label is the fixed worker name, not raw arguments.
-    fleetd_infra::child::set_pending_subcommand("tick-release-export-check".to_string());
     // The first worker hashes its running image. Keep only that digest, not its tree or
     // verdicts. This relay dies with the front, including on a release handover.
     static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let input = IMAGE.get().filter(|_| self_exec).map(String::as_bytes);
-    let Ok(child) = fleetd_infra::child::capped(cmd, input, budget, cap + 1) else {
+    let opts = fleetd_infra::child::CheckSliceOpts {
+        slice,
+        label: "tick-release-export-check",
+        cwd,
+        env: fleetd_infra::child::IsolatedEnv::InheritWith(env),
+        stdin: input,
+        timeout: budget,
+        cap: cap + 1,
+        policy,
+    };
+    let Ok(child) = fleetd_infra::child::capped_in_slice(program, args, &opts) else {
         return unmeasured("export check could not start");
     };
     if !child.finished() { return unmeasured("export check timed out"); }
-    if !child.ok() || child.out.len() > cap { return unmeasured("export check worker failed"); }
+    if !child.ok() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        let why = match child.status {
+            Some(s) => match s.code() {
+                Some(code) => format!("export check worker failed (exit {code})"),
+                None => {
+                    #[cfg(unix)]
+                    let sig = s.signal();
+                    #[cfg(not(unix))]
+                    let sig: Option<i32> = None;
+                    match sig {
+                        Some(n) => format!("export check worker failed (signal {n})"),
+                        None => "export check worker failed (unknown status)".to_owned(),
+                    }
+                }
+            },
+            None => "export check worker failed (no status)".to_owned(),
+        };
+        return unmeasured(&why);
+    }
+    if child.out.len() > cap {
+        return unmeasured("export check worker output exceeded frame limit");
+    }
     match serde_json::from_slice::<Value>(&child.out) {
         Ok(mut v) if v["rc"].is_i64() && v["lines"].is_array() && v["notes"].is_array() => {
             if let Some(Value::String(image)) = v.as_object_mut().and_then(|o| o.remove("worker_image")) {
@@ -200,6 +260,9 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     );
     settings.door.fleet_settings_path = global.join("settings.json").display().to_string();
     settings.global_root = Some(global.clone());
+    // The timer's own process starts a live release's HARM-1 run (export::follow::start_harm1); a pass served by the front
+    // starts none.
+    settings.harm1_launch = Some(fleetd_release::export::follow::Harm1Launch::systemd());
     let mut words = vec!["release".to_string()];
     words.extend(args.iter().cloned());
     let reply = fleetd_release::duty::serve_release_argv(&settings, &words, now);
@@ -329,7 +392,7 @@ fn parse_release_follow_args(args: &[String]) -> Result<ReleaseFollowSubcmd, Str
 }
 
 fn install_release_follower(
-    s: &fleetd_release::release_follower::CurrentFollowSettings,
+    s: &fleetd_release::release_follower::ReleaseFollowerSettings,
     release: &Path,
     host: &mut dyn fleetd_release::release_follower::Host,
     out: &mut dyn Write,
@@ -361,7 +424,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
     let num = |k: &str, d: u64| setting(global, k).as_u64().unwrap_or(d);
     let text = |k: &str, d: &str| setting(global, k).as_str().unwrap_or(d).to_string();
     let unit_dir = expand("~/.config/systemd/user", global);
-    let s = release_follower::CurrentFollowSettings {
+    let s = release_follower::ReleaseFollowerSettings {
         enabled: setting(global, "release.follow.enabled").as_bool().unwrap_or(true),
         estate_root: release_follower::estate_root(global),
         repo: expand(&text("release.follow.repo", ""), global),
@@ -410,6 +473,8 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
             answer_points: setting(global, "release.follow.answer_handback_points").as_f64().unwrap_or(5.0),
             answer_unanswered_per_min: setting(global, "release.follow.answer_unanswered_per_min").as_f64().unwrap_or(3.0),
             notice_room: text("release.follow.notice_room", "release"),
+            own_unit: fleetd_release::release_follow_watch::self_unit(),
+            unit_map: Some(global.join(fleetd_release::units::UnitsSettings::DEFAULT_IDENTITY_STORE_FILE)),
         },
         prebuild_during_watch: setting(global, "release.follow.prebuild_during_watch").as_bool().unwrap_or(true),
         build_min_cores: num("release.follow.build_min_cores", release_follower::BUILD_MIN_CORES_DEFAULT),
@@ -426,6 +491,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
             page_seat: Some(text("land.red_cap.lead", "")).filter(|lead| !lead.trim().is_empty())
                 .unwrap_or_else(|| release_follower::lag_page(fab_home().as_deref(), global).seat),
         },
+        fab_home: fab_home(),
     };
     let lag_page = |to: &str, text: &str, key: &str| release_lag_page(global, &s.front_state_root, to, text, key);
     let host = |timeout_s| release_follower::RealHost { timeout_s, lag_page: &lag_page };
@@ -532,7 +598,7 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
 /// The harness keys go last, after the writes to the same files. The follower that runs this holds follow.lock and has
 /// moved `live` already, so it takes no lock, and a release `live` does not name is refused: run by hand, an older binary
 /// would put its own culture into every home.
-fn seat_config(s: &fleetd_release::release_follower::CurrentFollowSettings, global: &Path) -> Result<String, String> {
+fn seat_config(s: &fleetd_release::release_follower::ReleaseFollowerSettings, global: &Path) -> Result<String, String> {
     let own = crate::phase::own_release_root().ok_or("this binary is not in a release's bin/; nothing rendered")?;
     let link = s.estate_root.join(fleetd_release::release_follower::LIVE_LINK);
     let live = std::fs::canonicalize(&link).map_err(|e| format!("{}: {e}; nothing rendered", link.display()))?;
@@ -546,7 +612,7 @@ fn seat_config(s: &fleetd_release::release_follower::CurrentFollowSettings, glob
 /// The flip's unit render, from the release this binary is installed in: only the release `live` names renders, so run
 /// by hand an older binary cannot write its own units over the serving release's (a rollback's put-back release renders
 /// its own, which is correct). The follower that spawned this holds follow.lock and takes no lock here.
-fn flip_units(s: &fleetd_release::release_follower::CurrentFollowSettings, host: &mut dyn fleetd_release::release_follower::Host, now: u64) -> Result<String, String> {
+fn flip_units(s: &fleetd_release::release_follower::ReleaseFollowerSettings, host: &mut dyn fleetd_release::release_follower::Host, now: u64) -> Result<String, String> {
     let own = crate::phase::own_release_root().ok_or("this binary is not in a release's bin/; nothing rendered")?;
     let link = s.estate_root.join(fleetd_release::release_follower::LIVE_LINK);
     let live = std::fs::canonicalize(&link).map_err(|e| format!("{}: {e}; nothing rendered", link.display()))?;
@@ -625,7 +691,7 @@ fn owner_words(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
 
 pub fn setting(global: &std::path::Path, key: &str) -> serde_json::Value {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
-    Product::fleet(global, None, Catalog::shipped_fleet())
+    Product::fleet(global, None, Catalog::shipped_fleet_arc())
         .lookup(key, None)
         .and_then(|(v, _)| serde_json::from_str(&fleetd_infra::pyjson::dumps(&v)).ok())
         .unwrap_or(serde_json::Value::Null)
@@ -834,7 +900,7 @@ fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKey
     let current = current_live_estate(root);
     let releases = current.as_deref().unwrap_or(root).join(&door.releases_dir);
     let read = |key: &str| setting(global, key);
-    let spec = fleetd_store::settings::catalog::Catalog::shipped_fleet();
+    let spec = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
     let entry: Value = spec.entry(fleetd_seats::keycheck::READY_SETTING)
         .and_then(|e| serde_json::from_str(&fleetd_infra::pyjson::dumps(e)).ok()).unwrap_or_default();
     let bound = |k: &str| entry[k].as_f64().unwrap_or(0.0);
@@ -1054,13 +1120,77 @@ fn registry_publish(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -
     rc
 }
 
+/// Maximum distinct `land-meter.json` paths cached by `read_land_meter_verdicts`.
+const LAND_METER_VERDICTS_CACHE_MAX: usize = 16;
+/// Expected schema version for `land-meter.json` verdicts reads.
+const LAND_METER_VERDICTS_VERSION: i64 = 1;
+/// Nanoseconds per second for building a `StatKey` from `MetadataExt` timestamps.
+const VERDICTS_NS_PER_SEC: i128 = 1_000_000_000;
+type VerdictsCacheEntry = (fleetd_infra::tail::StatKey, Vec<serde_json::Value>);
+static LAND_METER_VERDICTS_CACHE: std::sync::Mutex<std::collections::BTreeMap<PathBuf, VerdictsCacheEntry>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Load keeper verdicts from `<root>/.state/land-meter.json`: a state that does not read, or is not version 1,
+/// is a blank one (no verdict folded). Shared by `tick::scoreboard` and the resident `Score` duty.
+/// Cached by `(path, StatKey)` so unchanged multi-MiB meter snapshots read 0 bytes from disk.
 pub(crate) fn read_land_meter_verdicts(root: &Path) -> Vec<serde_json::Value> {
-    fleetd_infra::fs::read_regular(&root.join(".state").join("land-meter.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .filter(|d| d.get("v").and_then(serde_json::Value::as_i64) == Some(1))
-        .and_then(|d| d.get("verdicts").and_then(serde_json::Value::as_array).cloned())
-        .unwrap_or_default()
+    use std::os::unix::fs::MetadataExt;
+    let path = root.join(".state").join("land-meter.json");
+    let key = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => fleetd_infra::tail::StatKey {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime_ns: i128::from(m.mtime()) * VERDICTS_NS_PER_SEC + i128::from(m.mtime_nsec()),
+            ctime_ns: i128::from(m.ctime()) * VERDICTS_NS_PER_SEC + i128::from(m.ctime_nsec()),
+        },
+        _ => {
+            LAND_METER_VERDICTS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
+            return Vec::new();
+        }
+    };
+    if let Some((cached_key, cached)) = LAND_METER_VERDICTS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(&path) {
+        if *cached_key == key {
+            return cached.clone();
+        }
+    }
+    // fail-open-allow: a missing, non-regular, or unreadable meter snapshot yields no folded verdicts (scoreboard parity).
+    let bytes = match fleetd_infra::fs::read_regular(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            LAND_METER_VERDICTS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
+            return Vec::new();
+        }
+    };
+    let verdicts = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(d) if d.get("v").and_then(serde_json::Value::as_i64) == Some(LAND_METER_VERDICTS_VERSION) => {
+            d.get("verdicts").and_then(serde_json::Value::as_array).cloned().unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let same_after = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => fleetd_infra::tail::StatKey {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime_ns: i128::from(m.mtime()) * VERDICTS_NS_PER_SEC + i128::from(m.mtime_nsec()),
+            ctime_ns: i128::from(m.ctime()) * VERDICTS_NS_PER_SEC + i128::from(m.ctime_nsec()),
+        } == key,
+        _ => false,
+    };
+    let mut cache = LAND_METER_VERDICTS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if same_after {
+        if !cache.contains_key(&path) {
+            while cache.len() >= LAND_METER_VERDICTS_CACHE_MAX {
+                let Some(first) = cache.keys().next().cloned() else { break };
+                cache.remove(&first);
+            }
+        }
+        cache.insert(path, (key, verdicts.clone()));
+    } else {
+        cache.remove(&path);
+    }
+    verdicts
 }
 
 fn scoreboard(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -1149,7 +1279,7 @@ fn superfan(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 
 fn setting_override(global: &Path, key: &str) -> Option<Value> {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
-    let (v, src) = Product::fleet(global, None, Catalog::shipped_fleet()).lookup(key, None)?;
+    let (v, src) = Product::fleet(global, None, Catalog::shipped_fleet_arc()).lookup(key, None)?;
     if src.starts_with("default") {
         return None;
     }
@@ -1406,7 +1536,8 @@ impl fleetd_fab::console_follow::ConsoleFollowHost for ConsoleFollowRunner {
     }
     fn run_walk(&mut self, argv: &[String], log: &Path, artifact_dir: &Path, work: &Path, timeout_s: u64) -> Option<i32> {
         let owned: Vec<String>;
-        let effective = match argv.first().map(String::as_str).filter(|&p| p == "fleetd").and_then(|_| std::env::current_exe().ok()) {
+        // The walk is this front's own word: its running image, even after a rebuild or a release replaced its file.
+        let effective = match argv.first().map(String::as_str).filter(|&p| p == "fleetd").and_then(|_| fleetd_seats::duty::running_image().ok()) {
             Some(exe) => {
                 owned = std::iter::once(exe.to_string_lossy().into_owned()).chain(argv[1..].iter().cloned()).collect();
                 owned.as_slice()
@@ -1536,14 +1667,16 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    static CHECK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn export_check_worker_never_uses_a_partial_or_late_verdict() {
-        use std::process::Command;
+        let _serial = CHECK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::ffi::{OsStr, OsString};
         use std::time::Duration;
         let run = |script: &str| {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", script]);
-            super::run_check(&mut cmd, Duration::from_millis(250))
+            let args = [OsString::from("-c"), OsString::from(script)];
+            super::run_check(OsStr::new("sh"), &args, Duration::from_millis(250))
         };
         let refused = |reply: serde_json::Value, why: &str| {
             assert_eq!(reply["rc"], 2, "{reply}");
@@ -1559,6 +1692,34 @@ mod tests {
         refused(run(&format!("{ok}; kill -KILL $$")), "failed");
         refused(run("printf '{'"), "complete answer");
         assert_eq!(run(ok)["lines"][0], "checked");
+    }
+
+    #[test]
+    fn export_check_worker_reports_status_and_oversize_without_leaking_stderr() {
+        let _serial = CHECK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::ffi::{OsStr, OsString};
+        use std::time::Duration;
+        let run = |script: &str| {
+            let args = [OsString::from("-c"), OsString::from(script)];
+            super::run_check(OsStr::new("sh"), &args, Duration::from_secs(5))
+        };
+        let marker = "SYNTHETIC-PRIVATE-STDERR-MARKER-NEVER-ECHO";
+        let nonzero = run(&format!("printf '%s\\n' '{marker}' >&2; exit 2"));
+        assert_eq!(nonzero["rc"], 2, "{nonzero}");
+        let v: serde_json::Value = serde_json::from_str(nonzero["lines"][0].as_str().unwrap()).unwrap();
+        let why = v["unmeasured"].as_str().unwrap();
+        assert!(why.contains("exit 2"), "expected exit code in unmeasured: {why}");
+        assert!(!nonzero.to_string().contains(marker), "raw stderr leaked into reply: {nonzero}");
+
+        let killed = run(&format!("printf '%s\\n' '{marker}' >&2; kill -KILL $$"));
+        let vk: serde_json::Value = serde_json::from_str(killed["lines"][0].as_str().unwrap()).unwrap();
+        assert!(vk["unmeasured"].as_str().unwrap().contains("signal 9"), "{vk}");
+        assert!(!killed.to_string().contains(marker), "raw stderr leaked into signal reply: {killed}");
+
+        let over = crate::settings::MAX_WIRE_FRAME_BYTES as usize + 64;
+        let oversize = run(&format!("head -c {over} /dev/zero | tr '\\0' 'x'"));
+        let vo: serde_json::Value = serde_json::from_str(oversize["lines"][0].as_str().unwrap()).unwrap();
+        assert!(vo["unmeasured"].as_str().unwrap().contains("exceeded frame limit"), "{vo}");
     }
 
     #[test]
@@ -1808,7 +1969,7 @@ mod tests {
             format!("[Service]\nExecStart=\nExecStart=/usr/bin/env -u FLEET_RULES_DIR {}/bin/fleetd\n", valid_release.display()),
         )
         .expect("drop-in");
-        let base_settings = fleetd_release::release_follower::CurrentFollowSettings {
+        let base_settings = fleetd_release::release_follower::ReleaseFollowerSettings {
             enabled: true,
             estate_root: current.clone(),
             repo: t.join("repo"),
@@ -1840,6 +2001,7 @@ mod tests {
             lag: fleetd_release::release_follower::LagPage::default(),
             hook_homes: None,
             land_repin: fleetd_release::release_follow_repin::LandRepinSettings::off(),
+            fab_home: None,
         };
 
         let mut prior_settings = base_settings.clone();
@@ -1884,5 +2046,33 @@ mod tests {
         assert!(units.join("fleet-release-follow.timer").exists());
         assert_eq!(fs::read_link(current.join("live")).expect("live link"), PathBuf::from(format!("releases/{sha}")));
         let _ = fs::remove_dir_all(&t);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../testsupport/gone_binary.rs"]
+mod gone_binary;
+
+#[cfg(test)]
+mod running_image_tests {
+    use super::gone_binary;
+
+    /// A console walk named `fleetd` starts from the front's running image when the front's binary is gone from its path
+    /// (job_b65cf9b341a3d52fcc67c71f's relink): here the image is this test binary, and `--list` exits 0.
+    #[test]
+    fn a_console_walk_starts_from_the_running_image_when_its_binary_is_gone() {
+        use fleetd_fab::console_follow::ConsoleFollowHost;
+        let test = concat!(module_path!(), "::a_console_walk_starts_from_the_running_image_when_its_binary_is_gone");
+        gone_binary::in_a_process_whose_binary_is_gone(test, || {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("walk-gone-{}-{stamp}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("walk.log");
+            let mut host = super::ConsoleFollowRunner { widths: Vec::new(), surface: Vec::new() };
+            let code = host.run_walk(&["fleetd".to_owned(), "--list".to_owned()], &log, &dir, &dir, 60);
+            let said = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(code, Some(0), "the running image did not start: {said}");
+        });
     }
 }

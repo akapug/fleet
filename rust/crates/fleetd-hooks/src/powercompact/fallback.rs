@@ -170,6 +170,7 @@ pub fn publish(
                     snap.cut,
                     Some((meta.dev(), meta.ino())),
                     FALLBACK_TAIL_SCAN_BYTES,
+                    settings,
                 );
                 super::condense::sync_transcript_withdrawals_bounded(
                     global_dir,

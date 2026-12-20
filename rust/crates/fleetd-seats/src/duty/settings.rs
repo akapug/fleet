@@ -141,9 +141,16 @@ impl crate::host::Settings for FileSettings<'_> {
     }
 }
 
+fn file_value<'a>(file: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    if let Some(v) = file.get(key) {
+        return Some(v);
+    }
+    shipped_was().get(key).and_then(|aliases| aliases.iter().find_map(|old| file.get(old)))
+}
+
 /// One setting as duty 2 reads it: the settings file's value, else the shipped catalog's default (fleetd-store's `shipped_fleet.json`, the one table the settings store and the front's fold default from), so a key this duty reads has the catalog's shipped default, never a second hand-kept one.
 pub(super) fn fleet_setting(file: &Map<String, Value>, key: &str, state_root: &Path) -> Result<Value, String> {
-    if let Some(v) = file.get(key) {
+    if let Some(v) = file_value(file, key) {
         return Ok(v.clone());
     }
     if let Some(v) = shipped_defaults().get(key) {
@@ -166,7 +173,7 @@ pub(crate) fn hook_settings(global_dir: &Path) -> Map<String, Value> {
 fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Option<&Path>) -> Map<String, Value> {
     let global = global_dir.to_string_lossy().into_owned();
     for key in crate::seathooks::HOOK_PATH_KEYS {
-        if key == crate::seathooks::ESTATE_ROOT_KEY && !map.contains_key(key) {
+        if key == crate::seathooks::ESTATE_ROOT_KEY && file_value(&map, key).is_none() {
             if let Some(estate) = running {
                 map.insert(key.to_owned(), json!(estate.to_string_lossy()));
                 continue;
@@ -233,7 +240,7 @@ fn release_roots_in(file: &Map<String, Value>, global_dir: &Path, running: Optio
         };
         Some(PathBuf::from(expanded))
     };
-    let estate_root = match file.get(crate::seathooks::ESTATE_ROOT_KEY) {
+    let estate_root = match file_value(file, crate::seathooks::ESTATE_ROOT_KEY) {
         Some(_) => resolve(crate::seathooks::ESTATE_ROOT_KEY)?,
         None => running.map(Path::to_path_buf).or_else(|| resolve(crate::seathooks::ESTATE_ROOT_KEY))?,
     };
@@ -408,23 +415,78 @@ pub(crate) fn shipped_bounds(key: &str) -> (Option<f64>, Option<f64>) {
     all.get(key).copied().unwrap_or((None, None))
 }
 
+fn shipped_was() -> &'static std::collections::BTreeMap<String, Vec<String>> {
+    static WAS: std::sync::OnceLock<std::collections::BTreeMap<String, Vec<String>>> = std::sync::OnceLock::new();
+    WAS.get_or_init(|| {
+        let catalog: Value = fleetd_infra::json::decode(SHIPPED_FLEET_CATALOG.as_bytes()).unwrap_or(Value::Null);
+        let keys = catalog.get("keys").and_then(Value::as_object);
+        keys.into_iter()
+            .flatten()
+            .filter_map(|(k, entry)| {
+                let aliases: Vec<String> = match entry.get("was") {
+                    Some(Value::String(s)) => vec![s.clone()],
+                    Some(Value::Array(xs)) => xs.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+                    _ => return None,
+                };
+                (!aliases.is_empty()).then(|| (k.clone(), aliases))
+            })
+            .collect()
+    })
+}
+
 /// The settings a start reads, as one map: the shipped catalog's defaults under the settings file's own words (the
 /// order [`fleet_setting`] answers one key in).
 pub(crate) fn start_settings_map(global: &Path) -> Result<Map<String, Value>, String> {
     let file = read_settings_cached(global)?;
     let mut map = shipped_defaults().clone();
     map.extend(file.iter().map(|(k, v)| (k.clone(), v.clone())));
+    for (canon, aliases) in shipped_was() {
+        if !file.contains_key(canon) {
+            if let Some(v) = aliases.iter().find_map(|old| file.get(old)) {
+                map.insert(canon.clone(), v.clone());
+            }
+        }
+    }
     Ok(map)
 }
 
-/// Fab's shipped catalog defaults by key (fleetd-store's `shipped_fab.json`, included as data like the fleet catalog).
-fn shipped_fab_defaults() -> &'static Map<String, Value> {
-    static DEFAULTS: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
-    DEFAULTS.get_or_init(|| {
-        let catalog: Value = fleetd_infra::json::decode(SHIPPED_FAB_CATALOG.as_bytes()).unwrap_or(Value::Null);
-        let keys = catalog.get("keys").and_then(Value::as_object);
-        keys.into_iter().flatten().filter_map(|(k, entry)| Some((k.clone(), entry.get("default")?.clone()))).collect()
+/// Keep Fab's bounds alongside its defaults; launch must validate the effective cap, not just parse it.
+fn shipped_fab_keys() -> &'static Map<String, Value> {
+    static KEYS: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut catalog: Value = fleetd_infra::json::decode(SHIPPED_FAB_CATALOG.as_bytes()).unwrap_or(Value::Null);
+        match catalog["keys"].take() { Value::Object(keys) => keys, _ => Map::new() }
     })
+}
+
+/// Read-only effective Fab cap. Resolve expiry before validating the restored value. No settings or ledger writes.
+pub(super) fn lsp_cap(fleet_home: &Path) -> Result<Option<(Value, String)>, String> {
+    use fleetd_infra::settings_until::{lapsed_keys, view_key_with_until};
+    let key = start_env::LSP_KEY;
+    let Some(entry) = shipped_fab_keys().get(key) else { return Ok(None) };
+    let path = fab_home(fleet_home).join("_global/settings.json");
+    let doc = crate::wake::read::read_regular(&path).and_then(|bytes| bytes.map(|b|
+        fleetd_infra::json::decode_strict(&b).map_err(|e| e.to_string())).transpose());
+    let mut source = String::from("default");
+    let mut ended = "";
+    match doc {
+        Ok(Some(Value::Object(doc))) => {
+            let now = fleetd_infra::time::UtcTimestamp::now().ok_or("Fab resource settings clock is UNKNOWN")?.as_unix_f64();
+            let (value, until) = view_key_with_until(&doc, key, now);
+            if lapsed_keys(&doc, now).iter().any(|k| k == key) { ended = " (expired)"; }
+            if let Some(value) = value {
+                if value.as_u64().is_some_and(|n| entry["min"].as_u64().is_some_and(|lo| lo <= n)
+                    && entry["max"].as_u64().is_some_and(|hi| n <= hi)) {
+                    let until = until.map(|u| format!(" until {u}")).unwrap_or_default();
+                    return Ok(Some((value, format!("fab override{until}{ended}"))));
+                }
+                source = "default; override refused: outside the catalog integer bounds".into();
+            }
+        }
+        Err(why) => source = format!("default; {} would not read ({why})", path.display()),
+        _ => {}
+    }
+    Ok(entry.get("default").map(|v| (v.clone(), format!("{source}{ended}"))))
 }
 
 const SHIPPED_FAB_CATALOG: &str = include_str!("../../../fleetd-store/src/settings/shipped_fab.json");
@@ -434,12 +496,12 @@ pub(super) fn fab_setting(fleet_home: &Path, key: &str) -> Option<Value> {
     let own = crate::wake::read::read_regular(&path).ok().flatten()
         .and_then(|bytes| fleetd_infra::json::decode::<Value>(&bytes).ok())
         .and_then(|doc| doc.get(key).cloned());
-    own.or_else(|| shipped_fab_defaults().get(key).cloned())
+    own.or_else(|| shipped_fab_keys().get(key)?.get("default").cloned())
 }
 
 /// The classifier's facts for one seat, from the record and the census. A fact no instrument here reads stays
 /// `Fact::Unknown` with its reason in `details`, which the verdict then names.
-pub(super) fn read_setting(global_dir: &Path, key: &str) -> Option<Value> {
+pub(crate) fn read_setting(global_dir: &Path, key: &str) -> Option<Value> {
     read_settings_cached(global_dir).ok()?.get(key).cloned()
 }
 

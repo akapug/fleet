@@ -16,7 +16,7 @@ pub use crate::route_unit_install::{
 
 /// The channel's settings (catalog keys `release.follow.*`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CurrentFollowSettings {
+pub struct ReleaseFollowerSettings {
     pub enabled: bool,
     pub estate_root: PathBuf,
     pub repo: PathBuf,
@@ -94,6 +94,8 @@ pub struct CurrentFollowSettings {
     /// The land driver's step (`release.follow.land_repin*`, crate::release_follow_repin); off when absent.
     #[serde(default = "LandRepinSettings::off")]
     pub land_repin: LandRepinSettings,
+    #[serde(default)]
+    pub fab_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,7 +111,7 @@ impl LagPage {
     pub const DEFAULT_PAGE_AFTER_COMMITS: u64 = 30;
     pub const DEFAULT_ESCALATE_X: f64 = 2.0;
 
-    pub fn settings(&self, s: &CurrentFollowSettings) -> crate::releaselag::LagSettings {
+    pub fn settings(&self, s: &ReleaseFollowerSettings) -> crate::releaselag::LagSettings {
         crate::releaselag::LagSettings {
             lag_page_after_secs: self.page_after_s, lag_keeper_pass_secs: 0,
             min_interval_secs: s.min_interval_s.max(s.quiet_s), follower_tick_secs: TICK_S,
@@ -151,7 +153,7 @@ fn default_build_strict() -> String { BUILD_STRICT_DEFAULT.to_owned() }
 pub const BUILD_PRIORITY_DEFAULT: &str = "normal";
 fn default_build_priority() -> String { BUILD_PRIORITY_DEFAULT.to_owned() }
 
-impl CurrentFollowSettings {
+impl ReleaseFollowerSettings {
     /// The placement the follow's build and the watch's pre-build both ask, so the two share one key.
     pub(crate) fn build_ask(&self) -> crate::release_follower_build::BuildAsk<'_> {
         crate::release_follower_build::BuildAsk { min_core_speed: self.build_min_core_speed, min_cores: self.build_min_cores, strict: &self.build_strict, priority: &self.build_priority }
@@ -166,6 +168,7 @@ pub const LIVE_LINK: &str = "live";
 pub const ROUTE_UNITS_KEY: &str = "release.follow.route_units";
 
 pub const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
+pub(crate) const ESTATE_ROOT_LEGACY_KEY: &str = "release.follow.estate_root";
 pub const ESTATE_ROOT_DEFAULT: &str = "{global}/artifacts/fleet/runtime";
 
 pub const BUILD_MIN_CORE_SPEED_KEY: &str = "release.build_min_core_speed";
@@ -183,7 +186,7 @@ const RENDER_TIMEOUT_KEY: &str = "deploy.render_timeout_s";
 /// One fleet setting folded over the shipped catalog in `global`.
 fn fleet_setting(global: &Path, key: &str) -> Option<serde_json::Value> {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
-    Product::fleet(global, None, Catalog::shipped_fleet())
+    Product::fleet(global, None, Catalog::shipped_fleet_arc())
         .lookup(key, None)
         .and_then(|(v, _)| serde_json::from_str::<serde_json::Value>(&fleetd_infra::pyjson::dumps(&v)).ok())
 }
@@ -204,7 +207,7 @@ pub fn expand(raw: &str, global: &Path) -> PathBuf {
     }
 }
 
-pub fn install(s: &CurrentFollowSettings, host: &mut dyn Host, release: &Path) -> Result<String, String> {
+pub fn install(s: &ReleaseFollowerSettings, host: &mut dyn Host, release: &Path) -> Result<String, String> {
     guard_estate(&s.estate_root)?;
     let _lock = match fleetd_infra::fs::LockGuard::try_exclusive(&s.estate_root.join("follow.lock")) {
         Ok(g) => g,
@@ -252,7 +255,7 @@ pub fn point_live(estate_root: &Path, sha: &str) -> Result<(), String> {
 /// Reconcile `<estate>/live` with `releases/<live>` when the symlink is missing or drifted behind
 /// `30-front.conf` (for example after a hand mint or rollback), without replacing an existing link
 /// when `releases/<live>` is absent on disk.
-fn reconcile_live_link(host: &mut dyn Host, s: &CurrentFollowSettings, live: &str) -> Result<(), String> {
+fn reconcile_live_link(host: &mut dyn Host, s: &ReleaseFollowerSettings, live: &str) -> Result<(), String> {
     let estate_root = &s.estate_root;
     let want = PathBuf::from(format!("releases/{live}"));
     let link = estate_root.join(LIVE_LINK);
@@ -271,7 +274,7 @@ fn reconcile_live_link(host: &mut dyn Host, s: &CurrentFollowSettings, live: &st
 
 /// A live-linked Fab node timer can follow only a ticker that performs the selected scheduler's schema preflight.
 /// Read the capability from the sealed executable, not from its source tree or the current follower's version.
-fn require_route_scheduler_guard(s: &CurrentFollowSettings, host: &mut dyn Host, release: &Path) -> Result<(), String> {
+fn require_route_scheduler_guard(s: &ReleaseFollowerSettings, host: &mut dyn Host, release: &Path) -> Result<(), String> {
     if s.route_unit_global.is_none() {
         return Ok(());
     }
@@ -285,15 +288,15 @@ fn require_route_scheduler_guard(s: &CurrentFollowSettings, host: &mut dyn Host,
     Ok(())
 }
 
-pub fn front_live_sha(s: &CurrentFollowSettings) -> Result<String, String> {
+pub fn front_live_sha(s: &ReleaseFollowerSettings) -> Result<String, String> {
     live_sha(&front_drop_in(s)?).ok_or_else(|| format!("{} names no fleet release", front_drop_in_path(s).display()))
 }
 
-fn front_drop_in_path(s: &CurrentFollowSettings) -> PathBuf {
+fn front_drop_in_path(s: &ReleaseFollowerSettings) -> PathBuf {
     s.unit_dir.join(format!("{}.d", s.front_unit)).join("30-front.conf")
 }
 
-fn front_drop_in(s: &CurrentFollowSettings) -> Result<String, String> {
+fn front_drop_in(s: &ReleaseFollowerSettings) -> Result<String, String> {
     let p = front_drop_in_path(s);
     fleetd_infra::fs::read_regular(&p).map(|b| String::from_utf8_lossy(&b).into_owned())
         .map_err(|e| format!("read {}: {e}", p.display()))
@@ -418,7 +421,7 @@ pub fn adopt_hub_bin(bin_dir: &Path, names: &[String], estate: &Path) -> Result<
     Ok(moved)
 }
 
-pub fn adopt_skills_hub(hub: &Path, prior_front: &Path, live: &Path) -> Result<usize, String> {
+pub fn adopt_skills_hub(hub: &Path, legacy_front: &Path, live: &Path) -> Result<usize, String> {
     let entries = match std::fs::read_dir(hub) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -429,7 +432,7 @@ pub fn adopt_skills_hub(hub: &Path, prior_front: &Path, live: &Path) -> Result<u
         let path = entry.map_err(|e| format!("{}: {e}", hub.display()))?.path();
         if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".adopt.")) { continue; }
         let Ok(target) = std::fs::read_link(&path) else { continue };
-        let Ok(rest) = target.strip_prefix(prior_front) else { continue };
+        let Ok(rest) = target.strip_prefix(legacy_front) else { continue };
         let next = live.join(rest);
         if !next.exists() { continue; }
         let tmp = hub.join(format!(".adopt.{}", std::process::id()));
@@ -446,10 +449,50 @@ pub fn adopt_skills_hub(hub: &Path, prior_front: &Path, live: &Path) -> Result<u
 }
 
 /// The legacy hub adoption this flip owes.
-fn adopt_legacy_skills_hub(s: &CurrentFollowSettings) -> Result<usize, String> {
+fn adopt_legacy_skills_hub(s: &ReleaseFollowerSettings) -> Result<usize, String> {
     let Some(global) = s.hook_homes.as_deref() else { return Ok(0) };
     let Some(artifacts) = s.estate_root.parent() else { return Ok(0) };
     adopt_skills_hub(&global.join("skills-hub"), &artifacts.join("front"), &s.estate_root.join(LIVE_LINK))
+}
+
+/// The fleet settings the culture-skill links read: the selected culture and where `fleet culture install` puts one.
+const CULTURE_KEY: &str = "fleet.culture";
+const CULTURE_INSTALLED_DIR_KEY: &str = "culture.installed_dir";
+
+/// Link each shipped skill the hub has no entry for, as `<hub>/<name>` -> its folder. An entry already there (current, a
+/// person's own, or dangling) is never replaced: that is `fleet skills sync`'s conflict to name, not a flip's to settle.
+/// No hub folder, no links. -> how many entries were made.
+pub fn link_culture_skills(hub: &Path, shipped: &[(String, PathBuf)]) -> Result<usize, String> {
+    if !hub.is_dir() {
+        return Ok(0);
+    }
+    let mut made = 0;
+    for (name, dir) in shipped {
+        let path = hub.join(name);
+        match std::os::unix::fs::symlink(dir, &path) {
+            Ok(()) => made += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(made)
+}
+
+/// A culture skill new in this release gets its hub entry at the flip: the selected culture's skills, read through
+/// `live` by the same reader as the hub's coverage item, each one the hub lacks linked. The flip's note says how many,
+/// or why none; a culture that does not read never fails the flip.
+fn link_live_culture_skills(global: Option<&Path>, estate_root: &Path) -> String {
+    let Some(global) = global else { return String::new() };
+    let text = |key: &str| fleet_setting(global, key).and_then(|v| v.as_str().map(str::to_owned));
+    let culture = text(CULTURE_KEY).map(|c| c.trim().to_owned()).filter(|c| !c.is_empty()).unwrap_or_else(|| "plain".to_owned());
+    let installed = text(CULTURE_INSTALLED_DIR_KEY);
+    let live = estate_root.join(LIVE_LINK);
+    let linked = fleetd_bones::stack_pass::hub::culture_skills(&culture, global, installed.as_deref(), Some(&live))
+        .and_then(|shipped| link_culture_skills(&global.join("skills-hub"), &shipped));
+    match linked {
+        Ok(n) => format!("; culture {culture}: {n} new skill(s) linked into the hub"),
+        Err(e) => format!("; culture {culture}: skills NOT linked ({e})"),
+    }
 }
 
 /// The follower's own unit, ticked by its timer.
@@ -552,7 +595,7 @@ pub trait Host {
 
 /// The executable the front unit's main process runs: the process proof of which release serves (a drop-in's text is
 /// not proof; scripts/front-swap can exit nonzero while the candidate serves).
-fn serving_exe(host: &mut dyn Host, s: &CurrentFollowSettings, cwd: &Path) -> Result<PathBuf, String> {
+fn serving_exe(host: &mut dyn Host, s: &ReleaseFollowerSettings, cwd: &Path) -> Result<PathBuf, String> {
     // /proc/<pid>/exe can read unreadable for a moment right after a handover (the process exit and systemd's restart are
     // apart by far less than a tick): a real swap must not be refused on one transient unread, so ask again twice.
     let (pid, _) = front_reading(host, &s.front_unit, cwd)?;
@@ -569,7 +612,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Whether the front's main process runs `release`'s fleetd.
-fn serves(host: &mut dyn Host, s: &CurrentFollowSettings, release: &str, cwd: &Path) -> Result<bool, String> {
+fn serves(host: &mut dyn Host, s: &ReleaseFollowerSettings, release: &str, cwd: &Path) -> Result<bool, String> {
     serving_exe(host, s, cwd).map(|exe| same_file(&exe, &s.estate_root.join("releases").join(release).join("bin/fleetd")))
 }
 
@@ -753,7 +796,7 @@ pub enum Urgency {
 /// window (release.follow.quiet_start..quiet_end, empty ends off); a backlog of
 /// `flip_at_behind` commits skips min_interval_s only and the window still holds it. Every check after the decision (build, certify, canary) still runs.
 #[allow(clippy::too_many_arguments)]
-pub fn decide(live: &str, main: &str, behind: u64, main_age_s: u64, now: u64, state: &FollowState, s: &CurrentFollowSettings, urgent: Option<&Urgency>) -> Decision {
+pub fn decide(live: &str, main: &str, behind: u64, main_age_s: u64, now: u64, state: &FollowState, s: &ReleaseFollowerSettings, urgent: Option<&Urgency>) -> Decision {
     choose(live, main, behind, main_age_s, now, state, s, urgent).0
 }
 
@@ -780,7 +823,7 @@ fn parse_hhmm(text: &str) -> Option<u32> {
 
 /// The follow's quiet-hours window as seconds of the wall-clock day, when both ends parse and differ. Anything
 /// else — an empty end, equal ends, an unparseable value — is no window (off), never a midnight-to-midnight one.
-fn quiet_window(s: &CurrentFollowSettings) -> Option<(u32, u32)> {
+fn quiet_window(s: &ReleaseFollowerSettings) -> Option<(u32, u32)> {
     let (start, end) = (parse_hhmm(s.quiet_start.trim())?, parse_hhmm(s.quiet_end.trim())?);
     (start != end).then_some((start, end))
 }
@@ -803,7 +846,7 @@ fn local_secs_of_day(now: u64) -> u32 {
 
 /// [`decide`] and the clock of its hold (one order of checks for both).
 #[allow(clippy::too_many_arguments)]
-fn choose(live: &str, main: &str, behind: u64, main_age_s: u64, now: u64, state: &FollowState, s: &CurrentFollowSettings, urgent: Option<&Urgency>) -> (Decision, HoldClock) {
+fn choose(live: &str, main: &str, behind: u64, main_age_s: u64, now: u64, state: &FollowState, s: &ReleaseFollowerSettings, urgent: Option<&Urgency>) -> (Decision, HoldClock) {
     let follow = |why: String| (Decision::Follow { sha: main.to_owned(), why }, HoldClock::Unbounded);
     let hold = |why: String, clock: HoldClock| (Decision::Hold(why), clock);
     if !s.enabled { return hold("release.follow.enabled is off".to_owned(), HoldClock::Unbounded); }
@@ -895,11 +938,11 @@ fn pushed_lands(path: &Path, priorities: &[String]) -> Result<Vec<(String, Strin
     Ok(out)
 }
 
-pub fn breakglass_ledger(s: &CurrentFollowSettings) -> PathBuf {
+pub fn breakglass_ledger(s: &ReleaseFollowerSettings) -> PathBuf {
     s.estate_root.join(crate::follow::FollowSettings::DEFAULT_BREAK_GLASS_LEDGER_FILENAME)
 }
 
-pub fn record_break_glass(s: &CurrentFollowSettings, req: &crate::follow::BreakGlassRequest, now: u64) -> Result<crate::follow::BreakGlassLedgerEntry, String> {
+pub fn record_break_glass(s: &ReleaseFollowerSettings, req: &crate::follow::BreakGlassRequest, now: u64) -> Result<crate::follow::BreakGlassLedgerEntry, String> {
     use crate::follow::{BreakGlassLedgerEntry, BreakGlassPhase, FollowSettings};
     guard_estate(&s.estate_root)?;
     if !is_sha(&req.sha) { return Err(format!("break glass names a full lowercase sha, not {:?}", req.sha)); }
@@ -918,7 +961,7 @@ pub fn record_break_glass(s: &CurrentFollowSettings, req: &crate::follow::BreakG
 }
 
 /// The newest open break-glass intent: an intent row unexpired at `now` with no outcome row for its sha written at or after it.
-pub fn open_intent(s: &CurrentFollowSettings, now: u64) -> Result<Option<crate::follow::BreakGlassLedgerEntry>, String> {
+pub fn open_intent(s: &ReleaseFollowerSettings, now: u64) -> Result<Option<crate::follow::BreakGlassLedgerEntry>, String> {
     use crate::follow::{BreakGlassLedgerEntry, BreakGlassPhase};
     let path = breakglass_ledger(s);
     let raw = match fleetd_infra::fs::read_regular(&path) {
@@ -938,7 +981,7 @@ pub fn open_intent(s: &CurrentFollowSettings, now: u64) -> Result<Option<crate::
 }
 
 /// Close an intent with the outcome row of the tick that deployed it (or failed to).
-fn close_intent(s: &CurrentFollowSettings, intent: &crate::follow::BreakGlassLedgerEntry, now: u64, said: &Result<String, String>) -> Result<(), String> {
+fn close_intent(s: &ReleaseFollowerSettings, intent: &crate::follow::BreakGlassLedgerEntry, now: u64, said: &Result<String, String>) -> Result<(), String> {
     let row = crate::follow::BreakGlassLedgerEntry {
         ts: now, phase: crate::follow::BreakGlassPhase::Outcome, succeeded: Some(said.is_ok()),
         detail: Some(match said { Ok(l) | Err(l) => l.clone() }), extra: Default::default(), ..intent.clone()
@@ -950,7 +993,7 @@ fn close_intent(s: &CurrentFollowSettings, intent: &crate::follow::BreakGlassLed
 /// newest pushed `now_priorities` land in live..tip. -> (the candidate, its urgency, the intent it deploys, a note). One git
 /// walk, and only when an intent or a priority land exists; unreadable evidence grants nothing and is said.
 #[allow(clippy::type_complexity)]
-fn urgency(host: &mut dyn Host, s: &CurrentFollowSettings, state: &FollowState, live: &str, settled: &str, tip: &str, now: u64)
+fn urgency(host: &mut dyn Host, s: &ReleaseFollowerSettings, state: &FollowState, live: &str, settled: &str, tip: &str, now: u64)
     -> Result<(String, Option<Urgency>, Option<crate::follow::BreakGlassLedgerEntry>, String), String> {
     let (intent, mut note) = match open_intent(s, now) { Ok(i) => (i, String::new()), Err(e) => (None, format!("; {e}")) };
     let lands = pushed_lands(&s.land_runs, &s.now_priorities).unwrap_or_else(|e| { note.push_str(&format!("; {e}")); Vec::new() });
@@ -981,7 +1024,7 @@ fn urgency(host: &mut dyn Host, s: &CurrentFollowSettings, state: &FollowState, 
     Ok((candidate, Some(urgent), None, note))
 }
 
-fn newer_intent(host: &mut dyn Host, s: &CurrentFollowSettings, sha: &str, clock: &TickClock) -> Option<String> {
+fn newer_intent(host: &mut dyn Host, s: &ReleaseFollowerSettings, sha: &str, clock: &TickClock) -> Option<String> {
     let intent = open_intent(s, clock.now()).ok().flatten().filter(|i| i.ts > clock.start() && i.sha != sha)?;
     let (code, _) = host.run(&argv(&["env", "GIT_CONFIG_GLOBAL=/dev/null", "git", "-C", &s.repo.display().to_string(), "merge-base", "--is-ancestor", &intent.sha, sha]), &s.repo);
     (code != 0).then(|| format!("yield: break glass by {} for {} was recorded while this tick built {}, which does not carry it; nothing flipped, and the next tick deploys it", intent.actor, short(&intent.sha), short(sha)))
@@ -1019,7 +1062,7 @@ fn drop_in_release(drop_in: &str) -> Option<&Path> {
 /// fragments from `rel`, then reload the manager once for both — in this process: [`rerender_units`] on the release
 /// `live` already names, or a green flip whose settings name no fleet global. A flip with one hands the render to the
 /// release it selected instead ([`flip_units`]); the line keeps the route writer's per-fragment observations.
-fn publish_units(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
+fn publish_units(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
     let summary = unit_pass(s, rel, now)?;
     fenced(host, lock, &["systemctl", "--user", "daemon-reload"], cwd).map_err(|e| format!("follower-unit reload still pending: {e}{summary}"))?;
     Ok(summary)
@@ -1028,7 +1071,7 @@ fn publish_units(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &Inherite
 /// The render half of [`publish_units`] and [`flip_units`]: the follower's own units, the route timer fragments and the
 /// resident units from `rel`, with the route writer's per-fragment observations. No command runs here, so the release
 /// flipped to and the follower that spawned it render the same files.
-fn unit_pass(s: &CurrentFollowSettings, rel: &Path, now: u64) -> Result<String, String> {
+fn unit_pass(s: &ReleaseFollowerSettings, rel: &Path, now: u64) -> Result<String, String> {
     write_units(s, rel)?;
     let route_units = match &s.route_unit_global {
         None => format!("; route timer fragments: {ROUTE_UNITS_KEY} is off"),
@@ -1045,7 +1088,7 @@ fn unit_pass(s: &CurrentFollowSettings, rel: &Path, now: u64) -> Result<String, 
     Ok(format!("{route_units}{resident_units}{stale_note}"))
 }
 
-pub fn flip_units(s: &CurrentFollowSettings, host: &mut dyn Host, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
+pub fn flip_units(s: &ReleaseFollowerSettings, host: &mut dyn Host, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
     let summary = unit_pass(s, rel, now)?;
     let words = ["systemctl", "--user", "daemon-reload"];
     command_result(&words, host.run(&argv(&words), cwd))
@@ -1053,7 +1096,7 @@ pub fn flip_units(s: &CurrentFollowSettings, host: &mut dyn Host, rel: &Path, cw
     Ok(summary)
 }
 
-pub fn rerender_units(s: &CurrentFollowSettings, host: &mut dyn Host, now: u64, dry_run: bool) -> Result<String, String> {
+pub fn rerender_units(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64, dry_run: bool) -> Result<String, String> {
     guard_estate(&s.estate_root)?;
     let lock = match InheritedLock::try_exclusive(&s.estate_root.join("follow.lock")) {
         Ok(g) => g,
@@ -1100,7 +1143,7 @@ fn tick_units(release_dir: &Path, base: &str, verb: &str, timeout: u64) -> (Stri
     (service, timer)
 }
 
-fn write_units(s: &CurrentFollowSettings, rel: &Path) -> Result<(), String> {
+fn write_units(s: &ReleaseFollowerSettings, rel: &Path) -> Result<(), String> {
     for (base, (service, timer)) in [(UNIT_BASE, render_units(rel)), (LAG_UNIT_BASE, tick_units(rel, LAG_UNIT_BASE, "lag", TICK_S))] {
         for (name, body) in [(format!("{base}.service"), service), (format!("{base}.timer"), timer)] {
             fleetd_infra::fs::replace_atomic(&s.unit_dir.join(&name), body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o644 }).map_err(|e| format!("{name}: {e}"))?;
@@ -1174,9 +1217,9 @@ fn save_json(path: &Path, state: &impl Serialize) -> Result<(), String> {
     fleetd_infra::fs::replace_atomic(path, &body, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-fn activation_path(s: &CurrentFollowSettings) -> PathBuf { s.estate_root.join("follow-activation.json") }
+fn activation_path(s: &ReleaseFollowerSettings) -> PathBuf { s.estate_root.join("follow-activation.json") }
 
-fn pending_activation(s: &CurrentFollowSettings) -> Result<Option<Activation>, String> {
+fn pending_activation(s: &ReleaseFollowerSettings) -> Result<Option<Activation>, String> {
     let path = activation_path(s);
     match fleetd_infra::fs::read_regular(&path) {
         Ok(data) => serde_json::from_slice(&data).map_err(|e| format!("parse {}: {e}", path.display())),
@@ -1185,7 +1228,7 @@ fn pending_activation(s: &CurrentFollowSettings) -> Result<Option<Activation>, S
     }
 }
 
-fn release_bin(s: &CurrentFollowSettings, sha: &str) -> PathBuf {
+fn release_bin(s: &ReleaseFollowerSettings, sha: &str) -> PathBuf {
     s.estate_root.join("releases").join(sha).join("bin/fleetd")
 }
 
@@ -1194,7 +1237,7 @@ fn require_drained(host: &mut dyn Host, front: &FrontIdentity) -> Result<(), Str
     Err(format!("the previous front pid {} has not drained", front.pid))
 }
 
-fn rollback_prepared(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, a: &Activation) -> Result<(), String> {
+fn rollback_prepared(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, a: &Activation) -> Result<(), String> {
     let cwd = &s.repo;
     let exe = release_bin(s, &a.from);
     let drop = front_drop_in_path(s);
@@ -1231,7 +1274,7 @@ fn rollback_prepared(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &Inhe
     Ok(())
 }
 
-fn resolve_pending(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, now: u64) -> Result<String, String> {
+fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, now: u64) -> Result<String, String> {
     let line = match &a.phase {
         ActivationPhase::Prepared => {
             rollback_prepared(s, host, lock, a).map_err(|e| format!("activation {} still needs rollback: {e}", short(&a.to)))?;
@@ -1269,7 +1312,7 @@ fn resolve_pending(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &Inheri
 /// What a hold owes when main's tip is past the candidate: the tip, how many commits it runs ahead, and when the oldest
 /// of them (the next candidate) has sat `release.follow.quiet_s`. Empty when the candidate is the tip.
 /// -> the note, and the seconds until that next commit settles (None when the candidate is the tip).
-fn quiet_wait(host: &mut dyn Host, s: &CurrentFollowSettings, candidate: &str, tip: &str, now: u64) -> Result<(String, Option<u64>), String> {
+fn quiet_wait(host: &mut dyn Host, s: &ReleaseFollowerSettings, candidate: &str, tip: &str, now: u64) -> Result<(String, Option<u64>), String> {
     if candidate == tip { return Ok((String::new(), None)); }
     let ahead = git(host, &s.repo, &["rev-list", "--count", &format!("{candidate}..{tip}")])?;
     let next = git(host, &s.repo, &["rev-list", "--first-parent", "--reverse", &format!("{candidate}..{tip}")])?;
@@ -1289,7 +1332,7 @@ fn lock_held(e: &std::io::Error) -> String {
     }
 }
 
-pub fn run_tick(s: &CurrentFollowSettings, host: &mut dyn Host, now: u64) -> Result<String, String> {
+pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> Result<String, String> {
     guard_estate(&s.estate_root)?;
     let lock = match InheritedLock::try_exclusive(&s.estate_root.join("follow.lock")) {
         Ok(g) => g,
@@ -1306,12 +1349,16 @@ pub fn run_tick(s: &CurrentFollowSettings, host: &mut dyn Host, now: u64) -> Res
         Some(extra) => TickClock::new_with(now, Some(extra)),
         None => TickClock::new(now),
     };
-    let line = tick(s, host, &lock, &mut state, &state_path, &tick_clock, &mut fact);
+    // Only this invocation can earn a repin hold. Two ticks can start in the same wall second;
+    // the persisted last forward pick is historical evidence, not this tick's decision.
+    let mut ordinary_pick = None;
+    let line = tick(s, host, &lock, &mut state, &state_path, &tick_clock, &mut fact, &mut ordinary_pick);
     let mut note = release_lag(s, host, &mut state, fact, now);
     // Last, on the release live now: the front is judged before its lander drives a land. A rollback still owed goes first.
     if let (Ok(None), Ok(live)) = (pending_activation(s), front_live_sha(s)) {
         let mut repin = std::mem::take(&mut state.land_repin);
-        note.push_str(&release_follow_repin::converge(s, host, &mut repin, &live, &mut |r| {
+        let ordinary_at = ordinary_pick.filter(|(sha, _)| sha == &live).map(|(_, at)| at);
+        note.push_str(&release_follow_repin::converge(s, host, &mut repin, &live, ordinary_at, &mut |r| {
             state.land_repin = r.clone();
             save_state(&state_path, &state)
         }));
@@ -1347,7 +1394,8 @@ impl TickClock {
 
 /// The tick under the lock, with no pending activation. `fact` is what it ended on, in the release-lag page's words.
 #[allow(clippy::too_many_arguments)]
-fn tick(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, state_path: &Path, tick_clock: &TickClock, fact: &mut FollowFact) -> Result<String, String> {
+fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, state_path: &Path,
+    tick_clock: &TickClock, fact: &mut FollowFact, ordinary_pick: &mut Option<(String, u64)>) -> Result<String, String> {
     let live = front_live_sha(s)?;
     // One reading of the serving front per tick: the watch on the last green flip judges it first (a release that made the
     // hub unusable goes back before anything else moves), and it opens the next flip's pre-flip baseline.
@@ -1446,6 +1494,10 @@ fn tick(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, st
             let (waiting, settles_in) = quiet_wait(host, s, &main, &tip, now)?;
             let left = match clock { HoldClock::Unbounded => None, HoldClock::Next => settles_in, HoldClock::Left(l) => Some(l) };
             let wake_note = schedule_hold_wake(s, host, state, &live, &tip, left, now);
+            // choose() checks live == main before urgency: even a settled hold may carry break glass.
+            if main == live && urgent.is_none() {
+                *ordinary_pick = Some((live.clone(), now));
+            }
             state.last = Some(serde_json::json!({"at": now, "action": "hold", "live": live, "main": main, "tip": tip, "behind": behind, "why": why}));
             save_state(state_path, state)?;
             // Only the hold itself, never appended command diagnostics, goes into a page.
@@ -1467,6 +1519,9 @@ fn tick(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, st
         "prebuild_enabled": s.prebuild_during_watch, "build_min_cores": s.build_min_cores, "build_strict": s.build_strict,
         "build_priority": s.build_priority,
     }));
+    if urgent.is_none() {
+        *ordinary_pick = Some((sha.clone(), now));
+    }
     // A follow takes the pre-build out of the state, so a red build or canary on it never pins the follower to it.
     // A cure (p0 land or break-glass) for another commit also drops and best-effort cancels any superseded watch
     // pre-build before starting the cure's build so it stops sharing Fab cores with the cure.
@@ -1520,7 +1575,7 @@ fn carries_live(host: &mut dyn Host, repo: &Path, live: &str, candidate: &str) -
 /// watch, the pre-build refreshes to that tip and cancels the superseded Fab job best-effort.
 /// -> the note for the hold's line.
 #[allow(clippy::too_many_arguments)]
-fn prebuild(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut FollowState, live: &str, tip: &str, main: &str, main_behind: u64, now: u64) -> String {
+fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, live: &str, tip: &str, main: &str, main_behind: u64, now: u64) -> String {
     if !s.enabled || !s.prebuild_during_watch || tip == live || state.tried.contains(tip) {
         return String::new();
     }
@@ -1579,7 +1634,7 @@ fn prebuild(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut FollowSt
 /// past the watch deadline (e.g. `keep_open` for a late release unit), more than `TICK_S` away,
 /// or already scheduled at or before this deadline.
 fn next_wake_deadline(
-    s: &CurrentFollowSettings,
+    s: &ReleaseFollowerSettings,
     state: &FollowState,
     live: &str,
     tip: &str,
@@ -1609,7 +1664,7 @@ fn next_wake_deadline(
 }
 
 fn schedule_hold_wake(
-    s: &CurrentFollowSettings,
+    s: &ReleaseFollowerSettings,
     host: &mut dyn Host,
     state: &mut FollowState,
     live: &str,
@@ -1683,7 +1738,7 @@ fn pushed_arrivals(path: &Path, pending: &BTreeSet<&str>, now: i64) -> BTreeMap<
 /// remains unreleased, its tip remains in live..main (including across a partial flip).
 struct LagReading { live: String, tip: String, behind: u64, oldest: Option<i64>, newest: Option<i64> }
 
-fn lag_reading(s: &CurrentFollowSettings, host: &mut dyn Host, state: &FollowState, now: i64)
+fn lag_reading(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, now: i64)
     -> Result<(LagReading, fleetd_infra::fs::LockGuard), String> {
     let live = front_live_sha(s)?;
     let tip = git(host, &s.repo, &["rev-parse", "origin/main"])?;
@@ -1729,7 +1784,7 @@ fn lag_reading(s: &CurrentFollowSettings, host: &mut dyn Host, state: &FollowSta
 }
 
 /// Serialize only the episode decision and delivery, never the build or Git reads.
-fn page_lock(s: &CurrentFollowSettings, state: &FollowState) -> Result<fleetd_infra::fs::LockGuard, String> {
+fn page_lock(s: &ReleaseFollowerSettings, state: &FollowState) -> Result<fleetd_infra::fs::LockGuard, String> {
     let lock = fleetd_infra::fs::LockGuard::try_exclusive(&s.estate_root.join("release-lag-page.lock"))
         .map_err(|e| format!("release-lag-page.lock: {e}"))?;
     // A slow timer reading may have crossed the end of the build. Don't page a superseded wait.
@@ -1747,7 +1802,7 @@ const BUILD_HISTORY: usize = 10;
 
 /// Only the independent timer's build checkpoint can spend this allowance. A stale candidate, a different live
 /// release or a fabricated future clock must still page. A retry never advances the original watch deadline.
-fn build_wait_left(s: &CurrentFollowSettings, state: &FollowState, live: &str, tip: &str, now: u64) -> Option<i64> {
+fn build_wait_left(s: &ReleaseFollowerSettings, state: &FollowState, live: &str, tip: &str, now: u64) -> Option<i64> {
     let last = state.last.as_ref()?;
     if !s.enabled || s.watch.window_s == 0 || last["action"] != "build" || last["live"] != live
         || last["candidate"] != tip || state.build_job.as_deref()?.is_empty() { return None; }
@@ -1769,7 +1824,7 @@ fn build_wait_left(s: &CurrentFollowSettings, state: &FollowState, live: &str, t
 /// A second clock covers the interval the follower cannot: `fab job wait` runs under follow.lock.
 /// Only the follower writes follow-state.json. Its completed decisions (including scheduled holds)
 /// keep their original facts and page at tick end; a build without watch evidence has no scheduled end.
-pub fn run_lag_tick(s: &CurrentFollowSettings, host: &mut dyn Host, now: u64) -> Result<String, String> {
+pub fn run_lag_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> Result<String, String> {
     guard_estate(&s.estate_root)?;
     let mut state = load_state(&s.estate_root.join("follow-state.json"))?;
     let Some(last) = state.last.as_ref().filter(|l| l["action"] == "build") else {
@@ -1789,7 +1844,7 @@ pub fn run_lag_tick(s: &CurrentFollowSettings, host: &mut dyn Host, now: u64) ->
 /// When this live release's follower was first allowed to flip: the watch's end plus one tick.
 /// None when follow is off, the watch is not mandatory, the arm is still in the future, or this
 /// live release has no watch. A future arm is not cover.
-fn allowed_after_watch(s: &CurrentFollowSettings, state: &FollowState, live: &str, now: u64) -> Option<i64> {
+fn allowed_after_watch(s: &ReleaseFollowerSettings, state: &FollowState, live: &str, now: u64) -> Option<i64> {
     if !s.enabled || s.watch.window_s == 0 { return None; }
     let armed = match &state.watch {
         Some(w) if w.sha == live => w.armed_at,
@@ -1800,9 +1855,16 @@ fn allowed_after_watch(s: &CurrentFollowSettings, state: &FollowState, live: &st
     i64::try_from(armed.checked_add(s.watch.window_s)?.checked_add(TICK_S)?).ok()
 }
 
+/// The three inputs are the settings' own pieces, not the settings whole: every caller passes what it already holds,
+/// and the helper stays a name for this lookup rather than another face of the tick's configuration.
+fn keeper_record_at(fab_home: Option<&Path>, estate_root: &Path, live: &str) -> Option<crate::releaselag::KeeperRecord> {
+    let door = crate::door::DoorSettings::default();
+    crate::releaselag::keeper_record_for(fab_home, crate::releaselag::home_repo(estate_root, live, &door).as_deref())
+}
+
 /// Both clocks take the same page lock here. Only the follower persists its end-of-tick reading;
 /// the independent timer shares only arrival times and episode memory with the follower.
-fn release_lag(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut FollowState, facts: FollowFact, now: u64) -> String {
+fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, facts: FollowFact, now: u64) -> String {
     use crate::releaselag::{evaluate_lag_after_allowance, plan_page, read_page_memory, LagInput, PageMemory, PageStep};
     let now_i = i64::try_from(now).unwrap_or(i64::MAX);
     let (LagReading { live, tip, behind, oldest: arrival, newest }, _page) = match lag_reading(s, host, state, now_i) {
@@ -1822,9 +1884,11 @@ fn release_lag(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut Follo
     let build_deadline_missed = matches!(facts, FollowFact::Wait { wait_left_s: None, .. })
         && state.last.as_ref().is_some_and(|last| last["action"] == "build");
     let allowed = if build_deadline_missed { None } else { allowed_after_watch(s, state, &live, now) };
+    let decided_at = i64::try_from(now).ok();
+    let keeper_record = keeper_record_at(s.fab_home.as_deref(), &s.estate_root, &live);
     let input = LagInput {
         live: live.clone(), arrival_at: arrival, newest_at: newest, now: now_i, facts,
-        keeper_lock_began: None, keeper_record: None, decided_at: None, behind: Some(behind),
+        keeper_lock_began: None, keeper_record, decided_at, behind: Some(behind),
     };
     let lag = evaluate_lag_after_allowance(&input, &settings, true, None, allowed);
     let memory = s.estate_root.join(crate::releaselag::LAG_PAGE_NAME);
@@ -1861,7 +1925,7 @@ fn release_lag(s: &CurrentFollowSettings, host: &mut dyn Host, state: &mut Follo
 }
 
 /// The page carries the classified cause or hold, never the tick's raw command output (also persisted for retries).
-fn page_body(s: &CurrentFollowSettings, lag: &crate::releaselag::LagRecord, tip: &str, facts: &FollowFact, build: &str, escalated: bool) -> String {
+fn page_body(s: &ReleaseFollowerSettings, lag: &crate::releaselag::LagRecord, tip: &str, facts: &FollowFact, build: &str, escalated: bool) -> String {
     let kind = if lag.state == crate::releaselag::LagState::Stuck { "stuck" } else { "lag" };
     let said = match facts {
         FollowFact::Wait { why: Some(why), .. } => format!("The follower is waiting: {why:.200}. "),
@@ -1874,7 +1938,7 @@ fn page_body(s: &CurrentFollowSettings, lag: &crate::releaselag::LagRecord, tip:
         if escalated { "This is this episode's one escalation; it pages again only for a new release or arrival.".to_owned() } else { format!("This is this episode's one page until it outlives {escalate}s.") })
 }
 
-pub fn status(s: &CurrentFollowSettings) -> Result<serde_json::Value, String> {
+pub fn status(s: &ReleaseFollowerSettings) -> Result<serde_json::Value, String> {
     let state = load_state(&s.estate_root.join("follow-state.json"))?;
     let live = front_live_sha(s).ok();
     let (pinned_units, stale_daemons) = match live.as_deref() {
@@ -1905,7 +1969,7 @@ enum Flip<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn follow(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, sha: &str, behind: u64, now: u64, clock: &TickClock, flip: Flip<'_>) -> Result<String, String> {
+fn follow(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, sha: &str, behind: u64, now: u64, clock: &TickClock, flip: Flip<'_>) -> Result<String, String> {
     let wt = s.scratch.join(format!("current-rel-{}", sha.get(..8).unwrap_or(sha)));
     let said = follow_in(s, host, lock, state, live, sha, behind, now, clock, &wt, flip);
     // The candidate's checkout goes on every path, so a red or refused tick leaves no worktree behind.
@@ -1927,7 +1991,7 @@ fn front_reading(host: &mut dyn Host, unit: &str, cwd: &Path) -> Result<(u32, u6
 
 /// One reading of the serving front for the watch: systemd's pid, restarts and unit CPU, and the front's own `ops.stats`
 /// uptime and calls (only when the process that answered is the one systemd names). An unread pid or restart count fails.
-fn front_sample(host: &mut dyn Host, s: &CurrentFollowSettings, cwd: &Path) -> Result<Sample, String> {
+fn front_sample(host: &mut dyn Host, s: &ReleaseFollowerSettings, cwd: &Path) -> Result<Sample, String> {
     let (pid, restarts) = front_reading(host, &s.front_unit, cwd)?;
     let cpu_ns = unit_prop(host, &s.front_unit, "CPUUsageNSec", cwd).parse().ok();
     let data = host.front_stats(&s.hook_sock).ok();
@@ -1938,7 +2002,7 @@ fn front_sample(host: &mut dyn Host, s: &CurrentFollowSettings, cwd: &Path) -> R
 
 /// Measure the serving process through staging, ending just before the flip. For a short build use the
 /// prior tick's sample if it covers the minimum or wait out the rest; never mix process incarnations.
-fn pre_flip_baseline(s: &CurrentFollowSettings, host: &mut dyn Host, opening: Option<&Sample>, prior: Option<&Sample>) -> Option<Baseline> {
+fn pre_flip_baseline(s: &ReleaseFollowerSettings, host: &mut dyn Host, opening: Option<&Sample>, prior: Option<&Sample>) -> Option<Baseline> {
     let last = front_sample(host, s, &s.scratch).ok()?;
     last.up_s?;
     let min = s.watch.baseline_s;
@@ -1963,7 +2027,7 @@ fn armed_watch_note(s: &WatchSettings, watch: Option<&Watch>) -> String {
 
 /// Judge the armed watch on this tick's reading. -> a note for the tick's line, and the tick's whole answer when it breached.
 #[allow(clippy::too_many_arguments)]
-fn watch_tick(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, reading: Option<Result<Sample, String>>, units: Option<&std::collections::BTreeMap<String, Option<release_follow_watch::UnitReading>>>, clock: &TickClock) -> (String, Option<Result<String, String>>) {
+fn watch_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, reading: Option<Result<Sample, String>>, units: Option<&std::collections::BTreeMap<String, Option<release_follow_watch::UnitReading>>>, clock: &TickClock) -> (String, Option<Result<String, String>>) {
     let Some(mut w) = state.watch.take() else { return (String::new(), None) };
     if w.sha != live {
         return (format!("; the watch on {} closed: the front runs {} (a later flip or a hand mint)", short(&w.sha), short(live)), None);
@@ -2002,7 +2066,7 @@ fn watch_tick(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLo
 /// and the why is posted to `release.follow.notice_room`. No release is deleted. With
 /// `release.follow.watch_revert` off the breach is said and posted, and nothing moves.
 #[allow(clippy::too_many_arguments)]
-fn revert(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, w: Watch, why: &str, now: u64, clock: &TickClock) -> Result<String, String> {
+fn revert(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, w: Watch, why: &str, now: u64, clock: &TickClock) -> Result<String, String> {
     let (cur, prev) = (short(&w.sha).to_owned(), short(&w.previous).to_owned());
     let line = if !s.watch.revert {
         Ok(format!("watch breach on {cur}, not reverted (release.follow.watch_revert off): {why}"))
@@ -2020,10 +2084,12 @@ fn revert(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, 
         }
     };
     let text = match &line { Ok(l) | Err(l) => format!("fleet release follow: {l}") };
+    // A timer is no seat: the client signs the notice with the key enrolled for the unit this tick runs in. A refusal is
+    // said on the line with that unit and, when it is not enrolled, the enrol command; it never fails the revert.
     let words = release_follow_watch::notice_argv(&s.watch, &w.sha, &text);
     let posted = match ok(host, &words.iter().map(String::as_str).collect::<Vec<_>>(), &s.scratch) {
         Ok(_) => format!("; posted to {}", s.watch.notice_room),
-        Err(e) => format!("; the notice did not post: {e}"),
+        Err(e) => format!("; the notice did not post: {e}{}", release_follow_watch::refusal_note(&s.watch)),
     };
     line.map(|l| format!("{l}{posted}")).map_err(|l| format!("{l}{posted}"))
 }
@@ -2060,14 +2126,14 @@ pub fn read_release_units(host: &mut dyn Host, names: &[String], cwd: &Path) -> 
     Some(got)
 }
 
-fn release_units_for_watch(s: &CurrentFollowSettings) -> Vec<String> {
+fn release_units_for_watch(s: &ReleaseFollowerSettings) -> Vec<String> {
     crate::release_follow_watch::release_unit_names(&s.unit_dir, &s.estate_root)
         .into_iter()
         .filter(|n| n != &s.front_unit)
         .collect()
 }
 
-fn sample_front(host: &mut dyn Host, s: &CurrentFollowSettings, exe: &Path, cwd: &Path) -> Result<FrontIdentity, String> {
+fn sample_front(host: &mut dyn Host, s: &ReleaseFollowerSettings, exe: &Path, cwd: &Path) -> Result<FrontIdentity, String> {
     let (pid, restarts) = front_reading(host, &s.front_unit, cwd)?;
     let (start_ticks, boot_id) = host.front_ready(&s.front_state_root.join("serve-phase.json"), pid, exe)?;
     Ok(FrontIdentity { pid, start_ticks, boot_id, restarts })
@@ -2180,7 +2246,7 @@ fn reconcile_manifest(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn follow_in(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, sha: &str, behind: u64, now: u64, clock: &TickClock, wt: &Path, flip: Flip<'_>) -> Result<String, String> {
+fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, sha: &str, behind: u64, now: u64, clock: &TickClock, wt: &Path, flip: Flip<'_>) -> Result<String, String> {
     let rel = s.estate_root.join("releases").join(sha);
     let prev = s.estate_root.join("releases").join(live).join("bin/fleetd");
     if !wt.exists() {
@@ -2371,10 +2437,11 @@ fn converge_units(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn complete_green(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
+fn complete_green(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
     point_live(&s.estate_root, &a.to)?;
     let skills_adopted = adopt_legacy_skills_hub(s)
         .map_err(|e| format!("skills hub adoption still pending: {e}"))?;
+    let culture_links = link_live_culture_skills(s.hook_homes.as_deref(), &s.estate_root);
     let bins = adopt_hub_bin(&s.hub_bin_dir, &s.hub_bin_names, &s.estate_root)
         .map_err(|e| format!("hub bin adoption still pending: {e}"))?;
     let units = match s.hook_homes.as_deref() {
@@ -2406,7 +2473,7 @@ fn complete_green(s: &CurrentFollowSettings, host: &mut dyn Host, lock: &Inherit
     save_state(&s.estate_root.join("follow-state.json"), state)?;
     save_json(&activation_path(s), &Option::<Activation>::None)?;
     let watch = armed_watch_note(&s.watch, state.watch.as_ref());
-    Ok(format!("; skills: live -> {}, {skills_adopted} hub entr(ies) adopted from prior's front; {bins} hub bin entr(ies) moved onto live/{ENTRY_POINTS_DIR}{units}{homes}{watch}", short(&a.to)))
+    Ok(format!("; skills: live -> {}, {skills_adopted} hub entr(ies) adopted from the prior front{culture_links}; {bins} hub bin entr(ies) moved onto live/{ENTRY_POINTS_DIR}{units}{homes}{watch}", short(&a.to)))
 }
 
 #[cfg(test)]
@@ -2462,7 +2529,7 @@ mod tests {
 
     fn test_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "currentfollow-reconcile-{}-{}",
+            "release-follower-reconcile-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
@@ -2506,7 +2573,7 @@ mod tests {
         std::fs::write(path, body).expect("write file");
     }
 
-    fn make_settings(root: &Path, front_sha: &str) -> CurrentFollowSettings {
+    fn make_settings(root: &Path, front_sha: &str) -> ReleaseFollowerSettings {
         let estate = root.join("estate/runtime");
         let units = root.join("units");
         let hub = root.join("skills-hub");
@@ -2522,7 +2589,7 @@ mod tests {
                 estate.display()
             ),
         );
-        CurrentFollowSettings {
+        ReleaseFollowerSettings {
             enabled: true,
             estate_root: estate,
             repo,
@@ -2554,6 +2621,7 @@ mod tests {
             lag: LagPage::default(),
             hook_homes: None,
             land_repin: LandRepinSettings::off(),
+            fab_home: None,
         }
     }
 
@@ -2722,7 +2790,7 @@ mod tests {
         FollowState { last_flip_at: Some(NOW - 1527), ..FollowState::default() }
     }
 
-    fn bare_settings() -> CurrentFollowSettings { make_settings(&std::env::temp_dir().join(format!("currentfollow-decide-{}", std::process::id())), LIVE) }
+    fn bare_settings() -> ReleaseFollowerSettings { make_settings(&std::env::temp_dir().join(format!("release-follower-decide-{}", std::process::id())), LIVE) }
 
     #[test]
     fn a_p0_land_in_the_range_flips_inside_min_interval_and_quiet() {
@@ -2764,7 +2832,7 @@ mod tests {
         assert!(matches!(decide(LIVE, P0, 50, 5000, NOW, &flipped_recently(), &s, None), Decision::Follow { why, .. } if why.contains("flip_at_behind 50")));
         assert!(matches!(decide(LIVE, P0, 49, 5000, NOW, &flipped_recently(), &s, None), Decision::Hold(_)));
         assert!(matches!(decide(LIVE, P0, 500, 60, NOW, &flipped_recently(), &s, None), Decision::Hold(w) if w.contains("quiet_s")));
-        let off = CurrentFollowSettings { flip_at_behind: 0, ..bare_settings() };
+        let off = ReleaseFollowerSettings { flip_at_behind: 0, ..bare_settings() };
         assert!(matches!(decide(LIVE, P0, 500, 5000, NOW, &flipped_recently(), &off, None), Decision::Hold(_)));
     }
 
@@ -2776,8 +2844,8 @@ mod tests {
         u64::try_from(zone.wall_to_utc(local)).expect("a 2024 wall time")
     }
 
-    fn quiet_windowed() -> CurrentFollowSettings {
-        CurrentFollowSettings { quiet_start: "03:00".to_owned(), quiet_end: "04:40".to_owned(), ..bare_settings() }
+    fn quiet_windowed() -> ReleaseFollowerSettings {
+        ReleaseFollowerSettings { quiet_start: "03:00".to_owned(), quiet_end: "04:40".to_owned(), ..bare_settings() }
     }
 
     /// The project lead's ask: a pair of quiet hours choose() respects and break glass passes, off by default.
@@ -2819,16 +2887,16 @@ mod tests {
         // Set, but the clock is outside it.
         assert!(matches!(decide(LIVE, P0, 12, 5000, now_at_wall(5, 0), &FollowState::default(), &quiet_windowed(), None), Decision::Follow { .. }));
         // Equal ends are no window.
-        let equal = CurrentFollowSettings { quiet_start: "03:00".to_owned(), quiet_end: "03:00".to_owned(), ..bare_settings() };
+        let equal = ReleaseFollowerSettings { quiet_start: "03:00".to_owned(), quiet_end: "03:00".to_owned(), ..bare_settings() };
         assert!(matches!(decide(LIVE, P0, 12, 5000, now, &FollowState::default(), &equal, None), Decision::Follow { .. }));
         // An unparseable end is no window, never midnight.
-        let bad = CurrentFollowSettings { quiet_start: "3am".to_owned(), quiet_end: "04:40".to_owned(), ..bare_settings() };
+        let bad = ReleaseFollowerSettings { quiet_start: "3am".to_owned(), quiet_end: "04:40".to_owned(), ..bare_settings() };
         assert!(matches!(decide(LIVE, P0, 12, 5000, now, &FollowState::default(), &bad, None), Decision::Follow { .. }));
     }
 
     #[test]
     fn the_quiet_window_wraps_overnight() {
-        let s = CurrentFollowSettings { quiet_start: "23:00".to_owned(), quiet_end: "02:00".to_owned(), ..bare_settings() };
+        let s = ReleaseFollowerSettings { quiet_start: "23:00".to_owned(), quiet_end: "02:00".to_owned(), ..bare_settings() };
         assert!(matches!(decide(LIVE, P0, 12, 5000, now_at_wall(23, 30), &FollowState::default(), &s, None), Decision::Hold(_)));
         assert!(matches!(decide(LIVE, P0, 12, 5000, now_at_wall(1, 0), &FollowState::default(), &s, None), Decision::Hold(_)));
         assert!(matches!(decide(LIVE, P0, 12, 5000, now_at_wall(2, 30), &FollowState::default(), &s, None), Decision::Follow { .. }));
@@ -2866,7 +2934,7 @@ mod tests {
     #[test]
     fn a_quiet_hold_cannot_resurrect_the_reverted_prebuild() {
         let root = test_dir();
-        let s = CurrentFollowSettings { quiet_s: 120, ..make_settings(&root, LIVE) };
+        let s = ReleaseFollowerSettings { quiet_s: 120, ..make_settings(&root, LIVE) };
         let prebuild = Prebuild { sha: SETTLED.into(), job: Some(JOB.into()), at: NOW - 90, watched: LIVE.into() };
         save_state(&s.estate_root.join("follow-state.json"), &FollowState { prebuild: Some(prebuild), ..FollowState::default() }).unwrap();
         let mut host = RangeHost { added: vec![] };
@@ -2899,7 +2967,7 @@ mod tests {
         }
         for (prebuilt, tip_result) in [(false, 0), (true, 0), (true, 1), (false, 128)] {
             let root = test_dir();
-            let s = CurrentFollowSettings { quiet_s: 120, ..make_settings(&root, LIVE) };
+            let s = ReleaseFollowerSettings { quiet_s: 120, ..make_settings(&root, LIVE) };
             let path = s.estate_root.join("follow-state.json");
             let prebuild = prebuilt.then(|| Prebuild { sha: P0.into(), job: None, at: NOW - 90, watched: LIVE.into() });
             save_state(&path, &FollowState { prebuild, ..FollowState::default() }).unwrap();
@@ -2934,7 +3002,7 @@ mod tests {
         format!("{}\n", serde_json::json!({"ts": "2026-12-11T11:22:32Z", "outcome": "pushed", "priority": priority, "detail": detail, "pushed": pushed}))
     }
 
-    fn tick_with(s: &CurrentFollowSettings) -> (Result<String, String>, Vec<String>, FollowState) {
+    fn tick_with(s: &ReleaseFollowerSettings) -> (Result<String, String>, Vec<String>, FollowState) {
         save_state(&s.estate_root.join("follow-state.json"), &flipped_recently()).expect("seed state");
         let mut host = RangeHost { added: Vec::new() };
         let said = run_tick(s, &mut host, NOW);
@@ -2947,7 +3015,7 @@ mod tests {
     #[test]
     fn a_tick_moves_the_candidate_up_to_a_young_p0_land_and_skips_both_waits() {
         let root = test_dir();
-        let s = CurrentFollowSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
+        let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
         write_file(&s.land_runs, &land_row("normal", P0));
         let (said, added, _) = tick_with(&s);
         assert!(said.as_ref().is_ok_and(|l| l.starts_with("hold: last flip 1527 s ago")), "{said:?}");
@@ -2966,7 +3034,7 @@ mod tests {
     #[test]
     fn a_recorded_break_glass_intent_is_deployed_by_the_next_tick_and_closed() {
         let root = test_dir();
-        let s = CurrentFollowSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
+        let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
         let req = crate::follow::BreakGlassRequest { sha: TIP.to_owned(), actor: "meta".to_owned(), reason: "crash cure".to_owned(), ttl_secs: None };
         record_break_glass(&s, &req, NOW - 30).expect("intent");
         assert!(record_break_glass(&s, &crate::follow::BreakGlassRequest { actor: String::new(), ..req.clone() }, NOW).is_err());
@@ -2988,7 +3056,7 @@ mod tests {
     #[test]
     fn an_open_watch_holds_an_ordinary_follow() {
         let root = test_dir();
-        let s = CurrentFollowSettings { watch: WatchSettings { window_s: 1200, unanswered_ticks: 2, ..WatchSettings::off() }, ..make_settings(&root, LIVE) };
+        let s = ReleaseFollowerSettings { watch: WatchSettings { window_s: 1200, unanswered_ticks: 2, ..WatchSettings::off() }, ..make_settings(&root, LIVE) };
         let watch = Watch { sha: LIVE.to_owned(), previous: OLD.to_owned(), armed_at: NOW - 100, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0 };
         save_state(&s.estate_root.join("follow-state.json"), &FollowState { watch: Some(watch), ..FollowState::default() }).expect("seed state");
         let mut host = RangeHost { added: Vec::new() };
@@ -3064,8 +3132,8 @@ mod tests {
     }
 
     /// An open watch on live (armed 100 s ago, window 1200 s, ops.stats unjudged), its flip 400 s ago: inside min_interval_s.
-    fn watched(root: &Path) -> CurrentFollowSettings {
-        let s = CurrentFollowSettings { min_interval_s: 900, flip_at_behind: 0, watch: WatchSettings { window_s: 1200, revert: true, unanswered_ticks: 0, ..WatchSettings::off() }, ..make_settings(root, LIVE) };
+    fn watched(root: &Path) -> ReleaseFollowerSettings {
+        let s = ReleaseFollowerSettings { min_interval_s: 900, flip_at_behind: 0, watch: WatchSettings { window_s: 1200, revert: true, unanswered_ticks: 0, ..WatchSettings::off() }, ..make_settings(root, LIVE) };
         let watch = Watch { sha: LIVE.to_owned(), previous: OLD.to_owned(), armed_at: NOW - 100, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0 };
         // The steady state: the flip that armed the watch started its tick 400 s ago (a pre-built flip is its stage and
         // canary), so min_interval_s 900 still runs when the watch's first ticks come.
@@ -3080,7 +3148,7 @@ mod tests {
     #[test]
     fn an_open_watch_prebuilds_its_held_candidate_and_the_flip_after_it_replays_that_build() {
         let root = test_dir();
-        let s = CurrentFollowSettings { build_min_cores: 12, ..watched(&root) };
+        let s = ReleaseFollowerSettings { build_min_cores: 12, ..watched(&root) };
         let mut host = PrebuildHost::new(SETTLED);
         let said = run_tick(&s, &mut host, NOW).expect("a hold");
         assert!(said.starts_with("hold: last flip 400 s ago"), "{said}");
@@ -3179,7 +3247,7 @@ mod tests {
     #[test]
     fn prebuild_during_watch_off_holds_without_a_build() {
         let root = test_dir();
-        let s = CurrentFollowSettings { prebuild_during_watch: false, ..watched(&root) };
+        let s = ReleaseFollowerSettings { prebuild_during_watch: false, ..watched(&root) };
         let mut host = PrebuildHost::new(SETTLED);
         let said = run_tick(&s, &mut host, NOW).expect("a hold");
         assert!(said.starts_with("hold: last flip 400 s ago") && !said.contains("pre-build"), "{said}");
@@ -3253,7 +3321,7 @@ mod tests {
             fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
         }
         let root = test_dir();
-        let s = CurrentFollowSettings { quiet_s: 120, ..watched(&root) };
+        let s = ReleaseFollowerSettings { quiet_s: 120, ..watched(&root) };
         let mut host = UnquietTipHost {
             tip_at: NOW - 60,
             inner: PrebuildHost { tip: TIP, ..PrebuildHost::new(SETTLED) },
@@ -3292,7 +3360,7 @@ mod tests {
         }
         let root = test_dir();
         // watched() arms at NOW - 100 with window_s = 1200 => watch ends at NOW + 1100.
-        let s = CurrentFollowSettings { quiet_s: 300, ..watched(&root) };
+        let s = ReleaseFollowerSettings { quiet_s: 300, ..watched(&root) };
         let tip_at = NOW + 980; // 20 s old at NOW + 1000; settles at NOW + 1280.
         let mut host = TimedTipHost {
             tip_at,
@@ -3348,7 +3416,7 @@ mod tests {
             fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
         }
         let root = test_dir();
-        let s = CurrentFollowSettings { quiet_s: 300, ..watched(&root) };
+        let s = ReleaseFollowerSettings { quiet_s: 300, ..watched(&root) };
 
         // Tick 1 at NOW: TIP is 20 s old (< quiet_s 300) => pre-build TIP immediately (JOB).
         let mut tick1 = RollingUnquietHost {
@@ -3415,7 +3483,7 @@ mod tests {
 
         // 1. Tip in state.tried must NEVER be pre-built.
         let root_tried = test_dir();
-        let s_tried = CurrentFollowSettings { quiet_s: 300, ..watched(&root_tried) };
+        let s_tried = ReleaseFollowerSettings { quiet_s: 300, ..watched(&root_tried) };
         let path_tried = s_tried.estate_root.join("follow-state.json");
         let mut st = load_state(&path_tried).unwrap();
         st.tried.insert(TIP.to_owned());
@@ -3432,7 +3500,7 @@ mod tests {
         // 2. Tip that does NOT carry live (exit 1) or whose ancestry check errors (exit 128) must NEVER be pre-built.
         for rc in [1, 128] {
             let root_anc = test_dir();
-            let s_anc = CurrentFollowSettings { quiet_s: 300, ..watched(&root_anc) };
+            let s_anc = ReleaseFollowerSettings { quiet_s: 300, ..watched(&root_anc) };
             let mut host_anc = GuardHost {
                 tip_at: NOW - 20,
                 tip_ancestor_rc: rc,
@@ -3446,7 +3514,7 @@ mod tests {
 
         // 3. Follower disabled (enabled: false) must NEVER pre-build.
         let root_off = test_dir();
-        let s_off = CurrentFollowSettings { enabled: false, quiet_s: 300, ..watched(&root_off) };
+        let s_off = ReleaseFollowerSettings { enabled: false, quiet_s: 300, ..watched(&root_off) };
         let mut host_off = GuardHost {
             tip_at: NOW - 20,
             tip_ancestor_rc: 0,
@@ -3649,7 +3717,7 @@ mod tests {
         }
 
         let root = test_dir();
-        let s = CurrentFollowSettings { quiet_s: 120, ..watched(&root) };
+        let s = ReleaseFollowerSettings { quiet_s: 120, ..watched(&root) };
         // watched() armed at NOW - 100 with window_s = 1200 => watch_end = NOW + 1100.
         let watch_end = NOW + 1100;
         let mut host = WakeHost { inner: PrebuildHost::new(TIP), wakes: Vec::new(), tip_at: None, fetch_fail: false };
@@ -3700,7 +3768,7 @@ mod tests {
 
         // Watch closed, short quiet_s hold (50 s left <= TICK_S) with newer tip waiting: schedule wake in 51 s.
         let root_q = test_dir();
-        let s_q = CurrentFollowSettings { quiet_s: 120, ..make_settings(&root_q, LIVE) };
+        let s_q = ReleaseFollowerSettings { quiet_s: 120, ..make_settings(&root_q, LIVE) };
         let mut q_host = WakeHost {
             inner: PrebuildHost { tip: TIP, ..PrebuildHost::new(TIP) },
             wakes: Vec::new(),
@@ -3790,7 +3858,7 @@ mod tests {
     #[test]
     fn only_a_typed_pushed_result_to_this_origin_and_main_skips_the_waits() {
         let root = test_dir();
-        let s = CurrentFollowSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
+        let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
         let bare = serde_json::json!({"outcome": "pushed", "priority": "p0", "detail": P0});
         write_file(&s.land_runs, &format!("{bare}\n{}", land_row_to("p0", P0, "https://github.com/someone/else.git", P0)));
         let (said, added, _) = tick_with(&s);

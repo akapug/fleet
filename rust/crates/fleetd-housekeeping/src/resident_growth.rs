@@ -3,7 +3,9 @@ use crate::doctor::{Check, FAULT};
 use crate::py_g;
 use crate::settings::Settings;
 use fleetd_bones::stack_pass::{floor_slope, LayerState, StackItem};
+use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_BOUNDED: &str = "fleetd.queue_pull._READ.__self__.git_watch._roles=work.git_watch_max";
 
@@ -130,6 +132,93 @@ pub(crate) fn doctor_checks(settings: &Settings, ring: &[(f64, BTreeMap<String, 
         .into_iter().filter(|row| row.state == LayerState::Broken)
         .map(|row| Check::new("resident memory growth", FAULT, row.reading, "inspect resident heap census and memory growth", None))
         .collect()
+}
+
+// The resident's bounded-cache heap holders live in the front's own heap census (fleetd-front/src/heap.rs `pass`, appended
+// every `fleetd.heap_census_s` to the file `fleetd.heap_census_file` names beneath the state root): one JSON line per pass,
+// each a `pid`, a `ts`, and a `structures` array of `Reading { owner, bytes, bound_kind, .. }`. The census's registered
+// structures ARE the holder walk the bounded-fill gate reads: each `owner` is the holder name, each `bytes` its size. This
+// producer walks that file's newest two lines into a [`HeapCensusWalk`]: `holders` from the newest line, `since_prev` as the
+// holder byte change between the two (each holder's delta, ranked by magnitude), `pid` and `at` from the newest line.
+//
+// FAIL OPEN: a census file that does not read, a line that does not parse, or fewer than two lines each yield `None` — the
+// doctor pass then runs with no census, as it did before this producer existed. Nothing here panics and nothing here blocks
+// the doctor pass.
+
+/// The resident's heap census file under `state_root`: `<state root>/<fleetd.heap_census_file>`. The name is read from the
+/// same shipped fleet catalog the front reads it from (`fleetd_store::settings::catalog::Catalog::shipped_fleet`), under
+/// the host override at `<global>/settings.json`; the catalog's own default stands when no override names it.
+pub fn census_file(state_root: &Path, settings: &Settings) -> PathBuf {
+    let name = settings.text("fleetd.heap_census_file");
+    let name = if name.is_empty() {
+        fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
+            .default_of("fleetd.heap_census_file")
+            .and_then(fleetd_store::settings::val::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        name
+    };
+    state_root.join(name)
+}
+
+/// The holder byte change between two census lines: each holder's delta, ranked by magnitude, the top `DELTA_TOP` of them,
+/// as `(holder, delta)`. A holder in only one line counts against zero.
+fn holder_delta(new: &BTreeMap<String, u64>, old: &BTreeMap<String, u64>) -> Vec<(String, i64)> {
+    const DELTA_TOP: usize = 10;
+    let mut change: BTreeMap<String, i64> = BTreeMap::new();
+    for (h, &bytes) in new.iter() {
+        *change.entry(h.clone()).or_default() += bytes as i64;
+    }
+    for (h, &bytes) in old.iter() {
+        *change.entry(h.clone()).or_default() -= bytes as i64;
+    }
+    let mut ranked: Vec<(String, i64)> = change.into_iter().filter(|(_, d)| *d != 0).collect();
+    ranked.sort_by(|a, b| b.1.abs().cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(DELTA_TOP);
+    ranked
+}
+
+/// One census line's holders and stamp: `(pid, at_seconds, holders)` where `holders` is each owner's heap bytes. None when
+/// the line does not parse, names no pid, or holds no readable structure bytes.
+fn census_line(raw: &str) -> Option<(u32, i64, BTreeMap<String, u64>)> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let pid = v.get("pid")?.as_u64()?;
+    let pid = u32::try_from(pid).ok()?;
+    let at = v.get("ts")?.as_f64()?;
+    let at = if at.is_finite() { at as i64 } else { return None };
+    let structures = v.get("structures")?.as_array()?;
+    let mut holders = BTreeMap::new();
+    for s in structures {
+        let Some(owner) = s.get("owner").and_then(Value::as_str) else { continue };
+        let Some(bytes) = s.get("bytes").and_then(Value::as_u64) else { continue };
+        holders.insert(owner.to_string(), bytes);
+    }
+    (!holders.is_empty()).then_some((pid, at, holders))
+}
+
+/// The resident's heap census walk from the front's heap census file (`census_file`): the newest two lines' holders and
+/// their delta. `None` (fail open) when the file does not read, holds no parsable line, or holds fewer than two lines —
+/// the doctor pass then runs with no census, as it did before this producer existed. Never panics.
+pub fn heap_census_walk(state_root: &Path, settings: &Settings) -> Option<HeapCensusWalk> {
+    let path = census_file(state_root, settings);
+    let (bytes, _cut) = fleetd_infra::fs::read_no_follow(&path, 4 << 20, true).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines().rev().filter(|l| !l.trim().is_empty());
+    let (pid, at, holders) = census_line(lines.next()?)?;
+    let (_, _, old) = lines.find_map(census_line)?;
+    let since_prev = holder_delta(&holders, &old);
+    Some(HeapCensusWalk { pid, at, holders: holders.into_iter().collect(), since_prev })
+}
+
+pub(crate) fn doctor_checks_live(
+    settings: &Settings,
+    state_root: &Path,
+    ring: &[(f64, BTreeMap<String, GrowthSample>)],
+    now: f64,
+) -> Vec<Check> {
+    let census = heap_census_walk(state_root, settings);
+    doctor_checks(settings, ring, now, census.as_ref())
 }
 
 #[cfg(test)]

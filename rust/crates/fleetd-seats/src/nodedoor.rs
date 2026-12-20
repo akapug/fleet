@@ -3,7 +3,7 @@
 //! ([`SeatsDuty::node_drains_as_kernel`]). The pure plan and its custody are crate::nodedrain's; this file binds its
 //! [`Ports`] to the live system and reads its settings.
 
-use super::{as_kernel, between_turns, end_seat_pane, queue_relaunch, require_manage, seat_relaunch, DutyHostSettings, SeatsDuty};
+use super::{as_kernel, between_turns, end_seat_pane, queue_relaunch, require_manage, seat_relaunch, DrainRest, DutyHostSettings, SeatsDuty};
 use crate::host::Settings;
 use crate::nodedrain::{self as nd, Ports};
 use crate::wake::rest::RestRecord;
@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub(super) const DRAIN_USAGE: &str = "usage: fleet seat drain --node N [--gen G] [--because TEXT] [--force] [--dry-run] | fleet seat drain --node N --status\n  Puts every live seat whose process runs on node N, or whose model N serves (seats.node_endpoint_families), under\n  maintenance: its resume recipe recorded, an open-ended rest \"maintenance N <gen>\", and its stop queued at its turn end\n  by the seat waker's next look (--force queues it while its background work runs). The gen is the node's maintenance\n  hold's (fab maint, seats.node_hold_dir), else --gen, else minted. --dry-run changes nothing. The seat waker opens the same
+pub(super) const DRAIN_USAGE: &str = "usage: fleet seat drain --node N [--gen G] [--because TEXT] [--force] [--dry-run] | fleet seat drain --node N --status\n  Puts every live seat whose process runs on node N, or whose model N serves (seats.node_endpoint_families) and no\n  other node that serves it is up, under maintenance: its resume recipe recorded, an open-ended rest \"maintenance N <gen>\", and its stop queued at its turn end\n  by the seat waker's next look (--force queues it while its background work runs). The gen is the node's maintenance\n  hold's (fab maint, seats.node_hold_dir), else --gen, else minted. --dry-run changes nothing. The seat waker opens the same
   drain itself when the node's hold marker names a drain gen (seats.node_hold_follow), and returns that one once it clears.";
 pub(super) const RETURN_USAGE: &str = "usage: fleet seat return --node N [--gen G] [--dry-run] | fleet seat return --node N --status\n  Brings node N's drained seats back, tier by tier in seats.node_return_order, and clears each one's maintenance only once\n  its chat waiter, carry plugin and face are back (seats.node_return_checks). A gen other than the drain's, or a node\n  hold naming another gen, is refused. --dry-run prints the order and changes nothing. A drain the seat waker opened from the
   node's hold marker is returned by the waker once the marker clears or expires; a drain opened by hand is returned only here.";
@@ -93,12 +93,32 @@ impl<'a> DutyPorts<'a> {
         env.get(super::start_env::PLUGIN_DIRS_ENV).cloned()
     }
 
-    fn carry_dir(&self) -> Option<String> { self.settings().text("carry.plugin_dir").ok().filter(|d| !d.is_empty()) }
+    /// The carry folder a start hands the harness (start_env::carry_folder: `carry.plugin_dir`, else the release's own,
+    /// a sealed one moved to its writable copy), so a seat loading the copy proves its carry.
+    fn carry_dir(&self) -> Option<String> {
+        let settings = super::settings::start_settings_map(&self.duty.global_dir).ok()?;
+        Some(super::start_env::carry_folder(&self.duty.global_dir, &settings)).filter(|d| !d.is_empty())
+    }
 
     fn stale_roots(&self) -> Vec<PathBuf> {
         let global = &self.duty.global_dir;
         self.settings().get(nd::KEY_STALE_ROOTS).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(Value::as_str)
             .filter(|r| !r.is_empty()).map(|r| if Path::new(r).is_absolute() { PathBuf::from(r) } else { global.join(r) }).collect()
+    }
+
+    fn stop_with_drain_rest(&mut self, seat: &str, record: &Map<String, Value>, force: bool, drain_rest: Option<DrainRest<'_>>) -> Result<String, String> {
+        let duty = self.duty;
+        if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
+            // No vendor CLI is measured to hold a typed exit to its turn end, so it is stopped only between turns; the
+            // next look asks again while its turn runs.
+            between_turns(duty, seat).map_err(|why| format!("its turn has not ended ({why}); a vendor CLI is stopped only between turns, and the next look asks again"))?;
+            return end_seat_pane(duty, seat, record, "drain").map(|stopped| if stopped { "stopped between turns".to_owned() } else { "already stopped".to_owned() });
+        }
+        let exit = crate::relaunchstop::exit_text(record, &self.settings());
+        let census = self.census().clone();
+        let ans = as_kernel(&self.by, |call| queue_relaunch(duty, call, seat, record, &census, &[seat.to_owned()], exit.as_deref(), force, drain_rest));
+        let said = ans.lines.into_iter().chain(ans.notes).collect::<Vec<_>>().join(" ");
+        if ans.rc == 0 { Ok(format!("queued ({said})")) } else { Err(said) }
     }
 }
 
@@ -174,31 +194,24 @@ impl Ports for DutyPorts<'_> {
     }
 
     fn stop_at_turn_end(&mut self, seat: &str, record: &Map<String, Value>, force: bool) -> Result<String, String> {
-        let duty = self.duty;
-        if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
-            // No vendor CLI is measured to hold a typed exit to its turn end, so it is stopped only between turns; the
-            // next look asks again while its turn runs.
-            between_turns(duty, seat).map_err(|why| format!("its turn has not ended ({why}); a vendor CLI is stopped only between turns, and the next look asks again"))?;
-            return end_seat_pane(duty, seat, record, "drain").map(|stopped| if stopped { "stopped between turns".to_owned() } else { "already stopped".to_owned() });
-        }
-        let exit = crate::relaunchstop::exit_text(record, &self.settings());
-        let census = duty.walk_census();
-        let ans = as_kernel(&self.by, |call| queue_relaunch(duty, call, seat, record, &census, &[seat.to_owned()], exit.as_deref(), force));
-        let said = ans.lines.into_iter().chain(ans.notes).collect::<Vec<_>>().join(" ");
-        if ans.rc == 0 { Ok(format!("queued ({said})")) } else { Err(said) }
+        self.stop_with_drain_rest(seat, record, force, None)
+    }
+
+    fn stop_drain_member(&mut self, seat: &str, record: &Map<String, Value>, force: bool, node: &str, gen: &str, rest_at: Option<f64>) -> Result<String, String> {
+        self.stop_with_drain_rest(seat, record, force, Some(DrainRest { node, gen, rest_at }))
     }
 
     fn start(&mut self, seat: &str) -> Result<String, String> {
         // The drain's queued relaunch is held by the maintenance rest; the return starts the seat itself, in order.
         crate::relaunchqueue::remove(&self.duty.state_root.join("seats"), seat);
+        self.census = None;
         let (ans, _) = self.duty.relaunch_as_kernel(&self.by, &[seat.to_owned()]);
         let said = ans.lines.into_iter().chain(ans.notes).collect::<Vec<_>>().join(" ");
         if ans.rc == 0 { Ok(said) } else { Err(said) }
     }
 
     fn check(&mut self, seat: &str, recipe: &Map<String, Value>, checks: &[String]) -> Vec<String> {
-        let census = self.duty.walk_census();
-        let pid = Self::main_pid(&census, seat);
+        let pid = Self::main_pid(self.census(), seat);
         let had = |k: &str| recipe.get(k).and_then(Value::as_bool) == Some(true);
         let mut failures = Vec::new();
         for check in checks {
@@ -214,7 +227,7 @@ impl Ports for DutyPorts<'_> {
                     match self.carry_dir() {
                         Some(carry) if dirs.split(':').any(|d| d == carry) => {}
                         Some(carry) => failures.push(format!("its process {pid} loads no carry plugin {carry} (CLAUDE_CODE_PLUGIN_DIRS={dirs})")),
-                        None => failures.push("carry.plugin_dir does not read, so its carry is UNKNOWN".to_owned()),
+                        None => failures.push("the carry plugin folder does not resolve (carry.plugin_dir, else the release's own), so its carry is UNKNOWN".to_owned()),
                     }
                     let stale = self.stale_roots();
                     for dir in dirs.split(':').filter(|d| !d.is_empty()) {
@@ -335,5 +348,237 @@ impl SeatsDuty {
             nd::step(&mut ports, &self.global_dir, node, cfg)
         }));
         said
+    }
+}
+
+#[cfg(test)]
+mod drain_stop_tests {
+    use super::*;
+    use crate::census::{Census, Kind, Row};
+    use crate::host::{Draft, DraftState, HostError, Pane, PaneHost, Start};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const NODE: &str = "gpu-a";
+    const SEAT: &str = "worker-a";
+    const PANE: &str = "term_worker_a";
+    const SESSION: &str = "01a27a8f-235c-7550-acfb-c94c90615b21";
+    const PID: i32 = 13082;
+    const GEN: &str = "d1797679801189-df3b53";
+
+    #[derive(Clone, Default)]
+    struct FakeHost {
+        typed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PaneHost for FakeHost {
+        fn name(&self) -> &str { "orca" }
+        fn present(&self) -> bool { true }
+        fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> {
+            Ok(vec![Pane {
+                handle: PANE.into(),
+                alive: true,
+                leader: Some(i64::from(PID)),
+                agent: Some("claude".into()),
+                ..Pane::default()
+            }])
+        }
+        fn start(&self, _: &Start) -> Result<String, HostError> { panic!("no start expected") }
+        fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { Ok("> \n".into()) }
+        fn stop(&self, _: &str) -> Result<(), HostError> { panic!("no stop expected") }
+        fn draft(&self, _: &str) -> Option<Draft> { Some(Ok((String::new(), DraftState::String))) }
+        fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
+            assert_eq!(handle, PANE);
+            self.typed.lock().unwrap().push(format!("send {text:?} enter={enter}"));
+            Ok(())
+        }
+        fn conditional_send(&self) -> bool { true }
+        fn send_fold_input(&self, pane: &str, leader: i64, expected: &str, text: &str, enter: bool) -> Result<bool, HostError> {
+            if pane != PANE || leader != i64::from(PID) || !expected.is_empty() {
+                return Ok(false);
+            }
+            self.typed.lock().unwrap().push(format!("line {text:?} enter={enter}"));
+            Ok(true)
+        }
+    }
+
+    fn thread_rchar() -> u64 {
+        let raw = std::fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
+        raw.lines()
+            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+            .expect("rchar line")
+    }
+
+    struct DrainFixture {
+        root: PathBuf,
+        global: PathBuf,
+        duty: SeatsDuty,
+        typed: Arc<Mutex<Vec<String>>>,
+        walks: Arc<AtomicUsize>,
+    }
+
+    impl DrainFixture {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!("g5-t14093-nodedoor-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let global = root.join("_global");
+            let state = global.join("front");
+            let proc_root = root.join("proc");
+            let cfg_home = root.join("cfg");
+            let proj_dir = cfg_home.join("projects").join("-work-seat");
+            let holds_dir = root.join("fab-maint");
+            for d in [&global.join(".state"), &state.join("seats"), &proc_root.join(PID.to_string()), &proj_dir, &holds_dir] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            // Write a >4 MiB transcript so any full rescan shows up clearly in thread_rchar().
+            {
+                let mut f = std::fs::File::create(proj_dir.join(format!("{SESSION}.jsonl"))).unwrap();
+                let pad = "p".repeat(4096);
+                let line = format!("{}\n", json!({"type": "progress", "data": pad}));
+                for _ in 0..1024 {
+                    f.write_all(line.as_bytes()).unwrap();
+                }
+            }
+            // Fake /proc/<PID>/stat so custody_pane sees the live seat process.
+            std::fs::write(
+                proc_root.join(PID.to_string()).join("stat"),
+                format!("{PID} (claude) S 1 {PID} {PID} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 4385504 100 200\n"),
+            ).unwrap();
+            std::fs::write(
+                global.join("settings.json"),
+                json!({
+                    "seats.node_hold_follow": true,
+                    "seats.node_hold_dir": holds_dir.to_string_lossy(),
+                    "seats.node_endpoint_families": [format!("{NODE}:qwen4")],
+                    "seats.presence_settle_s": 0.0,
+                    "seats.submit_settle_s": 0.0,
+                    "seats.relaunch_now_exit_text": "/exit"
+                }).to_string(),
+            ).unwrap();
+            // Active maintenance hold marker for NODE with a drain_gen far in the future.
+            std::fs::write(
+                holds_dir.join(NODE),
+                format!("{} drain_gen={GEN} nightly rest [fabd node hold]\n", now() as i64 + 3600),
+            ).unwrap();
+            let mut rec = json!({
+                "v": 2,
+                "seat": SEAT,
+                "harness": "claude-proxy",
+                "family": "qwen4",
+                "provider": "qwen4",
+                "config_home": cfg_home.to_string_lossy(),
+                "session": SESSION,
+                "session_pid": PID,
+                "session_pid_identity": "proc:4385504",
+                "pane_host": "orca",
+                "handle": PANE,
+            });
+            let census = Census {
+                rows: vec![Row {
+                    pid: PID,
+                    ppid: 1,
+                    starttime: 4385504,
+                    comm: "claude".into(),
+                    kind: Kind::Anthropic,
+                    cli: "claude",
+                    seat: Some(SEAT.into()),
+                    home: Some(cfg_home.to_string_lossy().into_owned()),
+                    attribution: "env",
+                    session: Some(SESSION.into()),
+                    session_via: Some("harness"),
+                    family_env: None,
+                    session_shared: false,
+                    harness_pid: None,
+                    cwd: None,
+                    pane: Some(PANE.into()),
+                    leader: Some(PID),
+                    parent_pid: None,
+                    headless: false,
+                    child: false,
+                }],
+                by_seat: BTreeMap::from([(SEAT.into(), vec![PID])]),
+                ..Census::default()
+            };
+            let walks = Arc::new(AtomicUsize::new(0));
+            let walks_c = Arc::clone(&walks);
+            let mut duty = SeatsDuty::new(&global, &state, None).with_runtime(
+                proc_root,
+                Arc::new(move |_| {
+                    walks_c.fetch_add(1, Ordering::SeqCst);
+                    census.clone()
+                }),
+                Arc::new(|| Ok(Vec::new())),
+            );
+            let host = FakeHost::default();
+            let typed = Arc::clone(&host.typed);
+            duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(host.clone()) as Box<dyn PaneHost>)));
+            crate::record::put_map(&duty.register(), SEAT, rec.as_object_mut().unwrap()).unwrap();
+            DrainFixture { root, global, duty, typed, walks }
+        }
+    }
+
+    impl Drop for DrainFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn nodedrain_step_types_exit_through_its_own_maintenance_rest_without_double_census() {
+        let fx = DrainFixture::new("own-rest");
+        // Tick 1: follow_hold opens the node drain (resting the member), then step() queues /exit.
+        let said = fx.duty.node_drains_as_kernel();
+        let typed = fx.typed.lock().unwrap().clone();
+        assert!(
+            typed.iter().any(|l| l.contains("/exit")),
+            "node_drains_as_kernel must type /exit through its own maintenance rest; typed={typed:?} said={said:?}"
+        );
+        let Reader::Read(manifest) = nd::read_latest(&fx.global, NODE) else {
+            panic!("drain manifest missing");
+        };
+        let member = manifest.member(SEAT).expect("member present");
+        assert!(
+            member.stop.starts_with("queued ("),
+            "member stop must transition out of pending once /exit is queued, got: {}",
+            member.stop
+        );
+        assert!(!manifest.has_work(), "drained manifest must have no remaining work once stop is queued");
+
+        // Tick 2: nothing left to do (no retry loop, 0 census walks).
+        fx.walks.store(0, Ordering::SeqCst);
+        let said2 = fx.duty.node_drains_as_kernel();
+        assert!(said2.is_empty(), "second tick must be quiet: {said2:?}");
+        assert_eq!(fx.walks.load(Ordering::SeqCst), 0, "second tick must walk /proc zero times");
+    }
+
+    #[test]
+    fn nodedrain_step_still_refuses_when_owner_replaces_maintenance_rest_and_avoids_rescan() {
+        let fx = DrainFixture::new("owner-rest");
+        // Open drain directly (without stepping yet) so member.stop == "pending".
+        let cfg = config(&fx.duty);
+        let mut ports = DutyPorts::new(&fx.duty, crate::waketick::SENDER);
+        nd::drain(&mut ports, &fx.global, NODE, Some(GEN), "nightly rest", crate::waketick::SENDER, &cfg, false, false, Some(nd::OPENED_BY_HOLD)).unwrap();
+        // Now an owner replaces the maintenance rest with their own pause.
+        crate::wake::rest::mark(&fx.global, SEAT, "owner debugging", "owner", "owner", None, now() + 1.0).unwrap();
+
+        // Step 1: must NOT type /exit through an owner's own rest (fail-closed!), and must walk census at most once.
+        fx.walks.store(0, Ordering::SeqCst);
+        let _ = fx.duty.node_drains_as_kernel();
+        assert!(fx.typed.lock().unwrap().is_empty(), "must refuse typing when owner replaced maintenance rest");
+        assert!(fx.walks.load(Ordering::SeqCst) <= 1, "step() must reuse one census walk, got {}", fx.walks.load(Ordering::SeqCst));
+
+        // Step 2: even when a member genuinely stays pending and retries, incremental transcript cache prevents full rescan.
+        let before = thread_rchar();
+        let _ = fx.duty.node_drains_as_kernel();
+        let read_bytes = thread_rchar().saturating_sub(before);
+        assert!(
+            read_bytes < 512 * 1024,
+            "repeat pending step read {read_bytes} bytes (expected < 512 KiB, not a 4+ MiB transcript rescan)"
+        );
     }
 }

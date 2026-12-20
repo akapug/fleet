@@ -21,6 +21,7 @@ pub const WAITED_ON_KEY: &str = "waited_on";
 const WAITED_ON_MAX: usize = 12;
 /// The rule key of a node's outside demand (`fab want`) refusing a job's cores.
 pub const FAB_WANT_RULE: &str = "fab_want";
+pub const BOOKING_CURABLE_RULES: &[&str] = &["booked_cores", "claims_capacity", "insufficient_cores", "cores", "node_booked", "memory_admission"];
 /// The setting families a refusal may name: a dotted word outside them (a host, a seat such as `build.bot`) is no rule.
 const SETTING_PREFIXES: &[&str] = &["placement", "dispatch", "node", "job", "grant", "land", "reserve", "storage", "read", "ci", "launch"];
 
@@ -94,6 +95,13 @@ impl Table {
             let key = (old.job, old.rule, old.host);
             if self.newest.get(&key) == Some(&seq) { self.newest.remove(&key); }
         }
+    }
+
+    /// The jobs a pass refused on `host` by one of `rules` at or after `since_ms`.
+    pub fn refused_on(&self, host: &str, since_ms: u64, rules: &[&str]) -> std::collections::BTreeSet<String> {
+        self.rows.values()
+            .filter(|r| r.last_ms >= since_ms && r.host.as_deref() == Some(host) && rules.contains(&r.rule.as_str()))
+            .map(|r| r.job.clone()).collect()
     }
 
     /// What `job` waited on (`WAITED_ON_KEY`), or None when no refusal of it is kept. One entry a rule and host.

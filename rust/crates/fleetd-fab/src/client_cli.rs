@@ -17,7 +17,7 @@ const SSH_ED25519_KIND: &[u8] = b"ssh-ed25519";
 const OPENSSH_KEY_MAGIC: &[u8] = b"openssh-key-v1\0";
 const OPENSSH_PEM_LABEL: &str = "OPENSSH PRIVATE KEY";
 const DEFAULT_KEY_COMMENT: &[u8] = b"fleet-seat";
-const ADMIN_CLIENT_NAME: &str = "fabd/current-admin";
+const ADMIN_CLIENT_NAME: &str = "fabd/admin";
 const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn ssh_string(data: &[u8]) -> Vec<u8> {

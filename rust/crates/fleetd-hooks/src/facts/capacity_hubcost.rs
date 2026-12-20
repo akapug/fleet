@@ -56,6 +56,11 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     // Duty 10's width sensor (fleetd-planner width.rs `notes`) serves `width.notes` through ChainConfig::external_facts.
     // An unwired host has no width clauses to say on the turn.
     ("width.notes", |_, _| Ok(Value::Array(Vec::new()))),
+    // The same sensor serves `width.owing`, the open lane deficits; unwired, none is open.
+    ("width.owing", |_, _| Ok(Value::Array(Vec::new()))),
+    // The homed-waste clause is served by duty 10's planner facts (fleetd-planner facts.rs `homed_waste`, through the
+    // front's external facts); unwired here, a seat's line says nothing about its homed pool.
+    ("homed.waste", |_, _| Ok(Value::Null)),
 ];
 
 // Each path a reader joins is read inside a fn of its own, where checks/statecensus.go sees it.
@@ -781,20 +786,121 @@ fn cap_share(ctx: &LiveFactContext, args: &Value) -> Value {
     }
 }
 
+type SnapFileStamp = (u64, u64, u64, i64, i64, i64, i64);
+type EnabledEntry = (Option<SnapFileStamp>, Option<bool>);
+type SeatNameMap = BTreeMap<PathBuf, (SnapFileStamp, String)>;
+type SeatDirCache = BTreeMap<PathBuf, SeatNameMap>;
+
+fn snap_file_stat(path: &Path) -> Option<(SnapFileStamp, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path).ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
+        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
+    Some((stamp, now - changed >= 2.0))
+}
+
 fn publish_enabled(global_dir: &Path, settings: &BTreeMap<String, Value>) -> bool {
-    if let Some(doc) = read_snapshot_file(&global_dir.join("settings.json")) {
-        if let Some(b) = doc.get(SNAP_ENABLED_KEY).and_then(Value::as_bool) {
-            return b;
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, EnabledEntry>>> = OnceLock::new();
+    let settings_path = global_dir.join("settings.json");
+    let stat = snap_file_stat(&settings_path);
+    let settled = stat.is_none_or(|(_, s)| s);
+    let stamp = stat.map(|(st, _)| st);
+    if settled {
+        let guard = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((held_stamp, held_val)) = guard.get(&settings_path) {
+            if *held_stamp == stamp {
+                if let Some(b) = *held_val {
+                    return b;
+                }
+                return settings.get(SNAP_ENABLED_KEY).and_then(Value::as_bool).unwrap_or(true);
+            }
         }
     }
+    let from_file = read_snapshot_file(&settings_path)
+        .and_then(|doc| doc.get(SNAP_ENABLED_KEY).and_then(Value::as_bool));
+    if settled {
+        let mut guard = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 32 && !guard.contains_key(&settings_path) {
+            if let Some(oldest) = guard.keys().next().cloned() {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(settings_path, (stamp, from_file));
+    }
+    if let Some(b) = from_file {
+        return b;
+    }
     settings.get(SNAP_ENABLED_KEY).and_then(Value::as_bool).unwrap_or(true)
+}
+
+fn seat_names_cached(seats_dir: &Path) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<SeatDirCache>> = OnceLock::new();
+    let Ok(rd) = fs::read_dir(seats_dir) else {
+        return Vec::new();
+    };
+    let mut live_paths = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        live_paths.push(p);
+    }
+    let mut out = Vec::with_capacity(live_paths.len());
+    let mut live_set = BTreeSet::new();
+    let mut updates: Vec<(PathBuf, SnapFileStamp, String)> = Vec::new();
+    for p in live_paths {
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        live_set.insert(p.clone());
+        let stat = snap_file_stat(&p);
+        if let Some((stamp, true)) = stat {
+            let hit = {
+                let guard = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(seats_dir)
+                    .and_then(|m| m.get(&p))
+                    .filter(|(s, _)| *s == stamp)
+                    .map(|(_, name)| name.clone())
+            };
+            if let Some(name) = hit {
+                out.push(name);
+                continue;
+            }
+        }
+        let name = read_snapshot_file(&p)
+            .and_then(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| stem.to_string());
+        if let Some((stamp, true)) = stat {
+            updates.push((p, stamp, name.clone()));
+        }
+        out.push(name);
+    }
+    let mut guard = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 && !guard.contains_key(seats_dir) {
+        if let Some(oldest) = guard.keys().next().cloned() {
+            guard.remove(&oldest);
+        }
+    }
+    let entry = guard.entry(seats_dir.to_path_buf()).or_default();
+    entry.retain(|p, _| live_set.contains(p));
+    for (p, stamp, name) in updates {
+        entry.insert(p, (stamp, name));
+    }
+    out
 }
 
 fn publish_rulehost_snapshots(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) {
     let dir = global_dir.join(".state/rulehost");
     if fs::create_dir_all(&dir).is_err() { return; }
     let pace_path = dir.join("plan-pace-snapshot.json");
-    let prev = read_snapshot_file(&pace_path);
+    let prev = crate::published::doc(&pace_path)
+        .map(|arc| (*arc).clone())
+        .or_else(|| read_snapshot_file(&pace_path));
     let get = |k: &str, d: Value| prev.as_ref().and_then(|v| v.get(k).cloned()).unwrap_or(d);
     if prev.as_ref().and_then(|d| d.get("published_at")).and_then(Value::as_f64).is_none_or(|t| now >= t)
         && prev.as_ref().and_then(|d| d.get("reading")).and_then(|r| r.get("at")).and_then(Value::as_f64).is_none_or(|t| now >= t)
@@ -814,21 +920,18 @@ fn publish_rulehost_snapshots(global_dir: &Path, settings: &BTreeMap<String, Val
         }
     }
     let cap_path = dir.join("subagent-cap-snapshot.json");
-    if read_snapshot_file(&cap_path).as_ref().and_then(|d| d.get("published_at")).and_then(Value::as_f64).is_none_or(|t| now >= t) {
+    let cap_pub_at = crate::published::doc(&cap_path)
+        .and_then(|d| d.get("published_at").and_then(Value::as_f64))
+        .or_else(|| read_snapshot_file(&cap_path).and_then(|d| d.get("published_at").and_then(Value::as_f64)));
+    if cap_pub_at.is_none_or(|t| now >= t) {
         let cap = settings.get("subagent_cap.default").and_then(Value::as_u64).unwrap_or(1);
         let mut updates = BTreeMap::new();
-        if let Ok(rd) = fs::read_dir(global_dir.join("seats")) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
-                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
-                let name = read_snapshot_file(&p).and_then(|d| d.get("name").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| stem.to_string());
-                let mut entry = Map::new();
-                entry.insert("qualification".into(), json!({ "cap": cap, "basis": "default", "why": "resident look clock", "source": "subagent_cap.default" }));
-                entry.insert("limit".into(), json!({ "limit": cap, "source": "subagent_cap.default" }));
-                entry.insert("share".into(), Value::Null);
-                updates.insert(name, entry);
-            }
+        for name in seat_names_cached(&global_dir.join("seats")) {
+            let mut entry = Map::new();
+            entry.insert("qualification".into(), json!({ "cap": cap, "basis": "default", "why": "resident look clock", "source": "subagent_cap.default" }));
+            entry.insert("limit".into(), json!({ "limit": cap, "source": "subagent_cap.default" }));
+            entry.insert("share".into(), Value::Null);
+            updates.insert(name, entry);
         }
         merge_cap_snapshot(global_dir, settings, &updates, now);
     }
@@ -1118,7 +1221,7 @@ impl Drop for SnapshotClock {
 }
 
 #[cfg(test)]
-mod prior_hotfix_dfd2126e14c0 {
+mod snapshot_clock_shutdown_tests {
     use super::*;
 
     #[test]
@@ -1136,13 +1239,17 @@ mod prior_hotfix_dfd2126e14c0 {
         let pace = root.join(".state/rulehost/plan-pace-snapshot.json");
         fs::remove_file(&pace).unwrap();
         let start = Instant::now();
-        clock.seal(start + Duration::from_millis(200));
+        let deadline = clock.seal(start + Duration::from_millis(200));
+        assert_eq!(clock.seal(deadline + Duration::from_secs(10)), deadline, "later seal must keep the earlier shared deadline");
         scheduler().publish_due(clock.id, &root, &settings, 1.0, enabled);
         assert!(!pace.exists(), "a pre-stop settings read admitted a late writer");
         assert_eq!(clock.drain(), "in_flight");
         let waited = start.elapsed();
-        assert!((Duration::from_millis(200)..Duration::from_millis(400)).contains(&waited), "{waited:?}");
-        drop((first, second));
+        assert!(waited >= Duration::from_millis(200), "drain returned before the sealed deadline: {waited:?}");
+        assert_eq!(*clock.deadline.lock().unwrap_or_else(|e| e.into_inner()), Some(deadline), "drain must spend the one sealed deadline across both holders");
+        drop(first);
+        assert!(matches!(clock.done.lock().unwrap_or_else(|e| e.into_inner()).try_recv(), Err(mpsc::TryRecvError::Empty)), "the second holder keeps the shared channel open");
+        drop(second);
         assert_eq!(clock.drain(), "in_flight", "late completion must not certify a timed-out close");
         fs::remove_dir_all(root).unwrap();
     }
@@ -1224,7 +1331,7 @@ MainPID=0
         let tmp = std::env::temp_dir().join(format!("hubcost-release-daemons-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let proc_root = tmp.join("proc");
-        let releases = tmp.join("runtime/releases");
+        let releases = tmp.join("estate/releases");
         let user = "0::/user.slice/user-1000.slice/user@1000.service";
         // A renamed front: no list names it, its exe runs from a release.
         fake_proc(&proc_root, 11, &releases.join("abc/bin/fleetd"), &format!("{user}/fleet.slice/fleet-front-renamed.service\n"));
@@ -1246,7 +1353,7 @@ MainPID=0
 
     #[test]
     fn cgroup_service_takes_the_leaf_unit_and_never_the_user_manager() {
-        assert_eq!(cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n").as_deref(), Some("fleet-fleetd-current.service"));
+        assert_eq!(cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd.service\n").as_deref(), Some("fleet-fleetd.service"));
         assert_eq!(cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fabd.service/jobs\n").as_deref(), Some("fleet-fabd.service"));
         assert_eq!(cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/agents.slice/fleet-call-1.scope\n"), None);
         assert_eq!(cgroup_service("12:pids:/x.service\n"), None);
@@ -1913,5 +2020,44 @@ mod cap_snapshot_tests {
         assert!(rows_after.contains_key("posttrim run"), "a post-trim append must be read: {rows_after:?}");
 
         let _ = fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn seat_names_cache_skips_settled_rereads_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!("hubcost-seat-names-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let seats = dir.join("seats");
+        fs::create_dir_all(&seats).unwrap();
+        let alpha = seats.join("alpha.json");
+        let pad = "p".repeat(64 * 1024);
+        fs::write(&alpha, json!({"name": "alpha-seat", "pad": pad}).to_string()).unwrap();
+
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let first = seat_names_cached(&seats);
+        assert_eq!(first, vec!["alpha-seat".to_string()]);
+
+        // Settled second read must hit the stat cache (zero file bytes read for the 64 KiB seat json).
+        let read_rchar = || -> u64 {
+            fs::read_to_string("/proc/thread-self/io")
+                .ok()
+                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse().ok()))
+                .unwrap_or(0)
+        };
+        let r0 = read_rchar();
+        let second = seat_names_cached(&seats);
+        let r1 = read_rchar();
+        assert_eq!(second, vec!["alpha-seat".to_string()]);
+        assert!(
+            r1.saturating_sub(r0) < 16 * 1024,
+            "settled seat_names_cached re-read the 64 KiB seat file: delta={} B",
+            r1.saturating_sub(r0)
+        );
+
+        // Editing the seat file invalidates immediately.
+        fs::write(&alpha, json!({"name": "alpha-renamed"}).to_string()).unwrap();
+        let third = seat_names_cached(&seats);
+        assert_eq!(third, vec!["alpha-renamed".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

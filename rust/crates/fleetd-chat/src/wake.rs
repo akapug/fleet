@@ -1165,14 +1165,14 @@ mod tests {
     // ---- the restore marker and baseline (already-landed helpers; the tests bind them) ----
 
     #[test]
-    fn the_restore_marker_id_is_priors_first_twelve_hex() {
-        assert_eq!(marker_id("rebuild"), "7af3b4f9ec7a");
+    fn the_restore_marker_id_is_first_twelve_hex() {
+        assert_eq!(marker_id("ops"), "6b3ba85ea6ee");
     }
 
     #[test]
     fn a_room_with_no_restore_marker_starts_at_zero() {
         let (dir, store) = temp_store("start");
-        let (off, rid) = start(&store, "rebuild");
+        let (off, rid) = start(&store, "ops");
         assert_eq!((off, rid), (0, None), "no marker: the room's start");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1180,15 +1180,15 @@ mod tests {
     #[test]
     fn a_restore_marker_moves_the_start_past_its_own_row() {
         let (dir, store) = temp_store("mark");
-        let mid = marker_id("rebuild");
+        let mid = marker_id("ops");
         let row = json!({"id": mid, "ts": "2026-12-03T01:00:00Z", "from": "journal", "restored": 1, "text": "-- rows above were RESTORED --"});
         let mut body = serde_json::to_vec(&row).unwrap();
         body.push(b'\n');
         let after = json!({"id": "beef0001", "ts": "2026-12-03T01:01:00Z", "from": "alice", "text": "hi"});
         body.extend_from_slice(&serde_json::to_vec(&after).unwrap());
         body.push(b'\n');
-        fs::write(store.room_path("rebuild"), &body).unwrap();
-        let (off, rid) = start(&store, "rebuild");
+        fs::write(store.room_path("ops"), &body).unwrap();
+        let (off, rid) = start(&store, "ops");
         assert!(off > 0, "the start stands past the marker");
         assert_eq!(rid.as_deref(), Some(mid.as_str()));
         let _ = fs::remove_dir_all(&dir);
@@ -1198,17 +1198,17 @@ mod tests {
     fn the_baseline_at_start_is_not_the_baseline_at_end() {
         let (dir, store) = temp_store("baseline");
         let ts = crate::store::now_ts();
-        write_room(&store, "rebuild", &[
+        write_room(&store, "ops", &[
             json!({"id":"abcd0000","ts":ts,"from":"alice","text":"row 0"}),
             json!({"id":"abcd0001","ts":ts,"from":"alice","text":"row 1"}),
             json!({"id":"abcd0002","ts":ts,"from":"alice","text":"row 2"}),
         ]);
-        let at_start = baseline(&store, "rebuild", true, None).unwrap();
-        let at_end = baseline(&store, "rebuild", false, None).unwrap();
+        let at_start = baseline(&store, "ops", true, None).unwrap();
+        let at_end = baseline(&store, "ops", false, None).unwrap();
         assert_eq!(at_start.get("off").and_then(Value::as_u64), Some(0));
         assert_eq!(
             at_end.get("off").and_then(Value::as_u64),
-            Some(fs::metadata(store.room_path("rebuild")).unwrap().len())
+            Some(fs::metadata(store.room_path("ops")).unwrap().len())
         );
         assert_eq!(at_end.get("rid").and_then(Value::as_str), Some("abcd0002"));
         let _ = fs::remove_dir_all(&dir);

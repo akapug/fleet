@@ -412,8 +412,8 @@ pub struct Census {
     procs: Option<(Instant, Holders)>,
     /// How many passes over /proc this census took (the bound its tooth reads).
     pub walks: u64,
-    /// Unchanged agy child transcript running verdicts (`agy_is_running`), keyed by child path.
-    agy_tails: HashMap<PathBuf, (Stamp, u64, bool)>,
+    /// Unchanged agy child transcript (running, waiting) verdicts (`agy_is_running`), keyed by child path.
+    agy_tails: HashMap<PathBuf, (Stamp, u64, (bool, bool))>,
     /// Unchanged agy subagent kill descriptors (`agy_killed`), keyed by descriptor path.
     agy_killed: HashMap<PathBuf, (Stamp, bool)>,
 }
@@ -454,11 +454,9 @@ impl Census {
     }
 
     pub fn lanes(&mut self, payload: &Value, now: f64, k: &Knobs) -> Value {
-        let mut out = Map::new();
-        out.insert("live".into(), self.live(payload, None, now, k));
+        let live = self.live(payload, None, now, k);
         let Some(sess) = session_dir(payload) else {
-            out.insert("why".into(), json!("no session transcript for this seat"));
-            return Value::Object(out);
+            return json!({"live": live, "why": "no session transcript for this seat"});
         };
         // A budget the row walk spent is a row half that did not read: the shells still read below, and the caller prints
         // the rows' half UNKNOWN naming it rather than a count without them.
@@ -480,6 +478,20 @@ impl Census {
         if let Some(why) = rows_why {
             half.insert("why".into(), json!(why));
         }
+        // lane_ledger::holding counts ended owners, not shells. Join the ownership already
+        // proved by the shell read by full path (workflow children can share a short id).
+        let mut owned: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for shell in half.get("shells").and_then(Value::as_array).into_iter().flatten() {
+            if let (Some(path), Some(id)) = (shell["owner"].as_str().filter(|p| !p.is_empty()), shell["id"].as_str()) {
+                owned.entry(path).or_default().push(id);
+            }
+        }
+        for row in &mut rows {
+            if let Some(ids) = row["path"].as_str().and_then(|path| owned.get(path)) {
+                row["shells"] = json!(ids);
+            }
+        }
+        half.insert("live".into(), live);
         half.insert("rows".into(), Value::Array(rows));
         Value::Object(half)
     }
@@ -1535,13 +1547,20 @@ fn read_at(f: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Byte cap when reading a child subagent's `.meta.json` completion flag.
+const FINISHED_META_MAX_BYTES: u64 = 65_536;
+
 fn finished_record(path: &Path, st: Option<&fs::Metadata>) -> bool {
     let p = path.to_string_lossy();
     let meta = match p.strip_suffix(".jsonl") {
         Some(stem) => format!("{stem}.meta.json"),
         None => format!("{p}.meta.json"),
     };
-    let Ok((f, ms)) = open_regular(Path::new(&meta)) else { return false };
+    let meta_path = Path::new(&meta);
+    let Ok(ms) = fs::symlink_metadata(meta_path) else { return false };
+    if !ms.file_type().is_file() {
+        return false;
+    }
     let own = match st {
         Some(s) => mtime(s),
         None => match fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file()) {
@@ -1552,10 +1571,9 @@ fn finished_record(path: &Path, st: Option<&fs::Metadata>) -> bool {
     if own > mtime(&ms) + META_SLACK_S {
         return false;
     }
-    let mut buf = Vec::new();
-    if f.take(65536).read_to_end(&mut buf).is_err() {
+    let Ok(buf) = fleetd_infra::filecache::read_bounded(meta_path, FINISHED_META_MAX_BYTES) else {
         return false;
-    }
+    };
     serde_json::from_slice::<Value>(&buf).ok().and_then(|d| d.get("finished").cloned()) == Some(Value::Bool(true))
 }
 
@@ -2143,14 +2161,93 @@ struct AgySpawnEntry {
     cursor: u64,
     stamp: Stamp,
     proof: Vec<u8>,
-    ids: Vec<String>,
+    ledger: AgyLedger,
 }
 
 impl AgySpawnEntry {
     fn approx_bytes(&self) -> u64 {
-        let ids_b: u64 = self.ids.iter().map(|s| s.capacity() as u64 + 24).sum();
-        128 + self.proof.capacity() as u64 + ids_b
+        let ids_b: u64 = self.ledger.ids.iter().map(|s| s.capacity() as u64 + 24).sum();
+        128 + self.proof.capacity() as u64 + ids_b + 8 * self.ledger.open.capacity() as u64
     }
+}
+
+/// What an agy transcript has said so far: the conversations it spawned, in order, and the background tasks of its own
+/// (agy's `<conversation>/task-<n>`: a command it left running, a timer) that started and have not ended.
+#[derive(Clone, Default)]
+struct AgyLedger {
+    ids: Vec<String>,
+    open: Vec<u64>,
+}
+
+/// The task number of `<me>/task-<n>` at the start of `at`, and the text after it.
+fn agy_task_at<'a>(at: &'a str, me: &str) -> Option<(u64, &'a str)> {
+    let rest = at.strip_prefix(me)?.strip_prefix("/task-")?;
+    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+    Some((rest[..n].parse().ok()?, &rest[n..]))
+}
+
+impl AgyLedger {
+    /// Reads `buf` to its last whole line; returns the bytes read. `me` is the transcript's own conversation id.
+    fn read(&mut self, buf: &[u8], me: &str, deadline: Option<Instant>) -> Result<usize, Unread> {
+        let cut = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        for line in buf[..cut].split(|b| *b == b'\n') {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(Unread("budget".into()));
+            }
+            let spawn = line.windows(31).any(|w| w == b"Created the following subagent:");
+            let task = !me.is_empty() && line.windows(6).any(|w| w == b"/task-");
+            if !spawn && !task {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_slice::<Value>(line) else { continue };
+            let Some(content) = rec.get("content").and_then(Value::as_str) else { continue };
+            if spawn {
+                for cid in spawn_ids(content) {
+                    if !self.ids.contains(&cid) {
+                        self.ids.push(cid);
+                    }
+                }
+            }
+            if task {
+                self.task_record(rec["type"].as_str().unwrap_or_default(), rec["status"].as_str().unwrap_or_default(), content, me);
+            }
+        }
+        Ok(cut)
+    }
+
+    /// One record's word on this conversation's own background tasks. A RUNNING step "running as a background task with
+    /// task id: <me>/task-<n>" opens one. It ends when a message from it is delivered (its result, its cancel, a timer's
+    /// prompt; never the "still running" notice), a kill answers `Task "<me>/task-<n>" cancelled.`, or a status check reads
+    /// other than RUNNING.
+    fn task_record(&mut self, kind: &str, status: &str, content: &str, me: &str) {
+        let at = |pat: &'static str| content.match_indices(pat).filter_map(move |(i, p)| agy_task_at(&content[i + p.len()..], me));
+        if kind == "GENERIC" && status == "RUNNING" {
+            for (n, _) in at("running as a background task with task id: ") {
+                if !self.open.contains(&n) {
+                    self.open.push(n);
+                }
+            }
+        }
+        let mut ended = Vec::new();
+        if kind == "SYSTEM_MESSAGE" {
+            for (n, rest) in at("sender=") {
+                let line = rest.split('\n').next().unwrap_or_default();
+                if line.find(" content=").is_some_and(|c| !line[c + 9..].starts_with("Background command is still running")) {
+                    ended.push(n);
+                }
+            }
+        }
+        if kind == "GENERIC" {
+            ended.extend(at("Task \"").filter(|(_, rest)| rest.starts_with("\" cancelled")).map(|(n, _)| n));
+            ended.extend(at("Task: ").filter(|(_, rest)| rest.strip_prefix("\nStatus: ").is_some_and(|s| !s.starts_with("RUNNING"))).map(|(n, _)| n));
+        }
+        self.open.retain(|n| !ended.contains(n));
+    }
+}
+
+/// The conversation id an agy transcript path `<brain>/<id>/.system_generated/logs/transcript.jsonl` belongs to.
+fn agy_me(path: &Path) -> String {
+    path.ancestors().nth(3).and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -2303,41 +2400,25 @@ pub fn agy_caches_census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
-fn parse_agy_spawn_lines(buf: &[u8], deadline: Option<Instant>) -> Result<(Vec<String>, usize), Unread> {
-    let cut = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    let mut ids = Vec::new();
-    for line in buf[..cut].split(|b| *b == b'\n') {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(Unread("budget".into()));
-        }
-        if !line.windows(31).any(|w| w == b"Created the following subagent:") {
-            continue;
-        }
-        if let Some(content) = serde_json::from_slice::<Value>(line).ok().and_then(|r| r.get("content")?.as_str().map(str::to_owned)) {
-            ids.extend(spawn_ids(&content));
-        }
-    }
-    Ok((ids, cut))
-}
-
 fn tail_proof(slice: &[u8]) -> Vec<u8> {
     let n = slice.len().min(AGY_PROOF_BYTES);
     slice[slice.len() - n..].to_vec()
 }
 
-/// The conversations a parent transcript spawned, read from byte `from` to its last whole line: (ids, new cursor, tail proof).
-fn agy_spawned(path: &Path, from: u64, deadline: Option<Instant>) -> Result<(Vec<String>, u64, Vec<u8>), Unread> {
+/// An agy transcript's ledger, read from byte `from` to its last whole line: (ledger, new cursor, tail proof).
+fn agy_ledger_read(path: &Path, from: u64, deadline: Option<Instant>) -> Result<(AgyLedger, u64, Vec<u8>), Unread> {
     let unread = || Unread(path.to_string_lossy().into_owned());
     let (mut f, _) = open_regular(path).map_err(|_| unread())?;
     let mut raw = Vec::new();
     f.seek(SeekFrom::Start(from)).and_then(|_| f.read_to_end(&mut raw)).map_err(|_| unread())?;
-    let (ids, cut) = parse_agy_spawn_lines(&raw, deadline)?;
-    Ok((ids, from + cut as u64, tail_proof(&raw[..cut])))
+    let mut ledger = AgyLedger::default();
+    let cut = ledger.read(&raw, &agy_me(path), deadline)?;
+    Ok((ledger, from + cut as u64, tail_proof(&raw[..cut])))
 }
 
-/// Incremental spawn index shared by `agy_has_child` and `Census::agy_ids`: reads 0 bytes on settled unchanged parents,
-/// 64-byte proof on active unchanged >4 KiB parents, and O(delta) on append-only growth.
-fn agy_spawned_cached(parent: &Path, deadline: Option<Instant>) -> Result<Vec<String>, Unread> {
+/// Incremental ledger shared by `agy_has_child`, `Census::agy_ids` and `agy_is_running`: reads 0 bytes on settled unchanged
+/// transcripts, 64-byte proof on active unchanged >4 KiB ones, and O(delta) on append-only growth.
+fn agy_ledger_cached(parent: &Path, deadline: Option<Instant>) -> Result<AgyLedger, Unread> {
     let unread = || Unread(parent.to_string_lossy().into_owned());
     let st = match fs::symlink_metadata(parent) {
         Ok(st) if st.file_type().is_file() => st,
@@ -2345,7 +2426,7 @@ fn agy_spawned_cached(parent: &Path, deadline: Option<Instant>) -> Result<Vec<St
             if let Ok(mut c) = agy_spawn_cache().lock() {
                 c.entries.remove(parent);
             }
-            return Ok(Vec::new());
+            return Ok(AgyLedger::default());
         }
         _ => {
             if let Ok(mut c) = agy_spawn_cache().lock() {
@@ -2366,12 +2447,12 @@ fn agy_spawned_cached(parent: &Path, deadline: Option<Instant>) -> Result<Vec<St
         let tick = c.tick;
         let e = c.entries.get_mut(parent)?;
         e.tick = tick;
-        Some((e.cursor, e.stamp, e.proof.clone(), e.ids.clone()))
+        Some((e.cursor, e.stamp, e.proof.clone(), e.ledger.clone()))
     });
 
-    if let Some((cursor, cached_stamp, proof, mut ids)) = held {
+    if let Some((cursor, cached_stamp, proof, mut ledger)) = held {
         if len == cursor && cached_stamp == stamp && settled {
-            return Ok(ids);
+            return Ok(ledger);
         }
         if len == cursor && len > 4096 && !proof.is_empty() && cursor >= proof.len() as u64 {
             if let Ok((mut f, _)) = open_regular(parent) {
@@ -2380,7 +2461,7 @@ fn agy_spawned_cached(parent: &Path, deadline: Option<Instant>) -> Result<Vec<St
                     && f.read_exact(&mut check).is_ok()
                     && check == proof
                 {
-                    return Ok(ids);
+                    return Ok(ledger);
                 }
             }
         }
@@ -2391,39 +2472,28 @@ fn agy_spawned_cached(parent: &Path, deadline: Option<Instant>) -> Result<Vec<St
             f.seek(SeekFrom::Start(start)).and_then(|_| f.read_to_end(&mut raw)).map_err(|_| unread())?;
             if raw.len() >= proof.len() && raw[..proof.len()] == proof[..] {
                 let delta = &raw[proof.len()..];
-                let (more, cut) = parse_agy_spawn_lines(delta, deadline)?;
-                for cid in more {
-                    if !ids.contains(&cid) {
-                        ids.push(cid);
-                    }
-                }
+                let cut = ledger.read(delta, &agy_me(parent), deadline)?;
                 let new_cursor = cursor + cut as u64;
                 let new_proof = if cut > 0 { tail_proof(&raw[..proof.len() + cut]) } else { proof };
                 if let Ok(mut c) = agy_spawn_cache().lock() {
                     c.upsert(
                         parent.to_path_buf(),
-                        AgySpawnEntry { tick: 0, dev: st.dev(), ino: st.ino(), cursor: new_cursor, stamp, proof: new_proof, ids: ids.clone() },
+                        AgySpawnEntry { tick: 0, dev: st.dev(), ino: st.ino(), cursor: new_cursor, stamp, proof: new_proof, ledger: ledger.clone() },
                     );
                 }
-                return Ok(ids);
+                return Ok(ledger);
             }
         }
     }
 
-    let (raw_ids, cursor, proof) = agy_spawned(parent, 0, deadline)?;
-    let mut ids = Vec::with_capacity(raw_ids.len());
-    for cid in raw_ids {
-        if !ids.contains(&cid) {
-            ids.push(cid);
-        }
-    }
+    let (ledger, cursor, proof) = agy_ledger_read(parent, 0, deadline)?;
     if let Ok(mut c) = agy_spawn_cache().lock() {
         c.upsert(
             parent.to_path_buf(),
-            AgySpawnEntry { tick: 0, dev: st.dev(), ino: st.ino(), cursor, stamp, proof, ids: ids.clone() },
+            AgySpawnEntry { tick: 0, dev: st.dev(), ino: st.ino(), cursor, stamp, proof, ledger: ledger.clone() },
         );
     }
-    Ok(ids)
+    Ok(ledger)
 }
 
 pub fn agy_has_child(parent: &str, cid: &str) -> bool {
@@ -2434,7 +2504,7 @@ pub fn agy_has_child(parent: &str, cid: &str) -> bool {
         return false;
     }
     up(&parent, 3).join(".system_generated/subagents").join(format!("{cid}.json")).is_file()
-        || agy_spawned_cached(Path::new(&parent), None).is_ok_and(|ids| ids.iter().any(|i| i == cid))
+        || agy_ledger_cached(Path::new(&parent), None).is_ok_and(|l| l.ids.iter().any(|i| i == cid))
 }
 
 fn read_head(path: &Path, max: u64) -> Option<Vec<u8>> {
@@ -2619,8 +2689,9 @@ fn agy_killed(parent_dir: &Path, cid: &str) -> bool {
     doc.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|d| d["state"] == "SUBAGENT_STATE_KILLED")
 }
 
-fn agy_is_running(path: &Path, k: &Knobs) -> Option<bool> {
-    let lines = tail(path, k.tail_bytes)?;
+/// An agy child's (running, waiting) verdict.
+fn agy_is_running(path: &Path, k: &Knobs, deadline: Option<Instant>) -> Result<(bool, bool), Unread> {
+    let lines = tail(path, k.tail_bytes).ok_or_else(|| Unread("transcript.jsonl did not read".into()))?;
     let last = lines.iter().rev().filter(|l| !l.trim().is_empty()).find_map(|l| serde_json::from_str::<Value>(l).ok().filter(Value::is_object));
     let falsy = |v: &Value| match v {
         Value::Null | Value::Bool(false) => true,
@@ -2630,7 +2701,11 @@ fn agy_is_running(path: &Path, k: &Knobs) -> Option<bool> {
         Value::Number(n) => n.as_f64() == Some(0.0),
         Value::Bool(true) => false,
     };
-    Some(!last.is_some_and(|r| r["type"] == "PLANNER_RESPONSE" && r["status"] == "DONE" && falsy(&r["tool_calls"])))
+    if !last.is_some_and(|r| r["type"] == "PLANNER_RESPONSE" && r["status"] == "DONE" && falsy(&r["tool_calls"])) {
+        return Ok((true, false));
+    }
+    let waiting = !agy_ledger_cached(path, deadline)?.open.is_empty();
+    Ok((waiting, waiting))
 }
 
 pub fn agy_session(pid: i64, proc: &Path) -> Option<Map<String, Value>> {
@@ -2660,7 +2735,7 @@ pub fn agy_session(pid: i64, proc: &Path) -> Option<Map<String, Value>> {
 
 impl Census {
     fn agy_ids(&mut self, parent: &Path, deadline: Option<Instant>) -> Result<Vec<String>, Unread> {
-        agy_spawned_cached(parent, deadline)
+        agy_ledger_cached(parent, deadline).map(|l| l.ids)
     }
 
     fn agy_killed_cached(&mut self, parent_dir: &Path, cid: &str) -> bool {
@@ -2689,29 +2764,29 @@ impl Census {
         killed
     }
 
-    fn agy_is_running_cached(&mut self, child: &Path, k: &Knobs) -> Option<bool> {
+    fn agy_is_running_cached(&mut self, child: &Path, k: &Knobs, deadline: Option<Instant>) -> Result<(bool, bool), Unread> {
         let Ok(st) = fs::symlink_metadata(child) else {
             self.agy_tails.remove(child);
-            return agy_is_running(child, k);
+            return agy_is_running(child, k, deadline);
         };
         if !st.file_type().is_file() {
             self.agy_tails.remove(child);
-            return agy_is_running(child, k);
+            return agy_is_running(child, k, deadline);
         }
         let stamp = file_stamp(&st);
         let settled = stamp_settled(&st);
         if settled {
             if let Some((cached, tail_b, running)) = self.agy_tails.get(child) {
                 if *cached == stamp && *tail_b == k.tail_bytes {
-                    return Some(*running);
+                    return Ok(*running);
                 }
             }
         }
-        let running = agy_is_running(child, k)?;
+        let running = agy_is_running(child, k, deadline)?;
         if settled {
             keep(&mut self.agy_tails, child.to_path_buf(), (stamp, k.tail_bytes, running));
         }
-        Some(running)
+        Ok(running)
     }
 
     fn agy_count(&mut self, tpath: &str, enough: Option<u64>, now: f64, k: &Knobs, why: &mut Map<String, Value>,
@@ -2725,7 +2800,7 @@ impl Census {
             why.insert("ms".into(), json!(start.elapsed().as_millis() as u64));
             None
         };
-        let (mut count, mut seen) = (0, BTreeSet::new());
+        let (mut count, mut waiting, mut seen) = (0, 0, BTreeSet::new());
         let mut parents = vec![(parent.clone(), 0usize)];
         while let Some((parent, depth)) = parents.pop() {
             let parent_dir = up(&parent, 3);
@@ -2752,24 +2827,27 @@ impl Census {
                 if depth < AGY_NEST_MAX && brain.join(&cid).join(".system_generated/subagents").is_dir() {
                     parents.push((child.to_string_lossy().into_owned(), depth + 1));
                 }
-                let running = if self.agy_killed_cached(&parent_dir, &cid) {
-                    Some(false)
+                let verdict = if self.agy_killed_cached(&parent_dir, &cid) {
+                    Ok((false, false))
                 } else {
-                    self.agy_is_running_cached(&child, k)
+                    self.agy_is_running_cached(&child, k, Some(deadline))
                 };
-                let Some(running) = running else {
-                    return done(why, "child-tail", "an agy child transcript tail", "transcript.jsonl did not read");
+                let (running, wait) = match verdict {
+                    Ok(v) => v,
+                    Err(Unread(how)) if how == "budget" => return done(why, "census-walk", "the agy subagent transcript walk", "budget"),
+                    Err(_) => return done(why, "child-tail", "an agy child transcript tail", "transcript.jsonl did not read"),
                 };
                 if running {
                     count += 1;
-                    if enough.is_some_and(|e| count >= e) {
-                        parts.extend([("working".into(), json!(count)), ("waiting".into(), json!(0)), ("partial".into(), json!(true))]);
+                    waiting += u64::from(wait);
+                    if enough.is_some_and(|e| count - waiting >= e) {
+                        parts.extend([("working".into(), json!(count - waiting)), ("waiting".into(), json!(waiting)), ("partial".into(), json!(true))]);
                         return Some(count);
                     }
                 }
             }
         }
-        parts.extend([("working".into(), json!(count)), ("waiting".into(), json!(0))]);
+        parts.extend([("working".into(), json!(count - waiting)), ("waiting".into(), json!(waiting))]);
         Some(count)
     }
 }
@@ -2784,7 +2862,7 @@ mod tests {
 
     #[test]
     fn rest_reader_counts_real_child_transcripts_and_keeps_unread_distinct() {
-        let root = std::env::temp_dir().join(format!("current-rest-census-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-rest-census-{}", std::process::id()));
         let session = format!("rest-fixture-{}", std::process::id());
         let parent = root.join(format!("projects/p/{session}.jsonl"));
         let subs = parent.with_extension("").join("subagents");
@@ -2826,7 +2904,7 @@ mod tests {
 
     #[test]
     fn cached_harness_started_verifies_live_pid_without_rewalking_proc_and_invalidates_on_exit() {
-        let root = std::env::temp_dir().join(format!("current-harness-cache-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-harness-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let home = root.join("home");
         let sess = home.join("projects/p/sid-live");
@@ -2885,7 +2963,7 @@ mod tests {
 
     #[test]
     fn resume_index_filters_uid_caches_empty_results_and_shares_single_proc_scan() {
-        let root = std::env::temp_dir().join(format!("current-resume-index-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-resume-index-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let home = root.join("home");
         let sess_a = home.join("projects/p/sid-missing-a");
@@ -2986,7 +3064,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_reads_working_finished_parked_and_interrupted_as_prior_does() {
+    fn a_tail_reads_working_finished_parked_and_interrupted_states() {
         let k = knobs();
         let lines = |v: &[Value]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let tool = json!({"type": "assistant", "timestamp": "t1", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use"}]}});
@@ -3021,7 +3099,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "current-census-{tag}-{}-{}",
+            "fleet-census-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -3347,6 +3425,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn lanes_preserve_the_live_fold_and_attach_shells_to_their_ended_owner_once() {
+        let dir = temp_dir("lane-holders");
+        let subs = dir.join("sess/subagents");
+        fs::create_dir_all(&subs).unwrap();
+        let main = dir.join("sess.jsonl");
+        // An end_turn with outstanding starts is parked, not ended, until the parent sees completion.
+        let stop = json!({"type":"user", "timestamp":"2026-12-13T10:05:00Z", "message":{
+            "content":"<task-notification><task-id>child</task-id><status>completed</status><result>ok</result></task-notification>"}});
+        fs::write(&main, format!("{stop}\n")).unwrap();
+        let start = |id| json!({"type":"user", "toolUseResult":{"backgroundTaskId":id},
+                               "message":{"content":[{"type":"tool_result"}]}});
+        let done = json!({"type":"assistant", "timestamp":"2026-12-13T09:50:00Z",
+                          "message":{"role":"assistant", "stop_reason":"end_turn", "content":[{"type":"text", "text":"done"}]}});
+        fs::write(subs.join("agent-child.jsonl"), format!("{}\n{}\n{done}\n", start("b1"), start("b2"))).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let live = ["b1", "b2", "own"].into_iter().map(|id| (id.to_owned(), Shell { pids: vec![7], started: Some(now - 1000.0) })).collect();
+        let mut census = Census {
+            procs: Some((Instant::now(), BTreeMap::from([("sess".to_owned(), live)]))),
+            ..Census::default()
+        };
+        let mut k = knobs();
+        k.shell_snapshot_s = 60.0;
+        let got = census.lanes(&json!({"session_id":"sess", "transcript_path":main}), now, &k);
+        assert_eq!(got["shells"].as_array().unwrap().len(), 3, "{got}");
+        assert_eq!(got["rows"][0]["running"], false, "{got}");
+        assert_eq!(got["live"]["live"], 1, "{got}");
+        assert_eq!(got["rows"][0]["shells"], json!(["b1", "b2"]), "{got}");
+        let rows = [got["rows"][0].as_object().unwrap().clone()];
+        let total = fleetd_tasks::lane_ledger::running_total(&rows, Some(&Default::default()));
+        assert_eq!(got["live"]["live"], total, "{got}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Six shells met one count at a time read three 2 MiB transcripts once between them, and a start the transcript
     /// gains later is read alone.
     #[test]
@@ -3540,7 +3652,7 @@ mod tests {
         };
 
         let root = std::env::temp_dir().join(format!(
-            "current-census-r6-{}-{}",
+            "fleet-census-r6-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
@@ -3629,7 +3741,7 @@ mod tests {
         };
 
         let root = std::env::temp_dir().join(format!(
-            "current-census-r6-6378-{}-{}",
+            "fleet-census-r6-6378-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));

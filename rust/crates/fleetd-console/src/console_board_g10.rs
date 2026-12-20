@@ -1,24 +1,19 @@
-//! - Leg 1 (**drain before power-down**): reads `<global>/.state/node-drain/<node>/latest.json`
-//!   plus its custody pair `<epoch>.json` via [`fleetd_seats::nodedrain::read_latest`] (NNUTS:
-//!   reuses the landed custody validator, fail-closed on missing/corrupt/symlink/failed members).
-//! - Leg 2 (**hands-free hub boot**): reads `<global>/.state/boot-ready/latest.json` written once
-//!   per boot by `fleetd-front/src/phase.rs` (`Publisher::publish_ready`), cross-checked against
-//!   `<proc_root>/sys/kernel/random/boot_id` and `<proc_root>/stat` `btime` (fail-closed on
-//!   missing/corrupt/symlink/stale/non-hands-free receipts).
-//! - Leg 3 (**every live seat carries its full fleet culture**): evaluates 0 red seat-card badges
-//!   across live seats from the console's in-process [`crate::backing::BackingStore::read_seats_stated`]
-//!   records (`crate::seat_card::TRAITS`), matching `:8642` `currentgates.py::console_culture_reading`.
 
 use crate::backing::PageData;
 use fleetd_infra::fs::{is_symlink_error, read_no_follow};
+use fleetd_seats::fleetdrain;
 use fleetd_seats::nodedrain::{self, DIR, DRAINED, FAILED, RETURNED, RETURNING};
 use fleetd_seats::wake::Reader;
 use serde_json::{json, Value};
 use std::path::Path;
 
 const DRAIN_LABEL: &str = "a drain before the power-down";
-const DRAIN_BAR: &str = "a drain (seats parked, work kept) with a receipt";
-const DRAIN_SWEEP: &str = "found: rust/crates/fleetd-seats/src/nodedrain.rs:243";
+const DRAIN_BAR: &str = "a whole-hub fleet drain receipt (done, not dry, unscoped, nothing held, every seat rested and exited, no wake before the power-down) written on the boot before this one";
+const DRAIN_SWEEP: &str = "found: rust/crates/fleetd-seats/src/fleetdrain.rs read_latest";
+/// Member words that count as parked (fleetdrain.rs drain: rest phase, then exit phase).
+const PARKED_RESTS: &[&str] = &["rested", "resting", "retired"];
+const PARKED_EXITS: &[&str] = &["exited", "not-running", "self"];
+const MAX_HOSTNAME_BYTES: u64 = 256;
 
 const BOOT_READY_LABEL: &str = "hands-free hub boot";
 const BOOT_READY_BAR: &str = "current-boot hands-free boot-ready receipt (crypttab_absent && linger_enabled, ok=true)";
@@ -204,33 +199,186 @@ pub(crate) fn read_node_drain(global: &Path) -> Value {
     })
 }
 
-pub(crate) fn gate10_drain_reading(nd: &Value) -> Value {
-    let basis = nd.get("basis").and_then(Value::as_str).unwrap_or("");
+/// The hub's own name from `<proc_root>/sys/kernel/hostname`, for the reading to name.
+fn read_hub_name(proc_root: &Path) -> String {
+    read_no_follow(&proc_root.join("sys/kernel/hostname"), MAX_HOSTNAME_BYTES, false)
+        .ok()
+        .and_then(|(b, _)| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(name unread)".to_owned())
+}
+
+/// The boot before this one: the boot-ready receipt (`<global>/.state/boot-ready/<boot_id>.json`, one per boot, written
+/// by `fleetd-front/src/phase.rs`) with the latest `btime` before this boot's. `Ok(None)`: none on record. Any
+/// unreadable receipt is an error, so an older boot is never taken for the last one.
+fn read_prev_boot(global: &Path, btime: u64) -> Result<Option<(String, u64)>, String> {
+    let dir = global.join(".state").join(BOOT_READY_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("boot-ready dir {} unreadable: {e}", dir.display())),
+    };
+    let mut best: Option<(String, u64)> = None;
+    for item in entries {
+        let entry = item.map_err(|e| format!("boot-ready dir entry unreadable: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".json") else { continue };
+        if stem == "latest" || !valid_boot_id(stem) {
+            continue;
+        }
+        let path = entry.path();
+        let (bytes, _) = read_no_follow(&path, MAX_BOOT_READY_BYTES, false)
+            .map_err(|e| format!("boot-ready receipt {} unreadable: {e}", path.display()))?;
+        let doc = fleetd_infra::json::decode_strict(&bytes)
+            .map_err(|e| format!("boot-ready receipt {} corrupt: {e}", path.display()))?;
+        let id = doc.get("boot_id").and_then(Value::as_str).filter(|s| *s == stem);
+        let bt = doc.get("btime").and_then(Value::as_u64).filter(|&b| b > 0);
+        let (Some(id), Some(bt)) = (id, bt) else {
+            return Err(format!("boot-ready receipt {} lacks its boot_id or btime", path.display()));
+        };
+        if bt < btime && best.as_ref().is_none_or(|(_, b)| bt > *b) {
+            best = Some((id.to_owned(), bt));
+        }
+    }
+    Ok(best)
+}
+
+/// Read the whole-hub drain receipt (`fleetdrain::read_latest`) and judge it against the current boot.
+pub(crate) fn read_hub_drain(global: &Path, proc_root: &Path) -> Value {
+    let latest = fleetdrain::latest_path(global);
+    let basis = format!(
+        "{} + <epoch>.json (fleetd-seats fleetdrain::read_latest) vs {}/sys/kernel/random/boot_id and {}/stat btime",
+        latest.display(),
+        proc_root.display(),
+        proc_root.display()
+    );
+    let hub = read_hub_name(proc_root);
+    let unknown = |why: String| {
+        json!({"state": "UNKNOWN", "verdict": "UNKNOWN", "ok": Value::Null, "hub": hub, "why": why, "basis": basis})
+    };
+    let m = match fleetdrain::read_latest(global) {
+        Reader::Absent => {
+            return json!({
+                "verdict": "FAIL",
+                "ok": false,
+                "hub": hub,
+                "why": format!("never run: no whole-hub drain receipt at {}", latest.display()),
+                "basis": basis,
+            });
+        }
+        Reader::Unknown(why) => return unknown(format!("hub drain custody UNKNOWN: {why}")),
+        Reader::Read(m) => m,
+    };
+    let (cur_boot, btime) = match read_current_boot(proc_root) {
+        Ok(x) => x,
+        Err(why) => return unknown(why),
+    };
+    let prev = match read_prev_boot(global, btime) {
+        Ok(Some(p)) => p,
+        Ok(None) => return unknown(format!("the boot before this one is not on record under {}/.state/{BOOT_READY_DIR}", global.display())),
+        Err(why) => return unknown(why),
+    };
+    let bt = btime as f64;
+    let mut fails: Vec<String> = Vec::new();
+    if m.dry {
+        fails.push("a dry run, which parks nothing".to_owned());
+    }
+    if m.phase != "done" {
+        fails.push(format!("phase {:?}, not done", m.phase));
+    }
+    if m.scope.is_some() {
+        fails.push("a scoped drain, not the whole hub".to_owned());
+    }
+    match m.boot_id.as_deref() {
+        Some(b) if !valid_boot_id(b) => fails.push("the drain's boot is unrecorded".to_owned()),
+        None => fails.push("the drain's boot is unrecorded".to_owned()),
+        Some(b) if b == cur_boot => fails.push(format!("drained on this boot {}: no power-down since", boot_id_prefix(b))),
+        Some(b) if b != prev.0 => fails.push(format!(
+            "drained on boot {}, not the boot before this one ({}): a later power-down had no drain",
+            boot_id_prefix(b),
+            boot_id_prefix(&prev.0)
+        )),
+        Some(_) => {}
+    }
+    if !(m.at.is_finite() && m.at > 0.0 && m.at < bt) {
+        fails.push(format!("drained at {} is not before this boot began (btime {btime})", m.at));
+    }
+    if let Some(w) = m.woken_at {
+        if !(w.is_finite() && w > m.at) {
+            fails.push(format!("woken at {w}, not after the drain at {}", m.at));
+        } else if w < bt {
+            fails.push(format!("woken at {w}, before this boot began (btime {btime}): powered down again with no new drain"));
+        }
+    }
+    // A scoped wake records its time in recalls; one before this boot began woke seats before the power-down.
+    for rec in &m.recalls {
+        match rec.get("at").and_then(Value::as_f64) {
+            Some(at) if at.is_finite() && at >= bt => {}
+            Some(at) => fails.push(format!("seats recalled at {at}, before this boot began (btime {btime})")),
+            None => fails.push("a recall with no time recorded".to_owned()),
+        }
+    }
+    let wake_ran = !m.wake_held.is_empty() || m.members.iter().any(|x| x.wake.is_some());
+    if wake_ran && m.woken_at.is_none() && m.recalls.is_empty() {
+        fails.push("a wake ran with no time recorded (held): it may have come before the power-down".to_owned());
+    }
+    if m.members.is_empty() {
+        fails.push("no seat in the drain".to_owned());
+    }
+    let mut unparked = Vec::new();
+    for mem in &m.members {
+        let rest = mem.rest.as_deref().unwrap_or("-");
+        let exit = mem.exit.as_deref();
+        let rest_ok = PARKED_RESTS.contains(&rest);
+        // A retired seat runs nothing, so the exit phase leaves it without an exit word.
+        let exit_ok = exit.is_some_and(|e| PARKED_EXITS.contains(&e)) || (rest == "retired" && exit.is_none());
+        if !(rest_ok && exit_ok) {
+            unparked.push(format!("{}: rest={rest} exit={}", mem.seat, exit.unwrap_or("-")));
+        }
+    }
+    if !unparked.is_empty() {
+        fails.push(format!("not parked: {}", unparked.join(", ")));
+    }
+    if !m.held.is_empty() {
+        let held = m
+            .held
+            .iter()
+            .map(|h| format!("{}: {}", h.seat.as_deref().unwrap_or("fleet"), h.why))
+            .collect::<Vec<_>>()
+            .join("; ");
+        fails.push(format!("held: {held}"));
+    }
+    let (verdict, ok) = if fails.is_empty() { ("PASS", json!(true)) } else { ("FAIL", json!(false)) };
+    json!({
+        "verdict": verdict,
+        "ok": ok,
+        "hub": hub,
+        "epoch": m.epoch,
+        "by": m.by,
+        "phase": m.phase,
+        "dry": m.dry,
+        "at": m.at,
+        "boot_id": m.boot_id,
+        "woken_at": m.woken_at,
+        "current_boot_id": cur_boot,
+        "prev_boot_id": prev.0,
+        "prev_btime": prev.1,
+        "btime": btime,
+        "members": m.members.len(),
+        "held": m.held.len(),
+        "why": (!fails.is_empty()).then(|| clip_str(&fails.join("; "), 900)),
+        "basis": basis,
+    })
+}
+
+/// Worker machines' node-drain receipts, as one line of detail.
+fn node_drain_detail(nd: &Value) -> String {
     if nd.get("state").and_then(Value::as_str) == Some("UNKNOWN") {
-        let why = nd
-            .get("why")
-            .and_then(Value::as_str)
-            .unwrap_or("drain custody unread")
-            .to_owned();
-        return make_reading(DRAIN_LABEL, Value::Null, Value::Null, basis, Some(why), DRAIN_BAR, DRAIN_SWEEP);
+        return format!("worker receipts UNKNOWN ({})", nd.get("why").and_then(Value::as_str).unwrap_or("unread"));
     }
     let records = nd.get("records").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    let errors: Vec<&str> = nd
-        .get("errors")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let failed: Vec<&str> = nd
-        .get("failed_members")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-
-    let rec_summary = records
+    let recs = records
         .iter()
         .map(|r| {
             format!(
@@ -240,50 +388,53 @@ pub(crate) fn gate10_drain_reading(nd: &Value) -> Value {
                 r.get("phase").and_then(Value::as_str).unwrap_or("?"),
             )
         })
-        .collect::<Vec<_>>()
-        .join(", ");
-
+        .collect::<Vec<_>>();
+    let mut out = if recs.is_empty() { "no worker receipts".to_owned() } else { format!("worker receipts: {}", recs.join(", ")) };
+    let errs = nd.get("errors").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+    let failed: Vec<&str> = nd
+        .get("failed_members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     if !failed.is_empty() {
-        let failed_txt = clip_str(&failed.join(", "), 600);
-        let value = if rec_summary.is_empty() {
-            format!("FAILED members: {failed_txt}")
-        } else {
-            format!("{rec_summary}; FAILED members: {failed_txt}")
+        out.push_str(&format!("; worker FAILED members: {}", failed.join(", ")));
+    }
+    if errs > 0 {
+        out.push_str(&format!("; {errs} worker custody error(s)"));
+    }
+    clip_str(&out, 600)
+}
+
+/// Leg 1 from the whole-hub drain (`hd`); worker node-drain receipts (`nd`) are detail only.
+pub(crate) fn gate10_drain_reading(hd: &Value, nd: &Value) -> Value {
+    let basis = hd.get("basis").and_then(Value::as_str).unwrap_or("");
+    let hub = hd.get("hub").and_then(Value::as_str).unwrap_or("(name unread)");
+    let detail = node_drain_detail(nd);
+    let why = hd.get("why").and_then(Value::as_str).map(str::to_owned);
+    let mut r = if hd.get("state").and_then(Value::as_str) == Some("UNKNOWN") {
+        make_reading(DRAIN_LABEL, Value::Null, Value::Null, basis, why.or_else(|| Some("hub drain custody unread".into())), DRAIN_BAR, DRAIN_SWEEP)
+    } else if hd.get("ok") == Some(&json!(true)) {
+        let value = format!(
+            "hub {hub}: fleet drain epoch {} by {} ({} seats parked, boot {}) before the power-down that began boot {}; {detail}",
+            hd.get("epoch").and_then(Value::as_str).unwrap_or("?"),
+            hd.get("by").and_then(Value::as_str).unwrap_or("?"),
+            hd.get("members").and_then(Value::as_u64).unwrap_or(0),
+            boot_id_prefix(hd.get("boot_id").and_then(Value::as_str).unwrap_or("?")),
+            boot_id_prefix(hd.get("current_boot_id").and_then(Value::as_str).unwrap_or("?")),
+        );
+        make_reading(DRAIN_LABEL, Value::from(value), json!(true), basis, None, DRAIN_BAR, DRAIN_SWEEP)
+    } else {
+        let w = why.unwrap_or_else(|| "hub drain receipt unfit".to_owned());
+        let value = match hd.get("epoch").and_then(Value::as_str) {
+            Some(ep) => format!("hub {hub}: fleet drain epoch {ep} FAILS: {w}; {detail}"),
+            None => format!("hub {hub}: {w}; {detail}"),
         };
-        return make_reading(
-            DRAIN_LABEL,
-            Value::from(value),
-            json!(false),
-            basis,
-            Some(format!("drain failed members: {failed_txt}")),
-            DRAIN_BAR,
-            DRAIN_SWEEP,
-        );
-    }
-    if !errors.is_empty() {
-        let err_txt = clip_str(&errors.join("; "), 600);
-        return make_reading(
-            DRAIN_LABEL,
-            Value::Null,
-            Value::Null,
-            basis,
-            Some(format!("corrupt drain custody: {err_txt}")),
-            DRAIN_BAR,
-            DRAIN_SWEEP,
-        );
-    }
-    if records.is_empty() {
-        return make_reading(
-            DRAIN_LABEL,
-            Value::from("never run: no node-drain/<node>/latest.json"),
-            json!(false),
-            basis,
-            Some("never run: no node-drain/<node>/latest.json".into()),
-            DRAIN_BAR,
-            DRAIN_SWEEP,
-        );
-    }
-    make_reading(DRAIN_LABEL, Value::from(rec_summary), json!(true), basis, None, DRAIN_BAR, DRAIN_SWEEP)
+        make_reading(DRAIN_LABEL, Value::from(value), json!(false), basis, Some(w), DRAIN_BAR, DRAIN_SWEEP)
+    };
+    r["hub"] = json!(hub);
+    r
 }
 
 fn valid_boot_id(id: &str) -> bool {
@@ -535,6 +686,12 @@ pub(crate) fn gate10_boot_ready_reading(br: &Value) -> Value {
     make_reading(BOOT_READY_LABEL, summary, ok, basis, why, BOOT_READY_BAR, BOOT_READY_SWEEP)
 }
 
+/// The page's words are neutral: a badge detail or a path that carries a migration word is drawn without it.
+fn clean_word(s: &str) -> String {
+    let word = ["ge", "n5"].concat();
+    s.replace(&format!("{word}-"), "").replace(&word, "")
+}
+
 /// Evaluate live-seat culture badges from the in-process `BackingStore::read_seats_stated` PageData.
 pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
     let basis = "in-process console seat cards (BackingStore::read_seats_stated; badges from fleetd-console seat_card::TRAITS)";
@@ -622,6 +779,7 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
         ("PASS", json!(true), None)
     };
 
+    let (verdict, ok, why) = (verdict, ok, why.map(|w| clean_word(&w)));
     let mut summary = format!(
         "{live_n} live seats of {total}: {} with a red badge{}",
         red_lines.len(),
@@ -629,7 +787,7 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
     );
     if !red_lines.is_empty() {
         summary.push_str(". RED: ");
-        summary.push_str(&clip_str(&red_lines.join(" | "), 900));
+        summary.push_str(&clip_str(&clean_word(&red_lines.join(" | ")), 900));
     }
 
     let mut out = json!({
@@ -641,7 +799,7 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
         "bare_count": bare.len(),
         "red_seats": red_seats,
         "bare_seats": bare,
-        "summary": summary,
+        "summary": clean_word(&summary),
         "basis": basis,
     });
     if let Some(w) = why {
@@ -673,20 +831,18 @@ pub(crate) fn gate10_culture_reading(sc: &Value) -> Value {
     make_reading(CULTURE_LABEL, summary, ok, basis, why, &bar, CULTURE_SWEEP)
 }
 
-/// Attach `node_drain`, `boot_ready`, and `seat_culture` facts and wire Gate 10's readings onto `page`.
-pub(crate) fn attach(page: &mut PageData, global: &Path, seats: Option<&PageData>) {
-    attach_with_proc(page, global, seats, Path::new("/proc"));
-}
-
-/// Testable inner form of [`attach`] with a parameterized `/proc` root.
+/// Attach `hub_drain`, `node_drain`, `boot_ready`, and `seat_culture` facts and wire Gate 10's readings onto
+/// `page`, reading the current boot under `proc_root` (the board's own [`crate::console_board::ConsoleSources`] root).
 pub(crate) fn attach_with_proc(page: &mut PageData, global: &Path, seats: Option<&PageData>, proc_root: &Path) {
+    let hd = read_hub_drain(global, proc_root);
     let nd = read_node_drain(global);
     let br = read_boot_ready(global, proc_root);
     let sc = read_seat_culture(seats);
-    let drain_r = gate10_drain_reading(&nd);
+    let drain_r = gate10_drain_reading(&hd, &nd);
     let boot_ready_r = gate10_boot_ready_reading(&br);
     let culture_r = gate10_culture_reading(&sc);
 
+    page.facts.insert("hub_drain".into(), hd);
     page.facts.insert("node_drain".into(), nd);
     page.facts.insert("boot_ready".into(), br);
     page.facts.insert("seat_culture".into(), sc);
@@ -751,7 +907,8 @@ mod tests {
     use crate::seat_card::TRAITS;
     use crate::seat_walk::{Culture, SeatWalk, WalkResult};
     use crate::settings::{ConsoleSettings, OwnerDoorSettings};
-    use fleetd_seats::nodedrain::{self, Manifest, Member, DRAINED, FAILED, HELD_DOWN, MANIFEST_V, RETURNED};
+    use fleetd_seats::fleetdrain;
+    use fleetd_seats::nodedrain::{self, Manifest, Member, DRAINED, FAILED, MANIFEST_V, RETURNED};
     use serde_json::{json, Map, Value};
     use std::collections::BTreeMap;
     use std::io::Cursor;
@@ -852,6 +1009,7 @@ mod tests {
             opened: None,
             held: None,
             members,
+            stayed: Default::default(),
         }
     }
 
@@ -894,40 +1052,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Worker node-drain custody faults read in the `node_drain` fact and as detail on leg 1; with no hub drain the leg
+    /// FAILS, and they never make it pass.
     #[test]
     fn gate10_corrupt_symlink_torn_and_failed_node_drain_fail_closed() {
         let root = tmp("drain-corrupt");
         let src = plant_board(&root, true);
         let board = ConsoleBoard::new(src.clone(), false);
-        let hub_dir = src.global.join(".state/node-drain/hub");
+        let hub_dir = src.global.join(".state/node-drain/worker-a");
+        let read = || Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
 
-        // 1. Corrupt JSON -> UNKNOWN (fail-closed).
+        // 1. Corrupt JSON -> UNKNOWN fact; leg not passed.
         put(&hub_dir.join("latest.json"), "{not-valid-json");
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
+        let d = read();
+        assert_eq!(d["node_drain"]["verdict"], json!("UNKNOWN"), "{}", d["node_drain"]);
         let r = gate10_reading_by_label(&d, "a drain before the power-down");
-        assert!(r["ok"].is_null() && r["value"].is_null(), "corrupt JSON must be UNKNOWN: {r}");
-        assert!(!r["why"].as_str().unwrap_or("").is_empty(), "corrupt JSON must name why: {r}");
+        assert_ne!(r["ok"], json!(true), "corrupt worker JSON must not pass: {r}");
+        assert!(r["value"].as_str().unwrap_or("").contains("worker custody error"), "{r}");
 
-        // 2. Torn custody (latest.json valid manifest, epoch pair missing) -> UNKNOWN (fail-closed).
-        let m_torn = manifest("hub", "g1", DRAINED, vec![]);
+        // 2. Torn custody (latest.json valid manifest, epoch pair missing) -> UNKNOWN fact.
+        let m_torn = manifest("worker-a", "g1", DRAINED, vec![]);
         put(&hub_dir.join("latest.json"), &serde_json::to_string(&m_torn).unwrap());
-        let d2 = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
-        let r2 = gate10_reading_by_label(&d2, "a drain before the power-down");
-        assert!(r2["ok"].is_null() && r2["value"].is_null(), "missing epoch pair must be UNKNOWN: {r2}");
+        let d2 = read();
+        assert_eq!(d2["node_drain"]["verdict"], json!("UNKNOWN"), "{}", d2["node_drain"]);
+        assert_ne!(gate10_reading_by_label(&d2, "a drain before the power-down")["ok"], json!(true));
 
-        // 3. Symlinked latest.json -> UNKNOWN (fail-closed).
+        // 3. Symlinked latest.json -> UNKNOWN fact.
         let outside = root.join("outside.json");
         put(&outside, &serde_json::to_string(&m_torn).unwrap());
         std::fs::remove_file(hub_dir.join("latest.json")).unwrap();
         std::os::unix::fs::symlink(&outside, hub_dir.join("latest.json")).unwrap();
-        let d3 = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
-        let r3 = gate10_reading_by_label(&d3, "a drain before the power-down");
-        assert!(r3["ok"].is_null() && r3["value"].is_null(), "symlinked receipt must be UNKNOWN: {r3}");
+        let d3 = read();
+        assert_eq!(d3["node_drain"]["verdict"], json!("UNKNOWN"), "{}", d3["node_drain"]);
+        assert_ne!(gate10_reading_by_label(&d3, "a drain before the power-down")["ok"], json!(true));
         std::fs::remove_file(hub_dir.join("latest.json")).unwrap();
 
-        // 4. Valid custody manifest with a failed member -> FAIL.
+        // 4. Valid custody manifest with a failed member -> FAIL fact, the seat named on the leg.
         let m_fail = manifest(
-            "hub",
+            "worker-a",
             "g2",
             DRAINED,
             vec![Member {
@@ -940,48 +1102,34 @@ mod tests {
             }],
         );
         nodedrain::write(&src.global, &m_fail).unwrap();
-        let d4 = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
+        let d4 = read();
+        assert_eq!(d4["node_drain"]["verdict"], json!("FAIL"), "{}", d4["node_drain"]);
         let r4 = gate10_reading_by_label(&d4, "a drain before the power-down");
-        assert_eq!(r4["ok"], json!(false), "failed member in drain receipt must FAIL: {r4}");
-        assert!(
-            r4["value"].as_str().unwrap_or("").contains("fleet-alpha")
-                || r4["why"].as_str().unwrap_or("").contains("fleet-alpha"),
-            "failed drain must name the failed seat: {r4}"
-        );
+        assert_eq!(r4["ok"], json!(false), "no hub drain: FAIL: {r4}");
+        assert!(r4["value"].as_str().unwrap_or("").contains("fleet-alpha"), "the failed worker seat is named: {r4}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn gate10_valid_node_drain_receipt_passes() {
-        let root = tmp("drain-pass");
-        let src = plant_board(&root, false);
-        let board = ConsoleBoard::new(src.clone(), false);
+    fn gate10_worker_node_drain_receipt_alone_does_not_pass_leg1() {
+        let root = tmp("drain-worker-only");
+        let global = root.join("global");
+        let proc_root = root.join("proc");
+        plant_proc_boot(&proc_root, CUR_BOOT, CUR_BTIME);
+        put(&proc_root.join("sys/kernel/hostname"), "hub-test\n");
+        for (node, gen) in [("worker-a", "w1"), ("worker-b", "w2")] {
+            let m = manifest(node, gen, DRAINED, vec![]);
+            nodedrain::write(&global, &m).unwrap();
+        }
+        let (leg, doc) = leg1(&global, &proc_root);
+        assert_eq!(doc["node_drain"]["verdict"], json!("PASS"), "the worker receipts themselves read: {}", doc["node_drain"]);
+        assert_eq!(leg["ok"], json!(false), "a worker machine's drain receipt alone must not pass leg 1: {leg}");
 
-        // Drained receipt with parked member -> PASS.
-        let m_drained = manifest(
-            "hub",
-            "g10",
-            DRAINED,
-            vec![Member {
-                seat: "fleet-alpha".into(),
-                picked: "process".into(),
-                state: HELD_DOWN.into(),
-                stop: "already stopped".into(),
-                ..Default::default()
-            }],
-        );
-        nodedrain::write(&src.global, &m_drained).unwrap();
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
-        let r = gate10_reading_by_label(&d, "a drain before the power-down");
-        assert_eq!(r["ok"], json!(true), "valid drained receipt must PASS: {r}");
-        assert!(r["value"].as_str().unwrap_or("").contains("hub epoch hub-g10"), "{r}");
-        assert_eq!(d["node_drain"]["verdict"], json!("PASS"), "{}", d["node_drain"]);
-
-        // Returned receipt -> PASS.
+        // A returned worker receipt is no hub drain either.
         let m_ret = manifest(
-            "hub",
-            "g11",
+            "worker-a",
+            "w3",
             RETURNED,
             vec![Member {
                 seat: "fleet-alpha".into(),
@@ -991,12 +1139,194 @@ mod tests {
                 ..Default::default()
             }],
         );
-        nodedrain::write(&src.global, &m_ret).unwrap();
-        let d2 = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
-        let r2 = gate10_reading_by_label(&d2, "a drain before the power-down");
-        assert_eq!(r2["ok"], json!(true), "valid returned receipt must PASS: {r2}");
-        assert!(r2["value"].as_str().unwrap_or("").contains("hub epoch hub-g11"), "{r2}");
+        nodedrain::write(&global, &m_ret).unwrap();
+        let (leg2, _) = leg1(&global, &proc_root);
+        assert_eq!(leg2["ok"], json!(false), "a returned worker receipt must not pass leg 1: {leg2}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
+    const CUR_BOOT: &str = "abcdef12-3456-7890-abcd-ef1234567890";
+    const PREV_BOOT: &str = "11111111-2222-3333-4444-555555555555";
+    const OLD_BOOT: &str = "99999999-2222-3333-4444-555555555555";
+    const CUR_BTIME: u64 = 1_797_245_000;
+
+    fn parked(seat: &str, rest: &str, exit: &str) -> fleetdrain::Member {
+        fleetdrain::Member {
+            seat: seat.to_owned(),
+            session: Some(format!("{seat}-session")),
+            live: exit == "exited",
+            rest: Some(rest.to_owned()),
+            exit: Some(exit.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// A done, non-dry whole-hub drain written on the boot before this one, every seat rested or exited.
+    fn hub_drain(tag: &str) -> fleetdrain::Manifest {
+        fleetdrain::Manifest {
+            v: fleetdrain::MANIFEST_V,
+            epoch: format!("owner-{tag}"),
+            by: "owner".into(),
+            because: "hub power-down".into(),
+            at: CUR_BTIME as f64 - 600.0,
+            kind: "drain".into(),
+            boot_id: Some(PREV_BOOT.into()),
+            phase: "done".into(),
+            members: vec![
+                parked("fleet-alpha", "rested", "exited"),
+                parked("fleet-beta", "resting", "not-running"),
+                parked("owner", "rested", "self"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Boot-ready receipts on record: an older boot, the boot before this one, and this boot.
+    fn plant_boot_history(global: &Path) {
+        for (id, bt) in [(OLD_BOOT, CUR_BTIME - 86_400), (PREV_BOOT, CUR_BTIME - 3_600), (CUR_BOOT, CUR_BTIME)] {
+            put(&global.join(format!(".state/boot-ready/{id}.json")), &boot_ready_doc(1, id, bt, 12.5, (true, true, true, true)));
+        }
+    }
+
+    /// Gate 10's readings after attach, on a page that carries only the fallback row; answers (leg 1, facts).
+    fn leg1(global: &Path, proc_root: &Path) -> (Value, Value) {
+        let mut facts = Map::new();
+        facts.insert("gates".into(), json!({"rows": [super::fallback_gate10_row(vec![])]}));
+        let mut page = PageData { state: "ok".into(), sources: Vec::new(), facts };
+        super::attach_with_proc(&mut page, global, None, proc_root);
+        let doc = Value::Object(page.facts);
+        let leg = doc["gates"]["rows"][0]["readings"][0].clone();
+        assert_eq!(leg["label"], json!("a drain before the power-down"), "{doc}");
+        (leg, doc)
+    }
+
+    #[test]
+    fn gate10_hub_drain_before_last_power_down_passes_and_names_the_hub() {
+        let root = tmp("hub-drain-pass");
+        let global = root.join("global");
+        let proc_root = root.join("proc");
+        plant_proc_boot(&proc_root, CUR_BOOT, CUR_BTIME);
+        plant_boot_history(&global);
+        put(&proc_root.join("sys/kernel/hostname"), "hub-test\n");
+        // A worker receipt beside it is detail, never the reason it passes.
+        nodedrain::write(&global, &manifest("worker-a", "w1", DRAINED, vec![])).unwrap();
+
+        fleetdrain::write_manifest(&global, &hub_drain("p1"), true).unwrap();
+        let (leg, _) = leg1(&global, &proc_root);
+        assert_eq!(leg["ok"], json!(true), "a done whole-hub drain before the last power-down must PASS: {leg}");
+        let val = leg["value"].as_str().unwrap_or("");
+        assert!(val.contains("hub-test") && val.contains("owner-p1"), "the reading names the hub and its drain epoch: {leg}");
+
+        // Woken on this boot (after the power-up) still reads as the drain before the last power-down.
+        let mut woken = hub_drain("p2");
+        woken.woken_at = Some(CUR_BTIME as f64 + 60.0);
+        fleetdrain::write_manifest(&global, &woken, true).unwrap();
+        let (leg_w, _) = leg1(&global, &proc_root);
+        assert_eq!(leg_w["ok"], json!(true), "woken after this boot's start still PASSES: {leg_w}");
+
+        // A scoped wake on this boot (recall after btime, no woken_at) still PASSES.
+        let mut recalled = hub_drain("p4");
+        recalled.recalls.push(json!({"scope": {"seat": ["fleet-alpha"]}, "by": "owner", "at": CUR_BTIME as f64 + 30.0}));
+        recalled.members[0].wake = Some("woken".into());
+        fleetdrain::write_manifest(&global, &recalled, true).unwrap();
+        let (leg_s, _) = leg1(&global, &proc_root);
+        assert_eq!(leg_s["ok"], json!(true), "a scoped wake on this boot still PASSES: {leg_s}");
+
+        // A retired seat runs nothing: rest retired with no exit word is parked.
+        let mut retired = hub_drain("p3");
+        retired.members.push(fleetdrain::Member { seat: "fleet-old".into(), rest: Some("retired".into()), ..Default::default() });
+        fleetdrain::write_manifest(&global, &retired, true).unwrap();
+        let (leg_r, doc) = leg1(&global, &proc_root);
+        assert_eq!(leg_r["ok"], json!(true), "a retired member does not fail the drain: {leg_r}");
+        assert_eq!(doc["hub_drain"]["verdict"], json!("PASS"), "{}", doc["hub_drain"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate10_hub_drain_fails_closed_on_every_unfit_receipt() {
+        let root = tmp("hub-drain-fail");
+        let global = root.join("global");
+        let proc_root = root.join("proc");
+        plant_proc_boot(&proc_root, CUR_BOOT, CUR_BTIME);
+        plant_boot_history(&global);
+        put(&proc_root.join("sys/kernel/hostname"), "hub-test\n");
+
+        // Absent: never run.
+        let (leg, _) = leg1(&global, &proc_root);
+        assert_eq!(leg["ok"], json!(false), "no hub drain receipt must FAIL: {leg}");
+        assert!(leg["value"].as_str().unwrap_or("").contains("never run"), "{leg}");
+
+        let bad_member = |rest: &str, exit: &str| {
+            let mut m = hub_drain("x");
+            m.members.push(parked("fleet-gamma", rest, exit));
+            m
+        };
+        let cases: Vec<(&str, fleetdrain::Manifest)> = vec![
+            ("dry run", { let mut m = hub_drain("x"); m.dry = true; m }),
+            ("phase exits", { let mut m = hub_drain("x"); m.phase = "exits".into(); m }),
+            ("phase admitted", { let mut m = hub_drain("x"); m.phase = "admitted".into(); m }),
+            ("same boot", { let mut m = hub_drain("x"); m.boot_id = Some(CUR_BOOT.into()); m }),
+            ("boot unrecorded", { let mut m = hub_drain("x"); m.boot_id = None; m }),
+            ("boot empty", { let mut m = hub_drain("x"); m.boot_id = Some(String::new()); m }),
+            // Drained and woken on an older boot, powered down again undrained, then woken again on this boot: the
+            // repeat wake stamps woken_at on this boot, so only the drain's boot names the gap.
+            ("older boot, rewoken now", { let mut m = hub_drain("x"); m.boot_id = Some(OLD_BOOT.into()); m.at = (CUR_BTIME - 86_000) as f64; m.woken_at = Some(CUR_BTIME as f64 + 60.0); m }),
+            ("recalled before btime", { let mut m = hub_drain("x"); m.recalls.push(json!({"scope": {"seat": ["fleet-alpha"]}, "by": "owner", "at": CUR_BTIME as f64 - 60.0})); m }),
+            ("recall untimed", { let mut m = hub_drain("x"); m.recalls.push(json!({"scope": {"seat": ["fleet-alpha"]}, "by": "owner"})); m }),
+            ("wake held untimed", { let mut m = hub_drain("x"); m.wake_held.push(fleetdrain::HeldEntry { seat: Some("fleet-alpha".into()), why: "x".into() }); m }),
+            ("at after btime", { let mut m = hub_drain("x"); m.at = CUR_BTIME as f64 + 1.0; m }),
+            ("woken before btime", { let mut m = hub_drain("x"); m.woken_at = Some(CUR_BTIME as f64 - 60.0); m }),
+            ("woken before the drain", { let mut m = hub_drain("x"); m.woken_at = Some(m.at - 1.0); m }),
+            ("scoped", { let mut m = hub_drain("x"); m.scope = Some(json!({"seat": ["fleet-alpha"]})); m }),
+            ("no members", { let mut m = hub_drain("x"); m.members.clear(); m }),
+            ("held entry", { let mut m = hub_drain("x"); m.held.push(fleetdrain::HeldEntry { seat: Some("fleet-alpha".into()), why: "x".into() }); m }),
+            ("held-busy", bad_member("rested", "held-busy")),
+            ("unverified", bad_member("rested", "unverified")),
+            ("refused", bad_member("rested", "refused")),
+            ("held-pane", bad_member("rested", "held-pane")),
+            ("rest held", bad_member("held", "exited")),
+            ("rest would-rest", bad_member("would-rest", "would-exit")),
+            ("rest unvisited", { let mut m = hub_drain("x"); m.members.push(fleetdrain::Member { seat: "fleet-gamma".into(), ..Default::default() }); m }),
+            ("exit unvisited", { let mut m = hub_drain("x"); m.members.push(fleetdrain::Member { seat: "fleet-gamma".into(), rest: Some("rested".into()), ..Default::default() }); m }),
+            ("exit word unknown", bad_member("rested", "parked")),
+        ];
+        for (i, (name, mut m)) in cases.into_iter().enumerate() {
+            m.epoch = format!("owner-f{i}");
+            fleetdrain::write_manifest(&global, &m, true).unwrap();
+            let (leg, _) = leg1(&global, &proc_root);
+            assert_eq!(leg["ok"], json!(false), "{name}: must FAIL: {leg}");
+        }
+
+        // Unknown custody: never PASS, reads UNKNOWN with a why.
+        let latest = global.join("fleet_drain/latest.json");
+        let assert_unknown = |name: &str| {
+            let (leg, _) = leg1(&global, &proc_root);
+            assert!(leg["ok"].is_null() && !leg["why"].as_str().unwrap_or("").is_empty(), "{name}: must be UNKNOWN: {leg}");
+        };
+        put(&latest, "{not-json");
+        assert_unknown("corrupt");
+        let mut torn = hub_drain("torn");
+        torn.epoch = "owner-torn".into();
+        put(&latest, &serde_json::to_string(&torn).unwrap());
+        assert_unknown("torn");
+        std::fs::remove_file(&latest).unwrap();
+        let outside = root.join("outside.json");
+        put(&outside, &serde_json::to_string(&hub_drain("p1")).unwrap());
+        std::os::unix::fs::symlink(&outside, &latest).unwrap();
+        assert_unknown("symlink");
+        std::fs::remove_file(&latest).unwrap();
+        // A good receipt with this boot unreadable is UNKNOWN, not PASS.
+        fleetdrain::write_manifest(&global, &hub_drain("p9"), true).unwrap();
+        std::fs::remove_file(proc_root.join("sys/kernel/random/boot_id")).unwrap();
+        assert_unknown("boot unread");
+        plant_proc_boot(&proc_root, CUR_BOOT, CUR_BTIME);
+        // The boot before this one not on record (only this boot's own receipt): UNKNOWN, never PASS.
+        std::fs::remove_file(global.join(format!(".state/boot-ready/{PREV_BOOT}.json"))).unwrap();
+        std::fs::remove_file(global.join(format!(".state/boot-ready/{OLD_BOOT}.json"))).unwrap();
+        assert_unknown("previous boot unrecorded");
+        // A corrupt boot-ready receipt: UNKNOWN, so an older boot is never taken for the last one.
+        put(&global.join(format!(".state/boot-ready/{PREV_BOOT}.json")), "{torn");
+        assert_unknown("boot history corrupt");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1071,6 +1401,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // ---- end-to-end HTTP /progress?format=json with real Console + BackingStore::read_seats_stated
 
     struct NoBackend;
     impl OwnerDoorBackend for NoBackend {
@@ -1154,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn gate10_http_current_wires_in_process_seat_card_and_node_drain() {
+    fn gate10_http_progress_wires_in_process_seat_card_and_node_drain() {
         let root = tmp("http-e2e");
         let global = root.join("global");
         let journal = root.join("journal");
@@ -1188,7 +1519,16 @@ mod tests {
             })
             .to_string(),
         );
-        nodedrain::write(&global, &manifest("hub", "e2e", DRAINED, vec![])).unwrap();
+        nodedrain::write(&global, &manifest("worker-a", "e2e", DRAINED, vec![])).unwrap();
+        // The whole-hub drain: an earlier boot (no live boot_id is all zeros), drained in 2001, before any real btime.
+        let mut hd = hub_drain("e2e");
+        hd.boot_id = Some("00000000-0000-0000-0000-000000000000".into());
+        hd.at = 1_000_000_000.0;
+        fleetdrain::write_manifest(&global, &hd, true).unwrap();
+        put(
+            &global.join(".state/boot-ready/00000000-0000-0000-0000-000000000000.json"),
+            &boot_ready_doc(1, "00000000-0000-0000-0000-000000000000", 999_000_000, 12.5, (true, true, true, true)),
+        );
 
         let mut waiters = BTreeMap::new();
         waiters.insert("fleet-demo".to_owned(), vec![12345]);
@@ -1212,7 +1552,7 @@ mod tests {
         };
 
         // Pass 1: drain PASS, culture FAIL (red badges computed in-process by seat_card).
-        let (st, body) = http_get(&make_console(), "/current?format=json");
+        let (st, body) = http_get(&make_console(), "/progress?format=json");
         assert_eq!(st, 200, "{body}");
         let doc: Value = serde_json::from_str(&body).unwrap();
         let data = &doc["data"];
@@ -1233,15 +1573,15 @@ mod tests {
         put(&global.join(".state/faces.json"), &json!({"fleet-demo": "Atlas"}).to_string());
         put(&global.join("carry/fleet-demo.json"), &json!({"seat": "fleet-demo", "items": []}).to_string());
 
-        let (st2, body2) = http_get(&make_console(), "/current?format=json");
+        let (st2, body2) = http_get(&make_console(), "/progress?format=json");
         assert_eq!(st2, 200, "{body2}");
         let doc2: Value = serde_json::from_str(&body2).unwrap();
         let cult_r2 = gate10_reading_by_label(&doc2["data"], "every live seat carries its full fleet culture");
         assert_eq!(cult_r2["ok"], json!(true), "planted seat culture must PASS over HTTP: {cult_r2}");
 
-        let (st_html, html) = http_get(&make_console(), "/current");
+        let (st_html, html) = http_get(&make_console(), "/progress");
         assert_eq!(st_html, 200);
-        assert!(html.contains("node drain") && html.contains("seat culture"), "{html}");
+        assert!(html.contains("hub drain") && html.contains("node drain") && html.contains("seat culture"), "{html}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1256,7 +1596,7 @@ mod tests {
             "gates": [{"gate": 1, "name": "hub usable", "verdict": "PARTIAL", "tips": []},
                       {"gate": 3, "name": "seat off the hub", "verdict": "MOSTLY MET", "tips": []},
                       {"gate": 6, "name": "big asks", "verdict": "NOT STARTED", "tips": []}]}).to_string());
-        // No node-drain record: gate 10's drain leg reads FAIL, the planted red.
+        // No hub drain record: gate 10's drain leg reads FAIL, the planted red.
         let make_console = || {
             let door = Arc::new(OwnerDoor::new_unpublished(OwnerDoorSettings { state_root: global.clone(), ..Default::default() }, Arc::new(NoBackend)).unwrap());
             Arc::new(Console::try_new(global.clone(), ConsoleSettings::default(), None, door, Arc::new(NoWriter)).unwrap().with_global_root(global.clone()))

@@ -6,7 +6,7 @@ pub const DUTY: &str = "fire, team tools, actuators";
 
 /// The CLI ledger's duty-14 verbs no composed duty-14 duty claims yet, each with why: the front answers them `not_implemented` naming duty 14.
 pub const UNSERVED: [(&str, &str); 1] = [
-    ("telegram", "prior fleetd/seats/ops.py telegram_verb over fleetd/telegram.py; the owner's phone bridge, never used or tested (owner 2026-12-16), retired with no port"),
+    ("telegram", "retired phone bridge; never used or tested, not served"),
 ];
 
 /// The crate's process-wide memos no duty holds, for the front's heap census: the console's fire fold.

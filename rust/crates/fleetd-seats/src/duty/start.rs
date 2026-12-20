@@ -98,8 +98,6 @@ pub(super) fn confirm_start(duty: &SeatsDuty, seat: &str, record: &Map<String, V
     }
 }
 
-const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-
 fn purpose_line(settings: &Map<String, Value>, record: &Map<String, Value>) -> String {
     let mut role = record.get("role").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
     let recipe = record.get("fold_recipe").and_then(Value::as_object);
@@ -350,11 +348,10 @@ fn own_key_file(global_dir: &Path, settings: &Map<String, Value>, seat: &str) ->
 /// The seat_keys check makes the key of a seat on this box; a seat on another node has its key made there (crate::keycheck).
 fn key_wait(global_dir: &Path, settings: &Map<String, Value>, proc_root: &Path, seat: &str, record: &Map<String, Value>) -> Result<Option<String>, String> {
     let setting = |key: &str| settings.get(key).cloned().unwrap_or(Value::Null);
-    let word = super::fleetd_word();
     let Some(node) = crate::keycheck::other_node(seat, record, &setting, proc_root)? else {
         let within = settings.get("seats.key_check_every").and_then(Value::as_str).filter(|s| !s.is_empty())
             .map_or_else(|| "on its next pass".to_owned(), |every| format!("within {every}"));
-        return Ok(Some(format!("The seat_keys check makes and enrols its key {within} (seats.key_check_every); to make it now run `{word} tick seat_keys --enrol-missing --apply`")));
+        return Ok(Some(format!("The seat_keys check makes and enrols its key {within} (seats.key_check_every); to make it now run `{}`", crate::keycheck::check_command(&|key| settings.get(key).cloned(), global_dir.parent().unwrap_or(global_dir)))));
     };
     let key_dir = settings.get("seats.key_dir").and_then(Value::as_str).unwrap_or("keys");
     if crate::keycheck::half_kept(&global_dir.join(key_dir), seat)? { return Ok(None); }
@@ -386,6 +383,14 @@ pub(super) struct StartReq<'a> { pub(super) flags: &'a BTreeMap<&'a str, &'a str
 /// native Claude seat): every start, relaunch and home preparation asks this one reading.
 pub(super) fn claude_harness(record: &Map<String, Value>) -> bool {
     matches!(record.get("harness").and_then(Value::as_str).unwrap_or(crate::recipe::CLAUDE_NATIVE), "claude" | crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)
+}
+
+/// The harness of a Claude seat whose record names no config home of its own, else None: the one test the start's home
+/// refusal (`prepare_home`) and `fleet seat add`'s (duty/enrolment.rs) both ask, so an add never records a seat its start
+/// refuses. Only a record that NAMES claude-native or claude-proxy is judged, as the start always has.
+pub(super) fn homeless_claude(record: &Map<String, Value>) -> Option<&str> {
+    let harness = record.get("harness").and_then(Value::as_str).filter(|h| matches!(*h, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY))?;
+    (!record.get("config_home").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())).then_some(harness)
 }
 
 pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Path, req: StartReq<'_>) -> Result<(crate::recipe::Start, bool), String> {
@@ -441,9 +446,12 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         let rsettings = DutyRecipeSettings { global: &duty.global_dir };
         crate::recipe::named_model_guard(&rsettings, record, &argv, &[]).map_err(|e| e.to_string())?;
     }
-    let (first_turn, ride) = first_turn_of(seat, harness, record, flags, mode, &settings_map, &|s| standing_card(duty.grants_card.as_ref(), &duty.global_dir, &settings_map, s))?;
     // A reopened session (never a minted one) of a CLI that would leave the turn unsent in its box: typed, not on the argv.
     let reopened = vendor_resume.is_some() && minted.is_none();
+    // A vendor relaunch that reopens no conversation (a Devin one past seat.devin_resume_max_nodes, duty/relaunch.rs
+    // `outgrown`) starts fresh, so it takes the spawn's first turn, never "back after a restart".
+    let turn_mode = if mode == StartMode::Relaunch && !is_claude && !launcher_owned && !reopened { StartMode::Spawn } else { mode };
+    let (first_turn, ride) = first_turn_of(seat, harness, record, flags, turn_mode, &settings_map, &|s| standing_card(duty.grants_card.as_ref(), &duty.global_dir, &settings_map, s))?;
     let ride = match ride {
         TurnRide::Argv(_) if reopened && crate::recipe::resume_port(record).is_some_and(|p| p.resume_types_first_turn) => TurnRide::Typed,
         ride => ride,
@@ -465,7 +473,7 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     }
     if let OwnKey::File(key) = own_key_file(&duty.global_dir, &settings_map, seat)? { env.insert("FLEETD_KEY_FILE".into(), key); }
     let fleet_home = duty.global_dir.parent().unwrap_or(&duty.global_dir);
-    env.extend(start_env::lsp_env(seat, &duty.global_dir, fab_setting(fleet_home, start_env::LSP_KEY).as_ref(), &duty.proc_root, Path::new(CGROUP_ROOT))?);
+    env.extend(start_env::lsp_env(seat, &duty.global_dir, super::settings::lsp_cap(fleet_home)?, &duty.proc_root, &start_env::sys_root(&duty.proc_root))?);
     let native_family = matches!(harness, "claude" | "claude-native").then(|| settings_map.get("seats.native_family").and_then(Value::as_str)).flatten();
     if let Some(family) = record.get("family").and_then(Value::as_str).or(native_family).filter(|s| !s.is_empty()) { env.insert(crate::recipe::FAMILY_ENV.into(), family.to_owned()); }
     let (mut pre_shed, mut shed_names) = (Vec::<String>::new(), Vec::<String>::new());
@@ -481,8 +489,10 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
             if harness != crate::recipe::CLAUDE_PROXY { env.insert(crate::recipe::SECURE_STORE_ENV.into(), ch.to_owned()); }
         }
         let carries = carries_power_compact(&duty.global_dir, seat);
+        let loads = plugin_copy::loads(&duty.global_dir, start_env::decided_sources(seat, &duty.global_dir, &settings_map, carries));
+        for (_, why) in &loads.left_out { eprintln!("{seat}: {why}"); }
         let shell = inherited.filter(|_| req.exec).map(|m| m.get(start_env::PLUGIN_DIRS_ENV).and_then(Value::as_str).unwrap_or("").to_owned());
-        let plugins = start_env::plugin_dirs(seat, &duty.global_dir, &settings_map, carries, shell.as_deref());
+        let plugins = start_env::plugin_dirs(&duty.global_dir, &settings_map, &loads.dirs, shell.as_deref());
         // An exec spec cannot carry a prepend. An unread in-place shell keeps its list, and a plugin this start
         // cannot deliver must not activate carry. A pane line can deliver the prepend without reading its shell.
         let can_deliver_plugins = !req.exec || shell.is_some();
@@ -501,7 +511,7 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         // with no plugin folder loading them. Take it out of the adopted words and MERGE it — the decided folders lead,
         // the saved ones ride behind. Settled here, before the carry env below reads the list that was delivered.
         if let Some(saved) = adopted.remove(start_env::PLUGIN_DIRS_ENV) {
-            let merged = start_env::merge_saved_plugin_dirs(&start_env::decided_loads(seat, &duty.global_dir, &settings_map, carries), &saved);
+            let merged = start_env::merge_saved_plugin_dirs(&loads.dirs, &loads.without_left_out(&saved));
             env.remove(start_env::PLUGIN_DIRS_ENV);
             if merged.is_empty() { shed_names.push(start_env::PLUGIN_DIRS_ENV.into()); } else { env.insert(start_env::PLUGIN_DIRS_ENV.into(), merged); }
         }
@@ -613,13 +623,24 @@ pub(super) fn session_title(global_dir: &Path, seat: &str, record: &Map<String, 
     Ok(Some(own.unwrap_or_else(|| pane_title(seat, global_dir, &settings))).filter(|title| !title.chars().any(char::is_control)))
 }
 
-/// [`session_title`] by seat name, from the register under `state_root`: for the hook answer that names a session Claude
-/// Code titled itself (fleetd-hooks). None for a name no record holds.
-pub fn session_title_of(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<String>, String> {
-    match super::register_at(global_dir, state_root).get_map(seat).map_err(|e| format!("the register did not read: {e}"))? {
-        Some(record) => session_title(global_dir, seat, &record),
-        None => Ok(None),
-    }
+/// `seat` is asked only for those two, and may itself be the former name the process's environ froze: it is read under its
+/// current name from the rename lineage ([`crate::record::current_names`]), unless a record of its own still holds it.
+/// Any other title is a person's, and a title already owed is left as it is.
+pub fn owed_session_title(global_dir: &Path, state_root: &Path, title: &str, by_carry: bool, seat: impl FnOnce() -> Option<String>) -> Result<Option<String>, String> {
+    let current = crate::record::current_names(global_dir);
+    let opens = title.split_whitespace().next().unwrap_or_default().to_lowercase();
+    let former = current.get(&opens);
+    if !by_carry && former.is_none() { return Ok(None); }
+    let Some(asked) = seat() else { return Ok(None) };
+    let register = super::register_at(global_dir, state_root);
+    let read = |name: &str| register.get_map(name).map_err(|e| format!("the register did not read: {e}"));
+    let (seat, record) = match (read(&asked)?, current.get(&asked.to_lowercase())) {
+        (Some(record), _) => (asked, record),
+        (None, Some(now)) => match read(now)? { Some(record) => (now.clone(), record), None => return Ok(None) },
+        (None, None) => return Ok(None),
+    };
+    if !by_carry && !former.is_some_and(|now| now.eq_ignore_ascii_case(&seat)) { return Ok(None); }
+    Ok(session_title(global_dir, &seat, &record)?.filter(|owed| owed != title))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -898,9 +919,8 @@ pub(super) struct HomePrep<'a> {
 pub(super) fn prepare_home(duty: &SeatsDuty, p: HomePrep<'_>) -> Result<(), String> {
     let HomePrep { label, seat, record, cwd, start, mode, no_install, model, lock_wait } = p;
     let is_claude = claude_harness(record);
-    if !no_install && matches!(record.get("harness").and_then(Value::as_str), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY))
-        && !record.get("config_home").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
-        return Err(format!("{label}: REFUSED - {seat}: record names no config home, so it would run on the owner's own Claude home; register the seat with a home of its own (`fleet seat add {seat} --config-home DIR`). No session was started"));
+    if !no_install && homeless_claude(record).is_some() {
+        return Err(format!("{label}: REFUSED - {seat}: record names no config home, so it would run on the owner's own Claude home; give it a home of its own with `{}`, then start it again. No session was started", super::rehome::rehome_line(duty, seat, record)));
     }
     if !no_install && (mode == StartMode::Start || crate::recipe::program_row(record).is_some_and(|f| f.hooks.is_some())) {
         let smap_for_hooks = hook_settings(&duty.global_dir);
@@ -1069,7 +1089,7 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
     }
     // A start never runs beside the seat's own live process. `fleet seat relaunch` replaces a live seat; `fleet seat
     // close` sets it down first.
-    let census = duty.seat_census(&seat);
+    let census = duty.walk_census();
     if crate::wake::relaunch::process_gone(&seat, &record, &census, &duty.proc_root) == crate::wake::relaunch::ProcessGone::Live {
         return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - {seat} is already live (its process runs); `fleet seat relaunch {seat}` replaces it, `fleet seat close {seat} --because TEXT` sets it down. No session was started")));
     }
@@ -1244,10 +1264,16 @@ impl SeatsDuty {
 
     pub fn seed_for_start(&self, seat: &str, cwd: &Path, lock_wait: std::time::Duration) -> Result<Option<PathBuf>, crate::Error> {
         let Some((cdir, minted)) = self.seat_start_home(seat)? else { return Ok(None); };
-        match minted {
-            Some(approved) => crate::home::seed_claude_state(&cdir, cwd, Some(&approved), lock_wait, 3),
-            None => crate::home::ensure_claude_trust(&cdir, cwd, lock_wait, 3),
-        }
+        // Preferences go to a Claude home only (a vendor CLI's home is none of Claude Code's); permissions to an approved one.
+        let claude = self.register().get_map(seat)?.is_some_and(|record| claude_harness(&record));
+        let theme = claude.then(|| self.first_run_theme());
+        crate::home::seed_claude_state(&cdir, cwd, minted.as_deref(), theme.as_deref(), lock_wait, 3)
+    }
+
+    /// The theme a fresh home's first-run page is answered with (`seats.claude_first_run_theme`; unread, its shipped default).
+    pub(crate) fn first_run_theme(&self) -> String {
+        self.fold_setting("seats.claude_first_run_theme").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::home::FIRST_RUN_THEME_DEFAULT.to_owned())
     }
 
     pub(super) fn start_trust_warning(&self, seat: &str, record: &Map<String, Value>, cwd: &Path) -> Option<String> {

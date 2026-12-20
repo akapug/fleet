@@ -264,19 +264,47 @@ pub(crate) fn fold_minutes(root: &Path, s: &Settings, now: f64, slot: &mut Optio
                 "excluded": excluded, "measured": measured, "why": why}))
 }
 
-pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, model_of: &dyn Fn(&str) -> Option<String>) {
+pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, s: &Settings, model_of: &dyn Fn(&str) -> Option<String>) {
     if !root.join(".state").is_dir() { return; }
     let mut seats = Map::new();
+    let offs = crate::offboard::entries(s);
     for rows in board["projects"].as_object().into_iter().flatten().map(|(_, v)| v) {
         for r in rows["seats"].as_array().into_iter().flatten() {
             if let Some(name) = r["seat"].as_str() {
                 let model = r["upstream_model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "UNKNOWN").map(str::to_owned)
                     .or_else(|| model_of(name));
-                seats.insert(name.into(), json!({"family": r["family"], "model": model, "project": r["project"], "role": r["role"], "live": r["live"], "lanes_cap": r["cap"], "lanes_used": r["running"]}));
+                // The measured ceiling beside the authorization, when a pool or key measured it (a fallback ceiling is the
+                // authorization itself, so it is not published as one): what the spawn door bounds the seat by.
+                let ev = &r["effective_cap_evidence"];
+                let measured = r["effective_cap"].as_i64().filter(|_| ev["fallback"] != true && ev["source"].is_string());
+                // A seat whose family's meter is offboarded reads as offboarded, never as a live family (offboard.rs).
+                let off = r["family"].as_str().and_then(|f| crate::offboard::hit(&offs, &[f]));
+                let mut row = json!({"family": if off.is_some() { json!("offboarded") } else { r["family"].clone() }, "model": model, "project": r["project"], "role": r["role"], "live": r["live"], "lanes_cap": r["cap"], "lanes_used": r["running"],
+                    "lanes_ceiling": measured, "ceiling_source": if measured.is_some() { ev["source"].clone() } else { Value::Null }});
+                if let Some(o) = off {
+                    row["offboarded"] = json!({"meter": o.meter, "why": o.why, "was_family": r["family"]});
+                }
+                seats.insert(name.into(), row);
             }
         }
     }
     write_seat_facts(root, seats, Map::new(), None, now, now);
+}
+
+/// Each seat's published measured ceiling (`lanes_ceiling`, `ceiling_source`) while the file is within its own
+/// `max_age_s` of `now`; empty when it is missing, unreadable or stale, so an old reading never bounds a spawn.
+pub(crate) fn published_ceilings(root: &Path, now: f64) -> BTreeMap<String, (u64, String)> {
+    let path = root.join(".state/rulehost/seat-facts.json");
+    let Ok((bytes, _)) = read_no_follow(&path, 8 << 20, false) else { return BTreeMap::new() };
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return BTreeMap::new() };
+    let fresh = doc["at"].as_f64().zip(doc["max_age_s"].as_f64()).is_some_and(|(at, max)| (0.0..=max).contains(&(now - at)));
+    if !fresh {
+        return BTreeMap::new();
+    }
+    doc["seats"].as_object().into_iter().flatten().filter_map(|(name, f)| {
+        let lanes = f["lanes_ceiling"].as_u64()?;
+        Some((name.clone(), (lanes, f["ceiling_source"].as_str().unwrap_or("the board's measured ceiling").to_owned())))
+    }).collect()
 }
 
 pub(crate) fn publish_seat_facts_error(root: &Path, reason: &str, now: f64) {
@@ -377,8 +405,29 @@ mod audit18_fail_open_state_tests {
     use super::*;
 
     #[test]
+    fn a_measured_ceiling_is_published_and_read_back_only_while_fresh() {
+        let dir = std::env::temp_dir().join(format!("usagefold-ceiling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let now = 1_700_000_000.0;
+        let board = json!({"projects": {"p": {"seats": [
+            {"seat": "h", "cap": 48, "running": 9, "effective_cap": 2,
+             "effective_cap_evidence": {"source": "mode claude SIP: 12 lanes for 6 seats", "fallback": false}},
+            {"seat": "q", "cap": 4, "running": 1, "effective_cap": 4,
+             "effective_cap_evidence": {"source": "authorized cap 4", "fallback": true}},
+            {"seat": "u", "cap": 3, "running": 0, "effective_cap": null, "effective_cap_evidence": {"source": null}}]}}});
+        publish_seat_facts(&dir, &board, now, &Settings::from_doc(Map::new()), &|_| None);
+        let read = published_ceilings(&dir, now + 60.0);
+        let stale = published_ceilings(&dir, now + 3600.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.get("h"), Some(&(2, "mode claude SIP: 12 lanes for 6 seats".to_owned())), "{read:?}");
+        assert!(!read.contains_key("q") && !read.contains_key("u"), "a fallback or unread ceiling is not a measured one: {read:?}");
+        assert!(stale.is_empty(), "a publication past its max_age_s bounds nothing: {stale:?}");
+    }
+
+    #[test]
     fn audit18_publish_seat_facts_error_refuses_corrupt_overwrite() {
-        let dir = std::env::temp_dir().join(format!("current-audit18-usagefold-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-audit18-usagefold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join(".state/rulehost/seat-facts.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

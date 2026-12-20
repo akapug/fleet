@@ -217,10 +217,10 @@ func TestFollowReturnsTerminalJob(t *testing.T) {
 				if fields["seen_revision"] != nil {
 					t.Errorf("first wait seen_revision = %v, want nil", fields["seen_revision"])
 				}
-				return okReply(map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{
+				return okReply(map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{"job_id": fields["job"],
 					"revision": 4, "terminal": false, "phase": "exec"})})
 			}
-			return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{
+			return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"],
 				"revision": 5})})
 		}
 		return okReply(nil)
@@ -258,7 +258,7 @@ func TestFollowReturnsTerminalJob(t *testing.T) {
 
 func TestFollowUnknownState(t *testing.T) {
 	s := fabdtest.New(t, func(op string, fields map[string]any) map[string]any {
-		return okReply(map[string]any{"job": fabdtest.Job("UNKNOWN", map[string]any{
+		return okReply(map[string]any{"job": fabdtest.Job("UNKNOWN", map[string]any{"job_id": fields["job"],
 			"terminal": false, "reason": "node lost"})})
 	})
 	job, err := Follow(testBinding(t, s), "proj", "job_1", true)
@@ -301,9 +301,7 @@ func TestPrintLogPages(t *testing.T) {
 	}
 }
 
-// 11-15 job_73b661fdaf9733cae74bcd86: a 1,378,361-byte log whose stored copy held its last 1 MiB; `fab test` printed that
-// copy as the job's output and the push rung refused modules that had run as "never started". A finished job whose stored
-// copy is short of its total prints the node's whole file.
+// A finished job whose stored copy is short of its total prints the node's whole file.
 func TestPrintWholeLogReadsTheNodeFileWhenTheStoredCopyIsCut(t *testing.T) {
 	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 	whole := "PUSH-START tests.early 1\nPUSH-END tests.early\nPUSH-START tests.late 1\n"
@@ -456,8 +454,8 @@ func TestBindClientRootConf(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
-// 11-14: each restart of the door's fabd (7 that night) cut every call in flight. A ResendSafe op that got no answer is
-// sent again on retryDelays and lands on the next fabd; the bundle goes again whole.
+// A ResendSafe op that got no answer is sent again on retryDelays and lands on the next fabd; the bundle goes
+// again whole.
 func TestAResendSafeCallCutByARestartIsSentAgain(t *testing.T) {
 	t.Cleanup(SetRetryDelays([]time.Duration{time.Millisecond, time.Millisecond}))
 	var calls atomic.Int32
@@ -481,7 +479,7 @@ func TestAResendSafeCallCutByARestartIsSentAgain(t *testing.T) {
 
 	calls.Store(0)
 	sink := filepath.Join(t.TempDir(), "artifacts.tar")
-	if _, err := CallSink(testBinding(t, s), proto.Request{Op: "job.artifacts"}, sink, 0); err != nil {
+	if _, err := CallSink(testBinding(t, s), proto.Request{Op: "job.artifacts"}, sink, 0, 0); err != nil {
 		t.Fatalf("job.artifacts across a restart: %v", err)
 	}
 	if n := calls.Load(); n != 2 {
@@ -528,15 +526,15 @@ func TestAResendSafeOpStopsAfterItsScheduleAndARefusalIsFinal(t *testing.T) {
 	}
 }
 
-// shrinkDrain makes a drain's redial quick: drainStart past the refusal's wait_s, drainRedial between dials.
+// shrinkDrain makes a drain's redial quick: restartWait past the refusal's wait_s, drainRedial between dials.
 func shrinkDrain(t *testing.T, start time.Duration) {
-	oldStart, oldRedial := drainStart, drainRedial
-	drainStart, drainRedial = start, time.Millisecond
-	t.Cleanup(func() { drainStart, drainRedial = oldStart, oldRedial })
+	oldStart, oldRedial := restartWait, drainRedial
+	restartWait, drainRedial = func(*Door) time.Duration { return start }, time.Millisecond
+	t.Cleanup(func() { restartWait, drainRedial = oldStart, oldRedial })
 }
 
-// 11-14: each restart of the door's fabd cut every call in flight. A stopping fabd now refuses a connection that has sent
-// no request DRAINING; nothing was asked, so the client dials again whatever the op, and the call lands on the next fabd once.
+// A stopping fabd now refuses a connection that has sent no request DRAINING; nothing was asked, so the client
+// dials again whatever the op, and the call lands on the next fabd once.
 func TestAnyOpRefusedDrainingIsDialedAgainAndSentOnceToTheNextFabd(t *testing.T) {
 	shrinkDrain(t, 2*time.Second)
 	for _, entry := range []struct {
@@ -569,8 +567,7 @@ func TestAnyOpRefusedDrainingIsDialedAgainAndSentOnceToTheNextFabd(t *testing.T)
 	}
 }
 
-// 12-01 (job_358880d1b9fe79f6c4f8682f): a `fab gate --join` log ended on the refusal's line for an hour while the client
-// followed its running job; the next fabd had answered within 67 s and nothing said so. The end of the wait is one line.
+// The end of the wait is one line.
 func TestTheEndOfADrainWaitIsSaidOnce(t *testing.T) {
 	shrinkDrain(t, 2*time.Second)
 	s := fabdtest.New(t, func(string, map[string]any) map[string]any { return okReply(map[string]any{"by": "next"}) })

@@ -12,12 +12,12 @@ use serde_json::{json, Value};
 
 use crate::incidents_dark::{dark_covers, dark_file_path, dark_live, DarkRecord};
 pub use crate::incidents_probes::{
-    evaluate_timer_failed, extract_board_findings, parse_board_owners, probe_agent_link,
-    probe_baseload_switch_log, BOARD_OWNERS_SETTING,
+    evaluate_paused_past_due, evaluate_timer_failed, extract_board_findings, load_pause_registry,
+    parse_board_owners, probe_agent_link, probe_baseload_switch_log, BOARD_OWNERS_SETTING,
     probe_dead_lead, probe_front_socket_hello, probe_hog_tool_child, probe_hook_homes_drift,
-    probe_hub_power_on_ac, probe_kernel_oom, probe_login_expiry,
-    probe_paused_past_due_with_units, probe_quota_underburn, read_host_pressure, repair_agent_link,
-    restart_residents_systemd, scan_hog_tool_children, BoardFinding,
+    probe_hub_power_on_ac, probe_kernel_oom, probe_land_flow, probe_login_expiry,
+    probe_quota_underburn, read_host_pressure, repair_agent_link, restart_residents_systemd,
+    scan_hog_tool_children, BoardFinding, LandFlowBars, PauseRegistryLoad,
 };
 use crate::settings::Settings;
 use crate::{atomic_write_bytes, CommandOutput};
@@ -33,16 +33,19 @@ pub const UNIT_START_HOLD_S: f64 = 300.0;
 pub const AGENT_LINK_ANTIFIGHT_S: f64 = 86_400.0;
 pub const PRESSURE_FULL_AVG10_BAR: f64 = 10.0;
 
-pub const RETIRED_PRIOR: &[(&str, &str)] = &[
+/// Legacy incident rows retired because their services/runners no longer exist.
+pub const RETIRED_INCIDENTS: &[(&str, &str)] = &[
     (
         "chat-node-memory",
-        "fleet-chat-node.service retired in current; in-process chat memory is covered by resident-vitals",
+        "fleet-chat-node.service retired; in-process chat memory is covered by resident-vitals",
     ),
     (
         "runner-drift",
-        "legacy fabric runner/bin + deploy-runner.sh retired in current; native release follow owns drift",
+        "legacy fabric runner/bin + deploy-runner.sh retired; native release follow owns drift",
     ),
 ];
+
+const FRONT_UNITS: &[&str] = &[crate::incidents_probes::FRONT_SYSTEMD_UNIT];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -92,7 +95,7 @@ pub struct IncidentSpec {
     pub every_s: Option<f64>,
 }
 
-/// The 20 live incident specifications (5 bounded auto-repairs + 15 probe+row/page sensors).
+/// The 21 live incident specifications (5 bounded auto-repairs + 16 probe+row/page sensors).
 pub const ENTRIES: &[IncidentSpec] = &[
     // --- 5 bounded auto-repairs ---
     IncidentSpec {
@@ -131,7 +134,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: Some(RepairTier::Tier2InProcessListener),
         fallback_tier: Some(RepairTier::Tier3Restart),
         owner: AlertOwner::Owner,
-        units: &["fleet-fleetd-current.service"],
+        units: FRONT_UNITS,
         self_probe: true,
         every_s: None,
     },
@@ -141,18 +144,18 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: Some(RepairTier::Tier3Restart),
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: &["fleet-fleetd-current.service"],
+        units: FRONT_UNITS,
         self_probe: true,
         every_s: None,
     },
-    // --- 14 probe + bounded latched row/page sensors ---
+    // --- 16 probe + bounded latched row/page sensors ---
     IncidentSpec {
         id: "resident-vitals",
         summary: "resident memory growth and hook latency baseline (stack_pass)",
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: &["fleet-fleetd-current.service"],
+        units: FRONT_UNITS,
         self_probe: false,
         every_s: None,
     },
@@ -288,11 +291,21 @@ pub const ENTRIES: &[IncidentSpec] = &[
     },
     IncidentSpec {
         id: "board-unowned-red",
-        summary: "current board digest free of standing FAIL, DISAGREE, UNKNOWN, or rested-owner findings",
+        summary: "board digest free of standing FAIL, DISAGREE, UNKNOWN, or rested-owner findings",
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
         units: &[],
+        self_probe: false,
+        every_s: None,
+    },
+    IncidentSpec {
+        id: "land-flow-speed",
+        summary: "land queue stall, landed-per-hour and red-train-gate bars over scripts/land-flow's JSON",
+        repair_tier: None,
+        fallback_tier: None,
+        owner: AlertOwner::FabLead,
+        units: &["fleet-land-flow.timer"],
         self_probe: false,
         every_s: None,
     },
@@ -560,16 +573,49 @@ pub struct IncidentEngine {
     signing_cursors: BTreeMap<String, fleetd_chat::store::RoomVerifyCursor>,
 }
 
-/// Per-pass lazy cache of expensive host snapshots (e.g. `systemctl --user list-units`)
-/// shared across probes in one `run_pass` and dropped when the pass ends.
+type ActiveSeatRecordsMap = BTreeMap<String, serde_json::Map<String, Value>>;
+
+/// Per-pass lazy cache of expensive host snapshots (e.g. `systemctl --user list-units`,
+/// `pauses.jsonl`, active seat records) shared across probes in one `run_pass` and dropped when the pass ends.
 #[derive(Default)]
 struct PassUnitCache {
     user_units: Option<crate::doctor_estate::Units>,
+    pause_registries: BTreeMap<PathBuf, crate::incidents_probes::PauseRegistryLoad>,
+    active_seat_records: Option<Result<ActiveSeatRecordsMap, String>>,
 }
 
 impl PassUnitCache {
     fn user_units(&mut self) -> &crate::doctor_estate::Units {
         self.user_units.get_or_insert_with(crate::doctor_estate::user_units)
+    }
+
+    fn pause_registry(&mut self, path: &Path) -> &crate::incidents_probes::PauseRegistryLoad {
+        self.pause_registries
+            .entry(path.to_path_buf())
+            .or_insert_with(|| crate::incidents_probes::load_pause_registry(path))
+    }
+
+    fn active_seat_records(
+        &mut self,
+        global: &Path,
+        front_state_root: Option<&Path>,
+    ) -> &Result<ActiveSeatRecordsMap, String> {
+        self.active_seat_records.get_or_insert_with(|| {
+            let (fleet_global, _, _) = crate::estate_roots(global);
+            crate::incidents_probes::discover_active_seat_records(&fleet_global, front_state_root)
+        })
+    }
+
+    fn timer_failed_inputs(
+        &mut self,
+        pause_path: &Path,
+    ) -> (&crate::doctor_estate::Units, &crate::incidents_probes::PauseRegistryLoad) {
+        let units = self.user_units.get_or_insert_with(crate::doctor_estate::user_units);
+        let pauses = self
+            .pause_registries
+            .entry(pause_path.to_path_buf())
+            .or_insert_with(|| crate::incidents_probes::load_pause_registry(pause_path));
+        (&*units, &*pauses)
     }
 }
 
@@ -823,17 +869,26 @@ impl IncidentEngine {
                 let (grok, local) = self.agent_link_paths();
                 probe_agent_link(&grok, &local)
             }
-            "seat-skills-link" => crate::incidents_probes::probe_seat_skills_links_live(
-                &self.global,
-                self.seams.front_state_root.as_deref(),
-                settings,
-            ),
+            "seat-skills-link" => {
+                let records =
+                    pass_units.active_seat_records(&self.global, self.seams.front_state_root.as_deref());
+                crate::incidents_probes::probe_seat_skills_links_live_with_records(
+                    &self.global,
+                    records,
+                    settings,
+                )
+            }
             "early-hooks" => match &self.seams.hook_homes {
                 Some(homes) => {
-                    let active = crate::incidents_probes::filter_active_hook_homes(
+                    let active_map = pass_units
+                        .active_seat_records(&self.global, self.seams.front_state_root.as_deref())
+                        .as_ref()
+                        .ok();
+                    let active = crate::incidents_probes::filter_active_hook_homes_with_records(
                         homes,
                         &self.global,
                         self.seams.front_state_root.as_deref(),
+                        active_map,
                     );
                     probe_hook_homes_drift(&active)
                 }
@@ -866,8 +921,9 @@ impl IncidentEngine {
             "paused-past-due" => {
                 let fname = settings.text("pause.registry_file");
                 let path = self.state_root.join(if fname.is_empty() { "pauses.jsonl" } else { &fname });
-                let fenced = crate::incidents_probes::fenced_prior_units(settings);
-                crate::incidents_probes::probe_paused_past_due_live(&path, now, &fenced, timeout)
+                let fenced = crate::incidents_probes::fenced_legacy_units(settings);
+                let loaded = pass_units.pause_registry(&path);
+                crate::incidents_probes::probe_paused_past_due_live_loaded(loaded, now, &fenced, timeout)
             }
             "quota-underburn" => {
                 let lead_s = settings.int("incidents.quota_underburn_lead_s").max(0) as f64;
@@ -907,14 +963,20 @@ impl IncidentEngine {
             },
             "timer-failed" => match &self.seams.chat_dir {
                 Some(_) => {
-                    let units = pass_units.user_units();
+                    let fname = settings.text("pause.registry_file");
+                    let pause_path = self
+                        .global
+                        .join(".state")
+                        .join(if fname.is_empty() { "pauses.jsonl" } else { &fname });
+                    let (units, pauses) = pass_units.timer_failed_inputs(&pause_path);
                     let limits = crate::incidents_probes::TimerCensusLimits::from_settings(settings);
-                    crate::incidents_probes::probe_timer_failed_live(
+                    crate::incidents_probes::probe_timer_failed_live_with_pauses(
                         &self.global,
                         settings,
                         now,
                         limits,
                         units,
+                        Some(pauses),
                     )
                 }
                 None => ProbeReading::unknown("not read: estate timers check not bound"),
@@ -996,6 +1058,22 @@ impl IncidentEngine {
                 None => ProbeReading::unknown("not read: hog-tool-child scanner not bound"),
             },
             "board-unowned-red" => self.probe_board_unowned_red(settings, now, timeout),
+            "land-flow-speed" => {
+                let raw = settings.text("incidents.land_flow.path");
+                let raw = if raw.trim().is_empty() {
+                    "~/.cache/pack-vitals/land-flow.json".to_string()
+                } else {
+                    raw
+                };
+                let path = crate::gc_retain::expand_user(raw.trim());
+                let bars = LandFlowBars {
+                    max_age_s: settings.int("incidents.land_flow.max_age_s").max(0) as f64,
+                    oldest_bar_min: settings.number("incidents.land_flow.oldest_bar_min"),
+                    landed_per_h_min: settings.number("incidents.land_flow.landed_per_h_min"),
+                    train_red_max: settings.number("incidents.land_flow.train_red_max"),
+                };
+                Self::probe_land_flow_file(&path, &bars, settings, now)
+            }
             _ => ProbeReading::unknown("no probe bound"),
         }
     }
@@ -1003,6 +1081,35 @@ impl IncidentEngine {
     fn http_probe_max_bytes(settings: &Settings) -> u64 {
         let configured = u64::try_from(settings.int("incidents.document_max_bytes")).unwrap_or(0);
         configured.max(crate::incidents_probes::DEFAULT_HTTP_JSON_MAX_BYTES)
+    }
+
+    /// `land-flow-speed`: read the JSON `scripts/land-flow` writes (bounded, no-follow) and grade it
+    /// with [`probe_land_flow`]; the file's own `now` epoch is the freshness clock, its mtime the
+    /// fallback when the document carries none.
+    fn probe_land_flow_file(path: &Path, bars: &LandFlowBars, settings: &Settings, now: f64) -> ProbeReading {
+        let cap = u64::try_from(settings.int("incidents.document_max_bytes")).unwrap_or(0).max(1024);
+        let (bytes, _cut, meta) = match fleetd_infra::fs::read_no_follow_meta(path, cap, false) {
+            Ok(t) => t,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return ProbeReading::unknown(format!("not read: {} absent", path.display()));
+            }
+            Err(e) => {
+                return ProbeReading::unknown(format!("not read: {}: {e}", path.display()));
+            }
+        };
+        let file_age_s = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| now - d.as_secs_f64());
+        let doc: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return ProbeReading::unknown(format!("not read: {} is not JSON", path.display())),
+        };
+        if !doc.is_object() {
+            return ProbeReading::unknown(format!("not read: {} is not a JSON object", path.display()));
+        }
+        probe_land_flow(&doc, file_age_s, bars, now)
     }
 
     fn probe_health_endpoint(addr: &str, timeout: std::time::Duration, settings: &Settings) -> ProbeReading {
@@ -1027,10 +1134,10 @@ impl IncidentEngine {
             }
         } else if let Some(addr) = &self.seams.loopback_health_addr {
             let max_bytes = Self::http_probe_max_bytes(settings);
-            match crate::incidents_probes::fetch_http_json(addr, "/current?format=json", timeout, max_bytes) {
+            match crate::incidents_probes::fetch_http_json(addr, "/progress?format=json", timeout, max_bytes) {
                 Ok(v) => v,
                 Err(crate::incidents_probes::HttpJsonError::NotFound(msg)) => {
-                    return ProbeReading::unknown(format!("not read: /current disabled ({msg})"));
+                    return ProbeReading::unknown(format!("not read: /progress disabled ({msg})"));
                 }
                 Err(crate::incidents_probes::HttpJsonError::Timeout(msg)) => {
                     let mut r = ProbeReading::unknown(format!("not read: {msg}"));
@@ -1117,20 +1224,20 @@ impl IncidentEngine {
         if standing_desc.is_empty() {
             if owned_count > 0 && pending_count > 0 {
                 return ProbeReading::green(format!(
-                    "current board digest clean ({owned_count} owned red(s), {pending_count} finding(s) under {:.0}s threshold)",
+                    "board digest clean ({owned_count} owned red(s), {pending_count} finding(s) under {:.0}s threshold)",
                     threshold_s
                 ));
             }
             if owned_count > 0 {
                 return ProbeReading::green(format!(
-                    "current board digest clean ({owned_count} owned red(s))"
+                    "board digest clean ({owned_count} owned red(s))"
                 ));
             }
             if pending_count == 0 {
-                return ProbeReading::green("current board digest clean");
+                return ProbeReading::green("board digest clean");
             }
             return ProbeReading::green(format!(
-                "current board digest clean ({pending_count} finding(s) under {:.0}s threshold)",
+                "board digest clean ({pending_count} finding(s) under {:.0}s threshold)",
                 threshold_s
             ));
         }
@@ -1813,7 +1920,7 @@ impl IncidentEngine {
 }
 
 pub fn status_json(snap: &IncidentSnapshot) -> Value {
-    let retired: Vec<Value> = RETIRED_PRIOR
+    let retired: Vec<Value> = RETIRED_INCIDENTS
         .iter()
         .map(|(id, why)| json!({"id": id, "why": why}))
         .collect();

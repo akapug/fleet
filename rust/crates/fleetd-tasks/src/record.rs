@@ -57,6 +57,10 @@ struct Fold {
     placed: HashSet<String>,
     claimed_at: HashMap<String, f64>,
     reports: HashMap<String, (String, String)>,
+    /// Active sweep ordered-rest hand-offs (`id -> (from_seat, to_lead)`), updated incrementally on every
+    /// custody revision (`handoff::is_custody_ev`) so `handoff::return_rested_rows` never re-reads
+    /// `follow.jsonl` history slots from disk.
+    rest_handoffs: HashMap<String, (String, String)>,
     /// Ids whose history index lost slots to the record history bounds: their history can never be answered
     /// whole again, so `history`/`history_between` refuse them by name rather than serve a short one.
     history_evicted: HashSet<String>,
@@ -220,6 +224,13 @@ impl Record {
         }
         if row.get("placed").is_some_and(Value::is_object) { self.fold.placed.insert(id.clone()); }
         if let Some(at) = claim_epoch(&row, self.fold.records.get(&id)) { self.fold.claimed_at.insert(id.clone(), at); }
+        if crate::handoff::is_custody_ev(s(&row, "ev")) {
+            if let Some((seat, lead)) = crate::handoff::sweep_rest_handoff(&row) {
+                self.fold.rest_handoffs.insert(id.clone(), (seat.to_owned(), lead.to_owned()));
+            } else {
+                self.fold.rest_handoffs.remove(&id);
+            }
+        }
         self.fold.records.insert(id, row);
     }
 
@@ -272,6 +283,12 @@ impl Record {
     /// The report a replay key names: (the id it named, the request it carried).
     pub fn report(&self, key: &str) -> Option<(&str, &str)> {
         self.fold.reports.get(key).map(|(id, request)| (id.as_str(), request.as_str()))
+    }
+
+    /// Ids whose latest custody revision (`add`/`handoff`/`claim`/`place`/`move`) is a sweep ordered-rest hand-off:
+    /// `(id, (from_seat, to_lead))`.
+    pub(crate) fn rest_handoffs(&self) -> impl Iterator<Item = (&String, &(String, String))> {
+        self.fold.rest_handoffs.iter()
     }
 
     fn read_slots(&self, id: &str, slots: &[HistorySlot]) -> Result<Vec<Row>, String> {
@@ -364,7 +381,7 @@ impl Record {
         // receipt requires this ledger lock, held from the pre-row read through the custody replacement.
         let mut fitted = false;
         if let Some(prev) = current {
-            let doc = crate::custody::Store::open(self.root(), &self.settings).doc()?;
+            let doc = crate::custody::Store::open(self.root(), &self.settings).doc_summary()?;
             if let Some(rid) = crate::actuator::prepared_on(&doc, &id)? {
                 let rec = &doc["receipts"][rid];
                 if s(&row, "force_receipt") != rid || rec["payload"]["native"]["before"].as_object() != Some(prev)
@@ -555,12 +572,12 @@ fn said(path: &Path, fault: Fault) -> String {
 }
 
 fleetd_infra::heap_opaque!(HistorySlot);
-fleetd_infra::heap_size!(Fold; records, history, placed, claimed_at, reports, history_evicted, history_fronts);
+fleetd_infra::heap_size!(Fold; records, history, placed, claimed_at, reports, rest_handoffs, history_evicted, history_fronts);
 
 impl Record {
     /// The task record's fold split into two readings so the latest-row table and the bounded history
     /// index are measured apart:
-    /// - `records_owner`: `records`, `placed`, `claimed_at`, `reports` under `union::CENSUS_BOUND`.
+    /// - `records_owner`: `records`, `placed`, `claimed_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
     /// - `history_owner`: `history`, `history_fronts`, `history_evicted` under
     ///   `tasks.record_history_max_rows`/`tasks.record_history_max_bytes`.
     pub fn census(
@@ -578,7 +595,8 @@ impl Record {
             .heap_bytes()
             .saturating_add(self.fold.placed.heap_bytes())
             .saturating_add(self.fold.claimed_at.heap_bytes())
-            .saturating_add(self.fold.reports.heap_bytes()) as u64;
+            .saturating_add(self.fold.reports.heap_bytes())
+            .saturating_add(self.fold.rest_handoffs.heap_bytes()) as u64;
         let records = Reading::new(records_owner, records_source, crate::union::CENSUS_BOUND)
             .entries(self.fold.records.len())
             .bytes(records_bytes);
@@ -607,7 +625,7 @@ mod tests {
     #[test]
     fn record_history_does_not_keep_note_bodies_resident_in_ram() {
         let dir = std::env::temp_dir().join(format!(
-            "current-record-history-heap-{}",
+            "fleetd-record-history-heap-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -655,7 +673,7 @@ mod tests {
     /// rows as this one's or drop the rows that did not read.
     #[test]
     fn a_history_slot_that_reads_another_row_or_nothing_is_an_error_never_a_short_history() {
-        let dir = std::env::temp_dir().join(format!("current-record-history-slots-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-record-history-slots-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("follow.jsonl");
@@ -714,7 +732,7 @@ mod tests {
         };
         let open = |tag: &str, settings: &str| {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-            let dir = std::env::temp_dir().join(format!("current-record-history-bound-{tag}-{}-{nanos}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("fleetd-record-history-bound-{tag}-{}-{nanos}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("follow.jsonl"), ledger_rows(&[("task/1", 8), ("task/2", 8)])).unwrap();
@@ -764,7 +782,7 @@ mod tests {
     #[test]
     fn evicted_id_does_not_reenter_history_or_starve_healthy_ids() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("current-record-evicted-starve-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-record-evicted-starve-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -810,7 +828,7 @@ mod tests {
     #[test]
     fn reread_with_lowered_history_bounds_immediately_trims_index() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("current-record-reread-trim-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-record-reread-trim-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -869,7 +887,7 @@ mod tests {
     #[test]
     fn census_splits_record_latest_rows_from_bounded_history_index() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("current-record-census-split-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-record-census-split-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -962,6 +980,217 @@ mod tests {
         let err = tasks.with_record(|_| Ok(())).expect_err("contended lock must return UNKNOWN");
         drop(held);
         assert!(err.contains("UNKNOWN") && err.contains("follow.read_lock_wait_ms"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Record::publish()` reads `custody.json` through `Store::doc_summary()` rather than full
+    /// `Store::doc()`, reading 0 bytes on a warm summary cache while preserving exact prepared-force
+    /// receipt and override fence enforcement.
+    #[test]
+    fn publish_uses_doc_summary_with_zero_rereads_and_enforces_receipt_and_fence() {
+        use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
+        const BODY_PAD_BYTES: usize = 512 * 1024;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "record-publish-summary-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let prev1 = serde_json::json!({
+            "id": "task/1", "kind": "task", "state": "open", "rev": 1, "by": "alice", "title": "plain"
+        });
+        let prev2 = serde_json::json!({
+            "id": "task/2", "kind": "task", "state": "open", "rev": 1, "by": "bob", "title": "fenced"
+        });
+        let prev3 = serde_json::json!({
+            "id": "task/3", "kind": "task", "state": "open", "rev": 1, "by": "alice", "title": "forced"
+        });
+        let planned3 = serde_json::json!({
+            "id": "task/3", "kind": "task", "state": "active", "rev": 2, "by": "carol",
+            "title": "forced", "force_receipt": "rcpt-1"
+        });
+        let mut ledger_text = String::new();
+        for row in [&prev1, &prev2, &prev3] {
+            ledger_text.push_str(&serde_json::to_string(row).unwrap());
+            ledger_text.push('\n');
+        }
+        std::fs::write(dir.join("follow.jsonl"), ledger_text).unwrap();
+
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let store_path = dir.join(&st.custody_store_file);
+        let pad = "p".repeat(BODY_PAD_BYTES);
+        let custody_doc = serde_json::json!({
+            "nouns": {"row": {"task/1": 1, "task/2": 1, "task/3": 1}},
+            "leases": {},
+            "receipts": {
+                "rcpt-1": {
+                    "state": "prepared",
+                    "payload": {
+                        "action": "force",
+                        "row_id": "task/3",
+                        "native": {"before": prev3}
+                    },
+                    "after": {"native": planned3}
+                }
+            },
+            "overrides": {
+                "items": {
+                    "1": {
+                        "id": 1,
+                        "row_id": "task/2",
+                        "active": true,
+                        "old_holder": "bob",
+                        "new_holder": "alice",
+                        "by": "admin",
+                        "reason": "reassign",
+                        "undo": "undo-1"
+                    }
+                }
+            },
+            "bodies": {"row": {"task/1": {"pad": pad}}}
+        });
+        // Write externally (unsettled inside the racy window so DOC_CACHE stays cold), then warm
+        // SUMMARY_CACHE once: if publish() called Store::doc(), store_reads() would increment!
+        let custody_bytes = serde_json::to_vec(&custody_doc).unwrap();
+        replace_atomic(&store_path, &custody_bytes, ReplaceOptions { mode: 0o600 }).unwrap();
+        let store = crate::custody::Store::open(&dir, &st);
+        assert!(store.doc_summary().is_ok());
+
+        let mut record = Record::open(&dir, st).unwrap();
+
+        // 1) Normal publish hits SUMMARY_CACHE with 0 custody store reads and < 64 KiB rchar.
+        let before_reads = crate::custody::store_reads();
+        let before_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let next1 = serde_json::json!({
+            "id": "task/1", "kind": "task", "state": "open", "rev": 2, "by": "alice", "title": "updated"
+        });
+        record
+            .locked(|r| {
+                let cur = r.get("task/1").unwrap().clone();
+                r.publish(next1.as_object().unwrap().clone(), Expect::Row(&cur))
+            })
+            .unwrap();
+        let reads = crate::custody::store_reads() - before_reads;
+        let rchar_delta = fleetd_infra::proc::thread_read_bytes()
+            .unwrap_or(0)
+            .saturating_sub(before_rchar);
+        assert_eq!(reads, 0, "Record::publish must use doc_summary() with 0 full-doc reads");
+        assert!(
+            rchar_delta < 64 * 1024,
+            "Record::publish read {rchar_delta} B on a {BODY_PAD_BYTES} B custody store"
+        );
+
+        // 2) Override fence still blocks fenced seat `bob` while allowing `alice`.
+        let blocked2 = serde_json::json!({
+            "id": "task/2", "kind": "task", "state": "open", "rev": 2, "by": "bob", "title": "blocked"
+        });
+        let err = record
+            .locked(|r| {
+                let cur = r.get("task/2").unwrap().clone();
+                r.publish(blocked2.as_object().unwrap().clone(), Expect::Row(&cur))
+            })
+            .unwrap_err();
+        assert!(err.contains("fenced off task/2"), "unexpected fence error: {err}");
+
+        let allowed2 = serde_json::json!({
+            "id": "task/2", "kind": "task", "state": "open", "rev": 2, "by": "alice", "title": "allowed"
+        });
+        record
+            .locked(|r| {
+                let cur = r.get("task/2").unwrap().clone();
+                r.publish(allowed2.as_object().unwrap().clone(), Expect::Row(&cur))
+            })
+            .unwrap();
+
+        // 3) Prepared force receipt blocks mismatched writes and admits exact planned witness row.
+        let mismatch3 = serde_json::json!({
+            "id": "task/3", "kind": "task", "state": "open", "rev": 2, "by": "alice", "title": "other"
+        });
+        let err = record
+            .locked(|r| {
+                let cur = r.get("task/3").unwrap().clone();
+                r.publish(mismatch3.as_object().unwrap().clone(), Expect::Row(&cur))
+            })
+            .unwrap_err();
+        assert!(err.contains("prepared force"), "unexpected receipt error: {err}");
+
+        record
+            .locked(|r| {
+                let cur = r.get("task/3").unwrap().clone();
+                r.publish(planned3.as_object().unwrap().clone(), Expect::Row(&cur))
+            })
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Fold::rest_handoffs` survives history-index eviction and resets cleanly when the ledger is truncated/replaced.
+    #[test]
+    fn rest_handoffs_survives_history_eviction_and_resets_on_compaction() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-record-rest-handoffs-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rest_note = "its owner rested-seat rests on the-owner's order; lead-a is its project lead";
+        let mk = |id: &str, rev: usize, ev: &str, by: &str, owner: &str, note: &str| {
+            serde_json::json!({
+                "id": id, "kind": "task", "state": "open", "owner": owner,
+                "at": 1_700_000_000.0 + rev as f64, "created": 1_700_000_000.0,
+                "rev": rev, "ev": ev, "by": by, "note": note,
+            })
+        };
+        let mut lines = String::new();
+        for row in [
+            mk("task/1", 1, "add", "rested-seat", "rested-seat", ""),
+            mk("task/1", 2, "handoff", "fleetd", "lead-a", rest_note),
+            mk("task/1", 3, "comment", "lead-a", "lead-a", "comment after rest"),
+            mk("task/2", 1, "add", "other", "other", ""),
+            mk("task/2", 2, "comment", "other", "other", "c1"),
+            mk("task/2", 3, "comment", "other", "other", "c2"),
+            mk("task/2", 4, "comment", "other", "other", "c3"),
+        ] {
+            lines.push_str(&serde_json::to_string(&row).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(dir.join("follow.jsonl"), &lines).unwrap();
+        // Force task/1's history index to evict (cap 4 rows -> task/1's 3 slots evicted while task/2 keeps its 4).
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"tasks.record_history_max_rows": 4, "tasks.record_history_max_bytes": 1048576}"#,
+        )
+        .unwrap();
+
+        let mut rec = Record::open(&dir, Settings::load(&dir).unwrap()).unwrap();
+        assert!(rec.history("task/1").is_err(), "task/1 history must be evicted under cap 4");
+        let got: BTreeMap<String, (String, String)> = rec
+            .rest_handoffs()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(
+            got.get("task/1"),
+            Some(&("rested-seat".to_owned(), "lead-a".to_owned())),
+            "rest_handoffs must survive history eviction"
+        );
+        assert!(!got.contains_key("task/2"));
+
+        // Truncate/compact ledger to a shorter file where task/1 has only `add` (no rest handoff):
+        // fold_tail must reset Fold and clear stale rest_handoffs.
+        let compacted = format!("{}\n", serde_json::to_string(&mk("task/1", 1, "add", "rested-seat", "rested-seat", "")).unwrap());
+        std::fs::write(dir.join("follow.jsonl"), compacted).unwrap();
+        rec.refresh().unwrap();
+        assert_eq!(rec.rest_handoffs().count(), 0, "compaction/reset must clear stale rest_handoffs");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

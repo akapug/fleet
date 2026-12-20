@@ -272,7 +272,7 @@ fn serve_names(root: &Path, args: &[String]) -> CliAnswer {
     if args.iter().any(|a| a != "--json") {
         return CliAnswer::refuse(2, SHORT_USAGE.to_owned());
     }
-    let register = match crate::settings::Settings::load(root).and_then(|s| crate::capacity::read_register_with_current(root, &s)) {
+    let register = match crate::settings::Settings::load(root).and_then(|s| crate::capacity::read_register_with_front(root, &s)) {
         Ok(r) => r,
         Err(why) => return CliAnswer::refuse(1, format!("fleet accounts names: UNKNOWN: {why}")),
     };

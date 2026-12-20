@@ -10,8 +10,6 @@ import (
 	"github.com/akapug/fleet/client/internal/fabdtest"
 )
 
-// Pin fallback (fabd/testoptions.rst): a job that ran on a node other than its pin carries placement_note, and a
-// following client prints it once on stderr, quiet or not (fabd/client.py's follow).
 func TestFollowSaysOnceWhereAMovedPinRan(t *testing.T) {
 	const note = "ran on node-b, not node-a (preference fell back after 61 s: node-a is held; node.pin_patience_s 60, --fallback)"
 	var waits atomic.Int32
@@ -21,13 +19,13 @@ func TestFollowSaysOnceWhereAMovedPinRan(t *testing.T) {
 		}
 		switch waits.Add(1) {
 		case 1:
-			return okReply(map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{
+			return okReply(map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{"job_id": fields["job"],
 				"revision": 1, "terminal": false, "node": "node-b", "placement_note": note})})
 		case 2:
-			return okReply(map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{
+			return okReply(map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{"job_id": fields["job"],
 				"revision": 2, "terminal": false, "node": "node-b", "phase": "exec", "placement_note": note})})
 		}
-		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{
+		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"],
 			"revision": 3, "node": "node-b", "placement_note": note})})
 	})
 	old := os.Stderr
@@ -53,8 +51,8 @@ func TestFollowSaysOnceWhereAMovedPinRan(t *testing.T) {
 	}
 }
 
-// The fallback line comes before the state line naming the node (11-21: three fallback runs were read as if they ran
-// on the named node, the note one line under "RUNNING node-b"): the first line that names a node says it is not the pin.
+// The fallback line comes before the state line naming the node: the first line that names a node says it is not
+// the pin.
 func TestFollowSaysAFallbackBeforeTheNodeItRanOn(t *testing.T) {
 	const note = "ran on node-b, not node-a (preference fell back after 61 s: node-a is held; node.pin_patience_s 60, --fallback)"
 	var waits atomic.Int32
@@ -64,13 +62,13 @@ func TestFollowSaysAFallbackBeforeTheNodeItRanOn(t *testing.T) {
 		}
 		switch waits.Add(1) {
 		case 1:
-			return okReply(map[string]any{"job": fabdtest.Job("ACCEPTED", map[string]any{
+			return okReply(map[string]any{"job": fabdtest.Job("ACCEPTED", map[string]any{"job_id": fields["job"],
 				"revision": 1, "terminal": false, "node": nil})})
 		case 2:
-			return okReply(map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{
+			return okReply(map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{"job_id": fields["job"],
 				"revision": 2, "terminal": false, "node": "node-b", "placement_note": note})})
 		}
-		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{
+		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"],
 			"revision": 3, "node": "node-b", "placement_note": note})})
 	})
 	old := os.Stderr

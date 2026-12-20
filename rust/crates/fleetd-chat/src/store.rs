@@ -248,21 +248,87 @@ pub fn canonical_json_bytes(val: &Value) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&canon)?)
 }
 
-/// Byte-exact `arc-chat-row/1\n` || canonical_json(row without `ksig`).
-pub fn canonical_row_bytes(row: &Value) -> Result<Vec<u8>> {
+struct CanonicalValue<'a>(&'a Value);
+
+fn serialize_canonical_map<S: serde::Serializer>(
+    map: &Map<String, Value>,
+    skip_key: Option<&str>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let skip_present = skip_key.is_some_and(|k| map.contains_key(k));
+    let len = map.len() - usize::from(skip_present);
+    let mut prev: Option<&str> = None;
+    let mut is_sorted = true;
+    for k in map.keys() {
+        if prev.is_some_and(|p| p > k.as_str()) {
+            is_sorted = false;
+            break;
+        }
+        prev = Some(k.as_str());
+    }
+    let mut m = serializer.serialize_map(Some(len))?;
+    if is_sorted {
+        for (k, v) in map {
+            if skip_key == Some(k.as_str()) {
+                continue;
+            }
+            m.serialize_entry(k, &CanonicalValue(v))?;
+        }
+    } else {
+        let mut entries: Vec<(&str, &Value)> = map
+            .iter()
+            .filter(|(k, _)| skip_key != Some(k.as_str()))
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in entries {
+            m.serialize_entry(k, &CanonicalValue(v))?;
+        }
+    }
+    m.end()
+}
+
+impl serde::Serialize for CanonicalValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => serialize_canonical_map(map, None, serializer),
+            Value::Array(items) => {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&CanonicalValue(item))?;
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+struct CanonicalRowWithoutKsig<'a>(&'a Map<String, Value>);
+
+impl serde::Serialize for CanonicalRowWithoutKsig<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serialize_canonical_map(self.0, Some("ksig"), serializer)
+    }
+}
+
+/// Write byte-exact `arc-chat-row/1\n` || canonical_json(row without `ksig`) into `out` without cloning `Value`.
+fn canonical_row_bytes_into(row: &Value, out: &mut Vec<u8>) -> Result<()> {
     let obj = row
         .as_object()
         .ok_or_else(|| ChatError::InvalidInput("chat row must be a JSON object".into()))?;
-    let mut stripped = Map::new();
-    for (k, v) in obj {
-        if k != "ksig" {
-            stripped.insert(k.clone(), canonicalize_value(v));
-        }
-    }
-    let body = serde_json::to_vec(&Value::Object(stripped))?;
-    let mut out = Vec::with_capacity(KSIG_DOMAIN.len() + body.len());
+    out.clear();
     out.extend_from_slice(KSIG_DOMAIN);
-    out.extend_from_slice(&body);
+    serde_json::to_writer(&mut *out, &CanonicalRowWithoutKsig(obj))?;
+    Ok(())
+}
+
+/// Byte-exact `arc-chat-row/1\n` || canonical_json(row without `ksig`).
+pub fn canonical_row_bytes(row: &Value) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(256);
+    canonical_row_bytes_into(row, &mut out)?;
     Ok(out)
 }
 
@@ -292,49 +358,190 @@ fn b2b_nfc(s: &str) -> String {
     blake2b_hex(normalized.as_bytes(), 32)
 }
 
-pub fn payload_for(row: &ChatRow) -> String {
-    if let Some(react) = row.react.as_deref().filter(|s| !s.is_empty()) {
-        let verb = if row.un.unwrap_or(false) {
-            "unreact"
-        } else {
-            "react"
-        };
-        let joined = [
-            reply_field(verb),
-            reply_field(row.tts.as_deref().unwrap_or("")),
-            reply_field(row.tfrom.as_deref().unwrap_or("")),
-            reply_field(react),
-            reply_field(row.from.as_str()),
-        ]
-        .join(FIELD_SEP);
-        return format!("{REACT_TAG}{}", b2b_nfc(&joined));
+struct PayloadFields<'a> {
+    from: &'a str,
+    text: Option<&'a str>,
+    reply_to: Option<&'a str>,
+    rts: Option<&'a str>,
+    rfrom: Option<&'a str>,
+    rtext: Option<&'a str>,
+    react: Option<&'a str>,
+    un: Option<bool>,
+    tts: Option<&'a str>,
+    tfrom: Option<&'a str>,
+    vlane: Option<&'a str>,
+    vtip: Option<&'a str>,
+    vrid: Option<&'a str>,
+    vref: Option<&'a str>,
+}
+
+impl PayloadFields<'_> {
+    fn non_empty(s: Option<&str>) -> bool {
+        s.is_some_and(|s| !s.is_empty())
     }
-    let body = row.text.as_deref().unwrap_or("");
-    if row.is_verdict() {
-        let joined = [
-            reply_field(row.vlane.as_deref().unwrap_or("")),
-            reply_field(row.vtip.as_deref().unwrap_or("")),
-            reply_field(row.vrid.as_deref().unwrap_or("")),
-            reply_field(row.vref.as_deref().unwrap_or("")),
-            reply_field(body),
-        ]
-        .join(FIELD_SEP);
-        return format!("{VERDICT_TAG}{}", b2b_nfc(&joined));
+
+    fn is_reply(&self) -> bool {
+        !Self::non_empty(self.react) && (Self::non_empty(self.reply_to) || Self::non_empty(self.rts))
     }
-    if row.is_reply() {
-        let mut fields = vec![
-            reply_field(row.reply_to.as_deref().unwrap_or("")),
-            reply_field(row.rts.as_deref().unwrap_or("")),
-            reply_field(row.rfrom.as_deref().unwrap_or("")),
-        ];
-        if let Some(rt) = row.rtext.as_deref() {
-            fields.push(reply_field(rt));
+
+    fn is_verdict(&self) -> bool {
+        Self::non_empty(self.vtip) && Self::non_empty(self.vrid)
+    }
+
+    fn compute(&self) -> String {
+        if let Some(react) = self.react.filter(|s| !s.is_empty()) {
+            let verb = if self.un.unwrap_or(false) {
+                "unreact"
+            } else {
+                "react"
+            };
+            let joined = [
+                reply_field(verb),
+                reply_field(self.tts.unwrap_or("")),
+                reply_field(self.tfrom.unwrap_or("")),
+                reply_field(react),
+                reply_field(self.from),
+            ]
+            .join(FIELD_SEP);
+            return format!("{REACT_TAG}{}", b2b_nfc(&joined));
         }
-        fields.push(reply_field(body));
-        let joined = fields.join(FIELD_SEP);
-        return format!("{REPLY_TAG}{}", b2b_nfc(&joined));
+        let body = self.text.unwrap_or("");
+        if self.is_verdict() {
+            let joined = [
+                reply_field(self.vlane.unwrap_or("")),
+                reply_field(self.vtip.unwrap_or("")),
+                reply_field(self.vrid.unwrap_or("")),
+                reply_field(self.vref.unwrap_or("")),
+                reply_field(body),
+            ]
+            .join(FIELD_SEP);
+            return format!("{VERDICT_TAG}{}", b2b_nfc(&joined));
+        }
+        if self.is_reply() {
+            let mut fields = vec![
+                reply_field(self.reply_to.unwrap_or("")),
+                reply_field(self.rts.unwrap_or("")),
+                reply_field(self.rfrom.unwrap_or("")),
+            ];
+            if let Some(rt) = self.rtext {
+                fields.push(reply_field(rt));
+            }
+            fields.push(reply_field(body));
+            let joined = fields.join(FIELD_SEP);
+            return format!("{REPLY_TAG}{}", b2b_nfc(&joined));
+        }
+        format!("{CHAT_TAG}{}", b2b_nfc(body))
     }
-    format!("{CHAT_TAG}{}", b2b_nfc(body))
+}
+
+fn payload_fields_from_obj(obj: &Map<String, Value>) -> PayloadFields<'_> {
+    let str_opt = |k: &str| obj.get(k).and_then(Value::as_str);
+    PayloadFields {
+        from: str_opt("from").unwrap_or(""),
+        text: str_opt("text"),
+        reply_to: str_opt("reply_to"),
+        rts: str_opt("rts"),
+        rfrom: str_opt("rfrom"),
+        rtext: str_opt("rtext"),
+        react: str_opt("react"),
+        un: obj.get("un").and_then(Value::as_bool),
+        tts: str_opt("tts"),
+        tfrom: str_opt("tfrom"),
+        vlane: str_opt("vlane"),
+        vtip: str_opt("vtip"),
+        vrid: str_opt("vrid"),
+        vref: str_opt("vref"),
+    }
+}
+
+/// Zero-allocation schema check matching `serde_json::from_str::<ChatRow>` for torn-row detection.
+fn validate_chat_row_object(obj: &Map<String, Value>) -> bool {
+    let mut has_ts = false;
+    let mut has_from = false;
+    for (k, v) in obj {
+        match k.as_str() {
+            "ts" => {
+                if !v.is_string() {
+                    return false;
+                }
+                has_ts = true;
+            }
+            "from" => {
+                if !v.is_string() {
+                    return false;
+                }
+                has_from = true;
+            }
+            "id" | "text" | "reply_to" | "rts" | "rfrom" | "rtext" | "react" | "tts" | "tfrom"
+            | "vlane" | "vtip" | "vrid" | "vref" | "payload" | "origin" | "event" | "idem_key" => {
+                if !v.is_null() && !v.is_string() {
+                    return false;
+                }
+            }
+            "to" => {
+                if !v.is_null() && !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)) {
+                    return false;
+                }
+            }
+            "un" | "redacted_quote" => {
+                if !v.is_null() && !v.is_boolean() {
+                    return false;
+                }
+            }
+            "chain" => {
+                if !v.is_null() && v.as_u64().is_none() {
+                    return false;
+                }
+            }
+            "redacted" => {
+                if !v.is_null()
+                    && !v.as_object().is_some_and(|r| {
+                        r.get("by").is_some_and(Value::is_string)
+                            && r.get("at").is_some_and(Value::is_string)
+                            && r.get("because").is_some_and(Value::is_string)
+                    })
+                {
+                    return false;
+                }
+            }
+            "ksig"
+                if !v.is_null()
+                    && !v.as_object().is_some_and(|ks| {
+                        ks.get("v")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .is_some()
+                            && ks.get("pk").is_some_and(Value::is_string)
+                            && ks.get("sig").is_some_and(Value::is_string)
+                            && ks.get("at").is_none_or(|a| a.is_null() || a.as_u64().is_some())
+                    })
+                => {
+                    return false;
+                }
+            _ => {}
+        }
+    }
+    has_ts && has_from
+}
+
+pub fn payload_for(row: &ChatRow) -> String {
+    PayloadFields {
+        from: row.from.as_str(),
+        text: row.text.as_deref(),
+        reply_to: row.reply_to.as_deref(),
+        rts: row.rts.as_deref(),
+        rfrom: row.rfrom.as_deref(),
+        rtext: row.rtext.as_deref(),
+        react: row.react.as_deref(),
+        un: row.un,
+        tts: row.tts.as_deref(),
+        tfrom: row.tfrom.as_deref(),
+        vlane: row.vlane.as_deref(),
+        vtip: row.vtip.as_deref(),
+        vrid: row.vrid.as_deref(),
+        vref: row.vref.as_deref(),
+    }
+    .compute()
 }
 
 // ---------------------------------------------------------------------------
@@ -822,6 +1029,22 @@ impl ChatStore {
         machine_states: &BTreeMap<String, String>,
         aliases: &BTreeMap<String, BTreeSet<String>>,
     ) -> (String, Option<String>) {
+        let memo_cap = crate::settings::Settings::new(self.settings_root())
+            .int("chat_signing.verify_memo")
+            .clamp(0, 1_048_576) as usize;
+        let mut canon_buf = Vec::with_capacity(256);
+        self.verify_row_value_with_memo(raw, ring, machine_states, aliases, memo_cap, &mut canon_buf)
+    }
+
+    fn verify_row_value_with_memo(
+        &self,
+        raw: &Value,
+        ring: &BTreeMap<String, String>,
+        machine_states: &BTreeMap<String, String>,
+        aliases: &BTreeMap<String, BTreeSet<String>>,
+        memo_cap: usize,
+        canon_buf: &mut Vec<u8>,
+    ) -> (String, Option<String>) {
         let Some(obj) = raw.as_object() else {
             return (STATE_BAD_SIG.into(), Some("row is not an object".into()));
         };
@@ -831,20 +1054,39 @@ impl ChatStore {
         if ks_val.is_null() {
             return (STATE_UNSIGNED.into(), None);
         }
-        let Ok(ks) = serde_json::from_value::<Ksig>(ks_val.clone()) else {
+        let Some(ks_obj) = ks_val.as_object() else {
             return (
                 STATE_BAD_SIG.into(),
                 Some("the signature field is malformed".into()),
             );
         };
-        if ks.v != KSIG_VERSION {
+        let Some(ks_v) = ks_obj
+            .get("v")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            return (
+                STATE_BAD_SIG.into(),
+                Some("the signature field is malformed".into()),
+            );
+        };
+        let (Some(ks_pk), Some(ks_sig)) = (
+            ks_obj.get("pk").and_then(Value::as_str),
+            ks_obj.get("sig").and_then(Value::as_str),
+        ) else {
+            return (
+                STATE_BAD_SIG.into(),
+                Some("the signature field is malformed".into()),
+            );
+        };
+        if ks_obj.get("at").is_some_and(|a| !a.is_null() && a.as_u64().is_none()) || ks_v != KSIG_VERSION {
             return (
                 STATE_BAD_SIG.into(),
                 Some("the signature field is malformed".into()),
             );
         }
-        let pk_hex = ks.pk.to_lowercase();
-        let sig_hex = ks.sig.to_lowercase();
+        let pk_hex = ks_pk.to_lowercase();
+        let sig_hex = ks_sig.to_lowercase();
         let (Some(pk_vec), Some(sig_vec)) = (
             crypto::hex_decode_lower(&pk_hex),
             crypto::hex_decode_lower(&sig_hex),
@@ -863,16 +1105,13 @@ impl ChatStore {
                 Some("the signature field has wrong length".into()),
             );
         };
-        let Ok(body) = canonical_row_bytes(raw) else {
+        if canonical_row_bytes_into(raw, canon_buf).is_err() {
             return (
                 STATE_BAD_SIG.into(),
                 Some("the row does not canonicalize".into()),
             );
-        };
-        let memo_cap = crate::settings::Settings::new(self.settings_root())
-            .int("chat_signing.verify_memo")
-            .clamp(0, 1_048_576) as usize;
-        if !verify_ed25519_memo(&pk, &body, &sig, memo_cap) {
+        }
+        if !verify_ed25519_memo(&pk, canon_buf, &sig, memo_cap) {
             return (
                 STATE_BAD_SIG.into(),
                 Some(format!(
@@ -1078,6 +1317,11 @@ impl ChatStore {
             findings: Vec::new(),
         };
 
+        let memo_cap = crate::settings::Settings::new(self.settings_root())
+            .int("chat_signing.verify_memo")
+            .clamp(0, 1_048_576) as usize;
+        let mut canon_buf = Vec::with_capacity(512);
+
         for raw_line in bytes.split(|&b| b == b'\n') {
             if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
@@ -1119,8 +1363,14 @@ impl ChatStore {
                     row_ts.is_none_or(|t| t >= cutoff)
                 }
             };
-            let (ksig_state, ksig_detail) =
-                self.verify_row_value(&val, &ring, &machine_states, &aliases);
+            let (ksig_state, ksig_detail) = self.verify_row_value_with_memo(
+                &val,
+                &ring,
+                &machine_states,
+                &aliases,
+                memo_cap,
+                &mut canon_buf,
+            );
             let bad_sig_in_window = ksig_state == STATE_BAD_SIG && within_window;
             match ksig_state.as_str() {
                 STATE_VERIFIED => summary.verified += 1,
@@ -1200,29 +1450,33 @@ impl ChatStore {
     /// - Append-only growth (`dev/ino` match, `len > cursor.offset`, matching suffix proof of up to
     ///   `proof_bytes` immediately before `cursor.offset`): seeks straight to `cursor.offset` and
     ///   verifies only newly appended lines.
-    /// - Truncation, rotation (`dev/ino` change), in-place rewrite, suffix-proof mismatch, or
-    ///   keyring fingerprint change: resets the cursor and streams from byte 0, skipping Ed25519
-    ///   on rows strictly older than `since_ts` while still checking every row's chain payload
-    ///   `MISMATCH` and failing closed on unparseable timestamps.
-    /// - Bounded by `max_bytes` (`incidents.cursor_bytes`) per pass: stops cleanly at a line
-    ///   boundary so the caller sees `!cursor.caught_up()` (UNKNOWN backlog, never a premature
-    ///   GREEN) until EOF is reached.
-    pub fn verify_room_incremental(
+    /// - Cold start, cursor reset (truncation, rotation, rewrite, suffix-proof mismatch, or
+    ///   keyring change), or a cursor that has aged past `since_ts`: when `since_ts` is set and the
+    ///   remaining span exceeds `FAST_SEEK_MIN_SPAN`, fast-seeks / binary-searches by row timestamp
+    ///   past pre-cutoff history (`cutoff - 300 s` safety margin), while failing closed on any
+    ///   corrupt, torn, oversized, or unparseable line inside the window.
+    /// - Separates this call's remaining pass byte budget (`pass_budget_bytes`, which may be `0`
+    ///   to defer changed rooms without reading them) from the configured per-lane maximum budget
+    ///   (`lane_max_bytes`, used for oversized-row faults): stops cleanly at a line boundary so the
+    ///   caller sees `!cursor.caught_up()` (UNKNOWN backlog, never a premature GREEN) until EOF is
+    ///   reached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_room_incremental_bounded(
         &self,
         room: &str,
         ctx: &VerifyContext,
         since_ts: Option<f64>,
         proof_bytes: usize,
-        max_bytes: u64,
+        pass_budget_bytes: u64,
+        lane_max_bytes: u64,
         cursor: &mut RoomVerifyCursor,
     ) -> IncrementalRoomVerdict {
         let resolved = match self.resolve_dm_target(room) {
             Ok(r) => r,
             Err(e) => {
                 return IncrementalRoomVerdict {
-                    bad_sig: 0,
-                    mismatch: 0,
                     fault: Some(e.to_string()),
+                    ..IncrementalRoomVerdict::default()
                 };
             }
         };
@@ -1231,9 +1485,8 @@ impl ChatStore {
             Ok(m) if m.file_type().is_file() => m,
             Ok(_) => {
                 return IncrementalRoomVerdict {
-                    bad_sig: 0,
-                    mismatch: 0,
                     fault: Some("unreadable".into()),
+                    ..IncrementalRoomVerdict::default()
                 };
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1242,9 +1495,8 @@ impl ChatStore {
             }
             Err(_) => {
                 return IncrementalRoomVerdict {
-                    bad_sig: 0,
-                    mismatch: 0,
                     fault: Some("unreadable".into()),
+                    ..IncrementalRoomVerdict::default()
                 };
             }
         };
@@ -1259,6 +1511,13 @@ impl ChatStore {
             return cursor.verdict();
         }
 
+        if pass_budget_bytes == 0 {
+            cursor.prune_bad_sigs(since_ts);
+            let mut v = cursor.verdict();
+            v.deferred = true;
+            return v;
+        }
+
         let mut opts = OpenOptions::new();
         opts.read(true);
         let mut file = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
@@ -1269,9 +1528,8 @@ impl ChatStore {
             }
             Err(_) => {
                 return IncrementalRoomVerdict {
-                    bad_sig: 0,
-                    mismatch: 0,
                     fault: Some("unreadable".into()),
+                    ..IncrementalRoomVerdict::default()
                 };
             }
         };
@@ -1279,13 +1537,13 @@ impl ChatStore {
             Ok(m) if m.is_file() => m,
             _ => {
                 return IncrementalRoomVerdict {
-                    bad_sig: 0,
-                    mismatch: 0,
                     fault: Some("unreadable".into()),
+                    ..IncrementalRoomVerdict::default()
                 };
             }
         };
         let fstat = FileStatStamp::from_metadata(&fmd);
+        let mut bytes_read = 0u64;
 
         // Append-only fast path requires same (dev, ino), strict growth (`len > offset`),
         // unchanged keyring fingerprint, no prior fault, and exact suffix-proof match.
@@ -1306,6 +1564,9 @@ impl ChatStore {
                     .seek(SeekFrom::Start(cursor.offset - plen))
                     .and_then(|_| file.read_exact(&mut check_buf))
                     .is_ok();
+                if ok {
+                    bytes_read = bytes_read.saturating_add(plen);
+                }
                 if !ok || check_buf != cursor.proof_tail {
                     can_append = false;
                 }
@@ -1316,107 +1577,190 @@ impl ChatStore {
             cursor.reset();
         }
 
-        if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
-            return IncrementalRoomVerdict {
-                bad_sig: 0,
-                mismatch: 0,
-                fault: Some("unreadable".into()),
-            };
+        let lane_cap = lane_max_bytes.max(MIN_LANE_CAP_BYTES);
+        let room_budget = pass_budget_bytes.min(lane_cap);
+
+        // Fast-seek past pre-cutoff history on cold start, reset, or when an existing cursor has
+        // aged past the rolling `since_ts` window.
+        let mut start_offset = cursor.offset;
+        let mut probed = 0u64;
+        let mut seek_converged = true;
+        if let Some(cutoff) = since_ts {
+            let needs_seek = !cursor.window_reached
+                || cursor
+                    .last_row_ts
+                    .is_some_and(|t| t < cutoff - FAST_SEEK_SLACK_S);
+            if needs_seek
+                && fstat.len.saturating_sub(start_offset) > FAST_SEEK_TAIL_CHUNK as u64
+                && lane_cap >= FAST_SEEK_TAIL_CHUNK as u64
+            {
+                let probe_cap = room_budget.saturating_sub(bytes_read);
+                let min_probe = if fstat.len.saturating_sub(start_offset) > FAST_SEEK_MIN_SPAN {
+                    FAST_SEEK_MIN_SPAN
+                } else {
+                    FAST_SEEK_TAIL_CHUNK as u64
+                };
+                if probe_cap < min_probe && pass_budget_bytes < lane_cap {
+                    cursor.prune_bad_sigs(since_ts);
+                    let mut v = cursor.verdict();
+                    v.bytes_read = bytes_read;
+                    v.deferred = true;
+                    return v;
+                }
+                let (sought, p, converged) =
+                    seek_window_start(&mut file, start_offset, fstat.len, cutoff, probe_cap);
+                probed = p;
+                bytes_read = bytes_read.saturating_add(p);
+                seek_converged = converged;
+                if sought > start_offset {
+                    start_offset = sought;
+                }
+                if converged {
+                    cursor.window_reached = true;
+                    cursor.last_row_ts = None;
+                }
+            } else {
+                cursor.window_reached = true;
+            }
         }
 
-        let budget = max_bytes.max(1);
-        let mut new_offset = cursor.offset;
+        let verify_budget = room_budget.saturating_sub(probed);
+        let mut new_offset = start_offset;
         let mut consumed_any = false;
-        let mut reader = BufReader::with_capacity(64 * 1024, (&mut file).take(budget));
-        let mut line_buf: Vec<u8> = Vec::with_capacity(2048);
+        let mut deferred = false;
 
-        loop {
-            line_buf.clear();
-            let n = match reader.read_until(b'\n', &mut line_buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => {
-                    cursor.fault = Some("unreadable".into());
-                    break;
+        if !seek_converged {
+            deferred = true;
+        } else if new_offset < fstat.len {
+            if verify_budget == 0 {
+                deferred = true;
+            } else {
+                if file.seek(SeekFrom::Start(new_offset)).is_err() {
+                    return IncrementalRoomVerdict {
+                        fault: Some("unreadable".into()),
+                        bytes_read,
+                        ..IncrementalRoomVerdict::default()
+                    };
                 }
-            };
-            let ends_nl = line_buf.last() == Some(&b'\n');
-            let hit_budget = !ends_nl && (new_offset + n as u64) < fstat.len;
-            if hit_budget {
-                if !consumed_any {
-                    cursor.fault = Some(format!("oversized chat row exceeds cursor_bytes ({budget})"));
-                }
-                break;
-            }
-            let trimmed = if ends_nl { &line_buf[..n - 1] } else { &line_buf[..n] };
-            if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
-                new_offset += n as u64;
-                consumed_any = true;
-                continue;
-            }
-            let text = match std::str::from_utf8(trimmed) {
-                Ok(s) => s,
-                Err(_) => {
-                    if ends_nl {
-                        cursor.fault = Some("undecodable".into());
-                        new_offset += n as u64;
-                        consumed_any = true;
-                    } else {
-                        cursor.fault = Some("undecodable".into());
+
+                let mut reader = BufReader::with_capacity(64 * 1024, (&mut file).take(verify_budget));
+                let mut line_buf: Vec<u8> = Vec::with_capacity(2048);
+                let mut canon_buf: Vec<u8> = Vec::with_capacity(2048);
+
+                loop {
+                    line_buf.clear();
+                    let n = match reader.read_until(b'\n', &mut line_buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => {
+                            cursor.fault = Some("unreadable".into());
+                            break;
+                        }
+                    };
+                    bytes_read = bytes_read.saturating_add(n as u64);
+                    let ends_nl = line_buf.last() == Some(&b'\n');
+                    let hit_budget = !ends_nl && (new_offset + n as u64) < fstat.len;
+                    if hit_budget {
+                        if !consumed_any {
+                            if verify_budget >= lane_cap {
+                                cursor.fault = Some(format!(
+                                    "oversized chat row exceeds cursor_bytes ({lane_cap})"
+                                ));
+                            } else {
+                                deferred = true;
+                            }
+                        }
                         break;
                     }
-                    continue;
-                }
-            };
-            let row: ChatRow = match serde_json::from_str(text) {
-                Ok(r) => r,
-                Err(_) => {
-                    if cursor.fault.is_none() {
-                        cursor.fault = Some("torn-rows".into());
-                    }
-                    if ends_nl {
+                    let trimmed = if ends_nl { &line_buf[..n - 1] } else { &line_buf[..n] };
+                    if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
                         new_offset += n as u64;
                         consumed_any = true;
                         continue;
                     }
-                    // Leave cursor before an incomplete trailing fragment so a later append re-reads it.
-                    break;
-                }
-            };
-            new_offset += n as u64;
-            consumed_any = true;
+                    let text = match std::str::from_utf8(trimmed) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            if ends_nl {
+                                cursor.fault = Some("undecodable".into());
+                                new_offset += n as u64;
+                                consumed_any = true;
+                            } else {
+                                cursor.fault = Some("undecodable".into());
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let val: Value = match serde_json::from_str::<Value>(text) {
+                        Ok(v) if v.as_object().is_some_and(validate_chat_row_object) => v,
+                        _ => {
+                            if cursor.fault.is_none() {
+                                cursor.fault = Some("torn-rows".into());
+                            }
+                            if ends_nl {
+                                new_offset += n as u64;
+                                consumed_any = true;
+                                continue;
+                            }
+                            // Leave cursor before an incomplete trailing fragment so a later append re-reads it.
+                            break;
+                        }
+                    };
+                    let Some(obj) = val.as_object() else {
+                        unreachable!();
+                    };
+                    new_offset += n as u64;
+                    consumed_any = true;
 
-            let row_ts = parse_row_ts(&row);
-            let within_window = since_ts.is_none_or(|cutoff| row_ts.is_none_or(|t| t >= cutoff));
-
-            if within_window && row.ksig.is_some() {
-                if let Ok(val) = serde_json::from_str::<Value>(text) {
-                    let (ksig_state, _) =
-                        self.verify_row_value(&val, &ctx.ring, &ctx.machine_states, &ctx.aliases);
-                    if ksig_state == STATE_BAD_SIG {
-                        cursor.push_bad_sig(row_ts, dsan(&row.from));
+                    let ts = obj.get("ts").and_then(Value::as_str).unwrap_or("");
+                    let ksig_at = obj
+                        .get("ksig")
+                        .and_then(Value::as_object)
+                        .and_then(|k| k.get("at"))
+                        .and_then(Value::as_u64);
+                    let row_ts = parse_ts_fields(ts, ksig_at);
+                    if row_ts.is_some() {
+                        cursor.last_row_ts = row_ts;
                     }
-                } else {
-                    cursor.push_bad_sig(row_ts, dsan(&row.from));
-                }
-            }
+                    let within_window = since_ts.is_none_or(|cutoff| row_ts.is_none_or(|t| t >= cutoff));
+                    let from = obj.get("from").and_then(Value::as_str).unwrap_or("");
 
-            let redacted = (row.redacted.is_some() || row.redacted_quote.unwrap_or(false))
-                && row.payload.is_none();
-            if row.chain.is_some() && !redacted {
-                let is_mismatch = if row.is_verdict() && row.is_reply() {
-                    true
-                } else if let Some(ref s) = row.payload {
-                    s != &payload_for(&row)
-                } else {
-                    row.is_reply() || row.is_verdict()
-                };
-                if is_mismatch {
-                    cursor.push_mismatch(dsan(&row.from));
+                    if within_window && obj.get("ksig").is_some_and(|v| !v.is_null()) {
+                        let (ksig_state, _) = self.verify_row_value_with_memo(
+                            &val,
+                            &ctx.ring,
+                            &ctx.machine_states,
+                            &ctx.aliases,
+                            ctx.verify_memo_cap,
+                            &mut canon_buf,
+                        );
+                        if ksig_state == STATE_BAD_SIG {
+                            cursor.push_bad_sig(row_ts, dsan(from));
+                        }
+                    }
+
+                    let stored_payload = obj.get("payload").and_then(Value::as_str);
+                    let redacted = (obj.get("redacted").is_some_and(|v| !v.is_null())
+                        || obj.get("redacted_quote").and_then(Value::as_bool).unwrap_or(false))
+                        && stored_payload.is_none();
+                    if within_window && obj.get("chain").is_some_and(|v| !v.is_null()) && !redacted {
+                        let fields = payload_fields_from_obj(obj);
+                        let is_mismatch = if fields.is_verdict() && fields.is_reply() {
+                            true
+                        } else if let Some(s) = stored_payload {
+                            s != fields.compute()
+                        } else {
+                            fields.is_reply() || fields.is_verdict()
+                        };
+                        if is_mismatch {
+                            cursor.push_mismatch(dsan(from));
+                        }
+                    }
                 }
+                drop(reader);
             }
         }
-        drop(reader);
 
         let want_proof = proof_bytes.clamp(1, 4096).min(new_offset as usize);
         let mut proof_tail = vec![0u8; want_proof];
@@ -1424,6 +1768,8 @@ impl ChatStore {
             let start = new_offset - want_proof as u64;
             if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut proof_tail).is_err() {
                 proof_tail.clear();
+            } else {
+                bytes_read = bytes_read.saturating_add(want_proof as u64);
             }
         }
 
@@ -1433,7 +1779,10 @@ impl ChatStore {
         cursor.ctx_fingerprint = ctx.fingerprint;
         cursor.initialized = true;
         cursor.prune_bad_sigs(since_ts);
-        cursor.verdict()
+        let mut verdict = cursor.verdict();
+        verdict.bytes_read = bytes_read;
+        verdict.deferred = deferred;
+        verdict
     }
 }
 
@@ -1462,11 +1811,240 @@ fn verify_ed25519_memo(pk: &[u8; 32], body: &[u8], sig: &[u8; 64], cap: usize) -
     verified
 }
 
-fn parse_row_ts(row: &ChatRow) -> Option<f64> {
-    fleetd_infra::time::UtcTimestamp::parse_iso_utc(row.ts.trim())
+const FAST_SEEK_MIN_SPAN: u64 = 16 * 1024;
+const FAST_SEEK_SLACK_S: f64 = 300.0;
+const FAST_SEEK_TAIL_CHUNK: usize = 4096;
+const FAST_SEEK_PROBE_STEP: usize = 4096;
+/// Geometric growth factor when widening a single fast-seek line probe read up to
+/// `FAST_SEEK_LINE_PROBE_MAX`: doubling bounds probe reads to `O(log(line_len / step))`.
+const FAST_SEEK_PROBE_GROWTH: usize = 2;
+const FAST_SEEK_LINE_PROBE_MAX: usize = 64 * 1024;
+const FAST_SEEK_MAX_ITERS: usize = 48;
+/// Floor for `lane_max_bytes` so a caller passing `0` still allows a bounded 1-byte cap
+/// rather than dividing/stalling on a zero cap.
+const MIN_LANE_CAP_BYTES: u64 = 1;
+
+#[derive(Deserialize)]
+struct RowTsProbe {
+    ts: String,
+    #[serde(default)]
+    ksig: Option<KsigAtProbe>,
+}
+
+#[derive(Deserialize)]
+struct KsigAtProbe {
+    #[serde(default)]
+    at: Option<u64>,
+}
+
+fn parse_ts_fields(ts: &str, ksig_at: Option<u64>) -> Option<f64> {
+    let trimmed = ts.trim();
+    fleetd_infra::time::UtcTimestamp::parse_iso_utc(trimmed)
         .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
-        .or_else(|| row.ts.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
-        .or_else(|| row.ksig.as_ref().and_then(|k| k.at).map(|ns| (ns as f64) / 1e9))
+        .or_else(|| trimmed.parse::<f64>().ok().filter(|x| x.is_finite()))
+        .or_else(|| ksig_at.map(|ns| (ns as f64) / 1e9))
+}
+
+fn parse_line_ts_fast(line: &[u8]) -> Option<f64> {
+    let probe: RowTsProbe = serde_json::from_slice(line).ok()?;
+    parse_ts_fields(&probe.ts, probe.ksig.and_then(|k| k.at))
+}
+
+fn read_chunk_at(file: &mut File, offset: u64, len: usize, buf: &mut Vec<u8>) -> Option<usize> {
+    buf.clear();
+    if len == 0 {
+        return Some(0);
+    }
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return None;
+    }
+    if (&mut *file).take(len as u64).read_to_end(buf).is_err() {
+        return None;
+    }
+    Some(buf.len())
+}
+
+/// Probe the first complete non-empty `\n`-terminated line at or after `range.0` within
+/// `[range.0, range.1]`. When `at_line_boundary` is false, skips past the first `\n`.
+/// Returns `Ok(Some((line_ts, next_line_offset)))`, `Ok(None)` if no complete line fits within
+/// `max_read`, or `Err(())` on I/O error.
+fn probe_complete_line_at(
+    file: &mut File,
+    range: (u64, u64),
+    at_line_boundary: bool,
+    max_read: usize,
+    buf: &mut Vec<u8>,
+    bytes_read: &mut u64,
+) -> std::result::Result<Option<(Option<f64>, u64)>, ()> {
+    let (pos, limit) = range;
+    let span = limit.saturating_sub(pos);
+    let cap = span.min(max_read as u64) as usize;
+    if cap == 0 {
+        return Ok(None);
+    }
+    if file.seek(SeekFrom::Start(pos)).is_err() {
+        return Err(());
+    }
+    buf.clear();
+    let mut target = cap.min(FAST_SEEK_PROBE_STEP);
+    loop {
+        let need = target.saturating_sub(buf.len());
+        if need == 0 {
+            return Ok(None);
+        }
+        let before = buf.len();
+        if (&mut *file).take(need as u64).read_to_end(buf).is_err() {
+            return Err(());
+        }
+        let got = buf.len() - before;
+        *bytes_read = bytes_read.saturating_add(got as u64);
+        let eof_or_cap = got < need || buf.len() >= cap;
+
+        let mut cursor = if at_line_boundary {
+            0usize
+        } else if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            nl + 1
+        } else {
+            if eof_or_cap {
+                return Ok(None);
+            }
+            target = target.saturating_mul(FAST_SEEK_PROBE_GROWTH).min(cap);
+            continue;
+        };
+        while cursor < buf.len() {
+            let Some(rel_nl) = buf[cursor..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let end = cursor + rel_nl;
+            let trimmed = &buf[cursor..end];
+            let next_off = pos + (end + 1) as u64;
+            if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+                cursor = end + 1;
+                continue;
+            }
+            return Ok(Some((parse_line_ts_fast(trimmed), next_off)));
+        }
+        if eof_or_cap {
+            return Ok(None);
+        }
+        target = target.saturating_mul(FAST_SEEK_PROBE_GROWTH).min(cap);
+    }
+}
+
+/// Fast-seek inside `[base_offset, file_len]` to a safe line-start offset at or before the first
+/// row whose timestamp is `>= cutoff - FAST_SEEK_SLACK_S`.
+///
+/// Returns `(new_offset, probe_bytes_read, converged)`. Fail-closed: any I/O error, corrupt/torn
+/// line, oversized line, or unparseable timestamp never advances `lo` past that line.
+fn seek_window_start(
+    file: &mut File,
+    base_offset: u64,
+    file_len: u64,
+    cutoff: f64,
+    max_probe_bytes: u64,
+) -> (u64, u64, bool) {
+    if !cutoff.is_finite()
+        || file_len <= base_offset
+        || file_len - base_offset <= FAST_SEEK_TAIL_CHUNK as u64
+    {
+        return (base_offset, 0, true);
+    }
+    if max_probe_bytes < FAST_SEEK_TAIL_CHUNK as u64 {
+        return (base_offset, 0, false);
+    }
+    let seek_target = cutoff - FAST_SEEK_SLACK_S;
+    let mut bytes_read = 0u64;
+    let mut buf = Vec::with_capacity(FAST_SEEK_TAIL_CHUNK);
+
+    // 1. Tail probe: if the final complete `\n`-terminated line is strictly older than
+    //    `seek_target`, the entire remaining span is outside the rolling window -> jump to EOF.
+    let tail_len = (file_len - base_offset)
+        .min(FAST_SEEK_TAIL_CHUNK as u64)
+        .min(max_probe_bytes) as usize;
+    let tail_start = file_len - tail_len as u64;
+    if let Some(got) = read_chunk_at(file, tail_start, tail_len, &mut buf) {
+        bytes_read = bytes_read.saturating_add(got as u64);
+        if got > 0 && buf.last() == Some(&b'\n') {
+            let mut end = got;
+            while end > 0 && buf[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            if end > 0 {
+                let line_slice = match buf[..end].iter().rposition(|&b| b == b'\n') {
+                    Some(nl) => Some(&buf[nl + 1..end]),
+                    None if tail_start == base_offset => Some(&buf[..end]),
+                    None => None,
+                };
+                if let Some(last_line) = line_slice {
+                    if let Some(ts) = parse_line_ts_fast(last_line) {
+                        if ts < seek_target {
+                            return (file_len, bytes_read, true);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        return (base_offset, bytes_read, true);
+    }
+
+    // Small active rooms (`<= FAST_SEEK_MIN_SPAN`) verify sequentially without binary-search probes.
+    if file_len - base_offset <= FAST_SEEK_MIN_SPAN {
+        return (base_offset, bytes_read, true);
+    }
+
+    // 2. Head probe at `base_offset`: if the first line is already inside the window (or
+    //    unparseable), stop immediately and verify sequentially from `base_offset`.
+    let head_rem = max_probe_bytes.saturating_sub(bytes_read);
+    if head_rem < FAST_SEEK_PROBE_STEP as u64 {
+        return (base_offset, bytes_read, false);
+    }
+    let head_budget = head_rem.min(FAST_SEEK_LINE_PROBE_MAX as u64) as usize;
+    let mut lo = match probe_complete_line_at(
+        file,
+        (base_offset, file_len),
+        true,
+        head_budget,
+        &mut buf,
+        &mut bytes_read,
+    ) {
+        Ok(Some((Some(ts), next_off))) if ts < seek_target => next_off,
+        _ => return (base_offset, bytes_read, true),
+    };
+
+    // 3. Binary search on `[lo, hi]` keeping `lo` on a verified line boundary strictly before the
+    //    window and `hi` at or before the first in-window or unparseable line.
+    let mut hi = file_len;
+    let mut converged = true;
+    for _ in 0..FAST_SEEK_MAX_ITERS {
+        if hi.saturating_sub(lo) <= FAST_SEEK_MIN_SPAN {
+            break;
+        }
+        let rem = max_probe_bytes.saturating_sub(bytes_read);
+        if rem < FAST_SEEK_PROBE_STEP as u64 {
+            converged = false;
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let step_budget = rem.min(FAST_SEEK_LINE_PROBE_MAX as u64) as usize;
+        match probe_complete_line_at(file, (mid, hi), false, step_budget, &mut buf, &mut bytes_read)
+        {
+            Ok(Some((Some(ts), next_off))) if ts < seek_target => {
+                if next_off <= lo {
+                    break;
+                }
+                lo = next_off;
+            }
+            Ok(Some(_)) => {
+                hi = mid;
+            }
+            Ok(None) | Err(()) => {
+                break;
+            }
+        }
+    }
+
+    (lo, bytes_read, converged)
 }
 
 /// Preloaded keyring, machine key states, and alias map shared across all rooms in one pass.
@@ -1476,6 +2054,7 @@ pub struct VerifyContext {
     pub machine_states: BTreeMap<String, String>,
     pub aliases: std::sync::Arc<BTreeMap<String, BTreeSet<String>>>,
     pub fingerprint: [u8; 32],
+    verify_memo_cap: usize,
 }
 
 impl VerifyContext {
@@ -1483,6 +2062,9 @@ impl VerifyContext {
         let ring = store.load_keyring();
         let machine_states = store.load_machine_key_states()?;
         let aliases = crate::roster::load_alias_map(store);
+        let verify_memo_cap = crate::settings::Settings::new(store.settings_root())
+            .int("chat_signing.verify_memo")
+            .clamp(0, 1_048_576) as usize;
         let mut h = crypto::Sha256Running::new();
         h.update(b"ring\0");
         for (k, v) in &ring {
@@ -1520,6 +2102,7 @@ impl VerifyContext {
             machine_states,
             aliases,
             fingerprint,
+            verify_memo_cap,
         })
     }
 }
@@ -1569,12 +2152,16 @@ impl FileStatStamp {
     }
 }
 
-/// Summary verdict from [`ChatStore::verify_room_incremental`].
+/// Summary verdict from [`ChatStore::verify_room_incremental_bounded`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncrementalRoomVerdict {
     pub bad_sig: usize,
     pub mismatch: usize,
     pub fault: Option<String>,
+    /// File bytes read (suffix proof, timestamp-seek probes, and verified payload) during this call.
+    pub bytes_read: u64,
+    /// True when this call stopped or skipped reading because the pass byte budget was exhausted.
+    pub deferred: bool,
 }
 
 const MAX_TRACKED_FINDINGS_PER_ROOM: usize = 512;
@@ -1591,6 +2178,8 @@ pub struct RoomVerifyCursor {
     mismatches: Vec<String>,
     mismatch_overflow: usize,
     fault: Option<String>,
+    window_reached: bool,
+    last_row_ts: Option<f64>,
 }
 
 impl RoomVerifyCursor {
@@ -1602,6 +2191,8 @@ impl RoomVerifyCursor {
         self.mismatches.clear();
         self.mismatch_overflow = 0;
         self.fault = None;
+        self.window_reached = false;
+        self.last_row_ts = None;
     }
 
     fn push_bad_sig(&mut self, ts: Option<f64>, from: String) {
@@ -1630,12 +2221,19 @@ impl RoomVerifyCursor {
             bad_sig: self.bad_sigs.len(),
             mismatch: self.mismatches.len().saturating_add(self.mismatch_overflow),
             fault: self.fault.clone(),
+            bytes_read: 0,
+            deferred: false,
         }
     }
 
     /// True once the cursor has consumed the room file through its last measured EOF byte.
     pub fn caught_up(&self) -> bool {
         self.initialized && self.offset >= self.stat.len
+    }
+
+    /// Current verified byte offset inside the room file.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 }
 
@@ -1755,5 +2353,356 @@ mod fail_open_wave7_tests {
         assert_eq!(st1, STATE_VERIFIED);
         assert_eq!(st2, STATE_VERIFIED);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod incremental_seek_tests {
+    use super::*;
+
+    fn make_signed_line(ts: &str, id: &str, text: &str, seed: &[u8; 32], tamper_payload: bool) -> String {
+        let mut row = ChatRow::new(ts, "alice", text);
+        row.id = Some(id.into());
+        row.chain = Some(1);
+        row.payload = Some(if tamper_payload {
+            "chat:b2b:0000000000000000000000000000000000000000000000000000000000000000".into()
+        } else {
+            payload_for(&row)
+        });
+        sign_row(&mut row, seed).unwrap();
+        format!("{}\n", serde_json::to_string(&row).unwrap())
+    }
+
+    #[test]
+    fn verify_room_incremental_fast_seeks_multi_mb_history_and_catches_in_window_faults() {
+        let dir = std::env::temp_dir().join(format!("g5-chat-fast-seek-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+
+        let seed = [0x42u8; 32];
+        let pk_hex = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
+        store.install_public_key("alice", &pk_hex, false).unwrap();
+        let ctx = VerifyContext::load(&store).unwrap();
+
+        let now = 1_797_451_200.0;
+        let cutoff = now - 86_400.0;
+        let old_line = make_signed_line("2026-11-16T00:00:00Z", "111111111111", &"a".repeat(820), &seed, false);
+        let new_line = make_signed_line("2026-12-16T19:30:00Z", "222222222222", &"r".repeat(820), &seed, false);
+
+        // 1. Multi-MB room (>3 MiB ancient history + 20 recent rows) finishes on pass 1 while
+        //    reading only a small fraction of the file.
+        let mut clean_buf = String::with_capacity(3_000 * old_line.len() + 20 * new_line.len());
+        for _ in 0..3_000 {
+            clean_buf.push_str(&old_line);
+        }
+        for _ in 0..20 {
+            clean_buf.push_str(&new_line);
+        }
+        let clean_len = clean_buf.len() as u64;
+        assert!(clean_len > 3 * (1 << 20), "fixture must exceed 3 MiB, got {clean_len}");
+        fs::write(store.room_path("room-big"), &clean_buf).unwrap();
+
+        let mut cur = RoomVerifyCursor::default();
+        let v1 = store.verify_room_incremental_bounded(
+            "room-big",
+            &ctx,
+            Some(cutoff),
+            256,
+            1 << 20,
+            1 << 20,
+            &mut cur,
+        );
+        assert!(cur.caught_up(), "fast-seek must catch up in one pass: offset={} len={clean_len}", cur.offset());
+        assert_eq!(cur.offset(), clean_len);
+        assert_eq!(v1.bad_sig, 0);
+        assert_eq!(v1.mismatch, 0);
+        assert_eq!(v1.fault, None);
+        assert!(
+            v1.bytes_read < clean_len / 10,
+            "fast-seek must read <10% of multi-MB room, read {} / {clean_len}",
+            v1.bytes_read
+        );
+
+        // Steady-state pass reads 0 bytes.
+        let v1_steady = store.verify_room_incremental_bounded(
+            "room-big",
+            &ctx,
+            Some(cutoff),
+            256,
+            1 << 20,
+            1 << 20,
+            &mut cur,
+        );
+        assert_eq!(v1_steady.bytes_read, 0);
+
+        // 2. Multi-MB room with tampered BAD-SIG, chain MISMATCH, and torn JSON inside the 24h window:
+        //    fast-seek skips >24h history and preserves exact fail-closed detection inside the window.
+        let forged_bad_sig = serde_json::json!({
+            "ts": "2026-12-16T19:45:00Z",
+            "from": "alice",
+            "id": "badbadbadbad",
+            "text": "forged recent row",
+            "ksig": {"v": 1, "pk": &pk_hex, "sig": "deadbeef"}
+        });
+        let mismatch_line = make_signed_line("2026-12-16T19:46:00Z", "333333333333", "tampered chain", &seed, true);
+        let mut bad_buf = String::with_capacity(clean_buf.len() + 2048);
+        bad_buf.push_str(&clean_buf);
+        bad_buf.push_str(&format!("{forged_bad_sig}\n"));
+        bad_buf.push_str(&mismatch_line);
+        bad_buf.push_str("{broken torn line inside window\n");
+        let bad_len = bad_buf.len() as u64;
+        fs::write(store.room_path("room-tampered"), &bad_buf).unwrap();
+
+        let mut bad_cur = RoomVerifyCursor::default();
+        let v_bad = store.verify_room_incremental_bounded(
+            "room-tampered",
+            &ctx,
+            Some(cutoff),
+            256,
+            1 << 20,
+            1 << 20,
+            &mut bad_cur,
+        );
+        assert!(bad_cur.caught_up());
+        assert_eq!(v_bad.bad_sig, 1, "must catch BAD-SIG inside 24h window: {v_bad:?}");
+        assert_eq!(v_bad.mismatch, 1, "must catch chain MISMATCH inside 24h window: {v_bad:?}");
+        assert_eq!(
+            v_bad.fault.as_deref(),
+            Some("torn-rows"),
+            "must preserve fail-closed torn-rows fault inside 24h window: {v_bad:?}"
+        );
+        assert!(
+            v_bad.bytes_read < bad_len / 10,
+            "tampered multi-MB room must still read <10% of file, read {} / {bad_len}",
+            v_bad.bytes_read
+        );
+
+        // 3. Multi-MB inactive room (all rows >24h old) jumps directly to EOF in one tail probe.
+        let mut old_only = String::with_capacity(2_500 * old_line.len());
+        for _ in 0..2_500 {
+            old_only.push_str(&old_line);
+        }
+        let old_len = old_only.len() as u64;
+        fs::write(store.room_path("room-inactive"), &old_only).unwrap();
+        let mut old_cur = RoomVerifyCursor::default();
+        let v_old = store.verify_room_incremental_bounded(
+            "room-inactive",
+            &ctx,
+            Some(cutoff),
+            256,
+            1 << 20,
+            1 << 20,
+            &mut old_cur,
+        );
+        assert!(old_cur.caught_up());
+        assert_eq!(old_cur.offset(), old_len);
+        assert_eq!(v_old.bad_sig, 0);
+        assert!(
+            v_old.bytes_read <= 8192,
+            "inactive multi-MB room should finish in one tail probe + proof, read {}",
+            v_old.bytes_read
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_room_incremental_bounded_caps_total_bytes_across_many_rooms() {
+        let dir = std::env::temp_dir().join(format!("g5-chat-pass-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+
+        let seed = [0x55u8; 32];
+        let pk_hex = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
+        store.install_public_key("alice", &pk_hex, false).unwrap();
+        let ctx = VerifyContext::load(&store).unwrap();
+
+        let now = 1_797_451_200.0;
+        let cutoff = now - 86_400.0;
+        let recent_line = make_signed_line("2026-12-16T19:30:00Z", "444444444444", &"x".repeat(820), &seed, false);
+
+        // 20 rooms x ~100 KiB of recent rows (~2 MiB total inside the 24h window).
+        let room_names: Vec<String> = (0..20usize).map(|i| format!("room-{i:02}")).collect();
+        let mut body = String::with_capacity(95 * recent_line.len());
+        for _ in 0..95 {
+            body.push_str(&recent_line);
+        }
+        for name in &room_names {
+            fs::write(store.room_path(name), &body).unwrap();
+        }
+
+        let pass_budget: u64 = 256 * 1024;
+        let mut cursors: BTreeMap<String, RoomVerifyCursor> = BTreeMap::new();
+        let mut caught_up_pass = None;
+
+        for pass in 1..=16usize {
+            let mut left = pass_budget;
+            let mut total_read = 0u64;
+            let mut any_deferred = false;
+            let mut all_caught = true;
+            for name in &room_names {
+                let cur = cursors.entry(name.clone()).or_default();
+                let v = store.verify_room_incremental_bounded(
+                    name,
+                    &ctx,
+                    Some(cutoff),
+                    256,
+                    left,
+                    pass_budget,
+                    cur,
+                );
+                left = left.saturating_sub(v.bytes_read);
+                total_read = total_read.saturating_add(v.bytes_read);
+                assert_eq!(v.bad_sig, 0);
+                assert_eq!(v.mismatch, 0);
+                assert_eq!(v.fault, None, "pass {pass} room {name} unexpected fault: {v:?}");
+                if v.deferred {
+                    any_deferred = true;
+                }
+                if !cur.caught_up() {
+                    all_caught = false;
+                }
+            }
+            assert!(
+                total_read <= pass_budget + 4096,
+                "pass {pass} read {total_read} bytes, exceeding bounded pass budget {pass_budget}"
+            );
+            if pass == 1 {
+                assert!(any_deferred && !all_caught, "pass 1 over ~2 MiB recent rooms must defer past 256 KiB budget");
+            }
+            if all_caught {
+                caught_up_pass = Some(pass);
+                break;
+            }
+        }
+        assert!(caught_up_pass.is_some(), "bounded passes must converge all 20 rooms to caught_up");
+
+        // Follow-up steady-state pass reads 0 bytes across all 20 rooms.
+        let mut steady_read = 0u64;
+        for name in &room_names {
+            let cur = cursors.entry(name.clone()).or_default();
+            let v = store.verify_room_incremental_bounded(
+                name,
+                &ctx,
+                Some(cutoff),
+                256,
+                pass_budget,
+                pass_budget,
+                cur,
+            );
+            steady_read = steady_read.saturating_add(v.bytes_read);
+            assert!(!v.deferred && cur.caught_up());
+        }
+        assert_eq!(steady_read, 0, "steady-state pass must read 0 bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_room_incremental_small_inactive_room_skips_via_tail_probe() {
+        let dir = std::env::temp_dir().join(format!("g5-chat-small-inactive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+
+        let seed = [0x33u8; 32];
+        let pk_hex = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
+        store.install_public_key("alice", &pk_hex, false).unwrap();
+        let ctx = VerifyContext::load(&store).unwrap();
+
+        let now = 1_797_451_200.0;
+        let cutoff = now - 86_400.0;
+        let old_line = make_signed_line("2026-11-16T00:00:00Z", "111111111111", &"z".repeat(820), &seed, false);
+
+        // ~10 KiB inactive room (strictly under FAST_SEEK_MIN_SPAN = 16 KiB).
+        let mut small_old = String::new();
+        for _ in 0..10 {
+            small_old.push_str(&old_line);
+        }
+        let len = small_old.len() as u64;
+        assert!(len > 8192 && len < FAST_SEEK_MIN_SPAN, "fixture must sit between 8 KiB and 16 KiB, got {len}");
+        fs::write(store.room_path("small-inactive"), &small_old).unwrap();
+
+        let mut cur = RoomVerifyCursor::default();
+        let v = store.verify_room_incremental_bounded(
+            "small-inactive",
+            &ctx,
+            Some(cutoff),
+            256,
+            1 << 20,
+            1 << 20,
+            &mut cur,
+        );
+        assert!(cur.caught_up());
+        assert_eq!(cur.offset(), len);
+        assert_eq!(v.bad_sig, 0);
+        assert_eq!(v.mismatch, 0);
+        assert_eq!(v.fault, None);
+        assert!(
+            v.bytes_read <= FAST_SEEK_TAIL_CHUNK as u64 + 256,
+            "small inactive room must jump straight to EOF via tail probe (<= {} B), read {} / {len}",
+            FAST_SEEK_TAIL_CHUNK as u64 + 256,
+            v.bytes_read
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_row_bytes_streaming_matches_canonicalize_value_byte_for_byte() {
+        let val: Value = serde_json::json!({
+            "z": 1,
+            "a": {"d": [true, null, {"y": "héllo", "x": 42}], "b": ""},
+            "ksig": {"v": 1, "pk": "aa", "sig": "bb"},
+            "from": "alice",
+            "ts": "2026-12-18T10:00:00Z",
+            "reply_to": null
+        });
+        let got = canonical_row_bytes(&val).unwrap();
+        let mut expected_obj = Map::new();
+        for (k, v) in val.as_object().unwrap() {
+            if k != "ksig" {
+                expected_obj.insert(k.clone(), canonicalize_value(v));
+            }
+        }
+        let mut expected = KSIG_DOMAIN.to_vec();
+        expected.extend_from_slice(&serde_json::to_vec(&Value::Object(expected_obj)).unwrap());
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn single_pass_verify_matches_chat_row_schema_and_chain_checks() {
+        // Validate exact schema parity between validate_chat_row_object and serde_json::from_str::<ChatRow>.
+        let samples = [
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","text":"hi"}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","to":["bob"],"chain":1,"payload":"chat:b2b:abc"}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","ksig":{"v":1,"pk":"aa","sig":"bb","at":123}}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","ksig":null,"redacted":null,"chain":null}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","redacted":{"by":"ops","at":"2026-12-18T10:00:00Z","because":"pii"}}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z"}"#,
+            r#"{"from":"alice"}"#,
+            r#"{"ts":123,"from":"alice"}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","chain":"not-u64"}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","to":[1,2]}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","ksig":{"v":"bad","pk":"aa","sig":"bb"}}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","ksig":{"v":1,"pk":"aa","sig":"bb","at":"bad"}}"#,
+            r#"{"ts":"2026-12-18T10:00:00Z","from":"alice","redacted":{"by":"ops"}}"#,
+        ];
+        for s in samples {
+            let v: Value = serde_json::from_str(s).unwrap();
+            let via_struct = serde_json::from_str::<ChatRow>(s).is_ok();
+            let via_fast = v.as_object().is_some_and(validate_chat_row_object);
+            assert_eq!(via_fast, via_struct, "schema mismatch on {s}");
+            if via_struct {
+                let row: ChatRow = serde_json::from_str(s).unwrap();
+                let obj = v.as_object().unwrap();
+                let fields = payload_fields_from_obj(obj);
+                assert_eq!(fields.is_reply(), row.is_reply(), "is_reply mismatch on {s}");
+                assert_eq!(fields.is_verdict(), row.is_verdict(), "is_verdict mismatch on {s}");
+                assert_eq!(fields.compute(), payload_for(&row), "payload mismatch on {s}");
+            }
+        }
     }
 }

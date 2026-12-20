@@ -1,3 +1,16 @@
+//! The route rollout count the pulse holds up: how many routes on main still name legacy handlers.
+//!
+//! Source `routes` (`Tick("routes", bones.pulse.routes_look_s, tick)`): for main's newest land
+//! (duty 4's lands fold) and the land standing `bones.pulse.routes_window_min` ago, each not counted yet, reads
+//! `routes.json` at that commit (one `git show` per land, never per prompt) and emits `routes.counted`
+//! {sha, old} (`old` = the routes whose value is in `bones.pulse.old_route_values`). A commit whose `routes.json` will
+//! not read emits `routes.counted` with its `why` instead, retried on the next bounded look. At rest (main unmoved)
+//! a look reads two list entries and runs nothing.
+//!
+//! Projection `rollout` (`fleet q rollout`, [`PROJECTION`]): folds `routes.counted` into [`RolloutState`]
+//! (`ops_passes::rollout`), and the query reports the count and its change over the
+//! window, the old counts by land, or UNKNOWN with why / stale / suspect past `sensors.counter_freshness_s`,
+//! `sensors.counter_min_observations` and `sensors.counter_stuck_s`.
 
 use crate::clock::{Body, Ctx, Input, Mount, Outcome};
 use crate::ops_passes::rollout::{count, RolloutConfig, RolloutState, KEPT};
@@ -8,14 +21,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
+/// The ledger's `timer:kernel:tick:routes`.
 pub const TICK: &str = "timer:kernel:tick:routes";
+/// The `fleet q rollout` projection.
 pub const PROJECTION: &str = "rollout";
+pub(crate) struct Alias;
 /// The kernel event the tick emits and the projection folds.
 pub const EVENT: &str = "routes.counted";
 
 /// Main's lands as the lands fold holds them, oldest first: (the land's epoch, its new tip).
 pub type Lands = Arc<dyn Fn() -> Vec<(f64, String)> + Send + Sync>;
 
+/// The text of `routes.json` at `sha` in the measured checkout: Ok(text), else the why word
+/// (e.g. `CalledProcessError`).
 pub type Show = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 /// The settings the tick and the projection read, checked at start.
@@ -46,10 +64,12 @@ impl Knobs {
     }
 }
 
+/// An epoch second as a `SystemTime` for an event's own instant (the epoch for anything malformed, never a panic).
 fn instant(at: f64) -> std::time::SystemTime {
     crate::clock::safe_system_time(at)
 }
 
+/// The `routes.counted` events one look emits.
 fn tick(lands: &Lands, show: &Show, knobs: &Knobs, counted: &mut (BTreeMap<String, usize>, VecDeque<String>), now: f64) -> Vec<(f64, String, serde_json::Value)> {
     let rows = lands();
     let Some(tip) = rows.last() else {
@@ -114,6 +134,7 @@ impl Body for Tick {
     }
 }
 
+/// `fleet q rollout`: the projection folding `routes.counted`.
 struct Projection {
     state: Arc<Mutex<RolloutState>>,
     knobs: Arc<Knobs>,
@@ -149,6 +170,8 @@ impl Body for Projection {
     }
 }
 
+/// Mount `timer:kernel:tick:routes` and `fleet q rollout`: `lands` is the
+/// lands fold's read, `show(sha)` reads `routes.json` at `sha`.
 pub fn mount(bones: &Bones, lands: Lands, show: Show) -> Result<(), String> {
     let knobs = Arc::new(Knobs::of(bones.settings()));
     let state = Arc::new(Mutex::new(RolloutState::default()));

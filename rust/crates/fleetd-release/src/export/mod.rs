@@ -988,11 +988,14 @@ where
     // Read both operator list files ONCE so cache keys and ScrubLists::from_raw see identical bytes.
     // An unreadable list yields None here so a cached pass can never mask UNKNOWN.
     let list_raw = scrub::LoadedListRaw::read(&opts.names_file, &opts.needles_file);
+    let disk = (limits.verdict_cache_entries > 0 && list_raw.both_readable())
+        .then(|| limits.verdict_disk_dir.as_deref().and_then(verdictdisk::VerdictDisk::open))
+        .flatten();
     let check_key = (opts.mode == ExportMode::Check && target_path.is_none() && limits.verdict_cache_entries > 0)
         .then(|| blobcache::CheckCacheKey::build_if_readable(opts, Arc::clone(&repo_key), &full, limits, &list_raw))
         .flatten();
     if let Some(key) = &check_key {
-        if let Some(cached) = blobcache::check_cache_get(key) {
+        if let Some(cached) = blobcache::check_cache_get(key, disk.as_ref()) {
             return Ok(ExportRunOutcome::Done(cached));
         }
     }
@@ -1206,7 +1209,6 @@ where
         ))
     })
     .flatten();
-    let disk = limits.verdict_disk_dir.as_deref().and_then(verdictdisk::VerdictDisk::open);
     let cached_verdicts = match &policy_digest {
         Some(pd) => {
             let lookup: Vec<(&str, &str, &str)> = kept
@@ -1276,7 +1278,7 @@ where
         let summary = format!("REFUSED: {} check(s) failed for {}; nothing was written", refusals.len(), short_oid(&full));
         let outcome = ExportOutcome { ok: false, source: full, commit: None, tag: None, already_exported: false, written: false, kept_files: kept.len(), kept_bytes, excluded_files: excluded_count, refusals, warnings, summary };
         if let Some(key) = check_key {
-            blobcache::check_cache_put(key, outcome.clone());
+            blobcache::check_cache_put(key, outcome.clone(), limits.verdict_cache_entries, disk.as_ref());
         }
         return Ok(ExportRunOutcome::Done(outcome));
     }
@@ -1284,7 +1286,7 @@ where
         let summary = format!("checks passed (--check/--dry-run: {} files, {} bytes; nothing written)", kept.len(), kept_bytes);
         let outcome = ExportOutcome { ok: true, source: full, commit: None, tag: None, already_exported: false, written: false, kept_files: kept.len(), kept_bytes, excluded_files: excluded_count, refusals: Vec::new(), warnings, summary };
         if let Some(key) = check_key {
-            blobcache::check_cache_put(key, outcome.clone());
+            blobcache::check_cache_put(key, outcome.clone(), limits.verdict_cache_entries, disk.as_ref());
         }
         return Ok(ExportRunOutcome::Done(outcome));
     }

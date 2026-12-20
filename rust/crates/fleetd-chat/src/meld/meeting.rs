@@ -28,6 +28,9 @@ pub struct Norms {
     pub ask: Option<String>,
     pub converge: Option<bool>,
     pub blind: Option<i64>,
+    /// ` kind=<word>` — the meld kind the seed was stamped with (`coordinate`
+    /// today); None for the converge/pair/row rooms that carry no kind mark.
+    pub kind: Option<String>,
 }
 
 impl Norms {
@@ -70,16 +73,21 @@ pub fn stamp(
         Some(t) if !t.is_empty() => format!(" tip={}", t),
         _ => String::new(),
     };
+    let kind_s = match n.kind.as_deref() {
+        Some(k) if !k.is_empty() => format!(" kind={}", k),
+        _ => String::new(),
+    };
     let quote_s = if n.quote.unwrap_or(false) { "on" } else { "off" };
     format!(
-        "NORMS: style={} stall={}m abandon={}h quote={}{}{}{}",
+        "NORMS: style={} stall={}m abandon={}h quote={}{}{}{}{}",
         n.style(),
         n.stall_m(),
         n.abandon_h(),
         quote_s,
         ask_s,
         tip_s,
-        mark
+        mark,
+        kind_s
     )
 }
 
@@ -93,6 +101,7 @@ pub struct NormsMatch {
     pub ask: Option<String>,
     pub tip: Option<String>,
     pub converge: Option<String>,
+    pub kind: Option<String>,
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -220,6 +229,20 @@ pub fn norms_search(seed: &str) -> Option<NormsMatch> {
                 }
             }
         }
+        let mut kind = None;
+        if seed[k..].starts_with(" kind=") {
+            let d = k + " kind=".len();
+            let kb = seed.as_bytes();
+            let mut e = d;
+            while e < kb.len() && (kb[e].is_ascii_lowercase() || kb[e] == b'-') {
+                e += 1;
+            }
+            if e > d {
+                kind = Some(seed[d..e].to_string());
+                k = e;
+            }
+        }
+        let _ = k;
         return Some(NormsMatch {
             style,
             stall,
@@ -228,6 +251,7 @@ pub fn norms_search(seed: &str) -> Option<NormsMatch> {
             ask,
             tip,
             converge,
+            kind,
         });
     }
     None
@@ -261,6 +285,7 @@ pub fn read_norms(seed: &str, fallback: &Norms) -> Norms {
         abandon_h: m.abandon.parse().ok(),
         quote: Some(m.quote == "on"),
         tip: m.tip,
+        kind: m.kind,
         ..Norms::default()
     };
     if let Some(ask) = m.ask {
@@ -404,17 +429,54 @@ fn tip_moved(spoken: &[Spoken], blocks: &BTreeMap<String, Outcome>, agreed_seats
     ))
 }
 
-/// `meeting._owed` — (whose move a stalled meeting waits on, those seats).
+/// The invited seats that answered their turn in this epoch: each whose last marked chunk is a YIELD posted after the
+/// convener's last marked chunk (or its seed). A joiner's YIELD hands the floor to the convener and only the convener's
+/// next chunk hands it out again, so a seat that yielded owes no move a stall wakes it for. `spoken` is one epoch's
+/// rows, so a YIELD from an older epoch excuses nobody.
+pub fn yielded(spoken: &[Spoken]) -> BTreeSet<String> {
+    let convener = spoken.first().map(|r| r.from.as_str());
+    let back = spoken.iter().rposition(|r| Some(r.from.as_str()) == convener && r.marker.is_some()).unwrap_or(0);
+    let mut last: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+    for (i, r) in spoken.iter().enumerate().filter(|(_, r)| Some(r.from.as_str()) != convener) {
+        if let Some(mk) = r.marker.as_deref() {
+            last.insert(r.from.as_str(), (i, mk));
+        }
+    }
+    last.into_iter().filter(|(_, (i, mk))| *mk == "YIELD" && *i > back).map(|(s, _)| s.to_string()).collect()
+}
+
+/// `head` and "waiting on" the seats of `rest` that still owe: the ones that yielded stand aside, and the convener is
+/// asked only when no invited seat still owes, since every YIELD hands it the floor; with the convener closed too, nobody
+/// owes. -> (the words, the seats a stall wakes). `none` names the seats an empty `rest` waits on.
+fn waiting(head: &str, rest: Vec<String>, none: &str, yielded: &BTreeSet<String>, convener: Option<&String>, done: &BTreeSet<String>) -> (String, Vec<String>) {
+    let (stood, asked): (Vec<String>, Vec<String>) = rest.into_iter().partition(|s| yielded.contains(s));
+    if stood.is_empty() {
+        let on = if asked.is_empty() { none.to_string() } else { asked.join(", ") };
+        return (format!("{head}waiting on {on}"), asked);
+    }
+    let head = format!("{head}{} yielded; ", stood.join(", "));
+    let joiners: Vec<String> = asked.into_iter().filter(|s| Some(s) != convener).collect();
+    if !joiners.is_empty() {
+        return (format!("{head}waiting on {}", joiners.join(", ")), joiners);
+    }
+    match convener.filter(|c| !done.contains(*c)) {
+        Some(c) => (format!("{head}waiting on {c}"), vec![c.clone()]),
+        None => (format!("{head}nobody owes the move"), Vec::new()),
+    }
+}
+
+/// `meeting._owed` — (whose move a stalled meeting waits on, those seats). A seat that `yielded` is never among them.
 fn owed(spoken: &[Spoken], parties: &BTreeSet<String>, joined: &BTreeSet<String>, done: &BTreeSet<String>) -> (String, Vec<String>) {
+    let convener = spoken.first().map(|r| r.from.clone()).filter(|c| parties.contains(c));
+    let yielded = yielded(spoken);
     let closed: BTreeSet<String> = parties.intersection(done).cloned().collect();
     if !closed.is_empty() {
         let mut rest: Vec<String> = parties.difference(done).cloned().collect();
         rest.sort();
         let mut c: Vec<String> = closed.into_iter().collect();
         c.sort();
-        return (format!("{} closed; waiting on {}", c.join(", "), rest.join(", ")), rest);
+        return waiting(&format!("{} closed; ", c.join(", ")), rest, "", &yielded, convener.as_ref(), done);
     }
-    let convener = spoken.first().map(|r| r.from.clone());
     let mut unjoined: Vec<String> = parties
         .difference(joined)
         .filter(|p| !done.contains(*p))
@@ -446,11 +508,7 @@ fn owed(spoken: &[Spoken], parties: &BTreeSet<String>, joined: &BTreeSet<String>
         let agreed_set: BTreeSet<String> = agreed_seats.iter().cloned().collect();
         let mut rest: Vec<String> = parties.difference(&agreed_set).cloned().collect();
         rest.sort();
-        let waiting = if rest.is_empty() { "a second seat".to_string() } else { rest.join(", ") };
-        return (
-            format!("{} agreed; waiting on {}", agreed_seats.join(", "), waiting),
-            rest,
-        );
+        return waiting(&format!("{} agreed; ", agreed_seats.join(", ")), rest, "a second seat", &yielded, convener.as_ref(), done);
     }
     let turns: Vec<&Spoken> = spoken
         .iter()
@@ -464,17 +522,19 @@ fn owed(spoken: &[Spoken], parties: &BTreeSet<String>, joined: &BTreeSet<String>
                 vec![last_turn.from.clone()],
             );
         }
+        // A joiner's last YIELD stands it aside with the others that yielded; the convener's hands the floor round.
+        if yielded.contains(&last_turn.from) {
+            let mut rest: Vec<String> = parties.difference(done).cloned().collect();
+            rest.sort();
+            return waiting("", rest, "the others", &yielded, convener.as_ref(), done);
+        }
         let mut rest: Vec<String> = parties
             .difference(&BTreeSet::from([last_turn.from.clone()]))
             .filter(|p| !done.contains(*p))
             .cloned()
             .collect();
         rest.sort();
-        let waiting = if rest.is_empty() { "the others".to_string() } else { rest.join(", ") };
-        return (
-            format!("{} yielded; waiting on {}", last_turn.from, waiting),
-            rest,
-        );
+        return waiting(&format!("{} yielded; ", last_turn.from), rest, "the others", &yielded, convener.as_ref(), done);
     }
     let marked: BTreeSet<&str> = spoken
         .iter()
@@ -525,6 +585,9 @@ pub fn lifecycle(spoken: &[Spoken], parties: &[String], now: i64, n: &Norms, rec
             };
         }
     }
+    if n.kind.as_deref() == Some(super::coordinate::KIND) {
+        return coordinate_life(spoken, &parties, idle_m, n);
+    }
     let (is_agreed, unagreed) = agreed(spoken, &parties, n.style(), record);
     if is_agreed {
         return Life { state: "agreed".into(), why: String::new(), idle_m, owed: vec![] };
@@ -567,6 +630,58 @@ pub fn lifecycle(spoken: &[Spoken], parties: &[String], now: i64, n: &Norms, rec
         };
     }
     let (why, owed_seats) = owed(spoken, &parties, &joined, &done);
+    Life { state: "stalled".into(), why, idle_m, owed: owed_seats }
+}
+
+/// `lifecycle` for a coordinate meld (` kind=coordinate` in the seed's NORMS): no agreement block is owed — the room
+/// closes the moment every invited party has posted a plain DONE, an ABORT still abandons it, and a stalled room owes
+/// only the parties that have not closed. YIELD and HOLD pass no floor here, so they excuse nobody: DONE is the only
+/// answer the kind counts.
+fn coordinate_life(spoken: &[Spoken], parties: &BTreeSet<String>, idle_m: i64, n: &Norms) -> Life {
+    if spoken.iter().any(|r| r.marker.as_deref() == Some("ABORT") && parties.contains(&r.from)) {
+        return Life { state: "abandoned".into(), why: "ended by an ABORT".into(), idle_m, owed: vec![] };
+    }
+    let done: BTreeSet<String> = spoken
+        .iter()
+        .filter(|r| r.marker.as_deref() == Some("DONE"))
+        .map(|r| r.from.clone())
+        .collect();
+    if !parties.is_empty() && parties.iter().all(|p| done.contains(p)) {
+        return Life { state: "closed".into(), why: String::new(), idle_m, owed: vec![] };
+    }
+    if idle_m >= n.abandon_h() * 60 {
+        return Life {
+            state: "abandoned".into(),
+            why: format!("nobody moved for {}h", n.abandon_h()),
+            idle_m,
+            owed: vec![],
+        };
+    }
+    let convener = spoken.first().map(|r| r.from.clone());
+    let joined: BTreeSet<String> = spoken
+        .iter()
+        .filter(|r| Some(&r.from) != convener.as_ref())
+        .map(|r| r.from.clone())
+        .collect();
+    if idle_m < n.stall_m() {
+        return Life {
+            state: if joined.is_empty() { "open".into() } else { "active".into() },
+            why: String::new(),
+            idle_m,
+            owed: vec![],
+        };
+    }
+    let mut owed_seats: Vec<String> = parties.difference(&done).cloned().collect();
+    owed_seats.sort();
+    let mut closed: Vec<String> = parties.intersection(&done).cloned().collect();
+    closed.sort();
+    let why = if owed_seats.is_empty() {
+        "nobody joined".to_string()
+    } else if closed.is_empty() {
+        format!("waiting on {}", owed_seats.join(", "))
+    } else {
+        format!("{} closed; waiting on {}", closed.join(", "), owed_seats.join(", "))
+    };
     Life { state: "stalled".into(), why, idle_m, owed: owed_seats }
 }
 
@@ -638,7 +753,7 @@ pub fn rescuers(rows: &[Row], epoch: i64) -> BTreeSet<String> {
 /// the meeting's last move, each later one `rewake_m` after the wake before it, and none past `count` or once the
 /// meeting has ended: a stall wakes, it never polls.
 pub fn next_wake(life: &Life, last: Option<i64>, wakes: &[i64], now: i64, n: &Norms, count: i64, rewake_m: i64) -> (Option<i64>, Option<f64>) {
-    if matches!(life.state.as_str(), "agreed" | "abandoned") || wakes.len() as i64 >= count || last.is_none() {
+    if matches!(life.state.as_str(), "agreed" | "abandoned" | "closed") || wakes.len() as i64 >= count || last.is_none() {
         return (None, None);
     }
     let last = last.unwrap_or(0);

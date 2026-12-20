@@ -650,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_follows_priors_one_rule() {
+    fn classify_groups_correlated_own_seatless_cli_and_front() {
         let rows = vec![
             row(1_000.0, "a", "hook_unavailable"),
             row(2_000.0, "b", "hook_unavailable"),

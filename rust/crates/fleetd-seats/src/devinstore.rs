@@ -109,6 +109,15 @@ pub fn holds(record: &Map<String, Value>, session: &str) -> Result<bool, String>
     }
 }
 
+/// How many message nodes the seat's store holds for `session`: the CLI's own history rows, each one of which a
+/// resume (`-r`) loads before its first prompt. Err when the store does not read.
+pub fn session_nodes(record: &Map<String, Value>, session: &str) -> Result<i64, String> {
+    let store = store_of(record).ok_or("its record names no Devin data home")?;
+    open_store(&store)?
+        .query_row("select count(*) from message_nodes where session_id = ?", [session], |r| r.get::<_, i64>(0))
+        .map_err(|_| format!("{} did not read (DatabaseError)", store.display()))
+}
+
 pub fn locked_session(record: &Map<String, Value>, proc_root: &Path, pid: i32) -> Option<String> {
     let store = store_of(record)?;
     let directory = ["worktree", "repo"].iter().find_map(|k| record.get(*k).and_then(Value::as_str).filter(|d| !d.is_empty()))?;

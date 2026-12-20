@@ -762,7 +762,7 @@ fn door_write(cfg: &Cfg, rec: &mut Map<String, Value>, d: &Map<String, Value>) -
     rec.insert("door".into(), Value::Object(door_rec)); rec.insert("phase".into(), json!("door-attempt"));
     let mut attempt = rec.clone(); attempt.insert("status".into(), json!("UNKNOWN"));
     save_receipt(cfg, &Value::Object(attempt));
-    let product = Product::fleet(&cfg.global, None, Catalog::shipped_fleet());
+    let product = Product::fleet(&cfg.global, None, Catalog::shipped_fleet_arc());
     let because = format!("calibrate {}: {}", rec.get("id").and_then(Value::as_str).unwrap_or(""), rec.get("why").and_then(Value::as_str).unwrap_or("").chars().take(160).collect::<String>());
     let rc = cas_set_door(cfg, &product, &because, |cur| toggle_door(cur, action, ident));
     if let Some(o) = rec.get_mut("door").and_then(Value::as_object_mut) { o.insert("rc".into(), json!(rc)); }
@@ -777,7 +777,7 @@ fn door_undo(cfg: &Cfg, rec: &Value) -> &'static str {
     let (now_list, _) = door_read(cfg);
     if now_list == before { return "undone"; }
     if now_list != after { return "changed"; }
-    let product = Product::fleet(&cfg.global, None, Catalog::shipped_fleet());
+    let product = Product::fleet(&cfg.global, None, Catalog::shipped_fleet_arc());
     let compute_undo = |old: &[String]| -> Vec<String> {
         if action != "remove" { return old.iter().filter(|w| w.as_str() != ident).cloned().collect(); }
         if old.iter().any(|w| w == ident) { return old.to_vec(); }

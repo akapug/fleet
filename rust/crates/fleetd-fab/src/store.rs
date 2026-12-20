@@ -367,6 +367,11 @@ pub struct WallSample {
     /// The cores it used over its wall (its command's CPU-seconds / wall seconds): what a kind's learned width is read
     /// from (JobEngine::learned_width, placement.learned_claims).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub used_cores: Option<f64>,
+    /// The most memory its run held (its terminal record's `memory_bytes`, the resource meter's peak): what a kind's
+    /// measured peak on a node class is read from (light_node::NodeClass's floor, placement.node_class_memory_guard).
+    /// None when the node read none, its run was unmetered, or its wall was recorded before the meter's peak: unknown,
+    /// never 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

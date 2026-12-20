@@ -41,6 +41,7 @@ impl Stamp {
 pub struct ShellMeta<'a> {
     /// Only for pages served directly over HTTP on the tailnet listener.
     pub tailnet_http: bool,
+    pub hub_https: Option<&'a str>,
     pub stamp: Option<Stamp>,
     pub beacon: Option<&'a str>,
     pub mentions: usize,
@@ -52,7 +53,7 @@ pub struct ShellMeta<'a> {
 }
 
 /// Options controlling one HTML page render.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RenderOptions<'a> {
     pub write_token: Option<&'a str>,
     pub advanced: bool,
@@ -63,6 +64,7 @@ pub struct RenderOptions<'a> {
     pub reading_only_notice: bool,
     /// Unread and @mention totals: `data-unread`, the `<title>(n in chat) ` beacon and the mention favicon dot.
     pub beacon: (u64, u64),
+    pub extras: &'a [&'a Page],
 }
 
 /// A count as people read it: past 99 it is only "many".
@@ -76,8 +78,9 @@ pub(crate) enum Entry<'a> {
     Viewer,
     /// The owner's device, while this Fab worker has no verified Tailscale ID that rules the device out.
     Unproven(&'a str),
-    /// A window drawn on the computer fleet runs on, whose owner signs in on a device of their own at this address.
-    Hub(std::net::SocketAddr, Option<u64>),
+    /// A window drawn on the computer fleet runs on, whose owner signs in on a device of their own at this base
+    /// (`scheme://authority`, e.g. `https://hub.example.com:7443` or `http://100.64.0.1:7433`).
+    Hub(&'a str, Option<u64>),
     /// The computer fleet runs on, with no address for other devices.
     Here,
 }
@@ -90,8 +93,12 @@ pub(crate) fn sign_in_card(entry: Entry<'_>) -> String {
         Entry::Viewer => "<h2>You can look around here, but not answer</h2><p>To answer, open this page on a laptop or phone the owner has added, in that device’s own browser (not a tab inside another app).</p>".to_owned(),
         Entry::Unproven(worker) => format!("<h2>You can look around here, but not answer</h2><p>Fleet cannot yet tell this device from one of its worker machines.</p>\
             <details><summary>How to fix it</summary><p>Reading only: Fleet can’t rule out that this device is the Fab worker <code>{}</code>. Reload after its Tailscale ID is verified and listed in <code>console.worker_devices</code>.</p></details>", esc(worker)),
-        Entry::Hub(addr, None) => format!(r#"<h2>Sign in to answer</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="http://{addr}/on-you" rel="noreferrer">http://{addr}/on-you</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#),
-        Entry::Hub(addr, Some(ttl)) => {
+        Entry::Hub(base, None) => {
+            let base = esc(base);
+            format!(r#"<h2>Sign in to answer</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="{base}/on-you" rel="noreferrer">{base}/on-you</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#)
+        }
+        Entry::Hub(base, Some(ttl)) => {
+            let base = esc(base);
             let duration = match ttl {
                 3600 => "1 hour".to_owned(),
                 n if n % 3600 == 0 => format!("{} hours", n / 3600),
@@ -103,7 +110,7 @@ pub(crate) fn sign_in_card(entry: Entry<'_>) -> String {
             // One line and its button, above every page: what happens after the press is said after the press.
             return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Approve this window from your phone or laptop to write here for {duration}.</p>
                 <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
-                <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="http://{addr}/on-you" rel="noreferrer">http://{addr}/on-you</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
+                <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{base}/on-you" rel="noreferrer">{base}/on-you</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
         }
         Entry::Here => r#"<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
     };
@@ -185,7 +192,7 @@ pub fn render_html_with_meta(
     html.push_str("><header class=\"bar\"><a class=\"brand\" href=\"/\">fleet</a>");
     if opts.advanced { html.push_str("<span class=\"basic\">advanced</span>"); }
     html.push_str("<input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
-    nav_into(page, opts.advanced, meta.badges, &mut html);
+    nav_into(page, opts.advanced, meta.badges, opts.extras, &mut html);
     html.push_str("</nav><button type=\"button\" id=\"palette-open\" aria-haspopup=\"dialog\" aria-controls=\"palette\" \
          aria-keyshortcuts=\"Control+k Meta+k\">Find</button><span class=\"asof\">as of ");
     let stamp = meta.stamp.unwrap_or_else(|| Stamp::from_page_data(data, None, UtcTimestamp::now()));
@@ -196,10 +203,14 @@ pub fn render_html_with_meta(
         html.push_str(r#"<p class="sub">Tailscale encrypts this connection, but this page uses HTTP, not HTTPS.</p>"#);
     }
     if opts.reading_only_notice {
-        // A hub-rendered tab cannot become a personal device by following a link.
-        // Show a copyable address from the listener configuration, never the request.
         let door = crate::listen::validate_tailnet_door(&settings.tailnet_bind, &settings.tailnet_peers).ok().flatten();
-        html.push_str(&sign_in_card(door.map_or(Entry::Here, |d| Entry::Hub(std::net::SocketAddr::new(d.bind_ip, settings.port), meta.window_ttl))));
+        let plain = door.map(|d| format!("http://{}", std::net::SocketAddr::new(d.bind_ip, settings.port)));
+        let hub_https = meta
+            .hub_https
+            .filter(|s| s.starts_with("https://") && s.len() > "https://".len())
+            .map(str::to_owned);
+        let base = hub_https.or(plain);
+        html.push_str(&sign_in_card(base.as_deref().map_or(Entry::Here, |b| Entry::Hub(b, meta.window_ttl))));
     }
     if !settings.notice.is_empty() { let _ = write!(html, "<aside class=\"notice\">{}</aside>", esc(&settings.notice)); }
     let _ = write!(html, "<main data-page=\"{}\">", esc(page.key));
@@ -246,7 +257,7 @@ fn link_into(page: &Page, current: &Page, badges: &[(&str, &str)], out: &mut Str
     out.push_str("</a>");
 }
 
-fn nav_into(current: &Page, advanced: bool, badges: &[(&str, &str)], out: &mut String) {
+fn nav_into(current: &Page, advanced: bool, badges: &[(&str, &str)], extras: &[&Page], out: &mut String) {
     for page in PAGES.iter().filter(|p| p.group.is_empty()) { link_into(page, current, badges, out); }
     let experimental_open = current.group == "Experimental";
     for group in crate::navplan::GROUPS.iter().filter(|g| **g != "Experimental") {
@@ -268,6 +279,9 @@ fn nav_into(current: &Page, advanced: bool, badges: &[(&str, &str)], out: &mut S
         let _ = write!(out, "<details class=\"group experimental\"{}><summary>Experimental</summary><div class=\"drop\">",
             if experimental_open { " open" } else { "" });
         for row in &members {
+            link_into(row, current, badges, out);
+        }
+        for row in extras {
             link_into(row, current, badges, out);
         }
         out.push_str("</div></details>");

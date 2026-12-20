@@ -4,21 +4,25 @@
 
 use crate::render::{ago_words, esc};
 use crate::settings::ConsoleSettings;
+use fleetd_chat::meld;
 use fleetd_chat::needs_act::sender_is_machine;
 use fleetd_chat::ownerread;
 use fleetd_chat::post::{dm as chat_dm, owner_react, post, reply as chat_reply, PostOptions};
+use fleetd_chat::postop::{self, Caller, Poster};
 use fleetd_chat::readop::partial_rooms;
 use fleetd_chat::render::{ack_ids, ack_runs, cut_line, foreign_note, run_line, truthy, Index, Prefix, Row, Verifier};
 use fleetd_chat::settings::Settings as ChatSettings;
 use fleetd_chat::store::{dm_room, slug, ChatStore};
+use fleetd_chat::types::ChatRow;
+use fleetd_chat::wait::WakePlane;
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DM_PREFIX: &str = "dm-";
@@ -30,6 +34,31 @@ const MARK_MAX_BYTES: u64 = 4096;
 const DEFAULT_ROOM_ROWS_MAX_ENTRIES: usize = 256;
 /// Default heap byte cap on held room summaries (32 MiB).
 const DEFAULT_ROOM_ROWS_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Default per-sentence TTS upstream timeout (15s: bounds console worker hold and keeps fallback snappy).
+const VOICE_TTS_DEFAULT_TIMEOUT_S: f64 = 15.0;
+/// Catalog bounds for `console.voice_tts_timeout_s` (`shipped_fleet.json`).
+const VOICE_TTS_MIN_TIMEOUT_S: f64 = 1.0;
+const VOICE_TTS_MAX_TIMEOUT_S: f64 = 600.0;
+/// Catalog bounds for `console.voice_kokoro_speed` (`shipped_fleet.json`).
+const VOICE_TTS_MIN_SPEED: f64 = 0.25;
+const VOICE_TTS_MAX_SPEED: f64 = 4.0;
+/// Default and max byte bounds for `console.voice_max_text_bytes` and `console.voice_max_audio_bytes`.
+const VOICE_TTS_DEFAULT_MAX_TEXT: usize = 8192;
+const VOICE_TTS_MAX_TEXT_CAP: usize = 1 << 20;
+const VOICE_TTS_DEFAULT_MAX_AUDIO: usize = 4 * 1024 * 1024;
+const VOICE_TTS_MAX_AUDIO_CAP: usize = 64 * 1024 * 1024;
+const VOICE_STT_DEFAULT_TIMEOUT_S: f64 = 15.0;
+/// Catalog bounds for `console.voice_stt_timeout_s` (`shipped_fleet.json`).
+const VOICE_STT_MIN_TIMEOUT_S: f64 = 1.0;
+const VOICE_STT_MAX_TIMEOUT_S: f64 = 600.0;
+/// Default and max byte bounds for `console.voice_stt_max_audio_bytes` (`shipped_fleet.json`).
+const VOICE_STT_DEFAULT_MAX_AUDIO: usize = 4 * 1024 * 1024;
+const VOICE_STT_MAX_AUDIO_CAP: usize = 16 * 1024 * 1024;
+/// `console.voice_stt_url` names the transcription endpoint (an OpenAI-compatible
+/// `POST /v1/audio/transcriptions`, the request shape a Parakeet transcription service answers);
+/// unset or blank means unconfigured — the route answers a clear 503 and an unreachable
+/// upstream a 502, either way the voice call falls back to its local engine.
+const VOICE_STT_DEFAULT_MODEL: &str = "nemo-parakeet-tdt-0.6b-v3";
 
 /// A room file's (dev, inode, size, mtime ns): the hold re-reads a room only when this changes.
 type Stamp = (u64, u64, u64, i64);
@@ -231,30 +260,225 @@ fn scan_incremental(path: &Path, prev: &RoomSummary, new_len: u64) -> Option<Roo
     Some(next)
 }
 
-/// Read and parse only `summary.spans[start_idx..]` in one bounded seek + read.
-fn read_row_range(store: &ChatStore, room: &str, summary: &RoomSummary, start_idx: usize) -> Option<Vec<Row>> {
+/// Bounded, LRU, symlink-safe, racy-clean (2 s) cache for `read_row_range` room tail slices.
+/// Eliminates full tail re-reads on repeated `/chat` and `/chat/<room>?format=json` draws
+/// (which bypass `PageCache`). Registered in `fleetd_infra::heap::register` under `console.chat.row_range`.
+const ROW_RANGE_CACHE_MAX_ENTRIES: usize = 128;
+const ROW_RANGE_CACHE_MAX_BYTES: usize = 16 << 20;
+const ROW_RANGE_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
+
+struct CachedRowRange {
+    stamp: crate::backing::FileStamp,
+    base: u64,
+    end: u64,
+    span_count: usize,
+    tail_proof: Vec<u8>,
+    rows: Arc<Vec<Row>>,
+    approx_bytes: usize,
+    tick: u64,
+}
+
+fn row_range_stamp(meta: &Metadata) -> crate::backing::FileStamp {
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns)
+}
+
+#[derive(Default)]
+struct RowRangeCacheState {
+    map: HashMap<(PathBuf, usize), CachedRowRange>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl RowRangeCacheState {
+    fn remove(&mut self, key: &(PathBuf, usize)) {
+        if let Some(old) = self.map.remove(key) {
+            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn insert(&mut self, key: (PathBuf, usize), mut entry: CachedRowRange) {
+        if entry.approx_bytes > ROW_RANGE_CACHE_MAX_ITEM_BYTES || entry.approx_bytes > ROW_RANGE_CACHE_MAX_BYTES {
+            return;
+        }
+        self.remove(&key);
+        while self.map.len() >= ROW_RANGE_CACHE_MAX_ENTRIES
+            || self.bytes.saturating_add(entry.approx_bytes) > ROW_RANGE_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        self.bytes = self.bytes.saturating_add(entry.approx_bytes);
+        self.map.insert(key, entry);
+    }
+}
+
+static ROW_RANGE_CACHE: OnceLock<Mutex<RowRangeCacheState>> = OnceLock::new();
+
+fn row_range_cache() -> &'static Mutex<RowRangeCacheState> {
+    ROW_RANGE_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![row_range_cache_census()]));
+        Mutex::new(RowRangeCacheState::default())
+    })
+}
+
+fn row_range_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "console.chat.row_range",
+        "chat.rs:ROW_RANGE_CACHE",
+        "settled room tail slice cache for /chat room_view and unread_from_summary",
+    )
+    .bound(ROW_RANGE_CACHE_MAX_ENTRIES)
+    .bound_bytes(ROW_RANGE_CACHE_MAX_BYTES as u64);
+    let Some(cache) = ROW_RANGE_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(cache, |r, st| r.entries(st.map.len()).bytes(st.bytes as u64))
+}
+
+fn row_range_approx_bytes(path: &Path, span_len: usize, row_count: usize, proof_len: usize) -> usize {
+    span_len
+        .saturating_mul(2)
+        .saturating_add(row_count.saturating_mul(128))
+        .saturating_add(path.as_os_str().len())
+        .saturating_add(proof_len)
+        .saturating_add(160)
+}
+
+/// Read and parse only `summary.spans[start_idx..]` in one bounded seek + read, reusing
+/// `ROW_RANGE_CACHE` on settled `(dev, ino, len, mtime_ns, ctime_ns)` hits and O(delta)
+/// proof-verified appends, failing closed on truncation, rewrite, inode swap, or symlink.
+fn read_row_range(store: &ChatStore, room: &str, summary: &RoomSummary, start_idx: usize) -> Option<Arc<Vec<Row>>> {
     if summary.is_unreadable() { return None; }
     let total = summary.spans.len();
-    if start_idx >= total { return Some(Vec::new()); }
+    if start_idx >= total { return Some(Arc::new(Vec::new())); }
     let (base, end) = (summary.spans[start_idx].0, summary.spans[total - 1].1);
-    let mut file = open_ro(&store.room_path(room))?;
+    let span_count = total - start_idx;
+    let room_path = store.room_path(room);
+    let cache_key = (room_path.clone(), start_idx);
+    if let Some(stamp) = crate::backing::settled_file_stamp(&room_path) {
+        let mut st = lock_unpoison(row_range_cache());
+        if st.map.get(&cache_key).is_some_and(|e| {
+            e.stamp == stamp && e.base == base && e.end == end && e.span_count == span_count
+        }) {
+            st.tick = st.tick.wrapping_add(1);
+            let tick = st.tick;
+            if let Some(entry) = st.map.get_mut(&cache_key) {
+                entry.tick = tick;
+                return Some(Arc::clone(&entry.rows));
+            }
+        }
+    }
+    let Some(mut file) = open_ro(&room_path) else {
+        lock_unpoison(row_range_cache()).remove(&cache_key);
+        return None;
+    };
+    let Ok(meta) = file.metadata() else { return None; };
+    let cur_stamp = row_range_stamp(&meta);
+
+    // Proof-checked O(delta) append / unsettled-same-stamp reuse without holding the cache lock across I/O.
+    let candidate = {
+        let st = lock_unpoison(row_range_cache());
+        st.map.get(&cache_key).and_then(|e| {
+            let same_inode = e.stamp.0 == cur_stamp.0 && e.stamp.1 == cur_stamp.1;
+            let base_ok = e.base == base && !e.tail_proof.is_empty() && e.span_count > 0 && span_count >= e.span_count;
+            let is_append = end > e.end
+                && span_count > e.span_count
+                && summary.spans.get(start_idx + e.span_count).is_some_and(|s| s.0 == e.end)
+                && cur_stamp.2 >= end;
+            let is_same_unsettled = end == e.end && span_count == e.span_count && cur_stamp == e.stamp;
+            (same_inode && base_ok && (is_append || is_same_unsettled))
+                .then(|| (e.end, e.span_count, e.tail_proof.clone(), Arc::clone(&e.rows)))
+        })
+    };
+    if let Some((prev_end, prev_span_count, prev_proof, prev_rows)) = candidate {
+        let proof_len = prev_proof.len();
+        let delta_len = usize::try_from(end.saturating_sub(prev_end)).ok();
+        let read_start = prev_end.checked_sub(proof_len as u64);
+        if let (Some(delta_len), Some(read_start)) = (delta_len, read_start) {
+            let mut delta_buf = vec![0u8; proof_len.saturating_add(delta_len)];
+            if file.seek(SeekFrom::Start(read_start)).is_ok()
+                && file.read_exact(&mut delta_buf).is_ok()
+                && delta_buf[..proof_len] == prev_proof[..]
+            {
+                if delta_len == 0 {
+                    return Some(prev_rows);
+                }
+                let delta_slice = &delta_buf[proof_len..];
+                let mut merged = (*prev_rows).clone();
+                merged.reserve(span_count - prev_span_count);
+                for &(s, e) in &summary.spans[start_idx + prev_span_count..] {
+                    let slice = &delta_slice[(s - prev_end) as usize..(e - prev_end) as usize];
+                    if let Some(row) = parse_obj(slice.strip_suffix(b"\n").unwrap_or(slice)) {
+                        merged.push(row);
+                    }
+                }
+                let arc = Arc::new(merged);
+                let new_proof = delta_buf[delta_buf.len().saturating_sub(PROOF_BYTES)..].to_vec();
+                if let Meta::File(post) = regular_meta(&room_path) {
+                    if row_range_stamp(&post) == cur_stamp {
+                        let span_len = usize::try_from(end.saturating_sub(base)).unwrap_or(usize::MAX);
+                        let approx_bytes = row_range_approx_bytes(&room_path, span_len, arc.len(), new_proof.len());
+                        lock_unpoison(row_range_cache()).insert(
+                            cache_key,
+                            CachedRowRange {
+                                stamp: cur_stamp,
+                                base,
+                                end,
+                                span_count,
+                                tail_proof: new_proof,
+                                rows: Arc::clone(&arc),
+                                approx_bytes,
+                                tick: 0,
+                            },
+                        );
+                    }
+                }
+                return Some(arc);
+            }
+        }
+    }
+
     file.seek(SeekFrom::Start(base)).ok()?;
-    let mut buf = vec![0u8; end.saturating_sub(base) as usize];
+    let span_len = usize::try_from(end.saturating_sub(base)).ok()?;
+    let mut buf = vec![0u8; span_len];
     file.read_exact(&mut buf).ok()?;
-    let mut out = Vec::with_capacity(total - start_idx);
+    let mut out = Vec::with_capacity(span_count);
     for &(s, e) in &summary.spans[start_idx..] {
         let slice = &buf[(s - base) as usize..(e - base) as usize];
         if let Some(row) = parse_obj(slice.strip_suffix(b"\n").unwrap_or(slice)) { out.push(row); }
     }
-    Some(out)
+    let arc = Arc::new(out);
+    let tail_proof = buf[buf.len().saturating_sub(PROOF_BYTES)..].to_vec();
+    if let Meta::File(post) = regular_meta(&room_path) {
+        if row_range_stamp(&post) == cur_stamp {
+            let approx_bytes = row_range_approx_bytes(&room_path, span_len, arc.len(), tail_proof.len());
+            lock_unpoison(row_range_cache()).insert(
+                cache_key,
+                CachedRowRange {
+                    stamp: cur_stamp,
+                    base,
+                    end,
+                    span_count,
+                    tail_proof,
+                    rows: Arc::clone(&arc),
+                    approx_bytes,
+                    tick: 0,
+                },
+            );
+        }
+    }
+    Some(arc)
 }
 
 fn read_mark(store: &ChatStore, room: &str) -> Option<Map<String, Value>> {
-    let file = open_ro(&ownerread::mark_path(store, room))?;
-    if !file.metadata().ok()?.is_file() { return None; }
-    let mut bytes = Vec::new();
-    file.take(MARK_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MARK_MAX_BYTES { return None; }
+    let bytes = crate::backing::read_cached_bounded_bytes(&ownerread::mark_path(store, room), MARK_MAX_BYTES as usize).ok()?;
     match serde_json::from_slice(&bytes).ok()? {
         Value::Object(st) => Some(st),
         _ => None,
@@ -279,7 +503,7 @@ fn unread_from_summary(store: &ChatStore, room: &str, summary: &RoomSummary, cap
     let omitted = first - start;
     let tail = read_row_range(store, room, summary, first)?;
     let mut out = ownerread::Unread { unread: omitted, mentions: 0, more: omitted, answers: Vec::new() };
-    for row in &tail {
+    for row in tail.iter() {
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
         if text.is_empty() || truthy(row.get("react")) || fleetd_chat::needs_act::owner_message_with_names(row, names) { continue; }
         out.unread += 1;
@@ -414,6 +638,11 @@ pub struct ChatPage {
     store: ChatStore,
     settings: ChatSettings,
     rows: RoomRows,
+}
+
+pub enum VoiceTts {
+    Audio { status: u16, content_type: String, body: Vec<u8> },
+    Json(u16, Value),
 }
 
 impl ChatPage {
@@ -611,7 +840,7 @@ impl ChatPage {
         let count = bounded(q("last"), cs.chat_rows_shown);
         let (src, _) = self.rows.get(&self.store, arg);
         let v = verifier.as_ref().expect("verifier built when arg_exists");
-        let mut room = self.room_view(arg, &src, count, q("full") == "1", marked_slugs.contains(&slug(arg)), dms, &names, cs, v);
+        let mut room = self.room_view(arg, &src, count, q("full") == "1", q("tome") == "1", marked_slugs.contains(&slug(arg)), dms, &names, cs, v);
         room["gen"] = json!(gen);
         data.insert("room".into(), room);
         (200, Value::Object(data))
@@ -651,6 +880,7 @@ impl ChatPage {
         src: &RoomSummary,
         count: usize,
         full: bool,
+        tome: bool,
         marked: bool,
         dm: bool,
         names: &[String],
@@ -661,7 +891,7 @@ impl ChatPage {
         let start = total.saturating_sub(count);
         let (not_read, window_owned) = match read_row_range(&self.store, name, src, start) {
             Some(rows) => (false, rows),
-            None => (true, Vec::new()),
+            None => (true, Arc::new(Vec::new())),
         };
         let window: Vec<&Row> = window_owned.iter().collect();
         let mark = marked.then(|| cursor_from_summary(&self.store, name, src));
@@ -674,34 +904,48 @@ impl ChatPage {
             let target = key(r, "tts", "tfrom");
             if shown.contains(&target) {
                 let emoji = r.get("react").and_then(Value::as_str).unwrap_or("").to_owned();
-                on.insert((target, val_s(r, "from"), emoji), !truthy(r.get("un")));
+                let actor = r.get("from").and_then(Value::as_str).unwrap_or("?").to_owned();
+                on.insert((target, actor, emoji), !truthy(r.get("un")));
             }
         }
         let mut tally: HashMap<(String, String), BTreeMap<String, u64>> = HashMap::new();
-        for ((target, _, emoji), state) in on {
-            if state { *tally.entry(target).or_default().entry(emoji).or_default() += 1; }
+        let mut by_emoji: HashMap<(String, String), BTreeMap<String, Vec<String>>> = HashMap::new();
+        for ((target, actor, emoji), state) in on {
+            if state {
+                *tally.entry(target.clone()).or_default().entry(emoji.clone()).or_default() += 1;
+                by_emoji.entry(target).or_default().entry(emoji).or_default().push(actor);
+            }
+        }
+        for map in by_emoji.values_mut() {
+            for actors in map.values_mut() {
+                actors.sort();
+                actors.dedup();
+            }
         }
         let (prefix, idx) = (Prefix::of(&window), Index::of(&window));
         let pairs: Vec<(usize, &Row)> = window.iter().copied().enumerate().collect();
-        let (mut lines, mut ts, mut ids, mut foreign, mut reply_to, mut reacts) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut lines, mut ts, mut ids, mut foreign, mut reply_to, mut reacts, mut reactors) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         let (mut quotes, mut kinds, mut cut) = (vec![], vec![], vec![]);
         let mut new_at = Value::Null;
         for run in ack_runs(&pairs) {
             let (i, row) = run[0];
             if truthy(row.get("react")) && shown.contains(&key(row, "tts", "tfrom")) { continue; }
+            let kind = kind_of(&run, names);
+            if tome && kind != "you to-owner" { continue; }
             if new_at.is_null() && mark.is_some_and(|m| start + i >= m) { new_at = json!(lines.len()); }
             let line = owner_row_untagged(run_line(&run, &prefix, Some(&idx), v), &run, names);
             let line = cut_line(&run, &prefix, Some(&idx), line, full, &self.settings, v);
             cut.push(json!(line.partial));
             lines.push(json!(line.text));
             quotes.push(idx.quote_of(row).map_or(Value::Null, |(who, text)| json!([who, text])));
-            kinds.push(json!(kind_of(&run, names)));
+            kinds.push(json!(kind));
             ts.push(row.get("ts").cloned().unwrap_or(Value::Null));
             let message = !truthy(row.get("react"));
             ids.push(if message { row.get("id").filter(|i| i.is_string()).cloned().unwrap_or(Value::Null) } else { Value::Null });
             foreign.push(json!(!foreign_note(row).is_empty()));
             reply_to.push(row.get("reply_to").filter(|r| r.is_string()).cloned().unwrap_or(Value::Null));
             reacts.push(if message { tally.get(&key(row, "ts", "from")).map_or(Value::Null, |t| json!(t)) } else { Value::Null });
+            reactors.push(if message { by_emoji.get(&key(row, "ts", "from")).map_or(Value::Null, |m| json!(m)) } else { Value::Null });
         }
         let for_you = if dm {
             Value::Null
@@ -722,7 +966,8 @@ impl ChatPage {
             None
         };
         let mut out = json!({"name": name, "total": total, "last": count, "not_read": not_read, "lines": lines, "ts": ts, "ids": ids,
-               "foreign": foreign, "reply_to": reply_to, "reacts": reacts, "quotes": quotes, "kinds": kinds, "cut": cut, "full": full,
+               "foreign": foreign, "reply_to": reply_to, "reacts": reacts, "reactors": reactors, "owner_names": names,
+               "quotes": quotes, "kinds": kinds, "cut": cut, "full": full, "tome": tome,
                "new_at": new_at, "seat": Value::Null, "dm": dm,
                "marked": marked, "for_you": for_you, "presence": presence});
         if let Some(f) = faces {
@@ -737,10 +982,36 @@ impl ChatPage {
         let mut names: Vec<String> = roster.keys().filter(|n| **n != me).cloned().collect();
         names.sort();
         // A private lane is written to by its agent's name; a lane nobody on the roster owns, and the owner's own, only read.
+        let mut voice = Value::Null;
         if let Some(room) = data.get_mut("room").filter(|r| truthy(r.get("dm"))) {
             let lane = room["name"].as_str().unwrap_or("").to_owned();
             room["seat"] = json!(names.iter().find(|n| dm_room(n) == lane));
+            if room["seat"].is_string() && cs.write_routes.contains("/api/owner/dm") {
+                let on = |k: &str, d: bool| self.settings.foreign(k).and_then(|v| v.as_bool()).unwrap_or(d);
+                let mode = self.settings.foreign("console.voice_tts");
+                let tts = if cs.write_routes.contains("/api/owner/voice/tts")
+                    && mode.as_ref().and_then(Value::as_str) == Some("kokoro")
+                {
+                    "kokoro"
+                } else {
+                    "browser"
+                };
+                let stt_mode = self.settings.foreign("console.voice_stt");
+                let stt = if cs.write_routes.contains("/api/owner/voice/stt")
+                    && stt_mode.as_ref().and_then(Value::as_str) == Some("parakeet")
+                {
+                    "parakeet"
+                } else {
+                    "browser"
+                };
+                voice = json!({"browser_speech": on("console.voice_browser_speech", false),
+                               "auto_send": on("console.voice_auto_send", true),
+                               "mock": on("console.voice_mock", false),
+                               "tts": tts,
+                               "stt": stt});
+            }
         }
+        if voice.is_object() { data.insert("voice".into(), voice); }
         data.insert("write".into(), json!(true));
         data.insert("reacts".into(), json!(cs.chat_reacts));
         data.insert("names".into(), json!(names));
@@ -802,6 +1073,78 @@ impl ChatPage {
         }
     }
 
+    /// POST /api/owner/chat/open: open a room by writing its first owner row in-process. -> (status, answer).
+    pub fn open(&self, payload: &Map<String, Value>) -> (u16, Value) {
+        let raw = trimmed_field(payload, "room");
+        if let Err(why) = postop::validate_room_name(&raw) { return err_json(400, why); }
+        let room = raw.strip_prefix('#').unwrap_or(&raw).to_string();
+        if room.starts_with(DM_PREFIX) { return err_json(400, "a dm-* lane is opened by writing to its seat, never as a room"); }
+        let Some(text) = trimmed_str(payload, "text") else { return err_json(400, "text is required"); };
+        match post(&self.store, &room, &self.owner_name(), text, &web_opts()) {
+            Ok(row) => (200, json!({"ok": true, "said": format!("Opened {room}."), "room": room, "id": row.id})),
+            Err(e) => err_json(503, format!("the post was not written: {e}")),
+        }
+    }
+
+    /// POST /api/owner/meld/open: convene a meld in-process and commit the rows the meld door prepared for the owner.
+    /// A console owner has no seat key, so these rows are unsigned in exactly the way its ordinary web posts are.
+    pub fn open_meld(&self, payload: &Map<String, Value>) -> (u16, Value) {
+        let seats: Vec<String> = match payload.get("seats") {
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            Some(Value::String(list)) => list.split(',').map(str::to_string).collect(),
+            _ => Vec::new(),
+        }
+        .iter()
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+        if seats.is_empty() { return err_json(400, "seats is a nonempty list of roster seats"); }
+        let Some(topic) = trimmed_str(payload, "topic") else { return err_json(400, "topic is required"); };
+
+        let wake = WakePlane::new();
+        let caller = Caller { name: self.owner_name(), public_key_hex: String::new(), principal_id: None, project_id: None };
+        let poster = Poster::new(&self.store, &self.settings, &wake, caller);
+        let args = vec!["invite".to_string(), seats.join(","), topic.to_string()];
+        let client = json!({"family": "owner-console", "model": "web"});
+        let req = meld::Request { via: "meld", args, body: None, client, session: None };
+        let review = |_tip: &str, _peers: &[String]| BTreeMap::new();
+        let text = fleetd_infra::pyjson::dumps(&meld::answer(&self.store, &poster, req, &review));
+        let answer: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => return err_json(503, format!("the meld door's answer did not read: {e}")),
+        };
+        if answer.get("rc").and_then(Value::as_i64) != Some(0) {
+            let mut why: Vec<String> = answer.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            why.extend(answer.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+            return err_json(400, if why.is_empty() { "the meld was not opened; nothing was written".into() } else { why.join("\n") });
+        }
+
+        let mut prepared = Vec::new();
+        for post in answer.get("posts").and_then(Value::as_array).into_iter().flatten() {
+            let room = post.get("room").and_then(Value::as_str).unwrap_or("");
+            let mut row = post.get("row").cloned().unwrap_or(Value::Null);
+            if room.is_empty() || !row.is_object() { return err_json(503, "the meld door prepared no complete row; nothing was written"); }
+            if let Value::Object(map) = &mut row { map.insert("origin".into(), json!("web")); }
+            let row: ChatRow = match serde_json::from_value(row) {
+                Ok(row) => row,
+                Err(e) => return err_json(503, format!("the meld door's row did not read: {e}; nothing was written")),
+            };
+            prepared.push((room.to_string(), row));
+        }
+        if prepared.is_empty() { return err_json(503, "the meld door prepared no rows; nothing was written"); }
+        let room = prepared[0].0.clone();
+        if prepared.iter().any(|(r, _)| r != &room) { return err_json(503, "the meld door prepared rows for more than one room; nothing was written"); }
+        let mut last = Value::Null;
+        for (_, row) in prepared {
+            last = row.id.clone().map_or(Value::Null, Value::String);
+            if let Err(e) = self.store.append_row(&room, &row) {
+                return err_json(503, format!("the meld row was not written: {e}"));
+            }
+        }
+        let lines: Vec<Value> = answer.get("lines").and_then(Value::as_array).cloned().unwrap_or_default();
+        (200, json!({"ok": true, "said": format!("Opened meld {room}."), "room": room, "id": last, "lines": lines}))
+    }
+
     /// POST /api/owner/chat/read: his read mark moved to the room's end. -> (status, answer).
     pub fn mark_read(&self, payload: &Map<String, Value>) -> (u16, Value) {
         let room = match self.room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
@@ -828,8 +1171,22 @@ impl ChatPage {
         }
     }
 
+    /// Room validation for reactions: allows both regular rooms and existing `dm-*` lanes while rejecting traversal.
+    fn react_room_of(&self, payload: &Map<String, Value>) -> Result<String, String> {
+        let room = trimmed_field(payload, "room");
+        if room.is_empty() { return Err("room is required".into()); }
+        if fleetd_chat::store::slug(&room) != room {
+            return Err(format!("no room named {room}"));
+        }
+        let dm = room.starts_with(DM_PREFIX);
+        if !partial_rooms(&self.store, dm).0.contains(&room) {
+            return Err(format!("no room named {room}"));
+        }
+        Ok(room)
+    }
+
     pub fn react(&self, payload: &Map<String, Value>) -> (u16, Value) {
-        let room = match self.room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
+        let room = match self.react_room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
         let rid = trimmed_field(payload, "id");
         let (false, Some(emoji)) = (rid.is_empty(), trimmed_str(payload, "emoji")) else {
             return err_json(400, "id and emoji are required");
@@ -858,9 +1215,171 @@ impl ChatPage {
             return err_json(400, format!("no seat named {seat} is on the roster"));
         }
         match chat_dm(&self.store, &seat, &self.owner_name(), text, opts) {
-            Ok((_, row)) => (200, json!({"ok": true, "said": format!("Sent to {seat}."), "id": row.id})),
+            Ok((room, row)) => {
+                let mut answer = json!({"ok": true, "said": format!("Sent to {seat}."), "id": row.id});
+                if truthy(payload.get("open")) { answer["room"] = json!(room); }
+                (200, answer)
+            }
             Err(e) => err_json(400, e),
         }
+    }
+
+    pub fn voice_tts(&self, fields: &Map<String, Value>) -> VoiceTts {
+        let json = |status: u16, body: Value| VoiceTts::Json(status, body);
+        let Some(text) = trimmed_str(fields, "text") else {
+            return json(400, json!({"error": "text is required"}));
+        };
+        let max_text = self.voice_size("console.voice_max_text_bytes", VOICE_TTS_DEFAULT_MAX_TEXT, VOICE_TTS_MAX_TEXT_CAP);
+        if text.len() > max_text {
+            return json(413, json!({"error": format!("text is over console.voice_max_text_bytes ({max_text} bytes)")}));
+        }
+        let url = self.settings.foreign("console.voice_kokoro_url")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let Some(url) = url else {
+            return json(503, json!({"error": "no TTS upstream is configured: set console.voice_kokoro_url to the Kokoro speech endpoint (…/v1/audio/speech)"}));
+        };
+        let mut upstream = Map::new();
+        upstream.insert("model".into(), json!(self.voice_text("console.voice_kokoro_model", "kokoro")));
+        upstream.insert("input".into(), json!(text));
+        if let Some(voice) = self.settings.foreign("console.voice_kokoro_voice")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        {
+            upstream.insert("voice".into(), json!(voice));
+        }
+        upstream.insert("response_format".into(), json!(self.voice_text("console.voice_kokoro_format", "wav")));
+        let speed = self.voice_num("console.voice_kokoro_speed", 1.0).clamp(VOICE_TTS_MIN_SPEED, VOICE_TTS_MAX_SPEED);
+        upstream.insert("speed".into(), json!(speed));
+        upstream.insert("stream".into(), json!(false));
+        let body = Value::Object(upstream).to_string();
+        let timeout_s = self
+            .voice_num("console.voice_tts_timeout_s", VOICE_TTS_DEFAULT_TIMEOUT_S)
+            .clamp(VOICE_TTS_MIN_TIMEOUT_S, VOICE_TTS_MAX_TIMEOUT_S);
+        let timeout = fleetd_infra::time::safe_duration_secs(timeout_s);
+        let max_audio = self.voice_size("console.voice_max_audio_bytes", VOICE_TTS_DEFAULT_MAX_AUDIO, VOICE_TTS_MAX_AUDIO_CAP);
+        // post_reply already writes Content-Type: application/json; no extra headers are needed.
+        match fleetd_infra::http::post_reply(&url, &body, &[], timeout) {
+            Err(e) => json(502, json!({"error": format!("the TTS upstream did not answer: {e}")})),
+            Ok(reply) => {
+                if reply.body.is_empty() {
+                    return json(502, json!({"error": "the TTS upstream returned an empty audio reply"}));
+                }
+                if reply.body.len() > max_audio {
+                    return json(502, json!({"error": format!("the TTS upstream's audio is over console.voice_max_audio_bytes ({max_audio} bytes); it was not passed through")}));
+                }
+                // Only pass clean audio/* or application/octet-stream types through: never serve an
+                // upstream error page (e.g. text/html) or control characters under the console origin.
+                let declared = reply.content_type.split(['\r', '\n']).next().unwrap_or("").trim();
+                if declared.bytes().any(|b| b.is_ascii_control()) {
+                    return json(502, json!({"error": "the TTS upstream sent an invalid Content-Type header"}));
+                }
+                let media = declared.split(';').next().unwrap_or("").trim();
+                let content_type = if declared.is_empty() {
+                    "application/octet-stream".to_owned()
+                } else if media.to_ascii_lowercase().starts_with("audio/") || media.eq_ignore_ascii_case("application/octet-stream") {
+                    declared.to_owned()
+                } else {
+                    return json(502, json!({"error": format!("the TTS upstream answered non-audio Content-Type ({media})")}));
+                };
+                VoiceTts::Audio { status: 200, content_type, body: reply.body }
+            }
+        }
+    }
+
+    /// The effective `console.voice_stt_max_audio_bytes` (default 4 MiB, catalog max 16 MiB):
+    /// `voice_stt` refuses a longer segment with it, and the route's body read applies it to
+    /// the declared Content-Length before buffering, so an oversize upload is refused without
+    /// the front holding it.
+    pub fn voice_stt_max_audio_bytes(&self) -> usize {
+        self.voice_size("console.voice_stt_max_audio_bytes", VOICE_STT_DEFAULT_MAX_AUDIO, VOICE_STT_MAX_AUDIO_CAP)
+    }
+
+    pub fn voice_stt(&self, audio: &[u8], content_type: &str) -> (u16, Value) {
+        let json = |status: u16, body: Value| (status, body);
+        if audio.is_empty() {
+            return json(400, json!({"error": "an audio body is required"}));
+        }
+        let max_audio = self.voice_stt_max_audio_bytes();
+        if audio.len() > max_audio {
+            return json(413, json!({"error": format!("the audio body is over console.voice_stt_max_audio_bytes ({max_audio} bytes)")}));
+        }
+        // The media type rides inside the multipart part; only a clean token may, so a hostile
+        // header value can never break the envelope (the write gate already demanded audio/*).
+        let media = content_type.split(';').next().unwrap_or("").trim();
+        if !media.to_ascii_lowercase().starts_with("audio/")
+            || !media.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+/".contains(&b))
+        {
+            return json(400, json!({"error": "Content-Type audio/* is required"}));
+        }
+        let url = self.settings.foreign("console.voice_stt_url")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let Some(url) = url else {
+            return json(503, json!({"error": "no STT upstream is configured: set console.voice_stt_url to the Parakeet transcriptions endpoint (…/v1/audio/transcriptions)"}));
+        };
+        let model = self.voice_text("console.voice_stt_model", VOICE_STT_DEFAULT_MODEL);
+        let language = self.voice_text("console.voice_stt_language", "");
+        // A form field value sits inside the envelope: a CR/LF in either setting would let it
+        // break the multipart framing, so a hostile override is refused before any socket opens.
+        if [&model, &language].iter().any(|v| v.bytes().any(|b| b == b'\r' || b == b'\n')) {
+            return json(400, json!({"error": "console.voice_stt_model and console.voice_stt_language must be single-line values"}));
+        }
+        let boundary = format!(
+            "fleet-voice-stt-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        );
+        let mut body = Vec::with_capacity(audio.len() + 512);
+        let mut field = |name: &str, value: &str| {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+            );
+        };
+        field("model", &model);
+        if !language.is_empty() {
+            field("language", &language);
+        }
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"segment\"\r\nContent-Type: {media}\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(audio);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let timeout_s = self
+            .voice_num("console.voice_stt_timeout_s", VOICE_STT_DEFAULT_TIMEOUT_S)
+            .clamp(VOICE_STT_MIN_TIMEOUT_S, VOICE_STT_MAX_TIMEOUT_S);
+        let timeout = fleetd_infra::time::safe_duration_secs(timeout_s);
+        match fleetd_infra::http::post_reply_bytes(&url, &format!("multipart/form-data; boundary={boundary}"), &body, &[], timeout) {
+            Err(e) => json(502, json!({"error": format!("the STT upstream did not answer: {e}")})),
+            Ok(reply) => {
+                let transcript = serde_json::from_slice::<Value>(&reply.body)
+                    .ok()
+                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned));
+                match transcript {
+                    Some(text) => json(200, json!({"transcript": text})),
+                    None => json(502, json!({"error": "the STT upstream's reply was not a JSON transcript"})),
+                }
+            }
+        }
+    }
+
+    /// A `console.voice_*` string override: `default` when unset, blank or not a string.
+    fn voice_text(&self, key: &str, default: &str) -> String {
+        match self.settings.foreign(key) {
+            Some(v) => v.as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default).to_owned(),
+            None => default.to_owned(),
+        }
+    }
+
+    /// A `console.voice_*` number override: `default` when unset or not a finite number.
+    fn voice_num(&self, key: &str, default: f64) -> f64 {
+        self.settings.foreign(key).and_then(|v| v.as_f64()).filter(|n| n.is_finite()).unwrap_or(default)
+    }
+
+    /// A `console.voice_*` size override clamped to `1..=max`: `default` when unset or not a size.
+    fn voice_size(&self, key: &str, default: usize, max: usize) -> usize {
+        self.settings.foreign(key).and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+            .unwrap_or(default).min(max)
     }
 }
 
@@ -936,11 +1455,11 @@ fn opt_attr(name: &str, val: Option<&str>) -> String {
 }
 
 /// What a drawn row is to the reader: `auto` a receipt or a service's own row, `mine` the reader's, `you` one that names them.
-fn kind_of(run: &[(usize, &Row)], names: &[String]) -> &'static str {
+fn kind_of(run: &[(usize, &Row)], names: &[String]) -> String {
     let row = run[0].1;
-    if fleetd_chat::needs_act::owner_message_with_names(row, names) { return "mine"; }
-    if ownerread::mentions(row.get("text").and_then(Value::as_str).unwrap_or(""), names) { return "you"; }
-    if automatic(row) { "auto" } else { "" }
+    if fleetd_chat::needs_act::owner_message_with_names(row, names) { return "mine".to_owned(); }
+    if ownerread::mentions(row.get("text").and_then(Value::as_str).unwrap_or(""), names) { return "you to-owner".to_owned(); }
+    if automatic(row) { "auto".to_owned() } else { String::new() }
 }
 
 /// A receipt, a reaction or a service's own row: nobody said it.
@@ -950,7 +1469,7 @@ fn automatic(row: &Row) -> bool {
 }
 
 /// One row of an opened room, as `room_view`'s parallel lists hold it.
-struct Msg<'a> { line: &'a str, ts: &'a Value, id: Option<&'a str>, foreign: bool, reply_to: Option<&'a str>, reacts: &'a Value, quote: &'a Value, kind: &'a str, cut: bool, full: bool, most: usize, faces: Option<&'a Map<String, Value>> }
+struct Msg<'a> { line: &'a str, ts: &'a Value, id: Option<&'a str>, foreign: bool, reply_to: Option<&'a str>, reacts: &'a Value, reactors: &'a Value, owner_names: &'a [String], quote: &'a Value, kind: &'a str, cut: bool, full: bool, most: usize, faces: Option<&'a Map<String, Value>> }
 
 /// More than this and a message is drawn shortened, with a link that opens it in place: twelve lines on a wide page.
 const LONG_CHARS: usize = 1_100;
@@ -1008,7 +1527,39 @@ impl Msg<'_> {
         if !self.full { text = &text[..shown]; }
         let long = cut || text.len() > shown || text.lines().count() > LONG_LINES;
         let under = match self.reacts.as_object() {
-            Some(m) if !m.is_empty() => format!(r#"<div class="rx">{}</div>"#, m.iter().map(|(e, n)| format!("{} {}", esc(e), esc(&n.to_string()))).collect::<Vec<_>>().join(" ")),
+            Some(m) if !m.is_empty() => format!(
+                r#"<div class="rx">{}</div>"#,
+                m.iter()
+                    .map(|(e, n)| {
+                        let who_list: Vec<&str> = self
+                            .reactors
+                            .get(e)
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let mine = who_list
+                            .iter()
+                            .any(|w| self.owner_names.iter().any(|o| w.eq_ignore_ascii_case(o)));
+                        let cls = if mine { "rx-pill mine" } else { "rx-pill" };
+                        let title = if who_list.is_empty() {
+                            String::new()
+                        } else {
+                            format!(r#" title="{}""#, esc(&who_list.join(", ")))
+                        };
+                        let count = match n {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        format!(
+                            r#"<button type="button" class="{cls}" data-emoji="{}"{title}>{} {}</button>"#,
+                            esc(e),
+                            esc(e),
+                            esc(&count)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
             _ => String::new(),
         };
         let more = if long { format!(r#"<a class="whole" href="?full=1"{}>Show more</a>"#, if cut { " data-cut" } else { "" }) } else { String::new() };
@@ -1040,6 +1591,22 @@ fn owner_row_untagged(line: String, run: &[(usize, &Row)], names: &[String]) -> 
         Some(rest) if own => rest.to_owned(),
         _ => line,
     }
+}
+
+/// The creation controls on a list view, for a signed-in person alone. Room and meld creation belong on the rooms tab;
+/// a private lane starts from the private tab. Seats come from the roster facts the request bound in `controls`.
+fn creation_controls(data: &Value, dms: bool) -> String {
+    if !truthy(data.get("write")) || data.get("room").is_some_and(Value::is_object) { return String::new(); }
+    let names: Vec<&str> = data["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let options: String = names.iter().map(|n| format!(r#"<option value="{}">@{}</option>"#, esc(n), esc(n))).collect();
+    if dms {
+        return format!(
+            r#"<details><summary>New private message</summary><form class="mwrite" data-create-dm="dm"><p><select name="seat" required aria-label="Agent">{options}</select></p><p><input name="text" required placeholder="Write privately" aria-label="Write privately"></p><input type="hidden" name="open" value="1"><button class="button">Send</button> <output class="said"></output></form></details>"#
+        );
+    }
+    format!(
+        r#"<details><summary>New room or meld</summary><form class="mwrite" data-create-room="chat/open"><p><input name="room" required maxlength="64" pattern="[#]?[A-Za-z0-9][A-Za-z0-9._-]*" placeholder="room-name" aria-label="Room name"></p><p><input name="text" required placeholder="First message" aria-label="First message"></p><button class="button">Open room</button> <output class="said"></output></form><form class="mwrite" data-create-meld="meld/open"><p><select name="seat" multiple size="4" required aria-label="Meld seats">{options}</select></p><p><input name="topic" required placeholder="What should the meld settle?" aria-label="Meld topic"></p><button class="button">Convene meld</button> <output class="said"></output></form></details>"#
+    )
 }
 
 pub fn draw(data: &Value) -> String {
@@ -1095,6 +1662,7 @@ pub fn draw(data: &Value) -> String {
     } else {
         r#"<section class="room empty"><p>Pick one on the left.</p><p class="same cli">Same facts from the CLI: <code>fleet chat rooms</code></p></section>"#.to_string()
     };
+    items.insert_str(0, &creation_controls(data, dms));
     let side = format!(r#"<section class="list{}">{lanes}{form}<div class="items"{}>{items}</div>{more}{head}</section>"#, if current.is_empty() { "" } else { " has-room" }, opt_attr("data-first", data["first"].as_str()));
     format!(r#"<div class="chat">{side}<div class="raildrag" id="chatrail" title="drag to resize — double-click resets"></div>{pane}</div>"#)
 }
@@ -1118,7 +1686,10 @@ fn preview(line: &str) -> String {
 fn rows_html(room: &Value, total: u64) -> String {
     let null = Value::Null;
     let at = |k: &str, i: usize| room[k].as_array().and_then(|a| a.get(i)).unwrap_or(&null);
-    let dm = truthy(room.get("dm"));
+    let owner_names: Vec<String> = room["owner_names"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
     let lines = room["lines"].as_array().map_or(&[][..], Vec::as_slice);
     let new_at = room["new_at"].as_u64().map(|n| n as usize).filter(|&p| p > 0 || total > lines.len() as u64);
     let (mut out, mut auto) = (String::new(), Vec::<(&str, String)>::new());
@@ -1143,8 +1714,8 @@ fn rows_html(room: &Value, total: u64) -> String {
         }
         let faces = room.get("faces").and_then(Value::as_object);
         let msg = Msg {
-            line: line.as_str().unwrap_or(""), ts: at("ts", i), id: if dm { None } else { at("ids", i).as_str() }, foreign: truthy(Some(at("foreign", i))),
-            reply_to: at("reply_to", i).as_str(), reacts: at("reacts", i), quote: at("quotes", i), kind: at("kinds", i).as_str().unwrap_or(""), cut: truthy(Some(at("cut", i))),
+            line: line.as_str().unwrap_or(""), ts: at("ts", i), id: at("ids", i).as_str(), foreign: truthy(Some(at("foreign", i))),
+            reply_to: at("reply_to", i).as_str(), reacts: at("reacts", i), reactors: at("reactors", i), owner_names: &owner_names, quote: at("quotes", i), kind: at("kinds", i).as_str().unwrap_or(""), cut: truthy(Some(at("cut", i))),
             full: truthy(room.get("full")), most: most[i], faces,
         };
         if msg.kind == "auto" {
@@ -1166,7 +1737,7 @@ fn room_pane(data: &Value, room: &Value) -> String {
             esc(name)
         )
     } else { rows_html(room, total) };
-    let older = if total > last { format!(r#"<a class="more" href="?last={}">Earlier messages</a>"#, last * 2) } else { String::new() };
+    let older = if total > last { format!(r#"<a class="more" href="?last={}{}">Earlier messages</a>"#, last * 2, if truthy(room.get("tome")) { "&tome=1" } else { "" }) } else { String::new() };
     let (dm, seat, may_write) = (truthy(room.get("dm")), room["seat"].as_str(), truthy(data.get("write")));
     let mut attrs = format!(r#" data-live="/chat/{}?stream=1" data-gen="{}""#, quote(name), esc(&room["gen"].to_string()));
     let mut read = "";
@@ -1175,20 +1746,30 @@ fn room_pane(data: &Value, room: &Value) -> String {
         else { composer(name, seat.filter(|_| dm)) };
     if may_write {
         let words = |k: &str| data[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-        if !dm {
-            // A window approved for chat alone carries no reactions and no read mark.
-            let full = data["reacts"].is_array();
-            let unread = full && (room["for_you"].is_null() || room["for_you"]["unread"].as_u64().unwrap_or(0) > 0);
-            if unread { read = r#" <button type="button" data-read>Mark read</button>"#; }
+        let can_mark = !dm && !truthy(data.get("window")) && data["reacts"].is_array();
+        let unread = can_mark && (room["for_you"].is_null() || room["for_you"]["unread"].as_u64().unwrap_or(0) > 0);
+        if unread { read = r#" <button type="button" data-read>Mark read</button>"#; }
+        if !dm || seat.is_some() {
             attrs.push_str(&format!(
-                r#" data-room="{}"{} data-reacts="{}""#,
-                esc(name), if unread { format!(r#" data-unread="{total}""#) } else { String::new() }, esc(&words("reacts"))
+                r#" data-room="{}"{}{} data-reacts="{}""#,
+                esc(name),
+                if dm { r#" data-dm="1""# } else { "" },
+                if unread { format!(r#" data-unread="{total}""#) } else { String::new() },
+                esc(&words("reacts"))
             ));
+            if let Some(v) = data.get("voice") {
+                attrs.push_str(&format!(r#" data-voice="{}""#, esc(&v.to_string())));
+            }
         }
         attrs.push_str(&format!(r#" data-names="{}""#, esc(&words("names"))));
     }
+    let tome = if truthy(room.get("tome")) {
+        r#" <a href="?">All messages</a>"#
+    } else if room["kinds"].as_array().is_some_and(|k| k.iter().any(|v| v.as_str().is_some_and(|s| s.contains("to-owner")))) {
+        r#" <a href="?tome=1">To me</a>"#
+    } else { "" };
     format!(
-        r#"<section class="room"{attrs}><h2><a class="back" href="/chat{}">Rooms</a> <span>{}</span>{}{read}</h2>{}<div class="rows" id="rows">{older}{body}</div><button class="jump" type="button" hidden>Latest</button>{write}<span class="cli"> Same rows: <code>fleet chat read --room {} --last {last}</code>.</span></section>"#,
+        r#"<section class="room"{attrs}><h2><a class="back" href="/chat{}">Rooms</a> <span>{}</span>{}{read}{tome}</h2>{}<div class="rows" id="rows">{older}{body}</div><button class="jump" type="button" hidden>Latest</button>{write}<span class="cli"> Same rows: <code>fleet chat read --room {} --last {last}</code>.</span></section>"#,
         if dm { "?dms=1" } else { "" }, esc(seat.filter(|_| dm).unwrap_or(shown_name(name))), for_you_pill(&room["for_you"]), presence_strip(room.get("presence")), esc(name)
     )
 }

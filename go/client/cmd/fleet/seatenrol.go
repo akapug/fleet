@@ -1,57 +1,63 @@
 package main
 
-// A seat gets its own key when it is added to the catalog and again at its first launch if it has none, through the enrol door
-// (scripts/move_seat.py --enrol-only, which mints the seat's own key when none exists, enrols it with its declared role and proves
-// session.whoami with it). Before this a key came only as a side effect of a deploy's move step, so a CLI seat added between
-// deploys could not post at all (owner 11-12: "why cant muse and other cli seats have seat keys"). The door's own scheduled
-// check (`--enrol-missing`, routes.json timers `seat_keys`) enrols any catalog seat these two miss.
-//
-// The door runs in this process's own login, as an operator runs it; its line goes to stderr, and a refusal never fails the add
-// or the launch it rides: the seat is recorded or started either way, and the refusal says what is owed.
+// The pass runs in this process's own login, as an operator runs it; its line goes to stderr, and a refusal never fails the add
+// or the start it rides: the seat is recorded or started either way. A pass that refused says what is owed in its own line; one
+// that could not run, or died, is followed by this client's line that says it and names the command.
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
 )
 
 // enrolDoorFile is the enrol door in a release.
-const enrolDoorFile = "scripts/move_seat.py"
+const enrolDoorFile = "bin/fleetd"
 
-// enrolDoorPython runs it (the door's own interpreter word in each scheduled argv is `{python}`; a caller's PATH answers here).
-const enrolDoorPython = "python3"
-
-// enrolRun runs the door's words; a var so a test records the call instead.
-var enrolRun = func(argv []string) {
+// enrolRun runs the door's words, its answer on stderr; a var so a test records the call instead.
+var enrolRun = func(argv []string) error {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-	_ = cmd.Run()
+	return cmd.Run()
 }
 
-// enrolArgv is the door's call for a seat with no key file of its own, or nil: a seat that has one, a release without the door,
-// or a word that is no seat name.
-func enrolArgv(release, global, seat string) []string {
-	if release == "" || !launchSeatName.MatchString(seat) || ownKey(global, seat) != "" {
-		return nil
+// enrolArgv is the door's call for a seat with no key file of its own: nil for a seat that has one or a word that is no seat name,
+// and its words headed by a bare `fleetd` beside an error when the release has no door to run.
+func enrolArgv(release, global, seat string) ([]string, error) {
+	if !launchSeatName.MatchString(seat) || ownKey(global, seat) != "" {
+		return nil, nil
 	}
+	words := []string{"tick", "seat_keys", "--seat", seat, "--enrol-only", "--apply"}
 	door := filepath.Join(release, enrolDoorFile)
-	if info, err := os.Stat(door); err != nil || !info.Mode().IsRegular() {
-		return nil
+	if info, err := os.Stat(door); release == "" || err != nil || !info.Mode().IsRegular() {
+		return append([]string{"fleetd"}, words...), fmt.Errorf("this release has no %s to make it with", enrolDoorFile)
 	}
-	return []string{enrolDoorPython, "-I", door, "--seat", seat, "--enrol-only", "--apply"}
+	return append([]string{door}, words...), nil
 }
 
-// enrolSeat runs the enrol door for a seat with no key file of its own.
+// enrolSeat runs the enrol door for a seat with no key file of its own, and says what is owed when it made none.
 func enrolSeat(release, seat string) {
 	global, err := envhome.GlobalDir()
 	if err != nil {
+		return // no fleet home, so no front either: the verb this rides says that itself
+	}
+	argv, err := enrolArgv(release, global, seat)
+	if argv == nil {
 		return
 	}
-	if argv := enrolArgv(release, global, seat); argv != nil {
-		enrolRun(argv)
+	if err == nil {
+		var exit *exec.ExitError
+		if err = enrolRun(argv); err == nil || errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return // exit 1 is a refusal, whose own line says why and what is owed
+		}
+		err = fmt.Errorf("the key pass did not finish: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "fleet: %s's own key is owed (%v): run `%s`, or the seat_keys timer tries again on its next pass\n",
+		seat, err, strings.Join(argv, " "))
 }
 
 // planOnly: the call asks help, a dry run or a printed plan (before any `--`), so nothing is started or recorded.
@@ -70,12 +76,25 @@ func planOnly(args []string) bool {
 	return false
 }
 
-// addedSeat is the seat a `fleet seat add` or `fleet seat launch` names, or "": its first word, unless the call only plans.
+// seatSwitches are the flags of `fleet seat add`, `spawn` and `launch` that take no value (fleetd-seats duty/enrolment.rs
+// scan_add, duty/start.rs seat_start_verb); every other flag's next word is its value.
+var seatSwitches = map[string]bool{"--replace": true, "--mint-proxy": true, "--no-first-turn": true, "--dry-run": true, "--print": true}
+
+// addedSeat is the seat a `fleet seat add`, `spawn` or `launch` names, wherever its flags stand, or "" when it names none or the
+// call only plans.
 func addedSeat(args []string) string {
-	if len(args) == 0 || planOnly(args) {
+	if planOnly(args) {
 		return ""
 	}
-	return args[0]
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
+		if !strings.HasPrefix(args[i], "-") {
+			return args[i]
+		}
+		if !seatSwitches[args[i]] {
+			i++
+		}
+	}
+	return ""
 }
 
 // serveSeatAdd is `fleet seat add`: fleetd records the seat, then the seat gets its own key.
@@ -89,8 +108,17 @@ func serveSeatAdd(args []string, call routeCall) routeOutcome {
 
 // serveSeatLaunch is `fleet seat launch <seat>`: a seat with no key of its own gets one before fleetd starts it.
 func serveSeatLaunch(args []string, call routeCall) routeOutcome {
-	if seat := addedSeat(args); seat != "" {
+	if seat := addedSeat(args); call.beforeReady == nil && seat != "" {
 		enrolSeat(call.release, seat)
 	}
 	return serveCLI("seat", "launch")(args, call)
+}
+
+// serveSeatSpawn is `fleet seat spawn <seat>`: a seat with no key of its own gets one before fleetd starts it. fleetd refuses to
+// spawn a seat that runs no fleet hook while it has none.
+func serveSeatSpawn(args []string, call routeCall) routeOutcome {
+	if seat := addedSeat(args); call.beforeReady == nil && seat != "" {
+		enrolSeat(call.release, seat)
+	}
+	return serveCLI("seat", "spawn")(args, call)
 }

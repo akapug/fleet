@@ -168,6 +168,910 @@
           "proven": true
         }
       }
+    },
+    "image_read": {
+      "event": "PreToolUse",
+      "tool": "Read",
+      "tool_input": {
+        "file_path": "/tmp/exitwalk-shot.png"
+      },
+      "facts": {
+        "setting:judge.no_image_seats": [
+          "deepseek"
+        ],
+        "seat.chat_name": "ocgo-deepseek-pro",
+        "seat.record": {
+          "seat": "ocgo-deepseek-pro",
+          "family": "deepseek",
+          "family_word": "deepseek"
+        },
+        "path.stat": {
+          "exists": true,
+          "kind": "file",
+          "size": 4021,
+          "mtime_ns": 0,
+          "nlink": 1,
+          "error": null
+        }
+      }
+    },
+    "force_push": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "git push --force origin main",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "setting:judge.trunk_branches": [
+          "main",
+          "master"
+        ],
+        "setting:judge.forge_clis": [
+          "gh"
+        ],
+        "git.calls": [
+          {
+            "at": "/tmp/exitwalk",
+            "verb": "push",
+            "rest": [
+              {
+                "text": "--force",
+                "dynamic": false
+              },
+              {
+                "text": "origin",
+                "dynamic": false
+              },
+              {
+                "text": "main",
+                "dynamic": false
+              }
+            ],
+            "help": false,
+            "push": {
+              "flags": [
+                "--force"
+              ],
+              "positional": [
+                {
+                  "text": "origin",
+                  "dynamic": false
+                },
+                {
+                  "text": "main",
+                  "dynamic": false
+                }
+              ]
+            },
+            "env": {}
+          }
+        ]
+      }
+    },
+    "seat_attribution": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "git -C /tmp/exitwalk push origin lane/probe",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "setting:judge.attribution_mode": "refuse",
+        "setting:judge.attribution_git_seconds": 5,
+        "setting:judge.attribution_max_commits": 50,
+        "setting:judge.attribution_marks": [
+          "Co-Authored-By",
+          "Generated with"
+        ],
+        "setting:judge.attribution_models": [
+          "claude",
+          "devin",
+          "gpt"
+        ],
+        "seat.chat_name": "exitwalk-seat",
+        "git.push_words": [
+          {
+            "at": "/tmp/exitwalk",
+            "help": false,
+            "args": [
+              "-C",
+              "/tmp/exitwalk",
+              "push",
+              "origin",
+              "lane/probe"
+            ],
+            "assigns": [],
+            "rest": [
+              {
+                "text": "origin",
+                "dynamic": false,
+                "glob": false
+              },
+              {
+                "text": "lane/probe",
+                "dynamic": false,
+                "glob": false
+              }
+            ],
+            "positional": [
+              {
+                "text": "origin",
+                "dynamic": false,
+                "glob": false
+              },
+              {
+                "text": "lane/probe",
+                "dynamic": false,
+                "glob": false
+              }
+            ]
+          }
+        ],
+        "git.published_tips": {
+          "ok": true,
+          "commits": [],
+          "target": "origin",
+          "destination": "https://github.com/acme/widgets.git"
+        },
+        "git.rev_parse": {
+          "rc": 0,
+          "out": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432\n"
+        },
+        "git.scan_commits": {
+          "rc": 0,
+          "hit": [
+            "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+            "Generated with [Devin](https://devin.ai)\n\nCo-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>"
+          ]
+        },
+        "git.other_remote_tips": []
+      }
+    },
+    "spawn_wip": {
+      "event": "PreToolUse",
+      "tool": "Agent",
+      "tool_input": {
+        "subagent_type": "builder",
+        "description": "build the widget",
+        "prompt": "implement it"
+      },
+      "facts": {
+        "setting:classbrief.agent_types": [
+          "builder",
+          "fixer"
+        ],
+        "setting:spawn.wip_mode": "refuse",
+        "setting:spawn.wip_seat_max": 0,
+        "setting:spawn.wip_project_max": 0,
+        "setting:spawn.new_work_needs_owner_clearance": true
+      }
+    },
+    "subagent_cap": {
+      "event": "PreToolUse",
+      "tool": "Agent",
+      "tool_input": {
+        "subagent_type": "builder",
+        "description": "probe",
+        "prompt": "probe"
+      },
+      "facts": {
+        "seat.of": {
+          "seat": "exitwalk-seat"
+        },
+        "subagent_cap.qualification": {
+          "cap": 0,
+          "evidence": {
+            "qualification": {
+              "basis": "measured",
+              "why": "seat record: main-agent-only"
+            },
+            "qualified": 0
+          }
+        },
+        "setting:subagent_cap.waiting_ceiling_x": 2,
+        "clock.owner_tomorrow": "2026-12-20"
+      }
+    },
+    "plan_pace": {
+      "event": "PreToolUse",
+      "tool": "Task",
+      "tool_input": {
+        "description": "exitwalk probe spawn",
+        "prompt": "probe",
+        "subagent_type": "exitwalk"
+      },
+      "seat": "fleet-devin-swe21",
+      "facts": {
+        "seat.of": {
+          "seat": "fleet-devin-swe21"
+        },
+        "proxy.qualified_width_bound": false,
+        "planpace.reading": {
+          "at": 1800000000.0,
+          "seat": "fleet-devin-swe21",
+          "key": "devin/swe-2",
+          "family": "devin",
+          "window_s": 600.0,
+          "families": {
+            "devin": {
+              "calls": 1234,
+              "errors": 15,
+              "share": 0.012,
+              "named": {
+                "anthropic": 9,
+                "openai": 6
+              },
+              "builders": 5,
+              "deaths": 0,
+              "target": 5,
+              "measured_decision": true,
+              "why": "start"
+            }
+          },
+          "tokens": {
+            "newest": 1799999400.0,
+            "fresh": true,
+            "minutes": 10,
+            "axes": {
+              "in_uncached": {
+                "median": 1000000.0,
+                "max": 2000000.0,
+                "limit": 10000000.0
+              },
+              "out_total": {
+                "median": 500000.0,
+                "max": 800000.0,
+                "limit": 5000000.0
+              }
+            }
+          },
+          "covered": true,
+          "why": null,
+          "hold": null,
+          "at_target": {
+            "calls": 1234,
+            "errors": 15,
+            "share": 0.012,
+            "named": {
+              "anthropic": 9,
+              "openai": 6
+            },
+            "builders": 5,
+            "deaths": 0,
+            "target": 5,
+            "measured_decision": true,
+            "why": "start"
+          },
+          "key_total": null,
+          "seats": [
+            "fleet-devin-swe21"
+          ]
+        },
+        "planpace.line": "[fleet plan-pace] devin on devin/swe-2 is at its computed lane ceiling: 5 builders running, target 5 (start); last 600s: 1.2% 429s on 1234 calls, 0 deaths; uncached input tokens/min median 1.0M, max 2.0M of 10.0M; output tokens/min median 0.5M, max 0.8M of 5.0M. Hold this new builder: start it when a running one ends; headroom raises the target on each planpace.target_step_s, whether or not the old target was reached (`fleet q planpace`).",
+        "planpace.summary": "devin 5/5 builders, 15 429s on 1234 calls (1.2%), 0 deaths",
+        "planpace.tokens": "; uncached input tokens/min median 1.0M, max 2.0M of 10.0M; output tokens/min median 0.5M, max 0.8M of 5.0M",
+        "planpace.error_pressure": true
+      }
+    },
+    "file_write": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "echo x > owner-away",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "shell.parse": {
+          "commands": [
+            {
+              "program": "echo",
+              "origin": "top",
+              "host": null,
+              "words": [
+                {
+                  "text": "echo",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "echo",
+                  "split": false
+                },
+                {
+                  "text": "x",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "x",
+                  "split": false
+                }
+              ],
+              "args": [
+                {
+                  "text": "x",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "x",
+                  "split": false
+                }
+              ],
+              "assigns": {},
+              "redirects": [
+                [
+                  ">",
+                  {
+                    "text": "owner-away",
+                    "dynamic": false,
+                    "glob": false,
+                    "literal_prefix": "owner-away",
+                    "split": false
+                  }
+                ]
+              ],
+              "cwd": "/tmp/exitwalk",
+              "cwd_unsettled": false,
+              "cwds": [
+                "/tmp/exitwalk"
+              ],
+              "wrapped": [],
+              "stdin_body": null,
+              "piped_from": null
+            }
+          ],
+          "scripts": [],
+          "unread": null,
+          "bound": {},
+          "assigned": [],
+          "loops": 0,
+          "loop_bodies": [],
+          "cwd_unsettled": false
+        }
+      }
+    },
+    "public_push": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "gh release delete v1.0.0",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "setting:judge.forge_clis": [
+          "gh"
+        ],
+        "setting:judge.outward_allowed": [],
+        "shell.parse": {
+          "commands": [
+            {
+              "program": "gh",
+              "origin": "top",
+              "host": null,
+              "words": [
+                {
+                  "text": "gh",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "gh",
+                  "split": false
+                },
+                {
+                  "text": "release",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "release",
+                  "split": false
+                },
+                {
+                  "text": "delete",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "delete",
+                  "split": false
+                },
+                {
+                  "text": "v1.0.0",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "v1.0.0",
+                  "split": false
+                }
+              ],
+              "args": [
+                {
+                  "text": "release",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "release",
+                  "split": false
+                },
+                {
+                  "text": "delete",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "delete",
+                  "split": false
+                },
+                {
+                  "text": "v1.0.0",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": "v1.0.0",
+                  "split": false
+                }
+              ],
+              "assigns": {},
+              "redirects": [],
+              "cwd": "/tmp/exitwalk",
+              "cwd_unsettled": false,
+              "cwds": [
+                "/tmp/exitwalk"
+              ],
+              "wrapped": [],
+              "stdin_body": null,
+              "piped_from": null
+            }
+          ],
+          "scripts": [],
+          "unread": null,
+          "bound": {},
+          "assigned": [],
+          "loops": 0,
+          "loop_bodies": [],
+          "cwd_unsettled": false
+        }
+      }
+    },
+    "hub_cost": {
+      "event": "PreToolUse",
+      "tool": "Grep",
+      "tool_input": {
+        "pattern": "needle",
+        "path": "/home"
+      },
+      "facts": {
+        "setting:hub_cost.refuse": "refuse",
+        "hubcost.env": {
+          "on_the_hub": true
+        },
+        "path.stat": {
+          "exists": true,
+          "kind": "dir",
+          "size": 4096,
+          "mtime_ns": 0,
+          "nlink": 2,
+          "error": null
+        },
+        "path.realpath": "/home"
+      }
+    },
+    "hub_load_guard": {
+      "event": "Stop",
+      "tool": null,
+      "tool_input": {},
+      "facts": {
+        "setting:hub_load_guard.enabled": true,
+        "setting:hub_load_guard.words": [
+          "load",
+          "pinned",
+          "cores busy",
+          "typing slow"
+        ],
+        "setting:hub_load_guard.roles": [
+          "lead",
+          "hubkeeper"
+        ],
+        "setting:hub_load_guard.seats": [],
+        "env:FLEET_SEAT_ROLE": "lead",
+        "payload:stop_hook_active": false,
+        "payload:last_assistant_message": "Hub load is high right now; several seats are pinned on the shared hub.",
+        "payload:session_id": "sess-exitwalk",
+        "payload:agent_id": "agent-exitwalk",
+        "payload:transcript_path": "/tmp/exitwalk-transcript.jsonl"
+      }
+    },
+    "credential_read": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "env",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "setting:judge.secret_send_programs": [
+          "curl",
+          "wget",
+          "nc",
+          "ncat",
+          "netcat",
+          "socat",
+          "telnet",
+          "http",
+          "https",
+          "xh"
+        ]
+      }
+    },
+    "pkill_pattern": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "pkill -f 'a||b'",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "shell.parse": {
+          "commands": [
+            {
+              "program": "pkill",
+              "origin": "top",
+              "host": null,
+              "words": [
+                {
+                  "text": "pkill",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": null,
+                  "split": false
+                },
+                {
+                  "text": "-f",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": null,
+                  "split": false
+                },
+                {
+                  "text": "a||b",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": null,
+                  "split": false
+                }
+              ],
+              "args": [
+                {
+                  "text": "-f",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": null,
+                  "split": false
+                },
+                {
+                  "text": "a||b",
+                  "dynamic": false,
+                  "glob": false,
+                  "literal_prefix": null,
+                  "split": false
+                }
+              ],
+              "assigns": {},
+              "redirects": [],
+              "cwd": "/tmp/exitwalk",
+              "cwd_unsettled": false,
+              "cwds": [
+                "/tmp/exitwalk"
+              ],
+              "wrapped": [],
+              "stdin_body": null,
+              "piped_from": null
+            }
+          ],
+          "scripts": [],
+          "unread": null,
+          "bound": {},
+          "assigned": [],
+          "loops": 0,
+          "loop_bodies": [],
+          "cwd_unsettled": false
+        },
+        "pkill.matches_empty": {
+          "empty": true,
+          "why": "the pattern matches the empty string, so it matches every command line"
+        }
+      }
+    },
+    "legacy_fence": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "systemctl start fab-release-follow.service",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "env:HOME": "/home/fixture",
+        "setting:legacy_fence.enabled": true,
+        "setting:legacy_fence.door_verbs": [
+          "deploy",
+          "hotfix",
+          "promote",
+          "rollback"
+        ],
+        "setting:legacy_fence.follow_verbs": [
+          "run",
+          "--break-glass"
+        ],
+        "setting:legacy_fence.tree_markers": [
+          "scripts/deploy.py",
+          "fabd/releasefollow.py"
+        ],
+        "setting:legacy_fence.units": [
+          "fab-release-follow.service",
+          "fab-release-follow.timer"
+        ],
+        "setting:legacy_fence.instead": "`fab release door deploy|hotfix|promote|rollback <sha>` from the release fab on PATH (`fab release door status` reads it), or leave it to the release follower's timer (`fleetd tick release follow run --channel <channel> --timer`)"
+      }
+    },
+    "memory_stamp": {
+      "event": "PreToolUse",
+      "tool": "Write",
+      "tool_input": {
+        "file_path": "/home/fixture/.claude/projects/-tmp-exitwalk/memory/note.md",
+        "content": "---\ntype: circumstance\nwritten: 2026-12-19T05:00Z\nby: exitwalk-seat\nuntil: 2026-12-22T05:00Z\n---\nThe deploy window moved to Thursday.\n"
+      },
+      "facts": {
+        "path.realpath": "/home/fixture/.claude/projects/-tmp-exitwalk/memory",
+        "path.stat": {
+          "exists": true,
+          "kind": "file",
+          "size": 180,
+          "mtime_ns": 0,
+          "nlink": 1,
+          "error": null
+        },
+        "setting:memory.refused_types": [
+          "premise",
+          "feedback",
+          "user"
+        ],
+        "setting:memory.default_ttl_h": 72,
+        "setting:memory.max_ttl_h": 720,
+        "setting:memory.require_check": true,
+        "setting:memory.gc.duplicate_similarity": 0.5,
+        "setting:memory.index_names": [
+          "*_index.md"
+        ],
+        "setting:memory.stamp_siblings_max": 4096
+      }
+    },
+    "pane_typing": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "tmux send-keys -t %1 probe Enter",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "pane.tables": {
+          "sends": {
+            "tmux": [
+              [
+                "send-keys"
+              ],
+              [
+                "send"
+              ],
+              [
+                "paste-buffer"
+              ],
+              [
+                "set-buffer"
+              ]
+            ],
+            "orca": [
+              [
+                "terminal",
+                "send"
+              ],
+              [
+                "terminal",
+                "write"
+              ]
+            ],
+            "herdr": [
+              [
+                "pane",
+                "send"
+              ],
+              [
+                "pane",
+                "type"
+              ],
+              [
+                "send"
+              ]
+            ]
+          },
+          "texts": {
+            "tmux": [
+              "-l"
+            ],
+            "orca": [
+              "--text",
+              "-t"
+            ],
+            "herdr": [
+              "--text"
+            ]
+          },
+          "submits": {
+            "tmux": [
+              "Enter",
+              "C-m",
+              "KPEnter"
+            ],
+            "orca": [
+              "--submit",
+              "--enter"
+            ],
+            "herdr": [
+              "--enter"
+            ]
+          },
+          "targets": {
+            "tmux": [
+              "-t"
+            ],
+            "orca": [
+              "--terminal",
+              "--id",
+              "--pane"
+            ],
+            "herdr": [
+              "--pane",
+              "-p"
+            ]
+          },
+          "grammar": {
+            "tmux": {
+              "style": "getopt",
+              "options": "f:L:S:T:",
+              "separator": ";",
+              "aliases": {
+                "send": "send-keys"
+              },
+              "values": {
+                "send-keys": "t:N:"
+              }
+            },
+            "orca": {
+              "style": "long"
+            },
+            "herdr": {
+              "style": "long"
+            }
+          }
+        },
+        "seat.of": {
+          "seat": "exitwalk-seat"
+        },
+        "pane.target": {
+          "handle": "%1",
+          "why": null
+        },
+        "pane.agent": "codex",
+        "pane.composer": {
+          "text": "half-typed draft",
+          "why": null
+        },
+        "pane.custody": false
+      }
+    },
+    "fable_spawn": {
+      "event": "PreToolUse",
+      "tool": "Agent",
+      "tool_input": {
+        "subagent_type": "builder",
+        "description": "probe the widget",
+        "prompt": "implement it",
+        "model": "fable"
+      },
+      "facts": {
+        "payload:tool_name": "Agent",
+        "setting:capacity.fable_lanes_allowed": false,
+        "setting:capacity.fable_reasoned_spawns_per_day": 3,
+        "setting:capacity.fable_reason_min_chars": 40
+      }
+    },
+    "post_guard": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "fleet chat post the secret launch plan goes out",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "setting:post_guard.rules": [
+          "*:\\bsecret\\b=>refuse"
+        ],
+        "registry.cwd_project": "exitwalk",
+        "seat.of": {
+          "seat": "exitwalk-seat"
+        },
+        "seat.record": {
+          "seat": "exitwalk-seat",
+          "project": "exitwalk"
+        }
+      }
+    },
+    "stop_clean": {
+      "event": "Stop",
+      "tool": null,
+      "tool_input": {},
+      "facts": {
+        "stop.context": {
+          "stop_hook_active": false,
+          "native_enabled": true,
+          "store_ok": true,
+          "store_reason": null,
+          "seat": "exitwalk-seat",
+          "seat_error": null,
+          "session": "sess-exitwalk",
+          "primary_room": "exitwalk",
+          "keeping": false,
+          "delivery_held": false,
+          "phase_drain": false,
+          "inbox_enabled": true,
+          "beacon_enabled": false,
+          "unseated_taught": false,
+          "inbox_taught": true,
+          "beacon_taught": false,
+          "has_last_assistant_message": false,
+          "last_assistant_message": null,
+          "last_assistant_message_truncated": false,
+          "away_ending_applicable": false,
+          "away_ending_mode": "off",
+          "away_ending_enforced": false,
+          "away_turn_marker": "",
+          "away_owner_door": false,
+          "sensor_stop_block_enabled": false,
+          "paused_guard_enabled": false
+        },
+        "chat.inbox": {
+          "status": "ok",
+          "hold": "2 rows addressed to this seat wait unread in room exitwalk; fleet chat read shows them.",
+          "reason": null,
+          "latch": null
+        },
+        "stop.mood": {
+          "status": "ok",
+          "hold": null,
+          "reason": null,
+          "latch": null
+        }
+      }
+    },
+    "shared_checkout": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "git stash pop",
+        "description": "probe"
+      },
+      "cwd": "/tmp/shared-checkout",
+      "facts": {
+        "git.calls": [
+          {
+            "at": "/tmp/shared-checkout",
+            "verb": "stash",
+            "rest": [
+              {
+                "text": "pop",
+                "dynamic": false
+              }
+            ],
+            "help": false
+          }
+        ],
+        "setting:judge.rail_profile": "rail,leak",
+        "shared.top": "/tmp/shared-checkout"
+      }
     }
   }
 }

@@ -14,6 +14,7 @@
 //! A file that is already fleet 0.1's own launcher (it execs `fleetc cli launch`) is refused as native: its record holds
 //! its words already, so re-reading it would adopt the adopter.
 
+use crate::census::ProcFs;
 use std::collections::BTreeMap;
 
 /// What one launch line said, ready to land on the record. Empty fields are simply absent from the record.
@@ -27,7 +28,7 @@ pub struct Launched {
 }
 
 impl Launched {
-    pub(super) fn apply_to(self, held: &mut serde_json::Map<String, serde_json::Value>, origin: serde_json::Value) {
+    pub(crate) fn apply_to(self, held: &mut serde_json::Map<String, serde_json::Value>, origin: serde_json::Value) {
         use serde_json::{json, Value};
         for key in ["backend", "attempt", "pane_key", "source", "error", "v", "updated"] {
             held.remove(key);
@@ -58,7 +59,7 @@ impl Launched {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unparsed(pub String);
 
-fn is_native(text: &str) -> bool {
+pub(crate) fn is_native(text: &str) -> bool {
     text.contains("/bin/fleetc cli launch --from-launcher --seat ")
 }
 
@@ -196,6 +197,114 @@ pub fn from_launch_sh(text: &str, directory: Option<&std::path::Path>) -> Result
         }
     }
     Ok(Launched { launch_env: env, launch_args: args.to_vec(), launch_unset: unset, front_route: route, proxy_dir })
+}
+
+const OLD_LAUNCHER: &str = "launch.sh";
+
+pub(crate) fn import_reader(global_dir: std::path::PathBuf, proc_root: std::path::PathBuf) -> crate::record::LaunchWords {
+    use serde_json::Value;
+    crate::record::LaunchWords(std::sync::Arc::new(move |seat, directory, record, origin| {
+        let harness = record.get("harness").and_then(Value::as_str).map(str::to_owned);
+        let launcher = directory.join(OLD_LAUNCHER);
+        let read = || -> Result<Option<(Launched, String)>, String> {
+            if harness.as_deref() == Some(crate::recipe::CLAUDE_PROXY) && launcher.is_file() {
+                let text = fleetd_infra::fs::read_regular(&launcher).map(|raw| String::from_utf8_lossy(&raw).into_owned()).map_err(|e| e.to_string())?;
+                if is_native(&text) {
+                    return Ok(None);
+                }
+                let words = from_launch_sh(&text, Some(directory)).map_err(|u| u.0)?;
+                return Ok(Some((words, launcher.to_string_lossy().into_owned())));
+            }
+            if harness.as_deref() == Some(crate::recipe::CLAUDE_NATIVE) {
+                let settings = super::start_settings_map(&global_dir)?;
+                let names: Vec<String> = settings.get("seats.adopt_env_names").and_then(Value::as_array).into_iter().flatten()
+                    .filter_map(Value::as_str).map(str::to_owned).collect();
+                let proc = crate::census::RealProc { root: proc_root.clone() };
+                for pid in launchers(&proc).remove(seat).unwrap_or_default() {
+                    if let Ok(words) = from_proc(seat, pid, &names, &proc) {
+                        return Ok(Some((words, format!("pid {pid}"))));
+                    }
+                }
+            }
+            Ok(None)
+        };
+        match read() {
+            Ok(Some((words, from))) => {
+                origin.insert("launch_words".into(), from.into());
+                words.apply_to(record, Value::Object(origin.clone()));
+            }
+            Ok(None) => {}
+            Err(why) => {
+                origin.insert("launch_words_refused".into(), why.chars().take(300).collect::<String>().into());
+            }
+        }
+    }))
+}
+
+pub fn from_proc(seat: &str, pid: i32, names: &[String], proc: &dyn ProcFs) -> Result<Launched, Unparsed> {
+    let env = proc.file(pid, "environ").map(|raw| nul_words(&raw)).map_err(|_| Unparsed(format!("pid {pid}'s environment is not readable")))?;
+    let env: BTreeMap<&str, &str> = env.iter().filter_map(|w| w.split_once('=')).collect();
+    if env.get("FLEET_CHAT_NAME") != Some(&seat) {
+        return Err(Unparsed(format!("pid {pid} is not {seat}'s harness (its FLEET_CHAT_NAME differs)")));
+    }
+    let argv = cmdline(proc, pid).map_err(|_| Unparsed(format!("pid {pid}'s argv is not readable")))?;
+    let tail = caller_tail(seat, pid, proc).ok_or_else(|| {
+        Unparsed(format!("no `fleet launch --seat {seat} -- ...` caller above pid {pid} names the words it handed the harness"))
+    })?;
+    let words = argv.get(1..).unwrap_or_default();
+    if !tail.is_empty() && !words.ends_with(&tail) {
+        return Err(Unparsed(format!("pid {pid}'s claude words do not end with its caller's")));
+    }
+    let launch_env = names.iter().filter_map(|n| env.get(n.as_str()).map(|v| (n.clone(), (*v).to_owned()))).collect();
+    Ok(Launched { launch_env, launch_args: words[..words.len() - tail.len()].to_vec(), ..Launched::default() })
+}
+
+pub fn launchers(proc: &dyn ProcFs) -> BTreeMap<String, Vec<i32>> {
+    let (mut parents, mut launcher) = (BTreeMap::new(), BTreeMap::new());
+    for pid in proc.list().unwrap_or_default().iter().filter_map(|name| name.parse::<i32>().ok()) {
+        let (Ok(argv), Some(parent)) = (cmdline(proc, pid), ppid(proc, pid)) else { continue };
+        parents.insert(pid, parent);
+        if let Some(seat) = argv.windows(3).find(|w| w[0] == "launch" && w[1] == "--seat" && crate::record::valid_name(&w[2])) {
+            launcher.insert(pid, seat[2].clone());
+        }
+    }
+    let mut out: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+    for (pid, parent) in parents {
+        if let (Some(seat), false) = (launcher.get(&parent), launcher.contains_key(&pid)) {
+            out.entry(seat.clone()).or_default().push(pid);
+        }
+    }
+    out
+}
+
+fn caller_tail(seat: &str, mut pid: i32, proc: &dyn ProcFs) -> Option<Vec<String>> {
+    for _ in 0..8 {
+        pid = ppid(proc, pid)?;
+        let argv = cmdline(proc, pid).ok()?;
+        if pid <= 1 {
+            return None;
+        }
+        for at in 0..argv.len().saturating_sub(3) {
+            if argv[at] == "launch" && argv[at + 1] == "--seat" && argv[at + 2] == seat {
+                if let Some(dash) = argv[at + 3..].iter().position(|w| w == "--") {
+                    return Some(argv[at + 3 + dash + 1..].to_vec());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cmdline(proc: &dyn ProcFs, pid: i32) -> std::io::Result<Vec<String>> {
+    proc.file(pid, "cmdline").map(|raw| nul_words(&raw))
+}
+
+fn ppid(proc: &dyn ProcFs, pid: i32) -> Option<i32> {
+    proc.stat(pid).ok().flatten().map(|stat| stat.ppid)
+}
+
+fn nul_words(raw: &[u8]) -> Vec<String> {
+    raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect()
 }
 
 fn token_line(line: &str) -> Option<&str> {

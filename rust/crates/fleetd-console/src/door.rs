@@ -1,7 +1,7 @@
 //! Owns:
 //! - `/auth` one-use bootstrap exchange (`?token=`) and authenticated handoff (`?once=`),
 //! - bounded FIFO session and handoff tables (`owner_web.max_sessions`, `session_ttl_s`, `handoff_ttl_s`),
-//! - all 18 GET `/api/*` endpoints and all 51 POST endpoints with per-route shape validation,
+//! - all 18 GET `/api/*` endpoints and all 53 POST endpoints with per-route shape validation,
 //! - `503 Outcome UNKNOWN` on ambiguous/timeout/unbound write outcomes,
 //! - durable `owner-writes.jsonl` receipts written under `fleetd_infra::fs::LockGuard` with
 //!   `fleetd_infra::time::UtcTimestamp` and strict secret redaction (no secret/config echo).
@@ -50,7 +50,7 @@ pub enum BackendOutcome {
     Unknown(String),
 }
 
-/// Domain seam backing the Owner Door's 18 GET `/api/*` reads and 47 domain POST writes.
+/// Domain seam backing the Owner Door's 18 GET `/api/*` reads and 49 domain POST writes.
 pub trait OwnerDoorBackend: Send + Sync {
     fn read_api(&self, path: &str, param: &str) -> Result<Value, (u16, String)>;
     fn write_api(&self, path: &str, payload: Value) -> BackendOutcome;
@@ -1029,7 +1029,7 @@ fn req_key(map: &Map<String, Value>, key: &str, msg: &str) -> Result<(), String>
     if map.contains_key(key) { Ok(()) } else { Err(msg.into()) }
 }
 
-/// Validate the JSON payload shape for every one of the 47 domain POST routes.
+/// Validate the JSON payload shape for every one of the 49 domain POST routes.
 pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(), String> {
     let keys: &[&str] = match path {
         "/api/decisions/verdict" => &["id", "choice"],
@@ -1041,8 +1041,17 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
         | "/api/owner/store/confirm"
         | "/api/owner/store/reject" => &["id"],
         "/api/decisions/file" => &["title"],
-        "/api/owner/chat" => &["room", "text"],
+        "/api/owner/chat" | "/api/owner/chat/open" => &["room", "text"],
         "/api/owner/chat/read" => &["room"],
+        "/api/owner/meld/open" => {
+            req_str(payload, "topic")?;
+            let seats_ok = match payload.get("seats") {
+                Some(Value::Array(items)) => !items.is_empty() && items.iter().all(|seat| seat.as_str().is_some_and(|n| !n.trim().is_empty())),
+                Some(Value::String(list)) => list.split(',').any(|n| !n.trim().is_empty()),
+                _ => false,
+            };
+            return if seats_ok { Ok(()) } else { Err("seats is a nonempty list of seat names".into()) };
+        }
         "/api/owner/dm" => &["seat", "text"],
         "/api/owner/react" => &["room", "id", "emoji"],
         "/api/owner/reply" => &["room", "to", "text"],

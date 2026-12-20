@@ -193,10 +193,176 @@ pub fn worktree_check(seat: &str, tree: Option<&str>) -> Check {
     }
 }
 
-pub const UNBUILT_SEAT_CHECKS: [&str; 18] = [
+/// The remedy every mis-bound wall episode answers: one class, whatever seat it is on.
+pub const WALL_PARK_REMEDY: &str = "an ended episode bound to a former name of this seat re-binds on the next wall pass; any other binding is custody to reconcile by hand before the seat parks, wakes or renames again";
+
+/// The record's wall episode (`wall_park`) as custody reads it (`fleetd_seats::lifecycle::episode`): ok for one
+/// that validates, n/a for none, and a FAULT for one that does not, naming `wall_park.binding.seat` when the
+/// episode is bound to a seat name other than the record's own.
+pub fn wall_park_check(seat: &str, record: &Map<String, Value>) -> Check {
+    const NAME: &str = "wall park";
+    use fleetd_seats::lifecycle::{episode, short_id, PARK_FIELD};
+    match episode(&Value::Object(record.clone())) {
+        Ok(Some(held)) => Check::say(NAME, OK, format!("{} episode {}", held.phase, short_id(&held.id))),
+        Ok(None) => Check::say(NAME, NA, "no wall episode"),
+        Err(why) => {
+            let own = record.get("seat").and_then(Value::as_str).unwrap_or(seat);
+            let bound = record.get(PARK_FIELD).and_then(|p| p.get("binding")).and_then(|b| b.get("seat")).and_then(Value::as_str);
+            let detail = match bound {
+                Some(bound) if !bound.eq_ignore_ascii_case(own) => format!("wall_park.binding.seat names {bound}, not {own}: {why}"),
+                _ => format!("wall_park: {why}"),
+            };
+            Check::new(NAME, FAULT, detail, WALL_PARK_REMEDY, None)
+        }
+    }
+}
+
+pub const UNBUILT_SEAT_CHECKS: [&str; 17] = [
     "state", "boot brief", "waiter", "hooks", "roster", "launch env", "proxy", "hook pin", "mcp", "hook paths",
-    "permission rules", "settings", "permission mode", "effort", "unanswered hooks", "skills", "saved session", "harness",
+    "permission rules", "settings", "permission mode", "unanswered hooks", "skills", "saved session", "harness",
 ];
+
+/// The setting naming this node's estate defaults file, whose effort rows are the policy [`effort_check`] judges by.
+pub const ESTATE_DEFAULTS_SETTING: &str = "seats.estate_defaults_file";
+const EFFORT: &str = "effortLevel";
+const MODELS: &str = "modelSettings";
+
+struct EffortPolicy {
+    file: String,
+    top: Option<String>,
+    models: BTreeMap<String, String>,
+    retired_top: Vec<String>,
+    retired_models: BTreeMap<String, Vec<String>>,
+}
+
+impl EffortPolicy {
+    fn read(settings: &Settings, global: &Path) -> Result<EffortPolicy, String> {
+        let name = settings.text("seats.estate_defaults_file");
+        if name.is_empty() {
+            return Err(format!("no estate defaults file is configured ({ESTATE_DEFAULTS_SETTING} is empty)"));
+        }
+        let path = if Path::new(&name).is_absolute() { PathBuf::from(&name) } else { global.join(&name) };
+        let file = path.to_string_lossy().into_owned();
+        // fail-open-allow: a file that will not read is the check's fault, named with its error, never a clean read
+        let doc: Value = match fs::read(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(format!("{file} does not exist")),
+            Err(e) => return Err(format!("{file} does not read ({e})")),
+            Ok(raw) => serde_json::from_slice(&raw).map_err(|_| format!("{file} does not read (not JSON)"))?,
+        };
+        let Some(rows) = doc.get("home_settings").and_then(Value::as_array) else {
+            return Err(format!("{file} carries no home_settings list"));
+        };
+        let mut policy = EffortPolicy { file, top: None, models: BTreeMap::new(), retired_top: Vec::new(), retired_models: BTreeMap::new() };
+        for row in rows.iter().filter_map(Value::as_object) {
+            let Some(keys) = row.get("keys").and_then(Value::as_array).filter(|k| k.last().and_then(Value::as_str) == Some(EFFORT)) else { continue };
+            let value = row.get("value").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
+            let retired: Vec<String> = row.get("retired").and_then(Value::as_array).into_iter().flatten()
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect();
+            if keys.len() == 1 {
+                if value.is_some() { policy.top = value; }
+                if !retired.is_empty() { policy.retired_top = retired; }
+            } else if let (3, Some(MODELS), Some(model)) = (keys.len(), keys[0].as_str(), keys[1].as_str().filter(|m| !m.is_empty())) {
+                if let Some(v) = value { policy.models.insert(model.to_owned(), v); }
+                if !retired.is_empty() { policy.retired_models.insert(model.to_owned(), retired); }
+            }
+        }
+        if policy.top.is_none() && policy.models.is_empty() {
+            return Err(format!("{} names no effort level", policy.file));
+        }
+        Ok(policy)
+    }
+
+    fn level(&self, model: &str) -> Option<&str> {
+        self.models.get(model).or(self.top.as_ref()).map(String::as_str)
+    }
+
+    fn key(&self, model: &str) -> String {
+        if self.models.contains_key(model) { format!("{MODELS}.{model}.{EFFORT}") } else { EFFORT.to_owned() }
+    }
+
+    fn retired(&self, model: &str) -> &[String] {
+        if self.models.contains_key(model) { self.retired_models.get(model).map_or(&[], Vec::as_slice) } else { &self.retired_top }
+    }
+}
+
+fn launch_word<'a>(words: &'a [String], flag: &str) -> Option<&'a str> {
+    let eq = format!("{flag}=");
+    words.iter().enumerate().find_map(|(at, w)| {
+        if w == flag { words.get(at + 1).map(String::as_str) } else { w.strip_prefix(eq.as_str()) }
+    })
+}
+
+pub fn effort_check(record: &Map<String, Value>, settings: &Settings, global: &Path) -> Check {
+    const NAME: &str = "effort";
+    let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
+    if !matches!(harness, "claude-native" | "claude-proxy") {
+        return Check::say(NAME, NA, format!("a {harness} seat runs no claude effort"));
+    }
+    let policy = match EffortPolicy::read(settings, global) {
+        Ok(p) => p,
+        Err(why) => return Check::say(NAME, NA, why),
+    };
+    let words: Vec<String> = record.get("launch_args").and_then(Value::as_array).into_iter().flatten()
+        .map(|w| w.as_str().map_or_else(|| w.to_string(), str::to_owned)).collect();
+    let model = record.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).or_else(|| launch_word(&words, "--model"));
+    let Some(model) = model else {
+        return Check::unknown(NAME, "its model does not read (its record and its launch words name none), so no policy row applies");
+    };
+    let suffix = settings.text("seat.model_window_suffix");
+    let name = if !suffix.is_empty() { model.strip_suffix(suffix.as_str()).unwrap_or(model) } else { model };
+    let Some(want) = policy.level(name) else {
+        return Check::say(NAME, NA, format!("{} names no level for {name}, nor for other names", policy.file));
+    };
+    let (got, place) = match launch_word(&words, "--effort") {
+        Some(level) => (Some(level.to_owned()), "--effort in its launch words".to_owned()),
+        None => match home_settings(record, global) {
+            Err(why) => return Check::unknown(NAME, why),
+            Ok(doc) => declared(&doc, name, policy.models.contains_key(name)),
+        },
+    };
+    let key = policy.key(name);
+    let remedy = format!("set {key} = {want} in its home's settings.json");
+    match got {
+        None => Check::say(NAME, OK, format!("no level set for {name}; the estate policy sets {want}")),
+        Some(got) if policy.retired(name).contains(&got) => Check::new(NAME, FAULT,
+            format!("carries {got} for {name} ({place}), a value the estate defaults retire; it sets {want}"), remedy, None),
+        Some(got) if got != want => Check::new(NAME, FAULT, format!("runs {got} for {name} ({place}); the estate defaults set {want}"), remedy, None),
+        Some(got) => Check::say(NAME, OK, format!("{got} for {name} ({place})")),
+    }
+}
+
+fn declared(doc: &Map<String, Value>, model: &str, scoped: bool) -> (Option<String>, String) {
+    let own = doc.get(MODELS).and_then(|m| m.get(model)).and_then(|r| r.get(EFFORT)).and_then(Value::as_str).filter(|l| !l.is_empty());
+    if let Some(level) = own {
+        return (Some(level.to_owned()), format!("{MODELS}.{model}.{EFFORT}"));
+    }
+    match doc.get(EFFORT).and_then(Value::as_str).filter(|l| !scoped && !l.is_empty()) {
+        Some(level) => (Some(level.to_owned()), EFFORT.to_owned()),
+        None => (None, String::new()),
+    }
+}
+
+fn home_settings(record: &Map<String, Value>, global: &Path) -> Result<Map<String, Value>, String> {
+    let fleet_home = global.parent().unwrap_or(global);
+    let Some(home) = record.get("config_home").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        return Err("its config home is not one fleet manages (its record names none)".into());
+    };
+    let path = expand_path(home, Some(fleet_home.parent().unwrap_or(fleet_home))).join("settings.json");
+    let shown = path.display();
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => return Err(format!("{shown} is a link, which a settings writer refuses")),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(format!("{shown} does not exist")),
+        Err(e) => return Err(format!("{shown} does not read ({e})")),
+        Ok(_) => {}
+    }
+    // fail-open-allow: a settings file that will not read is the check's fault, named with its error, never a clean read
+    let raw = fs::read(&path).map_err(|e| format!("{shown} does not read ({e})"))?;
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(Value::Object(doc)) => Ok(doc),
+        Ok(_) => Err(format!("{shown} is not a settings object")),
+        Err(_) => Err(format!("{shown} does not read (not JSON)")),
+    }
+}
 
 /// The seat-exemption check (`fleetd_seats::exemptions`): the off-words naming `seat`, each with the ledger row that
 /// wrote it. FAULT when one reads RED (its seat or what its reason rests on is gone, or it has no end and is past

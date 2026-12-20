@@ -41,6 +41,8 @@ pub const RETURNED: &str = "returned";
 pub const FAILED: &str = "failed";
 /// Another hand's rest took the seat over: that hold stands, and the return leaves it.
 pub const LEFT: &str = "left";
+/// A seat picked only by its endpoint that another node, not resting, also serves: never rested ([`Manifest::stayed`]).
+pub const STAYED: &str = "stayed";
 /// Phases.
 pub const DRAINED: &str = "drained";
 pub const RETURNING: &str = "returning";
@@ -112,6 +114,10 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
     pub members: Vec<Member>,
+    /// Seats the drain picked only by their endpoint and left running, each with why ([`STAYED`]): another node that
+    /// serves its model does not rest, so the seat routes around this one. Never rested, so never returned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stayed: BTreeMap<String, String>,
 }
 
 impl Manifest {
@@ -263,6 +269,26 @@ pub struct Picking {
 /// The record fields a seat's own endpoint may be named in (a pi seat's `agent_cmd` carries its base URL).
 const ENDPOINT_FIELDS: [&str; 4] = ["agent_cmd", "base_url", "endpoint", "upstream"];
 
+fn field<'r>(record: &'r Map<String, Value>, k: &str) -> Option<&'r str> { record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) }
+
+/// Whether `node`'s `seats.node_endpoint_families` words name the seat's family or provider.
+fn words_serve(record: &Map<String, Value>, words: &[String]) -> bool {
+    ["family", "provider"].iter().filter_map(|k| field(record, k)).any(|f| words.iter().any(|w| w == f))
+}
+
+/// The hosts the seat's endpoint fields name, lowercased: each `://<host>` followed by `:` or `/`.
+fn endpoint_hosts(record: &Map<String, Value>) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for text in ENDPOINT_FIELDS.iter().filter_map(|k| field(record, k)) {
+        let text = text.to_ascii_lowercase();
+        for (i, _) in text.match_indices("://") {
+            let rest = &text[i + 3..];
+            if let Some(end) = rest.find([':', '/']).filter(|&e| e > 0) { hosts.push(rest[..end].to_owned()); }
+        }
+    }
+    hosts
+}
+
 /// Why `seat` is on `node`: `process` (its record's node, or none for the hub, is that node) or `endpoint` (its model is
 /// served there: its family or provider in `seats.node_endpoint_families`, or an endpoint field naming `://<node>:` or
 /// `://<node>/`), else None.
@@ -273,14 +299,45 @@ pub fn picked_by(record: &Map<String, Value>, node: &str, picking: &Picking) -> 
     };
     if on { return Some("process"); }
     let words = picking.endpoint_families.iter().find(|(n, _)| n.eq_ignore_ascii_case(node)).map(|(_, w)| w.as_slice()).unwrap_or(&[]);
-    let field = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-    if ["family", "provider"].iter().filter_map(|k| field(k)).any(|f| words.iter().any(|w| w == f)) { return Some("endpoint"); }
-    let lower = node.to_ascii_lowercase();
-    let named = ENDPOINT_FIELDS.iter().filter_map(|k| field(k)).any(|text| {
-        let text = text.to_ascii_lowercase();
-        text.contains(&format!("://{lower}:")) || text.contains(&format!("://{lower}/"))
+    if words_serve(record, words) { return Some("endpoint"); }
+    endpoint_hosts(record).iter().any(|h| h.eq_ignore_ascii_case(node)).then_some("endpoint")
+}
+
+/// Every node that serves the seat's model, lowercased: each node whose `seats.node_endpoint_families` words name its
+/// family or provider, and each node its endpoint fields name. A loopback host or a bare address names no node (a local
+/// gate routes on to somewhere the record does not say), so it never counts as a node the seat can route to.
+pub fn serving_nodes(record: &Map<String, Value>, picking: &Picking) -> Vec<String> {
+    let named = endpoint_hosts(record).into_iter().filter(|h| {
+        let address = h.starts_with('[') || h.chars().all(|c| c.is_ascii_digit() || c == '.');
+        !address && h != "localhost" && valid_node(h)
     });
-    named.then_some("endpoint")
+    let mut nodes: Vec<String> = picking.endpoint_families.iter().filter(|(_, w)| words_serve(record, w)).map(|(n, _)| n.to_ascii_lowercase())
+        .chain(named).collect();
+    nodes.sort();
+    nodes.dedup();
+    nodes
+}
+
+/// Whether `other` rests while `node` is drained: `node` itself does; another node does while its maintenance hold
+/// stands ([`Ports::hold`]: a gen, or none named) or its own seat drain still holds it ([`DRAINED`]). A hold or drain
+/// record that does not read is UNKNOWN and counts as resting, so a seat is never kept on a guess (it parks, as before).
+fn node_rests(ports: &mut dyn Ports, global: &Path, node: &str, other: &str) -> bool {
+    if other.eq_ignore_ascii_case(node) || !valid_node(other) { return true; }
+    if ports.hold(other) != NodeHold::None { return true; }
+    match read_latest(global, other) {
+        Reader::Absent => false,
+        Reader::Read(m) => m.phase == DRAINED,
+        Reader::Unknown(_) => true,
+    }
+}
+
+/// The nodes serving the seat that do not rest while `node` is drained ([`serving_nodes`], [`node_rests`]); a seat picked
+/// only by its endpoint parks only when this is empty. `rests` caches each node's answer for one drain.
+fn routes_around(ports: &mut dyn Ports, global: &Path, node: &str, record: &Map<String, Value>, picking: &Picking, rests: &mut BTreeMap<String, bool>) -> Vec<String> {
+    serving_nodes(record, picking).into_iter().filter(|n| {
+        let rests_now = *rests.entry(n.clone()).or_insert_with(|| node_rests(ports, global, node, n));
+        !rests_now
+    }).collect()
 }
 
 /// `seats.node_return_order`'s tier for a seat: the first word whose comma-separated patterns match its name, project or
@@ -326,6 +383,11 @@ pub trait Ports {
     fn end_rest(&mut self, seat: &str, because: &str) -> Result<(), String>;
     /// Stop the seat at its turn end (the queued relaunch path); Ok names what was done.
     fn stop_at_turn_end(&mut self, seat: &str, record: &Map<String, Value>, force: bool) -> Result<String, String>;
+    /// Stop a drained member at its turn end, naming the drain's own maintenance rest `(node, gen, rest_at)` so the
+    /// live door can type `/exit` through that exact rest while still refusing any other hold.
+    fn stop_drain_member(&mut self, seat: &str, record: &Map<String, Value>, force: bool, _node: &str, _gen: &str, _rest_at: Option<f64>) -> Result<String, String> {
+        self.stop_at_turn_end(seat, record, force)
+    }
     /// Start the seat again (its relaunch); Ok names what was done.
     fn start(&mut self, seat: &str) -> Result<String, String>;
     /// One look at the checks the recipe asks; empty when every one passes, else each failure named.
@@ -419,11 +481,25 @@ pub fn drain(ports: &mut dyn Ports, global: &Path, node: &str, asked: Option<&st
     }
     report.lines.insert(0, format!("fleet seat drain --node {node}: gen {gen} (epoch {epoch}){}{}", if minted { "; no maintenance hold of the node names a gen and no --gen was given, so this one was minted" } else { "" }, if dry { " - plan, nothing changed" } else { "" }));
     let mut members: Vec<Member> = Vec::new();
+    let mut stayed: BTreeMap<String, String> = BTreeMap::new();
+    let mut rests: BTreeMap<String, bool> = BTreeMap::new();
     for (seat, record) in &records {
         let carried = prev.as_ref().and_then(|m| m.member(seat)).filter(|m| m.state != RETURNED && m.state != LEFT).cloned();
-        let Some(picked) = picked_by(record, node, &cfg.picking).map(str::to_owned).or_else(|| carried.as_ref().map(|c| c.picked.clone())) else { continue };
+        let fresh = picked_by(record, node, &cfg.picking);
+        let Some(picked) = fresh.map(str::to_owned).or_else(|| carried.as_ref().map(|c| c.picked.clone())) else { continue };
         let rest = ports.rest(seat);
         let mine = carried.as_ref().is_some_and(|c| prev.as_ref().is_some_and(|p| ours(&rest, node, &p.gen, c.rest_at, now)));
+        // A seat picked only by its endpoint parks only when every node that serves it rests; one another node still
+        // serves routes around this one and stays (a seat still under this drain's own rest is carried, never dropped).
+        if fresh == Some("endpoint") && !mine {
+            let live = routes_around(ports, global, node, record, &cfg.picking, &mut rests);
+            if !live.is_empty() {
+                let why = format!("also served from {}, which does not rest; a seat picked by its endpoint parks only when every node that serves it rests", live.join(", "));
+                report.lines.push(format!("  {seat} ({picked}): {STAYED} - {why}"));
+                stayed.insert(seat.clone(), why);
+                continue;
+            }
+        }
         match &rest {
             Reader::Unknown(why) => {
                 report.lines.push(format!("  {seat} ({picked}): HELD - its rest record does not read ({why}); not rested"));
@@ -471,9 +547,9 @@ pub fn drain(ports: &mut dyn Ports, global: &Path, node: &str, asked: Option<&st
         report.lines.push(format!("  {seat} ({picked}): rested (\"{reason}\"); recipe recorded; stop: {stop}"));
         members.push(member);
     }
-    if members.is_empty() { report.lines.push(format!("  no live seat runs on {node} or is served from it")); }
+    if members.is_empty() && stayed.is_empty() { report.lines.push(format!("  no live seat runs on {node} or is served from it")); }
     let manifest = Manifest { v: MANIFEST_V, node: node.to_owned(), gen: gen.clone(), epoch: epoch.clone(), because: because.to_owned(), by: by.to_owned(), at: now,
-        phase: DRAINED.to_owned(), force, return_by: None, opened: opened.map(str::to_owned), held: None, members };
+        phase: DRAINED.to_owned(), force, return_by: None, opened: opened.map(str::to_owned), held: None, members, stayed };
     if !dry {
         write(global, &manifest).map_err(|why| format!("{}; the drain record did not write ({why}), so no stop is queued and no return knows these rests; `fleet seat rest <seat> --end` ends each by hand", report.lines.join(" | ")))?;
         report.lines.push(format!("  record: {}", node_dir(global, node).join(format!("{epoch}.json")).display()));
@@ -537,6 +613,7 @@ pub fn status_lines(m: &Manifest) -> Vec<String> {
         let why = x.why.as_deref().map(|w| format!(" - {w}")).unwrap_or_default();
         lines.push(format!("  {} ({}): {}; stop: {}{why}", x.seat, x.picked, x.state, x.stop));
     }
+    lines.extend(m.stayed.iter().map(|(seat, why)| format!("  {seat} (endpoint): {STAYED} - {why}")));
     lines
 }
 
@@ -611,7 +688,7 @@ pub fn step(ports: &mut dyn Ports, global: &Path, node: &str, cfg: &Config) -> V
             // A process that ended on its own (or by the reboot) needs no stop; one still live is stopped at its turn end.
             let stop = match ports.live(&x.seat, record) {
                 Some(false) => "already stopped".to_owned(),
-                _ => match ports.stop_at_turn_end(&x.seat, record, force) {
+                _ => match ports.stop_drain_member(&x.seat, record, force, node, &gen, x.rest_at) {
                     Ok(done) => done,
                     Err(why) => format!("{STOP_PENDING}: {why}"),
                 },

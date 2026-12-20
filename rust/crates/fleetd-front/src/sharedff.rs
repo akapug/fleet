@@ -141,7 +141,14 @@ fn valid_branch_name(s: &str) -> bool {
         && !s.contains([':', '~', '^', '?', '*', '[', '\\'])
 }
 
+#[cfg(test)]
+thread_local! {
+    static SHAREDFF_GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn run_git_raw(root: &str, args: &[&str], timeout_s: u64) -> Result<GitRes, String> {
+    #[cfg(test)]
+    SHAREDFF_GIT_CALLS.with(|c| c.set(c.get() + 1));
     let mut cmd = Command::new("git");
     cmd.args(QUIET_GIT)
         .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"])
@@ -179,6 +186,21 @@ fn resolve_checkout(settings: &SharedFfSettings, release_root: Option<&Path>) ->
 }
 
 fn identity(root: &str) -> Result<String, String> {
+    if let (Some(top_path), Some((gitdir_path, common_path))) = (
+        fleetd_infra::revlist_cache::show_toplevel_no_spawn(Path::new(root)),
+        fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(root)),
+    ) {
+        if realpath_checked(root).as_deref() == Some(top_path.to_string_lossy().as_ref()) {
+            if common_path == gitdir_path {
+                return Ok(gitdir_path.to_string_lossy().into_owned());
+            }
+            let main = common_path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return Err(format!("{root} is a linked worktree, not the shared checkout (its main checkout is {main})"));
+        }
+    }
     let (rc, top) = git(root, &["rev-parse", "--show-toplevel"], None);
     if rc != 0 { return Err(format!("{root} is not a git checkout: {}", first_line(&top))); }
     if realpath_checked(&top).is_none_or(|t| realpath_checked(root).as_deref() != Some(t.as_str())) {
@@ -243,8 +265,16 @@ fn in_flight(gitdir: &str, seq: bool) -> Vec<&'static str> {
     IN_FLIGHT.iter().chain(if seq { &["sequencer"][..] } else { &[] }.iter()).copied().filter(|m| fs::symlink_metadata(Path::new(gitdir).join(m)).is_ok()).collect()
 }
 
+fn head_symbolic_short(root: &str) -> (i32, String) {
+    match fleetd_infra::revlist_cache::symbolic_ref_head_no_spawn(Path::new(root)) {
+        Some(Some(branch)) => (0, branch),
+        Some(None) => (1, String::new()),
+        None => git(root, &["symbolic-ref", "--short", "-q", "HEAD"], None),
+    }
+}
+
 fn still_stray(root: &str, gitdir: &str, stray: &str, at: &str) -> Option<String> {
-    let (rc, cur) = git(root, &["symbolic-ref", "--short", "-q", "HEAD"], None);
+    let (rc, cur) = head_symbolic_short(root);
     if rc != 0 || cur.trim() != stray {
         return Some(format!("HEAD moved to {}", if cur.trim().is_empty() { "a detached HEAD" } else { cur.trim() }));
     }
@@ -321,7 +351,7 @@ fn return_stray_branch(root: &str, remote: &str, branch: &str, stray: &str, time
 }
 
 fn fast_forward(root: &str, branch: &str, head: &str, gitdir: &str, follow_detached: bool) -> (Verdict, String) {
-    let (rc, cur) = git(root, &["symbolic-ref", "--short", "-q", "HEAD"], None);
+    let (rc, cur) = head_symbolic_short(root);
     let detached = rc == 1 && cur.trim().is_empty() && follow_detached;
     if !detached && (rc != 0 || cur.trim() != branch) {
         return (Verdict::Refused, format!("left: the shared checkout {root} is not on {branch}"));
@@ -456,7 +486,7 @@ fn run_pass(root: Option<&str>, remote: &str, branch: &str, timeout_s: u64, appl
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return (Verdict::Refused, format!("another pass holds {}; this one moved nothing", lock_path.display())),
         Err(e) => return (Verdict::Refused, format!("the pass lock in {gitdir} did not open: {e}")),
     };
-    let (rc, cur) = git(root, &["symbolic-ref", "--short", "-q", "HEAD"], None);
+    let (rc, cur) = head_symbolic_short(root);
     let detached = rc == 1 && cur.trim().is_empty();
     if (rc != 0 || cur.trim() != branch) && !(detached && follow_detached) {
         if rc == 0 && !cur.trim().is_empty() {
@@ -483,13 +513,23 @@ fn run_pass(root: Option<&str>, remote: &str, branch: &str, timeout_s: u64, appl
         Err(why) => return (Verdict::Refused, format!("{restored}{why}")),
     };
     if !apply {
-        let (rc, at) = git(root, &["rev-parse", "HEAD"], None);
-        let at = at.trim();
+        let (rc, at_owned) = match fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(Path::new(root), "HEAD") {
+            Some(sha) => (0, sha),
+            None => git(root, &["rev-parse", "HEAD"], None),
+        };
+        let at = at_owned.trim();
         if rc != 0 || !is_git_oid(at) {
             return (Verdict::Refused, format!("{restored}{root} HEAD is unreadable: {}", first_line(at)));
         }
         if at == target { return (Verdict::Current, format!("{restored}{root} is at {remote}/{branch} {}", short_sha(&target))); }
-        if git(root, &["merge-base", "--is-ancestor", at, &target], None).0 != 0 {
+        let is_anc = fleetd_infra::revlist_cache::is_ancestor(Path::new(root), at, &target, || {
+            match git(root, &["merge-base", "--is-ancestor", at, &target], None).0 {
+                0 => Ok(true),
+                1 => Ok(false),
+                _ => Err(()),
+            }
+        });
+        if is_anc != Ok(true) {
             return (Verdict::Refused, format!("{restored}{root}'s {} is not an ancestor of {remote}/{branch} {}", short_sha(at), short_sha(&target)));
         }
         let count_str = match fleetd_infra::revlist_cache::count_one_way(Path::new(root), at, &target, || {
@@ -754,5 +794,38 @@ mod hardening_tests {
     fn hardening_parse_status_paths_handles_non_utf8_without_panic() {
         let got = parse_status_paths(b"M\xffx\0 M ok.rs\0");
         assert_eq!(got, vec!["ok.rs"]);
+    }
+
+    #[test]
+    fn part13q_sharedff_identity_and_symbolic_ref_spawn_zero_git() {
+        let dir = temp_dir("part13q-nospawn");
+        let repo = dir.join("main-repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"])
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["commit", "--allow-empty", "-q", "-m", "c1"]);
+        let wt = dir.join("linked-wt");
+        run(&["worktree", "add", "-q", "-b", "lane/x", wt.to_str().unwrap()]);
+
+        let g0 = SHAREDFF_GIT_CALLS.with(std::cell::Cell::get);
+        let gd = identity(repo.to_str().unwrap()).expect("main repo identity");
+        assert!(gd.ends_with("/.git"), "expected .git path, got {gd}");
+        let (rc, branch) = head_symbolic_short(repo.to_str().unwrap());
+        assert_eq!((rc, branch.as_str()), (0, "main"));
+        let wt_err = identity(wt.to_str().unwrap()).unwrap_err();
+        assert!(wt_err.contains("linked worktree"), "expected linked worktree refusal, got {wt_err}");
+        let (wrc, wbranch) = head_symbolic_short(wt.to_str().unwrap());
+        assert_eq!((wrc, wbranch.as_str()), (0, "lane/x"));
+        let g1 = SHAREDFF_GIT_CALLS.with(std::cell::Cell::get);
+        assert_eq!(g1 - g0, 0, "identity + head_symbolic_short must spawn 0 git processes");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

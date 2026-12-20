@@ -8,16 +8,20 @@ pub mod chat;
 pub mod console_follow;
 pub mod decisions;
 pub mod door;
+pub(crate) mod dropped_sections;
 pub mod goal;
 pub(crate) mod door_pages;
+pub(crate) mod due_truth;
 pub(crate) mod activity_page;
 pub(crate) mod estate_readers;
 pub mod console_board;
 pub(crate) mod console_board_g10;
 pub mod health;
 pub(crate) mod home_work;
+pub(crate) mod map_page;
 pub mod http;
 pub mod listen;
+pub mod land_share;
 pub mod live;
 pub mod navplan;
 pub(crate) mod node_history;
@@ -29,7 +33,7 @@ pub(crate) mod pages_b2;
 pub(crate) mod pages_ops_supply;
 pub(crate) mod pages_people_trace;
 pub(crate) mod pages_sensors_util;
-pub(crate) mod pages_tail_legacy;
+pub(crate) mod pages_tail;
 pub(crate) mod projects;
 pub mod registry;
 pub mod render;
@@ -43,6 +47,7 @@ pub(crate) mod seats_readiness;
 pub(crate) mod sensors;
 pub mod sessions;
 pub mod settings;
+pub mod tls;
 pub(crate) mod console_board_g9;
 
 pub use backing::{
@@ -53,8 +58,8 @@ pub use chat::{ChatPage, UnreadSummary};
 pub use home_work::TaskRows;
 pub use decisions::{ConsoleDoorBackend, DecisionStore};
 /// The board's host file under the estate's global dir (crate::console_board::CONFIG_FILE), for callers that plant one.
-pub use console_board::{ConsoleBoard, ConsoleSources, CONFIG_FILE as BOARD_HOST_FILE};
-pub use activity_page::{build as activity_build, draw as activity_draw, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
+pub use console_board::{ConsoleBoard, ConsoleSources, CONFIG_FILE as BOARD_HOST_FILE, PAGE as BOARD_PAGE};
+pub use activity_page::{enrich as activity_enrich, compose as activity_compose, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
 pub use health::{FrontGaugesSnapshot, FrontHealth, UnansweredCall};
 pub use sessions::SessionStore;
 pub use cache::{
@@ -68,10 +73,11 @@ pub use http::{
 };
 pub use listen::{
     bind_local_ipc, host_allowed, is_loopback_name, is_loopback_peer, is_tailnet_ip,
-    start_console_http, start_door_http, validate_tailnet_door, ConnGuard, ConnectionLimiter,
-    HttpServerHandle, ListenerKind, StreamGuard, TailnetDoor,
+    start_console_http, start_console_tls_http, start_door_http, validate_tailnet_door, ConnGuard,
+    ConnectionLimiter, HttpServerHandle, ListenerKind, StreamGuard, TailnetDoor,
 };
 pub use live::{LiveSources, LocalOp, OwnerVerb, SettingsRead};
+pub use tls::{TlsMaterial, TlsStream, wrap_server};
 pub use registry::{
     default_write_routes, experimental_pages_json, page_by_key, page_groups_json, pages_json, Page,
     SourceKind, ACTUATOR_ROUTES, CHAT_ROUTES, CONSOLE_WRITE_ROUTES, DECIDE_ROUTES, EXPERT_ROUTES,

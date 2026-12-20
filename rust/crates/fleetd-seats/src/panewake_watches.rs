@@ -71,6 +71,19 @@ impl WatchQueue {
     }
 }
 
+/// RAII reservation guard: releases `seat` from [`WatchQueue`] on every exit path, including
+/// callback panics or thread-spawn failure, so a seat can never stay permanently wedged as Pending.
+struct SeatGuard {
+    queue: Arc<WatchQueue>,
+    seat: String,
+}
+
+impl Drop for SeatGuard {
+    fn drop(&mut self) {
+        self.queue.release(&self.seat);
+    }
+}
+
 pub fn boot_line(seat: &str) -> String {
     format!("{seat}: run `fleet seat boot-brief --rearm`.")
 }
@@ -123,50 +136,39 @@ where
     if !queue.try_reserve(seat) {
         return StartedWatch::now(WatchOutcome::Pending("a line for this pane is already queued".into()));
     }
-    let seat_owned = seat.to_owned();
+    let guard = SeatGuard { queue, seat: seat.to_owned() };
     let row_id = format!("boot:{generation}");
     let step = poll.max(Duration::from_millis(5));
-    let q_err = Arc::clone(&queue);
-    let worker = match thread::Builder::new()
-        .name(format!("panewake-boot-{seat_owned}"))
+    let worker = thread::Builder::new()
+        .name(format!("panewake-boot-{seat}"))
         .spawn(move || {
             let until = Instant::now().checked_add(deadline);
             let mut refused: Option<(String, u32)> = None;
-            let outcome = loop {
-                if queue.is_stopping() {
-                    break WatchOutcome::Unknown(
+            loop {
+                if guard.queue.is_stopping() {
+                    return WatchOutcome::Unknown(
                         "the boot observer stopped with the daemon; no delivery is claimed".into(),
                     );
                 }
                 if !still_owed() {
-                    break WatchOutcome::Covered("the launch's first turn is already covered".into());
+                    return WatchOutcome::Covered("the launch's first turn is already covered".into());
                 }
                 if first_turn_ready() {
                     match send(&line, &row_id) {
-                        Ok(()) => {
-                            queue.release(&seat_owned);
-                            return WatchOutcome::Sent;
-                        }
+                        Ok(()) => return WatchOutcome::Sent,
                         Err(why) => refused = Some((why, refused.map_or(1, |(_, n)| n + 1))),
                     }
                 }
                 if until.is_some_and(|u| Instant::now() >= u) {
-                    break match refused {
+                    return match refused {
                         Some((why, n)) => WatchOutcome::Refused(format!("{why} (refused {n} time(s) inside the bounded window)")),
                         None => WatchOutcome::Unknown("its first turn did not become ready inside the bounded window".into()),
                     };
                 }
                 thread::sleep(until.map_or(step, |u| step.min(u.saturating_duration_since(Instant::now()))));
-            };
-            queue.release(&seat_owned);
-            outcome
-        }) {
-        Ok(handle) => Some(handle),
-        Err(_) => {
-            q_err.release(seat);
-            None
-        }
-    };
+            }
+        })
+        .ok();
     StartedWatch { immediate: None, worker }
 }
 
@@ -188,6 +190,9 @@ where
     O: Fn() -> bool + Send + 'static,
     S: Fn(&str, Option<&str>) -> Result<(), String> + Send + 'static,
 {
+    if queue.is_stopping() {
+        return StartedWatch::now(WatchOutcome::Refused("the nag observer is stopping".into()));
+    }
     let (line, row_id) = match row {
         Some((r, room, rid)) => match wake_line(seat, Some(r), room, Some(arm), !r.dm) {
             Some(l) => (l, rid.map(str::to_owned)),
@@ -210,35 +215,42 @@ where
             if !queue.try_reserve(seat) {
                 return StartedWatch::now(WatchOutcome::Pending("a line for this pane is already queued".into()));
             }
-            let seat_owned = seat.to_owned();
+            let guard = SeatGuard { queue, seat: seat.to_owned() };
             let step = poll.max(Duration::from_millis(5));
-            let q_err = Arc::clone(&queue);
-            let worker = match thread::Builder::new()
-                .name(format!("panewake-nag-{seat_owned}"))
+            let worker = thread::Builder::new()
+                .name(format!("panewake-nag-{seat}"))
                 .spawn(move || {
                     let until = Instant::now().checked_add(until_idle);
-                    let outcome = loop {
+                    loop {
+                        if guard.queue.is_stopping() {
+                            return WatchOutcome::Unknown(
+                                "the nag observer stopped with the daemon; no delivery is claimed".into(),
+                            );
+                        }
                         if !still_owed() {
-                            break WatchOutcome::Skipped("its beacon is live again".into());
+                            return WatchOutcome::Skipped("its beacon is live again".into());
                         }
                         if is_idle().is_ok() {
-                            queue.release(&seat_owned);
+                            if guard.queue.is_stopping() {
+                                return WatchOutcome::Unknown(
+                                    "the nag observer stopped with the daemon; no delivery is claimed".into(),
+                                );
+                            }
+                            drop(guard);
                             return WatchOutcome::of_send(send(&line, row_id.as_deref()));
                         }
+                        if guard.queue.is_stopping() {
+                            return WatchOutcome::Unknown(
+                                "the nag observer stopped with the daemon; no delivery is claimed".into(),
+                            );
+                        }
                         if until.is_some_and(|u| Instant::now() >= u) {
-                            break WatchOutcome::Busy("its turn did not end inside the window".into());
+                            return WatchOutcome::Busy("its turn did not end inside the window".into());
                         }
                         thread::sleep(until.map_or(step, |u| step.min(u.saturating_duration_since(Instant::now()))));
-                    };
-                    queue.release(&seat_owned);
-                    outcome
-                }) {
-                Ok(handle) => Some(handle),
-                Err(_) => {
-                    q_err.release(seat);
-                    None
-                }
-            };
+                    }
+                })
+                .ok();
             StartedWatch { immediate: None, worker }
         }
     }
@@ -284,5 +296,126 @@ mod hardening_w2_tests {
         assert_eq!(outcome, WatchOutcome::Sent);
         assert!(q.try_reserve("s2"), "s2 reservation must be released");
         q.release("s2");
+    }
+
+    #[test]
+    fn turn_watch_releases_seat_reservation_on_callback_panic() {
+        let q = WatchQueue::new();
+        let started = boot_watch(
+            Arc::clone(&q),
+            "s-boot-panic",
+            "gen-panic",
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            || true,
+            || panic!("simulated ready probe panic"),
+            |_, _| Ok(()),
+        );
+        assert!(started.worker.expect("boot worker").join().is_err());
+        assert!(q.try_reserve("s-boot-panic"), "seat must not stay wedged after callback panic");
+        q.release("s-boot-panic");
+
+        let recovered = boot_watch(
+            Arc::clone(&q),
+            "s-boot-panic",
+            "gen-recover",
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            || true,
+            || true,
+            |_, _| Ok(()),
+        );
+        assert_eq!(recovered.worker.expect("recovered worker").join().unwrap(), WatchOutcome::Sent);
+    }
+
+    #[test]
+    fn nag_watch_releases_seat_reservation_on_callback_panic() {
+        let q = WatchQueue::new();
+        let first_call = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&first_call);
+        let started = nag_watch(
+            Arc::clone(&q),
+            "s-nag-panic",
+            None,
+            true,
+            "the arm",
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            move || {
+                if flag.swap(false, Ordering::SeqCst) {
+                    Err("busy".into())
+                } else {
+                    panic!("simulated idle probe panic")
+                }
+            },
+            || true,
+            |_, _| Ok(()),
+        );
+        assert!(started.worker.expect("nag worker").join().is_err());
+        assert!(q.try_reserve("s-nag-panic"), "nag seat must not stay wedged after callback panic");
+        q.release("s-nag-panic");
+
+        let recovered = nag_watch(
+            Arc::clone(&q),
+            "s-nag-panic",
+            None,
+            true,
+            "the arm",
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            || Ok(()),
+            || true,
+            |_, _| Ok(()),
+        );
+        assert_eq!(recovered.immediate, Some(WatchOutcome::Sent));
+        assert!(recovered.worker.is_none());
+    }
+
+    #[test]
+    fn nag_watch_honors_queue_stop_synchronously_and_in_worker() {
+        let q_stopped = WatchQueue::new();
+        q_stopped.stop();
+        let refused = nag_watch(
+            Arc::clone(&q_stopped),
+            "s-stopped",
+            None,
+            true,
+            "the arm",
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            || panic!("stopped queue must not probe idle"),
+            || true,
+            |_, _| panic!("stopped queue must not send"),
+        );
+        assert!(matches!(refused.immediate, Some(WatchOutcome::Refused(_))));
+        assert!(refused.worker.is_none());
+
+        let q = WatchQueue::new();
+        let q_worker = Arc::clone(&q);
+        let first_call = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&first_call);
+        let started = nag_watch(
+            Arc::clone(&q),
+            "s-stop-mid",
+            None,
+            true,
+            "the arm",
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            move || {
+                if flag.swap(false, Ordering::SeqCst) {
+                    Err("busy".into())
+                } else {
+                    q_worker.stop();
+                    Err("busy".into())
+                }
+            },
+            || true,
+            |_, _| panic!("stopped worker must not send"),
+        );
+        let outcome = started.worker.expect("nag worker").join().expect("worker exited cleanly");
+        assert!(matches!(outcome, WatchOutcome::Unknown(_)));
+        assert!(q.try_reserve("s-stop-mid"), "reservation must be released after stop");
+        q.release("s-stop-mid");
     }
 }

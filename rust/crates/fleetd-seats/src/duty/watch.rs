@@ -191,8 +191,14 @@ pub(crate) fn answer(global: &Path, request: &Map<String, Value>, args: &[String
         Ok(plan) => plan,
         Err(why) => return CliAnswer::refuse(2, why).to_value(),
     };
-    let exe = match std::env::current_exe().map(|p| fs::canonicalize(&p).unwrap_or(p)) {
-        Ok(p) => p.to_string_lossy().into_owned(),
+    // procfs names a binary replaced while it runs "<path> (deleted)", which no client can start (a land gate relinked
+    // the shared target's fleetd under a running front and both watch teeth exited 127); the path itself runs.
+    let exe = match super::own_exe().map(|p| fs::canonicalize(&p).unwrap_or(p)) {
+        Ok(p) if p.is_file() => p.to_string_lossy().into_owned(),
+        Ok(p) => {
+            let gone = format!("fleet watch: this fleetd's binary is gone from {} (removed while it runs); nothing ran", p.display());
+            return CliAnswer::refuse(1, gone).to_value();
+        }
         Err(e) => return CliAnswer::refuse(1, format!("fleet watch: this fleetd's own path does not read: {e}")).to_value(),
     };
     let cwd = request.get("cwd").and_then(Value::as_str).unwrap_or("").to_owned();

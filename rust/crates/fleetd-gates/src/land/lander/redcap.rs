@@ -357,7 +357,7 @@ fn cap_stop(why: &str, owned: &[Value], proof_why: Option<&str>) -> Stop {
         .join("; ");
     let suffix = proof_why.filter(|s| !s.is_empty()).map(|pw| format!("; {pw}")).unwrap_or_default();
     let msg = format!(
-        "main has been red past {RED_CAP_KEY} ({why}): lands pause except fixes. Red: {named}. Fix the red on main and land with --fix, or wait until the red minutes are back under the cap (`fleet land meter`){suffix}"
+        "main has been red past {RED_CAP_KEY} ({why}): ordinary lands are held. Red: {named}. Once a cure for every open episode is on main, lands that do not touch the red files proceed while the keeper's verdict is pending, or wait until the red minutes are back under the cap (`fleet land meter`){suffix}"
     );
     let mut locus: BTreeSet<String> = owned
         .iter()
@@ -378,7 +378,7 @@ fn cap_stop(why: &str, owned: &[Value], proof_why: Option<&str>) -> Stop {
         &msg,
         &locus_vec,
         Some(json!({"fleet land meter": format!("under {RED_CAP_KEY}")})),
-        Some("fleet land --fix --apply".to_owned()),
+        Some("fleet land meter".to_owned()),
         &[],
     );
     Stop::with("red-cap", msg, witness)
@@ -859,14 +859,14 @@ impl Lander {
                             let shas_str = shas.into_iter().collect::<Vec<_>>().join(" ");
                             let touches = proof_why.as_deref().unwrap_or("").replacen("candidate touches", "touches", 1);
                             let msg = format!(
-                                "the red on main is already cured by {shas_str} on main, its keeper verdict pending ({why}); this land is held only because it {touches}. Land it once the keeper judges past the cure (`fleet land meter`), or with --fix if it fixes that red"
+                                "the red on main is already cured by {shas_str} on main, its keeper verdict pending ({why}); this land is held only because it {touches}. Land it once the keeper judges past the cure (`fleet land meter`); lands that do not touch the red files already proceed"
                             );
                             let witness = refusal(
                                 "red-cap",
                                 &msg,
                                 &held,
                                 Some(json!({"fleet land meter": format!("under {RED_CAP_KEY}")})),
-                                Some("fleet land --fix --apply".to_owned()),
+                                Some("fleet land meter".to_owned()),
                                 &[],
                             );
                             return Err(Stop::with("red-cap", msg, witness));
@@ -1039,7 +1039,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_day_hm_matches_prior_utc_format() {
+    fn clock_day_hm_formats_utc_month_day_hm() {
         // 2025-11-24 16:00:00 UTC -> "11-24 16:00Z"
         assert_eq!(clock_day_hm(1764000000.0), "11-24 16:00Z");
     }

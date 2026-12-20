@@ -16,8 +16,8 @@ const ACTOR: &str = "task-mirror";
 const TASKS: &str = "tasks";
 const FINISHED: [&str; 5] = ["completed", "deleted", "cancelled", "canceled", "done"];
 const LIVE: [&str; 3] = ["pending", "in_progress", "active"];
-const USAGE: &str = "usage: fab task mirror [--apply] [--json] [--ensure-timer]\n       one settle pass of the harness task lists into this release's follow record; --apply writes it";
-const FLAGS: [Flag; 4] = [
+pub(crate) const USAGE: &str = "usage: fab task mirror [--apply] [--dry-run] [--json] [--ensure-timer]\n       one settle pass of the harness task lists into this release's follow record; --apply writes it, and --dry-run beside it decides and writes nothing";
+pub(crate) const FLAGS: [Flag; 4] = [
     Flag("--apply", "apply", Arity::Switch),
     Flag("--json", "json", Arity::Switch),
     Flag("--ensure-timer", "timer", Arity::Switch),
@@ -29,7 +29,7 @@ pub fn writes(words: &[String]) -> bool {
         && !words.iter().any(|w| w == "--dry-run")
 }
 
-/// The verb: `fab task mirror [--apply] [--json] [--ensure-timer]`, words after `task mirror`.
+/// The verb: `fab task mirror [--apply] [--dry-run] [--json] [--ensure-timer]`, words after `task mirror`.
 pub fn command(t: &Tasks, st: &Settings, args: &[String]) -> CliAnswer {
     if crate::argv::asks_help(args) {
         return CliAnswer::out(0, USAGE.split('\n').map(str::to_owned).collect());

@@ -348,7 +348,7 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
     }
 
     fn state(&self, seat: &str) -> Result<fd::SeatState, String> {
-        let (v, _) = self.duty.verdict(seat)?;
+        let (v, _) = self.duty.verdict_with_fresh_panes(seat)?;
         let busy = matches!(v.state, crate::state::WORKING | crate::state::FROZEN | crate::state::STUCK);
         let retired = v.state == crate::state::RETIRED;
         let dead = matches!(
@@ -436,6 +436,16 @@ impl fd::WakePorts for DutyWakePorts<'_> {
             .flatten()
             .and_then(|r| r.get("pane_host").and_then(Value::as_str).map(|h| h == "headless"))
             .unwrap_or(false)
+    }
+
+    fn is_live(&self, seat: &str) -> Option<bool> {
+        let record = self.duty.register().get_map(seat).ok()??;
+        let census = self.duty.walk_census();
+        match crate::wake::relaunch::process_gone(seat, &record, &census, self.duty.proc_root()) {
+            crate::wake::relaunch::ProcessGone::Live => Some(true),
+            crate::wake::relaunch::ProcessGone::Gone => Some(false),
+            crate::wake::relaunch::ProcessGone::Unknown => None,
+        }
     }
 
     fn resume(&self, seat: &str, idle: bool) -> Result<String, String> {

@@ -121,6 +121,28 @@ pub fn lock(path: &Path, deadline: Instant, poll: Duration) -> io::Result<LockGu
     wait_lock(&sidecar(path, ".lock"), open, deadline, poll)
 }
 
+/// Non-blocking probe for whether a writer currently holds `<ledger>.lock` ([`lock`]).
+/// Opens the existing lock file read-only without `O_CREAT` (emitting no `IN_CLOSE_WRITE`),
+/// tests `LOCK_SH | LOCK_NB`, and answers `false` when the lock file is absent or uncontended.
+pub fn lock_held(path: &Path) -> bool {
+    let lock_path = sidecar(path, ".lock");
+    // fail-open-allow: a missing or unreadable sidecar lock means no proven writer hold, so callers fail open
+    let Ok(file) = open_no_follow(&lock_path, OpenOptions::new().read(true), true) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
 fn pack(
     dev: u64,
     ino: u64,

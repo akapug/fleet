@@ -57,7 +57,7 @@ fn stub_agent(path: &Path) {
 impl Estate {
     fn new(culture: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let raw = std::env::temp_dir().join(format!("current-launch-smoke-{culture}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let raw = std::env::temp_dir().join(format!("fleetd-launch-smoke-{culture}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         fs::DirBuilder::new().mode(0o700).create(&raw).unwrap();
         let user = fs::canonicalize(&raw).unwrap();
         let claude = user.join("claude");
@@ -595,9 +595,11 @@ fn spawn_of_a_hookless_seat_with_no_key_refuses_before_launching_or_writing() {
     let before = tree(&e.user);
     let (rc, text) = e.words(&["seat", "spawn", "vendor-devin-a", "--no-first-turn"]);
     assert_eq!(rc, 1, "a hookless seat with no key of its own must be refused: {text}");
-    assert!(!text.contains("scripts/"), "the refusal names no dead prior door: {text}");
+    assert!(!text.contains("scripts/"), "the refusal names no dead legacy door: {text}");
+    // The pass is named by the command line its timer runs (seats.key_check_argv, bounded by seats.key_check_timeout_s).
     let word = crate::duty::fleetd_word();
-    assert!(text.contains(&format!("`{word} tick seat_keys --enrol-missing --apply`")),
+    let release = std::path::Path::new(&word).parent().and_then(std::path::Path::parent).unwrap().display().to_string();
+    assert!(text.contains(&format!("`timeout 600 {release}/bin/fleetd tick seat_keys --enrol-missing --apply`")),
         "the refusal names the pass that makes the key: {text}");
     let every = super::settings::shipped_defaults().get("seats.key_check_every").and_then(Value::as_str).expect("seats.key_check_every is a shipped setting").to_owned();
     assert!(text.contains(&format!("within {every}")), "the refusal says when the check makes it ({every}): {text}");
@@ -609,6 +611,19 @@ fn spawn_of_a_hookless_seat_with_no_key_refuses_before_launching_or_writing() {
     assert_eq!(rc, 0, "--print shows the plan of a seat with no key: {text}");
     assert!(text.contains("a real spawn now is refused") && text.contains("--enrol-missing --apply"), "the plan names the missing key: {text}");
     assert!(e.host.starts.lock().unwrap().is_empty(), "a plan starts no pane: {text}");
+
+    // An override of the check's command line is the line the refusal names: the words the timer runs, never a copy.
+    let path = e.global.join("settings.json");
+    let mut site: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    site["seats.key_check_argv"] = json!(["{release}/bin/fleetd", "tick", "seat_keys", "--enrol-missing", "--fleet-home", "{fleet_home}", "--apply"]);
+    site["seats.key_check_timeout_s"] = json!(90);
+    fs::write(&path, site.to_string()).unwrap();
+    let (rc, text) = e.words(&["seat", "spawn", "vendor-devin-a", "--no-first-turn"]);
+    assert_eq!(rc, 1, "still refused: {text}");
+    let home = e.global.parent().unwrap().display();
+    assert!(text.contains(&format!("`timeout 90 {release}/bin/fleetd tick seat_keys --enrol-missing --fleet-home {home} --apply`")),
+        "the refusal follows the setting the timer runs: {text}");
+    assert!(e.host.starts.lock().unwrap().is_empty(), "no pane was started: {text}");
 
     // The same seat with its own key spawns as today.
     fs::create_dir_all(e.global.join("keys")).unwrap();

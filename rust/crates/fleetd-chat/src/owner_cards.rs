@@ -8,6 +8,10 @@ use fleetd_infra::ledger::{Bounds, Fault, Ledger};
 pub use fleetd_infra::ledger::Row;
 use fleetd_infra::text::repr;
 use fleetd_infra::time::{strict_ts_epoch, UtcTimestamp};
+use fleetd_store::settings::catalog::{Catalog, SHIPPED_FLEET_JSON};
+use fleetd_store::settings::products::Product;
+use fleetd_store::settings::products_write::{SetOpts, WordApply, WordOp};
+use fleetd_store::settings::wordgrammar;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -320,20 +324,50 @@ fn split5(text: &str) -> Vec<&str> {
 
 fn parse_grant(spec: &str) -> Result<Value, String> {
     let words = split5(spec);
-    if words.len() < 4 || words[0] != "authorize" || words[1] != "settings" || !["set", "revert"].contains(&words[2]) {
-        return Err(format!("a grant is spelled `authorize settings set <key> <json>` or `authorize settings revert <key>`, not {}", repr(spec)));
+    if words.len() < 4 || words[0] != "authorize" || words[1] != "settings" || !["set", "revert", "add", "remove"].contains(&words[2]) {
+        return Err(format!(
+            "a grant is spelled `authorize settings set <key> <json>`, `authorize settings add <key> <word>`, `authorize settings remove <key> <word>`, or `authorize settings revert <key>`, not {}",
+            repr(spec)
+        ));
     }
     let (action, key) = (words[2], words[3]);
     let mut fact = obj(json!({"kind": "settings", "action": action, "key": key}));
-    if action == "set" {
-        if words.len() != 5 {
-            return Err("`authorize settings set <key> <json>` needs the value as its last word — what the card grants is exactly what a write may set".into());
+    match action {
+        "set" => {
+            if words.len() != 5 {
+                return Err("`authorize settings set <key> <json>` needs the value as its last word — what the card grants is exactly what a write may set".into());
+            }
+            let value: Value = fleetd_infra::json::decode(words[4].as_bytes())
+                .map_err(|e| format!("the authorized value is not JSON ({e}): {}", repr(&first_chars(words[4], 60))))?;
+            fact.insert("value".into(), value);
         }
-        let value: Value = fleetd_infra::json::decode(words[4].as_bytes())
-            .map_err(|e| format!("the authorized value is not JSON ({e}): {}", repr(&first_chars(words[4], 60))))?;
-        fact.insert("value".into(), value);
-    } else if words.len() != 4 {
-        return Err("`authorize settings revert <key>` takes no value — reverting names the key, never a replacement".into());
+        "add" | "remove" => {
+            if words.len() != 5 {
+                return Err(format!("`authorize settings {action} <key> <word>` needs the single word to {action} as its last token"));
+            }
+            let raw = words[4].trim();
+            let word = if raw.starts_with('"') {
+                match fleetd_infra::json::decode::<Value>(raw.as_bytes()) {
+                    Ok(Value::String(s)) if !s.trim().is_empty() => s,
+                    Ok(_) => return Err(format!("`authorize settings {action} <key> <word>` takes one non-empty word string, not {}", repr(&first_chars(raw, 60)))),
+                    Err(e) => return Err(format!("the authorized word is not a valid JSON string ({e}): {}", repr(&first_chars(raw, 60)))),
+                }
+            } else {
+                if raw.starts_with('[') || raw.starts_with('{') {
+                    return Err(format!("`authorize settings {action} <key> <word>` takes one word, not a JSON container: {}", repr(&first_chars(raw, 60))));
+                }
+                if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+                    return Err(format!("`authorize settings {action} <key> <word>` takes one whitespace-free word, not {}", repr(&first_chars(raw, 60))));
+                }
+                raw.to_owned()
+            };
+            fact.insert("value".into(), Value::String(word));
+        }
+        _ => {
+            if words.len() != 4 {
+                return Err("`authorize settings revert <key>` takes no value — reverting names the key, never a replacement".into());
+            }
+        }
     }
     Ok(Value::Object(fact))
 }
@@ -342,7 +376,7 @@ fn shipped_fleet_catalog() -> Option<&'static Row> {
     static CATALOG: OnceLock<Option<Row>> = OnceLock::new();
     CATALOG
         .get_or_init(|| {
-            serde_json::from_str::<Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
+            serde_json::from_str::<Value>(SHIPPED_FLEET_JSON)
                 .ok()
                 .and_then(|v| v.get("keys").and_then(Value::as_object).cloned())
         })
@@ -428,8 +462,11 @@ fn authorize_field_error(authorize: &Value, catalog: &Row) -> Option<String> {
     };
     let action = auth.get("action").and_then(Value::as_str).unwrap_or("");
     let key = auth.get("key").and_then(Value::as_str);
-    if auth.get("kind").and_then(Value::as_str) != Some("settings") || !matches!(action, "set" | "revert") || key.is_none() {
-        return Some(format!("authorize needs kind 'settings', action set/revert and a key — got {}", pyrepr(Some(authorize))));
+    if auth.get("kind").and_then(Value::as_str) != Some("settings")
+        || !matches!(action, "set" | "revert" | "add" | "remove")
+        || key.is_none()
+    {
+        return Some(format!("authorize needs kind 'settings', action set/add/remove/revert and a key — got {}", pyrepr(Some(authorize))));
     }
     let key = key.expect("checked above");
     let Some(entry) = catalog.get(key).and_then(Value::as_object) else {
@@ -441,15 +478,47 @@ fn authorize_field_error(authorize: &Value, catalog: &Row) -> Option<String> {
             repr(key)
         ));
     }
-    if action == "set" {
-        let Some(value) = auth.get("value") else {
-            return Some(format!("`authorize settings set {key} <value>` grants nothing without the value"));
-        };
-        if let Some(why) = catalog_value_error(key, value, entry) {
-            return Some(format!("the authorized value cannot ever be written: {why}"));
+    match action {
+        "set" => {
+            let Some(value) = auth.get("value") else {
+                return Some(format!("`authorize settings set {key} <value>` grants nothing without the value"));
+            };
+            if let Some(why) = catalog_value_error(key, value, entry) {
+                return Some(format!("the authorized value cannot ever be written: {why}"));
+            }
         }
-    } else if auth.contains_key("value") {
-        return Some(format!("`authorize settings revert {key}` carries no value — reverting names the key, never a replacement"));
+        "add" | "remove" => {
+            let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "words" {
+                return Some(format!(
+                    "`authorize settings {action} {key}` only applies to list-valued (`words`) settings; {key} is type {}",
+                    repr(kind)
+                ));
+            }
+            let Some(word) = auth.get("value").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                return Some(format!("`authorize settings {action} {key} <word>` requires one non-empty word string"));
+            };
+            if action == "add" {
+                if let Some(grammar) = entry.get("word_grammar").and_then(Value::as_str) {
+                    let is_sentinel = entry
+                        .get("default")
+                        .and_then(Value::as_array)
+                        .is_some_and(|xs| xs.iter().any(|w| w.as_str() == Some(word)));
+                    if !is_sentinel {
+                        if let Some(why) = wordgrammar::refused_word(grammar, word) {
+                            return Some(format!(
+                                "the authorized word cannot ever be written: {key}'s reader would read this word malformed: {why}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            if auth.contains_key("value") {
+                return Some(format!("`authorize settings revert {key}` carries no value — reverting names the key, never a replacement"));
+            }
+        }
     }
     None
 }
@@ -697,11 +766,22 @@ pub struct Book {
     web_read_bytes: Option<usize>,
     ledger: Option<Ledger>,
     pub rows: HashMap<String, Row>,
+    verdict_seq: HashMap<String, usize>,
+    row_seq: usize,
 }
 
 impl Book {
     pub fn new(path: PathBuf, bounds: Bounds, cards: bool) -> Book {
-        Book { path, bounds, cards, web_read_bytes: None, ledger: None, rows: HashMap::new() }
+        Book {
+            path,
+            bounds,
+            cards,
+            web_read_bytes: None,
+            ledger: None,
+            rows: HashMap::new(),
+            verdict_seq: HashMap::new(),
+            row_seq: 0,
+        }
     }
 
     pub fn path(&self) -> String {
@@ -756,8 +836,13 @@ impl Book {
                 Ok(tail) => {
                     if tail.reset {
                         self.rows.clear();
+                        self.verdict_seq.clear();
+                        self.row_seq = 0;
                     }
-                    for row in tail.rows.into_iter().flatten() {
+                    for maybe_row in tail.rows {
+                        let seq = self.row_seq;
+                        self.row_seq += 1;
+                        let Some(row) = maybe_row else { continue };
                         let kind = row.get("kind");
                         if cards && !(matches!(kind, None | Some(Value::Null)) || kind.and_then(Value::as_str) == Some("decision")) {
                             continue;
@@ -766,6 +851,9 @@ impl Book {
                             None | Some(Value::Null) => continue,
                             Some(id) => py(Some(id)),
                         };
+                        if row.get("verdict").is_some_and(Value::is_object) {
+                            self.verdict_seq.entry(id.clone()).or_insert(seq);
+                        }
                         self.rows.insert(id, row);
                     }
                     return Ok(());
@@ -1168,6 +1256,17 @@ impl Cards {
             }));
             if let Some(Value::Object(grant)) = opt.get("authorize") {
                 let mut fact = grant.clone();
+                let action = grant.get("action").and_then(Value::as_str).unwrap_or("");
+                if matches!(action, "add" | "remove") {
+                    let (word, applied) = cards.apply_word_grant(rid, grant, &door)?;
+                    let ruled = cards.newest_ruled_words(grant.get("key").and_then(Value::as_str).unwrap_or(""));
+                    let value: Vec<String> =
+                        applied.new_words.into_iter().filter(|w| *w == word || ruled.contains(w)).collect();
+                    fact.insert("action".into(), json!("set"));
+                    fact.insert("op".into(), json!(action));
+                    fact.insert("word".into(), json!(word));
+                    fact.insert("value".into(), json!(value));
+                }
                 fact.insert("card".into(), json!(rid));
                 verdict.insert("authorize".into(), Value::Object(fact));
             }
@@ -1178,6 +1277,81 @@ impl Cards {
             cards.put(&row, "verdict")?;
             Ok(row)
         })
+    }
+
+    /// The words his newest verified ruling on `key` names, folded as fleetd-hooks facts/git.rs `read_outward_ruling`
+    /// folds them: a decided or delivered card a seat filed, ruled by him through a door; a `set` names its words, a
+    /// `revert` none, breaking same-second ties by ledger verdict sequence. Read under the ledger lock `decide` holds.
+    fn newest_ruled_words(&self, key: &str) -> BTreeSet<String> {
+        let mut newest: Option<(i64, u32, usize, BTreeSet<String>)> = None;
+        for (id, r) in &self.book.rows {
+            if filed_by_owner(r) || !matches!(sk(r, "status").as_str(), "decided" | "delivered") {
+                continue;
+            }
+            let v = sub(r, "verdict");
+            if sk(&v, "door").trim().is_empty() || !self.is_owner(&sk(&v, "by")) {
+                continue;
+            }
+            let ts_str = sk(&v, "ts");
+            let Some(ts) = UtcTimestamp::parse_rfc3339(&ts_str).or_else(|| UtcTimestamp::parse_iso_utc(&ts_str)) else {
+                continue;
+            };
+            let auth = sub(&v, "authorize");
+            if sk(&auth, "kind") != "settings" || sk(&auth, "key") != key {
+                continue;
+            }
+            let words = match sk(&auth, "action").as_str() {
+                "set" => match auth.get("value").and_then(Value::as_array) {
+                    Some(items) if items.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) => {
+                        items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+                    }
+                    _ => continue,
+                },
+                "revert" => BTreeSet::new(),
+                _ => continue,
+            };
+            let (secs, nanos) = ts.unix_parts();
+            let seq = self.book.verdict_seq.get(id).copied().unwrap_or(0);
+            let rank = (secs, nanos, seq);
+            if newest.as_ref().is_none_or(|(s, n, q, _)| rank > (*s, *n, *q)) {
+                newest = Some((secs, nanos, seq, words));
+            }
+        }
+        newest.map(|(_, _, _, words)| words).unwrap_or_default()
+    }
+
+    /// Execute an `authorize settings add|remove <key> <word>` grant atomically against live `settings.json`
+    /// under `settings.json.lock`, re-validating catalog and `word_grammar` laws fail-closed before any write.
+    fn apply_word_grant(&self, rid: &str, grant: &Row, door: &str) -> Result<(String, WordApply), Refused> {
+        let Some(catalog) = shipped_fleet_catalog() else {
+            return Err(Refused::No(GRANTS_NOT_BUILT.into()));
+        };
+        if let Some(why) = authorize_field_error(&Value::Object(grant.clone()), catalog) {
+            return Err(Refused::No(why));
+        }
+        let action = grant.get("action").and_then(Value::as_str).unwrap_or("");
+        let op = match action {
+            "add" => WordOp::Add,
+            "remove" => WordOp::Remove,
+            _ => return Err(Refused::No(format!("unsupported single-word grant action {}", repr(action)))),
+        };
+        let key = grant.get("key").and_then(Value::as_str).unwrap_or("");
+        let word = grant.get("value").and_then(Value::as_str).unwrap_or("");
+        let Some(global_dir) = self.book.path.parent() else {
+            return Err(Refused::No(format!("cannot resolve settings directory beside {}", self.book.path())));
+        };
+        let settings_root = effective_settings_root(global_dir);
+        let product = Product::fleet(settings_root, None, Catalog::shipped_fleet_arc());
+        let because = format!("owner decision card decide:{rid} ({action} {word} via {door})");
+        let opts = SetOpts {
+            because: &because,
+            ends_elsewhere: true,
+            ..SetOpts::default()
+        };
+        let applied = product
+            .apply_word_op(key, op, word, &self.owner_name(), &opts, &|_| Ok(()))
+            .map_err(Refused::No)?;
+        Ok((word.to_owned(), applied))
     }
 
     fn close_fields(&mut self, rid: &str) -> Row {
@@ -1593,8 +1767,14 @@ impl Cards {
             .map(|(r, lost)| {
                 let mut entry = json!({
                     "id": sk(r, "id"), "title": sk(r, "title"), "context": sk(r, "context"),
-                    "options": options(r).iter().map(|o| json!({"key": sk(o, "key"), "label": sk(o, "label"),
-                        "consequence": sk(o, "consequence"), "recommended": truthy(o.get("recommended"))})).collect::<Vec<_>>(),
+                    "options": options(r).iter().map(|o| {
+                        let mut opt = json!({"key": sk(o, "key"), "label": sk(o, "label"),
+                            "consequence": sk(o, "consequence"), "recommended": truthy(o.get("recommended"))});
+                        if let Some(auth) = o.get("authorize").filter(|v| v.is_object()) {
+                            opt["authorize"] = auth.clone();
+                        }
+                        opt
+                    }).collect::<Vec<_>>(),
                     "asker": sk(r, "asker"), "refs": refs_of(r), "status": sk(r, "status"), "ts": sk(r, "ts"),
                     "verdict": or_none(r.get("verdict")), "comments": count(r, "comments"),
                     "replies": objects(r, "comments").iter().map(|c| json!({"by": sk(c, "by"), "ts": sk(c, "ts"),
@@ -1818,7 +1998,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_body_parses_as_priors_grammar() {
+    fn a_body_parses_card_options_and_grants() {
         let (context, opts) = parse_body("Why.\r\n* Yes :: go :: authorize settings revert seat.x\n", 9).unwrap();
         assert_eq!(context, "Why.");
         assert_eq!(opts[0]["consequence"], "go");
@@ -1858,18 +2038,18 @@ mod tests {
         std::fs::create_dir_all(&chat_dir).unwrap();
         let chat = StoreChat::new(&chat_dir, &root);
 
-        let id = chat.dm("fleet-main-neon", "verdict delivered", "owner").unwrap();
+        let id = chat.dm("seat-neon", "verdict delivered", "owner").unwrap();
         assert_eq!(
-            chat.dm_present("fleet-main-neon", &id),
+            chat.dm_present("seat-neon", &id),
             Some(true),
             "StoreChat::dm_present must read dm_room(to), not unhashed dm-{{to}}"
         );
-        assert_eq!(chat.dm_present("fleet-main-neon", "missing-id"), Some(false));
+        assert_eq!(chat.dm_present("seat-neon", "missing-id"), Some(false));
 
         // Delivered card must leave web_queue immediately (not dm_lost) and deliver() must be re-entrant.
         let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
         let filed = cards
-            .file_decision("Ship cure?", "Need review.", default_options(), "fleet-main-neon", Vec::new(), None)
+            .file_decision("Ship cure?", "Need review.", default_options(), "seat-neon", Vec::new(), None)
             .unwrap();
         let rid = s(&filed, "id").to_owned();
         cards.decide(&rid, "approve", "go", By::Owner("web"), Some(1)).unwrap();
@@ -2122,6 +2302,274 @@ mod tests {
         let oid = s(&orphan, "id").to_owned();
         let (closed_orphan, _) = cards.withdraw(&NoChat, &oid, "done", By::Seat("unregistered-seat")).unwrap();
         assert_eq!(closed_orphan["cited_scan"], CITATIONS_NOT_BUILT);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authorize_settings_add_appends_atomically_without_clobbering_concurrent_words_and_records_set_ruling() {
+        let root = temp_dir("add-word-atomic");
+        let ledger_path = root.join(DECISIONS_LEDGER);
+        let settings_path = root.join("settings.json");
+        let mut cards = Cards::new(ledger_path.clone(), Bounds::default());
+
+        // t=0: Card A filed at noon to add wordA.
+        let word_a = "push:akapug/repo-a@2026-12-30T13:00:00Z";
+        let word_b = "push:akapug/repo-b@2026-12-30T13:00:00Z";
+        let (ctx_a, opts_a) = parse_body(
+            &format!(
+                "Allow push to repo-a.\n*! Allow repo-a :: adds one outward word :: authorize settings add judge.outward_allowed {word_a}\n* Reject :: stay closed\n"
+            ),
+            9,
+        )
+        .expect("authorize settings add must parse");
+        assert_eq!(
+            opts_a[0]["authorize"],
+            json!({"kind": "settings", "action": "add", "key": "judge.outward_allowed", "value": word_a})
+        );
+        let card_a = cards
+            .file_decision("Allow repo-a push", &ctx_a, opts_a, "seat-a", Vec::new(), None)
+            .expect("card A files cleanly");
+        let id_a = s(&card_a, "id").to_owned();
+
+        // t=1: Another word (wordB) is set on judge.outward_allowed before Card A is pressed.
+        std::fs::write(&settings_path, json!({"judge.outward_allowed": [word_b]}).to_string()).unwrap();
+
+        // t=2: Owner presses Card A -> settings.json holds BOTH wordB and wordA, AND
+        // owner-decisions.jsonl records a verified `set` ruling containing BOTH wordB and wordA.
+        let ruled_a = cards
+            .decide(&id_a, "1", "go", By::Owner("web"), Some(1))
+            .expect("owner pressing add card must succeed");
+        let auth_a = ruled_a["verdict"]["authorize"].as_object().expect("verdict authorize object");
+        assert_eq!(auth_a.get("kind").and_then(Value::as_str), Some("settings"));
+        assert_eq!(auth_a.get("action").and_then(Value::as_str), Some("set"));
+        assert_eq!(auth_a.get("op").and_then(Value::as_str), Some("add"));
+        assert_eq!(auth_a.get("word").and_then(Value::as_str), Some(word_a));
+        assert_eq!(auth_a.get("key").and_then(Value::as_str), Some("judge.outward_allowed"));
+        assert_eq!(auth_a.get("card").and_then(Value::as_str), Some(id_a.as_str()));
+        assert_eq!(auth_a.get("value"), Some(&json!([word_a])));
+
+        let live: Value = serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            live["judge.outward_allowed"],
+            json!([word_b, word_a]),
+            "pressing Card A must append wordA without clobbering wordB"
+        );
+
+        // Duplicate word already in list -> idempotent (no duplicate entry in settings.json or ledger ruling).
+        let (ctx_dup, opts_dup) = parse_body(
+            &format!(
+                "Repeat allow repo-a.\n*! Allow again :: idempotent :: authorize settings add judge.outward_allowed {word_a}\n"
+            ),
+            9,
+        )
+        .unwrap();
+        let card_dup = cards
+            .file_decision("Repeat repo-a", &ctx_dup, opts_dup, "seat-a", Vec::new(), None)
+            .unwrap();
+        let id_dup = s(&card_dup, "id").to_owned();
+        let ruled_dup = cards.decide(&id_dup, "1", "", By::Owner("web"), Some(1)).unwrap();
+        assert_eq!(ruled_dup["verdict"]["authorize"]["value"], json!([word_a]));
+        let live_dup: Value = serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(live_dup["judge.outward_allowed"], json!([word_b, word_a]));
+
+        // Symmetrical remove: removes wordB while preserving wordA in BOTH settings.json and ledger ruling.
+        let (ctx_rm, opts_rm) = parse_body(
+            &format!(
+                "Revoke repo-b.\n*! Revoke repo-b :: drops only repo-b :: authorize settings remove judge.outward_allowed {word_b}\n"
+            ),
+            9,
+        )
+        .expect("authorize settings remove must parse");
+        let card_rm = cards
+            .file_decision("Revoke repo-b", &ctx_rm, opts_rm, "seat-a", Vec::new(), None)
+            .unwrap();
+        let id_rm = s(&card_rm, "id").to_owned();
+        let ruled_rm = cards.decide(&id_rm, "1", "revoke b", By::Owner("web"), Some(1)).unwrap();
+        assert_eq!(ruled_rm["verdict"]["authorize"]["action"], json!("set"));
+        assert_eq!(ruled_rm["verdict"]["authorize"]["op"], json!("remove"));
+        assert_eq!(ruled_rm["verdict"]["authorize"]["word"], json!(word_b));
+        assert_eq!(ruled_rm["verdict"]["authorize"]["value"], json!([word_a]));
+        let live_rm: Value = serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(live_rm["judge.outward_allowed"], json!([word_a]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authorize_settings_add_refuses_non_list_and_malformed_words_fail_closed() {
+        let root = temp_dir("add-word-refuse");
+        let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
+
+        // Non-list owner-only keys (text / bool) must be refused fail-closed.
+        let (_, text_opts) = parse_body(
+            "Ctx.\n* Yes :: set host :: authorize settings add console.host_name alpha\n",
+            9,
+        )
+        .unwrap();
+        let err = cards.file_decision("Bad text", "Ctx.", text_opts, "seat-a", Vec::new(), None).unwrap_err();
+        assert!(err.contains("words"), "non-list text setting must be refused: {err}");
+
+        let (_, bool_opts) = parse_body(
+            "Ctx.\n* Yes :: set bool :: authorize settings add capacity.fable_lanes_allowed true\n",
+            9,
+        )
+        .unwrap();
+        let err = cards.file_decision("Bad bool", "Ctx.", bool_opts, "seat-a", Vec::new(), None).unwrap_err();
+        assert!(err.contains("words"), "non-list bool setting must be refused: {err}");
+
+        // Multiple words, JSON array, or missing word must be refused at parse_body.
+        assert!(parse_body("Ctx.\n* Yes :: go :: authorize settings add judge.outward_allowed\n", 9).is_err());
+        assert!(parse_body("Ctx.\n* Yes :: go :: authorize settings add judge.outward_allowed a b\n", 9).is_err());
+        assert!(parse_body("Ctx.\n* Yes :: go :: authorize settings add judge.outward_allowed [\"a\"]\n", 9).is_err());
+
+        // Word-grammar enforcement: invalid word against a catalog entry with word_grammar must refuse fail-closed.
+        let synthetic_catalog = obj(json!({
+            "test.owner_caps": {
+                "type": "words",
+                "default": [],
+                "owner_only": true,
+                "word_grammar": "capword",
+                "empty_ok": true
+            }
+        }));
+        let bad_grant = json!({"kind": "settings", "action": "add", "key": "test.owner_caps", "value": "not-a-capword"});
+        let why = authorize_field_error(&bad_grant, &synthetic_catalog)
+            .expect("invalid word_grammar word must be refused fail-closed");
+        assert!(why.contains("not-a-capword"), "refusal must name bad word: {why}");
+        let good_grant = json!({"kind": "settings", "action": "add", "key": "test.owner_caps", "value": "seat-a=2"});
+        assert!(
+            authorize_field_error(&good_grant, &synthetic_catalog).is_none(),
+            "valid word_grammar word must pass"
+        );
+
+        // Press-time fail-closed: a symlink at settings.json refuses the verdict and keeps the card open.
+        let victim = root.join("victim.json");
+        std::fs::write(&victim, "{\"judge.outward_allowed\":[\"keep\"]}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, root.join("settings.json")).unwrap();
+        let (ctx_sym, opts_sym) = parse_body(
+            "Ctx.\n*! Allow :: add word :: authorize settings add judge.outward_allowed push:owner/repo@2026-12-30T13:00:00Z\n",
+            9,
+        )
+        .unwrap();
+        let sym_card = cards
+            .file_decision("Symlink guard", &ctx_sym, opts_sym, "seat-a", Vec::new(), None)
+            .unwrap();
+        let sym_id = s(&sym_card, "id").to_owned();
+        let err = cards.decide(&sym_id, "1", "go", By::Owner("web"), Some(1)).unwrap_err();
+        assert!(err.text().contains("override file"), "expected symlink/override refusal, got: {}", err.text());
+        cards.book.read().unwrap();
+        assert_eq!(s(cards.book.rows.get(&sym_id).unwrap(), "status"), "open", "failed add must leave card open");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn press_word(cards: &mut Cards, action: &str, word: &str) -> Result<Row, Refused> {
+        let (ctx, opts) = parse_body(
+            &format!("Ctx.\n*! Do it :: one word :: authorize settings {action} judge.outward_allowed {word}\n"),
+            9,
+        )
+        .unwrap();
+        let card = cards.file_decision("One word", &ctx, opts, "seat-a", Vec::new(), None).unwrap();
+        let id = s(&card, "id").to_owned();
+        cards.decide(&id, "1", "go", By::Owner("web"), Some(1))
+    }
+
+    #[test]
+    fn a_word_press_rules_only_its_word_never_a_live_word_no_owner_ruling_named() {
+        let root = temp_dir("word-no-launder");
+        let settings_path = root.join("settings.json");
+        let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
+        let ruled = "push:akapug/ruled@2026-12-30T13:00:00Z";
+        let seat_word = "push:someone/else@2026-12-30T13:00:00Z";
+        let asked = "push:akapug/asked@2026-12-30T13:00:00Z";
+
+        let first = press_word(&mut cards, "add", ruled).unwrap();
+        assert_eq!(first["verdict"]["authorize"]["value"], json!([ruled]));
+        // A seat holding identity.add lists a word no card asked the owner about.
+        std::fs::write(&settings_path, json!({"judge.outward_allowed": [ruled, seat_word]}).to_string()).unwrap();
+
+        let second = press_word(&mut cards, "add", asked).unwrap();
+        let live: Value = serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(live["judge.outward_allowed"], json!([ruled, seat_word, asked]), "the live list keeps every concurrent word");
+        assert_eq!(
+            second["verdict"]["authorize"]["value"],
+            json!([ruled, asked]),
+            "the ruling names the pressed word and the live words an earlier ruling named, never the seat's word"
+        );
+
+        let third = press_word(&mut cards, "remove", ruled).unwrap();
+        let live: Value = serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(live["judge.outward_allowed"], json!([seat_word, asked]));
+        assert_eq!(third["verdict"]["authorize"]["value"], json!([asked]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_word_press_refuses_a_timed_list_and_never_ends_its_timer() {
+        // judge.outward_allowed written with --until ends by its _settings_until record (facts/git.rs
+        // read_outward_setting_until). A press that rewrote the list without it would keep a temporary grant for good.
+        let root = temp_dir("word-timed");
+        let settings_path = root.join("settings.json");
+        let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
+        let before = json!({
+            "judge.outward_allowed": ["akapug/temp"],
+            "_settings_until": {"judge.outward_allowed": {
+                "value": ["akapug/temp"], "until": 4_102_444_800.0_f64, "prior": null, "prior_present": false
+            }}
+        })
+        .to_string();
+        std::fs::write(&settings_path, &before).unwrap();
+
+        let err = press_word(&mut cards, "add", "push:akapug/asked@2026-12-30T13:00:00Z").unwrap_err();
+        assert!(err.text().contains("timed"), "expected a timed-list refusal, got: {}", err.text());
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), before, "a refused press writes nothing");
+        cards.book.read().unwrap();
+        assert!(cards.book.rows.values().all(|r| s(r, "status") == "open"), "a refused press leaves the card open");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn newest_ruled_words_breaks_same_second_ties_by_ledger_sequence() {
+        let root = temp_dir("word-same-sec-tie");
+        let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
+        let ts = "2026-12-18T12:00:00Z";
+        let word_first = "push:akapug/first@2026-12-30T13:00:00Z";
+        let word_second = "push:akapug/second@2026-12-30T13:00:00Z";
+
+        // Append earlier ruling with a lexicographically higher id ("zzzz") and later ruling with "aaaa" at the same
+        // second, then append a delivery update for "zzzz" afterwards: the newer verdict ("aaaa") must still win.
+        let earlier = obj(json!({
+            "id": "zzzz", "kind": "decision", "status": "decided", "asker": "seat-a",
+            "verdict": {
+                "by": "owner", "door": "web", "ts": ts,
+                "authorize": {"kind": "settings", "action": "set", "key": "judge.outward_allowed", "value": [word_first]}
+            }
+        }));
+        let later = obj(json!({
+            "id": "aaaa", "kind": "decision", "status": "decided", "asker": "seat-a",
+            "verdict": {
+                "by": "owner", "door": "web", "ts": ts,
+                "authorize": {"kind": "settings", "action": "set", "key": "judge.outward_allowed", "value": [word_first, word_second]}
+            }
+        }));
+        let mut earlier_delivered = earlier.clone();
+        earlier_delivered.insert("status".into(), json!("delivered"));
+
+        assert!(cards.book.append_locked(&earlier));
+        assert!(cards.book.append_locked(&later));
+        assert!(cards.book.append_locked(&earlier_delivered));
+
+        // Verify both incremental read and a cold reopen agree on the newer verdict's words.
+        let want: BTreeSet<String> = [word_first.to_owned(), word_second.to_owned()].into_iter().collect();
+        assert_eq!(cards.newest_ruled_words("judge.outward_allowed"), want);
+
+        let mut cold = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
+        cold.book.read().unwrap();
+        assert_eq!(cold.newest_ruled_words("judge.outward_allowed"), want);
 
         let _ = std::fs::remove_dir_all(&root);
     }

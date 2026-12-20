@@ -696,9 +696,18 @@ pub fn evidence(
     if citation.trim().is_empty() {
         return Err(VerbError::InvalidArg("evidence citation must not be empty".into()));
     }
+    let is_routing_cap = crate::store_settings::routing_confidence_cap(state_root);
     mutate_entry(state_root, query, project, None, now, |e| {
         e.evidence.push(citation.trim().to_string());
-        e.confidence = (e.confidence + 0.03).min(1.0);
+        let raw_next = (e.confidence + 0.03).min(1.0);
+        e.confidence = if e.entry_type == "prior"
+            && crate::store_settings::is_routing_prior(state_root, &e.statement, &e.keywords)
+        {
+            // A routing/capacity prior is never raised above the cap; one already past it keeps its value.
+            raw_next.min(e.confidence.max(is_routing_cap))
+        } else {
+            raw_next
+        };
         Ok(())
     })
 }
@@ -770,6 +779,8 @@ pub fn retract(
 pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue> {
     let rows = load_all_rows(state_root, project, now);
     let generic = Generic::new(&host_generic_words(state_root));
+    let sup_statuses = crate::store_settings::superseded_statuses(state_root);
+    let routing_cap = crate::store_settings::routing_confidence_cap(state_root);
     let known_slugs: HashSet<String> = rows.iter().map(|e| e.slug.clone()).collect();
     let superseded = store_resolve::superseded_row_indices(&rows, project, now);
     let superseded_global = project
@@ -849,6 +860,56 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
                     e,
                     "generic_only_keywords",
                     "all keywords are generic words; entry can only match by exact id".into(),
+                );
+            }
+        }
+        let status_low = e.status.trim().to_ascii_lowercase();
+        if sup_statuses.iter().any(|s| s == &status_low) {
+            let succ = if !e.display.replaced_by.trim().is_empty() {
+                e.display.replaced_by.trim()
+            } else {
+                e.superseded_by.trim()
+            };
+            if succ.is_empty() {
+                push(
+                    e,
+                    "superseded_missing_successor",
+                    "superseded entry must name its successor in replaced_by".into(),
+                );
+            } else if !known_slugs.contains(&slug(succ)) {
+                push(
+                    e,
+                    "superseded_missing_successor",
+                    format!("superseded entry names missing successor '{succ}'"),
+                );
+            }
+        }
+        if is_active
+            && e.entry_type == "prior"
+            && crate::store_settings::is_routing_prior(state_root, &e.statement, &e.keywords)
+        {
+            if e.confidence > routing_cap + 1e-9 {
+                push(
+                    e,
+                    "routing_confidence_over_cap",
+                    format!(
+                        "routing/capacity prior confidence {:.2} exceeds store.routing_confidence_cap ({:.2})",
+                        e.confidence, routing_cap
+                    ),
+                );
+            }
+            if e.valid_until.trim().is_empty() {
+                push(
+                    e,
+                    "routing_undated",
+                    "routing/capacity prior must carry valid_until (--until)".into(),
+                );
+            }
+            if e.project_owner() == "*" {
+                push(
+                    e,
+                    "routing_unscoped",
+                    "routing/capacity prior must be project-scoped (--project)".into(),
                 );
             }
         }

@@ -5,10 +5,15 @@
 //!   repository refs + objects fingerprint (`packed-refs`, `refs/remotes/**`, `refs/heads/**`,
 //!   `objects/pack`, `objects/info/alternates`, `config`, `trunk`). Any ref/pack/config move or
 //!   reftable/symlink/error misses and runs live git.
-//! - Worktree status caches ONLY `DIRTY` (`KEEP`), never `CLEAN` (`COLLECT`), and verifies a
-//!   concrete dirty witness path + `admin/HEAD` + loose HEAD ref + `admin/index` + `packed-refs` +
-//!   `config` + `info/exclude` + `.gitignore` chain on every hit. A clean room always runs live
-//!   `git status` before collection.
+//! - Worktree status caches:
+//!   - `DIRTY` (`KEEP`) witnesses verify a concrete dirty witness path + `admin/HEAD` + loose HEAD
+//!     ref + `admin/index` + `packed-refs` + `config` + `info/exclude` + `.gitignore` chain on
+//!     every hit.
+//!   - `CLEAN` entries are used ONLY on the non-destructive scan path (`plan()`), bounded by
+//!     `CLEAN_CACHE_TTL_S` and verified against the worktree root dir, `admin/HEAD`, loose HEAD ref,
+//!     `admin/index`, `packed-refs` (when HEAD is packed), `config`, `info/exclude`, and root
+//!     `.gitignore` stamps. Destructive collection (`verdict_for_live`) never consults the clean
+//!     cache and always runs live `git status --porcelain` before moving or removing any room.
 //! - Memory is strictly bounded by `work.git_kept_bytes` (`settings.board.kept_bytes`); setting
 //!   `work.git_kept_bytes = 0` disables caching completely (instant rollback).
 
@@ -28,9 +33,18 @@ const SMALL_META_CAP: u64 = 64 << 10;
 const FRESH_WINDOW_S: i64 = 2;
 const CONFIG_FAST_CAP: u64 = 1 << 20;
 const PACKED_REFS_FAST_CAP: u64 = 16 << 20;
-const CACHE_DISK_VERSION: u32 = 1;
+const CACHE_DISK_VERSION: u32 = 2;
 const CACHE_FILE_NAME: &str = "workgc-cache.json";
 const CACHE_DISK_READ_MAX: u64 = 16 << 20;
+const CONFIG_MEMO_MAX: usize = 512;
+/// Bounded recheck TTL (70 minutes, just past the default 60-minute `gcloop.pass_every_s` cadence)
+/// for cached clean-worktree status on the non-destructive scan path. Edits nested inside
+/// subdirectories do not bump the worktree root directory mtime, so cached clean entries expire
+/// after this window; destructive collection always verifies live via `verdict_for_live`.
+pub(super) const CLEAN_CACHE_TTL_S: i64 = 4_200;
+/// Estimated fixed heap footprint of one `CleanEntry` (excluding variable path bytes) for
+/// `WorkGcCache.approx_bytes` budget enforcement under `work.git_kept_bytes`.
+const CLEAN_ENTRY_BASE_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct FileStamp {
@@ -210,9 +224,15 @@ fn hash_refs_subtree(root: &Path, h: &mut Hasher64) -> Result<(), ()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) enum ConfigDep {
+    Absent,
+    Hash(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct ObjectsFp {
     pack_dir: Option<FileStamp>,
-    config: Option<FileStamp>,
+    config: ConfigDep,
 }
 
 pub(super) struct RepoFingerprint {
@@ -221,7 +241,7 @@ pub(super) struct RepoFingerprint {
 }
 
 /// Compute repository fingerprints (`objects_fp` and `remotes_fp`) without spawning git.
-/// Returns `None` fields whenever the repo uses reftables, symlinks, alternates, or unreadable metadata.
+/// Returns `None` fields whenever the repo uses reftables, symlinks, alternates, includes, or unreadable metadata.
 pub(super) fn repo_fingerprint(
     common: &Path,
     trunk: &str,
@@ -231,7 +251,7 @@ pub(super) fn repo_fingerprint(
     if common.join("reftable").is_dir() {
         return RepoFingerprint { objects_fp: None, remotes_fp: None };
     }
-    let Ok(config) = file_stamp(&common.join("config")) else {
+    let Some(config) = config_summary(common).dep else {
         return RepoFingerprint { objects_fp: None, remotes_fp: None };
     };
     let Ok(pack_dir) = dir_stamp(&common.join("objects/pack")) else {
@@ -250,7 +270,13 @@ pub(super) fn repo_fingerprint(
             h.write(oid.as_bytes());
         }
         h.write(&[0]);
-        h.write_stamp(config);
+        match config {
+            ConfigDep::Absent => h.write(&[0]),
+            ConfigDep::Hash(v) => {
+                h.write(&[1]);
+                h.write_u64(v);
+            }
+        }
         h.write_stamp(pack_dir);
         h.write_stamp(alternates);
         h.write_stamp(packed);
@@ -378,39 +404,143 @@ pub(super) fn resolve_head_no_spawn(room: &Path, admin_dir: &Path, room_common: 
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ConfigSummary {
+    refstorage_ok: Option<bool>,
+    no_partial: Option<bool>,
+    dep: Option<ConfigDep>,
+}
+
+impl ConfigSummary {
+    const fn unknown() -> Self {
+        Self {
+            refstorage_ok: None,
+            no_partial: None,
+            dep: None,
+        }
+    }
+}
+
+fn trailing_backslash_odd(line: &str) -> bool {
+    line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// Parse `<common>/config` by INI section headers so `[branch "..."]` tracking churn does not
+/// invalidate reachability/status caches or trigger false `"include"` matches on branch names.
+/// Fails closed (`unknown`) on `[include]` / `[includeIf]`, malformed section headers, symlinks,
+/// oversized files, or non-UTF-8 content.
+fn parse_config_summary(text: &str) -> ConfigSummary {
+    let mut h = Hasher64::new();
+    let mut in_branch = false;
+    let mut in_continuation = false;
+    let mut has_refstorage = false;
+    let mut has_partial = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if !in_continuation && trimmed.starts_with('[') {
+            if !trimmed.ends_with(']') {
+                return ConfigSummary::unknown();
+            }
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if inner.contains(']') || inner.contains('[') {
+                return ConfigSummary::unknown();
+            }
+            let sec_end = inner
+                .find(|c: char| c.is_ascii_whitespace() || c == '"')
+                .unwrap_or(inner.len());
+            let section = inner[..sec_end].trim().to_ascii_lowercase();
+            if section.is_empty() || section == "include" || section == "includeif" {
+                return ConfigSummary::unknown();
+            }
+            in_branch = section == "branch";
+            if !in_branch {
+                h.write(line.as_bytes());
+                h.write(b"\n");
+            }
+            continue;
+        }
+        let continues = trailing_backslash_odd(line);
+        if !in_branch {
+            h.write(line.as_bytes());
+            h.write(b"\n");
+            if !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+                let lower = line.to_ascii_lowercase();
+                if lower.contains("refstorage") {
+                    has_refstorage = true;
+                }
+                if lower.contains("partialclone") || lower.contains("promisor") {
+                    has_partial = true;
+                }
+            }
+        }
+        in_continuation = continues;
+    }
+
+    ConfigSummary {
+        refstorage_ok: (!has_refstorage).then_some(true),
+        no_partial: (!has_partial).then_some(true),
+        dep: Some(ConfigDep::Hash(h.finish())),
+    }
+}
+
+fn config_summary(common: &Path) -> ConfigSummary {
+    let path = common.join("config");
+    let Ok(stamp) = file_stamp(&path) else {
+        return ConfigSummary::unknown();
+    };
+    let Some(st) = stamp else {
+        return ConfigSummary {
+            refstorage_ok: Some(true),
+            no_partial: Some(true),
+            dep: Some(ConfigDep::Absent),
+        };
+    };
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_st, summary)) = cache.config_memo.get(common) {
+            if *cached_st == Some(st) {
+                return *summary;
+            }
+        }
+    }
+    let summary = match read_no_follow(&path, CONFIG_FAST_CAP, false) {
+        Ok((bytes, _)) => match std::str::from_utf8(&bytes) {
+            Ok(text) => parse_config_summary(text),
+            Err(_) => ConfigSummary::unknown(),
+        },
+        Err(_) => ConfigSummary::unknown(),
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.config_memo.len() >= CONFIG_MEMO_MAX && !cache.config_memo.contains_key(common) {
+        cache.config_memo.clear();
+    }
+    cache.config_memo.insert(common.to_path_buf(), (Some(st), summary));
+    summary
+}
+
 /// Fast in-process scan of `<common>/config` for two local-config checks:
-/// - `refstorage_ok`: `Some(true)` when `<common>/config` is a regular file with no includes and no
-///   `refstorage` mention (so `extensions.refstorage` is guaranteed absent).
-/// - `no_partial_clone`: `Some(true)` when `<common>/config` has no includes and no `partialclone`
-///   or `promisor` mention (so `storage_problem`'s `git config` regex is guaranteed empty).
+/// - `refstorage_ok`: `Some(true)` when `<common>/config` is a regular file with no `[include]` /
+///   `[includeIf]` sections and no `refstorage` mention outside `[branch "..."]`.
+/// - `no_partial_clone`: `Some(true)` when `<common>/config` has no `[include]` / `[includeIf]`
+///   sections and no `partialclone` or `promisor` mention outside `[branch "..."]`.
 ///
 /// Returns `None` on any mention, include, symlink, or oversized file so live `git config` answers.
 pub(super) fn config_fast_checks(common: &Path) -> (Option<bool>, Option<bool>) {
-    let bytes = match read_no_follow(&common.join("config"), CONFIG_FAST_CAP, false) {
-        Ok((b, _)) => b,
-        Err(_) => return (None, None),
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return (None, None);
-    };
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("include") {
-        return (None, None);
-    }
-    let refstorage_ok = (!lower.contains("refstorage")).then_some(true);
-    let no_partial = (!lower.contains("partialclone") && !lower.contains("promisor")).then_some(true);
-    (refstorage_ok, no_partial)
+    let s = config_summary(common);
+    (s.refstorage_ok, s.no_partial)
 }
 
 // ---------------------------------------------------------------------------
 // Bounded global in-process O(change) cache
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum PackedRefsDep {
-    Unused,
-    Absent,
-    Present(FileStamp),
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum HeadDep {
+    Detached,
+    Loose(PathBuf, FileStamp),
+    Packed(String, String),
 }
 
 struct CommitEntry {
@@ -422,15 +552,27 @@ struct CommitEntry {
 struct DirtyWitness {
     seq: u64,
     admin_head: Option<FileStamp>,
-    head_ref: Option<(PathBuf, Option<FileStamp>)>,
+    head_dep: HeadDep,
     admin_index: Option<FileStamp>,
-    common_packed_refs: PackedRefsDep,
-    common_config: Option<FileStamp>,
+    common_config: ConfigDep,
     common_exclude: Option<FileStamp>,
     gitignores: Vec<(PathBuf, Option<FileStamp>)>,
     witness_path: PathBuf,
     witness_stamp: Option<(u8, FileStamp)>,
     fresh_digest: Option<[u8; 32]>,
+    approx_bytes: usize,
+}
+
+struct CleanEntry {
+    seq: u64,
+    recorded_at: i64,
+    room_dir: FileStamp,
+    admin_head: Option<FileStamp>,
+    head_dep: HeadDep,
+    admin_index: Option<FileStamp>,
+    common_config: ConfigDep,
+    common_exclude: Option<FileStamp>,
+    root_gitignore: Option<FileStamp>,
     approx_bytes: usize,
 }
 
@@ -441,38 +583,41 @@ struct WorkGcCache {
     dirty_seq: u64,
     saved_by_root: HashMap<PathBuf, u64>,
     loaded_paths: HashSet<PathBuf>,
+    config_memo: HashMap<PathBuf, (Option<FileStamp>, ConfigSummary)>,
     is_commit: HashMap<(PathBuf, String), CommitEntry>,
     on_trunk: HashMap<(PathBuf, String, String), (u64, bool)>,
     remotes_held: HashMap<(PathBuf, u64, String), (u64, bool)>,
     branches_held: HashMap<(PathBuf, u64, String), (u64, bool)>,
     dirty: HashMap<PathBuf, DirtyWitness>,
+    clean: HashMap<PathBuf, CleanEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct CommitRow {
+struct CommitGroup {
     common: String,
-    oid: String,
-    seq: u64,
     objects_fp: ObjectsFp,
-    is_loose: bool,
+    oids: Vec<(String, u64, bool)>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct OnTrunkRow {
+struct OnTrunkGroup {
     common: String,
     trunk_oid: String,
-    oid: String,
-    seq: u64,
-    val: bool,
+    entries: Vec<(String, u64, bool)>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct HeldRow {
+struct HeldGroup {
     common: String,
     fp: u64,
-    oid: String,
-    seq: u64,
-    val: bool,
+    entries: Vec<(String, u64, bool)>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum HeadDepDisk {
+    Detached,
+    Loose(String, FileStamp),
+    Packed(String, String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -480,10 +625,9 @@ struct DirtyRow {
     room: String,
     seq: u64,
     admin_head: Option<FileStamp>,
-    head_ref: Option<(String, Option<FileStamp>)>,
+    head_dep: HeadDepDisk,
     admin_index: Option<FileStamp>,
-    common_packed_refs: PackedRefsDep,
-    common_config: Option<FileStamp>,
+    common_config: ConfigDep,
     common_exclude: Option<FileStamp>,
     gitignores: Vec<(String, Option<FileStamp>)>,
     witness_path: String,
@@ -492,19 +636,35 @@ struct DirtyRow {
 }
 
 #[derive(Serialize, Deserialize)]
+struct CleanRow {
+    room: String,
+    seq: u64,
+    recorded_at: i64,
+    room_dir: FileStamp,
+    admin_head: Option<FileStamp>,
+    head_dep: HeadDepDisk,
+    admin_index: Option<FileStamp>,
+    common_config: ConfigDep,
+    common_exclude: Option<FileStamp>,
+    root_gitignore: Option<FileStamp>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct WorkGcCacheDisk {
     version: u32,
     seq: u64,
     #[serde(default)]
-    is_commit: Vec<CommitRow>,
+    is_commit: Vec<CommitGroup>,
     #[serde(default)]
-    on_trunk: Vec<OnTrunkRow>,
+    on_trunk: Vec<OnTrunkGroup>,
     #[serde(default)]
-    remotes_held: Vec<HeldRow>,
+    remotes_held: Vec<HeldGroup>,
     #[serde(default)]
-    branches_held: Vec<HeldRow>,
+    branches_held: Vec<HeldGroup>,
     #[serde(default)]
     dirty: Vec<DirtyRow>,
+    #[serde(default)]
+    clean: Vec<CleanRow>,
 }
 
 static CACHE: LazyLock<Mutex<WorkGcCache>> = LazyLock::new(|| Mutex::new(WorkGcCache::default()));
@@ -525,6 +685,7 @@ impl WorkGcCache {
             + self.remotes_held.len()
             + self.branches_held.len()
             + self.dirty.len()
+            + self.clean.len()
     }
 
     fn enforce_budget(&mut self, kept_bytes: usize) {
@@ -539,6 +700,7 @@ impl WorkGcCache {
         seqs.extend(self.remotes_held.values().map(|(s, _)| *s));
         seqs.extend(self.branches_held.values().map(|(s, _)| *s));
         seqs.extend(self.dirty.values().map(|e| e.seq));
+        seqs.extend(self.clean.values().map(|e| e.seq));
         if seqs.is_empty() {
             return;
         }
@@ -549,6 +711,7 @@ impl WorkGcCache {
         self.remotes_held.retain(|_, (s, _)| *s > cutoff);
         self.branches_held.retain(|_, (s, _)| *s > cutoff);
         self.dirty.retain(|_, e| e.seq > cutoff);
+        self.clean.retain(|_, e| e.seq > cutoff);
         self.recompute_bytes();
         self.mark_dirty();
     }
@@ -570,69 +733,73 @@ impl WorkGcCache {
         for e in self.dirty.values() {
             total += e.approx_bytes;
         }
+        for e in self.clean.values() {
+            total += e.approx_bytes;
+        }
         self.approx_bytes = total;
     }
 
     fn to_disk(&self) -> WorkGcCacheDisk {
-        let mut is_commit = Vec::with_capacity(self.is_commit.len());
+        type GroupEntries = Vec<(String, u64, bool)>;
+        let mut commit_groups: HashMap<(String, ObjectsFp), GroupEntries> = HashMap::new();
         for ((p, oid), e) in &self.is_commit {
             if let Some(common) = p.to_str() {
-                is_commit.push(CommitRow {
-                    common: common.to_owned(),
-                    oid: oid.clone(),
-                    seq: e.seq,
-                    objects_fp: e.objects_fp,
-                    is_loose: e.is_loose,
-                });
+                commit_groups
+                    .entry((common.to_owned(), e.objects_fp))
+                    .or_default()
+                    .push((oid.clone(), e.seq, e.is_loose));
             }
         }
-        let mut on_trunk = Vec::with_capacity(self.on_trunk.len());
+        let is_commit: Vec<CommitGroup> = commit_groups
+            .into_iter()
+            .map(|((common, objects_fp), oids)| CommitGroup { common, objects_fp, oids })
+            .collect();
+
+        let mut trunk_groups: HashMap<(String, String), GroupEntries> = HashMap::new();
         for ((p, trunk_oid, oid), (seq, val)) in &self.on_trunk {
             if let Some(common) = p.to_str() {
-                on_trunk.push(OnTrunkRow {
-                    common: common.to_owned(),
-                    trunk_oid: trunk_oid.clone(),
-                    oid: oid.clone(),
-                    seq: *seq,
-                    val: *val,
-                });
+                trunk_groups
+                    .entry((common.to_owned(), trunk_oid.clone()))
+                    .or_default()
+                    .push((oid.clone(), *seq, *val));
             }
         }
-        let mut remotes_held = Vec::with_capacity(self.remotes_held.len());
-        for ((p, fp, oid), (seq, val)) in &self.remotes_held {
-            if let Some(common) = p.to_str() {
-                remotes_held.push(HeldRow {
-                    common: common.to_owned(),
-                    fp: *fp,
-                    oid: oid.clone(),
-                    seq: *seq,
-                    val: *val,
-                });
+        let on_trunk: Vec<OnTrunkGroup> = trunk_groups
+            .into_iter()
+            .map(|((common, trunk_oid), entries)| OnTrunkGroup { common, trunk_oid, entries })
+            .collect();
+
+        let group_held = |map: &HashMap<(PathBuf, u64, String), (u64, bool)>| -> Vec<HeldGroup> {
+            let mut groups: HashMap<(String, u64), GroupEntries> = HashMap::new();
+            for ((p, fp, oid), (seq, val)) in map {
+                if let Some(common) = p.to_str() {
+                    groups
+                        .entry((common.to_owned(), *fp))
+                        .or_default()
+                        .push((oid.clone(), *seq, *val));
+                }
             }
-        }
-        let mut branches_held = Vec::with_capacity(self.branches_held.len());
-        for ((p, fp, oid), (seq, val)) in &self.branches_held {
-            if let Some(common) = p.to_str() {
-                branches_held.push(HeldRow {
-                    common: common.to_owned(),
-                    fp: *fp,
-                    oid: oid.clone(),
-                    seq: *seq,
-                    val: *val,
-                });
+            groups
+                .into_iter()
+                .map(|((common, fp), entries)| HeldGroup { common, fp, entries })
+                .collect()
+        };
+        let remotes_held = group_held(&self.remotes_held);
+        let branches_held = group_held(&self.branches_held);
+
+        let head_to_disk = |dep: &HeadDep| -> Option<HeadDepDisk> {
+            match dep {
+                HeadDep::Detached => Some(HeadDepDisk::Detached),
+                HeadDep::Loose(p, st) => p.to_str().map(|s| HeadDepDisk::Loose(s.to_owned(), *st)),
+                HeadDep::Packed(r, o) => Some(HeadDepDisk::Packed(r.clone(), o.clone())),
             }
-        }
+        };
+
         let mut dirty = Vec::with_capacity(self.dirty.len());
         for (room_p, w) in &self.dirty {
             let Some(room) = room_p.to_str() else { continue };
             let Some(witness_path) = w.witness_path.to_str() else { continue };
-            let head_ref = match &w.head_ref {
-                None => None,
-                Some((p, st)) => match p.to_str() {
-                    Some(s) => Some((s.to_owned(), *st)),
-                    None => continue,
-                },
-            };
+            let Some(head_dep) = head_to_disk(&w.head_dep) else { continue };
             let mut gitignores = Vec::with_capacity(w.gitignores.len());
             let mut gi_ok = true;
             for (gp, gst) in &w.gitignores {
@@ -651,15 +818,31 @@ impl WorkGcCache {
                 room: room.to_owned(),
                 seq: w.seq,
                 admin_head: w.admin_head,
-                head_ref,
+                head_dep,
                 admin_index: w.admin_index,
-                common_packed_refs: w.common_packed_refs,
                 common_config: w.common_config,
                 common_exclude: w.common_exclude,
                 gitignores,
                 witness_path: witness_path.to_owned(),
                 witness_stamp: w.witness_stamp,
                 fresh_digest: w.fresh_digest,
+            });
+        }
+        let mut clean = Vec::with_capacity(self.clean.len());
+        for (room_p, e) in &self.clean {
+            let Some(room) = room_p.to_str() else { continue };
+            let Some(head_dep) = head_to_disk(&e.head_dep) else { continue };
+            clean.push(CleanRow {
+                room: room.to_owned(),
+                seq: e.seq,
+                recorded_at: e.recorded_at,
+                room_dir: e.room_dir,
+                admin_head: e.admin_head,
+                head_dep,
+                admin_index: e.admin_index,
+                common_config: e.common_config,
+                common_exclude: e.common_exclude,
+                root_gitignore: e.root_gitignore,
             });
         }
         WorkGcCacheDisk {
@@ -670,6 +853,7 @@ impl WorkGcCache {
             remotes_held,
             branches_held,
             dirty,
+            clean,
         }
     }
 
@@ -677,53 +861,100 @@ impl WorkGcCache {
         if disk.version != CACHE_DISK_VERSION {
             return;
         }
-        self.seq = self.seq.max(disk.seq);
-        for row in disk.is_commit {
-            if row.oid.len() < 40 {
-                continue;
+        let head_from_disk = |dep: HeadDepDisk| -> HeadDep {
+            match dep {
+                HeadDepDisk::Detached => HeadDep::Detached,
+                HeadDepDisk::Loose(p, st) => HeadDep::Loose(PathBuf::from(p), st),
+                HeadDepDisk::Packed(r, o) => HeadDep::Packed(r, o),
             }
-            self.is_commit.entry((PathBuf::from(row.common), row.oid)).or_insert(CommitEntry {
-                seq: row.seq,
-                objects_fp: row.objects_fp,
-                is_loose: row.is_loose,
-            });
+        };
+        let head_dep_bytes = |dep: &HeadDep| -> usize {
+            match dep {
+                HeadDep::Detached => 0,
+                HeadDep::Loose(p, _) => p.as_os_str().len(),
+                HeadDep::Packed(r, o) => r.len() + o.len(),
+            }
+        };
+        self.seq = self.seq.max(disk.seq);
+        for grp in disk.is_commit {
+            let common = PathBuf::from(grp.common);
+            for (oid, seq, is_loose) in grp.oids {
+                if oid.len() < 40 {
+                    continue;
+                }
+                self.is_commit.entry((common.clone(), oid)).or_insert(CommitEntry {
+                    seq,
+                    objects_fp: grp.objects_fp,
+                    is_loose,
+                });
+            }
         }
-        for row in disk.on_trunk {
-            self.on_trunk
-                .entry((PathBuf::from(row.common), row.trunk_oid, row.oid))
-                .or_insert((row.seq, row.val));
+        for grp in disk.on_trunk {
+            let common = PathBuf::from(grp.common);
+            for (oid, seq, val) in grp.entries {
+                self.on_trunk
+                    .entry((common.clone(), grp.trunk_oid.clone(), oid))
+                    .or_insert((seq, val));
+            }
         }
-        for row in disk.remotes_held {
-            self.remotes_held
-                .entry((PathBuf::from(row.common), row.fp, row.oid))
-                .or_insert((row.seq, row.val));
+        for grp in disk.remotes_held {
+            let common = PathBuf::from(grp.common);
+            for (oid, seq, val) in grp.entries {
+                self.remotes_held
+                    .entry((common.clone(), grp.fp, oid))
+                    .or_insert((seq, val));
+            }
         }
-        for row in disk.branches_held {
-            self.branches_held
-                .entry((PathBuf::from(row.common), row.fp, row.oid))
-                .or_insert((row.seq, row.val));
+        for grp in disk.branches_held {
+            let common = PathBuf::from(grp.common);
+            for (oid, seq, val) in grp.entries {
+                self.branches_held
+                    .entry((common.clone(), grp.fp, oid))
+                    .or_insert((seq, val));
+            }
         }
         for row in disk.dirty {
             let witness_path = PathBuf::from(row.witness_path);
-            let head_ref = row.head_ref.map(|(p, st)| (PathBuf::from(p), st));
+            let head_dep = head_from_disk(row.head_dep);
             let gitignores: Vec<(PathBuf, Option<FileStamp>)> =
                 row.gitignores.into_iter().map(|(p, st)| (PathBuf::from(p), st)).collect();
             let approx_bytes = 256
                 + witness_path.as_os_str().len()
-                + head_ref.as_ref().map_or(0, |(p, _)| p.as_os_str().len())
+                + head_dep_bytes(&head_dep)
                 + gitignores.iter().map(|(p, _)| p.as_os_str().len() + 64).sum::<usize>();
             self.dirty.entry(PathBuf::from(row.room)).or_insert(DirtyWitness {
                 seq: row.seq,
                 admin_head: row.admin_head,
-                head_ref,
+                head_dep,
                 admin_index: row.admin_index,
-                common_packed_refs: row.common_packed_refs,
                 common_config: row.common_config,
                 common_exclude: row.common_exclude,
                 gitignores,
                 witness_path,
                 witness_stamp: row.witness_stamp,
                 fresh_digest: row.fresh_digest,
+                approx_bytes,
+            });
+        }
+        for row in disk.clean {
+            let room_key = PathBuf::from(row.room);
+            if self.dirty.contains_key(&room_key) {
+                continue;
+            }
+            let head_dep = head_from_disk(row.head_dep);
+            let approx_bytes = CLEAN_ENTRY_BASE_BYTES
+                + room_key.as_os_str().len()
+                + head_dep_bytes(&head_dep);
+            self.clean.entry(room_key).or_insert(CleanEntry {
+                seq: row.seq,
+                recorded_at: row.recorded_at,
+                room_dir: row.room_dir,
+                admin_head: row.admin_head,
+                head_dep,
+                admin_index: row.admin_index,
+                common_config: row.common_config,
+                common_exclude: row.common_exclude,
+                root_gitignore: row.root_gitignore,
                 approx_bytes,
             });
         }
@@ -822,11 +1053,13 @@ pub(super) fn evict_root_for_test(root: &Path) {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.loaded_paths.retain(|p| !matches(p));
     cache.saved_by_root.retain(|p, _| !matches(p));
+    cache.config_memo.retain(|p, _| !matches(p));
     cache.is_commit.retain(|(p, _), _| !matches(p));
     cache.on_trunk.retain(|(p, _, _), _| !matches(p));
     cache.remotes_held.retain(|(p, _, _), _| !matches(p));
     cache.branches_held.retain(|(p, _, _), _| !matches(p));
     cache.dirty.retain(|p, _| !matches(p));
+    cache.clean.retain(|p, _| !matches(p));
     cache.recompute_bytes();
 }
 
@@ -877,6 +1110,9 @@ pub(super) fn record_is_commits(
     }
     let Some(fp) = objects_fp else { return };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = cache.is_commit.len();
+    cache.is_commit.retain(|(c, _), e| c.as_path() != common || e.objects_fp == fp);
+    let pruned = cache.is_commit.len() < before;
     for oid in oids {
         if oid.len() < 40 {
             continue;
@@ -890,6 +1126,9 @@ pub(super) fn record_is_commits(
             cache.approx_bytes += added;
         }
         cache.mark_dirty();
+    }
+    if pruned {
+        cache.recompute_bytes();
     }
     cache.enforce_budget(kept_bytes);
 }
@@ -926,6 +1165,9 @@ pub(super) fn record_on_trunk(
         return;
     }
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = cache.on_trunk.len();
+    cache.on_trunk.retain(|(c, t, _), _| c.as_path() != common || t.as_str() == trunk_oid);
+    let pruned = cache.on_trunk.len() < before;
     for (oid, val) in results {
         let seq = cache.next_seq();
         let key = (common.to_path_buf(), trunk_oid.to_owned(), oid.clone());
@@ -934,6 +1176,9 @@ pub(super) fn record_on_trunk(
             cache.approx_bytes += added;
         }
         cache.mark_dirty();
+    }
+    if pruned {
+        cache.recompute_bytes();
     }
     cache.enforce_budget(kept_bytes);
 }
@@ -969,6 +1214,9 @@ pub(super) fn record_remotes_held(
     }
     let Some(fp) = remotes_fp else { return };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = cache.remotes_held.len();
+    cache.remotes_held.retain(|(c, old_fp, _), _| c.as_path() != common || *old_fp == fp);
+    let pruned = cache.remotes_held.len() < before;
     for (oid, val) in results {
         let seq = cache.next_seq();
         let key = (common.to_path_buf(), fp, oid.clone());
@@ -977,6 +1225,9 @@ pub(super) fn record_remotes_held(
             cache.approx_bytes += added;
         }
         cache.mark_dirty();
+    }
+    if pruned {
+        cache.recompute_bytes();
     }
     cache.enforce_budget(kept_bytes);
 }
@@ -1012,6 +1263,9 @@ pub(super) fn record_branches_held(
     }
     let Some(fp) = branches_fp else { return };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = cache.branches_held.len();
+    cache.branches_held.retain(|(c, old_fp, _), _| c.as_path() != common || *old_fp == fp);
+    let pruned = cache.branches_held.len() < before;
     for (oid, val) in results {
         let seq = cache.next_seq();
         let key = (common.to_path_buf(), fp, oid.clone());
@@ -1021,29 +1275,74 @@ pub(super) fn record_branches_held(
         }
         cache.mark_dirty();
     }
+    if pruned {
+        cache.recompute_bytes();
+    }
     cache.enforce_budget(kept_bytes);
 }
 
 // ---------------------------------------------------------------------------
-// Dirty-witness cache (caches ONLY DIRTY -> KEEP, never CLEAN -> COLLECT)
+// Dirty-witness cache (caches DIRTY -> KEEP with concrete witness verification)
 // ---------------------------------------------------------------------------
 
-fn head_loose_ref(admin_dir: &Path, common: &Path) -> Result<Option<(PathBuf, Option<FileStamp>)>, ()> {
+fn head_dep_of(admin_dir: &Path, common: &Path) -> Result<HeadDep, ()> {
     let bytes = match read_no_follow(&admin_dir.join("HEAD"), SMALL_META_CAP, false) {
         Ok((b, _)) => b,
         Err(_) => return Err(()),
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| ())?;
     let Some(target) = text.trim().strip_prefix("ref:") else {
-        return Ok(None);
+        return Ok(HeadDep::Detached);
     };
     let target = target.trim();
     if !target.starts_with("refs/") || !crate::gitfiles::refname_ok(target.as_bytes()) {
         return Err(());
     }
+    if file_stamp(&admin_dir.join(target))?.is_some() {
+        return Err(());
+    }
     let path = common.join(target);
-    let st = file_stamp(&path)?;
-    Ok(Some((path, st)))
+    if let Some(st) = file_stamp(&path)? {
+        return Ok(HeadDep::Loose(path, st));
+    }
+    match lookup_packed_ref_status(common, target) {
+        PackedRefStatus::Resolved(sha) => Ok(HeadDep::Packed(target.to_owned(), sha)),
+        _ => Err(()),
+    }
+}
+
+fn verify_head_dep(admin_dir: &Path, common: &Path, dep: &HeadDep) -> Result<bool, ()> {
+    match dep {
+        HeadDep::Detached => Ok(true),
+        HeadDep::Loose(path, expected) => {
+            if let Ok(rel) = path.strip_prefix(common) {
+                if file_stamp(&admin_dir.join(rel))?.is_some() {
+                    return Ok(false);
+                }
+            }
+            Ok(file_stamp(path)? == Some(*expected))
+        }
+        HeadDep::Packed(full_ref, expected_oid) => {
+            if file_stamp(&admin_dir.join(full_ref))?.is_some() {
+                return Ok(false);
+            }
+            if file_stamp(&common.join(full_ref))?.is_some() {
+                return Ok(false);
+            }
+            Ok(matches!(
+                lookup_packed_ref_status(common, full_ref),
+                PackedRefStatus::Resolved(ref sha) if sha == expected_oid
+            ))
+        }
+    }
+}
+
+fn head_dep_bytes(dep: &HeadDep) -> usize {
+    match dep {
+        HeadDep::Detached => 0,
+        HeadDep::Loose(p, _) => p.as_os_str().len(),
+        HeadDep::Packed(r, o) => r.len() + o.len(),
+    }
 }
 
 fn find_untracked_leaf(dir: &Path) -> Option<PathBuf> {
@@ -1104,6 +1403,10 @@ pub(super) fn is_dirty_cached(
         return false;
     }
     let key = fs::canonicalize(room).unwrap_or_else(|_| room.to_path_buf());
+    let Some(current_config) = config_summary(common).dep else {
+        evict_dirty(room);
+        return false;
+    };
     let valid = {
         let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(w) = cache.dirty.get(&key) else {
@@ -1116,29 +1419,14 @@ pub(super) fn is_dirty_cached(
             if file_stamp(&admin_dir.join("index"))? != w.admin_index {
                 return Ok(false);
             }
-            match w.common_packed_refs {
-                PackedRefsDep::Unused => {}
-                PackedRefsDep::Absent => {
-                    if file_stamp(&common.join("packed-refs"))?.is_some() {
-                        return Ok(false);
-                    }
-                }
-                PackedRefsDep::Present(expected) => {
-                    if file_stamp(&common.join("packed-refs"))? != Some(expected) {
-                        return Ok(false);
-                    }
-                }
-            }
-            if file_stamp(&common.join("config"))? != w.common_config {
+            if current_config != w.common_config {
                 return Ok(false);
             }
             if file_stamp(&common.join("info/exclude"))? != w.common_exclude {
                 return Ok(false);
             }
-            if let Some((ref rpath, ref rst)) = w.head_ref {
-                if file_stamp(rpath)? != *rst {
-                    return Ok(false);
-                }
+            if !verify_head_dep(admin_dir, common, &w.head_dep)? {
+                return Ok(false);
             }
             for (gi_path, gi_st) in &w.gitignores {
                 if file_stamp(gi_path)? != *gi_st {
@@ -1223,19 +1511,13 @@ pub(super) fn record_dirty(
     } else {
         room.join(rel)
     };
+    let Some(common_config) = config_summary(common).dep else {
+        return;
+    };
     let built = (|| -> Result<DirtyWitness, ()> {
         let admin_head = file_stamp(&admin_dir.join("HEAD"))?;
-        let head_ref = head_loose_ref(admin_dir, common)?;
+        let head_dep = head_dep_of(admin_dir, common)?;
         let admin_index = file_stamp(&admin_dir.join("index"))?;
-        let common_packed_refs = if matches!(head_ref, Some((_, None))) {
-            match file_stamp(&common.join("packed-refs"))? {
-                Some(st) => PackedRefsDep::Present(st),
-                None => PackedRefsDep::Absent,
-            }
-        } else {
-            PackedRefsDep::Unused
-        };
-        let common_config = file_stamp(&common.join("config"))?;
         let common_exclude = file_stamp(&common.join("info/exclude"))?;
         let gitignores = if xy == "??" {
             collect_gitignores(room, &witness_path)?
@@ -1264,14 +1546,13 @@ pub(super) fn record_dirty(
         };
         let approx_bytes = 256
             + witness_path.as_os_str().len()
-            + head_ref.as_ref().map_or(0, |(p, _)| p.as_os_str().len())
+            + head_dep_bytes(&head_dep)
             + gitignores.iter().map(|(p, _)| p.as_os_str().len() + 64).sum::<usize>();
         Ok(DirtyWitness {
             seq: 0,
             admin_head,
-            head_ref,
+            head_dep,
             admin_index,
-            common_packed_refs,
             common_config,
             common_exclude,
             gitignores,
@@ -1284,9 +1565,154 @@ pub(super) fn record_dirty(
     let Ok(mut witness) = built else { return };
     let key = fs::canonicalize(room).unwrap_or_else(|_| room.to_path_buf());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old_clean) = cache.clean.remove(&key) {
+        cache.approx_bytes = cache.approx_bytes.saturating_sub(old_clean.approx_bytes);
+    }
     witness.seq = cache.next_seq();
     let added = witness.approx_bytes;
     if let Some(old) = cache.dirty.insert(key, witness) {
+        cache.approx_bytes = cache.approx_bytes.saturating_sub(old.approx_bytes);
+    }
+    cache.approx_bytes += added;
+    cache.mark_dirty();
+    cache.enforce_budget(kept_bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Clean-worktree scan cache (bounded TTL + metadata fingerprint; scan-path ONLY)
+// ---------------------------------------------------------------------------
+
+/// True iff `room` has a cached clean-worktree entry whose TTL (`CLEAN_CACHE_TTL_S`) has not
+/// expired and whose root directory, `admin/HEAD`, loose HEAD ref, `admin/index`, `packed-refs`
+/// (when HEAD is packed), `config`, `info/exclude`, and root `.gitignore` stamps are unchanged
+/// since live `git status --porcelain` proved it clean.
+///
+/// Non-destructive scan-path optimization ONLY: destructive collection (`verdict_for_live`) never
+/// consults this cache and always runs live `git status --porcelain`.
+pub(super) fn is_clean_cached(
+    room: &Path,
+    admin_dir: &Path,
+    common: &Path,
+    now_s: i64,
+    kept_bytes: usize,
+) -> bool {
+    if kept_bytes == 0 || room.join(".gitmodules").exists() || common.join("reftable").is_dir() {
+        return false;
+    }
+    let key = fs::canonicalize(room).unwrap_or_else(|_| room.to_path_buf());
+    let Some(current_config) = config_summary(common).dep else {
+        evict_clean(room);
+        return false;
+    };
+    let valid = {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(e) = cache.clean.get(&key) else {
+            return false;
+        };
+        if now_s < e.recorded_at || now_s.saturating_sub(e.recorded_at) >= CLEAN_CACHE_TTL_S {
+            false
+        } else {
+            let ok = (|| -> Result<bool, ()> {
+                if dir_stamp(room)? != Some(e.room_dir) {
+                    return Ok(false);
+                }
+                if file_stamp(&admin_dir.join("HEAD"))? != e.admin_head {
+                    return Ok(false);
+                }
+                if file_stamp(&admin_dir.join("index"))? != e.admin_index {
+                    return Ok(false);
+                }
+                if current_config != e.common_config {
+                    return Ok(false);
+                }
+                if file_stamp(&common.join("info/exclude"))? != e.common_exclude {
+                    return Ok(false);
+                }
+                if file_stamp(&room.join(".gitignore"))? != e.root_gitignore {
+                    return Ok(false);
+                }
+                if !verify_head_dep(admin_dir, common, &e.head_dep)? {
+                    return Ok(false);
+                }
+                Ok(true)
+            })();
+            matches!(ok, Ok(true))
+        }
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if valid {
+        let seq = cache.next_seq();
+        if let Some(e) = cache.clean.get_mut(&key) {
+            e.seq = seq;
+        }
+        true
+    } else {
+        if let Some(old) = cache.clean.remove(&key) {
+            cache.approx_bytes = cache.approx_bytes.saturating_sub(old.approx_bytes);
+            cache.mark_dirty();
+        }
+        false
+    }
+}
+
+pub(super) fn evict_clean(room: &Path) {
+    let key = fs::canonicalize(room).unwrap_or_else(|_| room.to_path_buf());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = cache.clean.remove(&key) {
+        cache.approx_bytes = cache.approx_bytes.saturating_sub(old.approx_bytes);
+        cache.mark_dirty();
+    }
+}
+
+/// Record a clean-worktree scan entry after live `git status --porcelain` returned empty stdout.
+/// Declines caching for submodules, reftable repos, or unreadable stats.
+pub(super) fn record_clean(
+    room: &Path,
+    admin_dir: &Path,
+    common: &Path,
+    now_s: i64,
+    kept_bytes: usize,
+) {
+    if kept_bytes == 0 || room.join(".gitmodules").exists() || common.join("reftable").is_dir() {
+        return;
+    }
+    let key = fs::canonicalize(room).unwrap_or_else(|_| room.to_path_buf());
+    let Some(common_config) = config_summary(common).dep else {
+        return;
+    };
+    let built = (|| -> Result<CleanEntry, ()> {
+        let Some(room_dir) = dir_stamp(room)? else {
+            return Err(());
+        };
+        let admin_head = file_stamp(&admin_dir.join("HEAD"))?;
+        let head_dep = head_dep_of(admin_dir, common)?;
+        let admin_index = file_stamp(&admin_dir.join("index"))?;
+        let common_exclude = file_stamp(&common.join("info/exclude"))?;
+        let root_gitignore = file_stamp(&room.join(".gitignore"))?;
+        let approx_bytes = CLEAN_ENTRY_BASE_BYTES
+            + key.as_os_str().len()
+            + head_dep_bytes(&head_dep);
+        Ok(CleanEntry {
+            seq: 0,
+            recorded_at: now_s,
+            room_dir,
+            admin_head,
+            head_dep,
+            admin_index,
+            common_config,
+            common_exclude,
+            root_gitignore,
+            approx_bytes,
+        })
+    })();
+    let Ok(mut entry) = built else { return };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old_dirty) = cache.dirty.remove(&key) {
+        cache.approx_bytes = cache.approx_bytes.saturating_sub(old_dirty.approx_bytes);
+    }
+    entry.seq = cache.next_seq();
+    let added = entry.approx_bytes;
+    if let Some(old) = cache.clean.insert(key, entry) {
         cache.approx_bytes = cache.approx_bytes.saturating_sub(old.approx_bytes);
     }
     cache.approx_bytes += added;
@@ -1317,7 +1743,7 @@ mod tests {
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "current-workgc-cache-unit-{tag}-{}-{}",
+            "fleetd-workgc-cache-unit-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1383,10 +1809,102 @@ mod tests {
             "detached-HEAD dirty worktree must stay warm across packed-refs rewrite"
         );
         assert!(
-            !is_dirty_cached(&wt_packed, &admin_packed, &common, kept),
-            "packed-ref dirty worktree must invalidate when packed-refs changes"
+            is_dirty_cached(&wt_packed, &admin_packed, &common, kept),
+            "packed-ref dirty worktree must stay warm when packed-refs rewrites unrelated refs"
         );
 
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let next = git(&repo, &["commit-tree", &format!("{head}^{{tree}}"), "-p", &head, "-m", "move"]);
+        git(&repo, &["update-ref", "refs/heads/lane/packed", &next]);
+        git(&repo, &["pack-refs", "--all"]);
+        assert!(
+            !is_dirty_cached(&wt_packed, &admin_packed, &common, kept),
+            "packed-ref dirty worktree must invalidate when its own packed ref OID moves"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_cache_hits_when_unchanged_and_invalidates_on_index_head_dir_and_ttl() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        const TEST_KEPT_BYTES: usize = 8 << 20;
+        const TEST_WARM_OFFSET_S: i64 = 10;
+        const TEST_INDEX_SHIFT_S: u64 = 120;
+
+        let _guard = lock_cache_for_test();
+        let dir = scratch("clean-cache-unit");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let common = repo.join(".git");
+
+        let wt = dir.join("wt-clean");
+        git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "lane/clean-unit"]);
+        let (admin, _) = fleetd_infra::revlist_cache::gitdirs_no_spawn(&wt).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+
+        // 1. Record clean and confirm warm hit within CLEAN_CACHE_TTL_S.
+        record_clean(&wt, &admin, &common, now, TEST_KEPT_BYTES);
+        assert!(
+            is_clean_cached(&wt, &admin, &common, now + TEST_WARM_OFFSET_S, TEST_KEPT_BYTES),
+            "unchanged clean worktree must hit within TTL"
+        );
+
+        // 2. Rollback switch (kept_bytes == 0) bypasses clean cache.
+        assert!(
+            !is_clean_cached(&wt, &admin, &common, now + TEST_WARM_OFFSET_S, 0),
+            "kept_bytes=0 must bypass clean cache"
+        );
+
+        // 3. TTL expiry invalidates and evicts.
+        assert!(
+            !is_clean_cached(&wt, &admin, &common, now + CLEAN_CACHE_TTL_S, TEST_KEPT_BYTES),
+            "clean entry must expire at CLEAN_CACHE_TTL_S"
+        );
+
+        // 4. Backwards clock jump fails closed.
+        record_clean(&wt, &admin, &common, now, TEST_KEPT_BYTES);
+        assert!(
+            !is_clean_cached(&wt, &admin, &common, now - 1, TEST_KEPT_BYTES),
+            "backwards clock jump must fail closed"
+        );
+
+        // 5. Top-level directory change invalidates immediately (age dir first so coarse-tick
+        // filesystems always observe a distinct mtime when a new file is created).
+        let shifted = UNIX_EPOCH + Duration::from_secs((now as u64).saturating_sub(TEST_INDEX_SHIFT_S));
+        File::open(&wt).unwrap().set_times(FileTimes::new().set_modified(shifted)).unwrap();
+        record_clean(&wt, &admin, &common, now, TEST_KEPT_BYTES);
+        fs::write(wt.join("new.txt"), "untracked\n").unwrap();
+        assert!(
+            !is_clean_cached(&wt, &admin, &common, now + TEST_WARM_OFFSET_S, TEST_KEPT_BYTES),
+            "creating a top-level file must invalidate clean cache"
+        );
+        fs::remove_file(wt.join("new.txt")).unwrap();
+
+        // 6. Touching git index invalidates immediately.
+        record_clean(&wt, &admin, &common, now, TEST_KEPT_BYTES);
+        let index_path = admin.join("index");
+        File::open(&index_path).unwrap().set_times(FileTimes::new().set_modified(shifted)).unwrap();
+        assert!(
+            !is_clean_cached(&wt, &admin, &common, now + TEST_WARM_OFFSET_S, TEST_KEPT_BYTES),
+            "touching admin/index must invalidate clean cache"
+        );
+
+        // 7. Moving HEAD invalidates immediately.
+        record_clean(&wt, &admin, &common, now, TEST_KEPT_BYTES);
+        git(&wt, &["checkout", "--quiet", "--detach", "HEAD"]);
+        assert!(
+            !is_clean_cached(&wt, &admin, &common, now + TEST_WARM_OFFSET_S, TEST_KEPT_BYTES),
+            "moving HEAD must invalidate clean cache"
+        );
+
+        evict_root_for_test(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

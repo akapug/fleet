@@ -17,14 +17,14 @@ use crate::watchdog::Watchdog;
 use crate::wire::{self, FrameError, TooLarge};
 use fleetd_console::listen::{lan_address, normalize_ip, validate_name, MdnsName, TAILNET_NAME_SUFFIX};
 use fleetd_console::{
-    start_console_http, start_door_http, ChatPage, Console, ConsoleDoorBackend, ConsoleSettings,
-    DecisionStore, FrontHealth, HttpServerHandle, ListenerKind, LiveSources, LocalOp, OwnerDoor,
-    OwnerDoorSettings,
+    start_console_http, start_console_tls_http, start_door_http, ChatPage, Console, ConsoleDoorBackend,
+    ConsoleSettings, DecisionStore, FrontHealth, HttpServerHandle, ListenerKind, LiveSources, LocalOp,
+    OwnerDoor, OwnerDoorSettings,
 };
 use fleetd_infra::accept::{AcceptLimits, Acceptor, AdmissionSlot, Peer};
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::duty::{Call, Duty, Refusal, SETTLE, WORDS_OP};
-use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::fs::open_no_follow;
 use fleetd_infra::peer::{self, PeerCredentials};
 use serde_json::{json, Map, Value};
 use std::os::unix::fs::DirBuilderExt;
@@ -148,6 +148,7 @@ struct WebServers {
     door: HttpServerHandle,
     door_state: Arc<OwnerDoor>,
     chat: Option<Arc<ChatPage>>,
+    tls: Option<HttpServerHandle>,
 }
 
 fn slice_read(global: &Path) -> fleetd_console::SliceRead {
@@ -263,6 +264,19 @@ pub(crate) fn console_follow_rows(duty: Option<Arc<dyn Duty>>) -> fleetd_console
     })
 }
 
+pub(crate) fn console_due_truth(duty: Option<Arc<dyn Duty>>) -> fleetd_console::TaskRows {
+    Arc::new(move || {
+        duty.as_deref()
+            .and_then(Duty::as_any)
+            .and_then(|any| any.downcast_ref::<fleetd_tasks::Tasks>())
+            .ok_or_else(|| "duty 8 is not composed on this front".to_owned())?
+            .rows_where(|row| {
+                row.get("due_truth").is_some()
+                    || row.get("landed").and_then(|l| l.get("due_truth")).is_some()
+            })
+    })
+}
+
 /// Duty 1's `NotaryDuty` reader for the console's `/signing` seats section, sharing the resident's warm
 /// `Checker`/`Window`/`Witnesses` caches instead of rebuilding a second reader.
 pub(crate) fn console_signing_seats(duty: Option<Arc<dyn Duty>>) -> fleetd_console::SigningSeats {
@@ -297,9 +311,12 @@ pub(crate) fn console_signing_entry(duty: Option<Arc<dyn Duty>>) -> fleetd_conso
     })
 }
 
+/// Maximum byte size of a child subagent `.meta.json` read for `/team` and `/roster` display.
+const AGENT_META_MAX_BYTES: u64 = 1 << 20;
+
 fn read_agent_meta(path: &str) -> (String, String, String) {
     let meta_path = path.strip_suffix(".jsonl").map(|p| format!("{p}.meta.json")).unwrap_or_else(|| format!("{path}.meta.json"));
-    let Ok(bytes) = read_regular(Path::new(&meta_path)) else {
+    let Ok(bytes) = fleetd_infra::filecache::read_bounded(Path::new(&meta_path), AGENT_META_MAX_BYTES) else {
         return (String::new(), "agent".into(), String::new());
     };
     let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
@@ -576,6 +593,29 @@ fn start_lan(console: &Arc<Console>, ip: IpAddr, listener: TcpListener) -> Optio
     Some((handle, mdns))
 }
 
+// Only substitute the two binds on the test's startup thread. Never substitute the door,
+// listener kind, TLS configuration, HTTP dispatch or the owner of either returned handle.
+#[cfg(test)]
+thread_local! {
+    static TEST_TAILNET_TLS: std::cell::RefCell<Option<TcpListener>> = const { std::cell::RefCell::new(None) };
+}
+
+fn bind_tailnet(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    #[cfg(test)]
+    if let Some(bound) = TEST_TAILNET_TLS.with_borrow_mut(|slot| {
+        let tls = slot.as_ref()?;
+        assert_eq!(ip.to_string(), "100.64.0.0");
+        if port == tls.local_addr().unwrap().port() {
+            slot.take().map(Ok)
+        } else {
+            Some(TcpListener::bind("127.0.0.1:0"))
+        }
+    }) {
+        return bound;
+    }
+    TcpListener::bind((ip, port))
+}
+
 #[allow(clippy::too_many_arguments, reason = "front web listener startup seams")]
 fn start_web_listeners(
     state_root: &Path,
@@ -598,6 +638,10 @@ fn start_web_listeners(
                 .is_some()
         })
         .cloned();
+    // Duty 1's `fleet map` index for the console's Map page and Home tile: the verb's own reader, never a second index.
+    let map_index = duties
+        .iter()
+        .find_map(|d| d.as_any().and_then(|any| any.downcast_ref::<fleetd_store::MapDuty>()).map(fleetd_store::MapDuty::index));
     let overrides = match read_settings_map(global) {
         Ok(map) => map,
         Err(e) => {
@@ -677,7 +721,7 @@ fn start_web_listeners(
     let door_handle =
         start_door_http(door_listener, Arc::clone(&door)).map_err(|e| format!("owner door start: {e}"))?;
 
-    let (console_handle, tailnet_handle, lan_handle, console_chat) = if let Some(listener) = console_listener {
+    let (console_handle, tailnet_handle, lan_handle, console_chat, console_tls) = if let Some(listener) = console_listener {
         let raw_tailnet_bind = console_settings.tailnet_bind.clone();
         let mut tailnet_refused = None;
         if let Err(e) = console_settings.validate_tailnet_overrides(&overrides) {
@@ -713,6 +757,7 @@ fn start_web_listeners(
                     }))
                     .with_global_root(global.to_path_buf())
                     .with_tasks(console_tasks(tasks.clone()))
+                    .with_due_truth(console_due_truth(tasks.clone()))
                     .with_follow_rows(console_follow_rows(tasks))
                     .with_signing_seats(console_signing_seats(notary_duty.clone()))
                     .with_signing_entry(console_signing_entry(notary_duty))
@@ -735,6 +780,10 @@ fn start_web_listeners(
         let lan = bind_lan(console.settings());
         let console = match &lan {
             Some((ip, _)) => console.with_lan_bind(*ip),
+            None => console,
+        };
+        let console = match map_index {
+            Some(index) => console.with_map(index),
             None => console,
         };
         let tailnet_name = console.tailnet_door().and_then(|td| tailnet_dns_name(td.bind_ip));
@@ -772,8 +821,11 @@ fn start_web_listeners(
             .and_then(|d| d.as_any())
             .and_then(|any| any.downcast_ref::<fleetd_seats::SeatsDuty>())
         {
-            let console = Arc::clone(&console);
-            seats.bind_seat_check(std::sync::Arc::new(move |seat: &str| console.seat_check(seat)));
+            let check = Arc::clone(&console);
+            seats.bind_seat_check(std::sync::Arc::new(move |seat: &str| check.seat_check(seat)));
+            // `fleet seat land-rate` reads the share the seat card draws (fleetd_console::land_share), the same way.
+            let share = Arc::clone(&console);
+            seats.bind_land_share(std::sync::Arc::new(move |seat: &str| share.seat_land_share(seat)));
         }
         // `fleet q goal` reads the release gates this console's /progress page grades (fleetd_console::goal); duty
         // 12 answers the verb, and only the served console holds the board's live read. First binding wins.
@@ -838,7 +890,7 @@ fn start_web_listeners(
         };
         let tailnet = console.tailnet_door().and_then(|td| {
             let addr = SocketAddr::new(td.bind_ip, bound_port).to_string();
-            match TcpListener::bind((td.bind_ip, bound_port))
+            match bind_tailnet(td.bind_ip, bound_port)
                 .and_then(|tl| start_console_http(tl, Arc::clone(&console), ListenerKind::Tailnet))
             {
                 Ok(th) => {
@@ -862,6 +914,46 @@ fn start_web_listeners(
             }
         });
         let tailnet_slot: Arc<Mutex<Option<HttpServerHandle>>> = Arc::new(Mutex::new(tailnet));
+        let console_tls = if console.settings().tls {
+            let tls_port = console.settings().tls_port;
+            let material = fleetd_console::tls::TlsMaterial::read(&console.settings().tls_cert, &console.settings().tls_key);
+            match (console.tailnet_door(), material) {
+                (Some(td), Ok(mat)) => match mat.server_config() {
+                    Ok(config) => match bind_tailnet(td.bind_ip, tls_port) {
+                        Ok(tl) => match start_console_tls_http(tl, Arc::clone(&console), ListenerKind::TailnetTls, config) {
+                            Ok(th) => {
+                                eprintln!("fleetd: console https://{}:{}/ (tailnet TLS)", td.bind_host, tls_port);
+                                Some(th)
+                            }
+                            Err(e) => {
+                                eprintln!("fleetd: console TLS listener not started on {tls_port} ({e}); the plaintext tailnet console stays up");
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("fleetd: console TLS port {tls_port} busy ({e}); the plaintext tailnet console stays up");
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("fleetd: console TLS config refused ({e}); the plaintext tailnet console stays up");
+                        None
+                    }
+                },
+                (_, Err(e)) => {
+                    eprintln!("fleetd: console TLS key material unreadable ({e}); the plaintext tailnet console stays up");
+                    None
+                }
+                (None, Ok(_)) => {
+                    // TLS is on but there is no tailnet door: the TLS listener has nowhere to bind.
+                    // Fail closed — no TLS listener, and the plaintext activation is untouched.
+                    eprintln!("fleetd: console TLS on but no tailnet door to bind; the TLS listener is not started");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Some(slots) = web_slots {
             if let Ok(mut g) = slots.phone_door.lock() {
                 *g = Some(phone_status);
@@ -904,7 +996,7 @@ fn start_web_listeners(
             }
         }
         let lan = lan.and_then(|(ip, listener)| start_lan(&console, ip, listener));
-        (Some(handle), tailnet_slot, lan, Some(chat_page))
+        (Some(handle), tailnet_slot, lan, Some(chat_page), console_tls)
     } else {
         if let Some(slots) = web_slots {
             let phone_status = if !console_settings.enabled || console_settings.tailnet_bind.trim().is_empty() {
@@ -919,7 +1011,7 @@ fn start_web_listeners(
                 *g = Some(phone_status);
             }
         }
-        (None, Arc::new(Mutex::new(None)), None, None)
+        (None, Arc::new(Mutex::new(None)), None, None, None)
     };
 
     if let Err(e) = door.publish_discovery() {
@@ -931,6 +1023,9 @@ fn start_web_listeners(
         if let Some(ch) = console_handle {
             ch.stop();
         }
+        if let Some(th) = console_tls {
+            th.stop();
+        }
         door_handle.stop();
         return Err(format!("owner door discovery: {e}"));
     }
@@ -941,6 +1036,7 @@ fn start_web_listeners(
         door: door_handle,
         door_state: door,
         chat: console_chat,
+        tls: console_tls,
     }))
 }
 
@@ -1090,6 +1186,10 @@ pub(crate) fn start_with_opening(
         if let Some(ms) = std::env::var(crate::handover::HOLD_AFTER_GO_ENV).ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_millis(ms));
         }
+        #[cfg(debug_assertions)]
+        if let Some(rel) = std::env::var_os(crate::handover::HOLD_AFTER_GO_RELEASE_ENV).filter(|v| !v.is_empty()) {
+            wait_for_release_file(&state_root.join(rel), crate::handover::HOLD_AFTER_GO_RELEASE_MAX);
+        }
     }
     let (identities, (store_domain_id, store_epoch)) = match early {
         Some(opened) => opened,
@@ -1210,6 +1310,49 @@ pub(crate) fn start_with_opening(
     Ok(front)
 }
 
+/// Buffer size for the debug-only handover release waiter (holds multiple directory events).
+#[cfg(debug_assertions)]
+const HOLD_RELEASE_WAIT_BUF: usize = 4096;
+/// Fallback poll stride if the OS refuses to open a directory waiter for the debug-only handover release gate.
+#[cfg(debug_assertions)]
+const HOLD_RELEASE_FALLBACK_POLL: Duration = Duration::from_millis(10);
+
+/// Test fixture (debug builds only): hold a gated successor after `announce_start` until `path` appears or `max`
+/// elapses, using a directory waiter so release wakes immediately without busy polling.
+#[cfg(debug_assertions)]
+fn wait_for_release_file(path: &Path, max: Duration) {
+    let deadline = Instant::now() + max;
+    if path.exists() {
+        return;
+    }
+    let mut waiter = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .and_then(|dir| {
+            let mut w = fleetd_infra::wait::Waiter::new(HOLD_RELEASE_WAIT_BUF).ok()?;
+            w.watch_dir(dir).ok()?;
+            Some(w)
+        });
+    while !path.exists() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let wait_failed = match waiter.as_mut() {
+            Some(w) => w.wait(Some(rem)).is_err(),
+            None => {
+                std::thread::sleep(rem.min(HOLD_RELEASE_FALLBACK_POLL));
+                false
+            }
+        };
+        if wait_failed {
+            waiter = None;
+        }
+    }
+}
+
 /// The identities read from the store, and the store's opening: its domain id and writer epoch.
 type OpenedIdentities = (Arc<Identities>, (String, u64));
 
@@ -1275,7 +1418,7 @@ fn open_identities(
         .map_err(|e| format!("identity store: {}", e.text()))?;
     if !warm {
         let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-        let seeded = crate::auth::seed_from_prior(state_root, &store, home.as_deref());
+        let seeded = crate::auth::seed_from_legacy(state_root, &store, home.as_deref());
         if seeded > 0 {
             eprintln!("fleetd: a cold root: {seeded} standing identities imported once from the estate beside it");
         }
@@ -1417,6 +1560,9 @@ impl Front {
             }
             if let Some(console) = &web.console {
                 console.stop();
+            }
+            if let Some(tls) = &web.tls {
+                tls.stop();
             }
             web.door.stop();
         }
@@ -2570,7 +2716,7 @@ mod tests {
     }
 
     #[test]
-    fn attempts_are_bounded_as_prior_bounds_them() {
+    fn attempts_are_bounded_to_spec() {
         assert!(valid_attempt(&"a".repeat(16)));
         assert!(!valid_attempt(&"a".repeat(15)));
         assert!(!valid_attempt(&"A".repeat(32)));
@@ -2927,5 +3073,92 @@ mod tests {
             front.stop();
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn read_agent_meta_caches_warm_reads_and_invalidates_on_change() {
+        let dir = private_test_root("agent-meta-cache");
+        let transcript = dir.join("agent-1.jsonl");
+        let meta = dir.join("agent-1.meta.json");
+        let pad = "p".repeat(64 << 10);
+        let first_doc = json!({"description": "build patch", "agentType": "builder", "workflow": "lane", "pad": pad});
+        std::fs::write(&meta, serde_json::to_vec(&first_doc).unwrap()).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+
+        let tpath = transcript.to_string_lossy().into_owned();
+        let cold = read_agent_meta(&tpath);
+        assert_eq!(cold, ("build patch".to_owned(), "builder".to_owned(), "lane".to_owned()));
+
+        #[cfg(target_os = "linux")]
+        let rchar_now = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .expect("read /proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+        #[cfg(target_os = "linux")]
+        let before = rchar_now();
+        for _ in 0..16 {
+            assert_eq!(read_agent_meta(&tpath), cold);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let delta = rchar_now().saturating_sub(before);
+            assert!(delta < 4096, "16 warm read_agent_meta calls should read ~0 bytes, moved {delta}");
+        }
+
+        let second_doc = json!({"task": "verify fix", "kind": "reviewer", "workflow": "gate"});
+        std::fs::write(&meta, serde_json::to_vec(&second_doc).unwrap()).unwrap();
+        let updated = read_agent_meta(&tpath);
+        assert_eq!(updated, ("verify fix".to_owned(), "reviewer".to_owned(), "gate".to_owned()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn front_keeps_tls_after_setup_and_releases_it_in_stop_web() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+        use std::io::Write;
+        use std::net::TcpStream;
+
+        let root = private_test_root("g5tls");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fleetd-console/tests/fixtures");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let settings = json!({
+            "console.enabled": true, "console.port": 0, "web.bind": "127.0.0.1",
+            "console.tailnet_bind": "100.64.0.0", "console.tailnet_peers": ["100.64.0.0"],
+            "console.tls": true, "console.tls_port": addr.port(),
+            "console.tls_cert": fixtures.join("tls-14000b-cert.pem"),
+            "console.tls_key": fixtures.join("tls-14000b-key.pem"),
+        });
+        std::fs::write(root.join(crate::settings::SETTINGS_FILE), settings.to_string()).unwrap();
+        TEST_TAILNET_TLS.set(Some(listener));
+        let front = start(&root, &root, Vec::new()).unwrap();
+        assert!(TEST_TAILNET_TLS.take().is_none(), "setup did not bind the TLS port");
+
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = include_bytes!("../../fleetd-console/tests/fixtures/tls-14000b-ca.pem");
+        roots.add(CertificateDer::from_pem_slice(ca).unwrap()).unwrap();
+        let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let client = rustls::ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap()).unwrap();
+        let timeout = Duration::from_secs(5);
+        let tcp = TcpStream::connect_timeout(&addr, timeout).expect("TLS listener must outlive setup");
+        tcp.set_read_timeout(Some(timeout)).unwrap();
+        tcp.set_write_timeout(Some(timeout)).unwrap();
+        let mut stream = rustls::StreamOwned::new(client, tcp);
+        write!(stream, "GET /health HTTP/1.1\r\nHost: 100.64.0.0:{}\r\nConnection: close\r\n\r\n", addr.port()).unwrap();
+        stream.flush().unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        // A loopback client is NOT a Tailnet peer. Its specific encrypted refusal proves the
+        // real Tailnet dispatch ran without admitting the fixture or weakening authorization.
+        assert!(response.starts_with("HTTP/1.1 403 ") && response.contains("console.tailnet_peers"), "{response}");
+        drop(stream);
+        front.stop_web();
+        assert_eq!(TcpStream::connect_timeout(&addr, timeout).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        front.stop();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

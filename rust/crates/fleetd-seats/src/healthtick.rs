@@ -72,6 +72,8 @@ struct Settings {
     checkpoint_every_s: f64,
     api: ApiSettings,
     pane: PaneSettings,
+    /// `seats.vendor_cli_idle_marker`'s `<cli>=<regex>` words: each seat's pane is read against its own CLI's ([`Settings::pane_for`]).
+    idle_words: Vec<String>,
     pane_tail_lines: usize,
     fold_window_s: f64,
     fold_bound_tokens: i64,
@@ -93,6 +95,14 @@ struct Settings {
 }
 
 impl Settings {
+    /// The pane sensor's settings for one seat: its CLI's `seats.vendor_cli_idle_marker` patterns (its record's `cli`, else
+    /// its program row's CLI, as the turn reader resolves it; unknown: every word).
+    fn pane_for(&self, record: &Map<String, Value>) -> PaneSettings {
+        let cli = record.get("cli").and_then(Value::as_str).filter(|s| !s.is_empty())
+            .or_else(|| crate::recipe::program_row(record).map(|f| f.cli.unwrap_or(f.name)));
+        PaneSettings { idle: crate::cliprompt::markers_for(&self.idle_words, cli), ..self.pane.clone() }
+    }
+
     fn read(bones: &Bones, duty: &SeatsDuty) -> Settings {
         let s = bones.settings();
         let (duty_global, duty_state_root) = (duty.global(), duty.state_root());
@@ -128,9 +138,23 @@ impl Settings {
                 // is a fleet catalog key, read as duty 2 reads its settings (the file, else the shipped default):
                 // bones' own spec table does not carry it.
                 prompts: crate::cliprompt::table(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }),
-                prompt_stall_s: num("seats.prompt_stall_s", 300.0),
+                prompt_stall_s: num("seats.prompt_stall_s", 60.0),
                 prompt_repeat_s: num("seats.blocking_prompt_repeat_s", 900.0),
+                // The status bars a CLI draws under its composer (fleetd_bones PaneChrome), read as the table above is: the
+                // file, else the shipped default; a file that does not read keeps the shipped bars.
+                chrome: {
+                    let host = crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root };
+                    match crate::host::Settings::words(&host, fleetd_bones::seat_passes::PANE_CHROME_KEY) {
+                        Ok(patterns) => fleetd_bones::seat_passes::PaneChrome::new(&patterns),
+                        Err(_) => fleetd_bones::seat_passes::PaneChrome::default(),
+                    }
+                },
+                idle: Vec::new(),
             },
+            // The empty-prompt table the turn reader reads (crate::cliprompt), read as the chrome is: a pane at its CLI's
+            // empty prompt is between turns before any row under it is weighed.
+            idle_words: crate::host::Settings::words(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::cliprompt::IDLE_KEY)
+                .unwrap_or_default(),
             pane_tail_lines: num("seats.pane_tail_lines", 40.0) as usize,
             fold_window_s: num("bones.seathealth.fold_window_s", 1800.0),
             fold_bound_tokens: num("compaction.fold_bound_tokens", crate::fold::BOUND_DEFAULT as f64) as i64,
@@ -169,14 +193,12 @@ fn event(seat: &str, sensor: &str, firing: bool, reading: Option<&str>, why: Opt
     m
 }
 
-/// Two list stamps within this many seconds are one last output (matches `crate::panetail::SAME_OUTPUT_S`).
-const SAME_OUTPUT_S: f64 = 0.05;
 /// Maximum concurrent pane-tail subprocesses during one pass prefetch (bounds host fan-out).
 const MAX_PANE_WORKERS: usize = 8;
 
 type PaneTailResult = (Option<String>, Option<String>);
 type PrefetchedPanes = BTreeMap<(String, String), PaneTailResult>;
-type HostListResult = (String, Result<(f64, Vec<crate::host::Pane>), String>);
+type HostListResult = (String, Result<Vec<crate::host::Pane>, String>);
 type FetchedTail = (String, String, Option<f64>, Result<String, String>);
 type PassSeat = (String, Arc<Map<String, Value>>, Option<String>, bool);
 
@@ -215,8 +237,8 @@ struct HealthPaneCache {
     duty: Arc<SeatsDuty>,
     state_root: PathBuf,
     lines: usize,
-    /// Per host: `(pass_now, wall_base, panes)`.
-    listed: BTreeMap<String, (f64, f64, Vec<crate::host::Pane>)>,
+    /// Per host: `(pass_now, panes)`.
+    listed: BTreeMap<String, (f64, Vec<crate::host::Pane>)>,
     /// Per `(host, handle)`: last read tail + output cursor. Pruned whenever the host's list refreshes.
     kept: BTreeMap<(String, String), KeptTail>,
 }
@@ -279,7 +301,7 @@ impl HealthPaneCache {
             let fresh = self
                 .listed
                 .get(host_name)
-                .is_some_and(|(at, _, _)| now - at < max_age_s && now >= *at);
+                .is_some_and(|(at, _)| now - at < max_age_s && now >= *at);
             if fresh {
                 continue;
             }
@@ -301,7 +323,6 @@ impl HealthPaneCache {
                 let settings = crate::duty::DutyHostSettings { global, state_root };
                 let res = crate::host::host_of(&settings, h)
                     .and_then(|host| host.list(None))
-                    .map(|panes| (epoch(SystemTime::now()), panes))
                     .map_err(|e| e.to_string());
                 vec![(h.clone(), res)]
             } else {
@@ -314,7 +335,6 @@ impl HealthPaneCache {
                                 let settings = crate::duty::DutyHostSettings { global, state_root };
                                 let res = crate::host::host_of(&settings, h_name)
                                     .and_then(|host| host.list(None))
-                                    .map(|panes| (epoch(SystemTime::now()), panes))
                                     .map_err(|e| e.to_string());
                                 (h_name.to_owned(), res)
                             })
@@ -325,10 +345,10 @@ impl HealthPaneCache {
             };
             for (h, res) in list_results {
                 match res {
-                    Ok((base, panes)) => {
+                    Ok(panes) => {
                         let live_handles: BTreeSet<&str> = panes.iter().map(|p| p.handle.as_str()).collect();
                         self.kept.retain(|(kh, handle), _| kh != &h || live_handles.contains(handle.as_str()));
-                        self.listed.insert(h, (now, base, panes));
+                        self.listed.insert(h, (now, panes));
                     }
                     Err(e) => {
                         list_errs.insert(h, e);
@@ -361,7 +381,7 @@ impl HealthPaneCache {
                 }
                 continue;
             }
-            if let Some((_, base, panes)) = self.listed.get(&host_name) {
+            if let Some((_, panes)) = self.listed.get(&host_name) {
                 match panes.iter().find(|p| p.handle == handle) {
                     Some(p) if !p.alive => {
                         out.insert(
@@ -376,11 +396,12 @@ impl HealthPaneCache {
                         );
                     }
                     Some(p) => {
-                        let stamp = p.last_output_s.map(|age| *base - age);
+                        // The host's own stamp is the cursor, never an age re-based on a second clock read (panetail.rs).
+                        let stamp = p.last_output_at;
                         let key = (host_name.clone(), handle.clone());
                         if let Some(st) = stamp {
                             if let Some(k) = self.kept.get(&key).filter(|k| {
-                                (k.stamp - st).abs() < SAME_OUTPUT_S && k.lines >= lines
+                                k.stamp == st && k.lines >= lines
                             }) {
                                 out.insert(key, (Some(last_lines(&k.text, lines)), None));
                                 continue;
@@ -485,8 +506,8 @@ impl HealthPaneCache {
         match host.tail(handle, self.lines) {
             Ok(text) => {
                 let key = (host_name.to_owned(), handle.to_owned());
-                if let Some((_, base, panes)) = self.listed.get(host_name) {
-                    if let Some(stamp) = panes.iter().find(|p| p.handle == handle).and_then(|p| p.last_output_s).map(|age| *base - age) {
+                if let Some((_, panes)) = self.listed.get(host_name) {
+                    if let Some(stamp) = panes.iter().find(|p| p.handle == handle).and_then(|p| p.last_output_at) {
                         self.kept.insert(key, KeptTail { stamp, lines: self.lines, text: text.clone() });
                     } else {
                         self.kept.remove(&key);
@@ -734,7 +755,8 @@ impl Tick {
         let project = record.get("project").and_then(Value::as_str);
         let bind_pane = self.bind.pane.as_ref();
         let bind_tasks = self.bind.tasks.as_ref();
-        let pane_settings = &self.settings.pane;
+        let seat_pane = self.settings.pane_for(record);
+        let pane_settings = &seat_pane;
         let fresh_s = self.settings.fresh_s();
         let pane_cache = &mut self.pane_cache;
         let pane_watch = &mut self.pane;
@@ -869,7 +891,7 @@ impl Tick {
                     false,
                 );
                 let live = match got {
-                    (Some(t), _) if !t.trim().is_empty() => Some(pane_mark(&t, &self.settings.pane.prompts).is_none_or(|(kind, _)| kind == "busy")),
+                    (Some(t), _) if !t.trim().is_empty() => Some(pane_mark(&t, &self.settings.pane_for(record)).is_none_or(|(kind, _)| kind == "busy")),
                     _ => None,
                 };
                 self.rested_look.insert(seat.to_owned(), (now, live));
@@ -1713,5 +1735,35 @@ mod hardening_w2_tests {
             "tick must not panic on huge look_s; got {:?}",
             last.outcome
         );
+    }
+}
+
+#[cfg(test)]
+mod account_question_page_tests {
+    use super::*;
+
+    /// TOOTH: Claude Code's account question, held still on a seat's pane past a minute, fires the pane sensor on the
+    /// settings a fresh install reads (no settings file), so the seat-health page goes to its rescuer or lead within a
+    /// minute and one sensor look. At five minutes the person at the pane answered it by hand before any page went.
+    #[test]
+    fn the_account_question_held_past_a_minute_fires_on_fresh_install_settings() {
+        let root = std::env::temp_dir().join(format!("g5-healthtick-account-question-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        let bones = Bones::start(&root).unwrap();
+        let duty = SeatsDuty::new(&root, &root, None);
+        let pane = Settings::read(&bones, &duty).pane;
+        let screen = crate::cliprompt::tests::CLAUDE_ACCOUNT;
+        let mut watch = crate::health::PaneWatch::default();
+        let mut look = || (Some(screen.to_owned()), None);
+        let mut owed = || (Some(true), None);
+        let first = crate::health::pane_reading(&mut watch, "seat-x", 1000.0, &pane, &mut look, &mut owed, None);
+        assert_eq!(first.firing, Some(false), "the question's first look starts the stretch: {first:?}");
+        assert!(first.reading.as_deref().is_some_and(|r| r.contains("This session belongs to another account")),
+            "the shipped table names the account question: {first:?}");
+        let past = crate::health::pane_reading(&mut watch, "seat-x", 1061.0, &pane, &mut look, &mut owed, None);
+        assert_eq!(past.firing, Some(true), "a pane on the account question past a minute fires (seats.prompt_stall_s): {past:?}");
+        assert_eq!(past.since, Some(1000.0), "the episode opened at the first look: {past:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

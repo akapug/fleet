@@ -10,11 +10,13 @@ pub(super) mod send;
 pub(super) const LEDGER: &str = "dispatches.jsonl";
 pub(crate) const CENSUS_BOUND: &str = "dispatches (latest row per id)";
 
-pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build|review --new-work|--supersedes ID [--repo PATH] [--task T] [--deadline-s S] (or OMIT the message and pipe the body on stdin)
+pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build|review --new-work|--supersedes ID [--repo PATH] [--task T] [--deadline-s S] [--to-named] (or OMIT the message and pipe the body on stdin)
        fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build --new-work --repo PATH --unit task/<parent>:<op> (requires bound unit authority)
+       fab dispatch send auto <lane> <message> --ref TIP --kind review --new-work --repo PATH [--land-ticket ID --land-author SEAT]  (the paired family's reader, by land.read.pairs; a review naming the lead goes there too unless --to-named or dispatch.review_lead_redirect is off)
        fab dispatch list [--open] [--held] [--json] [--id-prefix P]... [--mine] [--issued] [--to SEAT] [--lane L] [--all] [--all-projects]
        fab dispatch show <row-id-prefix>  (triage is the same verb)
        fab dispatch verdict <row-id-prefix> <tip> --concur|--fix [--measured|--inferred|--unverified] [--patch-tip SHA] [--finding TEXT]... [--reviewer-model M --reviewer-run R [--author-model A]] <evidence...>
+       fab dispatch verify ROW FULL_PATCH_SHA EVIDENCE...
        fab dispatch cancel <row-id-prefix> [<reason...>]
        fab dispatch melds [--hours N]
        fab dispatch weekly [--days N] [--json]
@@ -24,15 +26,15 @@ fn unknown_command(op: &str, args: &[String]) -> Say {
     const FLAGS: crate::argv::FlagSpec = crate::argv::FlagSpec {
         switches: &["--new-work", "--unit", "--open", "--held", "--json", "--mine", "--issued", "--all", "--all-projects",
             "--concur", "--fix", "--measured", "--inferred", "--unverified"],
-        valued: &["--ref", "--kind", "--supersedes", "--repo", "--task", "--deadline-s", "--id-prefix",
+        valued: &["--ref", "--kind", "--supersedes", "--repo", "--task", "--deadline-s", "--land-ticket", "--land-author", "--id-prefix",
             "--to", "--lane", "--patch-tip", "--finding", "--reviewer-model", "--reviewer-run", "--author-model", "--hours", "--days"],
         rest: &[],
     };
     // Per-subverb narrowing: each subverb's usage line in USAGE names its own flags; an unnamed subverb keeps FLAGS.
     let spec = match args.first().map(String::as_str) {
         Some("send") => &crate::argv::FlagSpec {
-            switches: &["--new-work"],
-            valued: &["--ref", "--kind", "--repo", "--task", "--deadline-s", "--supersedes", "--unit"],
+            switches: &["--new-work", "--to-named"],
+            valued: &["--ref", "--kind", "--repo", "--task", "--deadline-s", "--supersedes", "--unit", "--land-ticket", "--land-author"],
             rest: &[],
         },
         Some("list") => &crate::argv::FlagSpec {
@@ -215,6 +217,7 @@ fn append_authorized(
 pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) -> Result<Say, Refusal> {
     enum Request<'a> {
         Cancel(&'a str, &'a [String]),
+        Verify(&'a str, &'a str, &'a [String]),
         Verdict(verdict::Request),
     }
     let request = match (verb, args) {
@@ -224,6 +227,12 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
             };
             Request::Cancel(prefix, words)
         }
+        ("fab dispatch", [op, rest @ ..]) if op == "verify" => {
+            let [prefix, patch, words @ ..] = rest else {
+                return Ok(Say::default().fail(2, "usage: fab dispatch verify ROW FULL_PATCH_SHA EVIDENCE..."));
+            };
+            Request::Verify(prefix, patch, words)
+        }
         _ => match verdict::parse(verb, args) {
             Ok(request) => Request::Verdict(request),
             Err(say) => return Ok(say),
@@ -231,6 +240,7 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
     };
     let (prefix, verb, action) = match &request {
         Request::Cancel(prefix, _) => (*prefix, "fab dispatch cancel", "cancel"),
+        Request::Verify(prefix, ..) => (*prefix, "fab dispatch verify", "verification"),
         Request::Verdict(req) => (req.prefix.as_str(), verb, "verdict"),
     };
     let (Some(caller), Some(seat)) = (call.caller, call.seat()) else {
@@ -266,6 +276,7 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
         }
         let prepared = match request {
             Request::Cancel(_, words) => cancel(seat, row, words),
+            Request::Verify(_, patch, words) => verdict::verify(seat, row, patch, words),
             Request::Verdict(req) => req.prepare(seat, row),
         };
         let mut event = match prepared {
@@ -291,6 +302,7 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
             // A late, ordinary cancel marks the verdict without consuming a fold sequence.
             "cancel" => projected["status"] == "cancelled" || projected["cancelled_after_read"] == true,
             "verdict" => projected["status"] == "verdict" && projected["seq"] == event["seq"],
+            "author-verification" => projected["seq"] == event["seq"] && projected["author_verification"]["patch_tip"] == event["patch_tip"],
             "unbound-verdict" => projected["unbound_verdicts"] != row["unbound_verdicts"],
             _ => false,
         };
@@ -325,6 +337,9 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
         (row, event)
     };
     let id = short(text(&row, "id"));
+    if event["event"] == "author-verification" {
+        return Ok(super::say_line(&format!("dispatch {id}: author verified patch {}", text(&event, "patch_tip"))));
+    }
     if event["event"] == "unbound-verdict" {
         return Ok(fail(format!("{}. Review recorded on dispatch {id} as an UNBOUND verdict, which authorizes nothing", text(&event, "refused"))));
     }
@@ -422,6 +437,43 @@ mod tests {
             if !moved.is_empty() { self.moved.lock().unwrap().push(moved); }
             Ok(())
         }
+    }
+
+    #[test]
+    fn only_authenticated_author_verifies_exact_standing_patch_once() {
+        let root = std::env::temp_dir().join(format!("verify-{}", super::super::new_id().unwrap()));
+        let path = fabhome::for_global(&root).join("_global/dispatches.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (tip, patch) = ("a".repeat(40), "b".repeat(40));
+        let ask = json!({"event":"dispatch","id":"abcdef","kind":"review","sender":"@AUTHOR","recipient":"reader",
+            "tip":tip,"land_ticket":"T","author_family":"a","reviewer_family":"b"});
+        let fix = json!({"event":"verdict","id":"abcdef","sender":"reader","reviewed_tip":tip,"patch_tip":patch,"polarity":"fix"});
+        fs::write(&path, format!("{ask}\n{fix}\n")).unwrap();
+        let tasks = Tasks::open(&root);
+        let roster = Watched { root: root.clone(), moved: Default::default() };
+        let run = |seat: &str, sha: &str, proof: &str, roster: &dyn Roster| {
+            let request = json!({"seat":"author"});
+            let caller = json!({"name":seat,"seat_id":"id"});
+            let call = Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(&caller),
+                roster, deadline: Instant::now() + Duration::from_secs(10) };
+            record(&tasks, &call, "fab dispatch", &["verify", "abc", sha, proof].map(String::from))
+        };
+        for (seat, sha, proof) in [("reader", patch.as_str(), "proof"), ("author", "bbb", "proof"),
+            ("author", tip.as_str(), "proof"), ("author", patch.as_str(), " ")] {
+            assert_eq!(run(seat, sha, proof, &roster).unwrap().code, 1);
+        }
+        assert_eq!(run("author", &patch, "proof", &Moved).err().unwrap().reason, "AUTH_DENIED");
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+        for _ in 0..2 {
+            assert_eq!(run("author", &patch, "tested patch", &roster).unwrap().code, 0);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 3);
+        let row = lookup(&tasks, "abc").unwrap();
+        assert_eq!(lookup(&Tasks::open(&root), "abc").unwrap(), row);
+        let verified = &row["author_verification"];
+        assert_eq!(verified, &json!({"patch_tip":patch,"sender":"author","ts":verified["ts"],"evidence":"tested patch"}));
+        assert_eq!(row["seq"], 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// TOOTH: the children's tasks and the ledger's sync and seal ran inside the hold, so one slow disk stopped every

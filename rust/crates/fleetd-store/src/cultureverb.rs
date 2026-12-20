@@ -378,8 +378,8 @@ fn check_file(relpath: &str, fullpath: &Path) -> Option<String> {
     };
     let parsed: Result<Value, _> = match ext.as_str() {
         ".json" => serde_json::from_str(&text),
-        ".yaml" | ".yml" => Ok(json!(null)),
-        ".toml" => Ok(json!(null)),
+        ".yaml" | ".yml" => Ok(json!(null)), // yaml is checked structurally above, not by a parser
+        ".toml" => Ok(json!(null)),          // structural check above is the data law's floor
         _ => Ok(json!(null)),
     };
     if let Err(e) = parsed {

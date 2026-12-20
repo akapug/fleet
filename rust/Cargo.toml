@@ -14,7 +14,12 @@ license = "AGPL-3.0-only"
 
 # Test and dev builds keep line tables (file:line in panics and backtraces) but no full debuginfo. With full
 # debuginfo one workspace test build was a 60-114 GB target: past fab's warm-slot cap, so every land gate built
-# cold, and its writes held nodes out of placement (one node I/O-stalled, another under its hot-disk floor).
+# cold, and its writes held nodes out of placement (one node I/O-stalled, another under its hot-disk floor). The
+# lints the land gate passes clippy (scripts/land-gate: cargo clippy --all-targets -- -D warnings). A per-file
+# check that reads this table, as the edit-time check does, judges an edited.rs file with those same lints.
+[workspace.metadata.check]
+clippy = "-D warnings"
+
 [profile.dev]
 debug = "line-tables-only"
 

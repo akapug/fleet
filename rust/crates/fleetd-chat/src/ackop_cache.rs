@@ -5,7 +5,7 @@ use crate::render::Row;
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::heap::Reading;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -16,7 +16,7 @@ const CACHE_CAP: usize = 32;
 const PROBE_BYTES: usize = 64;
 
 type Stamp = (u64, u64, u64, i128, i128, u32);
-type OwnerSeatSession = (Option<String>, Option<String>);
+const NONE_INTERN: u32 = u32::MAX;
 
 fn stamp_of(meta: &fs::Metadata) -> Stamp {
     let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
@@ -83,9 +83,80 @@ impl IncrementalFold for DirectiveActs {
     }
 }
 
+fn hash_table_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+    let cap = map.capacity();
+    if cap == 0 {
+        return 0;
+    }
+    let scaled = usize::try_from((cap as u128).saturating_mul(8) / 7).unwrap_or(usize::MAX);
+    let buckets = scaled.checked_next_power_of_two().unwrap_or(usize::MAX);
+    buckets.saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SeatSessionSlots {
+    One((u32, u32)),
+    Many(Box<[(u32, u32)]>),
+}
+
+impl SeatSessionSlots {
+    fn push_unique(&mut self, pair: (u32, u32)) {
+        match self {
+            Self::One(existing) => {
+                if *existing == pair {
+                    return;
+                }
+                *self = Self::Many(Box::new([*existing, pair]));
+            }
+            Self::Many(slice) => {
+                if !slice.contains(&pair) {
+                    let mut next = Vec::with_capacity(slice.len().saturating_add(1));
+                    next.extend_from_slice(slice);
+                    next.push(pair);
+                    *slice = next.into_boxed_slice();
+                }
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[(u32, u32)] {
+        match self {
+            Self::One(pair) => std::slice::from_ref(pair),
+            Self::Many(slice) => slice,
+        }
+    }
+}
+
+fn intern_str(
+    list: &mut Vec<Box<str>>,
+    map: &mut HashMap<Box<str>, u32>,
+    val: Option<&str>,
+) -> u32 {
+    let Some(s) = val else {
+        return NONE_INTERN;
+    };
+    if let Some(&id) = map.get(s) {
+        return id;
+    }
+    let Ok(id) = u32::try_from(list.len()) else {
+        return NONE_INTERN;
+    };
+    if id == NONE_INTERN {
+        return NONE_INTERN;
+    }
+    let boxed: Box<str> = s.into();
+    list.push(boxed.clone());
+    map.insert(boxed, id);
+    id
+}
+
 #[derive(Clone, Default)]
 struct OwnerRecordIndex {
-    by_id: BTreeMap<String, Vec<OwnerSeatSession>>,
+    seats: Vec<Box<str>>,
+    seat_ids: HashMap<Box<str>, u32>,
+    sessions: Vec<Box<str>>,
+    session_ids: HashMap<Box<str>, u32>,
+    by_id: BTreeMap<Box<str>, SeatSessionSlots>,
 }
 
 impl IncrementalFold for OwnerRecordIndex {
@@ -93,28 +164,41 @@ impl IncrementalFold for OwnerRecordIndex {
         for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else { continue };
             let id = rstr_or(&obj, "id", "");
-            let seat = rstr(&obj, "seat").filter(|s| !s.is_empty()).map(str::to_owned);
-            let session = rstr(&obj, "session").map(str::to_owned);
-            let list = self.by_id.entry(id.to_string()).or_default();
-            let pair = (seat, session);
-            if !list.contains(&pair) {
-                list.push(pair);
+            let seat_idx = intern_str(
+                &mut self.seats,
+                &mut self.seat_ids,
+                rstr(&obj, "seat").filter(|s| !s.is_empty()),
+            );
+            let sess_idx = intern_str(&mut self.sessions, &mut self.session_ids, rstr(&obj, "session"));
+            let pair = (seat_idx, sess_idx);
+            if let Some(slots) = self.by_id.get_mut(id) {
+                slots.push_unique(pair);
+            } else {
+                self.by_id.insert(id.into(), SeatSessionSlots::One(pair));
             }
         }
     }
 
     fn approx_bytes(&self) -> u64 {
+        let seats_bytes = self.seats.capacity() * std::mem::size_of::<Box<str>>()
+            + self.seats.iter().map(|s| s.len()).sum::<usize>()
+            + hash_table_bytes(&self.seat_ids)
+            + self.seat_ids.keys().map(|k| k.len()).sum::<usize>();
+        let sessions_bytes = self.sessions.capacity() * std::mem::size_of::<Box<str>>()
+            + self.sessions.iter().map(|s| s.len()).sum::<usize>()
+            + hash_table_bytes(&self.session_ids)
+            + self.session_ids.keys().map(|k| k.len()).sum::<usize>();
+        let slot_fixed =
+            std::mem::size_of::<Box<str>>() + std::mem::size_of::<SeatSessionSlots>() + 16;
         let mut total = 64u64;
         for (k, v) in &self.by_id {
-            total = total.saturating_add(k.capacity() as u64 + 64);
-            for (s, sess) in v {
-                total = total.saturating_add(
-                    48 + s.as_ref().map_or(0, |x| x.capacity() as u64)
-                        + sess.as_ref().map_or(0, |x| x.capacity() as u64),
-                );
-            }
+            let extra = match v {
+                SeatSessionSlots::One(_) => 0,
+                SeatSessionSlots::Many(slice) => slice.len() * std::mem::size_of::<(u32, u32)>(),
+            };
+            total = total.saturating_add((k.len() + slot_fixed + extra) as u64);
         }
-        total
+        total.saturating_add((seats_bytes + sessions_bytes) as u64)
     }
 }
 
@@ -124,14 +208,29 @@ impl OwnerRecordIndex {
             return BTreeSet::from([word.to_string()]);
         }
         let mut matches = BTreeSet::new();
-        for (id, pairs) in self.by_id.range(word.to_string()..) {
+        for (id, pairs) in self.by_id.range::<str, _>((
+            std::ops::Bound::Included(word),
+            std::ops::Bound::Unbounded,
+        )) {
             if !id.starts_with(word) {
                 break;
             }
             if let Some((seat, acts)) = scope {
-                let hit = pairs.iter().any(|(row_seat, row_session)| {
-                    let owner = row_seat.as_deref().or_else(|| {
-                        row_session.as_deref().and_then(|s| acts.sessions.get(s).map(String::as_str))
+                let hit = pairs.as_slice().iter().any(|&(row_seat, row_session)| {
+                    let seat_str = if row_seat != NONE_INTERN {
+                        self.seats.get(row_seat as usize).map(std::ops::Deref::deref)
+                    } else {
+                        None
+                    };
+                    let owner = seat_str.or_else(|| {
+                        if row_session != NONE_INTERN {
+                            self.sessions.get(row_session as usize).and_then(|s| {
+                                let sess: &str = s;
+                                acts.sessions.get(sess).map(String::as_str)
+                            })
+                        } else {
+                            None
+                        }
                     });
                     owner == Some(seat)
                 });
@@ -139,7 +238,7 @@ impl OwnerRecordIndex {
                     continue;
                 }
             }
-            matches.insert(id.clone());
+            matches.insert(id.to_string());
         }
         matches
     }
@@ -149,7 +248,7 @@ struct Entry<T> {
     stamp: Stamp,
     parsed_end: u64,
     tail_probe: Vec<u8>,
-    base: T,
+    base: Arc<T>,
     effective: Arc<T>,
     approx_bytes: u64,
 }
@@ -233,7 +332,7 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
             }
             let e = &held[pos].1;
             if e.stamp.0 == stamp.0 && e.stamp.1 == stamp.1 && stamp.2 > e.stamp.2 && e.parsed_end <= stamp.2 {
-                Some((e.stamp, e.parsed_end, e.tail_probe.clone(), e.base.clone()))
+                Some((e.stamp, e.parsed_end, e.tail_probe.clone(), Arc::clone(&e.base)))
             } else {
                 held.remove(pos);
                 None
@@ -242,21 +341,25 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
             None
         }
     };
-    if let Some((prev_stamp, prev_end, prev_probe, mut base)) = append_candidate {
+    if let Some((prev_stamp, prev_end, prev_probe, prev_base)) = append_candidate {
         match read_verified_delta(path, prev_stamp, prev_end, &prev_probe) {
             Ok(Some((after_stamp, buf))) => {
                 let probe_len = prev_probe.len();
                 let appended = &buf[probe_len..];
                 let delta_end = appended.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
-                if delta_end > 0 {
-                    base.fold_bytes(&appended[..delta_end]);
-                }
+                let base = if delta_end > 0 {
+                    let mut next_base = (*prev_base).clone();
+                    next_base.fold_bytes(&appended[..delta_end]);
+                    Arc::new(next_base)
+                } else {
+                    prev_base
+                };
                 let effective = if delta_end < appended.len() {
-                    let mut eff = base.clone();
+                    let mut eff = (*base).clone();
                     eff.fold_bytes(&appended[delta_end..]);
                     Arc::new(eff)
                 } else {
-                    Arc::new(base.clone())
+                    Arc::clone(&base)
                 };
                 let (new_end, new_probe) = if delta_end > 0 {
                     let consumed = probe_len + delta_end;
@@ -266,7 +369,12 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
                     (prev_end, prev_probe)
                 };
                 if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && stamp_of(&m) == after_stamp) {
-                    let approx = (path.as_os_str().len() as u64 + 192).saturating_add(base.approx_bytes().saturating_mul(2));
+                    let payload = if Arc::ptr_eq(&base, &effective) {
+                        base.approx_bytes()
+                    } else {
+                        base.approx_bytes().saturating_add(effective.approx_bytes())
+                    };
+                    let approx = (path.as_os_str().len() as u64 + 192).saturating_add(payload);
                     let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
                     lru_put(
                         &mut held,
@@ -309,22 +417,28 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
         }
     };
     let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
-    let mut base = T::default();
+    let mut base_val = T::default();
     if end > 0 {
-        base.fold_bytes(&bytes[..end]);
+        base_val.fold_bytes(&bytes[..end]);
     }
+    let base = Arc::new(base_val);
     let effective = if end < bytes.len() {
-        let mut eff = base.clone();
+        let mut eff = (*base).clone();
         eff.fold_bytes(&bytes[end..]);
         Arc::new(eff)
     } else {
-        Arc::new(base.clone())
+        Arc::clone(&base)
     };
     if let Ok(post) = fs::symlink_metadata(path) {
         if post.file_type().is_file() && stamp_of(&post) == stamp {
             let keep = PROBE_BYTES.min(end);
             let tail_probe = bytes[end - keep..end].to_vec();
-            let approx = (path.as_os_str().len() as u64 + 192).saturating_add(base.approx_bytes().saturating_mul(2));
+            let payload = if Arc::ptr_eq(&base, &effective) {
+                base.approx_bytes()
+            } else {
+                base.approx_bytes().saturating_add(effective.approx_bytes())
+            };
+            let approx = (path.as_os_str().len() as u64 + 192).saturating_add(payload);
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
             lru_put(
                 &mut held,
@@ -471,6 +585,108 @@ mod tests {
         assert!(owner_matches(&link, "cafebabe", None).is_err());
         assert!(load_directive_acts(&link).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_owner_index_dedups_base_effective_and_interns_seat_sessions() {
+        assert_eq!(std::mem::size_of::<SeatSessionSlots>(), 16);
+
+        let root = std::env::temp_dir().join(format!(
+            "g5-ackop-compact-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let record = root.join("owner-words.jsonl");
+        let sidecar = root.join("owner-words.directives.jsonl");
+
+        {
+            let mut rf = fs::File::create(&record).unwrap();
+            for i in 0..2000usize {
+                let seat = format!("seat-{:02}", i % 10);
+                let session = format!("sess-{:02}", i % 25);
+                writeln!(
+                    rf,
+                    "{}",
+                    json!({"id": format!("ow{i:06x}"), "seat": seat, "session": session, "text": "body"})
+                )
+                .unwrap();
+            }
+            // Same ID appearing twice with distinct (seat, session) pairs exercises Many variant.
+            writeln!(
+                rf,
+                "{}",
+                json!({"id": "multi001", "seat": "seat-01", "session": "sess-01"})
+            )
+            .unwrap();
+            writeln!(
+                rf,
+                "{}",
+                json!({"id": "multi001", "session": "sess-bound"})
+            )
+            .unwrap();
+
+            let mut sf = fs::File::create(&sidecar).unwrap();
+            writeln!(
+                sf,
+                "{}",
+                json!({"act": "bind", "seat": "seat-bound", "session": "sess-bound"})
+            )
+            .unwrap();
+        }
+
+        let acts = load_directive_acts(&sidecar).unwrap();
+        assert_eq!(
+            owner_matches(&record, "multi001", Some(("seat-01", &acts))).unwrap(),
+            BTreeSet::from(["multi001".to_string()])
+        );
+        assert_eq!(
+            owner_matches(&record, "multi001", Some(("seat-bound", &acts))).unwrap(),
+            BTreeSet::from(["multi001".to_string()])
+        );
+        assert_eq!(
+            owner_matches(&record, "multi001", Some(("seat-other", &acts))).unwrap(),
+            BTreeSet::new()
+        );
+
+        // Verify base and effective share the same Arc (zero 2x duplication) and footprint is compact.
+        let (shared_arc, approx_bytes) = {
+            let held = OWNER_INDEX_CACHE.get().expect("cache init").lock().unwrap();
+            let (_, entry) = held.iter().find(|(p, _)| p == &record).expect("record cached");
+            (Arc::ptr_eq(&entry.base, &entry.effective), entry.approx_bytes)
+        };
+        assert!(shared_arc, "newline-terminated file must share base and effective Arc");
+        // Previously ~371 B/row (~742 KB for 2000 rows); now << 100 B/row (~130 KB).
+        let bytes_per_row = approx_bytes / 2001;
+        assert!(
+            bytes_per_row < 100,
+            "expected compact owner_record_index < 100 B/row (was ~371 B/row), got {bytes_per_row} B/row ({approx_bytes} B)"
+        );
+
+        // Unterminated trailing partial line overlays cleanly without corrupting base.
+        {
+            let mut rf = OpenOptions::new().append(true).open(&record).unwrap();
+            write!(
+                rf,
+                "{}",
+                json!({"id": "partial99", "seat": "seat-02", "session": "sess-02"})
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            owner_matches(&record, "partial9", Some(("seat-02", &acts))).unwrap(),
+            BTreeSet::from(["partial99".to_string()])
+        );
+        let shared_with_partial = {
+            let held = OWNER_INDEX_CACHE.get().expect("cache init").lock().unwrap();
+            let (_, entry) = held.iter().find(|(p, _)| p == &record).expect("record cached");
+            Arc::ptr_eq(&entry.base, &entry.effective)
+        };
+        assert!(!shared_with_partial, "unterminated tail must keep distinct effective overlay");
+
+        evict(&OWNER_INDEX_CACHE, &record);
+        evict(&DIRECTIVE_ACTS_CACHE, &sidecar);
         let _ = fs::remove_dir_all(&root);
     }
 }

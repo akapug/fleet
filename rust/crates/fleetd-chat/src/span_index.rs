@@ -16,7 +16,7 @@
 use crate::error::{ChatError, Result};
 use crate::store::ChatStore;
 use crate::types::ChatRow;
-use fleetd_infra::heap::{over_budget, peek, shallow_hash, HeapSize, Reading, Skip};
+use fleetd_infra::heap::{over_budget, peek, Reading, Skip};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -43,8 +43,8 @@ struct RowSpan {
 /// First ordinal, last ordinal, and occurrence count of a `ChatRow.id` in valid `ChatRow` order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IdPos {
-    first: usize,
-    last: usize,
+    first: u32,
+    last: u32,
     count: u32,
 }
 
@@ -64,6 +64,45 @@ struct AckEntry {
     withdrawn: bool,
 }
 
+/// Sentinel stored in `ts_epochs` when a row's `ts` parses as neither a Fleet stamp nor ISO UTC.
+const TS_NONE: i64 = i64::MIN;
+
+/// Encode a row timestamp into a single `i64` slot:
+/// - `ep * 2` (even): parsed by `crate::readop::parse_ts_epoch` (eligible for `--recent` filtering)
+/// - `(ep * 2) | 1` (odd): parsed only by `UtcTimestamp::parse_iso_utc` (e.g. fractional seconds / offset),
+///   still indexed via `ts_epochs` + bounded `pread` instead of bloating `by_ts_noniso`
+/// - `TS_NONE`: non-ISO timestamp stored in `by_ts_noniso`
+fn encode_ts_slot(ts: &str) -> i64 {
+    if let Some(shifted) = crate::readop::parse_ts_epoch(ts)
+        .and_then(|ep| ep.checked_mul(2))
+        .filter(|&v| v != TS_NONE)
+    {
+        return shifted;
+    }
+    if let Some(shifted) = fleetd_infra::time::UtcTimestamp::parse_iso_utc(ts)
+        .and_then(|utc| utc.unix_parts().0.checked_mul(2))
+        .filter(|&v| v != TS_NONE)
+    {
+        return shifted | 1;
+    }
+    TS_NONE
+}
+
+/// Decode an even `ts_epochs` slot (tagged by `encode_ts_slot` for Fleet stamps) for `--recent` filtering.
+fn decode_recent_epoch(slot: i64) -> Option<i64> {
+    (slot != TS_NONE && (slot & 1) == 0).then_some(slot >> 1)
+}
+
+fn hash_table_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+    let cap = map.capacity();
+    if cap == 0 {
+        return 0;
+    }
+    let scaled = usize::try_from((cap as u128).saturating_mul(8) / 7).unwrap_or(usize::MAX);
+    let buckets = scaled.checked_next_power_of_two().unwrap_or(usize::MAX);
+    buckets.saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
+}
+
 /// Compact incremental index of one room file up to byte offset `len` (always a `\n` boundary).
 struct HeldIndex {
     dev: u64,
@@ -73,20 +112,22 @@ struct HeldIndex {
     mtime_nsec: i64,
     probe: Vec<u8>,
     spans: Vec<RowSpan>,
-    by_id: HashMap<String, IdPos>,
-    by_ts: HashMap<String, usize>,
-    by_idem: HashMap<String, usize>,
-    raw_obj_by_id: HashMap<String, RawIdSpans>,
+    by_id: HashMap<Box<str>, IdPos>,
+    /// Rare fallback for rows whose `ts` does not parse as an ISO epoch (`ts_epoch == i64::MIN`).
+    /// Parseable ISO timestamps resolve via `ts_epochs` + bounded `pread`, saving ~95 B/row.
+    by_ts_noniso: HashMap<Box<str>, u32>,
+    by_idem: HashMap<Box<str>, u32>,
+    raw_obj_by_id: HashMap<Box<str>, RawIdSpans>,
     raw_obj_count: usize,
     acks: Vec<AckEntry>,
     non_empty_lines: usize,
     undecodable: bool,
     has_duplicate_ids: bool,
     has_legacy_rts_reply: bool,
-    react_ords: Vec<usize>,
+    react_ords: Vec<u32>,
     ts_epochs: Vec<i64>,
-    reply_counts: HashMap<String, usize>,
-    last_meta: Option<(String, String)>,
+    reply_counts: HashMap<Box<str>, u32>,
+    last_meta: Option<(Box<str>, Box<str>)>,
     key_heap_bytes: u64,
     heap_bytes: u64,
 }
@@ -102,7 +143,7 @@ impl HeldIndex {
             probe: Vec::new(),
             spans: Vec::new(),
             by_id: HashMap::new(),
-            by_ts: HashMap::new(),
+            by_ts_noniso: HashMap::new(),
             by_idem: HashMap::new(),
             raw_obj_by_id: HashMap::new(),
             raw_obj_count: 0,
@@ -143,17 +184,19 @@ impl HeldIndex {
         ts_epoch: i64,
     ) {
         let ord = self.spans.len();
+        let ord_u32 = u32::try_from(ord).unwrap_or(u32::MAX);
         self.spans.push(span);
         self.ts_epochs.push(ts_epoch);
         if is_react {
-            self.react_ords.push(ord);
+            self.react_ords.push(ord_u32);
         } else {
             if let Some(rt) = reply_to {
-                if let Some(cnt) = self.reply_counts.get_mut(&rt) {
+                if let Some(cnt) = self.reply_counts.get_mut(rt.as_str()) {
                     *cnt = cnt.saturating_add(1);
                 } else {
-                    self.key_heap_bytes = self.key_heap_bytes.saturating_add(rt.capacity() as u64);
-                    self.reply_counts.insert(rt, 1);
+                    let key: Box<str> = rt.into_boxed_str();
+                    self.key_heap_bytes = self.key_heap_bytes.saturating_add(key.len() as u64);
+                    self.reply_counts.insert(key, 1);
                 }
             }
             if has_legacy_rts {
@@ -161,37 +204,41 @@ impl HeldIndex {
             }
         }
         if let Some(id) = id {
-            if self.raw_obj_by_id.contains_key(&id) {
+            if self.raw_obj_by_id.contains_key(id.as_str()) {
                 self.has_duplicate_ids = true;
             }
-            if let Some(pos) = self.by_id.get_mut(&id) {
-                pos.last = ord;
+            if let Some(pos) = self.by_id.get_mut(id.as_str()) {
+                pos.last = ord_u32;
                 pos.count = pos.count.saturating_add(1);
                 self.has_duplicate_ids = true;
             } else {
-                self.key_heap_bytes = self.key_heap_bytes.saturating_add(id.capacity() as u64);
-                self.by_id.insert(id, IdPos { first: ord, last: ord, count: 1 });
+                let key: Box<str> = id.into_boxed_str();
+                self.key_heap_bytes = self.key_heap_bytes.saturating_add(key.len() as u64);
+                self.by_id.insert(key, IdPos { first: ord_u32, last: ord_u32, count: 1 });
             }
         }
         if let Some(idem) = idem_key {
-            if let Some(slot) = self.by_idem.get_mut(&idem) {
-                *slot = ord;
+            if let Some(slot) = self.by_idem.get_mut(idem.as_str()) {
+                *slot = ord_u32;
             } else {
-                self.key_heap_bytes = self.key_heap_bytes.saturating_add(idem.capacity() as u64);
-                self.by_idem.insert(idem, ord);
+                let key: Box<str> = idem.into_boxed_str();
+                self.key_heap_bytes = self.key_heap_bytes.saturating_add(key.len() as u64);
+                self.by_idem.insert(key, ord_u32);
             }
         }
-        if let Some(slot) = self.by_ts.get_mut(&ts) {
-            *slot = ord;
-        } else {
-            let ts_key = ts.clone();
-            self.key_heap_bytes = self.key_heap_bytes.saturating_add(ts_key.capacity() as u64);
-            self.by_ts.insert(ts_key, ord);
+        if ts_epoch == TS_NONE {
+            if let Some(slot) = self.by_ts_noniso.get_mut(ts.as_str()) {
+                *slot = ord_u32;
+            } else {
+                let ts_key: Box<str> = ts.as_str().into();
+                self.key_heap_bytes = self.key_heap_bytes.saturating_add(ts_key.len() as u64);
+                self.by_ts_noniso.insert(ts_key, ord_u32);
+            }
         }
         if let Some((ack_from, ack_ids, withdrawn)) = ack {
             self.record_ack(span, ack_from, ack_ids, withdrawn);
         }
-        self.last_meta = Some((ts, from));
+        self.last_meta = Some((ts.into_boxed_str(), from.into_boxed_str()));
     }
 
     fn record_raw_obj(
@@ -202,15 +249,16 @@ impl HeldIndex {
     ) {
         self.raw_obj_count = self.raw_obj_count.saturating_add(1);
         if let Some(id) = id {
-            if self.by_id.contains_key(&id) {
+            if self.by_id.contains_key(id.as_str()) {
                 self.has_duplicate_ids = true;
             }
-            if let Some(slot) = self.raw_obj_by_id.get_mut(&id) {
+            if let Some(slot) = self.raw_obj_by_id.get_mut(id.as_str()) {
                 slot.last = span;
                 self.has_duplicate_ids = true;
             } else {
-                self.key_heap_bytes = self.key_heap_bytes.saturating_add(id.capacity() as u64);
-                self.raw_obj_by_id.insert(id, RawIdSpans { first: span, last: span });
+                let key: Box<str> = id.into_boxed_str();
+                self.key_heap_bytes = self.key_heap_bytes.saturating_add(key.len() as u64);
+                self.raw_obj_by_id.insert(key, RawIdSpans { first: span, last: span });
             }
         }
         if let Some((ack_from, ack_ids, withdrawn)) = ack {
@@ -218,20 +266,32 @@ impl HeldIndex {
         }
     }
 
+    fn shrink_initial(&mut self) {
+        self.spans.shrink_to_fit();
+        self.ts_epochs.shrink_to_fit();
+        self.react_ords.shrink_to_fit();
+        self.acks.shrink_to_fit();
+        self.by_id.shrink_to_fit();
+        self.by_ts_noniso.shrink_to_fit();
+        self.by_idem.shrink_to_fit();
+        self.raw_obj_by_id.shrink_to_fit();
+        self.reply_counts.shrink_to_fit();
+    }
+
     fn refresh_heap_bytes(&mut self) {
         let spans = self.spans.capacity() * std::mem::size_of::<RowSpan>();
         let acks = self.acks.capacity() * std::mem::size_of::<AckEntry>();
-        let react_ords = self.react_ords.capacity() * std::mem::size_of::<usize>();
+        let react_ords = self.react_ords.capacity() * std::mem::size_of::<u32>();
         let ts_epochs = self.ts_epochs.capacity() * std::mem::size_of::<i64>();
-        let tables = shallow_hash(&self.by_id)
-            + shallow_hash(&self.by_ts)
-            + shallow_hash(&self.by_idem)
-            + shallow_hash(&self.raw_obj_by_id)
-            + shallow_hash(&self.reply_counts);
+        let tables = hash_table_bytes(&self.by_id)
+            + hash_table_bytes(&self.by_ts_noniso)
+            + hash_table_bytes(&self.by_idem)
+            + hash_table_bytes(&self.raw_obj_by_id)
+            + hash_table_bytes(&self.reply_counts);
         let last = self
             .last_meta
             .as_ref()
-            .map_or(0, |(ts, from)| ts.heap_bytes() + from.heap_bytes());
+            .map_or(0, |(ts, from)| ts.len() + from.len());
         self.heap_bytes =
             (spans + acks + react_ords + ts_epochs + tables + self.probe.capacity() + last) as u64
                 + self.key_heap_bytes;
@@ -271,12 +331,14 @@ struct IndexHold {
 }
 
 impl IndexHold {
-    fn drop_room(&mut self, path: &Path, slot: Option<&IndexSlot>) {
+    fn drop_room(&mut self, path: &Path, slot: Option<&IndexSlot>) -> Option<IndexSlot> {
         if slot.is_none_or(|s| self.rooms.get(path).is_some_and(|e| Arc::ptr_eq(&e.0, s))) {
             if let Some(gone) = self.rooms.remove(path) {
                 self.total = self.total.saturating_sub(gone.1);
+                return Some(gone.0);
             }
         }
+        None
     }
 }
 
@@ -372,7 +434,7 @@ fn classify_line(raw: &[u8]) -> ClassifiedLine {
             let reply_to = row.reply_to.filter(|s| !s.is_empty());
             let has_legacy_rts =
                 !is_react && reply_to.is_none() && row.rts.as_deref().is_some_and(|s| !s.is_empty());
-            let ts_epoch = crate::readop::parse_ts_epoch(&row.ts).unwrap_or(i64::MIN);
+            let ts_epoch = encode_ts_slot(&row.ts);
             return ClassifiedLine::ChatRow {
                 id: row.id,
                 ts: row.ts,
@@ -406,6 +468,7 @@ fn sync_from_offset(file: &File, h: &mut HeldIndex, size: u64) -> Result<TailOve
     if h.len >= size {
         return Ok(tail);
     }
+    let was_empty = h.len == 0;
     let mut reader = file;
     reader.seek(SeekFrom::Start(h.len))?;
     let want = size - h.len;
@@ -513,6 +576,9 @@ fn sync_from_offset(file: &File, h: &mut HeldIndex, size: u64) -> Result<TailOve
     }
     if advanced && h.len > 0 {
         h.probe = probe(file, h.len).unwrap_or_default();
+        if was_empty {
+            h.shrink_initial();
+        }
     }
     h.refresh_heap_bytes();
     Ok(tail)
@@ -525,7 +591,8 @@ fn with_synced<T>(
     f: impl FnOnce(&File, &HeldIndex, &TailOverlay) -> Result<T>,
 ) -> Result<Option<T>> {
     let Some((file, meta)) = open_room_regular(path)? else {
-        hold().lock().unwrap_or_else(|e| e.into_inner()).drop_room(path, None);
+        let evicted = hold().lock().unwrap_or_else(|e| e.into_inner()).drop_room(path, None);
+        drop(evicted);
         return Ok(None);
     };
     let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
@@ -560,29 +627,37 @@ fn with_synced<T>(
     *guard = fits.then_some(h);
     drop(guard);
 
-    let mut all = hold().lock().unwrap_or_else(|e| e.into_inner());
-    if !fits {
-        all.drop_room(&path_buf, Some(&slot));
-    } else if let Some(old) = all
-        .rooms
-        .get_mut(&path_buf)
-        .filter(|e| Arc::ptr_eq(&e.0, &slot))
-        .map(|e| std::mem::replace(&mut e.1, kept_bytes))
+    let mut evicted = Vec::new();
     {
-        all.total = all.total.saturating_sub(old).saturating_add(kept_bytes);
-    }
-    while all.total > MAX_HELD_BYTES || all.rooms.len() > MAX_HELD_ROOMS {
-        let Some(oldest) = all
+        let mut all = hold().lock().unwrap_or_else(|e| e.into_inner());
+        if !fits {
+            if let Some(gone) = all.drop_room(&path_buf, Some(&slot)) {
+                evicted.push(gone);
+            }
+        } else if let Some(old) = all
             .rooms
-            .iter()
-            .filter(|(p, _)| **p != path_buf)
-            .min_by_key(|(_, e)| e.2)
-            .map(|(p, _)| p.clone())
-        else {
-            break;
-        };
-        all.drop_room(&oldest, None);
+            .get_mut(&path_buf)
+            .filter(|e| Arc::ptr_eq(&e.0, &slot))
+            .map(|e| std::mem::replace(&mut e.1, kept_bytes))
+        {
+            all.total = all.total.saturating_sub(old).saturating_add(kept_bytes);
+        }
+        while all.total > MAX_HELD_BYTES || all.rooms.len() > MAX_HELD_ROOMS {
+            let Some(oldest) = all
+                .rooms
+                .iter()
+                .filter(|(p, _)| **p != path_buf)
+                .min_by_key(|(_, e)| e.2)
+                .map(|(p, _)| p.clone())
+            else {
+                break;
+            };
+            if let Some(gone) = all.drop_room(&oldest, None) {
+                evicted.push(gone);
+            }
+        }
     }
+    drop(evicted);
     Ok(Some(out))
 }
 
@@ -610,7 +685,7 @@ fn last_span_by_id(h: &HeldIndex, tail: &TailOverlay, id: &str) -> Option<RowSpa
             return Some(t.span);
         }
     }
-    h.by_id.get(id).map(|p| h.spans[p.last])
+    h.by_id.get(id).map(|p| h.spans[p.last as usize])
 }
 
 fn last_span_by_idem(h: &HeldIndex, tail: &TailOverlay, key: &str) -> Option<RowSpan> {
@@ -619,7 +694,7 @@ fn last_span_by_idem(h: &HeldIndex, tail: &TailOverlay, key: &str) -> Option<Row
             return Some(t.span);
         }
     }
-    h.by_idem.get(key).map(|&ord| h.spans[ord])
+    h.by_idem.get(key).map(|&ord| h.spans[ord as usize])
 }
 
 /// Match result for `post::commit_row` checking both `row_key` and `idem_key` in one incremental pass.
@@ -657,13 +732,28 @@ pub(crate) fn find_prior_for_commit_path(
 /// Find the last valid `ChatRow` matching exact/prefix `id` or exact `ts` (for `post::reply`).
 pub(crate) fn find_reply_target_path(path: &Path, reply_to_id: &str) -> Result<Option<ChatRow>> {
     let Some(res) = with_synced(path, |file, h, tail| {
-        let mut best_ord: Option<usize> = h.by_ts.get(reply_to_id).copied();
+        let mut best_ord: Option<usize> = None;
+        let target_slot = encode_ts_slot(reply_to_id);
+        if target_slot != TS_NONE {
+            for ord in (0..h.ts_epochs.len()).rev() {
+                if h.ts_epochs[ord] == target_slot
+                    && read_chat_row_at(file, h.spans[ord])?.ts == reply_to_id
+                {
+                    best_ord = Some(ord);
+                    break;
+                }
+            }
+        } else if let Some(&ord) = h.by_ts_noniso.get(reply_to_id) {
+            best_ord = Some(ord as usize);
+        }
         if let Some(exact) = h.by_id.get(reply_to_id) {
-            best_ord = Some(best_ord.map_or(exact.last, |cur| cur.max(exact.last)));
+            let last = exact.last as usize;
+            best_ord = Some(best_ord.map_or(last, |cur| cur.max(last)));
         }
         for (id, pos) in &h.by_id {
             if id.starts_with(reply_to_id) {
-                best_ord = Some(best_ord.map_or(pos.last, |cur| cur.max(pos.last)));
+                let last = pos.last as usize;
+                best_ord = Some(best_ord.map_or(last, |cur| cur.max(last)));
             }
         }
         let mut best_span = best_ord.map(|ord| h.spans[ord]);
@@ -710,7 +800,7 @@ pub(crate) fn unique_pos_by_id(store: &ChatStore, room: &str, id: &str) -> Resul
         if count != 1 {
             return Ok(None);
         }
-        Ok(Some(base.map_or(h.spans.len(), |p| p.first)))
+        Ok(Some(base.map_or(h.spans.len(), |p| p.first as usize)))
     })?
     else {
         return Ok(None);
@@ -752,7 +842,7 @@ pub(crate) fn read_rows_page_path(
         let total = h.spans.len() + usize::from(tail.chat_row.is_some());
         let (start, reset) = match after_id {
             Some(anchor) => {
-                let pos = h.by_id.get(anchor).map(|p| p.first).or_else(|| {
+                let pos = h.by_id.get(anchor).map(|p| p.first as usize).or_else(|| {
                     tail.chat_row
                         .as_ref()
                         .filter(|t| t.id.as_deref() == Some(anchor))
@@ -809,7 +899,7 @@ pub(crate) fn room_summary_path(path: &Path) -> Result<SpanSummary> {
         let (last_ts, last_from) = if let Some(t) = &tail.chat_row {
             (Some(t.ts.clone()), Some(t.from.clone()))
         } else if let Some((ts, from)) = &h.last_meta {
-            (Some(ts.clone()), Some(from.clone()))
+            (Some(ts.to_string()), Some(from.to_string()))
         } else {
             (None, None)
         };
@@ -834,7 +924,7 @@ pub(crate) fn find_first_obj_by_id_path(
 }
 
 fn first_obj(file: &File, h: &HeldIndex, tail: &TailOverlay, id: &str) -> Result<Option<crate::render::Row>> {
-    let mut best = h.by_id.get(id).map(|p| h.spans[p.first]);
+    let mut best = h.by_id.get(id).map(|p| h.spans[p.first as usize]);
     if let Some(raw) = h.raw_obj_by_id.get(id) {
         if best.is_none_or(|b| raw.first.at < b.at) { best = Some(raw.first); }
     }
@@ -886,7 +976,7 @@ pub(crate) fn find_last_obj_by_id_path(
             }
         }
         if best.is_none() {
-            best = h.by_id.get(id).map(|p| h.spans[p.last]);
+            best = h.by_id.get(id).map(|p| h.spans[p.last as usize]);
             if let Some(raw) = h.raw_obj_by_id.get(id) {
                 if best.is_none_or(|b| raw.last.at > b.at) {
                     best = Some(raw.last);
@@ -947,7 +1037,10 @@ pub(crate) fn find_terminated_id_from_path(
     let res = with_synced(path, |file, h, _tail| {
         let size = file.metadata()?.len();
         let off = if past <= size { past } else { 0 };
-        let chat_spans = h.by_id.get(row_id).map(|p| (h.spans[p.first], h.spans[p.last]));
+        let chat_spans = h
+            .by_id
+            .get(row_id)
+            .map(|p| (h.spans[p.first as usize], h.spans[p.last as usize]));
         let raw_spans = h.raw_obj_by_id.get(row_id).map(|r| (r.first, r.last));
         let earliest = match (chat_spans, raw_spans) {
             (Some((c, _)), Some((r, _))) => Some(if c.at <= r.at { c } else { r }),
@@ -1014,7 +1107,7 @@ pub(crate) fn first_occurrences_by_ids_path(
     with_synced(path, |_file, h, tail| {
         let mut starts = Vec::with_capacity(wanted.len());
         for &id in wanted {
-            let mut best: Option<u64> = h.by_id.get(id).map(|p| h.spans[p.first].at);
+            let mut best: Option<u64> = h.by_id.get(id).map(|p| h.spans[p.first as usize].at);
             if let Some(raw) = h.raw_obj_by_id.get(id) {
                 if best.is_none_or(|b| raw.first.at < b) {
                     best = Some(raw.first.at);
@@ -1056,8 +1149,9 @@ pub(crate) fn pull_start_for_ids_path(
         }
         let mut min_k: Option<usize> = None;
         for id in ids {
-            if let Some(pos) = h.by_id.get(id) {
-                min_k = Some(min_k.map_or(pos.first, |k| k.min(pos.first)));
+            if let Some(pos) = h.by_id.get(id.as_str()) {
+                let first = pos.first as usize;
+                min_k = Some(min_k.map_or(first, |k| k.min(first)));
             }
         }
         if min_k.is_none() {
@@ -1139,7 +1233,9 @@ fn is_clean_display_index(h: &HeldIndex, tail: &TailOverlay) -> bool {
 
 fn is_react_ord(h: &HeldIndex, tail: &TailOverlay, ord: usize) -> bool {
     if ord < h.spans.len() {
-        h.react_ords.binary_search(&ord).is_ok()
+        u32::try_from(ord)
+            .ok()
+            .is_some_and(|o| h.react_ords.binary_search(&o).is_ok())
     } else {
         tail.chat_row.as_ref().is_some_and(|t| t.is_react)
     }
@@ -1162,7 +1258,8 @@ fn ordinal_of(h: &HeldIndex, tail: &TailOverlay, ord: usize) -> Option<usize> {
     if is_react_ord(h, tail, ord) {
         return None;
     }
-    Some(ord + 1 - h.react_ords.partition_point(|&r| r < ord))
+    let target = u32::try_from(ord).unwrap_or(u32::MAX);
+    Some(ord + 1 - h.react_ords.partition_point(|&r| r < target))
 }
 
 fn span_of(h: &HeldIndex, tail: &TailOverlay, ord: usize) -> RowSpan {
@@ -1177,13 +1274,13 @@ fn ts_epoch_of(h: &HeldIndex, tail: &TailOverlay, ord: usize) -> i64 {
     if ord < h.ts_epochs.len() {
         h.ts_epochs[ord]
     } else {
-        tail.chat_row.as_ref().map_or(i64::MIN, |t| t.ts_epoch)
+        tail.chat_row.as_ref().map_or(TS_NONE, |t| t.ts_epoch)
     }
 }
 
 fn find_id_ord(h: &HeldIndex, tail: &TailOverlay, id: &str) -> Option<usize> {
     if let Some(pos) = h.by_id.get(id) {
-        return Some(pos.first);
+        return Some(pos.first as usize);
     }
     tail.chat_row
         .as_ref()
@@ -1192,7 +1289,7 @@ fn find_id_ord(h: &HeldIndex, tail: &TailOverlay, id: &str) -> Option<usize> {
 }
 
 fn reply_count_for(h: &HeldIndex, tail: &TailOverlay, id: &str) -> usize {
-    let base = h.reply_counts.get(id).copied().unwrap_or(0);
+    let base = h.reply_counts.get(id).copied().unwrap_or(0) as usize;
     let tail_hit = tail
         .chat_row
         .as_ref()
@@ -1251,8 +1348,9 @@ pub(crate) fn resolve_reply_ref_path(
             let mut hit_ord: Option<usize> = None;
             let mut hit_count = 0usize;
             for (id, pos) in &h.by_id {
-                if id.starts_with(reference) && !is_react_ord(h, tail, pos.first) {
-                    hit_ord = Some(pos.first);
+                let first = pos.first as usize;
+                if id.starts_with(reference) && !is_react_ord(h, tail, first) {
+                    hit_ord = Some(first);
                     hit_count += 1;
                     if hit_count > 1 {
                         return Ok(Some(None));
@@ -1285,7 +1383,7 @@ pub(crate) fn resolve_reply_ref_path(
                 let target = (if n > 0 { n - 1 } else { len + n }) as usize;
                 let mut ord = target;
                 for &r in &h.react_ords {
-                    if r <= ord {
+                    if (r as usize) <= ord {
                         ord += 1;
                     } else {
                         break;
@@ -1493,8 +1591,7 @@ pub(crate) fn read_window_for_display_path(
         let mut selected_ords: Vec<usize> = (since.min(total)..total).collect();
         if let Some(at) = q.recent {
             selected_ords.retain(|&ord| {
-                let ts = ts_epoch_of(h, tail, ord);
-                ts != i64::MIN && (ts as f64) >= at
+                decode_recent_epoch(ts_epoch_of(h, tail, ord)).is_some_and(|ts| (ts as f64) >= at)
             });
         }
         let omitted = limit.map_or(0, |l| selected_ords.len().saturating_sub(l));
@@ -1592,4 +1689,221 @@ pub(crate) fn census() -> Vec<Reading> {
         }
     }
     vec![reading.entries(rows).bytes(bytes)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    #[test]
+    fn compact_span_index_drops_iso_by_ts_bloat_and_preserves_reply_lookup_parity() {
+        assert_eq!(std::mem::size_of::<IdPos>(), 12);
+
+        let dir = std::env::temp_dir().join(format!(
+            "g5-span-index-compact-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("room.jsonl");
+
+        {
+            let mut fh = File::create(&path).unwrap();
+            for i in 0..2000usize {
+                let sec = i % 60;
+                let min = (i / 60) % 60;
+                let hr = i / 3600;
+                let ts = format!("2026-12-18T{hr:02}:{min:02}:{sec:02}Z");
+                writeln!(
+                    fh,
+                    "{}",
+                    json!({
+                        "id": format!("{i:012x}"),
+                        "ts": ts,
+                        "from": "seat-a",
+                        "room": "room",
+                        "text": format!("row {i}")
+                    })
+                )
+                .unwrap();
+            }
+            // Same-second subsecond ISO rows + a non-ISO legacy timestamp row.
+            writeln!(
+                fh,
+                "{}",
+                json!({
+                    "id": "subsec000001",
+                    "ts": "2026-12-18T12:34:56.111Z",
+                    "from": "seat-a",
+                    "room": "room",
+                    "text": "subsec 1"
+                })
+            )
+            .unwrap();
+            writeln!(
+                fh,
+                "{}",
+                json!({
+                    "id": "subsec000002",
+                    "ts": "2026-12-18T12:34:56.222Z",
+                    "from": "seat-b",
+                    "room": "room",
+                    "text": "subsec 2"
+                })
+            )
+            .unwrap();
+            writeln!(
+                fh,
+                "{}",
+                json!({
+                    "id": "noniso000001",
+                    "ts": "legacy-custom-ts",
+                    "from": "seat-c",
+                    "room": "room",
+                    "text": "non-iso"
+                })
+            )
+            .unwrap();
+            fh.flush().unwrap();
+        }
+
+        // Exact ISO timestamp lookup (including subsecond disambiguation within the same epoch second).
+        let r1 = find_reply_target_path(&path, "2026-12-18T12:34:56.111Z")
+            .unwrap()
+            .expect("subsec 1 found");
+        assert_eq!(r1.id.as_deref(), Some("subsec000001"));
+        let r2 = find_reply_target_path(&path, "2026-12-18T12:34:56.222Z")
+            .unwrap()
+            .expect("subsec 2 found");
+        assert_eq!(r2.id.as_deref(), Some("subsec000002"));
+        // Non-ISO timestamp lookup via by_ts_noniso fallback.
+        let r3 = find_reply_target_path(&path, "legacy-custom-ts")
+            .unwrap()
+            .expect("non-iso found");
+        assert_eq!(r3.id.as_deref(), Some("noniso000001"));
+        // Exact and prefix ID lookup still resolve identically.
+        let r4 = find_reply_target_path(&path, "0000000007cf")
+            .unwrap()
+            .expect("exact id found");
+        assert_eq!(r4.id.as_deref(), Some("0000000007cf"));
+        let r5 = find_reply_target_path(&path, "subsec0000")
+            .unwrap()
+            .expect("prefix id resolves to newest");
+        assert_eq!(r5.id.as_deref(), Some("subsec000002"));
+
+        // Verify compact heap footprint: << 120 B/row (down from ~230 B/row) and only 1 non-ISO ts stored.
+        let (heap_bytes, rows, noniso_len) = {
+            let all = hold().lock().unwrap();
+            let slot = Arc::clone(&all.rooms.get(&path).expect("room indexed").0);
+            drop(all);
+            let g = slot.lock().unwrap();
+            let h = g.as_ref().expect("held index");
+            (h.heap_bytes, h.spans.len(), h.by_ts_noniso.len())
+        };
+        assert_eq!(rows, 2003);
+        assert_eq!(noniso_len, 1, "only non-ISO timestamps belong in by_ts_noniso");
+        assert!(
+            heap_bytes < 115 * 2003,
+            "expected compact span_index < 115 B/row (was ~230 B/row), got {heap_bytes} B / {rows} rows"
+        );
+
+        // Rewrite invalidation drops stale entries cleanly.
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({
+                    "id": "fresh0000001",
+                    "ts": "2026-12-18T13:00:00Z",
+                    "from": "seat-a",
+                    "room": "room",
+                    "text": "fresh"
+                })
+            ),
+        )
+        .unwrap();
+        assert!(find_reply_target_path(&path, "legacy-custom-ts").unwrap().is_none());
+        assert_eq!(
+            find_reply_target_path(&path, "2026-12-18T13:00:00Z")
+                .unwrap()
+                .and_then(|r| r.id),
+            Some("fresh0000001".to_string())
+        );
+
+        let evicted = hold().lock().unwrap().drop_room(&path, None);
+        drop(evicted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn census_reports_busy_while_hold_locked_and_recovers_after_release() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "g5-span-index-census-busy-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("room.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({
+                    "id": "busy00000001",
+                    "ts": "2026-12-19T00:00:00Z",
+                    "from": "seat-a",
+                    "room": "room",
+                    "text": "hello"
+                })
+            ),
+        )
+        .unwrap();
+        assert!(find_reply_target_path(&path, "busy00000001").unwrap().is_some());
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = hold().lock().unwrap_or_else(|e| e.into_inner());
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("holder acquired hold lock");
+
+        let busy = census().into_iter().next().expect("span_index reading");
+        assert_eq!(
+            busy.skipped.as_deref(),
+            Some("skipped: busy"),
+            "non-blocking census must report skipped: busy while HOLD is locked: {busy:?}"
+        );
+        assert!(busy.bytes.is_none(), "skipped: busy reading must report bytes=None: {busy:?}");
+
+        let _ = release_tx.send(());
+        holder.join().expect("holder released hold lock");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ready = loop {
+            let r = census().into_iter().next().expect("span_index reading");
+            if r.skipped.as_deref() != Some("skipped: busy") || Instant::now() >= deadline {
+                break r;
+            }
+            std::thread::yield_now();
+        };
+        assert!(
+            ready.skipped.is_none(),
+            "census must recover once HOLD is released: {ready:?}"
+        );
+        assert!(
+            ready.entries >= 1 && ready.bytes.is_some_and(|b| b > 0 && b <= MAX_HELD_BYTES),
+            "recovered census must report indexed entries and bounded bytes: {ready:?}"
+        );
+
+        let evicted = hold().lock().unwrap().drop_room(&path, None);
+        drop(evicted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -58,14 +58,6 @@ pub(crate) fn now_epoch() -> f64 {
     fleetd_bones::clock::now_utc().as_unix_f64()
 }
 
-pub(crate) fn family_word(word: &str, s: &Setting) -> String {
-    words(s, "capacity.provider_families")
-        .iter()
-        .filter_map(|w| w.split_once('=').map(|(p, f)| (p.trim().to_owned(), f.trim().to_owned())))
-        .rfind(|(p, f)| !p.is_empty() && !f.is_empty() && p == word)
-        .map_or_else(|| word.to_owned(), |(_, f)| f)
-}
-
 /// A consumer's own record under `<global>/.state/<name>`: absent is None, a file that does not read is Err.
 pub(crate) fn read_record(path: &std::path::Path) -> Result<Option<Value>, String> {
     match crate::wake::read::read_regular(path)? {
@@ -189,9 +181,10 @@ impl PassCensus {
     }
 }
 
-/// Mount every body of group B on `bones` over `duty`'s tree, with the seams the front binds.
-pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), String> {
-    crate::reservepark::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 reserve-park: {e}"))?;
+/// Mount every body of group B on `bones` over `duty`'s tree, with the seams the front binds; `gates` is the planner's
+/// api-credit fallback verdict the reserve park reads (reservepark.rs, THE FALLBACK), None where it is not bound.
+pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<crate::reservepark::CreditGates>) -> Result<(), String> {
+    crate::reservepark::mount(bones, Arc::clone(&duty), seams.clone(), gates).map_err(|e| format!("duty 2 reserve-park: {e}"))?;
     crate::restlive::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-affects: {e}"))?;
     crate::seatmem::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-memory: {e}"))?;
     crate::harnessver::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-harness: {e}"))?;

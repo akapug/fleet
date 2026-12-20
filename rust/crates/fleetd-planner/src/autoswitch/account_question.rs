@@ -1,8 +1,11 @@
 //! Claude Code's account question, the last thing an account switch leaves open. After the fleet home moved, a
-//! running seat's next message is answered by two pages (2.1.347): "This session belongs to another account", its
-//! cursor on "Exit Claude Code", and after "Copy to <email> (<name>) and continue" a second one, "Copy this session
-//! to <email>?", its cursor on "Go Back". A bare Enter ends the seat on the first page and undoes the choice on the
-//! second, so no key goes that a read of the screen did not place.
+//! running seat's next message is answered by two pages: "This session belongs to another account", its cursor on
+//! "Exit Claude Code", and after "Copy to <email> (<name>) and continue" a second one, "Copy this session to
+//! <email>?", its cursor on "Go Back". A bare Enter ends the seat on the first page and undoes the choice on the
+//! second, so no key goes that a read of the screen did not place. The rows, as each of those versions draws them,
+//! and the only ones a key goes into: "Exit Claude Code", "Change login", "Copy to <email> (<name>) and continue",
+//! then "enter to confirm"; and "Copy this session to <email>?" over "Continue", "Go Back", then "enter to
+//! confirm".
 //!
 //! Copying shares the conversation with another account, so `autoswitch.account_copy_auto_send` is off as shipped: the seat's
 //! lead is told once, with the exact choice. On, it is answered only for the account the fleet home points at now, in the
@@ -21,6 +24,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 const HEAD: &str = "This session belongs to another account";
+/// The family a Claude Code account's pool is listed under in capacity.homed_pools (publisher/mod.rs FAMILIES).
+const CLAUDE_POOL_FAMILY: &str = "anthropic";
 const SIGNED_IN: &str = "Logged in as ";
 const EXIT: &str = "Exit Claude Code";
 const CHANGE: &str = "Change login";
@@ -29,7 +34,11 @@ const COPY_END: &str = " and continue";
 const CONFIRM_HEAD: &str = "Copy this session to ";
 const CONTINUE: &str = "Continue";
 const BACK: &str = "Go Back";
-const FOOTER: &str = "enter to confirm";
+const CHOOSE_FOOTER: &str = "enter to confirm \u{b7} esc to exit";
+const CONFIRM_FOOTER: &str = "enter to confirm \u{b7} esc to go back";
+/// Why a page is refused for how it is drawn, whatever its cursor: kept with the rows that were seen ([`drawn`]).
+const NOT_WHOLE: &str = "its question does not read whole";
+const NOT_KNOWN: &str = "its options are not the ones fleet knows, row for row";
 /// How many more settles the last page gets to leave the screen.
 const COPY_READS: usize = 5;
 
@@ -65,31 +74,60 @@ fn address(text: &str) -> Option<String> {
     word.contains('@').then_some(word)
 }
 
+/// A row a page offers, by its words.
+type Shape = fn(&str) -> bool;
+
+/// A row that offers a copy at all: enough to know the page is the question.
+fn copies(text: &str) -> bool {
+    text.starts_with(COPY) && address(&text[COPY.len()..]).is_some()
+}
+
+/// The copy row whole: "Copy to <email> and continue", or "Copy to <email> (<name>) and continue" with <name> one group
+/// that holds no parentheses of its own. More words may change what the row does.
+fn copies_whole(text: &str) -> bool {
+    let Some(offer) = text.strip_prefix(COPY).and_then(|t| t.strip_suffix(COPY_END)) else { return false };
+    let (email, name) = offer.split_once(' ').map_or((offer, None), |(email, name)| (email, Some(name)));
+    let bare = |s: &str| !s.is_empty() && !s.contains(['(', ')']);
+    email.contains('@') && bare(email) && name.is_none_or(|n| n.strip_prefix('(').and_then(|n| n.strip_suffix(')')).is_some_and(bare))
+}
+
+/// Each page's options, in the order Claude Code draws them (2.1.347 to 2.1.353), and the one that carries the session over.
+static CHOOSE: [Shape; 3] = [|t| t == EXIT, |t| t == CHANGE, copies_whole];
+static CONFIRM: [Shape; 2] = [|t| t == CONTINUE, |t| t == BACK];
+
 /// The question page `screen` ends on, or None. Its last option is within `last_rows` non-blank rows of the end and no
 /// cursor row follows: below a page only quoted in a conversation, the seat's own input box draws one.
 pub(super) fn read(screen: &str, last_rows: usize) -> Option<Question> {
     let rows: Vec<(bool, &str)> = screen.lines().map(row).filter(|(cursor, text)| *cursor || !text.is_empty()).collect();
     let head = rows.iter().rposition(|(_, t)| t.starts_with(HEAD) || (t.starts_with(CONFIRM_HEAD) && address(&t[CONFIRM_HEAD.len()..]).is_some()))?;
-    let body = &rows[head + 1..];
-    let find = |want: &dyn Fn(&str) -> bool| body.iter().position(|(_, t)| want(t));
-    let (page, email, signed_in, first, last, target, fault) = if rows[head].1.starts_with(CONFIRM_HEAD) {
-        let (go, back) = (find(&|t| t == CONTINUE)?, find(&|t| t == BACK)?);
-        let email = address(&rows[head].1[CONFIRM_HEAD.len()..])?;
-        (Page::Confirm, email.clone(), Some(email), go.min(back), go.max(back), go, None)
+    let (asked, body) = (rows[head].1, &rows[head + 1..]);
+    let find = |want: Shape| body.iter().position(|(_, t)| want(t));
+    let (page, shapes, footer, target, email, signed_in, whole) = if let Some(rest) = asked.strip_prefix(CONFIRM_HEAD) {
+        let email = address(rest)?;
+        let whole = rest.strip_suffix('?').is_some_and(|a| !a.contains(char::is_whitespace));
+        find(CONFIRM[1])?;
+        (Page::Confirm, &CONFIRM[..], CONFIRM_FOOTER, find(CONFIRM[0])?, email.clone(), Some(email), whole)
     } else {
-        let copy = find(&|t| t.starts_with(COPY) && address(&t[COPY.len()..]).is_some())?;
+        let copy = find(copies)?;
         let email = address(&body[copy].1[COPY.len()..])?;
-        let signed_in = find(&|t| t.starts_with(SIGNED_IN)).and_then(|at| address(&body[at].1[SIGNED_IN.len()..]));
-        let others = [find(&|t| t == EXIT), find(&|t| t == CHANGE)];
-        let fault = if !body[copy].1.ends_with(COPY_END) {
-            Some("its copy option does not read whole")
-        } else if others.contains(&None) || find(&|t| t.to_lowercase().starts_with(FOOTER)).is_none_or(|at| at < copy) {
-            Some("its options are not the ones fleet knows")
-        } else {
-            None
-        };
-        let seen = || others.iter().flatten().copied().chain([copy]);
-        (Page::Choose, email, signed_in, seen().min()?, seen().max()?, copy, fault)
+        let signed_in = find(|t| t.starts_with(SIGNED_IN)).and_then(|at| address(&body[at].1[SIGNED_IN.len()..]));
+        (Page::Choose, &CHOOSE[..], CHOOSE_FOOTER, copy, email, signed_in, asked == HEAD && copies_whole(body[copy].1))
+    };
+    let seen: Vec<usize> = shapes.iter().filter_map(|shape| find(*shape)).collect();
+    // The row that offers the copy bounds the page even when it does not read whole, so its cursor there is a cursor on the
+    // page, a fault, and never a question unseen.
+    let span = || seen.iter().copied().chain([target]);
+    let (first, last) = (span().min()?, span().max()?);
+    let known = seen.len() == shapes.len()
+        && seen.iter().enumerate().all(|(i, at)| *at == first + i)
+        && shapes.iter().all(|shape| body.iter().filter(|(_, t)| shape(t)).count() == 1)
+        && body.get(last + 1).is_some_and(|(cursor, t)| !cursor && t.to_lowercase() == footer);
+    let fault = if !whole {
+        Some(NOT_WHOLE)
+    } else if !known {
+        Some(NOT_KNOWN)
+    } else {
+        None
     };
     if last + last_rows < body.len() || body[last + 1..].iter().any(|(cursor, _)| *cursor) {
         return None;
@@ -100,6 +138,37 @@ pub(super) fn read(screen: &str, last_rows: usize) -> Option<Question> {
         _ => Err(fault.unwrap_or("its cursor is not proven on one option").to_owned()),
     };
     Some(Question { page, email, signed_in, options: body[first..=last].iter().map(|(_, t)| (*t).to_owned()).collect(), cursor, target: target - first })
+}
+
+/// The rows of a page fleet refused for how it is drawn, as the next cure's fixture: the non-empty rows from the question
+/// through the footer, the cursor's marked "> ", each address masked to `<acct>@domain`, at most `max` of them. Empty for a
+/// page whose cursor was refused for any other reason, or that is not a question.
+pub(super) fn drawn(screen: &str, last_rows: usize, max: usize) -> Vec<String> {
+    if !read(screen, last_rows).is_some_and(|q| q.cursor.as_ref().is_err_and(|why| why == NOT_WHOLE || why == NOT_KNOWN)) {
+        return Vec::new();
+    }
+    let rows: Vec<(bool, &str)> = screen.lines().map(row).filter(|(cursor, text)| *cursor || !text.is_empty()).collect();
+    let head = rows.iter().rposition(|(_, t)| t.starts_with(HEAD) || t.starts_with(CONFIRM_HEAD)).unwrap_or(0);
+    let footer = |t: &str| t.to_lowercase().starts_with("enter to ");
+    // Without the end marker, subsequent rows may belong to the surrounding conversation.
+    let Some(at) = rows[head..].iter().position(|(_, t)| footer(t)) else { return Vec::new() };
+    rows[head..=head + at].iter().take(max).map(|(cursor, text)| format!("{}{}", if *cursor { "> " } else { "" }, mask(text))).collect()
+}
+
+/// `text` with the local part of every address replaced by `<acct>`; the domain and every run of spaces stay, since a
+/// column's padding is part of how a page is drawn.
+fn mask(text: &str) -> String {
+    // Preserve separators and padding, never an interior prefix. If several addresses are
+    // joined by an unknown separator, keep only the last domain rather than a local part.
+    text.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .map(|word| match word.rsplit_once('@') {
+            Some((local, domain)) => {
+                let opening = local.len() - local.trim_start_matches(['(', '<', '[', '"']).len();
+                format!("{}<acct>@{domain}", &local[..opening])
+            }
+            None => word.to_owned(),
+        })
+        .collect()
 }
 
 /// A transcript's `session-owner` and `derived-from` rows, the whole file read a line at a time. A row that names either and
@@ -160,18 +229,35 @@ impl Pass<'_> {
     /// Why `seat`'s project keeps its conversations to itself, or Ok: a seat of that project runs on an account the owner
     /// excluded, so the project has an account of its own. A seat whose project is not recorded is a person's to place. Only a
     /// Claude Code seat is on a Claude account: another vendor's seat of the project names none and says nothing here.
+    ///
+    /// An excluded account `capacity.homed_pools` homes to ANOTHER project is that project's, by the owner's word, and
+    /// a seat of this one placed on it is a guest there. Whose the conversation itself is stays `came_from_pool`'s to
+    /// prove.
     fn project_shares(&self, rec: &Value) -> Result<(), String> {
         // By its folder's name, as never_copied reads it: a record may name the project or its path.
-        let of = |r: &Value| r["project"].as_str().map(str::trim).map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_lowercase()).filter(|p| !p.is_empty());
+        let folder = |p: &str| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_lowercase();
+        let of = |r: &Value| r["project"].as_str().map(str::trim).map(folder).filter(|p| !p.is_empty());
         let project = of(rec).ok_or("its record names no project to hold against excluded accounts and autoswitch.account_copy_never")?;
         let records = self.seams.records().map_err(|e| format!("the seat register did not read ({e})"))?;
         let max = self.bytes("autoswitch.claude_json_max_bytes");
         let native = self.s.text("seats.native_harness");
+        let owners = fleetd_seats::rehome::homed_owners(Some(&json!(self.s.words("capacity.homed_pools"))));
+        // A guest only on positive, unambiguous evidence: the account (by address or its m- measured key) is homed by
+        // Claude pools only to one other project, named. Another vendor's pool on the same address says nothing about the
+        // Claude account; a blank project, this project, or two projects keep the refusal.
+        let guest = |email: &str| {
+            let key = super::rule::measured_key(email);
+            let mine: Vec<&str> = owners.iter()
+                .filter(|(family, a, _)| family.as_str() == CLAUDE_POOL_FAMILY && (if a.starts_with("m-") { a.clone() } else { super::rule::measured_key(a) }) == key)
+                .map(|(_, _, p)| p.as_str()).collect();
+            let Some(first) = mine.first().map(|p| folder(p)) else { return false };
+            !first.is_empty() && first != project && mine.iter().all(|p| folder(p) == first)
+        };
         for (seat, r) in records.iter().filter(|(_, r)| of(r).as_ref() == Some(&project) && r["harness"].as_str().is_none_or(|h| h.starts_with(&native))) {
             let Some(home) = r["config_home"].as_str().filter(|h| !h.trim().is_empty()) else { continue };
             // An account that does not read may be the excluded one: it refuses.
             let email = email_of(Path::new(home), max).ok_or_else(|| format!("the account of {seat}, a seat of its project {project}, did not read"))?;
-            if self.rule.excluded.iter().any(|e| e.trim().eq_ignore_ascii_case(&email)) {
+            if self.rule.excluded.iter().any(|e| e.trim().eq_ignore_ascii_case(&email)) && !guest(&email) {
                 return Err(format!("its project {project} has an account of its own ({email}, in switchrule.excluded_homes)"));
             }
         }
@@ -305,13 +391,39 @@ impl Pass<'_> {
         let body = format!("fleet-autoswitch: {seat} is stopped at Claude Code's account question ({HEAD}); {pressed}: {why}. The exact choice its pane \
 needs: {choice}. Move the cursor there before Enter: it starts on \"{EXIT}\", then on \"{BACK}\".{unchecked}");
         let generation = fleetd_infra::crypto::sha256_hex(bound.to_string().as_bytes());
-        let told = self.page_lead(Some(seat), &body, &format!("autoswitch/account-question/{kind}/{seat}/{}", generation.get(..16).unwrap_or_default()));
+        let told = self.tell_question(seat, &body, &format!("autoswitch/account-question/{kind}/{seat}/{}", generation.get(..16).unwrap_or_default()), lines);
         lines.push(format!("account question {seat}: {why}; {pressed}; {told}"));
         // A page that did not go is owed: the next pass tells it. A stuck attempt is kept either way, so it is never replayed.
         if kind == "stuck" || told.starts_with("page: ") || told.ends_with("posted") {
-            asked.insert(seat.to_owned(), json!({"binding": bound, "kind": kind, "why": why, "source": source, "at": self.now}));
+            let mut row = json!({"binding": bound, "kind": kind, "why": why, "source": source, "at": self.now});
+            let kept = drawn(&pane.screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize, self.num("autoswitch.account_question_rows_max").max(0.0) as usize);
+            if !kept.is_empty() { row["rows"] = json!(kept); }
+            asked.insert(seat.to_owned(), row);
         }
         None
+    }
+
+    /// Whom a question fleet leaves standing is told to: the seat's lead, unless the seat is its own lead or has none.
+    /// Then no seat can read the page, since its pane is the one the question blocks. The owner is phoned instead, when
+    /// `autoswitch.push_alarm_classes` names `account_question`, and the room is told either way.
+    fn tell_question(&self, seat: &str, body: &str, key: &str, lines: &mut Vec<String>) -> String {
+        let who = match self.seams.lead(seat) {
+            Ok(Some(lead)) if lead != seat => return self.page_to(Ok(Some(lead)), body, key),
+            Ok(Some(_)) => "it is its own lead",
+            Ok(None) => "it has no lead",
+            Err(e) => return self.page_to(Err(e), body, key),
+        };
+        let posted = self.say(body);
+        if !self.phone_alarm_enabled("account_question") {
+            return format!("{who} and autoswitch.push_alarm_classes does not name account_question, so the owner's phone was not paged; the room: {posted}");
+        }
+        // The phone's words name no account or path.
+        let phone = format!("{seat} is stopped at Claude Code's account question, and fleet pressed nothing: its pane needs a person. Fleet alerts has the exact choice.");
+        if self.phone_alarm(&phone, lines) {
+            format!("page: the owner's phone, as {who}; the room: {posted}")
+        } else {
+            format!("{who}, and the owner's phone page did not go; the room: {posted}")
+        }
     }
 
     pub(super) fn name_copy(&self, seat: &str, read: &Result<Option<DialogPane>, String>, asked: &mut Map<String, Value>, lines: &mut Vec<String>) {

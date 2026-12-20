@@ -252,6 +252,11 @@ fn header_value(value: &str) -> Result<Vec<u8>, String> {
         };
         return Err(format!("UnicodeEncodeError: 'latin-1' codec can't encode {what}: ordinal not in range(256)"));
     }
+    header_latin1(&chars)
+}
+
+/// The latin-1 tail of [`header_value`]: the chars' low bytes, a bare line break refused in Python's words.
+fn header_latin1(chars: &[char]) -> Result<Vec<u8>, String> {
     let bytes: Vec<u8> = chars.iter().map(|c| *c as u32 as u8).collect();
     if bytes.iter().any(|b| *b == b'\n' || *b == b'\r') {
         let shown: String = bytes
@@ -268,6 +273,33 @@ fn header_value(value: &str) -> Result<Vec<u8>, String> {
         return Err(format!("ValueError: Invalid header value b'{shown}'"));
     }
     Ok(bytes)
+}
+
+/// RFC 2047 encoded-words for a title with characters past U+00FF: `=?UTF-8?B?<base64>?=` chunks of at most 45 payload bytes each (60 base64 chars keeps every word under the 75-char limit), cut on char boundaries so no word carries half a character (RFC 2047 §5 — each word decodes as UTF-8 on its own), joined by single spaces — the whitespace an RFC 2047 reader drops between adjacent encoded-words, so the receiver re-reads the whole UTF-8 title.
+fn rfc2047_title(value: &str) -> Vec<u8> {
+    let mut words = Vec::new();
+    let mut rest = value;
+    while !rest.is_empty() {
+        let end = rest.floor_char_boundary(45.min(rest.len()));
+        let (chunk, tail) = rest.split_at(end);
+        words.push(format!("=?UTF-8?B?{}?=", fleetd_infra::crypto::base64_encode(chunk.as_bytes())));
+        rest = tail;
+    }
+    words.join(" ").into_bytes()
+}
+
+/// The Title header's bytes: a line break is refused on the raw title before any encoding (an encoded-word must
+/// never carry one onto the wire); a title that fits latin-1 goes as [`header_value`] sends it; anything wider
+/// goes RFC 2047-encoded instead of dying on `header_value`'s U+00FF wall.
+fn title_header(value: &str) -> Result<Vec<u8>, String> {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.iter().any(|c| matches!(c, '\n' | '\r')) {
+        return header_latin1(&chars);
+    }
+    if chars.iter().all(|c| (*c as u32) <= 0xff) {
+        return header_value(value);
+    }
+    Ok(rfc2047_title(value))
 }
 
 
@@ -482,7 +514,7 @@ impl Notifier<'_> {
         let mut out = Vec::new();
         if let Some(url) = self.endpoint() {
             let sent = (|| -> Result<(), String> {
-                let mut headers = vec![("Title", header_value(title)?)];
+                let mut headers = vec![("Title", title_header(title)?)];
                 if let Some(p) = priority.filter(|p| !p.is_empty()) {
                     headers.push(("Priority", header_value(p)?));
                 }

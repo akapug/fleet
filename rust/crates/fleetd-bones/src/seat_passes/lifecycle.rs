@@ -779,6 +779,21 @@ impl RowFields for Map<String, Value> {
     }
 }
 
+/// A proposal survives handoffs and project moves. Only the proposing seat's current
+/// request to this project's lead waits on confirmation, not its other claimants.
+pub fn awaiting_close_confirmation(row: &Map<String, Value>, project: &str, seat: &str) -> bool {
+    awaiting_close_fields(row, project, seat)
+}
+
+fn awaiting_close_fields(row: &impl RowFields, project: &str, seat: &str) -> bool {
+    row.field("ev").and_then(Value::as_str) == Some("close_proposal")
+        && row.field("close_proposal").is_some_and(|proposal| {
+            proposal["project"].as_str() == Some(project)
+                && proposal["by"].as_str().is_some_and(|by| by.eq_ignore_ascii_case(seat))
+        })
+        && row.field("by").and_then(Value::as_str).is_some_and(|by| by.eq_ignore_ascii_case(seat))
+}
+
 fn filed_at_fields(row: &impl RowFields) -> f64 {
     for key in ["ts", "last_updated"] {
         if let Some(at) = row.field(key).and_then(parse_ts_epoch) {
@@ -862,6 +877,25 @@ fn has_active_blocker<R: RowFields>(row: &R) -> bool {
         })
 }
 
+fn has_blocked_marker<R: RowFields>(row: &R) -> bool {
+    let marker = |line: &str| blocked_marker(line).is_some();
+    if row.field("next").and_then(Value::as_str).and_then(|act| act.lines().next()).is_some_and(&marker) {
+        return true;
+    }
+    row.field("comments").and_then(Value::as_array).into_iter().flatten().any(|c| {
+        c.get("text").and_then(Value::as_str).into_iter().flat_map(|t| t.lines()).any(&marker)
+    })
+}
+
+fn blocked_marker(line: &str) -> Option<String> {
+    let t = line.trim_start_matches([' ', '\t']);
+    let rest = t.strip_prefix("BLOCKED")?.trim_start_matches([' ', '\t']);
+    let rest = rest.strip_prefix("(proven)").map_or(rest, |r| r.trim_start_matches([' ', '\t']));
+    let captured = rest.strip_prefix(':')?.trim_start_matches([' ', '\t']);
+    captured.chars().next().filter(|c| !c.is_whitespace())?;
+    Some(captured.trim().chars().take(200).collect())
+}
+
 #[derive(Clone, Debug)]
 struct FreeRow {
     filed_at: f64,
@@ -921,9 +955,10 @@ impl IdleIndex {
             for s in &marks {
                 *idx.held.entry(s.clone()).or_insert(0) += 1;
             }
-            if st == "open" && !carried && !has_active_blocker(row) {
-                let has_owner_unmarked = owner.as_ref().is_some_and(|_| marks.is_empty());
-                if !marks.is_empty() || has_owner_unmarked {
+            if st == "open" && !carried && !has_active_blocker(row) && !has_blocked_marker(row) {
+                let project = row.field("project").and_then(Value::as_str).filter(|p| !p.is_empty());
+                let actionable = |seat: &str| !project.is_some_and(|p| awaiting_close_fields(row, p, seat));
+                if !marks.is_empty() || owner.as_deref().is_some_and(actionable) {
                     let entry = HeldRow {
                         filed_at: filed_at_fields(row),
                         rid: rid.clone(),
@@ -935,7 +970,7 @@ impl IdleIndex {
                             idx.unstarted.entry(own.to_lowercase()).or_default().push(entry);
                         }
                     } else {
-                        for s in &marks {
+                        for s in marks.iter().filter(|s| actionable(s)) {
                             idx.unstarted.entry(s.clone()).or_default().push(entry.clone());
                         }
                     }
@@ -958,7 +993,9 @@ impl IdleIndex {
                         }
                     }
                 }
-            } else if let Some(scope) = row.field("project").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            } else if let Some(scope) = row.field("project").and_then(Value::as_str).filter(|s| !s.is_empty())
+                .filter(|_| !has_active_blocker(row) && !has_blocked_marker(row))
+            {
                 idx.free
                     .entry(scope.to_lowercase())
                     .or_default()

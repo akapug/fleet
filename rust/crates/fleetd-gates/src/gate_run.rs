@@ -9,6 +9,7 @@ use crate::land::lander::{over, override_doc};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{chain, open_no_follow, read_regular};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -516,7 +517,7 @@ fn cmd_run(ctx: &Ctx<'_>, mut args: Vec<String>) -> CliAnswer {
         said.out(if as_json { json!({"job": job, "project": project, "custody": "KEPT", "reconcile": true}).to_string() } else { job });
         return said.done(0);
     }
-    let rc = finish(ctx, &mut said, &job, Some(&want), ctx.cwd, true, as_json);
+    let rc = finish(ctx, &mut said, &job, Some(&want), ctx.cwd, true, as_json, None, None);
     said.done(rc)
 }
 
@@ -608,34 +609,122 @@ fn find_since(path: &Path, id: &str, since: u64) -> Result<Option<Vec<u8>>, Stri
     }
 }
 
+/// After this many failed terminal import attempts, `reconcile` retires the job (`reconcile: false`);
+/// an explicit `fab gate --join JOB` still runs on demand.
+const RECONCILE_MAX_ATTEMPTS: usize = 3;
+/// Minimum seconds between automatic `reconcile` retries of a job whose prior import failed.
+const RECONCILE_RETRY_COOLDOWN_S: f64 = 300.0;
+/// A terminal (or vanished) job older than this whose artifacts bring back no receipt is retired on its first miss.
+const RECONCILE_STALE_TERMINAL_AGE_S: f64 = 7.0 * 86_400.0;
+
 /// One gate job's rows in this host's gate-jobs record, folded (later keys win).
 type JobRows = Vec<(String, Map<String, Value>)>;
 
-fn job_rows(fab_home: &Path) -> Result<JobRows, String> {
-    let mut rows: JobRows = Vec::new();
+/// Folded job row plus reconcile retry history preserved across later `gate-import` appends.
+struct JobEntry {
+    row: Map<String, Value>,
+    first_ts: Option<f64>,
+    failed_imports: usize,
+    last_import_ts: Option<f64>,
+}
+
+/// Reconcile-only context passed into [`finish`] so terminal non-receipt jobs retire instead of looping forever.
+struct ReconcileContext<'a> {
+    job_doc: &'a Map<String, Value>,
+    first_ts: Option<f64>,
+    failed_imports: usize,
+}
+
+fn finite_ts(row: &Map<String, Value>) -> Option<f64> {
+    row.get("ts").and_then(Value::as_f64).filter(|t| t.is_finite())
+}
+
+/// This host's gate-jobs record folded by job in insertion order, retaining dispatch time and failed import counts.
+fn job_entries(fab_home: &Path) -> Result<Vec<(String, JobEntry)>, String> {
+    let mut entries: Vec<(String, JobEntry)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     let path = jobs_path(fab_home);
     let f = match open_no_follow(&path, OpenOptions::new().read(true), false) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
         Err(e) => return Err(format!("{} does not read ({e})", path.display())),
     };
     for line in BufReader::new(f).lines().map_while(Result::ok) {
         let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&line) else { continue };
         let Some(job) = row.get("job").and_then(Value::as_str).filter(|j| is_job(j)).map(str::to_owned) else { continue };
-        match rows.iter_mut().find(|(j, _)| *j == job) {
-            Some((_, merged)) => merged.extend(row),
-            None => rows.push((job, row)),
+        let ts = finite_ts(&row);
+        let is_failed_import = row.get("event").and_then(Value::as_str) == Some("gate-import")
+            && row.get("imported") == Some(&Value::Bool(false))
+            && row.get("receipt").is_none_or(Value::is_null);
+        match index.get(&job).copied() {
+            Some(pos) => {
+                let entry = &mut entries[pos].1;
+                if let Some(t) = ts {
+                    entry.first_ts = Some(entry.first_ts.map_or(t, |prev| prev.min(t)));
+                    if is_failed_import {
+                        entry.last_import_ts = Some(entry.last_import_ts.map_or(t, |prev| prev.max(t)));
+                    }
+                }
+                if is_failed_import {
+                    entry.failed_imports += 1;
+                }
+                entry.row.extend(row);
+            }
+            None => {
+                let pos = entries.len();
+                index.insert(job.clone(), pos);
+                entries.push((
+                    job,
+                    JobEntry {
+                        row,
+                        first_ts: ts,
+                        failed_imports: usize::from(is_failed_import),
+                        last_import_ts: if is_failed_import { ts } else { None },
+                    },
+                ));
+            }
         }
     }
-    Ok(rows)
+    Ok(entries)
+}
+
+/// This host's gate-jobs record folded by job.
+fn job_rows(fab_home: &Path) -> Result<JobRows, String> {
+    Ok(job_entries(fab_home)?.into_iter().map(|(job, entry)| (job, entry.row)).collect())
 }
 
 fn is_job(word: &str) -> bool {
     word.strip_prefix("job_").is_some_and(|h| h.len() == 24 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-fn finish(ctx: &Ctx<'_>, said: &mut Said, job: &str, want: Option<&Value>, cwd: &Path, follow: bool, as_json: bool) -> i32 {
-    let s = GateSettings::read(ctx.fab_home, now());
+/// True when a terminal job's missing receipt will not recover on future automatic `reconcile` passes.
+fn permanent_no_receipt(rcx: &ReconcileContext<'_>, at: f64) -> bool {
+    if rcx.failed_imports + 1 >= RECONCILE_MAX_ATTEMPTS {
+        return true;
+    }
+    if rcx.first_ts.is_some_and(|t| at - t >= RECONCILE_STALE_TERMINAL_AGE_S) {
+        return true;
+    }
+    let state = rcx.job_doc.get("state").and_then(Value::as_str).unwrap_or("");
+    matches!(state, "CANCELLED" | "KILLED" | "TIMED_OUT")
+        || (state == "FAILED" && rcx.job_doc.get("exit_code").is_none_or(Value::is_null))
+}
+
+/// Follow `job` to its end (when `follow`), fetch its artifacts beside `cwd` and import the receipt.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    ctx: &Ctx<'_>,
+    said: &mut Said,
+    job: &str,
+    want: Option<&Value>,
+    cwd: &Path,
+    follow: bool,
+    as_json: bool,
+    prefetched_job: Option<&Map<String, Value>>,
+    reconcile_ctx: Option<&ReconcileContext<'_>>,
+) -> i32 {
+    let at = now();
+    let s = GateSettings::read(ctx.fab_home, at);
     if follow {
         let (code, out, err) = fab(ctx, &["job".into(), "wait".into(), job.into()], cwd, FOLLOW_BOUND);
         let done = last_json(&out);
@@ -655,14 +744,25 @@ fn finish(ctx: &Ctx<'_>, said: &mut Said, job: &str, want: Option<&Value>, cwd: 
             "RECEIPT UNKNOWN (NO ARTIFACT) \u{2014} job {job} brought no receipt back (fab job artifacts exit {code}: {}), so the binding ledger has NOTHING for it; its log: `fab job log {job}`; `fab gate --join {job}` fetches and imports it again",
             err.trim().lines().last().unwrap_or("")
         ));
-        let _ = record_job(ctx, &s, json!({"event": "gate-import", "job": job, "ts": now(), "receipt": null, "imported": false, "reconcile": true}));
+        let done_at = now();
+        let still_reconcile = reconcile_ctx.is_none_or(|rcx| !permanent_no_receipt(rcx, done_at));
+        let _ = record_job(
+            ctx,
+            &s,
+            json!({"event": "gate-import", "job": job, "ts": done_at, "receipt": null, "imported": false, "reconcile": still_reconcile}),
+        );
         return 1;
     }
     let since = want.and_then(|w| w.get("since")).and_then(Value::as_u64).unwrap_or(0);
     // Inside a job fabd's FAB_ID is the attempt (att_<hex>), never the job id: the profile binds this job when it names one
-    // of the attempts fabd says this job ran.
-    let (_, doc, _) = fab(ctx, &["job".into(), "get".into(), job.into()], cwd, READ_BOUND);
-    let attempts = attempt_ids(&doc);
+    // of the attempts fabd says this job ran. Reuse the caller's fetched `job get` document when already in hand.
+    let attempts = match prefetched_job {
+        Some(doc) => attempt_ids_from_map(doc),
+        None => {
+            let (_, doc, _) = fab(ctx, &["job".into(), "get".into(), job.into()], cwd, READ_BOUND);
+            attempt_ids(&doc)
+        }
+    };
     let (row, state, mut rc) = import_artifacts(ctx.fab_home, &s, &where_, want, Some((job, attempts.as_slice())), since);
     if let Some(row) = &row {
         if rc == 0 && row.get("status").and_then(Value::as_str) != Some("OK") {
@@ -682,34 +782,44 @@ fn finish(ctx: &Ctx<'_>, said: &mut Said, job: &str, want: Option<&Value>, cwd: 
         said.say(evidence(row));
     }
     let imported = state.starts_with("IMPORTED");
+    let still_reconcile = !imported && reconcile_ctx.is_none_or(|rcx| rcx.failed_imports + 1 < RECONCILE_MAX_ATTEMPTS);
     let _ = record_job(ctx, &s, json!({"event": "gate-import", "job": job, "ts": now(),
-        "receipt": row.as_ref().and_then(|r| r.get("id")).cloned(), "imported": imported, "reconcile": !imported}));
+        "receipt": row.as_ref().and_then(|r| r.get("id")).cloned(), "imported": imported, "reconcile": still_reconcile}));
     said.say(format!("RECEIPT {state}"));
     rc
 }
 
+fn walk_attempt_ids(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if s.strip_prefix("att_").is_some_and(|h| h.len() == 24 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) => {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| walk_attempt_ids(x, out)),
+        Value::Object(m) => m.values().for_each(|x| walk_attempt_ids(x, out)),
+        _ => {}
+    }
+}
+
+fn attempt_ids_from_map(doc: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in doc.values() {
+        walk_attempt_ids(v, &mut out);
+    }
+    out
+}
+
 /// Every attempt id (`att_` and 24 hex) a `fab job get` answer names: the FAB_ID spellings this job's own processes saw.
 pub fn attempt_ids(doc: &str) -> Vec<String> {
-    fn walk(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::String(s) if s.strip_prefix("att_").is_some_and(|h| h.len() == 24 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) => {
-                if !out.contains(s) {
-                    out.push(s.clone());
-                }
-            }
-            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
-            Value::Object(m) => m.values().for_each(|x| walk(x, out)),
-            _ => {}
-        }
-    }
     let mut out = Vec::new();
     let text = doc.trim();
     if let Ok(v) = serde_json::from_str::<Value>(text) {
-        walk(&v, &mut out);
+        walk_attempt_ids(&v, &mut out);
     } else {
         for line in text.lines() {
             if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-                walk(&v, &mut out);
+                walk_attempt_ids(&v, &mut out);
             }
         }
     }
@@ -896,7 +1006,7 @@ fn cmd_join(ctx: &Ctx<'_>, mut args: Vec<String>, follow: bool) -> CliAnswer {
         Some(r) => resolve(ctx, Some(&r)),
         None => known.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| ctx.cwd.to_path_buf()),
     };
-    if !follow {
+    let prefetched = if !follow {
         let (_, out, _) = fab(ctx, &["job".into(), "get".into(), job.clone()], &dir, READ_BOUND);
         let got = last_json(&out);
         if !terminal(got.as_ref()) {
@@ -904,8 +1014,11 @@ fn cmd_join(ctx: &Ctx<'_>, mut args: Vec<String>, follow: bool) -> CliAnswer {
             said.err(format!("fab gate: job {job} is {state} and still running on the node, or fab did not answer; `fab gate --join {job}` imports the receipt after it finishes"));
             return said.done(3);
         }
-    }
-    let rc = finish(ctx, &mut said, &job, known.get("want"), &dir, follow, as_json);
+        got
+    } else {
+        None
+    };
+    let rc = finish(ctx, &mut said, &job, known.get("want"), &dir, follow, as_json, prefetched.as_ref(), None);
     said.done(rc)
 }
 
@@ -940,29 +1053,49 @@ fn cmd_reconcile(ctx: &Ctx<'_>, mut args: Vec<String>) -> CliAnswer {
     let mut out = Vec::new();
     let mut rc = 0;
     let mut said = Said::default();
-    let rows = match job_rows(ctx.fab_home) {
+    let entries = match job_entries(ctx.fab_home) {
         Ok(r) => r,
         Err(why) => return CliAnswer::refuse(1, format!("fab gate reconcile: this host's gate-jobs record is unreadable: {why}")),
     };
-    for (job, row) in rows {
-        if row.get("imported") == Some(&Value::Bool(true)) || (row.get("event").and_then(Value::as_str) == Some("gate-import") && row.get("receipt").is_some_and(|r| !r.is_null())) {
+    let pass_at = now();
+    let settings = GateSettings::read(ctx.fab_home, pass_at);
+    for (job, entry) in entries {
+        let row = &entry.row;
+        if row.get("imported") == Some(&Value::Bool(true))
+            || (row.get("event").and_then(Value::as_str) == Some("gate-import") && row.get("receipt").is_some_and(|r| !r.is_null()))
+            || row.get("reconcile") == Some(&Value::Bool(false))
+            || entry.failed_imports >= RECONCILE_MAX_ATTEMPTS
+            || (entry.failed_imports > 0 && entry.last_import_ts.is_some_and(|t| pass_at - t < RECONCILE_RETRY_COOLDOWN_S))
+        {
             continue;
         }
         let dir = row.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| ctx.cwd.to_path_buf());
         let (_, got, _) = fab(ctx, &["job".into(), "get".into(), job.clone()], &dir, READ_BOUND);
         let got = last_json(&got);
         let state = got.as_ref().and_then(|g| g.get("state")).and_then(Value::as_str).unwrap_or("UNKNOWN").to_owned();
-        if got.is_none() {
+        let Some(got_map) = got else {
+            if entry.first_ts.is_some_and(|t| pass_at - t >= RECONCILE_STALE_TERMINAL_AGE_S) {
+                let _ = record_job(
+                    ctx,
+                    &settings,
+                    json!({"event": "gate-import", "job": job, "ts": now(), "receipt": null, "imported": false, "reconcile": false}),
+                );
+            }
             out.push(json!({"job": job, "state": "UNKNOWN", "why": "fab job get gave no answer"}));
             rc = 1;
             continue;
-        }
-        if !terminal(got.as_ref()) {
+        };
+        if !terminal(Some(&got_map)) {
             out.push(json!({"job": job, "state": state}));
             continue;
         }
+        let rcx = ReconcileContext {
+            job_doc: &got_map,
+            first_ts: entry.first_ts,
+            failed_imports: entry.failed_imports,
+        };
         let mut one = Said::default();
-        let irc = finish(ctx, &mut one, &job, row.get("want"), &dir, false, false);
+        let irc = finish(ctx, &mut one, &job, row.get("want"), &dir, false, false, Some(&got_map), Some(&rcx));
         let import = one.notes.iter().rev().find_map(|n| n.strip_prefix("fab-gate: RECEIPT ")).unwrap_or("").to_owned();
         out.push(json!({"job": job, "state": state, "import": import}));
         if irc != 0 && !import.starts_with("IMPORTED") {

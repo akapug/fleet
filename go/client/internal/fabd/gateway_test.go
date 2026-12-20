@@ -1,8 +1,5 @@
 package fabd
 
-// A shared ssh master never outlives the route it was made on, and a call never hangs on a silent one (transport.py's
-// cure, tests/fabd/test_ssh_master.py). No real ssh runs: the test binary stands in for ssh (fakeSSH), keeps its
-// "masters" as marker files in a scratch control directory, and relays a live channel to a fabdtest fabd.
 
 import (
 	"bytes"
@@ -93,6 +90,9 @@ func fakeSSH(args []string) int {
 			if string(data) != "live "+route {
 				time.Sleep(time.Hour) // the master's peer is gone: nothing ever answers
 				return 255
+			}
+			if fakeSharedRefused() {
+				return 255 // a channel the door's sshd refused on a full master: ssh exits 255 at once and says nothing
 			}
 		} else if err := os.WriteFile(path, []byte("live "+route), 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, "fake ssh:", err)
@@ -302,9 +302,6 @@ func TestASilentSharedMasterIsDroppedAndTheCallRedials(t *testing.T) {
 	}
 }
 
-// A client a signal is ending (EndShared) dials on a connection of its own: the signal usually ended the shared master
-// too, and a fresh ControlMaster=auto master would persist ControlPersist seconds past the client, holding its unit's stop
-// in final-sigterm (12-02 17:51 PT, the trunk keeper's: 71 s).
 func TestAnEndingClientStartsNoMaster(t *testing.T) {
 	d := newFakeDoor(t, nil)
 	if _, err := d.whoami(t, 8*time.Second); err != nil {
@@ -397,7 +394,7 @@ func TestFollowReadsThroughAFabdOutage(t *testing.T) {
 		if calls.Add(1) <= 9 {
 			return nil // no answer: fabd is down
 		}
-		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"revision": 5})})
+		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"], "revision": 5})})
 	})
 	job, err := Follow(testBinding(t, s), "proj", "job_1", true)
 	if err != nil {
@@ -427,9 +424,9 @@ func TestFollowPastItsPatienceNamesTheRefollow(t *testing.T) {
 	}
 }
 
-// 11-13: a fabd held 127 of its 128 connections, 106 of them one job's `fab job wait`s. Each was its own client
-// process (a seat started a background wait every ~12 s), never one client leaking: this pins that a follow reading
-// through no-answer rounds reaps every ssh it ran, so one follow holds at most one connection.
+// Each was its own client process (a seat started a background wait every ~12 s), never one client leaking: this
+// pins that a follow reading through no-answer rounds reaps every ssh it ran, so one follow holds at most one
+// connection.
 func TestAFollowReapsEverySshItRan(t *testing.T) {
 	saved := retryDelays
 	retryDelays = []time.Duration{time.Millisecond}
@@ -441,7 +438,7 @@ func TestAFollowReapsEverySshItRan(t *testing.T) {
 		if waits.Add(1) <= 6 {
 			return nil // no answer: the channel closes with no reply
 		}
-		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"revision": 5})})
+		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"], "revision": 5})})
 	})
 	t.Setenv("FAKE_FABD", s.Socket)
 	job, err := Follow(d.binding, "proj", "job_1", true)
@@ -473,7 +470,7 @@ func TestFollowRidesOutAFullFabd(t *testing.T) {
 	full := map[string]any{"ok": false, "error": "BACKPRESSURE", "detail": "stream.max_connections"}
 	var hellos atomic.Int32
 	s := fabdtest.New(t, func(op string, fields map[string]any) map[string]any {
-		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"revision": 5})})
+		return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"], "revision": 5})})
 	})
 	s.RefuseHello(func() map[string]any {
 		if hellos.Add(1) <= 3 {
@@ -507,7 +504,7 @@ func TestFollowRidesOutAFullFabd(t *testing.T) {
 				if !atHello && count.Add(1) <= 2 {
 					return principalFull
 				}
-				return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"revision": 5})})
+				return okReply(map[string]any{"job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"], "revision": 5})})
 			})
 			if atHello {
 				principal.RefuseHello(func() map[string]any {
@@ -536,9 +533,6 @@ func TestFollowRidesOutAFullFabd(t *testing.T) {
 	}
 }
 
-// 11-14 (task/12200): a restart of the door's fabd dropped `fab gc NODE`'s channel mid-call, and ssh, a channel on a shared
-// master, exited 255 with nothing on stderr; the client said only "gateway channel closed (rc 255)". The error names the
-// op, the door, how far into the call, the shared connection and what a silent 255 means.
 func TestASilentlyDroppedChannelNamesTheDoorAndWhy(t *testing.T) {
 	t.Cleanup(SetRetryDelays([]time.Duration{time.Millisecond})) // node.gc is ResendSafe: the drop repeats, and is named
 	d := newFakeDoor(t, nil)
@@ -560,17 +554,15 @@ func TestASilentlyDroppedChannelNamesTheDoorAndWhy(t *testing.T) {
 	}
 }
 
-// 11-14 (task/12200): an artifact stream whose channel dropped read to an EOF that looked whole, and the tar reader failed
-// later as "unexpected end of data". A sink read to its EOF is whole only when ssh ended clean.
 func TestAStreamCutByADroppedChannelIsNamed(t *testing.T) {
 	t.Cleanup(SetRetryDelays([]time.Duration{time.Millisecond})) // job.artifacts is ResendSafe: the cut repeats, and is named
 	d := newFakeDoor(t, nil)
 	sink := filepath.Join(t.TempDir(), "artifacts.tar")
-	if _, err := CallSink(d.binding, proto.Request{Op: "job.artifacts"}, sink, 6*time.Second); err != nil {
+	if _, err := CallSink(d.binding, proto.Request{Op: "job.artifacts"}, sink, 0, 6*time.Second); err != nil {
 		t.Fatalf("a clean channel: %v", err)
 	}
 	t.Setenv("FAKE_CUT", "1")
-	_, err := CallSink(d.binding, proto.Request{Op: "job.artifacts"}, sink, 6*time.Second)
+	_, err := CallSink(d.binding, proto.Request{Op: "job.artifacts"}, sink, 0, 6*time.Second)
 	var un *Unreachable
 	if !errors.As(err, &un) {
 		t.Fatalf("a cut stream: %v (%T), want *Unreachable", err, err)

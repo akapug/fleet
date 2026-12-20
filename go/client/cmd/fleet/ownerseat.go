@@ -219,10 +219,13 @@ func ownerDoorURL(table *routeTable) (string, error) {
 	return link.String(), nil
 }
 
-// Published addresses may choose IPv6 loopback, never a network destination.
+// Only a validated .localhost name or a loopback literal may carry a browser handoff.
 func ownerLoopbackHost(host string) string {
 	if host == "::1" {
 		return host
+	}
+	if name := consoleLocalName(host); name != "" {
+		return name
 	}
 	return "127.0.0.1"
 }

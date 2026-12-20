@@ -103,6 +103,46 @@ pub fn specific(reason: &str) -> bool {
     })
 }
 
+/// The word-runs of `note` that are a chat row id's shape: 8 to 64 lowercase hex
+/// (`fleetd_chat::render::is_row_id`, the id `fleet chat read` prints). A typed receipt's hex
+/// (`chat:ID`, `msg:ID`, `#room <hex>`) is such a run; whether one is POSTED is the chat store's
+/// answer, which the caller asks — this scan only finds the candidates.
+pub fn hex_ids(note: &str) -> Vec<String> {
+    runs(note)
+        .into_iter()
+        .filter(|(_, run)| {
+            (8..=64).contains(&run.len())
+                && run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .map(|(_, run)| run.to_owned())
+        .collect()
+}
+
+/// The job-id and file shapes of [`specific`], alone: whether `note` names a fab job (`job_` + hex)
+/// or a file (a `/`, `~/` or `./` lead, or a known extension) — the pointer half of a `measured`
+/// close's evidence, the thing the measurement ran or wrote. Counts, flags, quoted strings, task
+/// ids and shas are NOT it: they check nothing about where the measurement lives.
+pub fn job_or_file(note: &str) -> bool {
+    for (i, _) in note.char_indices() {
+        if i == 0 || note[..i].ends_with(|x: char| x.is_whitespace() || x == '(') {
+            let rest = &note[i..];
+            if ["~/", "./", "/"].iter().any(|lead| {
+                rest.strip_prefix(lead).is_some_and(|t| t.starts_with(|x| is_word(x) || "./-".contains(x)))
+            }) {
+                return true;
+            }
+        }
+    }
+    runs(note).into_iter().any(|(at, run)| {
+        // a job: job_[0-9a-f]{6,}; a file: \b[\w.-]+\.(?:ext)\b
+        run.split("job_").skip(1).any(|t| t.bytes().take_while(|b| is_lower_hex(*b)).count() >= 6)
+            || (FILE_EXTS.contains(&run)
+                && at >= 2
+                && note[..at].ends_with('.')
+                && note[..at - 1].chars().last().is_some_and(|c| is_word(c) || c == '.' || c == '-'))
+    })
+}
+
 const VERDICT_WORDS: &str = "done fixed ok okay complete completed finished resolved closed handled addressed sorted verified tested \
 checked works working good great perfect fine yes n/a na none nothing no not needed required necessary further action todo to \
 do anymore any more left remaining remains everything all set this that it is was has been now already just simply basically \
@@ -342,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn verdicts_lands_folds_and_commits_read_as_prior_reads_them() {
+    fn verdicts_lands_folds_and_commits_parse_expected_phrases() {
         assert!(bare_verdict("done"));
         assert!(bare_verdict("Fixed, works now."));
         assert!(!bare_verdict("the alarm no longer fires"));

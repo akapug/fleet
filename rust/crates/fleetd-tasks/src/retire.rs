@@ -20,9 +20,9 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-const ADMIN_PLAIN: [&str; 3] = ["COMMIT_EDITMSG", "FETCH_HEAD", "MERGE_RR"];
-const ADMIN_FIXED: [&str; 8] = ["HEAD", "index", "gitdir", "commondir", "logs", "ORIG_HEAD", "refs", "config.worktree"];
-const STORE_LOCKS: [&str; 5] = ["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "shallow.lock"];
+pub(crate) const ADMIN_PLAIN: [&str; 3] = ["COMMIT_EDITMSG", "FETCH_HEAD", "MERGE_RR"];
+pub(crate) const ADMIN_FIXED: [&str; 8] = ["HEAD", "index", "gitdir", "commondir", "logs", "ORIG_HEAD", "refs", "config.worktree"];
+pub(crate) const STORE_LOCKS: [&str; 5] = ["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "shallow.lock"];
 const SPARSE_KEYS: [&str; 3] = ["core.sparsecheckout", "core.sparsecheckoutcone", "index.sparse"];
 const SCHEMA: u64 = 1;
 
@@ -208,8 +208,11 @@ pub fn lifecycles(root: &Path, global: &Path, env: &dyn Fn(&str) -> Option<Strin
         }
     };
     let state = set("XDG_STATE_HOME").map(PathBuf::from).or_else(|| home.as_deref().map(|h| Path::new(h).join(".local").join("state")));
+    let rooms = PathBuf::from(format!("{}-wt", root.display()));
     let mut out = vec![
-        Lifecycle::new("landfast", PathBuf::from(format!("{}-wt", root.display())).join("landfast"), None),
+        // As in work::room, a parked seat owns its checkout even on a lane branch or detached HEAD.
+        Lifecycle::new("seat", rooms.join("seats"), None),
+        Lifecycle::new("landfast", rooms.join("landfast"), None),
         Lifecycle::new("harness", root.join(".claude").join("worktrees"), None),
     ];
     if let Some(follow) = set("STAGING_FOLLOW_STATE").or_else(|| staging_default("STAGING_FOLLOW_STATE")) {
@@ -231,7 +234,7 @@ pub fn lifecycles(root: &Path, global: &Path, env: &dyn Fn(&str) -> Option<Strin
 
 fn release_scratch(global: &Path, tilde: &dyn Fn(&str) -> PathBuf) -> Option<PathBuf> {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
-    let (v, _) = Product::fleet(global, None, Catalog::shipped_fleet()).lookup(RELEASE_SCRATCH_KEY, None)?;
+    let (v, _) = Product::fleet(global, None, Catalog::shipped_fleet_arc()).lookup(RELEASE_SCRATCH_KEY, None)?;
     let raw: Value = serde_json::from_str(&fleetd_infra::pyjson::dumps(&v)).ok()?;
     let fleet = global.parent().unwrap_or(global);
     let text = raw.as_str()?.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
@@ -274,6 +277,8 @@ pub struct Snap {
     /// Commits only the room's FETCH_HEAD names. Each is the repository's while a branch points at it ([`unheld`]).
     pub fetched: Vec<String>,
     pub lease_lock: Option<(u64, u64, i64)>,
+    /// Only an explicit, non-park work release sets this. Never serialized in the intent.
+    pub(crate) superseded_by: Option<String>,
     identity: Vec<Option<(u64, u64, u32)>>,
     digests: Vec<String>,
     intent_dir: PathBuf,
@@ -395,7 +400,7 @@ fn identity(path: &Path) -> Result<Option<(u64, u64, u32)>, Keep> {
     Ok(Some((m.dev(), m.ino(), m.mode())))
 }
 
-fn oid(s: &str, len: usize) -> bool {
+pub(crate) fn oid(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -439,16 +444,21 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         cx.read(here, &words, stdin, missing)
     };
     let text = |args: &[&str]| -> Result<String, Keep> { Ok(read(args, None, false)?.unwrap_or_default()) };
-    let mut native = vec![("--git-common-dir", common.clone()), ("--absolute-git-dir", admin.clone())];
+    let mut rev_args = vec!["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"];
+    let mut expected = vec![common.clone(), admin.clone()];
     if !want.phantom {
-        native.push(("--show-toplevel", real(path)?));
+        rev_args.push("--show-toplevel");
+        expected.push(real(path)?);
     }
-    for (option, expected) in native {
-        let said = text(&["rev-parse", "--path-format=absolute", option])?;
-        let said = said.strip_suffix('\n').unwrap_or("");
-        if !said.starts_with('/') || std::fs::canonicalize(said).ok().as_deref() != Some(expected.as_path()) {
-            return unknown("native selected checkout identity changed or redirects away from its room");
-        }
+    let said = text(&rev_args)?;
+    let rev_lines: Vec<&str> = said.strip_suffix('\n').unwrap_or(&said).split('\n').collect();
+    if rev_lines.len() != expected.len()
+        || rev_lines
+            .iter()
+            .zip(expected.iter())
+            .any(|(line, exp)| !line.starts_with('/') || std::fs::canonicalize(line).ok().as_deref() != Some(exp.as_path()))
+    {
+        return unknown("native selected checkout identity changed or redirects away from its room");
     }
     let listed = cx.git.call(root, &["worktree", "list", "--porcelain", "-z"], How { raw: true, read: true, ..How::default() });
     let records = crate::board::worktrees(&listed).map_err(Keep::Unknown)?;
@@ -507,22 +517,19 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
     if current.head.as_deref() != Some(head.as_str()) || current.branch != branch {
         return unknown("native HEAD/branch identity changed while observing");
     }
-    let flags = text(&["ls-files", "-v", "-z"])?;
+    let staged = text(&["ls-files", "-v", "--stage", "-z"])?;
     let mut skipped = Vec::new();
-    for entry in nul_records(&flags, "index flag inventory")? {
-        match entry.split_at_checked(2) {
-            Some(("H ", _)) => {}
-            Some(("S ", name)) if sparse => skipped.push(name.to_owned()),
-            _ => return unknown("unsupported index flag: assume-unchanged/skip-worktree or unmerged entry"),
-        }
-    }
-    if !skipped.is_empty() {
-        sparse_paths(path, &skipped, &read)?;
-    }
-    let staged = text(&["ls-files", "--stage", "-z"])?;
     let mut names = Vec::new();
     for entry in nul_records(&staged, "index inventory")? {
-        let (meta, name) = entry.split_once('\t').unwrap_or((entry, ""));
+        let Some((flag, rest)) = entry.split_at_checked(2) else {
+            return unknown("unsupported index flag: assume-unchanged/skip-worktree or unmerged entry");
+        };
+        let (meta, name) = rest.split_once('\t').unwrap_or((rest, ""));
+        match flag {
+            "H " => {}
+            "S " if sparse => skipped.push(name.to_owned()),
+            _ => return unknown("unsupported index flag: assume-unchanged/skip-worktree or unmerged entry"),
+        }
         let fields: Vec<&str> = meta.split(' ').collect();
         if name.is_empty() || fields.len() != 3 || fields[2] != "0" {
             return unknown("unsupported or unmerged index record");
@@ -531,6 +538,9 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
             return unknown("submodule/gitlink content is unsupported");
         }
         names.push(name.to_owned());
+    }
+    if !skipped.is_empty() {
+        sparse_paths(path, &skipped, &read)?;
     }
     if names.len() as u64 > caps.index_entry_cap {
         return unknown("index inventory allowance exhausted (work.proposal_index_entry_cap)");
@@ -560,17 +570,42 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
     if names.iter().any(|n| n == ".gitmodules") || exists(path.join(".gitmodules")) {
         return unknown("submodule metadata is unsupported");
     }
-    let lfs_config = read(&["config", "--name-only", "--get-regexp", r"^filter\.lfs\."], None, true)?;
+    let cfg = read(
+        &["config", "--name-only", "--get-regexp", r"^(filter\.(lfs\.|.*\.(clean|process|required)$)|core\.attributesfile$)"],
+        None,
+        true,
+    )?;
+    let (mut has_lfs_cfg, mut has_filter_cfg, mut has_core_attr) = (false, false, false);
+    if let Some(raw) = cfg {
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if line.starts_with("filter.lfs.") {
+                has_lfs_cfg = true;
+            } else if line.starts_with("filter.") {
+                has_filter_cfg = true;
+            } else if line == "core.attributesfile" {
+                has_core_attr = true;
+            }
+        }
+    }
     if names.iter().any(|n| n == ".lfsconfig") || exists(path.join(".lfsconfig")) || exists(admin.join("lfs"))
-        || exists(common.join("lfs")) || lfs_config.is_some_and(|o| !o.is_empty())
+        || exists(common.join("lfs")) || has_lfs_cfg
     {
         return unknown("LFS material/configuration is unsupported");
     }
-    let filters = read(&["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|required)$"], None, true)?;
-    if filters.is_some_and(|o| !o.is_empty()) {
+    if has_filter_cfg {
         return unknown("configured content filters are unsupported for linked retirement");
     }
-    if !names.is_empty() {
+    if want.phantom {
+        if !text(&["diff-index", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "-z", &head, "--"])?.is_empty() {
+            return unknown("phantom index differs from its preserved HEAD; staged roots retained");
+        }
+    } else {
+        if !text(&["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all"])?.is_empty() {
+            return Err(Keep::Refused("dirty", "dirty index, worktree or untracked material; never rescue-committed".into()));
+        }
+        keepsakes(cx, path)?;
+    }
+    if !names.is_empty() && needs_filter_attr_check(path, &admin, &common, &names, want.phantom, has_core_attr, caps.output_bytes) {
         let stdin: Vec<u8> = names.iter().flat_map(|n| n.bytes().chain([0])).collect();
         let passes: &[&[&str]] = if want.phantom {
             &[&["check-attr", "--cached", "--stdin", "-z", "filter"]]
@@ -590,16 +625,6 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
                 return unknown("LFS attributes are unsupported");
             }
         }
-    }
-    if want.phantom {
-        if !text(&["diff-index", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "-z", &head, "--"])?.is_empty() {
-            return unknown("phantom index differs from its preserved HEAD; staged roots retained");
-        }
-    } else {
-        if !text(&["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all"])?.is_empty() {
-            return Err(Keep::Refused("dirty", "dirty index, worktree or untracked material; never rescue-committed".into()));
-        }
-        keepsakes(cx, path)?;
     }
     let (roots, fetched, log, original) = roots_of(cx, &admin, &head)?;
     if (roots.len() + blob_roots.len()) as u64 > caps.record_cap {
@@ -625,6 +650,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         blob_roots: blob_roots.into_iter().collect(),
         fetched: fetched.into_iter().collect(),
         lease_lock: lock,
+        superseded_by: None,
         identity: ids,
         digests: vec![sha256_hex(&config_bytes), rules_digest, sha256_hex(&index), sha256_hex(&log), sha256_hex(&original)],
         intent_dir: extents.last().cloned().unwrap_or_default(),
@@ -715,7 +741,7 @@ fn unheld(cx: &Cx, root: &Path, snap: &Snap) -> Result<Vec<String>, Keep> {
 }
 
 /// One raw HEAD reflog line's two ids (git omits the tab and message when the message is empty).
-fn reflog_line(line: &str, len: usize) -> Option<(String, String)> {
+pub(crate) fn reflog_line(line: &str, len: usize) -> Option<(String, String)> {
     let header = line.split('\t').next()?;
     let (old, rest) = header.split_at_checked(len)?;
     let (new, rest) = rest.strip_prefix(' ')?.split_at_checked(len)?;
@@ -771,8 +797,13 @@ fn private_config(cx: &Cx, admin: &Path, has_rules: bool, read: &Reader) -> Resu
         if key == "core.hookspath" {
             continue;
         }
-        let fine = has_rules && SPARSE_KEYS.contains(&key) && !sparse.contains_key(key) && matches!(value, Some("true" | "false"))
-            && !(key == "index.sparse" && value != Some("false"));
+        // Without rules only a turned-off sparse checkout is fine: `git sparse-checkout disable` in a full room writes the
+        // three keys false and no rules file, and such a room checks out every path, so nothing is hidden from the read.
+        let fine = SPARSE_KEYS.contains(&key) && !sparse.contains_key(key) && match value {
+            Some("false") => true,
+            Some("true") => has_rules && key != "index.sparse",
+            _ => false,
+        };
         if !fine {
             return unknown("unsupported per-worktree configuration beyond the managed hooks pin and sparse checkout");
         }
@@ -834,15 +865,81 @@ fn root_types(roots: &BTreeSet<String>, kind: &str, read: &Reader) -> Result<(),
 }
 
 fn record(snap: &Snap, phase: &str, refs: &[String]) -> Result<PathBuf, Keep> {
-    let dir = &snap.intent_dir;
-    std::fs::create_dir_all(dir).map_err(|e| Keep::Unknown(format!("intent journal: {}", crate::text::strerror(&e))))?;
+    let mut dir = snap.intent_dir.clone();
+    let mut doc = json!({"schema": SCHEMA, "phase": phase, "ts": crate::clock::iso(crate::clock::now()), "snapshot": snap.json(), "refs": refs});
+    // Index just these completions by full HEAD. Keep each receipt immutable without making a
+    // prompt enumerate every retirement the store has ever seen.
+    if let ("completed", Some(seat)) = (phase, &snap.superseded_by) {
+        doc["disposition"] = json!("superseded");
+        doc["seat"] = json!(seat);
+        dir.push(&snap.head);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| Keep::Unknown(format!("intent journal: {}", crate::text::strerror(&e))))?;
+    if real(&dir)? != dir {
+        return unknown("intent journal changed after observation");
+    }
     let name = format!("{phase}-{}.json", hex_encode(&random_bytes::<16>().map_err(io)?));
-    let doc = json!({"schema": SCHEMA, "phase": phase, "ts": crate::clock::iso(crate::clock::now()), "snapshot": snap.json(), "refs": refs});
     let mut bytes = fleetd_infra::json::encode(&doc).map_err(|e| Keep::Unknown(e.to_string()))?;
     bytes.push(b'\n');
     fleetd_infra::fs::replace_atomic(&dir.join(&name), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
         .map_err(|e| Keep::Unknown(format!("intent journal: {e}")))?;
     Ok(dir.join(name))
+}
+
+/// Positive evidence only: a release, not an intent, by the seat that owes this exact conflict.
+/// Read only the candidate heads within the existing retirement bounds.
+/// Unread, legacy, oversized or ambiguous evidence leaves the duty outstanding.
+pub fn superseded_conflicts(
+    state: &Path,
+    common: &Path,
+    seat: &str,
+    conflicts: &BTreeMap<(&str, &str), i64>,
+    now: f64,
+) -> BTreeSet<(String, String)> {
+    let mut settled = BTreeSet::new();
+    if conflicts.is_empty() || seat.is_empty() {
+        return settled;
+    }
+    let Ok(st) = Settings::load(state) else { return settled };
+    let Ok(dir) = real(&intent_dir(&Cx::new(&st, state), common)) else { return settled };
+    let heads: BTreeSet<_> = conflicts.keys().map(|(_, head)| *head).collect();
+    let cap = st.retire.record_cap as usize;
+    let entries = heads.into_iter().take(cap).filter_map(|head| {
+        if !matches!(head.len(), 40 | 64) || !oid(head, head.len()) {
+            return None;
+        }
+        let bucket = dir.join(head);
+        if !bucket.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        Some(std::fs::read_dir(bucket).ok()?.map(move |entry| (head, entry)))
+    });
+    let mut remaining = st.retire.output_bytes;
+    for (head, entry) in entries.flatten().take(cap) {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(nonce) = name.to_str().and_then(|s| s.strip_prefix("completed-")).and_then(|s| s.strip_suffix(".json")) else { continue };
+        if !oid(nonce, 32) {
+            continue;
+        }
+        let Ok(bytes) = read_small(&entry.path(), remaining, true) else { continue };
+        remaining -= bytes.len() as u64;
+        let Ok(doc) = fleetd_infra::json::decode_strict(&bytes) else { continue };
+        let snap = &doc["snapshot"];
+        if doc["schema"] != SCHEMA || doc["phase"] != "completed" || doc["disposition"] != "superseded" || doc["seat"] != seat
+            || snap["head"] != head || snap["phantom"] != false || snap["common"].as_str().map(Path::new) != Some(common)
+            || snap["intent_directory"].as_str().map(Path::new) != Some(dir.as_path()) {
+            continue;
+        }
+        let Some(lane) = snap["branch"].as_str().and_then(|s| s.strip_prefix("refs/heads/")) else { continue };
+        let Some(&conflict) = conflicts.get(&(lane, head)) else { continue };
+        let Some(stamp) = doc["ts"].as_str() else { continue };
+        let Some(at) = crate::clock::parse_stamp(stamp) else { continue };
+        if at > conflict as f64 && at <= now && crate::clock::iso(at) == stamp {
+            settled.insert((lane.to_owned(), head.to_owned()));
+        }
+    }
+    settled
 }
 
 fn pins_now(cx: &Cx, root: &Path, snap: &Snap) -> Result<BTreeMap<String, (String, String)>, Keep> {
@@ -1024,6 +1121,61 @@ pub fn remove_room(cx: &Cx, root: &Path, snap: &Snap, reason: Option<&str>) -> R
     Err(why)
 }
 
+/// Fail-closed pre-check for `git check-attr --stdin -z filter`: under OBSERVATION_ENV
+/// (`GIT_ATTR_NOSYSTEM=1`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`) and after `status`+`keepsakes`
+/// verified zero untracked/ignored files, `filter` attributes can come only from tracked `.gitattributes`,
+/// `$COMMON/info/attributes`, `$ADMIN/info/attributes`, `core.attributesfile`, or the user's XDG/HOME git attributes.
+/// Returns `false` only when every existing source is readable and mentions neither `filter` nor `[attr]`.
+fn needs_filter_attr_check(path: &Path, admin: &Path, common: &Path, names: &[String], phantom: bool, has_core_attr: bool, limit: u64) -> bool {
+    if has_core_attr {
+        return true;
+    }
+    if attr_file_may_define_filter(&common.join("info/attributes"), limit)
+        || attr_file_may_define_filter(&admin.join("info/attributes"), limit)
+    {
+        return true;
+    }
+    if let Some(user_attr) = user_git_attributes_path() {
+        if attr_file_may_define_filter(&user_attr, limit) {
+            return true;
+        }
+    }
+    for name in names {
+        if name == ".gitattributes" || name.ends_with("/.gitattributes") {
+            if phantom {
+                return true;
+            }
+            match read_small(&path.join(name), limit, false) {
+                Ok(bytes) if !bytes_may_define_filter(&bytes) => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+fn user_git_attributes_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("git/attributes"));
+    }
+    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config/git/attributes"))
+}
+
+fn attr_file_may_define_filter(path: &Path, limit: u64) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(_) => match read_small(path, limit, false) {
+            Ok(bytes) => bytes_may_define_filter(&bytes),
+            Err(_) => true,
+        },
+    }
+}
+
+fn bytes_may_define_filter(bytes: &[u8]) -> bool {
+    bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"filter") || w.eq_ignore_ascii_case(b"[attr]"))
+}
+
 #[cfg(test)]
 mod hardening_w2_tests {
     use super::*;
@@ -1039,5 +1191,142 @@ mod hardening_w2_tests {
         let got = read_small(&path, u64::MAX, false);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got.ok().as_deref(), Some(&b"hello"[..]));
+    }
+
+    fn git_fixture(cwd: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn make_linked_room(tag: &str, gitattributes: Option<&str>) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("g5-retire-p13m-{tag}-{pid}"));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("proj");
+        let wt_parent = base.join("proj-wt");
+        let room = wt_parent.join("feat-io");
+        let state = base.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt_parent).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        git_fixture(&repo, &["init", "-q", "-b", "main"]);
+        git_fixture(&repo, &["config", "user.name", "t"]);
+        git_fixture(&repo, &["config", "user.email", "t@t"]);
+        git_fixture(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README.md"), b"hello\n").unwrap();
+        std::fs::write(repo.join("data.bin"), b"bytes\n").unwrap();
+        if let Some(body) = gitattributes {
+            std::fs::write(repo.join(".gitattributes"), body).unwrap();
+        }
+        git_fixture(&repo, &["add", "."]);
+        git_fixture(&repo, &["commit", "-q", "-m", "init"]);
+        git_fixture(&repo, &["worktree", "add", "-q", "-b", "lane/feat-io", room.to_str().unwrap(), "HEAD"]);
+        (base, repo, room, state)
+    }
+
+    fn git_reap_count(subcmd: &str) -> u64 {
+        fleetd_infra::child::reaped_children()
+            .into_iter()
+            .filter(|(prog, sub, ..)| prog == "git" && sub == subcmd)
+            .map(|(_, _, n, ..)| n)
+            .sum()
+    }
+
+    #[test]
+    fn part13m_retire_snapshot_skips_redundant_check_attr_and_batches_git_reads() {
+        const CHILD: &str = "FLEETD_TEST_P13M_RETIRE_COUNT";
+        if std::env::var_os(CHILD).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "retire::hardening_w2_tests::part13m_retire_snapshot_skips_redundant_check_attr_and_batches_git_reads", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+            assert!(ran.status.success() && said.contains("1 passed"), "child failed:\n{said}");
+            return;
+        }
+        let (base, repo, room, state) = make_linked_room("clean", Some("*.rs text eol=lf\n*.md text\n"));
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let cx = Cx::new(&st, &state);
+        let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+        let b_attr = git_reap_count("check-attr");
+        let b_ls = git_reap_count("ls-files");
+        let b_rp = git_reap_count("rev-parse");
+        let b_cfg = git_reap_count("config");
+        let snap = snapshot(&cx, &repo, &room, &want);
+        let d_attr = git_reap_count("check-attr") - b_attr;
+        let d_ls = git_reap_count("ls-files") - b_ls;
+        let d_rp = git_reap_count("rev-parse") - b_rp;
+        let d_cfg = git_reap_count("config") - b_cfg;
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(snap.is_ok(), "clean room snapshot must succeed: {snap:?}");
+        assert_eq!(d_attr, 0, "no filter attributes present: check-attr must be skipped, got {d_attr}");
+        assert_eq!(d_ls, 3, "ls-files must batch -v and --stage (1 combined + 1 resolve-undo + 1 keepsakes = 3; was 4), got {d_ls}");
+        assert!(d_rp <= 2, "rev-parse path checks must be batched (<=2 total with HEAD), got {d_rp}");
+        assert!(d_cfg <= 1, "filter/attributes config checks must be batched (<=1), got {d_cfg}");
+    }
+
+    #[test]
+    fn part13m_retire_snapshot_fail_closes_on_lfs_attrs_from_all_sources() {
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        // 1. Tracked .gitattributes with direct filter=lfs
+        {
+            let (base, repo, room, state) = make_linked_room("tracked-lfs", Some("*.bin filter=lfs\n"));
+            let cx = Cx::new(&st, &state);
+            let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+            let got = snapshot(&cx, &repo, &room, &want);
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(got.as_ref().is_err_and(|k| k.why().contains("LFS attributes are unsupported")), "tracked .gitattributes: {got:?}");
+        }
+        // 2. Tracked .gitattributes with filter=LFS via macro [attr]
+        {
+            let (base, repo, room, state) = make_linked_room("macro-lfs", Some("[attr]mybin filter=LFS\n*.bin mybin\n"));
+            let cx = Cx::new(&st, &state);
+            let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+            let got = snapshot(&cx, &repo, &room, &want);
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(got.as_ref().is_err_and(|k| k.why().contains("LFS attributes are unsupported")), "macro .gitattributes: {got:?}");
+        }
+        // 3. $COMMON/info/attributes with uppercase value filter=LFS
+        {
+            let (base, repo, room, state) = make_linked_room("info-lfs", None);
+            std::fs::write(repo.join(".git/info/attributes"), "*.bin filter=LFS\n").unwrap();
+            let cx = Cx::new(&st, &state);
+            let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+            let got = snapshot(&cx, &repo, &room, &want);
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(got.as_ref().is_err_and(|k| k.why().contains("LFS attributes are unsupported")), "info/attributes: {got:?}");
+        }
+        // 4. core.attributesFile pointing to an external file with filter=lfs
+        {
+            let (base, repo, room, state) = make_linked_room("core-attr-lfs", None);
+            let ext = base.join("custom-attributes");
+            std::fs::write(&ext, "*.bin filter=lfs\n").unwrap();
+            git_fixture(&repo, &["config", "core.attributesFile", ext.to_str().unwrap()]);
+            let cx = Cx::new(&st, &state);
+            let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+            let got = snapshot(&cx, &repo, &room, &want);
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(got.as_ref().is_err_and(|k| k.why().contains("LFS attributes are unsupported")), "core.attributesFile: {got:?}");
+        }
+        // 5. Symlinked $COMMON/info/attributes pointing to filter=lfs fails closed (falls back to check-attr)
+        {
+            let (base, repo, room, state) = make_linked_room("symlink-info-lfs", None);
+            let target = base.join("real-attrs");
+            std::fs::write(&target, "*.bin filter=lfs\n").unwrap();
+            std::os::unix::fs::symlink(&target, repo.join(".git/info/attributes")).unwrap();
+            let cx = Cx::new(&st, &state);
+            let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+            let got = snapshot(&cx, &repo, &room, &want);
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(got.as_ref().is_err_and(|k| k.why().contains("LFS attributes are unsupported")), "symlink info/attributes: {got:?}");
+        }
     }
 }

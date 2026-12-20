@@ -537,6 +537,22 @@ pub struct Register {
     global_dir: Option<PathBuf>,
     native_family: Option<String>,
     chat: Option<PathBuf>,
+    launch_words: Option<LaunchWords>,
+}
+
+/// An import's launch-word fill: `(seat, its old folder, the record being imported, the import's origin)`. It sets the
+/// adopted words on the record and says where they came from (or why none were adopted) in the origin. The reading lives
+/// with the seats duty (duty/adopt.rs), so this register stays free of the heavy modules (tests/duty2_naming_canon.rs).
+#[derive(Clone)]
+pub struct LaunchWords(pub std::sync::Arc<LaunchFill>);
+
+/// [`LaunchWords`]'s fill: `(seat, its old folder, the record being imported, the import's origin)`.
+pub type LaunchFill = dyn Fn(&str, &Path, &mut Map, &mut Map) + Send + Sync;
+
+impl std::fmt::Debug for LaunchWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaunchWords(..)")
+    }
 }
 
 impl Register {
@@ -548,6 +564,7 @@ impl Register {
             global_dir: None,
             native_family: None,
             chat: None,
+            launch_words: None,
         }
     }
 
@@ -563,6 +580,12 @@ impl Register {
             .clone()
             .or_else(|| self.seats_root.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| self.seats_root.clone())
+    }
+
+    /// Bind the reader an import fills a seat's launch words with ([`LaunchWords`]).
+    pub fn with_launch_words(mut self, words: LaunchWords) -> Self {
+        self.launch_words = Some(words);
+        self
     }
 
     pub fn with_native_family(mut self, family: Option<String>) -> Self {
@@ -1069,17 +1092,15 @@ impl Register {
     ) -> Result<Option<SeatRecord>, Error> {
         let old = read_json_file(&directory.join(OLD_RECORD))?;
         let mut record = self.legacy_fields(seat, family, directory, old.as_ref());
-        record.insert(
-            "imported_from".into(),
-            serde_json::json!({
-                "from": if old.is_some() {
-                    directory.join(OLD_RECORD).to_string_lossy().to_string()
-                } else {
-                    directory.to_string_lossy().to_string()
-                },
-                "at": now_epoch(),
-            }),
-        );
+        let mut origin = serde_json::Map::new();
+        let from = if old.is_some() { directory.join(OLD_RECORD) } else { directory.to_path_buf() };
+        origin.insert("from".into(), from.to_string_lossy().into_owned().into());
+        origin.insert("at".into(), now_epoch().into());
+        if let Some(LaunchWords(fill)) = &self.launch_words {
+            fill(seat, directory, &mut record, &mut origin);
+        }
+        record.remove("adopted_from");
+        record.insert("imported_from".into(), serde_json::Value::Object(origin));
         match read_json_file(&directory.join(OLD_DOWN)) {
             Ok(Some(down)) => {
                 record.insert(
@@ -1538,10 +1559,39 @@ fn parse_family_pairs<'a>(words: impl IntoIterator<Item = &'a str>) -> BTreeMap<
 /// names.py `table`: `{key: word}` from `seats.name_families`, falling back to `DEFAULT_NAME_FAMILIES` when unset.
 pub fn name_families_table(global_dir: &Path) -> BTreeMap<String, String> {
     match read_json_file(&global_dir.join("settings.json")) {
-        Ok(None) => name_families_of(None),
-        Ok(Some(map)) => name_families_of(map.get(NAME_FAMILIES_KEY)),
-        Err(_) => BTreeMap::new(),
+        Ok(Some(map)) => {
+            let words = map.get(NAME_FAMILIES_KEY).and_then(serde_json::Value::as_array).map(|items| {
+                items.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect::<Vec<_>>()
+            });
+            match words {
+                Some(over) => name_families_of(Some(&serde_json::Value::Array(
+                    keyed_merge_one(NAME_FAMILIES_KEY, &over).into_iter().map(serde_json::Value::String).collect(),
+                ))),
+                None => name_families_of(map.get(NAME_FAMILIES_KEY)),
+            }
+        }
+        // No settings file at all: the shipped catalog's own default, merged over nothing. The table is never empty
+        // here — a site that writes no settings still names every family the catalog ships.
+        _ => name_families_of(Some(&serde_json::Value::Array(
+            keyed_merge_one(NAME_FAMILIES_KEY, &[]).into_iter().map(serde_json::Value::String).collect(),
+        ))),
     }
+}
+
+fn keyed_merge_one(key: &str, over: &[String]) -> Vec<String> {
+    static CATALOG: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let default = CATALOG.get_or_init(|| {
+        serde_json::from_str::<serde_json::Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
+            .ok()
+            .and_then(|v| v.get("keys").and_then(serde_json::Value::as_object).cloned())
+            .and_then(|keys| keys.get(key).cloned())
+            .and_then(|entry| entry.get("default").cloned())
+            .and_then(|d| d.as_array().map(|items| {
+                items.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect::<Vec<_>>()
+            }))
+    });
+    let Some(base) = default.as_ref() else { return over.to_vec() };
+    fleetd_infra::settings_keyed::merge_words(base, over)
 }
 
 /// The same table from a settings value already read (a caller holding its effective settings, as the hooks do):
@@ -1957,6 +2007,66 @@ pub fn former_names(global_dir: &Path, seat: &str, roster: &RosterView) -> Vec<S
     former_names_with_lineage(seat, roster, doc.as_ref())
 }
 
+/// Each name the rename lineage holds (casefolded) whose actor is now called something else, mapped to that current
+/// name. Read once per change of `<global>/.state/actors.json`: the answer is kept against the file's stat key, so
+/// every census a front builds shares one read. A file changed in the last two seconds is read again each time (a write
+/// inside one timestamp tick keeps its stat key). An absent or unreadable lineage is no evidence of a rename: empty.
+pub fn current_names(global_dir: &Path) -> std::sync::Arc<BTreeMap<String, String>> {
+    type Kept = BTreeMap<PathBuf, (fleetd_infra::tail::StatKey, std::sync::Arc<BTreeMap<String, String>>)>;
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<Kept>> = std::sync::OnceLock::new();
+    const KEPT_MAX: usize = 32;
+    const SETTLE_NS: i128 = 2_000_000_000;
+    let Ok(path) = fleetd_infra::fs::shared_target(&lineage_path(global_dir)) else { return Default::default() };
+    let Ok(Some(key)) = fleetd_infra::tail::stat_key(&path) else { return Default::default() };
+    let kept = KEPT.get_or_init(Default::default);
+    if let Some((_, names)) = kept.lock().ok().as_ref().and_then(|k| k.get(&path)).filter(|(at, _)| *at == key) {
+        return names.clone();
+    }
+    let names = std::sync::Arc::new(read_json_file(&path).ok().flatten().map(|doc| current_names_of(&doc)).unwrap_or_default());
+    let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
+    if now_ns - key.mtime_ns.max(key.ctime_ns) >= SETTLE_NS {
+        if let Ok(mut kept) = kept.lock() {
+            if kept.len() >= KEPT_MAX && !kept.contains_key(&path) { kept.clear(); }
+            kept.insert(path, (key, names.clone()));
+        }
+    }
+    names
+}
+
+/// Seat-keyed entries read by current name: each current seat takes its own entry if the file has one, else the entry
+/// of a former name it was renamed from (the rename lineage, [`current_names`]); only THEN are the entries `kept`
+/// rejects dropped. Dropping first would let a former name's `true` stand in for the current name's explicit `false`.
+/// A former name's entry comes back under the current name; of several former names the first in key order stands.
+pub fn by_current_name<V>(global_dir: &Path, entries: impl IntoIterator<Item = (String, V)>, kept: impl Fn(&V) -> bool) -> BTreeMap<String, V> {
+    let renamed = current_names(global_dir);
+    let (mut out, mut former) = (BTreeMap::new(), Vec::new());
+    for (name, v) in entries {
+        match renamed.get(&name.to_lowercase()) {
+            Some(now) => former.push((now.clone(), v)),
+            None => { out.insert(name, v); }
+        }
+    }
+    for (now, v) in former {
+        // The current name's own entry is matched in any case, as the rename's keyed move matches it.
+        if !out.keys().any(|k| k.eq_ignore_ascii_case(&now)) { out.insert(now, v); }
+    }
+    out.retain(|_, v| kept(v));
+    out
+}
+
+/// [`current_names`] over one lineage document: `by_name` to its actor, and that actor's `canonical_name` when it is
+/// another name.
+fn current_names_of(doc: &Map) -> BTreeMap<String, String> {
+    let (Some(by_name), Some(actors)) = (doc.get("by_name").and_then(serde_json::Value::as_object), doc.get("actors").and_then(serde_json::Value::as_object)) else {
+        return BTreeMap::new();
+    };
+    by_name.iter().filter_map(|(name, aid)| {
+        let canon = actors.get(aid.as_str()?)?.get("canonical_name")?.as_str().filter(|c| !c.is_empty())?;
+        let name = name.to_lowercase();
+        (canon.to_lowercase() != name).then(|| (name, canon.to_owned()))
+    }).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerHolder { pub current: String, pub renamed: bool, pub known: bool }
 
@@ -2110,6 +2220,17 @@ impl<'a> RenameRecordSide<'a> {
         if map_str(&moved, "title") == Some(self.old.as_str()) {
             moved.insert("title".into(), self.new.clone().into());
         }
+        // The wall episode is bound to the seat BY NAME (`binding.seat`, which `lifecycle::episode` holds to the record's
+        // own `seat`): it moves with the name, re-hashed, or custody reads UNKNOWN under the new name. Re-bound here, over
+        // the bytes this step moves, never over the plan's earlier read.
+        let park = crate::lifecycle::rebind_episode(&moved, "seat", &self.new)
+            .map_err(|why| Error::refused(format!("{}'s wall episode cannot follow the rename: {why}", self.old)))?;
+        let park_said = park.as_ref().map(|held| {
+            format!("; its {} wall episode re-bound to {}", map_str(held, "phase").unwrap_or(""), self.new)
+        });
+        if let Some(held) = park {
+            moved.insert(crate::lifecycle::PARK_FIELD.into(), serde_json::Value::Object(held));
+        }
         // Resolve the folder before writing: an unreadable index is not an absent folder.
         let mark = self.register.try_index()?.get(&self.old)
             .map(|(_, dir)| Path::new(dir).join(RENAMED_MARK));
@@ -2151,7 +2272,7 @@ impl<'a> RenameRecordSide<'a> {
             };
         }
         Ok(StepDone {
-            said: format!("record: {} -> {}", src.display(), dst.display()),
+            said: format!("record: {} -> {}{}", src.display(), dst.display(), park_said.unwrap_or_default()),
             undo: Some(Box::new(move || {
                 make_private_dir(src.parent().unwrap_or(Path::new(".")))?;
                 fleetd_infra::fs::replace_atomic(&src, &raw, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
@@ -2338,6 +2459,12 @@ pub mod seams {
         /// The roster's live names and its rename aliases, for the plan's "new name is free" check. A roster that
         /// will not read answers `Err`, which refuses the rename rather than reading "no members".
         fn roster(&self) -> Result<RosterView, Error>;
+        /// Whether the identity `public_key_hex` proves may relabel itself now: the identity store's own
+        /// `identity.rename` check, run read-only for the context [`Self::rename_identity`] acts as, so the dry run says
+        /// what the apply will meet. A seam that cannot ask before the apply answers UNKNOWN, never held.
+        fn relabel_authority(&self, _public_key_hex: &str) -> crate::rename::Held {
+            crate::rename::Held::Unknown("this chat seam cannot ask the identity store before the apply".to_owned())
+        }
         /// Acquire an admitted identity-store lease held across `rename`'s multi-step apply
         /// (including rollback) so handover waits for any compensation write before retiring SQLite.
         /// Default returns `Ok(None)` when no store is bound.

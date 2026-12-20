@@ -38,7 +38,7 @@ pub(crate) fn code_path(s: &str) -> String {
 }
 fn pill(cls: &str, t: &str) -> String { format!(r#"<span class="pill {cls}">{}</span>"#, esc(t)) }
 fn chip(on: bool, href: &str, lab: &str) -> String { format!(r#"<a class="pill{}" href="{}">{}</a>"#, if on { " ok" } else { "" }, esc(href), esc(lab)) }
-fn tile(href: &str, lab: &str, big: &str, sub: &str, warn: bool) -> String { format!(r#"<a class="tile{}" href="{}" data-home-key="{}"><span class="lab">{}</span><span class="big">{}</span><span class="sub">{}</span></a>"#, if warn { " warn" } else { "" }, esc(href), esc(lab), esc(lab), esc(big), esc(sub)) }
+pub(crate) fn tile(href: &str, lab: &str, big: &str, sub: &str, warn: bool) -> String { format!(r#"<a class="tile{}" href="{}" data-home-key="{}"><span class="lab">{}</span><span class="big">{}</span><span class="sub">{}</span></a>"#, if warn { " warn" } else { "" }, esc(href), esc(lab), esc(lab), esc(big), esc(sub)) }
 fn mktr_a<T>(id: &str, heads: &[&str], xs: impl Iterator<Item = T>, f: impl Fn(T) -> (String, Vec<String>)) -> String {
     let ida = if id.is_empty() { String::new() } else { format!(r#" id="{}""#, esc(id)) };
     let body: String = xs.map(|x| { let (ra, cs) = f(x); format!("<tr{ra}>{}</tr>", cs.iter().map(|c| format!("<td>{c}</td>")).collect::<String>()) }).collect();
@@ -48,8 +48,71 @@ fn mktr_a<T>(id: &str, heads: &[&str], xs: impl Iterator<Item = T>, f: impl Fn(T
 }
 fn mktr<T>(id: &str, heads: &[&str], xs: impl Iterator<Item = T>, f: impl Fn(T) -> Vec<String>) -> String { mktr_a(id, heads, xs, |x| (String::new(), f(x))) }
 
+fn num_text(v: &Value, k: &str) -> Option<String> {
+    let f = v.get(k).and_then(Value::as_f64).filter(|f| f.is_finite())?;
+    Some(if f == 0.0 { "0".to_string() } else { format!("{f}") })
+}
+
+/// the source implementation `cardText`: one card's readings as "98% busy · 66 C · 172 W · 0 rpm", or "no reading".
+fn card_text(c: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(b) = num_text(c, "busy_pct") { parts.push(format!("{b}% busy")); }
+    if let Some(t) = num_text(c, "temp_c") { parts.push(format!("{t} C")); }
+    if let Some(w) = num_text(c, "power_w") { parts.push(format!("{w} W")); }
+    if let Some(r) = c.get("fan_rpm").and_then(Value::as_f64).filter(|r| r.is_finite() && *r > 0.0) { parts.push(format!("{r} rpm")); }
+    if parts.is_empty() { "no reading".to_string() } else { parts.join(" · ") }
+}
+
+/// the source implementation `procText`: the processes holding this card's render node.
+fn proc_text(c: &Value) -> String {
+    match c.get("procs") {
+        Some(Value::Array(ps)) if ps.is_empty() => "no process seen (probe user only)".to_string(),
+        Some(Value::Array(ps)) => format!("used by {}", ps.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+        _ => "process unread".to_string(),
+    }
+}
+
+/// the source implementation `holdText`: the card booking's cards and holder.
+fn hold_text(b: &Value) -> String {
+    let cards = b.get("cards").and_then(Value::as_array).map(|cs| cs.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_default();
+    let holder = b.get("holder").and_then(Value::as_str).unwrap_or("?");
+    let left = b.get("left").and_then(Value::as_str).unwrap_or("");
+    format!("{cards} held by {holder}{}", if left.is_empty() { String::new() } else { format!(" · {left} left") })
+}
+
+/// the source implementation `gpuFace`: the busiest card and its holder on the card face.
+fn gpu_face(b: &Value) -> String {
+    let busy = |c: &Value| c.get("busy_pct").and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(-1.0);
+    let top = av(b, "gpu_cards").iter().max_by(|a, c| busy(a).total_cmp(&busy(c))).map(card_text).unwrap_or_default();
+    let hold = b.get("card_booking").filter(|v| !v.is_null()).map(hold_text).unwrap_or_default();
+    [top, hold].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// the source implementation detail rows: every card with its processes, and the card hold.
+fn gpu_card_rows(b: &Value) -> String {
+    let mut rows = String::new();
+    for c in av(b, "gpu_cards") {
+        let name = sv(c, "name");
+        let slot = sv(c, "slot");
+        let label = if slot.is_empty() { name.to_string() } else { format!("{name} ({slot})") };
+        let mem = match (num_text(c, "mem_used_mb"), num_text(c, "mem_total_mb")) {
+            (Some(u), Some(t)) => format!("{u}/{t} MB"),
+            (Some(u), None) => format!("{u} MB"),
+            _ => String::new(),
+        };
+        let detail = [label, card_text(c), mem, proc_text(c)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        rows.push_str(&format!(r#"<p class="sub">card: {}</p>"#, esc(&detail)));
+    }
+    if let Some(bk) = b.get("card_booking").filter(|v| !v.is_null()) {
+        let purpose = sv(bk, "purpose");
+        let detail = format!("{}{}", hold_text(bk), if purpose.is_empty() { String::new() } else { format!(" · {purpose}") });
+        rows.push_str(&format!(r#"<p class="sub">card hold: {}</p>"#, esc(&detail)));
+    }
+    rows
+}
+
 pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, write: bool, door: Option<&str>) -> Option<String> {
-    if !matches!(page.key, "actuators" | "big-asks" | "burndown" | "capacity" | "configs" | "drives" | "experts" | "features" | "fire" | "landed" | "lanes" | "loop" | "map" | "models" | "morning-trend" | "nodes") { return None; }
+    if !matches!(page.key, "actuators" | "big-asks" | "burndown" | "capacity" | "configs" | "drives" | "experts" | "features" | "fire" | "landed" | "lanes" | "loop" | "models" | "morning-trend" | "nodes") { return None; }
     if data.state == "unknown" { return Some(format!(r#"<h1>{}</h1><p class="notice warn">UNKNOWN: {}</p>"#, esc(page.title), esc(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable")))); }
     let d = data.facts.get("document").unwrap_or(&Value::Null);
     let said = if write { r#"<p id="said" class="said" role="status"></p>"# } else { "" };
@@ -116,7 +179,13 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             let (boxes, uf) = (av(d, "boxes"), av(d, "unread_fab").iter().filter_map(Value::as_str).collect::<Vec<_>>());
             let stale = if bv(d, "stale") { format!(r#"<p class="notice warn">STALE: older than {}s.</p>"#, uv(d, "stale_after_s")) } else { String::new() };
             let unread = if uf.is_empty() { String::new() } else { format!(r#"<p class="notice warn">Named by fab nodes with no vitals row: {}.</p>"#, esc(&uf.join(", "))) };
-            let cards: String = boxes.iter().map(|b| format!(r#"<div class="node"><h3>{}</h3>{}</div>"#, esc(sv(b, "host")), mktr("", &["Mount", "FS", "Used", "Note"], av(b, "disks").iter(), |dk| { let pct = uv(dk, "used_pct"); vec![code_path(sv(dk, "mount")), esc(sv(dk, "fs_type")), if bv(dk, "excluded") { pill("warn", "NOT MEASURED") } else { pill(if pct >= 90 { "bad" } else if pct >= 80 { "warn" } else { "ok" }, &format!("{pct}%")) }, esc(sv(dk, "note"))] }))).collect();
+            let cards: String = boxes.iter().map(|b| {
+                let disks = mktr("", &["Mount", "FS", "Used", "Note"], av(b, "disks").iter(), |dk| { let pct = uv(dk, "used_pct"); vec![code_path(sv(dk, "mount")), esc(sv(dk, "fs_type")), if bv(dk, "excluded") { pill("warn", "NOT MEASURED") } else { pill(if pct >= 90 { "bad" } else if pct >= 80 { "warn" } else { "ok" }, &format!("{pct}%")) }, esc(sv(dk, "note"))] });
+                let gpu_face = gpu_face(b);
+                let gpu_line = if gpu_face.is_empty() { String::new() } else { format!(r#"<p class="sub">{}</p>"#, esc(&gpu_face)) };
+                let card_rows = gpu_card_rows(b);
+                format!(r#"<div class="node"><h3>{}</h3>{disks}{gpu_line}{card_rows}</div>"#, esc(sv(b, "host")))
+            }).collect();
             format!(r#"<h1>Drives <small>{} boxes, published {}</small></h1>{stale}{unread}<div class="nodes">{cards}</div>"#, boxes.len(), esc(sv(d, "generated")))
         }
         "experts" => {
@@ -288,11 +357,6 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             };
             format!(r#"<h1>Loop <small>one seat's context loop</small></h1><div class="chips">{chips}</div>{body}"#)
         }
-        "map" => {
-            let ((qq, sf), ua) = ((qv(query, "q"), qv(query, "source")), av(d, "unanswered").iter().map(|m| format!("{} {}", sv(m, "source"), sv(m, "state"))).collect::<Vec<_>>());
-            let (ql, warn) = (qq.to_ascii_lowercase(), if ua.is_empty() { String::new() } else { format!(r#"<p class="notice">Partial result: unanswered: {}</p>"#, esc(&ua.join(", "))) });
-            format!(r#"<h1>Map <small>width before depth</small></h1><form class="find"><input name="q" value="{}"><button type="submit" class="pill">Search</button></form>{warn}<h2>Regions</h2>{}"#, esc(qq), mktr("", &["Source", "Name", "Path", "Summary"], av(d, "regions").iter().filter(|r| (ql.is_empty() || format!("{} {} {} {}", sv(r, "source"), sv(r, "name"), sv(r, "path"), sv(r, "summary")).to_ascii_lowercase().contains(&ql)) && (sf.is_empty() || sv(r, "source") == sf)), |r| vec![esc(sv(r, "source")), esc(sv(r, "name")), code(sv(r, "path")), esc(sv(r, "summary"))]))
-        }
         "models" => {
             let (roles, assigns, props, camps, tree) = (av(d, "roles"), d.get("assignments").and_then(Value::as_object), av(d, "proposals"), d.get("evals").map_or(&[][..], |e| av(e, "campaigns")), av(d, "review_tree"));
             let rlist: Vec<&str> = roles.iter().filter_map(Value::as_str).collect();
@@ -332,13 +396,17 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             let cards: String = nodes.iter().map(|n| {
                 let (st, bc, fc) = (sv(n, "state"), fv(n, "budget_cores"), n.get("free").map_or(0.0, |x| fv(x, "cores")));
                 // budget_cores null means the snapshot's physical free exceeded the fleet claim, so there is no budget to
-                // pair it with (estate_readers read_nodes); show the free count without a false "of N" fraction.
+                // pair it with (fleetd-console estate_readers read_nodes); show the free count without a false "of N" fraction.
                 let cores = if st == "UP" && bc > 0.0 && bc.is_finite() && fc.is_finite() { format!(r#"<div class="big">{fc}<small> of {bc} cores free</small></div><div class="meter"><i style="width:{}%"></i></div>"#, ((100.0 * (bc - fc) / bc).round() as i64).clamp(0, 100)) } else if st == "UP" && fc.is_finite() && fc > 0.0 { format!(r#"<div class="big">{fc}<small> cores free</small></div>"#) } else { r#"<div class="big">-<small> no cores to offer</small></div>"#.into() };
                 let note = if !sv(n, "probe_error").is_empty() { sv(n, "probe_error").to_owned() } else { av(n, "roles").iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ") };
                 format!(r#"<div class="node"><h3>{} {}</h3>{cores}<dl><dt>Jobs</dt><dd>{}</dd><dt>Load</dt><dd>{}</dd></dl><p class="sub">{}</p></div>"#, esc(sv(n, "host")), pill(if st == "UP" { "ok" } else { "bad" }, st), n.get("running").map_or(0, |x| uv(x, "jobs")), esc(sv(n.get("probe").unwrap_or(&Value::Null), "load")), esc(&note))
             }).collect();
+            // The count is fab's (the `queue` fact), the same one the Queued figure and the Home tile read: the row
+            // list holds only what this binding may read, so counting it said "1 queued" over 38 waiting. A rows-only
+            // count (an older fab) says its scope.
+            let queued_n = crate::pages_b2::queue_count_words(d.get("queue").unwrap_or(&Value::Null));
             let qh = if queued.is_empty() { String::new() } else { format!("<h2>Queued</h2>{}", mktr("", &["Job", "Cores", "Waited", "Why"], queued.iter(), |r| vec![code(sv(r, "job_id")), fv(r, "cores").to_string(), format!("{}s", uv(r, "waited_s")), esc(sv(r, "reason"))])) };
-            format!(r#"<h1>Nodes <small>{} nodes, {} queued · <a href="{}">history</a> · <a href="{}">activity</a></small></h1><div class="nodes">{cards}</div>{qh}"#, nodes.len(), queued.len(), crate::node_history::PATH, crate::activity_page::PATH)
+            format!(r#"<h1>Nodes <small>{} nodes, {} · <a href="{}">history</a> · <a href="{}">activity</a></small></h1><div class="nodes">{cards}</div>{qh}"#, nodes.len(), queued_n, crate::node_history::PATH, crate::activity_page::PATH)
         }
         _ => unreachable!(),
     })

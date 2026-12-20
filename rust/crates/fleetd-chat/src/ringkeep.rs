@@ -68,6 +68,20 @@ pub(crate) fn keep(store: &ChatStore, seat: &str, id: &str, mut ring: Value, max
     }
 }
 
+/// Read ring `id` from `seat`'s kept rings without removing it from disk.
+///
+/// `WakePlane::rung` reads through `peek` and calls [`take`] only after the wake cursor,
+/// doorbell, and whole-body receipts have committed, so a `SIGKILL`/OOM mid-commit leaves the
+/// ring on disk for the client's retried `chat.rung` on the next front.
+pub(crate) fn peek(store: &ChatStore, seat: &str, id: &str) -> Option<Value> {
+    if !on(store) {
+        return None;
+    }
+    let path = path(store, seat);
+    let _io = IO.lock().unwrap_or_else(|e| e.into_inner());
+    read(&path).remove(id)
+}
+
 /// Take ring `id` out of `seat`'s kept rings: its JSON form when it was kept, once.
 pub(crate) fn take(store: &ChatStore, seat: &str, id: &str) -> Option<Value> {
     if !on(store) {

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const SPELLING: &str = "fab ci trunk";
 pub(crate) const STATE: &str = ".state/trunk-keeper.json";
-pub(crate) const EARLY_STATE: &str = ".state/trunk-keeper.early.json";
+pub(crate) const LEGACY_STATE: &str = ".state/trunk-keeper.early.json";
 pub(crate) const LOGS: &str = ".state/trunk-keeper";
 pub(crate) const VERDICTS: &str = ".state/trunk-keeper.verdicts.jsonl";
 pub(crate) const LOCK: &str = ".state/trunk-keeper.lock";
@@ -239,7 +239,7 @@ pub(crate) fn save_state(state_dir: &Path, state: &mut Map<String, Value>) -> Re
                 old.insert(k, v);
             }
         }
-        let aside = state_dir.join(EARLY_STATE);
+        let aside = state_dir.join(LEGACY_STATE);
         if !aside.exists() {
             write_json_atomic(&aside, &Value::Object(old))?;
         }
@@ -647,7 +647,7 @@ pub(crate) struct MainView {
     pub provenance: &'static str,
 }
 
-pub(crate) fn mainstate_view(judged: &Map<String, Value>, main_tip: Option<&str>) -> MainView {
+pub(crate) fn mainstate_view(judged: &Map<String, Value>) -> MainView {
     let provenance = if judged.get("incremental").is_some_and(|v| !v.is_null()) {
         "incremental"
     } else if judged.get("whole").and_then(Value::as_bool) == Some(true) {
@@ -656,11 +656,6 @@ pub(crate) fn mainstate_view(judged: &Map<String, Value>, main_tip: Option<&str>
         "focused"
     };
     let unknown = |why: String| MainView { colour: "UNKNOWN", why: Some(why), provenance };
-    if let Some(tip) = main_tip {
-        if judged.get("sha").and_then(Value::as_str) != Some(tip) {
-            return unknown(format!("stale, judging {tip}"));
-        }
-    }
     let Some(sha) = judged.get("sha").and_then(Value::as_str).filter(|s| is_sha40(s)) else {
         return unknown("incomplete keeper publication".into());
     };
@@ -882,7 +877,7 @@ fn unplaced_lines(running: &Map<String, Value>, state_dir: &Path) -> Vec<String>
     for path in names {
         let bytes = match read_regular(&path) {
             Ok(b) => b,
-            Err(_) => continue,
+            Err(_) => continue, // fail-open-allow: unplaced_lines skips unreadable part files (diagnostic only, never a verdict)
         };
         let text = String::from_utf8_lossy(&bytes);
         let Some(cap) = acc_re.captures_iter(&text).last() else { continue };
@@ -907,7 +902,7 @@ fn unplaced_lines(running: &Map<String, Value>, state_dir: &Path) -> Vec<String>
 pub(crate) fn ledger_rows(state_dir: &Path) -> Vec<Map<String, Value>> {
     let bytes = match read_regular(&state_dir.join(LEDGER)) {
         Ok(b) => b,
-        Err(_) => return Vec::new(),
+        Err(_) => return Vec::new(), // fail-open-allow: ledger_rows returns [] when the land ledger does not read
     };
     String::from_utf8_lossy(&bytes)
         .lines()
@@ -1043,7 +1038,7 @@ pub(crate) fn read_lines(
         out.extend(running_lines(state, dir, now));
         return (out, RC_UNKNOWN);
     };
-    let fact = mainstate_view(judged, None);
+    let fact = mainstate_view(judged);
     let sha = judged.get("sha").and_then(Value::as_str).unwrap_or("?");
     let red: Vec<&str> = judged.get("red").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     let new: Vec<&str> = judged.get("new").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
@@ -1365,7 +1360,7 @@ pub(crate) fn append_verdict(state_dir: &Path, row: &Value) -> Result<(), String
 }
 
 pub(crate) fn remember_green(state: &mut Map<String, Value>, judged: &Map<String, Value>) {
-    let fact = mainstate_view(judged, None);
+    let fact = mainstate_view(judged);
     if fact.colour != "GREEN" || fact.provenance != "whole" {
         return;
     }
@@ -1402,13 +1397,13 @@ fn release_evidence(judged: &Map<String, Value>) -> bool {
     {
         return false;
     }
-    let fact = mainstate_view(judged, None);
+    let fact = mainstate_view(judged);
     if matches!(fact.colour, "GREEN" | "PROVISIONAL" | "RED") {
         return true;
     }
     let mut no_load = judged.clone();
     no_load.insert("node_load".into(), Value::Object(Map::new()));
-    mainstate_view(&no_load, None).colour == "RED"
+    mainstate_view(&no_load).colour == "RED"
 }
 
 pub(crate) fn remember_release(state: &mut Map<String, Value>, judged: &Map<String, Value>) {

@@ -336,7 +336,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_address_grammar_reads_as_priors() {
+    fn the_address_grammar_parses_tokens_and_tags() {
         assert_eq!(addressee_tokens("@seat-b please, @all and x@y @-no"), vec!["seat-b", "all"]);
         assert_eq!(addressee_tokens("@ok. @bad`"), vec!["ok."]);
         assert_eq!(strip_code_spans("a `@x` b"), "a      b");

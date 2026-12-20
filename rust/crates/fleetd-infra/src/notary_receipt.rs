@@ -3,7 +3,9 @@
 //! (`fleetd-front/src/notary/receipt.rs`) and `/landed` (`fleetd-console/src/estate_readers.rs`).
 
 use crate::pyjson::{self, PyJson};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const DISCLAIMER: &str = "Notary receipt shows the record unaltered, its origin, and what that executor saw; not that the work is right.";
@@ -14,6 +16,39 @@ const KEY_MAX: u64 = 256;
 const GIT_WAIT: Duration = Duration::from_secs(30);
 const BATCH_CHUNK: usize = 256;
 const BATCH_OUT_CAP: usize = 64 * 1024;
+const TREE_OID_CACHE_CAP: usize = 2048;
+
+#[derive(Default)]
+struct TreeOidCache {
+    seq: u64,
+    entries: HashMap<(PathBuf, String), (u64, String)>,
+}
+
+static TREE_OID_CACHE: OnceLock<Mutex<TreeOidCache>> = OnceLock::new();
+
+fn tree_oid_cache() -> &'static Mutex<TreeOidCache> {
+    TREE_OID_CACHE.get_or_init(|| {
+        crate::heap::register(|| {
+            use crate::heap::Reading;
+            let r = Reading::new(
+                "infra.notary_receipt.tree_oid_cache",
+                "notary_receipt.rs:TREE_OID_CACHE",
+                "immutable commit->tree OID cache for verified push receipts",
+            )
+            .bound(TREE_OID_CACHE_CAP);
+            let Some(held) = TREE_OID_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(TreeOidCache::default())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_CAT_FILE_SPAWNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 const SELECTION_ENV: [&str; 7] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -57,15 +92,41 @@ fn git(repo: &Path, args: &[&str]) -> (i32, String) {
     }
 }
 
-/// Resolve `<sha>^{tree}` for each SHA in `shas` against `common_dir` in at most ceil(n/256) git spawns.
+/// Resolve `<sha>^{tree}` for each SHA in `shas` against `common_dir` in at most ceil(misses/256) git spawns,
+/// reusing cached immutable `(canonical_common_dir, commit_sha) -> tree_oid` hits with zero spawns.
+/// Only positive resolved tree OIDs are cached; missing objects and git errors are never cached.
 fn batch_trees(common_dir: &Path, shas: &[&str]) -> Result<Vec<Option<String>>, String> {
-    let mut out = Vec::with_capacity(shas.len());
-    for chunk in shas.chunks(BATCH_CHUNK) {
+    let repo_key = std::fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
+    let mut out: Vec<Option<String>> = vec![None; shas.len()];
+    let mut missing: Vec<(usize, &str)> = Vec::new();
+    {
+        let mut cache = tree_oid_cache().lock().unwrap_or_else(|p| p.into_inner());
+        for (idx, &sha) in shas.iter().enumerate() {
+            let key = (repo_key.clone(), sha.to_owned());
+            if let Some(entry) = cache.entries.get(&key).map(|(_, v)| v.clone()) {
+                cache.seq = cache.seq.wrapping_add(1);
+                let seq = cache.seq;
+                if let Some(slot) = cache.entries.get_mut(&key) {
+                    slot.0 = seq;
+                }
+                out[idx] = Some(entry);
+            } else {
+                missing.push((idx, sha));
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(out);
+    }
+    let mut fresh_hits: Vec<(String, String)> = Vec::new();
+    for chunk in missing.chunks(BATCH_CHUNK) {
         let mut stdin = String::with_capacity(chunk.len() * 72);
-        for sha in chunk {
+        for &(_, sha) in chunk {
             stdin.push_str(sha);
             stdin.push_str("^{tree}\n");
         }
+        #[cfg(test)]
+        THREAD_CAT_FILE_SPAWNS.with(|c| c.set(c.get() + 1));
         let mut cmd = std::process::Command::new("git");
         cmd.args(crate::child::QUIET_GIT)
             .arg("--git-dir")
@@ -86,9 +147,34 @@ fn batch_trees(common_dir: &Path, shas: &[&str]) -> Result<Vec<Option<String>>, 
         if lines.len() != chunk.len() {
             return Err("git cat-file output length mismatch".into());
         }
-        for line in lines {
+        for (&(idx, sha), line) in chunk.iter().zip(lines) {
             let trimmed = line.trim();
-            out.push(is_sha(trimmed).then(|| trimmed.to_owned()));
+            if is_sha(trimmed) {
+                let tree = trimmed.to_owned();
+                out[idx] = Some(tree.clone());
+                fresh_hits.push((sha.to_owned(), tree));
+            }
+        }
+    }
+    if !fresh_hits.is_empty() {
+        let mut cache = tree_oid_cache().lock().unwrap_or_else(|p| p.into_inner());
+        for (sha, tree) in fresh_hits {
+            let key = (repo_key.clone(), sha);
+            if !cache.entries.contains_key(&key) && cache.entries.len() >= TREE_OID_CACHE_CAP {
+                let mut by_age: Vec<(u64, (PathBuf, String))> = cache
+                    .entries
+                    .iter()
+                    .map(|(k, (s, _))| (*s, k.clone()))
+                    .collect();
+                by_age.sort_unstable_by_key(|(s, _)| *s);
+                let drop_n = by_age.len() / 2;
+                for (_, old_key) in by_age.into_iter().take(drop_n) {
+                    cache.entries.remove(&old_key);
+                }
+            }
+            cache.seq = cache.seq.wrapping_add(1);
+            let seq = cache.seq;
+            cache.entries.insert(key, (seq, tree));
         }
     }
     Ok(out)
@@ -104,6 +190,38 @@ pub fn secret(fab_home: &Path) -> Option<Vec<u8>> {
     }
     let key: Vec<u8> = bytes.into_iter().take(KEY_MAX as usize).collect();
     (key.len() >= 32).then_some(key)
+}
+
+const KEY_GEN_BYTES: usize = 32;
+const KEY_PRIVATE_MODE: u32 = 0o600;
+
+/// Load the host's push-verdict MAC key at `<fab_home>/_global/push-verdict.key`, creating a fresh
+/// 0600 32-byte key only when the file does not exist yet. Fails closed if an existing key path is
+/// a symlink, non-regular, group/world-accessible, wrong owner, or shorter than 32 bytes.
+pub fn ensure_secret(fab_home: &Path) -> Result<Vec<u8>, String> {
+    let dir = fab_home.join("_global");
+    let path = dir.join("push-verdict.key");
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => secret(fab_home).ok_or_else(|| {
+            format!(
+                "{}: existing push-verdict.key failed trust checks (regular file, 0600, own uid, >= {KEY_GEN_BYTES} bytes)",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&dir).map_err(|err| format!("mkdir {}: {err}", dir.display()))?;
+            let key = crate::crypto::random_bytes::<KEY_GEN_BYTES>()
+                .map_err(|err| format!("random push-verdict key: {err}"))?;
+            crate::fs::replace_atomic(
+                &path,
+                &key,
+                crate::fs::ReplaceOptions { mode: KEY_PRIVATE_MODE },
+            )
+            .map_err(|err| format!("write {}: {err}", path.display()))?;
+            Ok(key.to_vec())
+        }
+        Err(e) => Err(format!("stat {}: {e}", path.display())),
+    }
 }
 
 fn duplicate(v: &PyJson) -> Option<String> {
@@ -122,6 +240,11 @@ fn mac(key: &[u8], record: &PyJson) -> String {
     let body = PyJson::Object(pairs.iter().filter(|(k, _)| k != "mac").cloned().collect());
     let digest = crate::crypto::sha256_hex(pyjson::dumps_canon(&body).as_bytes());
     crate::crypto::hmac_sha256_hex(key, digest.as_bytes())
+}
+
+/// Compute the v1 NOTARY receipt MAC over `record` (excluding any `"mac"` field).
+pub fn sign_mac(key: &[u8], record: &PyJson) -> String {
+    mac(key, record)
 }
 
 fn sha_field(record: &PyJson, field: &str) -> bool {
@@ -227,20 +350,28 @@ pub fn read(repository: &Path, sha: &str, fab_home: &Path) -> Read {
     if !is_sha(sha) {
         return Read::is("usage", "SHA must be forty or sixty four hexadecimal characters");
     }
-    let (rc, common) = git(repository, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    if rc != 0 || !Path::new(&common).is_absolute() {
-        return Read::is("unreadable", "OSError");
-    }
+    let common_path = match crate::revlist_cache::gitdirs_no_spawn(repository) {
+        Some((_, common)) if common.is_absolute() => common,
+        _ => {
+            let (rc, common) = git(repository, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+            if rc != 0 || !Path::new(&common).is_absolute() {
+                return Read::is("unreadable", "OSError");
+            }
+            PathBuf::from(common)
+        }
+    };
     let key = secret(fab_home);
-    let (record, raw) = match verify_pre_tree(Path::new(&common), sha, key.as_deref()) {
+    let (record, raw) = match verify_pre_tree(&common_path, sha, key.as_deref()) {
         PreTree::Done(r) => return r,
         PreTree::NeedTree { record, raw } => (record, raw),
     };
-    let (rc, tree) = git(repository, &["rev-parse", "--verify", "-q", &format!("{sha}^{{tree}}")]);
-    if rc < 0 {
-        return Read::is("unreadable", tree);
+    match batch_trees(&common_path, &[sha]) {
+        Ok(mut trees) => {
+            let tree = trees.pop().flatten();
+            finish_post_tree(record, raw, tree.as_deref())
+        }
+        Err(why) => Read::is("unreadable", why),
     }
-    finish_post_tree(record, raw, (rc == 0).then_some(tree.as_str()))
 }
 
 /// Verify many receipts in one resolved `common_dir` with one pre-loaded MAC key and at most one `git cat-file` spawn
@@ -317,7 +448,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha_is_priors_pattern() {
+    fn sha_accepts_40_or_64_lowercase_hex_chars() {
         assert!(is_sha(&"a".repeat(40)) && is_sha(&"0".repeat(64)));
         for bad in ["", &"A".repeat(40), &"a".repeat(41), &"g".repeat(40)] {
             assert!(!is_sha(bad), "{bad}");
@@ -334,6 +465,65 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].state, "absent");
         assert_eq!(got[1].state, "usage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_trees_caches_immutable_commit_tree_oids_and_registers_heap_census() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fleet-notarycache-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"])
+                .arg(&dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "c1"]);
+        let c1 = run(&["rev-parse", "HEAD"]);
+        let t1 = run(&["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        run(&["add", "b.txt"]);
+        run(&["commit", "-q", "-m", "c2"]);
+        let c2 = run(&["rev-parse", "HEAD"]);
+        let t2 = run(&["rev-parse", "HEAD^{tree}"]);
+        let common = dir.join(".git");
+
+        let s0 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
+        let first = batch_trees(&common, &[c1.as_str(), c2.as_str()]).unwrap();
+        let s1 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
+        let second = batch_trees(&common, &[c1.as_str(), c2.as_str()]).unwrap();
+        let s2 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
+        assert_eq!(first, vec![Some(t1.clone()), Some(t2.clone())]);
+        assert_eq!(second, vec![Some(t1), Some(t2)]);
+        assert_eq!(s1 - s0, 1, "cold batch must spawn exactly 1 git cat-file");
+        assert_eq!(s2 - s1, 0, "warm batch must spawn 0 git cat-file");
+
+        // Missing commit OID must NOT be cached negatively.
+        let missing = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let m0 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
+        assert_eq!(batch_trees(&common, &[missing]).unwrap(), vec![None]);
+        assert_eq!(batch_trees(&common, &[missing]).unwrap(), vec![None]);
+        let m1 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
+        assert_eq!(m1 - m0, 2, "missing commits must never be cached negatively");
+
+        assert!(
+            crate::heap::registered()
+                .iter()
+                .any(|r| r.owner == "infra.notary_receipt.tree_oid_cache"),
+            "tree_oid_cache must be registered with heap census"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

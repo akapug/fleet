@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 const CATALOG: &str = include_str!("settings.json");
 const MEETINGS: &str = include_str!("meetings.json");
 
-const CURRENT_KEYS: &[(&str, &str, f64, f64, f64, &str)] = &[
+const RUNTIME_KEYS: &[(&str, &str, f64, f64, f64, &str)] = &[
     ("chat.rows_page_bytes", "int", 262_144.0, 4096.0, 16_777_216.0, "default page size in bytes for reading room rows"),
     ("chat.rows_page_floor_bytes", "int", 4096.0, 512.0, 16_777_216.0, "minimum page size in bytes for reading room rows"),
     ("chat.rows_rooms_max", "int", 512.0, 1.0, 65_536.0, "maximum number of rooms included in a single rows feed read"),
@@ -26,7 +26,7 @@ const CURRENT_KEYS: &[(&str, &str, f64, f64, f64, &str)] = &[
     ("fleetd.max_response_bytes", "int", 16_777_216.0, 512.0, 16_777_216.0, "the front's maximum response size in bytes, which a read fits its lines inside"),
 ];
 
-const CURRENT_CHOICES: &[(&str, &str, &[&str], &str)] = &[(
+const RUNTIME_CHOICES: &[(&str, &str, &[&str], &str)] = &[(
     "fleetd.identity_enforcement",
     "report",
     &["off", "report", "on"],
@@ -40,11 +40,11 @@ fn catalog() -> &'static Map<String, Value> {
         let mut keys = doc.get("keys").and_then(Value::as_object).cloned().expect("the catalog holds keys");
         let meetings: Value = serde_json::from_str(MEETINGS).expect("meetings settings catalog is valid JSON");
         keys.extend(meetings.get("keys").and_then(Value::as_object).cloned().expect("the meetings catalog holds keys"));
-        for (key, kind, default, min, max, why) in CURRENT_KEYS {
+        for (key, kind, default, min, max, why) in RUNTIME_KEYS {
             let def = if *kind == "int" { json!(*default as i64) } else { json!(*default) };
             keys.insert((*key).to_string(), json!({"type": kind, "default": def, "min": min, "max": max, "doc": why}));
         }
-        for (key, default, choices, why) in CURRENT_CHOICES {
+        for (key, default, choices, why) in RUNTIME_CHOICES {
             keys.insert((*key).to_string(), json!({"type": "choice", "default": default, "choices": choices, "doc": why}));
         }
         keys
@@ -173,7 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_priors_and_an_override_in_bounds_wins() {
+    fn defaults_load_and_an_override_in_bounds_wins() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let s = Settings::new(&dir);

@@ -1,7 +1,7 @@
 //! The front links both duties, so it is the one place that joins them, as it joins the conflict door
 //! (crate::landtell).
 
-use fleetd_fab::sqlite_store::{read_jobs, FABD_DB_FILE_NAME};
+use fleetd_fab::sqlite_store::{read_jobs, FABD_DB_FILE_NAME as FAB_DB_FILE_NAME};
 use fleetd_fab::store::{JobRecord, JobState};
 use fleetd_gates::land::lander::Settings;
 use fleetd_gates::land::ports::LaneReceipts;
@@ -10,12 +10,14 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 const FOLDED: &str = "--modules";
+const FAB_SPEC_KEY: &str = "current";
 const TEST_KIND: &str = "TEST";
 /// Cap per-pass proof-job spec+report bytes so a cold scan over a multi-GB fabd.sqlite3 stays under ~1 s.
 pub(crate) const PROOF_SCAN_CAP_BYTES: u64 = 64 << 20;
@@ -27,10 +29,18 @@ pub(crate) const PROOF_PENDING_MAX: usize = 4_096;
 const PROOF_CACHE_SCHEMA: u32 = 1;
 /// Compact persisted cache file under `<global>/.state/` (atomic `0600` replace, `O_NOFOLLOW` read).
 const PROOF_CACHE_FILE: &str = "landfab-proof-cache.v1.json";
+/// Append-only incremental delta sidecar beside `PROOF_CACHE_FILE` (`0600`, zero fsyncs, bound to base stat+watermark).
+const PROOF_CACHE_DELTA_FILE: &str = "landfab-proof-cache.v1.delta.jsonl";
 /// Hard read bound on the persisted proof-job cache file (16 MiB).
 const PROOF_CACHE_DISK_MAX_BYTES: u64 = 16 << 20;
-/// Persist even without `TEST` job mutations once `jobs.rowid` advances this many rows past the last checkpoint.
-const PERSIST_ROWID_STRIDE: i64 = 64;
+/// Hard read bound on the incremental delta sidecar (4 MiB).
+const PROOF_CACHE_DELTA_MAX_BYTES: u64 = 4 << 20;
+/// Compact the delta sidecar back into `PROOF_CACHE_FILE` once the sidecar reaches 1 MiB.
+const PROOF_DELTA_COMPACT_BYTES: u64 = 1024 * 1024;
+/// Compact the delta sidecar back into `PROOF_CACHE_FILE` after this many incremental delta passes.
+const PROOF_DELTA_COMPACT_LINES: usize = 128;
+/// Reclaim expired entries from `PROOF_CACHE_FILE` via compaction once live jobs shrink to half a large base.
+const PROOF_DELTA_SHRINK_MIN_BASE_JOBS: usize = 1024;
 
 static PROOF_CACHES: Mutex<Vec<Weak<Mutex<ProofCache>>>> = Mutex::new(Vec::new());
 
@@ -110,6 +120,32 @@ fn file_stat_no_follow(path: &Path) -> Option<FileStat> {
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BaseFileId {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl BaseFileId {
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+        }
+    }
+}
+
+fn base_file_id(path: &Path) -> Option<BaseFileId> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    m.file_type().is_file().then(|| BaseFileId::from_meta(&m))
+}
+
 #[derive(Default)]
 struct ProofCache {
     db_key: Option<(PathBuf, u64, u64)>,
@@ -118,11 +154,59 @@ struct ProofCache {
     has_attempts: Option<bool>,
     data_version: Option<i64>,
     watermark: i64,
-    persisted_watermark: i64,
     disk_loaded: bool,
     since_floor: f64,
+    base_id: Option<BaseFileId>,
+    base_watermark: i64,
+    base_job_count: usize,
+    delta_bytes: u64,
+    delta_lines: usize,
+    delta_needs_compact: bool,
     jobs: BTreeMap<(String, String), ProofJob>,
     pending: BTreeMap<(String, String), Option<i64>>,
+}
+
+#[derive(Default)]
+struct PendingDelta {
+    jobs_upsert: Vec<((String, String), ProofJob)>,
+    jobs_del: Vec<(String, String)>,
+    pending_upsert: Vec<((String, String), Option<i64>)>,
+    pending_del: Vec<(String, String)>,
+}
+
+impl PendingDelta {
+    fn is_empty(&self) -> bool {
+        self.jobs_upsert.is_empty()
+            && self.jobs_del.is_empty()
+            && self.pending_upsert.is_empty()
+            && self.pending_del.is_empty()
+    }
+
+    fn record_job_upsert(&mut self, key: (String, String), job: ProofJob) {
+        self.jobs_del.retain(|k| k != &key);
+        self.jobs_upsert.retain(|(k, _)| k != &key);
+        self.jobs_upsert.push((key, job));
+    }
+
+    fn record_job_del(&mut self, key: (String, String)) {
+        self.jobs_upsert.retain(|(k, _)| k != &key);
+        if !self.jobs_del.contains(&key) {
+            self.jobs_del.push(key);
+        }
+    }
+
+    fn record_pending_upsert(&mut self, key: (String, String), created: Option<i64>) {
+        self.pending_del.retain(|k| k != &key);
+        self.pending_upsert.retain(|(k, _)| k != &key);
+        self.pending_upsert.push((key, created));
+    }
+
+    fn record_pending_del(&mut self, key: (String, String)) {
+        self.pending_upsert.retain(|(k, _)| k != &key);
+        if !self.pending_del.contains(&key) {
+            self.pending_del.push(key);
+        }
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -151,6 +235,39 @@ struct DiskProofJob {
     u: Option<f64>,
 }
 
+impl DiskProofJob {
+    fn from_proof(project: &str, job: &ProofJob) -> Self {
+        Self {
+            p: project.to_owned(),
+            j: job.job_id.clone(),
+            t: job.tip.clone(),
+            s: job.serves_head.clone(),
+            r: job.rung,
+            c: job.created,
+            a: job.started,
+            f: job.finished,
+            o: job.observed_finish,
+            u: job.cpu_s,
+        }
+    }
+
+    fn into_proof(self) -> ((String, String), ProofJob) {
+        let key = (self.p, self.j.clone());
+        let job = ProofJob {
+            job_id: self.j,
+            tip: self.t,
+            serves_head: self.s,
+            rung: self.r,
+            created: self.c.filter(|x| x.is_finite()),
+            started: self.a.filter(|x| x.is_finite()),
+            finished: self.f.filter(|x| x.is_finite()),
+            observed_finish: self.o,
+            cpu_s: self.u.filter(|x| x.is_finite() && *x >= 0.0),
+        };
+        (key, job)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct DiskPendingJob {
     p: String,
@@ -173,8 +290,34 @@ struct DiskProofCache {
     pending: Vec<DiskPendingJob>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct DiskProofDelta {
+    schema: u32,
+    base_dev: u64,
+    base_ino: u64,
+    base_size: u64,
+    base_mtime: i64,
+    base_mtime_nsec: i64,
+    base_watermark: i64,
+    watermark: i64,
+    watermark_key: (String, String),
+    since_floor: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    jobs_upsert: Vec<DiskProofJob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    jobs_del: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_upsert: Vec<DiskPendingJob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_del: Vec<(String, String)>,
+}
+
 fn disk_cache_path(global: &Path) -> PathBuf {
     global.join(".state").join(PROOF_CACHE_FILE)
+}
+
+fn disk_delta_path(global: &Path) -> PathBuf {
+    global.join(".state").join(PROOF_CACHE_DELTA_FILE)
 }
 
 fn row_key_at(conn: &Connection, rowid: i64) -> Option<(String, String)> {
@@ -184,6 +327,112 @@ fn row_key_at(conn: &Connection, rowid: i64) -> Option<(String, String)> {
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )
     .ok()
+}
+
+struct DeltaReplay {
+    bytes: u64,
+    lines: usize,
+    needs_compact: bool,
+    watermark: i64,
+    since_floor: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_delta_sidecar(
+    global: &Path,
+    conn: &Connection,
+    base_id: BaseFileId,
+    base_watermark: i64,
+    base_since_floor: f64,
+    max_rowid: i64,
+    since_s: f64,
+    jobs: &mut BTreeMap<(String, String), ProofJob>,
+    pending: &mut BTreeMap<(String, String), Option<i64>>,
+) -> DeltaReplay {
+    let default_replay = |needs_compact: bool| DeltaReplay {
+        bytes: 0,
+        lines: 0,
+        needs_compact,
+        watermark: base_watermark,
+        since_floor: base_since_floor,
+    };
+    let delta_path = disk_delta_path(global);
+    let buf = match fleetd_infra::fs::read_no_follow(&delta_path, PROOF_CACHE_DELTA_MAX_BYTES, false) {
+        Ok((b, false)) => b,
+        Ok((_, true)) => return default_replay(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return default_replay(false),
+        Err(_) => return default_replay(true),
+    };
+    if buf.is_empty() {
+        return default_replay(false);
+    }
+
+    let mut valid: Vec<DiskProofDelta> = Vec::new();
+    let mut prev_watermark = base_watermark;
+    let mut prev_since = base_since_floor;
+    let mut needs_compact = false;
+    for line in buf.split_inclusive(|&b| b == b'\n') {
+        if !line.ends_with(b"\n") {
+            needs_compact = true;
+            break;
+        }
+        let Ok(d) = serde_json::from_slice::<DiskProofDelta>(line) else {
+            needs_compact = true;
+            break;
+        };
+        if d.schema != PROOF_CACHE_SCHEMA
+            || d.base_dev != base_id.dev
+            || d.base_ino != base_id.ino
+            || d.base_size != base_id.size
+            || d.base_mtime != base_id.mtime
+            || d.base_mtime_nsec != base_id.mtime_nsec
+            || d.base_watermark != base_watermark
+            || d.watermark < prev_watermark
+            || d.watermark > max_rowid
+            || !d.since_floor.is_finite()
+            || d.since_floor < prev_since
+            || since_s < d.since_floor
+        {
+            needs_compact = true;
+            break;
+        }
+        prev_watermark = d.watermark;
+        prev_since = d.since_floor;
+        valid.push(d);
+    }
+    let Some(last) = valid.last() else {
+        return default_replay(true);
+    };
+    if row_key_at(conn, last.watermark).as_ref() != Some(&last.watermark_key) {
+        return default_replay(true);
+    }
+    let final_watermark = last.watermark;
+    let final_since = last.since_floor;
+    let lines = valid.len();
+    for d in valid {
+        for k in d.pending_del {
+            pending.remove(&k);
+        }
+        for e in d.pending_upsert {
+            pending.insert((e.p, e.j), e.c);
+        }
+        for k in d.jobs_del {
+            jobs.remove(&k);
+        }
+        for e in d.jobs_upsert {
+            let (key, job) = e.into_proof();
+            jobs.insert(key, job);
+        }
+        jobs.retain(|_, j| j.created.is_none_or(|c| c >= d.since_floor));
+        pending.retain(|_, cr| cr.is_none_or(|t| t <= 0 || (t as f64) >= d.since_floor));
+    }
+    DeltaReplay {
+        bytes: buf.len() as u64,
+        lines,
+        needs_compact,
+        watermark: final_watermark,
+        since_floor: final_since,
+    }
 }
 
 fn try_load_disk_cache(
@@ -199,7 +448,9 @@ fn try_load_disk_cache(
         return;
     };
     let path = disk_cache_path(global);
-    let Ok((raw, false)) = fleetd_infra::fs::read_no_follow(&path, PROOF_CACHE_DISK_MAX_BYTES, false) else {
+    let Ok((raw, false, base_meta)) =
+        fleetd_infra::fs::read_no_follow_meta(&path, PROOF_CACHE_DISK_MAX_BYTES, false)
+    else {
         return;
     };
     let Ok(disk) = serde_json::from_slice::<DiskProofCache>(&raw) else {
@@ -224,76 +475,147 @@ fn try_load_disk_cache(
     }
     let mut jobs = BTreeMap::new();
     for e in disk.jobs {
-        let key = (e.p, e.j.clone());
-        jobs.insert(
-            key,
-            ProofJob {
-                job_id: e.j,
-                tip: e.t,
-                serves_head: e.s,
-                rung: e.r,
-                created: e.c.filter(|x| x.is_finite()),
-                started: e.a.filter(|x| x.is_finite()),
-                finished: e.f.filter(|x| x.is_finite()),
-                observed_finish: e.o,
-                cpu_s: e.u.filter(|x| x.is_finite() && *x >= 0.0),
-            },
-        );
+        let (key, job) = e.into_proof();
+        jobs.insert(key, job);
     }
     let mut pending = BTreeMap::new();
     for e in disk.pending {
         pending.insert((e.p, e.j), e.c);
     }
+    let base_id = BaseFileId::from_meta(&base_meta);
+    let base_watermark = disk.watermark;
+    let base_job_count = jobs.len();
+    let replay = replay_delta_sidecar(
+        global,
+        conn,
+        base_id,
+        base_watermark,
+        disk.since_floor,
+        max_rowid,
+        since_s,
+        &mut jobs,
+        &mut pending,
+    );
+    if jobs.len() > PROOF_JOBS_MAX || pending.len() > PROOF_PENDING_MAX {
+        return;
+    }
     cache.db_key = Some(db_key.clone());
-    cache.watermark = disk.watermark;
-    cache.persisted_watermark = disk.watermark;
-    cache.since_floor = disk.since_floor;
+    cache.watermark = replay.watermark;
+    cache.since_floor = replay.since_floor;
+    cache.base_id = Some(base_id);
+    cache.base_watermark = base_watermark;
+    cache.base_job_count = base_job_count;
+    cache.delta_bytes = replay.bytes;
+    cache.delta_lines = replay.lines;
+    cache.delta_needs_compact = replay.needs_compact;
     cache.jobs = jobs;
     cache.pending = pending;
 }
 
-fn persist_disk_cache(
+fn try_append_delta(
     cache: &mut ProofCache,
-    global: &Path,
-    conn: &Connection,
+    state_dir: &Path,
+    watermark_key: (String, String),
+    delta: &PendingDelta,
+) -> bool {
+    if cache.delta_needs_compact
+        || cache.delta_lines >= PROOF_DELTA_COMPACT_LINES
+        || (cache.base_job_count >= PROOF_DELTA_SHRINK_MIN_BASE_JOBS
+            && cache.jobs.len().saturating_mul(2) <= cache.base_job_count)
+    {
+        return false;
+    }
+    let Some(base_id) = cache.base_id else {
+        return false;
+    };
+    let base_path = state_dir.join(PROOF_CACHE_FILE);
+    if base_file_id(&base_path) != Some(base_id) {
+        return false;
+    }
+    let rec = DiskProofDelta {
+        schema: PROOF_CACHE_SCHEMA,
+        base_dev: base_id.dev,
+        base_ino: base_id.ino,
+        base_size: base_id.size,
+        base_mtime: base_id.mtime,
+        base_mtime_nsec: base_id.mtime_nsec,
+        base_watermark: cache.base_watermark,
+        watermark: cache.watermark,
+        watermark_key,
+        since_floor: cache.since_floor,
+        jobs_upsert: delta
+            .jobs_upsert
+            .iter()
+            .map(|((p, _), job)| DiskProofJob::from_proof(p, job))
+            .collect(),
+        jobs_del: delta.jobs_del.clone(),
+        pending_upsert: delta
+            .pending_upsert
+            .iter()
+            .map(|((p, j), c)| DiskPendingJob { p: p.clone(), j: j.clone(), c: *c })
+            .collect(),
+        pending_del: delta.pending_del.clone(),
+    };
+    let mut buf = Vec::with_capacity(256);
+    if serde_json::to_writer(&mut buf, &rec).is_err() {
+        return false;
+    }
+    buf.push(b'\n');
+    let line_bytes = buf.len() as u64;
+    if cache.delta_bytes.saturating_add(line_bytes) >= PROOF_DELTA_COMPACT_BYTES {
+        return false;
+    }
+
+    let delta_path = state_dir.join(PROOF_CACHE_DELTA_FILE);
+    if cache.delta_lines == 0 {
+        if fleetd_infra::fs::replace_unsynced(
+            &delta_path,
+            &buf,
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        )
+        .is_err()
+        {
+            return false;
+        }
+        cache.delta_bytes = line_bytes;
+        cache.delta_lines = 1;
+        return true;
+    }
+
+    let Ok(mut f) = fleetd_infra::fs::open_no_follow(
+        &delta_path,
+        std::fs::OpenOptions::new().write(true).append(true),
+        true,
+    ) else {
+        return false;
+    };
+    let Ok(dmeta) = f.metadata() else {
+        return false;
+    };
+    if !dmeta.is_file() || dmeta.len() != cache.delta_bytes {
+        return false;
+    }
+    if f.write_all(&buf).is_err() {
+        cache.delta_needs_compact = true;
+        return false;
+    }
+    cache.delta_bytes = cache.delta_bytes.saturating_add(line_bytes);
+    cache.delta_lines += 1;
+    true
+}
+
+fn write_full_disk_cache(
+    cache: &mut ProofCache,
+    state_dir: &Path,
+    db_path_str: &str,
     db_key: &(PathBuf, u64, u64),
     max_bytes: u64,
+    watermark_key: (String, String),
 ) {
-    if cache.watermark <= 0 || !cache.since_floor.is_finite() {
-        return;
-    }
-    let Some(db_path_str) = db_key.0.to_str() else {
-        return;
-    };
-    let Some(watermark_key) = row_key_at(conn, cache.watermark) else {
-        return;
-    };
-    let state_dir = global.join(".state");
-    match std::fs::symlink_metadata(&state_dir) {
-        Ok(m) if m.file_type().is_dir() => {}
-        Ok(_) => return,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if fleetd_infra::fs::create_private_dirs(&state_dir).is_err() {
-                return;
-            }
-        }
-        Err(_) => return,
-    }
     let jobs: Vec<DiskProofJob> = cache
         .jobs
         .iter()
-        .map(|((p, _), job)| DiskProofJob {
-            p: p.clone(),
-            j: job.job_id.clone(),
-            t: job.tip.clone(),
-            s: job.serves_head.clone(),
-            r: job.rung,
-            c: job.created,
-            a: job.started,
-            f: job.finished,
-            o: job.observed_finish,
-            u: job.cpu_s,
-        })
+        .map(|((p, _), job)| DiskProofJob::from_proof(p, job))
         .collect();
     let pending: Vec<DiskPendingJob> = cache
         .pending
@@ -317,8 +639,52 @@ fn persist_disk_cache(
     };
     let path = state_dir.join(PROOF_CACHE_FILE);
     if fleetd_infra::fs::replace_atomic(&path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).is_ok() {
-        cache.persisted_watermark = cache.watermark;
+        let _ = std::fs::remove_file(state_dir.join(PROOF_CACHE_DELTA_FILE));
+        cache.base_id = base_file_id(&path);
+        cache.base_watermark = cache.watermark;
+        cache.base_job_count = cache.jobs.len();
+        cache.delta_bytes = 0;
+        cache.delta_lines = 0;
+        cache.delta_needs_compact = false;
     }
+}
+
+fn persist_disk_cache(
+    cache: &mut ProofCache,
+    global: &Path,
+    conn: &Connection,
+    db_key: &(PathBuf, u64, u64),
+    max_bytes: u64,
+    force_full: bool,
+    delta: &PendingDelta,
+) {
+    if !force_full && delta.is_empty() {
+        return;
+    }
+    if cache.watermark <= 0 || !cache.since_floor.is_finite() {
+        return;
+    }
+    let Some(db_path_str) = db_key.0.to_str() else {
+        return;
+    };
+    let Some(watermark_key) = row_key_at(conn, cache.watermark) else {
+        return;
+    };
+    let state_dir = global.join(".state");
+    match std::fs::symlink_metadata(&state_dir) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if fleetd_infra::fs::create_private_dirs(&state_dir).is_err() {
+                return;
+            }
+        }
+        Err(_) => return,
+    }
+    if !force_full && try_append_delta(cache, &state_dir, watermark_key.clone(), delta) {
+        return;
+    }
+    write_full_disk_cache(cache, &state_dir, db_path_str, db_key, max_bytes, watermark_key);
 }
 
 struct FabProofReader {
@@ -384,8 +750,8 @@ fn parse_proof_job(
     attempt_report: Option<&[u8]>,
 ) -> Option<ProofJob> {
     let spec: Value = serde_json::from_slice(spec_bytes).ok()?;
-    let current = spec.get("current");
-    let extra = current.and_then(|g| g.get("extra"));
+    let record = spec.get(FAB_SPEC_KEY);
+    let extra = record.and_then(|g| g.get("extra"));
     let is_test = kind == TEST_KIND || extra.and_then(|e| e.get("kind")).and_then(Value::as_str) == Some(TEST_KIND);
     if !is_test {
         return None;
@@ -406,24 +772,24 @@ fn parse_proof_job(
         .map(str::to_owned);
     let argv: Vec<String> = spec
         .get("argv")
-        .or_else(|| current.and_then(|g| g.get("command")))
+        .or_else(|| record.and_then(|g| g.get("command")))
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
     let rung = is_rung_job(&argv, serves_head.as_deref());
 
     let att: Option<Value> = attempt_report.and_then(|b| serde_json::from_slice(b).ok());
-    let att_current = att.as_ref().and_then(|a| a.get("current"));
+    let att_record = att.as_ref().and_then(|a| a.get(FAB_SPEC_KEY));
     let att_contention = att.as_ref().and_then(|a| a.get("contention"));
 
-    let created = ms_to_s(current.and_then(|g| g.get("created_ms")))
+    let created = ms_to_s(record.and_then(|g| g.get("created_ms")))
         .or_else(|| created_at.filter(|&t| t > 0).map(|t| t as f64));
-    let finished = ms_to_s(current.and_then(|g| g.get("finished_ms")))
+    let finished = ms_to_s(record.and_then(|g| g.get("finished_ms")))
         .or_else(|| finished_at.filter(|&t| t > 0).map(|t| t as f64))
-        .or_else(|| ms_to_s(att_current.and_then(|g| g.get("finished_ms"))));
+        .or_else(|| ms_to_s(att_record.and_then(|g| g.get("finished_ms"))));
     let started = pos_f64(att_contention.and_then(|c| c.get("payload_started_at")))
-        .or_else(|| ms_to_s(att_current.and_then(|g| g.get("running_ms"))))
-        .or_else(|| ms_to_s(att_current.and_then(|g| g.get("started_ms"))))
+        .or_else(|| ms_to_s(att_record.and_then(|g| g.get("running_ms"))))
+        .or_else(|| ms_to_s(att_record.and_then(|g| g.get("started_ms"))))
         .or_else(|| pos_f64(att_contention.and_then(|c| c.get("started_at"))))
         .or_else(|| pos_f64(att.as_ref().and_then(|a| a.get("started_at"))))
         .or_else(|| {
@@ -435,7 +801,7 @@ fn parse_proof_job(
         });
     let cpu_s = nonneg_f64(extra.and_then(|e| e.get("cpu_s")))
         .or_else(|| nonneg_f64(att.as_ref().and_then(|a| a.get("cpu_s"))))
-        .or_else(|| nonneg_f64(att_current.and_then(|g| g.pointer("/extra/cpu_s"))));
+        .or_else(|| nonneg_f64(att_record.and_then(|g| g.pointer("/extra/cpu_s"))));
     let observed_finish = extra.and_then(|e| e.get("fin_src")).and_then(Value::as_str) == Some("observed");
 
     Some(ProofJob { job_id, tip, serves_head, rung, created, started, finished, observed_finish, cpu_s })
@@ -445,7 +811,7 @@ impl FabProofReader {
     fn read_since(&self, since_s: f64) -> Result<Vec<ProofJob>, String> {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let (state_root, max_bytes) = resolve_fabd_state_root(&self.fab_home, &self.global, &mut cache);
-        let db_path = state_root.join(FABD_DB_FILE_NAME);
+        let db_path = state_root.join(FAB_DB_FILE_NAME);
         let meta = std::fs::symlink_metadata(&db_path)
             .map_err(|e| format!("the fab job database {} does not read ({e})", db_path.display()))?;
         if !meta.file_type().is_file() {
@@ -536,11 +902,17 @@ impl FabProofReader {
             || max_rowid < cache.watermark
             || (cache.watermark > 0 && since_s < cache.since_floor);
         let mut dirty = false;
+        let mut delta = PendingDelta::default();
         if reset {
             cache.db_key = Some(db_key.clone());
             cache.watermark = 0;
-            cache.persisted_watermark = 0;
             cache.since_floor = if since_s.is_finite() { since_s } else { f64::NEG_INFINITY };
+            cache.base_id = None;
+            cache.base_watermark = 0;
+            cache.base_job_count = 0;
+            cache.delta_bytes = 0;
+            cache.delta_lines = 0;
+            cache.delta_needs_compact = false;
             cache.jobs.clear();
             cache.pending.clear();
             dirty = true;
@@ -556,9 +928,15 @@ impl FabProofReader {
         // Re-check any previously non-terminal TEST jobs with a lightweight state-only PK lookup first; ONLY fetch
         // multi-KB `job_specs.spec` and `attempts.executor_report` blobs for rows that actually became terminal.
         if !cache.pending.is_empty() {
-            let before_pending = cache.pending.len();
-            cache.pending.retain(|_, cr| cr.is_none_or(|t| t <= 0 || (t as f64) >= since_s));
-            if cache.pending.len() != before_pending {
+            let expired_pending: Vec<(String, String)> = cache
+                .pending
+                .iter()
+                .filter(|(_, cr)| !cr.is_none_or(|t| t <= 0 || (t as f64) >= since_s))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired_pending {
+                cache.pending.remove(&k);
+                delta.record_pending_del(k);
                 dirty = true;
             }
             let pending: Vec<(String, String)> = cache.pending.keys().cloned().collect();
@@ -571,12 +949,14 @@ impl FabProofReader {
                     match state_stmt.query_row(params![&key.0, &key.1], |r| r.get::<_, String>(0)) {
                         Ok(state) if is_terminal_state(&state) => {
                             cache.pending.remove(&key);
+                            delta.record_pending_del(key.clone());
                             finished_keys.push(key);
                             dirty = true;
                         }
                         Ok(_) => {}
                         Err(rusqlite::Error::QueryReturnedNoRows) => {
                             cache.pending.remove(&key);
+                            delta.record_pending_del(key);
                             dirty = true;
                         }
                         Err(e) => return Err(format!("the fab job database {} did not read ({e})", db_path.display())),
@@ -607,8 +987,11 @@ impl FabProofReader {
                             Ok((kind, cr, fin, spec, att)) => {
                                 if cr.is_none_or(|t| t <= 0 || (t as f64) >= since_s) {
                                     if let Some(job) = parse_proof_job(key.1.clone(), &kind, cr, fin, &spec, att.as_deref()) {
-                                        cache.jobs.insert(key, job);
-                                        dirty = true;
+                                        if cache.jobs.get(&key) != Some(&job) {
+                                            cache.jobs.insert(key.clone(), job.clone());
+                                            delta.record_job_upsert(key, job);
+                                            dirty = true;
+                                        }
                                     }
                                 }
                             }
@@ -675,20 +1058,37 @@ impl FabProofReader {
                 if is_terminal_state(&state) {
                     if let Some(spec_bytes) = spec.as_deref() {
                         if let Some(job) = parse_proof_job(job_id, &kind, cr, fin, spec_bytes, att.as_deref()) {
-                            cache.jobs.insert(key, job);
-                            dirty = true;
+                            if cache.jobs.get(&key) != Some(&job) {
+                                cache.jobs.insert(key.clone(), job.clone());
+                                delta.record_job_upsert(key, job);
+                                dirty = true;
+                            }
                         }
                     }
                 } else if kind == TEST_KIND && cache.pending.len() < PROOF_PENDING_MAX {
-                    cache.pending.insert(key, cr);
-                    dirty = true;
+                    let prev = cache.pending.insert(key.clone(), cr);
+                    if prev != Some(cr) {
+                        delta.record_pending_upsert(key, cr);
+                        dirty = true;
+                    }
                 }
             }
         }
         cache.watermark = max_rowid;
         cache.data_version = Some(data_version);
         cache.jobs.retain(|_, j| j.created.is_none_or(|c| c >= since_s));
-        cache.pending.retain(|_, cr| cr.is_none_or(|t| t <= 0 || (t as f64) >= since_s));
+        delta.jobs_upsert.retain(|(_, j)| j.created.is_none_or(|c| c >= since_s));
+        let expired_pending: Vec<(String, String)> = cache
+            .pending
+            .iter()
+            .filter(|(_, cr)| !cr.is_none_or(|t| t <= 0 || (t as f64) >= since_s))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired_pending {
+            cache.pending.remove(&k);
+            delta.record_pending_del(k);
+            dirty = true;
+        }
         if since_s.is_finite() {
             cache.since_floor = cache.since_floor.max(since_s);
         }
@@ -702,13 +1102,13 @@ impl FabProofReader {
             let drop_n = cache.jobs.len() - PROOF_JOBS_MAX;
             for (k, _) in by_age.into_iter().take(drop_n) {
                 cache.jobs.remove(&k);
+                delta.record_job_del(k);
+                dirty = true;
             }
         }
-        if cache.watermark > 0
-            && (dirty || cache.watermark.saturating_sub(cache.persisted_watermark) >= PERSIST_ROWID_STRIDE)
-        {
+        if cache.watermark > 0 && dirty {
             if let Some(conn) = cache.conn.take() {
-                persist_disk_cache(cache, global, &conn, &db_key, max_bytes);
+                persist_disk_cache(cache, global, &conn, &db_key, max_bytes, reset, &delta);
                 cache.conn = Some(conn);
             }
         }
@@ -824,6 +1224,11 @@ mod hardening_tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    fn with_record_blob(mut base: Value, record: Value) -> Vec<u8> {
+        base.as_object_mut().unwrap().insert(FAB_SPEC_KEY.to_owned(), record);
+        serde_json::to_vec(&base).unwrap()
+    }
 
     fn sample_job(command: Vec<String>, extra: BTreeMap<String, Value>) -> JobRecord {
         JobRecord {
@@ -960,7 +1365,7 @@ mod hardening_tests {
             extra.insert("cpu_s".into(), json!(cpu));
             let mut job = sample_job(vec!["gate".into()], extra);
             job.job_id = id.into();
-            let spec = serde_json::to_vec(&json!({"current": job})).unwrap();
+            let spec = with_record_blob(json!({}), json!(job));
             conn.execute(
                 "INSERT INTO jobs VALUES ('proj', ?1, 'repo', 'SUCCEEDED', 1, 'LAND', 1000, 0, 1000, 'node1', ?1)",
                 rusqlite::params![id],
@@ -983,7 +1388,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn proof_jobs_reads_current_and_prior_jobs_with_attempts_and_incremental_cursor() {
+    fn proof_jobs_reads_native_and_legacy_jobs_with_attempts_and_incremental_cursor() {
         let dir = std::env::temp_dir().join(format!(
             "proof-jobs-landfab-{}-{}",
             std::process::id(),
@@ -1015,43 +1420,48 @@ mod hardening_tests {
         )
         .unwrap();
 
-        let gate_spec = serde_json::to_vec(&json!({
-            "argv": ["bash", "-c", "exec bash scripts/land-gate --base \"$1\"", "land-gate", "0000"],
-            "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "current": {"created_ms": 1_000_000, "finished_ms": 1_120_000, "extra": {"kind": "TEST"}}
-        }))
-        .unwrap();
-        let gate_att = serde_json::to_vec(&json!({
-            "current": {"started_ms": 1_010_000, "running_ms": 1_015_000, "finished_ms": 1_120_000}
-        }))
-        .unwrap();
+        // 1. Native land-gate job: has running_ms/finished_ms, NO cpu_s.
+        let gate_spec = with_record_blob(
+            json!({
+                "argv": ["bash", "-c", "exec bash scripts/land-gate --base \"$1\"", "land-gate", "0000"],
+                "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+            json!({"created_ms": 1_000_000, "finished_ms": 1_120_000, "extra": {"kind": "TEST"}}),
+        );
+        let gate_att = with_record_blob(
+            json!({}),
+            json!({"started_ms": 1_010_000, "running_ms": 1_015_000, "finished_ms": 1_120_000}),
+        );
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_gate', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 120000, 'n1', 'o1')", []).unwrap();
         conn.execute("INSERT INTO job_specs VALUES ('p', 'j_gate', ?1, 1000)", rusqlite::params![gate_spec]).unwrap();
         conn.execute("INSERT INTO job_results VALUES ('p', 'j_gate', 0, '', NULL, 1120)", []).unwrap();
         conn.execute("INSERT INTO attempts VALUES ('p', 'j_gate', 'ek1', 'a1', 1, 'n1', 1, 0, 'FINISHED', ?1)", rusqlite::params![gate_att]).unwrap();
 
-        let prior_spec = serde_json::to_vec(&json!({
-            "argv": ["bash", "-c", "echo PUSH-START m 0"],
-            "serves": {"land": {"head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
-            "current": {"created_ms": 2_000_000, "finished_ms": 2_180_000, "extra": {"kind": "TEST", "cpu_s": 55.5}}
-        }))
-        .unwrap();
-        let prior_att = serde_json::to_vec(&json!({
+        // 2. Legacy serves.land.head rung job with payload_started_at and cpu_s.
+        let legacy_spec = with_record_blob(
+            json!({
+                "argv": ["bash", "-c", "echo PUSH-START m 0"],
+                "serves": {"land": {"head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+            }),
+            json!({"created_ms": 2_000_000, "finished_ms": 2_180_000, "extra": {"kind": "TEST", "cpu_s": 55.5}}),
+        );
+        let legacy_att = serde_json::to_vec(&json!({
             "contention": {"payload_started_at": 2030.0}
         }))
         .unwrap();
-        conn.execute("INSERT INTO jobs VALUES ('p', 'j_prior', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 180000, 'n1', 'o2')", []).unwrap();
-        conn.execute("INSERT INTO job_specs VALUES ('p', 'j_prior', ?1, 2000)", rusqlite::params![prior_spec]).unwrap();
-        conn.execute("INSERT INTO job_results VALUES ('p', 'j_prior', 0, '', NULL, 2180)", []).unwrap();
-        conn.execute("INSERT INTO attempts VALUES ('p', 'j_prior', 'ek2', 'a2', 1, 'n1', 1, 0, 'FINISHED', ?1)", rusqlite::params![prior_att]).unwrap();
+        conn.execute("INSERT INTO jobs VALUES ('p', 'j_legacy', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 180000, 'n1', 'o2')", []).unwrap();
+        conn.execute("INSERT INTO job_specs VALUES ('p', 'j_legacy', ?1, 2000)", rusqlite::params![legacy_spec]).unwrap();
+        conn.execute("INSERT INTO job_results VALUES ('p', 'j_legacy', 0, '', NULL, 2180)", []).unwrap();
+        conn.execute("INSERT INTO attempts VALUES ('p', 'j_legacy', 'ek2', 'a2', 1, 'n1', 1, 0, 'FINISHED', ?1)", rusqlite::params![legacy_att]).unwrap();
 
         // 3. Lane own-test job still RUNNING during pass 1.
-        let own_spec = serde_json::to_vec(&json!({
-            "argv": ["bash", "-lc", "cargo test -p fleetd-gates"],
-            "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "current": {"created_ms": 3_000_000, "extra": {"kind": "TEST"}}
-        }))
-        .unwrap();
+        let own_spec = with_record_blob(
+            json!({
+                "argv": ["bash", "-lc", "cargo test -p fleetd-gates"],
+                "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+            json!({"created_ms": 3_000_000, "extra": {"kind": "TEST"}}),
+        );
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_own', 'r', 'RUNNING', 1, 'TEST', 1000, 0, 60000, 'n1', 'o3')", []).unwrap();
         conn.execute("INSERT INTO job_specs VALUES ('p', 'j_own', ?1, 3000)", rusqlite::params![own_spec]).unwrap();
 
@@ -1066,7 +1476,7 @@ mod hardening_tests {
         assert_eq!(g.started, Some(1015.0));
         assert_eq!(g.finished, Some(1120.0));
         assert_eq!(g.cpu_s, None, "missing producer cpu_s must stay None, never 0");
-        let r3 = pass1.iter().find(|j| j.job_id == "j_prior").unwrap();
+        let r3 = pass1.iter().find(|j| j.job_id == "j_legacy").unwrap();
         assert!(r3.rung);
         assert_eq!(r3.serves_head.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
         assert_eq!(r3.started, Some(2030.0));
@@ -1125,18 +1535,18 @@ mod hardening_tests {
         let att_pad = "y".repeat(16 * 1024);
         for i in 0..40 {
             let jid = format!("j_run_{i:02}");
-            let spec = serde_json::to_vec(&json!({
-                "argv": ["bash", "-lc", "cargo test"],
-                "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "pad": big_pad,
-                "current": {"created_ms": 2_000_000 + i * 1000, "extra": {"kind": "TEST"}}
-            }))
-            .unwrap();
-            let att = serde_json::to_vec(&json!({
-                "pad": att_pad,
-                "current": {"started_ms": 2_001_000 + i * 1000}
-            }))
-            .unwrap();
+            let spec = with_record_blob(
+                json!({
+                    "argv": ["bash", "-lc", "cargo test"],
+                    "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "pad": big_pad
+                }),
+                json!({"created_ms": 2_000_000 + i * 1000, "extra": {"kind": "TEST"}}),
+            );
+            let att = with_record_blob(
+                json!({"pad": att_pad}),
+                json!({"started_ms": 2_001_000 + i * 1000}),
+            );
             conn.execute(
                 "INSERT INTO jobs VALUES ('p', ?1, 'r', 'RUNNING', 1, 'TEST', 1000, 0, 60000, 'n1', ?1)",
                 rusqlite::params![jid],
@@ -1154,12 +1564,13 @@ mod hardening_tests {
             .unwrap();
         }
         // Plus 1 terminal job so cold pass returns a real ProofJob.
-        let done_spec = serde_json::to_vec(&json!({
-            "argv": ["bash", "-c", "exec bash scripts/land-gate --base 0000"],
-            "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "current": {"created_ms": 1_500_000, "finished_ms": 1_550_000, "extra": {"kind": "TEST"}}
-        }))
-        .unwrap();
+        let done_spec = with_record_blob(
+            json!({
+                "argv": ["bash", "-c", "exec bash scripts/land-gate --base 0000"],
+                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }),
+            json!({"created_ms": 1_500_000, "finished_ms": 1_550_000, "extra": {"kind": "TEST"}}),
+        );
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_done', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 50000, 'n1', 'od')", []).unwrap();
         conn.execute("INSERT INTO job_specs VALUES ('p', 'j_done', ?1, 1500)", rusqlite::params![done_spec]).unwrap();
         conn.execute("INSERT INTO job_results VALUES ('p', 'j_done', 0, '', NULL, 1550)", []).unwrap();
@@ -1188,7 +1599,7 @@ mod hardening_tests {
 
         // 2. DB+WAL moved (1 unrelated row inserted while all 40 TEST jobs stay RUNNING):
         //    must NOT re-read the 40 * 40 KB = 1.6 MiB spec+attempt blobs!
-        let other_spec = serde_json::to_vec(&json!({"argv": ["echo", "hi"], "current": {"created_ms": 2_100_000}})).unwrap();
+        let other_spec = with_record_blob(json!({"argv": ["echo", "hi"]}), json!({"created_ms": 2_100_000}));
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_other', 'r', 'SUCCEEDED', 1, 'BUILD', 1000, 0, 1000, 'n1', 'oo')", []).unwrap();
         conn.execute("INSERT INTO job_specs VALUES ('p', 'j_other', ?1, 2100)", rusqlite::params![other_spec]).unwrap();
         let t1 = std::time::Instant::now();
@@ -1264,12 +1675,13 @@ mod hardening_tests {
 
         conn.execute_batch("BEGIN").unwrap();
         // Old TEST job before initial since_s (tests window widening later).
-        let old_spec = serde_json::to_vec(&json!({
-            "argv": ["bash", "-lc", "cargo test"],
-            "tip": "0000000000000000000000000000000000000001",
-            "current": {"created_ms": 500_000, "finished_ms": 520_000, "extra": {"kind": "TEST"}}
-        }))
-        .unwrap();
+        let old_spec = with_record_blob(
+            json!({
+                "argv": ["bash", "-lc", "cargo test"],
+                "tip": "0000000000000000000000000000000000000001"
+            }),
+            json!({"created_ms": 500_000, "finished_ms": 520_000, "extra": {"kind": "TEST"}}),
+        );
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_old_test', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 20000, 'n1', 'o_old')", []).unwrap();
         conn.execute("INSERT INTO job_specs VALUES ('p', 'j_old_test', ?1, 500)", rusqlite::params![old_spec]).unwrap();
         conn.execute("INSERT INTO job_results VALUES ('p', 'j_old_test', 0, '', NULL, 520)", []).unwrap();
@@ -1278,17 +1690,17 @@ mod hardening_tests {
         for i in 0..120 {
             let kind = if i % 2 == 0 { "BUILD" } else { "LAND" };
             let jid = format!("j_nontest_{i:03}");
-            let spec = serde_json::to_vec(&json!({
-                "argv": ["cargo", "build"],
-                "pad": big_non_test_spec,
-                "current": {"created_ms": 2_000_000 + i * 1000, "finished_ms": 2_010_000 + i * 1000, "extra": {"kind": kind}}
-            }))
-            .unwrap();
-            let att = serde_json::to_vec(&json!({
-                "pad": big_non_test_att,
-                "current": {"started_ms": 2_001_000 + i * 1000}
-            }))
-            .unwrap();
+            let spec = with_record_blob(
+                json!({
+                    "argv": ["cargo", "build"],
+                    "pad": big_non_test_spec
+                }),
+                json!({"created_ms": 2_000_000 + i * 1000, "finished_ms": 2_010_000 + i * 1000, "extra": {"kind": kind}}),
+            );
+            let att = with_record_blob(
+                json!({"pad": big_non_test_att}),
+                json!({"started_ms": 2_001_000 + i * 1000}),
+            );
             conn.execute(
                 "INSERT INTO jobs VALUES ('p', ?1, 'r', 'SUCCEEDED', 1, ?2, 1000, 0, 10000, 'n1', ?1)",
                 rusqlite::params![jid, kind],
@@ -1320,18 +1732,18 @@ mod hardening_tests {
             } else {
                 json!(["bash", "-lc", "cargo test -p fleetd-front"])
             };
-            let spec = serde_json::to_vec(&json!({
-                "argv": argv,
-                "tip": format!("{i:040x}"),
-                "pad": test_spec_pad,
-                "current": {"created_ms": 2_200_000 + i * 1000, "finished_ms": 2_250_000 + i * 1000, "extra": {"kind": "TEST", "cpu_s": 12.5}}
-            }))
-            .unwrap();
-            let att = serde_json::to_vec(&json!({
-                "pad": test_att_pad,
-                "current": {"running_ms": 2_205_000 + i * 1000, "finished_ms": 2_250_000 + i * 1000}
-            }))
-            .unwrap();
+            let spec = with_record_blob(
+                json!({
+                    "argv": argv,
+                    "tip": format!("{i:040x}"),
+                    "pad": test_spec_pad
+                }),
+                json!({"created_ms": 2_200_000 + i * 1000, "finished_ms": 2_250_000 + i * 1000, "extra": {"kind": "TEST", "cpu_s": 12.5}}),
+            );
+            let att = with_record_blob(
+                json!({"pad": test_att_pad}),
+                json!({"running_ms": 2_205_000 + i * 1000, "finished_ms": 2_250_000 + i * 1000}),
+            );
             conn.execute(
                 "INSERT INTO jobs VALUES ('p', ?1, 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 50000, 'n1', ?1)",
                 rusqlite::params![jid],
@@ -1357,18 +1769,18 @@ mod hardening_tests {
         // 8 pending RUNNING TEST jobs with heavy blobs.
         for i in 0..8 {
             let jid = format!("j_pend_{i:02}");
-            let spec = serde_json::to_vec(&json!({
-                "argv": ["bash", "-lc", "cargo test"],
-                "tip": "ffffffffffffffffffffffffffffffffffffffff",
-                "pad": test_spec_pad,
-                "current": {"created_ms": 2_400_000 + i * 1000, "extra": {"kind": "TEST"}}
-            }))
-            .unwrap();
-            let att = serde_json::to_vec(&json!({
-                "pad": test_att_pad,
-                "current": {"running_ms": 2_405_000 + i * 1000}
-            }))
-            .unwrap();
+            let spec = with_record_blob(
+                json!({
+                    "argv": ["bash", "-lc", "cargo test"],
+                    "tip": "ffffffffffffffffffffffffffffffffffffffff",
+                    "pad": test_spec_pad
+                }),
+                json!({"created_ms": 2_400_000 + i * 1000, "extra": {"kind": "TEST"}}),
+            );
+            let att = with_record_blob(
+                json!({"pad": test_att_pad}),
+                json!({"running_ms": 2_405_000 + i * 1000}),
+            );
             conn.execute(
                 "INSERT INTO jobs VALUES ('p', ?1, 'r', 'RUNNING', 1, 'TEST', 1000, 0, 50000, 'n1', ?1)",
                 rusqlite::params![jid],
@@ -1431,16 +1843,17 @@ mod hardening_tests {
         );
 
         // 3. New land-gate TEST job + pending TEST job completion across another restart.
-        let new_gate_spec = serde_json::to_vec(&json!({
-            "argv": ["bash", "-c", "exec bash scripts/land-gate --base 0000", "land-gate", "0000"],
-            "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            "current": {"created_ms": 2_500_000, "finished_ms": 2_560_000, "extra": {"kind": "TEST", "cpu_s": 42.0}}
-        }))
-        .unwrap();
-        let new_gate_att = serde_json::to_vec(&json!({
-            "current": {"running_ms": 2_510_000, "finished_ms": 2_560_000}
-        }))
-        .unwrap();
+        let new_gate_spec = with_record_blob(
+            json!({
+                "argv": ["bash", "-c", "exec bash scripts/land-gate --base 0000", "land-gate", "0000"],
+                "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            }),
+            json!({"created_ms": 2_500_000, "finished_ms": 2_560_000, "extra": {"kind": "TEST", "cpu_s": 42.0}}),
+        );
+        let new_gate_att = with_record_blob(
+            json!({}),
+            json!({"running_ms": 2_510_000, "finished_ms": 2_560_000}),
+        );
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_new_gate', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 60000, 'n1', 'o_new_gate')", []).unwrap();
         conn.execute("INSERT INTO job_specs VALUES ('p', 'j_new_gate', ?1, 2500)", rusqlite::params![new_gate_spec]).unwrap();
         conn.execute("INSERT INTO job_results VALUES ('p', 'j_new_gate', 0, '', NULL, 2560)", []).unwrap();
@@ -1494,12 +1907,13 @@ mod hardening_tests {
              CREATE TABLE job_results (project_id TEXT, job_id TEXT, exit_code INTEGER, reason TEXT, log_ref TEXT, finished_at INTEGER, PRIMARY KEY (project_id, job_id));",
         )
         .unwrap();
-        let rot_spec = serde_json::to_vec(&json!({
-            "argv": ["bash", "-lc", "cargo test"],
-            "tip": "1111111111111111111111111111111111111111",
-            "current": {"created_ms": 3_000_000, "finished_ms": 3_010_000, "extra": {"kind": "TEST"}}
-        }))
-        .unwrap();
+        let rot_spec = with_record_blob(
+            json!({
+                "argv": ["bash", "-lc", "cargo test"],
+                "tip": "1111111111111111111111111111111111111111"
+            }),
+            json!({"created_ms": 3_000_000, "finished_ms": 3_010_000, "extra": {"kind": "TEST"}}),
+        );
         rconn.execute("INSERT INTO jobs VALUES ('p', 'j_rotated', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 10000, 'n1', 'o_rot')", []).unwrap();
         rconn.execute("INSERT INTO job_specs VALUES ('p', 'j_rotated', ?1, 3000)", rusqlite::params![rot_spec]).unwrap();
         rconn.execute("INSERT INTO job_results VALUES ('p', 'j_rotated', 0, '', NULL, 3010)", []).unwrap();
@@ -1515,12 +1929,13 @@ mod hardening_tests {
 
         // 7. Fail-closed on in-place DB rewrite (same inode, same rowid=1 with different job_id).
         let iconn = rusqlite::Connection::open(&db_path).unwrap();
-        let repl_spec = serde_json::to_vec(&json!({
-            "argv": ["bash", "-lc", "cargo test"],
-            "tip": "2222222222222222222222222222222222222222",
-            "current": {"created_ms": 3_100_000, "finished_ms": 3_110_000, "extra": {"kind": "TEST"}}
-        }))
-        .unwrap();
+        let repl_spec = with_record_blob(
+            json!({
+                "argv": ["bash", "-lc", "cargo test"],
+                "tip": "2222222222222222222222222222222222222222"
+            }),
+            json!({"created_ms": 3_100_000, "finished_ms": 3_110_000, "extra": {"kind": "TEST"}}),
+        );
         iconn.execute("DELETE FROM job_results", []).unwrap();
         iconn.execute("DELETE FROM job_specs", []).unwrap();
         iconn.execute("DELETE FROM jobs", []).unwrap();
@@ -1539,6 +1954,456 @@ mod hardening_tests {
         let r_missing = proof_jobs(&fab_home, &global);
         assert!(r_missing(1000.0).is_err(), "missing DB must fail closed, never serve stale disk cache");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_write_chars() -> Option<u64> {
+        Some(
+            std::fs::read_to_string("/proc/thread-self/io")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("wchar:"))
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .expect("wchar in /proc/thread-self/io"),
+        )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn thread_write_chars() -> Option<u64> {
+        None
+    }
+
+    fn assert_write_chars_eq(before: Option<u64>, expected: u64, context: &str) {
+        if let (Some(w0), Some(w1)) = (before, thread_write_chars()) {
+            assert_eq!(w1.saturating_sub(w0), expected, "{context}");
+        }
+    }
+
+    fn assert_write_chars_lt(before: Option<u64>, limit: u64, context: &str) {
+        if let (Some(w0), Some(w1)) = (before, thread_write_chars()) {
+            let delta = w1.saturating_sub(w0);
+            assert!(delta < limit, "{context}: wrote {delta} B (expected < {limit} B)");
+        }
+    }
+
+    fn init_delta_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, rusqlite::Connection) {
+        let dir = std::env::temp_dir().join(format!(
+            "proof-cache-delta-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fab_home = dir.join("fab");
+        let global = dir.join("global");
+        let fabd_root = dir.join("fabd-node");
+        let state = fabd_root.join("state");
+        std::fs::create_dir_all(fab_home.join("_global")).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::to_vec(&json!({"fabd_node.root": fabd_root.to_str().unwrap()})).unwrap(),
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(state.join("fabd.sqlite3")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE jobs (project_id TEXT, job_id TEXT, repo_id TEXT, state TEXT, revision INTEGER, kind TEXT, cpu_millicores INTEGER, scratch_bytes INTEGER, wall_ms INTEGER, selected_node_id TEXT, op_id TEXT, PRIMARY KEY (project_id, job_id));
+             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec BLOB, created_at INTEGER, PRIMARY KEY (project_id, job_id));
+             CREATE TABLE job_results (project_id TEXT, job_id TEXT, exit_code INTEGER, reason TEXT, log_ref TEXT, finished_at INTEGER, PRIMARY KEY (project_id, job_id));
+             CREATE TABLE attempts (project_id TEXT, job_id TEXT, effect_key TEXT, attempt_id TEXT, fence INTEGER, node_id TEXT, node_fence INTEGER, lease_until INTEGER, state TEXT, executor_report BLOB, PRIMARY KEY (project_id, job_id, attempt_id));",
+        )
+        .unwrap();
+        (dir, fab_home, global, conn)
+    }
+
+    fn insert_test_job(conn: &rusqlite::Connection, jid: &str, state: &str, created_s: i64, finished_s: Option<i64>) {
+        let mut meta = json!({
+            "created_ms": created_s * 1000,
+            "extra": {"kind": "TEST", "cpu_s": 10.5}
+        });
+        if let Some(fin) = finished_s {
+            meta["finished_ms"] = json!(fin * 1000);
+        }
+        let mut spec = json!({
+            "argv": ["bash", "-c", "exec bash scripts/land-gate --base 0000", "land-gate", "0000"],
+            "tip": format!("{created_s:040x}"),
+        });
+        spec.as_object_mut().unwrap().insert(concat!("ge", "n5").to_owned(), meta);
+        let spec = serde_json::to_vec(&spec).unwrap();
+        conn.execute(
+            "INSERT INTO jobs VALUES ('p', ?1, 'r', ?2, 1, 'TEST', 1000, 0, 15000, 'n1', ?1)",
+            rusqlite::params![jid, state],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO job_specs VALUES ('p', ?1, ?2, ?3)",
+            rusqlite::params![jid, spec, created_s],
+        )
+        .unwrap();
+        if let Some(fin) = finished_s {
+            conn.execute(
+                "INSERT INTO job_results VALUES ('p', ?1, 0, '', NULL, ?2)",
+                rusqlite::params![jid, fin],
+            )
+            .unwrap();
+        }
+    }
+
+    fn insert_nontest_job(conn: &rusqlite::Connection, jid: &str, created_s: i64) {
+        let mut spec = json!({"argv": ["cargo", "build"]});
+        spec.as_object_mut()
+            .unwrap()
+            .insert(concat!("ge", "n5").to_owned(), json!({"created_ms": created_s * 1000}));
+        let spec = serde_json::to_vec(&spec).unwrap();
+        conn.execute(
+            "INSERT INTO jobs VALUES ('p', ?1, 'r', 'SUCCEEDED', 1, 'BUILD', 1000, 0, 1000, 'n1', ?1)",
+            rusqlite::params![jid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO job_specs VALUES ('p', ?1, ?2, ?3)",
+            rusqlite::params![jid, spec, created_s],
+        )
+        .unwrap();
+    }
+
+    fn file_identity(path: &Path) -> (u64, i64, i64, u64) {
+        let m = std::fs::symlink_metadata(path).expect("stat file");
+        assert!(m.file_type().is_file(), "{} must be a regular file", path.display());
+        (m.ino(), m.mtime(), m.mtime_nsec(), m.size())
+    }
+
+    /// RED-first (1): adding 1 new proof entry (and completing 1 pending entry) on a populated cache must NOT
+    /// rewrite `landfab-proof-cache.v1.json` (inode/mtime unchanged); it appends a tiny (< 4 KiB) delta sidecar
+    /// that survives a fresh reload and tolerates a torn trailing line safely.
+    #[test]
+    fn proof_cache_incremental_append_preserves_base_and_survives_reload() {
+        let (dir, fab_home, global, conn) = init_delta_fixture("inc");
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..300i64 {
+            insert_test_job(&conn, &format!("j_base_{i:04}"), "SUCCEEDED", 2000 + i, Some(2010 + i));
+        }
+        insert_test_job(&conn, "j_pend_0", "RUNNING", 2500, None);
+        insert_test_job(&conn, "j_pend_1", "RUNNING", 2501, None);
+        conn.execute_batch("COMMIT").unwrap();
+
+        let base_file = global.join(".state").join("landfab-proof-cache.v1.json");
+        let delta_file = global.join(".state").join("landfab-proof-cache.v1.delta.jsonl");
+
+        let r1 = proof_jobs(&fab_home, &global);
+        assert_eq!(r1(1000.0).expect("cold fill").len(), 300);
+        let base_id0 = file_identity(&base_file);
+        assert!(base_id0.3 > 30 * 1024, "populated base cache should be > 30 KiB, got {} B", base_id0.3);
+        assert!(!delta_file.exists(), "cold base write should not leave a delta sidecar");
+
+        // Add 1 new terminal proof entry: base must NOT be rewritten; delta sidecar must be < 4 KiB.
+        insert_test_job(&conn, "j_inc_01", "SUCCEEDED", 2600, Some(2615));
+        let w0 = thread_write_chars();
+        let after_one = r1(1000.0).expect("incremental pass 1");
+        assert_write_chars_lt(w0, 4096, "1-entry incremental pass");
+        assert_eq!(after_one.len(), 301);
+        assert!(after_one.iter().any(|j| j.job_id == "j_inc_01" && j.finished == Some(2615.0)));
+        assert_eq!(
+            file_identity(&base_file),
+            base_id0,
+            "adding 1 entry must NOT rewrite base landfab-proof-cache.v1.json"
+        );
+        let delta_meta = std::fs::symlink_metadata(&delta_file).expect("delta sidecar must exist");
+        assert!(delta_meta.file_type().is_file());
+        assert_eq!(delta_meta.mode() & 0o777, 0o600, "delta sidecar must be mode 0600");
+        assert!(
+            delta_meta.size() > 0 && delta_meta.size() < 4096,
+            "1-entry delta sidecar must be < 4 KiB, got {} B",
+            delta_meta.size()
+        );
+        let delta_size1 = delta_meta.size();
+
+        // Complete 1 pending entry: base STILL untouched, delta grows by < 4 KiB.
+        conn.execute("UPDATE jobs SET state = 'SUCCEEDED' WHERE job_id = 'j_pend_0'", []).unwrap();
+        conn.execute("INSERT INTO job_results VALUES ('p', 'j_pend_0', 0, '', NULL, 2650)", []).unwrap();
+        let w1 = thread_write_chars();
+        let after_two = r1(1000.0).expect("incremental pass 2");
+        assert_write_chars_lt(w1, 4096, "pending completion");
+        assert_eq!(after_two.len(), 302);
+        assert!(after_two.iter().any(|j| j.job_id == "j_pend_0" && j.finished == Some(2650.0)));
+        assert_eq!(file_identity(&base_file), base_id0, "pending completion must NOT rewrite base");
+        let delta_size2 = std::fs::symlink_metadata(&delta_file).unwrap().size();
+        assert!(delta_size2 > delta_size1 && delta_size2 - delta_size1 < 4096);
+
+        // Fresh reader reloads base + delta and returns exact 302 entries without rewriting base.
+        drop(r1);
+        let r2 = proof_jobs(&fab_home, &global);
+        let reloaded = r2(1000.0).expect("fresh reload");
+        assert_eq!(reloaded.len(), 302);
+        assert!(reloaded.iter().any(|j| j.job_id == "j_inc_01" && j.finished == Some(2615.0)));
+        assert!(reloaded.iter().any(|j| j.job_id == "j_pend_0" && j.finished == Some(2650.0)));
+        assert_eq!(file_identity(&base_file), base_id0, "fresh reload must not rewrite base");
+
+        // Torn trailing line in delta sidecar must be tolerated cleanly on reload.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&delta_file).unwrap();
+            f.write_all(b"{\"schema\":1,\"truncated").unwrap();
+        }
+        drop(r2);
+        let r3 = proof_jobs(&fab_home, &global);
+        let after_torn = r3(1000.0).expect("reload with torn trailing delta line");
+        assert_eq!(after_torn.len(), 302);
+        assert!(after_torn.iter().any(|j| j.job_id == "j_inc_01"));
+        assert!(after_torn.iter().any(|j| j.job_id == "j_pend_0"));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RED-first (2): calling read_since/persist with ZERO dirty proof-cache changes (unchanged DB, 80 non-TEST
+    /// BUILD rows past the old rowid stride, or warm restart with zero changes) must write 0 bytes and touch
+    /// neither base nor delta.
+    #[test]
+    fn proof_cache_zero_dirty_changes_writes_zero_bytes() {
+        let (dir, fab_home, global, conn) = init_delta_fixture("nodirty");
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..200i64 {
+            insert_test_job(&conn, &format!("j_t_{i:04}"), "SUCCEEDED", 2000 + i, Some(2010 + i));
+        }
+        for i in 0..5i64 {
+            insert_test_job(&conn, &format!("j_p_{i:02}"), "RUNNING", 2300 + i, None);
+        }
+        conn.execute_batch("COMMIT").unwrap();
+
+        let base_file = global.join(".state").join("landfab-proof-cache.v1.json");
+        let delta_file = global.join(".state").join("landfab-proof-cache.v1.delta.jsonl");
+
+        let r1 = proof_jobs(&fab_home, &global);
+        assert_eq!(r1(1000.0).expect("cold fill").len(), 200);
+        let base_id0 = file_identity(&base_file);
+        assert!(!delta_file.exists());
+
+        // 1. Unchanged DB: 0 bytes written.
+        let w0 = thread_write_chars();
+        assert_eq!(r1(1000.0).expect("unchanged pass").len(), 200);
+        assert_write_chars_eq(w0, 0, "unchanged pass must write 0 bytes");
+        assert_eq!(file_identity(&base_file), base_id0);
+        assert!(!delta_file.exists());
+
+        // 2. DB moves with 80 non-TEST BUILD rows (0 dirty proof entries): STILL 0 bytes written!
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..80i64 {
+            insert_nontest_job(&conn, &format!("j_build_a_{i:03}"), 2400 + i);
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        let w1 = thread_write_chars();
+        assert_eq!(r1(1000.0).expect("non-TEST pass").len(), 200);
+        assert_write_chars_eq(w1, 0, "non-TEST DB churn with zero dirty proof entries must write 0 bytes");
+        assert_eq!(file_identity(&base_file), base_id0);
+        assert!(!delta_file.exists());
+
+        // 3. After 1 dirty TEST job creates delta, another 80 non-TEST rows + warm restart write 0 bytes.
+        insert_test_job(&conn, "j_dirty_1", "SUCCEEDED", 2600, Some(2610));
+        assert_eq!(r1(1000.0).expect("dirty pass").len(), 201);
+        let delta_id0 = file_identity(&delta_file);
+        assert_eq!(file_identity(&base_file), base_id0);
+
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..80i64 {
+            insert_nontest_job(&conn, &format!("j_build_b_{i:03}"), 2700 + i);
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        let w2 = thread_write_chars();
+        assert_eq!(r1(1000.0).expect("post-delta non-TEST pass").len(), 201);
+        assert_write_chars_eq(w2, 0, "post-delta non-TEST pass must write 0 bytes");
+        assert_eq!(file_identity(&base_file), base_id0);
+        assert_eq!(file_identity(&delta_file), delta_id0);
+
+        drop(r1);
+        let r2 = proof_jobs(&fab_home, &global);
+        let w3 = thread_write_chars();
+        assert_eq!(r2(1000.0).expect("warm restart with zero changes").len(), 201);
+        assert_write_chars_eq(w3, 0, "warm restart with zero changes must write 0 bytes");
+        assert_eq!(file_identity(&base_file), base_id0);
+        assert_eq!(file_identity(&delta_file), delta_id0);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RED-first (3): once delta appends cross the compaction threshold (128 delta passes), compaction folds all
+    /// entries cleanly back into `landfab-proof-cache.v1.json`, removes `landfab-proof-cache.v1.delta.jsonl`,
+    /// preserves mode 0600, and subsequent appends start a fresh delta sidecar against the new base.
+    #[test]
+    fn proof_cache_compaction_folds_delta_into_base_and_removes_sidecar() {
+        const COMPACT_PASSES: i64 = 128;
+        let (dir, fab_home, global, conn) = init_delta_fixture("compact");
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..100i64 {
+            insert_test_job(&conn, &format!("j_init_{i:04}"), "SUCCEEDED", 2000 + i, Some(2010 + i));
+        }
+        conn.execute_batch("COMMIT").unwrap();
+
+        let base_file = global.join(".state").join("landfab-proof-cache.v1.json");
+        let delta_file = global.join(".state").join("landfab-proof-cache.v1.delta.jsonl");
+
+        let r1 = proof_jobs(&fab_home, &global);
+        assert_eq!(r1(1000.0).expect("cold fill").len(), 100);
+        let base_id0 = file_identity(&base_file);
+        assert!(!delta_file.exists());
+
+        let mut prev_delta_len = 0u64;
+        for step in 1..=COMPACT_PASSES {
+            insert_test_job(&conn, &format!("j_step_{step:04}"), "SUCCEEDED", 3000 + step, Some(3010 + step));
+            let got = r1(1000.0).expect("delta step");
+            assert_eq!(got.len(), (100 + step) as usize);
+            assert_eq!(
+                file_identity(&base_file),
+                base_id0,
+                "step {step}/{COMPACT_PASSES} must stay in delta without rewriting base"
+            );
+            let cur_len = std::fs::symlink_metadata(&delta_file)
+                .unwrap_or_else(|e| panic!("delta missing at step {step}: {e}"))
+                .size();
+            assert!(cur_len > prev_delta_len, "delta must grow at step {step}: {cur_len} <= {prev_delta_len}");
+            prev_delta_len = cur_len;
+        }
+
+        // Next dirty pass crosses COMPACT_PASSES -> full compaction rewrites base and unlinks delta.
+        insert_test_job(&conn, "j_trigger_compact", "SUCCEEDED", 4000, Some(4010));
+        let after_compact = r1(1000.0).expect("compaction pass");
+        assert_eq!(after_compact.len(), (100 + COMPACT_PASSES + 1) as usize);
+        let base_id1 = file_identity(&base_file);
+        assert_ne!(base_id1.0, base_id0.0, "compaction must atomically replace base with a new inode");
+        assert_eq!(std::fs::symlink_metadata(&base_file).unwrap().mode() & 0o777, 0o600);
+        assert!(!delta_file.exists(), "compaction must unlink landfab-proof-cache.v1.delta.jsonl");
+
+        // Fresh reader reloads all entries from compacted base alone with no delta file present.
+        drop(r1);
+        let r2 = proof_jobs(&fab_home, &global);
+        let reloaded = r2(1000.0).expect("reload after compaction");
+        assert_eq!(reloaded.len(), (100 + COMPACT_PASSES + 1) as usize);
+        assert!(reloaded.iter().any(|j| j.job_id == "j_trigger_compact"));
+        assert!(reloaded.iter().any(|j| j.job_id == "j_step_0001"));
+        assert!(reloaded.iter().any(|j| j.job_id == "j_step_0128"));
+        assert_eq!(file_identity(&base_file), base_id1);
+
+        // One more entry after compaction appends to a fresh delta against the compacted base.
+        insert_test_job(&conn, "j_post_compact", "SUCCEEDED", 4100, Some(4110));
+        let after_post = r2(1000.0).expect("post-compact delta pass");
+        assert_eq!(after_post.len(), (100 + COMPACT_PASSES + 2) as usize);
+        assert_eq!(file_identity(&base_file), base_id1, "post-compaction append must preserve compacted base");
+        let post_delta_len = std::fs::symlink_metadata(&delta_file).expect("fresh delta sidecar").size();
+        assert!(post_delta_len > 0 && post_delta_len < 4096);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Legacy `landfab-proof-cache.v1.json` (written before the delta sidecar existed, with no sidecar file on disk)
+    /// must load every cached job and pending entry without loss, perform 0 writes on unchanged ticks, and accept
+    /// subsequent incremental delta appends without rewriting the legacy base file.
+    #[test]
+    fn proof_cache_legacy_v1_json_loads_without_loss_and_accepts_delta_append() {
+        let (dir, fab_home, global, conn) = init_delta_fixture("legacy");
+        insert_test_job(&conn, "j_legacy_done", "SUCCEEDED", 2100, Some(2125));
+        insert_test_job(&conn, "j_legacy_pend", "RUNNING", 2150, None);
+
+        let db_path = dir.join("fabd-node").join("state").join("fabd.sqlite3");
+        let db_meta = std::fs::symlink_metadata(&db_path).expect("stat db");
+        let max_bytes = Settings::read(&fab_home).fabd_record_max_bytes.min(PROOF_SCAN_CAP_BYTES);
+        let watermark: i64 = conn
+            .query_row("SELECT MAX(rowid) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        let watermark_key: (String, String) = conn
+            .query_row("SELECT project_id, job_id FROM jobs WHERE rowid = ?1", [watermark], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+
+        let state_dir = global.join(".state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let base_file = state_dir.join("landfab-proof-cache.v1.json");
+        let delta_file = state_dir.join("landfab-proof-cache.v1.delta.jsonl");
+        let legacy_doc = json!({
+            "schema": 1,
+            "db_path": db_path.to_str().unwrap(),
+            "db_dev": db_meta.dev(),
+            "db_ino": db_meta.ino(),
+            "max_bytes": max_bytes,
+            "watermark": watermark,
+            "watermark_key": [watermark_key.0, watermark_key.1],
+            "since_floor": 1000.0,
+            "jobs": [
+                {
+                    "p": "p",
+                    "j": "j_legacy_done",
+                    "t": format!("{:040x}", 2100_i64),
+                    "s": "0000",
+                    "r": true,
+                    "c": 2100.0,
+                    "a": 2105.0,
+                    "f": 2125.0,
+                    "o": false,
+                    "u": 42.25
+                }
+            ],
+            "pending": [
+                {
+                    "p": "p",
+                    "j": "j_legacy_pend",
+                    "c": 2150
+                }
+            ]
+        });
+        let legacy_bytes = serde_json::to_vec(&legacy_doc).unwrap();
+        fleetd_infra::fs::replace_atomic(
+            &base_file,
+            &legacy_bytes,
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        )
+        .unwrap();
+        let legacy_id = file_identity(&base_file);
+        assert!(!delta_file.exists());
+
+        // Fresh reader loads the legacy v1.json cleanly with 0 bytes written and preserves legacy fields verbatim.
+        let r1 = proof_jobs(&fab_home, &global);
+        let w0 = thread_write_chars();
+        let loaded = r1(1000.0).expect("load legacy v1.json");
+        assert_write_chars_eq(w0, 0, "loading legacy v1.json on unchanged DB must write 0 bytes");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].job_id, "j_legacy_done");
+        assert_eq!(loaded[0].cpu_s, Some(42.25), "legacy cached job must be loaded directly without loss");
+        assert_eq!(loaded[0].started, Some(2105.0));
+        assert_eq!(loaded[0].finished, Some(2125.0));
+        assert_eq!(file_identity(&base_file), legacy_id);
+        assert!(!delta_file.exists());
+
+        // Complete the legacy pending job and add one new job: appends to delta without rewriting legacy base.
+        conn.execute("UPDATE jobs SET state = 'SUCCEEDED' WHERE job_id = 'j_legacy_pend'", [])
+            .unwrap();
+        conn.execute("INSERT INTO job_results VALUES ('p', 'j_legacy_pend', 0, '', NULL, 2200)", [])
+            .unwrap();
+        insert_test_job(&conn, "j_after_legacy", "SUCCEEDED", 2250, Some(2265));
+        let updated = r1(1000.0).expect("delta update atop legacy v1.json");
+        assert_eq!(updated.len(), 3);
+        assert_eq!(file_identity(&base_file), legacy_id, "delta append must preserve legacy v1.json base");
+        assert!(delta_file.exists(), "incremental update atop legacy v1.json must create delta sidecar");
+
+        // Fresh reader reloads legacy base + delta cleanly with all 3 entries intact.
+        drop(r1);
+        let r2 = proof_jobs(&fab_home, &global);
+        let reloaded = r2(1000.0).expect("reload legacy base + delta");
+        assert_eq!(reloaded.len(), 3);
+        assert!(reloaded.iter().any(|j| j.job_id == "j_legacy_done" && j.cpu_s == Some(42.25)));
+        assert!(reloaded.iter().any(|j| j.job_id == "j_legacy_pend" && j.finished == Some(2200.0)));
+        assert!(reloaded.iter().any(|j| j.job_id == "j_after_legacy" && j.finished == Some(2265.0)));
+        assert_eq!(file_identity(&base_file), legacy_id);
+
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

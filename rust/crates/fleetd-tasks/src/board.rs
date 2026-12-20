@@ -182,6 +182,10 @@ pub(crate) fn stops(args: &[String]) -> Option<Say> {
 
 /// `fab work list ARGS` in `cwd` for `actor`: one walk, on the thread crate::boardgate gives it.
 pub(crate) fn list(env: &Env, resident: &mut Resident, st: &Settings, args: &[String], cwd: &str, actor: Option<&str>) -> Say {
+    crate::git::with_scoped_bin(env.root(), st.git_bin.as_deref(), || list_inner(env, resident, st, args, cwd, actor))
+}
+
+fn list_inner(env: &Env, resident: &mut Resident, st: &Settings, args: &[String], cwd: &str, actor: Option<&str>) -> Say {
     if let Some(say) = stops(args) {
         return say;
     }
@@ -1025,12 +1029,28 @@ fn overlaps(ctx: &Ctx, repo: &mut Repo, root: &Path, registered: &[Worktree]) ->
     let lanes_dir = format!("{root_text}-wt");
     let token = base(&root_text);
     let trunk = repo.trunk_read(false).map(|t| t.0).unwrap_or_default();
-    let order: Vec<(String, String)> = registered
+    let trunk_sha = if trunk.is_empty() {
+        String::new()
+    } else {
+        let resolved = repo.text(&["rev-parse", "--verify", "-q", "--end-of-options", &format!("{trunk}^{{commit}}")]);
+        let s = resolved.out.trim();
+        if resolved.ok() && s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            s.to_owned()
+        } else {
+            trunk.clone()
+        }
+    };
+    let order: Vec<(String, String, String)> = registered
         .iter()
         .filter(|w| parent(&w.path) == lanes_dir && !seat_home(&ctx.st.board.home_branch_template, &root_text, w))
         .filter_map(|w| {
             let branch = short_branch(w.branch.as_deref())?;
-            ctx.grants.live(&format!("worktree:{token}:{}", base(&w.path))).map(|_| (base(&w.path).to_owned(), branch.to_owned()))
+            let rev = w
+                .head
+                .as_deref()
+                .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                .unwrap_or(branch);
+            ctx.grants.live(&format!("worktree:{token}:{}", base(&w.path))).map(|_| (base(&w.path).to_owned(), branch.to_owned(), rev.to_owned()))
         })
         .collect();
     if order.len() < 2 {
@@ -1040,30 +1060,31 @@ fn overlaps(ctx: &Ctx, repo: &mut Repo, root: &Path, registered: &[Worktree]) ->
     let mut own: HashMap<String, Option<BTreeSet<String>>> = HashMap::new();
     // Compute each branch's own trunk-diff files once (O(N)) before the pair loop: any pair where either side
     // is known empty or the two sets are disjoint cannot overlap, avoiding O(N^2) merge-base spawns on cold boards.
-    for (_, br) in &order {
+    // Pass resolved 40-char commit SHAs so `merge-base` and `diff` hit `kept::object_deps` across unrelated commits.
+    for (_, br, rev) in &order {
         if !own.contains_key(br) {
-            let authored = authored_files(repo, &trunk, br, &mut files);
+            let authored = authored_files(repo, &trunk_sha, br, rev, &mut files);
             own.insert(br.clone(), authored);
         }
     }
     let mut out = Vec::new();
-    for (i, (lane_a, br_a)) in order.iter().enumerate() {
+    for (i, (lane_a, br_a, rev_a)) in order.iter().enumerate() {
         if own[br_a].as_ref().is_some_and(BTreeSet::is_empty) {
             continue;
         }
-        for (lane_b, br_b) in &order[i + 1..] {
+        for (lane_b, br_b, rev_b) in &order[i + 1..] {
             match (&own[br_a], &own[br_b]) {
                 (_, Some(b)) if b.is_empty() => continue,
                 (Some(a), Some(b)) if a.is_disjoint(b) => continue,
                 _ => {}
             }
-            let mb = repo.text(&["merge-base", "--end-of-options", br_a, br_b]);
+            let mb = repo.text(&["merge-base", "--end-of-options", rev_a, rev_b]);
             if !mb.ok() || mb.out.is_empty() {
                 continue;
             }
-            for br in [br_a, br_b] {
+            for (br, rev) in [(br_a, rev_a), (br_b, rev_b)] {
                 if let std::collections::hash_map::Entry::Vacant(slot) = files.entry((br.clone(), mb.out.clone())) {
-                    let diff = repo.text(&["diff", "--name-only", "--end-of-options", &format!("{}..{br}", mb.out), "--"]);
+                    let diff = repo.text(&["diff", "--name-only", "--end-of-options", &format!("{}..{rev}", mb.out), "--"]);
                     slot.insert(if diff.ok() { diff.out.split('\n').filter(|l| !l.is_empty()).map(str::to_owned).collect() } else { BTreeSet::new() });
                 }
             }
@@ -1078,16 +1099,16 @@ fn overlaps(ctx: &Ctx, repo: &mut Repo, root: &Path, registered: &[Worktree]) ->
     out
 }
 
-fn authored_files(repo: &mut Repo, trunk: &str, branch: &str, files: &mut HashMap<(String, String), BTreeSet<String>>) -> Option<BTreeSet<String>> {
-    if trunk.is_empty() {
+fn authored_files(repo: &mut Repo, trunk_rev: &str, branch: &str, branch_rev: &str, files: &mut HashMap<(String, String), BTreeSet<String>>) -> Option<BTreeSet<String>> {
+    if trunk_rev.is_empty() {
         return None;
     }
-    let mb = repo.text(&["merge-base", "--end-of-options", branch, trunk]);
+    let mb = repo.text(&["merge-base", "--end-of-options", branch_rev, trunk_rev]);
     let base = mb.out.trim();
     if !mb.ok() || base.is_empty() {
         return None;
     }
-    let diff = repo.text(&["diff", "--name-only", "--end-of-options", &format!("{base}..{branch}"), "--"]);
+    let diff = repo.text(&["diff", "--name-only", "--end-of-options", &format!("{base}..{branch_rev}"), "--"]);
     if !diff.ok() {
         return None;
     }
@@ -1215,7 +1236,11 @@ fn unguarded(ctx: &Ctx, repo: &mut Repo, root: &Path, common: &Path, registered:
         candidates.push((w, issue));
     }
     let safe: Vec<&str> = candidates.iter().filter(|(_, i)| i.is_none()).map(|(w, _)| w.path.as_str()).collect();
-    let (occupants, census_ok) = occupants(&safe);
+    let (occupants, census_ok) = if safe.is_empty() {
+        (HashMap::new(), true)
+    } else {
+        occupants(&safe)
+    };
     let homes = fleetd_seats::home::config_homes(&ctx.st.hook_homes, root_parent(ctx.env.root()));
     let mut sessions: Option<Option<BTreeSet<String>>> = None;
     let mut rows = Vec::new();
@@ -1299,13 +1324,26 @@ fn small(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
+/// The /proc cwd pass's bound: the most processes it reads a link for. A box with more processes than this reads as
+/// incomplete rather than spending a second per thousand on a census whose answer is "none of them sit in my rooms".
+const CWD_CENSUS_PROCS: usize = 4096;
+
+/// The pass is bounded, so a board's cost does not ride on the box's process count: it reads at most
+/// [`CWD_CENSUS_PROCS`] processes, and past that it answers incomplete rather than grinding on. Reading every
+/// `/proc/<pid>/cwd` on a loaded box cost a board 1.4 s of its caller's 2 s budget. The walk is unchanged below the
+/// bound: a box of this estate's size reads every process exactly as before, and only a box far past it trades the
+/// census for the budget.
 pub(crate) fn occupants(paths: &[&str]) -> (HashMap<String, Vec<String>>, bool) {
+    occupants_in(paths, Path::new(PROC), CWD_CENSUS_PROCS)
+}
+
+fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize) -> (HashMap<String, Vec<String>>, bool) {
     let roots: Vec<(String, String)> = paths
         .iter()
         .map(|p| (p.to_string(), std::fs::canonicalize(p).map(|r| r.display().to_string()).unwrap_or_else(|_| p.to_string())))
         .collect();
     let mut out: HashMap<String, Vec<String>> = paths.iter().map(|p| (p.to_string(), Vec::new())).collect();
-    let Ok(names) = std::fs::read_dir(PROC) else {
+    let Ok(names) = std::fs::read_dir(proc_root) else {
         return (paths.iter().map(|p| (p.to_string(), vec!["unknown".to_owned()])).collect(), false);
     };
     let me = std::process::id().to_string();
@@ -1315,8 +1353,12 @@ pub(crate) fn occupants(paths: &[&str]) -> (HashMap<String, Vec<String>>, bool) 
         if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
+        // A denied or vanished cwd costs a lookup too; read counts evidence, not work.
+        if attempted >= limit {
+            return (paths.iter().map(|p| (p.to_string(), vec!["unknown".to_owned()])).collect(), false);
+        }
         attempted += 1;
-        let Ok(link) = std::fs::read_link(Path::new(PROC).join(&pid).join("cwd")) else { continue };
+        let Ok(link) = std::fs::read_link(entry.path().join("cwd")) else { continue };
         read += 1;
         if pid == me {
             continue;
@@ -1324,7 +1366,7 @@ pub(crate) fn occupants(paths: &[&str]) -> (HashMap<String, Vec<String>>, bool) 
         let cwd = std::fs::canonicalize(&link).unwrap_or(link).display().to_string();
         let cwd = cwd.trim_end_matches('/');
         for (path, root) in &roots {
-            if cwd == root || cwd.starts_with(&format!("{root}/")) {
+            if cwd == *root || cwd.starts_with(&format!("{root}/")) {
                 out.get_mut(path).expect("seeded").push(pid.clone());
             }
         }
@@ -1463,7 +1505,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_grammar_refuses_as_prior_does() {
+    fn unreadable_cwds_consume_the_process_budget() {
+        let dir = std::env::temp_dir().join(format!("board-census-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        // Exactly one readable link, independent of directory order. Non-PIDs cost no lookups.
+        for name in ["1", "2", "3", "self"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(&dir, dir.join("1/cwd")).unwrap();
+        let room = dir.join("self");
+        let paths = [room.to_str().unwrap()];
+        let at_limit = occupants_in(&paths, &dir, 3);
+        let over_limit = occupants_in(&paths, &dir, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(at_limit.1 && at_limit.0[paths[0]].is_empty());
+        assert!(!over_limit.1, "missing cwd links must count against the limit");
+    }
+
+    #[test]
+    fn the_grammar_refuses_invalid_and_duplicate_flags() {
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(guard(&words(&["--repo"])).map(|g| g.1), Some("fab work list: --repo wants a value".into()));
         assert_eq!(guard(&words(&["--repo", "a", "--repo", "b"])).map(|g| g.1), Some("fab work list: duplicate --repo".into()));
@@ -1479,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn harness_rooms_are_named_as_prior_names_them() {
+    fn harness_rooms_parse_agent_and_workflow_names() {
         assert_eq!(harness_room("agent-abcdefgh12"), (true, None));
         assert_eq!(harness_room("agent-short"), (false, None));
         assert_eq!(harness_room("wf_abc-3"), (false, Some("wf_abc")));

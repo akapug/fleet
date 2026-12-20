@@ -136,13 +136,17 @@ pub(crate) fn door_setting_override(settings: &DoorSettings, key: &str) -> Resul
     Ok(doc.as_ref().and_then(|d| fleetd_infra::settings_until::over(d, key, now)).cloned())
 }
 
-pub fn current_estate_root(settings: &DoorSettings) -> Option<PathBuf> {
+pub fn follower_estate_root(settings: &DoorSettings) -> Option<PathBuf> {
     let global = resolve_fleet_global(settings)?;
     let root = crate::release_follower::estate_root(&global);
     fs::symlink_metadata(root.join(crate::release_follower::LIVE_LINK)).is_ok().then_some(root)
 }
 
-pub(crate) fn current_holds(root: &Path, sha_len: usize) -> Result<BTreeMap<String, Vec<String>>, ReleaseError> {
+/// What holds a release in the follower estate beyond the door's census: `live`; while a post-flip watch is armed, the
+/// watched release and the pre-flip one it reverts to (`follow-state.json` `watch.sha`/`watch.previous`); while an
+/// activation is pending, both its ends (`follow-activation.json` `from`/`to`); and a top-level estate link naming a
+/// release (`<estate>/<sha> -> releases/<sha>`). A state file that will not read refuses the pass fail-closed.
+pub(crate) fn follower_holds(root: &Path, sha_len: usize) -> Result<BTreeMap<String, Vec<String>>, ReleaseError> {
     let mut holds: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let releases = root.join("releases");
     let named = |target: &Path| -> Option<String> {
@@ -189,7 +193,7 @@ pub fn gc_auto_apply_enabled(settings: &DoorSettings) -> Result<bool, ReleaseErr
     const KEY: &str = "door.gc_auto_apply";
     let value = match door_setting_override(settings, KEY)? {
         Some(v) => v,
-        None => fleetd_store::settings::catalog::Catalog::shipped_fleet()
+        None => fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
             .default_of(KEY)
             .map(fleetd_store::settings::val::to_serde)
             .ok_or_else(|| census_err(format!("the shipped catalog has no {KEY}")))?,
@@ -742,7 +746,7 @@ mod seat_record_tests {
     use super::*;
 
     #[test]
-    fn the_census_holds_a_prior_move_record_and_the_doors_seat_pin_record() {
+    fn the_census_holds_a_legacy_move_record_and_the_doors_seat_pin_record() {
         let n = fleetd_infra::crypto::random_bytes::<6>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap();
         let estate = std::env::temp_dir().join(format!("g5-seat-holds-{n}"));
         let sha = |c: char| c.to_string().repeat(40);

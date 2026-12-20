@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn audit18_notes_write_verbs_refuse_corrupt_store_overwrite() {
-        let dir = std::env::temp_dir().join(format!("current-audit18-notes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-audit18-notes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();

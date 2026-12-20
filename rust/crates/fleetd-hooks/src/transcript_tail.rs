@@ -371,6 +371,33 @@ pub fn read_tail_default(path: &Path, limit: u64) -> io::Result<TailRead> {
     read_tail(path, limit, EMPTY.get_or_init(BTreeMap::new))
 }
 
+/// Like [`read_tail`], but returns `None` without doing a cold full-window read if `path` is not
+/// already held in the tail cache covering at least `limit` bytes (or starting at file offset 0).
+/// Used by streaming callers (e.g. `powercompact::condense` withdrawal scans) to reuse an
+/// already-warm tail window with zero redundant multi-MiB reads while keeping cold scans streaming.
+pub fn read_tail_if_warm(
+    path: &Path,
+    limit: u64,
+    settings: &BTreeMap<String, Value>,
+) -> Option<TailRead> {
+    let budget = hold_bytes(settings);
+    if budget == 0 || limit == 0 {
+        return None;
+    }
+    let want_len = usize::try_from(limit).ok()?;
+    let covers = CACHE.get().is_some_and(|c| {
+        c.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(path)
+            .is_some_and(|(_, e)| e.file_start == 0 || e.bytes.len() >= want_len)
+    });
+    if !covers {
+        return None;
+    }
+    read_tail(path, limit, settings).ok()
+}
+
 /// Read the last `limit` bytes of `path` with explicit `hold_budget`, `verify_len` and `idle` TTL
 /// (`None`: no idle eviction).
 pub fn read_tail_with(

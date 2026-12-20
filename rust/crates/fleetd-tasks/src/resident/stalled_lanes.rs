@@ -242,7 +242,7 @@ impl Tick {
             let digest = fleetd_infra::crypto::sha256_hex(
                 &serde_json::to_vec(tuple.as_ref()).map_err(|e| e.to_string())?,
             );
-            let key = format!("bones/stalled-lanes/current/{digest}");
+            let key = format!("bones/stalled-lanes/{digest}");
             let text = format!("[ACT] @{seat} please adjudicate stalled lane {r} at {tip}: say whether to carry it, hand it back, or retire it. This notice does not authorize a land.");
             match (self.tell)(seat, &text, &key) {
                 Ok(()) => {

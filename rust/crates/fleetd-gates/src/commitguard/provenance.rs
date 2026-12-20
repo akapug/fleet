@@ -197,6 +197,79 @@ fn worktree_seat(records: &Path, top: &Path) -> Option<String> {
 
 pub type Canonical = (Vec<(String, String)>, Option<String>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestedSource {
+    SeatRecord,
+    ProxyDefault,
+}
+
+impl RequestedSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SeatRecord => "seat-record",
+            Self::ProxyDefault => "proxy-default",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelSource {
+    SessionTranscript,
+    SeatRecord,
+    ProxyDefault,
+    AuthoredFallback,
+    Unknown,
+}
+
+impl ModelSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionTranscript => "session-transcript",
+            Self::SeatRecord => "seat-record",
+            Self::ProxyDefault => "proxy-default",
+            Self::AuthoredFallback => "authored-fallback",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelComparison {
+    Match,
+    Mismatch,
+    Unknown,
+}
+
+impl ModelComparison {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Match => "match",
+            Self::Mismatch => "mismatch",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+struct ModelEvidence {
+    source: ModelSource,
+    requested: Option<String>,
+    requested_source: Option<RequestedSource>,
+    observed: Option<String>,
+    comparison: ModelComparison,
+}
+
+impl ModelEvidence {
+    fn unknown() -> Self {
+        Self {
+            source: ModelSource::Unknown,
+            requested: None,
+            requested_source: None,
+            observed: None,
+            comparison: ModelComparison::Unknown,
+        }
+    }
+}
+
 /// Format `Fleet-Model` as `<provider>/<model>` without duplicating `<provider>/` when `model` already carries it.
 pub(crate) fn format_fleet_model(provider: &str, model: &str) -> String {
     let rest = model
@@ -206,13 +279,24 @@ pub(crate) fn format_fleet_model(provider: &str, model: &str) -> String {
     format!("{provider}/{rest}")
 }
 
+struct CanonicalEvidence {
+    trailers: Vec<(String, String)>,
+    model: Option<String>,
+    evidence: ModelEvidence,
+}
+
 pub fn canonical(repo: &Repo, global: &Path) -> Result<Canonical, String> {
+    let got = canonical_evidence(repo, global)?;
+    Ok((got.trailers, got.model))
+}
+
+fn canonical_evidence(repo: &Repo, global: &Path) -> Result<CanonicalEvidence, String> {
     let records = records_dir(repo, global);
     let seat = match repo.var("FLEET_CHAT_NAME") {
         Some(s) => s,
         None => match worktree_seat(&records, &repo.root) {
             Some(s) => s,
-            None => return Ok((Vec::new(), None)),
+            None => return Ok(CanonicalEvidence { trailers: Vec::new(), model: None, evidence: ModelEvidence::unknown() }),
         },
     };
     if !valid_name(&seat) {
@@ -224,12 +308,18 @@ pub fn canonical(repo: &Repo, global: &Path) -> Result<Canonical, String> {
     }
     let proxy = record.get("harness").and_then(Value::as_str) == Some("claude-proxy");
     let key = if proxy { "upstream_model" } else { "model" };
-    let (provider, recorded) = match (record.get("provider"), record.get(key)) {
-        (None, None) if proxy => fleetd_store::proxyconfig::owned_upstream_identity(&record).unzip(),
-        (provider, model) => (
-            provider.and_then(Value::as_str).filter(|p| valid_name(p)).map(str::to_owned),
-            model.and_then(Value::as_str).filter(|m| model_id(m)).map(str::to_owned),
-        ),
+    let (provider, recorded, requested_source) = match (record.get("provider"), record.get(key)) {
+        (None, None) if proxy => {
+            let (p, m) = fleetd_store::proxyconfig::owned_upstream_identity(&record).unzip();
+            let src = m.as_ref().map(|_| RequestedSource::ProxyDefault);
+            (p, m, src)
+        }
+        (provider, model) => {
+            let p = provider.and_then(Value::as_str).filter(|p| valid_name(p)).map(str::to_owned);
+            let m = model.and_then(Value::as_str).filter(|m| model_id(m)).map(str::to_owned);
+            let src = m.as_ref().map(|_| RequestedSource::SeatRecord);
+            (p, m, src)
+        }
     };
     let session = session_of(repo);
     let here = record.get("node").is_none_or(Value::is_null);
@@ -237,7 +327,20 @@ pub fn canonical(repo: &Repo, global: &Path) -> Result<Canonical, String> {
         (true, Some(home), Some(s)) => transcript::served_model_matching(home, s, transcript::TAIL_BYTES, model_id),
         _ => None,
     };
-    let model = served.or(recorded);
+    let format_claim = |m: &str| provider.as_deref().map_or_else(|| m.to_owned(), |p| format_fleet_model(p, m));
+    let requested = recorded.as_deref().map(&format_claim);
+    let observed = served.as_deref().map(&format_claim);
+    let comparison = match (requested.as_deref(), observed.as_deref()) {
+        (Some(r), Some(o)) if r == o => ModelComparison::Match,
+        (Some(_), Some(_)) => ModelComparison::Mismatch,
+        _ => ModelComparison::Unknown,
+    };
+    let (model, source) = match (served, recorded, requested_source) {
+        (Some(s), _, _) => (Some(s), if provider.is_some() { ModelSource::SessionTranscript } else { ModelSource::Unknown }),
+        (None, Some(r), Some(RequestedSource::ProxyDefault)) => (Some(r), if provider.is_some() { ModelSource::ProxyDefault } else { ModelSource::Unknown }),
+        (None, Some(r), _) => (Some(r), if provider.is_some() { ModelSource::SeatRecord } else { ModelSource::Unknown }),
+        (None, None, _) => (None, ModelSource::Unknown),
+    };
     let mut out = vec![("Fleet-Seat".to_owned(), seat)];
     if let Some(s) = session {
         out.push(("Fleet-Session".into(), s));
@@ -245,7 +348,8 @@ pub fn canonical(repo: &Repo, global: &Path) -> Result<Canonical, String> {
     if let (Some(p), Some(m)) = (provider.as_deref(), model.as_deref()) {
         out.push(("Fleet-Model".into(), format_fleet_model(p, m)));
     }
-    Ok((out, model))
+    let evidence = ModelEvidence { source, requested, requested_source, observed, comparison };
+    Ok(CanonicalEvidence { trailers: out, model, evidence })
 }
 
 fn authored_model(repo: &Repo, message: &[u8]) -> Result<Option<String>, String> {
@@ -270,7 +374,16 @@ pub(super) fn fleet_line(line: &[u8], reserved_only: bool) -> bool {
     }
     let rest = &s[6..];
     let name_end = if reserved_only {
-        let Some(n) = ["seat", "session", "model"].iter().find(|w| rest.len() >= w.len() && rest[..w.len()].eq_ignore_ascii_case(w.as_bytes())).map(|w| w.len()) else { return false };
+        let Some(n) = [
+            "seat",
+            "session",
+            "model-requested-source",
+            "model-requested",
+            "model-observed",
+            "model-comparison",
+            "model-source",
+            "model",
+        ].iter().find(|w| rest.len() >= w.len() && rest[..w.len()].eq_ignore_ascii_case(w.as_bytes())).map(|w| w.len()) else { return false };
         n
     } else {
         rest.iter().position(|b| !(b.is_ascii_alphabetic() || *b == b'-')).unwrap_or(rest.len())
@@ -304,9 +417,14 @@ pub fn stamp_message(path: &Path, repo: &Repo, global: &Path, private: PrivateRe
     }
     let mut trailers = Vec::new();
     let mut own_model = None;
+    let mut evidence = ModelEvidence::unknown();
     if enabled {
-        match canonical(repo, global) {
-            Ok((t, m)) => (trailers, own_model) = (t, m),
+        match canonical_evidence(repo, global) {
+            Ok(got) => {
+                trailers = got.trailers;
+                own_model = got.model;
+                evidence = got.evidence;
+            }
             Err(e) => {
                 let _ = writeln!(err, "{TAG} omitted: {e}");
             }
@@ -316,12 +434,28 @@ pub fn stamp_message(path: &Path, repo: &Repo, global: &Path, private: PrivateRe
     let has = |t: &[(String, String)], k: &str| t.iter().any(|(key, _)| key == k);
     if has(&trailers, "Fleet-Seat") && !has(&trailers, "Fleet-Model") {
         match authored_model(repo, &original) {
-            Ok(Some(m)) if own_model.as_deref().is_none_or(|own| m == own || m.split_once('/').map(|x| x.1) == Some(own)) => trailers.push(("Fleet-Model".into(), m)),
+            Ok(Some(m)) if own_model.as_deref().is_none_or(|own| m == own || m.split_once('/').map(|x| x.1) == Some(own)) => {
+                trailers.push(("Fleet-Model".into(), m));
+                evidence.source = ModelSource::AuthoredFallback;
+            }
             Ok(_) => {}
             Err(kind) => {
                 let _ = writeln!(err, "{TAG} authored model omitted: {kind}");
             }
         }
+    }
+    if has(&trailers, "Fleet-Seat") {
+        trailers.push(("Fleet-Model-Source".into(), evidence.source.as_str().to_owned()));
+        if let Some(req) = &evidence.requested {
+            trailers.push(("Fleet-Model-Requested".into(), req.clone()));
+        }
+        if let Some(src) = evidence.requested_source {
+            trailers.push(("Fleet-Model-Requested-Source".into(), src.as_str().to_owned()));
+        }
+        if let Some(obs) = &evidence.observed {
+            trailers.push(("Fleet-Model-Observed".into(), obs.clone()));
+        }
+        trailers.push(("Fleet-Model-Comparison".into(), evidence.comparison.as_str().to_owned()));
     }
     let mut body = strip_fleet_trailers(&original, enabled);
     if !trailers.is_empty() {
@@ -360,23 +494,41 @@ pub fn record_optout(repo: &Repo, global: &Path, private: PrivateRepos, err: &mu
     if !is_sha40(&tip) || !common.is_absolute() {
         return Ok(());
     }
-    let trailers = canonical(repo, global).map(|t| t.0).unwrap_or_else(|e| {
-        let _ = writeln!(err, "{TAG} opt-out post-commit identity UNKNOWN: {e}");
-        Vec::new()
-    });
+    let (trailers, evidence) = match canonical_evidence(repo, global) {
+        Ok(got) => (got.trailers, got.evidence),
+        Err(e) => {
+            let _ = writeln!(err, "{TAG} opt-out post-commit identity UNKNOWN: {e}");
+            (Vec::new(), ModelEvidence::unknown())
+        }
+    };
     let get = |k: &str| trailers.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
     let (session, model, seat) = (session_of(repo), get("Fleet-Model"), get("Fleet-Seat"));
     use fleetd_infra::pyjson::PyJson;
     let list = |v: &Option<String>| PyJson::Array(v.iter().map(|s| PyJson::str(s)).collect());
     let fields = [("sha", PyJson::str(&tip)), ("session", PyJson::opt(session.as_deref())), ("sessions", list(&session)),
         ("model", PyJson::opt(model.as_deref())), ("models", list(&model)), ("seat", PyJson::opt(seat.as_deref()))];
+    let ext_fields = [
+        ("model_source", PyJson::str(evidence.source.as_str())),
+        ("requested_model", PyJson::opt(evidence.requested.as_deref())),
+        ("requested_model_source", PyJson::opt(evidence.requested_source.map(RequestedSource::as_str))),
+        ("observed_model", PyJson::opt(evidence.observed.as_deref())),
+        ("observed_model_source", PyJson::opt(evidence.observed.as_ref().map(|_| "session-transcript"))),
+        ("model_comparison", PyJson::str(evidence.comparison.as_str())),
+    ];
     let folder = common.join(RECORDS);
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let path = folder.join(format!("{tip}.json"));
     if std::fs::symlink_metadata(&path).is_ok() {
         match fleetd_infra::fs::read_no_follow(&path, 1 << 17, false).ok().and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok()) {
             Some(old) => {
-                let same = fields.iter().all(|(k, v)| old.get(*k).cloned().unwrap_or(Value::Null) == serde_json::from_str::<Value>(&fleetd_infra::pyjson::dumps_spaced(v)).unwrap_or(Value::Null));
+                let matches = |pairs: &[(&str, PyJson)]| {
+                    pairs.iter().all(|(k, v)| {
+                        old.get(*k).cloned().unwrap_or(Value::Null)
+                            == serde_json::from_str::<Value>(&fleetd_infra::pyjson::dumps_spaced(v)).unwrap_or(Value::Null)
+                    })
+                };
+                let has_ext = ext_fields.iter().any(|(k, _)| old.get(*k).is_some());
+                let same = matches(&fields) && (!has_ext || matches(&ext_fields));
                 if !same {
                     let _ = writeln!(err, "{TAG} existing opt-out identity record differs; kept original file unchanged");
                 }
@@ -389,6 +541,9 @@ pub fn record_optout(repo: &Repo, global: &Path, private: PrivateRepos, err: &mu
     }
     let mut doc = PyJson::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
     doc.set("operator_fallback", PyJson::Bool(true));
+    for (k, v) in ext_fields {
+        doc.set(k, v);
+    }
     use std::os::unix::fs::OpenOptionsExt;
     // fail-open-allow: an exclusive create (O_EXCL) of the opted-out record, never a read; a failure is said by the caller.
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;

@@ -16,6 +16,7 @@ pub mod clock;
 pub mod commitproof;
 pub mod custody;
 pub mod custodyserve;
+pub mod duetruth;
 pub mod fence;
 pub mod git;
 pub mod gitfiles;
@@ -49,6 +50,7 @@ pub mod stale;
 pub mod stash;
 pub mod taskmirror;
 pub mod text;
+pub mod trash_release;
 pub mod union;
 pub mod vcs;
 pub mod update;
@@ -63,6 +65,16 @@ use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug)]
+pub struct RepeatCandidate {
+    pub id: String,
+    pub title: String,
+    pub closed: bool,
+    pub touched: f64,
+    pub overall_hits: Vec<usize>,
+    pub title_hits: Vec<usize>,
+}
 
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "tasks, custody, lanes, owner asks";
@@ -260,6 +272,7 @@ pub struct Tasks {
     /// Batch seat verdict reader over ONE process census walk (`SeatsDuty::verdicts`), used by `dead_seat_sweep` so
     /// sweeping N distinct owners walks `/proc` once instead of N times.
     seat_states: Option<SeatStates>,
+    land_bench: Option<LandBenchReader>,
     /// The lane ledger's read (`fleet q lanes`), bound by the front's composition to duty 10's one census reader. Unbound
     /// is a named UNKNOWN on that verb, never a zero board. The reader carries BOTH halves of the census (the running
     /// rows and the session's shells), so one call reads one table: a second `shells` reader would be a second instrument
@@ -289,6 +302,9 @@ pub type SeatState = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync
 
 /// Batch seat verdicts over one census walk: seat -> verdict (or None when unread).
 pub type SeatStates = std::sync::Arc<dyn Fn(&[String]) -> std::collections::BTreeMap<String, Option<String>> + Send + Sync>;
+
+pub type LandBenchReader = Arc<dyn Fn(&str, &str, &std::collections::BTreeSet<String>)
+    -> Result<fleetd_chat::meld::review::LandBench, String> + Send + Sync>;
 
 pub type PrereadCompute =
     dyn Fn(&str, &Path, &str, &Value) -> Result<Value, String> + Send + Sync;
@@ -327,6 +343,7 @@ impl Tasks {
             holder_liveness: None,
             seat_state: None,
             seat_states: None,
+            land_bench: None,
             lanes_reader: Mutex::new(None),
             slot_budget_reader: Mutex::new(None),
             plan_answer: Mutex::new(None),
@@ -372,6 +389,9 @@ impl Tasks {
 
     /// Bind Duty 2's batch seat verdict reader (`SeatsDuty::verdicts`) so sweeps share ONE process census walk.
     pub fn with_seat_states(mut self, reader: SeatStates) -> Tasks { self.seat_states = Some(reader); self }
+
+    /// One seat register and availability pass per preflight, outside the dispatch lock.
+    pub fn with_land_bench(mut self, reader: LandBenchReader) -> Tasks { self.land_bench = Some(reader); self }
 
     pub(crate) fn seat_state(&self, seat: &str) -> Option<String> {
         self.seat_state.as_ref().and_then(|f| f(seat))
@@ -428,6 +448,16 @@ impl Tasks {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Who a seat name stored earlier is NOW (`fleetd_seats::duty::SeatsDuty::who_is_now`): the one read every router here
+    /// makes in place of trusting the stored name, over this root's lineage, roster and rest records.
+    pub fn who_is_now(&self, name: &str) -> Result<fleetd_seats::duty::Resolved, String> {
+        let domain = match self.custody_domain() {
+            Some(domain) => domain,
+            None => custodyserve::Domain { state_root: self.root.clone(), chat_dir: self.root.join(&settings::Settings::load(&self.root)?.chat_dir) },
+        };
+        domain.seats(&self.root).who_is_now(name).map_err(|e| e.to_string())
     }
 
     /// The bound custody seat domain (`state_root`, `chat_dir`), when composed by the front.
@@ -558,6 +588,170 @@ impl Tasks {
             r.refresh()?;
             Ok(r.get(id).map(|row| record::owner_of(row).to_owned()))
         })
+    }
+
+    /// Counts whole-word document frequency (`df[i]`) across every ledger row for each lowercased
+    /// candidate word `words[i]` (across `title`, `next`, `note`, and `comments[*].text`), and returns
+    /// compact [`RepeatCandidate`] summaries only for rows whose `origin` is in `origins` (lowercased)
+    /// and that match at least one candidate word.
+    pub fn scan_repeat_candidates(
+        &self,
+        origins: &[String],
+        words: &[String],
+    ) -> Result<(Vec<usize>, Vec<RepeatCandidate>), String> {
+        if words.is_empty() || origins.is_empty() {
+            return Ok((vec![0; words.len()], Vec::new()));
+        }
+        let word_idx: std::collections::HashMap<&str, usize> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.as_str(), i))
+            .collect();
+        self.with_record(|r| {
+            r.refresh()?;
+            let mut df = vec![0usize; words.len()];
+            let mut seen = vec![0u64; words.len()];
+            let mut seen_title = vec![0u64; words.len()];
+            let mut gen = 0u64;
+            let mut buf = String::with_capacity(64);
+            let mut candidates = Vec::new();
+            let scan_field = |text: &str,
+                              in_title: bool,
+                              gen: u64,
+                              buf: &mut String,
+                              df: &mut [usize],
+                              seen: &mut [u64],
+                              seen_title: &mut [u64],
+                              any_hit: &mut bool| {
+                let mut flush = |buf: &mut String| {
+                    if buf.is_empty() {
+                        return;
+                    }
+                    if let Some(&idx) = word_idx.get(buf.as_str()) {
+                        *any_hit = true;
+                        if seen[idx] != gen {
+                            seen[idx] = gen;
+                            df[idx] += 1;
+                        }
+                        if in_title {
+                            seen_title[idx] = gen;
+                        }
+                    }
+                    buf.clear();
+                };
+                for c in text.chars() {
+                    if c.is_alphanumeric() {
+                        for lc in c.to_lowercase() {
+                            buf.push(lc);
+                        }
+                    } else {
+                        flush(buf);
+                    }
+                }
+                flush(buf);
+            };
+            for row in r.records() {
+                gen += 1;
+                let mut any_hit = false;
+                let title = record::s(row, "title");
+                scan_field(title, true, gen, &mut buf, &mut df, &mut seen, &mut seen_title, &mut any_hit);
+                scan_field(record::s(row, "next"), false, gen, &mut buf, &mut df, &mut seen, &mut seen_title, &mut any_hit);
+                scan_field(record::s(row, "note"), false, gen, &mut buf, &mut df, &mut seen, &mut seen_title, &mut any_hit);
+                if let Some(comments) = row.get("comments").and_then(Value::as_array) {
+                    for comment in comments {
+                        if let Some(text) = comment.get("text").and_then(Value::as_str) {
+                            scan_field(text, false, gen, &mut buf, &mut df, &mut seen, &mut seen_title, &mut any_hit);
+                        }
+                    }
+                }
+                if !any_hit {
+                    continue;
+                }
+                let origin = record::s(row, "origin");
+                if !origins.iter().any(|o| o.eq_ignore_ascii_case(origin) || o.as_str() == origin.to_lowercase()) {
+                    continue;
+                }
+                let id = record::s(row, "id");
+                if id.is_empty() {
+                    continue;
+                }
+                let overall_hits: Vec<usize> = seen
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &g)| (g == gen).then_some(i))
+                    .collect();
+                let title_hits: Vec<usize> = seen_title
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &g)| (g == gen).then_some(i))
+                    .collect();
+                let touched = record::f(row, "touched")
+                    .or_else(|| record::f(row, "at"))
+                    .or_else(|| record::f(row, "created"))
+                    .unwrap_or(0.0);
+                candidates.push(RepeatCandidate {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                    closed: record::closed(row),
+                    touched,
+                    overall_hits,
+                    title_hits,
+                });
+            }
+            Ok((df, candidates))
+        })
+    }
+
+    pub fn reask_owner_repeat(&self, id: &str, by: &str, note: &str) -> Result<Option<String>, String> {
+        let reask_note = {
+            let trimmed = note.trim();
+            if trimmed.is_empty() { "owner asked again" } else { trimmed }
+        };
+        let (paged, title, reopened) = self.with_record(|record| {
+            record.locked(|r| {
+                let current = r.get(id).cloned().ok_or_else(|| format!("{id}: no such record"))?;
+                let now = clock::now();
+                let reasks = current
+                    .get("reasks")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or("task reask count cannot be advanced")?;
+                let rev = current
+                    .get("rev")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or("task revision cannot be advanced")?;
+                let reopened = record::closed(&current);
+                let mut row = current.clone();
+                row.insert("reasks".into(), Value::from(reasks));
+                if reopened {
+                    row.insert("state".into(), Value::from("open"));
+                }
+                row.insert("rev".into(), Value::from(rev));
+                row.insert("touched".into(), Value::from(now));
+                verbs::stamp(&mut row, "reask", by, Value::from(reask_note), now);
+                r.publish(row, record::Expect::Row(&current))?;
+                Ok((
+                    record::owner_of(&current).to_owned(),
+                    record::s(&current, "title").to_owned(),
+                    reopened,
+                ))
+            })
+        })?;
+        if paged.is_empty() {
+            return Ok(None);
+        }
+        let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let verb = if reopened { "reopened and re-asked" } else { "re-asked" };
+        let text = if clean_title.is_empty() {
+            format!("{id} {verb} by the owner")
+        } else {
+            format!("{id} {verb} by the owner: {clean_title}")
+        };
+        self.chat_port().dm(&paged, &text, by).map_err(|e| format!("{id}: driver page: {e}"))?;
+        Ok(Some(paged))
     }
 
     /// Records `keep` passes when the ledger has zero unreadable lines (`unread() == 0`), caught up once under lock.
@@ -827,6 +1021,7 @@ impl Duty for Tasks {
         let mut out = self.folds.census();
         out.push(owner::dispatch::Book::census(&self.dispatches));
         out.push(self.owed.census());
+        out.extend(gitfiles::census());
         out
     }
 

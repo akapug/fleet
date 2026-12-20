@@ -22,10 +22,10 @@ use std::time::{Duration, UNIX_EPOCH};
 pub const UNOWNED: &str = "UNOWNED";
 pub const OPEN: &str = "open";
 pub const CLOSED: &str = "closed";
-pub const SOURCES: [&str; 4] = ["board", "flakes", "cures", "verbs"];
+pub const SOURCES: [&str; 5] = ["board", "flakes", "cures", "verbs", "unfiled"];
 /// Sources whose observation is the current state of something (re-seen after a close reopens it), as against a
 /// historical event at a sha (a flake, a cure), which stays closed when the same record is read again.
-pub const LIVE: [&str; 3] = ["board", "verbs", "unread"];
+pub const LIVE: [&str; 4] = ["board", "verbs", "unread", "unfiled"];
 /// A contention thread's key prefix (fleetd-gates keeper/flakes.rs CONTENTION): the keeper names the colliding modules,
 /// never a test or a commit, so one contention event is one thread however many tests and commits it reddened.
 pub const CONTENTION: &str = "contention:";
@@ -38,7 +38,7 @@ fn is_live(source: &str, key: &str) -> bool {
 /// The keyed delivery's prefix: `loose-thread:<thread key>`.
 pub const MENTION_PREFIX: &str = "loose-thread:";
 
-pub const DEFAULTS: [(&str, &str); 22] = [
+pub const DEFAULTS: [(&str, &str); 27] = [
     ("bones.threads.look_s", "300"),
     ("bones.threads.path", "\"{global}/.state/loose-threads.jsonl\""),
     ("bones.threads.board", "true"),
@@ -61,6 +61,11 @@ pub const DEFAULTS: [(&str, &str); 22] = [
     ("bones.threads.mention", "true"),
     ("bones.threads.mentions_per_look", "5"),
     ("bones.threads.owners", "[]"),
+    ("bones.threads.unfiled", "true"),
+    ("bones.threads.unfiled_window_s", "86400"),
+    ("bones.threads.unfiled_git_max", "5000"),
+    ("bones.threads.lane_refs", "[\"refs/remotes/origin/lane/\"]"),
+    ("bones.threads.land_queue", "\"~/.local/state/current-land\""),
 ];
 
 /// The record: thread key -> its row.
@@ -77,6 +82,8 @@ pub type WhereFn = Arc<dyn Fn() -> Result<Place, String> + Send + Sync>;
 /// `deliver(seat, text, key)`: Ok when the row is written or its key was already used (the bones Tell).
 pub type DeliverFn = crate::bnw::Tell;
 pub type GitFn = Arc<dyn Fn(&Path, &[&str]) -> Result<String, String> + Send + Sync>;
+/// The lanes the task rows record (a row's lane, branch or ref), as `lane/<name>`: a lane a row names is filed.
+pub type LanesFn = Arc<dyn Fn() -> Result<BTreeSet<String>, String> + Send + Sync>;
 
 /// Where the git-fed sources read: the measured checkout, its trunk ref and the keeper's record.
 #[derive(Debug, Clone, PartialEq)]
@@ -286,7 +293,7 @@ pub fn merge(rows: &Rows, seen: &[Obs], closes: &Closes, now: f64, owners: &BTre
         let last_seen = row.get("last_seen").filter(|v| truthy_opt(Some(v))).and_then(number).unwrap_or(at);
         row.insert("last_seen".into(), num(at.max(last_seen)));
         row.insert("evidence".into(), s(sg.evidence.clone()));
-        if owner.as_str() != Some(UNOWNED) || is_unowned(row.get("owner")) {
+        if sg.source == "unfiled" || owner.as_str() != Some(UNOWNED) || is_unowned(row.get("owner")) {
             row.insert("owner".into(), owner);
             row.insert("owner_basis".into(), basis);
         }
@@ -325,6 +332,219 @@ pub fn merge(rows: &Rows, seen: &[Obs], closes: &Closes, now: f64, owners: &BTre
 }
 
 // -- the sources: each a pure reading of a record -------------------------------------------------------------------------
+
+// -- the unfiled source: a lane whose commits name no row ----------------------------------------------------------------
+
+pub fn names_row(msg: &str) -> bool {
+    msg.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-')).any(|tok| {
+        let Some(digits) = tok.strip_prefix("task/") else { return false };
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// The lane and tip lines the land queue's tickets hold: `Queued { lanes, tips }`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Queued {
+    /// The `lane` line of each ticket (`lane/<lane>`, as scripts/land writes it).
+    pub lanes: BTreeSet<String>,
+    /// The `tip` line of each ticket (the commit it lands).
+    pub tips: BTreeSet<String>,
+}
+
+/// The land queue's index from its tickets, each file's whole text: the `lane` and `tip` lines, one per line as
+/// scripts/land writes them (`lane lane/<x>`, `tip <sha>`).
+pub fn queue_index<'a>(tickets: impl IntoIterator<Item = &'a str>) -> Queued {
+    let mut out = Queued::default();
+    for text in tickets {
+        for line in text.lines() {
+            if let Some(lane) = line.strip_prefix("lane ") {
+                if !lane.trim().is_empty() {
+                    out.lanes.insert(lane.trim().to_string());
+                }
+            } else if let Some(tip) = line.strip_prefix("tip ") {
+                if !tip.trim().is_empty() {
+                    out.tips.insert(tip.trim().to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn bound_lanes(config: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in config.lines() {
+        let Some((key, value)) = line.split_once(' ') else { continue };
+        let Some(rest) = key.strip_prefix("branch.").or_else(|| key.strip_prefix("Branch.")) else { continue };
+        let Some((lane, var)) = rest.rsplit_once('.') else { continue };
+        if !matches!(var.to_ascii_lowercase().as_str(), "fabtask" | "fleettask") || value.trim().is_empty() {
+            continue;
+        }
+        let lane = match lane.get(..5) {
+            Some(head) if head.eq_ignore_ascii_case("lane/") => format!("lane/{}", &lane[5..]),
+            _ => lane.to_string(),
+        };
+        out.insert(lane, value.trim().to_string());
+    }
+    out
+}
+
+/// A lane's name from a `git log --source` refname: cut at the first prefix it starts with, then `lane/`
+/// (`refs/remotes/origin/lane/x` -> `x`). None for a ref under no prefix, or one that is not a lane.
+pub fn lane_of_source(source: &str, prefixes: &[String]) -> Option<String> {
+    let (prefix, rest) = prefixes.iter().find_map(|p| source.strip_prefix(p.as_str()).map(|r| (p, r)))?;
+    // The shipped prefix already ends at the lanes (`refs/remotes/origin/lane/`): then everything under it is a lane.
+    // A broader prefix (`refs/remotes/origin/`) names a lane only past its own `lane/`, so origin/main is no lane.
+    let name = rest.strip_prefix("lane/").or_else(|| prefix.ends_with("lane/").then_some(rest))?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// At least one ref is always read: a source that named none would see nothing and call every open lane landed.
+const AT_LEAST_ONE_REF: usize = 1;
+
+/// The refs one lane-log call names: each ref of `prefixes` (`git for-each-ref`'s names, any order), sorted, deduped
+/// and capped at `max` (bones.threads.unfiled_git_max). -> (the refs, how many were left out by the cap). The ones left
+/// out are not read this look, so their lanes are never judged closed on it (a lane the log never reached keeps its
+/// row); a source reading no lane ref at all would see nothing, so the cap always keeps at least one. The commit limit applies to the entire log, not to each ref.
+pub fn refs_to_read(prefixes: &[String], refs: impl IntoIterator<Item = String>, max: usize) -> (Vec<String>, usize) {
+    let mut kept: Vec<String> = refs
+        .into_iter()
+        // Under a lane prefix at all: the same refs `--glob=<prefix>*` named, never the repo's other refs.
+        .filter(|r| prefixes.iter().any(|p| r.starts_with(p.as_str())))
+        .collect();
+    kept.sort();
+    kept.dedup();
+    let over = kept.len().saturating_sub(max.max(AT_LEAST_ONE_REF));
+    kept.truncate(max.max(AT_LEAST_ONE_REF));
+    (kept, over)
+}
+
+/// One commit of the lane log: sha, commit time, the ref it was reached from (`%S`), and the message.
+struct LaneCommit {
+    sha: String,
+    at: f64,
+    source: String,
+    msg: String,
+}
+
+/// Parse `git log --no-merges --source --format=%H%x1f%ct%x1f%S%x1f%B%x1e` output, newest first as git lists it.
+fn lane_commits(log: &str) -> Vec<LaneCommit> {
+    let mut out = Vec::new();
+    for rec in log.split('\x1e') {
+        let parts: Vec<&str> = rec.trim_start_matches('\n').splitn(4, '\x1f').collect();
+        let [sha, at, source, msg] = parts[..] else { continue };
+        let Ok(at) = at.trim().parse::<f64>() else { continue };
+        if !is_hex40(sha) || source.is_empty() {
+            continue;
+        }
+        out.push(LaneCommit { sha: sha.to_string(), at, source: source.to_string(), msg: msg.to_string() });
+    }
+    out
+}
+
+/// The unfiled readings over one lane log, and why each lane that dropped out of the report did, by lane name:
+/// (sightings `lane:<lane>`, {lane: named|bound|queued|aged}). A commit's lane is the ref git reached it from
+/// ([`lane_of_source`]); a commit on several lane refs (a lane and its rescue copy) counts once, under its first ref in
+/// sorted order. A lane with a commit in the window is filed when any of them names a row ([`names_row`]), the checkout
+/// binds it ([`bound_lanes`]), or a ticket holds its lane or a commit ([`Queued`]); a lane with none in the window is
+/// `aged`. Owner: the newest commit's `Fleet-Seat` trailer, else UNOWNED.
+pub fn unfiled_readings(
+    log: &str,
+    prefixes: &[String],
+    queued: &Queued,
+    bound: &BTreeMap<String, String>,
+    window_s: f64,
+    now: f64,
+) -> (Vec<Obs>, BTreeMap<String, String>) {
+    let mut by_lane: BTreeMap<String, Vec<LaneCommit>> = BTreeMap::new();
+    let mut claimed: BTreeSet<String> = BTreeSet::new();
+    // The log is newest first per ref; the first ref that reaches a commit keeps it.
+    for c in lane_commits(log) {
+        if !claimed.insert(c.sha.clone()) {
+            continue;
+        }
+        let Some(lane) = lane_of_source(&c.source, prefixes) else { continue };
+        by_lane.entry(lane).or_default().push(c);
+    }
+    let mut seen = Vec::new();
+    let mut why = BTreeMap::new();
+    for (lane, mut commits) in by_lane {
+        commits.sort_by(|a, b| b.at.total_cmp(&a.at).then_with(|| a.sha.cmp(&b.sha)));
+        let inside: Vec<&LaneCommit> = commits.iter().filter(|c| now - c.at <= window_s).collect();
+        let Some(newest) = inside.first().copied() else {
+            why.insert(lane, "aged".to_string());
+            continue;
+        };
+        let key = format!("lane:{lane}");
+        let refname = format!("lane/{lane}");
+        if inside.iter().any(|c| names_row(&c.msg)) {
+            why.insert(lane, "named".to_string());
+            continue;
+        }
+        if bound.contains_key(&refname) {
+            why.insert(lane, "bound".to_string());
+            continue;
+        }
+        if queued.lanes.contains(&refname) || inside.iter().any(|c| queued.tips.contains(&c.sha)) {
+            why.insert(lane, "queued".to_string());
+            continue;
+        }
+        let owner = fleet_seat(&newest.msg);
+        let mut o = obs(
+            key,
+            "unfiled",
+            num(newest.at),
+            format!(
+                "{refname}: {} commit(s) since {} name no row id, no row is bound to it (branch.<lane>.fabTask), and no land ticket holds it (newest {} {})",
+                inside.len(),
+                crate::seat_passes::clock_day_hm(now - window_s),
+                sha12(&newest.sha),
+                crate::seat_passes::clock_hm(newest.at),
+            ),
+        );
+        if let Some(seat) = owner {
+            o.owner = s(seat);
+            o.basis = s(format!("the Fleet-Seat trailer of {}", sha12(&newest.sha)));
+        }
+        // Every commit in the window is recorded on the row, newest first, so the row says what it read and a commit
+        // the look did not see (one past the log's cap) never looks held.
+        for c in &inside {
+            o.adds.push(("commits".to_string(), sha12(&c.sha)));
+        }
+        seen.push(o);
+    }
+    (seen, why)
+}
+
+/// The note one unfiled lane's owner gets, STABLE for its key (a reused key with other words is refused): counts live
+/// in the row's evidence, never here.
+pub fn unfiled_dm(lane: &str, owner: &str) -> String {
+    format!(
+        "[loose thread] lane/{lane} has commits naming no task row and no land ticket holds it: name the row in your next commit (task/N), or bind it (fab work claim lane/{lane} --task task/N). Yours open: fleet q threads --owner {owner}"
+    )
+}
+
+/// {key: closed_by} for open unfiled threads this look did not re-see, each with the reason `unfiled_readings` gave for
+/// its lane (`named`, `bound`, `queued`, `aged`), or landed when it is no longer in the log at all. The caller drops the
+/// lanes this look did not read (past the ref cap, [`refs_to_read`]): a lane never read is never closed.
+pub fn unfiled_closes(rows: &Rows, seen: &BTreeSet<String>, why: &BTreeMap<String, String>) -> Closes {
+    let mut closes = Closes::new();
+    for (key, _) in open_of(rows, "unfiled") {
+        if seen.contains(key) {
+            continue;
+        }
+        let lane = key.strip_prefix("lane:").unwrap_or(key);
+        let (reason, how) = match why.get(lane).map(String::as_str) {
+            Some("named") => ("named", "a commit on the lane names a row id (task/N)".to_string()),
+            Some("bound") => ("bound", "a row is bound to the lane (branch.<lane>.fabTask)".to_string()),
+            Some("queued") => ("queued", "a land ticket holds the lane or its tip".to_string()),
+            Some("aged") => ("aged", "no commit on the lane inside bones.threads.unfiled_window_s".to_string()),
+            _ => ("landed", "no commit on the lane off the trunk: it landed, or its ref is gone".to_string()),
+        };
+        closes.insert(key.clone(), obj(&[("kind", s(reason)), ("how", s(how))]));
+    }
+    closes
+}
 
 /// (sightings, closes) of the board's data.json document.
 pub fn board_readings(doc: &Value, now: f64, stale_s: f64, data_stale_s: f64) -> (Vec<Obs>, Closes) {
@@ -745,8 +965,8 @@ fn stranded_commits(git: &GitFn, repo: &Path, since: &str, tip: &str, test: &str
 }
 
 /// The reading that closes a thread, in words its page names (stamped on each row as `closes_on`): one table beside the
-/// closers it describes ([`flake_closes`], [`cure_closes`], [`board_readings`], [`verb_readings`] and the look's read of
-/// a source). Never a note.
+/// closers it describes ([`flake_closes`], [`cure_closes`], [`unfiled_closes`], [`board_readings`], [`verb_readings`] and
+/// the look's read of a source). Never a note.
 pub fn closes_on(key: &str, source: &str) -> String {
     match source {
         "flakes" if key.starts_with(CONTENTION) => format!(
@@ -768,6 +988,10 @@ pub fn closes_on(key: &str, source: &str) -> String {
             key.strip_prefix("verb:").unwrap_or(key)
         ),
         "unread" => format!("the {} source reading again", key.strip_prefix("unread:").unwrap_or(key)),
+        "unfiled" => format!(
+            "a commit on {} naming a row id (task/N), a row bound to it (branch.<lane>.fabTask), its land, or no commit on it inside bones.threads.unfiled_window_s",
+            key.strip_prefix("lane:").unwrap_or(key)
+        ),
         other => format!("UNKNOWN: no closer reads source {other}"),
     }
 }
@@ -1109,6 +1333,9 @@ fn is_hex40(t: &str) -> bool {
     t.len() == 40 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Most bytes read of one land ticket (the land queue's own reader, fleetd-gates queue_metrics MAX_TICKET_BYTES).
+const MAX_TICKET_BYTES: u64 = 64 * 1024;
+
 pub fn settings_from(values: Map<String, Value>) -> SettingFn {
     Arc::new(move |key: &str| values.get(key).cloned().or_else(|| default_of(key)))
 }
@@ -1124,11 +1351,18 @@ pub struct Looker {
     place: Option<WhereFn>,
     git: Option<GitFn>,
     deliver: Option<DeliverFn>,
+    row_lanes: Option<LanesFn>,
 }
 
 impl Looker {
     pub fn new(setting: SettingFn, global: PathBuf) -> Self {
-        Self { setting, global, place: None, git: None, deliver: None }
+        Self { setting, global, place: None, git: None, deliver: None, row_lanes: None }
+    }
+
+    /// The lanes the task rows record; None reads only the checkout's own bindings.
+    pub fn with_row_lanes(mut self, row_lanes: Option<LanesFn>) -> Self {
+        self.row_lanes = row_lanes;
+        self
     }
 
     /// Where the git-fed sources read; None reads no keeper record and no commit.
@@ -1168,6 +1402,15 @@ impl Looker {
         match self.get(key) {
             Some(Value::String(raw)) => Ok(expand(&raw, &self.global, None)),
             _ => Err(format!("{key} does not read as a path")),
+        }
+    }
+
+    /// A words setting, as the store reads one: a list of strings, each trimmed and non-empty; a bare string is one word.
+    fn words(&self, key: &str) -> Vec<String> {
+        match self.get(key) {
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_string).collect(),
+            Some(Value::String(one)) if !one.trim().is_empty() => vec![one.trim().to_string()],
+            _ => Vec::new(),
         }
     }
 
@@ -1397,6 +1640,17 @@ impl Looker {
             }
         }
 
+        if self.on("bones.threads.unfiled") {
+            match self.unfiled(&rows, now) {
+                Ok((got, shut, note)) => {
+                    seen.extend(got);
+                    closes.extend(shut);
+                    read_ok(&mut closes, &mut status, "unfiled", note);
+                }
+                Err(why) => unread(&mut seen, &mut status, "unfiled", why),
+            }
+        }
+
         for source in SOURCES {
             if !self.on(&format!("bones.threads.{source}")) {
                 status.insert(
@@ -1479,6 +1733,8 @@ impl Looker {
     }
 
     /// One delivery per owned open thread past the age bar, recorded in mentioned_at; never a second.
+    /// One delivery per owned open thread past the age bar, recorded in mentioned_at; never a second. An unfiled
+    /// lane's note is its own stable words ([`unfiled_dm`]) under the same key, so a reopened row never re-words it.
     fn mention(&self, rows: &mut Rows, now: f64) -> Result<(), String> {
         let Some(deliver) = self.deliver.as_ref() else { return Ok(()) };
         if !self.on("bones.threads.mention") {
@@ -1497,12 +1753,123 @@ impl Looker {
         due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         for (_, key) in due.into_iter().take(budget) {
             let Some(row) = rows.get_mut(&key) else { continue };
-            let text = page(&key, row, now);
+            let text = if row.get("source").and_then(Value::as_str) == Some("unfiled") {
+                unfiled_dm(key.strip_prefix("lane:").unwrap_or(&key), &str_of(row.get("owner")))
+            } else {
+                page(&key, row, now)
+            };
             if deliver(&str_of(row.get("owner")), &text, &format!("{MENTION_PREFIX}{key}")).is_ok() {
                 row.insert("mentioned_at".into(), num(now));
             }
         }
         Ok(())
+    }
+
+    /// The unfiled source's look: the lane log off the trunk, the checkout's bindings, the land queue's tickets and the
+    /// lanes the task rows record. -> (sightings, closes, the read's note).
+    fn unfiled(&self, rows: &Rows, now: f64) -> Result<(Vec<Obs>, Closes, String), String> {
+        let (Some(git), Some(place)) = (self.git.as_ref(), self.place.as_ref()) else {
+            return Err("LookupError: no measured checkout is bound, so no lane is read".into());
+        };
+        let prefixes = self.words("bones.threads.lane_refs");
+        if prefixes.is_empty() {
+            return Err("bones.threads.lane_refs names no ref prefix".into());
+        }
+        for p in &prefixes {
+            if p.starts_with('-') {
+                return Err(format!("RuntimeError: invalid lane ref prefix {p:?}"));
+            }
+        }
+        let raw_queue = match self.get("bones.threads.land_queue") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => raw,
+            _ => return Err("bones.threads.land_queue names no queue directory".into()),
+        };
+        let place = place().map_err(|e| format!("RuntimeError: {e}"))?;
+        let trunk = if place.trunk_ref.is_empty() { "origin/main".to_string() } else { place.trunk_ref.clone() };
+        if trunk.starts_with('-') {
+            return Err(format!("RuntimeError: invalid trunk ref {trunk:?}"));
+        }
+        let tip = git(&place.repo, &["rev-parse", "--verify", &trunk]).map_err(|e| format!("RuntimeError: {e}"))?;
+        let tip = tip.trim().to_string();
+        if tip.is_empty() || tip.starts_with('-') {
+            return Err(format!("RuntimeError: invalid trunk tip {tip:?}"));
+        }
+        // The refs, read by name rather than by --glob: a ref a lane has is an argument of the log, so the call's size
+        // has a bound (bones.threads.unfiled_git_max) instead of the shell's E2BIG. A ref list that cannot be read is
+        // unread, never a quiet no lane.
+        let refs = git(&place.repo, &["for-each-ref", "--format=%(refname)"])
+            .map_err(|e| format!("RuntimeError: the lane refs did not read: {e}"))?;
+        let all_lanes: BTreeSet<_> = refs.lines().filter_map(|r| lane_of_source(r.trim(), &prefixes)).collect();
+        let ref_lines = refs.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+        // bones.threads.unfiled_git_max is at least one ref ([`refs_to_read`] says why).
+        let max = self.int("bones.threads.unfiled_git_max")?.max(AT_LEAST_ONE_REF as i64) as usize;
+        let (refs, over) = refs_to_read(&prefixes, ref_lines, max);
+        // A negative window reads no commit inside it: the floor is zero, not another knob.
+        const NO_COMMIT_INSIDE_A_NEGATIVE_WINDOW: f64 = 0.0;
+        let window = self.float("bones.threads.unfiled_window_s")?.max(NO_COMMIT_INSIDE_A_NEGATIVE_WINDOW);
+        let since = format!("--since=@{}", (now - window).floor() as i64);
+        // One sentinel distinguishes a complete log of exactly max commits from a partial history.
+        let n = format!("-n{}", max.saturating_add(1));
+        // The trunk as `--not`: a positive ref after it is exclusive (`--not tip` drops the trunk's commits), and a
+        // bare trailing ref is not. So the trunk never floods the lanes.
+        let mut args: Vec<&str> = vec!["log", "--no-merges", "--source", &since, &n, "--format=%H%x1f%ct%x1f%S%x1f%B%x1e"];
+        args.extend(refs.iter().map(String::as_str));
+        args.extend(["--not", tip.as_str()]);
+        let log = git(&place.repo, &args).map_err(|e| format!("RuntimeError: {e}"))?;
+        let commits = log.matches('\x1e').count();
+        if commits > max {
+            return Err(format!("lane history exceeds bones.threads.unfiled_git_max ({max}); incomplete log"));
+        }
+        let config = git(&place.repo, &["config", "--get-regexp", "^branch\\..*\\.(fabtask|fleettask)$"]).unwrap_or_default();
+        let mut bound = bound_lanes(&config);
+        if let Some(row_lanes) = self.row_lanes.as_ref() {
+            for lane in row_lanes().map_err(|e| format!("the task rows' lanes did not read: {e}"))? {
+                bound.entry(lane).or_insert_with(|| "a task row records it".to_string());
+            }
+        }
+        // The queue is read only when there is a lane to judge: a look with no lane commit still closes the rows whose
+        // lanes left the log, and touches nothing outside the checkout.
+        let queued = if log.trim().is_empty() { Queued::default() } else { self.queued(&raw_queue)? };
+        let (seen, why) = unfiled_readings(&log, &prefixes, &queued, &bound, window, now);
+        // A lane whose ref this look did not read (past the cap, [`refs_to_read`]) keeps its row: never closed on a read
+        // that never saw it. The lane's own reading closes it otherwise (named, bound, queued, aged, or landed).
+        let read_lanes: BTreeSet<String> = refs.iter().filter_map(|r| lane_of_source(r, &prefixes)).collect();
+        let keys: BTreeSet<String> = seen.iter().map(|g| g.key.clone()).collect();
+        let mut closes = unfiled_closes(rows, &keys, &why);
+        closes.retain(|k, _| {
+            let lane = k.strip_prefix("lane:").unwrap_or(k);
+            !all_lanes.contains(lane) || read_lanes.contains(lane)
+        });
+        let capped = if over > 0 { format!(", {} refs over the cap", over) } else { String::new() };
+        Ok((seen, closes, format!("{} lanes, {} refs{capped}, {commits} commits", keys.len(), refs.len())))
+    }
+
+    /// The land queue's tickets: `<bones.threads.land_queue>/tickets`, each visible regular file read bounded (the
+    /// queue's own reader, fleetd-gates queue_metrics). A missing tickets dir holds none; a dir that cannot be read is
+    /// Err, which the look reads as no ticket held (the lane is then named, never silently dropped).
+    fn queued(&self, raw_queue: &str) -> Result<Queued, String> {
+        let dir = expand(raw_queue, &self.global, None).join("tickets");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Queued::default()),
+            Err(e) => return Err(os_err(&dir, &e)),
+        };
+        let mut tickets = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("tickets dir entry: {e}"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_file() => {}
+                _ => continue,
+            }
+            let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(&path, MAX_TICKET_BYTES, false) else { continue };
+            tickets.push((name, String::from_utf8_lossy(&raw).into_owned()));
+        }
+        Ok(queue_index(tickets.iter().map(|(_, text)| text.as_str())))
     }
 }
 
@@ -1557,10 +1924,16 @@ pub fn serve(rows: &Rows, state: &Map<String, Value>, args: &[String], now: f64,
     }
     let opened: Vec<&Map<String, Value>> = rows.values().filter(|r| state_of(r) == Some(OPEN)).collect();
     let unowned = opened.iter().filter(|r| is_unowned(r.get("owner"))).count();
+    let unfiled = opened.iter().filter(|r| r.get("source").and_then(Value::as_str) == Some("unfiled")).count();
     let oldest = opened.iter().map(|r| now - r.get("first_seen").and_then(number).unwrap_or(now)).reduce(f64::max);
     let look = state.get("look_at").filter(|v| truthy_opt(Some(v))).and_then(number);
+    // The unfiled count is said only when the source read: an unread one says why on the sources line, never `0 unfiled`.
+    let unfiled_said = match sources.get("unfiled").and_then(Value::as_object).and_then(|m| m.get("state")).and_then(Value::as_str) {
+        Some("read") => format!(", {unfiled} unfiled"),
+        _ => String::new(),
+    };
     let mut lines = vec![format!(
-        "loose threads: {} open, {unowned} UNOWNED{}; last look {}; {}",
+        "loose threads: {} open, {unowned} UNOWNED{unfiled_said}{}; last look {}; {}",
         opened.len(),
         oldest.map_or(String::new(), |o| format!(", oldest {}", pk_span(o))),
         look.map_or("UNKNOWN".to_string(), |l| format!("{} ago", pk_span(now - l))),
@@ -1660,13 +2033,24 @@ impl Body for Threads {
 }
 
 /// Mount the loose threads on `bones` as the `threads` projection (duty 5), its one mention per thread delivered through
-/// `deliver` (duty 9's DM lane). `place` and `git` feed the flakes and cures sources; a front that binds none reads
-/// flakes as unread, naming why.
-pub fn mount(bones: &Bones, deliver: Option<DeliverFn>, place: Option<WhereFn>, git: Option<GitFn>) -> Result<(), String> {
+/// `deliver` (duty 9's DM lane). `place` and `git` feed the flakes, cures and unfiled sources; a front that binds none
+/// reads flakes as unread, naming why. `row_lanes` names the lanes the task rows record (an unfiled lane that a row
+/// records is filed); None reads only the checkout's own bindings.
+pub fn mount(
+    bones: &Bones,
+    deliver: Option<DeliverFn>,
+    place: Option<WhereFn>,
+    git: Option<GitFn>,
+    row_lanes: Option<LanesFn>,
+) -> Result<(), String> {
     let root = bones.state_root().to_path_buf();
     let setting: SettingFn =
         Arc::new(move |key: &str| crate::settings::file_values(&root).remove(key).or_else(|| default_of(key)));
-    let looker = Looker::new(setting, bones.state_root().to_path_buf()).with_place(place).with_git(git).with_deliver(deliver);
+    let looker = Looker::new(setting, bones.state_root().to_path_buf())
+        .with_place(place)
+        .with_git(git)
+        .with_deliver(deliver)
+        .with_row_lanes(row_lanes);
     let body = Threads::new(looker);
     let first = body.look_s();
     bones.project(

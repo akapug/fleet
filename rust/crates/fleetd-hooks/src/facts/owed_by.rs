@@ -44,9 +44,9 @@ impl OwedBy {
             })
         };
         let tips_label = if self.queue_checked {
-            "tips red or conflicted, not requeued (fleet q lands)"
+            "tips red or conflicted, not requeued (land_runs, tickets, Git, retirement receipts)"
         } else {
-            "tips red or conflicted (queue unread; fleet q lands)"
+            "tips red or conflicted (queue unread; land_runs, Git, retirement receipts)"
         };
         let parts: Vec<String> = [
             part("asks you sent, unanswered (fleet chat pending)", &self.asks),
@@ -72,12 +72,23 @@ fn clip(text: &str, max_chars: usize) -> String {
     }
 }
 
+const FOLLOW_LAND_RUNS_KEY: &str = "release.follow.land_runs";
+const FOLLOW_LAND_RUNS_LEGACY: &str = "release.follow.land_runs";
+const FOLLOW_REPO_KEY: &str = "release.follow.repo";
+const FOLLOW_REPO_LEGACY: &str = "release.follow.repo";
+
 /// A setting as the call sees it now: the fleet global's `settings.json` (via the shared stat-validated
 /// `live_settings_doc` cache) over the call's loaded settings.
 fn setting(global_dir: &Path, settings: &BTreeMap<String, Value>, key: &str) -> Option<Value> {
     super::seat::live_settings_doc(global_dir)
         .and_then(|v| v.get(key).cloned())
         .or_else(|| settings.get(key).cloned())
+}
+
+fn setting_alias(global_dir: &Path, settings: &BTreeMap<String, Value>, key: &str, legacy: &str) -> Option<Value> {
+    super::seat::live_settings_doc(global_dir)
+        .and_then(|v| v.get(key).or_else(|| v.get(legacy)).cloned())
+        .or_else(|| settings.get(key).or_else(|| settings.get(legacy)).cloned())
 }
 
 fn int(global_dir: &Path, settings: &BTreeMap<String, Value>, key: &str, default: i64) -> i64 {
@@ -254,7 +265,7 @@ fn red_tips_with_status(
     if after <= 0 {
         return (Vec::new(), true);
     }
-    let raw = setting(global_dir, settings, "release.follow.land_runs")
+    let raw = setting_alias(global_dir, settings, FOLLOW_LAND_RUNS_KEY, FOLLOW_LAND_RUNS_LEGACY)
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "~/.local/state/current-land/land_runs.jsonl".to_string());
     let Some(path) = expand_home(&raw, environ) else { return (Vec::new(), true) };
@@ -291,7 +302,7 @@ fn red_tips_with_status(
     if still_red.is_empty() {
         return (Vec::new(), queue_checked);
     }
-    let settled = settled_tips(global_dir, settings, environ, &still_red, &pending);
+    let settled = settled_tips(global_dir, settings, environ, &still_red, &pending, seat, now);
     let mut out: Vec<(i64, String)> = still_red
         .into_iter()
         .filter(|(lane, tip, _, _)| !settled.contains(&(lane.clone(), tip.clone())))
@@ -1275,10 +1286,12 @@ fn settled_tips(
     environ: &BTreeMap<String, String>,
     red: &[(String, String, String, i64)],
     pending: &[CachedPendingTicket],
+    seat: &str,
+    now: f64,
 ) -> HashSet<(String, String)> {
     let mut held = HashSet::new();
     let Some(oldest) = red.iter().map(|(_, _, _, ts)| *ts).min() else { return held };
-    let raw = setting(global_dir, settings, "release.follow.repo").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let raw = setting_alias(global_dir, settings, FOLLOW_REPO_KEY, FOLLOW_REPO_LEGACY).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     let Some(repo) = expand_home(&raw, environ) else { return held };
     let repo_s = repo.to_string_lossy().into_owned();
     let dirs = fleetd_infra::revlist_cache::gitdirs_no_spawn(&repo);
@@ -1365,6 +1378,14 @@ fn settled_tips(
                 !is_queued
             });
         }
+    }
+    // `fab work release --superseded` keeps the branch. Only its completed receipt, strictly newer
+    // than this seat's conflict, settles it. A red or an error still needs its own proof.
+    if let Some((_, common)) = &dirs {
+        let conflicts = open.iter().filter(|row| row.2 == "conflict" && is_oid(&row.1))
+            .map(|row| ((row.0.as_str(), row.1.as_str()), row.3)).collect();
+        held.extend(fleetd_tasks::retire::superseded_conflicts(global_dir, common, seat, &conflicts, now));
+        open.retain(|row| !held.contains(&(row.0.clone(), row.1.clone())));
     }
     // Phase 3: the remaining live lanes whose change reached main under another SHA. `git cherry` marks each of the
     // tip's commits not upstream `-` when an equal patch-id is already there; a `+` line, a missing object or a failed

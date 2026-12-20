@@ -70,6 +70,14 @@ pub const FAIL_AFTER_GO_ENV: &str = "FLEETD_HANDOVER_FAIL_AFTER_GO";
 /// gate opens, before it opens the identity store, as a store the replaced front is slow to let go of holds it on the hub.
 #[cfg(debug_assertions)]
 pub const HOLD_AFTER_GO_ENV: &str = "FLEETD_HANDOVER_HOLD_AFTER_GO_MS";
+/// Test fixture (debug builds only): a next front that reads a relative or absolute path here waits after
+/// `announce_start` until that file appears (capped at [`HOLD_AFTER_GO_RELEASE_MAX`]), so a reload test can park the
+/// successor deterministically before its identity store opens instead of racing a fixed sleep against scheduling.
+#[cfg(debug_assertions)]
+pub const HOLD_AFTER_GO_RELEASE_ENV: &str = "FLEETD_HANDOVER_HOLD_AFTER_GO_RELEASE";
+/// Safety cap on [`HOLD_AFTER_GO_RELEASE_ENV`] so a test that panics before releasing never parks a debug successor forever.
+#[cfg(debug_assertions)]
+pub const HOLD_AFTER_GO_RELEASE_MAX: Duration = Duration::from_secs(30);
 const HANDOVER_ENVS: &[&str] = &[FROM_ENV, PREVIOUS_ENV, PREVIOUS_SHA256_ENV, PREVIOUS_CWD_ENV, STORE_WAIT_ENV];
 
 /// How long a next front waits for the identity store once its gate opened: the front it replaces drains for at most
@@ -762,7 +770,7 @@ impl Fallback {
             cmd.env_remove(key);
         }
         #[cfg(debug_assertions)]
-        cmd.env_remove(FAIL_AFTER_GO_ENV);
+        cmd.env_remove(FAIL_AFTER_GO_ENV).env_remove(HOLD_AFTER_GO_RELEASE_ENV);
         let e = fleetd_infra::accept::exec_holding(&mut cmd, &self.held);
         format!("the previous release {} did not run: {e}", exe.display())
     }
@@ -772,7 +780,7 @@ impl Fallback {
 mod tests {
     use super::*;
 
-    const LIVE: &str = "[Unit]\nDescription=current fleetd\nRequires=fleet-fleetd-current.socket\n\n[Service]\nType=simple\n\
+    const LIVE: &str = "[Unit]\nDescription=fleetd\nRequires=fleet-fleetd.socket\n\n[Service]\nType=simple\n\
         WorkingDirectory=/est/releases/abc\nEnvironment=FLEET_HOME=/home/u/.fleet\n\
         ExecStart=/usr/bin/env -u FLEET_RULES_DIR -u FLEETD_STATE_ROOT /est/releases/def/bin/fleetd\nRestart=on-failure\n\n\
         [Install]\nWantedBy=default.target\n";

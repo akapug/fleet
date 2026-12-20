@@ -1492,7 +1492,7 @@ pub(super) fn seat_stop(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
 
 pub(super) fn end_seat_pane(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, verb: &str) -> Result<bool, String> {
     let handle = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty());
-    let census = duty.seat_census(seat);
+    let census = duty.walk_census();
     let liveness = crate::wake::relaunch::process_gone(seat, record, &census, &duty.proc_root);
     if liveness == crate::wake::relaunch::ProcessGone::Unknown {
         return Err(format!("fleet seat {verb}: the process set of {seat} is UNKNOWN: {}; nothing was stopped", crate::wake::relaunch::unknown_why(seat, record, &census, &duty.proc_root)));

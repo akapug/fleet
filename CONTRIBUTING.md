@@ -43,7 +43,7 @@ To build only the server and Fab by hand:
 | `ledger/` | the JSONL tables the server embeds at build time: routes, jobs and verbs, settings and verbs, one per duty |
 | `checks/` | the budgets and settings the server's build-time wiring check reads; the rest of the internal checks stay out of this copy |
 | `blackbox/` | one expected-answer fixture the chat boundary lib tests read at build time; the other recordings stay out of this copy |
-| `scripts/` | the install, release-packing and staging scripts the guides run: `install`, `package-release`, `build-kept-fleet`, `stage-fleetd` |
+| `scripts/` | the install, release-packing and staging scripts the guides run: `install`, `package-release`, `stage-fleetd` |
 
 ## Test a change
 
@@ -68,10 +68,10 @@ The same checks through an installed Fleet: after `sh scripts/install` and start
 The `fleet` and `fab` commands live in `go/client`. Edit them there, then build the command line with:
 
 ```sh
-sh scripts/build-kept-fleet go/client "$PWD/out/fleetc"
+( out="$PWD/out" && cd go/client && go build -o "$out/fleetc" ./cmd/fleet )
 ```
 
-The vendored client's own tests need the tree they came from; what runs here is `KEPT_CLIENT_TEST=1 sh scripts/build-kept-fleet go/client "$PWD/out/fleetc" "$PWD/out/fabc"`. Then run your change and note the result in the pull request. `go/README.md` describes the command line folders and the protocol between the command line and the servers.
+To build both `cmd/fleet` and `cmd/fabc`, run `( cd go/client && go build ./... )`. Then run your change and note the result in the pull request. `go/README.md` describes the command line folders and the protocol between the command line and the servers.
 
 ## Send a change
 

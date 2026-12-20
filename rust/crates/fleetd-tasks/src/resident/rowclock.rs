@@ -15,10 +15,11 @@ use fleetd_bones::kernel::{Answer, Breach, Obligation, State};
 use fleetd_bones::seat_passes::parse_ts_epoch;
 use fleetd_bones::{Bones, Opener};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const TICK: &str = "timer:kernel:tick:row-first-commit";
 pub const REMEDY_OWNER: &str = "row-first-commit-owner";
@@ -158,9 +159,69 @@ fn carries_proof(text: &str) -> Option<String> {
     None
 }
 
+/// Upper bound for `git log` on the shared bones clock thread, and its stdout/stderr cap.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_OUTPUT_MAX: usize = 8 * 1024 * 1024;
+
+/// Token delimiter predicate shared by [`cites`] and [`first_citing_commits`] so both match identical whole tokens.
+fn is_token_sep(c: char) -> bool {
+    !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-')
+}
+
 /// Whether `text` names `row_id` as a whole token (commitproof `message_cites`).
 pub fn cites(text: &str, row_id: &str) -> bool {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-')).any(|tok| tok == row_id)
+    text.split(is_token_sep).any(|tok| tok == row_id)
+}
+
+/// First commit sha in `commits` whose message cites each row id in `wanted`, in one pass (`O(commits + wanted)`).
+fn first_citing_commits<'a>(
+    commits: &'a [(String, String)],
+    wanted: &HashSet<&str>,
+) -> HashMap<&'a str, &'a str> {
+    let mut found: HashMap<&'a str, &'a str> = HashMap::new();
+    if wanted.is_empty() || commits.is_empty() {
+        return found;
+    }
+    for (sha, msg) in commits {
+        for tok in msg.split(is_token_sep) {
+            if wanted.contains(tok) {
+                found.entry(tok).or_insert(sha.as_str());
+            }
+        }
+        if found.len() == wanted.len() {
+            break;
+        }
+    }
+    found
+}
+
+/// Apply checkout lane bindings and git commit citations to unstarted entries of `rows` in place.
+fn apply_git_evidence(
+    rows: &mut BTreeMap<String, Clocked>,
+    commits: &[(String, String)],
+    bound: &BTreeSet<String>,
+) {
+    for (id, entry) in rows.iter_mut() {
+        if entry.started.is_none() && bound.contains(id) {
+            entry.started = Some("a lane is bound to it (fab work claim)".to_owned());
+        }
+    }
+    if commits.is_empty() {
+        return;
+    }
+    let cited = {
+        let unstarted: HashSet<&str> = rows
+            .iter()
+            .filter(|(_, entry)| entry.started.is_none())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        first_citing_commits(commits, &unstarted)
+    };
+    for (id, sha) in cited {
+        if let Some(entry) = rows.get_mut(id) {
+            entry.started = Some(format!("commit {} names it", sha.get(..12).unwrap_or(sha)));
+        }
+    }
 }
 
 /// The clock start: the filing, or the last custody change after it.
@@ -208,31 +269,49 @@ pub fn clocked(rows: &BTreeMap<String, Arc<Map<String, Value>>>, commits: &[(Str
         if now - start > k.horizon_s {
             continue;
         }
-        let started = row_evidence(row, &owner.to_lowercase())
-            .or_else(|| bound.contains(id).then(|| "a lane is bound to it (fab work claim)".to_owned()))
-            .or_else(|| commits.iter().find(|(_, msg)| cites(msg, id)).map(|(sha, _)| format!("commit {} names it", sha.get(..12).unwrap_or(sha))));
+        let started = row_evidence(row, &owner.to_lowercase());
         let project = [s(row, "project"), s(row, "about")].into_iter().find(|p| !p.is_empty()).map(str::to_owned);
         let title: String = s(row, "title").chars().take(120).collect();
         out.insert(id.clone(), Clocked { id: id.clone(), owner: owner.to_owned(), project, priority, title, start, window_s, started });
     }
+    apply_git_evidence(&mut out, commits, bound);
     out
 }
 
 fn git_out(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    cmd.args(fleetd_infra::child::QUIET_GIT)
         .arg("-C")
         .arg(repo)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .output()
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let got = fleetd_infra::child::capped(&mut cmd, None, GIT_TIMEOUT, GIT_OUTPUT_MAX)
         .map_err(|e| format!("git did not run in {}: {e}", repo.display()))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git {} in {}: {}", args.first().unwrap_or(&""), repo.display(), err.lines().next().unwrap_or("failed")));
+    let verb = args.first().copied().unwrap_or("");
+    let Some(status) = got.status else {
+        return Err(format!(
+            "git {verb} in {} ran past {}s",
+            repo.display(),
+            GIT_TIMEOUT.as_secs()
+        ));
+    };
+    if !status.success() {
+        let err = got.err_text();
+        return Err(format!(
+            "git {verb} in {}: {}",
+            repo.display(),
+            err.lines().next().unwrap_or("failed")
+        ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    if got.out.len() >= GIT_OUTPUT_MAX {
+        return Err(format!(
+            "git {verb} in {} exceeded {} byte output cap",
+            repo.display(),
+            GIT_OUTPUT_MAX
+        ));
+    }
+    Ok(got.out_text())
 }
 
 /// One read of the checkout: (sha, message) of every commit on a branch or remote since `since`, at most `max`.
@@ -345,20 +424,21 @@ impl Body for Look {
                 return Outcome::Failed(format!("the task rows did not read ({why})"));
             }
         };
-        // A first pass without commits names the oldest clock start the one git read must cover.
-        let first = clocked(&rows, &[], &BTreeSet::new(), now, &k);
-        let oldest = first.values().filter(|c| c.started.is_none()).map(|c| c.start).fold(f64::INFINITY, f64::min);
-        let (commits, bound) = match (&self.repo, oldest.is_finite()) {
-            (Some(repo), true) => match commits_since(repo, oldest - 60.0, k.git_max) {
-                Ok(c) => (c, bound_rows(repo)),
+        // One union pass collects clocked rows and the oldest unstarted clock start git must cover.
+        let mut next = clocked(&rows, &[], &BTreeSet::new(), now, &k);
+        let oldest = next.values().filter(|c| c.started.is_none()).map(|c| c.start).fold(f64::INFINITY, f64::min);
+        if let (Some(repo), true) = (&self.repo, oldest.is_finite()) {
+            match commits_since(repo, oldest - 60.0, k.git_max) {
+                Ok(commits) => {
+                    let bound = bound_rows(repo);
+                    apply_git_evidence(&mut next, &commits, &bound);
+                }
                 Err(why) => {
                     hold(&self.state).unread = Some(why.clone());
                     return Outcome::Failed(format!("UNKNOWN, nothing opens: {why}"));
                 }
-            },
-            _ => (Vec::new(), BTreeSet::new()),
-        };
-        let next = clocked(&rows, &commits, &bound, now, &k);
+            }
+        }
         let moved = {
             let mut g = hold(&self.state);
             g.unread = None;
@@ -552,5 +632,43 @@ mod tests {
         assert_eq!(carries_proof("green job_6f6b285a6d37f338c960cea8 tip"), Some("job_6f6b285a6d37f338c960cea8".into()));
         assert_eq!(carries_proof("tip a73c9c79fc"), Some("a73c9c79fc".into()));
         assert_eq!(carries_proof("started 20:27Z: lead helper re-evaluating each gate"), None);
+    }
+
+    #[test]
+    fn indexed_git_evidence_preserves_first_commit_precedence_and_two_step_parity() {
+        let now = 1_800_000_000.0;
+        let k = Knobs::of(&Map::new());
+        let make = |id: &str, refs: Value| {
+            let Value::Object(m) = json!({
+                "id": id, "kind": "task", "status": "open", "owner": "seat-a",
+                "priority": "P1", "title": format!("title {id}"),
+                "created": now - 100.0, "refs": refs
+            }) else {
+                unreachable!()
+            };
+            (id.to_owned(), Arc::new(m))
+        };
+        let rows: BTreeMap<String, Arc<Map<String, Value>>> = [
+            make("task/1", json!(["lane/has-lane"])),
+            make("task/2", json!([])),
+            make("task/3", json!([])),
+            make("task/4", json!([])),
+        ]
+        .into_iter()
+        .collect();
+        let commits = [
+            ("111111111111aaaa".to_owned(), "fix: touch task/30 and task/3".to_owned()),
+            ("222222222222bbbb".to_owned(), "later commit naming task/3 and task/2".to_owned()),
+        ];
+        let bound = BTreeSet::from(["task/2".to_owned()]);
+
+        let single = clocked(&rows, &commits, &bound, now, &k);
+        let mut two_step = clocked(&rows, &[], &BTreeSet::new(), now, &k);
+        apply_git_evidence(&mut two_step, &commits, &bound);
+        assert_eq!(single, two_step);
+        assert_eq!(single["task/1"].started.as_deref(), Some("lane/has-lane recorded on the row"));
+        assert_eq!(single["task/2"].started.as_deref(), Some("a lane is bound to it (fab work claim)"));
+        assert_eq!(single["task/3"].started.as_deref(), Some("commit 111111111111 names it"));
+        assert_eq!(single["task/4"].started, None);
     }
 }

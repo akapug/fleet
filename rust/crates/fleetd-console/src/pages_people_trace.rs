@@ -878,12 +878,58 @@ fn draw_agents(
             for (k, v) in map { grouped.push((Some(k), v)); }
         }
 
+        // A compact listing repeats the same warning reading on many rows: state each repeated text once beside the list
+        // with how many rows carry it, never once per row. The header's "Not read" line already carries the carry N/A; a
+        // reading carried by only one row stays on that row.
+        let mut grouped_dots: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut grouped_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut grouped_whys: BTreeMap<String, usize> = BTreeMap::new();
+        if shown_len_compact {
+            let mut dot_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+            for r in &page_rows {
+                // The dots this compact row would print, in draw order (the same choices draw_agent_item makes).
+                // Compact rows group by what they DISPLAY (the clipped reading): readings that differ only past
+                // the clip (e.g. nine harness-behind warnings whose tail names each seat) show the same text.
+                let mut row_keys: BTreeSet<(String, String)> = BTreeSet::new();
+                let cap_of = |d: &DotReading| if d.label == "Memory carry" { if d.dot == "ok" { 28 } else { 64 } } else { 54 };
+                let mut note = |d: &DotReading| {
+                    if !is_grouped_row_text(d) { row_keys.insert((d.label.to_owned(), clip(&d.reading, cap_of(d)))); }
+                };
+                for c in &r.caps {
+                    let chosen = if c.dot == "unknown" { r.eleven.iter().find(|d| d.key == c.key && d.dot != "unknown").unwrap_or(c) } else { c };
+                    if chosen.dot != "ok" && chosen.dot != "unknown" { note(chosen); }
+                }
+                for d in &r.eleven {
+                    if d.key == "carry" || (!matches!(d.key, "hooks" | "rules" | "skills" | "mcps") && d.dot != "ok" && d.dot != "unknown") {
+                        note(d);
+                    } else if matches!(d.key, "hooks" | "rules" | "skills" | "mcps") && d.dot != "ok" {
+                        if let Some(c) = r.caps.iter().find(|c| c.key == d.key) {
+                            if c.dot != "unknown" && c.reading != d.reading { note(d); }
+                        }
+                    }
+                }
+                for k in row_keys {
+                    *dot_counts.entry(k).or_insert(0) += 1;
+                }
+                if let Some(w) = &r.agents_why {
+                    *grouped_whys.entry(w.clone()).or_insert(0) += 1;
+                }
+            }
+            for (k, n) in dot_counts {
+                if n >= 2 {
+                    grouped_dots.insert(k.clone());
+                    grouped_counts.insert(k, n);
+                }
+            }
+        }
         let ctx = AgentDrawCtx {
             active_cols: &active_cols,
             door,
             can_dm,
             compact_ok_dots: shown_len_compact,
             zone,
+            grouped_dots: &grouped_dots,
+            grouped_whys: &grouped_whys,
         };
         for (gname, rows) in grouped {
             if let Some(ref gn) = gname {
@@ -908,14 +954,22 @@ fn draw_agents(
         }
         out.push_str("</div>");
         // Each repeated compact-row text, once for the whole list, with how many rows carry it.
-        let mut once: Vec<(&'static str, usize)> = Vec::new();
-        let count_in = |want: &dyn Fn(&DotReading) -> bool| page_rows.iter().filter(|r| r.eleven.iter().any(want)).count();
-        let stale_hooks = count_in(&|d| d.key == "hooks" && d.dot != "ok" && d.reading.contains("hook record past stale window"));
-        let agents_unread = page_rows.iter().filter(|r| r.agents_why.as_deref().is_some_and(is_grouped_agents_why)).count();
-        if agents_unread > 0 { once.push(("agents not read: UNKNOWN: no unique live seat process was proved", agents_unread)); }
-        if stale_hooks > 0 { once.push(("hooks answering: hook record past stale window (age on each row's hooks dot)", stale_hooks)); }
+        let mut once: Vec<(String, usize)> = Vec::new();
+        if shown_len_compact {
+            for (why, n) in &grouped_whys {
+                if *n >= 2 || is_grouped_agents_why(why) {
+                    once.push((format!("agents not read: {why}"), *n));
+                }
+            }
+            let stale_hooks = page_rows.iter().filter(|r| r.eleven.iter().any(|d| d.key == "hooks" && d.dot != "ok" && d.reading.contains("hook record past stale window"))).count();
+            if stale_hooks > 0 { once.push(("hooks answering: hook record past stale window (age on each row's hooks dot)".to_owned(), stale_hooks)); }
+            for ((label, reading), n) in &grouped_counts {
+                if label == "hooks answering" && reading.contains("hook record past stale window") { continue; }
+                once.push((format!("{label}: {reading}"), *n));
+            }
+        }
         for (text, n) in once {
-            let _ = write!(out, r#"<p class="sub ag-grouped">{} <small>({n} row{})</small></p>"#, esc(text), if n == 1 { "" } else { "s" });
+            let _ = write!(out, r#"<p class="sub ag-grouped">{} <small>({n} row{})</small></p>"#, esc(&text), if n == 1 { "" } else { "s" });
         }
     }
 
@@ -956,6 +1010,10 @@ struct AgentDrawCtx<'a> {
     can_dm: bool,
     compact_ok_dots: bool,
     zone: &'a fleetd_infra::time::Zone,
+    /// (label, reading) pairs carried identically by two or more compact rows: stated once beside the list.
+    grouped_dots: &'a BTreeSet<(String, String)>,
+    /// Counts of each helpers `agents_why` reason across the rows, for the same once-only statement.
+    grouped_whys: &'a BTreeMap<String, usize>,
 }
 
 /// The repeated compact-row readings stated once for the whole list instead of on every row.
@@ -966,7 +1024,7 @@ fn is_grouped_row_text(d: &DotReading) -> bool {
 fn is_grouped_agents_why(w: &str) -> bool { w == "UNKNOWN: no unique live seat process was proved" }
 
 fn draw_agent_item(r: &AgentRow<'_>, ctx: &AgentDrawCtx<'_>, open_attr: &str, out: &mut String) {
-    let AgentDrawCtx { active_cols, door, can_dm, compact_ok_dots, zone } = *ctx;
+    let AgentDrawCtx { active_cols, door, can_dm, compact_ok_dots, zone, grouped_dots, grouped_whys } = *ctx;
     let _ = write!(out, r#"<details data-seat="{}"{open_attr}><summary>"#, esc(&r.seat));
 
     // Col 1: Face + Name
@@ -1068,6 +1126,10 @@ fn draw_agent_item(r: &AgentRow<'_>, ctx: &AgentDrawCtx<'_>, open_attr: &str, ou
         if !r.reason.is_empty() { let _ = write!(out, " · {}", free_text(&clip(&r.reason, 120))); }
         if r.held { out.push_str(" · held"); }
     }
+    // The seat's land share over the window (crate::land_share::card_field), on the rows of seats the door decided for.
+    if let Some(lands) = r.raw.get("lands").and_then(|l| l.get("text")).and_then(Value::as_str) {
+        let _ = write!(out, " · {}", esc(lands));
+    }
     if r.code_word != "on" && r.code_word != "n/a" && (!compact_ok_dots || r.code_cls == "bad") {
         let _ = write!(out, " · code {}", esc(&r.code_word));
         if !r.code_why.is_empty() { let _ = write!(out, " ({})", esc(&clip(&r.code_why, 70))); }
@@ -1121,6 +1183,9 @@ fn draw_agent_item(r: &AgentRow<'_>, ctx: &AgentDrawCtx<'_>, open_attr: &str, ou
         // Repeated compact-row texts are said once beside the list, never on every row: the header's Not read line already
         // names the carry N/A; the list's once-notes state the other two.
         if compact_ok_dots && is_grouped_row_text(d) {
+            return;
+        }
+        if compact_ok_dots && grouped_dots.contains(&(d.label.to_owned(), clip(&d.reading, max_rd))) {
             return;
         }
         if compact_ok_dots && d.key != "carry" && bad_shown >= 1 {
@@ -1184,7 +1249,8 @@ fn draw_agent_item(r: &AgentRow<'_>, ctx: &AgentDrawCtx<'_>, open_attr: &str, ou
     // 3. Helpers, swarms, agents_why (NEVER drawn as none!), and process tree.
     let fmt_agent = |a: &TeamAgent| format!("<b>{}</b> <small>{}, {} ago</small>", esc(&a.label), esc(&a.kind), ago_words(a.age_s));
     if let Some(w) = &r.agents_why {
-        if !(compact_ok_dots && is_grouped_agents_why(w)) {
+        let grouped_why = compact_ok_dots && (is_grouped_agents_why(w) || grouped_whys.get(w).copied().unwrap_or(0) >= 2);
+        if !grouped_why {
             let _ = write!(out, "<p>agents not read: {}</p>", esc(w));
         }
     } else if !r.ordinary.is_empty() || !r.swarms.is_empty() {
@@ -1381,7 +1447,7 @@ fn render_notary(data: &PageData, shown: &[&Value]) -> String {
     } else if let Some(w) = why {
         format!(r#"<p class="sub notice warn">The seats' notary logs did not read: {}</p>"#, esc(&w))
     } else {
-        r#"<p class="sub">No seat shown here records its tool calls in a notary log (notary.enabled is off on its proxy).</p>"#.into()
+        r#"<p class="sub">No seat shown here records its tool calls in a notary log (not listed in notary.seats with a proxy or hook notary log).</p>"#.into()
     };
     format!(r#"<div class="node" id="notary"><h3>Notary</h3>{body}{}</div>"#, same_cli(&["fleet notary status SEAT", "fleet notary digest SEAT"]))
 }
@@ -1418,32 +1484,25 @@ fn render_claims(data: &PageData, all: &[&Value]) -> String {
 }
 
 // -- /trace ---------------------------------------------------------------------------------
+//
+// The raw timeline, as `fleet q trace --json` draws it (a Chrome Trace Event document: `ph` X/i/b/e/s/f/C/M,
+// `ts` and `dur` in microseconds). Every traceEvents row is listed whole, oldest first, in pages; the page
+// only shapes the document for reading (names from its metadata events, durations, epochs as ISO), it never
+// drops or summarises a row.
 
-pub(crate) struct TraceRow { ts_us: Option<i64>, at: String, at_raw: String, seat: String, track: String, cat: String, name: String, dur: String, detail: String, ord: usize }
+/// One traceEvents row, kept whole: its raw fields, the name its thread metadata declares, and its time.
+pub(crate) struct TraceRow { ts_us: Option<i64>, dur_us: Option<i64>, ph: String, cat: String, name: String, seat: String, track: String, args: Option<Value> }
 
-fn ts_to_us(ts: UtcTimestamp) -> i64 {
-    let (s, n) = ts.unix_parts();
-    s.saturating_mul(1_000_000) + i64::from(n / 1_000)
-}
+/// Microseconds per second: the trace document's `ts`/`dur` unit (Chrome Trace Event format).
+const US_PER_S: i64 = 1_000_000;
+/// Nanoseconds per microsecond, the precision `UtcTimestamp` takes.
+const NS_PER_US: i64 = 1_000;
 
+/// A `ts` as microseconds: the trace document's own integer, else an epoch (seconds or milliseconds) or an
+/// ISO stamp through the same normalization the rest of the console reads times with.
 fn parse_ts_us(v: &Value) -> Option<i64> {
-    if let Some(us) = v.get("ts_us").and_then(Value::as_i64) { return Some(us); }
-    ["at", "ts", "time"].into_iter().find_map(|k| {
-        let val = v.get(k)?;
-        if let Some(t) = val.as_str().and_then(|s| UtcTimestamp::parse_iso_utc(s.trim())) {
-            return Some(ts_to_us(t));
-        }
-        epoch_secs(val).map(|secs| (secs * 1_000_000.0).round() as i64)
-    })
-}
-
-fn parse_window_us(raw: &str, anchor_us: i64) -> Option<i64> {
-    let s = raw.trim();
-    if s.is_empty() { return None; }
-    if let Some(t) = UtcTimestamp::parse_iso_utc(s) { return Some(ts_to_us(t)); }
-    let mult: i64 = match s.as_bytes().last().copied()? { b's' => 1, b'm' => 60, b'h' => 3_600, b'd' => 86_400, _ => return None };
-    let num: i64 = s[..s.len() - 1].parse().ok().filter(|&n| n >= 0)?;
-    Some(anchor_us.saturating_sub(num.saturating_mul(mult).saturating_mul(1_000_000)))
+    if let Some(us) = v.as_i64() { return Some(us); }
+    epoch_secs(v).map(|secs| (secs * US_PER_S as f64).round() as i64)
 }
 
 fn trace_href(since: &str, until: &str, seat: &str, cat: &str, extra: Option<(&str, &str)>) -> String {
@@ -1454,70 +1513,98 @@ fn trace_href(since: &str, until: &str, seat: &str, cat: &str, extra: Option<(&s
     else { format!("/trace?{}", pairs.into_iter().map(|(k, v)| format!("{}={}", qenc(k), qenc(v))).collect::<Vec<_>>().join("&")) }
 }
 
-/// One /trace table row. The Time cell is ISO: a source that carries a raw epoch (number or numeric string —
-/// the receipt console-pass.json found floats rendered verbatim) is formatted from `ts_us` and keeps its raw
-/// value in a `title`; an ISO string source renders itself with no title.
+fn us_iso(us: i64) -> String {
+    UtcTimestamp::from_unix_parts(us.div_euclid(US_PER_S), (us.rem_euclid(US_PER_S) as u32) * NS_PER_US as u32)
+        .map(|t| t.format_utc_seconds()).unwrap_or_default()
+}
+
+fn dur_words(us: i64) -> String {
+    let ms = us as f64 / 1000.0;
+    if ms >= 1000.0 { format!("{:.2}s", ms / 1000.0) } else { format!("{ms:.1}ms") }
+}
+
+/// The phase's own name (Chrome Trace Event format): what kind of row this is.
+fn phase_word(ph: &str) -> &'static str {
+    match ph {
+        "X" => "complete",
+        "i" | "I" => "instant",
+        "b" | "B" => "begin",
+        "e" | "E" => "end",
+        "s" | "S" => "flow start",
+        "f" | "F" => "flow end",
+        "C" => "counter",
+        "M" => "metadata",
+        "n" => "async note",
+        _ => "event",
+    }
+}
+
+/// One row's table cells. Time is ISO from `ts_us`; Duration is only for rows that carry one (a complete slice
+/// `X`, a counter's `dur`).
 pub(crate) fn draw_trace_row_html(r: &TraceRow) -> String {
-    let (time_text, time_title) = if !r.at_raw.is_empty() && UtcTimestamp::parse_iso_utc(&r.at_raw).is_none() {
-        let text = r.ts_us
-            .and_then(|u| UtcTimestamp::from_unix_parts(u.div_euclid(1_000_000), (u.rem_euclid(1_000_000) as u32) * 1_000))
-            .map(|t| t.format_utc_seconds())
-            .unwrap_or_default();
-        (text, r.at_raw.clone())
-    } else {
-        (r.at.clone(), String::new())
+    let (time_text, time_title) = match r.ts_us {
+        Some(us) => (us_iso(us), String::new()),
+        None => (String::new(), String::new()),
     };
     let time_title = if time_title.is_empty() { String::new() } else { format!(r#" title="{}""#, esc(&time_title)) };
+    let dur = match (r.ph.as_str(), r.dur_us) {
+        ("X", Some(us)) => dur_words(us),
+        (_, Some(us)) if us > 0 => dur_words(us),
+        _ => "-".into(),
+    };
+    let args = r.args.as_ref().map(val_str).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into());
     format!(
-        r#"<tr><td class="id" data-h="Time"{time_title}><code>{}</code></td><td class="seat" data-h="Seat" title="{}">{}</td><td data-h="Track">{}</td><td data-h="Kind"><span class="pill">{}</span></td><td data-h="Event">{}</td><td data-h="Duration">{}</td><td class="sub" data-h="Details">{}</td></tr>"#,
+        r#"<tr><td class="id" data-h="Time"{time_title}><code>{}</code></td><td class="seat" data-h="Seat" title="{}">{}</td><td data-h="Track">{}</td><td data-h="Kind"><span class="pill">{}</span></td><td data-h="Event">{}</td><td data-h="Duration">{}</td><td class="sub" data-h="Arguments">{}</td></tr>"#,
         esc(&time_text), esc(&r.seat), esc(&r.seat), esc(&r.track),
-        esc(if r.cat.is_empty() { "-" } else { &r.cat }), esc(&r.name),
-        esc(if r.dur.is_empty() { "-" } else { &r.dur }), esc(if r.detail.is_empty() { "-" } else { &r.detail }),
+        esc(format!("{} {}", r.ph, phase_word(&r.ph)).trim()), esc(&r.name), esc(&dur), esc(&args),
     )
 }
 
-fn draw_trace(data: &PageData, query: &Map<String, Value>, age_s: u64, out: &mut String) {
+/// Every row of the document, oldest first (the document lists metadata first and slices in build order),
+/// with its thread's declared name on it.
+fn trace_rows(data: &PageData) -> Vec<TraceRow> {
+    let raw = rows_of(data, "rows");
+    let mut names: BTreeMap<(i64, i64), String> = BTreeMap::new();
+    for v in raw {
+        let (Some(pid), Some(tid)) = (v.get("pid").and_then(Value::as_i64), v.get("tid").and_then(Value::as_i64)) else { continue };
+        if let Some(name) = v.get("track").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            names.insert((pid, tid), name.to_owned());
+        }
+    }
+    let mut rows: Vec<(usize, TraceRow)> = raw.iter().enumerate().map(|(ord, v)| {
+        let ph = v.get("ph").and_then(Value::as_str).unwrap_or_default().to_owned();
+        (ord, TraceRow {
+            ts_us: v.get("ts").and_then(parse_ts_us),
+            dur_us: v.get("dur").and_then(parse_ts_us),
+            ph,
+            cat: pick(v, &["cat"]),
+            name: pick(v, &["name"]),
+            seat: pick(v, &["seat"]),
+            track: pick(v, &["track"]),
+            args: v.get("args").filter(|a| !a.is_null()).cloned(),
+        })
+    }).collect();
+    rows.sort_by(|(ao, a), (bo, b)| a.ts_us.cmp(&b.ts_us).then_with(|| ao.cmp(bo)));
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
+/// /trace: the window chips and filter form, the document's counts, the seat strip, the kind strip, the raw
+/// rows in pages of [`TRACE_PAGE_SIZE`], the notes and the CLI line that prints the same document.
+pub(crate) fn draw_trace(data: &PageData, query: &Map<String, Value>, age_s: u64, out: &mut String) {
     let since_param = qopt(query, "since");
     let since = since_param.clone().unwrap_or_else(|| DEFAULT_SINCE.into());
     let (until, seat) = (qstr(query, "until"), qstr(query, "seat"));
     let cat = qopt(query, "cat").or_else(|| qopt(query, "kind")).unwrap_or_default();
-    let now_us = UtcTimestamp::now().map(ts_to_us).unwrap_or(0);
-
-    let mut all_rows: Vec<TraceRow> = rows_of(data, "rows").iter().enumerate().map(|(ord, v)| {
-        let ts_us = parse_ts_us(v);
-        let at_raw = pick(v, &["at", "ts", "time"]);
-        let at = if at_raw.is_empty() {
-            ts_us.and_then(|u| UtcTimestamp::from_unix_parts(u.div_euclid(1_000_000), (u.rem_euclid(1_000_000) as u32) * 1_000))
-                .map(|t| t.format_utc_seconds()).unwrap_or_default()
-        } else {
-            at_raw.clone()
-        };
-        let dur = {
-            let s = pick(v, &["dur", "duration"]);
-            if !s.is_empty() { s }
-            else if let Some(ms) = v.get("dur_ms").or_else(|| v.get("duration_ms")).and_then(Value::as_f64) {
-                if ms >= 1000.0 { format!("{:.2}s", ms / 1000.0) } else { format!("{ms:.1}ms") }
-            } else { String::new() }
-        };
-        TraceRow {
-            ts_us, at, at_raw, seat: pick(v, &["seat"]), track: pick(v, &["track"]), cat: pick(v, &["cat", "kind"]),
-            name: pick(v, &["name", "event"]), dur, detail: pick(v, &["detail", "details", "note"]), ord,
-        }
-    }).collect();
-    all_rows.sort_by(|a, b| b.ts_us.cmp(&a.ts_us).then_with(|| b.ord.cmp(&a.ord)));
+    let all_rows = trace_rows(data);
 
     let all_seats: Vec<String> = all_rows.iter().filter(|r| !r.seat.is_empty() && r.seat != "bones")
         .map(|r| r.seat.clone()).collect::<BTreeSet<_>>().into_iter().take(24).collect();
-    let until_us = parse_window_us(&until, now_us);
-    let since_us = since_param.as_deref().and_then(|s| parse_window_us(s, until_us.unwrap_or(now_us)));
-    let windowed: Vec<&TraceRow> = all_rows.iter().filter(|r| {
-        since_us.is_none_or(|m| r.ts_us.is_none_or(|t| t >= m))
-            && until_us.is_none_or(|m| r.ts_us.is_none_or(|t| t <= m))
-            && (seat.is_empty() || r.seat == seat)
-    }).collect();
+    let filtered: Vec<&TraceRow> = all_rows.iter()
+        .filter(|r| seat.is_empty() || r.seat == seat)
+        .filter(|r| cat.is_empty() || r.cat == cat)
+        .collect();
     let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
-    for r in &windowed { if !r.cat.is_empty() { *by_kind.entry(r.cat.as_str()).or_insert(0) += 1; } }
-    let filtered: Vec<&TraceRow> = if cat.is_empty() { windowed.clone() } else { windowed.iter().copied().filter(|r| r.cat == cat).collect() };
+    for r in &filtered { if !r.cat.is_empty() { *by_kind.entry(r.cat.as_str()).or_insert(0) += 1; } }
 
     let span = format!(
         "{} .. {}",
@@ -1538,7 +1625,7 @@ fn draw_trace(data: &PageData, query: &Map<String, Value>, age_s: u64, out: &mut
         esc(&since), esc(&until), esc(&seat),
     );
 
-    let _ = write!(out, r#"<div class="stats"><b>{}</b> events"#, windowed.len());
+    let _ = write!(out, r#"<div class="stats"><b>{}</b> rows"#, filtered.len());
     for (k, n) in &by_kind { let _ = write!(out, " <b>{n}</b> {}", esc(k)); }
     if let Some(edges) = data.facts.get("edges").and_then(Value::as_object) {
         for (k, v) in edges { if let Some(n) = as_u64(v) { let _ = write!(out, " <b>{n}</b> {} edge", esc(k)); } }
@@ -1576,7 +1663,7 @@ fn draw_trace(data: &PageData, query: &Map<String, Value>, age_s: u64, out: &mut
         let suf = if cat.is_empty() { String::new() } else { format!(" for category {}", esc(&cat)) };
         let _ = write!(out, r#"<p class="notice">No trace events in this window{suf}.</p>"#);
     } else {
-        out.push_str(r#"<div class="scroll"><table class="cols"><tr><th>Time (UTC)</th><th>Seat</th><th>Track</th><th>Kind</th><th>Event</th><th>Duration</th><th>Details</th></tr>"#);
+        out.push_str(r#"<div class="scroll"><table class="cols"><tr><th>Time (UTC)</th><th>Seat</th><th>Track</th><th>Kind</th><th>Event</th><th>Duration</th><th>Arguments</th></tr>"#);
         for r in shown {
             out.push_str(&draw_trace_row_html(r));
         }
@@ -1678,27 +1765,23 @@ mod tests {
         assert_eq!(h1_with_age("Trace", "1h .. now", 0), "<h1>Trace <small>1h .. now; read 0s ago</small></h1>");
     }
 
+    /// The /trace Time column is ISO from the document's microsecond `ts`, never a raw epoch: the trace document's own
+    /// integer is microseconds, and a complete slice's `dur` is drawn as a duration while an instant's is "-".
     #[test]
-    fn trace_time_cell_renders_iso_not_a_raw_epoch_float() {
-        let mk = |at_raw: &str, ts_us: Option<i64>| super::TraceRow {
-            ts_us, at: at_raw.to_string(), at_raw: at_raw.to_string(),
-            seat: "s1".into(), track: String::new(), cat: String::new(),
-            name: "e1".into(), dur: String::new(), detail: String::new(), ord: 0,
+    fn trace_row_renders_iso_time_and_a_duration_only_when_it_has_one() {
+        let mk = |ph: &str, ts_us: Option<i64>, dur_us: Option<i64>| super::TraceRow {
+            ts_us, dur_us, ph: ph.into(), cat: "tool".into(), name: "REPL".into(),
+            seat: "s1".into(), track: "lead".into(), args: Some(json!({"tool_use_id": "toolu_1"})),
         };
-        // Raw epoch float source: the cell must be ISO, the raw value kept in a title, never shown as the cell text.
-        let html = draw_trace_row_html(&mk("1797296719.001", Some(1_797_296_719_001_000)));
-        assert!(html.contains("<code>2026-12-15T01:05:19Z</code>"), "epoch float not ISO: {html}");
-        assert!(!html.contains("<code>1797296719.001"), "raw epoch leaked into the cell text: {html}");
-        assert!(html.contains(r#"title="1797296719.001""#), "raw epoch not kept in the title: {html}");
-        // An ISO string source renders itself (unchanged behavior) and carries no redundant title.
-        let iso_html = draw_trace_row_html(&mk("2026-12-15T01:05:19Z", Some(1_797_296_719_000_000)));
-        assert!(iso_html.contains("<code>2026-12-15T01:05:19Z</code>"), "ISO string regressed: {iso_html}");
-        assert!(!iso_html.contains(r#"data-h="Time" title"#), "ISO source should not carry a raw title: {iso_html}");
-        // No parseable time at all: the raw is kept in the title, the cell stays empty rather than
-        // showing a raw epoch (parse_ts_us gives None only for unparseable sources).
-        let none_html = draw_trace_row_html(&mk("nonsense", None));
-        assert!(none_html.contains(r#"data-h="Time" title="nonsense""#), "unparseable time lost its title: {none_html}");
-        assert!(!none_html.contains("<code>nonsense"), "unparseable time must not render: {none_html}");
+        let html = draw_trace_row_html(&mk("X", Some(1_797_296_719_001_000), Some(221_000)));
+        assert!(html.contains("<code>2026-12-15T01:05:19Z</code>"), "microsecond ts not ISO: {html}");
+        assert!(!html.contains("<code>1797296719001000"), "raw epoch leaked into the cell text: {html}");
+        assert!(html.contains("221.0ms"), "a complete slice draws its duration: {html}");
+        assert!(html.contains("toolu_1"), "the row's arguments are drawn: {html}");
+        let instant = draw_trace_row_html(&mk("i", Some(1_797_296_719_000_000), None));
+        assert!(instant.contains("<td data-h=\"Duration\">-</td>"), "an instant has no duration: {instant}");
+        let none = draw_trace_row_html(&mk("i", None, None));
+        assert!(none.contains("<td class=\"id\" data-h=\"Time\"><code></code></td>"), "an unparseable time renders empty, not raw: {none}");
     }
 
     #[test]
@@ -1723,5 +1806,20 @@ mod tests {
         assert!(!html.contains("se<wbr>"), "a plain word is not split: {html}");
         let plain = seats(json!({"seat": "seat-x", "state": "Working", "worktree": "/srv/p", "reason": "resting"}));
         assert!(plain.contains("resting") && plain.contains("/srv/p"), "{plain}");
+    }
+
+    /// The seat card carries the seat's land share: the row's `lands` text is drawn on its line, and a row with no
+    /// `lands` field (no ticket decided in the window) draws none.
+    #[test]
+    fn a_seat_card_shows_its_land_share() {
+        let ok = || PageData::ready(vec![crate::backing::SourceReport::ready("seat records", std::path::Path::new("/state/seats"), true, 0)], Map::new());
+        let seats = |row: serde_json::Value| { let mut d = ok(); d.facts.insert("records".into(), json!([row])); super::draw("seats", &d, None, &Map::new()) };
+        let policy = crate::land_share::Policy::SHIPPED;
+        let share = crate::land_share::LandShare { landed: 3, not_landed: 5, resubmitted: 1 };
+        let field = crate::land_share::card_field(Some(&share), &policy);
+        let html = seats(json!({"seat": "seat-a", "state": "Working", "lands": field}));
+        assert!(html.contains("lands 12h: 3 of 8 (38%)"), "{html}");
+        let none = seats(json!({"seat": "seat-a", "state": "Working"}));
+        assert!(!none.contains("lands 12h"), "{none}");
     }
 }

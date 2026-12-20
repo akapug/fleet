@@ -472,7 +472,7 @@ impl Lander {
 
     pub fn push_land_verdict(&self, where_: &Path, head: &str, base: &str, remote: &str) -> (Option<String>, Vec<String>) {
         let s = self.settings();
-        let repo = git::Repo::new(where_);
+        let repo = self.repo(&checkout_root(where_).unwrap_or_else(|| where_.to_owned()));
         let (held, notes) = self.held(&repo, head, base, remote);
         if held.is_some() {
             return (held, notes);

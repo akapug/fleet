@@ -96,6 +96,8 @@ pub struct Carry<'a> {
     pub tail_window_s: i64,
     pub transcript_path: &'a str,
     pub recent_tail_fault: &'a str,
+    /// What a different-family reader named as slipped (crate::aftlog's cuts ledger), newest first.
+    pub cuts: &'a [Value],
 }
 
 fn first_chars(s: &str, n: usize) -> &str {
@@ -146,6 +148,7 @@ fn folded_pointer(names: &[&str]) -> String {
         match name {
             "RELAYED OWNER DIRECTIVES" => "relayed reminders",
             "OPEN OBLIGATIONS" => "obligations",
+            "AFTLOG CUTS" => "aftlog cuts",
             "LIVE BACKGROUND WORKERS" => "workers",
             "RECENT WORKING TAIL" => "tail",
             other => other,
@@ -306,6 +309,13 @@ fn verbatim_with_frame_inner(
             obligation_lines.push(format!("  - {} rev={}: {}", py_str(ob.get("id"), "?"), py_str(ob.get("revision"), "?"), py_str(ob.get("text"), "")));
         }
     }
+    let mut cut_lines = Vec::new();
+    if !c.cuts.is_empty() {
+        cut_lines.push("AFTLOG CUTS (a different-family reader named these as slipped; revisit or close each):".to_string());
+        for cut in c.cuts {
+            cut_lines.push(format!("  - [{} {}]: {}", py_str(cut.get("ts"), "?"), py_str(cut.get("route"), "?"), py_str(cut.get("item"), "")));
+        }
+    }
     let mut worker_lines = Vec::new();
     if !c.workers.is_empty() {
         worker_lines.push("LIVE BACKGROUND WORKERS (in-process, DO NOT RELAUNCH):".to_string());
@@ -328,9 +338,10 @@ fn verbatim_with_frame_inner(
     );
     let tail = tail_section(c, tail_max_bytes.unwrap_or(DEFAULT_TAIL_MAX_BYTES));
     // Beside the owner's words, in the order they yield room: the tail first, the relayed reminders last.
-    let beside: [(&str, &Vec<String>); 4] = [
+    let beside: [(&str, &Vec<String>); 5] = [
         ("RELAYED OWNER DIRECTIVES", &relayed_lines),
         ("OPEN OBLIGATIONS", &obligation_lines),
+        ("AFTLOG CUTS", &cut_lines),
         ("LIVE BACKGROUND WORKERS", &worker_lines),
         ("RECENT WORKING TAIL", &tail),
     ];
@@ -520,6 +531,9 @@ pub fn steering_hint(c: &Carry<'_>, instructions: &str, max_bytes: usize) -> Str
     for ob in c.obligations.iter().take(6) {
         let text = py_str(ob.get("text"), "");
         keep.push(format!("  - OPEN {} rev={}: {}", py_str(ob.get("id"), "?"), py_str(ob.get("revision"), "?"), first_chars(&text, 160)));
+    }
+    for cut in c.cuts.iter().take(crate::aftlog::CARRY_CUTS) {
+        keep.push(format!("  - SLIPPED (aftlog): {}", first_chars(&py_str(cut.get("item"), ""), 160)));
     }
     for w in c.workers.iter().take(6) {
         keep.push(format!(

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/akapug/fleet/client/internal/fabdtest"
 	"github.com/akapug/fleet/client/internal/proto"
@@ -120,7 +119,7 @@ func TestAMeldCloseFleetdCannotHearPostsNothingAndExits2(t *testing.T) {
 	t.Setenv("FABD_CLIENT_ROOT", "")
 	sock, ops := meldFake(t, state, strings.Repeat("f", 40))
 	inDir(t, t.TempDir())
-	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, 2*time.Second, map[string]any{"via": "meld", "args": []string{"agree"}})
+	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, map[string]any{"via": "meld", "args": []string{"agree"}})
 	if rc != 2 {
 		t.Fatalf("rc %d, want 2", rc)
 	}
@@ -145,7 +144,7 @@ func TestAMeldCloseIsHeardBeforeItsRowPosts(t *testing.T) {
 	tip := gitIn(t, repo, "rev-parse", "HEAD")
 	sock, ops := meldFake(t, state, tip)
 	inDir(t, repo)
-	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, 2*time.Second, map[string]any{"via": "meld", "args": []string{"agree"}})
+	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, map[string]any{"via": "meld", "args": []string{"agree"}})
 	if rc != 0 {
 		t.Fatalf("rc %d, want 0", rc)
 	}
@@ -187,7 +186,7 @@ func TestAnAgreeOutsideTheCheckoutIsHeardFromFabdsCopy(t *testing.T) {
 				heard = req["tree"]
 			}
 		})
-		rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, 2*time.Second, map[string]any{"via": "meld", "args": []string{"agree"}})
+		rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, map[string]any{"via": "meld", "args": []string{"agree"}})
 		if rc != tc.rc || strings.Join(ops(), ",") != tc.ops {
 			t.Fatalf("held=%v: rc %d ops %q, want %d %q", tc.held, rc, strings.Join(ops(), ","), tc.rc, tc.ops)
 		}

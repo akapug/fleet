@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 const USAGE: &str = "usage: fleet chat redact ID --because TEXT";
 const SIG_FIELDS: [&str; 5] = ["ksig", "payload", "next", "display_from", "addressees"];
 const RECEIPTS: &str = ".delivery-receipts";
+const JOURNAL_DAY_MARGIN_DAYS: i64 = 2;
+const JOURNAL_MTIME_MARGIN_S: f64 = 86_400.0;
 
 type Row = Map<String, Value>;
 /// (lines, notes, rc, the answer's other fields).
@@ -511,6 +513,9 @@ impl Redactor<'_> {
         names.sort();
         let mut errors = Vec::new();
         for p in names {
+            if !journal_file_may_hold_row(&p, orig) {
+                continue;
+            }
             if let Err(e) = rewrite_journal_file(&p, room, exact, orig, tomb) {
                 errors.push(format!(
                     "{} ({e})",
@@ -687,6 +692,61 @@ fn journal_line(row: &Row, room: &str, framed: bool) -> String {
     format!("{}\n", if framed { framed_record(&text) } else { text })
 }
 
+/// Parse an exact daily journal filename `chat-YYYY-MM-DD.log` as UTC days since 1970-01-01.
+/// Returns `None` for any non-dated filename or invalid calendar date so callers fail closed.
+fn parse_journal_file_day(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?;
+    let date = name.strip_prefix("chat-")?.strip_suffix(".log")?;
+    let (y, m, d) = fleetd_infra::time::parse_date(date)?;
+    Some(fleetd_infra::time::days_from_civil(y, m, d))
+}
+
+/// Fail-closed double-key temporal guard for `chat.redact` journal scans.
+/// Clamps the effective row timestamp to `min(orig_ts, now)` so a fast client/node clock or forged
+/// future timestamp can never skip today's journal or the 2-day margin before today.
+/// Returns `false` (safe to skip) ONLY when BOTH:
+/// 1. `path` is a strict daily `chat-YYYY-MM-DD.log` whose UTC day is strictly before `eff_day - 2`
+///    (48h calendar-day margin covering all UTC offsets, clock skew, and midnight flush boundaries), AND
+/// 2. `path` is a regular file (`symlink_metadata`, no-follow) whose `mtime` is strictly before
+///    `eff_epoch_s - 86_400.0` (24h before `min(orig_ts, now)` — so any backfilled, appended, or
+///    rewritten historical file, as well as any symlink, directory, unreadable metadata, or pre-1970
+///    mtime, is always scanned).
+fn journal_file_may_hold_row(path: &Path, orig: &Row) -> bool {
+    let Some(orig_ts) = orig
+        .get("ts")
+        .and_then(Value::as_str)
+        .and_then(UtcTimestamp::parse_iso_utc)
+    else {
+        return true;
+    };
+    let Some(now_ts) = UtcTimestamp::now() else {
+        return true;
+    };
+    let Some(file_day) = parse_journal_file_day(path) else {
+        return true;
+    };
+    let eff_secs = orig_ts.unix_parts().0.min(now_ts.unix_parts().0);
+    let eff_day = eff_secs.div_euclid(86_400);
+    if file_day >= eff_day.saturating_sub(JOURNAL_DAY_MARGIN_DAYS) {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    if !meta.file_type().is_file() {
+        return true;
+    }
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return true;
+    };
+    let mtime_s = since_epoch.as_secs_f64();
+    let eff_epoch_s = orig_ts.as_unix_f64().min(now_ts.as_unix_f64());
+    mtime_s >= eff_epoch_s - JOURNAL_MTIME_MARGIN_S
+}
+
 /// redactrow._rewrite_journal_file.
 fn rewrite_journal_file(
     path: &Path,
@@ -806,4 +866,487 @@ fn rewrite_journal_file(
         ReplaceError::NotPublished(err) | ReplaceError::PublishedButNotSynced(err) => err,
     })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::FileTimes;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "fleetd-chat-redact-p13v-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("chat")).unwrap();
+            Self(root)
+        }
+
+        fn store(&self) -> ChatStore {
+            let store = ChatStore::new(self.0.join("chat"), &self.0);
+            store.ensure_dirs().unwrap();
+            fs::create_dir_all(store.journal_dir()).unwrap();
+            store
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn redact_req(id: &str, because: &str) -> Map<String, Value> {
+        let mut req = Map::new();
+        req.insert("id".into(), json!(id));
+        req.insert("because".into(), json!(because));
+        req
+    }
+
+    fn fake_ksig() -> Value {
+        json!({"v": 1, "pk": "00".repeat(32), "sig": "11".repeat(64)})
+    }
+
+    fn write_room_rows(store: &ChatStore, room: &str, rows: &[Value]) {
+        let mut bytes = Vec::new();
+        for row in rows {
+            bytes.extend(serde_json::to_vec(row).unwrap());
+            bytes.push(b'\n');
+        }
+        fs::write(store.room_path(room), bytes).unwrap();
+    }
+
+    fn framed_journal(entries: &[String]) -> String {
+        let mut out = format!("{JFRAME_HEAD}\n");
+        for entry in entries {
+            out.push_str(entry);
+        }
+        out
+    }
+
+    fn signed_journal_entry(row: &Value, room: &str) -> String {
+        let map = row.as_object().cloned().unwrap();
+        journal_line(&map, room, true)
+    }
+
+    fn raw_trailer_journal_entry(ts_header: &str, room: &str, from: &str, text: &str, row: &Value) -> String {
+        let canon = serde_json::to_string(row).unwrap();
+        let line = format!("{ts_header} [{room}] {from}: {text} {{row:{canon}}}");
+        format!("{}\n", framed_record(&line))
+    }
+
+    fn set_mtime_utc(path: &Path, iso: &str) {
+        let ts = UtcTimestamp::parse_iso_utc(iso).expect("valid utc timestamp");
+        let (secs, nanos) = ts.unix_parts();
+        let st = UNIX_EPOCH + Duration::new(u64::try_from(secs).expect("post-epoch"), nanos);
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_times(FileTimes::new().set_modified(st)).unwrap();
+    }
+
+    fn write_large_historical_journal(path: &Path, ts: &str, target_bytes: usize, mtime_iso: &str) {
+        let padding = "x".repeat(4000);
+        let line = format!("{ts} [ops] alice: hist-{padding} {{event-id:deadbeef0001}}");
+        let record = format!("{}\n", framed_record(&line));
+        let mut content = String::with_capacity(target_bytes + record.len() + 64);
+        content.push_str(JFRAME_HEAD);
+        content.push('\n');
+        while content.len() < target_bytes {
+            content.push_str(&record);
+        }
+        fs::write(path, content).unwrap();
+        set_mtime_utc(path, mtime_iso);
+    }
+
+    #[test]
+    fn redact_skips_historical_daily_journals_and_drops_rchar() {
+        let scratch = Scratch::new("rchar");
+        let store = scratch.store();
+        let target_id = "a10000000001";
+        let reply_id = "a10000000002";
+        let secret = "TOP-SECRET-PART13V-TARGET";
+
+        let target_row = json!({
+            "id": target_id,
+            "ts": "2026-12-19T12:00:00Z",
+            "from": "alice",
+            "text": secret,
+            "ksig": fake_ksig(),
+        });
+        let reply_row = json!({
+            "id": reply_id,
+            "ts": "2026-12-19T12:05:00Z",
+            "from": "carol",
+            "text": "acknowledging that message",
+            "reply_to": target_id,
+            "rfrom": "alice",
+            "rts": "2026-12-19T12:00:00Z",
+            "rtext": secret,
+            "ksig": fake_ksig(),
+        });
+        write_room_rows(&store, "ops", &[target_row.clone(), reply_row.clone()]);
+
+        let jdir = store.journal_dir();
+        write_large_historical_journal(
+            &jdir.join("chat-2026-10-01.log"),
+            "2026-10-01T10:00:00Z",
+            4_500_000,
+            "2026-10-01T23:59:00Z",
+        );
+        write_large_historical_journal(
+            &jdir.join("chat-2026-12-02.log"),
+            "2026-12-02T10:00:00Z",
+            4_500_000,
+            "2026-12-02T23:59:00Z",
+        );
+        let today_log = jdir.join("chat-2026-12-19.log");
+        fs::write(
+            &today_log,
+            framed_journal(&[
+                signed_journal_entry(&target_row, "ops"),
+                signed_journal_entry(&reply_row, "ops"),
+            ]),
+        )
+        .unwrap();
+        set_mtime_utc(&today_log, "2026-12-19T12:06:00Z");
+
+        let req = redact_req(target_id, "leak");
+        let before = fleetd_infra::proc::thread_read_bytes().expect("linux thread rchar");
+        let (_, notes, rc, _) = Redactor { store: &store }.answer(&req, "bob");
+        let after = fleetd_infra::proc::thread_read_bytes().expect("linux thread rchar");
+        let read_bytes = after.saturating_sub(before);
+        eprintln!("part13v_redact_rchar_bytes={read_bytes}");
+
+        assert_eq!(rc, 0, "redact failed: notes={notes:?}");
+        let today_after = fs::read_to_string(&today_log).unwrap();
+        assert!(!today_after.contains(secret), "target secret and quote must be scrubbed from today's journal");
+        assert!(today_after.contains("[redacted by bob"), "tombstone must be written to today's journal");
+        let room_after = fs::read_to_string(store.room_path("ops")).unwrap();
+        assert!(!room_after.contains(secret), "secret must be scrubbed from room");
+        assert!(room_after.contains("\"redacted_quote\":true"), "reply quote must be marked redacted in room");
+        assert!(
+            read_bytes < 256 * 1024,
+            "chat.redact read {read_bytes} bytes (>= 256 KiB); historical daily logs were not skipped"
+        );
+    }
+
+    #[test]
+    fn redact_fail_closed_scans_backfilled_old_date_file_with_recent_mtime() {
+        let scratch = Scratch::new("backfill");
+        let store = scratch.store();
+        let target_id = "a20000000001";
+        let secret = "BACKFILLED-SECRET-2A";
+        let target_row = json!({
+            "id": target_id,
+            "ts": "2026-12-19T12:00:00Z",
+            "from": "alice",
+            "text": secret,
+            "ksig": fake_ksig(),
+        });
+        write_room_rows(&store, "ops", std::slice::from_ref(&target_row));
+
+        let backfilled = store.journal_dir().join("chat-2026-12-02.log");
+        fs::write(&backfilled, framed_journal(&[signed_journal_entry(&target_row, "ops")])).unwrap();
+        // mtime is >= orig_ts - 86400s (within 24h before orig), so the guard MUST scan it.
+        set_mtime_utc(&backfilled, "2026-12-18T12:00:01Z");
+
+        let (_, notes, rc, _) = Redactor { store: &store }.answer(&redact_req(target_id, "leak"), "bob");
+        assert_eq!(rc, 0, "redact failed: notes={notes:?}");
+        let body = fs::read_to_string(&backfilled).unwrap();
+        assert!(!body.contains(secret), "backfilled historical file with recent mtime must be scrubbed");
+        assert!(body.contains("[redacted by bob"), "tombstone must replace backfilled row");
+    }
+
+    #[test]
+    fn redact_fail_closed_scans_boundary_days_minus_1_and_minus_2_with_old_mtime() {
+        let scratch = Scratch::new("boundary-days");
+        let store = scratch.store();
+        let target_id = "a30000000001";
+        let secret = "BOUNDARY-DAY-SECRET-2B";
+        let target_row = json!({
+            "id": target_id,
+            "ts": "2026-12-19T00:05:00Z",
+            "from": "alice",
+            "text": secret,
+            "ksig": fake_ksig(),
+        });
+        write_room_rows(&store, "ops", std::slice::from_ref(&target_row));
+
+        let day_minus_1 = store.journal_dir().join("chat-2026-12-18.log");
+        let day_minus_2 = store.journal_dir().join("chat-2026-12-17.log");
+        let content = framed_journal(&[signed_journal_entry(&target_row, "ops")]);
+        fs::write(&day_minus_1, &content).unwrap();
+        fs::write(&day_minus_2, &content).unwrap();
+        // Even with mtime > 24h before orig, the 2-day calendar margin forces scanning.
+        set_mtime_utc(&day_minus_1, "2026-12-16T00:00:00Z");
+        set_mtime_utc(&day_minus_2, "2026-12-15T00:00:00Z");
+
+        let (_, notes, rc, _) = Redactor { store: &store }.answer(&redact_req(target_id, "leak"), "bob");
+        assert_eq!(rc, 0, "redact failed: notes={notes:?}");
+        for (label, path) in [("orig_day - 1", &day_minus_1), ("orig_day - 2", &day_minus_2)] {
+            let body = fs::read_to_string(path).unwrap();
+            assert!(!body.contains(secret), "{label} file must be scrubbed even with old mtime");
+            assert!(body.contains("[redacted by bob"), "{label} file must carry tombstone");
+        }
+    }
+
+    #[test]
+    fn redact_fail_closed_scans_non_dated_journal_filename_with_old_mtime() {
+        let scratch = Scratch::new("non-dated");
+        let store = scratch.store();
+        let target_id = "a40000000001";
+        let secret = "NON-DATED-SECRET-2C";
+        let target_row = json!({
+            "id": target_id,
+            "ts": "2026-12-19T12:00:00Z",
+            "from": "alice",
+            "text": secret,
+            "ksig": fake_ksig(),
+        });
+        write_room_rows(&store, "ops", std::slice::from_ref(&target_row));
+
+        let legacy = store.journal_dir().join("chat-legacy.log");
+        let invalid_cal = store.journal_dir().join("chat-2026-02-30.log");
+        let content = framed_journal(&[signed_journal_entry(&target_row, "ops")]);
+        fs::write(&legacy, &content).unwrap();
+        fs::write(&invalid_cal, &content).unwrap();
+        set_mtime_utc(&legacy, "2026-10-01T00:00:00Z");
+        set_mtime_utc(&invalid_cal, "2026-10-01T00:00:00Z");
+
+        let (_, notes, rc, _) = Redactor { store: &store }.answer(&redact_req(target_id, "leak"), "bob");
+        assert_eq!(rc, 0, "redact failed: notes={notes:?}");
+        for (label, path) in [("chat-legacy.log", &legacy), ("chat-2026-02-30.log", &invalid_cal)] {
+            let body = fs::read_to_string(path).unwrap();
+            assert!(!body.contains(secret), "{label} must be scrubbed fail-closed");
+            assert!(body.contains("[redacted by bob"), "{label} must carry tombstone");
+        }
+    }
+
+    #[test]
+    fn redact_fail_closed_scans_historical_file_when_orig_ts_missing_or_unparseable() {
+        // Subcase 1: unparseable orig["ts"]
+        let scratch_bad = Scratch::new("bad-ts");
+        let store_bad = scratch_bad.store();
+        let id_bad = "a50000000001";
+        let secret_bad = "UNPARSEABLE-TS-SECRET-2D";
+        let row_bad = json!({
+            "id": id_bad,
+            "ts": "not-a-timestamp",
+            "from": "alice",
+            "text": secret_bad,
+            "ksig": fake_ksig(),
+        });
+        write_room_rows(&store_bad, "ops", std::slice::from_ref(&row_bad));
+        let old_bad = store_bad.journal_dir().join("chat-2026-10-01.log");
+        fs::write(
+            &old_bad,
+            framed_journal(&[raw_trailer_journal_entry(
+                "2026-10-01T10:00:00Z",
+                "ops",
+                "alice",
+                secret_bad,
+                &row_bad,
+            )]),
+        )
+        .unwrap();
+        set_mtime_utc(&old_bad, "2026-10-01T23:59:00Z");
+
+        let (_, notes, rc, _) = Redactor { store: &store_bad }.answer(&redact_req(id_bad, "leak"), "bob");
+        assert_eq!(rc, 0, "redact with unparseable ts failed: notes={notes:?}");
+        let body_bad = fs::read_to_string(&old_bad).unwrap();
+        assert!(!body_bad.contains(secret_bad), "old journal must be scrubbed when orig ts is unparseable");
+
+        // Subcase 2: missing orig["ts"]
+        let scratch_missing = Scratch::new("missing-ts");
+        let store_missing = scratch_missing.store();
+        let id_missing = "a50000000002";
+        let secret_missing = "MISSING-TS-SECRET-2D";
+        let row_missing = json!({
+            "id": id_missing,
+            "from": "alice",
+            "text": secret_missing,
+            "ksig": fake_ksig(),
+        });
+        write_room_rows(&store_missing, "ops", std::slice::from_ref(&row_missing));
+        let old_missing = store_missing.journal_dir().join("chat-2026-10-01.log");
+        fs::write(
+            &old_missing,
+            framed_journal(&[raw_trailer_journal_entry(
+                "2026-10-01T10:00:00Z",
+                "ops",
+                "alice",
+                secret_missing,
+                &row_missing,
+            )]),
+        )
+        .unwrap();
+        set_mtime_utc(&old_missing, "2026-10-01T23:59:00Z");
+
+        let (_, notes, rc, _) = Redactor { store: &store_missing }.answer(&redact_req(id_missing, "leak"), "bob");
+        assert_eq!(rc, 0, "redact with missing ts failed: notes={notes:?}");
+        let body_missing = fs::read_to_string(&old_missing).unwrap();
+        assert!(!body_missing.contains(secret_missing), "old journal must be scrubbed when orig ts is missing");
+    }
+
+    #[test]
+    fn redact_scrubs_later_day_reply_quoting_orig() {
+        let scratch = Scratch::new("later-reply");
+        let store = scratch.store();
+        let target_id = "a60000000001";
+        let reply_id = "a60000000002";
+        let secret = "QUOTED-LATER-DAY-SECRET-2E";
+        let orig_row = json!({
+            "id": target_id,
+            "ts": "2026-12-18T12:00:00Z",
+            "from": "alice",
+            "text": secret,
+            "ksig": fake_ksig(),
+        });
+        let reply_row = json!({
+            "id": reply_id,
+            "ts": "2026-12-19T12:00:00Z",
+            "from": "carol",
+            "text": "following up next day",
+            "reply_to": target_id,
+            "rfrom": "alice",
+            "rts": "2026-12-18T12:00:00Z",
+            "rtext": secret,
+            "ksig": fake_ksig(),
+        });
+        write_room_rows(&store, "ops", &[orig_row.clone(), reply_row.clone()]);
+
+        let day18 = store.journal_dir().join("chat-2026-12-18.log");
+        let day19 = store.journal_dir().join("chat-2026-12-19.log");
+        fs::write(&day18, framed_journal(&[signed_journal_entry(&orig_row, "ops")])).unwrap();
+        fs::write(&day19, framed_journal(&[signed_journal_entry(&reply_row, "ops")])).unwrap();
+        set_mtime_utc(&day18, "2026-12-18T12:01:00Z");
+        set_mtime_utc(&day19, "2026-12-19T12:01:00Z");
+
+        let (_, notes, rc, _) = Redactor { store: &store }.answer(&redact_req(target_id, "leak"), "bob");
+        assert_eq!(rc, 0, "redact failed: notes={notes:?}");
+        let body18 = fs::read_to_string(&day18).unwrap();
+        let body19 = fs::read_to_string(&day19).unwrap();
+        assert!(!body18.contains(secret), "orig day journal must be scrubbed");
+        assert!(body18.contains("[redacted by bob"), "orig day journal must carry tombstone");
+        assert!(!body19.contains(secret), "later-day quoting reply journal must be scrubbed");
+    }
+
+    #[test]
+    fn journal_file_may_hold_row_unit_boundaries_and_fail_closed() {
+        let scratch = Scratch::new("guard-unit");
+        let dir = scratch.0.join("j");
+        fs::create_dir_all(&dir).unwrap();
+
+        let orig = json!({"ts": "2026-12-19T12:00:00Z"}).as_object().cloned().unwrap();
+        let bad_ts = json!({"ts": "garbage"}).as_object().cloned().unwrap();
+        let no_ts = Map::new();
+
+        // Both conditions met: orig_day - 3 and mtime strictly < orig_epoch_s - 86400s -> skip (false).
+        let skip_path = dir.join("chat-2026-12-16.log");
+        fs::write(&skip_path, b"").unwrap();
+        set_mtime_utc(&skip_path, "2026-12-18T11:59:59Z");
+        assert!(!journal_file_may_hold_row(&skip_path, &orig));
+        assert!(journal_file_may_hold_row(&skip_path, &bad_ts));
+        assert!(journal_file_may_hold_row(&skip_path, &no_ts));
+
+        // Exact mtime boundary (orig_epoch_s - 86400s) -> fail closed (true).
+        set_mtime_utc(&skip_path, "2026-12-18T12:00:00Z");
+        assert!(journal_file_may_hold_row(&skip_path, &orig));
+
+        // Exact day boundary (orig_day - 2) even with ancient mtime -> fail closed (true).
+        let day_m2 = dir.join("chat-2026-12-17.log");
+        fs::write(&day_m2, b"").unwrap();
+        set_mtime_utc(&day_m2, "2026-10-01T00:00:00Z");
+        assert!(journal_file_may_hold_row(&day_m2, &orig));
+
+        // Invalid calendar date and non-dated filename -> fail closed (true).
+        let bad_cal = dir.join("chat-2026-02-30.log");
+        fs::write(&bad_cal, b"").unwrap();
+        set_mtime_utc(&bad_cal, "2026-10-01T00:00:00Z");
+        assert!(journal_file_may_hold_row(&bad_cal, &orig));
+
+        let extra = dir.join("chat-extra.log");
+        fs::write(&extra, b"").unwrap();
+        set_mtime_utc(&extra, "2026-10-01T00:00:00Z");
+        assert!(journal_file_may_hold_row(&extra, &orig));
+
+        // Missing file (unreadable metadata) -> fail closed (true).
+        assert!(journal_file_may_hold_row(&dir.join("chat-2026-10-01.log"), &orig));
+
+        // Symlink and directory with historical name -> fail closed (true) so read_regular refuses them.
+        let link_path = dir.join("chat-2026-10-02.log");
+        std::os::unix::fs::symlink(&skip_path, &link_path).unwrap();
+        assert!(journal_file_may_hold_row(&link_path, &orig));
+
+        let dir_path = dir.join("chat-2026-10-03.log");
+        fs::create_dir(&dir_path).unwrap();
+        assert!(journal_file_may_hold_row(&dir_path, &orig));
+
+        // Pre-1970 mtime -> fail closed (true) when the filesystem supports setting pre-epoch times.
+        let pre_epoch = dir.join("chat-2026-10-04.log");
+        fs::write(&pre_epoch, b"").unwrap();
+        if let Some(before_1970) = UNIX_EPOCH.checked_sub(Duration::from_secs(3600)) {
+            let f = fs::OpenOptions::new().write(true).open(&pre_epoch).unwrap();
+            if f.set_times(FileTimes::new().set_modified(before_1970)).is_ok() {
+                assert!(journal_file_may_hold_row(&pre_epoch, &orig));
+            }
+        }
+    }
+
+    #[test]
+    fn redact_clamps_future_row_ts_to_now_and_scrubs_today_journal() {
+        let scratch = Scratch::new("future-ts");
+        let store = scratch.store();
+        let now_ts = UtcTimestamp::now().expect("current UTC timestamp");
+        let now_secs = now_ts.unix_parts().0;
+        let future_ts = UtcTimestamp::from_unix_parts(now_secs + 5 * 86_400, 0)
+            .expect("future UTC timestamp")
+            .format_utc_seconds();
+        let today_date = &now_ts.format_utc_seconds()[..10];
+        let minus_two_date = &UtcTimestamp::from_unix_parts(now_secs - 2 * 86_400, 0)
+            .expect("now-2d UTC timestamp")
+            .format_utc_seconds()[..10];
+
+        let target_id = "f11100000001";
+        let secret = "FUTURE-CLOCK-SECRET-5D-AHEAD";
+        let orig_row = json!({
+            "id": target_id,
+            "ts": future_ts,
+            "from": "alice",
+            "text": secret,
+            "ksig": fake_ksig(),
+        });
+        let orig_map = orig_row.as_object().cloned().unwrap();
+        write_room_rows(&store, "ops", std::slice::from_ref(&orig_row));
+
+        let today_log = store.journal_dir().join(format!("chat-{today_date}.log"));
+        fs::write(&today_log, framed_journal(&[signed_journal_entry(&orig_row, "ops")])).unwrap();
+        set_mtime_utc(&today_log, &now_ts.format_utc_seconds());
+
+        let minus_two_log = store.journal_dir().join(format!("chat-{minus_two_date}.log"));
+        fs::write(&minus_two_log, b"").unwrap();
+        set_mtime_utc(&minus_two_log, "2026-10-01T00:00:00Z");
+
+        assert!(
+            journal_file_may_hold_row(&today_log, &orig_map),
+            "a row with ts 5 days ahead of now must never skip today's journal"
+        );
+        assert!(
+            journal_file_may_hold_row(&minus_two_log, &orig_map),
+            "clamping to now must preserve the 2-day margin before today"
+        );
+
+        let (_, notes, rc, _) = Redactor { store: &store }.answer(&redact_req(target_id, "leak"), "bob");
+        assert_eq!(rc, 0, "redact failed: notes={notes:?}");
+        let body = fs::read_to_string(&today_log).unwrap();
+        assert!(!body.contains(secret), "future-ts secret must be scrubbed from today's journal");
+        assert!(body.contains("[redacted by bob"), "tombstone must replace future-ts row in today's journal");
+    }
 }

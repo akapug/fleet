@@ -1219,8 +1219,8 @@ fn release_lane(
         // The room is retired BEFORE the lease goes back: a release finishes whole or releases nothing, so no lease-free
         // room is left for nobody to finish.
         if retire {
-            let qualified = if landed { tip.as_deref() } else { None };
-            if let Some(kept) = retire_room(settings, tasks.root(), &root, &path, held_lease.as_deref(), &branch, qualified, panes) {
+            let superseded_by = (gone.is_some() && !park && !landed).then_some(seat);
+            if let Some(kept) = retire_room(settings, tasks.root(), &root, &path, held_lease.as_deref(), &branch, tip.as_deref(), superseded_by, panes) {
                 let stays = if now.is_some() { format!(" ({res} stays held)") } else { String::new() };
                 let mut all = lines.clone();
                 all.push(format!("fab work: room {path} kept: {kept}; nothing released{stays}. Cure that, then retry: {again}"));
@@ -1389,7 +1389,7 @@ fn gone_grant_proof(
 }
 
 #[allow(clippy::too_many_arguments)] // the room, the proofs the release already holds and the pane reading
-fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, lease: Option<&str>, branch: &str, tip: Option<&str>, panes: Panes) -> Option<String> {
+fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, lease: Option<&str>, branch: &str, tip: Option<&str>, superseded_by: Option<&str>, panes: Panes) -> Option<String> {
     let cx = crate::retire::Cx::new(st, state);
     let reason = lease.map(|l| format!("lease:{}", crate::text::cut(l, 8)));
     let room = Path::new(path);
@@ -1406,9 +1406,12 @@ fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, lease: Opti
     let want = crate::retire::Want { kind: "lane", phantom: false, lease_lock: reason.as_deref() };
     let mut observe = || -> Result<crate::retire::Snap, Keep> {
         custody()?;
-        let snap = crate::retire::snapshot(&cx, root, room, &want)?;
+        let mut snap = crate::retire::snapshot(&cx, root, room, &want)?;
         if snap.branch.as_deref() != Some(&format!("refs/heads/{branch}")) || tip.is_some_and(|t| t != snap.head) {
             return Err(Keep::Unknown("the room's tip or branch changed after release qualified it".into()));
+        }
+        if tip.is_some() {
+            snap.superseded_by = superseded_by.map(str::to_owned);
         }
         Ok(snap)
     };
@@ -1446,7 +1449,7 @@ mod tests {
     /// A state root and a one-commit repository beside it.
     fn estate(tag: &str) -> (PathBuf, PathBuf) {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("current-work-{tag}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-work-{tag}-{}-{nanos}", std::process::id()));
         let (root, repo) = (dir.join("state"), dir.join("proj"));
         std::fs::create_dir_all(root.join("chat")).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
@@ -1485,6 +1488,68 @@ mod tests {
         assert_eq!(record(&repo), Vec::<String>::new(), "a lane record stood with no grant");
         assert!(!root.join("chat/.claims.json").exists());
         assert!(!repo.with_file_name("proj-wt").join("lane-x").exists());
+    }
+
+    #[test]
+    fn only_completed_supersession_settles_an_unlanded_tip() {
+        for flag in ["--park", "--superseded=replaced by another lane"] {
+            let (root, repo) = estate("superseded");
+            let said = claim(&root, &repo);
+            assert_eq!(said.code, 0, "{}", said.stderr());
+            let grants: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
+            let lease = grants["worktree:proj:lane-x"]["lease"].as_str().unwrap();
+            let room = repo.with_file_name("proj-wt").join("lane-x");
+            std::fs::write(room.join("change"), b"unlanded\n").unwrap();
+            if flag == "--park" {
+                assert!(git_in(&repo, &["config", "user.name", "t"]).status.success());
+                assert!(git_in(&repo, &["config", "user.email", "t@t"]).status.success());
+            } else {
+                assert!(git_in(&room, &["add", "change"]).status.success());
+                assert!(git_in(&room, &["commit", "-qm", "unlanded"]).status.success());
+            }
+            let tip = git_in(&room, &["rev-parse", "HEAD"]).stdout;
+            let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+            let args = ["lane-x", "--repo", repo.to_str().unwrap(), "--lease", lease, flag].map(String::from);
+            let said = work_at(&crate::Tasks::open(&root), "release", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();
+            assert_eq!(said.code, 0, "{flag}: {}", said.stderr());
+            let branch = "refs/heads/lane/lane-x";
+            let kept = git_in(&repo, &["rev-parse", "--verify", branch]);
+            assert!(kept.status.success());
+            let common = repo.join(".git").canonicalize().unwrap();
+            let journal = root.join("worktree-retirement").join(fleetd_infra::crypto::sha256_hex(common.as_os_str().as_encoded_bytes()));
+            if flag == "--park" {
+                assert!(room.is_dir());
+                assert_ne!(kept.stdout, tip);
+                assert!(!journal.exists() || std::fs::read_dir(journal).unwrap().next().is_none());
+            } else {
+                assert!(!room.exists());
+                assert_eq!(kept.stdout, tip);
+                let mut phases = Vec::new();
+                let completions = journal.join(std::str::from_utf8(&tip).unwrap().trim());
+                for entry in std::fs::read_dir(&journal).unwrap().chain(std::fs::read_dir(&completions).unwrap()) {
+                    let path = entry.unwrap().path();
+                    if path == completions {
+                        continue;
+                    }
+                    let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    let phase = doc["phase"].as_str().unwrap();
+                    assert!(path.file_name().unwrap().to_str().unwrap().starts_with(&format!("{phase}-")));
+                    assert_eq!(path.extension().unwrap(), "json");
+                    phases.push(phase.to_owned());
+                    if phase == "completed" {
+                        assert_eq!(doc["disposition"], "superseded");
+                        assert_eq!(doc["seat"], "seat-me");
+                        assert_eq!(doc["snapshot"]["branch"], branch);
+                        assert_eq!(doc["snapshot"]["head"], std::str::from_utf8(&tip).unwrap().trim());
+                    } else {
+                        assert!(doc.get("disposition").is_none());
+                    }
+                }
+                phases.sort();
+                assert_eq!(phases, ["completed", "intent"]);
+            }
+            std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+        }
     }
 
     /// A busy board must not turn a release into a successful lease-only operation, or park before refusing.
@@ -1747,6 +1812,7 @@ mod security_tests {
             &room.path,
             Some(non_ascii_lease),
             "lane/demo",
+            None,
             None,
             &|| Ok(Default::default()),
         );

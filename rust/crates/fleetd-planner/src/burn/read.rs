@@ -1171,7 +1171,7 @@ mod poolfold_age_tests {
     use super::*;
 
     #[test]
-    fn historical_text_words_ages_as_prior_poolfold() {
+    fn historical_text_words_ages_in_hours_and_days() {
         let now = 1_800_000_000.0;
         let fig = Py::obj([
             ("at", Py::Float(now - 5400.0)),

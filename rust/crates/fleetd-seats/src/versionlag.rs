@@ -167,7 +167,7 @@ fn read_asar_version(asar: &Path) -> Option<String> {
 
 /// A process's start, seconds since the epoch: `/proc/stat` btime plus `/proc/<pid>/stat` field 22 over the clock ticks
 /// (or `PROC_PIDTBSDINFO` on macOS).
-fn started(proc_root: &Path, pid: u32) -> Option<f64> {
+fn started_with_btime(proc_root: &Path, pid: u32, btime: Option<f64>) -> Option<f64> {
     #[cfg(target_os = "macos")]
     if proc_root == Path::new("/proc") {
         return fleetd_infra::proc::macos_bsdinfo(pid)
@@ -175,7 +175,7 @@ fn started(proc_root: &Path, pid: u32) -> Option<f64> {
             .flatten()
             .map(|info| info.start_epoch_secs());
     }
-    let btime = crate::gather::Boot::read(proc_root).epoch.ok().filter(|b| *b > 0.0)?;
+    let btime = btime.or_else(|| crate::gather::Boot::read(proc_root).epoch.ok().filter(|b| *b > 0.0))?;
     let stat = small(&proc_root.join(pid.to_string()).join("stat"), STAT_MAX).ok()?;
     let after = stat.rsplit_once(')')?.1;
     let ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
@@ -186,6 +186,11 @@ fn started(proc_root: &Path, pid: u32) -> Option<f64> {
 /// A small text file read through fleetd-infra's no-follow reader, at most `max` bytes.
 fn small(path: &Path, max: u64) -> std::io::Result<String> {
     fleetd_infra::fs::read_no_follow(path, max, false).map(|(raw, _)| String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// Stat-cached regular-file text read for disk records (runtime file, release tag, pid record); never `/proc`.
+fn small_cached(path: &Path, max: u64) -> std::io::Result<String> {
+    fleetd_infra::filecache::read_bounded(path, max).map(|raw| String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn owned_by(proc_root: &Path, pid: u32, uid: Option<u32>) -> bool {
@@ -210,16 +215,16 @@ fn part(role: &str, pid: u32, version: Option<String>, exe: Option<String>, why:
 }
 
 /// The GUI the runtime file names, when that pid is alive and this user's.
-fn gui(look: &OrcaLook) -> Result<Value, String> {
+fn gui(look: &OrcaLook, btime: Option<f64>) -> Result<Value, String> {
     let file = look.runtime_file.ok_or("no Orca runtime file is set (bones.desktop_wake.orca_runtime_file)")?;
-    let raw = small(file, RECORD_MAX).map_err(|e| format!("{} did not read ({e})", file.display()))?;
+    let raw = small_cached(file, RECORD_MAX).map_err(|e| format!("{} did not read ({e})", file.display()))?;
     let doc: Value = serde_json::from_str(&raw).map_err(|e| format!("{} is not JSON ({e})", file.display()))?;
     let pid = doc.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok())
         .ok_or_else(|| format!("{} names no pid", file.display()))?;
     if !look.proc_root.join(pid.to_string()).is_dir() || !owned_by(look.proc_root, pid, look.uid) {
         return Err(format!("the GUI pid {pid} {} names is not running", file.display()));
     }
-    let start = started(look.proc_root, pid);
+    let start = started_with_btime(look.proc_root, pid, btime);
     let Ok(exe) = std::fs::read_link(look.proc_root.join(pid.to_string()).join("exe")) else {
         return Ok(part("gui", pid, None, None, Some(format!("pid {pid}'s exe did not read: UNKNOWN, never behind")), start));
     };
@@ -231,14 +236,17 @@ fn gui(look: &OrcaLook) -> Result<Value, String> {
 }
 
 /// Every daemon of this user, one per socket (an AppImage daemon is two processes, its runtime and the Electron it runs).
-fn daemons(look: &OrcaLook) -> Result<Vec<Value>, String> {
+fn daemons(look: &OrcaLook, btime: Option<f64>) -> Result<Vec<Value>, String> {
     let entries = std::fs::read_dir(look.proc_root).map_err(|e| format!("{} did not list ({e})", look.proc_root.display()))?;
     let mut pids: Vec<u32> = entries.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
     pids.sort_unstable();
     let mut by_socket: BTreeMap<String, Value> = BTreeMap::new();
     for pid in pids {
+        if !owned_by(look.proc_root, pid, look.uid) {
+            continue;
+        }
         let comm = small(&look.proc_root.join(pid.to_string()).join("comm"), STAT_MAX).unwrap_or_default();
-        if !comm.trim().to_ascii_lowercase().starts_with("orca") || !owned_by(look.proc_root, pid, look.uid) {
+        if !comm.trim().to_ascii_lowercase().starts_with("orca") {
             continue;
         }
         let Some(words) = argv(look.proc_root, pid) else { continue };
@@ -257,7 +265,7 @@ fn daemons(look: &OrcaLook) -> Result<Vec<Value>, String> {
             extract_scope_nonce(&cg, "orca-daemon-")
         });
         let pid_record = flag(&words, "--pid-record");
-        let proc_start = started(look.proc_root, pid);
+        let proc_start = started_with_btime(look.proc_root, pid, btime);
         let mut got = part("daemon", pid, version, exe, why, proc_start);
         got["socket"] = json!(&socket);
         if let Some(n) = nonce {
@@ -280,7 +288,7 @@ fn daemons(look: &OrcaLook) -> Result<Vec<Value>, String> {
 }
 
 fn read_pid_record_started_ms(path: &Path) -> Option<f64> {
-    let raw = small(path, RECORD_MAX).ok()?;
+    let raw = small_cached(path, RECORD_MAX).ok()?;
     let doc: Value = serde_json::from_str(&raw).ok()?;
     doc.get("startedAtMs").and_then(Value::as_f64).filter(|v| v.is_finite())
 }
@@ -334,19 +342,23 @@ struct TerminalHostProc {
 
 fn terminal_hosts(look: &OrcaLook) -> Vec<TerminalHostProc> {
     let Ok(entries) = std::fs::read_dir(look.proc_root) else { return Vec::new() };
+    let btime = crate::gather::Boot::read(look.proc_root).epoch.ok().filter(|b| *b > 0.0);
     let mut pids: Vec<u32> = entries.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
     pids.sort_unstable();
     let mut out = Vec::new();
     for pid in pids {
+        if !owned_by(look.proc_root, pid, look.uid) {
+            continue;
+        }
         let comm = small(&look.proc_root.join(pid.to_string()).join("comm"), STAT_MAX).unwrap_or_default();
-        if !comm.trim().to_ascii_lowercase().starts_with("orca-terminal-h") || !owned_by(look.proc_root, pid, look.uid) {
+        if !comm.trim().to_ascii_lowercase().starts_with("orca-terminal-h") {
             continue;
         }
         let exe = std::fs::read_link(look.proc_root.join(pid.to_string()).join("exe")).ok().map(|p| p.to_string_lossy().into_owned());
         let nonce = small(&look.proc_root.join(pid.to_string()).join("cgroup"), STAT_MAX)
             .ok()
             .and_then(|cg| extract_scope_nonce(&cg, "orca-terminal-host-"));
-        out.push(TerminalHostProc { pid, exe, nonce, started: started(look.proc_root, pid) });
+        out.push(TerminalHostProc { pid, exe, nonce, started: started_with_btime(look.proc_root, pid, btime) });
     }
     out
 }
@@ -444,7 +456,7 @@ pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64,
             .or_else(|| newest_host.as_ref().and_then(|h| h.started))
             .or_else(|| matched_daemon.and_then(|d| d.get("started").and_then(Value::as_f64)))
             .or_else(|| matched_host.and_then(|h| h.started))
-            .or_else(|| started(look.proc_root, *seat_pid))
+            .or_else(|| started_with_btime(look.proc_root, *seat_pid, None))
             .unwrap_or(now);
         let age_s = (now - since).max(0.0);
         let overdue = age_s >= overdue_s;
@@ -548,13 +560,14 @@ pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64,
 
 /// One look at Orca: `{"parts": [...], "bar", "bar_from", "since", "notes": [...]}`.
 pub fn read_orca(look: &OrcaLook) -> Value {
+    let btime = crate::gather::Boot::read(look.proc_root).epoch.ok().filter(|b| *b > 0.0);
     let mut notes: Vec<String> = Vec::new();
     let mut parts = Vec::new();
-    match gui(look) {
+    match gui(look, btime) {
         Ok(got) => parts.push(got),
         Err(why) => notes.push(why),
     }
-    match daemons(look) {
+    match daemons(look, btime) {
         Ok(found) => parts.extend(found),
         Err(why) => notes.push(why),
     }
@@ -570,7 +583,7 @@ pub fn read_orca(look: &OrcaLook) -> Value {
         }
     };
     if let Some(tag_file) = look.release_tag_file {
-        match small(tag_file, RECORD_MAX) {
+        match small_cached(tag_file, RECORD_MAX) {
             Ok(tag) => {
                 let tag = tag.trim().trim_start_matches('v').to_owned();
                 let since = std::fs::metadata(tag_file).ok().map(|m| m.mtime() as f64);

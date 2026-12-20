@@ -442,7 +442,8 @@ export interface FactTable {
    */
   "quote.key": { args: [sentence: string]; answer: string };
   /** `state_claim`'s read of the system at the act: whether `subject` holds `read` (`live`, `landed`, `assigned`,
-   *  `exists`), `object` the seat an `assigned` read names or null, `paths` the file paths the claim's sentence names
+   *  `exists`, `stuck` — the seats duty's last computed verdict for a seat, fresh within state_claim.stuck_fresh_s),
+   *  `object` the seat an `assigned` read names or null, `paths` the file paths the claim's sentence names
    *  (the checkouts a git read may resolve in beside the cwd's) when it names any (`state_claim.rs`). */
   "state.read": {
     args: [{ readonly read: string; readonly subject: string; readonly object: string | null; readonly paths?: readonly string[] }];
@@ -542,6 +543,13 @@ export interface FactTable {
    * The full board exceeds the fact's 64 KiB cap; `capacity.line` uses the rendered wall instead of the pools. */
   "capacity.read": { args: [seat: string]; answer: Json };
   "width.notes": { args: [seat: string]; answer: readonly string[] };
+  /** The open lane deficits of the width projection (fleetd-planner width.rs `owing`), oldest first: each seat with idle lanes
+   *  beside a held, not-running row, as `{seat, project, owes, task, since}`; [] where none is open or the sensor is unwired. */
+  "width.owing": { args: []; answer: readonly { readonly seat: string; readonly project: string | null; readonly owes: number; readonly task: string; readonly since: number }[] };
+  /** The homed-waste clause for a project lead's own pool (fleetd-planner facts.rs `homed_waste`): when its project's
+   *  homed pool strands more than capacity.mode.refill_waste_pct of its capacity at its soonest refill, the lane budget
+   *  that spends it by then; null where no homed pool, no walk, or no waste past the share. */
+  "homed.waste": { args: []; answer: string | null };
   /** `capacity.line(reading, spawning=True)`: the one capacity-and-pace line. */
   "capacity.line": { args: [reading: Json]; answer: string };
   /** `registry.record_for_cwd(cwd)`'s project key, or null. */

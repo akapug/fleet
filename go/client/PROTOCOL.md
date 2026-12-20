@@ -45,7 +45,9 @@ depth never breaks the socket and the endpoint stays where this names it.
   request gets a close.
 - **Per-phase deadlines**: connect, the hello round trip, and the request
   round trip are each bounded independently by the client's `--timeout`
-  (default 2000 ms). A slow handshake does not eat the call budget and vice
+  (default 2000 ms, or the op's `client.op_deadline_ms` rank where the client
+  reads it: a verb the front may run to its handler deadline gets a budget
+  that covers it). A slow handshake does not eat the call budget and vice
   versa. fleetd should treat each phase's deadline as the client's whole
   patience for that phase.
 
@@ -399,11 +401,11 @@ the action goes ahead (https://code.claude.com/docs/en/hooks). A miss
 must be a non-blocking error: fleetd down may never arrest every hooked
 call. The residual is per-harness — only Claude Code's
 no-answer exit semantics are verified against its docs; codex and the
-others are unread — so the hook renderer (gen 1's `spec_command`; here the release door's
+others are unread — so the hook renderer (early's `spec_command`; here the release door's
 `_front_hook_command` in the release deploy script) renders
 `fleetc hook` only for a home whose harness `hooks.fleetc_harnesses` names.
 
-**The always-hold denials (the rebuild plan: explicit denials and nested-spawn
+**The always-hold denials (explicit denials and nested-spawn
 refusal always hold).** Ahead of any miss fleetd publishes `<state root>/hook-holds.json`
 (fleetd/hooks/holds.py), the state root being the socket's grandparent, beside
 `hooks-unanswered.jsonl`. On every NO ANSWER, and only then, the client reads
@@ -443,7 +445,7 @@ gone and a root no fleetd has served are each still the caller's own answer.
 Consequences, stated so neither side guesses:
 
 - **Unavailable never refuses.** A missing handler, an over-budget call or
-  an internal error produces `ok:false` — never a denial. the rebuild plan:
+  an internal error produces `ok:false` — never a denial:
   a timeout or a missing handler alone never refuses a call,
   because it arrests the fleet; an unanswered call runs and is counted,
   loudly. Until a gate policy registers, fleetd has no answer for any
@@ -624,7 +626,7 @@ union each handler's declared fields:
 
 `store.learning` is an authenticated read bridge, not a task or rule writer. The only request field is an exact canonical task id. `compose(..., task_source=source, learning_scope={"project_id": authenticated_project_id, "project": canonical_task_project_name, "cwd": explicit_source_cwd})` adapts the SAME strict canonical task owner used by task reads, not a supplied snapshot or another fold. The host explicitly binds one authenticated project id to one task project name: these are different namespaces, never inferred from request data, cwd or daemon environment. The adapter delegates to `canonical_reader`, which checks current authenticated authority before acquisition and again before return, and fences the task's project before detached public/comment hydration. It uses the canonical task comment reader's digest/length/task-bound archive and whole-text proofs; unreadable comments refuse, and source failure remains UNKNOWN. Without both source and scope, the default remains `canonical_task_reader_unavailable`; a scope without a source refuses composition. Qualification uses isolated synthetic tasks only. No operational host binding, real-state capture or route activation is claimed.
 
-A closed task needs a nonempty error `note`, a `closed_reason`, and a latest task comment beginning `fleet-learning/1 ` followed by JSON `{task,cause,change,rule,checks:[{text,expect}]}`. `rule` is an exact typed canonical store identity, and `checks` needs both a positive prompt and an allowed neighbor. Native scope, status, expiry and resolver ranking apply. A passing read returns BASIC, probe hashes and an evidence digest; a failed or missing link returns a named REFUSED, and source failure remains UNKNOWN. Limits are `learning.max_checks` and `learning.max_postmortem_bytes`. Every read rechecks current state; no assessment is persisted, no watcher is armed, and retrieval is not enforcement or live healing. There is no new CLI registration or route cutover.
+A closed task needs a nonempty error `note`, a `closed_reason`, and a latest task comment beginning `fleet-learning/1 ` followed by JSON `{task,cause,change,rule,checks:[{text,expect}]}`. `rule` is an exact typed canonical store identity, and `checks` needs both a positive prompt and an allowed neighbor. Native scope, status, expiry and resolver ranking apply. A passing read returns BASIC, probe hashes and an evidence digest; a failed or missing link returns a named REFUSED, and source failure remains UNKNOWN. Limits are `learning.max_checks` and `learning.max_postmortem_bytes`. Every read rechecks current state; no assessment is persisted, no watcher is armed, and retrieval is not enforcement or live healing. There is no new CLI registration or route change.
 
 `cli.run` is a moved seat or session verb, its words as typed: it answers `{lines,notes,rc}`, and a flag fleetd hasn't taken answers
 `not_moved:true` so the old release serves that spelling. `exec` (`{argv,env,cwd,unset}`) tells the client what to become in its own pane.
@@ -802,7 +804,7 @@ The staging-only copied-estate task reader, its task-facts join and its proof ru
 
 `fab task priorities` is answered by the native task record (fleetd/follow.py), ranked by
 `tasks.priorities` through `taskrows.priorities`. The source-only priorities leaves moved from
-gen 1 (taskevidence, taskpriorities, priorityinputs: the evidence seam, the archive/stall policy
+early (taskevidence, taskpriorities, priorityinputs: the evidence seam, the archive/stall policy
 projection and its gather inputs) were never composed into a verb and were removed on 11-19
 with the `tasks.archive.*`, `tasks.mix.*`, `tasks.top.*` and `tasks.stall_notify.*` keys only
 they read.
@@ -826,7 +828,7 @@ The old public priorities effect is not read-only despite its description:
 root); stale cached evidence invokes `_spawn_refresh`, whose child calls
 `refresh_evidence` (directory/lock acquisition, `gather`, then `write_evidence`).
 Afterward the view applies stall annotations and optional top/seat projections.
-The approved rebuild contract moves public-priorities refresh to task WRITE:
+The native task contract moves public-priorities refresh to task WRITE:
 a task read writes nothing, and the resident alone owns its in-memory fold/cache.
 The old stderr/cache/lock effects are therefore explained differences, not
 permission for another evidence writer. The write-triggered refresh and all
@@ -950,7 +952,9 @@ prove, prints the refusal and joins nothing.
   for one wait per seat).
 - **`chat.wait_down` retires a seat's wait and arms nothing.** The parked one answers `superseded`. Its `seat` names whose: the caller's own
   when absent, another seat's only for a key holding `seats.manage` (`capability_not_held` else). `fleetc chat wait --follow` loops one-shot
-  waits, `--once` ends a follow after one ring, and `--replace` says what the newest wait does anyway; `--replace --seat S` (or `--down --seat S`)
+  waits and is the beacon only of a seat whose `beacons.arm_recipes` recipe follows (the Claude Code harnesses, whose Monitor
+  streams each ring); any other seat's beacon is the one-shot `fleet chat wait --seat S`, a background task re-armed after each
+  wake, and its `--follow` is refused (`follow_not_this_seats_beacon`). `--once` ends a follow after one ring, and `--replace` says what the newest wait does anyway; `--replace --seat S` (or `--down --seat S`)
   for an S other than the key's own seat (`session.whoami`) takes S's waits down by name and arms nothing, since a key never waits as another seat.
   For the key's own seat, `--replace` arms the newest wait and sends `client.replace: true`, which exempts it from the duplicate-beacon refusal
   (a second live arm on one command is refused, but the caller who asked to replace is not a duplicate).
@@ -1225,6 +1229,41 @@ from `input.put`), `artifacts` (literal relative paths) and
 `wait.max_ms`). The client's `follow` loops it, never get+sleep. A placement
 retry increments the job revision and wakes this same wait after commit, even
 when the state stays ACCEPTED; a timed-out wait also refreshes queue age.
+
+**Multiplexed waits (`job-wait-mux/1`).** An opted-in follower on the
+existing forced-command SSH gateway can use one connection for several independent
+waits. Only a successful `hello` that advertises `job-wait-mux/1` permits the
+client to send `{"op":"job.wait.mux","project":"..."}`. The opener pins that
+project and the SSH identity; success is `{"ok":true,"max_jobs":N}`. The
+service policy `wait.mux_max_jobs` accepts 0 through 128 and defaults to 0 (not
+advertised). To roll back, set it to 0 and restart fabd so it reads the new
+policy; ordinary `job.wait` is unchanged.
+
+After the opener, client frames are at most 4 KiB and are either
+`{"op":"wait","id":1,"job":"job_...","seen_revision":null,"timeout_ms":30000}`
+or `{"op":"cancel","id":1}`. IDs are positive integers, unique in flight;
+each canonical job ID can have only one wait in flight on the stream. Revision
+and timeout have the ordinary `job.wait` semantics. Replies carry the same `id`
+and either `{"ok":true,"job":...}` or `{"ok":false,"error":"...","detail":"..."}`;
+later waits can answer first. Each member needs its own `job.read` grant,
+rechecked with the credential before returning a job. `cancel` drops only the
+waiting read, with no acknowledgement; it never cancels the job.
+
+An idle stream may close after `wait.max_ms`. Drain or loss permits a read-only
+reconnect from each job's last seen revision, within the existing follow
+patience; it never resubmits work. A protocol or credential error can be
+uncorrelated and close the stream. Refusal is not a fallback signal: legacy
+waits are used only when a successful hello does not advertise the feature.
+
+**A stream per follower (`job-wait-mux-follow/1`).** A fabd that advertises it
+moves the stream's own connection out of its principal's
+`stream.max_connections_per_principal` count once the opener arrives, as a
+`job.wait` moves its charge to its job; each member stays charged to
+(principal, job). Every follow of the compiled client (`fab test`/`build`/`run`,
+`fab job wait`, `fab land`, the waits of `fab tail`) then holds one stream for
+its job instead of a new channel per revision, and opens it only where the hello
+names both features; elsewhere its waits stay legacy, so a fabd without the
+charge move never sees one stream per waiting client of a key.
 
 `job.get`, `job.wait`, `job.list`, and the queued rows of `status.read` and
 `capacity.read` expose the existing queue evidence as `queue`: `waited_s`

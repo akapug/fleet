@@ -18,7 +18,7 @@ pub mod measured_speed;
 mod node_defaults;
 pub mod node_gc;
 pub mod node_gc_classes;
-pub mod event_ledger; pub mod failures; pub mod finished_history; pub mod gate_calm; pub mod grant_release; pub mod reserves; pub mod land_bridge;
+pub mod event_ledger; pub mod failures; pub mod finished_history; pub mod gate_calm; pub mod grant_release; pub mod reserves; pub mod light_node; pub mod land_bridge;
 pub mod pass_overs;
 pub mod queue_waits;
 pub mod resource_meter;
@@ -87,11 +87,15 @@ pub const WAIT_MUX_OP: &str = "job.wait.mux"; pub const WAIT_MUX_FEATURE: &str =
 pub const WAIT_MUX_FOLLOW_FEATURE: &str = "job-wait-mux-follow/1";
 pub const DEFAULT_MAX_WAITS: usize = 64; pub const DEFAULT_CONN_STACK_BYTES: usize = 2 << 20;
 pub const DEFAULT_STOP_DRAIN_FRACTION: f64 = 1.0;
+/// service.stop_drain_s: one release-stop window for both listeners, as in the node's restart budget.
+pub const DEFAULT_STOP_DRAIN_S: u64 = 5;
 pub const DEFAULT_CONN_IO_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_FULL_REFUSAL_TIMEOUT_MS: u64 = 1_000;
 pub const DEFAULT_JOB_WAIT_MAX_MS: u64 = 30_000;
 pub const DEFAULT_DISPATCH_POLL_MS: u64 = 15_000; pub const DEFAULT_PACK_THREADS: u32 = 1;
 pub const DEFAULT_OBJECT_HAVES_MAX: usize = 0; pub const DEFAULT_LOG_PAGE_BYTES: usize = 1024 * 1024;
+/// `source.ancestor_haves_max`: how many of its tip's first-parent ancestors (tip~1, ~2, ~4,...) a client whose held haves are none of them ancestors of its tip may ask one source.check about; 0 asks none.
+pub const DEFAULT_ANCESTOR_HAVES_MAX: usize = 16;
 pub const DEFAULT_MAX_RAW_STREAM_BYTES: usize = 256 * 1024 * 1024; pub const DEFAULT_STATE_FILE_MODE: u32 = 0o600;
 /// The policy key that sizes every raw upload stream (source.put's git bundle, input.put/blobs/manifest), from DEFAULT_MAX_RAW_STREAM_BYTES up to MAX_RAW_STREAM_BYTES_CEILING.
 pub const RAW_STREAM_CAP_KEY: &str = "wire.max_raw_stream_bytes";
@@ -124,7 +128,7 @@ pub const DEFAULT_MEASURED_SPEED_FACTOR_MAX: f64 = 4.0;
 pub const DEFAULT_FINISH_RUNS_KEPT: usize = 12;
 pub const DEFAULT_FINISH_RUNS_MIN: usize = 2;
 pub const DEFAULT_FINISH_WAIT_MAX_S: u64 = 120;
-/// `placement.gate_min_cores`: scripts/land's LAND_GATE_CORES 12:12 least, the cores a land gate starts on.
+/// `placement.gate_min_cores`: the usual gate guarantee; at this default, a lower land ask sets its own guarantee.
 pub const DEFAULT_GATE_MIN_CORES: u32 = 12;
 /// A family's lean is the setting `placement.family.<family>.prefer` (the family as kind_identity::family_of names it).
 pub const FAMILY_PREFER_PREFIX: &str = "placement.family.";
@@ -143,8 +147,8 @@ impl FamilyLean {
     }
 }
 
-/// The seeded leans: a cargo build fills cores; python, the checks runner, cargo check, clippy and go test run on a
-/// core's speed. Learned walls override a seed once a kind, or else its family, has placement.finish_runs_min runs.
+/// Seeded family leans: a cargo build fills cores; python, the checks runner, cargo check, clippy and go test run on a core's speed.
+/// Learned walls override a seed once a kind, or else its family, has placement.finish_runs_min runs.
 pub const DEFAULT_FAMILY_PREFER: &[(&str, FamilyLean)] = &[
     ("cargo build", FamilyLean::Wide), ("python3", FamilyLean::Fast), ("python3.14", FamilyLean::Fast),
     ("checks/run", FamilyLean::Fast), ("cargo check", FamilyLean::Fast), ("cargo clippy", FamilyLean::Fast),
@@ -288,14 +292,14 @@ pub struct FabConfig {
     pub max_connections: usize, pub max_waits: usize, pub conn_stack_bytes: usize,
     pub stop_drain_fraction: f64, pub conn_io_timeout_ms: u64, pub full_refusal_timeout_ms: u64,
     pub job_wait_max_ms: u64, pub dispatch_poll_ms: u64, pub pack_threads: u32,
-    pub object_haves_max: usize, pub log_page_bytes: usize, pub max_raw_stream_bytes: usize,
+    pub object_haves_max: usize, pub ancestor_haves_max: usize, pub log_page_bytes: usize, pub max_raw_stream_bytes: usize,
     pub state_file_mode: u32, pub lock_wait_ms: u64, pub lock_poll_ms: u64,
     pub executor_poll_ms: u64, pub child_env_allowlist: Vec<String>,
     pub scheduler_role: SchedulerRole, pub scheduler_host: Option<String>,
     pub scheduler_reserve_threads: u32, pub local_fallback_enabled: bool,
     pub local_cpu_weight: u32, pub node_quarantine_ms: u64,
     pub min_measured_idle_pct: f64, pub max_cpu_pressure_some_pct: f64,
-    /// Admission by what is free (fab placement rebuild wave 2 B, JobEngine::admit_cores): an elastic grant is at most
+    /// Admission by what is free (JobEngine::admit_cores): an elastic grant is at most
     /// placement.admit_overcommit_max x the node's measured free threads above placement.admit_idle_floor_pct of them;
     /// placement.admit_by_measured false counts every grant whole against claim capacity (the rollback).
     pub admit_overcommit_max: f64, pub admit_idle_floor_pct: f64, pub admit_by_measured: bool,
@@ -394,6 +398,7 @@ impl Default for FabConfig {
             conn_io_timeout_ms: DEFAULT_CONN_IO_TIMEOUT_MS, full_refusal_timeout_ms: DEFAULT_FULL_REFUSAL_TIMEOUT_MS,
             job_wait_max_ms: DEFAULT_JOB_WAIT_MAX_MS, dispatch_poll_ms: DEFAULT_DISPATCH_POLL_MS,
             pack_threads: DEFAULT_PACK_THREADS, object_haves_max: DEFAULT_OBJECT_HAVES_MAX,
+            ancestor_haves_max: DEFAULT_ANCESTOR_HAVES_MAX,
             log_page_bytes: DEFAULT_LOG_PAGE_BYTES, max_raw_stream_bytes: DEFAULT_MAX_RAW_STREAM_BYTES,
             state_file_mode: DEFAULT_STATE_FILE_MODE, lock_wait_ms: DEFAULT_LOCK_WAIT_MS,
             lock_poll_ms: DEFAULT_LOCK_POLL_MS, executor_poll_ms: DEFAULT_EXECUTOR_POLL_MS,
@@ -981,32 +986,30 @@ impl FabService {
     /// new dials to answer `DRAINING` with remaining `wait_s` while in-flight calls drain, then
     /// stop the accept loop and unlink the socket it created.
     pub fn begin_drain(&self) {
-        if let Some(acc) = self.bridge_acceptor.lock().ok().and_then(|g| g.clone()) {
-            acc.mark_draining();
-        }
-        if let Some(acc) = self.acceptor.lock().ok().and_then(|g| g.clone()) {
-            acc.mark_draining();
+        self.drain_listeners(None);
+    }
+
+    fn drain_listeners(&self, deadline: Option<Instant>) {
+        for listener in [&self.bridge_acceptor, &self.acceptor] {
+            if let Some(acc) = listener.lock().ok().and_then(|g| g.clone()) {
+                match deadline {
+                    Some(until) => acc.mark_draining_until(until),
+                    None => acc.mark_draining(),
+                }
+            }
         }
         self.draining.store(true, Ordering::SeqCst);
+        // Fence launches and hand off running node attempts before waiting for background
+        // work. A restart is not a cancellation and needs no per-job SSH call under the store lock.
+        self.engine.begin_drain();
+        self.engine.notify_drain();
         if let Some(owner) = &self.node_power {
             owner.stop();
         }
         self.node_gc().stop();
         self.probe_runner.stop();
-        if self.node_runner.is_remote_enabled() {
-            if let Ok(g) = self.store.lock() {
-                for job in g.snapshot().jobs.values().filter(|j| j.state.is_live()) {
-                    if let Some(host) = &job.assigned_host {
-                        let _ = self.node_runner.cancel(host, &job.job_id);
-                    }
-                }
-            }
-        }
         self.node_runner.stop_placement_probes();
         self.node_runner.close_watches();
-        // Fences dispatch before it returns: no round places a job and no dispatched attempt launches after this.
-        self.engine.begin_drain();
-        self.engine.notify_drain();
         // Out of the lock before the drain, so the counters and serve_unix's own end never wait on it.
         let acceptor = self.acceptor.lock().ok().and_then(|g| g.clone());
         let bridge_acceptor = self.bridge_acceptor.lock().ok().and_then(|g| g.clone());

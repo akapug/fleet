@@ -1,9 +1,5 @@
 package main
 
-// The native compute verbs' own client, chosen here for every call that needs no project resolved: a help ask, and a call
-// that binds its own fabd (FABD_CLIENT_ROOT, FABD_SOCKET, or --client-root DIR). Until 12-02 each of these started
-// fabd/routewrap.py --native, a Python start whose only work was to exec this same client (the removal witness counted 13
-// such starts, one per native verb's --help). The hop still resolves an unbound call's project, job or node read.
 
 import (
 	"bytes"
@@ -19,8 +15,6 @@ import (
 	"github.com/akapug/fleet/client/internal/fabsettings"
 )
 
-// compiledComputeVerbs, nativeComputeOptions and pythonComputeWords are fabd/clientpick.py's COMPILED_VERBS,
-// NATIVE_OPTIONS and PYTHON_WORDS: which client a fab call runs. tests/fabd/test_compute_client_front.py holds them equal.
 var (
 	compiledComputeVerbs = []string{"test", "build", "run", "jest", "vitest", "js", "land", "agreement", "job", "config",
 		"status", "tail", "capacity", "whoami", "log", "logs", "kill", "nodes", "artifacts"}
@@ -32,11 +26,8 @@ var (
 		"--again", "--steps", "--only"}
 )
 
-// computeUnknownExitKey is the fleet setting a routed call's UNKNOWN result exits on (fabd/routewrap.py UNKNOWN_EXIT_KEY).
 const computeUnknownExitKey = "fabd_route.unknown_exit"
 
-// computeDirect is what the front execs for a native compute call that resolves nothing (fabd/routewrap.py native's
-// first answers): ok false leaves the call to the hop; refusal non-empty is a usage refusal, exit 2, nothing sent.
 func computeDirect(release string, line []string, environ []string) (binary string, argv, env []string, refusal string, ok bool) {
 	if len(line) == 0 {
 		return "", nil, nil, "", false
@@ -86,21 +77,17 @@ func computeDirect(release string, line []string, environ []string) (binary stri
 	if compiled, why := computeCompiled(tree, line, lookup); compiled != "" {
 		return compiled, append([]string{compiled}, line...), env, "", true
 	} else {
-		// The Python client serves the rest (fabd/client.py through bin/fabc): a job carrying DATA or artifacts, a rare option.
 		fmt.Fprintf(os.Stderr, "fab: %s runs the Python client (bin/fabc): %s\n", line[0], why)
 	}
 	shim := filepath.Join(tree, "bin", "fabc")
 	return shim, append([]string{shim}, line...), env, "", true
 }
 
-// computeAsksHelp is fabd/clientpick.py asks_help: --help or -h before any --, or help as the first word.
 func computeAsksHelp(words []string) bool {
 	return asksHelp(words) || len(words) > 0 && words[0] == "help"
 }
 
-// computeCompiled is fabd/clientpick.py compiled: the compiled client's path for `fab LINE`, or "" and why the Python client
-// serves it.
-func computeCompiled(tree string, line []string, lookup func(string) string) (string, string) {
+func computeCompiledPrior(tree string, line []string, lookup func(string) string) (string, string) {
 	binary := filepath.Join(tree, "bin", "fabc-client")
 	flags := line[1:]
 	if at := slices.Index(line, "--"); at >= 0 {
@@ -124,8 +111,6 @@ func computeCompiled(tree string, line []string, lookup func(string) string) (st
 	return binary, ""
 }
 
-// computeUnknownExit is fabd/routewrap.py setting(UNKNOWN_EXIT_KEY): the fleet home's flat override when the catalog's
-// law takes it (a whole number within the entry's floor and ceiling), else the catalog's default.
 func computeUnknownExit(tree string) (int, error) {
 	entry, err := fabsettings.CatalogEntry(filepath.Join(tree, "fleetd", "defaults.json"), computeUnknownExitKey)
 	if err != nil {

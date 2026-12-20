@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn as_help_is_priors_reading_of_asked_for_help() {
+    fn as_help_handles_usage_refusals_and_help_flags() {
         let refusal = CliAnswer::refuse(2, "fleet x: --help asks for usage\nusage: fleet x [--json]".into());
         let refusal = CliAnswer { notes: refusal.notes[0].split('\n').map(str::to_owned).collect(), ..refusal };
         assert_eq!(refusal.clone().as_help(&w(&["--help"])), CliAnswer::out(0, w(&["usage: fleet x [--json]"])));

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::adapters::{
-    adapter_for, extract_hook_event, render_judgment, should_deny_json, titled_by_carry, with_session_title, AdapterConfig,
+    adapter_for, extract_hook_event, render_judgment, should_deny_json, main_session_title, with_session_title, AdapterConfig,
     AdapterKind, AdapterRuntime,
 };
 use crate::afterpool::{AfterLane, AfterPool, AfterPoolConfig};
@@ -594,7 +594,7 @@ fn interpreter() -> Value {
 /// One staged answer: its settle token, the settlement, the seat/refusal its live delivery notes, and
 /// the after-work journal key its `pending` row was marked under (`Some` only while `afterfx_staged`
 /// holds the answer — the drain leaves those keys alone until `settled` says delivered or not).
-type StagedEntry = (String, Settlement, Option<String>, Option<String>, Option<String>);
+type StagedEntry = (String, Settlement, Option<String>, Option<String>, Option<String>, Option<crate::settle::prompt::HintReservation>);
 
 /// One after-work key's apply slot (`afterfx_inflight`'s value): a second settle of the same key waits on `finished`/`cv` rather than running beside the holder.
 #[derive(Default)]
@@ -662,6 +662,10 @@ pub struct HooksDuty {
     friction_tick_report: Mutex<Vec<String>>,
     /// The Stop's slice-calibration producer (duty 14's writer), bound by the front's composition.
     slice_turn: Option<SliceTurn>,
+    /// The aftlog's different-family judge (crate::aftlog), bound by the front's composition; none: no reading is made.
+    aftlog_judge: Option<crate::aftlog::AftlogJudge>,
+    /// Sessions whose aftlog reading is on the slow lane now: one reading per session at a time.
+    aftlog_flight: Arc<Mutex<BTreeSet<String>>>,
     friction_wake: Option<FrictionWake>,
     /// Duty 8's shared Follow fold, never a second reader over its ledger.
     friction_tasks: Option<Arc<fleetd_tasks::Tasks>>,
@@ -740,6 +744,68 @@ impl HooksDuty {
         self
     }
 
+    /// Hand each due Stop's aftlog reading to `judge`, a model of another family than the seat (crate::aftlog).
+    pub fn with_aftlog_judge(mut self, judge: crate::aftlog::AftlogJudge) -> Self {
+        self.aftlog_judge = Some(judge);
+        self
+    }
+
+    /// The aftlog after a Stop that ended a main thread's turn (crate::aftlog): count it, and on every
+    /// `inject.aftlog_every_turns`-th put one reading on the slow after-work lane, off every answer's path. The line it
+    /// leaves is delivered by the session's next prompt (chains.rs, the whisper lane).
+    fn aftlog_stop(&self, s: &Settlement, seat: Option<&str>) {
+        let Some(judge) = self.aftlog_judge.clone() else { return };
+        if s.event != Event::Stop
+            || crate::settle::blocks(&s.action, s.exit)
+            || s.payload.get("agent_id").is_some_and(crate::facts::truthy)
+        {
+            return;
+        }
+        let text = |k: &str| s.payload.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+        let (Some(session), Some(transcript)) = (text("session_id"), text("transcript_path")) else { return };
+        let config = self.host.config();
+        // Live settings, so the rollback (`inject.aftlog_every_turns` 0) takes hold at the next Stop.
+        let settings = self.host.live_settings();
+        let knobs = crate::aftlog::Knobs::from_settings(&settings);
+        // Injection off, or no reader opted in: no reading, so no owner word reaches any model.
+        if !crate::aftlog::active(&settings) {
+            return;
+        }
+        if !crate::aftlog::count_stop(&config.global_dir, &session, knobs.every) {
+            return;
+        }
+        if !self.aftlog_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(session.clone()) {
+            return;
+        }
+        let global_dir = config.global_dir.clone();
+        let now = UtcTimestamp::now().map_or(s.at, UtcTimestamp::as_unix_f64);
+        let seat = seat.map(str::to_string);
+        let asks = crate::aftlog::open_asks(&global_dir, &settings, now, seat.as_deref(), Some(&session));
+        let flight = Arc::clone(&self.aftlog_flight);
+        let job_session = session.clone();
+        let submitted = self.after_pool.try_submit(AfterLane::Slow, move || {
+            let at = crate::settle::prompt::now_iso();
+            let ask = crate::aftlog::Ask {
+                global_dir: &global_dir,
+                session: &job_session,
+                seat: seat.as_deref(),
+                transcript: Path::new(&transcript),
+                asks: &asks,
+                knobs: &knobs,
+                at: &at,
+            };
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::aftlog::produce(&ask, &*judge)));
+            if ran.is_err() {
+                crate::settle::saiddone::swallow(&global_dir, "aftlog.produce", "panic", "the aftlog reading panicked");
+            }
+            flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&job_session);
+        });
+        if submitted.is_err() {
+            self.aftlog_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&session);
+            self.stats.lock().unwrap_or_else(|e| e.into_inner()).after_busy += 1;
+        }
+    }
+
     pub fn with_friction_tasks(mut self, tasks: Arc<fleetd_tasks::Tasks>) -> Self {
         let _ = self.host.config().tasks.set(Arc::clone(&tasks));
         self.friction_tasks = Some(tasks);
@@ -782,20 +848,21 @@ impl HooksDuty {
             .or_else(|| cfg.chat.as_ref().map(|seam| seam.0.chat_dir().to_path_buf()))
             .unwrap_or_else(|| cfg.global_dir.join("chat"));
         let session = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
-        crate::facts::seat::seat_of(seat, &environ, session, &cfg.state_root, &chat_dir, &cfg.global_dir)
+        crate::facts::seat::seat_of(seat, &environ, session, &cfg.state_root, &chat_dir, &cfg.global_dir, cfg.front_state_root())
     }
 
-    /// The name a Claude call's session is owed ([`titled_by_carry`]): the one a start gives its seat (duty 2's rule, with its
-    /// `seats.session_rename`). Nothing is read from disk for a session under any other title.
+    /// The name a Claude call's main session is owed ([`main_session_title`]): the one a start gives its seat, when the title
+    /// it reads now is fleet's carry text or a former name of the seat (duty 2's rule, with its `seats.session_rename`). The
+    /// seat is resolved, and its record read, only for such a title; the rename lineage is one stat per call.
     fn owed_title(&self, call: &DutyCall<'_>, event: Event, payload: &Object, proved: Option<&str>) -> Option<String> {
-        if !titled_by_carry(event, payload) { return None; }
-        let seat = self.resolve_seat(call, payload, proved)?;
+        let (title, by_carry) = main_session_title(event, payload)?;
         let global_dir = &self.host.config().global_dir;
         let state_root = self.state_root.as_deref().unwrap_or(global_dir);
-        fleetd_seats::duty::session_title_of(global_dir, state_root, &seat).unwrap_or_else(|why| {
-            eprintln!("fleetd-hooks: {seat}'s session keeps the title its carry text gave it: {why}");
-            None
-        })
+        fleetd_seats::duty::owed_session_title(global_dir, state_root, title, by_carry, || self.resolve_seat(call, payload, proved))
+            .unwrap_or_else(|why| {
+                eprintln!("fleetd-hooks: the session titled {title:?} keeps its title: {why}");
+                None
+            })
     }
 
     fn observe(&self, observer: &Observer, call: &DutyCall<'_>, event: Event, payload: &Object, seat: Option<&str>,
@@ -1263,6 +1330,8 @@ impl HooksDuty {
             after_pool,
             friction_tick_report: Mutex::new(Vec::new()),
             slice_turn: None,
+            aftlog_judge: None,
+            aftlog_flight: Arc::new(Mutex::new(BTreeSet::new())),
             friction_wake: None,
             friction_tasks: None,
             friction_seams: None,
@@ -1303,7 +1372,89 @@ impl HooksDuty {
         lines
     }
 
-    fn agy_wake_pinned(&self, kind: crate::adapters::AdapterKind, spoken: &str, payload: &Object) -> String {
+    fn agy_peer_env_and_seat(
+        &self,
+        payload: &Object,
+        call: &DutyCall<'_>,
+        session: Option<&str>,
+    ) -> (BTreeMap<String, String>, Option<String>) {
+        let cfg = self.host.config();
+        let peer_env: BTreeMap<String, String> = call
+            .request
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|e| e.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+            .unwrap_or_else(|| cfg.environ.clone());
+        let chat_dir = peer_env
+            .get("FLEET_CHAT_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| cfg.chat.as_ref().map(|seam| seam.0.chat_dir().to_path_buf()));
+        let conv = session.or_else(|| {
+            payload
+                .get("conversationId")
+                .or_else(|| payload.get("session_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+        let seat = crate::facts::seat::chat_name(&peer_env, &cfg.global_dir, cfg.front_state_root())
+            .or_else(|| call.seat().filter(|s| !s.is_empty()).map(str::to_string))
+            .or_else(|| {
+                conv.zip(chat_dir)
+                    .and_then(|(sid, dir)| crate::facts::seat::roster_seat(&dir, sid))
+            });
+        (peer_env, seat)
+    }
+
+    fn agy_wake_checkpoint_carry(
+        &self,
+        kind: crate::adapters::AdapterKind,
+        spoken: &str,
+        payload: &Object,
+        call: &DutyCall<'_>,
+        beside: usize,
+    ) -> Option<String> {
+        if !matches!(kind, crate::adapters::AdapterKind::Agy) || spoken != "agy:PreInvocation" {
+            return None;
+        }
+        let conv = payload
+            .get("conversationId")
+            .or_else(|| payload.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        if call.seat().is_some()
+            && call
+                .session_id()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|s| s != conv)
+        {
+            return None;
+        }
+        let (peer_env, seat) = self.agy_peer_env_and_seat(payload, call, Some(conv));
+        let cfg = self.host.config();
+        let live = self.host.live_settings();
+        if !crate::powercompact::Knobs::new(&cfg.global_dir, &live).enabled(&peer_env, seat.as_deref()) {
+            return None;
+        }
+        let checkpoint = crate::adapters::agy_transcript_checkpoint(payload);
+        crate::powercompact::agy_checkpoint_carry(
+            &cfg.global_dir,
+            &live,
+            &peer_env,
+            payload,
+            seat.as_deref(),
+            checkpoint,
+            beside,
+        )
+    }
+
+    fn agy_wake_pinned(
+        &self,
+        kind: crate::adapters::AdapterKind,
+        spoken: &str,
+        payload: &Object,
+        call: &DutyCall<'_>,
+    ) -> String {
         if !matches!(kind, crate::adapters::AdapterKind::Agy) || spoken != "agy:PreInvocation" { return String::new(); }
         let Some(opened) = self.adapters.agy_invocation(payload) else { return String::new(); };
         let cfg = self.host.config();
@@ -1326,13 +1477,39 @@ impl HooksDuty {
         let home = cfg.environ.get("HOME").map(String::as_str);
         let seen_dir = crate::settle::inject_seen_dir(&cfg.global_dir, &cfg.settings, home);
         let digest = crate::settle::prompt::pinned_digest(&wake.0);
-        if self.host.pinned_once_per_context()
-            && matches!(crate::settle::prompt::heard_pinned(&seen_dir, &opened.0), Ok(Some(ref prior)) if prior == &digest)
-        {
-            self.adapters.agy_unmark_woken(&opened);
-            return String::new();
+        let (_peer_env, seat) = self.agy_peer_env_and_seat(payload, call, Some(&opened.0));
+        let (once_per_context, redeliver_every_turns) =
+            self.host.pinned_delivery_policy_for_seat(seat.as_deref());
+        let rec = crate::settle::prompt::AgyWakeRecord {
+            global_dir: &cfg.global_dir,
+            settings: &cfg.settings,
+            home,
+            session: &opened.0,
+            wake: &wake,
+            began,
+        };
+        let checkpoint = crate::adapters::agy_transcript_checkpoint(payload);
+        let mut reset_seen = false;
+        if once_per_context {
+            if let Ok(Some(ref prior)) = crate::settle::prompt::heard_pinned(&seen_dir, &opened.0) {
+                if prior.checkpoint_crossed(checkpoint) {
+                    let _removed_seen = crate::sessionstart::forget_seen_only(
+                        &cfg.global_dir,
+                        &cfg.settings,
+                        home,
+                        &opened.0,
+                    );
+                    reset_seen = true;
+                } else if prior.is_fresh(&digest, redeliver_every_turns) {
+                    crate::settle::prompt::record_agy_wake_suppressed(
+                        &rec,
+                        redeliver_every_turns > 0,
+                    );
+                    return String::new();
+                }
+            }
         }
-        crate::settle::prompt::record_agy_wake(&cfg.global_dir, &cfg.settings, home, &opened.0, &digest, &wake, began);
+        crate::settle::prompt::record_agy_wake(&rec, &digest, checkpoint, reset_seen);
         wake.0
     }
 
@@ -1343,6 +1520,7 @@ impl HooksDuty {
 
     fn handle_policy(&self, call: &DutyCall<'_>) -> Result<Value, Refusal> {
         let began = self.host.deadline_now();
+        let asked_at = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64);
         let cpu_began = thread_cpu();
         // What the rule workers ran before this call is not this call's.
         let _ = crate::apart::take_worker_cpu();
@@ -1371,11 +1549,24 @@ impl HooksDuty {
                     routed = true;
                     (ev, mapped)
                 } else {
-                    let wake = self.agy_wake_pinned(kind, spoken, &raw_payload);
-                    let action = if wake.is_empty() {
+                    let wake = self.agy_wake_pinned(kind, spoken, &raw_payload, call);
+                    let carry = self.agy_wake_checkpoint_carry(
+                        kind,
+                        spoken,
+                        &raw_payload,
+                        call,
+                        if wake.is_empty() { 0 } else { wake.len() + 2 },
+                    );
+                    let combined = match (carry, wake.is_empty()) {
+                        (Some(c), true) => c,
+                        (Some(c), false) => format!("{c}\n\n{wake}"),
+                        (None, true) => String::new(),
+                        (None, false) => wake,
+                    };
+                    let action = if combined.is_empty() {
                         self.adapters.answer_here(kind, spoken, &raw_payload)
                     } else {
-                        self.adapters.answer_here_with_wake(kind, spoken, &raw_payload, wake)
+                        self.adapters.answer_here_with_wake(kind, spoken, &raw_payload, combined)
                     };
                     let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     *st.adapter_here.entry(kind.name().to_string()).or_insert(0) += 1;
@@ -1496,7 +1687,9 @@ impl HooksDuty {
             crate::Bound { seat: seat.to_string(), session: call.session_id().filter(|s| !s.is_empty()).map(str::to_string) }
         }));
         // The front's peer-credential pid: the root of the caller's pid tree (`caller.lineage`).
-        let hook_call = hook_call.with_caller_pid(call.request.get("pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok()));
+        let hook_call = hook_call
+            .with_caller_pid(call.request.get("pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok()))
+            .with_asked_at(asked_at);
         // SessionStart's caller is read here, natively, from the whole peer environment: its key file never reaches
         // hosted code, only the typed seat it proves (crate::sessionstart).
         let hook_call = if canonical_event == Event::SessionStart {
@@ -1528,7 +1721,10 @@ impl HooksDuty {
             None => hook_call,
         };
 
-        let chat_name = hook_call.peer_environ().and_then(crate::facts::seat::chat_name);
+        let chat_name = {
+            let config = self.host.config();
+            hook_call.peer_environ().and_then(|env| crate::facts::seat::chat_name(env, &config.global_dir, config.front_state_root()))
+        };
         let chat_dir = {
             let config = self.host.config();
             crate::facts::call_chat_dir(
@@ -1543,9 +1739,7 @@ impl HooksDuty {
 
         if matches!(canonical_event, Event::PreToolUse) {
             if let Some(usage) = &self.mcp_use {
-                let seat = call.request.get("env").and_then(Value::as_object)
-                    .and_then(|env| env.get("FLEET_CHAT_NAME")).and_then(Value::as_str)
-                    .or(proved).unwrap_or("");
+                let seat = chat_name.as_deref().or(proved).unwrap_or("");
                 let tool = norm_payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
                 if let Ok(mut usage) = usage.lock() {
                     usage.note(seat, tool, None);
@@ -1722,7 +1916,7 @@ impl HooksDuty {
             rendered.denied,
             after,
             evaluated.friction,
-            Carried { reads, chat_name, chat_dir: Some(chat_dir) },
+            Carried { reads, chat_name, chat_dir: Some(chat_dir), hint: evaluated.hint },
         );
 
         let mut out = Map::new();
@@ -1787,12 +1981,15 @@ impl HooksDuty {
                 canonical: crate::settle::runtime_session::canonical_of(call.caller),
             };
             crate::settle::committed(&self.record_env(), &settlement);
-            self.stage(settlement, seat, refused)
+            self.stage(settlement, seat, refused, carried.hint)
         })
     }
 
     /// Hold one answer's settlement until the front has tried to write it; the token goes in the answer.
-    fn stage(&self, settlement: Settlement, seat: Option<String>, refused: Option<String>) -> String {
+    fn stage(
+        &self, settlement: Settlement, seat: Option<String>, refused: Option<String>,
+        hint: Option<crate::settle::prompt::HintReservation>,
+    ) -> String {
         let token = self.host.next_call_id();
         let mut afterfx_key = None;
         if self.journal_on() {
@@ -1808,12 +2005,12 @@ impl HooksDuty {
             let _ = self.journal_afterfx(&self.journal_root(), &key, &token, &settlement);
         }
         let mut held = self.staged.lock().unwrap_or_else(|e| e.into_inner());
-        held.push_back((token.clone(), settlement, seat, refused, afterfx_key));
+        held.push_back((token.clone(), settlement, seat, refused, afterfx_key, hint));
         let cap = self.config.settle_held_cap.max(1);
         let mut evicted = 0;
         let mut evicted_keys = Vec::new();
         while held.len() > cap {
-            let (_, _, _, _, afterfx_key) = held.pop_front().expect("len checked");
+            let (_, _, _, _, afterfx_key, _) = held.pop_front().expect("len checked");
             if let Some(key) = afterfx_key {
                 evicted_keys.push(key);
             }
@@ -1971,6 +2168,7 @@ impl HooksDuty {
             }
         }
         self.slice_turn(settlement);
+        self.aftlog_stop(settlement, seat);
         let env = self.record_env();
         crate::settle::after(&env, settlement);
         let batch2_writers = env
@@ -2565,15 +2763,16 @@ impl Duty for HooksDuty {
     fn settled(&self, token: &str, delivered: bool) {
         let staged = {
             let mut held = self.staged.lock().unwrap_or_else(|e| e.into_inner());
-            held.iter().position(|(t, _, _, _, _)| t == token).and_then(|at| held.remove(at))
+            held.iter().position(|entry| entry.0 == token).and_then(|at| held.remove(at))
         };
-        let Some((_, settlement, seat, refused, afterfx_key)) = staged else {
+        let Some((_, settlement, seat, refused, afterfx_key, hint)) = staged else {
             self.settle_journaled(token, delivered);
             self.maybe_drain_afterfx();
             return;
         };
         // What one response holds is settled by that response, before the logical call's once-only after-work.
         crate::settle::answered(&self.record_env(), &settlement, delivered, self.config.fold_wait);
+        drop(hint); // The ledger is visible before another answer can reserve this hint.
         if delivered {
             // Delivery is known: the journal row is now the drain's to judge alongside this settle —
             // `settle_delivered` claims the key's apply slot or waits out a drain already holding it.
@@ -2670,6 +2869,7 @@ pub(crate) fn process_age_s() -> Option<f64> {
 /// and the chat store its facts read ([`Settlement`]).
 #[derive(Default)]
 pub(crate) struct Carried {
+    hint: Option<crate::settle::prompt::HintReservation>,
     reads: Option<Arc<crate::settle::stopreads::ReadsRec>>,
     chat_name: Option<String>,
     chat_dir: Option<std::path::PathBuf>,

@@ -14,6 +14,9 @@ pub mod start_args;
 pub mod adopt;
 #[path = "../start/env.rs"]
 pub mod start_env;
+/// The writable copy a launch loads in place of a plugin folder inside a sealed release (start_env stays a pure read).
+#[path = "../start/plugin_copy.rs"]
+pub mod plugin_copy;
 #[path = "../model.rs"]
 pub mod model;
 #[path = "../seatreads.rs"]
@@ -54,6 +57,8 @@ mod start;
 mod teams;
 mod wall;
 mod windows;
+mod who;
+pub use who::{Now, Resolved, SeatNow};
 
 pub(crate) use fleetd_infra::argv::asks_help;
 use crate::identity::store::scope;
@@ -88,8 +93,8 @@ pub use pane_typing::{
     AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, seat_prompt_answer, seat_type_as, seat_type_in_turn, seat_type_on, type_as, type_in_turn, type_line_for
 };
 pub use pane_typing::FENCE_PRESENT;
-use pane_typing::{DutyHolds, WatchWake, pane_freeze_hold, seat_gate, seat_type, seat_type_line, type_line};
-use presence::{agentmint_on_add, face, seat_agent_mint, seat_mood};
+use pane_typing::{DrainHolds, DrainRest, DutyHolds, WatchWake, pane_freeze_hold, seat_gate, seat_type, seat_type_line, type_line};
+use presence::{agentmint_on_add, agentmint_plan_on_add, face, seat_agent_mint, seat_mood};
 use rehome::{carry_session, seat_rehome, seat_rename};
 use relaunch::{
     RELAUNCH_USAGE, RelaunchAnswer, answer_by_deadline, arm_prompt_answer, arm_typed_turn, between_turns, build_relaunch_start, first_turn_plan, queue_relaunch, relaunch_seat, seat_relaunch
@@ -104,11 +109,11 @@ use settings::{
     FileSettings, fab_setting, fleet_setting, pane_host_setting, positive_int_val, read_setting, read_settings_cached, read_settings_file, seat_env_words, setting_words, setting_words_of, skills_hub_dir
 };
 pub use start::{
-    FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, VENDOR_CLI_DISMISS_KEY_DEFAULT, VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT, session_title_of, start_writes
+    FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, VENDOR_CLI_DISMISS_KEY_DEFAULT, VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT, owed_session_title, start_writes
 };
 pub(crate) use start::{project_key_from_global, project_mcp};
 use start::{
-    DutyRecipeSettings, HomePrep, StartMode, StartReq, build_start, catalog_record, claude_harness, confirm_start, fab_home, into_its_pane, pane_quota_line, placed, prepare_home, published_session, registry_json, seat_recipe, seat_start_verb, standing_card, start_role
+    DutyRecipeSettings, HomePrep, StartMode, StartReq, build_start, catalog_record, claude_harness, confirm_start, fab_home, homeless_claude, into_its_pane, pane_quota_line, placed, prepare_home, published_session, registry_json, seat_recipe, seat_start_verb, standing_card, start_role
 };
 pub use teams::project_lead;
 pub(crate) use teams::authored_teams;
@@ -173,6 +178,23 @@ pub type SeatCheckFn = std::sync::Arc<dyn Fn(&str) -> Value + Send + Sync>;
 type SeatCheckCell = std::sync::Arc<std::sync::OnceLock<SeatCheckFn>>;
 
 type SeedReadsCell = std::sync::Arc<std::sync::OnceLock<(crate::experts::SeedRowReader, crate::experts::SeedTaskReader)>>;
+
+pub struct CompactEnd {
+    /// The summarizer steering hint a power-compact PreCompact staged; None for every other capture.
+    pub hint: Option<String>,
+    /// The seat is power-compact opted in for this call (the capture carries obligations, workers and the manifest).
+    pub power: bool,
+    /// The resume record landed — the generation-bound manifest with it for a power seat. A failed write reports
+    /// false so the body falls back to the nag contract as an uncaptured compaction.
+    pub recorded: bool,
+}
+
+/// `handoff check --hook-json`'s compact-end capture+settle: `(global dir, settings, caller env, hook payload, seat, post_compact) -> what settled`.
+pub type HookCompactFn = std::sync::Arc<dyn Fn(&Path, &BTreeMap<String, Value>, &BTreeMap<String, String>, &Map<String, Value>, Option<&str>, bool) -> Option<CompactEnd> + Send + Sync>;
+
+/// The cell the compact-end capture arrives in, bound through [`SeatsDuty::bind_hook_compact`]. Every sibling
+/// shares the one binding.
+type HookCompactCell = std::sync::Arc<std::sync::OnceLock<HookCompactFn>>;
 
 pub type ToggleFn = std::sync::Arc<dyn Fn(Option<&std::collections::BTreeSet<String>>, &str, &[String]) -> CliAnswer + Send + Sync>;
 
@@ -240,6 +262,10 @@ pub struct SeatsDuty {
     panequota_run: Option<QuotaRunFn>,
     /// `fleet seat check`'s console roster reader, bound by the front once the console exists; unbound, the word refuses.
     seat_check: SeatCheckCell,
+    /// `fleet seat land-rate`'s reader, the console's seat land share (fleetd-console land_share::seat_doc), bound by the
+    /// front beside `seat_check`; unbound, the word says so at exit 0.
+    land_share: SeatCheckCell,
+    hook_compact: HookCompactCell,
     review_view: std::sync::OnceLock<roster::ReviewView>,
     /// The one per-pane queue of bounded first-turn and nag watches (crate::panewake_watches): the seat waker's boot pass
     /// and a start's typed first turn share it, so at most one observer types into a seat's pane at a time.
@@ -307,6 +333,8 @@ impl SeatsDuty {
             relaunching: Arc::default(),
             mass_crash: Arc::default(),
             seat_check: Arc::new(std::sync::OnceLock::new()),
+            land_share: Arc::new(std::sync::OnceLock::new()),
+            hook_compact: Arc::new(std::sync::OnceLock::new()),
             review_view: std::sync::OnceLock::default(),
             seat_tell: None,
             room_post: None,
@@ -356,6 +384,8 @@ impl SeatsDuty {
             background_census: self.background_census.clone(),
             watches: Arc::clone(&self.watches),
             seat_check: Arc::clone(&self.seat_check),
+            land_share: Arc::clone(&self.land_share),
+            hook_compact: Arc::clone(&self.hook_compact),
             review_view: self.review_view.clone(),
             relaunching: Arc::clone(&self.relaunching),
             mass_crash: Arc::clone(&self.mass_crash),
@@ -439,6 +469,17 @@ impl SeatsDuty {
     pub fn bind_seat_check(&self, check: SeatCheckFn) { let _ = self.seat_check.set(check); }
     /// The bound `seat check` reader, None while the console side is unbound.
     pub(crate) fn seat_check_reader(&self) -> Option<&SeatCheckFn> { self.seat_check.get() }
+    /// Bind `seat land-rate`'s reader (the console's seat land share doc, `{"state","seat","line",...}`) the way
+    /// [`Self::bind_seat_check`] binds the roster's. First binding wins.
+    pub fn bind_land_share(&self, read: SeatCheckFn) { let _ = self.land_share.set(read); }
+    /// The bound `seat land-rate` reader, None while the console side is unbound.
+    pub(crate) fn land_share_reader(&self) -> Option<&SeatCheckFn> { self.land_share.get() }
+    /// Bind `handoff check --hook-json`'s compact-end capture on a duty already composed (the front, once duty 6
+    /// exists — the same point `bind_seed_readers` binds at). First binding wins; a second is ignored, as the
+    /// capture is one per front.
+    pub fn bind_hook_compact(&self, capture: HookCompactFn) { let _ = self.hook_compact.set(capture); }
+    /// The bound compact-end capture, None while duty 6's side is unbound.
+    pub(crate) fn hook_compact(&self) -> Option<&HookCompactFn> { self.hook_compact.get() }
     /// Bind the user manager a proxy seat's proxy is started through ([`crate::proxy::SystemUnits`] in production).
     pub fn with_proxy_units(mut self, units: std::sync::Arc<dyn crate::proxy::Units + Send + Sync>) -> Self { self.proxy_units = Some(units); self }
     /// Bind the PATH a spawn looks its agent program up on (`None`, the environment names none: what execvp searches then).
@@ -476,41 +517,79 @@ impl SeatsDuty {
         }
     }
 
-    /// One process census walk over this duty's /proc and state root (a test's injected census under `with_runtime`).
+    /// One process census walk over this duty's /proc and state root (a test's injected census under `with_runtime`), each
+    /// process filed under its seat's current name ([`Self::by_current_names`]).
     pub fn walk_census(&self) -> crate::census::Census {
-        self.census_fn.as_ref().map_or_else(|| crate::census::walk(&crate::census::RealProc { root: self.proc_root.clone() }, &self.walk_options()), |f| f(&self.state_root))
+        self.by_current_names(self.census_fn.as_ref().map_or_else(|| crate::census::walk(&crate::census::RealProc { root: self.proc_root.clone() }, &self.walk_options()), |f| f(&self.state_root)))
     }
-    /// Short-TTL (10 s) cached process census walk for periodic read-only callers; always bypassed when a
+    /// Cached process census walk (held `seats.census_ttl_s`) for periodic read-only callers; always bypassed when a
     /// custom `census_fn` is bound.
     pub fn walk_census_cached(&self) -> crate::census::Census {
-        if let Some(f) = &self.census_fn {
-            return f(&self.state_root);
+        if self.census_fn.is_some() {
+            return self.walk_census();
         }
         let opts = self.walk_options();
         self.walk_census_cached_with_options(&opts)
     }
-    /// Short-TTL (10 s) cached process census walk reusing caller-computed `WalkOptions`.
+    /// Cached process census walk (held `seats.census_ttl_s`) reusing caller-computed `WalkOptions`.
     /// Uses the process-global `/proc` cache when `proc_root == /proc` so separate `SeatsDuty` / console
-    /// readers on the same estate share one walk per 10 s, and uses the duty's own bounded cache otherwise.
+    /// readers on the same estate share one walk per hold, and uses the duty's own bounded cache otherwise.
     pub fn walk_census_cached_with_options(&self, opts: &crate::census::WalkOptions) -> crate::census::Census {
-        if let Some(f) = &self.census_fn {
-            return f(&self.state_root);
+        if self.census_fn.is_some() {
+            return self.walk_census();
         }
+        let ttl = self.census_ttl();
         if self.proc_root == Path::new("/proc") {
-            return crate::census_cache::walk_cached_proc(opts);
+            return self.by_current_names(crate::census_cache::walk_cached_proc_ttl(opts, ttl));
         }
-        crate::census_cache::walk_with_cache(
-            &self.census_cache,
-            &self.proc_root,
-            opts,
-            crate::census_cache::CENSUS_CACHE_TTL,
-            || crate::census::walk(&crate::census::RealProc { root: self.proc_root.clone() }, opts),
-        )
+        self.by_current_names(crate::census_cache::walk_with_cache(&self.census_cache, &self.proc_root, opts, ttl, || {
+            crate::census::walk(&crate::census::RealProc { root: self.proc_root.clone() }, opts)
+        }))
     }
-    /// Short-TTL (10 s) cached process census walk reusing already-read seat records for `vendor_comms`.
+    /// The census every reader of this duty reads: each process the walk filed under a former name of a renamed seat
+    /// (its environ keeps the name its start froze) filed under the seat's current name, from the rename lineage
+    /// ([`crate::record::current_names`], one read per change of the lineage). A former name a seat record still holds is
+    /// that seat's own and keeps its processes; a record that does not read keeps them too, and the seat's process set reads
+    /// UNKNOWN (`Census::names_unproven`), never gone. A relaunch read a renamed seat
+    /// gone by its new name and started a second CLI beside the live one; every reader asks by the current name.
+    ///
+    /// A census walked outside this duty (the chat crate's beacon census, the doctor's) is filed here too, so every reader
+    /// of a renamed seat's process asks by the one name.
+    pub fn by_current_names(&self, mut census: crate::census::Census) -> crate::census::Census {
+        if crate::record::current_names(&self.global_dir).is_empty() {
+            return census;
+        }
+        census.file_under_current_names(self.current_name_of());
+        census
+    }
+    /// The one answer to "is this name a former name of a renamed seat?", from the rename lineage
+    /// ([`crate::record::current_names`]): the seat's current name when no record of its own still holds the name, None when
+    /// the name is current or still a seat of its own, and the current name with why when the former name's record does not
+    /// read. [`Self::by_current_names`] files processes by it; the beacon census files registry rows and roster names by it.
+    pub fn current_name_of(&self) -> impl Fn(&str) -> Option<Result<String, (String, String)>> + '_ {
+        let current = crate::record::current_names(&self.global_dir);
+        let register = std::cell::OnceCell::new();
+        move |filed: &str| {
+            let new = current.get(&filed.to_lowercase()).filter(|new| !new.eq_ignore_ascii_case(filed))?;
+            match self.cached_seat_record(register.get_or_init(|| self.register()), filed) {
+                Ok(None) => Some(Ok(new.clone())),
+                Ok(Some(_)) => None,
+                Err(err) => Some(Err((new.clone(), format!("whether {filed} is still a seat of its own did not read: its record: {err}")))),
+            }
+        }
+    }
+    pub(crate) fn census_ttl(&self) -> std::time::Duration {
+        use crate::host::Settings as _;
+        DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }
+            .get("seats.census_ttl_s")
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map_or(crate::census_cache::CENSUS_CACHE_TTL, fleetd_infra::time::safe_duration_secs)
+    }
+    /// Cached process census walk (held `seats.census_ttl_s`) reusing already-read seat records for `vendor_comms`.
     pub fn walk_census_cached_with_records(&self, records: &BTreeMap<String, serde_json::Map<String, Value>>) -> crate::census::Census {
-        if let Some(f) = &self.census_fn {
-            return f(&self.state_root);
+        if self.census_fn.is_some() {
+            return self.walk_census();
         }
         let opts = self.walk_options_from_records(records.values());
         self.walk_census_cached_with_options(&opts)
@@ -591,7 +670,8 @@ impl SeatsDuty {
     /// The /proc root the seat sensors read (a test's fake one under `with_runtime`).
     pub(crate) fn proc_root(&self) -> &Path { &self.proc_root }
     pub(crate) fn register(&self) -> Register {
-        let mut r = register_at(&self.global_dir, &self.state_root);
+        let mut r = register_at(&self.global_dir, &self.state_root)
+            .with_launch_words(adopt::import_reader(self.global_dir.clone(), self.proc_root.clone()));
         if self.chat_dir.is_some() { r = r.with_chat(self.chat_dir.clone()); }
         r
     }
@@ -806,6 +886,9 @@ impl SeatsDuty {
             state_root: Some(&self.state_root),
             seed_rows: self.seeds.get().map(|(rows, _)| rows),
             seed_tasks: self.seeds.get().map(|(_, tasks)| tasks),
+            session_home: Some(Box::new(|sid: &str| {
+                crate::experts::live_holders(&self.walk_census_cached(), sid, &|pid| crate::experts::proc_argv(&self.proc_root, pid))
+            })),
         }
     }
 
@@ -889,16 +972,22 @@ impl Duty for SeatsDuty {
     /// (fleetd-console depends on this crate, never the reverse — the `seat rename` seams' own shape).
     fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
     /// `seat boot-brief` reads the caller's launch role and room ([`crate::seatwords::CALLER_ENV`]), `seat who` its own
-    /// config home ([`crate::who::SEAT_WHO_ENV`]), and `seat restore-launch` and its keyless op `seat.restore` the asking
-    /// shell's config home ([`restorelaunch::CALLER_ENV`]; for the op, the env's presence is the front's same-uid proof).
-    /// Static names for the two in-place launch grammars; `caller_env_filter` adds the setting-selected non-secret
-    /// factory inputs. build_start consumes them only when req.exec is true; a pane's destination shell stays UNKNOWN.
+    /// config home ([`crate::who::SEAT_WHO_ENV`]), `seat restore-launch` and its keyless op `seat.restore` the asking
+    /// shell's config home ([`restorelaunch::CALLER_ENV`]; for the op, the env's presence is the front's same-uid proof),
+    /// and `handoff check --hook-json` the power-compact opt-in its bound capture shares with the native hook path
+    /// (fleetd-hooks' peer-env KEYS admit the same name). Static names for the two in-place launch grammars;
+    /// `caller_env_filter` adds the setting-selected non-secret factory inputs. build_start consumes them only when
+    /// req.exec is true; a pane's destination shell stays UNKNOWN.
     fn caller_env(&self, request: &Map<String, Value>) -> &'static [&'static str] {
         if let Some(names) = crate::seatwords::caller_env_names(request) { return names; }
         if restorelaunch::reads_caller_env(request) { return &restorelaunch::CALLER_ENV; }
         if start_env::reads_launch_caller_env(request) { return &[start_env::PLUGIN_DIRS_ENV]; }
         let words = fleetd_infra::duty::words(request).unwrap_or_default();
-        if words.first().map(String::as_str) == Some("seat") && words.get(1).map(String::as_str) == Some("who") { &crate::who::SEAT_WHO_ENV } else { &[] }
+        match (words.first().map(String::as_str), words.get(1).map(String::as_str)) {
+            (Some("seat"), Some("who")) => &crate::who::SEAT_WHO_ENV,
+            (Some("handoff"), Some("check")) if words.iter().any(|w| w == "--hook-json") => &["FLEET_POWER_COMPACT"],
+            _ => &[],
+        }
     }
     fn caller_env_filter(&self, request: &Map<String, Value>) -> fleetd_infra::duty::CallerEnv {
         if start_env::reads_launch_caller_env(request) {
@@ -1139,7 +1228,21 @@ pub(crate) fn register_at(global: &Path, state_root: &Path) -> Register {
 /// The word that runs this server in a message: its own executable's full path, else `fleetd` (the binary is not always
 /// on a seat's PATH, and a refusal naming a command that cannot be found sends the agent looking again).
 pub fn fleetd_word() -> String {
-    std::env::current_exe().map(|p| runnable_word(&p.to_string_lossy())).unwrap_or_else(|_| "fleetd".to_owned())
+    own_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "fleetd".to_owned())
+}
+
+/// This running fleetd's binary, by the path that runs it now ([`runnable_word`]): what a printed command names and
+/// what an exec handed to a client starts.
+pub fn own_exe() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(|p| PathBuf::from(runnable_word(&p.to_string_lossy())))
+}
+
+/// The image this process runs, as a path a child it starts can run: on Linux `/proc/self/exe`, which still names the
+/// running image after its file was replaced or removed (a rebuild of the shared target, a release under a running
+/// front), so a self-exec worker always speaks its parent's own words; elsewhere [`own_exe`]. A client started from an
+/// answer (`fleet watch`) is no child of this process and takes [`own_exe`] instead.
+pub fn running_image() -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "linux") { Ok(PathBuf::from("/proc/self/exe")) } else { own_exe() }
 }
 
 /// The path a person can run: procfs names an executable replaced on disk while it runs as "<path> (deleted)" (a release
@@ -1223,6 +1326,9 @@ mod devin_wall_tests;
 #[cfg(test)]
 #[path = "launch_smoke_tests.rs"]
 mod launch_smoke_tests;
+#[cfg(test)]
+#[path = "census_hold_tests.rs"]
+mod census_hold_tests;
 #[cfg(test)]
 #[path = "rest_end_tests.rs"]
 mod rest_end_tests;
@@ -2866,6 +2972,30 @@ mod relaunch_tests {
         assert!(text.contains(&format!("devin -r {SID} -- BACK-REARM'")), "the turn rides the shell line after the resume words: {text}");
     }
 
+    #[test]
+    fn a_devin_relaunch_starts_fresh_past_its_resume_bound_and_resumes_under_it() {
+        for (nodes, fresh) in [(5_i64, true), (3, false)] {
+            let env = Env::new(&format!("devin-outgrown-{nodes}"), "", true, true, json!({"seat.devin_resume_max_nodes": 3}));
+            let data = env.root.join("data");
+            fs::create_dir_all(data.join("devin/cli")).unwrap();
+            let con = rusqlite::Connection::open(data.join(crate::devinstore::STORE)).unwrap();
+            con.execute_batch("create table message_nodes (row_id integer primary key, session_id text not null, node_id integer not null, chat_message text not null);").unwrap();
+            for i in 0..nodes {
+                con.execute("insert into message_nodes (session_id, node_id, chat_message) values (?1, ?2, '{}')", rusqlite::params![SID, i]).unwrap();
+            }
+            drop(con);
+            let path = env.root.join("_global/fleetd-front/seats/me.json");
+            let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            doc["agent_cmd"] = json!(format!("env XDG_DATA_HOME={} devin", data.display()));
+            fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            let (rc, text) = env.relaunch(&["--now", "--dry-run"]);
+            assert_eq!(rc, 0, "{text}");
+            assert_eq!(text.contains(&format!("-r {SID}")), !fresh, "{nodes} nodes against a bound of 3: {text}");
+            assert_eq!(text.contains("seat.devin_resume_max_nodes"), fresh, "the plan names the bound it starts fresh by: {text}");
+            assert_eq!(text.contains("You are starting fresh as seat me"), fresh, "a fresh conversation takes the spawn's first turn: {text}");
+        }
+    }
+
     /// The seat's own hook record says its turn ended (IDLE: its turn end after its last call), as fleet's hooks write it.
     fn turn_ended(env: &Env) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -4035,6 +4165,164 @@ mod relaunch_tests {
         fs::write(crate::record::lineage_path(&env.root.join("_global")), doc.to_string()).unwrap();
     }
 
+    /// RED ON THE PARENT: `--migrate-keyed` did not exist, so seats renamed before the keyed-state step kept stale
+    /// entries in the files keyed by seat name. Two past renames (one seat renamed twice), three files, one conflict.
+    #[test]
+    fn migrate_keyed_moves_every_past_rename_once_and_reports_what_it_drops() {
+        let env = opencode_on_a_real_walk("migrate-keyed");
+        let global = env.root.join("_global");
+        let doc = json!({"by_name": {"cur-a": "a1", "mid-a": "a1", "first-a": "a1", "cur-b": "a2", "old-b": "a2", "cur-c": "a3", "old-c": "a3"},
+            "actors": {"a1": {"actor_id": "a1", "canonical_name": "cur-a", "aliases": ["mid-a", "first-a"]},
+                       "a2": {"actor_id": "a2", "canonical_name": "cur-b", "aliases": ["old-b"]},
+                       "a3": {"actor_id": "a3", "canonical_name": "cur-c", "aliases": ["old-c"]}}});
+        // The files are the setting's, never a built-in list: the test names its own three.
+        let mut settings: Value = serde_json::from_slice(&fs::read(global.join("settings.json")).unwrap()).unwrap();
+        settings["seats.rename_keyed_state_files"] = json!(["powercompact/optin-seats.json", "planpace-targets.json", "seat-harness.json"]);
+        fs::write(global.join("settings.json"), settings.to_string()).unwrap();
+        fs::write(crate::record::lineage_path(&global), doc.to_string()).unwrap();
+        let st = global.join(".state");
+        fs::create_dir_all(st.join("powercompact")).unwrap();
+        let files = [
+            ("powercompact/optin-seats.json", json!({"first-a": {"n": 1}, "old-b": true, "old-c": true, "cur-c": false, "keep": 3})),
+            ("planpace-targets.json", json!({"mid-a": 7, "cur-a": 9})),
+            ("seat-harness.json", json!(["old-b", "keep"])),
+        ];
+        for (rel, v) in &files { fs::write(st.join(rel), v.to_string()).unwrap(); }
+        let read = |rel: &str| -> Value { serde_json::from_slice(&fs::read(st.join(rel)).unwrap()).unwrap() };
+        let before: Vec<Value> = files.iter().map(|(r, _)| read(r)).collect();
+        let backups = || fs::read_dir(&st).unwrap().chain(fs::read_dir(st.join("powercompact")).unwrap())
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".pre-migrate-keyed")).count();
+
+        let (rc, dry) = env.words(&["seat", "rename", "--migrate-keyed"]);
+        assert_eq!(rc, 0, "{dry}");
+        assert!(dry.contains("first-a -> cur-a") && dry.contains("old-b -> cur-b"), "{dry}");
+        assert!(dry.contains("would DROP 1: mid-a (cur-a already has one)") && dry.contains("would DROP 1: old-c (cur-c already has one)"), "{dry}");
+        assert_eq!((files.iter().map(|(r, _)| read(r)).collect::<Vec<_>>(), backups()), (before, 0), "a dry run changes nothing");
+
+        let (rc, applied) = env.words(&["seat", "rename", "--migrate-keyed", "--apply"]);
+        assert_eq!(rc, 0, "{applied}");
+        assert_eq!(read("powercompact/optin-seats.json"), json!({"cur-a": {"n": 1}, "cur-b": true, "cur-c": false, "keep": 3}));
+        assert_eq!(read("planpace-targets.json"), json!({"cur-a": 9}));
+        assert_eq!(read("seat-harness.json"), json!(["cur-b", "keep"]));
+        assert_eq!(backups(), 3, "{applied}");
+        let bak: Value = serde_json::from_slice(&fs::read(st.join("planpace-targets.json.pre-migrate-keyed")).unwrap()).unwrap();
+        assert_eq!(bak, json!({"mid-a": 7, "cur-a": 9}));
+
+        let (rc, again) = env.words(&["seat", "rename", "--migrate-keyed", "--apply"]);
+        assert_eq!((rc, backups()), (0, 3), "{again}");
+        assert!(again.contains("no seat-keyed file names a former name") && !again.contains("wrote"), "{again}");
+    }
+
+    /// A chat half that knows no enrolled identity: the rename moves the record and the key alone.
+    struct NoIdentity;
+    impl crate::record::seams::ChatIdentityRename for NoIdentity {
+        fn rename_identity(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), crate::Error> { Ok(()) }
+        fn enrolled(&self, _: &str) -> Result<Option<(String, String)>, crate::Error> { Ok(None) }
+        fn others(&self) -> Result<Vec<(String, String, String)>, crate::Error> { Ok(vec![]) }
+        fn roster(&self) -> Result<crate::record::RosterView, crate::Error> { Ok(Default::default()) }
+    }
+
+    /// `fleet seat rename oc oc2 --apply` over the real walk, the seat resting: -> (the answer, old key, new key).
+    fn rename_rested_oc(env: &mut Env) -> (String, PathBuf, PathBuf) {
+        let global = env.root.join("_global");
+        let text = rename_oc_to(env, "oc2", crate::rename::RenameSeams { chat: Some(Arc::new(NoIdentity)), ..Default::default() });
+        (text, global.join("keys/oc.json"), global.join("keys/oc2.json"))
+    }
+
+    /// `fleet seat rename oc <new> --apply` over the real walk, the seat resting, with `seams` bound: -> the answer.
+    fn rename_oc_to(env: &mut Env, new: &str, seams: crate::rename::RenameSeams) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let global = env.root.join("_global");
+        fs::set_permissions(global.join("keys/oc.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        let rest = crate::lifecycle::rest_path_in(&crate::lifecycle::rest_dir(&global), "oc");
+        fs::create_dir_all(rest.parent().unwrap()).unwrap();
+        fs::write(&rest, json!({"v": 1, "seat": "oc", "by": "owner", "because": "pause", "at": 1.0}).to_string()).unwrap();
+        env.duty.seams = seams;
+        env.words(&["seat", "rename", "oc", new, "--apply"]).1
+    }
+
+    /// A chat half that knows the seat enrolled as oc in one project, and another identity labelled `.0` in another.
+    struct EnrolledBeside(&'static str);
+    impl crate::record::seams::ChatIdentityRename for EnrolledBeside {
+        fn rename_identity(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), crate::Error> { Ok(()) }
+        fn enrolled(&self, _: &str) -> Result<Option<(String, String)>, crate::Error> { Ok(Some(("oc".into(), "proj-a".into()))) }
+        fn others(&self) -> Result<Vec<(String, String, String)>, crate::Error> {
+            Ok(vec![
+                ("0011223344556677".into(), "proj-a".into(), "oc".into()),
+                ("8899aabbccddeeff".into(), "proj-b".into(), self.0.into()),
+            ])
+        }
+        fn roster(&self) -> Result<crate::record::RosterView, crate::Error> { Ok(Default::default()) }
+    }
+
+    /// RED ON MAIN: a rename moved the seat's key, rooms and rows but not the entries the state files keyed by its name
+    /// hold, so the renamed seat dropped out of power-compaction carry. The opt-in file's entry follows the seat.
+    #[test]
+    fn a_rename_moves_the_seats_entry_in_the_optin_file() {
+        let mut env = opencode_on_a_real_walk("oc-rename-optin");
+        let pc = env.root.join("_global/.state/powercompact");
+        fs::create_dir_all(&pc).unwrap();
+        fs::write(pc.join("optin-seats.json"), json!({"oc": {"max_carry_bytes": 4096}, "other": true}).to_string()).unwrap();
+        let (text, _, _) = rename_rested_oc(&mut env);
+        assert!(text.contains("fleet seat rename oc oc2: renamed"), "{text}");
+        assert!(text.contains("seat-keyed files: 1"), "{text}");
+        let doc: Value = serde_json::from_slice(&fs::read(pc.join("optin-seats.json")).unwrap()).unwrap();
+        assert_eq!(doc, json!({"oc2": {"max_carry_bytes": 4096}, "other": true}), "{doc}");
+    }
+
+    /// REVIEW: settings readers match seat names whatever their case, so a new name another seat's record holds in
+    /// another case, or another identity's label in any project, is taken; the rename refuses before any write.
+    #[test]
+    fn a_rename_refuses_a_name_taken_in_any_case_or_project() {
+        let mut env = opencode_on_a_real_walk("oc-rename-taken");
+        let seats = env.root.join("_global/fleetd-front/seats");
+        fs::write(seats.join("other.json"), json!({"v": 2, "seat": "other", "family": "duck"}).to_string()).unwrap();
+        let text = rename_oc_to(&mut env, "OTHER", crate::rename::RenameSeams { chat: Some(Arc::new(NoIdentity)), ..Default::default() });
+        assert!(text.contains("refused") && text.contains("already names other"), "{text}");
+        assert!(seats.join("oc.json").is_file() && !seats.join("OTHER.json").exists(), "{text}");
+        let text = rename_oc_to(&mut env, "oc-two", crate::rename::RenameSeams { chat: Some(Arc::new(EnrolledBeside("OC-TWO"))), ..Default::default() });
+        assert!(text.contains("another enrolled identity is named oc-two"), "{text}");
+        assert!(seats.join("oc.json").is_file() && !seats.join("oc-two.json").exists(), "{text}");
+    }
+
+    /// REVIEW: a rename TO a registered family word is refused as one FROM it is: a setting's single-seat entry renamed
+    /// to the family word would select the whole family.
+    #[test]
+    fn a_rename_refuses_a_family_word_for_the_new_name() {
+        let mut env = opencode_on_a_real_walk("oc-rename-family");
+        let moves: Arc<crate::rename::PlanMoves> = Arc::new(|_: &str, _: &str, _: &Value| Ok(Vec::new()));
+        let seams = crate::rename::RenameSeams { chat: Some(Arc::new(NoIdentity)), moves: Some(moves), ..Default::default() };
+        let text = rename_oc_to(&mut env, "OpenCode", seams);
+        assert!(text.contains("refused") && text.contains("family"), "{text}");
+        let seats = env.root.join("_global/fleetd-front/seats");
+        assert!(seats.join("oc.json").is_file() && !seats.join("OpenCode.json").exists(), "{text}");
+    }
+
+    /// RED ON MAIN: a rested seat renamed there and back kept the middle name as a hard link of its key, an alias for a
+    /// name nobody held. The verb reads the seat's process through the duty's own census: with none, the old name's
+    /// link goes once the new one stands.
+    #[test]
+    fn a_rename_of_a_rested_seat_with_no_process_leaves_no_key_under_the_old_name() {
+        let mut env = opencode_on_a_real_walk("oc-rename-rested");
+        let (text, old_key, new_key) = rename_rested_oc(&mut env);
+        assert!(text.contains("fleet seat rename oc oc2: renamed"), "{text}");
+        assert!(fs::symlink_metadata(&old_key).is_err(), "{text}");
+        assert!(new_key.is_file(), "{text}");
+    }
+
+    /// The falsifier: the same rested seat with its process still running under the old name keeps the old link, which
+    /// that process's FLEETD_KEY_FILE names.
+    #[test]
+    fn a_rename_of_a_rested_seat_whose_process_runs_keeps_the_old_key_link() {
+        use std::os::unix::fs::MetadataExt;
+        let mut env = opencode_on_a_real_walk("oc-rename-rested-live");
+        process(&env, OLD_PID, 1, OLD_PID, &["/opt/bin/opencode", "--standalone"], "/dev/pts/9");
+        let (text, old_key, new_key) = rename_rested_oc(&mut env);
+        assert!(text.contains("fleet seat rename oc oc2: renamed"), "{text}");
+        let (old, new) = (fs::metadata(&old_key).unwrap(), fs::metadata(&new_key).unwrap());
+        assert_eq!((old.dev(), old.ino()), (new.dev(), new.ino()), "{text}");
+    }
+
     /// RED ON MAIN: a seat renamed while it ran keeps the name its start froze in its environ, so the walk files its
     /// live process under the former name. `--now` read the seat by its new name alone, said "its process had already
     /// ended", and started a second CLI beside the live one. The seat's former names are its own: that process is ended
@@ -4046,13 +4334,55 @@ mod relaunch_tests {
         fs::write(env.duty.proc_root().join(OLD_PID.to_string()).join("environ"), "FLEET_CHAT_NAME=oc-before\0").unwrap();
         renamed_from(&env, "oc", "oc-before");
         let census = env.duty.walk_census();
-        assert_eq!(census.by_seat.get("oc-before"), Some(&vec![OLD_PID]), "the walk files it under the name its start froze: {:?}", census.rows);
+        assert_eq!((census.by_seat.get("oc"), census.by_seat.get("oc-before")), (Some(&vec![OLD_PID]), None), "the census files it under the seat's current name: {:?}", census.rows);
         let (rc, text) = env.words(&["seat", "relaunch", "oc", "--no-drain", "--no-first-turn"]);
         assert_eq!((rc, env.events()), (0, vec!["stop pane-1".to_owned(), "start old_alive=false".to_owned()]), "{text}");
     }
 
+    /// A relaunch intent its resident left behind, for `seat`: the resident is gone, so the replay reads it lost.
+    fn lost_intent(env: &Env, seat: &str) {
+        let doc = json!({"seat": seat, "args": [seat, "--no-drain", "--no-first-turn"], "by": "lead", "at": "2026-12-15T12:00:00Z", "how": "now",
+                         "resident": {"pid": 2_147_480_000_i64, "born": 1}});
+        fs::write(env.root.join(format!("_global/fleetd-front/seats/{seat}.aabbcc.relaunch.pending")), serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+
+    /// RED: a seat renamed while it ran was read gone by every census reader but the three a relaunch, a stop and a
+    /// start were moved to. The lost-relaunch replay asks the census whether the seat's process is gone; it read the
+    /// renamed seat gone and relaunched it over its live process. The census files the process under the seat's current
+    /// name, so every reader finds it.
+    #[test]
+    fn a_lost_relaunch_never_replays_over_a_seat_running_under_its_former_name() {
+        let env = opencode_on_a_real_walk("oc-renamed-lost");
+        process(&env, OLD_PID, 1, OLD_PID, &["/opt/bin/opencode", "--standalone"], "/dev/pts/9");
+        fs::write(env.duty.proc_root().join(OLD_PID.to_string()).join("environ"), "FLEET_CHAT_NAME=oc-before\0").unwrap();
+        renamed_from(&env, "oc", "oc-before");
+        lost_intent(&env, "oc");
+        let said = env.duty.lost_relaunches_as_kernel();
+        assert!(said.iter().any(|s| s.contains("oc still runs")), "{said:?}");
+        assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
+    }
+
+    /// RED: a former name whose own record does not read is not proven the seat's, so its process is not adopted; but
+    /// the seat is not proven gone either. It reads UNKNOWN: nothing is stopped or started.
+    #[test]
+    fn a_renamed_seat_whose_former_names_record_does_not_read_is_never_read_gone() {
+        let env = opencode_on_a_real_walk("oc-renamed-unread");
+        process(&env, OLD_PID, 1, OLD_PID, &["/opt/bin/opencode", "--standalone"], "/dev/pts/9");
+        fs::write(env.duty.proc_root().join(OLD_PID.to_string()).join("environ"), "FLEET_CHAT_NAME=oc-before\0").unwrap();
+        renamed_from(&env, "oc", "oc-before");
+        fs::write(env.root.join("_global/fleetd-front/seats/oc-before.json"), "{not a record").unwrap();
+        let census = env.duty.walk_census();
+        let record = env.duty.register().get_map("oc").unwrap().unwrap();
+        assert_eq!(crate::wake::relaunch::process_gone("oc", &record, &census, env.duty.proc_root()), crate::wake::relaunch::ProcessGone::Unknown, "{:?}", census.by_seat);
+        let (rc, text) = env.words(&["seat", "relaunch", "oc", "--no-drain", "--no-first-turn"]);
+        assert!(rc != 0 && env.events().is_empty() && env.old_alive(), "{rc} {text} {:?}", env.events());
+        lost_intent(&env, "oc");
+        let said = env.duty.lost_relaunches_as_kernel();
+        assert!(env.events().is_empty() && env.old_alive(), "{said:?} {:?}", env.events());
+    }
+
     /// The falsifier: a former name that a seat record still holds is that seat's own, so its process is never ended for
-    /// another seat's relaunch.
+    /// another seat's relaunch, and the census keeps it under that name for every reader.
     #[test]
     fn a_relaunch_never_ends_a_process_another_seat_runs_under_its_own_name() {
         let env = opencode_on_a_real_walk("oc-other-seat");
@@ -4060,6 +4390,8 @@ mod relaunch_tests {
         process(&env, OLD_PID, 1, OLD_PID, &["/opt/bin/opencode", "--standalone"], "/dev/pts/9");
         fs::write(env.duty.proc_root().join(OLD_PID.to_string()).join("environ"), "FLEET_CHAT_NAME=oc-before\0").unwrap();
         renamed_from(&env, "oc", "oc-before");
+        let census = env.duty.walk_census();
+        assert_eq!((census.by_seat.get("oc-before"), census.by_seat.get("oc")), (Some(&vec![OLD_PID]), None), "{:?}", census.rows);
         let _ = env.words(&["seat", "relaunch", "oc", "--no-drain", "--no-first-turn"]);
         assert!(env.events().iter().all(|e| !e.starts_with("stop")), "{:?}", env.events());
         assert!(env.old_alive(), "the other seat's process runs on");
@@ -4927,3 +5259,7 @@ mod orca_screen_cache_on_the_duty_path {
     }
 
 }
+
+// Last in the file: the ledger's route reader stops at the first test module, so one declared above the duty's impl hides it.
+#[cfg(test)]
+mod who_tests;

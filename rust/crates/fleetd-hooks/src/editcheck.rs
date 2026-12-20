@@ -1,5 +1,6 @@
 //! Settings (the product knows no assistant tool): `edit_check.command` — shipped EMPTY, so the feature is OFF — with
-//! `{file}` the placeholder for the edited file's absolute path; `edit_check.extensions` (a words list; empty means
+//! `{file}` the placeholder for the edited file's absolute path; `edit_check.extensions` (a words list, `.` alone for a
+//! file with no extension; empty means
 //! every file); `edit_check.quiet_s`; `edit_check.max_running`; `edit_check.timeout_s`.
 //!
 //! Flow: the PostToolUse arm of the chain ([`observe`]) records (session, path, mtime) into the worker's pending
@@ -11,11 +12,17 @@
 //! `editcheck_spend`, whose sink moves the session's delivered cursor past what was shown. A Stop's own answer
 //! renders no notes, so a turn-end finding surfaces on the next prompt's first context event.
 //!
+//! are read for `level == "error"` diagnostics (both denied lints like `clippy::clone_on_copy` and compiler errors like
+//! `E0277`, `E0063`, `E0433`, or uncoded syntax/type errors) whose primary span is in an edited file, and only those
+//! reach the agent through the same findings log and note. Warnings, notes, help and spanless summaries stay out. A run
+//! with no parsed diagnostics and a non-zero exit (broken/missing toolchain or external failure) is "not checked":
+//! silent, counted `clippy_unchecked`.
+//!
 //! Counting: `.state/editcheck.json` keeps per-seat `ran`/`reported`/`unchecked`/`skipped`; the seat-tools mix
 //! gains a fifth bucket column `auto` (fleetd_seats::toolmix `note_check`) so fleet's own runs never read as the
 //! seat's pa calls. Old four-column rows still read (auto reads 0). Everything is fail-open.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -33,6 +40,15 @@ pub const EXTS_KEY: &str = "edit_check.extensions";
 pub const QUIET_KEY: &str = "edit_check.quiet_s";
 pub const MAXRUN_KEY: &str = "edit_check.max_running";
 pub const TIMEOUT_KEY: &str = "edit_check.timeout_s";
+pub const CLIPPY_KEY: &str = "edit_check.clippy";
+pub const CLIPPY_COMMAND_KEY: &str = "edit_check.clippy_command";
+pub const CLIPPY_ARGS_KEY: &str = "edit_check.clippy_args";
+pub const CLIPPY_TIMEOUT_KEY: &str = "edit_check.clippy_timeout_s";
+pub const CHECK_SLICE_KEY: &str = "fleetd.check_slice";
+pub const CHECK_SLICE_RUNTIME_GRACE_KEY: &str = "fleetd.check_slice_runtime_grace_s";
+pub const CHECK_SLICE_RUNTIME_MIN_KEY: &str = "fleetd.check_slice_runtime_min_s";
+pub const CHECK_SLICE_STOP_TIMEOUT_KEY: &str = "fleetd.check_slice_stop_timeout_s";
+pub const CHECK_SLICE_UNIT_STOP_WAIT_KEY: &str = "fleetd.check_slice_unit_stop_wait_s";
 
 const FINDINGS: &str = "editcheck-findings.jsonl";
 const DELIVERED: &str = "editcheck-delivered";
@@ -41,10 +57,155 @@ const LOCK: &str = "editcheck.lock";
 /// The findings log's bound: past it the oldest rows drop (deliveries are cursors, so a truncated head just
 /// means those findings are gone, never re-sent).
 const FINDINGS_MAX: u64 = 512 << 10;
+/// Cap on stdout + stderr captured from one checker invocation.
+const EDITCHECK_OUTPUT_CAP: usize = 512 << 10;
+/// Bounded cache of `(command, path) -> (mtime, len)` already verified with a verdict so unchanged files never re-run.
+const CHECKED_CACHE_CAP: usize = 1024;
+/// Maximum file size hashed for the content-SHA-256 cache; larger or unreadable files fail open without content caching.
+const CONTENT_HASH_MAX_BYTES: u64 = 8 << 20;
+/// Bounded heap-byte cap across cached verdicts in `content_checked` and `clippy_content_checked`.
+const CONTENT_CACHE_MAX_BYTES: usize = 4 << 20;
+/// Bounded map of `(command, workspace_root) -> cooldown_until` after an `unchecked` outcome (exit != 0 with no findings or timeout).
+const COOLDOWN_CAP: usize = 256;
+/// Bounded map of per-seat concurrency gates (evicts idle entries past this cap).
+const GATES_CAP: usize = 256;
+/// Cooldown after a workspace's checker returns `unchecked`, preventing repeat heavy spawns while a workspace checker is warming or broken.
+const UNCHECKED_COOLDOWN: Duration = Duration::from_secs(60);
 /// The most findings one note carries.
 const NOTE_MAX: usize = 20;
+/// The most crates one checkout's Clippy slot keeps waiting behind its running run; past it an edit is skipped, counted.
+const CLIPPY_QUEUE_CAP: usize = 16;
+/// Bounded map of per-checkout Clippy slots (evicts idle slots past this cap).
+const CLIPPY_SLOTS_CAP: usize = 256;
+/// The most parent hops from an edited file to its crate's Cargo.toml and its checkout's `.git`.
+const CLIPPY_ROOT_MAX_DEPTH: usize = 16;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
+static CONTENT_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static CONTENT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static CLIPPY_CONTENT_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static CLIPPY_CONTENT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+type ContentKey = (String, PathBuf, String);
+type Finding = (String, u64, String);
+
+struct ContentEntry<V> {
+    tick: u64,
+    bytes: usize,
+    value: V,
+}
+
+/// Bounded LRU cache keyed by `(command, path, content_sha256)` with both entry-count and byte caps.
+struct ContentCache<V> {
+    tick: u64,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    entries: HashMap<ContentKey, ContentEntry<V>>,
+}
+
+impl<V> ContentCache<V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self { tick: 0, bytes: 0, max_entries, max_bytes, entries: HashMap::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn get(&mut self, key: &ContentKey) -> Option<&V> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.tick = tick;
+        Some(&entry.value)
+    }
+
+    fn insert(&mut self, key: ContentKey, value: V, value_bytes: usize) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        let entry_bytes = content_key_bytes(&key).saturating_add(value_bytes);
+        if self.max_entries == 0 || entry_bytes > self.max_bytes {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+        self.entries.insert(key, ContentEntry { tick: self.tick, bytes: entry_bytes, value });
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+fn content_key_bytes(key: &ContentKey) -> usize {
+    key.0.len().saturating_add(key.1.as_os_str().len()).saturating_add(key.2.len()).saturating_add(96)
+}
+
+fn findings_bytes(findings: &[Finding]) -> usize {
+    findings
+        .iter()
+        .map(|(file, _, msg)| file.len().saturating_add(msg.len()).saturating_add(48))
+        .sum()
+}
+
+/// Bounded no-follow SHA-256 of `path` atomically verified against `(expected_mtime, expected_len)`.
+/// Fails open (`None`) on symlinks, unreadable files, files over `CONTENT_HASH_MAX_BYTES`, or concurrent edits.
+fn file_sha256_for_meta(path: &Path, expected_mtime: SystemTime, expected_len: u64) -> Option<String> {
+    let (bytes, cut, meta) = fleetd_infra::fs::read_no_follow_meta(path, CONTENT_HASH_MAX_BYTES, false).ok()?;
+    if cut || meta.len() != expected_len || meta.modified().ok() != Some(expected_mtime) {
+        return None;
+    }
+    Some(fleetd_infra::crypto::sha256_hex(&bytes))
+}
+
+fn file_matches_meta(path: &Path, expected_mtime: SystemTime, expected_len: u64) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| Ok((m.modified()?, m.len())))
+        .is_ok_and(|(m, l)| m == expected_mtime && l == expected_len)
+}
+
+fn clippy_cache_key(knobs: &ClippyKnobs) -> String {
+    let mut key = knobs.command.clone();
+    for arg in &knobs.args {
+        key.push('\0');
+        key.push_str(arg);
+    }
+    key
+}
+
+fn editcheck_cache_census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::Reading;
+    vec![
+        Reading::new(
+            "hooks.editcheck.content_cache",
+            "editcheck.rs:WorkerState::content_checked",
+            "bounded LRU file-check verdicts keyed by (command, path, sha256)",
+        )
+        .bound(CHECKED_CACHE_CAP)
+        .bound_bytes(CONTENT_CACHE_MAX_BYTES as u64)
+        .entries(CONTENT_CACHE_ENTRIES.load(Ordering::Relaxed))
+        .bytes(CONTENT_CACHE_BYTES.load(Ordering::Relaxed) as u64),
+        Reading::new(
+            "hooks.editcheck.clippy_content_cache",
+            "editcheck.rs:WorkerState::clippy_content_checked",
+            "bounded LRU clean Clippy verdicts keyed by (command, path, sha256)",
+        )
+        .bound(CHECKED_CACHE_CAP)
+        .bound_bytes(CONTENT_CACHE_MAX_BYTES as u64)
+        .entries(CLIPPY_CONTENT_CACHE_ENTRIES.load(Ordering::Relaxed))
+        .bytes(CLIPPY_CONTENT_CACHE_BYTES.load(Ordering::Relaxed) as u64),
+    ]
+}
 
 #[derive(Clone)]
 struct Knobs {
@@ -53,11 +214,48 @@ struct Knobs {
     quiet: Duration,
     max_running: usize,
     timeout: Duration,
+    check_slice: String,
+    check_slice_policy: fleetd_infra::child::CheckSlicePolicy,
+    /// `edit_check.clippy` on with a non-empty `edit_check.clippy_command`; None is off.
+    clippy: Option<ClippyKnobs>,
+}
+
+#[derive(Clone)]
+struct ClippyKnobs {
+    command: String,
+    args: Vec<String>,
+    timeout: Duration,
+}
+
+fn clippy_knobs(settings: &BTreeMap<String, Value>) -> Option<ClippyKnobs> {
+    if settings.get(CLIPPY_KEY).and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let command = settings.get(CLIPPY_COMMAND_KEY).and_then(Value::as_str)?.trim().to_string();
+    if command.is_empty() {
+        return None;
+    }
+    let args = settings
+        .get(CLIPPY_ARGS_KEY)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let secs = settings
+        .get(CLIPPY_TIMEOUT_KEY)
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(600.0)
+        .min(3600.0);
+    Some(ClippyKnobs { command, args, timeout: fleetd_infra::time::safe_duration_secs(secs) })
 }
 
 fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
-    let command = settings.get(COMMAND_KEY).and_then(Value::as_str)?.trim().to_string();
-    if command.is_empty() {
+    let command = settings.get(COMMAND_KEY).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let clippy = clippy_knobs(settings);
+    if command.is_empty() && clippy.is_none() {
         return None;
     }
     let secs = |key: &str, default: f64| {
@@ -73,8 +271,10 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+        .map(str::trim)
         .filter(|e| !e.is_empty())
+        // "." alone names a file with no extension (a script under scripts/), matched by the empty extension below.
+        .map(|e| if e == "." { String::new() } else { e.trim_start_matches('.').to_lowercase() })
         .collect();
     Some(Knobs {
         command,
@@ -86,6 +286,19 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
             .unwrap_or(2)
             .clamp(1, 16) as usize,
         timeout: fleetd_infra::time::safe_duration_secs(secs(TIMEOUT_KEY, 120.0).min(3600.0)),
+        check_slice: settings
+            .get(CHECK_SLICE_KEY)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        check_slice_policy: fleetd_infra::child::CheckSlicePolicy::from_options(
+            settings.get(CHECK_SLICE_RUNTIME_GRACE_KEY).and_then(Value::as_u64),
+            settings.get(CHECK_SLICE_RUNTIME_MIN_KEY).and_then(Value::as_u64),
+            settings.get(CHECK_SLICE_STOP_TIMEOUT_KEY).and_then(Value::as_u64),
+            settings.get(CHECK_SLICE_UNIT_STOP_WAIT_KEY).and_then(Value::as_u64),
+        ),
+        clippy,
     })
 }
 
@@ -96,10 +309,11 @@ struct Snap {
     global_dir: PathBuf,
     sd: PathBuf,
     seat: String,
-    session: String,
     environ: Arc<BTreeMap<String, String>>,
     knobs: Knobs,
     mix: fleetd_seats::toolmix::Knobs,
+    /// Bounded no-follow SHA-256 captured at `fire()` time (None if skipped, unreadable, or oversized).
+    content_sha256: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,6 +325,7 @@ struct Key {
 
 struct Pending {
     mtime: SystemTime,
+    len: u64,
     not_before: Instant,
     /// A Stop-flushed entry runs at once and does not wait out another quiet window on an mtime mismatch.
     forced: bool,
@@ -146,8 +361,19 @@ impl Gate {
 }
 
 enum Msg {
-    Schedule { key: Key, mtime: SystemTime, snap: Box<Snap> },
+    Schedule { key: Key, mtime: SystemTime, len: u64, snap: Box<Snap> },
     Flush { global_dir: PathBuf, session: String },
+    CacheVerdict { command: String, path: PathBuf, sha256: String, findings: Vec<Finding> },
+    Done { command: String, path: PathBuf, mtime: SystemTime, len: u64, root: PathBuf, unchecked: bool },
+    /// A checkout's Clippy run ended: its slot frees, and `files` (each at the state it was asked for) are cached as
+    /// judged unless the run was not checked.
+    ClippyDone {
+        root: PathBuf,
+        clippy_key: String,
+        files: Vec<(PathBuf, SystemTime, u64)>,
+        clean_hashes: Vec<(PathBuf, String)>,
+        unchecked: bool,
+    },
 }
 
 struct Worker {
@@ -158,26 +384,94 @@ static WORKER: OnceLock<Worker> = OnceLock::new();
 
 fn worker() -> &'static Worker {
     WORKER.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(editcheck_cache_census()));
         let (tx, rx) = channel::<Msg>();
-        let _ = std::thread::Builder::new().name("editcheck".into()).spawn(move || run(rx));
+        let tx_done = tx.clone();
+        let _ = std::thread::Builder::new().name("editcheck".into()).spawn(move || run(rx, tx_done));
         Worker { tx }
     })
 }
 
-fn run(rx: Receiver<Msg>) {
-    let mut pending: BTreeMap<Key, Pending> = BTreeMap::new();
-    let mut gates: HashMap<String, Arc<Gate>> = HashMap::new();
+/// Maximum parent directory hops when resolving a file's workspace root anchor.
+const WORKSPACE_ROOT_MAX_DEPTH: usize = 12;
+
+/// Nearest workspace anchor (`.git`, `Cargo.toml`, or `package.json`) above `path`, else `path`'s parent.
+/// Metadata-only: reads zero file bytes.
+fn workspace_root(path: &Path) -> PathBuf {
+    let start = path.parent().unwrap_or_else(|| Path::new("/"));
+    let mut cur = start;
+    for _ in 0..WORKSPACE_ROOT_MAX_DEPTH {
+        if cur.join(".git").exists() || cur.join("Cargo.toml").exists() || cur.join("package.json").exists() {
+            return cur.to_path_buf();
+        }
+        let Some(parent) = cur.parent() else { break };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    start.to_path_buf()
+}
+
+struct WorkerState {
+    pending: BTreeMap<Key, Pending>,
+    gates: HashMap<String, Arc<Gate>>,
+    checked: HashMap<(String, PathBuf), (SystemTime, u64)>,
+    content_checked: ContentCache<Vec<Finding>>,
+    unchecked_until: HashMap<(String, PathBuf), Instant>,
+    /// Per checkout root: whether its one Clippy runs, and the crates waiting behind it.
+    clippy: HashMap<PathBuf, ClippySlot>,
+    /// `path -> (mtime, len)` Clippy already judged, so an unchanged file never asks again.
+    clippy_checked: HashMap<PathBuf, (SystemTime, u64)>,
+    /// Bounded LRU of `(clippy_key, path, sha256)` clean Clippy verdicts so unchanged clean `.rs` files skip Clippy.
+    clippy_content_checked: ContentCache<()>,
+    tx: Sender<Msg>,
+}
+
+#[derive(Default)]
+struct ClippySlot {
+    running: bool,
+    /// Keyed by the crate's manifest: edits to one crate while a run goes on coalesce into one follow-up run.
+    queued: BTreeMap<PathBuf, ClippyJob>,
+}
+
+/// One Clippy run: a crate of one checkout, and the edited files whose lints it reports.
+struct ClippyJob {
+    root: PathBuf,
+    /// The crate's Cargo.toml, relative to `root`.
+    manifest: PathBuf,
+    krate: String,
+    /// Edited file -> (mtime, len, session_dir, optional content sha256) when asked.
+    files: BTreeMap<PathBuf, (SystemTime, u64, PathBuf, Option<String>)>,
+    /// The latest asker's snapshot: the environment and knobs the run uses, the counters it bumps.
+    snap: Snap,
+}
+
+fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
+    let mut state = WorkerState {
+        pending: BTreeMap::new(),
+        gates: HashMap::new(),
+        checked: HashMap::new(),
+        content_checked: ContentCache::new(CHECKED_CACHE_CAP, CONTENT_CACHE_MAX_BYTES),
+        unchecked_until: HashMap::new(),
+        clippy: HashMap::new(),
+        clippy_checked: HashMap::new(),
+        clippy_content_checked: ContentCache::new(CHECKED_CACHE_CAP, CONTENT_CACHE_MAX_BYTES),
+        tx,
+    };
     loop {
         let now = Instant::now();
-        let due: Vec<Key> = pending
+        let due: Vec<Key> = state
+            .pending
             .iter()
             .filter(|(_, p)| p.not_before <= now)
             .map(|(k, _)| k.clone())
             .collect();
         for key in due {
-            fire(&mut pending, &mut gates, &key);
+            fire(&mut state, &key);
         }
-        let wait = pending
+        let wait = state
+            .pending
             .values()
             .map(|p| p.not_before)
             .min()
@@ -185,17 +479,61 @@ fn run(rx: Receiver<Msg>) {
             .unwrap_or(Duration::from_secs(300))
             .clamp(Duration::from_millis(20), Duration::from_secs(30));
         match rx.recv_timeout(wait) {
-            Ok(Msg::Schedule { key, mtime, snap }) => {
-                pending.insert(
+            Ok(Msg::Schedule { key, mtime, len, snap }) => {
+                state.pending.insert(
                     key,
-                    Pending { mtime, not_before: Instant::now() + snap.knobs.quiet, forced: false, snap: *snap },
+                    Pending { mtime, len, not_before: Instant::now() + snap.knobs.quiet, forced: false, snap: *snap },
                 );
             }
             Ok(Msg::Flush { global_dir, session }) => {
-                for p in pending.values_mut().filter(|p| p.snap.global_dir == global_dir && p.snap.session == session) {
+                let sd = session_dir(&global_dir, &session);
+                for p in state.pending.values_mut().filter(|p| p.snap.global_dir == global_dir && p.snap.sd == sd) {
                     p.not_before = Instant::now();
                     p.forced = true;
                 }
+            }
+            Ok(Msg::CacheVerdict { command, path, sha256, findings }) => {
+                let vbytes = findings_bytes(&findings);
+                state.content_checked.insert((command, path, sha256), findings, vbytes);
+                CONTENT_CACHE_ENTRIES.store(state.content_checked.len(), Ordering::Relaxed);
+                CONTENT_CACHE_BYTES.store(state.content_checked.bytes(), Ordering::Relaxed);
+            }
+            Ok(Msg::Done { command, path, mtime, len, root, unchecked }) => {
+                if unchecked {
+                    let now = Instant::now();
+                    if state.unchecked_until.len() >= COOLDOWN_CAP {
+                        state.unchecked_until.retain(|_, until| *until > now);
+                        if state.unchecked_until.len() >= COOLDOWN_CAP {
+                            state.unchecked_until.clear();
+                        }
+                    }
+                    state.unchecked_until.insert((command, root), now + UNCHECKED_COOLDOWN);
+                } else {
+                    state.unchecked_until.remove(&(command.clone(), root));
+                    if state.checked.len() >= CHECKED_CACHE_CAP {
+                        state.checked.clear();
+                    }
+                    state.checked.insert((command, path), (mtime, len));
+                }
+            }
+            Ok(Msg::ClippyDone { root, clippy_key, files, clean_hashes, unchecked }) => {
+                if !unchecked {
+                    if state.clippy_checked.len() >= CHECKED_CACHE_CAP {
+                        state.clippy_checked.clear();
+                    }
+                    for (path, mtime, len) in files {
+                        state.clippy_checked.insert(path, (mtime, len));
+                    }
+                    for (path, sha256) in clean_hashes {
+                        state.clippy_content_checked.insert((clippy_key.clone(), path, sha256), (), 0);
+                    }
+                    CLIPPY_CONTENT_CACHE_ENTRIES.store(state.clippy_content_checked.len(), Ordering::Relaxed);
+                    CLIPPY_CONTENT_CACHE_BYTES.store(state.clippy_content_checked.bytes(), Ordering::Relaxed);
+                }
+                if let Some(slot) = state.clippy.get_mut(&root) {
+                    slot.running = false;
+                }
+                clippy_start_next(&mut state, &root);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -203,23 +541,65 @@ fn run(rx: Receiver<Msg>) {
     }
 }
 
-/// One due entry: still quiet? gate open? then the check itself runs on its own thread so one slow command never
-/// holds the worker (or the seat's other files) hostage.
-fn fire(pending: &mut BTreeMap<Key, Pending>, gates: &mut HashMap<String, Arc<Gate>>, key: &Key) {
-    let Some(p) = pending.remove(key) else { return };
+/// One due entry: still quiet? unchanged since last verdict? workspace cooled down? gate open? Then the check itself
+/// runs on its own thread so one slow command never holds the worker (or the seat's other files) hostage.
+fn fire(state: &mut WorkerState, key: &Key) {
+    let Some(p) = state.pending.remove(key) else { return };
     let path = PathBuf::from(&key.path);
-    match std::fs::metadata(&path).and_then(|m| m.modified()) {
-        Ok(mtime) if !p.forced && mtime != p.mtime => {
+    let (mtime, len) = match std::fs::metadata(&path).and_then(|m| Ok((m.modified()?, m.len()))) {
+        Ok((mtime, len)) if !p.forced && (mtime != p.mtime || len != p.len) => {
             // Touched since it was scheduled (an edit the hook never saw, or a rewrite): the quiet window restarts.
-            pending.insert(key.clone(), Pending { mtime, not_before: Instant::now() + p.snap.knobs.quiet, forced: false, snap: p.snap });
+            state.pending.insert(key.clone(), Pending { mtime, len, not_before: Instant::now() + p.snap.knobs.quiet, forced: false, snap: p.snap });
             return;
         }
-        Ok(_) => {}
+        Ok(pair) => pair,
         // Deleted before its check: nothing to check, nothing to count.
         Err(_) => return,
+    };
+    let mut cached_sha: Option<Option<String>> = None;
+    let mut get_sha = || -> Option<String> {
+        cached_sha.get_or_insert_with(|| file_sha256_for_meta(&path, mtime, len)).clone()
+    };
+    if p.snap.knobs.clippy.is_some() {
+        clippy_request(state, &p.snap, &path, mtime, len, &mut get_sha);
+    }
+    if p.snap.knobs.command.is_empty() {
+        return;
+    }
+    let check_key = (p.snap.knobs.command.clone(), path.clone());
+    if state.checked.get(&check_key) == Some(&(mtime, len)) {
+        return;
+    }
+    let sha256 = get_sha();
+    if let Some(ref hash) = sha256 {
+        let content_key = (p.snap.knobs.command.clone(), path.clone(), hash.clone());
+        if let Some(cached) = state.content_checked.get(&content_key).cloned() {
+            if state.checked.len() >= CHECKED_CACHE_CAP {
+                state.checked.clear();
+            }
+            state.checked.insert(check_key, (mtime, len));
+            if !cached.is_empty() {
+                append_findings(&p.snap.sd, &cached);
+            }
+            bump(&p.snap, "cache_hit");
+            if !cached.is_empty() {
+                bump(&p.snap, "reported");
+            }
+            return;
+        }
+    }
+    let root = workspace_root(&path);
+    let cooldown_key = (p.snap.knobs.command.clone(), root.clone());
+    if state.unchecked_until.get(&cooldown_key).is_some_and(|until| Instant::now() < *until) {
+        bump(&p.snap, "skipped");
+        return;
+    }
+    if state.gates.len() >= GATES_CAP && !state.gates.contains_key(&p.snap.seat) {
+        state.gates.retain(|_, g| g.running.load(Ordering::SeqCst) > 0);
     }
     let gate = Arc::clone(
-        gates
+        state
+            .gates
             .entry(p.snap.seat.clone())
             .or_insert_with(|| Arc::new(Gate::new(p.snap.knobs.max_running))),
     );
@@ -228,11 +608,13 @@ fn fire(pending: &mut BTreeMap<Key, Pending>, gates: &mut HashMap<String, Arc<Ga
         return;
     }
     let snap = p.snap;
-    let run_snap = snap.clone();
+    let mut run_snap = snap.clone();
+    run_snap.content_sha256 = sha256;
     let run_gate = Arc::clone(&gate);
+    let run_tx = state.tx.clone();
     let path2 = path.clone();
     match std::thread::Builder::new().name("editcheck-run".into()).spawn(move || {
-        run_check(&run_snap, &path2);
+        run_check(&run_snap, &path2, mtime, len, root, &run_tx);
         run_gate.release();
     }) {
         Ok(_) => {}
@@ -244,71 +626,363 @@ fn fire(pending: &mut BTreeMap<Key, Pending>, gates: &mut HashMap<String, Arc<Ga
 }
 
 /// The check itself: `sh -c` the command with `{file}` expanded, the seat's environment, `timeout_s` bound, output
-/// parsed for `file:line[:col]` errors. Runs on a check thread — never the hook's clock.
-fn run_check(snap: &Snap, path: &Path) {
+/// parsed for `file:line[:col]` errors. Runs through `fleetd_infra::child::capped_in_slice` under `fleetd.check_slice`
+/// so timeouts kill the whole control group/process group and check I/O bills to check children instead of the
+/// resident. Enqueues [`Msg::Done`] before updating counters so any observer waiting on counters sees the
+/// cache/cooldown state deterministically ahead of follow-ups.
+fn run_check(snap: &Snap, path: &Path, mtime: SystemTime, len: u64, root: PathBuf, tx: &Sender<Msg>) {
     let file = path.to_string_lossy().into_owned();
     let cmd = snap.knobs.command.replace("{file}", &file);
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
-    let spawned = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
-        .current_dir(&dir)
-        .env_clear()
-        .envs(snap.environ.iter())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-    let Ok(mut child) = spawned else {
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = snap
+        .environ
+        .iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+        .collect();
+    let args = [std::ffi::OsString::from("-c"), std::ffi::OsString::from(&cmd)];
+    let opts = fleetd_infra::child::CheckSliceOpts {
+        slice: &snap.knobs.check_slice,
+        label: "editcheck",
+        cwd: &dir,
+        env: fleetd_infra::child::IsolatedEnv::Exact(&env),
+        stdin: None,
+        timeout: snap.knobs.timeout,
+        cap: EDITCHECK_OUTPUT_CAP,
+        policy: snap.knobs.check_slice_policy,
+    };
+    let send_done = |unchecked: bool| {
+        let _ = tx.send(Msg::Done {
+            command: snap.knobs.command.clone(),
+            path: path.to_path_buf(),
+            mtime,
+            len,
+            root,
+            unchecked,
+        });
+    };
+    let Ok(ran) = fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts) else {
+        send_done(true);
         bump(snap, "unchecked");
         return;
     };
-    let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        bump(snap, "unchecked");
-        return;
-    };
-    // Drain both pipes on their own threads so a chatty check cannot deadlock on a full pipe buffer.
-    let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut out, &mut buf);
-        buf
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut err, &mut buf);
-        buf
-    });
-    let deadline = Instant::now() + snap.knobs.timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Ok(s),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
-            Err(_) => break Err(()),
-        }
-    };
-    let stdout = t_out.join().unwrap_or_default();
-    let stderr = t_err.join().unwrap_or_default();
-    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    let mut text = ran.out_text();
     text.push('\n');
-    text.push_str(&String::from_utf8_lossy(&stderr));
+    text.push_str(&ran.err_text());
     let findings = parse_errors(&text);
-    bump(snap, "ran");
     if findings.is_empty() {
         // Exit 2 is the checker's own "not checked"; a timeout or an unparseable failure reads the same to the seat.
-        if status.as_ref().ok().and_then(|s| s.code()) != Some(0) {
+        let unchecked = ran.code() != Some(0);
+        if !unchecked {
+            if let Some(sha256) = snap.content_sha256.as_ref().filter(|_| file_matches_meta(path, mtime, len)) {
+                let _ = tx.send(Msg::CacheVerdict {
+                    command: snap.knobs.command.clone(),
+                    path: path.to_path_buf(),
+                    sha256: sha256.clone(),
+                    findings: Vec::new(),
+                });
+            }
+        }
+        send_done(unchecked);
+        bump(snap, "ran");
+        if unchecked {
             bump(snap, "unchecked");
         }
         return;
     }
     append_findings(&snap.sd, &findings);
+    if let Some(sha256) = snap.content_sha256.as_ref().filter(|_| file_matches_meta(path, mtime, len)) {
+        let _ = tx.send(Msg::CacheVerdict {
+            command: snap.knobs.command.clone(),
+            path: path.to_path_buf(),
+            sha256: sha256.clone(),
+            findings: findings.iter().take(NOTE_MAX * 4).cloned().collect(),
+        });
+    }
+    send_done(false);
+    bump(snap, "ran");
     bump(snap, "reported");
     let _ = fleetd_seats::toolmix::note_check(&snap.global_dir, &snap.mix, &snap.seat, now_epoch());
+}
+
+/// The crate and checkout a `.rs` file belongs to: the nearest ancestor holding `.git` (the checkout root) and the
+/// nearest Cargo.toml at or below it that declares a `[package]` (its `name` read from that section). None for a
+/// file outside a checkout or outside any package. Reads only the manifests on the way up.
+fn clippy_target(path: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let mut package: Option<(PathBuf, String)> = None;
+    let mut cur = path.parent()?;
+    for _ in 0..CLIPPY_ROOT_MAX_DEPTH {
+        if package.is_none() {
+            let manifest = cur.join("Cargo.toml");
+            if let Some(name) = fleetd_infra::fs::read_regular(&manifest).ok().and_then(|raw| String::from_utf8(raw).ok()).as_deref().and_then(package_name) {
+                package = Some((manifest, name));
+            }
+        }
+        if cur.join(".git").exists() {
+            let (manifest, name) = package?;
+            let rel = manifest.strip_prefix(cur).ok()?.to_path_buf();
+            return Some((cur.to_path_buf(), rel, name));
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+/// `name = "…"` inside a manifest's `[package]` section; None for a manifest with no package (a virtual workspace).
+fn package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("name") else { continue };
+        let Some(value) = rest.trim_start().strip_prefix('=') else { continue };
+        let name = value.trim().trim_matches(|c| c == '"' || c == '\'');
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// A quiet `.rs` edit asks for Clippy on its crate. Already judged at this state: nothing. Its checkout's Clippy idle:
+/// the run starts now. Running: the file joins the crate's one waiting follow-up run (coalesced), started when the
+/// running one ends.
+fn clippy_request(
+    state: &mut WorkerState,
+    snap: &Snap,
+    path: &Path,
+    mtime: SystemTime,
+    len: u64,
+    get_sha: &mut impl FnMut() -> Option<String>,
+) {
+    let Some(knobs) = snap.knobs.clippy.as_ref() else { return };
+    if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return;
+    }
+    if state.clippy_checked.get(path) == Some(&(mtime, len)) {
+        return;
+    }
+    let sha256 = get_sha();
+    if let Some(ref hash) = sha256 {
+        let content_key = (clippy_cache_key(knobs), path.to_path_buf(), hash.clone());
+        if state.clippy_content_checked.get(&content_key).is_some() {
+            if state.clippy_checked.len() >= CHECKED_CACHE_CAP {
+                state.clippy_checked.clear();
+            }
+            state.clippy_checked.insert(path.to_path_buf(), (mtime, len));
+            bump(snap, "clippy_cache_hit");
+            return;
+        }
+    }
+    let Some((root, manifest, krate)) = clippy_target(path) else { return };
+    if state.clippy.len() >= CLIPPY_SLOTS_CAP && !state.clippy.contains_key(&root) {
+        state.clippy.retain(|_, s| s.running || !s.queued.is_empty());
+    }
+    let slot = state.clippy.entry(root.clone()).or_default();
+    let key = root.join(&manifest);
+    if !slot.queued.contains_key(&key) && slot.queued.len() >= CLIPPY_QUEUE_CAP {
+        bump(snap, "clippy_skipped");
+        return;
+    }
+    let job = slot.queued.entry(key).or_insert_with(|| ClippyJob {
+        root: root.clone(),
+        manifest,
+        krate,
+        files: BTreeMap::new(),
+        snap: snap.clone(),
+    });
+    job.snap = snap.clone();
+    job.files.insert(path.to_path_buf(), (mtime, len, snap.sd.clone(), sha256));
+    if !slot.running {
+        clippy_start_next(state, &root);
+    }
+}
+
+/// Start the checkout's next waiting Clippy run, if it is idle and one waits; drop the slot once idle and empty.
+fn clippy_start_next(state: &mut WorkerState, root: &Path) {
+    loop {
+        let mut job = {
+            let Some(slot) = state.clippy.get_mut(root) else { return };
+            if slot.running {
+                return;
+            }
+            let Some((_, job)) = slot.queued.pop_first() else {
+                state.clippy.remove(root);
+                return;
+            };
+            job
+        };
+        if let Some(knobs) = job.snap.knobs.clippy.as_ref() {
+            let ckey = clippy_cache_key(knobs);
+            let mut hit_count = 0usize;
+            job.files.retain(|path, (mtime, len, _, sha256)| {
+                if state.clippy_checked.get(path) == Some(&(*mtime, *len)) {
+                    return false;
+                }
+                if let Some(hash) = sha256 {
+                    let content_key = (ckey.clone(), path.clone(), hash.clone());
+                    if state.clippy_content_checked.get(&content_key).is_some() {
+                        if state.clippy_checked.len() >= CHECKED_CACHE_CAP {
+                            state.clippy_checked.clear();
+                        }
+                        state.clippy_checked.insert(path.clone(), (*mtime, *len));
+                        hit_count += 1;
+                        return false;
+                    }
+                }
+                true
+            });
+            for _ in 0..hit_count {
+                bump(&job.snap, "clippy_cache_hit");
+            }
+            if job.files.is_empty() {
+                continue;
+            }
+        }
+        let Some(slot) = state.clippy.get_mut(root) else { return };
+        slot.running = true;
+        let tx = state.tx.clone();
+        let root2 = root.to_path_buf();
+        let clippy_key = job.snap.knobs.clippy.as_ref().map(clippy_cache_key).unwrap_or_default();
+        let spawned = std::thread::Builder::new().name("editcheck-clippy".into()).spawn(move || {
+            let files: Vec<(PathBuf, SystemTime, u64)> = job.files.iter().map(|(p, (m, l, _, _))| (p.clone(), *m, *l)).collect();
+            let mut clean_hashes = Vec::new();
+            let unchecked = run_clippy(&job, &mut clean_hashes);
+            let _ = tx.send(Msg::ClippyDone { root: root2, clippy_key, files, clean_hashes, unchecked });
+        });
+        if spawned.is_err() {
+            if let Some(slot) = state.clippy.get_mut(root) {
+                slot.running = false;
+            }
+        }
+        return;
+    }
+}
+
+/// One value for the Clippy command's template, single-quoted for `sh`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The Clippy run: `edit_check.clippy_command` with `{root}` `{manifest}` `{crate}` `{timeout}` `{args}` expanded (each
+/// value shell-quoted), `sh -c` in the checkout root under the asker's environment, bound by
+/// `edit_check.clippy_timeout_s`. Its error diagnostics (denied lints and compiler errors) in the job's edited files
+/// become findings in each file's session. Returns whether the run was "not checked" (a non-zero exit with no parsed
+/// diagnostic at all).
+fn run_clippy(job: &ClippyJob, clean_hashes: &mut Vec<(PathBuf, String)>) -> bool {
+    let Some(knobs) = job.snap.knobs.clippy.as_ref() else { return true };
+    let args = knobs.args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
+    let cmd = knobs
+        .command
+        .replace("{root}", &sh_quote(&job.root.to_string_lossy()))
+        .replace("{manifest}", &sh_quote(&job.manifest.to_string_lossy()))
+        .replace("{crate}", &sh_quote(&job.krate))
+        .replace("{timeout}", &knobs.timeout.as_secs().max(1).to_string())
+        .replace("{args}", &args);
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = job
+        .snap
+        .environ
+        .iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+        .collect();
+    let args = [std::ffi::OsString::from("-c"), std::ffi::OsString::from(&cmd)];
+    let opts = fleetd_infra::child::CheckSliceOpts {
+        slice: &job.snap.knobs.check_slice,
+        label: "editcheck-clippy",
+        cwd: &job.root,
+        env: fleetd_infra::child::IsolatedEnv::Exact(&env),
+        stdin: None,
+        timeout: knobs.timeout,
+        cap: EDITCHECK_OUTPUT_CAP,
+        policy: job.snap.knobs.check_slice_policy,
+    };
+    let ran = fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts);
+    bump(&job.snap, "clippy_ran");
+    let Ok(ran) = ran else {
+        bump(&job.snap, "clippy_unchecked");
+        return true;
+    };
+    let mut text = ran.out_text();
+    text.push('\n');
+    text.push_str(&ran.err_text());
+    let diags = parse_clippy(&text);
+    if diags.is_empty() && ran.code() != Some(0) {
+        bump(&job.snap, "clippy_unchecked");
+        return true;
+    }
+    let mut by_session: BTreeMap<&Path, Vec<(String, u64, String)>> = BTreeMap::new();
+    for (path, (mtime, len, sd, sha256)) in &job.files {
+        let mut matched_diag = false;
+        for (file, line, msg) in &diags {
+            if path.ends_with(file) {
+                matched_diag = true;
+                by_session.entry(sd.as_path()).or_default().push((path.to_string_lossy().into_owned(), *line, msg.clone()));
+            }
+        }
+        // A failed dependency can emit diagnostics before Cargo even starts this crate.
+        // Report any matching diagnostics, but only a successful run proves absence.
+        if ran.ok() && !matched_diag {
+            if let Some(hash) = sha256.as_ref().filter(|_| file_matches_meta(path, *mtime, *len)) {
+                clean_hashes.push((path.clone(), hash.clone()));
+            }
+        }
+    }
+    for (sd, found) in &by_session {
+        append_findings(sd, found);
+    }
+    if !by_session.is_empty() {
+        bump(&job.snap, "clippy_reported");
+        let _ = fleetd_seats::toolmix::note_check(&job.snap.global_dir, &job.snap.mix, &job.snap.seat, now_epoch());
+    }
+    false
+}
+
+/// Error diagnostics out of Cargo's `--message-format=json` lines: each `compiler-message` at error level (both denied
+/// lints like `clippy::clone_on_copy` / `unused_variables` and Rust compiler errors like `E0277`, `E0063`, `E0433`, or
+/// uncoded syntax/type errors), at its primary span's file (as Cargo names it, relative to the workspace root) and
+/// line, as `<code>: <message>` (or `error: <message>` when uncoded). Warnings, notes, help, failure-notes, spanless
+/// summaries (`aborting due to …`) and other lines are skipped; duplicates (the library and its test build say it
+/// twice) fold.
+fn parse_clippy(text: &str) -> Vec<(String, u64, String)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        let msg = &v["message"];
+        let level = msg["level"].as_str().unwrap_or("");
+        if level != "error" && !level.starts_with("error:") {
+            continue;
+        }
+        let Some(span) = msg["spans"].as_array().and_then(|s| s.iter().find(|s| s["is_primary"].as_bool() == Some(true))) else {
+            continue;
+        };
+        let (Some(file), Some(line_no)) = (span["file_name"].as_str(), span["line_start"].as_u64()) else { continue };
+        if file.is_empty() || line_no == 0 {
+            continue;
+        }
+        let body = msg["message"].as_str().unwrap_or("").trim();
+        if body.is_empty() {
+            continue;
+        }
+        let label = msg["code"]["code"].as_str().map(str::trim).filter(|c| !c.is_empty()).unwrap_or("error");
+        let text = format!("{label}: {body}");
+        if seen.insert((file.to_string(), line_no, text.clone())) {
+            out.push((file.to_string(), line_no, text));
+        }
+    }
+    out
 }
 
 /// `file:line[:col] [severity] [code]: message` out of a checker's output — the shape the configured checker prints for
@@ -354,6 +1028,9 @@ fn parse_errors(text: &str) -> Vec<(String, u64, String)> {
 }
 
 fn append_findings(sd: &Path, findings: &[(String, u64, String)]) {
+    // A subagent's dir is made here: the parent's exists already (settlement writes its other files), so this is a
+    // no-op on that path.
+    let _ = std::fs::create_dir_all(sd);
     let path = sd.join(FINDINGS);
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > FINDINGS_MAX {
@@ -429,14 +1106,21 @@ fn edited_path(payload: &Map<String, Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The state-dir key a payload's findings belong to: the session alone for the seat's own turns (byte-identical
+/// to `session_dir(sid)`), and `sid/agents/<agent>` for a subagent, whose findings are its own to hear.
+fn owner_key(sid: &str, agent: &str) -> String {
+    if agent.is_empty() {
+        sid.to_string()
+    } else {
+        format!("{sid}/agents/{agent}")
+    }
+}
+
 /// The PostToolUse observation: an edit tool's call records (session, path) into the worker's pending set. Called
 /// from the chain's PostToolUse arm on an Allow verdict — the settlement path has no caller environment, and the
 /// check must run under the seat's, so the snapshot is taken here where `environ` is in hand.
-pub fn observe(global_dir: &Path, settings: &BTreeMap<String, Value>, environ: &BTreeMap<String, String>, payload: &Map<String, Value>) {
+pub fn observe(global_dir: &Path, front_root: &Path, settings: &BTreeMap<String, Value>, environ: &BTreeMap<String, String>, payload: &Map<String, Value>) {
     let Some(knobs) = knobs(settings) else { return };
-    if payload.contains_key("agent_id") {
-        return;
-    }
     let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
     if !crate::hosted::EDIT_TOOLS.contains(&tool) {
         return;
@@ -463,25 +1147,30 @@ pub fn observe(global_dir: &Path, settings: &BTreeMap<String, Value>, environ: &
     }
     let Ok(meta) = std::fs::metadata(&path) else { return };
     let Ok(mtime) = meta.modified() else { return };
+    let len = meta.len();
     let Some(sid) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
-    let seat = crate::facts::seat::chat_name(environ).unwrap_or_else(|| sid.to_string());
+    let seat = crate::facts::seat::chat_name(environ, global_dir, front_root).unwrap_or_else(|| sid.to_string());
     let mix = fleetd_seats::toolmix::Knobs::new(
         settings.get(fleetd_seats::toolmix::DIR_KEY).and_then(Value::as_str),
         settings.get(fleetd_seats::toolmix::WINDOW_KEY).and_then(Value::as_f64),
         settings.get(fleetd_seats::toolmix::BUCKET_KEY).and_then(Value::as_f64),
     );
+    // A subagent's payload names its agent_id: its findings live in that agent's own dir, keyed apart from the
+    // parent's pending set, so neither ever delivers the other's.
+    let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("");
     let snap = Snap {
         global_dir: global_dir.to_path_buf(),
-        sd: session_dir(global_dir, sid),
+        sd: session_dir(global_dir, &owner_key(sid, agent)),
         seat,
-        session: sid.to_string(),
         environ: Arc::new(environ.clone()),
         knobs,
         mix,
+        content_sha256: None,
     };
     let _ = worker().tx.send(Msg::Schedule {
-        key: Key { global_dir: global_dir.to_path_buf(), session: sid.to_string(), path },
+        key: Key { global_dir: global_dir.to_path_buf(), session: owner_key(sid, agent), path },
         mtime,
+        len,
         snap: Box::new(snap),
     });
 }
@@ -490,18 +1179,20 @@ pub fn observe(global_dir: &Path, settings: &BTreeMap<String, Value>, environ: &
 /// The worker does the running; this only moves the deadlines.
 pub fn flush(global_dir: &Path, payload: &Map<String, Value>) {
     let Some(sid) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
-    let _ = worker().tx.send(Msg::Flush { global_dir: global_dir.to_path_buf(), session: sid.to_string() });
+    // A subagent's Stop settles its own pending checks; the parent's Stop settles the parent's.
+    let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("");
+    let _ = worker().tx.send(Msg::Flush { global_dir: global_dir.to_path_buf(), session: owner_key(sid, agent) });
 }
 
 /// The soonest context answer after findings landed carries them as ONE note and stages `editcheck_spend`, whose
 /// sink advances the session's delivered cursor past exactly what was shown — findings appended mid-answer are
 /// never eaten undelivered. Called from the chain for the events whose answers render notes.
 pub fn deliver(global_dir: &Path, payload: &Map<String, Value>, notes: &mut Vec<String>, after: &mut Vec<ValidatedEffect>) {
-    if payload.contains_key("agent_id") {
-        return;
-    }
     let Some(sid) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
-    let sd = session_dir(global_dir, sid);
+    // Only the owner of the findings hears them: the parent's own answer reads the parent's dir, a subagent's
+    // answer (same session_id, its agent_id) reads that agent's dir - never the other's.
+    let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("");
+    let sd = session_dir(global_dir, &owner_key(sid, agent));
     let path = sd.join(FINDINGS);
     let Ok(meta) = std::fs::metadata(&path) else { return };
     if meta.len() > FINDINGS_MAX * 4 {
@@ -546,7 +1237,7 @@ pub fn deliver(global_dir: &Path, payload: &Map<String, Value>, notes: &mut Vec<
     }
     if let Ok(effect) = ValidatedEffect::from_value(&serde_json::json!({
         "op": "editcheck_spend",
-        "args": {"session": sid, "offset": (delivered + end).to_string()},
+        "args": {"session": owner_key(sid, agent), "offset": (delivered + end).to_string()},
     })) {
         after.push(effect);
     }
@@ -575,5 +1266,111 @@ pub fn spend(global_dir: &Path, session: &str, offset: &str) {
 pub fn settle_stop(global_dir: &Path, s: &crate::settle::Settlement) {
     if s.event == crate::Event::Stop {
         flush(global_dir, &s.payload);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_cache_evicts_lru_and_respects_byte_cap() {
+        let mut cache: ContentCache<Vec<Finding>> = ContentCache::new(2, 4096);
+        let k1 = ("cmd".to_string(), PathBuf::from("/a.rs"), "h1".to_string());
+        let k2 = ("cmd".to_string(), PathBuf::from("/b.rs"), "h2".to_string());
+        let k3 = ("cmd".to_string(), PathBuf::from("/c.rs"), "h3".to_string());
+
+        cache.insert(k1.clone(), Vec::new(), 0);
+        cache.insert(k2.clone(), vec![("/b.rs".into(), 2, "err".into())], 64);
+        // Touch k1 so k2 becomes least-recently used.
+        assert!(cache.get(&k1).is_some());
+        cache.insert(k3.clone(), Vec::new(), 0);
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k1).is_some(), "recently read k1 must survive LRU eviction");
+        assert!(cache.get(&k3).is_some(), "newly inserted k3 must remain");
+        assert!(cache.get(&k2).is_none(), "least-recently used k2 must be evicted");
+
+        // Oversized entry past max_bytes is ignored rather than panicking or overflowing bounds.
+        let mut tight: ContentCache<Vec<Finding>> = ContentCache::new(8, 200);
+        tight.insert(k1.clone(), vec![("/a.rs".into(), 1, "x".repeat(500))], 600);
+        assert_eq!(tight.len(), 0);
+        assert_eq!(tight.bytes(), 0);
+    }
+
+    #[test]
+    fn file_sha256_for_meta_fails_open_on_symlink_and_mtime_mismatch() {
+        let dir = std::env::temp_dir().join(format!("g5-ec-hash-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ok.rs");
+        std::fs::write(&file, "fn ok() {}\n").unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        let mtime = meta.modified().unwrap();
+        let len = meta.len();
+
+        let h1 = file_sha256_for_meta(&file, mtime, len).expect("regular file hashes");
+        assert_eq!(h1.len(), 64);
+        assert!(file_sha256_for_meta(&file, mtime + Duration::from_secs(1), len).is_none());
+        assert!(file_sha256_for_meta(&file, mtime, len + 1).is_none());
+
+        let link = dir.join("sym.rs");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(file_sha256_for_meta(&link, mtime, len).is_none(), "symlink must fail open to None");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_clippy_surfaces_compiler_errors_and_filters_non_errors() {
+        let diag = |level: &str, code: Option<&str>, file: Option<&str>, line: u64, msg: &str| {
+            let code_val = match code {
+                Some(c) => serde_json::json!({"code": c, "explanation": null}),
+                None => Value::Null,
+            };
+            let spans = match file {
+                Some(f) => serde_json::json!([{"file_name": f, "line_start": line, "line_end": line, "is_primary": true}]),
+                None => serde_json::json!([]),
+            };
+            serde_json::json!({
+                "reason": "compiler-message",
+                "package_id": "edit_fixture 0.1.0",
+                "message": {
+                    "message": msg,
+                    "code": code_val,
+                    "level": level,
+                    "spans": spans,
+                    "children": [],
+                    "rendered": msg,
+                }
+            })
+            .to_string()
+        };
+        let output = [
+            "   Compiling edit_fixture v0.1.0".to_string(),
+            diag("error", Some("E0277"), Some("crates/foo/src/lib.rs"), 12, "the trait bound `A: B` is not satisfied"),
+            diag("error", Some("E0277"), Some("crates/foo/src/lib.rs"), 12, "the trait bound `A: B` is not satisfied"),
+            diag("error", Some("E0063"), Some("crates/foo/src/lib.rs"), 18, "missing field `x` in initializer of `Foo`"),
+            diag("error", Some("E0433"), Some("crates/foo/src/lib.rs"), 25, "failed to resolve: use of undeclared crate or module `bar`"),
+            diag("error", None, Some("crates/foo/src/lib.rs"), 30, "expected `;`, found `}`"),
+            diag("error", Some("clippy::clone_on_copy"), Some("crates/foo/src/lib.rs"), 40, "using `clone` on type `u32`"),
+            diag("error", None, None, 0, "aborting due to 5 previous errors"),
+            diag("warning", Some("dead_code"), Some("crates/foo/src/lib.rs"), 50, "function `dead` is never used"),
+            diag("note", None, Some("crates/foo/src/lib.rs"), 12, "required by a bound"),
+            diag("help", None, Some("crates/foo/src/lib.rs"), 18, "add the missing field"),
+            diag("failure-note", None, None, 0, "For more information about this error, try `rustc --explain E0277`."),
+        ]
+        .join("\n");
+
+        let parsed = parse_clippy(&output);
+        assert_eq!(
+            parsed,
+            vec![
+                ("crates/foo/src/lib.rs".to_string(), 12, "E0277: the trait bound `A: B` is not satisfied".to_string()),
+                ("crates/foo/src/lib.rs".to_string(), 18, "E0063: missing field `x` in initializer of `Foo`".to_string()),
+                ("crates/foo/src/lib.rs".to_string(), 25, "E0433: failed to resolve: use of undeclared crate or module `bar`".to_string()),
+                ("crates/foo/src/lib.rs".to_string(), 30, "error: expected `;`, found `}`".to_string()),
+                ("crates/foo/src/lib.rs".to_string(), 40, "clippy::clone_on_copy: using `clone` on type `u32`".to_string()),
+            ]
+        );
     }
 }

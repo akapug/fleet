@@ -90,10 +90,11 @@ impl Limits {
 /// `{report}`, `{why, over_bound}` or `{why, unfinished}`). The front's is [`child_runner`]; a test binds its own.
 pub type Runner = Arc<dyn Fn(&Value, &Limits) -> Value + Send + Sync>;
 
-/// The front's runner: `<exe> fold-child --memory-bytes N`, where `exe` is the running `fleetd` unless one is named.
+/// The front's runner: `<exe> fold-child --memory-bytes N`, where `exe` is the running `fleetd`'s own image unless one is
+/// named ([`crate::duty::running_image`]: a front whose binary a rebuild or a release replaced still starts its own child).
 pub fn child_runner(exe: Option<PathBuf>) -> Runner {
     Arc::new(move |job: &Value, limits: &Limits| {
-        let exe = exe.clone().or_else(|| std::env::current_exe().ok());
+        let exe = exe.clone().or_else(|| crate::duty::running_image().ok());
         run_child(exe.as_deref(), job, limits)
     })
 }
@@ -492,7 +493,7 @@ mod hardening_tests {
 
         jobs.tidy();
 
-        assert!(running.exists(), "a running job's work dir is never touched, whatever its quiet time (prior foldjob.py:314)");
+        assert!(running.exists(), "a running job's work dir is never touched, whatever its quiet time");
         assert!(!idle.exists(), "control: the same quiet age with no running record IS swept, so the busy set held the other");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -552,5 +553,34 @@ mod hardening_tests {
             receipt_wait: Duration::ZERO,
         };
         assert!(nan_limits.admit(1_000_000).is_err(), "NaN working_set_ratio must fail closed, not admit");
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../testsupport/gone_binary.rs"]
+mod gone_binary;
+
+#[cfg(test)]
+mod running_image_tests {
+    use super::gone_binary;
+
+    /// The fold child starts from the front's running image when the front's binary is gone from its path (a land gate
+    /// relinked the shared target under running fronts, job_b65cf9b341a3d52fcc67c71f): here the image is this test binary,
+    /// which starts and refuses fold-child's words (no JSON answer), never "did not start" on procfs's "(deleted)" path.
+    #[test]
+    fn a_fold_child_starts_from_the_running_image_when_its_binary_is_gone() {
+        let test = concat!(module_path!(), "::a_fold_child_starts_from_the_running_image_when_its_binary_is_gone");
+        gone_binary::in_a_process_whose_binary_is_gone(test, || {
+            let limits = super::Limits {
+                memory_bytes: 1 << 30,
+                working_set_ratio: 1.0,
+                timeout: std::time::Duration::from_secs(60),
+                receipt_wait: std::time::Duration::ZERO,
+            };
+            let answer = super::child_runner(None)(&serde_json::json!({}), &limits);
+            let why = answer["why"].as_str().unwrap_or_default();
+            let answered = why.contains("exited") || why.contains("answered no JSON");
+            assert!(!why.contains("did not start") && answered, "the running image did not start: {answer}");
+        });
     }
 }

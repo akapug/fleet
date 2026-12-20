@@ -446,6 +446,73 @@ pub fn capacity(sources: &LiveSources) -> PageData {
     ok(NAME, &what, json_map(json!({"count": records.len(), "records": records, "read_at": doc["at"]})))
 }
 
+pub const TRACE_VERB: [&str; 2] = ["q", "trace"];
+
+pub fn trace_facts(doc: &Value, since: &str, until: &str) -> Map<String, Value> {
+    let events = doc.get("traceEvents").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut names: BTreeMap<(i64, i64), String> = BTreeMap::new();
+    for e in &events {
+        if e.get("ph").and_then(Value::as_str) != Some("M") { continue; }
+        let (Some(pid), Some(tid)) = (e.get("pid").and_then(Value::as_i64), e.get("tid").and_then(Value::as_i64)) else { continue };
+        if let Some(name) = e.get("args").and_then(|a| a.get("name")).and_then(Value::as_str) {
+            names.insert((pid, tid), name.to_owned());
+        }
+    }
+    let rows: Vec<Value> = events.iter().filter(|e| e.get("ph").and_then(Value::as_str) != Some("M")).map(|e| {
+        let mut row = e.as_object().cloned().unwrap_or_default();
+        let pid = row.get("pid").and_then(Value::as_i64).unwrap_or(0);
+        let tid = row.get("tid").and_then(Value::as_i64).unwrap_or(0);
+        let seat = names.get(&(pid, 0)).or_else(|| names.get(&(pid, tid))).cloned().unwrap_or_default();
+        let track = names.get(&(pid, tid)).cloned().unwrap_or_default();
+        row.insert("seat".into(), Value::String(seat));
+        row.insert("track".into(), Value::String(track));
+        Value::Object(row)
+    }).collect();
+    let other = doc.get("otherData").cloned().unwrap_or(Value::Null);
+    let total: u64 = other.get("events").and_then(Value::as_object).map(|c| c.values().filter_map(Value::as_u64).sum()).unwrap_or(0);
+    json_map(json!({
+        "rows": rows, "events_total": total,
+        "events_by_kind": other.get("events").cloned().unwrap_or_else(|| json!({})),
+        "edges": other.get("edges").cloned().unwrap_or_else(|| json!({})),
+        "notes": other.get("notes").cloned().unwrap_or_else(|| json!([])),
+        "from": other.get("from").cloned().unwrap_or(Value::Null),
+        "until_ts": other.get("until").cloned().unwrap_or(Value::Null),
+        "since": since, "until": until, "read_at": now_s(),
+    }))
+}
+
+/// The Trace page: `fleet q trace --since S [--until T] --seat S --json` through the front's router (duty 5's
+/// projection), never a trace file of the console's own. Unbound, or refused, it is UNKNOWN with the reason.
+pub fn trace(sources: &LiveSources, query: &Map<String, Value>) -> PageData {
+    const NAME: &str = "trace";
+    let Some(op) = sources.op.as_ref() else { return unbound(NAME, "duty 5's fleet q trace") };
+    let since = query.get("since").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1h");
+    let until = query.get("until").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let seat = query.get("seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let mut words: Vec<&str> = TRACE_VERB.to_vec();
+    words.extend(["--since", since]);
+    if !until.is_empty() { words.extend(["--until", until]); }
+    if !seat.is_empty() { words.extend(["--seat", seat]); }
+    words.push("--json");
+    let what = format!("fleet {}", words.join(" "));
+    let reply = match op(fleetd_infra::duty::WORDS_OP, json_map(json!({"words": words}))) {
+        Ok(reply) => reply,
+        Err(why) => return failed(NAME, &what, why),
+    };
+    if reply.get("rc").and_then(Value::as_i64) != Some(0) {
+        let said = reply.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|s| !s.trim().is_empty())
+            .or_else(|| reply.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|s| !s.trim().is_empty()))
+            .unwrap_or("the trace command answered no reason");
+        return failed(NAME, &what, said.trim().to_owned());
+    }
+    let text = reply.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|s| !s.trim().is_empty()).unwrap_or("");
+    let doc = match serde_json::from_str::<Value>(text) {
+        Ok(doc) => doc,
+        Err(e) => return failed(NAME, &what, format!("the answer is no JSON: {e}")),
+    };
+    ok(NAME, &what, trace_facts(&doc, since, until))
+}
+
 pub fn settings_page(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
     let Some(read) = sources.settings.as_ref() else { return unbound("settings product", "duty 11's settings product") };
     let product = if query.get("product").and_then(Value::as_str) == Some("fab") { "fab" } else { "fleet" };
@@ -768,6 +835,7 @@ pub fn read(key: &str, sources: &LiveSources, settings: &ConsoleSettings, query:
         "whispers" if sources.op.is_some() => Some(whispers(sources, settings, query)),
         "settings" if sources.settings.is_some() => Some(settings_page(sources, settings, query)),
         "capacity" if sources.op.is_some() => Some(capacity(sources)),
+        "trace" if sources.op.is_some() => Some(trace(sources, query)),
         _ => None,
     }
 }

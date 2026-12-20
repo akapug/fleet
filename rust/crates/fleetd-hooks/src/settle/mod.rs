@@ -234,7 +234,12 @@ pub fn after(env: &record::Env<'_>, s: &Settlement) {
     }
     for effect in &s.after {
         match effect.op.as_str() {
-            saiddone::RECORD if ends => saiddone::record_under(global_dir, effect, saiddone::ledger_max_bytes(env.settings)),
+            saiddone::RECORD if ends => saiddone::record_under_with_settings(
+                global_dir,
+                env.settings,
+                effect,
+                saiddone::ledger_max_bytes(env.settings),
+            ),
             saiddone::SWALLOW => saiddone::swallow_logged(global_dir, effect),
             _ => {}
         }
@@ -275,6 +280,9 @@ pub fn owns(effect: &ValidatedEffect) -> bool {
 /// the answer reached the seat, released for the next start when it did not; and that fold's score, written as its one
 /// terminal row under the front's state root only when the answer reached the seat (crate::powercompact).
 pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wait: std::time::Duration) {
+    if delivered && matches!(s.event, Event::PostToolUse | Event::PostToolUseFailure) && s.action.contains("see why: ") {
+        prompt::record_test_hint(env, s);
+    }
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::CONSUME) {
         if delivered {
             crate::powercompact::settle_consume(env.global_dir, effect);
@@ -348,6 +356,16 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     }
     owed::work(env.global_dir, s);
     let mut payload = s.payload.clone();
+    // Only the record rung sees the command inside the measuring trap. Keep the original
+    // payload for the settlement key, replay, and any other consumer of the wire evidence.
+    if payload.get("tool_name").and_then(Value::as_str) == Some("Bash") {
+        let id = s.payload.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
+        if let Some(Value::String(cmd)) = payload.get_mut("tool_input").and_then(|v| v.get_mut("command")) {
+            if let Some(inner) = crate::hubcost::recorded_operand(env.global_dir, id, cmd) {
+                *cmd = inner;
+            }
+        }
+    }
     if !payload.get("hook_event_name").is_some_and(truthy) {
         payload.insert("hook_event_name".into(), Value::String(s.event.as_str().to_string()));
     }

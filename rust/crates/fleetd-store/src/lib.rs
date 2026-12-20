@@ -42,6 +42,7 @@ pub mod store_model;
 pub mod store_resolve;
 pub mod store_retag;
 mod store_scope;
+mod store_settings;
 mod store_whispers;
 pub mod store_verbs;
 

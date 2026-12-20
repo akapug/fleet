@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,25 +18,10 @@ import (
 // doubles, capped at the caller's step.
 const firstStep = 10 * time.Millisecond
 
-// estateStore is fleetd/storage.py's store file (`Store._db_path`): the one
-// file a fleetd estate has once it has served, and never removes. It is what
-// tells a socket that is momentarily gone across a restart from a state root
-// no fleetd ever ran in.
 const estateStore = "state.sqlite3"
 
-// phaseFile is the resident's own start phase, in the socket's state root
-// beside the client's other files (hooks-dial-down, hook-holds.json): the one
-// thing a caller that is not connected can read while the resident is not
-// answering. fleetd/ready.py `publish_phase` writes it from the top of
-// serve() and moves it to "ready" with the same witness that sends READY=1.
 const phaseFile = "serve-phase.json"
 
-// The phases fleetd/ready.py publishes (PHASE_STARTING, PHASE_READY, PHASE_STOPPING).
-// phaseStopping is the close's own witness: serve()'s finally publishes it before
-// it closes the first door, so a caller that dialled into a front on its way out
-// reads "a start is coming". startWindow already covers it -- its live branch is
-// `rec.Phase != phaseReady`, true for this word too -- and Starting stays false,
-// so this constant is parity with the publisher, not a branch of its own.
 const (
 	phaseStarting = "starting"
 	phaseReady    = "ready"
@@ -49,6 +35,8 @@ type servePhase struct {
 	BootID     string `json:"boot_id"`
 	StartTicks uint64 `json:"start_ticks"`
 	Phase      string `json:"phase"`
+	Warm   float64 `json:"warm"`
+	WarmBy float64 `json:"warm_by"`
 }
 
 // readPhase reads the record. The state root is this account's own, but this
@@ -107,16 +95,68 @@ func startTicks(pid int) uint64 {
 	return ticks
 }
 
+func (p servePhase) warming(now time.Time) bool {
+	if p.Phase != phaseReady || p.Warm != 0 || p.WarmBy == 0 {
+		return false
+	}
+	return float64(now.UnixNano())/1e9 < p.WarmBy
+}
+
 // Starting says a live front that this boot started is in its start window: it
-// published "starting" and the process that wrote the record is still that
-// process. False when no record is there, when the writer is gone (a front
+// published "starting", or "ready" not yet warm inside its warm bound (warming),
+// and the process that wrote the record is still that process. False when no record is there, when the writer is gone (a front
 // replaced, killed or crashed), and when the writer says "ready". A caller
 // reads "no record" as no resident rather than as a start: the two are the same
 // answer to the wait's question (a start is due or under way behind the socket
 // the manager holds) and different answers to the down hold's.
 func Starting(sockPath string) bool {
 	rec, ok := readPhase(sockPath)
-	return ok && rec.live() && rec.Phase == phaseStarting
+	return ok && rec.live() && (rec.Phase == phaseStarting || rec.warming(time.Now()))
+}
+
+// FrontStarting requires evidence of a start, not merely an estate that once
+// served. A dropped hello can come from the socket held across a flip; a
+// refused or absent socket only qualifies if a live phase says it is starting.
+func (e *DialError) FrontStarting() bool {
+	if !e.Hello && errors.Is(e.Err, syscall.ENOENT) {
+		return Starting(e.Path) // the phase is stronger evidence than the old store file
+	}
+	return (e.Hello || Starting(e.Path)) && Restarting(e.Path, e.Err)
+}
+
+// WaitReady waits for a live ready phase outside its warm window. When no
+// phase is published (older fronts), a hello alone suffices; no request or
+// credential is sent. Both connect and hello share the probe's deadline,
+// and all probes and sleeps share the readiness bound (not the verb timeout).
+// A zero bound only checks for an already-ready record.
+func WaitReady(sockPath string, bound time.Duration) bool {
+	const poll = 100 * time.Millisecond
+	deadline := time.Now().Add(bound)
+	for {
+		if rec, ok := readPhase(sockPath); ok {
+			if rec.Phase == phaseReady && !rec.warming(time.Now()) && rec.live() {
+				return bound <= 0 || time.Now().Before(deadline)
+			}
+		} else if left := time.Until(deadline); left > 0 {
+			probeUntil := time.Now().Add(poll)
+			if deadline.Before(probeUntil) {
+				probeUntil = deadline
+			}
+			if conn, err := dialUnix(net.Dialer{Deadline: probeUntil}, sockPath); err == nil {
+				c := Client{conn: conn}
+				err := c.handshakeUntil(probeUntil)
+				c.Close()
+				if err == nil {
+					return time.Now().Before(deadline)
+				}
+			}
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		time.Sleep(min(poll, left))
+	}
 }
 
 // DialDownFile sits in the state root beside hooks-unanswered.jsonl; its mtime
@@ -145,7 +185,7 @@ func MarkDown(sockPath string) {
 func startWindow(sockPath string) bool {
 	rec, ok := readPhase(sockPath)
 	if ok && rec.live() {
-		return rec.Phase != phaseReady
+		return rec.Phase != phaseReady || rec.warming(time.Now())
 	}
 	return servedEstate(sockPath)
 }
@@ -162,18 +202,6 @@ func servedEstate(sockPath string) bool {
 	return err == nil && !store.IsDir()
 }
 
-// Restarting says whether a dial error is what a fleetd restart looks like
-// from outside: a socket that is gone inside an estate fleetd has served, the
-// file there and nobody listens, or a connection dropped before the hello was
-// answered. A connect that finds the listen queue full (EAGAIN) is one too:
-// only a swap queues dials while no front accepts them, behind a socket the
-// service manager holds. A hello the front did not answer in its deadline is
-// one when the front's own published phase says a start is under way or due,
-// and not when a live resident that says it is ready left it unanswered: that
-// is a stall, not a restart, and waiting cannot help it (task/12029). Nothing
-// was sent on either, so a retry can never apply a request twice. A refused
-// handshake, a version floor, a missing run directory and a gone socket in a
-// root that holds no store are not restarts and are never retried.
 func Restarting(sockPath string, err error) bool {
 	switch {
 	case errors.Is(err, syscall.ENOENT):
@@ -189,13 +217,6 @@ func Restarting(sockPath string, err error) bool {
 		errors.Is(err, syscall.EPIPE), errors.Is(err, syscall.ENOTCONN), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return true
 	case errors.Is(err, os.ErrDeadlineExceeded):
-		// A connect, a hello or a read that ran out its deadline. The caller's
-		// own deadline is its answer except while the front is starting: the
-		// manager holds the socket across a flip, so the dial is admitted at once
-		// and nothing answers until the next resident serves, and a 2000 ms
-		// hello spent there was spent on a front that was coming (task/12029).
-		// The front's published phase decides; a live resident that says it is
-		// ready is not waited on.
 		return startWindow(sockPath)
 	}
 	return false

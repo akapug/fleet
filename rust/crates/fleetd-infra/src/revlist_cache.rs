@@ -16,9 +16,11 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 const CACHE_CAP: usize = 4096;
+/// Maximum immutable commit-pair ancestry answers held in `ANCESTOR_CACHE`.
+const ANCESTOR_CACHE_CAP: usize = 4096;
 /// Maximum repositories whose parsed `packed-refs` map is memoized in-process.
 const PACKED_REFS_CACHE_CAP: usize = 64;
 /// Maximum bytes read from `.git`, `HEAD`, loose refs, or `packed-refs` during zero-spawn lookup.
@@ -106,12 +108,101 @@ struct CacheState {
 
 static CACHE: LazyLock<Mutex<CacheState>> = LazyLock::new(|| Mutex::new(CacheState::default()));
 
+#[derive(Default)]
+struct AncestorCacheState {
+    seq: u64,
+    entries: HashMap<(PathBuf, String, String), (u64, bool)>,
+}
+
+static ANCESTOR_CACHE: OnceLock<Mutex<AncestorCacheState>> = OnceLock::new();
+
+fn ancestor_cache() -> &'static Mutex<AncestorCacheState> {
+    ANCESTOR_CACHE.get_or_init(|| {
+        crate::heap::register(|| {
+            use crate::heap::Reading;
+            let r = Reading::new(
+                "infra.revlist_cache.ancestor_cache",
+                "revlist_cache.rs:ANCESTOR_CACHE",
+                "immutable commit-pair merge-base --is-ancestor cache",
+            )
+            .bound(ANCESTOR_CACHE_CAP);
+            let Some(held) = ANCESTOR_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(AncestorCacheState::default())
+    })
+}
+
 fn normalize_sha(s: &str) -> Option<String> {
     let trimmed = s.trim();
     if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     Some(trimmed.to_ascii_lowercase())
+}
+
+const SHA1_OID_HEX_LEN: usize = 40;
+const SHA256_OID_HEX_LEN: usize = 64;
+
+fn normalize_oid(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if (trimmed.len() != SHA1_OID_HEX_LEN && trimmed.len() != SHA256_OID_HEX_LEN)
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Cached `git merge-base --is-ancestor <anc_sha> <tip_sha>` for immutable 40/64-hex commit OIDs.
+///
+/// - If either `anc_sha` or `tip_sha` is not a full 40/64-hex OID, bypasses the cache and calls `compute`.
+/// - Only definitive `Ok(true)` / `Ok(false)` answers are cached (git DAG ancestry between two existing
+///   commits is immutable). Errors (missing objects, timeouts, spawn failures) are never cached.
+pub fn is_ancestor<E>(
+    repo: &Path,
+    anc_sha: &str,
+    tip_sha: &str,
+    compute: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    let (Some(anc), Some(tip)) = (normalize_oid(anc_sha), normalize_oid(tip_sha)) else {
+        return compute();
+    };
+    let repo_key = gitdirs_no_spawn(repo)
+        .map(|(_, common)| common)
+        .unwrap_or_else(|| cache_repo_key(repo));
+    let key = (repo_key, anc, tip);
+    {
+        let mut state = ancestor_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(val) = state.entries.get(&key).map(|(_, v)| *v) {
+            state.seq = state.seq.wrapping_add(1);
+            let seq = state.seq;
+            if let Some(slot) = state.entries.get_mut(&key) {
+                slot.0 = seq;
+            }
+            return Ok(val);
+        }
+    }
+    let ans = compute()?;
+    let mut state = ancestor_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if !state.entries.contains_key(&key) && state.entries.len() >= ANCESTOR_CACHE_CAP {
+        let mut by_age: Vec<(u64, (PathBuf, String, String))> = state
+            .entries
+            .iter()
+            .map(|(k, (s, _))| (*s, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(s, _)| *s);
+        let drop_n = by_age.len() / 2;
+        for (_, old_key) in by_age.into_iter().take(drop_n) {
+            state.entries.remove(&old_key);
+        }
+    }
+    state.seq = state.seq.wrapping_add(1);
+    let seq = state.seq;
+    state.entries.insert(key, (seq, ans));
+    Ok(ans)
 }
 
 fn cache_repo_key(repo: &Path) -> PathBuf {
@@ -350,6 +441,122 @@ fn commondir_of(gitdir: &Path) -> PathBuf {
     gitdir.to_path_buf()
 }
 
+fn config_declines_toplevel_fastpath(common: &Path, is_linked_worktree: bool) -> bool {
+    let Some(raw) = read_bounded_regular(&common.join("config"), SMALL_REF_MAX) else {
+        return true;
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return true;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("[include") {
+            return true;
+        }
+        if let Some((k, v)) = low.split_once('=') {
+            let key = k.trim();
+            if key == "worktree" {
+                return true;
+            }
+            if !is_linked_worktree && key == "bare" && v.trim() == "true" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolve `git rev-parse --show-toplevel` without spawning `git`, matching git's canonicalized worktree root.
+///
+/// Returns `None` on symlinks, bare repos, `core.worktree` / `[include*]` configs, or unreadable layouts so callers
+/// fall back to `git rev-parse --show-toplevel`.
+pub fn show_toplevel_no_spawn(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_dir() { path } else { path.parent()? };
+    let canon = std::fs::canonicalize(start).ok()?;
+    let mut cur = Some(canon.as_path());
+    while let Some(dir) = cur {
+        let dot = dir.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            if meta.file_type().is_dir() {
+                if config_declines_toplevel_fastpath(&dot, false) {
+                    return None;
+                }
+                return Some(dir.to_path_buf());
+            }
+            if meta.file_type().is_file() {
+                let raw = read_bounded_regular(&dot, SMALL_REF_MAX)?;
+                let first = std::str::from_utf8(&raw).ok()?.lines().next()?.trim();
+                let target = first.strip_prefix("gitdir:")?.trim();
+                if target.is_empty() {
+                    return None;
+                }
+                let raw_gitdir = if Path::new(target).is_absolute() {
+                    PathBuf::from(target)
+                } else {
+                    dir.join(target)
+                };
+                let gitdir = std::fs::canonicalize(&raw_gitdir).ok()?;
+                let common = commondir_of(&gitdir);
+                if config_declines_toplevel_fastpath(&common, true) {
+                    return None;
+                }
+                return Some(dir.to_path_buf());
+            }
+            return None;
+        }
+        // Inside a bare repo directory with no `.git`: git fails --show-toplevel.
+        if dir.join("HEAD").is_file() && (dir.join("objects").is_dir() || dir.join("commondir").is_file()) {
+            return None;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Resolve `git symbolic-ref --short -q HEAD` without spawning `git`.
+///
+/// - `Some(Some(branch))` when `HEAD` is a direct symbolic ref under `refs/heads/<branch>`.
+/// - `Some(None)` when `HEAD` is detached (holds a full 40/64-hex OID), matching `git symbolic-ref -q` exit 1.
+/// - `None` when reftable, non-heads symref, symlink, or unreadable so callers fall back to `git`.
+pub fn symbolic_ref_head_no_spawn(path: &Path) -> Option<Option<String>> {
+    let (gitdir, common) = gitdirs_no_spawn(path)?;
+    if common.join("reftable").is_dir() {
+        return None;
+    }
+    let raw = read_bounded_regular(&gitdir.join("HEAD"), SMALL_REF_MAX)?;
+    let line = std::str::from_utf8(&raw).ok()?.lines().next()?.trim();
+    if let Some(target) = line.strip_prefix("ref:") {
+        let target = target.trim();
+        let short = target.strip_prefix("refs/heads/")?;
+        if short.is_empty() {
+            return None;
+        }
+        return Some(Some(short.to_owned()));
+    }
+    if normalize_oid(line).is_some() {
+        return Some(None);
+    }
+    None
+}
+
+/// Resolve a commit-bearing ref (`HEAD`, `refs/heads/*`, `refs/remotes/*`, optionally suffixed with `^{commit}`)
+/// to a lowercase 40-hex commit OID without spawning `git`.
+///
+/// Declines tags, raw SHAs (which require object-existence verification), and complex revspecs so callers fall back
+/// to `git rev-parse --verify -q <spec>^{commit}`.
+pub fn resolve_commit_ref_no_spawn(cwd: &Path, spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    let base = trimmed.strip_suffix("^{commit}").unwrap_or(trimmed);
+    if base == "HEAD" || base.starts_with("refs/heads/") || base.starts_with("refs/remotes/") {
+        return resolve_ref_sha_no_spawn(cwd, base);
+    }
+    None
+}
+
 fn safe_rel_ref(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('/')
@@ -454,21 +661,26 @@ fn answer_from_map(refs: &HashMap<String, Option<String>>, full_ref: &str) -> Pa
     }
 }
 
-/// Look up `full_ref` in `<common>/packed-refs`, memoizing the parsed map per repository keyed by
-/// `(dev, ino, len, mtime, ctime)` so N packed worktrees read `packed-refs` at most once per repo.
-/// Fails closed on symlinks, non-regular files, oversized files (> 16 MiB), or read/UTF-8 errors.
-pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatus {
+enum PackedRefsReadErr {
+    Missing,
+    Unreadable,
+}
+
+fn with_packed_refs<R>(
+    common: &Path,
+    query: impl FnOnce(&HashMap<String, Option<String>>) -> R,
+) -> Result<R, PackedRefsReadErr> {
     let key = cache_repo_key(common);
     let packed_path = key.join("packed-refs");
     let stamp = match std::fs::symlink_metadata(&packed_path) {
         Ok(md) if md.is_file() && md.len() <= REF_FILE_MAX => PackedRefsStamp::from_meta(&md),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             evict_packed_refs(&key);
-            return PackedRefStatus::Missing;
+            return Err(PackedRefsReadErr::Missing);
         }
         _ => {
             evict_packed_refs(&key);
-            return PackedRefStatus::Unreadable;
+            return Err(PackedRefsReadErr::Unreadable);
         }
     };
     {
@@ -478,7 +690,7 @@ pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatu
             cache.seq = seq;
             if let Some(entry) = cache.repos.get_mut(&key) {
                 entry.seq = seq;
-                return answer_from_map(&entry.refs, full_ref);
+                return Ok(query(&entry.refs));
             }
         }
     }
@@ -486,20 +698,20 @@ pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatu
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             evict_packed_refs(&key);
-            return PackedRefStatus::Missing;
+            return Err(PackedRefsReadErr::Missing);
         }
         Err(_) => {
             evict_packed_refs(&key);
-            return PackedRefStatus::Unreadable;
+            return Err(PackedRefsReadErr::Unreadable);
         }
     };
     let Ok(meta) = file.metadata() else {
         evict_packed_refs(&key);
-        return PackedRefStatus::Unreadable;
+        return Err(PackedRefsReadErr::Unreadable);
     };
     if !meta.is_file() || meta.len() > REF_FILE_MAX {
         evict_packed_refs(&key);
-        return PackedRefStatus::Unreadable;
+        return Err(PackedRefsReadErr::Unreadable);
     }
     let actual_stamp = PackedRefsStamp::from_meta(&meta);
     let mut buf = Vec::with_capacity(meta.len() as usize);
@@ -510,14 +722,14 @@ pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatu
         || (buf.len() as u64) > REF_FILE_MAX
     {
         evict_packed_refs(&key);
-        return PackedRefStatus::Unreadable;
+        return Err(PackedRefsReadErr::Unreadable);
     }
     let Ok(text) = std::str::from_utf8(&buf) else {
         evict_packed_refs(&key);
-        return PackedRefStatus::Unreadable;
+        return Err(PackedRefsReadErr::Unreadable);
     };
     let refs = parse_packed_refs(text);
-    let answer = answer_from_map(&refs, full_ref);
+    let answer = query(&refs);
     {
         let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
         if cache.repos.len() >= PACKED_REFS_CACHE_CAP && !cache.repos.contains_key(&key) {
@@ -541,7 +753,24 @@ pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatu
             },
         );
     }
-    answer
+    Ok(answer)
+}
+
+/// Look up `full_ref` in `<common>/packed-refs`, memoizing the parsed map per repository keyed by
+/// `(dev, ino, len, mtime, ctime)` so N packed worktrees read `packed-refs` at most once per repo.
+/// Fails closed on symlinks, non-regular files, oversized files (> 16 MiB), or read/UTF-8 errors.
+pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatus {
+    match with_packed_refs(common, |refs| answer_from_map(refs, full_ref)) {
+        Ok(status) => status,
+        Err(PackedRefsReadErr::Missing) => PackedRefStatus::Missing,
+        Err(PackedRefsReadErr::Unreadable) => PackedRefStatus::Unreadable,
+    }
+}
+
+/// Whether `<common>/packed-refs` contains any ref whose name starts with `prefix` (reusing `PACKED_REFS_CACHE`).
+/// Returns `None` when `packed-refs` is missing, symlinked, oversized (> 16 MiB), or unreadable.
+pub fn packed_refs_has_prefix(common: &Path, prefix: &str) -> Option<bool> {
+    with_packed_refs(common, |refs| refs.keys().any(|k| k.starts_with(prefix))).ok()
 }
 
 fn lookup_packed_ref(common: &Path, full_ref: &str) -> Option<String> {
@@ -918,6 +1147,100 @@ mod tests {
         assert!(run_lr().is_err());
         assert!(run_lr().is_err());
         assert_eq!(lr_calls.load(Ordering::SeqCst), 1, "a permanent left-right failure must be held too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn part13q_temp_repo(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fleet-revlist-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        dir
+    }
+
+    #[test]
+    fn part13q_is_ancestor_caches_immutable_oid_pairs_and_never_caches_errors() {
+        let dir = part13q_temp_repo("part13q-ancestor");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        git(&dir, &["commit", "-m", "c1"]);
+        let c1 = git(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        git(&dir, &["add", "b.txt"]);
+        git(&dir, &["commit", "-m", "c2"]);
+        let c2 = git(&dir, &["rev-parse", "HEAD"]);
+
+        let calls = AtomicUsize::new(0);
+        let r1 = is_ancestor(&dir, &c1, &c2, || -> Result<bool, String> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        });
+        let r2 = is_ancestor(&dir, &c1, &c2, || -> Result<bool, String> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        });
+        assert_eq!(r1, Ok(true));
+        assert_eq!(r2, Ok(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "second is_ancestor call must hit cache");
+
+        // Symbolic specs bypass cache.
+        let sym = AtomicUsize::new(0);
+        assert_eq!(is_ancestor(&dir, "HEAD~1", "HEAD", || -> Result<bool, String> { sym.fetch_add(1, Ordering::SeqCst); Ok(true) }), Ok(true));
+        assert_eq!(is_ancestor(&dir, "HEAD~1", "HEAD", || -> Result<bool, String> { sym.fetch_add(1, Ordering::SeqCst); Ok(true) }), Ok(true));
+        assert_eq!(sym.load(Ordering::SeqCst), 2, "symbolic specs must bypass cache");
+
+        // Errors are never cached.
+        let errs = AtomicUsize::new(0);
+        let bad = "0123456789abcdef0123456789abcdef01234567";
+        assert!(is_ancestor(&dir, bad, &c2, || -> Result<bool, String> { errs.fetch_add(1, Ordering::SeqCst); Err("fail".into()) }).is_err());
+        assert!(is_ancestor(&dir, bad, &c2, || -> Result<bool, String> { errs.fetch_add(1, Ordering::SeqCst); Err("fail".into()) }).is_err());
+        assert_eq!(errs.load(Ordering::SeqCst), 2, "errors must never be cached");
+
+        assert!(
+            crate::heap::registered()
+                .iter()
+                .any(|r| r.owner == "infra.revlist_cache.ancestor_cache"),
+            "ancestor_cache must register with heap census"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part13q_toplevel_symbolic_ref_and_commit_ref_match_git_without_spawning() {
+        let dir = part13q_temp_repo("part13q-nospawn");
+        let sub = dir.join("nested/dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        git(&dir, &["commit", "-m", "c1"]);
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        let branch = git(&dir, &["symbolic-ref", "--short", "HEAD"]);
+        let expected_top = PathBuf::from(git(&sub, &["rev-parse", "--show-toplevel"]));
+
+        assert_eq!(show_toplevel_no_spawn(&dir).as_deref(), Some(expected_top.as_path()));
+        assert_eq!(show_toplevel_no_spawn(&sub).as_deref(), Some(expected_top.as_path()));
+        assert_eq!(symbolic_ref_head_no_spawn(&dir), Some(Some(branch.clone())));
+        assert_eq!(resolve_commit_ref_no_spawn(&dir, "HEAD"), Some(head.clone()));
+        assert_eq!(resolve_commit_ref_no_spawn(&dir, &format!("refs/heads/{branch}^{{commit}}")), Some(head.clone()));
+        // Raw SHA must return None so callers still verify object existence via git.
+        assert_eq!(resolve_commit_ref_no_spawn(&dir, &head), None);
+
+        // Detached HEAD returns Some(None).
+        git(&dir, &["checkout", "--detach", "-q", "HEAD"]);
+        assert_eq!(symbolic_ref_head_no_spawn(&dir), Some(None));
+
+        // Linked worktree works too.
+        let wt = dir.parent().unwrap().join(format!("part13q-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt);
+        git(&dir, &["worktree", "add", "-q", "-b", "lane/test-branch", wt.to_str().unwrap()]);
+        let expected_wt = PathBuf::from(git(&wt, &["rev-parse", "--show-toplevel"]));
+        assert_eq!(show_toplevel_no_spawn(&wt).as_deref(), Some(expected_wt.as_path()));
+        assert_eq!(symbolic_ref_head_no_spawn(&wt), Some(Some("lane/test-branch".to_owned())));
+        let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

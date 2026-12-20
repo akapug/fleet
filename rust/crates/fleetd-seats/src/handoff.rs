@@ -9,7 +9,7 @@ use super::seatset::{not_served, parse, Parsed};
 use super::SeatsDuty;
 use fleetd_infra::duty::{Call, CliAnswer};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(super) const USAGE: &str = "usage: fleet handoff check [--hook-json] [--session S]\n       fleet handoff write [--project P] [--session S]   (stdin: DONE/REMAINING/NEXT prose)\n       fleet handoff recover <sid> [--seam N]   (default: the newest non-empty pre-compaction span; N is cv's 1-based seam)";
@@ -199,8 +199,18 @@ fn mtime(path: &Path) -> Option<f64> {
     std::fs::metadata(path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TOPLEVEL_GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn toplevel(cwd: &str) -> Option<String> {
     if cwd.is_empty() { return None; }
+    if let Some(top) = fleetd_infra::revlist_cache::show_toplevel_no_spawn(Path::new(cwd)) {
+        return Some(top.to_string_lossy().into_owned());
+    }
+    #[cfg(test)]
+    TEST_TOPLEVEL_GIT_SPAWNS.with(|c| c.set(c.get() + 1));
     let mut cmd = std::process::Command::new("git");
     cmd.args(["-C", cwd, "rev-parse", "--show-toplevel"]);
     let out = fleetd_infra::child::capped(&mut cmd, None, std::time::Duration::from_secs(3), 16 * 1024).ok()?;
@@ -224,6 +234,416 @@ fn frontmatter(text: &str) -> std::collections::BTreeMap<String, String> {
     out
 }
 
+
+// ---------------------------------------------------------------------------
+// compactend (`fleet handoff check --hook-json`)
+// ---------------------------------------------------------------------------
+
+struct ContractScan {
+    found: Option<(f64, String)>,
+    hollow: Option<(String, Vec<&'static str>)>,
+    unread: Vec<String>,
+}
+
+/// The journal-scan question `contract_scan` answers, bundled so its call sites name each leg once: whose entries
+/// count (the session's, else the caller seat's), which project's shelf to read, the cwd's repo-file leg, and the
+/// handoff read bound.
+#[derive(Clone, Copy)]
+struct ContractQuery<'a> {
+    fleet_home: &'a Path,
+    project: Option<&'a str>,
+    sid: Option<&'a str>,
+    seat: Option<&'a str>,
+    cwd: &'a str,
+    own_session: Option<&'a str>,
+    read_cap: usize,
+}
+
+fn contract_scan(query: &ContractQuery<'_>, start: f64) -> ContractScan {
+    let ContractQuery { fleet_home, project, sid, seat, cwd, own_session, read_cap } = *query;
+    let (mut found, mut hollow, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(project) = project.filter(|p| !p.is_empty()) {
+        let folder = fleet_home.join(project).join("journal");
+        match std::fs::read_dir(&folder) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.ends_with(".md") { continue; }
+                    let path = entry.path();
+                    let Ok(meta) = std::fs::metadata(&path) else { continue };
+                    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or(f64::NAN);
+                    if !mtime.is_nan() && mtime < start { continue; }
+                    let text = match fleetd_infra::fs::read_regular(&path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()) {
+                        Ok(text) => text,
+                        Err(err) => { unread.push(format!("{} ({})", path.display(), err)); continue; }
+                    };
+                    let fields = frontmatter(&text);
+                    let dated_handoff = name.len() > 22 && name.starts_with(|c: char| c.is_ascii_digit()) && name.get(10..19) == Some("-handoff-");
+                    if fields.get("type").map(String::as_str) != Some("handoff") && !dated_handoff { continue; }
+                    let by_sid = sid.is_some_and(|s| fields.get("session_id").map(String::as_str) == Some(s));
+                    let foreign = sid.is_some() && sid != own_session;
+                    let by_seat = seat.is_some() && !by_sid && !foreign && seat.is_some_and(|s| fields.get("seat").is_some_and(|f| f.eq_ignore_ascii_case(s)));
+                    if !by_sid && !by_seat { continue; }
+                    if text.chars().count() > read_cap {
+                        unread.push(format!("{} is over the {read_cap}-char handoff read cap: UNKNOWN, not absent", path.display()));
+                        continue;
+                    }
+                    let body = match text.split_once("\n---\n") {
+                        Some((_, after)) if text.starts_with("---\n") => after,
+                        _ => text.as_str(),
+                    };
+                    let parts = summaries(body);
+                    let missing: Vec<&'static str> = ["done", "remaining", "next"].into_iter().filter(|k| parts.get(*k).is_none_or(String::is_empty)).collect();
+                    let shown = path.to_string_lossy().into_owned();
+                    if missing.is_empty() { found.push((mtime, name.clone(), shown)); } else { hollow.push((mtime, name, shown, missing)); }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => unread.push(format!("journal dir {} ({})", folder.display(), e)),
+        }
+    }
+    let best = found.into_iter().max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let newest_hollow = hollow.into_iter().max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if let Some((when, _name, path)) = best {
+        return ContractScan {
+            found: Some((when, path)),
+            hollow: newest_hollow.and_then(|(hwhen, _, hpath, missing)| (hwhen > when).then_some((hpath, missing))),
+            unread,
+        };
+    }
+    if let Some(top) = toplevel(cwd).or_else(|| (!cwd.is_empty()).then(|| cwd.to_owned())) {
+        let repo = Path::new(&top).join("HANDOFF_NEXT_SESSION.md");
+        if let Some(when) = mtime(&repo).filter(|when| *when >= start) {
+            return ContractScan { found: Some((when, repo.to_string_lossy().into_owned())), hollow: newest_hollow.map(|(_, _, p, m)| (p, m)), unread };
+        }
+    }
+    ContractScan { found: None, hollow: newest_hollow.map(|(_, _, p, m)| (p, m)), unread }
+}
+
+/// Python `calendar.timegm` for the timestamp regex's UTC fields; the Gregorian
+/// conversion itself is fleetd_infra::time's one copy.
+fn civil_epoch(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> f64 {
+    (fleetd_infra::time::days_from_civil(y, m, d) * 86_400 + hh * 3_600 + mm * 60 + ss) as f64
+}
+
+fn timestamp_re() -> &'static fleetd_infra::regex::Regex {
+    static RE: std::sync::OnceLock<fleetd_infra::regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| fleetd_infra::regex::Regex::new(r#""timestamp"\s*:\s*"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})"#).expect("fixed timestamp regex"))
+}
+
+fn stamp_of(line: &str) -> Option<f64> {
+    let caps = timestamp_re().captures(line)?;
+    let num = |i: usize| caps.get(i)?.as_str().parse::<i64>().ok();
+    Some(civil_epoch(num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?))
+}
+
+fn transcript_session_start(transcript: &str) -> Option<f64> {
+    if transcript.is_empty() { return None; }
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(transcript).ok()?;
+    let mut lines = std::io::BufReader::new(file).lines();
+    for _ in 0..80 {
+        let Some(Ok(line)) = lines.next() else { break };
+        if let Some(at) = stamp_of(&line) { return Some(at); }
+    }
+    std::fs::metadata(transcript).ok().map(|m| {
+        use std::os::unix::fs::MetadataExt as _;
+        m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9
+    })
+}
+
+/// compaction.py `tail_lines`: complete JSONL lines in the bounded tail; an incomplete final row is dropped.
+fn tail_lines_bytes(path: &str, scan_bytes: u64) -> Vec<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = match std::fs::File::open(path) { Ok(f) => f, Err(_) => return Vec::new() };
+    let size = match f.seek(SeekFrom::End(0)) { Ok(n) => n, Err(_) => return Vec::new() };
+    let start = size.saturating_sub(scan_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() { return Vec::new(); }
+    let mut raw = Vec::new();
+    if f.take(size - start).read_to_end(&mut raw).is_err() { return Vec::new(); }
+    let mut lines: Vec<Vec<u8>> = raw.split(|b| *b == b'\n').map(|l| l.to_vec()).collect();
+    if start != 0 && !lines.is_empty() { lines.remove(0); }
+    if lines.last().is_some_and(Vec::is_empty) || (!raw.is_empty() && raw.last() != Some(&b'\n')) { lines.pop(); }
+    lines
+}
+
+fn last_compaction(transcript: &str, before: Option<f64>, tail_bytes: u64) -> Option<f64> {
+    if transcript.is_empty() { return None; }
+    for raw in tail_lines_bytes(transcript, tail_bytes).iter().rev() {
+        let line = String::from_utf8_lossy(raw);
+        if !line.contains("compact_boundary") { continue; }
+        let is_boundary = serde_json::from_str::<Value>(&line).ok().is_some_and(|row| row.get("subtype").and_then(Value::as_str) == Some("compact_boundary"));
+        if !is_boundary { continue; }
+        if let Some(at) = stamp_of(&line).filter(|at| before.is_none_or(|b| *at < b)) { return Some(at); }
+    }
+    None
+}
+
+fn compaction_floor(start: Option<f64>, transcript: &str, now: f64, event_fresh_h: f64, tail_bytes: u64) -> f64 {
+    let mut floor = now - event_fresh_h * 3600.0;
+    if let Some(start) = start { floor = floor.max(start); }
+    if let Some(last) = last_compaction(transcript, Some(now), tail_bytes) { floor = floor.max(last); }
+    floor
+}
+
+fn safe_session_key(session: &str) -> String {
+    session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(80).collect()
+}
+
+fn hook_session_dir(global: &Path, session: &str) -> PathBuf {
+    global.join(".state").join("reflex-state").join(safe_session_key(session))
+}
+
+/// now.py `_git`: one read-only git answer, no locks, no hooks, killed at three seconds.
+fn py_value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_owned(),
+        Value::Null => "None".to_owned(),
+        other => fleetd_infra::pyjson::dumps_value(other, None, false),
+    }
+}
+
+fn handoff_nag(sid: &str, captured: bool, stale: Option<&str>, now: f64) -> String {
+    let short: String = (if sid.is_empty() { "?" } else { sid }).chars().take(8).collect();
+    let head = if let Some(stale) = stale {
+        let when = mtime(Path::new(stale)).unwrap_or(now);
+        format!("fleet handoff: the newest handoff for session {short} is {} old ({}) — it predates this compaction, so the next window resumes on a stale directive.", age(now - when), Path::new(stale).file_name().and_then(|s| s.to_str()).unwrap_or(stale))
+    } else {
+        format!("fleet handoff: NO handoff artifact for session {short} — the next window starts blind.")
+    };
+    let mut out = vec![head, "  author one NOW: fleet handoff write   (stdin: DONE/REMAINING/NEXT prose -> the project journal shelf)".to_owned()];
+    if captured { out.push("  automatic snapshot taken — the next session reads it via: fleet now show".to_owned()); }
+    out.join("\n")
+}
+
+/// compaction.py `typed_promises`, reduced to its durable contract: producer-authored rows fold by id and positive
+/// integer revision; malformed rows make recovery UNKNOWN, and a torn source row means no obligation is trusted open.
+fn typed_open_promises(lines: &[Vec<u8>]) -> (Vec<Value>, String, bool) {
+    let mut latest: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let mut uncertain: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for raw in lines {
+        if raw.iter().all(|b| b.is_ascii_whitespace()) { continue; }
+        let Ok(row) = serde_json::from_slice::<Value>(raw) else { uncertain.insert("source".into()); continue; };
+        if row.get("isSidechain").is_some_and(|v| v.as_bool().unwrap_or(false)) { continue; }
+        if !matches!(row.get("type").and_then(Value::as_str), Some("promise" | "obligation")) { continue; }
+        let Some(key) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned) else { continue };
+        let rev_ok = row.get("revision").and_then(Value::as_i64).is_some_and(|r| r >= 1);
+        let state_ok = matches!(row.get("state").and_then(Value::as_str), Some("open" | "discharged" | "completed" | "cancelled" | "handed_off" | "breached"));
+        if !rev_ok || !state_ok { uncertain.insert(key); continue; }
+        let rev = row.get("revision").and_then(Value::as_i64).unwrap_or(0);
+        match latest.get(&key) {
+            Some(old) if old.get("revision").and_then(Value::as_i64) == Some(rev) && *old != row => { uncertain.insert(key); }
+            Some(old) if old.get("revision").and_then(Value::as_i64).is_some_and(|oldrev| oldrev >= rev) => {}
+            _ => { latest.insert(key, row); }
+        }
+    }
+    let snapshots: Vec<Value> = latest.into_iter().filter(|(k, _)| !uncertain.contains(k)).map(|(_, v)| v).collect();
+    let mut unknown: Vec<String> = uncertain.iter().cloned().collect();
+    unknown.sort();
+    let digest_doc = json!([snapshots, unknown]);
+    let revision = fleetd_infra::crypto::sha256_hex(fleetd_infra::pyjson::dumps_value(&digest_doc, None, true).as_bytes());
+    let opened = if uncertain.contains("source") { Vec::new() } else {
+        snapshots.iter().filter(|r| r.get("state").and_then(Value::as_str) == Some("open") && r.get("text").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())).cloned().collect()
+    };
+    (opened, revision, !uncertain.is_empty())
+}
+
+fn clip_chars(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap { return text.to_owned(); }
+    text.chars().take(cap).collect()
+}
+
+/// compactend.py `hint`'s typed-obligation arm.
+fn compaction_hint(settings: &Map<String, Value>, transcript: &str) -> String {
+    if transcript.is_empty() { return String::new(); }
+    let actuator_on = settings.get("actuators.compaction.enabled").and_then(Value::as_bool).unwrap_or(true)
+        && settings.get("actuators.enabled").and_then(Value::as_bool).unwrap_or(true);
+    if !actuator_on { return String::new(); }
+    let tail = settings.get("handoff.tail_bytes").and_then(Value::as_u64).unwrap_or(262_144);
+    let lines = tail_lines_bytes(transcript, tail);
+    let (opened, revision, unknown) = typed_open_promises(&lines);
+    if unknown && opened.is_empty() { return String::new(); }
+    if opened.is_empty() { return String::new(); }
+    let want = settings.get("carry.commitments_max").and_then(Value::as_u64).unwrap_or(8) as usize;
+    let width = settings.get("carry.commitment_chars").and_then(Value::as_u64).unwrap_or(420) as usize;
+    let mut found = Vec::new();
+    for row in opened.iter().take(want) {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or("?");
+        let rev = row.get("revision").map(py_value_text).unwrap_or_else(|| revision.clone());
+        let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+        found.push(format!("  OPEN {id} revision {rev}: {}", clip_chars(text, width)));
+    }
+    let base = format!("Preserve these still-open typed obligations; do not reopen completed siblings. Recovery revision {revision}\n{}", found.join("\n"));
+    clip_chars(&base, settings.get("compaction.block_chars").and_then(Value::as_u64).unwrap_or(14_000) as usize)
+}
+
+fn powercompact_opted_in(global: &Path, settings: &Map<String, Value>, call_env: Option<&Map<String, Value>>, seat: Option<&str>) -> bool {
+    if settings.get("powercompact.enabled").and_then(Value::as_bool) == Some(false) { return false; }
+    if call_env.and_then(|e| e.get("FLEET_POWER_COMPACT")).and_then(Value::as_str) == Some("1") { return true; }
+    let Some(seat) = seat.map(str::trim).filter(|s| !s.is_empty()) else { return false; };
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&global.join(".state/powercompact/optin-seats.json")) else { return false; };
+    match fleetd_infra::json::decode::<Value>(&bytes) {
+        Ok(Value::Array(items)) => items.iter().filter_map(Value::as_str).any(|s| s == seat),
+        Ok(Value::Object(map)) => map.get(seat).is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null)),
+        _ => false,
+    }
+}
+
+fn transcript_position(transcript: &str) -> Option<(u64, u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::metadata(transcript).ok().filter(std::fs::Metadata::is_file)?;
+    Some((m.len(), m.ino(), m.dev()))
+}
+
+fn random_hex16() -> String {
+    fleetd_infra::crypto::random_bytes::<16>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default()
+}
+
+/// resumeturn.py `note_precompact`'s one state touch. The key is the roster seat when known, else the session.
+fn note_precompact(global: &Path, session: &str, seat: Option<&str>, payload: &Map<String, Value>, agent: Option<&str>) -> Option<String> {
+    if session.is_empty() { return None; }
+    let key = seat.filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("session:{}", session.chars().take(8).collect::<String>()));
+    let transcript = payload.get("transcript_path").and_then(Value::as_str).unwrap_or("");
+    let mut rec = json!({
+        "session": session,
+        "trigger": payload.get("trigger").and_then(Value::as_str).unwrap_or(""),
+        "agent": agent,
+        "at": fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0),
+        "carry_attempt": random_hex16(),
+    });
+    if let Some((len, ino, dev)) = transcript_position(transcript) {
+        rec["transcript_len"] = json!(len);
+        rec["transcript_ino"] = json!(ino);
+        rec["transcript_dev"] = json!(dev);
+    }
+    let state = global.join(".state");
+    if std::fs::create_dir_all(&state).is_err() { return None; }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+    let Ok(_held) = fleetd_infra::fs::LockGuard::exclusive_until(&state.join("resumeturn.json.lock"), deadline, std::time::Duration::from_millis(5)) else { return None; };
+    let path = state.join("resumeturn.json");
+    let mut store = match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => match fleetd_infra::json::decode::<Value>(&bytes) { Ok(Value::Object(m)) => m, _ => return None },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(_) => return None,
+    };
+    let entry = store.entry(key.to_owned()).or_insert_with(|| json!({}));
+    if !entry.is_object() { *entry = json!({}); }
+    let attempt = rec.get("carry_attempt").and_then(Value::as_str).unwrap_or("").to_owned();
+    entry["precompact"] = rec;
+    let body = fleetd_infra::pyjson::dumps_value(&Value::Object(store), None, false);
+    fleetd_infra::fs::replace_unsynced(&path, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).is_ok().then_some(attempt)
+}
+
+fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
+    let payload_text = call.stdin().unwrap_or("");
+    let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(payload_text) else { return Vec::new() };
+    if payload.is_empty() { return Vec::new(); }
+    let event = payload.get("hook_event_name").and_then(Value::as_str).unwrap_or("");
+    if !matches!(event, "PreCompact" | "PostCompact" | "SessionEnd") { return Vec::new(); }
+    let agent = payload.get("agent_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    let sid = payload.get("session_id").and_then(Value::as_str).unwrap_or("");
+    let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let transcript = payload.get("transcript_path").and_then(Value::as_str).unwrap_or("");
+    let compacting = matches!(event, "PreCompact" | "PostCompact");
+    let seat = call.seat().or_else(|| call.caller_text("name"));
+    let settings = super::read_settings_map(&duty.global_dir).unwrap_or_default();
+    let call_env = call.request.get("env").and_then(Value::as_object);
+    let mut out = String::new();
+
+    if event == "PostCompact" && (payload.get("compact_summary") != Some(&json!("")) || agent.is_some()) {
+        return Vec::new();
+    }
+    if compacting {
+        let capture = match duty.hook_compact() {
+            Some(hook) => {
+                let settings_map: BTreeMap<String, Value> = settings.clone().into_iter().collect();
+                let environ_map: BTreeMap<String, String> = call_env.map(|e| {
+                    e.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned()))).collect()
+                }).unwrap_or_default();
+                hook(&duty.global_dir, &settings_map, &environ_map, &payload, seat, event == "PostCompact")
+            }
+            None => {
+                let carry_attempt = note_precompact(&duty.global_dir, sid, seat, &payload, agent);
+                let power = agent.is_none() && powercompact_opted_in(&duty.global_dir, &settings, call_env, seat);
+                if power && carry_attempt.is_some() {
+                    if event == "PreCompact" {
+                        let instructions = settings.get("compaction.summary_instructions_text").and_then(Value::as_str)
+                            .unwrap_or("First line: Find a [q:WORDS] anchor: cv show {session} | grep -nF -A30 -- 'WORDS'\nEnd each item with [q:WORDS], 3-8 words copied exactly from one line of its source message. Order: lasting effects and what failed and why, then findings and open questions, tool steps last. Copy names, numbers, ids, shas, paths and errors exactly. Never make anything look further along than it was.")
+                            .replace("{session}", if sid.is_empty() { "SESSION" } else { sid });
+                        let epoch = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+                        let attempt = carry_attempt.as_deref().unwrap_or("");
+                        let size = transcript_position(transcript).map(|(len, _, _)| len).unwrap_or(0);
+                        let witness = fleetd_infra::crypto::sha256_hex(format!("{sid}|{}|{attempt}|{size}", fleetd_infra::pyjson::float_repr(epoch)).as_bytes());
+                        let tail = settings.get("handoff.tail_bytes").and_then(Value::as_u64).unwrap_or(262_144);
+                        let (opened, _, _) = typed_open_promises(&tail_lines_bytes(transcript, tail));
+                        let keep = opened.iter().take(6).map(|row| format!("  - OPEN {} rev={}: {}", row.get("id").and_then(Value::as_str).unwrap_or("?"), row.get("revision").map(py_value_text).unwrap_or_else(|| "?".into()), clip_chars(row.get("text").and_then(Value::as_str).unwrap_or(""), 160))).collect::<Vec<_>>();
+                        out = format!("[fleet power-compact steering]\n{instructions}{}\nWITNESS: epoch={} sha={}", if keep.is_empty() { String::new() } else { format!("\nKEEP:\n{}", keep.join("\n")) }, fleetd_infra::pyjson::float_repr(epoch), &witness[..12]);
+                    }
+                    return out.lines().map(str::to_owned).collect();
+                }
+                None
+            }
+        };
+        if let Some(c) = capture {
+            if c.power && c.recorded {
+                out = c.hint.unwrap_or_default();
+                return out.lines().map(str::to_owned).collect();
+            }
+        }
+        if event == "PreCompact" { out = compaction_hint(&settings, transcript); }
+    }
+
+    let project = project_for_cwd(&duty.global_dir, cwd);
+    let max_lines = settings.get("now.lines").and_then(Value::as_u64).unwrap_or(40) as usize;
+    let captured = crate::now::capture(&duty.global_dir, sid, cwd, project.as_deref(), max_lines).is_some();
+    let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+    let start = transcript_session_start(transcript);
+    let event_fresh_h = settings.get("handoff.event_fresh_h").and_then(Value::as_f64).filter(|h| h.is_finite() && *h >= 0.0).unwrap_or(2.0);
+    let tail_bytes = settings.get("handoff.tail_bytes").and_then(Value::as_u64).unwrap_or(262_144);
+    let read_cap = settings.get("handoff.read_cap").and_then(Value::as_u64).map(|n| usize::try_from(n).unwrap_or(usize::MAX)).unwrap_or(4_194_304);
+    let floor = if compacting { compaction_floor(start, transcript, now, event_fresh_h, tail_bytes) } else { start.unwrap_or(f64::NEG_INFINITY) };
+    let fleet_home = duty.global_dir.parent().unwrap_or(&duty.global_dir).to_path_buf();
+    let query = ContractQuery {
+        fleet_home: fleet_home.as_path(),
+        project: project.as_deref(),
+        sid: (!sid.is_empty()).then_some(sid),
+        seat,
+        cwd,
+        own_session: (!sid.is_empty()).then_some(sid),
+        read_cap,
+    };
+    let scan = contract_scan(&query, floor);
+    let mut said: Vec<String> = Vec::new();
+    if scan.found.is_none() && !scan.unread.is_empty() {
+        said.push(format!("fleet handoff: whether a handoff exists is UNKNOWN — {}. This is NOT 'no handoff was written'; fix the read (permissions, a broken mount) and re-check, and do not author a second handoff on the strength of this line.", scan.unread.join("; ")));
+    } else if scan.found.is_none() && scan.hollow.is_some() {
+        let (path, missing) = scan.hollow.as_ref().expect("hollow");
+        said.push(format!("fleet handoff: {} exists but carries no {} — REWRITE it (fleet handoff write); a handoff with no sections is as useful to the next window as none", Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path), missing.join("/").to_uppercase()));
+    } else if scan.found.is_none() && compacting {
+        let standing_start = start.unwrap_or(f64::NEG_INFINITY);
+        let standing = contract_scan(&query, standing_start);
+        said.push(handoff_nag(sid, captured, standing.found.as_ref().map(|(_, p)| p.as_str()), now));
+        if !standing.unread.is_empty() {
+            said.push(format!("fleet handoff: (and the STANDING-question scan could not read {} — the nag above may be missing a stale artifact it would otherwise name)", standing.unread.join("; ")));
+        }
+    } else if scan.found.is_none() {
+        said.push(handoff_nag(sid, captured, None, now));
+    }
+    let text = said.join("\n");
+    if !text.is_empty() && compacting {
+        if agent.is_none() && !sid.is_empty() {
+            let dir = hook_session_dir(&duty.global_dir, sid);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let _ = fleetd_infra::fs::replace_unsynced(&dir.join("precompact-nag.txt"), text.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o644 });
+            }
+        }
+    } else if !text.is_empty() {
+        out = text;
+    }
+    if out.is_empty() { Vec::new() } else { out.split('\n').map(str::to_owned).collect() }
+}
+
 pub(super) fn check(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--session"], &["--hook-json"]) {
         Parsed::Words(w, f) => (w, f),
@@ -232,7 +652,7 @@ pub(super) fn check(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     };
     if !words.is_empty() { return CliAnswer::refuse(2, USAGE.into()); }
     if flags.contains_key("--hook-json") {
-        return CliAnswer::out(0, Vec::new());
+        return CliAnswer::out(0, compactend_body(duty, call));
     }
     let own = call.session_id().filter(|s| !s.is_empty());
     let mut sid = flags.get("--session").cloned().flatten().filter(|v| !v.is_empty());
@@ -371,7 +791,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summaries_read_every_spelling_prior_accepts() {
+    fn summaries_read_every_accepted_spelling() {
         let s = summaries("# DONE: shipped x\n**REMAINING** : y waits\nNEXT STEPS: z\n");
         assert_eq!(s.get("done").map(String::as_str), Some("shipped x"));
         assert_eq!(s.get("remaining").map(String::as_str), Some("y waits"));
@@ -497,6 +917,35 @@ mod hardening_tests {
         let ok = check(&duty, &call, &args);
         assert_eq!(ok.rc, 0, "entry within handoff.read_cap must satisfy: {ok:?}");
         assert!(ok.lines.join("\n").contains("contract satisfied"), "{ok:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toplevel_resolves_standard_worktree_without_spawning_git() {
+        let root = scratch("toplevel-no-spawn");
+        let repo = root.join("repo");
+        let sub = repo.join("a/b/c");
+        std::fs::create_dir_all(&sub).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&repo)
+            .args(["init", "-q", "-b", "main"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git init");
+        assert!(out.status.success());
+
+        let expected = std::fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
+        TEST_TOPLEVEL_GIT_SPAWNS.with(|c| c.set(0));
+        let got_root = toplevel(&repo.to_string_lossy()).expect("repo root resolves");
+        let got_sub = toplevel(&sub.to_string_lossy()).expect("subdir resolves");
+        let spawns = TEST_TOPLEVEL_GIT_SPAWNS.with(std::cell::Cell::get);
+
+        assert_eq!(std::fs::canonicalize(&got_root).unwrap().to_string_lossy(), expected);
+        assert_eq!(std::fs::canonicalize(&got_sub).unwrap().to_string_lossy(), expected);
+        assert_eq!(spawns, 0, "standard git worktree toplevel must resolve without spawning git");
 
         let _ = std::fs::remove_dir_all(&root);
     }

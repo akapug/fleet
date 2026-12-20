@@ -1,6 +1,7 @@
 //! THE WAKE. A layer below the work that reads broken has an onset (its first broken look, kept in `.state/stack-onsets.json`
 //! so a restart keeps one id and wakes no one twice). Each new set of broken layers opens `stack/<layer>/<onset>` on the
-//! lead seat (`stack.lead_seat`, else `seats.integrator_seat`, else `tasks.trunk_keeper.escalation_seat`), due
+//! lead seat (`stack.lead_seat`, else `seats.integrator_seat`, else `tasks.trunk_keeper.escalation_seat`),
+//! except land, which prefers its path owner then the meter seat before the lead. Each wake is due
 //! `stack.wake_min` after the onset and discharged when the layer no longer reads broken. Its remedy pages the seat ONCE:
 //! the layer, how long it has been broken and its broken items, then the frame card (`framecard::for_items`): each broken
 //! item's number by its own parts, then FRAME. A hub obligation takes the front's thread read as it opens
@@ -42,6 +43,7 @@ pub struct WakeSettings {
     pub wake_min: f64,
     /// The wake's seat, in order: `stack.lead_seat`, `seats.integrator_seat`, `tasks.trunk_keeper.escalation_seat`.
     pub seats: [String; 3],
+    pub land_owner: Option<String>,
     pub card: FrameCardSettings,
 }
 
@@ -52,6 +54,7 @@ impl WakeSettings {
         Self {
             wake_min: wake_min.unwrap_or(10.0),
             seats: [text("stack.lead_seat"), text("seats.integrator_seat"), text("tasks.trunk_keeper.escalation_seat")],
+            land_owner: super::watch::land_owner(&text("land.late.path_seat"), &text("land.meter.seat")),
             card: FrameCardSettings::from_values(values),
         }
     }
@@ -76,10 +79,34 @@ fn recovered(row: &LayerRow) -> bool {
     row.state != LayerState::Broken && row.items.iter().any(|i| i.state == LayerState::Ok)
 }
 
+/// Work has no layer wake. Keep each settings census's last good count and only its undelivered
+/// rises. The serial distinguishes even two rises to the same count within one clock second.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Debt {
+    last: Option<u64>,
+    serial: u64,
+    pending: BTreeMap<u64, (u64, u64)>,
+}
+
+impl Debt {
+    fn observe(&mut self, count: Option<u64>, now: f64) -> bool {
+        let Some(count) = count else { return false };
+        let old = self.last.replace(count);
+        if let Some(from) = old.filter(|&from| count > from) {
+            self.serial = self.serial.saturating_add(1).max(now as u64);
+            self.pending.insert(self.serial, (from, count));
+        }
+        old != self.last
+    }
+}
+
+const COUNTERS: [&str; 2] = ["owed", "overdue"];
+
 /// What the wake holds between its runs: the onsets, the subscription's last key, each hub obligation's onset thread read.
 #[derive(Default)]
 struct Episodes {
     onsets: BTreeMap<String, i64>,
+    debt: [Debt; 2],
     onset_path: PathBuf,
     /// The subscription's last key: the broken layers with their onsets, `hub@1794400690 land@...`.
     key: Option<String>,
@@ -109,13 +136,44 @@ impl Episodes {
                 self.onsets.insert((*name).into(), at as i64);
             }
         }
+        if let Some(debt) = doc.get("settings_debt") {
+            let Ok(saved) = serde_json::from_value(debt.clone()) else {
+                return Some("invalid settings debt in onset file".into());
+            };
+            self.debt = saved;
+        }
         (self.onsets.len() != rows.len()).then(|| "some onset rows are invalid; current or new breaks start in memory".into())
+    }
+
+    fn settings_rises(&self, lead: Option<&str>, deadline: SystemTime) -> Vec<Obligation> {
+        let mut obs = Vec::new();
+        let Some(seat) = lead else { return obs };
+        for (kind, debt) in COUNTERS.into_iter().zip(&self.debt) {
+            for (&serial, &(from, to)) in &debt.pending {
+                obs.push(Obligation {
+                    id: format!("stack/settings-rise/{kind}/{serial}"),
+                    owner: seat.into(),
+                    deadline,
+                    remedy: REMEDY.into(),
+                    args: json!({"settings_rise": kind, "serial": serial}),
+                    why: format!("settings debt: {kind} rose from {from} to {to}"),
+                    keep_breached: false,
+                    revisable: None,
+                    inputs: Vec::new(),
+                    discharge: Box::new(|_| Ok(None)),
+                });
+            }
+        }
+        obs
     }
 
     /// One write per transition: the file keeps the CURRENT episodes, not an event log. A failed write keeps the id in
     /// memory and says so on `fleet q stack`.
     fn save_onsets(&self) -> Option<String> {
         let mut doc = json!({"v": 1, "onsets": self.onsets});
+        if self.debt.iter().any(|d| d.last.is_some()) {
+            doc["settings_debt"] = json!(self.debt);
+        }
         if let Some(storm) = &self.storm {
             doc["storm"] = json!(storm);
         }
@@ -154,8 +212,24 @@ impl Body for Wake {
         let now = secs(ctx.now);
         let settings = WakeSettings::load(&self.state_root);
         let stormed = self.storm(&settings);
-        let rows: Vec<LayerRow> = page_rows(&self.hub, now).into_iter().filter(|r| r.layer != "work").collect();
+        let (page, counts) = {
+            let hub = hold(&self.hub);
+            (view::verdict(&hub, now).0, hub.layers.settings_counts(now))
+        };
+        let rows: Vec<LayerRow> = page.into_iter().filter(|r| r.layer != "work").collect();
         let mut ep = hold(&self.episodes);
+        let mut moved = false;
+        // Reserve half the onset file for the other layers and storm. Each pending JSON entry
+        // has three u64s (at most 60 digits) plus punctuation. Never grow past our own read cap.
+        const MAX_PENDING: usize = ONSET_MAX_BYTES as usize / 2 / COUNTERS.len() / 80;
+        let mut backlog = false;
+        for (debt, count) in ep.debt.iter_mut().zip(counts) {
+            if debt.pending.len() >= MAX_PENDING && count > debt.last {
+                backlog = true; // retain the baseline and retry after delivery frees space
+                continue;
+            }
+            moved |= debt.observe(count, now);
+        }
         let before = ep.onsets.clone();
         for row in &rows {
             if row.state == LayerState::Broken {
@@ -164,23 +238,26 @@ impl Body for Wake {
                 ep.onsets.remove(&row.layer);
             }
         }
-        if before != ep.onsets {
+        if moved || before != ep.onsets || backlog {
             let said = ep.save_onsets();
-            hold(&self.hub).wake_error = said;
+            hold(&self.hub).wake_error = said.or_else(|| backlog.then(|| "settings rise backlog full; check the stack lead and delivery".into()));
         }
         let broken: Vec<(String, i64)> =
             rows.iter().filter(|r| r.state == LayerState::Broken).map(|r| (r.layer.clone(), ep.onsets[&r.layer])).collect();
         let key = (!broken.is_empty()).then(|| broken.iter().map(|(n, at)| format!("{n}@{at}")).collect::<Vec<_>>().join(" "));
+        let lead = settings.seat();
+        let mut obs = ep.settings_rises(lead, ctx.now);
         if key.is_none() || key == ep.key {
             ep.key = key;
-            return stormed;
+            drop(ep);
+            return self.open(obs, stormed, false);
         }
         ep.key = key;
         let open: Vec<String> = broken.iter().map(|(n, at)| format!("stack/{n}/{at}")).collect();
         ep.threads.retain(|id, _| open.contains(id));
-        let Some(seat) = settings.seat().map(str::to_owned) else { return stormed };
-        let mut obs = Vec::new();
         for (name, at) in broken {
+            let target = if name == "land" { settings.land_owner.as_deref().or(lead) } else { lead };
+            let Some(seat) = target else { continue };
             let id = format!("stack/{name}/{at}");
             if name == "hub" && settings.card.enabled && !ep.threads.contains_key(&id) {
                 // The first half of the card's front CPU parts, read once as the episode's obligation opens: the page
@@ -192,7 +269,7 @@ impl Body for Wake {
             let due = at as f64 + settings.wake_min * 60.0;
             obs.push(Obligation {
                 id,
-                owner: seat.clone(),
+                owner: seat.to_owned(),
                 deadline: safe_epoch_time(due),
                 remedy: REMEDY.into(),
                 args: json!({"seat": seat, "layer": name, "at": at}),
@@ -210,22 +287,30 @@ impl Body for Wake {
             });
         }
         drop(ep);
-        let failed: Vec<String> = obs
-            .into_iter()
-            .filter_map(|ob| {
-                let id = ob.id.clone();
-                self.opener.obligate(ob).err().map(|e| format!("{id}: {e}"))
-            })
-            .collect();
-        match (failed.is_empty(), stormed) {
-            (true, _) => Outcome::Changed,
-            (false, Outcome::Failed(e)) => Outcome::Failed(format!("{e}; {}", failed.join("; "))),
-            (false, _) => Outcome::Failed(failed.join("; ")),
-        }
+        self.open(obs, stormed, true)
     }
 }
 
 impl Wake {
+    fn open(&self, obs: Vec<Obligation>, stormed: Outcome, mut changed: bool) -> Outcome {
+        let failed: Vec<String> = obs
+            .into_iter()
+            .filter_map(|ob| {
+                let id = ob.id.clone();
+                match self.opener.obligate(ob) {
+                    Ok(opened) => { changed |= opened; None }
+                    Err(e) => Some(format!("{id}: {e}")),
+                }
+            })
+            .collect();
+        match (failed.is_empty(), stormed) {
+            (true, _) if changed => Outcome::Changed,
+            (true, outcome) => outcome,
+            (false, Outcome::Failed(e)) => Outcome::Failed(format!("{e}; {}", failed.join("; "))),
+            (false, _) => Outcome::Failed(failed.join("; ")),
+        }
+    }
+
     fn storm(&mut self, settings: &WakeSettings) -> Outcome {
         let (storm, read) = {
             let hub = hold(&self.hub);
@@ -351,6 +436,22 @@ fn wake(
     if b.args.get("seat_births").is_some() {
         return seat_births_page(state_root, front, tell, bar, b);
     }
+    if let Some(kind) = b.args["settings_rise"].as_str() {
+        let seat = b.owner;
+        let text = format!("@{seat} layer 6 work: {}. Check the census and assign a fix. fleet q stack", b.why);
+        if let Err(why) = tell(seat, &text, &format!("bones/{}", b.id)) {
+            let look_s = LookSettings::load(state_root).unwrap_or_else(|_| LookSettings::defaults()).look_s;
+            return Answer::Retry { why: format!("settings rise wake undelivered: {why}"), after: safe_duration_secs(look_s) };
+        }
+        if let (Some(i), Some(serial)) = (COUNTERS.iter().position(|&k| k == kind), b.args["serial"].as_u64()) {
+            let mut ep = hold(episodes);
+            ep.debt[i].pending.remove(&serial);
+            let said = ep.save_onsets();
+            drop(ep);
+            hold(hub).wake_error = said;
+        }
+        return Answer::Done(format!("woke @{seat} for the settings rise ({kind})"));
+    }
     // A births rise over the trailing hour (rise.rs): the look read it and named its parents; this sends it.
     if let Some(kind) = b.args["births_rise"].as_str() {
         return births_rise_page(state_root, tell, kind, b);
@@ -473,14 +574,16 @@ pub fn mount_kill(
     bones.remedy(REMEDY, true, Box::new(move |b: &Breach| {
         wake(&ground, &eps, &root, &wake_front, &tell, &bar, b)
     }))?;
+    // A missing lead can become available without either look changing.
+    let routing = Input::File(state_root.join("settings.json"));
     let body = Wake { hub: Arc::clone(hub), episodes, state_root, opener: bones.opener(), front };
     bones.mount(
         SUB,
         Mount {
-            inputs: vec![Input::Job(LOOK.into())],
+            inputs: vec![Input::Job(LOOK.into()), Input::Job(super::layers::LOOK.into()), routing],
             due_in: None,
             at_start: false,
-            doc: "each broken layer opens stack/<layer>/<onset> on the lead seat".into(),
+            doc: "each broken layer opens stack/<layer>/<onset> on the lead; land prefers its path then meter seat".into(),
             body: Box::new(body),
         },
     )?;
@@ -491,6 +594,66 @@ pub fn mount_kill(
 #[cfg(test)]
 mod rise_tests {
     use super::*;
+
+    #[test]
+    fn settings_rises_are_independent_and_keep_each_edge_without_a_lead() {
+        let mut ep = Episodes::default();
+        let now = SystemTime::UNIX_EPOCH;
+        let [owed, overdue] = &mut ep.debt;
+        assert!(!owed.observe(None, 100.0));
+        assert!(owed.observe(Some(5), 100.0));
+        assert!(overdue.observe(Some(3), 100.0));
+        assert!(owed.pending.is_empty() && overdue.pending.is_empty());
+        assert!(!owed.observe(None, 100.0));
+        assert!(owed.observe(Some(6), 100.0));
+        assert!(!owed.observe(Some(6), 100.0));
+        assert!(overdue.observe(Some(1), 100.0));
+        assert!(ep.settings_rises(None, now).is_empty());
+        ep.debt[0].observe(Some(5), 100.0);
+        ep.debt[0].observe(Some(6), 100.0);
+        ep.debt[1].observe(Some(2), 100.0);
+        let obs = ep.settings_rises(Some("lead"), now);
+        assert_eq!(obs.len(), 3);
+        assert_ne!(obs[0].id, obs[1].id);
+        assert!(obs[..2].iter().all(|ob| ob.why.contains("owed rose from 5 to 6")));
+        assert!(obs[2].why.contains("overdue rose from 1 to 2"));
+    }
+
+    #[test]
+    fn settings_rise_retries_across_restart_then_stays_quiet() {
+        let dir = std::env::temp_dir().join(format!("g5-settings-rise-{}", std::process::id()));
+        let fresh = || Episodes { onset_path: dir.join(ONSET_FILE), ..Episodes::default() };
+        let mut ep = fresh();
+        ep.debt[0].observe(Some(0), 99.0);
+        ep.debt[0].observe(Some(1), 100.0);
+        assert_eq!(ep.save_onsets(), None);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let tell: Tell = Arc::new(move |seat, text, key| {
+            hold(&seen).push((seat.to_owned(), text.to_owned(), key.to_owned()));
+            if hold(&seen).len() == 1 { Err("offline".into()) } else { Ok(()) }
+        });
+        let attempt = || {
+            let mut restored = fresh();
+            assert_eq!(restored.read_onsets(), None);
+            assert!(!restored.debt[0].observe(Some(1), 101.0));
+            let ob = restored.settings_rises(Some("lead"), SystemTime::UNIX_EPOCH).pop().unwrap();
+            let breach = Breach { id: &ob.id, owner: &ob.owner, args: &ob.args, why: &ob.why };
+            let front = Front { pid: 1, proc_root: dir.clone() };
+            let bar = SeatBar { kill: None, mains: None };
+            wake(&Hub::default(), &Mutex::new(restored), &dir, &front, &tell, &bar, &breach)
+        };
+        assert!(matches!(attempt(), Answer::Retry { .. }));
+        assert!(matches!(attempt(), Answer::Done(_)));
+        let calls = hold(&calls);
+        assert_eq!(calls[0], calls[1]);
+        assert_eq!(calls[0].2, "bones/stack/settings-rise/owed/100");
+        let mut done = fresh();
+        assert_eq!(done.read_onsets(), None);
+        assert!(!done.debt[0].observe(Some(1), 102.0));
+        assert!(done.settings_rises(Some("lead"), SystemTime::UNIX_EPOCH).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn an_undelivered_rise_retries_at_the_look_interval_with_the_same_key() {

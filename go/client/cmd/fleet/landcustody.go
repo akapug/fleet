@@ -60,7 +60,7 @@ func runLandCustody(verb string, args []string) {
 	fs := flag.NewFlagSet(verb, flag.ExitOnError)
 	socket := fs.String("sock", "", "fleetd socket")
 	keyFile := fs.String("key-file", "", "own seat key")
-	timeout := fs.Int("timeout", 20000, "deadline milliseconds")
+	timeout := fs.Int("timeout", -1, "deadline milliseconds (default: the op's client.op_deadline_ms, never under 20000)")
 	fs.Parse(args)
 	fail := func(err error) { fmt.Fprintln(os.Stderr, "fleetc: land custody:", err); os.Exit(2) }
 	if fs.NArg() != 0 {
@@ -86,7 +86,14 @@ func runLandCustody(verb string, args []string) {
 	default:
 		fail(errors.New("unsupported land custody operation"))
 	}
-	response, err := callOp(*socket, chatKeyPath(*keyFile), time.Duration(*timeout)*time.Millisecond, req)
+	timeoutMs := *timeout
+	if timeoutMs < 0 {
+		timeoutMs = opTimeoutMs(*socket, req.Op, timeoutMs)
+		if timeoutMs < 20000 {
+			timeoutMs = 20000 // the floor this verb always carried
+		}
+	}
+	response, err := callOp(*socket, chatKeyPath(*keyFile), time.Duration(timeoutMs)*time.Millisecond, req)
 	if err != nil {
 		fail(err)
 	}

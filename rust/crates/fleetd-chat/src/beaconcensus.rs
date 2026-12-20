@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fleetd_infra::duty::CliAnswer;
-use fleetd_seats::backlog::{Backlog, Evidence};
+use fleetd_seats::backlog::{Backlog, Evidence, Reading, Rooms};
 use fleetd_seats::census::Sink;
 use fleetd_seats::wake::beacon;
 use serde_json::{json, Map, Value};
@@ -96,6 +96,10 @@ pub trait SeatSide: Send + Sync {
     /// The seat's record (`register.get`), empty when it has none.
     fn record(&self, seat: &str) -> Map<String, Value>;
     fn facts(&self, seat: &str) -> SeatFacts;
+    /// The current name of a seat `name` is a proven former name of (a rename while it ran), None when `name` is its own.
+    /// The pass files a former name's registry rows and roster standing under the current name, so a renamed seat reads
+    /// as one seat and its former name never reads DEAF beside it.
+    fn current_name(&self, _name: &str) -> Option<String> { None }
     /// A pass-scoped facts reader that shares per-pass scratch state (settings, pane lists, held `/proc` census) across
     /// every seat of one [`Beacons::census_parted`] pass; defaults to [`Self::facts`].
     fn facts_pass(&self) -> Box<dyn FnMut(&str) -> SeatFacts + '_> {
@@ -418,6 +422,28 @@ pub fn roll(rows: &Map<String, Value>, last_seen: impl Fn(&str, &Value) -> Optio
     (out, seen, standing)
 }
 
+/// A former name's registry rows filed under the seat's current name (`current`, None for a name that is its own): one
+/// seat, its waiters under every name it was armed by.
+pub fn fold_former_names(registered: BTreeMap<String, Vec<Value>>, current: &mut dyn FnMut(&str) -> Option<String>) -> BTreeMap<String, Vec<Value>> {
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (key, rows) in registered {
+        let key = current(&key).map_or(key, |name| name.to_lowercase());
+        out.entry(key).or_default().extend(rows);
+    }
+    out
+}
+
+/// The rolled names with each former name of a renamed seat replaced by its current name, once.
+pub fn current_names_only(names: Vec<String>, current: &mut dyn FnMut(&str) -> Option<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let name = current(&name).unwrap_or(name);
+        if !out.iter().any(|n| n.eq_ignore_ascii_case(&name)) { out.push(name); }
+    }
+    out.sort();
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pane_reach(typed: Result<Map<String, Value>, String>, agent: Option<bool>, now: f64, bound: f64, session: Option<&str>,
                   since: Option<f64>, session_why: Option<&str>, opened: impl FnOnce(&str) -> Result<Option<f64>, String>,
@@ -511,11 +537,43 @@ fn classify_beacon(dst: &mut Vec<Value>, beacons: &mut Vec<Value>, row: &Value, 
 // the census
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// Maximum per-seat settled backlog readings kept on [`Beacons`]: covers active alarm-scope seats while bounding memory.
+const BACKLOG_CACHE_MAX: usize = 256;
+
+/// Effective chat settings affecting backlog room selection and row deliverability.
+#[derive(PartialEq, Eq)]
+struct BacklogSettingsKey {
+    rooms_from_index: i64,
+    room_bytes: i64,
+    pass_bytes: i64,
+    sessions_kept: i64,
+    pair_room_addressed: bool,
+    broadcast_lead_only: bool,
+    broadcast_any_room: bool,
+    broadcast_act_crosses_projects: bool,
+}
+
+/// Settled per-seat backlog census reading, reused while every consulted room, ack, journal, cursor, and setting stays unchanged.
+struct CachedBacklog {
+    asked: String,
+    others: Vec<String>,
+    scope_fp: String,
+    settings_stamp: crate::statkey::Stamp,
+    settings_key: BacklogSettingsKey,
+    rooms: Vec<String>,
+    basis: String,
+    reading: Reading,
+    stamps: Vec<(PathBuf, crate::statkey::Stamp)>,
+}
+
 pub struct Beacons {
     pub(crate) store: ChatStore,
     pub(crate) settings: Settings,
     pub(crate) seats: Arc<dyn SeatSide>,
     backlog: Backlog<ChatRooms>,
+    backlog_cache: Mutex<BTreeMap<String, CachedBacklog>>,
+    registry_cache: crate::statkey::StatCache<Value>,
+    panewake_cache: crate::statkey::StatCache<Map<String, Value>>,
     pub(crate) proc_root: PathBuf,
     pub(crate) plane: Option<Arc<WakePlane>>,
     pub(crate) pane: Mutex<crate::beaconpass::PaneHeld>,
@@ -526,17 +584,161 @@ impl Beacons {
     /// proves registry pids in.
     pub fn new(store: ChatStore, settings: Settings, seats: Arc<dyn SeatSide>, proc_root: &Path) -> Self {
         let backlog = Backlog::new(ChatRooms::new(store.clone(), settings.clone()), &[SENDER]);
-        Beacons { store, settings, seats, backlog, proc_root: proc_root.to_path_buf(), plane: None, pane: Mutex::default() }
+        Beacons {
+            store,
+            settings,
+            seats,
+            backlog,
+            backlog_cache: Mutex::new(BTreeMap::new()),
+            registry_cache: crate::statkey::StatCache::new(),
+            panewake_cache: crate::statkey::StatCache::new(),
+            proc_root: proc_root.to_path_buf(),
+            plane: None,
+            pane: Mutex::default(),
+        }
     }
 
     pub(crate) fn seats(&self) -> &Arc<dyn SeatSide> { &self.seats }
 
     pub(crate) fn set_settings(&mut self, store: ChatStore, settings: Settings) {
         self.backlog = Backlog::new(ChatRooms::new(store.clone(), settings.clone()), &[SENDER]);
+        self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.registry_cache = crate::statkey::StatCache::new();
+        self.panewake_cache = crate::statkey::StatCache::new();
         (self.store, self.settings) = (store, settings);
     }
 
     pub fn with_plane(mut self, plane: Arc<WakePlane>) -> Self { self.plane = Some(plane); self }
+
+    fn backlog_settings_key(&self) -> BacklogSettingsKey {
+        BacklogSettingsKey {
+            rooms_from_index: self.settings.int("beacons.census_rooms_from_index"),
+            room_bytes: self.settings.int("beacons.census_room_bytes"),
+            pass_bytes: self.settings.int("beacons.census_pass_bytes"),
+            sessions_kept: self.settings.int("beacons.census_sessions_kept"),
+            pair_room_addressed: self.settings.flag("chat.pair_room_addressed"),
+            broadcast_lead_only: self.settings.flag("wake.broadcast_lead_only"),
+            broadcast_any_room: self.settings.flag("wake.broadcast_any_room"),
+            broadcast_act_crosses_projects: self.settings.flag("wake.broadcast_act_crosses_projects"),
+        }
+    }
+
+    /// Settled-or-absent stat stamps for every room log, ack log, cursor journal, and cursor file consulted by a backlog read.
+    fn backlog_input_stamps(
+        &self,
+        seat: &str,
+        asked: &str,
+        others: &[String],
+        rooms: &[String],
+    ) -> Option<Vec<(PathBuf, crate::statkey::Stamp)>> {
+        let cdir = crate::cursor::cursor_dir(&self.store);
+        let mut out = Vec::new();
+        for room in rooms {
+            let mut push_path = |path: PathBuf| -> Option<()> {
+                let stamp = crate::statkey::settled_or_absent(&path)?;
+                out.push((path, stamp));
+                Some(())
+            };
+            push_path(self.store.room_path(room))?;
+            push_path(self.store.ack_path(room))?;
+            push_path(cdir.join(format!(".cursor-txn-room.{}.json", slug(room))))?;
+            push_path(crate::cursor::cursor_path(&self.store, room, seat, Some(asked), false))?;
+            push_path(crate::cursor::cursor_path(&self.store, room, seat, Some(asked), true))?;
+            for other in others {
+                push_path(crate::cursor::cursor_path(&self.store, room, seat, Some(other), false))?;
+                push_path(crate::cursor::cursor_path(&self.store, room, seat, Some(other), true))?;
+            }
+            push_path(crate::cursor::cursor_path(&self.store, room, seat, None, false))?;
+        }
+        Some(out)
+    }
+
+    /// Per-seat stat-validated backlog reading: serves unchanged complete readings with 0 file reads and updates `waited` to `now`.
+    fn read_backlog_cached(
+        &self,
+        seat: &str,
+        asked: Option<&str>,
+        scope: &crate::deliverable::Scope,
+        now: f64,
+        also: &[&str],
+    ) -> Reading {
+        let Some(asked_str) = asked.filter(|s| !s.is_empty()) else {
+            return self.backlog.read(seat, asked, scope, now, also);
+        };
+        let mut others: Vec<String> = Vec::new();
+        for other in also.iter().copied().filter(|s| !s.is_empty() && *s != asked_str) {
+            if !others.iter().any(|o| o == other) {
+                others.push(other.to_owned());
+            }
+        }
+        let seat_key = seat.to_lowercase();
+        let choice = match self.backlog.rooms().rooms(seat, scope) {
+            Ok(choice) if choice.complete && choice.unfolded == 0 => choice,
+            _ => {
+                self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&seat_key);
+                return self.backlog.read(seat, Some(asked_str), scope, now, also);
+            }
+        };
+        let mut listed = BTreeSet::new();
+        let rooms: Vec<String> = choice.rooms.iter().filter(|r| listed.insert(r.as_str())).cloned().collect();
+        let settings_file = fleetd_infra::fs::effective_settings_root(&self.store.global_dir).join("settings.json");
+        let settings_stamp = crate::statkey::settled_or_absent(&settings_file);
+        let settings_key = self.backlog_settings_key();
+        let scope_fp = self.backlog.rooms().fingerprint(scope);
+        let before = settings_stamp.and_then(|s_stamp| {
+            let stamps = self.backlog_input_stamps(seat, asked_str, &others, &rooms)?;
+            Some((s_stamp, stamps))
+        });
+        if let Some((s_stamp, ref stamps)) = before {
+            let hit = {
+                let cache = self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.get(&seat_key).filter(|entry| {
+                    entry.asked == asked_str
+                        && entry.others == others
+                        && entry.scope_fp == scope_fp
+                        && entry.settings_stamp == s_stamp
+                        && entry.settings_key == settings_key
+                        && entry.basis == choice.basis
+                        && entry.rooms == rooms
+                        && entry.stamps == *stamps
+                }).map(|entry| entry.reading.clone())
+            };
+            if let Some(mut reading) = hit {
+                reading.waited = reading.evidence.oldest_at.map(|o| (now - o).max(0.0));
+                return reading;
+            }
+        }
+        let reading = self.backlog.read(seat, Some(asked_str), scope, now, also);
+        let cacheable = reading.why.is_none()
+            && reading.evidence.bounded.is_empty()
+            && reading.evidence.estate.0 == "complete";
+        if cacheable {
+            if let Some((s_stamp, stamps)) = before {
+                let still_settled = crate::statkey::settled_or_absent(&settings_file) == Some(s_stamp)
+                    && self.backlog_input_stamps(seat, asked_str, &others, &rooms).as_ref() == Some(&stamps);
+                if still_settled {
+                    let mut cache = self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= BACKLOG_CACHE_MAX && !cache.contains_key(&seat_key) {
+                        cache.clear();
+                    }
+                    cache.insert(seat_key, CachedBacklog {
+                        asked: asked_str.to_owned(),
+                        others,
+                        scope_fp,
+                        settings_stamp: s_stamp,
+                        settings_key,
+                        rooms,
+                        basis: choice.basis,
+                        reading: reading.clone(),
+                        stamps,
+                    });
+                    return reading;
+                }
+            }
+        }
+        self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&seat_key);
+        reading
+    }
 
     pub fn snapshot(&self, selected: Option<&[String]>, now: f64) -> (BTreeMap<String, Vec<Value>>, Option<String>) {
         let where_ = registry::registry_dir(&self.store.global_dir);
@@ -549,10 +751,29 @@ impl Beacons {
         for row in kept {
             let key = row.stem.to_lowercase();
             if !registry::valid_name(&row.stem) || keys.as_ref().is_some_and(|k| !k.contains(&key)) { continue; }
-            let body = match fleetd_infra::fs::read_regular(&where_.join(&row.name)) {
+            let path = where_.join(&row.name);
+            let body = match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // pruned between the listing and the read
-                Err(_) => None,
-                Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object),
+                Ok(st) if st.file_type().is_file() => {
+                    let stamp = crate::statkey::stamp_of(&st);
+                    let settled = crate::statkey::is_settled(stamp);
+                    if let Some(cached) = self.registry_cache.get(&path, stamp, settled) {
+                        Some(cached)
+                    } else {
+                        match fleetd_infra::fs::read_regular(&path) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(_) => None,
+                            Ok(bytes) => {
+                                let parsed = serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object);
+                                if let (true, Some(val)) = (settled, parsed.as_ref()) {
+                                    self.registry_cache.put_settled(path, stamp, val.clone());
+                                }
+                                parsed
+                            }
+                        }
+                    }
+                }
+                _ => None,
             }
             .unwrap_or_else(|| {
                 blind = Some("beacon registry contains an unreadable row".to_owned());
@@ -578,12 +799,17 @@ impl Beacons {
         let (registered, reg_why) = parts.time("census.registry", || self.snapshot(selected, now));
         let (known, roster_failed) = parts.time("census.roster", || crate::roster::roster_checked(&self.store));
         let procs = parts.time("census.walk", || self.seats.procs());
+        let mut current: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut current_of = |name: &str| -> Option<String> {
+            current.entry(name.to_lowercase()).or_insert_with(|| self.seats.current_name(name)).clone()
+        };
+        let registered = fold_former_names(registered, &mut current_of);
         let registered_keys: BTreeSet<String> = registered.keys().cloned().collect();
         let (admitted, seen, standing) = parts.time("census.roll", || {
             roll(&known, |name, row| crate::roster::last_seen(&self.store, name, row.as_object()), &registered_keys, &procs,
                  self.settings.number("chat.roster_quiet_s"), self.settings.number("beacons.attend_grace_s"), now)
         });
-        let names: Vec<String> = selected.map_or(admitted, <[String]>::to_vec);
+        let names: Vec<String> = selected.map_or_else(|| current_names_only(admitted, &mut current_of), <[String]>::to_vec);
         let complete = procs.complete;
         let mut result: Map<String, Value> = BUCKETS.iter().map(|(_, b)| ((*b).to_owned(), json!([])))
             .chain([
@@ -738,7 +964,7 @@ impl Beacons {
         let asked = session.clone().or_else(|| waits.first().cloned());
         let scope = crate::deliverable::seat_scope(&self.store, seat, now as i64);
         let also_refs: Vec<&str> = also.iter().map(String::as_str).collect();
-        let read = parts.time("census.backlog", || self.backlog.read(seat, asked.as_deref(), &scope, now, &also_refs));
+        let read = parts.time("census.backlog", || self.read_backlog_cached(seat, asked.as_deref(), &scope, now, &also_refs));
         let evidence = evidence_json(&read.evidence);
         let origins: Vec<Value> = live.iter().map(|b| b.get("origin").cloned().unwrap_or(Value::Null)).collect();
         let mut arm_candidates: Vec<f64> = live.iter().filter_map(|b| num(b.get("armed"))).collect();
@@ -827,6 +1053,31 @@ impl Beacons {
 
     fn typed_rows(&self, seat: &str) -> Result<Map<String, Value>, String> {
         let path = self.store.chat_dir.join("state").join("panewake").join(format!("{}.json", slug(seat)));
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(st) if st.file_type().is_file() => Some(st),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+            _ => None,
+        };
+        if let Some(st) = meta {
+            let stamp = crate::statkey::stamp_of(&st);
+            let settled = crate::statkey::is_settled(stamp);
+            if let Some(cached) = self.panewake_cache.get(&path, stamp, settled) {
+                return Ok(cached);
+            }
+            let bytes = match fleetd_infra::fs::read_regular(&path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+                Err(e) => return Err(format!("its pane-wake ledger {} did not read ({e})", path.display())),
+            };
+            let rows = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|d| d.get("rows").and_then(Value::as_object).cloned())
+                .ok_or_else(|| format!("its pane-wake ledger {} holds no rows map", path.display()))?;
+            if settled {
+                self.panewake_cache.put_settled(path, stamp, rows.clone());
+            }
+            return Ok(rows);
+        }
         let bytes = match fleetd_infra::fs::read_regular(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -908,10 +1159,6 @@ impl SeatsReads {
         self.record(seat)
     }
 
-    fn register(&self) -> fleetd_seats::record::Register {
-        fleetd_seats::record::Register::new(self.state_root.join("seats"), self.global_dir.join("seats")).with_global_dir(self.global_dir.clone())
-    }
-
     fn held_pids_gone(proc: &fleetd_seats::census::RealProc, census: &fleetd_seats::census::Census, seat: &str) -> bool {
         use fleetd_seats::census::ProcFs;
         let Some(pids) = census.by_seat.get(seat).filter(|p| !p.is_empty()) else { return false };
@@ -935,7 +1182,7 @@ impl SeatsReads {
     }
 
     fn seat_census(&self, seat: &str) -> Arc<fleetd_seats::census::Census> {
-        let need_comm = self.register().get_map(seat).ok().flatten()
+        let need_comm = self.seats.seat_record(seat).ok().flatten()
             .and_then(|rec| fleetd_seats::recipe::vendor_comm(&rec));
         self.cached_census(seat, need_comm.as_deref())
     }
@@ -948,10 +1195,12 @@ impl SeatsReads {
     fn walk(&self, need_comm: Option<&str>, keep_incomplete: bool) -> Arc<fleetd_seats::census::Census> {
         let mut vendored = self.seats.vendor_comms();
         if let Some(c) = need_comm { vendored.extend(fleetd_seats::census::names_of(c)); }
-        let walked = Arc::new(fleetd_seats::census::walk(
+        // Filed under each seat's current name, as every duty reader's census is: a seat renamed while it ran keeps its
+        // former name in its environ, and a walk filed by that name split its process from its waiter.
+        let walked = Arc::new(self.seats.by_current_names(fleetd_seats::census::walk(
             &self.proc,
             &fleetd_seats::census::WalkOptions { vendored: vendored.clone(), state_dir: Some(self.state_root.clone()), ..Default::default() },
-        ));
+        )));
         if keep_incomplete || walked.complete() {
             *self.lock_held() = Some(HeldCensus { at: std::time::Instant::now(), vendored, census: Arc::clone(&walked) });
         }
@@ -979,10 +1228,12 @@ impl SeatSide for SeatsReads {
         Procs { by_seat, waiters, unproven, lineage, complete: census.complete() }
     }
 
-    fn record(&self, seat: &str) -> Map<String, Value> { self.register().get_map(seat).ok().flatten().unwrap_or_default() }
+    fn record(&self, seat: &str) -> Map<String, Value> { self.seats.seat_record(seat).ok().flatten().unwrap_or_default() }
+
+    fn current_name(&self, name: &str) -> Option<String> { self.seats.current_name_of()(name)?.ok() }
 
     fn down_verdict(&self, seat: &str) -> Option<(String, Option<bool>, Map<String, Value>)> {
-        let rec = self.register().get_map(seat).ok().flatten()?;
+        let rec = self.seats.seat_record(seat).ok().flatten()?;
         let need_comm = fleetd_seats::recipe::vendor_comm(&rec);
         let census = self.cached_census(seat, need_comm.as_deref());
         let (v, facts) = self.seats.verdict_with(seat, &census, &self.proc.root).ok()?;
@@ -1053,7 +1304,7 @@ impl SeatSide for SeatsReads {
     }
 
     fn cached_census_for(&self, seat: &str) -> Option<Arc<fleetd_seats::census::Census>> {
-        let need_comm = self.register().get_map(seat).ok().flatten()
+        let need_comm = self.seats.seat_record(seat).ok().flatten()
             .and_then(|rec| fleetd_seats::recipe::vendor_comm(&rec));
         self.lock_held()
             .as_ref()
@@ -1170,7 +1421,7 @@ mod arm_recipes_tests {
 
     #[test]
     fn arm_recipes_setting_is_read_and_applied_in_remedy_lines() {
-        let dir = std::env::temp_dir().join(format!("current-arm-recipes-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!("fleetd-arm-recipes-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1192,7 +1443,7 @@ mod arm_recipes_tests {
 
     #[test]
     fn live_census_render_emits_warm_monitor_remedy_for_deaf_and_misrouted_claude_seats_under_shipped_defaults() {
-        let root = std::env::temp_dir().join(format!("current-arm-e2e-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("fleetd-arm-e2e-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let chat = global.join("chat");
@@ -1450,7 +1701,7 @@ mod down_verdict_reuse_tests {
     #[test]
     fn census_parted_catches_up_owed_index_once_across_all_seats() {
         let root = std::env::temp_dir().join(format!(
-            "current-beacon-owed-once-{}-{}",
+            "fleetd-beacon-owed-once-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1500,5 +1751,258 @@ mod down_verdict_reuse_tests {
             "census_parted over 5 seats must catch up OwedIndex once per pass, not once per seat (ran {} times)",
             after - before
         );
+    }
+
+    #[test]
+    fn backlog_and_registry_caches_skip_unchanged_reads_and_invalidate_on_change() {
+        let root = std::env::temp_dir().join(format!(
+            "beacon-backlog-cache-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let chat = global.join("chat");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+        let _clean = CleanProc { root: root.clone(), proc_dir: proc_dir.clone() };
+
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let pad = "p".repeat(16_384);
+        let row1 = json!({"id": "r1", "from": "lead", "ts": "2026-12-13T17:00:01Z", "text": format!("@seat-a {pad}")});
+        fs::write(store.room_path("main"), format!("{row1}\n")).unwrap();
+        let reg_dir = registry::registry_dir(&global);
+        fs::create_dir_all(&reg_dir).unwrap();
+        let reg_file = reg_dir.join("seat-a.9001.json");
+        fs::write(
+            &reg_file,
+            json!({
+                "pid": 9001, "seat": "seat-a", "session": "11111111-1111-1111-1111-111111111101",
+                "starttime": 55, "armed": 1_797_183_000.0, "origin": "main", "pad": "b".repeat(8192)
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        let Value::Object(mut rec) = json!({
+            "seat": "seat-a",
+            "harness": "claude",
+            "session": "11111111-1111-1111-1111-111111111101",
+            "ts": "2026-12-13T16:00:00Z",
+        }) else { unreachable!() };
+        fleetd_seats::record::put_map(&reg, "seat-a", &mut rec).unwrap();
+        let roster = json!({
+            "seat-a": {"last_seen": 1_797_183_000.0, "session": "11111111-1111-1111-1111-111111111101"}
+        });
+        fs::write(store.chat_dir.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
+
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
+        let beacons = Beacons::new(store.clone(), Settings::new(&global), reads, &proc_dir);
+
+        let scope = crate::deliverable::seat_scope(&store, "seat-a", 1_797_183_500);
+        let first = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_500.0, &[]);
+        assert_eq!(first.evidence.owed_rows.len(), 1, "cold pass must read r1: {first:?}");
+        assert_eq!(first.evidence.owed_rows[0]["id"], json!("r1"));
+        let bytes_after_cold = beacons.backlog.kept().bytes_read;
+        assert!(bytes_after_cold > 16_000, "cold pass should have read padded room: {bytes_after_cold}");
+
+        // Warm pass with unchanged files: 0 additional backlog bytes, identical evidence, updated `waited`.
+        let r0 = fleetd_infra::proc::thread_read_bytes();
+        let warm = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_510.0, &[]);
+        let r1 = fleetd_infra::proc::thread_read_bytes();
+        assert_eq!(beacons.backlog.kept().bytes_read, bytes_after_cold, "warm cache hit must not call Backlog::read");
+        assert_eq!(warm.evidence, first.evidence, "warm cache hit must preserve exact evidence");
+        assert_eq!(warm.waited, first.waited.map(|w| w + 10.0), "warm cache hit must advance waited with now");
+        if let (Some(a), Some(b)) = (r0, r1) {
+            assert!(b.saturating_sub(a) < 4096, "warm backlog hit must read 0 room/cursor bytes (delta {})", b.saturating_sub(a));
+        }
+
+        // Snapshot warm hit skips re-reading the padded beacon registry file.
+        fs::create_dir_all(proc_dir.join("9001")).unwrap();
+        let snap_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let (snap1, _) = beacons.snapshot(Some(&["seat-a".into()]), snap_now);
+        assert_eq!(snap1.get("seat-a").map(Vec::len), Some(1));
+        let sr0 = fleetd_infra::proc::thread_read_bytes();
+        let (snap2, _) = beacons.snapshot(Some(&["seat-a".into()]), snap_now + 5.0);
+        let sr1 = fleetd_infra::proc::thread_read_bytes();
+        assert_eq!(snap2, snap1);
+        if let (Some(a), Some(b)) = (sr0, sr1) {
+            assert!(b.saturating_sub(a) < 4096, "warm snapshot must not re-read padded registry file (delta {})", b.saturating_sub(a));
+        }
+
+        // Updating the registry file invalidates registry_cache immediately.
+        fs::write(
+            &reg_file,
+            json!({
+                "pid": 9001, "seat": "seat-a", "session": "11111111-1111-1111-1111-111111111101",
+                "starttime": 55, "armed": 1_797_183_999.0, "origin": "subagent"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (snap3, _) = beacons.snapshot(Some(&["seat-a".into()]), snap_now + 10.0);
+        assert_eq!(snap3["seat-a"][0]["origin"], json!("subagent"), "modified registry file must invalidate cache");
+
+        // Appending a new row to the room log invalidates the backlog cache immediately.
+        let row2 = json!({"id": "r2", "from": "lead", "ts": "2026-12-13T17:01:00Z", "text": "@seat-a second"});
+        let mut content = fs::read(store.room_path("main")).unwrap();
+        content.extend_from_slice(format!("{row2}\n").as_bytes());
+        fs::write(store.room_path("main"), &content).unwrap();
+        let after_append = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_520.0, &[]);
+        let ids: Vec<&str> = after_append.evidence.owed_rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r2"], "appending to room log must invalidate backlog cache immediately");
+
+        // Writing a delivery cursor past EOF invalidates the backlog cache and clears owed rows.
+        let _settled2 = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let st = fs::metadata(store.room_path("main")).unwrap();
+        let cpath = crate::cursor::cursor_path(&store, "main", "seat-a", Some("11111111-1111-1111-1111-111111111101"), false);
+        fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        fs::write(
+            &cpath,
+            json!({"dev": st.dev(), "ino": st.ino(), "off": st.len(), "ct": st.ctime() * 1_000_000_000 + st.ctime_nsec()}).to_string(),
+        )
+        .unwrap();
+        let after_cursor = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_530.0, &[]);
+        assert!(after_cursor.evidence.owed_rows.is_empty(), "advancing cursor must invalidate cache and clear owed rows: {after_cursor:?}");
+
+        // Rotating the room log to a fresh inode invalidates the cache immediately.
+        let _settled3 = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let _ = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_535.0, &[]);
+        let tmp = store.chat_dir.join("main.jsonl.rotated");
+        let row3 = json!({"id": "r3", "from": "lead", "ts": "2026-12-13T17:02:00Z", "text": "@seat-a rotated"});
+        fs::write(&tmp, format!("{row3}\n")).unwrap();
+        fs::rename(&tmp, store.room_path("main")).unwrap();
+        let after_rotate = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_540.0, &[]);
+        let rotated_ids: Vec<&str> = after_rotate.evidence.owed_rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(rotated_ids, vec!["r3"], "rotating room log must invalidate backlog cache immediately");
+    }
+
+    #[test]
+    fn census_parted_reads_modified_shared_room_once_across_all_seats() {
+        let root = std::env::temp_dir().join(format!(
+            "beacon-shared-room-once-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let chat = global.join("chat");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+        let _clean = CleanProc { root: root.clone(), proc_dir: proc_dir.clone() };
+
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        // > 1.2 MiB shared room log (exceeds delivery.rs 1 MiB TAIL_CACHE_MAX_ENTRY_BYTES) so any repeated
+        // per-seat scan hits disk and parses the whole log N times unless census_parted shares the pass read.
+        let mut body = String::new();
+        let pad = "x".repeat(4000);
+        for i in 0..310 {
+            let line = json!({
+                "id": format!("bg-{i}"),
+                "from": "lead",
+                "ts": "2026-12-13T16:50:00Z",
+                "text": format!("chatter {i} {pad}"),
+            });
+            body.push_str(&line.to_string());
+            body.push('\n');
+        }
+        let room_bytes = body.len();
+        assert!(room_bytes > 1_200_000, "fixture must exceed 1 MiB tail cache cap: {room_bytes}");
+        let main_path = store.room_path("main");
+        fs::write(&main_path, &body).unwrap();
+
+        let seats = ["s1", "s2", "s3", "s4", "s5"];
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        let mut roster = Map::new();
+        for seat in seats {
+            let sid = format!("22222222-2222-2222-2222-22222222220{}", &seat[1..]);
+            let Value::Object(mut rec) = json!({
+                "seat": seat,
+                "harness": "claude",
+                "session": sid,
+                "ts": "2026-12-13T16:00:00Z",
+            }) else { unreachable!() };
+            fleetd_seats::record::put_map(&reg, seat, &mut rec).unwrap();
+            roster.insert(seat.to_owned(), json!({"last_seen": 1_797_183_000.0, "session": sid}));
+        }
+        fs::write(store.chat_dir.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
+
+        // Append one message addressing all 5 seats so all 5 seats inspect the modified shared room.
+        let ping = json!({
+            "id": "ping-all",
+            "from": "lead",
+            "ts": "2026-12-13T17:00:01Z",
+            "text": "@s1 @s2 @s3 @s4 @s5 urgent check",
+        });
+        body.push_str(&ping.to_string());
+        body.push('\n');
+        fs::write(&main_path, &body).unwrap();
+
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
+        let beacons = Beacons::new(store.clone(), Settings::new(&global), reads, &proc_dir);
+
+        let selected: Vec<String> = seats.iter().map(|s| (*s).to_owned()).collect();
+        let reads_before = crate::backlog_rooms::PASS_WINDOW_DISK_READS.with(std::cell::Cell::get);
+        let r0 = fleetd_infra::proc::thread_read_bytes();
+        let mut parts = crate::beaconpass::Parts::default();
+        let rep = beacons.census_parted(Some(&selected), 1_797_183_500.0, &mut parts);
+        let r1 = fleetd_infra::proc::thread_read_bytes();
+        let reads_after = crate::backlog_rooms::PASS_WINDOW_DISK_READS.with(std::cell::Cell::get);
+
+        assert_eq!(
+            reads_after - reads_before,
+            1,
+            "census_parted over 5 seats must read the modified shared room once, not 5 times (got {})",
+            reads_after - reads_before
+        );
+        if let (Some(a), Some(b)) = (r0, r1) {
+            let delta = b.saturating_sub(a);
+            assert!(
+                delta < (body.len() as u64) * 2 + 262_144,
+                "5-seat census_parted read {delta} bytes for a {} byte shared room (expected ~1x, not 5x)",
+                body.len()
+            );
+        }
+        // Parity check: every seat must still observe ping-all as owed in main.
+        let rows = rep["seats"].as_array().expect("seats rows");
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let seat = row["seat"].as_str().unwrap();
+            assert_eq!(
+                row["undrained_evidence"]["oldest"],
+                json!(["main", "ping-all"]),
+                "seat {seat} must observe ping-all with exact parity: {row}"
+            );
+            assert_eq!(
+                row["undrained_evidence"]["seen"],
+                json!([["main", "ping-all"]]),
+                "seat {seat} seen list must match: {row}"
+            );
+        }
+
+        // Settled unchanged pass: read_backlog_cached hits for all 5 seats (0 room window reads).
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let _prime = beacons.census_parted(Some(&selected), 1_797_183_505.0, &mut parts);
+        let warm_before = crate::backlog_rooms::PASS_WINDOW_DISK_READS.with(std::cell::Cell::get);
+        let warm_rep = beacons.census_parted(Some(&selected), 1_797_183_510.0, &mut parts);
+        let warm_after = crate::backlog_rooms::PASS_WINDOW_DISK_READS.with(std::cell::Cell::get);
+        assert_eq!(warm_after - warm_before, 0, "unchanged settled pass must still hit read_backlog_cached");
+        for row in warm_rep["seats"].as_array().expect("warm seats rows") {
+            assert_eq!(row["undrained_evidence"]["oldest"], json!(["main", "ping-all"]));
+        }
     }
 }

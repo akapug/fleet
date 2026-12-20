@@ -20,7 +20,8 @@ const NO_TASK: &str = "no task is recorded for this work or named by it";
 pub const USAGE: &str = "usage: fleet lanes [read] [--project NAME] [--all] [--json]
        fleet lanes set <seat> [task/N | [project:]lane/<name> ...]
        fleet lanes check <task/N | COMMIT> [--project NAME]
-Every registered project's lane branches, each joined to the task it serves and grouped by that task's owner seat. The default view keeps open tasks and tips from the last lanes.recent_days days; --all keeps every lane. `set` orders a seat's lanes ahead of task priority: your own seat, a project you lead, or any seat when lanes.order_writers names you. `check` answers, read-only and in one line, whether a row's work is ALREADY ON MAIN before a seat opens a lane: YES (exit 0), NO (exit 1: a readable trunk says this work is not on it) or UNKNOWN (exit 3: no readable trunk, not a git repo, an unreadable commit, or a source that would not read). UNKNOWN is never NO.";
+       fleet lanes blame <path> <line> [--rev REV] [--project NAME] [--json]
+Every registered project's lane branches, each joined to the task it serves and grouped by that task's owner seat. The default view keeps open tasks and tips from the last lanes.recent_days days; --all keeps every lane. `set` orders a seat's lanes ahead of task priority: your own seat, a project you lead, or any seat when lanes.order_writers names you. `check` answers, read-only and in one line, whether a row's work is ALREADY ON MAIN before a seat opens a lane: YES (exit 0), NO (exit 1: a readable trunk says this work is not on it) or UNKNOWN (exit 3: no readable trunk, not a git repo, an unreadable commit, or a source that would not read). UNKNOWN is never NO. `blame` answers who wrote one line: the commit git blame names, the lane that carried it (the land door's own record first, the branch's first-parent line next), the task that lane serves, and the land receipt (the trunk merge and the land_runs row at its tip). Read-only; a part that cannot be proven reads UNKNOWN and is named.";
 const LANDED: &str = "YES";
 const NOT_LANDED: &str = "NO";
 const LANDED_UNKNOWN: &str = "UNKNOWN";
@@ -1558,6 +1559,565 @@ impl Source<'_> {
     }
 }
 
+// ---- blame: which lane wrote this line? -------------------------------------------------------------------
+
+/// `git blame --porcelain` for ONE line (`-L n,n`): the header commit (a boundary commit's sha
+/// carries git's `^` mark), its author and summary, and the blamed line's own text.
+struct BlameLine {
+    sha: String,
+    author: String,
+    summary: String,
+    author_time: Option<i64>,
+    content: String,
+}
+
+/// The porcelain group's commit header and metadata, or None when the output is not the one-group
+/// shape a single-line `-L` guarantees.
+fn parse_blame_porcelain(out: &str) -> Option<BlameLine> {
+    let mut lines = out.lines();
+    let head = lines.next()?;
+    let sha = head.split_whitespace().next()?.trim_start_matches('^');
+    if !full_id(sha) {
+        return None;
+    }
+    let (mut author, mut summary, mut at, mut content) = (String::new(), String::new(), None, String::new());
+    for line in lines {
+        if let Some(rest) = line.strip_prefix('\t') {
+            content = rest.to_owned();
+            break;
+        }
+        if let Some(v) = line.strip_prefix("author ") {
+            author = v.to_owned();
+        } else if let Some(v) = line.strip_prefix("author-time ") {
+            at = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("summary ") {
+            summary = v.to_owned();
+        }
+    }
+    Some(BlameLine { sha: sha.to_owned(), author, summary, author_time: at, content })
+}
+
+fn blame_cited(name: &str) -> Vec<String> {
+    let bytes = name.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut nums = BTreeSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        // `t<id>`: a t/T on a word boundary, 4-6 digits, then a non-word.
+        if matches!(bytes[i], b't' | b'T') && (i == 0 || !word(bytes[i - 1])) {
+            let d0 = i + 1;
+            let mut d1 = d0;
+            while d1 < bytes.len() && bytes[d1].is_ascii_digit() && d1 - d0 < 6 {
+                d1 += 1;
+            }
+            let digits = d1 - d0;
+            if (4..=6).contains(&digits) && (d1 == bytes.len() || !word(bytes[d1])) {
+                if let Ok(n) = std::str::from_utf8(&bytes[d0..d0 + digits]).unwrap_or("").parse::<u64>() {
+                    nums.insert(n);
+                }
+                i = d0 + digits;
+                continue;
+            }
+        }
+        // `-<id>`: a dash, then 5-6 digits, then a non-word (dates stay 4 digits, so they never cite).
+        if bytes[i] == b'-' {
+            let d0 = i + 1;
+            let mut d1 = d0;
+            while d1 < bytes.len() && bytes[d1].is_ascii_digit() && d1 - d0 < 6 {
+                d1 += 1;
+            }
+            let digits = d1 - d0;
+            if (5..=6).contains(&digits) && (d1 == bytes.len() || !word(bytes[d1])) {
+                if let Ok(n) = std::str::from_utf8(&bytes[d0..d0 + digits]).unwrap_or("").parse::<u64>() {
+                    nums.insert(n);
+                }
+                i = d0 + digits;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    nums.into_iter().map(|n| format!("task/{n}")).collect()
+}
+
+/// `refs/heads/lane/x` -> `lane/x`; `refs/remotes/origin/lane/x` -> `lane/x` (the remote's first
+/// path component dropped, as scripts/land's ticket_lane strips it); main, HEAD and the queue's
+/// own land-queue/ refs name no lane, and only lane//review/ names are kept.
+fn blame_ref_name(reference: &str) -> Option<String> {
+    let name = match reference.strip_prefix("refs/heads/") {
+        Some(rest) => rest.to_owned(),
+        None => reference
+            .strip_prefix("refs/remotes/")
+            .and_then(|r| r.split_once('/').map(|(_, rest)| rest.to_owned()))?,
+    };
+    if name == "main" || name == "HEAD" || name.starts_with("land-queue/") {
+        return None;
+    }
+    (name.starts_with("lane/") || name.starts_with("review/")).then_some(name)
+}
+
+impl Source<'_> {
+/// The first-parent merge on `trunk_tip` that carried `sha` to the trunk: the first commit on the
+/// trunk's first-parent line that contains `sha` — its first parent cannot hold `sha` (the search's
+/// minimality), so `sha` entered through the second, and `tip` is that second parent, the lane tip
+/// the door merged (scripts/land lands every lane `--no-ff`, so the blamed commit keeps its sha on
+/// main). The first-parent chain is linear and its ancestry only grows along it, so binary search
+/// over `rev-list --first-parent --reverse` finds the carrier in ~log2(chain) merge-base reads.
+/// `--ancestry-path` cannot do this read: it answers empty whenever the chain from `sha` to the
+/// trunk crosses a second-parent edge deeper than the carrier's own — which is every blamed line
+/// but the lane tip itself. None when the commit reached the trunk any other way (a direct commit,
+/// or no merge names it).
+fn land_merge(&mut self, root: &Path, sha: &str, trunk_tip: &str, budget: &Budget) -> Result<Option<(String, String)>, Expired> {
+    let got = self.git(root, None, budget, &["rev-list", "--first-parent", "--reverse", trunk_tip])?;
+    if !got.ok() {
+        return Ok(None);
+    }
+    let chain: Vec<&str> = got.out.lines().map(str::trim).filter(|l| full_id(l)).collect();
+    let mut lo = 0usize;
+    let mut hi = chain.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let anc = self.git(root, None, budget, &["merge-base", "--is-ancestor", sha, chain[mid]])?;
+        match anc.code {
+            0 => hi = mid,
+            1 => lo = mid + 1,
+            _ => return Ok(None),
+        }
+    }
+    let Some(&carrier) = chain.get(lo) else {
+        return Ok(None);
+    };
+    if carrier == sha {
+        return Ok(None); // the blamed commit sits on the trunk line itself: no merge carried it
+    }
+    let parents = self.git(root, None, budget, &["show", "-s", "--format=%P", carrier])?;
+    if !parents.ok() {
+        return Ok(None);
+    }
+    let mut ps = parents.out.split_whitespace();
+    let (Some(first), Some(second)) = (ps.next(), ps.next()) else {
+        return Ok(None); // the trunk gained it without a merge (a direct commit, or a fast-forward)
+    };
+    let in_second = self.git(root, None, budget, &["merge-base", "--is-ancestor", sha, second])?;
+    if in_second.code != 0 {
+        return Ok(None);
+    }
+    let in_first = self.git(root, None, budget, &["merge-base", "--is-ancestor", sha, first])?;
+    if in_first.code != 1 {
+        return Ok(None);
+    }
+    Ok(Some((carrier.to_owned(), second.to_owned())))
+}
+
+/// The land door's own `land_runs.jsonl` `pushed` row whose recorded tip IS `tip` — the receipt the
+/// merge's second parent names exactly (scripts/land `record_land_run`, read at `work.gc_land_record`).
+/// A missing, unreadable or empty-named record, or no row at that tip, answers None; the merge still
+/// stands as the git receipt. The read is the same bounded tail workgc's landed-lane check takes.
+fn land_run_for_tip(&self, tip: &str) -> Option<Value> {
+    let raw = self.st.gc_land_record.trim();
+    if raw.is_empty() || !full_id(tip) {
+        return None;
+    }
+    let path = PathBuf::from(crate::workgc::shellexpand_home(raw));
+    let (bytes, start) = fleetd_infra::filecache::read_tail(&path, 4 << 20).ok()?;
+    let tipb = tip.as_bytes();
+    bytes
+        .split(|b| *b == b'\n')
+        .skip(usize::from(start > 0))
+        .filter(|line| !line.is_empty() && line.windows(tipb.len()).any(|w| w == tipb))
+        .find_map(|line| {
+            let row: Value = fleetd_infra::json::decode(line).ok()?;
+            (row["outcome"].as_str() == Some("pushed") && row["tip"].as_str() == Some(tip)).then_some(row)
+        })
+}
+
+/// scripts/land's `ticket_lane`, for one blamed commit: the lane//review/ branch that wrote it — a
+/// branch pointing AT it first (local before remote), else the one whose own first-parent line
+/// holds it (a branch that only merged it in — a lane that merged main after the land — holds it
+/// off its own line and names nothing). Lane before review; several holders or a walk that does not
+/// read is UNKNOWN with the holders named, never a guess.
+fn lane_holding(&mut self, root: &Path, sha: &str, budget: &Budget) -> Result<Value, Expired> {
+    let at = self.git(
+        root,
+        None,
+        budget,
+        &["for-each-ref", "--points-at", sha, "--format=%(refname)", "refs/heads", "refs/remotes"],
+    )?;
+    if !at.ok() {
+        let why = if at.err.is_empty() { format!("rc {}", at.code) } else { at.err };
+        return Ok(json!({"branch": Value::Null, "via": Value::Null, "holders": [], "why": format!("branch tips unreadable: {why}")}));
+    }
+    let (mut local, mut remote) = (Vec::new(), Vec::new());
+    for line in at.out.lines() {
+        let reference = line.trim();
+        let Some(name) = blame_ref_name(reference) else { continue };
+        (if reference.starts_with("refs/remotes/") { &mut remote } else { &mut local }).push(name);
+    }
+    local.sort();
+    local.dedup();
+    remote.sort();
+    remote.dedup();
+    let at_names: BTreeSet<String> = local.iter().chain(remote.iter()).cloned().collect();
+    if at_names.len() == 1 {
+        let only = at_names.iter().next().cloned().unwrap_or_default();
+        return Ok(json!({"branch": only, "via": "tip", "holders": [only], "why": Value::Null}));
+    }
+    let cont = self.git(
+        root,
+        None,
+        budget,
+        &["for-each-ref", "--contains", sha, "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"],
+    )?;
+    if !cont.ok() {
+        let why = if cont.err.is_empty() { format!("rc {}", cont.code) } else { cont.err };
+        return Ok(json!({"branch": Value::Null, "via": Value::Null, "holders": at_names, "why": format!("containing branches unreadable: {why}")}));
+    }
+    // One entry per REF, not per oid: two lane branches can point at the same commit and both name
+    // themselves (the stacked-lane case), so the name rides beside its oid through the walk.
+    let (mut heads, mut pairs) = (Vec::new(), Vec::new());
+    for line in cont.out.lines() {
+        let Some((oid, reference)) = line.split_once(' ') else { continue };
+        let Some(name) = blame_ref_name(reference.trim()) else { continue };
+        if !full_id(oid) {
+            continue;
+        }
+        heads.push(oid.to_owned());
+        pairs.push((oid.to_owned(), name));
+    }
+    if heads.is_empty() {
+        return Ok(json!({"branch": Value::Null, "via": Value::Null, "holders": at_names, "why": format!("no lane//review/ ref contains {}", crate::resident::short12(sha))}));
+    }
+    // One bounded walk across all candidate heads, marking descendants in parent-before-child order
+    // and following only the first parent (the same read ticket_lane makes, capped the same way).
+    heads.sort();
+    heads.dedup();
+    let input = format!("{}\n", heads.join("\n"));
+    let git = Git { timeout: budget.left()? };
+    let ran = git.call(
+        root,
+        &["rev-list", "--stdin", "--first-parent", "--parents", "--topo-order", "--reverse", "--max-count=4097", &format!("^{sha}")],
+        How { stdin: Some(input.as_bytes()), read: true, ..How::default() },
+    );
+    if !ran.ok() {
+        let why = if ran.err.is_empty() { format!("rc {}", ran.code) } else { ran.err };
+        return Ok(json!({"branch": Value::Null, "via": Value::Null, "holders": at_names, "why": format!("first-parent history unreadable: {why}")}));
+    }
+    let mut own: HashSet<String> = [sha.to_owned()].into_iter().collect();
+    let mut lines = 0usize;
+    for line in ran.out.lines() {
+        lines += 1;
+        if lines > 4096 {
+            return Ok(json!({"branch": Value::Null, "via": Value::Null, "holders": at_names, "why": format!("{}'s first-parent history is too deep to prove a lane", crate::resident::short12(sha))}));
+        }
+        let mut fields = line.split(' ');
+        let (Some(id), Some(parent)) = (fields.next(), fields.next()) else { continue };
+        if own.contains(parent) {
+            own.insert(id.to_owned());
+        }
+    }
+    let mut lanes: BTreeSet<String> = BTreeSet::new();
+    let mut reviews: BTreeSet<String> = BTreeSet::new();
+    for (oid, name) in &pairs {
+        if !own.contains(oid) {
+            continue;
+        }
+        if name.starts_with("lane/") {
+            lanes.insert(name.clone());
+        } else {
+            reviews.insert(name.clone());
+        }
+    }
+    let holders: Vec<String> = lanes.iter().chain(reviews.iter()).cloned().collect();
+    if lanes.len() == 1 {
+        let only = lanes.iter().next().cloned().unwrap_or_default();
+        return Ok(json!({"branch": only, "via": "first-parent", "holders": holders, "why": Value::Null}));
+    }
+    if lanes.is_empty() && reviews.len() == 1 {
+        let only = reviews.iter().next().cloned().unwrap_or_default();
+        return Ok(json!({"branch": only, "via": "first-parent", "holders": holders, "why": Value::Null}));
+    }
+    let why = if holders.is_empty() {
+        format!("no lane//review/ branch holds {} on its own first-parent line", crate::resident::short12(sha))
+    } else {
+        format!("{} is on the own line of several branches ({}); the land record or the lane's task binding names the writer", crate::resident::short12(sha), holders.join(", "))
+    };
+    Ok(json!({"branch": Value::Null, "via": Value::Null, "holders": holders, "why": why}))
+}
+}
+
+impl Source<'_> {
+    /// `fleet lanes blame PATH LINE`: `git blame` the one line at REV (the project's trunk tip when
+    /// --rev is absent), then join the blamed commit to the lane that wrote it (the land door's
+    /// `land_runs.jsonl` receipt first, the branch's own first-parent line next), that lane's task
+    /// (the same record binding and name citation `fleet lanes` joins), and the land receipt (the
+    /// first-parent merge that carried it plus the land_runs row at its tip). Read-only.
+    #[allow(clippy::too_many_arguments)] // the read's own inputs, each named once
+    fn blame_project(
+        &mut self,
+        name: &str,
+        root: &Path,
+        path: &str,
+        line: u64,
+        span: &str,
+        rev: Option<&str>,
+        known: &Known,
+        task_bad: Option<&str>,
+        skipped: &mut Vec<String>,
+    ) -> Result<Option<Value>, Expired> {
+        let budget = Budget::new(self.st);
+        let got = self.git(root, None, &budget, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        if !got.ok() {
+            skipped.push(format!("{name}: git common dir unreadable ({})", if got.err.is_empty() { got.code.to_string() } else { got.err }));
+            return Ok(None);
+        }
+        let common = PathBuf::from(got.out);
+        let main = match common.file_name() {
+            Some(n) if n == ".git" => common.parent().unwrap_or(root).to_path_buf(),
+            _ => root.to_path_buf(),
+        };
+        let (trunk, _) = self.trunk(root, &common, &budget)?;
+        let trunk_tip = trunk["tip"].as_str().map(str::to_owned);
+        let blame_rev = rev.map(str::to_owned).or_else(|| trunk_tip.clone());
+        let Some(blame_rev) = blame_rev else {
+            skipped.push(format!("{name}: no readable trunk and no --rev"));
+            return Ok(None);
+        };
+        // A --rev that names no commit in this project cannot be blamed: the UNKNOWN names the rev
+        // itself, the way `check` names an unreadable commit, not only inside git's fatal line.
+        if let Some(r) = rev {
+            let commit = format!("{r}^{{commit}}");
+            let probe = self.git(root, None, &budget, &["rev-parse", "--verify", "--quiet", &commit])?;
+            if !probe.ok() {
+                skipped.push(format!("{name}: --rev {} does not resolve to a commit in this project", text::repr(r)));
+                return Ok(None);
+            }
+        }
+        let blame_args = ["blame", "--porcelain", "-L", span, blame_rev.as_str(), "--", path];
+        let got = self.git(root, None, &budget, &blame_args)?;
+        if !got.ok() {
+            skipped.push(format!("{name}: {}", if got.err.is_empty() { "git blame failed".to_owned() } else { got.err }));
+            return Ok(None);
+        }
+        let Some(bl) = parse_blame_porcelain(&got.out) else {
+            skipped.push(format!("{name}: blame output unreadable"));
+            return Ok(None);
+        };
+        let mut out = json!({
+            "project": name, "path": path, "line": line, "rev": blame_rev,
+            "commit": {"sha": bl.sha, "author": bl.author, "author_time": bl.author_time,
+                       "summary": bl.summary, "content": bl.content},
+        });
+        // The land receipt first: the trunk merge that carried the commit, then the land_runs row
+        // at its second parent — which also names the lane the door recorded.
+        let mut land = json!({"trunk": trunk["ref"], "trunk_tip": trunk_tip, "on_trunk": Value::Null});
+        let (mut lane_name, mut lane_via, mut lane_git) = (None, None, Value::Null);
+        if let Some(tip) = trunk_tip.as_deref().filter(|t| full_id(t)) {
+            let anc = self.git(root, None, &budget, &["merge-base", "--is-ancestor", &bl.sha, tip])?;
+            land["on_trunk"] = match anc.code {
+                0 => json!(true),
+                1 => json!(false),
+                _ => Value::Null,
+            };
+            if anc.code == 0 {
+                match self.land_merge(root, &bl.sha, tip, &budget)? {
+                    Some((merge, merged_tip)) => {
+                        land["merge"] = json!(merge);
+                        land["tip"] = json!(merged_tip);
+                        if let Some(run) = self.land_run_for_tip(&merged_tip) {
+                            lane_name = run["lane"].as_str().map(str::to_owned);
+                            lane_via = Some("land-run".to_owned());
+                            land["land_run"] = run;
+                        }
+                    }
+                    None => land["why"] = json!(format!("no first-parent merge on {} carries it", trunk["ref"].as_str().unwrap_or("the trunk"))),
+                }
+            } else if anc.code == 1 {
+                land["why"] = json!(format!("not an ancestor of {}", trunk["ref"].as_str().unwrap_or("the trunk")));
+            }
+        }
+        if lane_name.is_none() {
+            lane_git = self.lane_holding(root, &bl.sha, &budget)?;
+            lane_name = lane_git["branch"].as_str().map(str::to_owned);
+            lane_via = lane_git["via"].as_str().map(str::to_owned);
+        }
+        out["lane"] = match &lane_name {
+            Some(branch) => json!({"branch": branch, "via": lane_via}),
+            None => lane_git.clone(),
+        };
+        // The lane's task, joined the way the board joins it: the branch's stored fabtask record or a
+        // task id its name cites, then the task row itself. A ledger or binding that did not read
+        // leaves the reason standing instead of a join. When the name cited NOTHING (NO_TASK) the
+        // lane convention's own markers (t<id>, a bare 5-6 digit run) get one ledger-verified look —
+        // a correction, a contradiction or a stale citation still stands.
+        let mut task = Value::Null;
+        let mut task_why: Option<String> = task_bad.map(str::to_owned);
+        let mut joined: Option<(String, &'static str)> = None;
+        if let Some(branch) = lane_name.as_deref() {
+            let bare = branch.strip_prefix("lane/").or_else(|| branch.strip_prefix("review/")).unwrap_or(branch);
+            let live: HashSet<String> = [bare.to_owned()].into_iter().collect();
+            let (records, corrections, binding_bad) = self.bindings(&main, &common, &live, &budget)?;
+            let reason = binding_bad.or_else(|| task_bad.map(str::to_owned));
+            if let Some(why) = reason {
+                task_why = Some(why);
+            } else {
+                let (tid, via, reason) = join(branch, &records, &corrections, known);
+                match tid {
+                    Some(t) => joined = Some((t, via.unwrap_or("stored"))),
+                    None => {
+                        if reason.as_deref() == Some(NO_TASK) {
+                            let cands: Vec<String> = blame_cited(branch).into_iter().filter(|t| known.contains_key(t)).collect();
+                            if cands.len() == 1 {
+                                joined = Some((cands.into_iter().next().unwrap_or_default(), "name"));
+                            }
+                        }
+                        if joined.is_none() {
+                            task_why = reason;
+                        }
+                    }
+                }
+            }
+        } else if task_why.is_none() {
+            task_why = lane_git["why"].as_str().map(str::to_owned);
+        }
+        if let Some((t, via)) = joined {
+            match known.get(&t) {
+                Some(row) => {
+                    task = json!({
+                        "id": t, "via": via, "status": record::status(row), "state": record::s(row, "state"),
+                        "title": row.get("title").cloned().unwrap_or(Value::Null),
+                        "owner": record::owner_of(row), "project": row.get("project").cloned().unwrap_or(Value::Null),
+                        "landed": row.get("landed").cloned().unwrap_or(Value::Null),
+                    });
+                }
+                None => task_why = Some(format!("{t} is not in the task ledger")),
+            }
+        }
+        if !task.is_null() {
+            out["task"] = task;
+        }
+        if let Some(why) = task_why {
+            out["task_why"] = json!(why);
+        }
+        out["land"] = land;
+        Ok(Some(out))
+    }
+
+    /// `fleet lanes blame PATH LINE [--rev REV] [--project NAME]`: every registered project's blame
+    /// of the one line, each joined to its lane, task and land receipt. Read-only.
+    fn blame(&mut self, path: &str, line: u64, rev: Option<&str>, project: Option<&str>, json_out: bool) -> CliAnswer {
+        let span = format!("{line},{line}");
+        let (roots, missing) = match self.check_sources(project) {
+            Ok(got) => got,
+            Err(why) => return CliAnswer::refuse(2, format!("fleet lanes blame: {why}")),
+        };
+        let (known, task_bad) = match self.tasks() {
+            Ok(k) => (k, None),
+            Err(why) => (Known::new(), Some(why)),
+        };
+        let (mut matches, mut skipped) = (Vec::new(), Vec::new());
+        for (pname, root) in &roots {
+            match self.blame_project(pname, root, path, line, &span, rev, &known, task_bad.as_deref(), &mut skipped) {
+                Ok(Some(m)) => matches.push(m),
+                Ok(None) => {}
+                Err(Expired) => skipped.push(format!("{pname}: {DEADLINE}")),
+            }
+        }
+        skipped.extend(missing.iter().map(|n| format!("{n}: registered project source unavailable on this host")));
+        if matches.is_empty() {
+            let mut lines = vec![format!("fleet lanes blame {path}:{line}: UNKNOWN - no registered project blamed the line")];
+            for why in &skipped {
+                lines.push(format!("  {why}"));
+            }
+            return CliAnswer::out(UNKNOWN_RC, lines);
+        }
+        let doc = json!({
+            "schema": SCHEMA, "path": path, "line": line, "rev": rev, "project": project,
+            "matches": matches, "skipped": skipped,
+        });
+        if json_out {
+            return CliAnswer::out(0, vec![fleetd_infra::pyjson::dumps_value(&doc, None, true)]);
+        }
+        CliAnswer::out(0, render_blame(&doc))
+    }
+}
+
+/// The blame answer as text: one block per project that blamed the line.
+fn render_blame(doc: &Value) -> Vec<String> {
+    let path = doc["path"].as_str().unwrap_or("");
+    let line = doc["line"].as_u64().unwrap_or(0);
+    let rev = doc["rev"].as_str().unwrap_or("trunk");
+    let mut lines = Vec::new();
+    for m in doc["matches"].as_array().into_iter().flatten() {
+        let project = m["project"].as_str().unwrap_or("");
+        lines.push(format!("fleet lanes blame {path}:{line} @{} - project {project}", label(rev)));
+        let c = &m["commit"];
+        lines.push(format!(
+            "  {} {} - {}",
+            crate::resident::short12(c["sha"].as_str().unwrap_or("")),
+            label(c["summary"].as_str().unwrap_or("")),
+            label(c["author"].as_str().unwrap_or(""))
+        ));
+        match m["lane"]["branch"].as_str() {
+            Some(branch) => {
+                let via = m["lane"]["via"].as_str().unwrap_or("");
+                let task = match m.get("task") {
+                    Some(t) => format!(
+                        " -> {} \"{}\" {} owner {}",
+                        t["id"].as_str().unwrap_or(""),
+                        label(t["title"].as_str().unwrap_or("")),
+                        t["status"].as_str().unwrap_or(""),
+                        label(t["owner"].as_str().unwrap_or(""))
+                    ),
+                    None => format!(" -> task UNKNOWN ({})", label(m["task_why"].as_str().unwrap_or("no task joined"))),
+                };
+                lines.push(format!("  lane {branch} ({via}){task}"));
+            }
+            None => {
+                let why = m["lane"]["why"].as_str().unwrap_or("no lane names it");
+                let holders = m["lane"]["holders"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                let tail = if holders.is_empty() { String::new() } else { format!("; holders: {holders}") };
+                lines.push(format!("  lane UNKNOWN - {}{tail}", label(why)));
+                if m.get("task").is_none() {
+                    lines.push(format!("  task UNKNOWN ({})", label(m["task_why"].as_str().unwrap_or("no lane, no task"))));
+                }
+            }
+        }
+        let land = &m["land"];
+        let trunk = land["trunk"].as_str().unwrap_or("trunk");
+        match land["on_trunk"].as_bool() {
+            Some(true) => {
+                let merge = land["merge"].as_str().map(|s| format!("merge {} ", crate::resident::short12(s))).unwrap_or_default();
+                let tip = land["tip"].as_str().map(|s| format!("tip {}", crate::resident::short12(s))).unwrap_or_default();
+                let run = land["land_run"].as_object().map(|r| {
+                    let pushed = r["pushed"]["sha"].as_str().map(|s| format!(" pushed {}", crate::resident::short12(s))).unwrap_or_default();
+                    format!(
+                        "; land_runs ticket {} seat {} {}{}",
+                        r["ticket"].as_str().unwrap_or("?"),
+                        label(r["seat"].as_str().unwrap_or("?")),
+                        r["ts"].as_str().unwrap_or("?"),
+                        pushed
+                    )
+                });
+                let mut receipt = format!("  landed on {trunk}: {merge}{tip}");
+                if let Some(run) = run {
+                    receipt.push_str(&run);
+                }
+                lines.push(receipt);
+            }
+            Some(false) => lines.push(format!("  not on {trunk} ({})", label(land["why"].as_str().unwrap_or("not an ancestor")))),
+            _ => lines.push(format!("  land UNKNOWN - {}", label(land["why"].as_str().unwrap_or("the trunk did not grade it")))),
+        }
+        if let Some(t) = m.get("task").and_then(|t| t["landed"].as_object()).filter(|l| !l.is_empty()) {
+            let sha = t["sha"].as_str().map(|s| crate::resident::short12(s).to_owned()).unwrap_or_default();
+            lines.push(format!("  task landed record: sha {sha} ts {}", t["ts"].as_str().unwrap_or("?")));
+        }
+    }
+    for why in doc["skipped"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        lines.push(format!("UNKNOWN: {why}"));
+    }
+    lines
+}
+
 // ---- the verb ------------------------------------------------------------------------------------------------------
 
 pub fn writes(words: &[String]) -> bool {
@@ -1565,7 +2125,7 @@ pub fn writes(words: &[String]) -> bool {
 }
 
 pub fn command(tasks: &Tasks, st: &Settings, args: &[String], caller: Option<&str>) -> CliAnswer {
-    crate::git::with_bin(st.git_bin.as_deref(), || command_inner(tasks, st, args, caller))
+    crate::git::with_scoped_bin(tasks.root(), st.git_bin.as_deref(), || command_inner(tasks, st, args, caller))
 }
 
 fn command_inner(tasks: &Tasks, st: &Settings, args: &[String], caller: Option<&str>) -> CliAnswer {
@@ -1611,6 +2171,38 @@ fn command_inner(tasks: &Tasks, st: &Settings, args: &[String], caller: Option<&
             }
         }
         return source.check(target, project);
+    }
+    if args.first() == Some(&"blame") {
+        let (mut path, mut line, mut rev, mut project, mut json_out) = (None, None, None, None, false);
+        let mut rest = args[1..].iter().peekable();
+        while let Some(token) = rest.next() {
+            if *token == "--json" && !json_out {
+                json_out = true;
+            } else if *token == "--rev" && rev.is_none() && rest.peek().is_some_and(|n| !n.starts_with('-')) {
+                rev = rest.next().copied();
+            } else if *token == "--project" && project.is_none() && rest.peek().is_some_and(|n| !n.starts_with('-')) {
+                project = rest.next().copied();
+            } else if path.is_none() && !token.starts_with('-') {
+                path = Some(*token);
+            } else if line.is_none() && !token.starts_with('-') {
+                line = Some(*token);
+            } else {
+                return CliAnswer::refuse(2, format!("fleet lanes blame: unknown or incomplete argument {}", text::repr(token)));
+            }
+        }
+        let (Some(path), Some(line)) = (path, line) else {
+            return CliAnswer::refuse(2, "fleet lanes blame: PATH and LINE are required: fleet lanes blame <path> <line> [--rev REV] [--project NAME] [--json]".into());
+        };
+        let Ok(line) = line.parse::<u64>() else {
+            return CliAnswer::refuse(2, format!("fleet lanes blame: LINE is not a line number {}", text::repr(line)));
+        };
+        if line == 0 {
+            return CliAnswer::refuse(2, "fleet lanes blame: lines are 1-based".into());
+        }
+        if let Some(r) = rev.filter(|r| r.starts_with('-') || r.chars().any(char::is_whitespace)) {
+            return CliAnswer::refuse(2, format!("fleet lanes blame: --rev {} is not a revision", text::repr(r)));
+        }
+        return source.blame(path, line, rev, project, json_out);
     }
     if args.first() == Some(&"read") {
         args.remove(0);

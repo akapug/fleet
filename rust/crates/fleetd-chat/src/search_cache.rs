@@ -17,18 +17,186 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const PROBE_BYTES: u64 = 64;
-const MAX_HELD_ROOMS: usize = 128;
+const MAX_HELD_ROOMS: usize = 1024;
 const MAX_HELD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ROOM_BYTES: u64 = 24 * 1024 * 1024;
+const CHUNK_RAW_TARGET: usize = 64 * 1024;
+const CHUNK_SYNC_SEAL_MIN: usize = 8 * 1024;
+const TS_NONE: i64 = i64::MIN;
+
+fn encode_ts_epoch(ep: Option<i64>) -> i64 {
+    match ep {
+        Some(v) if v != TS_NONE => v,
+        _ => TS_NONE,
+    }
+}
+
+/// Pure-Rust LZ4 raw block compressor for lowercased room search chunks.
+/// Returns `None` when the block does not shrink by at least 64 bytes so incompressible
+/// payloads are stored raw without expansion.
+fn lz4_compress(src: &[u8]) -> Option<Box<[u8]>> {
+    if src.len() < 16 || src.len() > u32::MAX as usize {
+        return None;
+    }
+    const MFLIMIT: usize = 12;
+    const LAST_LITERALS: usize = 5;
+    let limit = src.len().saturating_sub(MFLIMIT);
+    let match_limit = src.len().saturating_sub(LAST_LITERALS);
+    let mut out = Vec::with_capacity(src.len() / 2);
+    let mut table = [0u32; 1 << 12];
+    let mut anchor = 0usize;
+    let mut ip = 0usize;
+
+    while ip < limit {
+        let v = u32::from_le_bytes([src[ip], src[ip + 1], src[ip + 2], src[ip + 3]]);
+        let h = (v.wrapping_mul(2_654_435_761) >> 20) as usize;
+        let cand = table[h] as usize;
+        table[h] = ip as u32;
+
+        if ip > cand && ip - cand <= 65_535 && src[cand..cand + 4] == src[ip..ip + 4] {
+            let mut mlen = 4usize;
+            while ip + mlen < match_limit && src[cand + mlen] == src[ip + mlen] {
+                mlen += 1;
+            }
+            let lit_len = ip - anchor;
+            let match_extra = mlen - 4;
+            out.push(((lit_len.min(15) as u8) << 4) | (match_extra.min(15) as u8));
+            if lit_len >= 15 {
+                let mut rem = lit_len - 15;
+                while rem >= 255 {
+                    out.push(255);
+                    rem -= 255;
+                }
+                out.push(rem as u8);
+            }
+            out.extend_from_slice(&src[anchor..ip]);
+            out.extend_from_slice(&((ip - cand) as u16).to_le_bytes());
+            if match_extra >= 15 {
+                let mut rem = match_extra - 15;
+                while rem >= 255 {
+                    out.push(255);
+                    rem -= 255;
+                }
+                out.push(rem as u8);
+            }
+            ip += mlen;
+            anchor = ip;
+            if out.len().saturating_add(64) >= src.len() {
+                return None;
+            }
+        } else {
+            ip += 1;
+        }
+    }
+
+    let lit_len = src.len() - anchor;
+    out.push((lit_len.min(15) as u8) << 4);
+    if lit_len >= 15 {
+        let mut rem = lit_len - 15;
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    }
+    out.extend_from_slice(&src[anchor..]);
+    if out.len().saturating_add(64) >= src.len() {
+        return None;
+    }
+    Some(out.into_boxed_slice())
+}
+
+fn lz4_decompress(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if out.capacity() < expected_len {
+        out.reserve(expected_len);
+    }
+    let mut ip = 0usize;
+    while ip < src.len() {
+        let token = src[ip];
+        ip += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let Some(&b) = src.get(ip) else {
+                    return false;
+                };
+                ip += 1;
+                let Some(next) = lit_len.checked_add(b as usize) else {
+                    return false;
+                };
+                lit_len = next;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let Some(lit_end) = ip.checked_add(lit_len) else {
+            return false;
+        };
+        if lit_end > src.len() || out.len().saturating_add(lit_len) > expected_len {
+            return false;
+        }
+        out.extend_from_slice(&src[ip..lit_end]);
+        ip = lit_end;
+        if ip == src.len() {
+            break;
+        }
+        if ip + 2 > src.len() {
+            return false;
+        }
+        let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
+        ip += 2;
+        if offset == 0 || offset > out.len() {
+            return false;
+        }
+        let mut match_len = (token & 0x0F) as usize + 4;
+        if (token & 0x0F) == 15 {
+            loop {
+                let Some(&b) = src.get(ip) else {
+                    return false;
+                };
+                ip += 1;
+                let Some(next) = match_len.checked_add(b as usize) else {
+                    return false;
+                };
+                match_len = next;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if out.len().saturating_add(match_len) > expected_len {
+            return false;
+        }
+        let start = out.len() - offset;
+        if offset >= match_len {
+            out.extend_from_within(start..start + match_len);
+        } else {
+            for i in 0..match_len {
+                let b = out[start + i];
+                out.push(b);
+            }
+        }
+    }
+    out.len() == expected_len
+}
 
 #[derive(Debug, Clone, Copy)]
 struct CachedRow {
     at: u64,
+    ts_epoch: i64,
     len: u32,
-    text_start: u32,
     text_end: u32,
-    from_idx: u16,
-    ts_epoch: Option<i64>,
+}
+
+struct TextChunk {
+    row_start: usize,
+    row_end: usize,
+    raw_len: usize,
+    compressed: bool,
+    data: Box<[u8]>,
+    max_ts: i64,
 }
 
 struct TailRow {
@@ -53,9 +221,13 @@ struct HeldSearchRoom {
     line_cap: u64,
     probe: Vec<u8>,
     rows: Vec<CachedRow>,
-    text_blob: Vec<u8>,
-    seats: Vec<String>,
-    seat_map: HashMap<String, u16>,
+    from_idxs: Vec<u16>,
+    chunks: Vec<TextChunk>,
+    sealed_chunk_bytes: usize,
+    tail_row_start: usize,
+    tail_text: Vec<u8>,
+    tail_max_ts: i64,
+    seats: Vec<Box<str>>,
     undecodable: usize,
     torn: usize,
     key_heap_bytes: u64,
@@ -71,9 +243,13 @@ impl HeldSearchRoom {
             line_cap,
             probe: Vec::new(),
             rows: Vec::new(),
-            text_blob: Vec::new(),
+            from_idxs: Vec::new(),
+            chunks: Vec::new(),
+            sealed_chunk_bytes: 0,
+            tail_row_start: 0,
+            tail_text: Vec::new(),
+            tail_max_ts: TS_NONE,
             seats: Vec::new(),
-            seat_map: HashMap::new(),
             undecodable: 0,
             torn: 0,
             key_heap_bytes,
@@ -84,28 +260,114 @@ impl HeldSearchRoom {
     }
 
     fn intern_seat(&mut self, from: &str) -> Option<u16> {
-        if let Some(&idx) = self.seat_map.get(from) {
-            return Some(idx);
+        if let Some(pos) = self.seats.iter().position(|s| s.as_ref() == from) {
+            return u16::try_from(pos).ok();
         }
         let idx = u16::try_from(self.seats.len()).ok()?;
-        let owned = from.to_owned();
-        self.seats.push(owned.clone());
-        self.seat_map.insert(owned, idx);
+        self.seats.push(from.into());
         Some(idx)
     }
 
+    fn find_seat(&self, from: &str) -> Option<u16> {
+        self.seats
+            .iter()
+            .position(|s| s.as_ref() == from)
+            .and_then(|pos| u16::try_from(pos).ok())
+    }
+
+    fn seal_tail_chunk(&mut self) {
+        if self.tail_row_start >= self.rows.len() {
+            return;
+        }
+        let raw_len = self.tail_text.len();
+        let (data, compressed) = match lz4_compress(&self.tail_text) {
+            Some(comp) => (comp, true),
+            None => (self.tail_text.as_slice().into(), false),
+        };
+        self.sealed_chunk_bytes = self.sealed_chunk_bytes.saturating_add(data.len());
+        self.chunks.push(TextChunk {
+            row_start: self.tail_row_start,
+            row_end: self.rows.len(),
+            raw_len,
+            compressed,
+            data,
+            max_ts: self.tail_max_ts,
+        });
+        self.tail_row_start = self.rows.len();
+        self.tail_max_ts = TS_NONE;
+        if self.tail_text.capacity() > CHUNK_RAW_TARGET.saturating_mul(2) {
+            self.tail_text = Vec::new();
+        } else {
+            self.tail_text.clear();
+        }
+    }
+
+    fn push_row(&mut self, at: u64, len: u32, from_idx: u16, ts_epoch: i64, text_lower: &str) -> bool {
+        let add_bytes = text_lower.as_bytes();
+        if self.tail_row_start < self.rows.len()
+            && self.tail_text.len().saturating_add(add_bytes.len()) > CHUNK_RAW_TARGET
+        {
+            self.seal_tail_chunk();
+        }
+        let Some(new_end_usize) = self.tail_text.len().checked_add(add_bytes.len()) else {
+            return false;
+        };
+        let Ok(text_end) = u32::try_from(new_end_usize) else {
+            return false;
+        };
+        self.tail_text.extend_from_slice(add_bytes);
+        if ts_epoch != TS_NONE && (self.tail_max_ts == TS_NONE || ts_epoch > self.tail_max_ts) {
+            self.tail_max_ts = ts_epoch;
+        }
+        self.rows.push(CachedRow {
+            at,
+            ts_epoch,
+            len,
+            text_end,
+        });
+        self.from_idxs.push(from_idx);
+        if self.tail_text.len() >= CHUNK_RAW_TARGET {
+            self.seal_tail_chunk();
+        }
+        true
+    }
+
+    fn trim_excess_capacity(&mut self) {
+        if self.rows.capacity() > self.rows.len() + self.rows.len() / 4 + 64 {
+            self.rows.shrink_to_fit();
+            self.from_idxs.shrink_to_fit();
+        }
+        if self.chunks.capacity() > self.chunks.len() + self.chunks.len() / 4 + 8 {
+            self.chunks.shrink_to_fit();
+        }
+        if self.tail_text.is_empty() && self.tail_text.capacity() > 0 {
+            self.tail_text = Vec::new();
+        } else if self.tail_text.capacity() > self.tail_text.len().max(4096).saturating_mul(2) {
+            self.tail_text.shrink_to_fit();
+        }
+        if self.seats.capacity() > self.seats.len() + 8 {
+            self.seats.shrink_to_fit();
+        }
+    }
+
+    fn live_payload_bytes(&self) -> u64 {
+        (self.sealed_chunk_bytes.saturating_add(self.tail_text.len()) as u64).saturating_add(
+            (self.rows.len() as u64)
+                .saturating_mul((std::mem::size_of::<CachedRow>() + std::mem::size_of::<u16>()) as u64),
+        )
+    }
+
     fn recompute_heap(&mut self) {
-        let seat_strings: usize = self.seats.iter().map(String::capacity).sum();
-        let map_bytes = self.seat_map.capacity()
-            * (std::mem::size_of::<String>() + std::mem::size_of::<u16>() + 16)
-            + seat_strings;
-        let total = self.key_heap_bytes as usize
-            + self.probe.capacity()
-            + self.rows.capacity() * std::mem::size_of::<CachedRow>()
-            + self.text_blob.capacity()
-            + self.seats.capacity() * std::mem::size_of::<String>()
-            + seat_strings
-            + map_bytes;
+        let seat_strings: usize = self.seats.iter().map(|s| s.len()).sum();
+        let total = (self.key_heap_bytes as usize)
+            .saturating_add(self.probe.capacity())
+            .saturating_add(self.rows.capacity() * std::mem::size_of::<CachedRow>())
+            .saturating_add(self.from_idxs.capacity() * std::mem::size_of::<u16>())
+            .saturating_add(self.chunks.capacity() * std::mem::size_of::<TextChunk>())
+            .saturating_add(self.sealed_chunk_bytes)
+            .saturating_add(self.tail_text.capacity())
+            .saturating_add(self.seats.capacity() * std::mem::size_of::<Box<str>>())
+            .saturating_add(seat_strings);
         self.heap_bytes = total as u64;
     }
 }
@@ -132,6 +394,36 @@ impl SearchHold {
         }
         if let Some((_, bytes, _)) = self.rooms.remove(path) {
             self.total = self.total.saturating_sub(bytes);
+        }
+    }
+
+    /// Enforce both the room-count cap and the byte cap without scan-thrashing large rooms:
+    /// when room count overflows (many small rooms scanned alphabetically), evict the smallest
+    /// cold rooms first; when total bytes overflow, evict oldest (LRU) rooms.
+    fn evict_to_caps(&mut self, protect: &Path, max_rooms: usize, max_bytes: u64) {
+        while self.rooms.len() > max_rooms {
+            let Some(victim) = self
+                .rooms
+                .iter()
+                .filter(|(p, _)| p.as_path() != protect)
+                .min_by_key(|(_, e)| (e.1, e.2))
+                .map(|(p, _)| p.clone())
+            else {
+                break;
+            };
+            self.drop_room(&victim, None);
+        }
+        while self.total > max_bytes {
+            let Some(oldest) = self
+                .rooms
+                .iter()
+                .filter(|(p, _)| p.as_path() != protect)
+                .min_by_key(|(_, e)| e.2)
+                .map(|(p, _)| p.clone())
+            else {
+                break;
+            };
+            self.drop_room(&oldest, None);
         }
     }
 }
@@ -207,6 +499,68 @@ pub(crate) fn read_bounded_line(
 pub(crate) enum CacheSearchOutcome {
     Done { room_stopped: bool },
     FallbackStream,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_row_range(
+    file: &File,
+    name: &str,
+    rows: &[CachedRow],
+    from_idxs: &[u16],
+    row_start: usize,
+    row_end: usize,
+    raw_buf: &[u8],
+    lowered: &str,
+    want_seat: Option<u16>,
+    cutoff: Option<i64>,
+    deadline: Instant,
+    on_match: &mut impl FnMut(&Row) -> bool,
+    faults: &mut Vec<String>,
+    room_stopped: &mut bool,
+    capped: &mut bool,
+) -> bool {
+    let mut unreadable = false;
+    for idx in row_start..row_end {
+        if idx & 255 == 0 && Instant::now() >= deadline {
+            *room_stopped = true;
+            break;
+        }
+        if want_seat.is_some_and(|w| from_idxs[idx] != w) {
+            continue;
+        }
+        let row = &rows[idx];
+        if cutoff.is_some_and(|cut| row.ts_epoch == TS_NONE || row.ts_epoch < cut) {
+            continue;
+        }
+        let text_start = if idx == row_start {
+            0
+        } else {
+            rows[idx - 1].text_end as usize
+        };
+        let text_end = row.text_end as usize;
+        let Some(text) = raw_buf.get(text_start..text_end) else {
+            continue;
+        };
+        if !std::str::from_utf8(text).is_ok_and(|t| t.contains(lowered)) {
+            continue;
+        }
+        let Ok(raw) = read_exact_span(file, row.at, row.len) else {
+            faults.push(format!("{name} (unreadable)"));
+            unreadable = true;
+            break;
+        };
+        let Ok(text_line) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text_line) else {
+            continue;
+        };
+        if on_match(&m) {
+            *capped = true;
+            break;
+        }
+    }
+    unreadable
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,7 +658,7 @@ pub(crate) fn search_room_cached(
                     };
                     let text_lower = field(&m, "text", "").to_lowercase();
                     let from_str = field(&m, "from", "");
-                    let ts_epoch = parse_ts_epoch(&field(&m, "ts", ""));
+                    let ts_epoch = encode_ts_epoch(parse_ts_epoch(&field(&m, "ts", "")));
                     let Ok(span_len) = u32::try_from(buf.len()) else {
                         overflowed = true;
                         break;
@@ -313,27 +667,11 @@ pub(crate) fn search_room_cached(
                         overflowed = true;
                         break;
                     };
-                    let Ok(text_start) = u32::try_from(h.text_blob.len()) else {
+                    if !h.push_row(line_at, span_len, from_idx, ts_epoch, &text_lower) {
                         overflowed = true;
                         break;
-                    };
-                    let Some(text_end) = text_start.checked_add(text_lower.len() as u32) else {
-                        overflowed = true;
-                        break;
-                    };
-                    h.text_blob.extend_from_slice(text_lower.as_bytes());
-                    h.rows.push(CachedRow {
-                        at: line_at,
-                        len: span_len,
-                        text_start,
-                        text_end,
-                        from_idx,
-                        ts_epoch,
-                    });
-                    if (h.text_blob.len() as u64)
-                        + (h.rows.len() as u64) * (std::mem::size_of::<CachedRow>() as u64)
-                        > MAX_ROOM_BYTES
-                    {
+                    }
+                    if h.live_payload_bytes() > MAX_ROOM_BYTES {
                         overflowed = true;
                         break;
                     }
@@ -378,7 +716,11 @@ pub(crate) fn search_room_cached(
     }
 
     if synced_new {
+        if h.tail_text.len() >= CHUNK_SYNC_SEAL_MIN {
+            h.seal_tail_chunk();
+        }
         h.probe = file_probe(file, h.len).unwrap_or_default();
+        h.trim_excess_capacity();
         h.recompute_heap();
     }
 
@@ -387,37 +729,81 @@ pub(crate) fn search_room_cached(
     if sync_unreadable {
         faults.push(format!("{name} (unreadable)"));
     } else if !sync_stopped {
-        let seat_idx = seat.map(|s| h.seat_map.get(s).copied());
+        let seat_idx = seat.map(|s| h.find_seat(s));
         if !matches!(seat_idx, Some(None)) {
             let want_seat = seat_idx.flatten();
-            for (idx, row) in h.rows.iter().enumerate() {
-                if idx & 255 == 0 && Instant::now() >= deadline {
+            let mut scratch = Vec::new();
+            let mut unreadable = false;
+            for chunk in &h.chunks {
+                if Instant::now() >= deadline {
                     room_stopped = true;
                     break;
                 }
-                if want_seat.is_some_and(|w| row.from_idx != w) {
+                if cutoff.is_some_and(|cut| chunk.max_ts == TS_NONE || chunk.max_ts < cut) {
                     continue;
                 }
-                if cutoff.is_some_and(|cut| row.ts_epoch.is_none_or(|ep| ep < cut)) {
-                    continue;
+                if let Some(w) = want_seat {
+                    if !h.from_idxs[chunk.row_start..chunk.row_end].contains(&w) {
+                        continue;
+                    }
                 }
-                let text = &h.text_blob[row.text_start as usize..row.text_end as usize];
-                if !std::str::from_utf8(text).is_ok_and(|t| t.contains(lowered)) {
-                    continue;
-                }
-                let Ok(raw) = read_exact_span(file, row.at, row.len) else {
-                    faults.push(format!("{name} (unreadable)"));
+                let raw_buf: &[u8] = if chunk.compressed {
+                    if !lz4_decompress(&chunk.data, chunk.raw_len, &mut scratch) {
+                        faults.push(format!("{name} (unreadable)"));
+                        unreadable = true;
+                        break;
+                    }
+                    &scratch
+                } else {
+                    &chunk.data
+                };
+                if scan_row_range(
+                    file,
+                    name,
+                    &h.rows,
+                    &h.from_idxs,
+                    chunk.row_start,
+                    chunk.row_end,
+                    raw_buf,
+                    lowered,
+                    want_seat,
+                    cutoff,
+                    deadline,
+                    &mut on_match,
+                    faults,
+                    &mut room_stopped,
+                    &mut capped,
+                ) {
+                    unreadable = true;
                     break;
-                };
-                let Ok(text_line) = std::str::from_utf8(&raw) else {
-                    continue;
-                };
-                let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text_line) else {
-                    continue;
-                };
-                if on_match(&m) {
-                    capped = true;
+                }
+                if capped || room_stopped {
                     break;
+                }
+            }
+            if !unreadable && !capped && !room_stopped && h.tail_row_start < h.rows.len() {
+                let tail_skip_cutoff =
+                    cutoff.is_some_and(|cut| h.tail_max_ts == TS_NONE || h.tail_max_ts < cut);
+                let tail_skip_seat =
+                    want_seat.is_some_and(|w| !h.from_idxs[h.tail_row_start..].contains(&w));
+                if !tail_skip_cutoff && !tail_skip_seat {
+                    let _ = scan_row_range(
+                        file,
+                        name,
+                        &h.rows,
+                        &h.from_idxs,
+                        h.tail_row_start,
+                        h.rows.len(),
+                        &h.tail_text,
+                        lowered,
+                        want_seat,
+                        cutoff,
+                        deadline,
+                        &mut on_match,
+                        faults,
+                        &mut room_stopped,
+                        &mut capped,
+                    );
                 }
             }
         }
@@ -458,18 +844,7 @@ pub(crate) fn search_room_cached(
         let old = std::mem::replace(&mut entry.1, kept_bytes);
         all.total = all.total.saturating_sub(old).saturating_add(kept_bytes);
     }
-    while all.rooms.len() > MAX_HELD_ROOMS || all.total > MAX_HELD_BYTES {
-        let Some(oldest) = all
-            .rooms
-            .iter()
-            .filter(|(p, _)| p.as_path() != path)
-            .min_by_key(|(_, e)| e.2)
-            .map(|(p, _)| p.clone())
-        else {
-            break;
-        };
-        all.drop_room(&oldest, None);
-    }
+    all.evict_to_caps(path, MAX_HELD_ROOMS, MAX_HELD_BYTES);
 
     CacheSearchOutcome::Done { room_stopped }
 }
@@ -502,4 +877,230 @@ pub(crate) fn census() -> Vec<Reading> {
         }
     }
     vec![reading.entries(rows).bytes(bytes)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    #[test]
+    fn lz4_roundtrip_handles_repetitive_prose_utf8_and_incompressible() {
+        assert!(lz4_compress(b"").is_none());
+        assert!(lz4_compress(b"short text").is_none());
+
+        // Overlapping RLE match (offset = 1).
+        let rle = vec![b'a'; 8192];
+        let comp_rle = lz4_compress(&rle).expect("rle compresses");
+        assert!(comp_rle.len() < 128, "expected tiny RLE block, got {}", comp_rle.len());
+        let mut out = Vec::new();
+        assert!(lz4_decompress(&comp_rle, rle.len(), &mut out));
+        assert_eq!(out, rle);
+
+        // Realistic lowercased chat prose with multi-byte UTF-8.
+        let mut prose = Vec::new();
+        for i in 0..320 {
+            let line = format!(
+                "land perf(chat): seat=worker-{:02} sha=7c9c5840a90e status=green row={i} résumé café — verified\n",
+                i % 7
+            );
+            prose.extend_from_slice(line.as_bytes());
+        }
+        let comp_prose = lz4_compress(&prose).expect("prose compresses");
+        assert!(
+            comp_prose.len() * 3 < prose.len(),
+            "expected >3x compression on chat prose: raw={} comp={}",
+            prose.len(),
+            comp_prose.len()
+        );
+        assert!(lz4_decompress(&comp_prose, prose.len(), &mut out));
+        assert_eq!(out, prose);
+
+        // Pseudo-random incompressible payload returns None (stored raw, never expanded).
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut noise = vec![0u8; 4096];
+        for b in &mut noise {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            *b = (rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8;
+        }
+        assert!(lz4_compress(&noise).is_none());
+
+        // Corrupt compressed payload fails closed.
+        assert!(!lz4_decompress(&[0xFF, 0xFF], 128, &mut out));
+        assert!(!lz4_decompress(&[0x10, b'a', 0x00, 0x00], 10, &mut out));
+    }
+
+    #[test]
+    fn compact_chunked_search_cuts_ram_and_preserves_exact_lookup_and_invalidation() {
+        assert_eq!(std::mem::size_of::<CachedRow>(), 24);
+
+        let dir = std::env::temp_dir().join(format!(
+            "g5-search-cache-compact-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("room.jsonl");
+
+        // Write ~320 KiB of realistic chat prose across multiple sealed 64 KiB chunks + 1 oversized >64 KiB row.
+        let mut raw_text_bytes = 0usize;
+        {
+            let mut fh = std::fs::File::create(&path).unwrap();
+            for i in 0..1000usize {
+                let seat = if i % 4 == 0 { "seat-alpha" } else { "seat-beta" };
+                let ts = if i < 500 {
+                    "2026-01-01T00:00:00Z"
+                } else {
+                    "2026-12-18T10:00:00Z"
+                };
+                let text = if i == 42 {
+                    "early-sealed-needle status=green path=rust/crates/fleetd-chat/src/search_cache.rs".to_string()
+                } else if i == 600 {
+                    let big = "oversized-chunk-marker ".repeat(3200);
+                    format!("Oversized-Needle-Row {big}")
+                } else if i == 995 {
+                    "recent-tail-needle status=ok path=rust/crates/fleetd-chat/src/search_cache.rs".to_string()
+                } else {
+                    format!(
+                        "ordinary status report row={i:04} seat={seat} path=rust/crates/fleetd-chat/src/search_cache.rs check=clean verify=ok summary=bounded-lru-cache-audit"
+                    )
+                };
+                raw_text_bytes += text.len();
+                let line = serde_json::to_string(&json!({
+                    "id": format!("r{i:06x}"),
+                    "ts": ts,
+                    "from": seat,
+                    "room": "room",
+                    "text": text,
+                }))
+                .unwrap();
+                writeln!(fh, "{line}").unwrap();
+            }
+            fh.flush().unwrap();
+        }
+
+        let run_search = |pat: &str, seat: Option<&str>, cutoff: Option<i64>| -> Vec<String> {
+            let file = File::open(&path).unwrap();
+            let meta = file.metadata().unwrap();
+            let mut hits = Vec::new();
+            let mut faults = Vec::new();
+            let outcome = search_room_cached(
+                &file,
+                &path,
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                "room",
+                &pat.to_lowercase(),
+                seat,
+                cutoff,
+                1 << 20,
+                Instant::now() + Duration::from_secs(60),
+                |row| {
+                    hits.push(field(row, "id", ""));
+                    false
+                },
+                &mut faults,
+            );
+            assert!(matches!(outcome, CacheSearchOutcome::Done { room_stopped: false }));
+            assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+            hits
+        };
+
+        // Sealed early chunk hit, oversized chunk hit, recent tail hit, and cutoff/seat filters.
+        assert_eq!(run_search("early-sealed-needle", None, None), vec!["r00002a"]);
+        assert_eq!(run_search("oversized-needle-row", Some("seat-alpha"), None), vec!["r000258"]);
+        assert_eq!(run_search("oversized-needle-row", Some("seat-beta"), None), Vec::<String>::new());
+        let dec_cutoff = parse_ts_epoch("2026-12-01T00:00:00Z");
+        assert_eq!(run_search("early-sealed-needle", None, dec_cutoff), Vec::<String>::new());
+        assert_eq!(run_search("recent-tail-needle", None, dec_cutoff), vec!["r0003e3"]);
+
+        // Inspect actual held RAM: must be drastically smaller than raw_text_bytes alone!
+        let (held_bytes, chunks_count, rows_count) = {
+            let all = hold().lock().unwrap();
+            let slot = Arc::clone(&all.rooms.get(&path).expect("room cached").0);
+            drop(all);
+            let g = slot.lock().unwrap();
+            let h = g.as_ref().expect("held room");
+            (h.heap_bytes, h.chunks.len(), h.rows.len())
+        };
+        assert_eq!(rows_count, 1000);
+        assert!(chunks_count >= 2, "expected multiple sealed chunks, got {chunks_count}");
+        assert!(
+            (held_bytes as usize) * 3 < raw_text_bytes,
+            "expected >3x RAM reduction vs raw text: held={held_bytes} B raw_text={raw_text_bytes} B"
+        );
+
+        // Incremental append after sealing stays visible and accurate.
+        {
+            let mut fh = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(
+                fh,
+                "{}",
+                json!({
+                    "id": "r_append",
+                    "ts": "2026-12-18T11:00:00Z",
+                    "from": "seat-gamma",
+                    "room": "room",
+                    "text": "appended-post-seal-needle"
+                })
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            run_search("appended-post-seal-needle", Some("seat-gamma"), dec_cutoff),
+            vec!["r_append"]
+        );
+
+        // Rewrite invalidation drops old chunks cleanly.
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({
+                    "id": "r_fresh",
+                    "ts": "2026-12-18T12:00:00Z",
+                    "from": "seat-alpha",
+                    "room": "room",
+                    "text": "fresh-rewrite-only"
+                })
+            ),
+        )
+        .unwrap();
+        assert_eq!(run_search("early-sealed-needle", None, None), Vec::<String>::new());
+        assert_eq!(run_search("fresh-rewrite-only", None, None), vec!["r_fresh"]);
+
+        evict(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_cap_eviction_keeps_large_rooms_and_evicts_smallest_first() {
+        let mut h = SearchHold::default();
+        let big_a = PathBuf::from("/tmp/aaa-big.jsonl");
+        let big_b = PathBuf::from("/tmp/aab-big.jsonl");
+        h.rooms.insert(big_a.clone(), (Arc::default(), 4_000_000, 1));
+        h.rooms.insert(big_b.clone(), (Arc::default(), 2_000_000, 2));
+        h.total = 6_000_000;
+        for i in 0..10u64 {
+            let small = PathBuf::from(format!("/tmp/z-small-{i:02}.jsonl"));
+            h.rooms.insert(small.clone(), (Arc::default(), 1_000, 10 + i));
+            h.total += 1_000;
+            h.evict_to_caps(&small, 4, 32_000_000);
+        }
+        assert_eq!(h.rooms.len(), 4);
+        assert!(h.rooms.contains_key(&big_a), "room-cap eviction must preserve large room A");
+        assert!(h.rooms.contains_key(&big_b), "room-cap eviction must preserve large room B");
+
+        // Under byte-cap pressure, oldest room is evicted to enforce strict byte ceiling.
+        let newer = PathBuf::from("/tmp/z-small-09.jsonl");
+        h.evict_to_caps(&newer, 4, 3_000_000);
+        assert!(h.total <= 3_000_000, "byte cap must hold: total={}", h.total);
+        assert!(!h.rooms.contains_key(&big_a), "oldest large room evicted under byte cap");
+    }
 }

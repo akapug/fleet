@@ -10,9 +10,6 @@ pub const SKIP_ENV: &str = "FAB_PRIVATE_NAME_SKIP";
 pub const AUDIENCES: [&str; 3] = ["LOCAL", "TEAM", "WORLD"];
 pub const AUDIENCE_KEY: &str = "fab.audience";
 pub const LEGACY_AUDIENCE_KEY: &str = "fleet.audience";
-const PUBLIC_DIRS: [&str; 7] = ["fab/", "docs/", "tests/", "agents/", "bin/", "scripts/", "changes/"];
-const TOP_DOC_PREFIXES: [&str; 4] = ["README", "LICENSE", "CHANGELOG", "CONTRIBUTING"];
-const DOC_EXT: [&str; 3] = [".md", ".rst", ".txt"];
 pub const ADMIT_FILE: &str = ".fab/private-names-admit";
 const LEGACY_ADMIT_FILE: &str = ".fleet/private-names-admit";
 const FAB_PACKAGE_ROOT: &str = "fab/__init__.py";
@@ -21,6 +18,8 @@ const LIST_AUDIT_FILE: &str = "test_no_private_names.py";
 const NEVER_ADMITTED: &str = "fab/";
 pub const ADMIT_ID_LEN: usize = 8;
 const ID_MAX: usize = 64;
+pub const MIN_LEN_IN_CODE: usize = 3;
+const MIN_LEN_MAX: usize = 32;
 const ENTRY_KINDS: [&str; 12] = ["tool", "project", "project", "project", "host", "host", "project", "tool", "project", "project", "host", "host"];
 const FAMILIES: [&str; 10] = ["claude", "codex", "gemini", "kimi", "qwen", "opencode", "hermes", "auggie", "gptoss", "opus"];
 
@@ -41,12 +40,102 @@ pub fn names_path(repo: &Repo) -> PathBuf {
     expand("~").join(".fleet").join("_global").join("local-names.json")
 }
 
-pub fn names(repo: &Repo) -> Vec<String> {
+/// The `private-names` entries with original trimmed casing preserved (used for case-sensitive matching of short
+/// entries in prose/docs paths); empty for an absent or ill-shaped file.
+fn raw_names(repo: &Repo) -> Vec<String> {
     let Ok(raw) = fleetd_infra::fs::shared_target(&names_path(repo))
         .and_then(|path| fleetd_infra::fs::read_regular(&path)) else { return Vec::new() };
     let Ok(serde_json::Value::Object(table)) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Vec::new() };
     let Some(serde_json::Value::Array(list)) = table.get("private-names") else { return Vec::new() };
-    list.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+    list.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()
+}
+
+pub fn names(repo: &Repo) -> Vec<String> {
+    raw_names(repo).into_iter().map(|s| s.to_lowercase()).collect()
+}
+
+/// Whether a repo-relative path is a prose or docs file where entries shorter than `min_len_in_code` are still judged
+/// (with case-sensitive whole-word matching). Code, config, and generated type files return false even under `docs/`.
+fn is_prose_path(rel: &str) -> bool {
+    const PROSE_EXTS: [&str; 8] = ["md", "markdown", "mdx", "rst", "txt", "adoc", "asciidoc", "org"];
+    const DOC_BASENAMES: [&str; 15] = [
+        "readme", "changelog", "changes", "contributing", "license", "licence", "copying",
+        "notice", "authors", "security", "support", "governance", "code_of_conduct", "roadmap", "faq",
+    ];
+    let file = rel.rsplit('/').next().unwrap_or(rel);
+    if file.is_empty() {
+        return false;
+    }
+    let lower_file = file.to_ascii_lowercase();
+    if let Some((_, ext)) = lower_file.rsplit_once('.') {
+        if !ext.is_empty() {
+            return PROSE_EXTS.contains(&ext);
+        }
+    }
+    if DOC_BASENAMES.contains(&lower_file.as_str()) {
+        return true;
+    }
+    rel.split('/').rev().skip(1).any(|dir| matches!(dir.to_ascii_lowercase().as_str(), "docs" | "doc"))
+}
+
+/// Path- and length-aware matching for `--staged`: entries with length `>= min_len_in_code` match case-insensitively
+/// as whole words or hyphen pairs in every text path; entries shorter than `min_len_in_code` match only in prose/docs
+/// paths (`is_prose_path(rel)`) and only with exact case-sensitive whole-word matching against the list's raw entry.
+/// Returns `(start, end, entry_number)` with 1-based entry numbers.
+fn spans_in_for_path(
+    line: &str,
+    raw_names: &[String],
+    lower_names: &[String],
+    rel: &str,
+    min_len_in_code: usize,
+) -> Vec<(usize, usize, usize)> {
+    let prose = is_prose_path(rel);
+    let chars: Vec<char> = line.chars().collect();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let raw_word: String = chars[start..i].iter().collect();
+            let lower_word = raw_word.to_lowercase();
+            words.push((raw_word, lower_word, start, i));
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (k, (raw_word, lower_word, start, end)) in words.iter().enumerate() {
+        if let Some(idx) = raw_names.iter().zip(lower_names).position(|(raw, lower)| {
+            if lower.contains('-') {
+                return false;
+            }
+            if raw.chars().count() < min_len_in_code {
+                prose && raw == raw_word
+            } else {
+                lower == lower_word
+            }
+        }) {
+            out.push((*start, *end, idx + 1));
+        }
+        if let Some((raw_next, lower_next, nstart, nend)) = words.get(k + 1) {
+            if *nstart == end + 1 && matches!(chars[*end], '-' | '.' | '_') {
+                if let Some(idx) = raw_names.iter().zip(lower_names).position(|(raw, lower)| {
+                    let Some((la, lb)) = lower.split_once('-') else { return false };
+                    if raw.chars().count() < min_len_in_code {
+                        prose && raw.split_once('-').is_some_and(|(ra, rb)| ra == raw_word && rb == raw_next)
+                    } else {
+                        la == lower_word && lb == lower_next
+                    }
+                }) {
+                    out.push((*start, *nend, idx + 1));
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn spans_in(line: &str, names: &[String]) -> Vec<(usize, usize, String)> {
@@ -89,18 +178,6 @@ fn kind_of(number: usize) -> Option<&'static str> {
     (0 < number && number <= ENTRY_KINDS.len()).then(|| ENTRY_KINDS[number - 1])
 }
 
-pub fn public_bound(rel: &str) -> bool {
-    if PUBLIC_DIRS.iter().any(|d| rel.starts_with(d)) {
-        return true;
-    }
-    if rel.contains('/') {
-        return false;
-    }
-    let upper = rel.to_uppercase();
-    let lower = rel.to_lowercase();
-    TOP_DOC_PREFIXES.iter().any(|p| upper.starts_with(p)) || DOC_EXT.iter().any(|e| lower.ends_with(e))
-}
-
 fn lines_of(text: &str) -> Vec<&str> {
     let mut lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     if lines.last() == Some(&"") {
@@ -112,11 +189,11 @@ fn lines_of(text: &str) -> Vec<&str> {
 /// One finding: (path, line number, list entry, the line's text).
 type Hit = (String, usize, usize, String);
 
-fn violations(repo: &Repo, names: &[String]) -> Result<Vec<Hit>, String> {
+fn violations(repo: &Repo, raw_names: &[String], lower_names: &[String], min_len_in_code: usize) -> Result<Vec<Hit>, String> {
     let entries = git::staged_entries(repo)?;
     let blobs = git::index_blobs(repo)?;
     let asked: Vec<&git::Entry> = entries.iter()
-        .filter(|e| public_bound(&git::rel(&e.path)) && blobs.get(&e.path).is_none_or(|(m, _)| m != GITLINK)).collect();
+        .filter(|e| blobs.get(&e.path).is_none_or(|(m, _)| m != GITLINK)).collect();
     let oids = asked.iter().filter_map(|e| blobs.get(&e.path).map(|(_, o)| o.clone())).collect();
     let read = git::batch_blobs(repo, &oids)?;
     let parents = git::parents_or_head(repo);
@@ -129,15 +206,14 @@ fn violations(repo: &Repo, names: &[String]) -> Result<Vec<Hit>, String> {
             continue;
         }
         let text = String::from_utf8_lossy(blob);
-        // A rename or copy INTO a public-bound path adds every line it carries.
-        let entered = matches!(e.status, 'R' | 'C') && e.old.as_ref().is_some_and(|o| !public_bound(&git::rel(o)));
-        let ranges = if entered { None } else { git::diff_ranges(repo, e, &parents)? };
+        let ranges = git::diff_ranges(repo, e, &parents)?;
         for (i, line) in lines_of(&text).into_iter().enumerate() {
             let n = i + 1;
             if ranges.as_ref().is_some_and(|r| !r.iter().any(|(lo, hi)| *lo <= n && n <= *hi)) {
                 continue;
             }
-            let mut numbers: Vec<usize> = spans_in(line, names).iter().map(|(_, _, name)| entry(name, names)).collect();
+            let mut numbers: Vec<usize> = spans_in_for_path(line, raw_names, lower_names, &rel, min_len_in_code)
+                .into_iter().map(|(_, _, number)| number).collect();
             numbers.sort_unstable();
             numbers.dedup();
             out.extend(numbers.into_iter().map(|number| (rel.clone(), n, number, line.to_owned())));
@@ -409,9 +485,10 @@ fn quote(s: &str) -> String {
     super::secret::shell_quote(s)
 }
 
-/// `fleetd commit-guard private-name --staged [--audience LOCAL|TEAM|WORLD] [--admit-file PATH] [--admit-id-len N]`.
+/// `fleetd commit-guard private-name --staged [--audience LOCAL|TEAM|WORLD] [--admit-file PATH] [--admit-id-len N] [--min-len-in-code N]`.
 pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
-    let (mut staged, mut change, mut pass, mut audience, mut admit_file, mut id_len) = (false, false, None, "WORLD".to_owned(), None, Some(ADMIT_ID_LEN));
+    let (mut staged, mut change, mut pass, mut audience, mut admit_file, mut id_len, mut min_len_in_code) =
+        (false, false, None, "WORLD".to_owned(), None, Some(ADMIT_ID_LEN), Some(MIN_LEN_IN_CODE));
     let (mut it, mut stray) = (args.iter(), false);
     while let Some(w) = it.next() {
         match w.as_str() {
@@ -421,6 +498,7 @@ pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
             "--audience" => audience = it.next().map(|a| a.to_uppercase()).unwrap_or_default(),
             "--admit-file" => admit_file = it.next().cloned().filter(|a| !a.is_empty()),
             "--admit-id-len" => id_len = it.next().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse().ok()),
+            "--min-len-in-code" => min_len_in_code = it.next().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse().ok()),
             _ => stray = true,
         }
     }
@@ -435,8 +513,8 @@ pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
         };
         return change_refuse(&Repo { root: top, env: repo.env.clone() }, &audience, pass.as_deref(), err);
     }
-    let Some(id_len) = id_len.filter(|_| staged && !stray && AUDIENCES.contains(&audience.as_str())) else {
-        let _ = writeln!(err, "usage: fleetd commit-guard private-name --staged [--audience LOCAL|TEAM|WORLD] [--admit-file PATH] [--admit-id-len N] (run by the fab pre-commit guard; cwd inside the repo)");
+    let Some((id_len, min_len_in_code)) = id_len.zip(min_len_in_code).filter(|_| staged && !stray && AUDIENCES.contains(&audience.as_str())) else {
+        let _ = writeln!(err, "usage: fleetd commit-guard private-name --staged [--audience LOCAL|TEAM|WORLD] [--admit-file PATH] [--admit-id-len N] [--min-len-in-code N] (run by the fab pre-commit guard; cwd inside the repo)");
         return 2;
     };
     let Some(top) = repo.toplevel() else {
@@ -444,10 +522,18 @@ pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
         return 2;
     };
     let repo = Repo { root: top, env: repo.env.clone() };
-    refuse(&repo, &audience, admit_file.as_deref(), id_len, err)
+    refuse_with_min_len(&repo, &audience, admit_file.as_deref(), id_len, min_len_in_code, err)
 }
 
 pub fn refuse(repo: &Repo, audience: &str, admit_file: Option<&str>, id_len: usize, err: &mut dyn Write) -> i32 {
+    refuse_with_min_len(repo, audience, admit_file, id_len, MIN_LEN_IN_CODE, err)
+}
+
+fn refuse_with_min_len(repo: &Repo, audience: &str, admit_file: Option<&str>, id_len: usize, min_len_in_code: usize, err: &mut dyn Write) -> i32 {
+    if !(1..=MIN_LEN_MAX).contains(&min_len_in_code) {
+        let _ = writeln!(err, "{TAG} REFUSED: the private-name setting private_names.min_len_in_code is {min_len_in_code}; it must be 1-{MIN_LEN_MAX}");
+        return 2;
+    }
     let gated = land_gated(repo);
     if audience != "WORLD" && gated.is_none() {
         return 0;
@@ -456,11 +542,12 @@ pub fn refuse(repo: &Repo, audience: &str, admit_file: Option<&str>, id_len: usi
         let _ = writeln!(err, "{TAG} REFUSED: staged private-name scan is UNKNOWN — this repository carries the list audit {}, whose land-gated scan (the account's list and the release omit list) has no native port; the commit is not judged, so it is refused rather than passed. One-commit owner override: {SKIP_ENV}=1", show(audit.as_bytes()));
         return 2;
     }
-    let names = names(repo);
+    let raw = raw_names(repo);
+    let names: Vec<String> = raw.iter().map(|s| s.to_lowercase()).collect();
     if names.is_empty() {
         let _ = writeln!(err, "{TAG} WARNING: this host's local-names file lists no private names (the 'private-names' key is unset or the file is unreadable) — the rung scans nothing, and an empty list is not a clean scan");
     }
-    let found = match violations(repo, &names) {
+    let found = match violations(repo, &raw, &names, min_len_in_code) {
         Ok(f) => f,
         Err(e) => {
             let _ = writeln!(err, "{TAG} REFUSED: staged private-name scan is UNKNOWN — {e}");
@@ -517,8 +604,8 @@ pub fn refuse(repo: &Repo, audience: &str, admit_file: Option<&str>, id_len: usi
         }
     }
     for (rel, n, number, text) in &refused {
-        for (start, end, name) in spans_in(text, &names) {
-            if entry(&name, &names) != *number {
+        for (start, end, hit_number) in spans_in_for_path(text, &raw, &names, rel, min_len_in_code) {
+            if hit_number != *number {
                 continue;
             }
             let (form, kind) = (shape(text, start, end, &names), kind_of(*number));
@@ -806,7 +893,6 @@ mod tests {
         assert!(spans_in("zorblet", &names).is_empty(), "a word inside a longer word is no hit");
         assert_eq!(spans_in("the quux_frob x", &names), vec![(4, 13, "quux-frob".to_owned())]);
         assert!(spans_in("quux  frob", &names).is_empty());
-        assert!(public_bound("docs/a.md") && public_bound("README") && public_bound("notes.txt") && !public_bound("src/a.rs"));
     }
 
     #[test]
@@ -923,6 +1009,108 @@ mod tests {
         // The line itself is the doubly prefixed one the rung's own messages make; the hit after it is the one said admitted.
         let why = format!("rc {rc}: {said:?}");
         assert!(said.contains("admitted, not refused:") && said.contains("README:1 carries a private name") && !said.contains(&name), "{why}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_world_repository_refuses_a_listed_name_in_any_path_and_never_passes_unjudged() {
+        let name = "zorbl".to_owned() + "ex";
+        let (md, json, rs) = (format!("one\nthe host {name} builds\n"), serde_json::json!({"history": format!("in {name}")}).to_string() + "\n", format!("// {name}\n"));
+        let (root, repo) = scratch("world", &[&name], &[("b70/notes.md", &md), ("atlas.json", &json), ("src/a.rs", &rs)]);
+        let run = |audience: &str| {
+            let argv: Vec<String> = ["--staged", "--audience", audience, "--admit-id-len", "8"].iter().map(|s| (*s).to_owned()).collect();
+            let mut err: Vec<u8> = Vec::new();
+            let rc = main(&argv, &repo, &mut err);
+            (rc, String::from_utf8(err).unwrap())
+        };
+        let (rc, said) = run("WORLD");
+        assert_eq!(rc, 1, "{said}");
+        for hit in ["b70/notes.md:2", "atlas.json:1", "src/a.rs:1"] {
+            assert!(said.contains(&format!("{hit} — private-names list entry 1")), "{hit} is named: {said}");
+        }
+        assert!(said.contains("3 added line(s)") && !said.contains(&name), "three hits, the name never printed: {said}");
+        // A repository carrying the list audit has no native land-gated scan: UNKNOWN (2), never a silent 0.
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/test_no_private_names.py"), "# audit\n").unwrap();
+        assert!(repo.git(&["add", "tests/test_no_private_names.py"]).ok());
+        let (rc, said) = run("WORLD");
+        assert_eq!(rc, 2, "{said}");
+        assert!(said.contains("UNKNOWN"), "{said}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn short_entries_pass_in_code_and_refuse_case_sensitively_in_prose() {
+        let long_name = "zorbl".to_owned() + "ex";
+        let short_name = "X".to_owned() + "y";
+        let lean = "structure CertQpDescriptor where\n  xy : Nat\n  Xy : Fin 2\n";
+        let rust = "fn qp() { let xy = 1; let Xy = 2; }\n";
+        let dts = "type Country = \"XY\" | \"Xy\" | \"xy\";\n";
+        let docs_code = "fn demo() { let Xy = 1; }\n";
+        let readme_other_case = "The xy coordinate and ISO code XY are ordinary prose.\n";
+        let (root, repo) = scratch(
+            "min-len-code",
+            &[&long_name, &short_name],
+            &[
+                ("metatheory/Market/CertQpDescriptor.lean", lean),
+                ("fhegg-solver/src/qp_exact.rs", rust),
+                ("worker-configuration.d.ts", dts),
+                ("docs/example.rs", docs_code),
+                ("README.md", readme_other_case),
+            ],
+        );
+        let run = |extra: &[&str]| {
+            let mut argv: Vec<String> = ["--staged", "--audience", "WORLD", "--admit-id-len", "8"]
+                .iter().map(|s| (*s).to_owned()).collect();
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let mut err: Vec<u8> = Vec::new();
+            let rc = main(&argv, &repo, &mut err);
+            (rc, String::from_utf8(err).unwrap())
+        };
+        // Default min_len_in_code=3: 2-letter entry passes in Lean/Rust/TS/docs-code and wrong-case README.
+        let (rc, said) = run(&[]);
+        assert_eq!(rc, 0, "short entry must pass in code paths and wrong-case prose: {said}");
+
+        // Exact-case short entry in README.md refuses and prints a corrected: line without printing the name.
+        std::fs::write(root.join("README.md"), format!("Built with {short_name} for internal verification.\n")).unwrap();
+        assert!(repo.git(&["add", "README.md"]).ok());
+        let (rc, said) = run(&[]);
+        assert_eq!(rc, 1, "exact-case short entry in README.md must refuse: {said}");
+        assert!(said.contains("README.md:1 — private-names list entry 2"), "{said}");
+        assert!(said.contains("corrected: README.md:1:12-13 (list entry 2"), "{said}");
+        assert!(!said.contains(&short_name), "refusal never prints the short name: {said}");
+
+        // Extensionless README and docs/overview also count as prose/docs.
+        std::fs::write(root.join("README.md"), readme_other_case).unwrap();
+        std::fs::write(root.join("README"), format!("About {short_name}.\n")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/overview"), format!("Uses {short_name} here.\n")).unwrap();
+        assert!(repo.git(&["add", "README.md", "README", "docs/overview"]).ok());
+        let (rc, said) = run(&[]);
+        assert_eq!(rc, 1, "extensionless README and docs/overview must refuse exact-case short entry: {said}");
+        assert!(said.contains("README:1 — private-names list entry 2"), "{said}");
+        assert!(said.contains("docs/overview:1 — private-names list entry 2"), "{said}");
+
+        // Reset prose files to clean; verify normal-length entry still refuses case-insensitively in code.
+        assert!(repo.git(&["rm", "-q", "-f", "README", "docs/overview"]).ok());
+        std::fs::write(root.join("fhegg-solver/src/qp_exact.rs"), format!("// {}\n", long_name.to_uppercase())).unwrap();
+        assert!(repo.git(&["add", "fhegg-solver/src/qp_exact.rs"]).ok());
+        let (rc, said) = run(&[]);
+        assert_eq!(rc, 1, "normal-length entry still refuses in code case-insensitively: {said}");
+        assert!(said.contains("fhegg-solver/src/qp_exact.rs:1 — private-names list entry 1"), "{said}");
+
+        // Rollback (--min-len-in-code 1): short entry in Lean code refuses again (case-insensitively).
+        std::fs::write(root.join("fhegg-solver/src/qp_exact.rs"), rust).unwrap();
+        assert!(repo.git(&["add", "fhegg-solver/src/qp_exact.rs"]).ok());
+        let (rc, said) = run(&["--min-len-in-code", "1"]);
+        assert_eq!(rc, 1, "min_len_in_code=1 rollback must refuse short entry in Lean code: {said}");
+        assert!(said.contains("metatheory/Market/CertQpDescriptor.lean:2 — private-names list entry 2"), "{said}");
+
+        // Out-of-range --min-len-in-code refuses as UNKNOWN (2).
+        let (rc, said) = run(&["--min-len-in-code", "0"]);
+        assert_eq!(rc, 2, "min_len_in_code=0 must be UNKNOWN: {said}");
+        let (rc, said) = run(&["--min-len-in-code", "33"]);
+        assert_eq!(rc, 2, "min_len_in_code=33 must be UNKNOWN: {said}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

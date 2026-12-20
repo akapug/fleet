@@ -589,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn priors_hold_arms_hold() {
+    fn hold_arms_refuse_without_cure() {
         assert!(refused(&format!("HOLD {TIP}: findings for the author to cure")));
         assert!(refused("review row is=\"hold\" on the tip above"));
         assert!(refused("[ACT HOLD] the tip needs another pass"));
@@ -602,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn priors_passing_arms_pass() {
+    fn passing_arms_allow_cured_or_non_verdict_posts() {
         assert!(!refused(&format!("HOLD {TIP} cured -> exact tip {CURE}")));
         assert!(!refused(&format!("HOLD {TIP}: work in progress, not a verdict yet")));
         assert!(!refused(&format!("HOLD {TIP}: the run is in progress")));
@@ -640,7 +640,7 @@ mod tests {
         let held = [
             "@cred-steward-seat-next [STANDING] READ-FIRST HOLD 01ce16ff257df9005dcccfa33dd8f896e786cf40. The original wire-size defect is closed in source. Separate correctness blocker: PostToolUse output is evidence. No agreement on this tip.",
             "@cred-steward-seat-next [STANDING] REFUTE 7898a29b246fbe69fdba29a45e79c80a8578da16: workclone.patch:567-578 recursively cleans a destination without proving this invocation owns it. Please hold this tip.",
-            "@operator-seat [STANDING] SPLIT on 097e603ce82bfcf646d86dc65f5005ab52961ad1; do not land on my read. (1) Prior rollback still counts refunded Current rows as spent tries. [HOLD]",
+            "@operator-seat [STANDING] SPLIT on 097e603ce82bfcf646d86dc65f5005ab52961ad1; do not land on my read. (1) Rollback still counts refunded rows as spent tries. [HOLD]",
             "@operator-seat [STANDING] MELD OUTCOME: SPLIT | TIP: 4736a0b0f02439bbd8d806ced030d15f74c390f6 | BAR: no stale attempt | FINDINGS: claim-release=cured-in-patch; mixed-history-delete=inside-bar | NEXT: do not land this tip. [DONE]",
             "@cred-steward-seat-next [STANDING] HOLD 477b0efe081eb76971fe53706c174d51c9c1a8a3 (READ-FIRST). Input selection is improved, but the size check is not on the bytes actually sent. Cure: size with the same encoder as the write.",
             "Exact-tip SPLIT 84fd81a2900b4492a8a6403060a207487ca1f79d: mixed-history fence remains a BLOCK.",
@@ -652,7 +652,7 @@ mod tests {
         assert!(refused(&format!("@bob [MELD e:1797009260] SPLIT {TIP}: findings [DONE]")), "a meld row's verdict on a sha needs its cure");
         let cured = [
             // The cure on a review branch the reviewer may push, named as one.
-            format!("SPLIT {TIP}: cure pushed to review/current-reviewer-fixes-1211 as {CURE}"),
+            format!("SPLIT {TIP}: cure pushed to review/reviewer-fixes-1211 as {CURE}"),
             format!("@a [STANDING] MELD OUTCOME: SPLIT | TIP: {TIP} | FINDINGS: f1=cured | NEXT: MELD AGREE {CURE}, author: are these changes good enough?"),
             // MELD-DIFF: the exact diff in the row.
             format!("REFUTE {TIP}: the guard trusts ambient selectors.\n```diff\n--- a/guard.go\n+++ b/guard.go\n@@ -1 +1 @@\n-old\n+new\n```"),
@@ -681,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn the_scanners_read_priors_patterns() {
+    fn the_scanners_match_sha_and_hold_patterns() {
         assert_eq!(shas("job_abcdef1 and d09183cf9de8 and ABCDEF12"), vec!["d09183cf9de8".to_string(), "abcdef12".to_string()]);
         assert!(shas("job_1234567").is_empty(), "a job_ id is not a sha");
         assert!(shas(&"a".repeat(70)).is_empty(), "a 70-hex run is not a sha");

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -15,8 +16,10 @@ use crate::pinnedlane::PinnedSource;
 use crate::Event;
 
 fn scratch(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "fleetd-hooks-p95-cure-{tag}-{}-{}",
+        "fleetd-hooks-p95-cure-{tag}-{}-{}-{seq}",
         std::process::id(),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -34,7 +37,7 @@ fn write_settled(path: &Path, contents: &str) {
     }
     fs::write(path, contents).expect("write file");
     let past = SystemTime::now()
-        .checked_sub(Duration::from_secs(15))
+        .checked_sub(Duration::from_secs(3600))
         .expect("past timestamp");
     let file = File::options().write(true).open(path).expect("open for mtime");
     file.set_modified(past).expect("backdate mtime");
@@ -67,7 +70,14 @@ fn make_ctx(global: &Path, cwd: Option<&str>, event: Event) -> LiveFactContext {
 
 #[test]
 fn pinned_source_keeps_multiple_project_lenses_warm_and_invalidates_on_change() {
-    let dir = scratch("pinned-lenses");
+    // Nest `store_dir` under a private `<root>/_global` (matching production `<fleet_home>/_global`)
+    // and pass a private empty `release_root` so `scoped_roots_in_release` / `project_roots` never
+    // probe `$TMPDIR/alpha` or `$TMPDIR/beta` (which share `$TMPDIR` with concurrent workspace tests)
+    // and never fall back to ambient `FLEET_RELEASE_ROOT`.
+    let root = scratch("pinned-lenses");
+    let dir = root.join("_global");
+    let release_root = root.join("release");
+    fs::create_dir_all(&release_root).expect("create private release root");
     let alpha_file = dir.join("premises/alpha-rule.md");
     let beta_file = dir.join("premises/beta-rule.md");
     write_settled(
@@ -82,7 +92,7 @@ fn pinned_source_keeps_multiple_project_lenses_warm_and_invalidates_on_change() 
     let source = PinnedSource::new(
         Vec::new(),
         Some(dir.clone()),
-        None,
+        Some(release_root),
         Arc::new(BTreeMap::new()),
         PinnedConfig::default(),
     );
@@ -95,7 +105,12 @@ fn pinned_source_keeps_multiple_project_lenses_warm_and_invalidates_on_change() 
 
     assert!(
         Arc::ptr_eq(&a1, &a2),
-        "alternating project lenses must stay warm in PinnedSource instead of thrashing a single-slot cache"
+        "alternating project lenses must stay warm in PinnedSource instead of thrashing a single-slot cache \
+         (cached_lenses={}, a1={:p}, a2={:p}, dir={})",
+        source.cached_lens_count(),
+        Arc::as_ptr(&a1),
+        Arc::as_ptr(&a2),
+        dir.display(),
     );
 
     // Mutate alpha's premise and verify immediate invalidation.
@@ -111,7 +126,63 @@ fn pinned_source_keeps_multiple_project_lenses_warm_and_invalidates_on_change() 
         "updated premise text must be visible immediately after edit"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pinned_source_nested_global_dir_isolates_from_sibling_parent_project_writes() {
+    // Regression proof: when `store_dir` sits directly under a shared parent directory (`outer/flat`),
+    // `project_roots` walks `outer/alpha`, so a sibling's fresh write in `outer/alpha/premises/`
+    // (within `racy_s`) prevents `PinnedSource` from caching the lens (`!Arc::ptr_eq(&a1, &a2)`).
+    // Nesting `store_dir` under `outer/nested/_global` keeps `project_roots` confined to `outer/nested`.
+    let outer = scratch("pinned-lenses-isolation");
+    let sibling_fresh = outer.join("alpha/premises/sibling-fresh.md");
+    fs::create_dir_all(sibling_fresh.parent().unwrap()).unwrap();
+    fs::write(
+        &sibling_fresh,
+        store_md("premise", "sibling-fresh", "always", "alpha", "Sibling fresh", "alpha"),
+    )
+    .unwrap();
+
+    let flat_dir = outer.join("flat");
+    write_settled(
+        &flat_dir.join("premises/alpha-rule.md"),
+        &store_md("premise", "alpha-rule", "always", "alpha", "Alpha rule v1", "alpha"),
+    );
+    let flat_source = PinnedSource::new(
+        Vec::new(),
+        Some(flat_dir),
+        Some(outer.join("release-flat")),
+        Arc::new(BTreeMap::new()),
+        PinnedConfig::default(),
+    );
+    let f1 = flat_source.cached_lane(Some("alpha")).expect("flat alpha lens");
+    let f2 = flat_source.cached_lane(Some("alpha")).expect("flat alpha lens again");
+    assert!(
+        !Arc::ptr_eq(&f1, &f2),
+        "unnested store_dir escapes into parent/alpha and must miss cache on fresh sibling write"
+    );
+
+    let nested_dir = outer.join("nested/_global");
+    write_settled(
+        &nested_dir.join("premises/alpha-rule.md"),
+        &store_md("premise", "alpha-rule", "always", "alpha", "Alpha rule v1", "alpha"),
+    );
+    let nested_source = PinnedSource::new(
+        Vec::new(),
+        Some(nested_dir),
+        Some(outer.join("nested/release")),
+        Arc::new(BTreeMap::new()),
+        PinnedConfig::default(),
+    );
+    let n1 = nested_source.cached_lane(Some("alpha")).expect("nested alpha lens");
+    let n2 = nested_source.cached_lane(Some("alpha")).expect("nested alpha lens again");
+    assert!(
+        Arc::ptr_eq(&n1, &n2),
+        "nested <root>/_global store_dir must stay isolated from parent/alpha and hit cache"
+    );
+
+    let _ = fs::remove_dir_all(&outer);
 }
 
 #[test]

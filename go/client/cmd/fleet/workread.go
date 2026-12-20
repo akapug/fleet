@@ -1,15 +1,11 @@
 package main
 
-// `fab work list`: fleetd's work.list read (fleetd/workreadops.py), on the socket the release's table names, as the fab
-// words whose record the fleet service holds are (fab dispatch, fab owed). The selectors go over whole: fleetd's reader
-// owns their policy and its output. fabc sends the same op for a caller outside a release (client/cmd/fabc/reads.go).
-// `fab work claim|release|stash` are the same shape on work.claim|release|stash: one call to the resident, which holds
-// the claims flock and writes the one lease store `fab work list` reads (fabd/workverb.py lease_command). `fab work gc`
-// is work.gc and gen 1's `fab work reap` work.reap, the same pass (fabd/workgc.py). Bare `fab work` prints the work verbs.
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
@@ -62,6 +58,14 @@ func serveWorkOp(verb string, args []string, call routeCall) routeOutcome {
 	if timeout <= 0 {
 		timeout = workListTimeout
 	}
+	args, ms, err := takeWorkTimeout(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fab work %s: %s\n", verb, err)
+		return routeOutcome{served: true, exit: 2}
+	}
+	if ms > 0 {
+		timeout = time.Duration(ms) * time.Millisecond
+	}
 	if args == nil {
 		args = []string{}
 	}
@@ -70,7 +74,6 @@ func serveWorkOp(verb string, args []string, call routeCall) routeOutcome {
 		return routeOutcome{miss: err}
 	}
 	defer c.Close()
-	// A listing past one page prints page by page as it arrives (fleetd/pager.py); resp is then the rest of it.
 	resp, err := c.CallOrDefer(call.socket, proto.Request{Op: "work." + verb, Fields: map[string]any{"args": args, "cwd": cwd}}, timeout, os.Stdout)
 	if err != nil {
 		return routeOutcome{miss: err}
@@ -87,11 +90,31 @@ func serveWorkOp(verb string, args []string, call routeCall) routeOutcome {
 	return routeOutcome{served: true, exit: answer.Print(os.Stdout, os.Stderr)}
 }
 
-// serveWorkBare is bare `fab work` and any word under it no row names: the usage, exit 2 as gen 1's bare verb (asked-for
-// help never reaches here: fronthelp.go nativeReadHelp hands it to the read client). A gen 1 work verb 0.1 does not serve
-// has its own not_yet row, which routes before this. The page it prints is workverbs.BarePage, the one table that also
-// renders the usage page `fab work --help` answers (cmd/fabc/reads.go), so neither page can name a flag the other
-// leaves out.
+func takeWorkTimeout(args []string) ([]string, int, error) {
+	rest := make([]string, 0, len(args))
+	ms := 0
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		if args[i] != "--timeout" {
+			rest = append(rest, args[i])
+			continue
+		}
+		if i+1 >= len(args) {
+			return nil, 0, errors.New("--timeout needs a value")
+		}
+		n, err := strconv.Atoi(args[i+1])
+		if err != nil || n <= 0 || int64(n) > int64((1<<63-1)/int64(time.Millisecond)) {
+			return nil, 0, errors.New("--timeout needs positive milliseconds")
+		}
+		ms = n
+		i++
+	}
+	return rest, ms, nil
+}
+
 func serveWorkBare(args []string, call routeCall) routeOutcome {
 	if len(args) > 0 {
 		fmt.Fprintf(os.Stderr, "fab work: %q is not a work verb\n", args[0])

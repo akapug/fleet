@@ -70,7 +70,7 @@ pub fn begins(words: &[String], verb: &str) -> bool {
 mod tests {
     use super::*;
 
-    const Q_MODES: usize = 66;
+    const Q_MODES: usize = 67;
     /// The verbs only a `fab` route or alias row names, which no fleet row holds (measured over the compiled ledger).
     const FAB_ONLY: usize = 72;
 

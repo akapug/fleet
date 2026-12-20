@@ -18,6 +18,7 @@ hub_load_guard.ts
 image_read.ts
 interrupt_note.ts
 lead_hand.ts
+legacy_fence.ts
 max_command_chars.ts
 meld_first.ts
 memory_stamp.ts
@@ -28,7 +29,6 @@ pane_typing.ts
 pkill_pattern.ts
 plan_pace.ts
 post_guard.ts
-prior_fence.ts
 public_push.ts
 quote_check.ts
 record.ts
@@ -50,5 +50,6 @@ stop_clean.ts
 stop_midland.ts
 stop_quiet.ts
 subagent_cap.ts
+teammate_note.ts
 transcript_read.ts
 width_note.ts

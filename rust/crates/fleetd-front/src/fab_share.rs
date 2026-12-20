@@ -25,6 +25,7 @@
 use fleetd_infra::json::truthy_opt as truthy;
 use fleetd_infra::time::age_m_hm;
 use crate::fab_alarm::{expanduser, fleet_cli, SystemHost};
+use fleetd_fab::sqlite_store::CURRENT_SPEC_KEY as FAB_SPEC_KEY;
 use fleetd_store::settings::catalog::Catalog;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
@@ -146,7 +147,7 @@ fn lawful(entry: &Value, v: &Value) -> Option<Value> {
 
 /// The settings over their shipped defaults; a value its law refuses reads the default, and is said.
 fn conf(over: &Map<String, Value>) -> (Conf, Vec<String>) {
-    let cat = Catalog::shipped_fleet();
+    let cat = Catalog::shipped_fleet_arc();
     let mut out = BTreeMap::new();
     let mut said = Vec::new();
     for key in KEYS.iter().map(|(k, _)| *k).chain(FABD_KEYS) {
@@ -588,7 +589,7 @@ fn dup_rows(db: &Connection, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value
         if !truthy(s.get("argv")) || !truthy(reference) {
             continue;
         }
-        let record = s.get(fleetd_fab::sqlite_store::CURRENT_SPEC_KEY);
+        let record = s.get(FAB_SPEC_KEY);
         let env = record.and_then(|j| j.get("env"))
             .or_else(|| s.get("env")).and_then(Value::as_object).filter(|e| !e.is_empty());
         let key_doc = json!([s.get("repo_id"), reference, s.get("argv"), env, s.get("input"), r[0]]);
@@ -1838,11 +1839,16 @@ mod tests {
             db.execute("INSERT INTO jobs (project_id, job_id, state) VALUES (?1, ?2, 'RUNNING')", [project, job]).unwrap();
             db.execute("INSERT INTO job_specs (project_id, job_id, spec) VALUES (?1, ?2, ?3)", (project, job, serde_json::to_vec(&spec).unwrap())).unwrap();
         };
+        let native = |record: Value| {
+            let mut m = Map::new();
+            m.insert(FAB_SPEC_KEY.to_owned(), record);
+            Value::Object(m)
+        };
         // serves is not identity: it reads from the record, else from the spec's top level.
         add("prj_1", "legacy-a", json!({"env": {"MODEL": "a"}, "serves": {"seat": "seat-l", "lane": "lane/l"}}));
-        add("prj_1", "native-a", json!({"current": {"env": {"MODEL": "a"}, "serves": {"seat": "seat-n"}}}));
-        add("prj_1", "native-b", json!({"current": {"env": {"MODEL": "b"}}}));
-        add("prj_2", "other-project", json!({"current": {"env": {"MODEL": "a"}}}));
+        add("prj_1", "native-a", native(json!({"env": {"MODEL": "a"}, "serves": {"seat": "seat-n"}})));
+        add("prj_1", "native-b", native(json!({"env": {"MODEL": "b"}})));
+        add("prj_2", "other-project", native(json!({"env": {"MODEL": "a"}})));
 
         let mut out = Vec::new();
         dup_rows(&db, &Value::clone, &mut out).unwrap();

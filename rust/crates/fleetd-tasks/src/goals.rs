@@ -1081,6 +1081,9 @@ pub(crate) fn close(
         "closed".into(),
         json!({"why": words, "by": by, "at": now()}),
     );
+    if let Some(truth) = crate::duetruth::of(&new, now(), None) {
+        new.insert("due_truth".into(), truth);
+    }
     if !children.is_empty() {
         new.insert("open_children_at_close".into(), json!(children));
     }

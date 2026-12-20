@@ -11,6 +11,7 @@ pub mod backlog;
 pub mod agentmint;
 pub mod bodies;
 pub mod carry;
+pub mod now;
 pub mod census;
 pub mod census_cache;
 pub mod cliprompt;
@@ -23,6 +24,7 @@ pub mod duty;
 pub mod trustdialog;
 pub mod enrolstamp;
 pub mod exemptions;
+pub mod expert_fork;
 pub mod experts;
 pub mod facts;
 pub mod fold;
@@ -113,6 +115,7 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(gather::census());
     out.extend(who::census());
     out.extend(working::census());
+    out.extend(carry::census());
     out
 }
 

@@ -214,6 +214,12 @@ fn text(d: &Due) -> String {
 /// Fails closed (Err, nothing told) on settings, register, zone, bound or record that did not read.
 pub(crate) fn pass(root: &Path, now: f64, doors: &Doors) -> Result<Value, String> {
     let inputs = Inputs::load(root, now);
+    pass_with_inputs(root, &inputs, doors)
+}
+
+/// Same as [`pass`], reusing already-loaded [`Inputs`] (when `probe` did not mutate settings in the same tick).
+pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> Result<Value, String> {
+    let now = inputs.clock.now;
     let s = inputs.settings.as_ref().map_err(|why| format!("cap expiry notice UNKNOWN: settings unread ({why}); nothing told"))?;
     let _ = inputs.register.as_ref().map_err(|why| format!("cap expiry notice UNKNOWN: register unread ({why}); nothing told"))?;
     if let Some(note) = &inputs.clock.zone_note {
@@ -225,7 +231,7 @@ pub(crate) fn pass(root: &Path, now: f64, doors: &Doors) -> Result<Value, String
         .ok_or_else(|| format!("cap expiry notice UNKNOWN: {STATE_MAX_KEY} does not read as bytes; nothing told"))? as u64;
     let path = s.path(root, STATE_KEY);
     let mut told = load(&path, max).map_err(|why| format!("cap expiry notice UNKNOWN: its record {why}; nothing told"))?;
-    let (owed, standing) = due(&inputs, lead_s);
+    let (owed, standing) = due(inputs, lead_s);
     let before = told.told.len();
     told.told.retain(|k, _| standing.iter().any(|p| k.starts_with(p.as_str())));
     let mut rec = json!({"told": [], "owed": [], "errors": []});
@@ -239,8 +245,8 @@ pub(crate) fn pass(root: &Path, now: f64, doors: &Doors) -> Result<Value, String
     for d in pending {
         let key = d.key();
         let words = text(d);
-        let to = owners(&inputs, d, doors.lead.as_ref().and_then(|l| l()));
-        let unread = unread_seats(&inputs, d);
+        let to = owners(inputs, d, doors.lead.as_ref().and_then(|l| l()));
+        let unread = unread_seats(inputs, d);
         for seat in &unread {
             push(&mut rec, "errors", json!(format!("cap expiry notice {key}: seat {seat} record unread; lead unknown")));
         }

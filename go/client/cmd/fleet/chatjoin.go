@@ -12,10 +12,6 @@ import (
 	"strings"
 )
 
-// chatJoinFields is the one join request there is: what `fleet chat join` sends, and what a wait sends when fleetd
-// answers it no_roster (chatWaitNoRoster). One builder, so the two cannot drift. The runtime labels are the caller's own
-// testimony from its environment, never the identity: fleetd resolves the enrolled key on every call. `seat` is empty for
-// a wait's join (the key is the identity); `source` is what fleetd records for the room (fleetd/chatread/parts/join.py).
 func chatJoinFields(seat, room, source string) map[string]any {
 	runtime := map[string]any{"source": "self-reported"}
 	for field, env := range map[string]string{"agent_harness": "FLEET_AGENT_HARNESS", "family": "FLEET_MODEL_FAMILY", "backend": "FLEET_MODEL_BACKEND", "model": "FLEET_MODEL_ID"} {
@@ -101,7 +97,7 @@ func runChatSeat(args []string) {
 		fmt.Fprintln(os.Stderr, "fleet chat seat: unsupported native identity operation\n"+chatSeatUsage)
 		os.Exit(2)
 	}
-	data := chatCall(t.sock, t.keyFile, t.timeoutMs, "chat."+verb, fields)
+	data := chatCall(t.sock, t.keyFile, int(t.callTimeout(t.sock, "chat."+verb).Milliseconds()), "chat."+verb, fields)
 	chatPrint(data)
 	os.Exit(data.RC)
 }

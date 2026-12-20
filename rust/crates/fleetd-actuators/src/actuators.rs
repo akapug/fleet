@@ -860,7 +860,7 @@ mod shadow_env_tests {
     use super::*;
 
     #[test]
-    fn bare_actuators_answers_the_console_report_as_priors_default_arm() {
+    fn bare_actuators_answers_the_console_report_by_default() {
         let dir = std::env::temp_dir().join(format!("g5-actuators-bare-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("actuators")).unwrap();

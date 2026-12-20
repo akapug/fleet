@@ -131,7 +131,13 @@ pub(crate) fn family_word(word: &str) -> bool {
 /// Seat identity comes from the register, not a program, provider, model or a slice of the seat name.
 pub fn registered_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Option<&'a str> {
     let family = record.get("family")?.as_str()?;
-    (family_word(family) && family != UNKNOWN_WORD && !family.eq_ignore_ascii_case(seat)).then_some(family)
+    names_a_family(seat, family).then_some(family)
+}
+
+/// A word that names a family for `seat`: a family word, not `unknown`, and not the seat's own name. The one rule
+/// [`registered_family`] reads a record by and `fleet seat add --family` admits a word by.
+pub(crate) fn names_a_family(seat: &str, family: &str) -> bool {
+    family_word(family) && family != UNKNOWN_WORD && !family.eq_ignore_ascii_case(seat)
 }
 
 /// UNKNOWN is a reading, never a blank: a seat of no family answers [`UNKNOWN_WORD`], and a seat of no recorded model
@@ -461,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn show_is_moved_with_prior_words() {
+    fn show_is_moved_with_redirect_text() {
         let a = moved("show").expect("show is MOVED");
         assert_eq!(a.rc, 2);
         assert_eq!(a.notes, vec!["fleet seat show: not in 0.1 as its own verb; `fleet seat where <seat>` and `fleet seat state <seat>`".to_owned()]);
@@ -564,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_brief_parity_input_hashes_the_current_outcome() {
+    fn boot_brief_parity_input_hashes_expected_outcome() {
         let devin = boot_lines_at(serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "devin"}), "parity-devin", "fixture-seat")
             .iter().any(|line| line.contains("arm `fleet chat wait --seat fixture-seat`"));
         let agy = boot_lines_at(serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "agy"}), "parity-agy", "fixture-seat")
@@ -703,5 +709,33 @@ mod hardening_w3_tests {
         assert_eq!(got_fifo.len(), 1);
         assert!(got_fifo[0].starts_with("candidates omitted:"), "FIFO must fail closed: {got_fifo:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The face ask (owner: each seat invents its own face and claims it once; fleet never picks one): a seat that wears
+    /// no face is told to claim one with `fleet seat face`, by the shipped line, and a seat that wears one is not.
+    #[test]
+    fn boot_brief_asks_a_faceless_seat_to_claim_its_face_and_not_one_that_wears_one() {
+        let shipped = crate::duty::settings::shipped_defaults();
+        let setting = |key: &str| shipped.get(key).cloned();
+        let key = "c3".repeat(32);
+        let brief = |faces: Option<Value>, label: &str| -> Vec<String> {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let global = std::env::temp_dir().join(format!("fleetd-seats-face-ask-{label}-{}-{stamp}", std::process::id()));
+            std::fs::create_dir_all(global.join(".state")).unwrap();
+            if let Some(doc) = faces { std::fs::write(global.join(".state/faces.json"), doc.to_string()).unwrap(); }
+            let record = serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE}).as_object().unwrap().clone();
+            let env = Map::new();
+            let inputs = BriefInputs { seat: "seat-a", record: &record, env: &env, key_hex: Some(&key), global: &global, setting: &setting, now: 0.0, waiter: None };
+            let lines = boot_brief(&inputs, true).lines;
+            let _ = std::fs::remove_dir_all(&global);
+            lines
+        };
+        let asks = |lines: &[String]| lines.iter().any(|l| l.contains("fleet seat face <glyph>"));
+        let faceless = brief(None, "none");
+        assert!(asks(&faceless), "a new seat with no face is told to claim one: {faceless:?}");
+        let worn = brief(Some(serde_json::json!({ key.clone(): {"name": "seat-a", "face": "(o_o)"} })), "worn");
+        assert!(!asks(&worn), "a seat that wears a face is not told: {worn:?}");
+        let other = brief(Some(serde_json::json!({ "d4".repeat(32): {"name": "seat-b", "face": "(o_o)"} })), "other");
+        assert!(asks(&other), "another seat's face is not this seat's: {other:?}");
     }
 }

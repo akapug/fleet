@@ -1,0 +1,56 @@
+
+.vmic{flex:0 0 auto;width:2.4rem;height:2.4rem;min-height:2.4rem;padding:0;display:flex;align-items:center;justify-content:center;color:var(--mut);background:var(--elev);border:1px solid var(--line2);border-radius:8px;cursor:pointer}
+.vmic:hover{color:var(--fg);background:var(--hover)}
+.vmic.on{color:var(--accent);border-color:var(--accent)}
+.vmic svg{width:1.15rem;height:1.15rem}
+.voverlay{position:fixed;inset:0;z-index:1000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0;padding:max(20px,env(safe-area-inset-top)) 20px max(40px,env(safe-area-inset-bottom));background:linear-gradient(180deg,#1a1a2e 0%,#16213e 100%);color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.voverlay[hidden]{display:none}
+.vclose{position:absolute;top:max(20px,env(safe-area-inset-top));right:20px;width:44px;height:44px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.1);border:0;border-radius:50%;color:#fff;cursor:pointer}
+.vclose svg{width:24px;height:24px}
+.vstatus{position:absolute;top:max(20px,env(safe-area-inset-top));left:20px;display:flex;align-items:center;gap:8px;font-size:14px}
+.vdot{width:8px;height:8px;border-radius:50%;background:#ffd93d}
+.voverlay[data-vstate=listening] .vdot{background:#ff6b6b;animation:vpulse 1s infinite}
+.voverlay[data-vstate=speaking] .vdot{background:#4ecdc4;animation:vpulse 1s infinite}
+.voverlay[data-vstate=processing] .vdot{background:#ffd93d;animation:vpulse 1s infinite}
+.voverlay[data-vstate=thinking] .vdot{background:#bb9af7;animation:vpulse 1.4s infinite}
+@keyframes vpulse{0%,100%{opacity:1}50%{opacity:.5}}
+.vstage{display:flex;flex-direction:column;align-items:center;gap:32px;max-width:92vw}
+.vcircle{width:180px;height:180px;border-radius:50%;display:flex;align-items:center;justify-content:center;--vg:#3498db;--vl:0;background:radial-gradient(circle,#3498db 0%,#2980b9 100%);box-shadow:0 0 calc(30px + var(--vl,0) * 50px) var(--vg);transform:scale(calc(1 + var(--vl,0) * .2));transition:transform .1s,box-shadow .1s}
+.voverlay[data-vstate=listening] .vcircle{--vg:#ff6b6b;background:radial-gradient(circle,#ff6b6b 0%,#c0392b 100%)}
+.voverlay[data-vstate=speaking] .vcircle{--vg:#4ecdc4;background:radial-gradient(circle,#4ecdc4 0%,#2a9d8f 100%)}
+.voverlay[data-vstate=thinking] .vcircle{--vg:#bb9af7;background:radial-gradient(circle,#7aa2f7 0%,#bb9af7 100%)}
+.voverlay.nometer .vcircle{animation:vpulse 1.6s infinite}
+.vcircle svg{width:64px;height:64px}
+.vbubble{max-width:80%;padding:16px 24px;border-radius:16px;background:rgba(255,255,255,.1);backdrop-filter:blur(8px);font-size:18px;text-align:center;overflow-wrap:anywhere}
+.vbubble[hidden]{display:none}
+.vreply{max-width:80%;padding:12px 20px;border-radius:16px;background:rgba(78,205,196,.14);border:1px solid rgba(78,205,196,.4);font-size:15px;text-align:center;overflow-wrap:anywhere}
+.vreply[hidden]{display:none}
+.vreply small{display:block;margin-top:4px;color:rgba(255,255,255,.55);font-size:11px}
+.vhelp{max-width:280px;color:rgba(255,255,255,.6);font-size:14px;text-align:center}
+.verr{position:absolute;bottom:130px;max-width:86vw;padding:12px 24px;border-radius:8px;background:#ff6b6b;color:#fff;font-size:14px;text-align:center}
+.verr[hidden]{display:none}
+.vbar{position:absolute;bottom:max(40px,env(safe-area-inset-bottom));display:flex;gap:24px;align-items:center}
+.vbtn{width:56px;height:56px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.1);border:0;border-radius:50%;color:#fff;cursor:pointer;touch-action:manipulation}
+.vbtn svg{width:24px;height:24px}
+.vbtn.off{background:#ff6b6b}
+.vmain{width:72px;height:72px;box-shadow:0 4px 20px rgba(0,0,0,.3)}
+.vmain.send{background:#4ecdc4;box-shadow:0 4px 20px rgba(78,205,196,.5)}
+.vmain.listening{background:#ff6b6b}
+.vmain.idle,.vmain.thinking,.vmain.processing{background:#4ecdc4}
+.vmain svg{width:32px;height:32px}
+.vdemo{display:flex;flex-direction:column;gap:10px;align-items:center;max-width:92vw;margin-top:8px}
+.vdemo[hidden]{display:none}
+.vchips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.vchip{padding:8px 14px;border-radius:99px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;font-size:14px;cursor:pointer}
+.vchip:active{background:rgba(255,255,255,.25)}
+.vdemoin{display:flex;gap:8px;width:min(30rem,92vw)}
+.vdemoin input{flex:1;min-width:0;padding:10px 14px;font:inherit;font-size:16px;color:#fff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.25);border-radius:10px}
+.vdemoin input::placeholder{color:rgba(255,255,255,.4)}
+.vdemoin button{padding:10px 18px;border:0;border-radius:10px;background:#4ecdc4;color:#1a1a2e;font-weight:600;cursor:pointer}
+.vfb{display:flex;flex-direction:column;gap:16px;align-items:center;max-width:22rem;text-align:center}
+.vfb h2{margin:0;font-size:20px}
+.vfb p{margin:0;font-size:15px;line-height:1.45;color:rgba(255,255,255,.75)}
+.vfb .vfbacts{display:flex;gap:12px}
+.vfbacts button{padding:12px 22px;border:0;border-radius:10px;font-size:16px;font-weight:600;cursor:pointer}
+.vfbacts .go{background:#4ecdc4;color:#1a1a2e}
+.vfbacts .end{background:#c0392b;color:#fff}

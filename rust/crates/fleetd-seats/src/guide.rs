@@ -41,6 +41,8 @@ pub const VENDOR_GUIDE_KEY: &str = "seats.vendor_cli_guide_file";
 pub const CLAUDE_GUIDE: &str = "rules/fleet-seat-guide.md";
 /// The guide of a family with no file of its own.
 const DEFAULT_GUIDE: &str = "default";
+/// Maximum byte size of a culture manifest or seat config file read by guide checks.
+const GUIDE_FILE_MAX_BYTES: u64 = 1 << 20;
 /// The front matter a CLI needs at the top of a rules file to read it, by CLI. agy 1.5.32 skips a file in its rules
 /// folder that has none, and says nothing.
 const FRONT_MATTER: [(&str, &str); 1] = [("agy", "---\ntrigger: always_on\ndescription: How a fleet seat works with its teammates, and its tools\n---\n")];
@@ -200,7 +202,7 @@ fn valid_family(family: &str) -> bool {
 
 pub fn guides_dir(culture: Option<&Path>) -> Option<Option<PathBuf>> {
     let dir = culture?;
-    let part = match fleetd_infra::fs::read_regular(&dir.join("culture.json")) {
+    let part = match fleetd_infra::filecache::read_bounded(&dir.join("culture.json"), GUIDE_FILE_MAX_BYTES) {
         Ok(bytes) => {
             let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
             match doc.get("carries").and_then(|c| c.get("seat_guides")) {
@@ -223,14 +225,19 @@ fn seat_guide(guides: Option<&Path>, family: &str) -> Result<Option<(String, Str
     let Some(dir) = guides else { return Ok(None) };
     if !dir.is_dir() { return Err(format!("seat guide source directory is absent: {}", dir.display())); }
     for name in [family, DEFAULT_GUIDE] {
-        let got = configwrite::read(&dir.join(format!("{name}.md"))).map_err(|e| format!("seat guide source: {e}"))?;
+        let got = configwrite::read_cached(&dir.join(format!("{name}.md"))).map_err(|e| format!("seat guide source: {e}"))?;
         if got.exists { return Ok(Some((name.to_owned(), got.content.trim_matches('\n').to_owned()))); }
     }
     Ok(None)
 }
 
 fn render_file(path: &Path, guide: Option<Option<&str>>, seed: Option<&Seed>, front: &str, backups: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    let got = configwrite::read(path).map_err(|e| format!("seat guide: {e}"))?;
+    let got = if backups.is_none() {
+        configwrite::read_cached(path)
+    } else {
+        configwrite::read(path)
+    }
+    .map_err(|e| format!("seat guide: {e}"))?;
     let normalized = got.content.replace("\r\n", "\n").replace('\r', "\n");
     let blocks = |text: &str, guide| with_guide(text, guide).map_err(|why| format!("seat guide: {why}"));
     let mut content = if guide == Some(None) { blocks(&normalized, None)? } else { normalized.clone() };
@@ -415,7 +422,7 @@ impl Reads {
     /// The file `record`'s guide is in, None while there is none: for a reader that says where it is.
     pub fn held(&self, record: &Map<String, Value>) -> Option<PathBuf> {
         let path = self.target(record).ok()??.path;
-        configwrite::read(&path).is_ok_and(|got| got.content.contains(GUIDE_BEGIN)).then_some(path)
+        configwrite::read_cached(&path).is_ok_and(|got| got.content.contains(GUIDE_BEGIN)).then_some(path)
     }
 
     /// Why `record`'s program does not start with the selected culture's guide, None when it does or the seat gets none: what
@@ -434,7 +441,9 @@ impl Reads {
                 if !path.is_file() || text(record, "harness") != Some(crate::recipe::VENDOR_CLI) || !path.starts_with(&self.seats_dir) { return None; }
                 if text(record, "cli").or_else(|| crate::recipe::program_row(record).and_then(|f| f.cli)) != Some("opencode") { return None; }
                 let config = path.with_file_name("opencode.json");
-                let doc: Option<Value> = fleetd_infra::fs::read_regular(&config).ok().and_then(|bytes| fleetd_infra::json::decode(&bytes).ok());
+                let doc: Option<Value> = fleetd_infra::filecache::read_bounded(&config, GUIDE_FILE_MAX_BYTES)
+                    .ok()
+                    .and_then(|bytes| fleetd_infra::json::decode(&bytes).ok());
                 let listed = doc.as_ref().and_then(|d| d.get("instructions")).and_then(Value::as_array)
                     .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|p| Path::new(p) == path));
                 (!listed).then(|| format!("{} does not list {}; the seat's next start does", config.display(), path.display()))

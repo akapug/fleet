@@ -1346,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pass_says_what_priors_boundary_says() {
+    fn the_pass_matches_the_boundary_contract_expected_output() {
         let expected: Value =
             serde_json::from_str(include_str!("../../../../blackbox/06-hooks-rulehost/contract/chat-boundary/expected/chat-boundary.json"))
                 .unwrap();
@@ -1387,7 +1387,7 @@ mod tests {
             let want = &expected[name];
             assert_eq!(line, want["line"], "{name}: the line said");
             assert_eq!(off, want["off"].as_u64(), "{name}: the delivery cursor after the pass's moves");
-            assert_eq!(st.size(), want["size"].as_u64().unwrap(), "{name}: the planted room is prior's bytes");
+            assert_eq!(st.size(), want["size"].as_u64().unwrap(), "{name}: the planted room matches expected bytes");
             let _ = fs::remove_dir_all(&root);
         }
     }

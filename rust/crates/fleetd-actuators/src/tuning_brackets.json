@@ -2,39 +2,28 @@
   "schema": 1,
   "doc": "BRACKETED TUNING. One entry per tunable setting that has oscillated: the value proven too STRICT and the value proven too LOOSE, each with the incident that proved it, so the next change bisects the bracket instead of swinging to an extreme. `looser` names the direction that loosens the knob (higher or lower). An evidence row carrying `superseded` no longer bounds the bracket (a later cure moved the curve); it stays as the record. `sensors.strict` read friction (refusals, waits, wasted rounds) and fire when the knob sits too strict; `sensors.loose` read incidents, hub load and env pressure and fire when it sits too loose. Every sensor must be shown to move WITH its knob: a ledger `match` may name a dotted field (facts.cap_src binds a refusal to the cap door that earned it) and an incident sensor's `bind_re` is the extra predicate the RED detail must carry, or the evidence is not this knob's effect and does not fire. `owner_seat` names the seat a proposal is posted to; a knob without one goes to tuning.lead_seat (the integrator). The owner is never @-named. `fleet tuning` reads this file and the local overlay (tuning.overlay_file in the fleet global dir: {\"knobs\": {id: entry|null}}), notes, and never blocks a change.",
   "knobs": {
-    "land.batch_max": {
-      "key": "land.batch_max",
+    "land.queue.train_max": {
+      "key": "land.queue.train_max",
       "product": "fab",
       "looser": "higher",
-      "note": "Both too-loose readings predate cures that repriced a big batch, so walk up from 4 by doubling and let the eject sensor find the loose edge.",
-      "too_strict": [
-        {
-          "value": 1,
-          "at": "2026-10-23T15:51:03Z",
-          "source": "fab settings ledger, fleet-claude",
-          "evidence": "19 fleet land clients queued FIFO on landfast admission slot-0 at about 38 min per focused run: the queue was more than 10 h deep at batch 1"
-        },
-        {
-          "value": 4,
-          "at": "2026-10-28T10:48:35Z",
-          "source": "fab settings ledger, the integrator",
-          "evidence": "10 fleet train --apply runs queued behind one admission batch at a time (batch cap 4, 25-45 min a batch): the 10th tip waited about 2 h while the hub sat at 7 of 24 cores; b934856491 measured 17 tips waiting 8+ h behind a cap of 4"
-        }
-      ],
+      "min": 1,
+      "max": 32,
+      "note": "Tickets per land train (live override 6, shipped default 12). stall|p50 says the queue waits: a bigger train lands more per gate. eject says gates go red: a smaller union bisects cleaner. The dial_trials readbacks below are an open A/B (6 vs 12), not proven edges, so steps gallop inside the bracket bounds until one side proves.",
+      "too_strict": [],
       "too_loose": [
         {
           "value": 12,
-          "at": "2026-10-22T12:25:46Z",
-          "source": "fab settings ledger, fabric-claude",
-          "evidence": "a 41-file batch was REFUSED whole by the focus-plan byte cap, so a 12-lane union would trip it",
-          "superseded": "gate.focus_plan_bytes now limits receipt planning only; fast-land keeps every selected module (fab/defaults/settings.d/gate.focus_plan_bytes.json)"
+          "at": "2026-12-19T04:26:58Z",
+          "source": "fab settings ledger, land dial_trials readback",
+          "evidence": "read back from here: 5 green train gates before took 603 s, a ticket waited 2206 s, a gate waited on fab 18 s; nodes claimed/busy cores: node-a 32/unknown (3 unread), node-b 65/37.07, node-c 32/unknown (1 unread), node-d 0/0, node-e 46/unknown (3 unread), node-f 15/unknown; overlaps land.queue.batch, so neither is credited",
+          "superseded": "the 12 -> 6 trial was still open at this readback; no side is proven yet"
         },
         {
-          "value": 4,
-          "at": "2026-10-23T00:41:32Z",
-          "source": "fleet settings ledger",
-          "evidence": "owner SIMPLIFY: batching off tonight; red-in-batch ejects measured on fabric and fleet in the last 5 h",
-          "superseded": "red unions bisect by prefix halves and the 11096 audit-hook crash is cured by default_custody_modules"
+          "value": 12,
+          "at": "2026-12-19T06:24:17Z",
+          "source": "fab settings ledger, land dial_trials readback",
+          "evidence": "land.queue.train_max 12 -> 6 since 8:26pm Dec 18: the median of 5 green train gates is 611 s, it was 603 s (5 before); a ticket waits 1996 s, it waited 2206 s. It has no end date: ship it as the default if it is better, put 12 back if not.",
+          "superseded": "the 12 -> 6 trial was still open at this readback; no side is proven yet"
         }
       ],
       "sensors": {
@@ -54,29 +43,38 @@
         ]
       }
     },
-    "land.fast.job_timeout_s": {
-      "key": "land.fast.job_timeout_s",
+    "land.pregate_max_concurrent": {
+      "key": "land.pregate_max_concurrent",
       "product": "fab",
-      "looser": "higher",
-      "note": "land.fast.min_effective_throughput is the per-project cure; no min_core_speed floor fits that consumer project. Swings answer throughput, not timeout.",
+      "looser": "lower",
+      "min": 1,
+      "max": 16,
+      "note": "The numeric depth dial behind the pre-gate batch (land.queue.batch is a choice, LAND_BATCH_MIN_DEPTH env-only): the most simultaneous pre-gates and shared probe slots a land driver runs. stall|p50 says pre-gates crowd the train gate's placement: fewer at once leaves fab room. eject says gates go red: more at once finds green tips faster. looser=lower: a smaller cap is gentler on the shared probe slots. Judged read-only: land-flow-speed carries no bind_re, so this key is not in tuning.apply_keys until a bound sensor exists.",
       "too_strict": [
         {
-          "value": 5400,
-          "at": "2026-10-28T05:21:16Z",
-          "source": "fab settings ledger, the integrator for a consumer project's lead",
-          "evidence": "clockdag batch cc11bc35f23a lane and trunk-beside runs both cut at 5406 s under node contention (slots 3/12, 9 jobs); no land in that project for 4 h, 8 approved lanes queued"
-        },
-        {
-          "value": 5400,
-          "at": "2026-10-28T13:12:38Z",
-          "source": "fab settings ledger, the integrator for a consumer project's lead",
-          "evidence": "the slow build node resting: the clockdag gate (~3600 s on it, the primary) fell to the secondary at core_speed 0.35 and timed out at 5400 s (batch 8812c66b90ca)"
+          "value": 4,
+          "at": "2026-12-18T21:52:18Z",
+          "source": "fab settings ledger, land dial_trials readback",
+          "evidence": "land.pregate_max_concurrent 6 -> 4 since 7:46am Dec 18: the median of 5 green train gates is 750 s, it was 678 s (5 before); a ticket waits 7089 s, it waited 72xx s",
+          "superseded": "superseded by later calibration"
         }
       ],
       "too_loose": [],
       "sensors": {
-        "strict": [],
-        "loose": []
+        "strict": [
+          {
+            "kind": "incident",
+            "id": "land-flow-speed",
+            "detail_re": "stall|p50"
+          }
+        ],
+        "loose": [
+          {
+            "kind": "incident",
+            "id": "land-flow-speed",
+            "detail_re": "eject"
+          }
+        ]
       }
     },
     "subagent_cap.by_family[anthropic]": {

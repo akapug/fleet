@@ -40,7 +40,7 @@ struct World { root: PathBuf, duty: SeatsDuty, register: Register }
 impl World {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("current-watch-wake-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("fleetd-watch-wake-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let global = root.join("_global");
         let state = global.join("front");
         fs::create_dir_all(state.join("seats")).unwrap();
@@ -244,7 +244,7 @@ impl PaneHost for StartHost {
 #[test]
 fn a_vendor_seat_walled_until_t_is_started_at_t_on_its_record_recipe() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!("current-wall-relaunch-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let root = std::env::temp_dir().join(format!("fleetd-wall-relaunch-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&root);
     let global = root.join("_global");
     let state = global.join("front");
@@ -296,7 +296,7 @@ fn a_vendor_seat_walled_until_t_is_started_at_t_on_its_record_recipe() {
 #[test]
 fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!("current-dead-continue-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let root = std::env::temp_dir().join(format!("fleetd-dead-continue-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&root);
     let global = root.join("_global");
     let state = global.join("front");
@@ -404,7 +404,7 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
 #[test]
 fn continue_waker_proves_missing_orca_composer_via_probe_and_refuses_hidden_or_vendor_missing() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!("current-probe-missing-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let root = std::env::temp_dir().join(format!("fleetd-probe-missing-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&root);
     let global = root.join("_global");
     let state = global.join("front");

@@ -531,6 +531,20 @@ impl ScratchBook {
         self.kind_peak(project, repo, kind, metric, target).0
     }
 
+    /// A kind's measured memory peak on the nodes of one node class (`hosts`): the most memory its measured runs there held and how many runs those were.
+    pub fn memory_peak_on(&self, key: &KindKey, hosts: &[&str]) -> Option<(usize, u64)> {
+        let mut runs = 0;
+        let mut peak = None;
+        for row in self.kind_rows(&key.project, &key.repo, &key.kind) {
+            for s in &row.samples {
+                let Some(used) = s.memory_bytes.filter(|&b| b > 0).filter(|_| !s.unmetered && hosts.contains(&s.host.as_str())) else { continue };
+                runs += 1;
+                if peak.is_none_or(|p| used > p) { peak = Some(used); }
+            }
+        }
+        peak.filter(|_| runs > 0).map(|p| (runs, p))
+    }
+
     /// A running non-slot attempt may use only a measured median. Missing/legacy custody,
     /// unmetered and zero readings cannot justify shrinking a reservation.
     pub(crate) fn cold_family_median(&self, family: &str) -> Option<u64> {

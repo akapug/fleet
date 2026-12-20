@@ -222,6 +222,17 @@ pub(crate) fn rooms_deadline(rpc_deadline: Instant) -> Instant {
 }
 
 pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> Map<String, Value> {
+    let deadline = {
+        let mut env = std::collections::BTreeMap::new();
+        fleetd_infra::scoped_env::apply(&r.store.global_dir, &mut env);
+        match env.get("FLEETD_CHAT_ROOMS_DEADLINE_MS").and_then(|s| s.parse::<u64>().ok()) {
+            Some(ms) => {
+                let scoped = Instant::now() + fleetd_infra::time::safe_duration_secs(ms as f64 / 1000.0);
+                Some(deadline.map_or(scoped, |dl| dl.min(scoped)))
+            }
+            None => deadline,
+        }
+    };
     let names = match rooms(r.store, false) {
         Ok(n) => n,
         Err(e) => {
@@ -337,11 +348,8 @@ fn minted_projects(root: &Path) -> std::sync::Arc<std::collections::HashMap<Stri
     let settled_of = |meta: &std::fs::Metadata| -> Option<crate::statkey::Stamp> {
         let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
         let ctime_ns = meta.ctime() * 1_000_000_000 + meta.ctime_nsec();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        (now - mtime_ns.max(ctime_ns) > RACY_NS)
+        let now = fleetd_infra::time::unix_now_ns()?;
+        (now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(RACY_NS))
             .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
     };
     let dual_stamp = |p: &Path| -> Option<DualStamp> {

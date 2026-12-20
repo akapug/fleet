@@ -673,7 +673,7 @@ mod tests {
     fn every_duty14_ledger_verb_is_claimed_or_named_unserved() {
         use std::collections::{BTreeMap, BTreeSet};
         use std::os::unix::fs::DirBuilderExt;
-        let base = std::env::temp_dir().join(format!("current-d14-census-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("fleet-d14-census-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (global, state_root) = (base.join("_global"), base.join("state-root"));
         let chat_dir = state_root.join("chat");
@@ -718,7 +718,7 @@ mod tests {
     fn launch_plugin_forwarding_reaches_both_exec_routes_but_not_pane_starts() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
-        let root = std::env::temp_dir().join(format!("current-launch-plugin-forwarding-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-launch-plugin-forwarding-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state = root.join("state");
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn chat_restore_journal_routes_through_front_words_registry() {
         let base = std::env::temp_dir().join(format!(
-            "current-restore-journal-route-{}-{}",
+            "fleet-restore-journal-route-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

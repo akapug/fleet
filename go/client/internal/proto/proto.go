@@ -37,10 +37,12 @@ type HelloAck struct {
 	// DomainID and Challenge are what a proof signs: this domain, this connection.
 	DomainID  string `json:"domain_id,omitempty"`
 	Challenge string `json:"challenge,omitempty"`
+	// Observational only: missing or ill-typed metadata must not turn a usable hello into a refusal.
+	Release    json.RawMessage `json:"release,omitempty"`
+	InstanceID json.RawMessage `json:"instance_id,omitempty"`
+	MaxFrameBytes json.RawMessage `json:"max_frame_bytes,omitempty"`
 }
 
-// Auth is a request's proof (fleetd/seatauth.py): the caller's public key and
-// its signature over this connection's challenge.
 type Auth struct {
 	Key string `json:"key"`
 	Sig string `json:"sig"`
@@ -90,15 +92,6 @@ func (r Request) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m)
 }
 
-// Response is the single reply to a Request. Action is the only stdout
-// material for hook ops. The hook.policy handler (ACT 040d19ce00fb) adds
-// three optional members on top of ok/error/action: Exit and Stderr on an
-// ok:true answer — the body child's own exit status and stderr, verbatim,
-// so a gate denial arrives as exit:2 plus its stderr, never as a
-// transport failure — and Detail on an ok:false, the machine reason's
-// human tail (hook_unavailable's why, hook_deadline's overrun,
-// hook_failed's stderr tail). All absent means the v1.1 behavior:
-// action verbatim on stdout, exit 0, nothing on stderr.
 type Response struct {
 	OK     bool            `json:"ok"`
 	Error  string          `json:"error,omitempty"`
@@ -109,11 +102,6 @@ type Response struct {
 	Data   json.RawMessage `json:"data,omitempty"`
 }
 
-// Text is the refusal as a person reads it: the machine reason, then its
-// Detail when fleetd sent one (an internal_error's layer, cause and id).
-// fleetd's own refusals (fleetd/server.py Refusal) carry only the reason, so
-// the reason's meaning and next step are said here: a refusal is never
-// printed with nothing after its colon (fleet/naive5: "unsupported_operation: ").
 func (r Response) Text() string {
 	if r.Detail != "" {
 		return r.Error + ": " + r.Detail
@@ -127,8 +115,6 @@ func (r Response) Text() string {
 	return r.Error + " (the service sent no reason with this code)"
 }
 
-// RefusalMeaning is each reason fleetd's server refuses with by itself: what it means and what to do next.
-// proto's test reads fleetd/server.py, so a new Refusal reason without a line here fails.
 var RefusalMeaning = map[string]string{
 	"unsupported_operation": "the fleetd you reached does not serve this operation (it was started without that part, " +
 		"or it runs an older release than this client). Nothing changed; `fleet --help` lists what this build serves",
@@ -141,7 +127,11 @@ var RefusalMeaning = map[string]string{
 	"invalid_handler_response": "the service's handler answered in a shape it may not: a service fault. Nothing changed; report the command you ran",
 	"authentication_required":  "this call needs a seat key. Nothing changed; pass --key-file PATH or set FLEETD_KEY_FILE",
 	"authentication_failed":    "the seat key did not prove itself to this fleetd (wrong key, or not enrolled here). Nothing changed; `fleetc session-whoami` shows whom the key names",
-	"authority_lost":           "your key, session or grant changed while the call ran, so its answer was withheld; run the command again",
+	"authority_lost": "your key, session or grant changed while the call ran, so its answer was withheld; run the command again",
+	"authority_unconfirmed": "the native front stopped being able to confirm its identity snapshot while your wait was parked, " +
+		"so the wait ended with nothing delivered; ask again",
+	"identity_snapshot_stale": "the native front's identity snapshot has fallen behind, so it decided nothing; ask again",
+	"identity_snapshot_unconfirmed": "the native front has not yet confirmed its identity snapshot, so it decided nothing; ask again",
 	"too_many_waits":           "this fleetd already holds its limit of waiting calls. Nothing changed; retry when one of them ends",
 	"work_saturated":           "this fleetd's worker threads are all busy and its queue past them is full, so the call never started. Nothing changed; retry when a call ends",
 	"handler_deadline":         "this call exceeded fleetd's handler deadline before answering; its outcome may be unknown, so check state before retrying a write",
@@ -221,6 +211,13 @@ func WriteFrame(w io.Writer, v any) error {
 	body, err := json.Marshal(v)
 	if err != nil {
 		return err
+	}
+	return WriteBody(w, body)
+}
+
+func WriteBody(w io.Writer, body []byte) error {
+	if len(body) == 0 || len(body) > MaxFrameBytes {
+		return fmt.Errorf("bad frame length %d", len(body))
 	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(body)))

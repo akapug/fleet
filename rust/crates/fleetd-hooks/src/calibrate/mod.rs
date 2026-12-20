@@ -37,7 +37,7 @@ pub(crate) struct Cfg {
 
 impl Cfg {
     pub(crate) fn new(global: PathBuf) -> Self {
-        let product = Product::fleet(&global, None, Catalog::shipped_fleet());
+        let product = Product::fleet(&global, None, Catalog::shipped_fleet_arc());
         Self { global, product }
     }
 
@@ -333,7 +333,7 @@ where
     let mut receipts = Vec::new();
     if cli.verb == "run" && !cli.dry && cfg.bool("calibrate.apply", false) {
         if let Some(snap_ref) = snap.as_ref() {
-            let room = cfg.str("calibrate.room", "rebuild");
+            let room = cfg.str("calibrate.room", "");
             receipts = propose::apply(&cfg, &proposals, snap_ref, now, None, Some(&doors), |rec| {
                 if room.is_empty() { return; }
                 let text = if jstr(rec, "status") == "reverted" {

@@ -248,9 +248,9 @@ mod tests {
             .expect("rchar line")
     }
 
-    /// Past the 2 s racy-clean window so the fixture's stamp is trusted (ctime ages with the sleep).
-    fn settle() {
-        std::thread::sleep(Duration::from_millis(2100));
+    /// Shift this thread's settle clock past the 2 s racy-clean window so the fixture's stamp is trusted without sleeping.
+    fn settle() -> crate::time::TestClockGuard {
+        crate::time::advance_test_clock(Duration::from_secs(5))
     }
 
     #[test]
@@ -259,7 +259,7 @@ mod tests {
         let path = s.path("doc.json");
         let body = vec![b'x'; 300 << 10];
         fs::write(&path, &body).unwrap();
-        settle();
+        let _clk = settle();
 
         let first = read_bounded(&path, 1 << 20).expect("first read");
         assert_eq!(&*first, &body[..]);
@@ -274,9 +274,12 @@ mod tests {
         }
 
         // A rewrite moves the stamp: the next read pays the file again and sees the new bytes.
+        // Bump mtime explicitly so same-size rewrites inside one coarse kernel tick still change the stamp.
         let grown = vec![b'y'; 300 << 10];
         fs::write(&path, &grown).unwrap();
-        settle();
+        let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(1)).unwrap();
+        drop(f);
         let third = read_bounded(&path, 1 << 20).expect("third read");
         assert_eq!(&*third, &grown[..]);
     }
@@ -287,7 +290,7 @@ mod tests {
         let path = s.path("runs.jsonl");
         let head = vec![b'r'; 256 << 10];
         fs::write(&path, &head).unwrap();
-        settle();
+        let _clk = settle();
 
         let cap = 64 << 10;
         let (first, start) = read_tail(&path, cap).expect("first tail");
@@ -311,7 +314,6 @@ mod tests {
         let mut grown = head.clone();
         grown.extend_from_slice(b"{\"outcome\":\"pushed\"}\n");
         fs::write(&path, &grown).unwrap();
-        settle();
         #[cfg(target_os = "linux")]
         let before = thread_rchar();
         let (tail, tail_start) = read_tail(&path, cap).expect("tail after append");
@@ -344,7 +346,7 @@ mod tests {
         let s = Scratch::new("bounds");
         let path = s.path("big.bin");
         fs::write(&path, vec![0u8; 100]).unwrap();
-        settle();
+        let _clk = settle();
         assert_eq!(read_bounded(&path, 50).unwrap_err().kind(), io::ErrorKind::InvalidData);
         // The shared whole-file entry must still honor each reader's own limit.
         let whole = read_bounded(&path, 100).expect("fits exactly");

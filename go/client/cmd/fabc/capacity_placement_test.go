@@ -10,8 +10,8 @@ func TestCapacityLateNamesDaemonAndRetainsOldObservation(t *testing.T) {
 		t.Run(map[bool]string{false: "cold", true: "cached"}[cached], func(t *testing.T) {
 			setupEnv(t, func(op string, _ map[string]any) map[string]any {
 				node := map[string]any{"host": "box", "state": "LATE", "held": false,
-					"probe_error": "fabd node probe still pending", "free": map[string]any{"cores": 20, "slots": 3},
-					"running": map[string]any{"jobs": 1, "cores": 12}, "slots": 4, "budget_cores": 32}
+					"probe_error": "fabd node probe still pending", "free": map[string]any{"cores": 20},
+					"running": map[string]any{"jobs": 1, "cores": 12}, "budget_cores": 32}
 				if cached {
 					node["probe"] = map[string]any{"load": 2.5, "stale_s": 40}
 				}
@@ -63,9 +63,9 @@ func TestCapacityShowsCPUProvenanceWithoutChangingDiagnosticLoad(t *testing.T) {
 					t.Fatalf("unexpected op %s", op)
 				}
 				node := map[string]any{"host": "box", "state": "UP", "held": false,
-					"free":    map[string]any{"cores": 4, "slots": 3},
+					"free":    map[string]any{"cores": 4},
 					"running": map[string]any{"jobs": 1, "cores": 12},
-					"probe":   map[string]any{"load": 40.5}, "slots": 4, "reserve_cores": 0, "budget_cores": 32}
+					"probe":   map[string]any{"load": 40.5}, "reserve_cores": 0, "budget_cores": 32}
 				if tc.source != "" {
 					node["load_source"], node["sample_age_s"], node["unread_reason"] = tc.source, tc.age, tc.unread
 				} else {

@@ -20,7 +20,7 @@ pub mod condense;
 pub(crate) mod delegated;
 pub mod fallback;
 mod incident;
-mod owners;
+pub(crate) mod owners;
 mod render;
 mod score;
 
@@ -34,8 +34,8 @@ use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
 use fleetd_infra::heap::Reading;
 use serde_json::Value;
 
-pub use attach::{fold_carry, inline_carry, precompact, release, render_manifest, settle_consume, settle_precompact, FoldCarry, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
-pub(crate) use attach::delegated_within;
+pub use attach::{fold_carry, hook_compact, inline_carry, precompact, release, render_manifest, settle_consume, settle_precompact, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
+pub(crate) use attach::{agy_checkpoint_carry, delegated_within};
 pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, record_restore, record_withdrawal, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
 pub use incident::{settle_incident, INCIDENT};
 pub use owners::{capture, distinct, OwnerReader, OwnerWord};
@@ -93,7 +93,10 @@ impl<'a> Knobs<'a> {
     }
 
     pub fn enabled(&self, environ: &BTreeMap<String, String>, seat: Option<&str>) -> bool {
-        if self.settings.get(ENABLED_SETTING).and_then(Value::as_bool) == Some(false) { return false; }
+        let off = live_settings_doc(self.global_dir)
+            .and_then(|v| v.get(ENABLED_SETTING).and_then(Value::as_bool))
+            .or_else(|| self.settings.get(ENABLED_SETTING).and_then(Value::as_bool));
+        if off == Some(false) { return false; }
         environ.get(ENV_ENABLE).map(String::as_str) == Some("1")
             || seat.map(str::trim).filter(|s| !s.is_empty()).is_some_and(|s| self.optin.contains_key(s))
     }
@@ -196,16 +199,22 @@ fn live_settings_doc(global_dir: &Path) -> Option<Arc<Value>> {
 /// `_load_optin`: `{seat: options}` from a list of names or an object of per-seat options; {} on any fault.
 fn load_optin(global_dir: &Path) -> BTreeMap<String, serde_json::Map<String, Value>> {
     let Ok(bytes) = fleetd_infra::fs::read_regular(&store_dir(global_dir).join(OPTIN_FILE)) else { return BTreeMap::new() };
-    match fleetd_infra::json::decode::<Value>(&bytes) {
-        Ok(Value::Array(items)) => {
-            items.iter().filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), Default::default())).collect()
-        }
-        Ok(Value::Object(map)) => map
-            .into_iter()
-            .filter(|(k, v)| !k.trim().is_empty() && !matches!(v, Value::Bool(false) | Value::Null))
-            .map(|(k, v)| (k, if let Value::Object(m) = v { m } else { Default::default() }))
-            .collect(),
-        _ => BTreeMap::new(),
+    // A file that still names a seat by a former name opts in the seat that name became: a rename moves the file's entry
+    // (seats.rename_keyed_state_files), and this read covers the entry nobody moved. The current name's own entry
+    // wins, an explicit false included, so the alias merge comes before the false/null filter.
+    let entries = optin_entries(&bytes);
+    fleetd_seats::record::by_current_name(global_dir, entries, |v| !matches!(v, Value::Bool(false) | Value::Null))
+        .into_iter()
+        .map(|(k, v)| (k, if let Value::Object(m) = v { m } else { Default::default() }))
+        .collect()
+}
+
+/// The opt-in file's `(name, entry)` pairs, unfiltered: a list names seats (each `true`), an object maps them.
+fn optin_entries(bytes: &[u8]) -> Vec<(String, Value)> {
+    match fleetd_infra::json::decode::<Value>(bytes) {
+        Ok(Value::Array(items)) => items.iter().filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), Value::Bool(true))).collect(),
+        Ok(Value::Object(map)) => map.into_iter().filter(|(k, _)| !k.trim().is_empty()).collect(),
+        _ => Vec::new(),
     }
 }
 

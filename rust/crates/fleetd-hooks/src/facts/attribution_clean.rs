@@ -266,6 +266,30 @@ pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str
     Some(q.iter().cloned().collect())
 }
 
+/// The published commits that bound the push at `at` to `target`: the boundary of `rev-list <sources> --not
+/// <tips>`. Excluding them leaves the push's own walk exactly what excluding every tip leaves (a commit a tip
+/// reaches lies on a path from a source below the first tip-reached commit, which is a boundary), so the answer
+/// grows with the push, not with the destination's ref count. None where the push's sources are not plain words, or
+/// a read fails or overflows; the caller then answers every tip, as before.
+pub(super) fn bound_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str>, tips: &[String], budget: Budget) -> Option<Vec<String>> {
+    let srcs = commits(at, &push_sources(ctx, at, target)?, budget)?;
+    let mut input = String::with_capacity((srcs.len() + tips.len()) * 42);
+    for s in &srcs { input.push_str(s); input.push('\n'); }
+    for t in tips { input.push('^'); input.push_str(t); input.push('\n'); }
+    let args = ["--no-replace-objects", "rev-list", "--boundary", "--stdin"];
+    let Ok((0, out)) = run_attr_git_budget(at, &args, Some(input.as_bytes()), budget) else { return None; };
+    let (mut bound, mut walked) = (BTreeSet::new(), BTreeSet::new());
+    for line in out.lines() {
+        let (set, oid) = match line.strip_prefix('-') { Some(oid) => (&mut bound, oid), None => (&mut walked, line) };
+        if !is_oid(oid) { return None; }
+        set.insert(oid.to_string());
+    }
+    // A source a tip already reaches is not walked at all: it bounds the push itself (a push with nothing new has no
+    // boundary line, and an empty answer would read as "nothing is published").
+    bound.extend(srcs.into_iter().filter(|s| !walked.contains(s)));
+    Some(bound.into_iter().collect())
+}
+
 /// Forget the tips held for the repository at `at` under these words (one failed to read).
 pub(super) fn forget(at: &str, words: &str) {
     if let Some(gd) = find_git_dir(at) {

@@ -223,7 +223,7 @@ fn refuses_whitespace_control_chars_punctuation_and_overlong_room_names() {
         ("bell control", "ops\x07"),
         ("path traversal", "../etc/passwd"),
         ("slash", "ops/sub"),
-        ("double hash", "##fleet-main"),
+        ("double hash", "##fleet-ops"),
         ("bare hash", "#"),
         ("dot", "."),
         ("dotdot", ".."),
@@ -282,7 +282,7 @@ fn preserves_legitimate_rooms_hash_prefix_melds_and_dms() {
     let slug60_c = "c".repeat(60);
     let valid_cases: Vec<(&str, &str)> = vec![
         ("my-room", "my-room"),
-        ("#fleet-main", "fleet-main"),
+        ("#fleet-ops", "fleet-ops"),
         (
             "meld-0-standing-example-alpha-claude-example-beta-seat-ds41f",
             "meld-0-standing-example-alpha-claude-example-beta-seat-ds41f",

@@ -10,7 +10,7 @@ use fleetd_bones::kernel::secs;
 use fleetd_bones::Bones;
 use fleetd_infra::heap::HeapSize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -325,30 +325,34 @@ fn parse_run(raw_line: &[u8]) -> Option<(String, RunRow)> {
 
 // Pass one lookbehind byte to the shared bounded reader so an aligned cap does not discard
 // a whole row. The extra byte is never given to the line parser.
-fn runs_tail(bytes: &[u8], max: u64, cut: bool) -> (&[u8], bool, bool) {
+fn runs_tail_range(bytes: &[u8], max: u64, cut: bool) -> (usize, usize, bool, bool) {
     let truncated = cut || bytes.len() as u64 > max;
-    let (tail, aligned) = if bytes.len() as u64 > max {
-        (&bytes[1..], bytes[0] == b'\n')
+    let (tail_start, aligned) = if bytes.len() as u64 > max {
+        (1usize, bytes[0] == b'\n')
     } else {
-        (bytes, !cut)
+        (0usize, !cut)
     };
+    let tail = &bytes[tail_start..];
     let incomplete_final_line = !tail.is_empty() && !tail.ends_with(b"\n");
-    let complete = if incomplete_final_line {
-        tail.iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(&[][..], |i| &tail[..=i])
+    let end_rel = if incomplete_final_line {
+        tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
     } else {
-        tail
+        tail.len()
     };
-    let complete = if aligned {
-        complete
+    let start_rel = if aligned {
+        0
     } else {
-        complete
+        tail[..end_rel]
             .iter()
             .position(|&b| b == b'\n')
-            .map_or(&[][..], |i| &complete[i + 1..])
+            .map_or(end_rel, |i| i + 1)
     };
-    (complete, truncated, incomplete_final_line)
+    (tail_start + start_rel, tail_start + end_rel, truncated, incomplete_final_line)
+}
+
+fn runs_tail(bytes: &[u8], max: u64, cut: bool) -> (&[u8], bool, bool) {
+    let (start, end, truncated, incomplete_final_line) = runs_tail_range(bytes, max, cut);
+    (&bytes[start..end], truncated, incomplete_final_line)
 }
 
 /// Strict check for a live `scripts/land` `pregate green ... base=<hex> gate=<id>` stamp:
@@ -1343,16 +1347,111 @@ fn red_tests(detail: &str) -> (Vec<String>, Vec<String>, bool) {
     (new_reds.unwrap_or_default(), on_main.unwrap_or_default(), unread)
 }
 
+const DRIVER_PHASE_CACHE_CAP: usize = 8;
+
+struct DriverPhaseEntry {
+    dir_stamp: RunsStamp,
+    newest_path: Option<PathBuf>,
+    file_stamp: Option<RunsStamp>,
+    phase: Option<String>,
+}
+
+impl HeapSize for DriverPhaseEntry {
+    fn heap_bytes(&self) -> usize {
+        self.newest_path
+            .heap_bytes()
+            .saturating_add(self.phase.heap_bytes())
+    }
+}
+
+#[derive(Default)]
+struct DriverPhaseCache {
+    entries: Vec<(PathBuf, DriverPhaseEntry)>,
+}
+
+impl DriverPhaseCache {
+    fn evict(&mut self, logs: &Path) {
+        self.entries.retain(|(p, _)| p != logs);
+    }
+
+    fn put(&mut self, logs: PathBuf, entry: DriverPhaseEntry) {
+        self.entries.retain(|(p, _)| p != &logs);
+        while self.entries.len() >= DRIVER_PHASE_CACHE_CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push((logs, entry));
+    }
+}
+
+static DRIVER_PHASE_CACHE: OnceLock<Mutex<DriverPhaseCache>> = OnceLock::new();
+
+fn driver_phase_cache() -> &'static Mutex<DriverPhaseCache> {
+    DRIVER_PHASE_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![driver_phase_cache_census()]));
+        Mutex::new(DriverPhaseCache::default())
+    })
+}
+
+fn driver_phase_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "gates.land.queue_metrics_driver_phase",
+        "land/lander/queue_metrics.rs:DRIVER_PHASE_CACHE",
+        "DRIVER_PHASE_CACHE_CAP",
+    )
+    .bound(DRIVER_PHASE_CACHE_CAP);
+    let Some(cache) = DRIVER_PHASE_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(cache, |r, st| r.of(st.entries.len(), &st.entries))
+}
+
 /// The driver phase the newest driver transcript last entered (`train`, `bisect` or `pre-gate`), read from its
 /// bounded tail the way the runs history is read; None when no transcript or no phase line reads, never a guess.
 /// Positive hints only, like mainsteps' driver_pushes: a transcript that never wrote one of the three lines says
 /// nothing, and a stalled driver's phase is its last entered one, which is the evidence wanted here.
+/// Cached by settled `(logs_dir_stamp, newest_path, file_stamp)` so unchanged passes read 0 bytes and skip `read_dir`.
 pub fn driver_phase(queue_dir: &Path) -> Option<String> {
     const TAIL_BYTES: u64 = 256 * 1024;
     const DIR_ENTRIES: usize = 4096;
     let logs = queue_dir.join("logs");
-    if !check_dir_no_symlink(&logs, "logs dir").ok()? {
-        return None;
+    let dir_meta = match std::fs::symlink_metadata(&logs) {
+        Ok(m) if m.file_type().is_dir() => m,
+        _ => {
+            if let Some(cache) = DRIVER_PHASE_CACHE.get() {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).evict(&logs);
+            }
+            return None;
+        }
+    };
+    let dir_stamp = RunsStamp::from_meta(&dir_meta);
+    let cached = {
+        let mut cache = driver_phase_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.iter().position(|(p, _)| p == &logs).and_then(|pos| {
+            let entry = &cache.entries[pos].1;
+            if entry.dir_stamp != dir_stamp {
+                return None;
+            }
+            let hit = (entry.newest_path.clone(), entry.file_stamp, entry.phase.clone());
+            if pos + 1 < cache.entries.len() {
+                let moved = cache.entries.remove(pos);
+                cache.entries.push(moved);
+            }
+            Some(hit)
+        })
+    };
+    if let Some((newest_path, file_stamp, phase)) = cached {
+        match (newest_path, file_stamp) {
+            (None, None) => return phase,
+            (Some(path), Some(expected)) => {
+                if let Ok(m) = std::fs::symlink_metadata(&path) {
+                    if m.file_type().is_file() && RunsStamp::from_meta(&m) == expected {
+                        return phase;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     let entries = std::fs::read_dir(&logs).ok()?;
     let mut newest: Option<((i64, i64, String), PathBuf)> = None;
@@ -1377,21 +1476,51 @@ pub fn driver_phase(queue_dir: &Path) -> Option<String> {
             newest = Some((key, entry.path()));
         }
     }
-    let (_, path) = newest?;
-    let (bytes, _, _) = fleetd_infra::fs::read_no_follow_meta(&path, TAIL_BYTES, true).ok()?;
+    let Some((_, path)) = newest else {
+        if stamp_is_settled(&dir_stamp)
+            && std::fs::symlink_metadata(&logs).is_ok_and(|m| m.file_type().is_dir() && RunsStamp::from_meta(&m) == dir_stamp)
+        {
+            driver_phase_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
+                logs,
+                DriverPhaseEntry { dir_stamp, newest_path: None, file_stamp: None, phase: None },
+            );
+        }
+        return None;
+    };
+    let (bytes, _, fmeta) = fleetd_infra::fs::read_no_follow_meta(&path, TAIL_BYTES, true).ok()?;
+    let file_stamp = RunsStamp::from_meta(&fmeta);
     let text = String::from_utf8_lossy(&bytes);
+    let mut phase = None;
     for line in text.lines().rev() {
         if line.contains("driving a train of") {
-            return Some("train".into());
+            phase = Some("train".into());
+            break;
         }
         if line.contains("batch bisect") {
-            return Some("bisect".into());
+            phase = Some("bisect".into());
+            break;
         }
         if line.contains("pre-gating") {
-            return Some("pre-gate".into());
+            phase = Some("pre-gate".into());
+            break;
         }
     }
-    None
+    if stamp_is_settled(&dir_stamp)
+        && stamp_is_settled(&file_stamp)
+        && std::fs::symlink_metadata(&logs).is_ok_and(|m| m.file_type().is_dir() && RunsStamp::from_meta(&m) == dir_stamp)
+        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file() && RunsStamp::from_meta(&m) == file_stamp)
+    {
+        driver_phase_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
+            logs,
+            DriverPhaseEntry {
+                dir_stamp,
+                newest_path: Some(path),
+                file_stamp: Some(file_stamp),
+                phase: phase.clone(),
+            },
+        );
+    }
+    phase
 }
 
 /// The stack's land layer reading (fleetd-bones stack_pass/layers.rs `land_layer`) from these metrics: the waiting
@@ -1461,39 +1590,469 @@ pub fn stack_reading(m: &QueueMetrics) -> fleetd_bones::stack_pass::layers::Land
     }
 }
 
+const GATE_COSTS_TAIL_BYTES: u64 = 512 * 1024;
+const GATE_COSTS_CACHE_CAP: usize = 16;
+const GATE_COSTS_PROBE_BYTES: usize = 128;
+const GATE_COSTS_RACY_NS: i128 = 2_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateCostKind {
+    BaselineMatchingBase,
+    TrainOrPregate,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct GateCostRow {
+    line_start: u64,
+    at: f64,
+    is_green_with_staging: bool,
+    kind: GateCostKind,
+    head: Option<String>,
+    node: String,
+    parts: Vec<(String, f64)>,
+}
+
+impl HeapSize for GateCostRow {
+    fn heap_bytes(&self) -> usize {
+        self.head
+            .heap_bytes()
+            .saturating_add(self.node.heap_bytes())
+            .saturating_add(self.parts.heap_bytes())
+    }
+}
+
+struct GateCostsCacheEntry {
+    stamp: RunsStamp,
+    offset: u64,
+    head_probe: Vec<u8>,
+    tail_probe: Vec<u8>,
+    rows: Arc<VecDeque<GateCostRow>>,
+}
+
+impl HeapSize for GateCostsCacheEntry {
+    fn heap_bytes(&self) -> usize {
+        self.head_probe
+            .heap_bytes()
+            .saturating_add(self.tail_probe.heap_bytes())
+            .saturating_add(self.rows.heap_bytes())
+    }
+}
+
+#[derive(Default)]
+struct GateCostsCache {
+    entries: Vec<(PathBuf, GateCostsCacheEntry)>,
+}
+
+impl GateCostsCache {
+    fn evict(&mut self, path: &Path) {
+        self.entries.retain(|(p, _)| p != path);
+    }
+
+    fn put(&mut self, path: PathBuf, entry: GateCostsCacheEntry) {
+        self.entries.retain(|(p, _)| p != &path);
+        while self.entries.len() >= GATE_COSTS_CACHE_CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push((path, entry));
+    }
+}
+
+static GATE_COSTS_CACHE: OnceLock<Mutex<GateCostsCache>> = OnceLock::new();
+
+fn gate_costs_cache() -> &'static Mutex<GateCostsCache> {
+    GATE_COSTS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![gate_costs_cache_census()]));
+        Mutex::new(GateCostsCache::default())
+    })
+}
+
+fn gate_costs_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "gates.land.queue_metrics_gate_costs",
+        "land/lander/queue_metrics.rs:GATE_COSTS_CACHE",
+        "GATE_COSTS_CACHE_CAP",
+    )
+    .bound(GATE_COSTS_CACHE_CAP);
+    let Some(cache) = GATE_COSTS_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(cache, |r, st| r.of(st.entries.len(), &st.entries))
+}
+
+fn evict_gate_costs_cache(path: &Path) {
+    if let Some(cache) = GATE_COSTS_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).evict(path);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GATE_COSTS_NOW_SHIFT_NS: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
+}
+
+fn stamp_is_settled(stamp: &RunsStamp) -> bool {
+    let mtime_ns = i128::from(stamp.mtime) * 1_000_000_000 + i128::from(stamp.mtime_nsec);
+    let ctime_ns = i128::from(stamp.ctime) * 1_000_000_000 + i128::from(stamp.ctime_nsec);
+    fleetd_infra::time::unix_now_ns().is_some_and(|now| {
+        #[cfg(test)]
+        let now = now.saturating_add(TEST_GATE_COSTS_NOW_SHIFT_NS.with(std::cell::Cell::get));
+        now - mtime_ns.max(ctime_ns) >= GATE_COSTS_RACY_NS
+    })
+}
+
+fn parse_gate_cost_row(line_start: u64, raw_line: &[u8]) -> Option<GateCostRow> {
+    let row: Value = serde_json::from_slice(raw_line).ok()?;
+    let at = row["at"].as_f64().filter(|&at| at > 0.0)?;
+    let (Some(verdict @ ("green" | "red")), Some(node), Some(parts_obj)) = (
+        row["verdict"].as_str(),
+        row["node"].as_str(),
+        row["parts"].as_object(),
+    ) else {
+        return None;
+    };
+    let cpu = |v: &Value| v["cpu_s"].as_u64();
+    if node.is_empty() || node == "-" || !parts_obj.values().any(|v| cpu(v).is_some()) {
+        return None;
+    }
+    let is_green_with_staging = verdict == "green" && cpu(&row["parts"]["staging"]).is_some();
+    if !is_green_with_staging {
+        return Some(GateCostRow {
+            line_start,
+            at,
+            is_green_with_staging: false,
+            kind: GateCostKind::Other,
+            head: None,
+            node: node.to_owned(),
+            parts: Vec::new(),
+        });
+    }
+    let head = row["head"]
+        .as_str()
+        .filter(|h| crate::land::git::is_oid(h))
+        .map(str::to_owned);
+    let kind = match (row["kind"].as_str(), head.as_deref()) {
+        (Some("baseline"), Some(h)) if row["base"].as_str() == Some(h) => {
+            GateCostKind::BaselineMatchingBase
+        }
+        (Some("train" | "pregate"), Some(_)) => GateCostKind::TrainOrPregate,
+        _ => GateCostKind::Other,
+    };
+    let parts = if kind == GateCostKind::Other {
+        Vec::new()
+    } else {
+        parts_obj
+            .iter()
+            .filter_map(|(part, cost)| cpu(cost).map(|s| (part.clone(), s as f64)))
+            .collect()
+    };
+    Some(GateCostRow {
+        line_start,
+        at,
+        is_green_with_staging: true,
+        kind,
+        head,
+        node: node.to_owned(),
+        parts,
+    })
+}
+
+fn push_gate_cost_lines(complete: &[u8], base_offset: u64, out: &mut VecDeque<GateCostRow>) {
+    let mut pos = 0usize;
+    for raw in complete.split_inclusive(|&b| b == b'\n') {
+        let line_start = base_offset + pos as u64;
+        pos += raw.len();
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        if let Some(parsed) = parse_gate_cost_row(line_start, line) {
+            out.push_back(parsed);
+        }
+    }
+}
+
+struct GateCostAppendCandidate {
+    stamp: RunsStamp,
+    offset: u64,
+    head_probe: Vec<u8>,
+    tail_probe: Vec<u8>,
+    rows: Arc<VecDeque<GateCostRow>>,
+}
+
+fn read_head_probe_fh(fh: &mut std::fs::File, file_len: u64) -> io::Result<Vec<u8>> {
+    let want = file_len.min(GATE_COSTS_PROBE_BYTES as u64) as usize;
+    if want == 0 {
+        return Ok(Vec::new());
+    }
+    fh.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; want];
+    fh.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_head_probe(path: &Path, file_len: u64) -> io::Result<Vec<u8>> {
+    let want = file_len.min(GATE_COSTS_PROBE_BYTES as u64) as usize;
+    if want == 0 {
+        return Ok(Vec::new());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut fh = fleetd_infra::fs::open_no_follow(path, &mut opts, true)?;
+    if !fh.metadata()?.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut buf = vec![0u8; want];
+    fh.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+struct GateCostsDelta {
+    stamp: RunsStamp,
+    buf: Vec<u8>,
+    head_probe: Vec<u8>,
+}
+
+fn read_verified_gate_costs_delta(
+    path: &Path,
+    prev: &GateCostAppendCandidate,
+) -> io::Result<Option<GateCostsDelta>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut fh = fleetd_infra::fs::open_no_follow(path, &mut opts, true)?;
+    let fmeta = fh.metadata()?;
+    if !fmeta.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if fmeta.dev() != prev.stamp.dev
+        || fmeta.ino() != prev.stamp.ino
+        || fmeta.len() <= prev.offset
+        || fmeta.len() - prev.offset > GATE_COSTS_TAIL_BYTES
+    {
+        return Ok(None);
+    }
+    if !prev.head_probe.is_empty() {
+        let mut head = vec![0u8; prev.head_probe.len()];
+        fh.seek(SeekFrom::Start(0))?;
+        if fh.read_exact(&mut head).is_err() || head != prev.head_probe {
+            return Ok(None);
+        }
+    }
+    let probe_len = prev.tail_probe.len();
+    let Some(read_start) = prev.offset.checked_sub(probe_len as u64) else {
+        return Ok(None);
+    };
+    let delta_total = fmeta.len().saturating_sub(read_start);
+    let Ok(need) = usize::try_from(delta_total) else {
+        return Ok(None);
+    };
+    fh.seek(SeekFrom::Start(read_start))?;
+    let mut buf = Vec::with_capacity(need);
+    (&mut fh).take(delta_total).read_to_end(&mut buf)?;
+    if buf.len() != need || buf[..probe_len] != prev.tail_probe[..] {
+        return Ok(None);
+    }
+    let head_probe = if prev.head_probe.len() == GATE_COSTS_PROBE_BYTES {
+        prev.head_probe.clone()
+    } else {
+        read_head_probe_fh(&mut fh, fmeta.len())?
+    };
+    Ok(Some(GateCostsDelta {
+        stamp: RunsStamp::from_meta(&fmeta),
+        buf,
+        head_probe,
+    }))
+}
+
+fn load_gate_cost_rows(path: &Path) -> Result<Arc<VecDeque<GateCostRow>>, String> {
+    let pre_stamp = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => Some(RunsStamp::from_meta(&m)),
+        Err(e) => {
+            evict_gate_costs_cache(path);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        Ok(_) => {
+            evict_gate_costs_cache(path);
+            None
+        }
+    };
+
+    if let Some(stamp) = pre_stamp {
+        let candidate = {
+            let mut cache = gate_costs_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = cache.entries.iter().position(|(p, _)| p == path) {
+                let entry = &cache.entries[pos].1;
+                if entry.stamp == stamp && stamp_is_settled(&stamp) {
+                    let hit = Arc::clone(&entry.rows);
+                    if pos + 1 < cache.entries.len() {
+                        let moved = cache.entries.remove(pos);
+                        cache.entries.push(moved);
+                    }
+                    return Ok(hit);
+                }
+                if entry.stamp.dev == stamp.dev
+                    && entry.stamp.ino == stamp.ino
+                    && stamp.file_len > entry.offset
+                    && stamp.file_len - entry.offset <= GATE_COSTS_TAIL_BYTES
+                    && (entry.offset == 0 || !entry.tail_probe.is_empty())
+                {
+                    Some(GateCostAppendCandidate {
+                        stamp: entry.stamp,
+                        offset: entry.offset,
+                        head_probe: entry.head_probe.clone(),
+                        tail_probe: entry.tail_probe.clone(),
+                        rows: Arc::clone(&entry.rows),
+                    })
+                } else {
+                    cache.entries.remove(pos);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(prev) = candidate {
+            match read_verified_gate_costs_delta(path, &prev) {
+                Ok(Some(GateCostsDelta {
+                    stamp: after_stamp,
+                    buf,
+                    head_probe: new_head,
+                })) => {
+                    let probe_len = prev.tail_probe.len();
+                    let appended = &buf[probe_len..];
+                    let complete_len = appended
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |i| i + 1);
+                    let mut next = (*prev.rows).clone();
+                    if complete_len > 0 {
+                        push_gate_cost_lines(&appended[..complete_len], prev.offset, &mut next);
+                    }
+                    let keep_floor = after_stamp.file_len.saturating_sub(GATE_COSTS_TAIL_BYTES);
+                    while next.front().is_some_and(|r| r.line_start < keep_floor) {
+                        next.pop_front();
+                    }
+                    let (new_offset, new_probe) = if complete_len > 0 {
+                        let consumed = probe_len + complete_len;
+                        let keep = GATE_COSTS_PROBE_BYTES.min(consumed);
+                        (
+                            prev.offset + complete_len as u64,
+                            buf[consumed - keep..consumed].to_vec(),
+                        )
+                    } else {
+                        (prev.offset, prev.tail_probe)
+                    };
+                    let rows = Arc::new(next);
+                    if std::fs::symlink_metadata(path).is_ok_and(|post| {
+                        post.file_type().is_file() && RunsStamp::from_meta(&post) == after_stamp
+                    }) {
+                        let mut cache =
+                            gate_costs_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        cache.put(
+                            path.to_path_buf(),
+                            GateCostsCacheEntry {
+                                stamp: after_stamp,
+                                offset: new_offset,
+                                head_probe: new_head,
+                                tail_probe: new_probe,
+                                rows: Arc::clone(&rows),
+                            },
+                        );
+                    }
+                    return Ok(rows);
+                }
+                Ok(None) => {
+                    let mut cache = gate_costs_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    cache
+                        .entries
+                        .retain(|(p, e)| p != path || e.stamp != prev.stamp);
+                }
+                Err(e) => {
+                    evict_gate_costs_cache(path);
+                    return Err(format!("{}: {e}", path.display()));
+                }
+            }
+        }
+    }
+
+    let (bytes, cut, fmeta) =
+        fleetd_infra::fs::read_no_follow_meta(path, GATE_COSTS_TAIL_BYTES + 1, true)
+            .map_err(|e| {
+                evict_gate_costs_cache(path);
+                format!("{}: {e}", path.display())
+            })?;
+    let (complete_rel, end_in_bytes, _, _) = runs_tail_range(&bytes, GATE_COSTS_TAIL_BYTES, cut);
+    let complete = &bytes[complete_rel..end_in_bytes];
+    let file_len = fmeta.len();
+    let read_base = file_len.saturating_sub(bytes.len() as u64);
+    let complete_start = read_base + complete_rel as u64;
+    let mut rows = VecDeque::new();
+    push_gate_cost_lines(complete, complete_start, &mut rows);
+    let rows = Arc::new(rows);
+    let new_offset = read_base + end_in_bytes as u64;
+    let at_line_boundary = new_offset == 0 || (end_in_bytes > 0 && bytes[end_in_bytes - 1] == b'\n');
+    if fmeta.is_file() && at_line_boundary {
+        let after_stamp = RunsStamp::from_meta(&fmeta);
+        if std::fs::symlink_metadata(path).is_ok_and(|post| {
+            post.file_type().is_file() && RunsStamp::from_meta(&post) == after_stamp
+        }) {
+            let keep = GATE_COSTS_PROBE_BYTES.min(end_in_bytes);
+            let tail_probe = bytes[end_in_bytes - keep..end_in_bytes].to_vec();
+            let head_probe = if read_base == 0 {
+                let keep_head = GATE_COSTS_PROBE_BYTES.min(bytes.len());
+                bytes[..keep_head].to_vec()
+            } else {
+                read_head_probe(path, file_len).map_err(|e| {
+                    evict_gate_costs_cache(path);
+                    format!("{}: {e}", path.display())
+                })?
+            };
+            let mut cache = gate_costs_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.put(
+                path.to_path_buf(),
+                GateCostsCacheEntry {
+                    stamp: after_stamp,
+                    offset: new_offset,
+                    head_probe,
+                    tail_probe,
+                    rows: Arc::clone(&rows),
+                },
+            );
+        }
+    } else {
+        evict_gate_costs_cache(path);
+    }
+    Ok(rows)
+}
+
 /// The parts' prices from the newest rows of `gate-costs.jsonl` (scripts/land `gate_costs`: one row per judged default
 /// gate, with its node and the CPU seconds of each part). Only green gates are compared: a red one stops early. A part
 /// needs two green gates now and three before them on one node, and at least a minute of CPU, under which a price is noise.
 fn gate_prices(queue_dir: &Path, last_push_s: Option<f64>, now_s: f64, pushed: &HashSet<&str>) -> Result<fleetd_bones::stack_pass::layers::GatePrices, String> {
     use fleetd_bones::stack_pass::layers::{GatePrices, PartPrice};
-    const TAIL_BYTES: u64 = 512 * 1024;
     const MIN_CPU_S: f64 = 60.0;
     let path = queue_dir.join("gate-costs.jsonl");
-    let (bytes, cut, _) = fleetd_infra::fs::read_no_follow_meta(&path, TAIL_BYTES + 1, true).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (complete, _, _) = runs_tail(&bytes, TAIL_BYTES, cut);
+    let rows = load_gate_cost_rows(&path)?;
     let mut newest_s: Option<f64> = None;
     let mut costs: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
-    for row in complete.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
-        let Some(at) = row["at"].as_f64().filter(|&at| at > 0.0 && at <= now_s) else { continue };
-        let (Some(verdict @ ("green" | "red")), Some(node), Some(parts)) =
-            (row["verdict"].as_str(), row["node"].as_str(), row["parts"].as_object()) else { continue };
-        let cpu = |v: &Value| v["cpu_s"].as_u64();
-        if node.is_empty() || node == "-" || !parts.values().any(|v| cpu(v).is_some()) { continue; }
+    for row in rows.iter() {
+        if row.at > now_s {
+            continue;
+        }
         // Even a red gate shows the writer is alive. A timestamp alone does not.
-        newest_s = Some(newest_s.map_or(at, |n| n.max(at)));
+        newest_s = Some(newest_s.map_or(row.at, |n| n.max(row.at)));
         // Staging is absent from selective gates. A green train may never be pushed; join the
         // exact head to typed pushed results, not the candidate's tip, free text or a ticket count.
-        if verdict != "green" || cpu(&row["parts"]["staging"]).is_none() { continue; }
-        let Some(head) = row["head"].as_str().filter(|h| crate::land::git::is_oid(h)) else { continue };
-        match row["kind"].as_str() {
-            Some("baseline") if row["base"].as_str() == Some(head) => (),
-            Some("train" | "pregate") if pushed.contains(head) => (),
+        if !row.is_green_with_staging {
+            continue;
+        }
+        match row.kind {
+            GateCostKind::BaselineMatchingBase => (),
+            GateCostKind::TrainOrPregate
+                if row.head.as_deref().is_some_and(|h| pushed.contains(h)) => (),
             _ => continue,
         }
-        for (part, cost) in parts {
-            if let Some(seconds) = cpu(cost) {
-                costs.entry((node.to_owned(), part.clone())).or_default().push(seconds as f64);
-            }
+        for (part, seconds) in &row.parts {
+            costs.entry((row.node.clone(), part.clone())).or_default().push(*seconds);
         }
     }
     let newest_s = newest_s.ok_or_else(|| format!("{}: no row reads", path.display()))?;
@@ -1795,6 +2354,194 @@ mod tests {
         assert_eq!(checks(&got), ("checks".into(), "fast".into(), 240.0, 245.0), "one dear run is an odd run");
         std::fs::write(dir.join("gate-costs.jsonl"), text + &row(113, "fast", "green", 490)).unwrap();
         assert_eq!(checks(&read(None).unwrap()), ("checks".into(), "fast".into(), 480.0, 245.0), "two in a row are its price");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_metrics_thread_rchar() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn gate_prices_caches_unchanged_and_seeks_on_append_with_rchar_bound_and_parity() {
+        use std::io::Write as _;
+        let dir = scratch("prices-rchar");
+        let path = dir.join("gate-costs.jsonl");
+        let make_row = |at: u64, node: &str, verdict: &str, checks: u64| {
+            let parts = json!({
+                "checks": {"cpu_s": checks, "wall_s": 9},
+                "staging": {"cpu_s": 3, "wall_s": 1},
+                "pad": "x".repeat(220)
+            });
+            let head = format!("{at:040x}");
+            json!({"at": at, "kind": "baseline", "head": head, "base": head, "node": node, "verdict": verdict, "parts": parts})
+                .to_string()
+                + "\n"
+        };
+
+        // Write >512 KiB of gate-costs.jsonl (matching live ~591 KiB file).
+        let mut f = std::fs::File::create(&path).unwrap();
+        let mut at = 1_000u64;
+        let mut total = 0usize;
+        while total < 600 * 1024 {
+            let line = make_row(at, "fast", "green", 240);
+            f.write_all(line.as_bytes()).unwrap();
+            total += line.len();
+            at += 1;
+        }
+        f.flush().unwrap();
+        drop(f);
+        struct GateCostsShiftGuard(i128);
+        impl Drop for GateCostsShiftGuard {
+            fn drop(&mut self) {
+                TEST_GATE_COSTS_NOW_SHIFT_NS.with(|c| c.set(self.0));
+            }
+        }
+        let prev_shift = TEST_GATE_COSTS_NOW_SHIFT_NS.with(|c| {
+            let p = c.get();
+            c.set(10_000_000_000);
+            p
+        });
+        let _shift_guard = GateCostsShiftGuard(prev_shift);
+
+        let pushed = HashSet::new();
+        let first = gate_prices(&dir, Some(at as f64), (at + 100) as f64, &pushed).unwrap();
+        assert_eq!(first.newest_s, (at - 1) as f64);
+        assert_eq!(first.parts.len(), 1);
+        assert_eq!(first.parts[0].now_s, 240.0);
+
+        // 10 unchanged settled calls must read ~0 bytes (not 10 x 512 KiB = 5 MiB).
+        #[cfg(target_os = "linux")]
+        let r0 = queue_metrics_thread_rchar();
+        for _ in 0..10 {
+            let got = gate_prices(&dir, Some(at as f64), (at + 100) as f64, &pushed).unwrap();
+            assert_eq!(got, first);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let unchanged_rchar = queue_metrics_thread_rchar().saturating_sub(r0);
+            eprintln!("[METRIC gate_prices_10_unchanged] rchar={unchanged_rchar} bytes");
+            assert!(
+                unchanged_rchar < 32 * 1024,
+                "10 unchanged settled gate_prices calls must read < 32 KiB, got {unchanged_rchar} bytes"
+            );
+        }
+
+        // 5 small appends must read O(delta) bytes (not 5 x 512 KiB = 2.5 MiB) and reflect the new prices.
+        #[cfg(target_os = "linux")]
+        let r1 = queue_metrics_thread_rchar();
+        for checks in [480u64, 490, 500, 510, 520] {
+            let mut af = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            af.write_all(make_row(at, "fast", "green", checks).as_bytes()).unwrap();
+            drop(af);
+            let got = gate_prices(&dir, Some(at as f64), (at + 100) as f64, &pushed).unwrap();
+            assert_eq!(got.newest_s, at as f64);
+            at += 1;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let append_rchar = queue_metrics_thread_rchar().saturating_sub(r1);
+            eprintln!("[METRIC gate_prices_5_appends] rchar={append_rchar} bytes");
+            assert!(
+                append_rchar < 64 * 1024,
+                "5 small appends to >512 KiB gate-costs.jsonl must read < 64 KiB, got {append_rchar} bytes"
+            );
+        }
+        let after_appends = gate_prices(&dir, Some(at as f64), (at + 100) as f64, &pushed).unwrap();
+        assert_eq!(after_appends.parts[0].now_s, 510.0, "min of last two (510, 520)");
+
+        // Growing in-place rewrite on same inode (changes bytes before prior offset AND grows) must reset via 128-byte probe.
+        {
+            let mut rw = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+            let mut body = String::new();
+            for i in 0..5u64 {
+                body.push_str(&make_row(1_500 + i, "fast", "green", 300));
+            }
+            while body.len() < total + 4096 {
+                body.push_str(&make_row(1_600, "fast", "green", 300));
+            }
+            rw.write_all(body.as_bytes()).unwrap();
+            rw.flush().unwrap();
+        }
+        let after_growing_rewrite = gate_prices(&dir, Some(1_700.0), 1_700.0, &pushed).unwrap();
+        assert_eq!(after_growing_rewrite.newest_s, 1_600.0);
+        assert_eq!(after_growing_rewrite.parts[0].now_s, 300.0, "128-byte probe must catch growing in-place rewrite");
+
+        // Truncation resets cleanly.
+        std::fs::write(&path, make_row(2_000, "slow", "green", 300)).unwrap();
+        let after_trunc = gate_prices(&dir, None, 2_100.0, &pushed).unwrap();
+        assert_eq!(after_trunc.newest_s, 2_000.0);
+        assert!(after_trunc.parts.is_empty(), "single row has too few samples for a price");
+
+        // Atomic rename (new inode) resets cleanly.
+        let tmp = dir.join("gate-costs.jsonl.new");
+        std::fs::write(&tmp, make_row(2_500, "slow", "green", 310)).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let after_rot = gate_prices(&dir, None, 2_600.0, &pushed).unwrap();
+        assert_eq!(after_rot.newest_s, 2_500.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_prices_handles_first_partial_line_empty_and_oversized_partial_without_panicking() {
+        use std::io::Write as _;
+        let dir = scratch("prices-first-partial");
+        let path = dir.join("gate-costs.jsonl");
+        let pushed = HashSet::new();
+        let make_row = |at: u64| {
+            let parts = json!({"checks": {"cpu_s": 240, "wall_s": 9}, "staging": {"cpu_s": 3, "wall_s": 1}});
+            let head = format!("{at:040x}");
+            json!({"at": at, "kind": "baseline", "head": head, "base": head, "node": "fast", "verdict": "green", "parts": parts})
+                .to_string()
+        };
+
+        // 1. Empty file must return Err("no row reads") cleanly, not panic.
+        std::fs::write(&path, b"").unwrap();
+        assert!(
+            gate_prices(&dir, None, 5_000.0, &pushed)
+                .unwrap_err()
+                .contains("no row reads")
+        );
+
+        // 2. First partial line (no trailing '\n', empty runs_tail) must not panic on offset math,
+        // and completing it on the next append must parse cleanly.
+        let full = make_row(3_000);
+        let (prefix, suffix) = full.split_at(full.len() / 2);
+        std::fs::write(&path, prefix.as_bytes()).unwrap();
+        assert!(
+            gate_prices(&dir, None, 5_000.0, &pushed)
+                .unwrap_err()
+                .contains("no row reads")
+        );
+        {
+            let mut af = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(af, "{suffix}").unwrap();
+        }
+        let completed = gate_prices(&dir, None, 5_000.0, &pushed).unwrap();
+        assert_eq!(completed.newest_s, 3_000.0);
+
+        // 3. Oversized single partial line (> 512 KiB without '\n') must not panic or poison the cache.
+        let giant = vec![b'x'; (GATE_COSTS_TAIL_BYTES as usize) + 1024];
+        std::fs::write(&path, &giant).unwrap();
+        assert!(
+            gate_prices(&dir, None, 5_000.0, &pushed)
+                .unwrap_err()
+                .contains("no row reads")
+        );
+        {
+            let mut af = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(af, "\n{}", make_row(4_000)).unwrap();
+        }
+        let after_giant = gate_prices(&dir, None, 5_000.0, &pushed).unwrap();
+        assert_eq!(after_giant.newest_s, 4_000.0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2742,6 +3489,71 @@ mod tests {
         assert_eq!(main_r.bound, Some(MAIN_CACHE_CAP));
         assert!(main_r.entries >= 1 && main_r.entries <= MAIN_CACHE_CAP, "{main_r:?}");
         assert!(main_r.bytes.unwrap_or(0) > 0, "{main_r:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn driver_phase_caches_unchanged_logs_dir_and_invalidates_on_append_or_new_log() {
+        let dir = scratch("driver-phase-cache");
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log1 = logs.join("driver.pinned.abcdef012345.1000.log");
+        let mut body = "x".repeat(300_000);
+        body.push_str("\n2026-12-20T04:00:00Z driving a train of 3\n");
+        std::fs::write(&log1, &body).unwrap();
+
+        // Advance thread-local test clock > 2s past writes so stat stamps are settled without
+        // mutating process-wide clocks for parallel sibling tests.
+        struct ShiftGuard(i128);
+        impl Drop for ShiftGuard {
+            fn drop(&mut self) {
+                TEST_GATE_COSTS_NOW_SHIFT_NS.with(|c| c.set(self.0));
+            }
+        }
+        let prev_shift = TEST_GATE_COSTS_NOW_SHIFT_NS.with(|c| {
+            let p = c.get();
+            c.set(3_000_000_000);
+            p
+        });
+        let _settled = ShiftGuard(prev_shift);
+
+        // 1. Cold call reads tail and detects "train".
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        assert_eq!(driver_phase(&dir).as_deref(), Some("train"));
+        let cold = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(b0);
+        assert!(cold >= 200_000, "cold driver_phase should read tail >= 200 KB, got {cold}");
+
+        // 2. 10 warm calls on unchanged logs dir + file must hit stat cache (~0 bytes read).
+        let b1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        for _ in 0..10 {
+            assert_eq!(driver_phase(&dir).as_deref(), Some("train"));
+        }
+        let warm = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(b1);
+        assert!(
+            warm < 16_384,
+            "10 warm driver_phase calls must hit stat cache (< 16 KB), got {warm} B (cold 1x={cold} B)"
+        );
+
+        // 3. Appending a new phase line to the same log invalidates immediately.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log1).unwrap();
+            writeln!(f, "2026-12-20T04:01:00Z batch bisect step 1").unwrap();
+        }
+        assert_eq!(driver_phase(&dir).as_deref(), Some("bisect"));
+
+        // 4. Adding a newer driver log invalidates immediately.
+        let log2 = logs.join("driver.pinned.abcdef012345.2000.log");
+        std::fs::write(&log2, "2026-12-20T04:02:00Z pre-gating ticket 1\n").unwrap();
+        let future = std::time::SystemTime::now() + Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&log2)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(future))
+            .unwrap();
+        assert_eq!(driver_phase(&dir).as_deref(), Some("pre-gate"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

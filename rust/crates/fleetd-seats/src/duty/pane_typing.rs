@@ -13,9 +13,9 @@ pub(super) fn seat_type_line(duty: &SeatsDuty, seat: &str, line: &str) -> TypeAs
 }
 
 /// The one gated pane typer's facade for `seat`: the hold gate, the presence windows, judged by the record's harness (`fleet seat type` and the queued relaunch).
-pub(super) fn seat_gate<'a>(hs: &DutyHostSettings<'_>, host: &'a dyn crate::host::PaneHost, holds: &'a DutyHolds<'a>, record: &Map<String, Value>) -> crate::host::Gated<'a> {
+pub(super) fn seat_gate<'a>(hs: &DutyHostSettings<'_>, host: &'a dyn crate::host::PaneHost, holds: &'a dyn crate::host::Holds, record: &Map<String, Value>) -> crate::host::Gated<'a> {
     use crate::host::Settings;
-    crate::host::Gated::new(host, Some(holds), Some(hs.number("seats.presence_prompt_s").unwrap_or(300.0)), hs.number("seats.presence_settle_s").unwrap_or(2.0))
+    crate::host::Gated::new(host, Some(holds), hs.number("seats.presence_settle_s").unwrap_or(2.0))
         .with_harness(record.get("harness").and_then(Value::as_str))
         .with_parked_relay(crate::host::parked_relay_enabled(hs))
 }
@@ -118,8 +118,35 @@ impl DutyHolds<'_> {
     }
 }
 
+/// Identity of a node drain's own maintenance rest (`node`, `gen`, `rest_at`) so the drain's
+/// `stop_at_turn_end` can type `/exit` through the maintenance rest it just wrote while still
+/// refusing any other hold (freeze, desired-down, wall park, owner rest, or another drain's rest).
+#[derive(Clone, Copy)]
+pub(super) struct DrainRest<'a> {
+    pub(super) node: &'a str,
+    pub(super) gen: &'a str,
+    pub(super) rest_at: Option<f64>,
+}
+
+pub(super) struct DrainHolds<'a> {
+    pub(super) inner: DutyHolds<'a>,
+    pub(super) drain_rest: DrainRest<'a>,
+}
+
+impl crate::host::Holds for DrainHolds<'_> {
+    fn hold_episode(&self, seat: &str) -> Result<(Option<String>, Option<String>), crate::host::HostError> {
+        self.inner.hold_episode_with(seat, Some(&self.drain_rest))
+    }
+}
+
 impl crate::host::Holds for DutyHolds<'_> {
     fn hold_episode(&self, seat: &str) -> Result<(Option<String>, Option<String>), crate::host::HostError> {
+        self.hold_episode_with(seat, None)
+    }
+}
+
+impl DutyHolds<'_> {
+    fn hold_episode_with(&self, seat: &str, drain_rest: Option<&DrainRest<'_>>) -> Result<(Option<String>, Option<String>), crate::host::HostError> {
         use crate::host::HostError;
         use crate::lifecycle::{episode, park_binding, PARK_FIELD, PARK_TERMINAL};
         let held = |why: String, token: String| Ok((Some(why), Some(token)));
@@ -143,7 +170,14 @@ impl crate::host::Holds for DutyHolds<'_> {
             match crate::wake::read::rest_record(&self.duty.global_dir, seat) {
                 crate::wake::Reader::Unknown(why) => return Err(HostError::unreadable(why)),
                 crate::wake::Reader::Read(r) if !crate::wake::rest::over(&r, now) => {
-                    return held(crate::wake::rest::phrase(&r), "rest".into());
+                    let own_drain = drain_rest.is_some_and(|d| {
+                        Some(r.at) == d.rest_at
+                            && crate::nodedrain::maintenance_of(&r)
+                                .is_some_and(|(n, g)| n == d.node && g == d.gen)
+                    });
+                    if !own_drain {
+                        return held(crate::wake::rest::phrase(&r), "rest".into());
+                    }
                 }
                 _ => {}
             }
@@ -548,13 +582,13 @@ impl SeatsDuty {
         {
             use crate::host::Settings as _;
             let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
-            let (prompt_s, settle_s) = (hs.number("seats.presence_prompt_s").unwrap_or(300.0), hs.number("seats.presence_settle_s").unwrap_or(2.0));
+            let settle_s = hs.number("seats.presence_settle_s").unwrap_or(2.0);
             let mut read = || host.draft(pane).unwrap_or(Err(crate::host::HostError::unreadable("no draft slot")));
             let mut sleep = |s: f64| {
                 if !s.is_finite() || s <= 0.0 { return; }
                 if let Ok(d) = std::time::Duration::try_from_secs_f64(s) { std::thread::sleep(d); }
             };
-            if let Some(why) = crate::host::attended(&mut read, None, Some(prompt_s), settle_s, epoch_s(), &mut sleep) {
+            if let Some(why) = crate::host::attended(&mut read, settle_s, &mut sleep) {
                 return refused(format!("{FENCE_PRESENT}: {why}"));
             }
         }

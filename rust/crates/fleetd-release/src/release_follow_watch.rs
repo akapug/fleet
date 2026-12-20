@@ -1,7 +1,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The watch's settings (catalog keys `release.follow.watch_*` and `release.follow.notice_room`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -45,6 +45,13 @@ pub struct WatchSettings {
     #[serde(default)]
     pub answer_unanswered_per_min: f64,
     pub notice_room: String,
+    /// The service unit this tick runs in (its own cgroup, [`self_unit`]). A timer's process is no seat: the fleet client
+    /// signs its post with this unit's enrolled key and no other (unitkey.go), and refuses it keyless when none is enrolled.
+    #[serde(default)]
+    pub own_unit: Option<String>,
+    /// The trusted unit map (`<global>/unit-identities.json`, the record `fleet unit enrol` writes); None binds none.
+    #[serde(default)]
+    pub unit_map: Option<PathBuf>,
 }
 
 impl WatchSettings {
@@ -52,7 +59,8 @@ impl WatchSettings {
     pub fn off() -> Self {
         Self { window_s: 0, revert: false, cores_max: 0.0, sustain_s: 300, warm_s: 420, call_rate_x: 0.0, baseline_s: 60, unanswered_ticks: 0,
             unit_cores_max: 0.0, unit_sustain_s: 300, unit_warm_s: 420, answer_samples: 0, answer_sample_s: 60, answer_min_calls: 100,
-            answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, notice_room: "release".to_owned() }
+            answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, notice_room: "release".to_owned(),
+            own_unit: None, unit_map: None }
     }
 }
 
@@ -481,6 +489,60 @@ pub fn stats_fields(data: &serde_json::Value, pid: u32) -> Option<(u64, Option<u
     Some((data.get("uptime_s")?.as_u64()?, data.get("totals").and_then(|t| t.get("calls")).and_then(serde_json::Value::as_u64)))
 }
 
+/// The service unit whose cgroup holds this process, from /proc/self/cgroup's text, as the fleet client reads it (unitkey.go
+/// unitOf): the leaf of the unified line when it names a .service. A shell or a seat's scope reads None.
+pub fn unit_of(cgroup: &str) -> Option<String> {
+    cgroup.trim().lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let (Some("0"), Some(_), Some(path)) = (parts.next(), parts.next(), parts.next()) else { return None };
+        let leaf = path.rsplit('/').next().unwrap_or_default();
+        (leaf.ends_with(".service") && leaf != ".service").then(|| leaf.to_owned())
+    })
+}
+
+/// The service unit this process runs in, or None (run by hand, or the cgroup unread).
+pub fn self_unit() -> Option<String> {
+    let bytes = fleetd_infra::fs::read_regular(Path::new("/proc/self/cgroup")).ok()?;
+    unit_of(&String::from_utf8_lossy(&bytes))
+}
+
+/// Whether the unit map enrols `unit` with a key the client would take (unitkey.go unitKey: a named identity, an absolute
+/// key path, a regular file). Err says why not.
+pub fn unit_enrolment(map: &Path, unit: &str) -> Result<(), String> {
+    let bytes = fleetd_infra::fs::read_regular(map).map_err(|e| format!("{} does not read ({e})", map.display()))?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} is not JSON ({e})", map.display()))?;
+    let entry = doc.get("units").and_then(|u| u.get(unit)).ok_or_else(|| format!("{} enrols no {unit}", map.display()))?;
+    if entry.get("name").and_then(serde_json::Value::as_str).is_none_or(str::is_empty) {
+        return Err(format!("its entry in {} names no identity", map.display()));
+    }
+    let key = entry.get("key").and_then(serde_json::Value::as_str).map(PathBuf::from).filter(|k| k.is_absolute())
+        .ok_or_else(|| format!("its entry in {} names no absolute key file", map.display()))?;
+    if !std::fs::metadata(&key).is_ok_and(|m| m.is_file()) {
+        return Err(format!("its key file {} is not a file", key.display()));
+    }
+    Ok(())
+}
+
+/// What a refused notice adds to the tick's line: the unit the post ran as and, when the map enrols no key for it, the
+/// enrol command an operator runs. A tick in no service unit (run by hand) names the unit its timer runs, the one the
+/// follower writes from UNIT_BASE, said as its timer's unit so it is never read as the caller's. An enrolled unit is named
+/// too, and only that: the map cannot prove the key loads or the client's identity matches, so the refusal stands as said.
+pub fn refusal_note(s: &WatchSettings) -> String {
+    let timer_unit = format!("{}.service", crate::release_follower::UNIT_BASE);
+    let (unit, lead) = match s.own_unit.as_deref() {
+        Some(unit) => (unit, String::new()),
+        None => (timer_unit.as_str(), "; this tick runs in no service unit, so no unit key signs its notice; its timer's unit".to_owned()),
+    };
+    let enrolled = match s.unit_map.as_deref() {
+        Some(map) => unit_enrolment(map, unit),
+        None => Err("no unit map is bound".to_owned()),
+    };
+    match enrolled {
+        Ok(()) => format!("{lead}{}{unit} is enrolled", if lead.is_empty() { "; " } else { " " }),
+        Err(why) => format!("{lead}{}{unit} has no enrolled key ({why}); enrol it: fleet unit enrol {unit} --apply", if lead.is_empty() { "; " } else { " " }),
+    }
+}
+
 pub fn notice_argv(s: &WatchSettings, sha: &str, text: &str) -> Vec<String> {
     ["fleet", "chat", "post", "--idempotency-key", &format!("current-follow-watch-{sha}"), "--room", &s.notice_room, "--", text]
         .map(str::to_owned).to_vec()
@@ -495,7 +557,16 @@ mod tests {
     const PREV: &str = "d5752c5c2b659da335b4b5f6057157f20511d42e";
 
     fn on() -> WatchSettings {
-        WatchSettings { window_s: 1200, revert: true, cores_max: 0.8, sustain_s: 300, warm_s: 420, call_rate_x: 1.5, baseline_s: 60, unanswered_ticks: 2, unit_cores_max: 0.8, unit_sustain_s: 300, unit_warm_s: 420, answer_samples: 3, answer_sample_s: 60, answer_min_calls: 100, answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, notice_room: "release".to_owned() }
+        WatchSettings { window_s: 1200, revert: true, cores_max: 0.8, sustain_s: 300, warm_s: 420, call_rate_x: 1.5, baseline_s: 60, unanswered_ticks: 2, unit_cores_max: 0.8, unit_sustain_s: 300, unit_warm_s: 420, answer_samples: 3, answer_sample_s: 60, answer_min_calls: 100, answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, notice_room: "release".to_owned(), own_unit: None, unit_map: None }
+    }
+
+    #[test]
+    fn unit_of_reads_the_service_leaf_as_the_client_does() {
+        let svc = "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-x-follow.service\n";
+        assert_eq!(unit_of(svc).as_deref(), Some("fleet-x-follow.service"));
+        assert_eq!(unit_of("0::/user.slice/user-1000.slice/user@1000.service/app.slice/seat-1.scope\n"), None, "a seat's scope");
+        assert_eq!(unit_of("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"), None, "the user manager is no unit");
+        assert_eq!(unit_of("1:name=systemd:/x.service\n"), None, "only the unified line");
     }
 
     fn armed(baseline: Option<Baseline>) -> Watch {
@@ -651,7 +722,7 @@ mod tests {
     /// WorkingDirectory names a release or the estate's live link; a timer or a foreign unit is not one.
     #[test]
     fn release_units_are_the_services_naming_a_release_or_live() {
-        let t = std::env::temp_dir().join(format!("currentwatch-units-{}", std::process::id()));
+        let t = std::env::temp_dir().join(format!("release-follow-watch-units-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&t);
         let estate = t.join("estate/runtime");
         let units = t.join("units");

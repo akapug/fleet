@@ -48,6 +48,8 @@ const UPKEEP_WIRES: &[&str] = &[
     "Run `fleet sessions resume-brief` and follow it",
     "Run `fleet seat resume-turn",
     "You were just RELAUNCHED (fleet seat resume",
+    "Fresh conversation on release ",
+    "You were cut off by the agy account wall at ",
 ];
 const K_TYPED_WINDOW: &str = "punt.typed_window_s";
 const K_RELAY_WINDOW: &str = "resumeturn.relay_text_window_secs";
@@ -143,7 +145,9 @@ fn lead_matches(template: &str, words: &str) -> bool {
         lead.push(Lead::Seat);
         rest = &rest[open + len + 2..];
     }
-    lead.push(Lead::Words(rest));
+    if !rest.is_empty() {
+        lead.push(Lead::Words(rest));
+    }
     if let Some(Lead::Words(last)) = lead.last_mut() {
         *last = last.trim_end();
     }
@@ -1388,7 +1392,7 @@ mod first_turn_tests {
         }
         assert!(!upkeep_prompt("restart the seat after a restart of your process", &none));
         assert!(!upkeep_prompt("You are starting fresh as seat ", &none), "a seat name is one word, never empty");
-        let boot = fleetd_seats::panewake_watches::boot_line("fleet-main-qwen-2");
+        let boot = fleetd_seats::panewake_watches::boot_line("fleet-worker-2");
         assert!(upkeep_prompt(&boot, &none), "the boot watch's typed line is fleet's: {boot}");
         assert!(upkeep_prompt(&format!("[from fleet] {boot}"), &none), "a poster label before it");
         assert!(!upkeep_prompt(&format!("he wrote: {boot}"), &none), "quoted inside his words");

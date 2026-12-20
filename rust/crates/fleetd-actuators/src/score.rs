@@ -32,8 +32,6 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum stdout bytes accepted from a single `git` read in `src_trunk_git`.
 const GIT_OUTPUT_MAX: usize = 8 * 1024 * 1024;
-const EARLY_FLEET_PROJECT: &str = "fleet";
-const CURRENT_FLEET_PROJECT: &str = "fleet";
 
 const MEASURES: [(&str, &[&str]); 8] = [
     ("main_reds", &["trunk_ci"]),
@@ -208,19 +206,32 @@ fn project_path(projects: &Map<String, Value>, name: &str) -> Option<String> {
         .map(|p| py_text(Some(p)))
 }
 
+fn project_path_by_basename(projects: &Map<String, Value>, name: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for entry in projects.values() {
+        let Some(path) = entry.get("path").filter(|p| truthy(p)).map(|p| py_text(Some(p))) else {
+            continue;
+        };
+        if Path::new(&path).file_name().and_then(|n| n.to_str()) == Some(name) {
+            if found.as_deref().is_some_and(|prev| prev != path.as_str()) {
+                return None;
+            }
+            found = Some(path);
+        }
+    }
+    found
+}
+
+/// Resolve a declaring metric's `repo`, else the registered path of the first declaring project
+/// (exact registry key first, then a unique registered checkout whose path basename matches `project`).
 fn project_repo(binds: &Binds, decls: &[&Decl]) -> Result<String, String> {
     if let Some(repo) = decls.iter().find_map(|d| d.repo.clone()) {
         return Ok(repo);
     }
     let projects = registry_projects(&binds.global_dir)?;
     if let Some(project) = decls.iter().find_map(|d| d.project.as_deref()) {
-        let path = project_path(&projects, project).or_else(|| {
-            if project == EARLY_FLEET_PROJECT {
-                project_path(&projects, CURRENT_FLEET_PROJECT)
-            } else {
-                None
-            }
-        });
+        let path = project_path(&projects, project)
+            .or_else(|| project_path_by_basename(&projects, project));
         return path.ok_or_else(|| format!("project {project} names no repo path"));
     }
     Err("no metric declared a repo or a project".into())
@@ -803,7 +814,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fmt_val_matches_prior_python_fmt() {
+    fn fmt_val_formats_numbers_and_null() {
         assert_eq!(fmt_val(&Value::Null), "?");
         assert_eq!(fmt_val(&json!(0)), "0");
         assert_eq!(fmt_val(&json!(0.0)), "0");
@@ -818,7 +829,7 @@ mod tests {
 
     #[test]
     fn serve_formats_table_handles_help_errors_and_blind_rc() {
-        let dir = std::env::temp_dir().join(format!("current-score-unit-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-score-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let binds = Binds {
@@ -858,7 +869,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("current-score-{label}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-score-{label}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -886,40 +897,57 @@ mod tests {
     }
 
     #[test]
-    fn project_repo_resolves_fleet_current_after_row15_and_never_prior() {
-        let dir = scratch("row15");
+    fn project_repo_resolves_exact_key_then_unique_path_basename() {
+        let dir = scratch("project-repo");
         let binds = binds_at(&dir);
         let fleet = fleet_decl("fleet");
         let other = fleet_decl("other");
 
-        let post_row15 = json!({
+        // Alias registry key whose path basename is `fleet` resolves when exact `projects.fleet` is absent;
+        // an archive entry whose basename differs is never matched.
+        let alias_reg = json!({
             "projects": {
-                "fleet": {"path": "/srv/fleet"},
-                "fleet-main": {"path": "/srv/fleet-main"}
+                "fleet-trunk": {"path": "/srv/fleet"},
+                "fleet-archive": {"path": "/srv/fleet-archive"}
             }
         });
-        std::fs::write(dir.join("registry.json"), post_row15.to_string()).unwrap();
+        std::fs::write(dir.join("registry.json"), alias_reg.to_string()).unwrap();
         assert_eq!(project_repo(&binds, &[&fleet]).unwrap(), "/srv/fleet");
         assert_eq!(
             project_repo(&binds, &[&other]).unwrap_err(),
             "project other names no repo path"
         );
 
-        let post_rename = json!({
+        // Exact `projects.fleet` wins over any basename-matched alias.
+        let exact_reg = json!({
             "projects": {
-                "fleet": {"path": "/srv/fleet"},
-                "fleet": {"path": "/srv/fleet"}
+                "fleet": {"path": "/srv/primary/fleet"},
+                "fleet-trunk": {"path": "/srv/fleet"}
             }
         });
-        std::fs::write(dir.join("registry.json"), post_rename.to_string()).unwrap();
-        assert_eq!(project_repo(&binds, &[&fleet]).unwrap(), "/srv/fleet");
+        std::fs::write(dir.join("registry.json"), exact_reg.to_string()).unwrap();
+        assert_eq!(project_repo(&binds, &[&fleet]).unwrap(), "/srv/primary/fleet");
 
-        let prior_only = json!({
+        // Ambiguous basename matches fail closed.
+        let ambiguous_reg = json!({
             "projects": {
-                "fleet-main": {"path": "/srv/fleet-main"}
+                "fleet-a": {"path": "/srv/a/fleet"},
+                "fleet-b": {"path": "/srv/b/fleet"}
             }
         });
-        std::fs::write(dir.join("registry.json"), prior_only.to_string()).unwrap();
+        std::fs::write(dir.join("registry.json"), ambiguous_reg.to_string()).unwrap();
+        assert_eq!(
+            project_repo(&binds, &[&fleet]).unwrap_err(),
+            "project fleet names no repo path"
+        );
+
+        // Archive-only registry: never falls back to a mismatched basename.
+        let archive_only = json!({
+            "projects": {
+                "fleet-archive": {"path": "/srv/fleet-archive"}
+            }
+        });
+        std::fs::write(dir.join("registry.json"), archive_only.to_string()).unwrap();
         assert_eq!(
             project_repo(&binds, &[&fleet]).unwrap_err(),
             "project fleet names no repo path"
@@ -964,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_reads_fleet_current_trunk_git_and_disables_repo_fsmonitor() {
+    fn refresh_reads_trunk_git_and_disables_repo_fsmonitor() {
         let dir = scratch("trunk-git");
         let repo = dir.join("fleet");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1006,9 +1034,10 @@ mod tests {
         assert_eq!(git(&repo_str, &["config", "--get", "core.hooksPath"]).unwrap().trim(), "/dev/null");
         assert!(!marker.exists(), "hostile core.fsmonitor must not execute");
 
+        // Alias-keyed registry whose path basename is `fleet`: `refresh` reads `lands_24h` live.
         let reg = json!({
             "projects": {
-                "fleet": {"path": repo_str}
+                "fleet-trunk": {"path": repo_str}
             }
         });
         std::fs::write(dir.join("registry.json"), reg.to_string()).unwrap();

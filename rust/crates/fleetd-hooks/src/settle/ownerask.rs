@@ -141,40 +141,106 @@ fn ownerask_project_root(state_root: &Path, seat: &str, cwd: Option<&str>, home_
     Ok(path.map(|p| PathBuf::from(oa_expanduser(p, home_dir))))
 }
 
-/// `owneraskcites._stamp`: what moves when a clone's HEAD moves (HEAD itself, the ref it names, packed-refs).
+fn oa_is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn oa_safe_git_ref(r: &str) -> bool {
+    use std::path::Component;
+    r.starts_with("refs/")
+        && !r.contains(['\\', '\0'])
+        && Path::new(r).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// `owneraskcites._stamp`: what moves when a clone's HEAD moves (HEAD itself, and either its loose ref or packed-refs).
 fn ownerask_stamp(repo: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    use std::path::Component;
     let git = repo.join(".git");
     let head = String::from_utf8(read_regular(&git.join("HEAD")).ok()?).ok()?.trim().to_string();
     let mut parts = vec![head.clone()];
-    let mut names: Vec<String> = Vec::new();
     if let Some(raw_ref) = head.strip_prefix("ref: ") {
         let r = raw_ref.trim();
-        let safe = r.starts_with("refs/")
-            && !r.contains(['\\', '\0'])
-            && Path::new(r).components().all(|c| matches!(c, Component::Normal(_)));
-        if !safe {
+        if !oa_safe_git_ref(r) {
             return None;
         }
-        names.push(r.to_string());
-    }
-    names.push("packed-refs".to_string());
-    for name in names {
-        match fs::symlink_metadata(git.join(&name)).ok().filter(|st| st.file_type().is_file()) {
+        match fs::symlink_metadata(git.join(r)).ok().filter(|st| st.file_type().is_file()) {
             Some(st) => {
+                // In Git a loose ref always shadows packed-refs; omit packed-refs so unrelated ref packing
+                // never triggers false rescans while HEAD is unchanged.
                 let ns = st.mtime().saturating_mul(1_000_000_000).saturating_add(st.mtime_nsec());
-                parts.push(format!("{name}|{ns}|{}", st.size()));
+                parts.push(format!("{r}|{}|{ns}|{}", st.ino(), st.size()));
             }
-            None => parts.push(format!("{name}|-")),
+            None => {
+                parts.push(format!("{r}|-"));
+                match fs::symlink_metadata(git.join("packed-refs")).ok().filter(|st| st.file_type().is_file()) {
+                    Some(st) => {
+                        let ns = st.mtime().saturating_mul(1_000_000_000).saturating_add(st.mtime_nsec());
+                        parts.push(format!("packed-refs|{}|{ns}|{}", st.ino(), st.size()));
+                    }
+                    None => parts.push("packed-refs|-".to_string()),
+                }
+            }
         }
     }
     Some(parts.join("\n"))
 }
 
+/// Resolve `HEAD` to its exact commit OID without spawning `git` when `.git/HEAD` is detached or names a loose ref.
+fn ownerask_head_oid(repo: &Path) -> Option<String> {
+    let git = repo.join(".git");
+    if let Some(head_str) = read_regular(&git.join("HEAD")).ok().and_then(|b| String::from_utf8(b).ok()) {
+        let head = head_str.trim();
+        if oa_is_hex_oid(head) {
+            return Some(head.to_string());
+        }
+        if let Some(raw_ref) = head.strip_prefix("ref: ") {
+            let r = raw_ref.trim();
+            if !oa_safe_git_ref(r) {
+                return None;
+            }
+            if let Some(ref_str) = read_regular(&git.join(r)).ok().and_then(|b| String::from_utf8(b).ok()) {
+                let oid = ref_str.trim();
+                if oa_is_hex_oid(oid) {
+                    return Some(oid.to_string());
+                }
+            }
+        }
+    }
+    let (rc, out) = ownerask_git(repo, &["rev-parse", "--verify", "HEAD^{commit}"], None)?;
+    if rc != 0 {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&out).trim().to_string();
+    oa_is_hex_oid(&oid).then_some(oid)
+}
+
 /// `owneraskcites._git`: `git -C repo ARGS` with optional stdin, global config hidden, no optional locks, 10 s bound.
 fn ownerask_git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Option<(i32, Vec<u8>)> {
     ownerask_git_with_timeout(repo, args, input, Duration::from_secs(10))
+}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug)]
+struct TestGitStats {
+    total_calls: u64,
+    cat_file_calls: u64,
+    cat_file_bytes: u64,
+}
+
+#[cfg(test)]
+fn test_git_stats_map() -> &'static Mutex<HashMap<PathBuf, TestGitStats>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, TestGitStats>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn test_git_stats_for(repo: &Path) -> TestGitStats {
+    test_git_stats_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(repo)
+        .copied()
+        .unwrap_or_default()
 }
 
 fn ownerask_git_with_timeout(repo: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -> Option<(i32, Vec<u8>)> {
@@ -202,7 +268,41 @@ fn ownerask_git_with_timeout(repo: &Path, args: &[&str], input: Option<&[u8]>, t
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1");
     let got = fleetd_infra::child::capped(&mut cmd, input, timeout, OWNERASK_GIT_MAX_BYTES).ok()?;
+    #[cfg(test)]
+    {
+        let mut map = test_git_stats_map().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(repo.to_path_buf()).or_default();
+        entry.total_calls += 1;
+        if args.contains(&"cat-file") {
+            entry.cat_file_calls += 1;
+            entry.cat_file_bytes += got.out.len() as u64;
+        }
+    }
     got.code().map(|code| (code, got.out))
+}
+
+fn ownerask_head_commit_ts(repo: &Path) -> f64 {
+    let head_oid = ownerask_head_oid(repo);
+    let cached = head_oid.as_deref().zip(OA_REPO_SCANS.get()).and_then(|(oid, cache)| {
+        let map = cache.lock().ok()?;
+        map.get(repo).filter(|e| e.head_oid == oid).and_then(|e| e.head_commit_ts)
+    });
+    if let Some(ts) = cached {
+        return ts;
+    }
+    let rev = head_oid.as_deref().unwrap_or("HEAD");
+    let ts = ownerask_git(repo, &["log", "-1", "--format=%ct", rev], None)
+        .filter(|(rc, _)| *rc == 0)
+        .and_then(|(_, o)| String::from_utf8_lossy(&o).trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    if let Some((oid, cache)) = head_oid.as_deref().zip(OA_REPO_SCANS.get()) {
+        if let Ok(mut map) = cache.lock() {
+            if let Some(entry) = map.get_mut(repo).filter(|e| e.head_oid == oid) {
+                entry.head_commit_ts = Some(ts);
+            }
+        }
+    }
+    ts
 }
 
 /// `owneraskcites.clones(root, limit)`: the root itself when it is a repo, else each child holding a `.git` directory.
@@ -212,13 +312,12 @@ fn ownerask_clones(root: &Path, limit: i64) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(root) else { return Vec::new() };
     let mut names: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
     names.sort();
-    let mut out: Vec<(f64, PathBuf)> = names.into_iter().map(|n| root.join(n)).filter(|p| p.join(".git").is_dir()).map(|p| {
-        let when = ownerask_git(&p, &["log", "-1", "--format=%ct", "HEAD"], None)
-            .filter(|(rc, _)| *rc == 0)
-            .and_then(|(_, o)| String::from_utf8_lossy(&o).trim().parse::<f64>().ok())
-            .unwrap_or(0.0);
-        (when, p)
-    }).collect();
+    let mut out: Vec<(f64, PathBuf)> = names
+        .into_iter()
+        .map(|n| root.join(n))
+        .filter(|p| p.join(".git").is_dir())
+        .map(|p| (ownerask_head_commit_ts(&p), p))
+        .collect();
     out.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let take = if limit < 0 { out.len().saturating_sub(limit.unsigned_abs() as usize) } else { (limit as usize).min(out.len()) };
     out.into_iter().take(take).map(|(_, p)| p).collect()
@@ -244,15 +343,39 @@ pub(crate) struct OaSite {
     pub(crate) words: BTreeSet<String>,
 }
 
-/// One project's held doc read: the ask sites of every clone, and each clone's
+/// Settings tuple that invalidates a project's held doc scan when changed.
+type OaConfigKey = (i64, String, Vec<String>);
+
+/// One project's held doc read: the ask sites of every clone, its settings key, and each clone's
 /// stamp when read (`sites_now`'s `_SITES[root]`).
 struct OaHeld {
+    config_key: OaConfigKey,
     sites: Vec<OaSite>,
     stamps: Vec<(PathBuf, Option<String>)>,
 }
 
 /// Maximum distinct project roots held in `ownerask_held()`.
 const OA_HELD_SCANS_MAX: usize = 64;
+
+/// Maximum distinct git clones held in `OA_REPO_SCANS`.
+const OA_REPO_SCANS_MAX: usize = 128;
+
+/// Above this many changed doc paths between cached HEAD and new HEAD, run a single full grep instead of literal argv.
+const OA_INCREMENTAL_MAX_PATHS: usize = 256;
+
+/// One clone's parsed doc asks cached by exact `(head_oid, rx_pattern, globs)` so unchanged clones spawn 0 git calls
+/// and moving HEADs update incrementally via `git diff-tree`.
+#[derive(Clone)]
+struct OaRepoScan {
+    head_oid: String,
+    rx_pattern: String,
+    globs: Vec<String>,
+    asks_by_path: BTreeMap<String, Vec<OaDocAsk>>,
+    head_commit_ts: Option<f64>,
+}
+
+type OaRepoScansMap = HashMap<PathBuf, OaRepoScan>;
+static OA_REPO_SCANS: OnceLock<Mutex<OaRepoScansMap>> = OnceLock::new();
 
 /// The scans held per project root, and the roots a background scan is filling.
 type OaHeldScans = Mutex<(HashMap<PathBuf, OaHeld>, BTreeSet<PathBuf>)>;
@@ -369,6 +492,7 @@ fn oa_key_text(line: &str, rx: &Regex) -> (String, String) {
 }
 
 /// One `doc_asks` row before the repo path is known.
+#[derive(Clone, Debug, PartialEq)]
 struct OaDocAsk { line: usize, raw: String, cited: BTreeSet<String>, kt: String, kp: String }
 
 /// `owneraskcites.doc_asks`: every place `text` asks the owner.
@@ -403,10 +527,10 @@ fn oa_doc_asks(text: &str, rx: &Regex) -> Vec<OaDocAsk> {
     out
 }
 
-/// `owneraskcites._blobs`: `{path: text}` at HEAD via one `cat-file --batch`.
-fn ownerask_blobs(repo: &Path, paths: &[String]) -> Option<BTreeMap<String, String>> {
+/// `owneraskcites._blobs`: `{path: text}` at `rev` via one `cat-file --batch`.
+fn ownerask_blobs(repo: &Path, rev: &str, paths: &[String]) -> Option<BTreeMap<String, String>> {
     if paths.is_empty() { return Some(BTreeMap::new()); }
-    let input: String = paths.iter().map(|p| format!("HEAD:{p}\n")).collect();
+    let input: String = paths.iter().map(|p| format!("{rev}:{p}\n")).collect();
     let (rc, out) = ownerask_git(repo, &["cat-file", "--batch"], Some(input.as_bytes()))?;
     if rc != 0 { return None; }
     let (mut texts, mut at) = (BTreeMap::new(), 0usize);
@@ -422,15 +546,236 @@ fn ownerask_blobs(repo: &Path, paths: &[String]) -> Option<BTreeMap<String, Stri
     Some(texts)
 }
 
-/// `owneraskcites.scan` for one clone: every committed doc line matching `rx`.
-fn ownerask_scan_repo(repo: &Path, rx: &Regex, globs: &[String]) -> Option<Vec<(String, OaDocAsk)>> {
-    let mut args = vec!["grep", "-l", "-I", "-i", "-F", "-e", "owner", "HEAD", "--"];
+/// Translate a safe subset of `owner_asks.ask_pattern` into a pure POSIX ERE superset prefilter for
+/// `git grep -E -i --all-match`. Works on every `git` build without PCRE2 (`USE_LIBPCRE`): strips leading `(?i)`,
+/// turns `(?:` into `(`, and drops `\b` word boundaries (strictly widening the prefilter so false negatives are
+/// impossible; Rust's `oa_doc_asks` still applies the exact `fleetd_infra::regex::python` regex to every candidate).
+/// Any complex or non-ERE syntax returns `None` and falls back seamlessly to `-F -e owner`.
+fn oa_ere_prefilter(raw_pattern: &str) -> Option<String> {
+    if raw_pattern.is_empty() || !raw_pattern.is_ascii() {
+        return None;
+    }
+    const ERE_REJECT: &[u8] = b"^$[{\r\n\0";
+    const ERE_ESCAPED_METAS: &[u8] = b".?+*()|\\[]{}^$";
+    let rest = raw_pattern.strip_prefix("(?i)").unwrap_or(raw_pattern);
+    let bytes = rest.as_bytes();
+    let mut ere = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let cur = bytes[i];
+        if ERE_REJECT.contains(&cur) {
+            return None;
+        }
+        match cur {
+            b'(' if bytes.get(i + 1) == Some(&b'?') => {
+                if bytes.get(i + 2) == Some(&b':') {
+                    ere.push('(');
+                    i += 3;
+                } else {
+                    return None;
+                }
+            }
+            b'\\' => {
+                let &next = bytes.get(i + 1)?;
+                if next == b'b' {
+                    if matches!(bytes.get(i + 2), Some(b'?' | b'*' | b'+' | b'{')) {
+                        return None;
+                    }
+                    i += 2;
+                } else if ERE_ESCAPED_METAS.contains(&next) {
+                    ere.push('\\');
+                    ere.push(next as char);
+                    i += 2;
+                } else {
+                    return None;
+                }
+            }
+            b'+' | b'*' | b'?' => {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    return None;
+                }
+                ere.push(cur as char);
+                i += 1;
+            }
+            b => {
+                ere.push(b as char);
+                i += 1;
+            }
+        }
+    }
+    if ere.is_empty()
+        || ere.starts_with('|')
+        || ere.ends_with('|')
+        || ere.contains("||")
+        || ere.contains("(|")
+        || ere.contains("|)")
+        || ere.contains("()")
+    {
+        return None;
+    }
+    Some(ere)
+}
+
+fn oa_parse_grep_z_paths(rev: &str, out: &[u8]) -> Vec<String> {
+    let prefix = format!("{rev}:");
+    out.split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| String::from_utf8_lossy(entry).strip_prefix(&prefix).map(str::to_string))
+        .collect()
+}
+
+fn ownerask_grep_candidates(
+    repo: &Path,
+    rev: &str,
+    rx_pattern: &str,
+    pathspecs: &[String],
+    literal_pathspecs: bool,
+) -> Option<Vec<String>> {
+    if let Some(ere) = oa_ere_prefilter(rx_pattern) {
+        let mut args: Vec<&str> = Vec::with_capacity(pathspecs.len() + 15);
+        if literal_pathspecs {
+            args.push("--literal-pathspecs");
+        }
+        args.extend([
+            "grep", "-z", "-l", "-I", "-i", "--all-match", "-E",
+            "-e", "owner", "-e", ere.as_str(), rev, "--",
+        ]);
+        args.extend(pathspecs.iter().map(String::as_str));
+        if let Some((_, out)) = ownerask_git(repo, &args, None).filter(|(rc, _)| *rc == 0 || *rc == 1) {
+            return Some(oa_parse_grep_z_paths(rev, &out));
+        }
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(pathspecs.len() + 11);
+    if literal_pathspecs {
+        args.push("--literal-pathspecs");
+    }
+    args.extend(["grep", "-z", "-l", "-I", "-i", "-F", "-e", "owner", rev, "--"]);
+    args.extend(pathspecs.iter().map(String::as_str));
+    let (rc, out) = ownerask_git(repo, &args, None)?;
+    if rc != 0 && rc != 1 {
+        return None;
+    }
+    Some(oa_parse_grep_z_paths(rev, &out))
+}
+
+fn ownerask_diff_doc_paths(repo: &Path, prev_oid: &str, head_oid: &str, globs: &[String]) -> Option<Vec<String>> {
+    let mut args: Vec<&str> = Vec::with_capacity(globs.len() + 8);
+    args.extend(["diff-tree", "--no-commit-id", "-r", "--name-only", "-z", prev_oid, head_oid, "--"]);
     args.extend(globs.iter().map(String::as_str));
     let (rc, out) = ownerask_git(repo, &args, None)?;
-    if rc != 0 && rc != 1 { return None; }
-    let paths: Vec<String> = String::from_utf8_lossy(&out).lines().filter_map(|l| l.split_once(':').map(|(_, p)| p.to_string())).collect();
-    let blobs = ownerask_blobs(repo, &paths)?;
-    Some(blobs.into_iter().flat_map(|(path, text)| oa_doc_asks(&text, rx).into_iter().map(move |a| (path.clone(), a))).collect())
+    if rc != 0 {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::new();
+    for entry in out.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let p = String::from_utf8_lossy(entry).into_owned();
+        if seen.insert(p.clone()) {
+            paths.push(p);
+        }
+    }
+    Some(paths)
+}
+
+fn oa_flatten_asks(asks_by_path: &BTreeMap<String, Vec<OaDocAsk>>) -> Vec<(String, OaDocAsk)> {
+    asks_by_path
+        .iter()
+        .flat_map(|(path, asks)| asks.iter().cloned().map(move |a| (path.clone(), a)))
+        .collect()
+}
+
+fn oa_store_repo_scan(repo: &Path, scan: OaRepoScan) {
+    let cache = OA_REPO_SCANS.get_or_init(Default::default);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let preserved_ts = map.get(repo).filter(|e| e.head_oid == scan.head_oid).and_then(|e| e.head_commit_ts);
+    let mut scan = scan;
+    if scan.head_commit_ts.is_none() {
+        scan.head_commit_ts = preserved_ts;
+    }
+    if map.len() >= OA_REPO_SCANS_MAX && !map.contains_key(repo) {
+        map.clear();
+    }
+    map.insert(repo.to_path_buf(), scan);
+}
+
+fn ownerask_scan_incremental(
+    repo: &Path,
+    prev_oid: &str,
+    head_oid: &str,
+    rx: &Regex,
+    rx_pattern: &str,
+    globs: &[String],
+    mut asks_by_path: BTreeMap<String, Vec<OaDocAsk>>,
+) -> Option<BTreeMap<String, Vec<OaDocAsk>>> {
+    let changed = ownerask_diff_doc_paths(repo, prev_oid, head_oid, globs)
+        .filter(|c| c.len() <= OA_INCREMENTAL_MAX_PATHS)?;
+    if !changed.is_empty() {
+        for path in &changed {
+            asks_by_path.remove(path);
+        }
+        let matched = ownerask_grep_candidates(repo, head_oid, rx_pattern, &changed, true)?;
+        if !matched.is_empty() {
+            let blobs = ownerask_blobs(repo, head_oid, &matched)?;
+            for (path, text) in blobs {
+                let asks = oa_doc_asks(&text, rx);
+                if !asks.is_empty() {
+                    asks_by_path.insert(path, asks);
+                }
+            }
+        }
+    }
+    Some(asks_by_path)
+}
+
+/// `owneraskcites.scan` for one clone: every committed doc line matching `rx`, memoized by exact HEAD commit OID
+/// with incremental `git diff-tree` updates and PCRE2 candidate narrowing.
+fn ownerask_scan_repo(repo: &Path, rx: &Regex, rx_pattern: &str, globs: &[String]) -> Option<Vec<(String, OaDocAsk)>> {
+    let head_oid = ownerask_head_oid(repo)?;
+    let cached_prev = OA_REPO_SCANS.get().and_then(|cache| {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(repo)?;
+        if entry.rx_pattern != rx_pattern || entry.globs != globs {
+            return None;
+        }
+        Some((entry.head_oid == head_oid, entry.head_oid.clone(), entry.asks_by_path.clone()))
+    });
+
+    if let Some((true, _, asks_by_path)) = cached_prev {
+        return Some(oa_flatten_asks(&asks_by_path));
+    }
+
+    if let Some((false, prev_oid, prev_asks)) = cached_prev {
+        if let Some(asks_by_path) = ownerask_scan_incremental(repo, &prev_oid, &head_oid, rx, rx_pattern, globs, prev_asks) {
+            let out = oa_flatten_asks(&asks_by_path);
+            oa_store_repo_scan(repo, OaRepoScan {
+                head_oid,
+                rx_pattern: rx_pattern.to_string(),
+                globs: globs.to_vec(),
+                asks_by_path,
+                head_commit_ts: None,
+            });
+            return Some(out);
+        }
+    }
+
+    let paths = ownerask_grep_candidates(repo, &head_oid, rx_pattern, globs, false)?;
+    let blobs = ownerask_blobs(repo, &head_oid, &paths)?;
+    let mut asks_by_path: BTreeMap<String, Vec<OaDocAsk>> = BTreeMap::new();
+    for (path, text) in blobs {
+        let asks = oa_doc_asks(&text, rx);
+        if !asks.is_empty() {
+            asks_by_path.insert(path, asks);
+        }
+    }
+    let out = oa_flatten_asks(&asks_by_path);
+    oa_store_repo_scan(repo, OaRepoScan {
+        head_oid,
+        rx_pattern: rx_pattern.to_string(),
+        globs: globs.to_vec(),
+        asks_by_path,
+        head_commit_ts: None,
+    });
+    Some(out)
 }
 
 /// `list(get(owner_asks.doc_globs))`.
@@ -448,14 +793,22 @@ fn oa_rx(settings: &Settings) -> Option<Regex> {
     python(&py_str(&oa_setting(settings, "owner_asks.ask_pattern")?)).ok()
 }
 
+fn oa_config_key(settings: &Settings) -> Option<OaConfigKey> {
+    let limit = oa_py_int(&oa_setting(settings, "owner_asks.max_repos")?)?;
+    let globs = oa_globs(settings)?;
+    let raw_pattern = oa_setting(settings, "owner_asks.ask_pattern").map(|v| py_str(&v)).unwrap_or_default();
+    Some((limit, raw_pattern, globs))
+}
+
 /// `owneraskcites.doc_sites` for one project root.
 fn ownerask_read(settings: &Settings, root: &Path) -> Option<OaHeld> {
-    let (limit, globs, rx) = (oa_py_int(&oa_setting(settings, "owner_asks.max_repos")?)?, oa_globs(settings)?, oa_rx(settings));
+    let (limit, rx_pattern, globs) = oa_config_key(settings)?;
+    let rx = (!rx_pattern.is_empty()).then(|| python(&rx_pattern).ok()).flatten().or_else(|| oa_rx(settings));
     let clones = ownerask_clones(root, limit);
     let (mut seen, mut sites) = (HashSet::new(), Vec::new());
     if let Some(rx) = &rx {
         for repo in &clones {
-            let Some(rows) = ownerask_scan_repo(repo, rx, &globs) else { continue };
+            let Some(rows) = ownerask_scan_repo(repo, rx, &rx_pattern, &globs) else { continue };
             let repo_name = repo.file_name().and_then(|s| s.to_str()).unwrap_or("");
             for (path, ask) in rows {
                 if seen.insert((path.clone(), ask.raw.clone())) {
@@ -470,7 +823,7 @@ fn ownerask_read(settings: &Settings, root: &Path) -> Option<OaHeld> {
         }
     }
     let stamps = clones.iter().map(|c| (c.clone(), ownerask_stamp(c))).collect();
-    Some(OaHeld { sites, stamps })
+    Some(OaHeld { config_key: (limit, rx_pattern, globs), sites, stamps })
 }
 
 /// `owneraskcites.sites_now(root, get, wait)`.
@@ -486,9 +839,13 @@ pub(crate) fn ownerask_sites_now(settings: &Settings, root: &Path, wait: bool) -
         }
         return Some(sites);
     }
-    let held = ownerask_held().lock().ok()?.0.get(root).map(|h| (h.sites.clone(), h.stamps.clone()));
+    let want_key = oa_config_key(settings);
+    let held = ownerask_held().lock().ok()?.0.get(root).map(|h| (h.config_key.clone(), h.sites.clone(), h.stamps.clone()));
     let (stale, sites) = match held {
-        Some((s, stamps)) => (stamps.iter().any(|(c, s)| ownerask_stamp(c) != *s), Some(s)),
+        Some((key, s, stamps)) => (
+            want_key.as_ref().is_some_and(|wk| *wk != key) || stamps.iter().any(|(c, st)| ownerask_stamp(c) != *st),
+            Some(s),
+        ),
         None => (true, None),
     };
     if stale && ownerask_held().lock().ok()?.1.insert(root.to_path_buf()) {
@@ -578,6 +935,39 @@ fn oa_record_rows_bytes(r: &OaRecordRows) -> usize {
             .sum::<usize>()
 }
 
+fn oa_doc_ask_bytes(a: &OaDocAsk) -> usize {
+    let cited_bytes = a.cited.len() * (std::mem::size_of::<String>() + 24)
+        + a.cited.iter().map(String::capacity).sum::<usize>();
+    a.raw.capacity() + a.kt.capacity() + a.kp.capacity() + cited_bytes
+}
+
+fn oa_repo_scans_entries_and_bytes(map: &OaRepoScansMap) -> (usize, usize) {
+    let bytes = map.capacity() * std::mem::size_of::<(PathBuf, OaRepoScan)>()
+        + map
+            .iter()
+            .map(|(repo, scan)| {
+                let globs_bytes = scan.globs.capacity() * std::mem::size_of::<String>()
+                    + scan.globs.iter().map(String::capacity).sum::<usize>();
+                let asks_bytes = scan.asks_by_path.len() * (std::mem::size_of::<String>() + std::mem::size_of::<Vec<OaDocAsk>>() + 32)
+                    + scan
+                        .asks_by_path
+                        .iter()
+                        .map(|(p, asks)| {
+                            p.capacity()
+                                + asks.capacity() * std::mem::size_of::<OaDocAsk>()
+                                + asks.iter().map(oa_doc_ask_bytes).sum::<usize>()
+                        })
+                        .sum::<usize>();
+                repo.as_os_str().len()
+                    + scan.head_oid.capacity()
+                    + scan.rx_pattern.capacity()
+                    + globs_bytes
+                    + asks_bytes
+            })
+            .sum::<usize>();
+    (map.len(), bytes)
+}
+
 fn oa_scans_entries_and_bytes(scans: &(HashMap<PathBuf, OaHeld>, BTreeSet<PathBuf>)) -> (usize, usize) {
     let sites: usize = scans.0.values().map(|h| h.sites.len()).sum();
     let bytes: usize = scans.0.capacity() * std::mem::size_of::<(PathBuf, OaHeld)>()
@@ -585,7 +975,11 @@ fn oa_scans_entries_and_bytes(scans: &(HashMap<PathBuf, OaHeld>, BTreeSet<PathBu
             .0
             .iter()
             .map(|(p, h)| {
+                let key_bytes = h.config_key.1.capacity()
+                    + h.config_key.2.capacity() * std::mem::size_of::<String>()
+                    + h.config_key.2.iter().map(String::capacity).sum::<usize>();
                 p.as_os_str().len()
+                    + key_bytes
                     + h.sites.capacity() * std::mem::size_of::<OaSite>()
                     + h.sites.iter().map(oa_site_bytes).sum::<usize>()
                     + h.stamps.capacity() * std::mem::size_of::<(PathBuf, Option<String>)>()
@@ -656,7 +1050,26 @@ pub(crate) fn cache_census() -> (Value, Value, Value) {
     (scans, folds, index)
 }
 
-/// The owner-ask scans held per project root, the held record folds, and the owner-words DF index, all with exact bytes.
+/// Non-blocking heap census of `hooks.ownerask.repo_scans` with exact non-null byte totals.
+pub(crate) fn repo_scans_cache_census() -> Value {
+    match OA_REPO_SCANS.get() {
+        Some(m) => match m.try_lock() {
+            Ok(g) => {
+                let (entries, bytes) = oa_repo_scans_entries_and_bytes(&g);
+                serde_json::json!({
+                    "entries": entries,
+                    "bytes": bytes as u64,
+                    "bound": OA_REPO_SCANS_MAX,
+                    "skipped": false,
+                })
+            }
+            Err(_) => serde_json::json!({"entries": 0, "bytes": 0, "bound": OA_REPO_SCANS_MAX, "skipped": true}),
+        },
+        None => serde_json::json!({"entries": 0, "bytes": 0, "bound": OA_REPO_SCANS_MAX, "skipped": false}),
+    }
+}
+
+/// The owner-ask scans held per project root, per-repo HEAD-OID scan cache, held record folds, and owner-words DF index, all with exact bytes.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::Reading;
     let scans = Reading::new("hooks.ownerask.scans", "settle/ownerask.rs:HELD", "OA_HELD_SCANS_MAX")
@@ -665,6 +1078,15 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
             let (sites, bytes) = oa_scans_entries_and_bytes(scans);
             r.entries(sites).bytes(bytes as u64)
         });
+    let repo_scans_base = Reading::new("hooks.ownerask.repo_scans", "settle/ownerask.rs:OA_REPO_SCANS", "OA_REPO_SCANS_MAX")
+        .bound(OA_REPO_SCANS_MAX);
+    let repo_scans = match OA_REPO_SCANS.get() {
+        Some(m) => repo_scans_base.read(m, |r, map| {
+            let (entries, bytes) = oa_repo_scans_entries_and_bytes(map);
+            r.entries(entries).bytes(bytes as u64)
+        }),
+        None => repo_scans_base.entries(0).bytes(0),
+    };
     let folds_base = Reading::new("hooks.ownerask.folds", "settle/ownerask.rs:OA_FOLDS", "OA_HELD_FOLDS_MAX")
         .bound(OA_HELD_FOLDS_MAX);
     let folds = match OA_FOLDS.get() {
@@ -680,7 +1102,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
         }),
         None => index_base.entries(0).bytes(0),
     };
-    vec![scans, folds, index]
+    vec![scans, repo_scans, folds, index]
 }
 
 fn oa_stamp_of(meta: &fs::Metadata) -> OaStamp {
@@ -1116,7 +1538,7 @@ pub(crate) fn prompt_lines(ctx: &crate::facts::LiveFactContext) -> Result<Value,
     if !oa_setting(&ctx.settings, "owner_asks.enabled").is_none_or(|v| truthy(&v)) || ctx.payload.get("agent_id").is_some_and(truthy) {
         return Ok(empty_lines());
     }
-    let Some(seat) = crate::facts::seat::chat_name(&ctx.environ).filter(|s| !s.is_empty()) else { return Ok(empty_lines()) };
+    let Some(seat) = crate::facts::seat::chat_name(&ctx.environ, &ctx.global_dir, ctx.front_state_root()).filter(|s| !s.is_empty()) else { return Ok(empty_lines()) };
     let (cwd, home, mut fresh) = (ctx.payload.get("cwd").and_then(Value::as_str), ctx.environ.get("HOME").map(String::as_str), false);
     let mut doc = match current_publication(ctx, &seat) {
         Ok(doc) => doc,
@@ -1418,6 +1840,129 @@ mod hardening_tests {
         );
         let idx_link = oa_index(&link_settings, &dir, None);
         assert_eq!(idx_link.0, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part13d_ownerask_narrows_cat_file_caches_head_and_updates_incrementally() {
+        let dir = fresh_dir("part13d-io");
+        let repo = dir.join("proj");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        // 32 large noise docs mentioning "owner" (~640 KiB total) that do NOT match ask_pattern.
+        let noise_body = format!("# Notes\nThe owner reviewed this doc.\n{}\n", "ordinary prose line about owner context.\n".repeat(480));
+        for i in 0..32 {
+            fs::write(repo.join(format!("noise-{i:02}.md")), &noise_body).unwrap();
+        }
+        // 1 small doc that DOES match ask_pattern (both inline ask and heading + sub-item + citation).
+        let plan_md = "\
+# Plan
+Ship policy is pending the owner (decide:a1b2c3d4).
+
+## Open owner decisions
+- Pick retention horizon for logs.
+";
+        fs::write(repo.join("PLAN.md"), plan_md).unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"]);
+
+        let settings = Settings::new(); // uses catalog defaults for owner_asks.*
+
+        // 1. Cold scan: must find exact asks AND must NOT dump all 32 noise docs (~640 KiB) via cat-file --batch.
+        let s1 = ownerask_sites_now(&settings, &repo, true).expect("cold scan");
+        assert!(s1.iter().any(|s| s.where_str.ends_with("/PLAN.md:2") && s.cited.contains("a1b2c3d4")), "missing inline ask: {s1:?}");
+        assert!(s1.iter().any(|s| s.where_str.ends_with("/PLAN.md:5") && s.text.contains("retention horizon")), "missing heading item: {s1:?}");
+        let st_cold = test_git_stats_for(&repo);
+        assert!(
+            st_cold.cat_file_bytes < 16 * 1024,
+            "cold scan must narrow cat-file --batch to matching docs (< 16 KiB), not all 32 noise docs (~640 KiB): {st_cold:?}"
+        );
+
+        // 2. Repeat call on unchanged HEAD: ZERO git spawns, ZERO cat-file calls, ZERO bytes.
+        let s2 = ownerask_sites_now(&settings, &repo, true).expect("repeat scan");
+        assert_eq!(s2, s1);
+        let st_repeat = test_git_stats_for(&repo);
+        assert_eq!(st_repeat.total_calls, st_cold.total_calls, "unchanged HEAD must spawn 0 git processes: {st_cold:?} -> {st_repeat:?}");
+        assert_eq!(st_repeat.cat_file_calls, st_cold.cat_file_calls, "unchanged HEAD must run 0 cat-file calls");
+
+        // 3. packed-refs churn while loose refs/heads/main is unchanged: stamp must NOT change and scan spawns 0 git procs.
+        let stamp_before = ownerask_stamp(&repo);
+        fs::write(repo.join(".git/packed-refs"), "# pack-refs with: peeled fully-peeled sorted \n0123456789abcdef0123456789abcdef01234567 refs/remotes/origin/unrelated\n").unwrap();
+        let stamp_after = ownerask_stamp(&repo);
+        assert_eq!(stamp_before, stamp_after, "packed-refs churn must not invalidate a repo with a loose HEAD ref");
+        let s3 = ownerask_sites_now(&settings, &repo, true).expect("after packed-refs churn");
+        assert_eq!(s3, s1);
+        let st_packed_churn = test_git_stats_for(&repo);
+        assert_eq!(st_packed_churn.total_calls, st_repeat.total_calls, "packed-refs churn must spawn 0 git calls");
+
+        // 4. Non-doc commit advances HEAD: incremental diff-tree sees 0 changed doc files -> 0 cat-file calls & 0 bytes.
+        fs::write(repo.join("code.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+        git(&["add", "code.rs"]);
+        git(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "code only"]);
+        assert_ne!(ownerask_stamp(&repo), stamp_after, "new commit must move ownerask_stamp");
+        let s4 = ownerask_sites_now(&settings, &repo, true).expect("after code-only commit");
+        assert_eq!(s4, s1);
+        let st_code_only = test_git_stats_for(&repo);
+        assert_eq!(st_code_only.cat_file_calls, st_packed_churn.cat_file_calls, "non-doc commit must spawn 0 cat-file calls");
+        assert_eq!(st_code_only.cat_file_bytes, st_packed_churn.cat_file_bytes, "non-doc commit must read 0 cat-file bytes");
+
+        // 5. Doc commit adds a new ask: immediate invalidation, reading ONLY the 1 changed doc blob.
+        fs::write(repo.join("NEW.md"), "Cache eviction policy needs the owner's ruling.\n").unwrap();
+        git(&["add", "NEW.md"]);
+        git(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "add doc ask"]);
+        let s5 = ownerask_sites_now(&settings, &repo, true).expect("after doc add");
+        assert!(s5.iter().any(|s| s.where_str.ends_with("/NEW.md:1")), "new doc ask must appear immediately: {s5:?}");
+        assert!(s5.iter().any(|s| s.where_str.ends_with("/PLAN.md:2")), "existing doc ask must remain: {s5:?}");
+        let st_doc_add = test_git_stats_for(&repo);
+        let add_bytes = st_doc_add.cat_file_bytes.saturating_sub(st_code_only.cat_file_bytes);
+        assert!(add_bytes < 4 * 1024, "incremental doc add must only cat-file the 1 changed doc (< 4 KiB), got {add_bytes}");
+
+        // 6. Doc commit deletes NEW.md: deleted ask disappears immediately with 0 cat-file calls.
+        git(&["rm", "-q", "NEW.md"]);
+        git(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "rm doc ask"]);
+        let s6 = ownerask_sites_now(&settings, &repo, true).expect("after doc rm");
+        assert!(!s6.iter().any(|s| s.where_str.ends_with("/NEW.md:1")), "deleted doc ask must disappear: {s6:?}");
+        assert!(s6.iter().any(|s| s.where_str.ends_with("/PLAN.md:2")), "remaining doc ask must stay: {s6:?}");
+        let st_doc_rm = test_git_stats_for(&repo);
+        assert_eq!(st_doc_rm.cat_file_calls, st_doc_add.cat_file_calls, "doc deletion must spawn 0 cat-file calls");
+
+        // 7. Packed HEAD ref (loose ref packed away) + unrelated packed-refs churn: rev-parse resolves identical OID -> 0 cat-file calls.
+        git(&["pack-refs", "--all"]);
+        let _ = ownerask_sites_now(&settings, &repo, true).expect("after pack-refs");
+        let st_packed_once = test_git_stats_for(&repo);
+        let mut pr = fs::read_to_string(repo.join(".git/packed-refs")).unwrap();
+        pr.push_str("0123456789abcdef0123456789abcdef01234567 refs/remotes/origin/extra\n");
+        fs::write(repo.join(".git/packed-refs"), pr).unwrap();
+        let s7 = ownerask_sites_now(&settings, &repo, true).expect("after packed-refs append");
+        assert_eq!(s7, s6);
+        let st_packed_after = test_git_stats_for(&repo);
+        assert_eq!(st_packed_after.cat_file_calls, st_packed_once.cat_file_calls, "unrelated packed-refs append with unchanged HEAD OID must run 0 cat-file calls");
+
+        // 8. Custom pattern with bracket class (bypasses PCRE2 prefilter -> falls back to -F -e owner) still works.
+        let mut custom = Settings::new();
+        custom.insert("owner_asks.ask_pattern".into(), Value::String(r"pending [a-z]+ owner".into()));
+        let s8 = ownerask_sites_now(&custom, &repo, true).expect("custom bracket pattern");
+        assert!(s8.iter().any(|s| s.where_str.ends_with("/PLAN.md:2")), "fallback path must match custom bracket pattern: {s8:?}");
+
+        // 9. heap_census reports bounded hooks.ownerask.repo_scans with non-zero bytes.
+        let readings = crate::heap_census();
+        let repo_scans = readings
+            .iter()
+            .find(|r| r.owner == "hooks.ownerask.repo_scans")
+            .expect("heap_census must report hooks.ownerask.repo_scans");
+        assert!(repo_scans.bound.is_some_and(|b| b > 0), "hooks.ownerask.repo_scans must have finite bound: {repo_scans:?}");
+        assert!(repo_scans.bytes.is_some_and(|b| b > 0), "hooks.ownerask.repo_scans must report live bytes > 0: {repo_scans:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

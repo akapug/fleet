@@ -1082,7 +1082,7 @@ mod tests {
     fn the_declared_clock_timeout_is_what_the_reader_uses() {
         let declared = catalog_int("offpeak.clock_timeout_s")
             .expect("the shipped catalog declares offpeak.clock_timeout_s");
-        assert_eq!(declared, 5, "the catalog default is prior's CLOCK_TIMEOUT_S (offpeakverb.py:50)");
+        assert_eq!(declared, 5, "the catalog default is the shipped clock timeout (5s)");
 
         // No override: the reader's bound is exactly what the catalog declares (5 here; 7 under a temporary 7-catalog).
         let bare = Clock::from_settings(&crate::settings::Settings::empty());

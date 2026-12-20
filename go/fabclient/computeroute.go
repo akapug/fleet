@@ -1352,7 +1352,9 @@ func (s *RouteState) RootHolding(job, named string) (string, map[string]string) 
 	}
 	split := -1
 	index := jobIndexAt(s.FabHome)
-	if rec, ok := lookupJobRootAt(index, job); ok {
+	cachedRec, cachedOK, cachedFresh := lookupJobRootFreshAt(index, job)
+	if cachedOK {
+		rec := cachedRec
 		if real := RealPath(rec.Root); groups[real] != nil {
 			order = append([]string{real}, slices.DeleteFunc(order, func(r string) bool { return r == real })...)
 			split = 1
@@ -1414,8 +1416,11 @@ func (s *RouteState) RootHolding(job, named string) (string, map[string]string) 
 		notes = append(notes, said...)
 	}
 	if hit != nil {
-		if err := recordJobRootAt(index, job, hit.Root, hit.Bound["FABD_PROJECT"], hit.Bound["FABD_REPO"]); err != nil {
-			fmt.Fprintf(s.stderr(), "fab: %s found under %s, but the job-roots index did not take it (%v)\n", job, hit.Root, err)
+		hitAbs, absErr := filepath.Abs(hit.Root)
+		if !(cachedOK && cachedFresh && absErr == nil && jobRecordMatches(cachedRec, hitAbs, hit.Bound["FABD_PROJECT"], hit.Bound["FABD_REPO"])) {
+			if err := recordJobRootAt(index, job, hit.Root, hit.Bound["FABD_PROJECT"], hit.Bound["FABD_REPO"]); err != nil {
+				fmt.Fprintf(s.stderr(), "fab: %s found under %s, but the job-roots index did not take it (%v)\n", job, hit.Root, err)
+			}
 		}
 		return hit.Root, hit.Bound
 	}

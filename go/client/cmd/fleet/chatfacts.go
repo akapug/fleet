@@ -83,9 +83,9 @@ func chatWaitDown(sockPath, keyFile, seat, waiter string) {
 	chatPrint(data)
 }
 
-// chatOtherSeat is `seat` when it names a seat other than the one the caller's key proves (session.whoami), else "". A key waits only
-// as its own seat, so `--replace --seat S` or `--down --seat S` for another S takes S's waits down by name instead of rotating the
-// caller's own (11-08: the example seat's `--replace --seat <project seat>` rotated the example seat's beacon, since the name was never sent).
+// chatOtherSeat is `seat` when it names a seat other than the one the caller's key proves (session.whoami), else
+// "". A key waits only as its own seat, so `--replace --seat S` or `--down --seat S` for another S takes S's waits
+// down by name instead of rotating the caller's own.
 func chatOtherSeat(sockPath, keyFile, seat string) (string, error) {
 	if seat == "" {
 		return "", nil
@@ -112,10 +112,9 @@ func chatOtherSeat(sockPath, keyFile, seat string) (string, error) {
 	return seat, nil
 }
 
-// chatWaitUnreachable is why this wait can never reach a fleetd, or "": no socket path, or no seat key that loads. The wait loop rides
-// out a fleetd that isn't answering, and these never heal by waiting, so a wait that met one looped on it to its bound, which with no
-// --timeout is never, holding no call any fleetd could answer superseded (11-08: a project seat's waiter 3152608, with no
-// FLEETD_KEY_FILE, stood 5 h 20 m through move_seat's notice and wait_down and failed the release census).
+// chatWaitUnreachable is why this wait can never reach a fleetd, or "": no socket path, or no seat key that loads.
+// The wait loop rides out a fleetd that isn't answering, and these never heal by waiting, so a wait that met one
+// looped on it to its bound, which with no --timeout is never, holding no call any fleetd could answer superseded.
 func chatWaitUnreachable(sockPath, keyFile string) string {
 	if sockPath == "" && sock.Resolve() == "" {
 		return "fleet chat wait: no fleetd socket path (set FLEETD_SOCK), so no fleetd could ever hold this wait"
@@ -132,10 +131,6 @@ func chatWaitUnreachable(sockPath, keyFile string) string {
 	return ""
 }
 
-// chatWaitFolded is the wait spellings this tree does not serve, its live path, and the sentence that names it (FEATURES.md's
-// consolidate rows for the three, docs/needs.md need 10). One line each, so tests/test_chat_wait_fold.py can read the table the
-// client refuses from and hold every FEATURES row to it.
-//
 // live is the path as a seat reads it, and the FEATURES row for that flag must carry that word; why is the refusal's own sentence.
 var chatWaitFolded = []struct{ flag, live, why string }{
 	{"--any", "--ambient", "use --ambient, which wakes on home-room chatter as well as rows addressed to you"},
@@ -209,15 +204,43 @@ func chatWaitRefusal(seen map[string]bool, seat, waiter string) string {
 	return ""
 }
 
-// chatNoReaderText is fleetd's no_reader sentence (fleetd/chatread/ops.py NO_READER), said by the client for what it sees on its own fd 1.
-func chatNoReaderText(seat, why string, follow bool) string {
+// chatBeaconLeaseMS is the WARM beacon's Monitor timeout: setting beacons.lease_s's shipped 1800 s, Claude Code's Monitor cap.
+const chatBeaconLeaseMS = 1_800_000
+
+// chatWarmArm is the WARM beacon's arm, in the words fleetd's own texts use (fleetd-seats wake::waiters::beacon_arm): a
+// follower held by a Monitor, whose rows arrive as its events, re-armed only when the Monitor reports its timeout.
+func chatWarmArm(seat string) string {
+	return "Monitor(command: \"fleet chat wait --seat " + seat + " --replace --follow\", description: \"inbox beacon\", timeout_ms: " +
+		strconv.Itoa(chatBeaconLeaseMS) + ")"
+}
+
+// chatNoReaderRequest is the one call a wait that sees no reader of its own fd 1 makes: it reports why as the
+// client fact no_reader, and fleetd answers its no_reader refusal naming the seat's own beacon arm (fleetd-chat
+// duty_ops: the seat's beacons.arm_recipes recipe, a Monitor only where that recipe follows), arming nothing. The
+// client cannot read the recipe; naming a Claude Code Monitor for every --follow told an agy or pi seat to arm a
+// follower that never wakes it. hold_ms 1 bounds a fleetd that predates the fact: it holds a millisecond, and a
+// ring it offers is never recorded, since no chat.rung follows, so no row moves.
+func chatNoReaderRequest(why string, follow bool, session string) proto.Request {
+	client := chatClientFacts()
+	client["no_reader"] = why
+	fields := map[string]any{"client": client, "hold_ms": 1}
+	if follow {
+		fields["follow"] = true
+	}
+	if session != "" {
+		fields["session"] = session
+	}
+	return proto.Request{Op: "chat.wait", Fields: fields}
+}
+
+func chatNoReaderText(seat, why string, resp proto.Response, err error) string {
+	if err == nil && !resp.OK && resp.Error == "no_reader" && resp.Detail != "" {
+		return resp.Detail
+	}
 	if seat == "" {
 		seat = "<your seat>"
 	}
-	arm := "Bash(command: \"fleet chat wait --seat " + seat + "\", run_in_background: true)"
-	if follow {
-		arm = "Monitor(command: \"fleet chat wait --seat " + seat + " --follow\")"
-	}
 	return "fleet chat wait for " + seat + ": nothing reads this wait's output (" + why + "), so a row it rang would reach no one. " +
-		"It took no row and every row stays unread. Arm it as a tool call's own background task, never a shell `&`, `nohup` or a redirect: " + arm
+		"It took no row and every row stays unread. Arm your seat's own beacon as a tool call's own task, never a shell `&`, " +
+		"`nohup` or a redirect: the arm `fleet seat boot-brief` names (a Monitor only where your seat's recipe follows, else the one-shot)"
 }

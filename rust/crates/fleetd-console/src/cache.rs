@@ -7,7 +7,7 @@ use crate::settings::{ConsoleSettings, PageBudgets};
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -31,14 +31,108 @@ struct JsonCacheEntry {
     body: Vec<u8>,
 }
 
+struct ColdFlight {
+    waiters: AtomicUsize,
+    result: Mutex<Option<Option<(PageData, u64)>>>,
+    cond: Condvar,
+}
+
+impl ColdFlight {
+    fn new() -> Self {
+        Self {
+            waiters: AtomicUsize::new(0),
+            result: Mutex::new(None),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, outcome: Option<(PageData, u64)>) {
+        let mut res = lock(&self.result);
+        if res.is_none() {
+            *res = Some(outcome);
+            self.cond.notify_all();
+        }
+    }
+}
+
+struct ColdWaiterGuard<'a>(&'a ColdFlight);
+impl Drop for ColdWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard for the single leader computing a cold miss on [`PageCache`].
+/// Calling [`Self::commit`] atomically publishes the entry to the cache and wakes all coalesced waiters;
+/// dropping without committing cancels the flight so waiters retry cleanly instead of deadlocking.
+pub(crate) struct ColdFillGuard<'a> {
+    cache: &'a PageCache,
+    key: String,
+    slot: Option<Arc<ColdFlight>>,
+}
+
+impl ColdFillGuard<'_> {
+    /// Atomically publish `data` into the cache (unless invalidated while in flight), clear the in-flight
+    /// marker, and wake every waiter that coalesced onto this cold miss.
+    pub(crate) fn commit(mut self, data: PageData) -> u64 {
+        let Some(slot) = self.slot.take() else { return 0; };
+        let (approx_bytes, kept) = (estimate_page_bytes(&data).max(64), self.cache.is_kept(&self.key));
+        let published = {
+            let mut st = lock(&self.cache.state);
+            let active = st.cold_flights.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &slot));
+            if active {
+                st.inflight.remove(&self.key);
+                st.cold_flights.remove(&self.key);
+                let gen = self.cache.put_locked(&mut st, self.key.clone(), data.clone(), approx_bytes, kept);
+                Some((data, gen))
+            } else {
+                None
+            }
+        };
+        let gen = published.as_ref().map_or(0, |(_, g)| *g);
+        slot.finish(published);
+        gen
+    }
+}
+
+impl Drop for ColdFillGuard<'_> {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else { return; };
+        {
+            let mut st = lock(&self.cache.state);
+            if st.cold_flights.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                st.cold_flights.remove(&self.key);
+            }
+        }
+        slot.finish(None);
+    }
+}
+
 struct CacheState {
     memo: VecDeque<MemoEntry>,
     memo_bytes: usize,
     next_gen: u64,
     inflight: BTreeMap<String, u64>,
+    cold_flights: BTreeMap<String, Arc<ColdFlight>>,
     next_claim: u64,
     json: VecDeque<JsonCacheEntry>,
     json_bytes: usize,
+}
+
+/// Outcome of looking up a held page in [`PageCache`] with cold-miss single-flight coalescing.
+pub(crate) enum ColdLookup<'a> {
+    /// Entry is present and within TTL (or resolved by joining a concurrent cold leader).
+    Fresh(PageData, u64),
+    /// Entry is present past TTL; serve immediately and refresh off-request when `claim` is `Some`.
+    Stale {
+        data: PageData,
+        generation: u64,
+        claim: Option<u64>,
+    },
+    /// Entry is absent and this caller leads the cold fill for `key`; call [`ColdFillGuard::commit`].
+    Lead(ColdFillGuard<'a>),
+    /// Entry is absent and no leader was claimed (`ttl_s <= 0`, or `can_lead == false` with no active leader).
+    Miss,
 }
 
 /// Outcome of looking up a held page in [`PageCache`] for stale-while-revalidate serving.
@@ -127,7 +221,7 @@ impl PageCache {
             kept_prefixes: settings.memo_kept_prefixes.clone(),
             state: Mutex::new(CacheState {
                 memo: VecDeque::new(), memo_bytes: 0, next_gen: 1,
-                inflight: BTreeMap::new(), next_claim: 1,
+                inflight: BTreeMap::new(), cold_flights: BTreeMap::new(), next_claim: 1,
                 json: VecDeque::new(), json_bytes: 0,
             }),
         }
@@ -161,9 +255,62 @@ impl PageCache {
         CacheLookup::Stale { data, generation, claim }
     }
 
-    /// Whether the held entry for `key` found nothing at all: what was absent at the last look may be there now.
-    pub(crate) fn holds_nothing(&self, key: &str) -> bool {
-        lock(&self.state).memo.iter().any(|e| e.key == key && e.data.found_nothing())
+    /// Look up `key` for stale-while-revalidate serving with atomic cold-miss single-flight coalescing.
+    /// When `memo` holds no usable entry (absent, or `skip_empty && found_nothing()`), a caller with
+    /// `can_lead == true` claims `cold_flights[key]` under the same mutex as `memo`, and concurrent callers
+    /// wait on that flight until [`ColdFillGuard::commit`] atomically publishes `memo[key]` and clears the slot.
+    pub(crate) fn lookup_cold(&self, key: &str, ttl_s: f64, skip_empty: bool, can_lead: bool) -> ColdLookup<'_> {
+        if ttl_s <= 0.0 { return ColdLookup::Miss; }
+        let ttl = fleetd_infra::time::safe_duration_secs(ttl_s);
+        loop {
+            let join_slot = {
+                let mut st = lock(&self.state);
+                let memo_pos = st
+                    .memo
+                    .iter()
+                    .position(|e| e.key == key)
+                    .filter(|&pos| !(skip_empty && st.memo[pos].data.found_nothing()));
+                if let Some(pos) = memo_pos {
+                    let fresh = st.memo[pos].filled_at.elapsed() <= ttl;
+                    if let Some((data, generation)) = st.promote_memo(pos) {
+                        if fresh { return ColdLookup::Fresh(data, generation); }
+                        let claim = (!st.inflight.contains_key(key)).then(|| {
+                            let id = st.next_claim;
+                            st.next_claim = st.next_claim.saturating_add(1);
+                            st.inflight.insert(key.to_owned(), id);
+                            id
+                        });
+                        return ColdLookup::Stale { data, generation, claim };
+                    }
+                }
+                if let Some(existing) = st.cold_flights.get(key) {
+                    let slot = Arc::clone(existing);
+                    slot.waiters.fetch_add(1, Ordering::SeqCst);
+                    slot
+                } else if can_lead {
+                    let slot = Arc::new(ColdFlight::new());
+                    st.cold_flights.insert(key.to_owned(), Arc::clone(&slot));
+                    return ColdLookup::Lead(ColdFillGuard { cache: self, key: key.to_owned(), slot: Some(slot) });
+                } else {
+                    return ColdLookup::Miss;
+                }
+            };
+            let _waiter = ColdWaiterGuard(&join_slot);
+            let mut res = lock(&join_slot.result);
+            while res.is_none() {
+                res = join_slot.cond.wait(res).unwrap_or_else(|p| p.into_inner());
+            }
+            if let Some((data, generation)) = res.as_ref().and_then(Option::as_ref) {
+                return ColdLookup::Fresh(data.clone(), *generation);
+            }
+        }
+    }
+
+    /// Number of concurrent callers currently waiting on an active cold-miss fill for `key`.
+    #[cfg(test)]
+    pub(crate) fn cold_flight_waiters(&self, key: &str) -> usize {
+        let st = lock(&self.state);
+        st.cold_flights.get(key).map_or(0, |s| s.waiters.load(Ordering::SeqCst))
     }
 
     /// Commit an off-request background fill if its claim was not superseded by a write invalidation.
@@ -185,9 +332,17 @@ impl PageCache {
     /// Insert or replace a cached page read, enforcing entry and byte bounds.
     pub fn put(&self, key: String, data: PageData) -> u64 {
         let (approx_bytes, kept) = (estimate_page_bytes(&data).max(64), self.is_kept(&key));
-        let mut st = lock(&self.state);
-        st.inflight.remove(&key);
-        self.put_locked(&mut st, key, data, approx_bytes, kept)
+        let (gen, superseded) = {
+            let mut st = lock(&self.state);
+            st.inflight.remove(&key);
+            let superseded = st.cold_flights.remove(&key);
+            let gen = self.put_locked(&mut st, key, data, approx_bytes, kept);
+            (gen, superseded)
+        };
+        if let Some(slot) = superseded {
+            slot.finish(None);
+        }
+        gen
     }
 
     pub fn read_at(&self, key: &str) -> Option<UtcTimestamp> {
@@ -239,20 +394,50 @@ impl PageCache {
 
     /// Drop explicit memo keys (exact or prefix match with `:`) and clear encoded JSON cache.
     pub fn forget(&self, keys: &[&str]) {
-        let mut st = lock(&self.state);
-        let wanted: BTreeSet<&str> = keys.iter().copied().collect();
-        st.drop_memo(|e| key_matches(&e.key, &wanted));
-        st.inflight.retain(|key, _| !key_matches(key, &wanted));
-        st.json.clear();
-        st.json_bytes = 0;
+        let evicted = {
+            let mut st = lock(&self.state);
+            let wanted: BTreeSet<&str> = keys.iter().copied().collect();
+            st.drop_memo(|e| key_matches(&e.key, &wanted));
+            st.inflight.retain(|key, _| !key_matches(key, &wanted));
+            let mut out = Vec::new();
+            st.cold_flights.retain(|key, slot| {
+                if key_matches(key, &wanted) {
+                    out.push(Arc::clone(slot));
+                    false
+                } else {
+                    true
+                }
+            });
+            st.json.clear();
+            st.json_bytes = 0;
+            out
+        };
+        for slot in evicted {
+            slot.finish(None);
+        }
     }
 
     fn forget_chat(&self) {
-        let mut st = lock(&self.state);
-        let is_chat = |k: &str| k == "chat" || k.starts_with("chat:");
-        st.drop_memo(|e| is_chat(&e.key));
-        st.inflight.retain(|key, _| !is_chat(key));
-        st.drop_json(|e| e.cache_key.0 == "chat");
+        let evicted = {
+            let mut st = lock(&self.state);
+            let is_chat = |k: &str| k == "chat" || k.starts_with("chat:");
+            st.drop_memo(|e| is_chat(&e.key));
+            st.inflight.retain(|key, _| !is_chat(key));
+            let mut out = Vec::new();
+            st.cold_flights.retain(|key, slot| {
+                if is_chat(key) {
+                    out.push(Arc::clone(slot));
+                    false
+                } else {
+                    true
+                }
+            });
+            st.drop_json(|e| e.cache_key.0 == "chat");
+            out
+        };
+        for slot in evicted {
+            slot.finish(None);
+        }
     }
 
     fn invalidate_for_route(&self, path: &str) {
@@ -767,5 +952,79 @@ mod heap_census_tests {
         assert_eq!((bounded.entries, bounded.bytes, bounded.bound_bytes), (6, Some(60_000), Some(64 * 1024)));
         cache.forget(&[]);
         assert_eq!((json(&cache).entries, json(&cache).bytes), (0, Some(0)));
+    }
+
+    fn page_v(v: u64) -> PageData {
+        PageData {
+            state: "ok".into(),
+            sources: Vec::new(),
+            facts: serde_json::Map::from_iter([("v".into(), serde_json::json!(v))]),
+        }
+    }
+
+    #[test]
+    fn cold_flight_coalesces_waiters_and_handles_forget_and_drop() {
+        let cache = Arc::new(PageCache::from_settings(&ConsoleSettings::default()));
+
+        // 1. Follower joins leader and receives exact committed payload + generation.
+        let ColdLookup::Lead(guard) = cache.lookup_cold("seats", 30.0, false, true) else {
+            panic!("first caller must lead cold fill");
+        };
+        let c1 = Arc::clone(&cache);
+        let follower = thread::spawn(move || match c1.lookup_cold("seats", 30.0, false, false) {
+            ColdLookup::Fresh(data, gen) => (data.facts["v"].as_u64(), gen),
+            _ => panic!("follower must join active cold flight and receive Fresh"),
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while cache.cold_flight_waiters("seats") == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(cache.cold_flight_waiters("seats"), 1);
+        let gen = guard.commit(page_v(1));
+        assert!(gen > 0);
+        assert_eq!(follower.join().unwrap(), (Some(1), gen));
+
+        // 2. Post-write forget() supersedes an in-flight cold fill and wakes waiters to re-read.
+        cache.forget(&["seats"]);
+        let ColdLookup::Lead(old_guard) = cache.lookup_cold("seats", 30.0, false, true) else {
+            panic!("expected new cold leader after forget");
+        };
+        let c2 = Arc::clone(&cache);
+        let post_write_reader = thread::spawn(move || match c2.lookup_cold("seats", 30.0, false, true) {
+            ColdLookup::Lead(g) => {
+                let _ = g.commit(page_v(2));
+                2u64
+            }
+            _ => panic!("superseded waiter must become new post-write leader"),
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while cache.cold_flight_waiters("seats") == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        cache.forget(&["seats"]);
+        assert_eq!(post_write_reader.join().unwrap(), 2);
+        // Old pre-write leader committing later must NOT overwrite post-write data.
+        assert_eq!(old_guard.commit(page_v(999)), 0);
+        let (held, _) = cache.get("seats", 30.0).expect("post-write entry preserved");
+        assert_eq!(held.facts["v"].as_u64(), Some(2));
+
+        // 3. Dropping ColdFillGuard without commit (e.g. unwind) wakes waiters cleanly.
+        cache.forget(&["seats"]);
+        let ColdLookup::Lead(dropped_guard) = cache.lookup_cold("seats", 30.0, false, true) else {
+            panic!("expected cold leader");
+        };
+        let c3 = Arc::clone(&cache);
+        let retry_reader = thread::spawn(move || match c3.lookup_cold("seats", 30.0, false, true) {
+            ColdLookup::Lead(g) => g.commit(page_v(3)),
+            _ => panic!("waiter must retry and lead after dropped leader"),
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while cache.cold_flight_waiters("seats") == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        drop(dropped_guard);
+        assert!(retry_reader.join().unwrap() > 0);
+        let (held, _) = cache.get("seats", 30.0).expect("retry entry committed");
+        assert_eq!(held.facts["v"].as_u64(), Some(3));
     }
 }

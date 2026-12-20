@@ -136,7 +136,7 @@ impl Default for Config {
 
 impl Config {
     fn load(settings_file: &Path) -> Result<Self, String> {
-        let flat: Map<String, Value> = match read_regular(settings_file) {
+        let mut flat: Map<String, Value> = match read_regular(settings_file) {
             Ok(bytes) => {
                 let doc: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", settings_file.display()))?;
                 doc.as_object().cloned().ok_or_else(|| format!("{} is not a settings object", settings_file.display()))?
@@ -144,6 +144,7 @@ impl Config {
             Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
             Err(err) => return Err(format!("{}: {err}", settings_file.display())),
         };
+        by_word(&mut flat);
         let d = Self::default();
         Ok(Self {
             weight: read_int(&flat, "box_weight.weight", d.weight, 1, 100)?,
@@ -174,6 +175,31 @@ fn read_words(flat: &Map<String, Value>, key: &str, default: Vec<String>) -> Res
     arr.iter()
         .map(|item| item.as_str().map(str::to_owned).ok_or_else(|| format!("{key} is {val}; it must be a list of words")))
         .collect()
+}
+
+fn by_word(values: &mut Map<String, Value>) {
+    static CATALOG: std::sync::OnceLock<Option<Map<String, Value>>> = std::sync::OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
+            .ok()
+            .and_then(|v| v.get("keys").and_then(Value::as_object).cloned())
+    });
+    let Some(catalog) = catalog else { return };
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    for (key, over) in values.iter_mut() {
+        let Some(entry) = catalog.get(key) else { continue };
+        if entry.get("keyed").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(over_words) = words(over) else { continue };
+        let Some(base) = entry.get("default").and_then(words) else { continue };
+        *over = Value::Array(
+            fleetd_infra::settings_keyed::merge_words(&base, &over_words)
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        );
+    }
 }
 
 fn read_dropin_name(flat: &Map<String, Value>, key: &str, default: String) -> Result<String, String> {

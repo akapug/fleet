@@ -304,7 +304,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classes_parse_as_prior_parses_them() {
+    fn classes_parse_and_format_hold_labels() {
         assert_eq!(parse_hold_class("HOLD class=silent: the gate never ran"), Some(SILENT));
         assert_eq!(parse_hold_class("hold-class: follow-up"), Some(FOLLOW_UP));
         assert_eq!(parse_hold_class("STOP (irreversible) drops a table"), Some(IRREVERSIBLE));

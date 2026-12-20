@@ -139,6 +139,8 @@ pub fn worktree_gc(repos: &Repos) -> RunOut {
 
 /// The shape of a saved walk; a cursor of another shape starts the walk over.
 const WALK_V: u64 = 1;
+/// How many trashed rooms one work-gc step tries to release (each a proof and, live, a pin transaction).
+const RELEASE_PER_PASS: usize = 16;
 
 /// A walk of the repositories that outlives the resident: the one a cut left (None starts one), and where to keep this one after each repository.
 pub struct Walk<'a> {
@@ -239,18 +241,42 @@ pub fn work_gc_walk(repos: &Repos, state_root: &Path, fab_global: &Path, apply: 
             return out;
         }
     };
-    for root in &repos.roots {
+    let mut last_save = std::time::Instant::now();
+    let total_roots = repos.roots.len();
+    for (idx, root) in repos.roots.iter().enumerate() {
         let key = root.display().to_string();
         if done.contains(&key) {
             continue;
         }
-        repository(&mut out, &key, fleetd_tasks::workgc::pass_in_step(state_root, root, &settings, apply, now_s, panes, Some(&mut forecast)));
+        let prev_acts = out.acts.len();
+        let prev_would = out.would.len();
+        let prev_errors = out.errors;
+        let got = fleetd_tasks::workgc::pass_in_step(state_root, root, &settings, apply, now_s, panes, Some(&mut forecast));
+        let repo_git_calls = got.as_ref().ok().and_then(|v| v.get("git_calls")).and_then(Value::as_u64).unwrap_or(1);
+        let repo_wall_s = got.as_ref().ok().and_then(|v| v.get("wall_s")).and_then(Value::as_f64).unwrap_or(0.0);
+        repository(&mut out, &key, got);
         done.push(key);
+        let repo_did_work = repo_git_calls > 0
+            || repo_wall_s >= 0.5
+            || out.acts.len() != prev_acts
+            || out.would.len() != prev_would
+            || out.errors != prev_errors;
+        let is_last = idx + 1 == total_roots;
         if let Some(w) = walk.as_mut() {
-            (w.save)(&walk_doc(&out, &done, started_at, apply, &forecast.sources));
+            if repo_did_work || is_last || last_save.elapsed() >= std::time::Duration::from_secs(2) {
+                (w.save)(&walk_doc(&out, &done, started_at, apply, &forecast.sources));
+                last_save = std::time::Instant::now();
+            }
         }
     }
     fleetd_tasks::workgc::flush_cache(state_root, &settings);
+    // Rooms already in the trash: each one work gc can prove again is pinned and gets its release receipt, which the
+    // unattended trash reap requires (fleetd_tasks::trash_release); a dry pass names them and writes nothing.
+    let rel = fleetd_tasks::trash_release::pass(&settings, state_root, apply, RELEASE_PER_PASS);
+    out.lines.extend(rel.lines);
+    out.errors += rel.errors;
+    let named = rel.released.into_iter().map(|p| json!(["trash-release", p]));
+    if apply { out.acts.extend(named) } else { out.would.extend(named) }
     // Forecast once across repositories on dry runs; report actual overflow after collection.
     if out.errors == 0 {
         let bound_opts = fleetd_tasks::workgc::TrashBoundOpts { audit, backfill: apply, now_s };
@@ -272,4 +298,72 @@ pub fn work_gc_walk(repos: &Repos, state_root: &Path, fab_global: &Path, apply: 
 
 pub fn work_reap() -> RunOut {
     RunOut { lines: vec!["fab work reap: the same pass as work-gc; its rooms are handled by work-gc".into()], ..RunOut::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn work_gc_walk_skips_redundant_cursor_saves_on_idle_repos() {
+        const IDLE_REPOS: usize = 16;
+
+        let dir = std::env::temp_dir().join(format!("gc-work-cursor-throttle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state_root = dir.join("state");
+        let fab_global = dir.join("fab").join("_global");
+        let trash = dir.join("trash");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&fab_global).unwrap();
+        fs::create_dir_all(&trash).unwrap();
+        fs::write(
+            state_root.join("settings.json"),
+            json!({
+                "work.gc_trash_dir": trash.to_string_lossy(),
+                "trash.mount_dir": "",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut roots = Vec::new();
+        for i in 0..IDLE_REPOS {
+            let repo = dir.join(format!("idle-{i:02}"));
+            fs::create_dir_all(&repo).unwrap();
+            let out = Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            roots.push(repo);
+        }
+        let repos = Repos { roots, unprovable: Vec::new() };
+        let mut saves = 0usize;
+        let mut last_done = 0usize;
+        let mut save = |doc: &Value| {
+            saves += 1;
+            last_done = doc["done"].as_array().map(Vec::len).unwrap_or(0);
+        };
+        let out = work_gc_walk(
+            &repos,
+            &state_root,
+            &fab_global,
+            false,
+            1_700_000_000,
+            false,
+            &|| Ok(Default::default()),
+            Some(Walk { cursor: None, save: &mut save }),
+        );
+        assert_eq!(out.errors, 0, "{:?}", out.lines);
+        assert_eq!(last_done, IDLE_REPOS, "final cursor must include every processed repo");
+        assert!(
+            saves <= 2,
+            "idle single-room repos must not trigger per-repo cursor serialization: saves={saves} for {IDLE_REPOS} repos"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -55,10 +55,24 @@ fn pinned(path: &Path) -> io::Result<(File, PathBuf)> {
 }
 
 #[derive(PartialEq)]
-struct Image {
-    bytes: Vec<u8>,
-    mode: u32,
+pub(super) struct Image {
+    pub(super) bytes: Vec<u8>,
+    pub(super) mode: u32,
     inode: (u64, u64),
+}
+
+pub(super) enum Publication {
+    Installed(Image, Result<(), String>),
+    Uncertain(String),
+}
+
+impl Publication {
+    pub(super) fn verify(self, path: &Path) -> Result<(), String> {
+        match self {
+            Self::Installed(image, synced) => synced.and_then(|()| image.verify(path)),
+            Self::Uncertain(why) => Err(why),
+        }
+    }
 }
 
 impl Image {
@@ -73,7 +87,7 @@ impl Image {
         Ok(Self { bytes, mode: m.mode() & 0o777, inode: (m.dev(), m.ino()) })
     }
 
-    fn optional(path: &Path) -> Result<Option<Self>, String> {
+    pub(super) fn optional(path: &Path) -> Result<Option<Self>, String> {
         match Self::read(path) {
             Ok(image) => Ok(Some(image)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -81,7 +95,25 @@ impl Image {
         }
     }
 
-    fn verify(&self, path: &Path) -> Result<(), String> {
+    /// Exchange under the pinned parent and check the displaced file, not just the name
+    /// before the rename. Return the staged identity even on a subsequent sync failure.
+    pub(super) fn replace(&self, path: &Path, bytes: &[u8]) -> Result<Publication, String> {
+        let err = |e: io::Error| format!("{}: {e}", path.display());
+        let (pin, _) = pinned(path).map_err(err)?;
+        // fail-open-allow: reopen only our O_PATH directory descriptor for fsync, propagating every error.
+        let dir = File::open(format!("/proc/self/fd/{}", pin.as_raw_fd())).map_err(err)?;
+        self.verify(path)?;
+        let published = match fleetd_infra::fs::configwrite::replace_bytes_at(dir, path, self.inode, self.mode, &self.bytes, bytes) {
+            Ok(receipt) => receipt,
+            Err(e) if e.published => return Ok(Publication::Uncertain(format!("{}: {e}", path.display()))),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let installed = Self { bytes: bytes.to_vec(), mode: self.mode, inode: published.inode };
+        let synced = published.synced.map(|_| ()).map_err(|e| format!("{}: {e}", path.display()));
+        Ok(Publication::Installed(installed, synced))
+    }
+
+    pub(super) fn verify(&self, path: &Path) -> Result<(), String> {
         if Self::optional(path)?.as_ref() == Some(self) { Ok(()) }
         else { Err(format!("{} changed during rename", path.display())) }
     }
@@ -89,7 +121,7 @@ impl Image {
 
 // Publish a complete file without replacing a racing writer. Only our own
 // scratch name is ever removed on a failed publish.
-fn publish(path: &Path, bytes: &[u8], mode: u32) -> io::Result<Image> {
+pub(super) fn publish(path: &Path, bytes: &[u8], mode: u32) -> io::Result<Image> {
     let (_dir, child) = pinned(path)?;
     let temp = child.with_file_name(format!(".rename-{}", record::hex_token_pub(16)));
     // fail-open-allow: the open's error is carried out with ?, not collapsed; it is a write of our own fresh scratch name, not a state read
@@ -186,6 +218,14 @@ impl Books {
             files.push(Book { place, source, target, original, output, rest: is_rest });
         }
         Ok(Self { files, absent })
+    }
+
+    /// Whether the old name's rest book, the bytes this plan read, holds a rest that stands at `now` (the one rest model's
+    /// own test, [`wake::rest::over`]). No second read of the file: the rename's key steps judge what the plan moves.
+    pub(super) fn rests(&self, now: f64) -> bool {
+        self.files.iter().filter(|book| book.rest).any(|book| {
+            serde_json::from_slice::<wake::rest::RestRecord>(&book.original.bytes).is_ok_and(|record| !wake::rest::over(&record, now))
+        })
     }
 
     pub(super) fn summary(&self) -> String {

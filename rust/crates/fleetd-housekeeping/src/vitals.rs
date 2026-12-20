@@ -304,7 +304,7 @@ fn payload_from_capacity(cap: &Map<String, Value>) -> Map<String, Value> {
 pub fn fetch_fab_snapshot(settings: &VitalsSettings) -> FabSnapshot {
     let Some(fab) = which_bin(&settings.fab_cli).and_then(|p| p.to_str().map(str::to_owned)) else { return FabSnapshot::default(); };
     let timeout = Duration::from_secs(settings.probe_timeout_s.max(1) as u64);
-    // The child `fab` reads the fab home carrying this estate's box client (fleetd_infra::fabhome::client_fab_home).
+    // The child `fab` reads the fab home carrying fleet's box client (fleetd_infra::fabhome::client_fab_home).
     let fab_home = fleetd_infra::fabhome::client_fab_home();
     let (nrc, nout, _) = run_bounded_env(&fab, &["nodes", "--json"], None, timeout, fab_home.as_deref());
     let (crc, cout, _) = run_bounded_env(&fab, &["capacity", "--json"], None, timeout, fab_home.as_deref());
@@ -1005,22 +1005,384 @@ fn gpu_number(text: &str) -> Option<Value> {
     Some(if v.fract() == 0.0 { json!(v as i64) } else { json!((v * 100.0).round() / 100.0) })
 }
 
-/// vitals_probe.py `gpu`: (one line per card, the hottest card's deg C, the summed watts) from ONE nvidia-smi call.
-pub fn gpu_reading(smi_out: &str) -> (String, Option<Value>, Option<f64>) {
-    let rows: Vec<Vec<String>> = smi_out.lines().map(|r| r.split(',').map(|p| p.trim().to_string()).collect()).collect();
-    let temps: Vec<Value> = rows.iter().filter(|p| p.len() >= 6).filter_map(|p| gpu_number(&p[p.len() - 2])).collect();
-    let powers: Vec<f64> =
-        rows.iter().filter(|p| p.len() >= 6).filter_map(|p| gpu_number(&p[p.len() - 1])).filter_map(|v| v.as_f64()).collect();
-    let display: Vec<String> =
-        rows.iter().filter(|p| p.len() >= 4).map(|p| format!("{} {}% {}/{}MB", p[0], p[1], p[2], p[3])).collect();
-    let temp = temps.into_iter().max_by(|a, b| a.as_f64().unwrap_or(0.0).total_cmp(&b.as_f64().unwrap_or(0.0)));
+/// the source implementation `collect_nvidia`: (one line per card, one card row per card) from ONE nvidia-smi call.
+/// A card name may hold a comma, so the six numbers are read from the right (parts[-5:]). A card nvidia-smi does not
+/// answer for is skipped, never a row with a guessed reading.
+pub fn nvidia_reading(smi_out: &str) -> (Vec<String>, Vec<Value>) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cards: Vec<Value> = Vec::new();
+    for row in smi_out.lines() {
+        let parts: Vec<String> = row.split(',').map(|p| p.trim().to_string()).collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let name = parts[..parts.len() - 5].join(", ");
+        let (util, used, total, temp, power) = (&parts[parts.len() - 5], &parts[parts.len() - 4], &parts[parts.len() - 3], &parts[parts.len() - 2], &parts[parts.len() - 1]);
+        lines.push(format!("{name} {}% {}/{}MB", util.trim_end_matches('%'), used, total));
+        cards.push(json!({
+            "vendor": "nvidia", "name": name,
+            "busy_pct": gpu_number(util), "mem_used_mb": gpu_number(used), "mem_total_mb": gpu_number(total),
+            "temp_c": gpu_number(temp), "power_w": gpu_number(power),
+        }));
+    }
+    (lines, cards)
+}
+
+fn fmt_gpu_num(v: &Value) -> String {
+    v.as_f64()
+        .filter(|f| f.is_finite())
+        .map_or_else(|| "?".to_string(), |f| if f == 0.0 { "0".to_string() } else { format!("{f}") })
+}
+
+fn gpu_summary(smi_out: &str, amdgpu_cards: &[Value]) -> (String, Option<Value>, Option<Value>, Vec<Value>) {
+    let (mut lines, mut cards) = nvidia_reading(smi_out);
+    lines.extend(amdgpu_cards.iter().map(|c| format!(
+        "{} {}% {}/{}MB",
+        c["name"].as_str().unwrap_or("?"),
+        fmt_gpu_num(&c["busy_pct"]),
+        fmt_gpu_num(&c["mem_used_mb"]),
+        fmt_gpu_num(&c["mem_total_mb"]),
+    )));
+    cards.extend(amdgpu_cards.iter().cloned());
+    let temps: Vec<f64> = cards.iter().filter_map(|c| c["temp_c"].as_f64()).collect();
+    let powers: Vec<f64> = cards.iter().filter_map(|c| c["power_w"].as_f64()).collect();
+    let temp = temps.iter().fold(None, |acc, &v| Some(if acc.is_none_or(|a| v > a) { v } else { acc.unwrap() }));
     let power = (!powers.is_empty()).then(|| (powers.iter().sum::<f64>() * 100.0).round() / 100.0);
-    (display.join(" \u{b7} "), temp, power)
+    // temp is int when whole and float when fractional; power is a summed wattage (f64).
+    (lines.join(" \u{b7} "), temp.map(|t| if t.fract() == 0.0 { json!(t as i64) } else { json!(t) }), power.map(|p| json!(p)), cards)
+}
+
+/// the source implementation `collect_gpu`: (one line per card of any vendor, the hottest card's deg C, the summed
+/// watts) from ONE nvidia-smi call plus every amdgpu card the driver's sysfs gives. Several cards: temp is the
+/// HOTTEST card and power_w the SUM over the cards that report one. A box with no card reading gets no number at all.
+/// `drm_root` and `dev_dri` stand in for /sys/class/drm and /dev/dri in tests.
+pub fn gpu_reading(smi_out: &str, drm_root: &Path, dev_dri: &Path) -> (String, Option<Value>, Option<Value>, Vec<Value>) {
+    let amd = collect_amdgpu(drm_root, dev_dri);
+    gpu_summary(smi_out, &amd)
+}
+
+/// the source implementation `sysfs_number`: one sysfs number scaled, or None where the card gives no reading. A
+/// value the card does not report is None, never 0 (the MI25's own sensors give none for some fields).
+fn sysfs_number(path: &Path, scale: f64) -> Option<Value> {
+    let text = read_bounded(path, 64);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let v = gpu_number(trimmed)?;
+    let f = v.as_f64()? / scale;
+    Some(if f.fract() == 0.0 { json!(f as i64) } else { json!((f * 10.0).round() / 10.0) })
+}
+
+/// The GPU sysfs roots the card read walks: `FLEET_VITALS_DRM_ROOT` (default /sys/class/drm) and
+/// `FLEET_VITALS_DEV_DRI` (default /dev/dri). A test points these at a fixture tree (the source implementation reads
+/// PACK_VITALS_DRM_ROOT / PACK_VITALS_DEV_DRI the same way, docs/29-vitals-json-contract.md); an empty override is the
+/// default, never a read of the empty string.
+fn gpu_sysfs_roots() -> (std::path::PathBuf, std::path::PathBuf) {
+    let drm = std::env::var_os("FLEET_VITALS_DRM_ROOT")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| Path::new("/sys/class/drm").to_path_buf(), PathBuf::from);
+    let dri = std::env::var_os("FLEET_VITALS_DEV_DRI")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| Path::new("/dev/dri").to_path_buf(), PathBuf::from);
+    (drm, dri)
+}
+
+/// The pci.ids files the card name is read from when the driver gives none: `FLEET_VITALS_PCI_IDS`, a colon-separated
+/// list (default /usr/share/misc/pci.ids:/usr/share/hwdata/pci.ids, as the source implementation reads it). An empty
+/// entry is skipped, as the source's `[p for p in ... if p]` does.
+fn pci_ids_files() -> Vec<std::path::PathBuf> {
+    std::env::var_os("FLEET_VITALS_PCI_IDS")
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || vec!["/usr/share/misc/pci.ids".into(), "/usr/share/hwdata/pci.ids".into()],
+            |v| v.to_string_lossy().split(':').filter(|p| !p.is_empty()).map(PathBuf::from).collect(),
+        )
+}
+
+/// the source implementation `pci_name`: '1002:6860' -> its pci.ids device name, None when unlisted.
+fn pci_name(pci_id: &str) -> Option<String> {
+    let binding = pci_id.to_lowercase();
+    let (vendor, device) = binding.split_once(':')?;
+    for path in pci_ids_files() {
+        let text = read_bounded(&path, 8 << 20);
+        if text.is_empty() {
+            continue;
+        }
+        let mut inside = false;
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with('\t') {
+                if inside {
+                    break;
+                }
+                inside = line.starts_with(&format!("{vendor}  "));
+            } else if inside && line.starts_with(&format!("\t{device}  ")) {
+                return Some(line[device.len() + 3..].trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// the source implementation `render_users`: {render node path: [process]} from ONE fuser call over every amdgpu
+/// render node. fuser sees the processes of the probe's own user (root sees all); None when fuser is missing or failed.
+fn render_users(paths: &[String]) -> Option<BTreeMap<String, Vec<String>>> {
+    if paths.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let fuser = which_bin("fuser")?;
+    let fuser_str = fuser.to_string_lossy();
+    // psmisc fuser writes `path:` headers to stderr and PIDs to stdout (flushing between each path); merge stderr into
+    // stdout so each line pairs the render node path with its holder PIDs.
+    let mut args: Vec<&str> = Vec::with_capacity(paths.len() + 4);
+    args.extend(["-c", "f=$1; shift; exec \"$f\" \"$@\" 2>&1", "_", &fuser_str]);
+    args.extend(paths.iter().map(String::as_str));
+    let (rc, out, _) = run_bounded("sh", &args, None, Duration::from_secs(5));
+    if rc != 0 && rc != 1 {
+        return None;
+    }
+    let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in out.lines() {
+        let Some((path, rest)) = paths
+            .iter()
+            .find_map(|p| line.strip_prefix(p.as_str()).and_then(|r| r.strip_prefix(':')).map(|r| (p, r)))
+        else {
+            continue;
+        };
+        let entry = by_path.entry(path.clone()).or_default();
+        for word in rest.split_whitespace() {
+            let pid: String = word.chars().filter(char::is_ascii_digit).collect();
+            if pid.is_empty() {
+                continue;
+            }
+            let name = fleetd_infra::fs::read_no_follow(&Path::new("/proc").join(&pid).join("comm"), 256, false)
+                .ok()
+                .map(|(buf, _)| String::from_utf8_lossy(&buf).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "?".to_string());
+            entry.push(format!("{name}[{pid}]"));
+        }
+    }
+    Some(by_path)
+}
+
+/// the source implementation `collect_amdgpu`: one card row per amdgpu card, read from the driver's own sysfs files
+/// (no rocm-smi). A reading the card does not give is None, never a 0. `drm_root` and `dev_dri` stand in for
+/// /sys/class/drm and /dev/dri in tests; `pci_ids` names the pci.ids files to name a card the driver gives no name.
+pub fn collect_amdgpu(drm_root: &Path, dev_dri: &Path) -> Vec<Value> {
+    let mut cards: Vec<Value> = Vec::new();
+    let mut names: Vec<String> = match fs::read_dir(drm_root) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("card") && n[4..].bytes().all(|b| b.is_ascii_digit()) && !n[4..].is_empty())
+            .collect(),
+        Err(_) => return cards,
+    };
+    // read_dir order is not sorted: sort so the slot-dedup keeps the lowest card dir deterministically.
+    names.sort();
+    for name in names {
+        let dev = drm_root.join(&name).join("device");
+        let uevent = read_bounded(&dev.join("uevent"), 4096);
+        let mut driver = String::new();
+        let mut pci_slot = String::new();
+        let mut pci_id = String::new();
+        for line in uevent.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k {
+                    "DRIVER" => driver = v.to_string(),
+                    "PCI_SLOT_NAME" => pci_slot = v.to_string(),
+                    "PCI_ID" => pci_id = v.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        if driver != "amdgpu" || cards.iter().any(|c| c["slot"] == Value::String(pci_slot.clone())) {
+            continue;
+        }
+        // The card's hwmon dir (amdgpu gives exactly one).
+        let hwmon = fs::read_dir(dev.join("hwmon")).ok().and_then(|entries| {
+            entries.flatten().map(|e| e.path()).find(|p| p.is_dir())
+        });
+        let mut temps: Map<String, Value> = Map::new();
+        let mut temp_c: Option<Value> = None;
+        if let Some(hw) = &hwmon {
+            for i in 1..=3 {
+                if let Some(t) = sysfs_number(&hw.join(format!("temp{i}_input")), 1000.0) {
+                    let label = {
+                        let l = read_bounded(&hw.join(format!("temp{i}_label")), 64);
+                        let l = l.trim();
+                        if l.is_empty() { format!("temp{i}") } else { l.to_string() }
+                    };
+                    temps.insert(label, t.clone());
+                    // temp_c is the hottest of the labelled temps (the source implementation collect_amdgpu).
+                    let t_f = t.as_f64().unwrap_or(0.0);
+                    let cur_f = temp_c.as_ref().map(|c| c.as_f64().unwrap_or(0.0)).unwrap_or(-1.0);
+                    if t_f > cur_f {
+                        temp_c = Some(t);
+                    }
+                }
+            }
+        }
+        let mut power_w: Option<Value> = None;
+        if let Some(hw) = &hwmon {
+            for f in ["power1_average", "power1_input"] {
+                if let Some(p) = sysfs_number(&hw.join(f), 1_000_000.0) {
+                    power_w = Some(p);
+                    break;
+                }
+            }
+        }
+        let fan_rpm = hwmon.as_ref().and_then(|hw| sysfs_number(&hw.join("fan1_input"), 1.0));
+        let fan_pct = hwmon.as_ref().and_then(|hw| {
+            let pwm = sysfs_number(&hw.join("pwm1"), 1.0)?;
+            let max = sysfs_number(&hw.join("pwm1_max"), 1.0)?;
+            let (a, m) = (pwm.as_f64()?, max.as_f64()?);
+            if m > 0.0 { Some(json!((100.0 * a / m).round() as i64)) } else { None }
+        });
+        let render: Vec<String> = fs::read_dir(dev.join("drm")).ok().map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("renderD"))
+                .map(|n| dev_dri.join(n).to_string_lossy().into_owned())
+                .collect()
+        }).unwrap_or_default();
+        let name_text = {
+            let p = read_bounded(&dev.join("product_name"), 256);
+            let p = p.trim();
+            if !p.is_empty() { p.to_string() } else { pci_name(&pci_id).unwrap_or_else(|| format!("AMD {pci_id}")) }
+        };
+        cards.push(json!({
+            "vendor": "amdgpu",
+            "name": name_text,
+            "slot": pci_slot,
+            "pci_id": pci_id,
+            "busy_pct": sysfs_number(&dev.join("gpu_busy_percent"), 1.0),
+            "mem_busy_pct": sysfs_number(&dev.join("mem_busy_percent"), 1.0),
+            "mem_used_mb": sysfs_number(&dev.join("mem_info_vram_used"), 1_048_576.0),
+            "mem_total_mb": sysfs_number(&dev.join("mem_info_vram_total"), 1_048_576.0),
+            "temp_c": temp_c,
+            "temps": Value::Object(temps),
+            "power_w": power_w,
+            "fan_rpm": fan_rpm,
+            "fan_pct": fan_pct,
+            "render": render,
+        }));
+    }
+    // The processes holding each card's render nodes, from ONE fuser call over every node.
+    let all: Vec<String> = cards.iter().flat_map(|c| c["render"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string)).collect();
+    let users = render_users(&all);
+    for card in &mut cards {
+        let render = card["render"].as_array().cloned().unwrap_or_default();
+        let procs: Option<Vec<String>> = users.as_ref().map(|m| {
+            render.iter().filter_map(Value::as_str).flat_map(|r| m.get(r).into_iter().flatten().cloned()).collect()
+        });
+        if let Some(map) = card.as_object_mut() {
+            map.insert("procs".into(), match procs { Some(p) => Value::Array(p.into_iter().map(Value::String).collect()), None => Value::Null });
+            map.remove("render");
+        }
+    }
+    cards
+}
+
+/// the source implementation `age_hm`: left_s as "2h16m" / "45m" — age_m_hm's own rule (no seconds word).
+fn age_hm(left_s: i64) -> String {
+    fleetd_infra::time::age_m_hm(left_s as f64)
+}
+
+/// the source implementation `load_card_bookings`: the fab booking on each host whose purpose declares cards
+/// (`fab book HOST ... --purpose "cards=mi25 ..."`), read once per run from `fab book list`. A failed read gives
+/// none, never a guess. Returns {host: {id, holder, state, left_s, left, started, yielded, purpose, cards}}.
+pub fn load_card_bookings(fab_cli: &str, cwd: Option<&Path>) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    let Some(fab) = which_bin(fab_cli) else { return out };
+    let mut cmd = Command::new(&fab);
+    cmd.args(["book", "list"]);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let got = match fleetd_infra::child::capped(&mut cmd, None, Duration::from_secs(10), 1 << 20) {
+        Ok(got) if got.finished() && got.code().unwrap_or(1) == 0 => got,
+        _ => return out,
+    };
+    let text = got.out_text();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("BOOKED ") else { continue };
+        let (head, purpose) = match rest.split_once("  purpose: ") {
+            Some((h, p)) => (h, p.to_string()),
+            None => (rest, String::new()),
+        };
+        let mut it = head.split_whitespace();
+        let host = it.next().unwrap_or("");
+        let state = it.next().unwrap_or("");
+        let mut holder = String::new();
+        let mut left_s: Option<i64> = None;
+        let mut id = String::new();
+        let mut started = false;
+        let mut yielded = false;
+        let mut prev = "";
+        for word in it {
+            if let Some(h) = word.strip_prefix("holder=") {
+                holder = h.to_string();
+            } else if let Some(i) = word.strip_prefix("book=") {
+                id = i.to_string();
+            } else if word == "started" {
+                started = true;
+            } else if word == "yielded" {
+                yielded = true;
+            } else if prev == "(in" {
+                if let Some(hm) = word.strip_suffix(')') {
+                    // fab book list's "(in %dh%02dm)" (go hoursLeft): the token is "2h16m)" after "(in ".
+                    if let Some((h, rest_m)) = hm.split_once('h') {
+                        if let Some((m, _)) = rest_m.split_once('m') {
+                            if let (Ok(hh), Ok(mm)) = (h.parse::<i64>(), m.parse::<i64>()) {
+                                left_s = Some(hh * 3600 + mm * 60);
+                            }
+                        }
+                    } else if let Some((m, _)) = hm.split_once('m') {
+                        if let Ok(mm) = m.parse::<i64>() {
+                            left_s = Some(mm * 60);
+                        }
+                    }
+                }
+            }
+            prev = word;
+        }
+        let cards: Vec<String> = purpose
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("cards="))
+            .map(|c| c.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
+        if host.is_empty() || cards.is_empty() {
+            continue;
+        }
+        out.insert(
+            host.to_string(),
+            json!({
+                "id": id, "holder": holder, "state": state, "left_s": left_s,
+                "left": left_s.map(age_hm), "started": started, "yielded": yielded,
+                "purpose": purpose, "cards": cards,
+            }),
+        );
+    }
+    out
 }
 
 /// One bounded child's stdout, None when it could not answer (vitals_probe.py `child`).
 fn probe_child(argv: &[&str], timeout_s: i64) -> Option<String> {
     let mut cmd = Command::new(argv[0]);
+    cmd.args(&argv[1..]);
+    let got = fleetd_infra::child::bounded(&mut cmd, None, Duration::from_secs(timeout_s.max(1) as u64)).ok()?;
+    got.ok().then(|| got.out_text())
+}
+
+/// [`probe_child`] over an owned argv (the smi argv, whose binary a seam may name).
+fn probe_child_refs(argv: &[String], timeout_s: i64) -> Option<String> {
+    let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     let got = fleetd_infra::child::bounded(&mut cmd, None, Duration::from_secs(timeout_s.max(1) as u64)).ok()?;
     got.ok().then(|| got.out_text())
@@ -1060,6 +1422,8 @@ pub struct BoxReading {
     pub claim: String,
     /// The box's $HOME, against which fab's relative hot path (`fabd-rb/hot`) is read.
     pub home: String,
+    /// Local sysfs roots for amdgpu cards: Some((drm_root, dev_dri)) for probe_local_box, None for remote ssh readings.
+    pub gpu_roots: Option<(PathBuf, PathBuf)>,
 }
 
 /// The df argv for `types`: `df -x` takes one fixed type name per flag, so every excluded type is passed by name; the
@@ -1088,7 +1452,10 @@ pub fn payload_from_reading(settings: &VitalsSettings, r: &BoxReading) -> Map<St
         }
     }
     let (total, free) = (mem.get("MemTotal").copied().unwrap_or(0), mem.get("MemAvailable").copied().unwrap_or(0));
-    let (display, temp, power_w) = gpu_reading(&r.smi);
+    let (display, temp, power_w, cards) = match &r.gpu_roots {
+        Some((drm_root, dev_dri)) => gpu_reading(&r.smi, drm_root, dev_dri),
+        None => gpu_summary(&r.smi, &[]),
+    };
     let load: f64 = r.loadavg.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let root_free = filesystems.iter().find(|d| d["mount"] == "/").and_then(|d| d["free"].as_str()).unwrap_or("?").to_string();
     let mut specs = json_obj(json!({
@@ -1101,6 +1468,7 @@ pub fn payload_from_reading(settings: &VitalsSettings, r: &BoxReading) -> Map<St
     }));
     if let Some(t) = temp { specs.insert("temp".into(), t); }
     if let Some(w) = power_w { specs.insert("power_w".into(), json!(w)); }
+    if !cards.is_empty() { specs.insert("gpu_cards".into(), Value::Array(cards)); }
     let claim = r.claim.trim();
     json_obj(json!({
         "jobs": [],
@@ -1114,6 +1482,18 @@ pub fn payload_from_reading(settings: &VitalsSettings, r: &BoxReading) -> Map<St
 
 const SMI_QUERY: [&str; 3] =
     ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"];
+
+/// The nvidia-smi argv the local probe runs: `FLEET_VITALS_SMI_BIN` names the binary (default nvidia-smi). A test points
+/// it at a path that cannot answer so the box reads no NVIDIA card (the source implementation reads the binary off PATH,
+/// so a test sandbox has none); the flags stay the source's six fields.
+fn smi_argv() -> Vec<String> {
+    let bin = std::env::var_os("FLEET_VITALS_SMI_BIN")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("nvidia-smi"));
+    let mut argv = vec![bin.to_string_lossy().into_owned()];
+    argv.extend(SMI_QUERY[1..].iter().map(|s| s.to_string()));
+    argv
+}
 
 /// This box's whole reading, read in process: `FAB_HOT_BASE` (else `$HOME/fab`) names the build storage its disks
 /// mark, `vitals.claim_file` its claim, `vitals.excluded_fs_types` the types never stat'd.
@@ -1130,12 +1510,13 @@ pub fn probe_local_box(settings: &VitalsSettings) -> Map<String, Value> {
         meminfo: read_bounded(Path::new("/proc/meminfo"), PROBE_READ_BYTES),
         loadavg: read_bounded(Path::new("/proc/loadavg"), 256),
         cpus_online: read_bounded(Path::new("/sys/devices/system/cpu/online"), 4096),
-        smi: probe_child(&SMI_QUERY, settings.probe_timeout_s).unwrap_or_default(),
+        smi: probe_child_refs(&smi_argv(), settings.probe_timeout_s).unwrap_or_default(),
         claim: if settings.claim_file.is_empty() {
             String::new()
         } else {
             read_bounded(&expand_path(&settings.claim_file, None), 256)
         },
+        gpu_roots: Some(gpu_sysfs_roots()),
     };
     payload_from_reading(settings, &reading)
 }
@@ -1358,7 +1739,8 @@ fn mark_fab_hot(payload: &mut Map<String, Value>, hot: &str) {
     payload.insert("hot_base".into(), Value::String(hot_base));
 }
 
-/// Collect the schema-1 vitals document using an injectable local/remote prober.
+/// Collect the schema-1 vitals document using an injectable local/remote prober. `bookings` is the fab booking per host
+/// whose purpose declares cards (`fab book list` read once per run); it attaches to the node as `card_booking`.
 pub fn collect_with<P>(
     state_root: &Path,
     fab_home: &Path,
@@ -1366,6 +1748,7 @@ pub fn collect_with<P>(
     keep: bool,
     fab: FabSnapshot,
     probe: P,
+    bookings: BTreeMap<String, Value>,
 ) -> Value
 where
     P: Fn(&str) -> Map<String, Value> + Sync,
@@ -1461,6 +1844,8 @@ where
     let maintenance = load_maintenance(now_s, fab_home);
     for (host, node) in &mut by_host {
         if let Some(mrec) = maintenance.get(host) { node.insert("maintenance".into(), mrec.clone()); }
+        // the source implementation: the fab booking whose purpose declares cards= names who holds this box's card.
+        if let Some(bk) = bookings.get(host) { node.insert("card_booking".into(), bk.clone()); }
         if !node.get("useful_for").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
             let useful = node.get("fab_roles").and_then(Value::as_str).filter(|s| !s.is_empty())
                 .or_else(|| node.get("role").and_then(Value::as_str).filter(|s| !s.is_empty()))
@@ -1527,7 +1912,8 @@ where
     if let Some(why) = holder(&path, settings.stale_after_s, now_s as f64) {
         return Ok(("yielded".to_string(), format!("{why}; nothing written")));
     }
-    let doc = collect_with(state_root, fab_home, now_s, keep, fab, probe);
+    let bookings = load_card_bookings(&settings.fab_cli, Some(fab_home));
+    let doc = collect_with(state_root, fab_home, now_s, keep, fab, probe, bookings);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1677,7 +2063,8 @@ where
     }
     if rest.contains(&"--dry") {
         let fab = fetch_fab_snapshot(settings);
-        let doc = collect_with(state_root, fab_home, now_s, false, fab, probe);
+        let bookings = load_card_bookings(&settings.fab_cli, Some(fab_home));
+        let doc = collect_with(state_root, fab_home, now_s, false, fab, probe, bookings);
         let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
         return CommandOutput::ok(text, doc);
     }
@@ -1737,7 +2124,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_apply_cores_refuses_corrupt_state_overwrite() {
-        let dir = std::env::temp_dir().join(format!("current-audit18-vitals-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-audit18-vitals-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = cores_state_path(&dir);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -92,6 +92,22 @@ impl LandTasks {
 }
 
 impl TaskDoor for LandTasks {
+    fn land_reviews(&self, tips: &std::collections::HashSet<&str>) -> Result<Vec<Value>, String> {
+        // The resident book is keyed by dispatch id, not tip. Bound the join and never return a partial denominator.
+        const MAX_JOIN_ROWS: usize = 100_000;
+        self.tasks.with_dispatch_rows(|rows| {
+            if rows.len() > MAX_JOIN_ROWS {
+                return Err(format!("{} dispatch rows exceed the meter join bound {MAX_JOIN_ROWS}", rows.len()));
+            }
+            Ok(rows.values().filter(|r| r["kind"] == "review" && r["tip"].as_str().is_some_and(|t| tips.contains(t)))
+                .map(|r| Value::Object([
+                    "kind", "tip", "reviewed_tip", "land_ticket", "sender", "recipient", "author_family", "reviewer_family",
+                    "repo_root", "status", "polarity", "ts", "verdict_ts", "close_reason", "cancelled_after_read", "retracted",
+                    "superseded_by", "verdict_sender",
+                ].into_iter().filter_map(|k| r.get(k).map(|v| (k.to_owned(), v.clone()))).collect())).collect())
+        })?
+    }
+
     fn state(&self, id: &str) -> Option<String> {
         self.tasks.state_of(id).ok().flatten()
     }
@@ -104,9 +120,18 @@ impl TaskDoor for LandTasks {
         if report.moved > 0 {
             lines.push(format!("{} row(s) moved", report.moved));
         }
+        if report.returned > 0 {
+            lines.push(format!("{} row(s) returned to their seat when its rest ended", report.returned));
+        }
         lines.extend(report.said.iter().cloned());
         lines.extend(report.why.iter().cloned());
-        Ok((report.moved, lines))
+        // Each row the sweep left on a dead or rested seat, with why: a pass that moves nothing still says what it saw.
+        lines.extend(report.stayed.iter().map(|(id, why)| format!("{id} stays: {why}")));
+        Ok((report.moved + report.returned, lines))
+    }
+
+    fn rests_changed_since(&self, since: f64) -> bool {
+        fleetd_tasks::handoff::rests_changed_since(&self.tasks, since)
     }
 
     fn report(&self, f: &Filing) -> Result<String, String> {

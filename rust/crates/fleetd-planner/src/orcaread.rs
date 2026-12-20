@@ -929,7 +929,7 @@ mod tests {
 
     #[test]
     fn audit18_orcaread_tick_refuses_corrupt_record_overwrite() {
-        let dir = std::env::temp_dir().join(format!("current-audit18-orcaread-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-audit18-orcaread-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Settings::empty();
         let path = record_path(&dir, &s);

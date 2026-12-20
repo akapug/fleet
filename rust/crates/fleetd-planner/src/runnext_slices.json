@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "",
+  "note": "Which parts of the prior runnext module are in current planner yet. The module is the unit: a slice lands whole (the functions it names) with teeth that set a setting and see its effect, and a row flips only on those teeth.",
   "source": "runnext",
   "current_home": "rust/crates/fleetd-planner/src/runnext.rs",
   "slices": [
@@ -84,7 +84,7 @@
       ],
       "lines": "843-949",
       "state": "open",
-      "why": "The hourly tick that sends the project lead its top picks (runnext.tick_s, tick_first_s, tick_top, tick_seat)."
+      "why": "The hourly tick that sends the project lead its top picks (runnext.tick_s, tick_first_s, tick_top, tick_seat). lead_sender is ported in planlead.rs, which mounts queue_pull's live tick (mount_lead_tick) on its no-join fallback: the row names up to runnext.tick_pairs (free seat, waiting row) pairs matched from the board's own seat rooms and held rows and says nothing until it can name one; Ticker and tick_text wait for the run-next join."
     },
     {
       "name": "burst",
@@ -95,7 +95,7 @@
       ],
       "lines": "950-1189",
       "state": "open",
-      "why": "The staged burst queue (runnext.stage, burst.max_items, burst.readers and the claim words)."
+      "why": "The staged burst queue (runnext.stage, burst.max_items, burst.readers and the claim words). `burst.title_chars` is the only queue.json key read today."
     }
   ]
 }

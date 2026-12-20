@@ -875,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn epoch_ts_writes_what_prior_pk_epoch_ts_writes() {
+    fn epoch_ts_formats_utc_iso_vectors() {
         let whole: &[(i64, &str)] = &[
             (0, "1970-01-01T00:00:00Z"),
             (1, "1970-01-01T00:00:01Z"),
@@ -1018,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_ts_epoch_and_strptime_epoch_read_what_prior_reads() {
+    fn parse_ts_epoch_and_strptime_epoch_parse_timestamp_vectors() {
         let vectors: &[(&str, Option<f64>, Option<i64>)] = &[
             ("2026-11-30T00:53:20Z", Some(1796000000.0), None),
             ("2026-11-30T00:53:20", Some(1796000000.0), Some(1796000000)),

@@ -739,12 +739,19 @@ fn pi_launch_paths(agent_cmd: &str) -> Option<(Option<String>, Option<String>)> 
     Some((cfg, run))
 }
 
-fn pi_run_dir(agent_cmd: &str) -> Option<String> { pi_launch_paths(agent_cmd).and_then(|(_, run)| run) }
-
-pub fn pi_config_dir(record: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+fn pi_dirs(record: &serde_json::Map<String, serde_json::Value>) -> Option<(Option<String>, Option<String>)> {
     if record.get("harness").and_then(serde_json::Value::as_str) != Some(VENDOR_CLI) { return None; }
     if program_row(record).and_then(|f| f.launcher) != Some(Launcher::PiLocal) { return None; }
-    record.get("agent_cmd").and_then(serde_json::Value::as_str).and_then(pi_launch_paths).and_then(|(cfg, _)| cfg)
+    record.get("agent_cmd").and_then(serde_json::Value::as_str).and_then(pi_launch_paths)
+}
+
+/// The launcher's DIR holds both the session and the turn ledger; it need not be `<seat>/pi`.
+pub(crate) fn pi_run_dir(record: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    pi_dirs(record).and_then(|(_, run)| run)
+}
+
+pub fn pi_config_dir(record: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    pi_dirs(record).and_then(|(cfg, _)| cfg)
 }
 
 /// The session file a seat's launcher keeps and resumes (`Family::own_session`, a pi seat), or why its launch line names
@@ -752,7 +759,7 @@ pub fn pi_config_dir(record: &serde_json::Map<String, serde_json::Value>) -> Opt
 pub fn own_session_file(record: &serde_json::Map<String, serde_json::Value>) -> Option<Result<std::path::PathBuf, String>> {
     if record.get("harness").and_then(serde_json::Value::as_str) != Some(VENDOR_CLI) { return None; }
     let (kept, Launcher::PiLocal) = program_row(record).and_then(|f| Some((f.own_session?, f.launcher?)))?;
-    let run_dir = record.get("agent_cmd").and_then(serde_json::Value::as_str).and_then(pi_run_dir);
+    let run_dir = record.get("agent_cmd").and_then(serde_json::Value::as_str).and_then(pi_launch_paths).and_then(|(_, run)| run);
     Some(run_dir.map(|dir| std::path::Path::new(&dir).join(kept))
         .ok_or_else(|| "its launch command names no run dir, so the session its launcher resumes is unknown".to_owned()))
 }

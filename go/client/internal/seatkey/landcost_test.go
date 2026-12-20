@@ -17,7 +17,7 @@ func frozenCost() map[string]any {
 		"jobs": []any{map[string]any{"job": "job_abc123", "queue_s": .1, "run_s": 1.4}},
 		"fix_door": map[string]any{"requested_ids": []string{"tests.fixture.Case.test_cure"}, "ids": []string{},
 			"gone": []string{}, "touched": []string{"tests.fixture"}, "audits_reported": []string{},
-			"audits_skipped": []string{}, "still": []string{}, "reported": []string{}},
+			"audits_skipped": []string{}, "still": []string{}, "reported": []string{}, "could_not": []string{}},
 		"verdict": map[string]any{"exit": 0, "said": "PASS", "reuse_on": true, "clean_merge": true, "misses": []string{"tree changed"},
 			"rerun_by":   map[string]int{"whole": 0, "untested": 1, "pair": 1, "kept red": 1, "selector moved": 1, "merge": 1},
 			"rerun_mode": "since tested", "moved": "selector moved",
@@ -52,6 +52,44 @@ func TestLandIntentSignsNamedFinalizedCostWithoutStripping(t *testing.T) {
 	}
 }
 
+func TestLandIntentFixDoorCouldNotIsClosedAndTyped(t *testing.T) {
+	key, err := Load(writeKey(t, vectorMaster, vectorPublic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _ := hex.DecodeString(key.Public)
+	body := landBody(t, key.Public, func(doc map[string]any) {
+		cost := frozenCost()
+		cost["fix_door"].(map[string]any)["could_not"] = []string{"tests.fixture.Case.test_skipped"}
+		doc["push"].(map[string]any)["cost"] = cost
+	})
+	signed, err := key.SignLandIntent(body)
+	if err != nil {
+		t.Fatal("refused valid fix_door.could_not:", err)
+	}
+	signature, _ := hex.DecodeString(signed)
+	if !ed25519.Verify(public, body, signature) {
+		t.Fatal("signature did not bind every original byte of fix_door.could_not")
+	}
+	for name, fixDoor := range map[string]map[string]any{
+		"non-string element": {"could_not": []any{42}},
+		"not a list":         {"could_not": "tests.fixture"},
+		"null could_not":     {"could_not": nil},
+		"unknown fix_door":   {"could_not": []string{}, "extra": []string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := landBody(t, key.Public, func(doc map[string]any) {
+				cost := frozenCost()
+				cost["fix_door"] = fixDoor
+				doc["push"].(map[string]any)["cost"] = cost
+			})
+			if _, err := key.SignLandIntent(bad); err == nil {
+				t.Fatalf("accepted malformed or open fix_door %v", fixDoor)
+			}
+		})
+	}
+}
+
 func TestLandCostCacheHitProducerClaimsAndSignedBytes(t *testing.T) {
 	root, err := filepath.Abs("../../..")
 	if err != nil {
@@ -72,7 +110,7 @@ print(json.dumps([{"field": field, "cost": doc["push"]["cost"]} for field, doc i
 		Cost  json.RawMessage
 	}
 	if err := json.Unmarshal(output, &fixtures); err != nil || len(fixtures) != 1 {
-		t.Fatalf("expected the one real nonempty audit producer (the module cone producer is deleted, task/12364): %v: %s",
+		t.Fatalf("expected the one real nonempty audit producer (the module cone producer is deleted, task/22364): %v: %s",
 			err, output)
 	}
 	key, err := Load(writeKey(t, vectorMaster, vectorPublic))
@@ -205,8 +243,6 @@ func TestLandCostCacheHitCountsOptionalStrictAndCostOnly(t *testing.T) {
 			}
 		}
 	}
-	// The module cone cache's `cone_*` counts are deleted with that cache (task/12364): a row that still carries one is
-	// refused as unknown cost metadata, historical or not.
 	for _, raw := range []string{
 		`{"verdict":{"exit":0},"unknown_cache_proof":1}`,
 		`{"verdict":{"exit":0},"cost":{"cone_hits":1}}`,
@@ -389,10 +425,6 @@ func TestLandIntentRejectsMalformedOrOpenCostTelemetry(t *testing.T) {
 	}
 }
 
-// LAND-ROW-CAP: a land row over the canonical ledger bound is stored truncated, never refused (land/landrow.py
-// _bounded, setting land.row.list_keep). The cap trims `prior` and leaves `prior_of` naming how many it held, so the
-// signer's closed grammar must accept that count in the verdict and inside a capped counter row — and must still refuse
-// a count beside any field the cap does not own, or a count that is not a count.
 func TestLandCostAcceptsTheCappedPriorCountAndNothingElse(t *testing.T) {
 	key, err := Load(writeKey(t, vectorMaster, vectorPublic))
 	if err != nil {

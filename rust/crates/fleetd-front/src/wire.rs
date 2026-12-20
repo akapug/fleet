@@ -157,15 +157,39 @@ pub fn encode(answer: &Value, max: usize) -> Result<Vec<u8>, TooLarge> {
     Ok(body)
 }
 
-/// Write one frame within `patience`.
+/// Write one frame within `patience` using vectored I/O (zero-copy header + body).
 pub fn write_frame(stream: &mut UnixStream, body: &[u8], patience: Duration) -> io::Result<()> {
     let len = u32::try_from(body.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds u32::MAX"))?;
     stream.set_write_timeout(Some(patience))?;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(body);
-    stream.write_all(&frame)?;
+    write_frame_to(stream, len.to_be_bytes(), body)
+}
+
+fn write_frame_to<W: Write>(stream: &mut W, head: [u8; 4], body: &[u8]) -> io::Result<()> {
+    let total = head.len() + body.len();
+    let mut written = 0usize;
+    while written < total {
+        let step = if written < head.len() {
+            let slices = [
+                io::IoSlice::new(&head[written..]),
+                io::IoSlice::new(body),
+            ];
+            stream.write_vectored(&slices)
+        } else {
+            stream.write(&body[written - head.len()..])
+        };
+        match step {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole frame",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     stream.flush()
 }
 
@@ -212,7 +236,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
         Ok(Value::Null)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
         while let Some(Strict(item)) = seq.next_element()? {
             items.push(item);
         }
@@ -221,10 +245,14 @@ impl<'de> Visitor<'de> for StrictVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut out = Map::new();
         while let Some((key, Strict(value))) = map.next_entry::<String, Strict>()? {
-            if out.contains_key(&key) {
-                return Err(de::Error::custom(format!("duplicate field {key}")));
+            match out.entry(key) {
+                serde_json::map::Entry::Occupied(entry) => {
+                    return Err(de::Error::custom(format!("duplicate field {}", entry.key())));
+                }
+                serde_json::map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
             }
-            out.insert(key, value);
         }
         Ok(Value::Object(out))
     }
@@ -312,5 +340,82 @@ mod hardening_tests {
         assert!(!pending_on(&mut quiet).expect("pending must retry EINTR before WouldBlock"));
         let mut ready = EintrOncePending { interrupted: false, after: Some(b'x') };
         assert!(pending_on(&mut ready).expect("pending must retry EINTR before data"));
+    }
+
+    #[test]
+    fn write_frame_vectored_round_trips_large_payload_without_corruption() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let blob: String = (0..256 * 1024)
+            .map(|i| (b'a' + (i % 26) as u8) as char)
+            .collect();
+        let raw = fleetd_infra::json::encode(&serde_json::json!({"blob": &blob})).unwrap();
+        let raw_len = raw.len();
+        // Return `tx` from the writer so the peer stays open until `read_sized` finishes its
+        // trailing `pending()` check; dropping `tx` early delivers EOF (`FrameError::Closed`).
+        let writer = std::thread::spawn(move || {
+            write_frame(&mut tx, &raw, Duration::from_secs(5)).unwrap();
+            tx
+        });
+        let (got, seen_len) = read_sized(&mut rx, 512 * 1024, Duration::from_secs(5)).unwrap();
+        let tx = writer.join().unwrap();
+        drop(tx);
+        assert_eq!(seen_len, raw_len);
+        assert_eq!(got.get("blob").and_then(Value::as_str), Some(blob.as_str()));
+    }
+
+    struct PartialEintrWriter {
+        out: Vec<u8>,
+        max_step: usize,
+        interrupted_once: bool,
+    }
+
+    impl Write for PartialEintrWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.interrupted_once {
+                self.interrupted_once = true;
+                return Err(io::Error::from(ErrorKind::Interrupted));
+            }
+            let take = buf.len().min(self.max_step);
+            self.out.extend_from_slice(&buf[..take]);
+            Ok(take)
+        }
+
+        fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            if !self.interrupted_once {
+                self.interrupted_once = true;
+                return Err(io::Error::from(ErrorKind::Interrupted));
+            }
+            let mut rem = self.max_step;
+            let mut wrote = 0usize;
+            for slice in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take = slice.len().min(rem);
+                self.out.extend_from_slice(&slice[..take]);
+                wrote += take;
+                rem -= take;
+            }
+            Ok(wrote)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_frame_to_handles_partial_header_body_and_eintr_writes() {
+        let body = b"0123456789abcdefghijkl";
+        let head = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let mut sink = PartialEintrWriter {
+            out: Vec::new(),
+            max_step: 3,
+            interrupted_once: false,
+        };
+        write_frame_to(&mut sink, head, body).unwrap();
+        let mut expected = head.to_vec();
+        expected.extend_from_slice(body);
+        assert_eq!(sink.out, expected);
     }
 }

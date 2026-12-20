@@ -247,8 +247,14 @@ pub fn draw(data: &PageData) -> String {
                     let dver = r.get("daemon_version").and_then(Value::as_str).unwrap_or("unknown");
                     let dexe = r.get("daemon_exe").and_then(Value::as_str).or_else(|| r.get("host_exe").and_then(Value::as_str)).unwrap_or("unknown");
                     let since_iso = r.get("since_iso").and_then(Value::as_str).unwrap_or("unknown");
+                    let age = r
+                        .get("age_s")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|s| format!(", age {}", fleetd_infra::time::age_m_dh(s)))
+                        .unwrap_or_default();
                     let tag = if r.get("overdue").and_then(Value::as_bool) == Some(true) { " (OVERDUE)" } else { "" };
-                    format!("<li>{} — daemon {} ({}), since {}{}</li>", esc(seat), esc(dver), esc(dexe), esc(since_iso), tag)
+                    format!("<li>{} — daemon {} ({}), since {}{}{}</li>", esc(seat), esc(dver), esc(dexe), esc(since_iso), esc(&age), tag)
                 })
                 .collect();
             for d in old.get("drifted_daemons").and_then(Value::as_array).into_iter().flatten() {

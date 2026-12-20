@@ -1,0 +1,3 @@
+{"kind":"header","what":"one team account's weekly readings, as the modes ledger and the publisher recorded them; the planner printed each one's waste at the refill and moved nothing","near":"modes ledger row 12-16 01:51Z: MIDDLE, 1 lane, 0 running, 1 working main session idle; the walk stranded about 32% of 100% at the refill 11.5h out","far":"publisher record 12-19 09:03Z: MIDDLE; the walk strands 30.7% of 100% at the refill 96.9h out"}
+{"name":"near","at":1797373909.4013827,"read_at":1797373735.568058,"left":37,"burn":0.458,"reset_at":1797415200.047,"mode":"MIDDLE","lanes":1}
+{"name":"far","at":1797671314.001003,"read_at":1797671314.001003,"left":59,"burn":0.292,"reset_at":1798020000,"mode":"MIDDLE","lanes":1}

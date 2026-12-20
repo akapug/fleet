@@ -1500,7 +1500,7 @@ fn publish(
         if let Some(iso) = seen.isolated_home { judged.insert("isolated_home".into(), json!(iso)); }
         if let Some(inc) = incremental { judged.insert("incremental".into(), inc); }
 
-        let current_view = mainstate_view(&judged, None);
+        let current_view = mainstate_view(&judged);
         if !matches!(current_view.colour, "GREEN" | "PROVISIONAL") {
             if let Some(run) = prev_judged.get("red_run").filter(|r| r.is_object()) {
                 judged.insert("red_run".into(), run.clone());
@@ -1590,7 +1590,7 @@ fn verdict_inner(
         && !force
         && obj_str(&judged, "sha") == Some(tip.as_str())
         && judged.get("incremental").is_none_or(Value::is_null)
-        && mainstate_view(&judged, None).colour != "UNKNOWN"
+        && mainstate_view(&judged).colour != "UNKNOWN"
     {
         let updated = write_checked_at(state_dir, &tip, now)?;
         return Ok((vec![format!("keeper: main has not moved since the keeper judged {}", short(&tip))], updated));

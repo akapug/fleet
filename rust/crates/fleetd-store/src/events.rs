@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn the_operation_key_grammar_is_priors() {
+    fn operation_key_grammar_validates_length_and_chars() {
         assert!(key_ok("a"));
         assert!(key_ok("req-bar2-001"));
         assert!(key_ok(&"a".repeat(256)));
@@ -1090,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rotation_suffix_is_the_generation_prior_names() {
+    fn rotation_suffix_appends_dot_one() {
         assert_eq!(
             rotated_path(Path::new("/x/events.jsonl")),
             Path::new("/x/events.jsonl.1")

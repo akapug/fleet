@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn receipt_ids_are_priors() {
+    fn receipt_ids_match_canonical_vectors() {
         let (h, t) = ("066137e334414910f20fc095979dfd39006c30e6", "2acc6e2db189190aed083cc1336dee8cd08fc9f5");
         let v4 = json!({"v": 4, "event": "gate", "ts": 1764000100.25, "head": h, "tree": t, "dirty": false,
             "head_after": h, "tree_after": t, "dirty_after": false,

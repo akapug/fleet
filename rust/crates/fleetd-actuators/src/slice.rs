@@ -711,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn slice_refs_port_prior_regexes() {
+    fn slice_refs_extracts_names_and_overrides() {
         let refs = |t: &str| slice_refs(t, false).into_iter().collect::<Vec<_>>();
         let over = |t: &str| slice_refs(t, true).into_iter().collect::<Vec<_>>();
         assert_eq!(refs("Held rule:prevention; rule:evidence:overridden."), ["evidence", "overridden", "prevention"]);
@@ -727,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn slice_turn_ports_prior_producer_and_apply_arm() {
+    fn slice_turn_records_streaks_and_proposals() {
         let dir = scratch("parity");
         let off = slice_turn(&dir, PLAIN_RULES, &stop("p0", "rule:scope"), &settings(json!(false), 2, 2), 0.0);
         assert_eq!(off, Ok(Some(json!({"status": "disabled"}))));

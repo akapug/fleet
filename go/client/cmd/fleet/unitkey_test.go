@@ -62,8 +62,8 @@ func TestAnEnrolledUnitGetsItsOwnKey(t *testing.T) {
 	}
 }
 
-// A unit's script that labels its post with a seat name the unit wasn't enrolled under gets no key, and says why: the silence
-// read as "no seat key" (box-booking.service, lead-scout.service, 11-07).
+// A unit's script that labels its post with a seat name the unit wasn't enrolled under gets no key, and says why:
+// the silence read as "no seat key".
 func TestADeclaredNameTheUnitWasNotEnrolledUnderSaysSo(t *testing.T) {
 	record, _ := unitRig(t)
 	got, _, why := unitKey(gcCgroup, record, envOf(map[string]string{"FLEET_CHAT_NAME": "box-booking"}))
@@ -71,7 +71,7 @@ func TestADeclaredNameTheUnitWasNotEnrolledUnderSaysSo(t *testing.T) {
 		t.Fatalf("got key %q, want none", got)
 	}
 	for _, want := range []string{"fleet-gc.service is enrolled as fleet-gc.service", "FLEET_CHAT_NAME=box-booking",
-		"enrol --unit fleet-gc.service --name box-booking --apply"} {
+		"fleet unit enrol fleet-gc.service --name box-booking --apply"} {
 		if !strings.Contains(why, want) {
 			t.Errorf("why %q lacks %q", why, want)
 		}
@@ -90,7 +90,7 @@ func TestNoKeyForAnyoneElse(t *testing.T) {
 	}{
 		"already names a key":          {gcCgroup, map[string]string{"INVOCATION_ID": "a", "FLEETD_KEY_FILE": "/k.json"}},
 		"a unit nobody enrolled":       {"0::/user.slice/user@1000.service/app.slice/other.service\n", map[string]string{"INVOCATION_ID": "a"}},
-		"a seat inside the unit":       {gcCgroup, map[string]string{"INVOCATION_ID": "a", "FLEET_CHAT_NAME": "example-seat"}},
+		"a seat inside the unit":       {gcCgroup, map[string]string{"INVOCATION_ID": "a", "FLEET_CHAT_NAME": "lead-seat"}},
 		"a scope, not a service":       {"0::/user.slice/user@1000.service/agents.slice/run-r9.scope\n", map[string]string{"INVOCATION_ID": "a"}},
 		"the record is somewhere else": {gcCgroup, map[string]string{"INVOCATION_ID": "a"}},
 	}
@@ -121,8 +121,6 @@ func TestARecordNamingNoFileOrARelativePathGivesNoKey(t *testing.T) {
 	}
 }
 
-// task/12912: the daemon's actor record reads the key's source off the environment, so a key
-// unitIdentity resolved for an enrolled unit is marked `unit`.
 func TestUnitIdentityMarksTheKeySourceUnit(t *testing.T) {
 	home := t.TempDir()
 	global := filepath.Join(home, "_global")
@@ -225,8 +223,8 @@ func TestAUnitScriptsChildPostSignsAsTheUnit(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out)), errb.String()
 	}
-	// The old writer seals in its own process with the profile the environment names (stale-bot's sweep, 11-09 10:41Z: its
-	// notices read keyed_unsigned), so the child names the unit's own profile too, and one the environment names stands.
+	// The old writer seals in its own process with the profile the environment names, so the child names the unit's
+	// own profile too, and one the environment names stands.
 	for _, name := range []string{"", "box-booking", "Box-Booking"} {
 		if out, _ := run(name); out != "key="+key+" profile=box-booking" {
 			t.Errorf("FLEET_CHAT_NAME=%q: the unit's child read %q, want key=%s profile=box-booking", name, out, key)
@@ -320,8 +318,6 @@ func TestMovedHandoffCheckIsRefusedWithoutNativeAnswer(t *testing.T) {
 			helper := exec.Command(os.Args[0], "-test.run=^TestMovedHandoffCheckIsRefusedWithoutNativeAnswer$")
 			helper.Env = []string{"HOME=" + home, "FLEET_HOME=" + home, "FLEET_TEST_HANDOFF_FALLBACK=" + mode}
 			out, err := helper.CombinedOutput()
-			// The hook spelling moved with the plain one (agentcfg, 11-07: fleetd/hooks/compactend.py): a keyless call or a
-			// fleetd miss is refused.
 			exit, ok := err.(*exec.ExitError)
 			if !ok || exit.ExitCode() != 2 || strings.Contains(string(out), "PASS") {
 				t.Fatalf("moved check was not refused: %v\n%s", err, out)

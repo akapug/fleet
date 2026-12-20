@@ -341,6 +341,7 @@ pub(crate) fn hooks_heap_census(engine: QuickJsHeapCensus) -> Value {
     );
     map.insert("hooks.memory.duplicates".into(), crate::facts::memory::cache_stats());
     map.insert("hooks.ownerask.scans".into(), oa_scans);
+    map.insert("hooks.ownerask.repo_scans".into(), crate::settle::ownerask::repo_scans_cache_census());
     map.insert("hooks.ownerask.folds".into(), oa_folds);
     map.insert("hooks.ownerask.index".into(), oa_index);
     map.insert("hooks.mood.seats".into(), crate::facts::mood::cache_census());

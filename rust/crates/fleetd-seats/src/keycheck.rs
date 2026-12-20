@@ -80,6 +80,31 @@ pub fn recorded_node(global_dir: &Path, state_root: &Path, setting: &dyn Fn(&str
 }
 
 /// What ends the wait of a seat whose key is made on another node: the command that enrols that key's public half here.
+/// The setting holding the seat-key check's command line, the words routes.json's timers `seat_keys` row renders into
+/// fleet-seat-keys.service's ExecStart (fleetd-release route_units).
+pub const ARGV_SETTING: &str = "seats.key_check_argv";
+/// The seconds systemd lets one seat-key check run (the same row's TimeoutStartSec).
+pub const TIMEOUT_SETTING: &str = "seats.key_check_timeout_s";
+
+/// The seat-key check's command line as a seat runs it by hand, read from the setting the timer unit renders ([`ARGV_SETTING`]), never a copy of it: `{release}` is the release this binary runs from (its `bin/`'s parent) and `{fleet_home}` is `fleet_home`.
+pub fn check_command(setting: &dyn Fn(&str) -> Option<Value>, fleet_home: &Path) -> String {
+    let exe = crate::duty::fleetd_word();
+    let release = Path::new(&exe).parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let home = fleet_home.to_string_lossy();
+    let words: Vec<String> = setting(ARGV_SETTING)
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(|w| w.replace("{release}", &release).replace("{fleet_home}", &home)).collect())
+        .unwrap_or_default();
+    if words.is_empty() {
+        return format!("the seat-key check ({ARGV_SETTING} names no command here)");
+    }
+    match setting(TIMEOUT_SETTING).as_ref().and_then(Value::as_u64) {
+        Some(s) => format!("timeout {s} {}", words.join(" ")),
+        None => words.join(" "),
+    }
+}
+
 pub(crate) fn half_command(seat: &str) -> String {
     format!("`{} tick seat_keys --seat {seat} --enrol-only --public-half FILE --apply` (FILE is a JSON object of its public_key_hex and seat, and nothing else)",
         crate::duty::fleetd_word())
@@ -331,21 +356,11 @@ impl Check<'_> {
     }
 
     fn key_dir(&self) -> Result<PathBuf, String> {
-        match (self.setting)("seats.key_dir").as_str().filter(|d| !d.is_empty()) {
-            Some(dir) => Ok(self.global_dir.join(dir)),
-            None => Err("seats.key_dir names no seat key directory".into()),
-        }
+        key_dir_at(&self.global_dir, self.setting)
     }
 
-    /// Where `seat`'s key is, by its files here and then its record. What cannot be read is an error, never "not there".
     fn custody(&self, key_dir: &Path, seat: &str) -> Result<Custody, String> {
-        if stands(&key_dir.join(format!("{seat}.json")))? {
-            return Ok(Custody::Here);
-        }
-        if half_kept(key_dir, seat)? {
-            return Ok(Custody::Half);
-        }
-        Ok((self.node)(seat)?.map_or(Custody::Unmade, Custody::Node))
+        custody_at(key_dir, seat, || (self.node)(seat))
     }
 
     fn ensure(&mut self, seat: &str, names: &[String], budget: &Budget) -> Result<Outcome, String> {
@@ -497,6 +512,41 @@ impl Check<'_> {
         Ok(crate::duty::authored_teams(&self.global_dir, &self.fab_global)?.iter().flat_map(|(_, team)| team).any(|m| {
             m["seat"].as_str().is_some_and(|s| s.to_lowercase() == want) && (members || m["role"] == json!("lead"))
         }))
+    }
+}
+
+/// The seat key directory `seats.key_dir` names under `global_dir` (an absolute one stands as it is).
+fn key_dir_at(global_dir: &Path, setting: &dyn Fn(&str) -> Value) -> Result<PathBuf, String> {
+    match setting("seats.key_dir").as_str().filter(|d| !d.is_empty()) {
+        Some(dir) => Ok(global_dir.join(dir)),
+        None => Err("seats.key_dir names no seat key directory".into()),
+    }
+}
+
+/// Where `seat`'s key is, by its files in `key_dir` and then the other node `node` reads from its record. What cannot be
+/// read is an error, never "not there".
+fn custody_at(key_dir: &Path, seat: &str, node: impl FnOnce() -> Result<Option<String>, String>) -> Result<Custody, String> {
+    if stands(&key_dir.join(format!("{seat}.json")))? {
+        return Ok(Custody::Here);
+    }
+    if half_kept(key_dir, seat)? {
+        return Ok(Custody::Half);
+    }
+    Ok(node()?.map_or(Custody::Unmade, Custody::Node))
+}
+
+/// What the seat_keys pass the client runs right after `fleet seat add` (`--seat SEAT --enrol-only --apply`, [`Check::run_one`])
+/// would do for the seat `record` is about to record, read from the same custody that pass reads; one line for the add's plan.
+/// Nothing is read but names: no key file is opened.
+pub(crate) fn add_plan(global_dir: &Path, setting: &dyn Fn(&str) -> Value, proc_root: &Path, seat: &str, record: &Map<String, Value>) -> String {
+    let custody = key_dir_at(global_dir, setting)
+        .and_then(|dir| custody_at(&dir, seat, || other_node(seat, record, setting, proc_root)).map(|custody| (dir, custody)));
+    match custody {
+        Ok((dir, Custody::Here)) => format!("signing key: already held at {}; nothing minted", dir.join(format!("{seat}.json")).display()),
+        Ok((_, Custody::Half)) => "signing key: held on another machine, whose public half is kept here; nothing minted".into(),
+        Ok((_, Custody::Node(node))) => format!("signing key: made on node {node}, where its record puts it; nothing minted here (enrol its public half with {})", half_command(seat)),
+        Ok((_, Custody::Unmade)) => "signing key: minted after the add (seat_keys --enrol-only)".into(),
+        Err(why) => format!("signing key: not known before the add ({why}); the seat_keys pass after the add decides"),
     }
 }
 

@@ -28,6 +28,31 @@ fn catalog() -> &'static Map<String, Value> {
     })
 }
 
+fn by_word(values: &mut Map<String, Value>) {
+    static CATALOG: OnceLock<Option<Map<String, Value>>> = OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
+            .ok()
+            .and_then(|v| v.get("keys").and_then(Value::as_object).cloned())
+    });
+    let Some(catalog) = catalog else { return };
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    for (key, over) in values.iter_mut() {
+        let Some(entry) = catalog.get(key) else { continue };
+        if entry.get("keyed").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(over_words) = words(over) else { continue };
+        let Some(base) = entry.get("default").and_then(words) else { continue };
+        *over = Value::Array(
+            fleetd_infra::settings_keyed::merge_words(&base, &over_words)
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        );
+    }
+}
+
 fn fits(kind: &str, value: &Value) -> bool {
     match kind {
         "bool" => value.is_boolean(),
@@ -44,6 +69,8 @@ fn fits(kind: &str, value: &Value) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     overrides: Map<String, Value>,
+    /// `settings.json`'s overrides exactly as the file wrote them, before `by_word` merged the keyed words settings over their shipped defaults.
+    raw_overrides: Map<String, Value>,
     /// Why `settings.json` is present but could not be read as overrides, when it is: every catalog
     /// default then stands in for overrides the host may have set (`gc.protected_paths` among them),
     /// so a pass that can move or delete must refuse on this rather than act on fences it never saw.
@@ -53,21 +80,27 @@ pub struct Settings {
 impl Settings {
     pub fn load(global: &Path) -> Settings {
         let now = fleetd_infra::time::UtcTimestamp::now().map_or(f64::NAN, fleetd_infra::time::UtcTimestamp::as_unix_f64);
-        let (overrides, broken) = match fleetd_infra::fs::read_regular(&global.join("settings.json")) {
+        let (overrides, raw_overrides, broken) = match fleetd_infra::fs::read_regular(&global.join("settings.json")) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(doc)) => (fleetd_infra::settings_until::until_view(&doc, now), None),
-                Ok(_) => (Map::new(), Some("is not a JSON object".to_string())),
-                Err(e) => (Map::new(), Some(format!("does not parse: {e}"))),
+                Ok(Value::Object(doc)) => {
+                    let doc = fleetd_infra::settings_until::until_view(&doc, now);
+                    let raw_overrides = doc.clone();
+                    let mut doc = doc;
+                    by_word(&mut doc);
+                    (doc, raw_overrides, None)
+                }
+                Ok(_) => (Map::new(), Map::new(), Some("is not a JSON object".to_string())),
+                Err(e) => (Map::new(), Map::new(), Some(format!("does not parse: {e}"))),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Map::new(), None),
-            Err(e) => (Map::new(), Some(format!("cannot be read: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Map::new(), Map::new(), None),
+            Err(e) => (Map::new(), Map::new(), Some(format!("cannot be read: {e}"))),
         };
-        Settings { overrides, broken }
+        Settings { overrides, raw_overrides, broken }
     }
 
     /// Settings over an explicit override map (a caller that already holds one); never `broken`.
     pub fn with(overrides: Map<String, Value>) -> Settings {
-        Settings { overrides, broken: None }
+        Settings { raw_overrides: overrides.clone(), overrides, broken: None }
     }
 
     /// Why `settings.json` is present but unreadable or unparseable, when it is (`load`'s verdict). `None` on a
@@ -109,5 +142,27 @@ impl Settings {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
             .unwrap_or_default()
+    }
+
+    /// `key`'s words with the keyed merge NOT applied: the override as `settings.json` wrote it, else the catalog
+    /// default. The one reader that must see only what the override named is the upgrades dependency pass
+    /// (`fleetd-housekeeping/src/upgrades.rs`): it probes `release_source` over HTTP (api.github.com, registry.npmjs.org)
+    /// per dependency it was given, and a merge would put every shipped dependency back on the wire for a site that
+    /// overrode the list to the dependencies it actually manages. Harm named by
+    /// `tests/upgrades_watch_14027.rs` (`no_http`/`mock_http` panic on any fetch it did not ask for); every other reader
+    /// goes through `load`'s `by_word`.
+    pub fn words_raw(&self, key: &str) -> Vec<String> {
+        self.raw_overrides
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_else(|| {
+                catalog()
+                    .get(key)
+                    .and_then(|r| r.get("default"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default()
+            })
     }
 }

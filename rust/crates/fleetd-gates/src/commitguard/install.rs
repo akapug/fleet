@@ -32,6 +32,8 @@ pub struct Baked {
     pub admit: String,
     pub freeze: bool,
     pub catch_up: u64,
+    pub edit_checks_timeout: u64,
+    pub private_name_min_len_in_code: usize,
     pub notes: hooks::Notes,
 }
 
@@ -83,13 +85,18 @@ pub fn baked(global: &Path, fab_home: &Path, repo: &Repo, top: &Path) -> Result<
     let admit = get("secret_guard.admit_file")?.as_str().ok_or("secret_guard.admit_file UNKNOWN")?.to_owned();
     let freeze = get("pushhook.freeze_hooks_dir")?.as_bool().ok_or("pushhook.freeze_hooks_dir UNKNOWN")?;
     let catch_up = get("shared_history.catch_up_timeout_s")?.as_u64().ok_or("shared_history.catch_up_timeout_s UNKNOWN")?;
+    let edit_checks_timeout = get("commit_guard.edit_checks_timeout_s")?.as_u64().ok_or("commit_guard.edit_checks_timeout_s UNKNOWN")?;
+    let private_name_min_len_in_code = get("private_names.min_len_in_code")?
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("private_names.min_len_in_code UNKNOWN")?;
     let text = |key: &str| get(key)?.as_str().map(str::to_owned).ok_or_else(|| format!("{key} UNKNOWN"));
     let notes = hooks::Notes {
         on: get("work.commit_notes")?.as_bool().ok_or("work.commit_notes UNKNOWN")?,
         reference: text("work.commit_notes_ref")?,
         carry: text("work.commit_notes_carry")?,
     };
-    Ok(Baked { allowed, patterns, admit, freeze, catch_up, notes })
+    Ok(Baked { allowed, patterns, admit, freeze, catch_up, edit_checks_timeout, private_name_min_len_in_code, notes })
 }
 
 /// Whether `path` is the land door's hook (scripts/land-door-hook), which chains every door to `<common dir>/hooks`.
@@ -165,8 +172,8 @@ fn checked_profile(repo: &Repo) -> Result<(), String> {
 }
 
 const RAIL: [&str; 3] = ["reference-transaction", "post-checkout", "commit-msg"];
-const PRIOR_LEAK_MESSAGE: &str = "# fab work managed hook: commit-msg leak-profile v1";
-const PRIOR_MARK: &str = "# native leak guard v1";
+const LEGACY_LEAK_MESSAGE: &str = "# fab work managed hook: commit-msg leak-profile v1";
+const LEGACY_LEAK_MARK: &str = "# native leak guard v1";
 const LEAK_SCANNERS: [&str; 22] = ["nevertrack.py", "publish_law.py", "catalog_names.py", "fleetroots.py", "fleetlegacy.py",
     "conflict_marker.py", "secret_guard.py", "private_names.py", "identity_guard.py", "seamdeclare.py", "seamceil.py",
     "change_notes.py", "hostpath_guard.py", "commit_note.py", "hardcode.py", "settings_catalog.py", "retired_word.py", "argv.py",
@@ -189,7 +196,7 @@ pub fn installed_profile(hooks_dir: &Path) -> Result<Option<&'static str>, Strin
         }
         let head: Vec<&str> = text.lines().take(8).collect();
         let native_message = *name == "commit-msg"
-            && ((head.contains(&PRIOR_LEAK_MESSAGE) && head.contains(&PRIOR_MARK))
+            && ((head.contains(&LEGACY_LEAK_MESSAGE) && head.contains(&LEGACY_LEAK_MARK))
                 || (head.contains(&hooks::MARK) && head.iter().any(|l| l.starts_with(&format!("{} commit-msg leak-profile ", hooks::MANAGED)))));
         if (RAIL.contains(name) && !native_message) || (*name == "pre-commit" && !text.contains("leak-profile")) {
             return Ok(Some("rail"));
@@ -399,6 +406,7 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
         secret_patterns: b.patterns,
         secret_admit: b.admit,
         catch_up: b.catch_up,
+        edit_checks_timeout: b.edit_checks_timeout,
         notes: b.notes,
     };
     let rendered = hooks::render(&subs);
@@ -471,7 +479,9 @@ pub const RAIL_RUNGS: [(&str, &[&str]); 5] = [
 pub const RAIL_NATIVE: [&str; 21] = ["trailer", "commit-message", "lane-discipline", "identity", "in-flight-gate", "retired-word", "extraction-carry", "conflict-marker",
     "private-name", "secret", "seam-declare", "runner-manifest", "change-note", "help-companion", "hardcode", "never-track", "shared-history",
     "push-land", "lease-fence", "push-tests", "hostpath"];
-const PRIOR_DELETED: [&str; 3] = ["trunk-door", "seam-ratchet", "seam-land"];
+const RETIRED_RUNGS: [&str; 3] = ["trunk-door", "seam-ratchet", "seam-land"];
+/// Rungs the leak profile's pre-commit runs natively that the rail profile does not carry: a rail conversion of a leak chain recognises them and drops them with the leak body it replaces, never refusing the conversion as missing.
+pub const LEAK_ONLY_RUNGS: [&str; 1] = ["edit-checks"];
 const PREIMAGE: &str = "prior-preimage";
 /// A restored leak chain's native door, kept beside its rail successor.
 const LEAK_PREIMAGE: &str = "leak-preimage";
@@ -561,8 +571,8 @@ fn known_message_door(door: &str, body: &str) -> bool {
         _ => return false,
     };
     let head: Vec<&str> = body.lines().take(8).collect();
-    let early = head.contains(&format!("{} {line}", hooks::MANAGED).as_str()) && body.contains(scanner);
-    early || !hooks::managed(body) || (hooks::sealed(body) && head.contains(&hooks::RAIL_MARK))
+    let legacy_v1 = head.contains(&format!("{} {line}", hooks::MANAGED).as_str()) && body.contains(scanner);
+    legacy_v1 || !hooks::managed(body) || (hooks::sealed(body) && head.contains(&hooks::RAIL_MARK))
 }
 
 pub fn hook_rungs(text: &str) -> std::collections::BTreeSet<String> {
@@ -586,7 +596,9 @@ fn required_rungs(door: &str, installed: Option<&str>) -> std::collections::BTre
     if let Some(text) = installed.filter(|t| hooks::managed(t)) {
         want.extend(hook_rungs(text));
     }
-    want.retain(|r| !PRIOR_DELETED.contains(&r.as_str()));
+    want.retain(|r| !RETIRED_RUNGS.contains(&r.as_str()));
+    // A leak-only rung the installed leak chain runs natively is dropped with the leak body the rail replaces it with.
+    if door == "pre-commit" { want.retain(|r| !LEAK_ONLY_RUNGS.contains(&r.as_str())); }
     want
 }
 
@@ -781,10 +793,12 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
             secret_patterns: b.patterns,
             secret_admit: b.admit,
             catch_up: b.catch_up,
+        edit_checks_timeout: b.edit_checks_timeout,
             notes: b.notes,
         },
         audience: audience.clone(),
         admit_id_len,
+        min_len_in_code: b.private_name_min_len_in_code,
         ledger,
         binding_enabled: false,
     };

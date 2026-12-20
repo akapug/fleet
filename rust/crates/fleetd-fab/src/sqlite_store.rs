@@ -1,3 +1,6 @@
+//! `node_probe_refusals` holds only the workers refused by the last definite reachability result. Dispatch starts
+//! before the probe loop. Restore this refusal, not a reading or an administrative down_at. Dropping the table
+//! restores the old startup behavior; as with wall samples, open recreates it empty.
 
 use crate::store::{
     classify_failure, AttemptRecord, AuditEntry, BookingEndRecord, BookingState, FabStore, Grant, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, Principal,
@@ -44,7 +47,13 @@ pub fn prior_effect_key_for(domain_id: &str, job_id: &str) -> String {
     let job_tail = job_id.strip_prefix("job_").unwrap_or(job_id);
     format!("fabd-{dom_tail}-{job_tail}")
 }
-const PRIOR_SCHEMA_SQL: &str = include_str!("legacy_schema16.sql");
+const SCHEMA_SQL: &str = include_str!("schema16.sql");
+
+const NODE_PROBE_REFUSALS_SQL: &str = "CREATE TABLE IF NOT EXISTS node_probe_refusals (
+    executor_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    PRIMARY KEY (executor_id, node_id),
+    FOREIGN KEY (executor_id, node_id) REFERENCES nodes (executor_id, node_id) ON DELETE CASCADE
+) STRICT";
 pub const CURRENT_WALL_SAMPLES_TABLE: &str = "current_wall_samples";
 const CURRENT_WALL_SAMPLES_SQL: &str = "CREATE TABLE IF NOT EXISTS current_wall_samples (
     seq INTEGER PRIMARY KEY,
@@ -57,10 +66,12 @@ const CURRENT_WALL_SAMPLES_SQL: &str = "CREATE TABLE IF NOT EXISTS current_wall_
     finished_ms INTEGER NOT NULL CHECK (finished_ms >= 0),
     family TEXT,
     cores INTEGER CHECK (cores IS NULL OR cores > 0),
-    used_cores REAL CHECK (used_cores IS NULL OR used_cores >= 0)
+    used_cores REAL CHECK (used_cores IS NULL OR used_cores >= 0),
+    memory_bytes INTEGER CHECK (memory_bytes IS NULL OR memory_bytes > 0)
 ) STRICT";
 const CURRENT_WALL_SAMPLES_ADDED: &[(&str, &str)] = &[("family", "TEXT"), ("cores", "INTEGER CHECK (cores IS NULL OR cores > 0)"),
-    ("used_cores", "REAL CHECK (used_cores IS NULL OR used_cores >= 0)")];
+    ("used_cores", "REAL CHECK (used_cores IS NULL OR used_cores >= 0)"),
+    ("memory_bytes", "INTEGER CHECK (memory_bytes IS NULL OR memory_bytes > 0)")];
 
 pub const CURRENT_RECEIPTS_TABLE: &str = "current_receipts";
 const CURRENT_RECEIPTS_SQL: &str = "CREATE TABLE IF NOT EXISTS current_receipts (
@@ -197,6 +208,102 @@ impl Written {
     }
 }
 
+/// Ephemeral live-probe keys on `JobRecord.extra` recomputed on every placement/watchdog pass;
+/// changes to these keys alone never rewrite `jobs` or multi-KB `job_specs.spec` blobs.
+const EPHEMERAL_JOB_EXTRA_KEYS: &[&str] = &[
+    "placement_disk",
+    "disk_reading",
+    "disk_hw",
+    "disk_family_p50_bytes",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobWritePlan {
+    Skip,
+    QueueReasonOnly,
+    Full,
+}
+
+fn extra_eq_ignoring(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>, ignored: &[&str]) -> bool {
+    let mut ia = a.iter().filter(|(k, _)| !ignored.contains(&k.as_str()));
+    let mut ib = b.iter().filter(|(k, _)| !ignored.contains(&k.as_str()));
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+}
+
+fn job_non_extra_eq(a: &JobRecord, b: &JobRecord) -> bool {
+    let JobRecord {
+        job_id, project, repo, submitted_by, command, workdir, env, state, min_cores, max_cores,
+        allocated_cores, pin_host, strict, exclude_hosts, land_priority, priority, scratch_bytes,
+        assigned_host, current_attempt_id, attempt_count, exit_code, log_path, artifacts,
+        created_ms, queued_ms, deadline_ms, timeout_secs, requeue_count, reserved_cpus,
+        updated_ms, finished_ms, displaced_by, expected_wall_ms, revision, extra: _,
+    } = a;
+    job_id == &b.job_id && project == &b.project && repo == &b.repo && submitted_by == &b.submitted_by
+        && command == &b.command && workdir == &b.workdir && env == &b.env && state == &b.state
+        && min_cores == &b.min_cores && max_cores == &b.max_cores && allocated_cores == &b.allocated_cores
+        && pin_host == &b.pin_host && strict == &b.strict && exclude_hosts == &b.exclude_hosts
+        && land_priority == &b.land_priority && priority == &b.priority && scratch_bytes == &b.scratch_bytes
+        && assigned_host == &b.assigned_host && current_attempt_id == &b.current_attempt_id
+        && attempt_count == &b.attempt_count && exit_code == &b.exit_code && log_path == &b.log_path
+        && artifacts == &b.artifacts && created_ms == &b.created_ms && queued_ms == &b.queued_ms
+        && deadline_ms == &b.deadline_ms && timeout_secs == &b.timeout_secs && requeue_count == &b.requeue_count
+        && reserved_cpus == &b.reserved_cpus && updated_ms == &b.updated_ms && finished_ms == &b.finished_ms
+        && displaced_by == &b.displaced_by && expected_wall_ms == &b.expected_wall_ms && revision == &b.revision
+}
+
+fn job_write_plan(old: &JobRecord, new: &JobRecord) -> JobWritePlan {
+    if !job_non_extra_eq(old, new) {
+        return JobWritePlan::Full;
+    }
+    if extra_eq_ignoring(&old.extra, &new.extra, EPHEMERAL_JOB_EXTRA_KEYS) {
+        return JobWritePlan::Skip;
+    }
+    if old.state == JobState::Accepted
+        && new.state == JobState::Accepted
+        && new.extra.get("last_reason").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        && extra_eq_ignoring(
+            &old.extra,
+            &new.extra,
+            &["last_reason", "placement_disk", "disk_reading", "disk_hw", "disk_family_p50_bytes"],
+        )
+    {
+        return JobWritePlan::QueueReasonOnly;
+    }
+    JobWritePlan::Full
+}
+
+fn node_persisted_row(n: &NodeRecord, now: i64) -> (String, String, String, i64, i64, i64) {
+    let executor = n.executor.clone().unwrap_or_else(|| "local".to_owned());
+    let boot = n.extra.get("boot_id").and_then(Value::as_str).unwrap_or("").to_owned();
+    let fence = n.extra.get("fence").and_then(Value::as_i64).filter(|f| *f > 0).unwrap_or(1);
+    let down = if n.status == NodeStatus::Down {
+        n.extra.get("down_at").and_then(Value::as_i64).filter(|d| *d > 0).unwrap_or(now)
+    } else {
+        0
+    };
+    (executor, n.host.clone(), boot, fence, secs(n.last_seen_ms), down)
+}
+
+fn node_write_needed(change: &Change<'_, NodeRecord>, now: i64) -> bool {
+    match change {
+        Change::Gone(_) => true,
+        Change::Put(prev, n) => {
+            let cur = node_persisted_row(n, now);
+            !prev.is_some_and(|p| {
+                if crate::probe::unreachable(p) != crate::probe::unreachable(n) { return false; }
+                let p = node_persisted_row(p, now);
+                (&p.0, &p.1, &p.2, p.3, p.5) == (&cur.0, &cur.1, &cur.2, cur.3, cur.5)
+            })
+        }
+    }
+}
+
 /// One keyed difference between the written rows and the snapshot.
 enum Change<'a, V> {
     Put(Option<&'a V>, &'a V),
@@ -278,7 +385,7 @@ impl SqliteStore {
         let conn = connect(&path, true)?;
         let domain = new_id("dom")?;
         let mut script = String::from("BEGIN;\n");
-        script.push_str(PRIOR_SCHEMA_SQL);
+        script.push_str(SCHEMA_SQL);
         script.push_str("\nCOMMIT;");
         conn.execute_batch(&script).map_err(sql_err("create the fabd schema"))?;
         let ctx = sql_err("seed the fabd domain");
@@ -331,6 +438,7 @@ impl SqliteStore {
         conn.execute_batch(CURRENT_WALL_SAMPLES_SQL).map_err(&ctx)?;
         add_wall_columns(&conn).map_err(&ctx)?;
         conn.execute_batch(CURRENT_RECEIPTS_SQL).map_err(&ctx)?;
+        conn.execute_batch(NODE_PROBE_REFUSALS_SQL).map_err(&ctx)?;
         let receipt_bounds = ReceiptBounds::of(config);
         let receipts = conn.query_row(&format!("SELECT COUNT(*) FROM {CURRENT_RECEIPTS_TABLE}"), [], |r| r.get::<_, i64>(0)).map_err(&ctx)?;
         let receipts_held = receipt_bounds.prune(&conn, u64::try_from(receipts).unwrap_or(0)).map_err(&ctx)?;
@@ -467,11 +575,14 @@ fn load(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes
     }
     let floor = load_jobs(conn, root, snap, finished_bytes)?;
     load_attempts(conn, snap, floor)?;
-    let mut st = conn.prepare("SELECT executor_id, node_id, boot_id, fence, observed_at, down_at FROM nodes ORDER BY executor_id, node_id")?;
+    let mut st = conn.prepare("SELECT executor_id, node_id, boot_id, fence, observed_at, down_at, u.node_id IS NOT NULL
+        FROM nodes LEFT JOIN node_probe_refusals u USING (executor_id, node_id) ORDER BY executor_id, node_id")?;
     for row in st.query_map([], |r| {
         let (executor, host, boot, fence, observed, down): (String, String, String, i64, i64, i64) =
             (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
-        Ok(prior_node(executor, host, boot, fence, observed, down))
+        let mut node = prior_node(executor, host, boot, fence, observed, down);
+        if r.get::<_, bool>(6)? { crate::probe::remember_unreachable(&mut node); }
+        Ok(node)
     })? {
         let node = row?;
         snap.nodes.entry(node.host.clone()).or_insert(node);
@@ -501,7 +612,7 @@ const PRIOR_VERBATIM_HOLDS: [&str; 3] = [PRIOR_MAINT_PREFIX, "node-reboot:", "no
 const PRIOR_HOLD_NO_END: i64 = 253_402_300_799;
 
 fn load_walls(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
-    let mut st = conn.prepare("SELECT host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores FROM current_wall_samples ORDER BY seq")?;
+    let mut st = conn.prepare("SELECT host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores, memory_bytes FROM current_wall_samples ORDER BY seq")?;
     let rows = st.query_map([], |r| {
         let unsigned = |v: i64| u64::try_from(v).unwrap_or(0);
         Ok(WallSample {
@@ -509,6 +620,7 @@ fn load_walls(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<(
             actual_ms: unsigned(r.get(4)?), expected_ms: r.get::<_, Option<i64>>(5)?.map(unsigned), finished_ms: unsigned(r.get(6)?),
             family: r.get(7)?, cores: r.get::<_, Option<i64>>(8)?.and_then(|c| u32::try_from(c).ok()).filter(|&c| c > 0),
             used_cores: r.get::<_, Option<f64>>(9)?.filter(|u| u.is_finite() && *u >= 0.0),
+            memory_bytes: r.get::<_, Option<i64>>(10)?.and_then(|b| u64::try_from(b).ok()).filter(|&b| b > 0),
         })
     })?;
     snap.wall_samples = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -697,10 +809,12 @@ pub const DEFAULT_FINISHED_JOBS_LOAD_BYTES: u64 = 64 << 20;
 /// Every unfinished job, and the newest finished ones whose specs fit in `finished_bytes` together.
 /// Returns the `jobs.rowid` floor so `load_attempts` reads the exact same bounded job window.
 fn load_jobs(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes: u64) -> rusqlite::Result<i64> {
-    // The oldest finished row that still fits, walking back from the newest: the walk stops at the bound.
+    // The oldest finished row that still fits, walking back from the newest: `+j.state` disqualifies
+    // `jobs_queue(state)` so SQLite walks `jobs` in `rowid DESC` order and stops at the bound instead
+    // of sorting every historical row in a temp B-tree.
     let mut st = conn.prepare(&format!(
         "SELECT j.rowid, length(s.spec) FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
-         WHERE j.state IN {PRIOR_TERMINAL} ORDER BY j.rowid DESC"
+         WHERE +j.state IN {PRIOR_TERMINAL} ORDER BY j.rowid DESC"
     ))?;
     let mut walk = st.query([])?;
     let (mut used, mut floor) = (0u64, i64::MAX);
@@ -788,7 +902,7 @@ fn read_job_rows(mut rows: rusqlite::Rows<'_>, root: &Path, snap: &mut StoreSnap
         job.assigned_host = node.filter(|n| n != UNPLACED_NODE);
         job.revision = revision;
         if let Some(lr) = (state == JobState::Accepted).then_some(queue_reason).flatten().filter(|s| !s.is_empty()) {
-            job.extra.entry("last_reason".to_owned()).or_insert_with(|| json!(lr));
+            job.extra.insert("last_reason".to_owned(), json!(lr));
         }
         if exit.is_some() || finished.is_some() {
             job.exit_code = exit.and_then(|e| i32::try_from(e).ok());
@@ -1283,26 +1397,17 @@ impl Tx<'_> {
     }
 
     fn node(&self, change: Change<'_, NodeRecord>) -> Result<(), FabError> {
-        let row = |n: &NodeRecord| {
-            let executor = n.executor.clone().unwrap_or_else(|| "local".to_owned());
-            let boot = n.extra.get("boot_id").and_then(Value::as_str).unwrap_or("").to_owned();
-            let fence = n.extra.get("fence").and_then(Value::as_i64).filter(|f| *f > 0).unwrap_or(1);
-            let down = if n.status == NodeStatus::Down {
-                n.extra.get("down_at").and_then(Value::as_i64).filter(|d| *d > 0).unwrap_or(self.now)
-            } else {
-                0
-            };
-            (executor, n.host.clone(), boot, fence, secs(n.last_seen_ms), down)
-        };
         match change {
             Change::Gone(n) => {
-                let (executor, host, ..) = row(n);
+                let (executor, host, ..) = node_persisted_row(n, self.now);
                 self.exec("DELETE FROM nodes WHERE executor_id=? AND node_id=?", params![executor, host])?;
             }
             Change::Put(prev, n) => {
-                let now = row(n);
-                if prev.map(row).is_some_and(|p| (&p.0, &p.1, &p.2, p.3, p.5) == (&now.0, &now.1, &now.2, now.3, now.5)) {
-                    return Ok(());
+                let now = node_persisted_row(n, self.now);
+                let refused = crate::probe::unreachable(n);
+                if let Some(old) = prev.filter(|p| crate::probe::unreachable(p) && (!refused || p.executor != n.executor)) {
+                    let (executor, host, ..) = node_persisted_row(old, self.now);
+                    self.exec("DELETE FROM node_probe_refusals WHERE executor_id=? AND node_id=?", params![executor, host])?;
                 }
                 self.exec(
                     "INSERT INTO nodes (executor_id, node_id, boot_id, fence, observed_at, down_at) VALUES (?,?,?,?,?,?)
@@ -1311,6 +1416,10 @@ impl Tx<'_> {
                      fence=MAX(nodes.fence, excluded.fence), observed_at=excluded.observed_at, down_at=excluded.down_at",
                     params![now.0, now.1, now.2, now.3, now.4, now.5],
                 )?;
+                if refused {
+                    self.exec("INSERT INTO node_probe_refusals (executor_id, node_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                        params![now.0, now.1])?;
+                }
             }
         }
         Ok(())
@@ -1347,7 +1456,8 @@ impl Tx<'_> {
                 let book = book.map(|b| String::from_utf8_lossy(&canon_encode(&b)).into_owned());
                 self.exec(
                     "INSERT INTO node_holds (executor_id, node_id, until, reason, book) VALUES (?,?,?,?,?)
-                     ON CONFLICT(executor_id, node_id) DO UPDATE SET until=excluded.until, reason=excluded.reason, book=excluded.book",
+                     ON CONFLICT(executor_id, node_id) DO UPDATE SET until=excluded.until, reason=excluded.reason, book=excluded.book
+                     WHERE node_holds.until IS NOT excluded.until OR node_holds.reason IS NOT excluded.reason OR node_holds.book IS NOT excluded.book",
                     params![executor, host, until, reason, book],
                 )?;
             }
@@ -1360,7 +1470,8 @@ impl Tx<'_> {
                 let (reason, book) = prior_book(b, self.principals);
                 self.exec(
                     "INSERT INTO node_displaced (executor_id, node_id, until, reason, book) VALUES (?,?,?,?,?)
-                     ON CONFLICT(executor_id, node_id) DO UPDATE SET until=excluded.until, reason=excluded.reason, book=excluded.book",
+                     ON CONFLICT(executor_id, node_id) DO UPDATE SET until=excluded.until, reason=excluded.reason, book=excluded.book
+                     WHERE node_displaced.until IS NOT excluded.until OR node_displaced.reason IS NOT excluded.reason OR node_displaced.book IS NOT excluded.book",
                     params![executor, host, secs(b.expires_ms), reason, String::from_utf8_lossy(&canon_encode(&book)).into_owned()],
                 )?;
             }
@@ -1378,9 +1489,10 @@ impl Tx<'_> {
             self.exec("DELETE FROM current_wall_samples WHERE seq IN (SELECT seq FROM current_wall_samples ORDER BY seq LIMIT ?)", params![int(gone as u64)])?;
         }
         for s in new {
-            self.exec("INSERT INTO current_wall_samples (host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            self.exec("INSERT INTO current_wall_samples (host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores, memory_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 params![s.host, s.project, s.repo, s.kind, int(s.actual_ms.max(1)), s.expected_ms.filter(|&e| e > 0).map(int), int(s.finished_ms),
-                    s.family, s.cores.filter(|&c| c > 0).map(i64::from), s.used_cores.filter(|u| u.is_finite() && *u >= 0.0)])?;
+                    s.family, s.cores.filter(|&c| c > 0).map(i64::from), s.used_cores.filter(|u| u.is_finite() && *u >= 0.0),
+                    s.memory_bytes.filter(|&b| b > 0).map(int)])?;
         }
         Ok(())
     }
@@ -1410,16 +1522,42 @@ impl Tx<'_> {
         Ok(())
     }
 
+    fn upsert_job_queue(&self, j: &JobRecord, last_reason: Option<&str>) -> Result<(), FabError> {
+        // Update in place before falling back to INSERT so AUTOINCREMENT on `job_queue.seq`
+        // does not churn `sqlite_sequence` on every placement-reason refresh.
+        let updated = self.exec(
+            "UPDATE job_queue SET last_reason=?1 WHERE project_id=?2 AND job_id=?3",
+            params![last_reason, j.project, j.job_id],
+        )?;
+        if updated == 0 {
+            self.exec(
+                "INSERT INTO job_queue (project_id, job_id, not_before, tries, last_reason) VALUES (?,?,?,?,?)",
+                params![j.project, j.job_id, self.now, j.requeue_count as i64, last_reason],
+            )?;
+        }
+        Ok(())
+    }
+
     fn job(&self, change: Change<'_, JobRecord>, cancelled: &mut Vec<JobRecord>) -> Result<(), FabError> {
-        let job = match change {
+        let (prev, job) = match change {
             Change::Gone(j) => {
                 return Err(FabError::internal(format!("the fab store keeps every job, and job {} left the snapshot", j.job_id)));
             }
             Change::Put(None, j) => {
                 self.insert_job(j)?;
-                j
+                if j.state == JobState::Accepted {
+                    return Ok(());
+                }
+                (None, j)
             }
             Change::Put(Some(old), j) => {
+                match job_write_plan(old, j) {
+                    JobWritePlan::Skip => return Ok(()),
+                    JobWritePlan::QueueReasonOnly => {
+                        return self.upsert_job_queue(j, j.extra.get("last_reason").and_then(Value::as_str));
+                    }
+                    JobWritePlan::Full => {}
+                }
                 if let Some(raise) = j.extra.get("wall_raise").filter(|r| Some(*r) != old.extra.get("wall_raise")) {
                     self.exec("UPDATE jobs SET wall_ms=? WHERE project_id=? AND job_id=?", params![raise["wall_ms"].as_i64(), j.project, j.job_id])?;
                     self.receipt(j, "WALL_RAISED", raise)?;
@@ -1428,14 +1566,14 @@ impl Tx<'_> {
                     let receipt = self.cancel_receipt(j, old.state, request)?;
                     let mut recorded = j.clone();
                     recorded.extra.get_mut("cancel_request").unwrap()["receipt"] = json!(receipt);
-                    self.settle_job(&recorded)?;
+                    self.settle_job(Some(old), &recorded)?;
                     cancelled.push(recorded);
                     return Ok(());
                 }
-                j
+                (Some(old), j)
             }
         };
-        self.settle_job(job)
+        self.settle_job(prev, job)
     }
 
     fn insert_job(&self, j: &JobRecord) -> Result<(), FabError> {
@@ -1461,10 +1599,15 @@ impl Tx<'_> {
                 canon_encode(&spec["placement"]), agreement, artifact.into_bytes()],
         )?;
         self.exec("INSERT INTO job_specs VALUES (?,?,?,'current',0,?)", params![j.project, j.job_id, encoded, created])?;
-        if kind == "LAND" {
-            self.exec("INSERT INTO job_queue (project_id, job_id, not_before, tries) VALUES (?,?,?,0)", params![j.project, j.job_id, created])?;
-            self.exec("UPDATE jobs SET land_order=(SELECT seq FROM job_queue WHERE project_id=? AND job_id=?) WHERE project_id=? AND job_id=?",
-                params![j.project, j.job_id, j.project, j.job_id])?;
+        if j.state == JobState::Accepted || kind == "LAND" {
+            self.exec(
+                "INSERT INTO job_queue (project_id, job_id, not_before, tries, last_reason) VALUES (?,?,?,?,?)",
+                params![j.project, j.job_id, created, j.requeue_count as i64, j.extra.get("last_reason").and_then(Value::as_str)],
+            )?;
+            if kind == "LAND" {
+                let seq = self.conn.last_insert_rowid();
+                self.exec("UPDATE jobs SET land_order=? WHERE project_id=? AND job_id=?", params![seq, j.project, j.job_id])?;
+            }
         }
         self.receipt(j, "ACCEPTED", &json!({"job_id": j.job_id, "policy_version": "current", "config_revision": 0}))
     }
@@ -1529,35 +1672,43 @@ impl Tx<'_> {
         String::from_utf8(encoded).map_err(|e| FabError::internal(format!("receipt encoding: {e}")))
     }
 
-    fn settle_job(&self, j: &JobRecord) -> Result<(), FabError> {
-        let state = word_of(j.state);
-        let needs_node = !matches!(j.state, JobState::Accepted | JobState::CancelRequested | JobState::Cancelled | JobState::Failed);
-        let node = j.assigned_host.clone().or_else(|| needs_node.then(|| UNPLACED_NODE.to_owned()));
-        let fence: Option<i64> = match &node {
-            None => None,
-            Some(n) => Some(self.conn
-                .query_row(
-                    "SELECT COALESCE((SELECT node_fence FROM jobs WHERE project_id=? AND job_id=? AND selected_node_id=?),
-                     (SELECT MAX(fence) FROM nodes WHERE node_id=?), 1)",
-                    params![j.project, j.job_id, n, n],
-                    |r| r.get(0),
-                )
-                .map_err(sql_err("read the node fence"))?),
-        };
-        self.exec("UPDATE jobs SET state=?, revision=revision+1, selected_node_id=?, node_fence=? WHERE project_id=? AND job_id=?",
-            params![state, node, fence, j.project, j.job_id])?;
+    fn settle_job(&self, old: Option<&JobRecord>, j: &JobRecord) -> Result<(), FabError> {
+        let jobs_row_changed = old.is_none_or(|o| o.state != j.state || o.assigned_host != j.assigned_host || o.revision != j.revision);
+        if jobs_row_changed {
+            let state = word_of(j.state);
+            let needs_node = !matches!(j.state, JobState::Accepted | JobState::CancelRequested | JobState::Cancelled | JobState::Failed);
+            let node = j.assigned_host.clone().or_else(|| needs_node.then(|| UNPLACED_NODE.to_owned()));
+            let fence: Option<i64> = match &node {
+                None => None,
+                Some(n) => Some(self.conn
+                    .query_row(
+                        "SELECT COALESCE((SELECT node_fence FROM jobs WHERE project_id=? AND job_id=? AND selected_node_id=?),
+                         (SELECT MAX(fence) FROM nodes WHERE node_id=?), 1)",
+                        params![j.project, j.job_id, n, n],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql_err("read the node fence"))?),
+            };
+            self.exec("UPDATE jobs SET state=?, revision=revision+1, selected_node_id=?, node_fence=? WHERE project_id=? AND job_id=?",
+                params![state, node, fence, j.project, j.job_id])?;
+        }
         if j.state == JobState::Accepted {
-            self.exec("INSERT INTO job_queue (project_id, job_id, not_before, tries, last_reason) VALUES (?,?,?,?,?)
-                 ON CONFLICT(project_id, job_id) DO UPDATE SET last_reason=excluded.last_reason",
-                params![j.project, j.job_id, self.now, j.requeue_count as i64, j.extra.get("last_reason").and_then(Value::as_str)])?;
-        } else {
+            let lr = j.extra.get("last_reason").and_then(Value::as_str);
+            if old.is_none_or(|o| o.state != JobState::Accepted || o.extra.get("last_reason").and_then(Value::as_str) != lr) {
+                self.upsert_job_queue(j, lr)?;
+            }
+        } else if old.is_none_or(|o| o.state != j.state) {
             self.exec("DELETE FROM job_queue WHERE project_id=? AND job_id=?", params![j.project, j.job_id])?;
         }
         if matches!(j.state, JobState::Succeeded | JobState::Failed | JobState::Cancelled) {
             self.exec(
                 "INSERT INTO job_results (project_id, job_id, exit_code, reason, log_ref, log_bytes, finished_at) VALUES (?,?,?,?,?,NULL,?)
                  ON CONFLICT(project_id, job_id) DO UPDATE SET exit_code=excluded.exit_code, reason=excluded.reason,
-                 log_ref=excluded.log_ref, finished_at=excluded.finished_at",
+                 log_ref=excluded.log_ref, finished_at=excluded.finished_at
+                 WHERE job_results.exit_code IS NOT excluded.exit_code
+                    OR job_results.reason IS NOT excluded.reason
+                    OR job_results.log_ref IS NOT excluded.log_ref
+                    OR job_results.finished_at IS NOT excluded.finished_at",
                 params![j.project, j.job_id, j.exit_code, j.extra.get("reason").and_then(Value::as_str), j.log_path,
                     j.finished_ms.map_or(self.now, secs)],
             )?;
@@ -1567,7 +1718,10 @@ impl Tx<'_> {
             .map_err(sql_err("read the job spec"))?;
         let mut spec: Value = serde_json::from_slice(&stored).map_err(|e| FabError::internal(format!("job {} spec: {e}", j.job_id)))?;
         spec[CURRENT_SPEC_KEY] = serde_json::to_value(j)?;
-        self.exec("UPDATE job_specs SET spec=? WHERE project_id=? AND job_id=?", params![canon_encode(&spec), j.project, j.job_id])?;
+        let encoded = canon_encode(&spec);
+        if encoded != stored {
+            self.exec("UPDATE job_specs SET spec=? WHERE project_id=? AND job_id=?", params![encoded, j.project, j.job_id])?;
+        }
         Ok(())
     }
 
@@ -1576,7 +1730,11 @@ impl Tx<'_> {
             return Ok(Some(job.project.clone()));
         }
         if let Some(p) = self.conn
-            .query_row("SELECT project_id FROM jobs WHERE job_id=? LIMIT 1", params![att.job_id], |r| r.get::<_, String>(0))
+            .query_row(
+                "SELECT p.project_id FROM projects p CROSS JOIN jobs j WHERE j.project_id=p.project_id AND j.job_id=?1 LIMIT 1",
+                params![att.job_id],
+                |r| r.get::<_, String>(0),
+            )
             .optional()
             .map_err(sql_err("read the attempt job project"))?
         {
@@ -1670,7 +1828,8 @@ impl Tx<'_> {
         self.exec(
             "INSERT INTO effects (project_id, job_id, effect_key, payload_hash, executor_id, state, result_ref)
              VALUES (?,?,?,?,?,?,NULL)
-             ON CONFLICT(project_id, job_id, effect_key) DO UPDATE SET state=excluded.state",
+             ON CONFLICT(project_id, job_id, effect_key) DO UPDATE SET state=excluded.state
+             WHERE effects.state IS NOT excluded.state",
             params![project_id, att.job_id, effect_key, payload_hash, executor_id, eff_state],
         )?;
         let fence = match att.extra.get("fence").and_then(Value::as_i64).filter(|&f| f > 0) {
@@ -1715,7 +1874,12 @@ impl Tx<'_> {
                node_fence=excluded.node_fence,
                lease_until=excluded.lease_until,
                state=excluded.state,
-               executor_report=excluded.executor_report",
+               executor_report=excluded.executor_report
+             WHERE attempts.node_id IS NOT excluded.node_id
+                OR attempts.node_fence IS NOT excluded.node_fence
+                OR attempts.lease_until IS NOT excluded.lease_until
+                OR attempts.state IS NOT excluded.state
+                OR attempts.executor_report IS NOT excluded.executor_report",
             params![project_id, att.job_id, effect_key, att.attempt_id, fence, node_id, node_fence, lease_until, sql_state, report_bytes],
         )?;
         Ok(())
@@ -1844,7 +2008,13 @@ impl FabStore for SqliteStore {
         fn keys<V>(v: &[(&String, Change<'_, V>)]) -> Vec<String> {
             v.iter().map(|(k, _)| (*k).clone()).collect()
         }
+        let now = secs(now_ms());
         let touched = (keys(&principals), keys(&projects), keys(&repos), keys(&grant_changes), keys(&jobs), keys(&attempts), keys(&nodes), keys(&leases));
+        let db_jobs: Vec<_> = jobs.into_iter().filter(|(_, c)| match c {
+            Change::Put(Some(old), new) => job_write_plan(old, new) != JobWritePlan::Skip,
+            _ => true,
+        }).collect();
+        let db_nodes: Vec<_> = nodes.into_iter().filter(|(_, c)| node_write_needed(c, now)).collect();
         let ends: Vec<BookingEndRecord> = snap.booking_ends.get(w.ends..).map(<[_]>::to_vec).unwrap_or_default();
         let mut new_pending = PendingEnds::new();
         let notices: Vec<_> = w.pending_ends.iter().filter_map(|(&i, (seq, last))| {
@@ -1855,7 +2025,24 @@ impl FabStore for SqliteStore {
         let (walls_gone, walls_new) = wall_delta(&w.walls, &snap.wall_samples);
         let receipt = self.receipt_due.as_ref().and_then(|lookup| snap.receipts.get(lookup));
         let mut receipts_held = self.receipts_held;
-        if receipt.is_none() && touched == Default::default() && hold_hosts.is_empty() && ends.is_empty() && notices.is_empty() && walls_gone == 0 && walls_new.is_empty() {
+        if receipt.is_none()
+            && principals.is_empty()
+            && projects.is_empty()
+            && repos.is_empty()
+            && grant_changes.is_empty()
+            && db_jobs.is_empty()
+            && attempts.is_empty()
+            && db_nodes.is_empty()
+            && leases.is_empty()
+            && hold_hosts.is_empty()
+            && ends.is_empty()
+            && notices.is_empty()
+            && walls_gone == 0
+            && walls_new.is_empty()
+        {
+            let (_, _, _, _, jk, _, nk, _) = touched;
+            sync(&mut self.written.jobs, &self.snapshot.jobs, jk);
+            sync(&mut self.written.nodes, &self.snapshot.nodes, nk);
             return Ok(());
         }
         let conn = &self.conn;
@@ -1863,13 +2050,13 @@ impl FabStore for SqliteStore {
         let written = (|| -> Result<(), FabError> {
             conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_err("begin the writer transaction"))?;
             Self::check_fence(conn, self.held_epoch, &self.held_instance)?;
-            let tx = Tx { conn, epoch: self.held_epoch, domain_id: &snap.domain_id, now: secs(now_ms()), principals: &snap.principals, jobs: &snap.jobs, nodes: &snap.nodes };
+            let tx = Tx { conn, epoch: self.held_epoch, domain_id: &snap.domain_id, now, principals: &snap.principals, jobs: &snap.jobs, nodes: &snap.nodes };
             principals.into_iter().try_for_each(|(_, c)| tx.principal(c))?;
             projects.into_iter().try_for_each(|(_, c)| tx.project(c))?;
             repos.into_iter().try_for_each(|(_, c)| tx.repo(c))?;
             grant_changes.into_iter().try_for_each(|(_, c)| tx.grant(c))?;
-            nodes.into_iter().try_for_each(|(_, c)| tx.node(c))?;
-            jobs.into_iter().try_for_each(|(_, c)| tx.job(c, &mut cancelled))?;
+            db_nodes.into_iter().try_for_each(|(_, c)| tx.node(c))?;
+            db_jobs.into_iter().try_for_each(|(_, c)| tx.job(c, &mut cancelled))?;
             attempts.into_iter().try_for_each(|(_, c)| tx.attempt(c))?;
             leases.into_iter().try_for_each(|(_, c)| tx.lease(c))?;
             for host in &hold_hosts {
@@ -2005,5 +2192,284 @@ mod wall_column_tests {
             .query_map([], |_| Ok(())).unwrap().count() as i64;
         assert_eq!(n, 3);
         assert!(conn.execute("INSERT INTO current_wall_samples (host, project, repo, actual_ms, finished_ms, used_cores) VALUES ('x','p','r',1,1,-1.0)", []).is_err(), "a negative use is refused");
+    }
+}
+
+#[cfg(test)]
+mod perf_cure_tests {
+    use super::*;
+
+    struct TempRoot(std::path::PathBuf);
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_root(tag: &str) -> TempRoot {
+        let nonce = hex_encode(&random_bytes::<8>().unwrap());
+        let dir = std::env::temp_dir().join(format!("fabd-sqlite-perf-{tag}-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempRoot(dir)
+    }
+
+    fn sample_node(host: &str) -> NodeRecord {
+        let mut node: NodeRecord = serde_json::from_value(json!({
+            "host": host, "total_cores": 0, "status": "online", "pinned_project": null,
+            "maintenance_reason": null, "down_reason": null, "labels": {}, "last_seen_ms": 100_000,
+            "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0, "executor": "nodes",
+        }))
+        .unwrap();
+        node.extra.insert("boot_id".to_owned(), json!("boot-1"));
+        node.extra.insert("fence".to_owned(), json!(2));
+        node.extra.insert("down_at".to_owned(), json!(0));
+        node
+    }
+
+    fn seed_store(root: &Path) -> SqliteStore {
+        SqliteStore::initialize(root, "perf-domain").unwrap();
+        let mut store = SqliteStore::open(&FabConfig::for_dir(root)).unwrap();
+        let snap = store.snapshot_mut();
+        snap.projects.insert("prj_demo".to_owned(), Project {
+            name: "prj_demo".to_owned(), description: String::new(), created_ms: 1_000, extra: BTreeMap::new(),
+        });
+        snap.repos.insert("prj_demo/rep_app".to_owned(), Repo {
+            project: "prj_demo".to_owned(), name: "rep_app".to_owned(), default_branch: "main".to_owned(),
+            created_ms: 1_000, extra: BTreeMap::new(),
+        });
+        snap.nodes.insert("box-a".to_owned(), sample_node("box-a"));
+        store.commit().unwrap();
+        store
+    }
+
+    fn sample_job(id: &str) -> JobRecord {
+        JobRecord {
+            job_id: id.to_owned(), project: "prj_demo".to_owned(), repo: "rep_app".to_owned(),
+            submitted_by: "root".to_owned(), command: vec!["cargo".to_owned(), "test".to_owned(), "x".repeat(4096)],
+            workdir: None, env: BTreeMap::new(), state: JobState::Accepted, min_cores: 1, max_cores: 4,
+            allocated_cores: 0, pin_host: None, strict: false, exclude_hosts: Vec::new(), land_priority: false,
+            priority: crate::DEFAULT_JOB_PRIORITY.to_owned(), scratch_bytes: 0, assigned_host: None,
+            current_attempt_id: None, attempt_count: 0, exit_code: None, log_path: None, artifacts: Vec::new(),
+            created_ms: 10_000, queued_ms: 10_000, deadline_ms: None, timeout_secs: 60, requeue_count: 0,
+            reserved_cpus: Vec::new(), updated_ms: 10_000, finished_ms: None, displaced_by: None,
+            expected_wall_ms: None, revision: 1, extra: BTreeMap::new(),
+        }
+    }
+
+    fn data_version(reader: &Connection) -> i64 {
+        reader.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn cold_dispatch_reopens_with_the_last_definite_reachability() {
+        use crate::probe::{apply_probe_outcome, unreachable, ProbeOutcome, RemoteAnswer};
+        let root = temp_root("reachability");
+        let mut store = seed_store(&root.0);
+        let reader = Connection::open(root.0.join("fabd.sqlite3")).unwrap();
+        let node = store.snapshot_mut().nodes.get_mut("box-a").unwrap();
+        apply_probe_outcome(node, &ProbeOutcome::Answered(RemoteAnswer {
+            boot_id: "boot-1".into(), at_ms: 100_000, compute_usage: Some(json!({"total": {"cpu_usec": 42}})), ..Default::default()
+        }));
+        assert_eq!(node.extra["compute_usage"]["total"]["cpu_usec"], 42);
+        apply_probe_outcome(node, &ProbeOutcome::Unreachable { reason: "No route to host".into() });
+        assert!(unreachable(node));
+        store.commit().unwrap();
+        let version = data_version(&reader);
+        let node = store.snapshot_mut().nodes.get_mut("box-a").unwrap();
+        apply_probe_outcome(node, &ProbeOutcome::TimedOut { elapsed_ms: 1000, timeout_ms: 1000 });
+        assert_eq!(node.extra["probe_state"], "NO_ANSWER");
+        assert!(unreachable(node));
+        store.commit().unwrap();
+        assert_eq!(data_version(&reader), version, "no write for an unchanged refusal");
+        drop(store);
+        let cfg = FabConfig::for_dir(&root.0);
+        let mut store = SqliteStore::open(&cfg).unwrap();
+        let node = store.snapshot_mut().nodes.get_mut("box-a").unwrap();
+        assert_eq!(node.status, NodeStatus::Online, "not an administrative down");
+        assert!(unreachable(node), "restart admitted a worker before any successful probe");
+        assert!(!node.extra.contains_key("probe_state"));
+        assert!(!node.extra.contains_key("compute_usage"));
+        apply_probe_outcome(node, &ProbeOutcome::TimedOut { elapsed_ms: 1000, timeout_ms: 1000 });
+        assert!(unreachable(node));
+        apply_probe_outcome(node, &ProbeOutcome::Answered(RemoteAnswer { boot_id: "boot-1".into(), ..Default::default() }));
+        assert!(!unreachable(node));
+        store.commit().unwrap();
+        drop(store);
+        let store = SqliteStore::open(&cfg).unwrap();
+        assert!(!unreachable(&store.snapshot().nodes["box-a"]), "restored a cleared refusal");
+    }
+
+    #[test]
+    fn cold_dispatch_rollback_leaves_node_custody_intact() {
+        use crate::probe::{apply_probe_outcome, unreachable, ProbeOutcome};
+        let root = temp_root("reachability-rollback");
+        let mut store = seed_store(&root.0);
+        apply_probe_outcome(store.snapshot_mut().nodes.get_mut("box-a").unwrap(),
+            &ProbeOutcome::Unreachable { reason: "ssh refused".into() });
+        store.commit().unwrap();
+        drop(store);
+        let conn = Connection::open(root.0.join("fabd.sqlite3")).unwrap();
+        conn.execute_batch("DROP TABLE node_probe_refusals").unwrap();
+        drop(conn);
+        let store = SqliteStore::open(&FabConfig::for_dir(&root.0)).unwrap();
+        let node = &store.snapshot().nodes["box-a"];
+        assert!(!unreachable(node));
+        assert_eq!(node.extra["boot_id"], "boot-1");
+        assert_eq!(node.extra["fence"], 2);
+        assert_eq!(node.status, NodeStatus::Online);
+    }
+
+    #[test]
+    fn ephemeral_job_and_node_probe_commits_emit_zero_sqlite_writes() {
+        let root = temp_root("ephemeral");
+        let mut store = seed_store(&root.0);
+        let reader = Connection::open_with_flags(
+            root.0.join("fabd.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ).unwrap();
+
+        store.snapshot_mut().jobs.insert("job_1".to_owned(), sample_job("job_1"));
+        store.commit().unwrap();
+        let rev: i64 = reader.query_row("SELECT revision FROM jobs WHERE job_id='job_1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rev, 1, "fresh Accepted insert must not double-write jobs");
+
+        let v0 = data_version(&reader);
+        // Probe-only node mutations must not open a write transaction.
+        let node = store.snapshot_mut().nodes.get_mut("box-a").unwrap();
+        node.measured_load_1m = Some(3.5);
+        node.disk_used_bytes = 9_999_999;
+        node.last_seen_ms = 200_000;
+        store.commit().unwrap();
+        assert_eq!(data_version(&reader), v0, "probe-only node commit wrote to SQLite");
+
+        // Ephemeral placement_disk update on Accepted job must emit zero SQLite writes.
+        store.snapshot_mut().jobs.get_mut("job_1").unwrap().extra.insert("placement_disk".to_owned(), json!([{"host": "box-a", "free_bytes": 100}]));
+        store.commit().unwrap();
+        assert_eq!(data_version(&reader), v0, "placement_disk-only commit wrote to SQLite");
+
+        // Transition to Running persists state and drops job_queue row.
+        {
+            let j = store.snapshot_mut().jobs.get_mut("job_1").unwrap();
+            j.state = JobState::Running;
+            j.assigned_host = Some("box-a".to_owned());
+            j.allocated_cores = 2;
+            j.revision = 2;
+        }
+        store.commit().unwrap();
+        let v1 = data_version(&reader);
+        assert!(v1 > v0, "state transition must commit");
+
+        // Watchdog disk_reading / disk_hw / disk_family_p50_bytes updates emit zero SQLite writes.
+        {
+            let j = store.snapshot_mut().jobs.get_mut("job_1").unwrap();
+            j.extra.insert("disk_reading".to_owned(), json!({"attempt": "att_1", "at_ms": 15_000, "room_bytes": 1024}));
+            j.extra.insert("disk_hw".to_owned(), json!({"attempt": "att_1", "room": 1024, "total": 2048}));
+            j.extra.insert("disk_family_p50_bytes".to_owned(), json!(4096));
+        }
+        store.commit().unwrap();
+        assert_eq!(data_version(&reader), v1, "disk_reading/disk_hw-only commit wrote to SQLite");
+
+        // Terminal transition persists final state and latest disk_hw intact across reopen.
+        {
+            let j = store.snapshot_mut().jobs.get_mut("job_1").unwrap();
+            j.state = JobState::Succeeded;
+            j.exit_code = Some(0);
+            j.finished_ms = Some(20_000);
+            j.revision = 3;
+        }
+        store.commit().unwrap();
+        drop(store);
+        drop(reader);
+        let reopened = SqliteStore::open(&FabConfig::for_dir(&root.0)).unwrap();
+        let j = &reopened.snapshot().jobs["job_1"];
+        assert_eq!(j.state, JobState::Succeeded);
+        assert_eq!(j.extra.get("disk_hw"), Some(&json!({"attempt": "att_1", "room": 1024, "total": 2048})));
+    }
+
+    #[test]
+    fn queued_last_reason_update_avoids_spec_rewrite_revision_bump_and_seq_churn() {
+        let root = temp_root("queue-reason");
+        let mut store = seed_store(&root.0);
+        let reader = Connection::open_with_flags(
+            root.0.join("fabd.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ).unwrap();
+
+        let mut job = sample_job("job_q");
+        job.extra.insert("last_reason".to_owned(), json!("initial wait"));
+        store.snapshot_mut().jobs.insert("job_q".to_owned(), job);
+        store.commit().unwrap();
+
+        let seq0: i64 = reader.query_row("SELECT seq FROM sqlite_sequence WHERE name='job_queue'", [], |r| r.get(0)).unwrap();
+        let rev0: i64 = reader.query_row("SELECT revision FROM jobs WHERE job_id='job_q'", [], |r| r.get(0)).unwrap();
+        let spec0: Vec<u8> = reader.query_row("SELECT spec FROM job_specs WHERE job_id='job_q'", [], |r| r.get(0)).unwrap();
+
+        for i in 1..=5 {
+            let j = store.snapshot_mut().jobs.get_mut("job_q").unwrap();
+            j.extra.insert("last_reason".to_owned(), json!(format!("node_loaded: tick {i}")));
+            j.extra.insert("placement_disk".to_owned(), json!([{"host": "box-a", "free_bytes": i * 100}]));
+            store.commit().unwrap();
+        }
+
+        let seq1: i64 = reader.query_row("SELECT seq FROM sqlite_sequence WHERE name='job_queue'", [], |r| r.get(0)).unwrap();
+        let rev1: i64 = reader.query_row("SELECT revision FROM jobs WHERE job_id='job_q'", [], |r| r.get(0)).unwrap();
+        let spec1: Vec<u8> = reader.query_row("SELECT spec FROM job_specs WHERE job_id='job_q'", [], |r| r.get(0)).unwrap();
+        let qr: Option<String> = reader.query_row("SELECT last_reason FROM job_queue WHERE job_id='job_q'", [], |r| r.get(0)).unwrap();
+        assert_eq!(seq1, seq0, "in-place queue reason update must not churn sqlite_sequence");
+        assert_eq!(rev1, rev0, "queue reason refresh must not bump jobs.revision");
+        assert_eq!(spec1, spec0, "queue reason refresh must not rewrite job_specs blob");
+        assert_eq!(qr.as_deref(), Some("node_loaded: tick 5"));
+
+        drop(store);
+        drop(reader);
+        let mut reopened = SqliteStore::open(&FabConfig::for_dir(&root.0)).unwrap();
+        assert_eq!(reopened.snapshot().jobs["job_q"].extra.get("last_reason"), Some(&json!("node_loaded: tick 5")));
+
+        // Clearing last_reason while still Accepted falls back to full settle and survives reopen.
+        reopened.snapshot_mut().jobs.get_mut("job_q").unwrap().extra.remove("last_reason");
+        reopened.commit().unwrap();
+        drop(reopened);
+        let cleared = SqliteStore::open(&FabConfig::for_dir(&root.0)).unwrap();
+        assert_eq!(cleared.snapshot().jobs["job_q"].extra.get("last_reason"), None);
+    }
+
+    #[test]
+    fn attempt_update_skips_unchanged_effects_and_hot_queries_avoid_bad_plans() {
+        let root = temp_root("plans-and-effects");
+        let mut store = seed_store(&root.0);
+        let mut job = sample_job("job_run");
+        job.state = JobState::Running;
+        job.assigned_host = Some("box-a".to_owned());
+        job.allocated_cores = 2;
+        store.snapshot_mut().jobs.insert("job_run".to_owned(), job);
+        store.snapshot_mut().attempts.insert("att_1".to_owned(), AttemptRecord {
+            attempt_id: "att_1".to_owned(), job_id: "job_run".to_owned(), attempt_num: 1, host: "box-a".to_owned(),
+            cores: 2, state: JobState::Running, exit_code: None, reason: None, log_path: None,
+            started_ms: 10_000, finished_ms: None, extra: BTreeMap::from([("project".to_owned(), json!("prj_demo"))]),
+        });
+        store.commit().unwrap();
+
+        // Updating attempt cores while state stays Running must not touch effects row.
+        let before_changes = store.conn.total_changes();
+        store.snapshot_mut().attempts.get_mut("att_1").unwrap().cores = 4;
+        store.commit().unwrap();
+        let delta = store.conn.total_changes() - before_changes;
+        assert_eq!(delta, 1, "only attempts row should change when effects.state is unchanged (got {delta})");
+
+        // Verify EXPLAIN QUERY PLAN for load_jobs walk has no TEMP B-TREE sort.
+        let walk_plan: Vec<String> = store.conn.prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT j.rowid, length(s.spec) FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
+             WHERE +j.state IN {PRIOR_TERMINAL} ORDER BY j.rowid DESC"
+        )).unwrap().query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+        assert!(!walk_plan.iter().any(|p| p.contains("TEMP B-TREE")), "load_jobs walk must avoid TEMP B-TREE: {walk_plan:?}");
+
+        // Verify EXPLAIN QUERY PLAN for attempt_project searches jobs by primary key instead of scanning jobs.
+        let proj_plan: Vec<String> = store.conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT p.project_id FROM projects p CROSS JOIN jobs j WHERE j.project_id=p.project_id AND j.job_id=?1 LIMIT 1"
+        ).unwrap().query_map(["job_run"], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+        assert!(proj_plan.iter().any(|p| p.contains("SEARCH j USING") && p.contains("sqlite_autoindex_jobs_1")),
+            "attempt_project must search jobs by PK: {proj_plan:?}");
+        assert!(!proj_plan.iter().any(|p| p.contains("SCAN jobs") || p.contains("SCAN j")),
+            "attempt_project must not scan jobs: {proj_plan:?}");
     }
 }

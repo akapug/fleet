@@ -442,6 +442,16 @@ fn caller_actor(call: &Call<'_>) -> String {
     call.seat().unwrap_or("").to_string()
 }
 
+fn caller_is_owner(call: &Call<'_>) -> bool {
+    if call.seat().is_some() {
+        return false;
+    }
+    call.caller
+        .and_then(|c| c.get("capabilities"))
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|v| v.as_str() == Some("identity.add")))
+}
+
 impl Duty for ResolveDuty {
     fn number(&self) -> u8 {
         11
@@ -496,7 +506,8 @@ impl Duty for ResolveDuty {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let actor = caller_actor(call);
-        self.dispatch(&args, cwd, stdin, whole, &actor)
+        let is_owner = caller_is_owner(call);
+        self.dispatch(&args, cwd, stdin, whole, &actor, is_owner)
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
@@ -683,6 +694,7 @@ impl ResolveDuty {
         stdin: &str,
         whole: bool,
         actor: &str,
+        is_owner: bool,
     ) -> Result<Value, Refusal> {
         let Some((&cmd, rest_initial)) = raw_args.split_first() else {
             return Ok(answer("", "fleet store: unknown native store verb\n", 2));
@@ -801,7 +813,7 @@ impl ResolveDuty {
         };
 
         let (mut out, err, rc) = if is_writecmd_verb(cmd) {
-            cmd_lifecycle(&self.state_root, cmd, &ns, project, actor, now)
+            cmd_lifecycle(&self.state_root, cmd, &ns, project, actor, is_owner, now)
         } else {
             match cmd {
                 "get" => cmd_get(&self.state_root, &ns, project, now),

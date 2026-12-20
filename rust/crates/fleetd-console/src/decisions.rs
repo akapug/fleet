@@ -653,6 +653,10 @@ impl DecisionStore {
                     // `due` as the task record carries it: a NUMBER (`fab task list --json` writes 1797480000), and
                     // `str_field` reads "" from a number, so every row used to say "no date".
                     "due": field_str(row, "due"), "link": format!("/work#{id}"),
+                    // Whose move it is, from the row's own words (fleetd_infra::owner_wait): the owner's when the row's
+                    // next step, note or last clock move says he must act, and since when he was asked.
+                    "waits": fleetd_infra::owner_wait::waits_on_owner(row, &self.owner_name, &settings.owner_wait_phrases),
+                    "since": fleetd_infra::owner_wait::asked_at(row, label).map_or(String::new(), |t| (t as i64).to_string()),
                 })
             })
             .collect();
@@ -812,7 +816,7 @@ fn read_owner_words_rows(record: &Path, max_bytes: usize) -> Result<Arc<[(String
             None
         }
     };
-    let (raw, start) = crate::backing::read_cached_tail_bytes(record, max_bytes).map_err(|e| {
+    let (raw, start) = crate::backing::read_cached_append_tail_bytes(record, max_bytes).map_err(|e| {
         if let Some(lock) = OWNER_WORDS_CACHE.get() {
             lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_key(&key);
         }
@@ -1113,7 +1117,8 @@ fn push_owner_asks(out: &mut String, facts: &Map<String, Value>, zone: &Zone, no
     let mut items: Vec<&Value> = facts.get("owner_asks").and_then(Value::as_array).into_iter().flatten().collect();
     let proven = |r: &Value| r["words"]["found"] == true;
     let number = |r: &Value| str_field(r, "id").rsplit('/').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
-    items.sort_by_cached_key(|r| std::cmp::Reverse((proven(r), str_field(&r["words"], "at").to_owned(), number(r))));
+    // A row waiting on the owner stands first of all: it is his move, and nothing else moves it.
+    items.sort_by_cached_key(|r| std::cmp::Reverse((waits_on_you(r), proven(r), str_field(&r["words"], "at").to_owned(), number(r))));
     let (shown, rest) = items.split_at(items.len().min(ASKS_SHOWN));
     fold(out, "What you asked for", items.len(), true, |o| {
         o.push_str("<div class=\"scroll\"><table class=\"cols\"><tr><th>Your words</th><th class=\"nowrap\">State</th><th class=\"nowrap\">By when</th><th class=\"nowrap\">Task</th></tr>");
@@ -1129,18 +1134,18 @@ fn push_owner_asks(out: &mut String, facts: &Map<String, Value>, zone: &Zone, no
             let line = |before: &str, text: &str| if text.is_empty() { String::new() } else { format!("<p class=\"sub\">{before}{text}</p>") };
             let _ = write!(o, "<tr><td>{}{}{}{}</td><td class=\"nowrap\">{}</td><td class=\"nowrap\">{}</td><td class=\"nowrap\"><a href=\"{}\">{}</a></td></tr>",
                 free_text(words), line("", &mark), line("", &free_text(str_field(r, "title"))), line("with ", &free_text(str_field(r, "owner"))),
-                esc(str_field(r, "state")), esc(&by_when(r, zone, now)), esc(str_field(r, "link")), esc(str_field(r, "id")));
+                esc(&ask_state(r, zone, now)), esc(&by_when(r, zone, now)), esc(str_field(r, "link")), esc(str_field(r, "id")));
         }
         o.push_str("</table></div>");
         let late = |r: &Value| by_when(r, zone, now).starts_with("late");
         let mut rest_sorted: Vec<&Value> = rest.to_vec();
-        rest_sorted.sort_by_cached_key(|r| std::cmp::Reverse(late(r)));
+        rest_sorted.sort_by_cached_key(|r| std::cmp::Reverse((waits_on_you(r), late(r))));
         fold(o, "The rest of what you asked for", rest_sorted.len(), false, |o| {
             o.push_str("<ul>");
             for r in &rest_sorted {
                 let _ = write!(o, "<li><a href=\"{}\">{}</a> <span class=\"sub\">{}, {}, {}</span></li>",
                     esc(str_field(r, "link")), free_text(str_field(r, "title")),
-                    esc(str_field(r, "state")), esc(&by_when(r, zone, now)), esc(str_field(r, "owner")));
+                    esc(&ask_state(r, zone, now)), esc(&by_when(r, zone, now)), esc(str_field(r, "owner")));
             }
             o.push_str("</ul>");
         });
@@ -1234,7 +1239,23 @@ fn by_when(item: &Value, zone: &Zone, now: i64) -> String {
     let Some(epoch) = stamp_epoch(&due) else { return due.to_owned() };
     let at = epoch.floor() as i64;
     let friendly = owner_when(&due, zone, now);
-    if at < now { format!("late, was {friendly}") } else { friendly }
+    match (at < now, waits_on_you(item)) {
+        (true, true) => format!("late since {friendly}"),
+        (true, false) => format!("late, was {friendly}"),
+        (false, _) => friendly,
+    }
+}
+
+/// True when the ask's own words say the owner must act: it is his move, not an agent's.
+fn waits_on_you(ask: &Value) -> bool { ask["waits"] == true }
+
+/// The State cell of an ask: its task state, and for a row waiting on the owner "waiting on you since <when>" in his clock.
+fn ask_state(ask: &Value, zone: &Zone, now: i64) -> String {
+    if !waits_on_you(ask) { return str_field(ask, "state").to_owned(); }
+    match str_field(ask, "since") {
+        "" => "waiting on you".to_owned(),
+        since => format!("waiting on you since {}", owner_when(since, zone, now)),
+    }
 }
 
 /// When a row was written, escaped: "just now", "2 hours ago". A stamp that does not read stays as it is.
@@ -1331,10 +1352,11 @@ fn draw_card(card: &Value, answers: &[&str], owner: &str, window: bool, zone: &Z
             let words = format!("<b>{}</b>{}<small>{}</small>", free_text(str_field(o, "label")),
                 if best { " <span class=\"pill ok\">Recommended</span>" } else { "" }, free_text(str_field(o, "consequence")));
             let class = if best { " class=\"best\"" } else { "" };
+            let grant = draw_option_grant(o);
             let _ = if answers.contains(&"verdict") {
-                write!(out, "<li{class}><button type=\"button\" data-decide=\"verdict\" data-choice=\"{}\">{words}</button></li>", esc(str_field(o, "key")))
+                write!(out, "<li{class}><button type=\"button\" data-decide=\"verdict\" data-choice=\"{}\">{words}</button>{grant}</li>", esc(str_field(o, "key")))
             } else {
-                write!(out, "<li{class}><div>{words}</div></li>")
+                write!(out, "<li{class}><div>{words}</div>{grant}</li>")
             };
         }
         out.push_str("</ul>");
@@ -1374,6 +1396,22 @@ fn draw_vague(ask: &Value, requests: &[Value], answers: &[&str], out: &mut Strin
         let _ = write!(out, "<button type=\"button\" data-decide=\"ask\" data-to=\"{}\">Ask {} what to do</button>", esc(from), who(from));
     }
     out.push_str("</div>");
+}
+
+fn draw_option_grant(o: &Value) -> String {
+    let Some(g) = o.get("authorize").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let kind = g.get("kind").and_then(Value::as_str).unwrap_or("settings");
+    let action = g.get("action").and_then(Value::as_str).unwrap_or("");
+    let key = g.get("key").and_then(Value::as_str).unwrap_or("");
+    let val = match g.get("value") {
+        None => String::new(),
+        Some(Value::String(s)) => format!(" {s}"),
+        Some(other) => format!(" {other}"),
+    };
+    let text = format!("authorize {kind} {action} {key}{val}");
+    format!("<p class=\"sub\"><code>{}</code></p>", free_text(&text))
 }
 
 fn draw_request(req: &Value, answers: &[&str], zone: &Zone, now: i64, out: &mut String) {
@@ -1425,7 +1463,9 @@ impl ConsoleDoorBackend {
     fn handle_post(&self, path: &str, fields: &Map<String, Value>) -> Option<(u16, Value)> {
         match path {
             "/api/owner/chat" => Some(self.chat.post(fields)),
+            "/api/owner/chat/open" => Some(self.chat.open(fields)),
             "/api/owner/chat/read" => Some(self.chat.mark_read(fields)),
+            "/api/owner/meld/open" => Some(self.chat.open_meld(fields)),
             "/api/owner/reply" => Some(self.chat.reply(fields)),
             "/api/owner/react" => Some(self.chat.react(fields)),
             "/api/owner/dm" => Some(self.chat.dm(fields)),
@@ -1744,6 +1784,35 @@ mod owner_asks_tests {
         assert_eq!(str_field(a, "owner"), "seat-x", "owner from the task row");
         assert_eq!(str_field(a, "due"), "2026-12-20T00:00:00Z", "by-when from the task row");
         assert_eq!(str_field(a, "link"), "/work#task/7", "the link to the task");
+    }
+
+    /// Whose move it is: a row whose own words say the owner must act reads "waiting on you since <when>" and "late
+    /// since <when>" and stands above an agent-active row, which reads neither.
+    #[test]
+    fn an_ask_waiting_on_the_owner_says_so_and_stands_first() {
+        let mut st = store();
+        st.owner_name = OWNER_NAME.into();
+        write_words(st.global_dir(), &[]);
+        let st = st;
+        let waiting = json!({"id": "task/5", "kind": "task", "state": "active", "owner": "seat-x", "title": "the film ask",
+            "labels": [TEST_LABEL], "due": 1_795_000_000_i64, "created": 1_790_000_000_i64,
+            "label_update": {"added": [TEST_LABEL], "at": 1_790_100_000_i64},
+            "next": "an agent step from before", "clock_move": {"because": "waits on quinn watching the film and choosing"}});
+        let working = json!({"id": "task/9", "kind": "task", "state": "active", "owner": "seat-y", "title": "the bench ask",
+            "labels": [TEST_LABEL], "due": 4_102_444_800_i64, "created": 1_790_200_000_i64,
+            "next": "seat-y runs the bench", "note": "waits on the build"});
+        let rows = vec![working, waiting];
+        let st = st.with_tasks(Arc::new(move || Ok(rows.clone())) as TaskRows);
+        let settings = ConsoleSettings { owner_ask_label: TEST_LABEL.into(), ..Default::default() };
+        let (asks, why) = st.read_owner_asks(&settings);
+        assert!(why.is_none(), "{why:?}");
+        let Value::Object(facts) = json!({"owner_asks": asks, "owner_name": OWNER_NAME}) else { unreachable!() };
+        let html = draw_on_you(&PageData::ready(Vec::new(), facts));
+        assert!(html.contains("waiting on you since"), "the owner's own move says so: {html}");
+        assert!(html.contains("late since"), "and says since when it is late: {html}");
+        assert_eq!(html.matches("waiting on you").count(), 1, "an agent-active row never reads it: {html}");
+        let at = |t: &str| html.find(t).unwrap_or_else(|| panic!("{t}: {html}"));
+        assert!(at("task/5") < at("task/9"), "the row waiting on him stands above the agent-active one: {html}");
     }
 
     /// A closed ask leaves within one refresh: the task record is read fresh on every read, so a row no longer open (a

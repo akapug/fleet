@@ -41,9 +41,12 @@ pub(crate) fn moves(
     tasks: Arc<std::sync::OnceLock<std::sync::Weak<fleetd_tasks::Tasks>>>,
     settings: Arc<fleetd_store::SettingsDuty>,
 ) -> Arc<fleetd_seats::rename::PlanMoves> {
-    use fleetd_seats::{rename::Move, Error};
+    use fleetd_seats::{rename::{Authority, Held, Move}, Error};
+    use fleetd_store::settings::products_write::GrantAnswer;
     Arc::new(move |old, new, caller| {
         let settings_plan = settings.plan_seat_rename(old, new, caller)?;
+        // The settings writer's own caller name (`CallerGate::from_caller`): the name, else the principal.
+        let holder = caller.get("name").or_else(|| caller.get("principal_id")).and_then(serde_json::Value::as_str).unwrap_or_default();
         let tasks = tasks.get().and_then(std::sync::Weak::upgrade).ok_or("task custody is unavailable")?;
         let custody = fleetd_tasks::handoff::plan_seat_rename(&tasks, old, new)?;
         let mut counts = vec![format!("open tasks: {}", custody.ids().len())];
@@ -55,6 +58,7 @@ pub(crate) fn moves(
         let mut steps = vec![Move {
             place: "open tasks",
             counts,
+            authority: Vec::new(),
             apply: Box::new(move || {
                 let undo = custody.apply(&tasks)?;
                 Ok(Box::new(move || undo.rollback(&tasks).map_err(Error::refused)))
@@ -65,6 +69,16 @@ pub(crate) fn moves(
             steps.push(Move {
                 place: "settings",
                 counts: vec![change.count_line()],
+                authority: change.grants().iter().map(|grant| Authority {
+                    capability: grant.capability.clone(),
+                    what: grant.what.clone(),
+                    holder: holder.to_owned(),
+                    held: match &grant.answer {
+                        GrantAnswer::Held => Held::Yes,
+                        GrantAnswer::Relabel => Held::NotAsked("this write only relabels the renamed seat".to_owned()),
+                        GrantAnswer::Missing(_) => Held::No(String::new()),
+                    },
+                }).collect(),
                 apply: Box::new(move || {
                     let undo = change.apply(&duty)?;
                     Ok(Box::new(move || undo.apply(&duty).map(|_| ()).map_err(Error::refused)))

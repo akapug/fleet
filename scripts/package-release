@@ -571,11 +571,11 @@ built_with() {
     } >&2
     exit 1
 }
-# The programs say the version of rust/Cargo.toml (fleetd --version), so an official tag names that version: v$version, or a
-# nightly tag of that number, v$version and more after a dash (v0.1.2-nightly.7), the shape scripts/public-release reads as a
-# nightly (NIGHTLY). Which nightly tags may be published is public-release's to say (release.nightly_tags); a clone of the
-# public copy has neither that script nor the setting, and it must pack a published nightly to the same bytes
-# (docs/install.md, "Check a release yourself"). So here a tag only may not name another version than the programs say.
+# The programs say the version of rust/Cargo.toml (fleetd --version), so an official tag names that version:
+# v$version, or v$version and more after a dash, the shape of a tag published before every release was a number,
+# which scripts/public-release reads as history (SUFFIXED) and never cuts again. A clone of the public copy must
+# still pack that published tag to the same bytes (docs/install.md, "Check a release yourself"). So here a tag
+# only may not name another version than the programs say.
 version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$root/rust/Cargo.toml" 2>/dev/null) || version=
 if [ "$url" = "$official/$tag" ]; then
     case $tag in

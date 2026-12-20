@@ -120,9 +120,6 @@ func TestADeclaredNameTakesOnlyItsOwnKey(t *testing.T) {
 	}
 }
 
-// task/12912: the daemon's actor record reads the key's source off the environment the front execs with,
-// so a key seatIdentity resolved from the place is marked `place` — a shell that named FLEETD_KEY_FILE
-// itself carries no mark and reads as `env` beside its declared name.
 func TestSeatIdentityMarksAPlaceResolvedKey(t *testing.T) {
 	home := t.TempDir()
 	global := filepath.Join(home, "_global")
@@ -161,26 +158,27 @@ func TestSeatIdentityMarksAPlaceResolvedKey(t *testing.T) {
 }
 
 // The enrol door runs for a seat with no key file of its own, and only then: a seat that has one, a planning call, a name that
-// is no seat and a release without the door all run nothing.
+// is no seat all run nothing, and a release without the door names the words that are owed.
 func TestTheEnrolDoorRunsOnlyForASeatWithNoKey(t *testing.T) {
 	global := placeRig(t, "muse")
 	release := t.TempDir()
-	if got := enrolArgv(release, global, "kimi"); got != nil {
-		t.Fatalf("a release without the door ran %q", got)
+	words := " tick seat_keys --seat kimi --enrol-only --apply"
+	if got, err := enrolArgv(release, global, "kimi"); err == nil || strings.Join(got, " ") != "fleetd"+words {
+		t.Fatalf("a release without the door gave %q, %v", got, err)
 	}
-	if err := os.MkdirAll(filepath.Join(release, "scripts"), 0o755); err != nil {
+	door := filepath.Join(release, enrolDoorFile)
+	if err := os.MkdirAll(filepath.Dir(door), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(release, enrolDoorFile), []byte("#"), 0o644); err != nil {
+	if err := os.WriteFile(door, []byte("#"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{enrolDoorPython, "-I", filepath.Join(release, enrolDoorFile), "--seat", "kimi", "--enrol-only", "--apply"}
-	if got := enrolArgv(release, global, "kimi"); strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Fatalf("enrolArgv = %q, want %q", got, want)
+	if got, err := enrolArgv(release, global, "kimi"); err != nil || strings.Join(got, " ") != door+words {
+		t.Fatalf("enrolArgv = %q, %v, want %q", got, err, door+words)
 	}
 	for _, seat := range []string{"muse", "../x", ""} {
-		if got := enrolArgv(release, global, seat); got != nil {
-			t.Fatalf("enrolArgv(%q) = %q, want none", seat, got)
+		if got, err := enrolArgv(release, global, seat); got != nil || err != nil {
+			t.Fatalf("enrolArgv(%q) = %q, %v, want none", seat, got, err)
 		}
 	}
 	for _, args := range [][]string{{"kimi", "--dry-run"}, {"kimi", "--print"}, {"--help"}, nil} {
@@ -193,9 +191,6 @@ func TestTheEnrolDoorRunsOnlyForASeatWithNoKey(t *testing.T) {
 	}
 }
 
-// 12-02 (meta 0b7c0378): a keyless unit whose environment declares a seat's name took that seat's own key and signed as it.
-// A unit proves only as its enrolled identity (unitkey.go) or as no one, and says why; a seat's pane and a login shell are
-// unchanged.
 func TestAUnitNeverTakesASeatKeyByName(t *testing.T) {
 	global := placeRig(t, "fleet-front-expert", "morph-node")
 	key, name, why := placeKey(unitCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-front-expert"}))

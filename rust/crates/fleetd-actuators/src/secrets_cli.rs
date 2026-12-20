@@ -205,7 +205,9 @@ impl Call<'_> {
         }
         let mut opts = fs::OpenOptions::new();
         opts.append(true).create(true).mode(0o600);
-        if let Ok(mut f) = fleetd_infra::fs::open_no_follow(&self.conf.log, &mut opts, false) {
+        // A pipe must neither stall the caller nor receive audit metadata if a reader is present.
+        let Ok(mut f) = fleetd_infra::fs::open_no_follow(&self.conf.log, &mut opts, true) else { return };
+        if f.metadata().is_ok_and(|meta| meta.is_file()) {
             let _ = f.write_all(line.as_bytes());
         }
     }

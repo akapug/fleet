@@ -1,10 +1,5 @@
 package main
 
-// A seat's own key in a fresh shell (owner 11-12: seat keys are not taxi medallions). A seat proves itself with FLEETD_KEY_FILE
-// and names itself with FLEET_CHAT_NAME. A CLI seat a pane host starts directly (Muse, Grok and the rest in an Orca pane) gets
-// neither from a launch: it sets them in its shell, and a compaction or a new shell drops both, so its next post was refused
-// "no seat key" with its key file right there (11-12, muse).
-//
 // What survives the new shell is where the kernel placed it: every shell a seat's harness starts sits in that harness's pane
 // scope (or, for a call the hub-cost wrapper moved into its own fleet-call scope, in the seat's agents-<seat> slice), and a child
 // can't leave it the way it drops a variable. So:
@@ -35,11 +30,8 @@ import (
 // seatPlaces is where a place's seats are recorded, under the fleet global dir.
 const seatPlaces = ".state/seat-places"
 
-// perCallScope is the hub-cost wrapper's per-call scope prefix (fleetd/hooks/hubcost.py, `fleet-call-<shell>-<n>.scope`): one
-// call's scope is no place, its parent seat slice is.
 const perCallScope = "fleet-call-"
 
-// seatSlicePrefix is a seat's own slice (`agents-<seat>.slice`, fleetd/slicelimits.py), the place of a moved call.
 const seatSlicePrefix = "agents-"
 
 // placeName is a cgroup element that can name a place's directory.
@@ -158,13 +150,12 @@ func placeKey(cgroup, global string, getenv func(string) string) (key, name, why
 	if getenv("FLEETD_KEY_FILE") != "" {
 		return "", "", ""
 	}
-	// A systemd unit proves as its own enrolled identity (unitkey.go), set before this runs, or as no one. It never takes a
-	// seat's key because its environment names that seat (12-02: a keyless unit that declared a seat's name signed as that seat,
-	// an implicit grant nobody chose and a wrong attribution on every row it wrote).
+	// A systemd unit proves as its own enrolled identity (unitkey.go), set before this runs, or as no one. It never
+	// takes a seat's key because its environment names that seat.
 	if unit := unitOf(cgroup); unit != "" {
 		if declared := getenv("FLEET_CHAT_NAME"); declared != "" {
 			return "", "", fmt.Sprintf("%s declares FLEET_CHAT_NAME=%s, but a unit never proves with a seat's key: it proves as "+
-				"its own identity (scripts/unit_identity.py enrol --unit %s --name %s --apply) or as no one", unit, declared, unit, unit)
+				"its own identity (fleet unit enrol %s --name %s --apply) or as no one", unit, declared, unit, unit)
 		}
 		return "", "", ""
 	}
@@ -212,8 +203,6 @@ func seatIdentity() {
 		return
 	}
 	os.Setenv("FLEETD_KEY_FILE", key)
-	// The key's source rides the environment the front execs its release with, so the daemon recording who
-	// actually called (task/12912) can tell a place-resolved key from one the shell named itself.
 	os.Setenv("FLEET_KEY_SOURCE", "place")
 	if os.Getenv("FLEET_CHAT_NAME") == "" {
 		os.Setenv("FLEET_CHAT_NAME", name)

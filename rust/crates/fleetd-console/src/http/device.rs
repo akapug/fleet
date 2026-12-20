@@ -2,7 +2,8 @@
 //! The viewer list admits reads, not sign-in. No loopback bootstrap here: a program
 //! running as the same Linux user could press that button too. The owner-door hook
 //! constrains cooperating agents but is not evidence of a human at the keyboard.
-use super::{cookie_value, token_equal, Console, HttpRequest, HttpResponse};
+use super::{cookie_for_listener, cookie_value, token_equal, Console, HttpRequest, HttpResponse};
+use crate::listen::ListenerKind;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -155,6 +156,7 @@ impl Console {
         target: &super::Target,
         request: &HttpRequest,
         device: Option<&OwnerDevice>,
+        listener: ListenerKind,
     ) -> HttpResponse {
         let Some(cookie) = device.and_then(|d| self.device_cookie(request, d)) else {
             return HttpResponse::plain(403, "Sign in on this device from the console first.");
@@ -188,7 +190,7 @@ impl Console {
                 Err((status, why)) => HttpResponse::json(status, json!({"error":why})),
             }
         };
-        response.extra_headers = format!("Set-Cookie: {cookie}\r\n");
+        response.extra_headers = format!("Set-Cookie: {}\r\n", cookie_for_listener(&cookie, listener));
         response
     }
 
@@ -196,13 +198,14 @@ impl Console {
         &self,
         request: &HttpRequest,
         device: Option<&OwnerDevice>,
+        listener: ListenerKind,
     ) -> HttpResponse {
         let refused =
             || HttpResponse::json(403, json!({"error":"Sign in on an enrolled owner device."}));
         let Some(device) = device else {
             return refused();
         };
-        if !same_page(request)
+        if !same_page(request, listener)
             || request.header("x-fleet-device") != Some("sign-in")
             || request.header("content-length") != Some("0")
             || !self.authority.signs_in_owner()
@@ -226,7 +229,7 @@ impl Console {
             );
         }
         let mut response = HttpResponse::json(200, json!({"ok":true}));
-        response.extra_headers = format!("Set-Cookie: {cookie}\r\n");
+        response.extra_headers = format!("Set-Cookie: {}\r\n", cookie_for_listener(&cookie, listener));
         response
     }
 
@@ -234,8 +237,9 @@ impl Console {
         &self,
         request: &HttpRequest,
         device: &OwnerDevice,
+        listener: ListenerKind,
     ) -> Option<String> {
-        if !same_page(request) || !token_equal(request.header("x-fleet-page")?, &self.write_token) {
+        if !same_page(request, listener) || !token_equal(request.header("x-fleet-page")?, &self.write_token) {
             return None;
         }
         self.device_cookie(request, device)
@@ -243,18 +247,22 @@ impl Console {
 }
 
 // Host has already passed Console::admitted. Fetch metadata is not always sent
-// on HTTP tailnet addresses. Require exact Origin and a custom header even then;
-// a present cross-site signal is never accepted.
-fn same_page(request: &HttpRequest) -> bool {
+// on tailnet addresses. Require exact Origin and a custom header even then;
+// a present cross-site signal is never accepted. The scheme is the listener's
+// own: the TLS door's page origin is `https://host:tls_port`, the plaintext
+// tailnet door keeps `http://host:port` — Host already carries that port.
+fn same_page(request: &HttpRequest, listener: ListenerKind) -> bool {
     let (Some(host), Some(origin)) = (request.header("host"), request.header("origin")) else {
         return false;
     };
-    origin.eq_ignore_ascii_case(&format!("http://{host}"))
+    let scheme = if listener == ListenerKind::TailnetTls { "https" } else { "http" };
+    origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))
         && request
             .header("sec-fetch-site")
             .is_none_or(|v| v == "same-origin")
-        && request
+        && (request
             .header("content-type")
             .and_then(|v| v.split(';').next())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+            || super::voice_stt_audio_request(request))
 }

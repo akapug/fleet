@@ -312,6 +312,12 @@ function escape(src: string, i: number, inClass: boolean): [string, number] {
     if (c === "d") return ["\\p{Nd}", i + 1];
     if (c === "b") return ["\\x08", i + 1];
   } else {
+    // Try the first literal before the Unicode lookbehind. Otherwise each command alternative
+    // checks both sides of a boundary at every position in a long Bash input. Two letters
+    // guarantee the first is a mandatory word character, not the target of a quantifier.
+    if (c === "b" && /^[A-Za-z]{2}/.test(src.slice(i + 1, i + 3))) {
+      return [src[i + 1] + "(?<![" + PY_W + "][^])", i + 2];
+    }
     if (c === "b") return [BOUND, i + 1];
     if (c === "B") return [NOT_BOUND, i + 1];
     if (c === "w") return ["[" + PY_W + "]", i + 1];

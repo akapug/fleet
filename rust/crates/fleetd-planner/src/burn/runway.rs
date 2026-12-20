@@ -315,7 +315,7 @@ pub(super) fn serve_runway(fleet_global: &Path, state_dir: &Path, cfg: &BurnCfg,
             let strand = py_num(a.get("strand_pct")).map(|v| format!("{v:.0}%")).unwrap_or_else(|| "?".to_string());
             let tpp = match py_num(a.get("tokens_per_pct")) {
                 Some(v) if v != 0.0 => {
-                    let src = if py_str(a.get("weight_source")).as_deref() == Some("measured") { "own" } else { "plan" };
+                    let src = if matches!(py_str(a.get("weight_source")).as_deref(), Some("measured" | "carried")) { "own" } else { "plan" };
                     format!("{} ({src})", fmt_tokens(Some(v)))
                 }
                 _ => "?".to_string(),

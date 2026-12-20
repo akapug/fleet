@@ -641,7 +641,7 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
         });
         let mut off = prev.unwrap_or(0);
         if prev.is_none() {
-            faults.remove(room); // the rebuild must re-prove this generation
+            faults.remove(room); // the rescan must re-prove this generation
             let generation = proof.get("generation").and_then(Value::as_i64).unwrap_or(0) + 1;
             set_proof_gen(proof, generation, None, false, false);
         } else if faults.contains(room) {
@@ -1102,7 +1102,7 @@ mod tests {
             asks_map.insert(
                 aid,
                 json!({
-                    "room": "fleet-main",
+                    "room": "ops",
                     "from": "lead",
                     "ts": "2026-09-21T12:00:00Z",
                     "text": format!("ask-{i} {pad}"),
@@ -1113,14 +1113,15 @@ mod tests {
         }
         let doc = json!({
             "asks": asks_map,
-            "proofs": {"fleet-main": {"availability": "observed", "generation": 7, "complete": true}},
+            "proofs": {"ops": {"availability": "observed", "generation": 7, "complete": true}},
             "scanned": NOW - 10.0,
         })
         .to_string();
         assert!(doc.len() > 20_000, "owed fixture len={}", doc.len());
         fs::write(&owed_path, &doc).unwrap();
 
-        let ack_path = store.ack_path("fleet-main");
+        // Build a ~500 KB ack file for `ops`.
+        let ack_path = store.ack_path("ops");
         fs::create_dir_all(ack_path.parent().unwrap()).unwrap();
         let mut ack_body = String::with_capacity(550_000);
         for i in 0..3_000u64 {
@@ -1137,8 +1138,8 @@ mod tests {
         }
         fs::write(&ack_path, &ack_body).unwrap();
 
-        // Let both files settle past statkey's 2s racy window once.
-        std::thread::sleep(Duration::from_millis(2_100));
+        // Shift thread-local clock past statkey's 2s racy window without sleeping.
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
         let lim = limits(60);
         let names = || vec!["seat-a".to_string()];
@@ -1170,6 +1171,7 @@ mod tests {
             let r = root.clone();
             let lim_c = lim.clone();
             handles.push(std::thread::spawn(move || {
+                let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
                 let s = ChatStore::new(&r, &r);
                 b.wait();
                 let before = rchar();
@@ -1189,7 +1191,7 @@ mod tests {
         // Invalidation 1: appending an ack immediately closes that ask.
         crate::pending::record(
             &store,
-            "fleet-main",
+            "ops",
             &crate::pending::Act {
                 seat: "seat-a",
                 keys: &["aaaa000000000000".to_string()],
@@ -1383,8 +1385,8 @@ mod tests {
     }
 
     #[test]
-    fn a_capped_proof_rebuild_never_lowers_the_floor() {
-        let (root, store) = chat("capped-rebuild");
+    fn a_capped_proof_rescan_never_lowers_the_floor() {
+        let (root, store) = chat("capped-rescan");
         let names = ["bob".to_string()];
         let at = ts(NOW - 600.0);
         for k in 0..60 {
@@ -1413,7 +1415,7 @@ mod tests {
             assert_eq!(cur_mirror["rooms"]["main"], spot, "pass {pass} lowered cur mirror");
         }
         let final_state = load(&ledger_path(&store, "bob", "owed")).unwrap();
-        assert_eq!(final_state["gaps"], json!([]), "rebuild never finished: {final_state:?}");
+        assert_eq!(final_state["gaps"], json!([]), "rescan never finished: {final_state:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1561,7 +1563,7 @@ mod tests {
         rotate_room(&root, &store, line1_len, true);
         assert!(work(&store, "bob", &names, &[], true, NOW + 30.0, &cap_lim).unwrap());
         let faulted = load(&ledger_path(&store, "bob", "owed")).unwrap();
-        assert_eq!(faulted["gaps"], json!(["main"]), "room with prior fault must rebuild from 0, not carry forward");
+        assert_eq!(faulted["gaps"], json!(["main"]), "room with prior fault must rescan from 0, not carry forward");
 
         let _ = fs::remove_dir_all(&root);
     }

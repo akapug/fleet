@@ -724,17 +724,20 @@ mod tests {
 
     #[test]
     fn is_live_resident_requires_installed_fleetd_inside_front_unit() {
-        let live_cg = "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n";
+        let live_cg = format!(
+            "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/{}\n",
+            fleetd_release::follow::FollowSettings::DEFAULT_FRONT_UNIT
+        );
         let other_cg = "0::/user.slice/user-1000.slice/session-1.scope\n";
         let installed = Path::new("/e/releases/abc/bin/fleetd");
         let staged = Path::new("/e/releases-staging/abc/bin/fleetd");
         let build = Path::new("/w/rust/target/debug/fleetd");
         let other_bin = Path::new("/e/releases/abc/bin/fleetc");
-        assert!(is_live_resident_for(installed, live_cg));
-        assert!(!is_live_resident_for(staged, live_cg), "staged channel never gets host-write authority");
+        assert!(is_live_resident_for(installed, &live_cg));
+        assert!(!is_live_resident_for(staged, &live_cg), "staged channel never gets host-write authority");
         assert!(!is_live_resident_for(installed, other_cg), "outside front unit never gets host-write authority");
-        assert!(!is_live_resident_for(build, live_cg));
-        assert!(!is_live_resident_for(other_bin, live_cg));
+        assert!(!is_live_resident_for(build, &live_cg));
+        assert!(!is_live_resident_for(other_bin, &live_cg));
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {

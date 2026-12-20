@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 /// The Duty 9 ops answered natively by [`ChatDuty`].
 /// `ledger/routes-duty1.jsonl` marks exactly these rows `"serve":"duty"`.
-pub const SERVED_OPS: [&str; 32] = [
+pub const SERVED_OPS: [&str; 33] = [
     "chat.ack",
     "chat.activity",
     "chat.caught_up",
@@ -33,6 +33,7 @@ pub const SERVED_OPS: [&str; 32] = [
     "chat.post",
     "chat.post_prepare",
     "chat.rapid_wait",
+    "chat.react",
     "chat.read",
     "chat.redact",
     "chat.rename",
@@ -337,6 +338,7 @@ impl Duty for ChatDuty {
             "chat.post_prepare" => self.op_post_prepare(call),
             "chat.post" => self.op_post(call),
             "chat.ack" => self.op_ack(call),
+            "chat.react" => self.op_react(call),
             "chat.caught_up" => self.op_caught_up(call),
             "chat.delivered" => self.op_delivered(call),
             "chat.redact" => self.op_redact(call),
@@ -533,6 +535,11 @@ impl ChatDuty {
         let write = self.signed_roster_write(call, &me)?;
         let entry = roster::join_held_with(&self.store, &me, roster::JoinOpts { room, room_source, cwd, runtime }, write)
             .map_err(refused_as_join)?;
+        if let Some(sid) = call.caller_text("session_id").filter(|s| !s.is_empty()) {
+            if crate::nativejoin::session_veto(&self.store, sid).map_err(|e| join_refused(&e))? {
+                crate::nativejoin::write_veto(&self.store, sid, false, &me).map_err(|e| join_refused(&e))?;
+            }
+        }
         self.wake.notify();
         let banner_room = entry.extra.get("home_room").and_then(Value::as_str).filter(|r| !r.is_empty())
             .or(room).unwrap_or("main").to_string();
@@ -562,6 +569,9 @@ impl ChatDuty {
             return Err(join_refused("disown may only detach this exact native seat/session"));
         }
         let write = self.signed_roster_write(call, &me)?;
+        if let Some(sid) = call.caller_text("session_id").filter(|s| !s.is_empty()) {
+            crate::nativejoin::write_veto(&self.store, sid, true, &me).map_err(|e| join_refused(&e))?;
+        }
         to_json(&roster::disown_held(&self.store, &me, write).map_err(refused_as_join)?)
     }
 

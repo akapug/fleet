@@ -7,6 +7,17 @@ use std::time::Duration;
 
 thread_local! {
     static GIT_BIN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static THREAD_GIT_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn has_git_bin_override() -> bool {
+    GIT_BIN.with(|slot| slot.borrow().is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn thread_git_execs() -> usize {
+    THREAD_GIT_EXECS.with(std::cell::Cell::get)
 }
 
 /// Run `f` with this thread's `git` invocations routed to `bin` (when `Some`), restoring the prior
@@ -22,6 +33,18 @@ pub(crate) fn with_bin<T>(bin: Option<&Path>, f: impl FnOnce() -> T) -> T {
     let prev = GIT_BIN.with(|slot| slot.borrow_mut().replace(bin.to_path_buf()));
     let _guard = Restore(prev);
     f()
+}
+
+/// Run `f` with this thread's `git` invocations routed to `explicit`, or (under `test-support`) to a
+/// `FLEETD_TEST_GIT_BIN` override registered on `scope` via `fleetd_infra::scoped_env::scope_path_env`.
+pub(crate) fn with_scoped_bin<T>(scope: &Path, explicit: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    if explicit.is_some() {
+        return with_bin(explicit, f);
+    }
+    let mut env = std::collections::BTreeMap::new();
+    fleetd_infra::scoped_env::apply(scope, &mut env);
+    let scoped = env.remove("FLEETD_TEST_GIT_BIN").map(PathBuf::from);
+    with_bin(scoped.as_deref(), f)
 }
 
 pub struct Git { pub timeout: Duration }
@@ -59,6 +82,8 @@ impl Git {
     }
 
     fn exec(&self, mut cmd: Command, args: &[&str], how: How) -> Ran {
+        #[cfg(test)]
+        THREAD_GIT_EXECS.with(|c| c.set(c.get() + 1));
         let got = match bounded(&mut cmd, how.stdin, self.timeout) {
             Ok(got) => got,
             Err(e) => return Ran { code: -1, out: String::new(), err: format!("git did not run: {e}") },

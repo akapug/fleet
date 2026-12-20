@@ -8,7 +8,7 @@ use fleetd_infra::frame::{read_frame, write_frame, WireFrameError, MAX_FRAME_BYT
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::pyjson::PyJson;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +27,16 @@ const CONFIG_FILES: [&str; 3] = ["fabd-client.json", "witness.json", "client.jso
 
 pub const WITNESS_PUT_USAGE: &str =
     "usage: fleetd notary witness-put [--client-root DIR] [--timeout SECS]";
+pub const WITNESS_SEAT_USAGE: &str =
+    "usage: fleetd notary witness-seat SEAT [--log PATH] [--client-root DIR] [--timeout SECS]";
+const MAX_WITNESS_SEAT_LINE_BYTES: usize = 16 << 20;
+const MAX_WITNESS_SEAT_ROWS_BYTES: usize = 4 << 20;
+const MAX_WITNESS_SEAT_ROWS: usize = 4096;
+const MAX_WITNESS_SEAT_BATCHES: usize = 8;
+const WITNESS_TAIL_HASH_BYTES: usize = 4096;
+/// Periodic cadence for automatic witnessing of hook-recorded non-proxy seats (`< 2 min` witnessed head target).
+pub const NOTARY_WITNESS_EVERY_S: u64 = 60;
+const MAX_AUTO_WITNESS_TIMEOUT_S: f64 = 30.0;
 
 /// Logical refusal codes defined by the standalone `notary-witness` SSH protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1011,6 +1021,1049 @@ pub fn witness_put_cli(args: &[String], stdin: &[u8]) -> (i32, String, String) {
     }
 }
 
+fn check_reply_pinned_pk(fabd: &dyn Fabd, reply: &Value) -> Result<(), String> {
+    if let Some(expected) = fabd.pinned_pk() {
+        if let Some(got) = reply.get("witness_pk").and_then(Value::as_str) {
+            if got.trim().to_ascii_lowercase() != expected {
+                return Err("witness_pk does not match pinned notary.witness_pk".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ask the witness for its latest kept sequence number for `log_id` without pulling stored rows.
+fn query_witness_latest(
+    fabd: &dyn Fabd,
+    log_id: &str,
+    after_seq: i64,
+    timeout: Duration,
+) -> Result<Option<i64>, String> {
+    let project = fabd.project();
+    let project = if project.is_empty() { DEFAULT_WITNESS_PROJECT } else { project.as_str() };
+    let repo = fabd.repo();
+    let repo = if repo.is_empty() { DEFAULT_WITNESS_REPO } else { repo.as_str() };
+    let mut req = Map::new();
+    req.insert("op".into(), Value::String("witness.heads".into()));
+    req.insert("project".into(), Value::String(project.into()));
+    req.insert("repo".into(), Value::String(repo.into()));
+    req.insert("log".into(), Value::String(log_id.into()));
+    req.insert("after".into(), Value::from(after_seq));
+    let reply = fabd.call(&req, timeout).map_err(|e| format_call_error(&e))?;
+    check_reply_pinned_pk(fabd, &reply)?;
+    Ok(count(reply.get("latest")))
+}
+
+struct ScannedEntry {
+    seq: i64,
+    start_offset: u64,
+    len_bytes: usize,
+    row: Value,
+}
+
+struct ScannedLog {
+    ino: u64,
+    scanned_end: u64,
+    log_id: String,
+    box_pk: String,
+    genesis: Option<(usize, Value)>,
+    heads: BTreeMap<i64, Value>,
+    entries: Vec<ScannedEntry>,
+    latest_entry_seq: i64,
+    latest_head_seq: Option<i64>,
+}
+
+enum DeltaRead {
+    Scanned,
+    NeedsCold,
+}
+
+fn file_ino(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+fn open_regular_notary_log(log_path: &Path) -> Result<(std::fs::File, u64, u64), String> {
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    let file = fleetd_infra::fs::open_no_follow(log_path, &mut open_opts, false)
+        .map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", log_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: notary log is not a regular file", log_path.display()));
+    }
+    Ok((file, file_ino(&meta), meta.len()))
+}
+
+fn read_tail_sha256(file: &mut std::fs::File, end_offset: u64) -> std::io::Result<[u8; 32]> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let tail_len = usize::try_from(end_offset.min(WITNESS_TAIL_HASH_BYTES as u64))
+        .unwrap_or(WITNESS_TAIL_HASH_BYTES);
+    let start = end_offset.saturating_sub(tail_len as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = [0u8; WITNESS_TAIL_HASH_BYTES];
+    file.read_exact(&mut buf[..tail_len])?;
+    Ok(fleetd_infra::crypto::sha256(&[&buf[..tail_len]]))
+}
+
+fn scan_delta_lines(
+    reader: &mut std::io::BufReader<std::fs::File>,
+    log_path: &Path,
+    start_offset: u64,
+    scan: &mut ScannedLog,
+) -> Result<DeltaRead, String> {
+    use std::io::BufRead;
+
+    let mut buf = Vec::new();
+    let mut pos = start_offset;
+    loop {
+        buf.clear();
+        let row_start = pos;
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("{}: {e}", log_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        pos = pos.saturating_add(n as u64);
+        if buf.len() > MAX_WITNESS_SEAT_LINE_BYTES {
+            return Err(format!("{}: notary log line exceeds size limit", log_path.display()));
+        }
+        if !buf.ends_with(b"\n") {
+            return Err(format!("{}: notary log ends with an incomplete line", log_path.display()));
+        }
+        let text = std::str::from_utf8(&buf)
+            .map_err(|_| format!("{}: notary log contains non-UTF-8 bytes", log_path.display()))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("{}: malformed JSON row: {e}", log_path.display()))?;
+        match row.get("k").and_then(Value::as_str) {
+            Some("g") => return Ok(DeltaRead::NeedsCold),
+            Some("h") if row.get("log").and_then(Value::as_str) == Some(scan.log_id.as_str()) => {
+                if let Some(seq) = count(row.get("seq")) {
+                    scan.latest_head_seq = Some(scan.latest_head_seq.map_or(seq, |prev| prev.max(seq)));
+                    scan.heads.insert(seq, row);
+                }
+            }
+            Some("e") => {
+                let seq = count(row.get("seq"))
+                    .ok_or_else(|| format!("{}: entry row missing integer seq", log_path.display()))?;
+                scan.latest_entry_seq = scan.latest_entry_seq.max(seq);
+                scan.entries.push(ScannedEntry {
+                    seq,
+                    start_offset: row_start,
+                    len_bytes: n,
+                    row,
+                });
+            }
+            _ => {}
+        }
+    }
+    scan.scanned_end = pos;
+    Ok(DeltaRead::Scanned)
+}
+
+fn scan_cold_log(log_path: &Path) -> Result<Option<(std::fs::File, ScannedLog)>, String> {
+    use std::io::{BufRead, BufReader};
+
+    let (file, ino, len) = open_regular_notary_log(log_path)?;
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut pos: u64 = 0;
+    let mut genesis: Option<(usize, Value)> = None;
+    let mut log_id: Option<String> = None;
+    let mut box_pk: Option<String> = None;
+    let mut heads: BTreeMap<i64, Value> = BTreeMap::new();
+    let mut entries: Vec<ScannedEntry> = Vec::new();
+    let mut latest_entry_seq: i64 = 0;
+    let mut latest_head_seq: Option<i64> = None;
+
+    loop {
+        buf.clear();
+        let row_start = pos;
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("{}: {e}", log_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        pos = pos.saturating_add(n as u64);
+        if buf.len() > MAX_WITNESS_SEAT_LINE_BYTES {
+            return Err(format!("{}: notary log line exceeds size limit", log_path.display()));
+        }
+        if !buf.ends_with(b"\n") {
+            return Err(format!("{}: notary log ends with an incomplete line", log_path.display()));
+        }
+        let text = std::str::from_utf8(&buf)
+            .map_err(|_| format!("{}: notary log contains non-UTF-8 bytes", log_path.display()))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("{}: malformed JSON row: {e}", log_path.display()))?;
+        let kind = row.get("k").and_then(Value::as_str);
+        if genesis.is_none() {
+            if kind != Some("g") {
+                return Err(format!("{}: notary log does not open with genesis row", log_path.display()));
+            }
+            let lid = row
+                .get("log")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("{}: genesis row missing log id", log_path.display()))?
+                .to_owned();
+            let pk = row
+                .get("pk")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("{}: genesis row missing box pk", log_path.display()))?
+                .to_owned();
+            log_id = Some(lid);
+            box_pk = Some(pk);
+            genesis = Some((n, row));
+            continue;
+        }
+        match kind {
+            Some("h") if row.get("log").and_then(Value::as_str) == log_id.as_deref() => {
+                if let Some(seq) = count(row.get("seq")) {
+                    latest_head_seq = Some(latest_head_seq.map_or(seq, |prev| prev.max(seq)));
+                    heads.insert(seq, row);
+                }
+            }
+            Some("e") => {
+                let seq = count(row.get("seq"))
+                    .ok_or_else(|| format!("{}: entry row missing integer seq", log_path.display()))?;
+                latest_entry_seq = latest_entry_seq.max(seq);
+                entries.push(ScannedEntry {
+                    seq,
+                    start_offset: row_start,
+                    len_bytes: n,
+                    row,
+                });
+            }
+            _ => {}
+        }
+    }
+    let Some(genesis) = genesis else {
+        return Ok(None);
+    };
+    let file = reader.into_inner();
+    Ok(Some((
+        file,
+        ScannedLog {
+            ino,
+            scanned_end: pos,
+            log_id: log_id.unwrap_or_default(),
+            box_pk: box_pk.unwrap_or_default(),
+            genesis: Some(genesis),
+            heads,
+            entries,
+            latest_entry_seq,
+            latest_head_seq,
+        },
+    )))
+}
+
+fn entries_contiguous_after(entries: &[ScannedEntry], after_seq: i64) -> bool {
+    let Some(mut expected) = after_seq.checked_add(1) else {
+        return false;
+    };
+    for entry in entries {
+        if entry.seq != expected {
+            return false;
+        }
+        let Some(next) = expected.checked_add(1) else {
+            return false;
+        };
+        expected = next;
+    }
+    true
+}
+
+fn try_scan_warm_log(
+    log_path: &Path,
+    cursor: &WitnessCursor,
+) -> Result<Option<(std::fs::File, ScannedLog)>, String> {
+    use std::io::{BufReader, Seek, SeekFrom};
+
+    if cursor.offset == 0 {
+        return Ok(None);
+    }
+    let (mut file, ino, len) = open_regular_notary_log(log_path)?;
+    if ino != cursor.ino || len < cursor.offset {
+        return Ok(None);
+    }
+    let Ok(actual_tail) = read_tail_sha256(&mut file, cursor.offset) else {
+        return Ok(None);
+    };
+    if actual_tail != cursor.tail_sha256 {
+        return Ok(None);
+    }
+    if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+        return Ok(None);
+    }
+    let mut scan = ScannedLog {
+        ino,
+        scanned_end: cursor.offset,
+        log_id: cursor.log_id.clone(),
+        box_pk: cursor.box_pk.clone(),
+        genesis: None,
+        heads: BTreeMap::new(),
+        entries: Vec::new(),
+        latest_entry_seq: cursor.witnessed_seq,
+        latest_head_seq: cursor.latest_head_seq.map(|h| h.min(cursor.witnessed_seq)),
+    };
+    let mut reader = BufReader::new(file);
+    match scan_delta_lines(&mut reader, log_path, cursor.offset, &mut scan)? {
+        DeltaRead::NeedsCold => return Ok(None),
+        DeltaRead::Scanned => {}
+    }
+    if !scan.entries.is_empty() && !entries_contiguous_after(&scan.entries, cursor.witnessed_seq) {
+        return Ok(None);
+    }
+    Ok(Some((reader.into_inner(), scan)))
+}
+
+fn extend_scan_after_sign(log_path: &Path, scan: &mut ScannedLog) -> Result<Option<std::fs::File>, String> {
+    use std::io::{BufReader, Seek, SeekFrom};
+
+    let (mut file, ino, len) = open_regular_notary_log(log_path)?;
+    if ino != scan.ino || len < scan.scanned_end {
+        return Ok(None);
+    }
+    if file.seek(SeekFrom::Start(scan.scanned_end)).is_err() {
+        return Ok(None);
+    }
+    let start_offset = scan.scanned_end;
+    let mut reader = BufReader::new(file);
+    match scan_delta_lines(&mut reader, log_path, start_offset, scan)? {
+        DeltaRead::NeedsCold => Ok(None),
+        DeltaRead::Scanned => Ok(Some(reader.into_inner())),
+    }
+}
+
+fn warm_scan_can_submit(scan: &ScannedLog, witnessed_seq: i64) -> bool {
+    if scan.entries.is_empty() || !entries_contiguous_after(&scan.entries, witnessed_seq) {
+        return false;
+    }
+    let Some((&latest_head_seq, _)) = scan.heads.iter().next_back() else {
+        return false;
+    };
+    if latest_head_seq <= witnessed_seq {
+        return false;
+    }
+    let mut batch_count: usize = 0;
+    let mut batch_bytes: usize = 0;
+    let mut max_batch_seq: Option<i64> = None;
+    for entry in &scan.entries {
+        if entry.seq > latest_head_seq {
+            break;
+        }
+        if batch_count > 0
+            && (batch_count >= MAX_WITNESS_SEAT_ROWS
+                || batch_bytes.saturating_add(entry.len_bytes) > MAX_WITNESS_SEAT_ROWS_BYTES)
+        {
+            break;
+        }
+        batch_count = batch_count.saturating_add(1);
+        batch_bytes = batch_bytes.saturating_add(entry.len_bytes);
+        max_batch_seq = Some(entry.seq);
+    }
+    let Some(max_seq) = max_batch_seq else {
+        return false;
+    };
+    scan.heads
+        .range(..=max_seq)
+        .next_back()
+        .is_some_and(|(&seq, _)| seq > witnessed_seq)
+}
+
+fn next_cursor_offset(scan: &ScannedLog, witnessed_seq: i64) -> u64 {
+    scan.entries
+        .iter()
+        .filter(|e| e.seq > witnessed_seq)
+        .map(|e| e.start_offset)
+        .min()
+        .unwrap_or(scan.scanned_end)
+}
+
+/// Submit scanned chain rows (`k == "g"` / `k == "e"` only — never `h` or `w` rows, and never
+/// entries past the chosen head's `seq`) to the witness via [`witness_put_with`] in bounded
+/// contiguous batches starting past `after_seq`.
+fn submit_witness_batches(
+    fabd: &dyn Fabd,
+    log_path: &Path,
+    scan: &ScannedLog,
+    after_seq: Option<i64>,
+    timeout: Duration,
+    max_batches: usize,
+) -> Result<(Value, i64), String> {
+    let Some((&latest_head_seq, _)) = scan.heads.iter().next_back() else {
+        return Err(format!("{}: notary log has no signed head row to witness", log_path.display()));
+    };
+
+    let mut kept_seq = after_seq;
+    if kept_seq.is_none() {
+        let Some((genesis_len, _)) = scan.genesis.as_ref() else {
+            return Err(format!("{}: notary log is empty", log_path.display()));
+        };
+        let mut full_rows: usize = 1;
+        let mut full_bytes: usize = *genesis_len;
+        for entry in &scan.entries {
+            if entry.seq > latest_head_seq {
+                break;
+            }
+            full_rows = full_rows.saturating_add(1);
+            full_bytes = full_bytes.saturating_add(entry.len_bytes);
+        }
+        if full_rows > MAX_WITNESS_SEAT_ROWS || full_bytes > MAX_WITNESS_SEAT_ROWS_BYTES {
+            kept_seq = query_witness_latest(fabd, &scan.log_id, latest_head_seq, timeout)?;
+        }
+    }
+
+    let mut last_result: Option<(Value, i64)> = None;
+    for _ in 0..max_batches {
+        if let Some(k) = kept_seq {
+            if latest_head_seq <= k {
+                let unchanged = json!({
+                    "ok": true,
+                    "unchanged": format!("entry {k} of log {} is already kept", scan.log_id),
+                });
+                return Ok(last_result.unwrap_or((unchanged, k)));
+            }
+        }
+        let mut batch: Vec<(i64, Value)> = Vec::new();
+        let mut batch_bytes: usize = 0;
+        if kept_seq.is_none() {
+            let Some((genesis_len, genesis_row)) = scan.genesis.as_ref() else {
+                return Err(format!("{}: notary log is empty", log_path.display()));
+            };
+            batch.push((0, genesis_row.clone()));
+            batch_bytes = *genesis_len;
+        }
+        for entry in &scan.entries {
+            if kept_seq.is_some_and(|k| entry.seq <= k) {
+                continue;
+            }
+            if entry.seq > latest_head_seq {
+                break;
+            }
+            if !batch.is_empty()
+                && (batch.len() >= MAX_WITNESS_SEAT_ROWS
+                    || batch_bytes.saturating_add(entry.len_bytes) > MAX_WITNESS_SEAT_ROWS_BYTES)
+            {
+                break;
+            }
+            batch.push((entry.seq, entry.row.clone()));
+            batch_bytes = batch_bytes.saturating_add(entry.len_bytes);
+        }
+        let Some(&(max_batch_seq, _)) = batch.last() else {
+            return Err(format!("{}: no chain rows after kept head to witness", log_path.display()));
+        };
+        let Some((&chosen_seq, chosen_head)) = scan
+            .heads
+            .range(..=max_batch_seq)
+            .next_back()
+            .filter(|(seq, _)| kept_seq.is_none_or(|k| **seq > k))
+        else {
+            return Err(format!(
+                "{}: no signed head fits within witness batch limits",
+                log_path.display()
+            ));
+        };
+        let rows: Vec<Value> = batch
+            .into_iter()
+            .take_while(|(seq, _)| *seq <= chosen_seq)
+            .map(|(_, row)| row)
+            .collect();
+        let payload = serde_json::to_vec(&json!({
+            "head": chosen_head,
+            "box_pk": scan.box_pk,
+            "rows": rows,
+        }))
+        .map_err(|e| format!("encode witness payload: {e}"))?;
+        let reply = witness_put_with(fabd, &payload, timeout)?;
+        check_reply_pinned_pk(fabd, &reply)?;
+        kept_seq = Some(chosen_seq);
+        last_result = Some((reply, chosen_seq));
+        if chosen_seq >= latest_head_seq {
+            break;
+        }
+    }
+    last_result.ok_or_else(|| format!("{}: no witness batch submitted", log_path.display()))
+}
+
+/// Read a seat's open `notary.jsonl` (without following symlinks), extract its genesis `box_pk`,
+/// latest SLH-DSA-signed head (`k == "h"`), and bounded chain rows, and submit them to the witness via
+/// [`witness_put_with`]. Used for hook-recorded non-proxy seats as well as on-demand witnessing.
+pub fn witness_seat_with(fabd: &dyn Fabd, log_path: &Path, timeout: Duration) -> Result<Value, String> {
+    let Some((_, scan)) = scan_cold_log(log_path)? else {
+        return Err(format!("{}: notary log is empty", log_path.display()));
+    };
+    submit_witness_batches(fabd, log_path, &scan, None, timeout, MAX_WITNESS_SEAT_BATCHES)
+        .map(|(reply, _)| reply)
+}
+
+/// CLI handler for `fleetd notary witness-seat SEAT [--log PATH] [--client-root DIR] [--timeout SECS]`.
+/// Returns `(exit_code, stdout, stderr)`.
+pub fn witness_seat_cli(args: &[String]) -> (i32, String, String) {
+    let mut seat: Option<String> = None;
+    let mut log_override: Option<PathBuf> = None;
+    let mut client_root: Option<String> = None;
+    let mut timeout_s: f64 = DEFAULT_PUT_TIMEOUT_S;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--log=") {
+            if v.is_empty() {
+                return (2, String::new(), format!("notary witness-seat: --log needs a value\n{WITNESS_SEAT_USAGE}\n"));
+            }
+            log_override = Some(PathBuf::from(v));
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--client-root=") {
+            if v.is_empty() {
+                return (2, String::new(), format!("notary witness-seat: --client-root needs a value\n{WITNESS_SEAT_USAGE}\n"));
+            }
+            client_root = Some(v.to_owned());
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--timeout=") {
+            match v.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0) {
+                Some(secs) => {
+                    timeout_s = secs;
+                    i += 1;
+                    continue;
+                }
+                None => return (2, String::new(), format!("notary witness-seat: --timeout needs a positive number\n{WITNESS_SEAT_USAGE}\n")),
+            }
+        }
+        match arg {
+            "--help" | "-h" => return (0, format!("{WITNESS_SEAT_USAGE}\n"), String::new()),
+            "--log" => match args.get(i + 1) {
+                Some(v) if !v.is_empty() => {
+                    log_override = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                _ => return (2, String::new(), format!("notary witness-seat: --log needs a value\n{WITNESS_SEAT_USAGE}\n")),
+            },
+            "--client-root" => match args.get(i + 1) {
+                Some(v) if !v.is_empty() => {
+                    client_root = Some(v.clone());
+                    i += 2;
+                }
+                _ => return (2, String::new(), format!("notary witness-seat: --client-root needs a value\n{WITNESS_SEAT_USAGE}\n")),
+            },
+            "--timeout" => match args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0) {
+                Some(v) => {
+                    timeout_s = v;
+                    i += 2;
+                }
+                None => return (2, String::new(), format!("notary witness-seat: --timeout needs a positive number\n{WITNESS_SEAT_USAGE}\n")),
+            },
+            other if seat.is_none() && !other.starts_with('-') => {
+                seat = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return (2, String::new(), format!("notary witness-seat: unknown argument {other:?}\n{WITNESS_SEAT_USAGE}\n"));
+            }
+        }
+    }
+    let Some(seat) = seat else {
+        return (2, String::new(), format!("notary witness-seat: SEAT is required\n{WITNESS_SEAT_USAGE}\n"));
+    };
+    let env_seats = std::env::var("NOTARY_SEATS_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let root_hint = client_root.as_deref().map(PathBuf::from);
+    let mut hints: Vec<&Path> = Vec::new();
+    if let Some(p) = env_seats.as_deref() {
+        hints.push(p);
+    }
+    if let Some(p) = root_hint.as_deref() {
+        hints.push(p);
+    }
+    let global = super::cold_global(&hints, log_override.as_deref());
+    let fleet_home = global
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var("FLEET_HOME").ok().filter(|s| !s.is_empty()).map(PathBuf::from))
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.is_empty()).map(|h| PathBuf::from(h).join(".fleet")))
+        .unwrap_or_default();
+    let seats_dir = env_seats
+        .or_else(|| global.as_deref().map(|g| g.join("seats")))
+        .unwrap_or_default();
+    let (log_path, is_non_proxy_default) = match log_override {
+        Some(p) => (p, false),
+        None => match fleetd_infra::notary_chain::resolve_seat_log(&seats_dir, &seat) {
+            Ok(Some(fleetd_infra::notary_chain::SeatLog::NonProxy(p))) => (p, true),
+            Ok(Some(fleetd_infra::notary_chain::SeatLog::Proxy(p))) => (p, false),
+            Ok(None) => {
+                return (1, String::new(), format!("notary witness-seat: {seat}: no notary log found\n"));
+            }
+            Err(err) => {
+                return (1, String::new(), format!("notary witness-seat: {}\n", super::seat_log_error_line(&seat, err)));
+            }
+        },
+    };
+    let lookup = super::env_lookup(global.as_deref());
+    let root = client_root
+        .or_else(|| std::env::var("NOTARY_WITNESS_CLIENT_ROOT").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("FABD_CLIENT_ROOT").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            lookup("notary.witness_client_root")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .map(|s| super::expand(&s, &fleet_home))
+                .filter(|s| !s.is_empty())
+        });
+    let root_path = root.as_deref().map(Path::new).unwrap_or_else(|| Path::new(""));
+    let has_host = lookup("notary.witness_host")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .is_some_and(|s| !s.trim().is_empty());
+    let fabd = match bind_with_lookup(root_path, Some(&*lookup)) {
+        Ok(f) => f,
+        Err(why) => return (1, String::new(), format!("notary witness-seat: {why}\n")),
+    };
+    if has_host && fabd.pinned_pk().is_none() {
+        return (
+            1,
+            String::new(),
+            "notary witness-seat: notary.witness_host is set without notary.witness_pk (not pinned)\n".into(),
+        );
+    }
+    let timeout = fleetd_infra::time::safe_duration_secs(timeout_s);
+    if is_non_proxy_default {
+        let sign_global = global.as_deref().or_else(|| {
+            seats_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| *n == "seats")
+                .and_then(|_| seats_dir.parent())
+        });
+        if let Some(g) = sign_global {
+            if let Err(err) = fleetd_infra::notary_chain::sign_head_for_non_proxy_seat(g, &seat, now_epoch_f64()) {
+                return (1, String::new(), format!("notary witness-seat: {seat}: sign head: {err}\n"));
+            }
+        }
+    }
+    match witness_seat_with(&*fabd, &log_path, timeout) {
+        Ok(reply) => match serde_json::to_string(&reply) {
+            Ok(line) => (0, format!("{line}\n"), String::new()),
+            Err(e) => (1, String::new(), format!("notary witness-seat: encode reply: {e}\n")),
+        },
+        Err(why) => (1, String::new(), format!("notary witness-seat: {why}\n")),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WitnessCursor {
+    log_id: String,
+    box_pk: String,
+    ino: u64,
+    len: u64,
+    offset: u64,
+    tail_sha256: [u8; 32],
+    witnessed_seq: i64,
+    latest_entry_seq: i64,
+    latest_head_seq: Option<i64>,
+}
+
+/// Outcome of one automatic non-proxy seat witnessing pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WitnessPassReport {
+    pub checked: usize,
+    pub witnessed: Vec<(String, i64)>,
+    pub skipped: usize,
+    pub errors: Vec<(String, String)>,
+}
+
+fn now_epoch_f64() -> f64 {
+    fleetd_infra::time::UtcTimestamp::now()
+        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+        .unwrap_or(0.0)
+}
+
+fn maybe_sign_head(seats_dir: &Path, seat: &str) -> Result<Option<i64>, String> {
+    let Some(global_dir) = seats_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| *n == "seats")
+        .and_then(|_| seats_dir.parent())
+    else {
+        return Ok(None);
+    };
+    fleetd_infra::notary_chain::sign_head_for_non_proxy_seat(global_dir, seat, now_epoch_f64())
+        .map_err(|err| format!("sign head before witness: {err}"))
+}
+
+fn configured_notary_seats(lookup: &Lookup) -> Vec<String> {
+    let Some(PyJson::Array(items)) = lookup("notary.seats") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|seen: &String| seen == name) {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
+}
+
+enum SeatOutcome {
+    Skipped,
+    Witnessed(i64),
+    Error(String),
+}
+
+enum WarmAttempt {
+    Done(SeatOutcome),
+    FallbackCold,
+}
+
+/// Stateful periodic watcher that countersigns hook-recorded non-proxy seats listed in `notary.seats`
+/// whenever their local log head `seq` advances past the last witnessed `seq`.
+#[derive(Default)]
+pub struct SeatWitnessLoop {
+    seen: HashMap<String, WitnessCursor>,
+}
+
+impl SeatWitnessLoop {
+    fn process_seat_warm(
+        &mut self,
+        seats_dir: &Path,
+        seat: &str,
+        log_path: &Path,
+        cursor: &WitnessCursor,
+        fabd: &dyn Fabd,
+        timeout: Duration,
+    ) -> WarmAttempt {
+        let (mut file, mut scan) = match try_scan_warm_log(log_path, cursor) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return WarmAttempt::FallbackCold,
+            Err(why) => return WarmAttempt::Done(SeatOutcome::Error(why)),
+        };
+        let target_seq = scan
+            .latest_head_seq
+            .map_or(scan.latest_entry_seq, |h| h.max(scan.latest_entry_seq));
+        if target_seq <= cursor.witnessed_seq {
+            let next_offset = next_cursor_offset(&scan, cursor.witnessed_seq);
+            let tail_sha256 = if next_offset == cursor.offset {
+                cursor.tail_sha256
+            } else {
+                match read_tail_sha256(&mut file, next_offset) {
+                    Ok(h) => h,
+                    Err(_) => return WarmAttempt::FallbackCold,
+                }
+            };
+            self.seen.insert(
+                seat.to_owned(),
+                WitnessCursor {
+                    log_id: scan.log_id,
+                    box_pk: scan.box_pk,
+                    ino: scan.ino,
+                    len: scan.scanned_end,
+                    offset: next_offset,
+                    tail_sha256,
+                    witnessed_seq: cursor.witnessed_seq,
+                    latest_entry_seq: scan.latest_entry_seq,
+                    latest_head_seq: scan.latest_head_seq,
+                },
+            );
+            return WarmAttempt::Done(SeatOutcome::Skipped);
+        }
+        if scan.latest_head_seq.is_none_or(|h| scan.latest_entry_seq > h) {
+            match maybe_sign_head(seats_dir, seat) {
+                Ok(Some(_)) => match extend_scan_after_sign(log_path, &mut scan) {
+                    Ok(Some(new_file)) => file = new_file,
+                    Ok(None) => return WarmAttempt::FallbackCold,
+                    Err(why) => return WarmAttempt::Done(SeatOutcome::Error(why)),
+                },
+                Ok(None) => {}
+                Err(why) => return WarmAttempt::Done(SeatOutcome::Error(why)),
+            }
+        }
+        let Some(latest_head_seq) = scan.latest_head_seq else {
+            return WarmAttempt::Done(SeatOutcome::Skipped);
+        };
+        if latest_head_seq <= cursor.witnessed_seq {
+            let next_offset = next_cursor_offset(&scan, cursor.witnessed_seq);
+            let tail_sha256 = if next_offset == cursor.offset {
+                cursor.tail_sha256
+            } else {
+                match read_tail_sha256(&mut file, next_offset) {
+                    Ok(h) => h,
+                    Err(_) => return WarmAttempt::FallbackCold,
+                }
+            };
+            self.seen.insert(
+                seat.to_owned(),
+                WitnessCursor {
+                    log_id: scan.log_id,
+                    box_pk: scan.box_pk,
+                    ino: scan.ino,
+                    len: scan.scanned_end,
+                    offset: next_offset,
+                    tail_sha256,
+                    witnessed_seq: cursor.witnessed_seq,
+                    latest_entry_seq: scan.latest_entry_seq,
+                    latest_head_seq: Some(latest_head_seq),
+                },
+            );
+            return WarmAttempt::Done(SeatOutcome::Skipped);
+        }
+        if !warm_scan_can_submit(&scan, cursor.witnessed_seq) {
+            return WarmAttempt::FallbackCold;
+        }
+        match submit_witness_batches(
+            fabd,
+            log_path,
+            &scan,
+            Some(cursor.witnessed_seq),
+            timeout,
+            MAX_WITNESS_SEAT_BATCHES,
+        ) {
+            Ok((_, witnessed_seq)) => {
+                let next_offset = next_cursor_offset(&scan, witnessed_seq);
+                let tail_sha256 = if next_offset == cursor.offset {
+                    Ok(cursor.tail_sha256)
+                } else {
+                    read_tail_sha256(&mut file, next_offset)
+                };
+                if let Ok(tail_sha256) = tail_sha256 {
+                    self.seen.insert(
+                        seat.to_owned(),
+                        WitnessCursor {
+                            log_id: scan.log_id,
+                            box_pk: scan.box_pk,
+                            ino: scan.ino,
+                            len: if witnessed_seq >= latest_head_seq { scan.scanned_end } else { 0 },
+                            offset: next_offset,
+                            tail_sha256,
+                            witnessed_seq,
+                            latest_entry_seq: scan.latest_entry_seq,
+                            latest_head_seq: Some(latest_head_seq),
+                        },
+                    );
+                } else {
+                    self.seen.remove(seat);
+                }
+                WarmAttempt::Done(SeatOutcome::Witnessed(witnessed_seq))
+            }
+            Err(why) => {
+                self.seen.remove(seat);
+                WarmAttempt::Done(SeatOutcome::Error(why))
+            }
+        }
+    }
+
+    fn process_seat_cold(
+        &mut self,
+        seats_dir: &Path,
+        seat: &str,
+        log_path: &Path,
+        fabd: &dyn Fabd,
+        timeout: Duration,
+    ) -> SeatOutcome {
+        let Some((mut file, mut scan)) = (match scan_cold_log(log_path) {
+            Ok(v) => v,
+            Err(why) => return SeatOutcome::Error(why),
+        }) else {
+            return SeatOutcome::Skipped;
+        };
+        if scan.latest_head_seq.is_none_or(|h| scan.latest_entry_seq > h) {
+            match maybe_sign_head(seats_dir, seat) {
+                Ok(Some(_)) => match extend_scan_after_sign(log_path, &mut scan) {
+                    Ok(Some(new_file)) => file = new_file,
+                    Ok(None) => match scan_cold_log(log_path) {
+                        Ok(Some((new_file, new_scan))) => {
+                            file = new_file;
+                            scan = new_scan;
+                        }
+                        Ok(None) => return SeatOutcome::Skipped,
+                        Err(why) => return SeatOutcome::Error(why),
+                    },
+                    Err(why) => return SeatOutcome::Error(why),
+                },
+                Ok(None) => {}
+                Err(why) => return SeatOutcome::Error(why),
+            }
+        }
+        let Some(latest_head_seq) = scan.latest_head_seq else {
+            return SeatOutcome::Skipped;
+        };
+        match submit_witness_batches(fabd, log_path, &scan, None, timeout, MAX_WITNESS_SEAT_BATCHES) {
+            Ok((_, witnessed_seq)) => {
+                let next_offset = next_cursor_offset(&scan, witnessed_seq);
+                if next_offset > 0 {
+                    if let Ok(tail_sha256) = read_tail_sha256(&mut file, next_offset) {
+                        self.seen.insert(
+                            seat.to_owned(),
+                            WitnessCursor {
+                                log_id: scan.log_id,
+                                box_pk: scan.box_pk,
+                                ino: scan.ino,
+                                len: if witnessed_seq >= latest_head_seq { scan.scanned_end } else { 0 },
+                                offset: next_offset,
+                                tail_sha256,
+                                witnessed_seq,
+                                latest_entry_seq: scan.latest_entry_seq,
+                                latest_head_seq: Some(latest_head_seq),
+                            },
+                        );
+                    }
+                }
+                SeatOutcome::Witnessed(witnessed_seq)
+            }
+            Err(why) => {
+                self.seen.remove(seat);
+                SeatOutcome::Error(why)
+            }
+        }
+    }
+
+    /// Run one bounded pass over `seats` under `seats_dir` using an already-bound `fabd` witness client.
+    /// Does zero file reads/writes or witness calls for seats whose `(ino, len)` or head `seq` has not advanced,
+    /// and reads only appended delta bytes (`O(delta)`) when a warm cursor's 4 KiB tail hash still matches.
+    pub fn run_pass_with(
+        &mut self,
+        seats_dir: &Path,
+        seats: &[String],
+        fabd: &dyn Fabd,
+        timeout: Duration,
+    ) -> WitnessPassReport {
+        let mut report = WitnessPassReport::default();
+        if seats.is_empty() {
+            return report;
+        }
+        for seat in seats {
+            let log_path = match fleetd_infra::notary_chain::resolve_seat_log(seats_dir, seat) {
+                Ok(Some(fleetd_infra::notary_chain::SeatLog::NonProxy(path))) => path,
+                Ok(Some(fleetd_infra::notary_chain::SeatLog::Proxy(_))) | Ok(None) => {
+                    report.skipped += 1;
+                    continue;
+                }
+                Err(err) => {
+                    report.errors.push((seat.clone(), super::seat_log_error_line(seat, err)));
+                    continue;
+                }
+            };
+            let meta = match std::fs::symlink_metadata(&log_path) {
+                Ok(m) if m.file_type().is_file() && m.len() > 0 => m,
+                Ok(m) if m.file_type().is_file() => {
+                    self.seen.remove(seat);
+                    report.skipped += 1;
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.seen.remove(seat);
+                    report.skipped += 1;
+                    continue;
+                }
+                Ok(_) => {
+                    report
+                        .errors
+                        .push((seat.clone(), format!("{}: notary log is not a regular file", log_path.display())));
+                    continue;
+                }
+                Err(e) => {
+                    report.errors.push((seat.clone(), format!("{}: {e}", log_path.display())));
+                    continue;
+                }
+            };
+            report.checked += 1;
+            let ino = file_ino(&meta);
+            let len = meta.len();
+            if self.seen.get(seat).is_some_and(|c| c.ino == ino && c.len == len) {
+                report.skipped += 1;
+                continue;
+            }
+            let outcome = if let Some(cursor) = self.seen.get(seat).cloned() {
+                match self.process_seat_warm(seats_dir, seat, &log_path, &cursor, fabd, timeout) {
+                    WarmAttempt::Done(out) => out,
+                    WarmAttempt::FallbackCold => {
+                        self.seen.remove(seat);
+                        self.process_seat_cold(seats_dir, seat, &log_path, fabd, timeout)
+                    }
+                }
+            } else {
+                self.process_seat_cold(seats_dir, seat, &log_path, fabd, timeout)
+            };
+            match outcome {
+                SeatOutcome::Skipped => report.skipped += 1,
+                SeatOutcome::Witnessed(seq) => report.witnessed.push((seat.clone(), seq)),
+                SeatOutcome::Error(why) => report.errors.push((seat.clone(), why)),
+            }
+        }
+        report
+    }
+
+    /// Run one periodic pass from `<global>/settings.json` over `<global>/seats`.
+    /// Fast no-op when `notary.seats` is empty or `notary.witness_host` is unset.
+    pub fn run_pass(&mut self, global: &Path) -> WitnessPassReport {
+        let lookup = fleet_lookup(global);
+        let seats = configured_notary_seats(&*lookup);
+        if seats.is_empty() {
+            return WitnessPassReport::default();
+        }
+        let has_host = lookup("notary.witness_host")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_host {
+            return WitnessPassReport::default();
+        }
+        let fleet_home = global.parent().unwrap_or(global);
+        let root = lookup("notary.witness_client_root")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .map(|s| super::expand(&s, fleet_home))
+            .unwrap_or_default();
+        let timeout_s = lookup("notary.witness_call_timeout_s")
+            .and_then(|v| fleetd_store::settings::val::as_f64(&v))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(DEFAULT_PUT_TIMEOUT_S)
+            .clamp(1.0, MAX_AUTO_WITNESS_TIMEOUT_S);
+        let timeout = fleetd_infra::time::safe_duration_secs(timeout_s);
+        let fabd = match bind_with_lookup(Path::new(&root), Some(&*lookup)) {
+            Ok(f) => f,
+            Err(why) => {
+                return WitnessPassReport {
+                    errors: vec![("*".to_owned(), why)],
+                    ..WitnessPassReport::default()
+                };
+            }
+        };
+        if fabd.pinned_pk().is_none() {
+            return WitnessPassReport {
+                errors: vec![(
+                    "*".to_owned(),
+                    "notary.witness_host is set without notary.witness_pk (not pinned)".to_owned(),
+                )],
+                ..WitnessPassReport::default()
+            };
+        }
+        self.run_pass_with(&global.join("seats"), &seats, &*fabd, timeout)
+    }
+}
+
 /// What the check was handed: the first and latest kept heads, or every one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
@@ -1475,6 +2528,107 @@ mod hardening_tests {
         ask_m.insert("op".into(), json!("witness.heads"));
         let framed_rep = framed.call(&ask_m, Duration::from_secs(5)).expect("FabdFrame opt-in");
         assert_eq!(framed_rep["echo"], json!("witness.heads"));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn warm_cursor_partial_batch_resume_and_non_contiguous_fallback() {
+        use std::io::Write;
+
+        struct RecordingWitness {
+            fail_next: AtomicBool,
+            seen_first_seqs: Mutex<Vec<i64>>,
+        }
+
+        impl Fabd for RecordingWitness {
+            fn place(&self) -> String { "rec://test".into() }
+            fn project(&self) -> String { "notary".into() }
+            fn repo(&self) -> String { "seats".into() }
+            fn call(&self, req: &Map<String, Value>, _timeout: Duration) -> Result<Value, CallError> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(CallError::Unreachable("transient witness error".into()));
+                }
+                let rows = req.get("rows").and_then(Value::as_array).unwrap();
+                let first_seq = rows.first().and_then(|r| r.get("seq")).and_then(Value::as_i64).unwrap_or(-1);
+                self.seen_first_seqs.lock().unwrap().push(first_seq);
+                let head_seq = req.get("head").and_then(|h| h.get("seq")).and_then(Value::as_i64).unwrap_or(0);
+                Ok(json!({"ok": true, "seq": head_seq}))
+            }
+        }
+
+        let d = std::env::temp_dir().join(format!(
+            "g5-witness-cursor-unit-{}-{}",
+            std::process::id(),
+            fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<6>().unwrap())
+        ));
+        let seats_dir = d.join("seats");
+        let seat = "partial-seat";
+        let notary_dir = seats_dir.join(seat).join("notary");
+        std::fs::create_dir_all(&notary_dir).unwrap();
+        let log_path = notary_dir.join("notary.jsonl");
+
+        // Write genesis + 3 entries + heads at seq 1 and seq 3.
+        let mut f = std::fs::File::create(&log_path).unwrap();
+        writeln!(f, "{}", json!({"k": "g", "seq": 0, "log": "L-part", "pk": "aabb"})).unwrap();
+        writeln!(f, "{}", json!({"k": "e", "seq": 1, "prev": "00", "body": {"x": 1}})).unwrap();
+        writeln!(f, "{}", json!({"k": "h", "log": "L-part", "seq": 1, "fp": "11", "sig": "aa"})).unwrap();
+        let offset_before_e2 = f.metadata().unwrap().len();
+        writeln!(f, "{}", json!({"k": "e", "seq": 2, "prev": "11", "body": {"x": 2}})).unwrap();
+        writeln!(f, "{}", json!({"k": "e", "seq": 3, "prev": "22", "body": {"x": 3}})).unwrap();
+        writeln!(f, "{}", json!({"k": "h", "log": "L-part", "seq": 3, "fp": "33", "sig": "bb"})).unwrap();
+        f.flush().unwrap();
+
+        let (mut file, scan) = scan_cold_log(&log_path).unwrap().unwrap();
+        assert_eq!(next_cursor_offset(&scan, 1), offset_before_e2);
+        assert_eq!(next_cursor_offset(&scan, 3), scan.scanned_end);
+
+        // Simulate cursor parked after partial batch at seq 1 (len = 0, offset = offset_before_e2).
+        let tail = read_tail_sha256(&mut file, offset_before_e2).unwrap();
+        let mut watcher = SeatWitnessLoop::default();
+        watcher.seen.insert(
+            seat.to_owned(),
+            WitnessCursor {
+                log_id: "L-part".into(),
+                box_pk: "aabb".into(),
+                ino: scan.ino,
+                len: 0,
+                offset: offset_before_e2,
+                tail_sha256: tail,
+                witnessed_seq: 1,
+                latest_entry_seq: 3,
+                latest_head_seq: Some(3),
+            },
+        );
+
+        let rec = RecordingWitness {
+            fail_next: AtomicBool::new(false),
+            seen_first_seqs: Mutex::new(Vec::new()),
+        };
+        let seats = vec![seat.to_owned()];
+        let rep = watcher.run_pass_with(&seats_dir, &seats, &rec, Duration::from_secs(5));
+        assert!(rep.errors.is_empty(), "{rep:?}");
+        assert_eq!(rep.witnessed, vec![(seat.to_owned(), 3)]);
+        assert_eq!(*rec.seen_first_seqs.lock().unwrap(), vec![2], "must resume at seq 2 without rescanning genesis");
+        let cur = watcher.seen.get(seat).unwrap();
+        assert_eq!(cur.offset, scan.scanned_end);
+        assert_eq!(cur.len, scan.scanned_end);
+
+        // Non-contiguous seq (jump from 3 to 5) must fail closed in try_scan_warm_log -> Ok(None).
+        let mut app = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(app, "{}", json!({"k": "e", "seq": 5, "prev": "44", "body": {"x": 5}})).unwrap();
+        writeln!(app, "{}", json!({"k": "h", "log": "L-part", "seq": 5, "fp": "55", "sig": "cc"})).unwrap();
+        app.flush().unwrap();
+        assert!(
+            try_scan_warm_log(&log_path, cur).unwrap().is_none(),
+            "non-contiguous entry seq must invalidate warm cursor"
+        );
+
+        // Transient fabd error must clear cursor.
+        rec.fail_next.store(true, Ordering::SeqCst);
+        let rep_err = watcher.run_pass_with(&seats_dir, &seats, &rec, Duration::from_secs(5));
+        assert_eq!(rep_err.errors.len(), 1);
+        assert!(!watcher.seen.contains_key(seat), "fabd error must clear cursor");
 
         let _ = std::fs::remove_dir_all(&d);
     }

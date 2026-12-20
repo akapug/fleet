@@ -111,7 +111,7 @@ mod tests {
         let table = Table::ledger();
         assert!(
             table.len() >= 97,
-            "every op prior routes, and the transport's own words: {}",
+            "every routed op, and the transport's own words: {}",
             table.len()
         );
         for op in [

@@ -39,7 +39,8 @@ use fleetd_seats::SeatsDuty;
 use fleetd_bones::Bones;
 use serde_json::{Map, Value};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -207,6 +208,14 @@ pub fn plan(
     (next, due)
 }
 
+fn owner_matches(owner: &str, seat_lower: &str) -> bool {
+    if owner.is_ascii() {
+        owner.eq_ignore_ascii_case(seat_lower)
+    } else {
+        owner.to_lowercase() == seat_lower
+    }
+}
+
 /// The rows `seat` owns and has not started: status still `open`, no `claimed:` ref of any seat, no live stand-down, not
 /// answered by its owner (while `owner_answer_holds`), its progress stamp as the assignment instant.
 pub fn unstarted(seat_lower: &str, rows: &[(String, Value)], now: f64, timing: Timing) -> Vec<Assignment> {
@@ -215,8 +224,8 @@ pub fn unstarted(seat_lower: &str, rows: &[(String, Value)], now: f64, timing: T
         if row.get("status").and_then(Value::as_str) != Some("open") {
             continue;
         }
-        let owner = row.get("owner").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-        if owner.is_empty() || owner != seat_lower {
+        let owner = row.get("owner").and_then(Value::as_str).unwrap_or("").trim();
+        if owner.is_empty() || !owner_matches(owner, seat_lower) {
             continue;
         }
         if row.get("refs").and_then(Value::as_array).is_some_and(|refs| refs.iter().filter_map(Value::as_str).any(|r| r.to_lowercase().starts_with(CLAIMED))) {
@@ -252,7 +261,9 @@ pub fn answered(row: &Value, owner_lower: &str) -> bool {
         *slot = Some(slot.map_or(at, |s| s.max(at)));
     };
     for c in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
-        act(c.get("by").and_then(Value::as_str), c.get("ts").and_then(parse_ts_epoch));
+        // Native comments carry `at`; handoffs and older comments carry `ts`.
+        let at = c.get("at").and_then(parse_ts_epoch).or_else(|| c.get("ts").and_then(parse_ts_epoch));
+        act(c.get("by").and_then(Value::as_str), at);
     }
     if let Some(touch) = row.get("touched") {
         act(touch.get("by").and_then(Value::as_str), touch.get("ts").and_then(parse_ts_epoch));
@@ -292,8 +303,9 @@ fn sweep_with_latch(path: &Path, latch: Latch, reads: &Reads, now: f64, timing: 
     if timing.after_s <= 0.0 {
         return Ok(Swept::default());
     }
-    let (seats, rows) = (reads.seats.clone()?, reads.rows.clone()?);
-    let (mut spend, due) = plan(&seats, &rows, &reads.asks, &latch, holds, hint, now, timing);
+    let seats = reads.seats.as_ref().map_err(Clone::clone)?;
+    let rows = reads.rows.as_ref().map_err(Clone::clone)?;
+    let (mut spend, due) = plan(seats, rows, &reads.asks, &latch, holds, hint, now, timing);
     let mut out = (Vec::new(), Vec::new(), Vec::new());
     let mut merged = latch.clone();
     for d in due {
@@ -402,9 +414,37 @@ fn timing(root: &Path) -> (Timing, f64) {
     (timing, num(LOOK_S, LOOK_DEFAULT).clamp(10.0, 3600.0))
 }
 
-/// One sweep's reads. Duty 9's owed asks are read only for a Listening seat that is neither held nor inside its
-/// `repeat_s` cooldown window: no other seat can be due this sweep. Uses `records_and_verdicts()` (cached seat
-/// records, shared 10 s `CensusCache`, short-circuiting `verdict_only_with_proc`) instead of uncached `seat_reads()`.
+/// Filter union rows to `status == "open"` entries owned by an eligible seat before deep-cloning into `Value::Object`.
+fn filter_open_rows(
+    rows: &BTreeMap<String, Arc<Map<String, Value>>>,
+    eligible_owners: &HashSet<String>,
+) -> Vec<(String, Value)> {
+    if eligible_owners.is_empty() {
+        return Vec::new();
+    }
+    rows.iter()
+        .filter(|(_, row)| {
+            if row.get("status").and_then(Value::as_str) != Some("open") {
+                return false;
+            }
+            let owner = row.get("owner").and_then(Value::as_str).unwrap_or("").trim();
+            if owner.is_empty() {
+                return false;
+            }
+            if owner.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                eligible_owners.contains(owner)
+            } else {
+                eligible_owners.contains(&owner.to_lowercase())
+            }
+        })
+        .map(|(id, row)| (id.clone(), Value::Object(row.as_ref().clone())))
+        .collect()
+}
+
+/// One sweep's reads. Duty 9's owed asks and cloned open task rows are read only for a Listening seat that is neither
+/// held nor inside its `repeat_s` cooldown window: no other seat can be due this sweep. Uses `records_and_verdicts()`
+/// (cached seat records, shared 10 s `CensusCache`, short-circuiting `verdict_only_with_proc`) instead of uncached
+/// `seat_reads()`.
 fn reads_with_latch(
     binds: &Binds,
     now: f64,
@@ -418,8 +458,7 @@ fn reads_with_latch(
             .map(|(seat, (record, state))| SeatRead { seat, state, record })
             .collect()
     });
-    let rows: Result<Vec<(String, Value)>, String> =
-        (binds.rows)().map(|rows| rows.iter().map(|(id, row)| (id.clone(), Value::Object(row.as_ref().clone()))).collect());
+    let mut eligible_owners: HashSet<String> = HashSet::new();
     let mut asks: BTreeMap<String, Result<Vec<Assignment>, String>> = BTreeMap::new();
     if let Ok(list) = &seats {
         for s in list.iter().filter(|s| s.state.as_ref().is_ok_and(|w| w == LISTENING)) {
@@ -434,9 +473,12 @@ fn reads_with_latch(
             {
                 continue;
             }
+            eligible_owners.insert(s.seat.to_lowercase());
             asks.insert(s.seat.clone(), chat_asks(&binds.chat, &s.seat, now));
         }
     }
+    let rows: Result<Vec<(String, Value)>, String> =
+        (binds.rows)().map(|rows| filter_open_rows(rows.as_ref(), &eligible_owners));
     Reads { seats, rows, asks }
 }
 
@@ -459,6 +501,31 @@ pub fn run_sweep_with_door(
     sweep_with_latch(&path, latch, &r, now, timing, &holds, &|_| None, door)
 }
 
+/// Unconditionally releases `Tick::busy` when the worker exits or unwinds, so a worker panic never wedges the tick.
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn run_worker(
+    busy: Arc<AtomicBool>,
+    last: Arc<Mutex<Option<Result<bool, String>>>>,
+    work: impl FnOnce() -> Result<bool, String>,
+) {
+    let _guard = BusyGuard(busy);
+    let result = match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(res) => res,
+        Err(_) => Err("the idle-assigned sweep's worker panicked".to_string()),
+    };
+    match last.lock() {
+        Ok(mut g) => *g = Some(result),
+        Err(p) => *p.into_inner() = Some(result),
+    }
+}
+
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
@@ -475,10 +542,10 @@ impl Body for Tick {
         }
         let (binds, root, busy, last) = (Arc::clone(&self.binds), self.root.clone(), Arc::clone(&self.busy), Arc::clone(&self.last));
         let spawned = std::thread::Builder::new().name("idle-assigned".into()).spawn(move || {
-            let door = Door { seats: Arc::clone(&binds.seats) };
-            let result = run_sweep_with_door(&binds, &root, now, timing, &door).map(|s| !(s.0.is_empty() && s.1.is_empty()));
-            match last.lock() { Ok(mut g) => *g = Some(result), Err(p) => *p.into_inner() = Some(result) }
-            busy.store(false, Ordering::SeqCst);
+            run_worker(busy, last, move || {
+                let door = Door { seats: Arc::clone(&binds.seats) };
+                run_sweep_with_door(&binds, &root, now, timing, &door).map(|s| !(s.0.is_empty() && s.1.is_empty()))
+            });
         });
         match spawned {
             Ok(_) => outcome,
@@ -509,4 +576,61 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
     bones
         .mount(TICK, Mount { inputs: Vec::new(), due_in: Some(fleetd_infra::time::safe_duration_secs(look_s)), at_start: false, doc: DOC.into(), body: Box::new(Tick { binds: Arc::new(binds), root, busy: Arc::default(), last: Arc::default() }) })
         .map_err(|e| format!("duty 8 idle-assigned: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn worker_panic_clears_busy_flag_and_records_failure_instead_of_wedging() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let last: Arc<Mutex<Option<Result<bool, String>>>> = Arc::new(Mutex::new(None));
+        run_worker(Arc::clone(&busy), Arc::clone(&last), || {
+            panic!("simulated sweep panic")
+        });
+        assert!(
+            !busy.load(Ordering::SeqCst),
+            "busy must be cleared when the worker panics"
+        );
+        let got = last.lock().unwrap().take();
+        match got {
+            Some(Err(msg)) => assert!(msg.contains("panicked"), "unexpected panic error: {msg}"),
+            other => panic!("expected recorded panic Err, got {other:?}"),
+        }
+
+        // Subsequent sweep after panic runs normally.
+        assert!(!busy.swap(true, Ordering::SeqCst));
+        run_worker(Arc::clone(&busy), Arc::clone(&last), || Ok(true));
+        assert!(!busy.load(Ordering::SeqCst));
+        assert_eq!(last.lock().unwrap().take(), Some(Ok(true)));
+    }
+
+    #[test]
+    fn filter_open_rows_skips_closed_and_non_eligible_owners_while_keeping_case_insensitive_matches() {
+        let make = |id: &str, owner: &str, status: &str| {
+            let Value::Object(map) = json!({"id": id, "owner": owner, "status": status}) else {
+                unreachable!()
+            };
+            (id.to_owned(), Arc::new(map))
+        };
+        let union: BTreeMap<String, Arc<Map<String, Value>>> = [
+            make("task/1", "worker-a", "open"),
+            make("task/2", " Worker-A ", "open"),
+            make("task/3", "worker-a", "closed"),
+            make("task/4", "worker-b", "open"),
+            make("task/5", "", "open"),
+        ]
+        .into_iter()
+        .collect();
+
+        let empty = filter_open_rows(&union, &HashSet::new());
+        assert!(empty.is_empty());
+
+        let eligible = HashSet::from(["worker-a".to_string()]);
+        let filtered = filter_open_rows(&union, &eligible);
+        let ids: Vec<&str> = filtered.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["task/1", "task/2"]);
+    }
 }

@@ -83,10 +83,10 @@ func TestPatchBlockNeverUpgradesDefaultConsent(t *testing.T) {
 			t.Fatalf("accepted implicit scope: %v", scope)
 		}
 	}
-	if chatForwardBlock(chatTransport{}, time.Second, nil, patch) {
+	if chatForwardBlock(chatTransport{}, nil, patch) {
 		t.Fatal("explicit patch consent without an outcome block succeeded")
 	}
-	if !chatForwardBlock(chatTransport{}, time.Second, nil) {
+	if !chatForwardBlock(chatTransport{}, nil) {
 		t.Fatal("ordinary row without block changed behavior")
 	}
 }

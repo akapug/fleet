@@ -118,6 +118,8 @@ fi
     [ ! -e "$dest/bin/fleetc" ] && [ ! -L "$dest/bin/fleetc" ] &&
     [ ! -e "$dest/bin/fabc-client" ] && [ ! -L "$dest/bin/fabc-client" ] &&
     [ ! -e "$dest/bin/fabclient" ] && [ ! -L "$dest/bin/fabclient" ] &&
+    [ ! -e "$dest/bin/checks" ] && [ ! -L "$dest/bin/checks" ] &&
+    { [ -z "$client" ] || { [ ! -e "$dest/checks" ] && [ ! -L "$dest/checks" ]; }; } &&
     [ ! -e "$dest/routes.json" ] && [ ! -L "$dest/routes.json" ] &&
     [ ! -e "$dest/routes-client.json" ] && [ ! -L "$dest/routes-client.json" ] &&
     [ ! -e "$dest/entry-points" ] && [ ! -L "$dest/entry-points" ] &&
@@ -146,18 +148,52 @@ version=$("$binary" --version 2>/dev/null | awk 'NR == 1 { print $2 }') || versi
 [ -n "$version" ] || version=${FLEET_RELEASE_VERSION:-}
 case $version in *[!0-9A-Za-z.+-]*) version= ;; esac
 
-# The kept client builds before anything is written, so a client that does not build leaves no half-staged release.
+# Keep the caller's target and build flags (package-release cross-compiles these clients).
+build_go_client() (
+    cd "$repo/$1" && GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -o "$built/$2" "$3" || {
+        printf 'stage-fleetd: bin/%s did not build from %s\n' "$2" "$1" >&2
+        exit 1
+    }
+)
+
+# Build all clients before writing anything, so a failed build leaves no half-staged release.
 if [ -n "$client" ]; then
     built=$(mktemp -d)
     trap 'rm -rf "$built"' EXIT HUP INT TERM
-    sh "$repo/scripts/build-kept-fleet" "$client" "$built/fleetc" "$built/fabc-client" || {
-        printf 'stage-fleetd: the kept client did not build from %s\n' "$client" >&2
-        exit 1
-    }
-    (cd "$repo/go" && GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -o "$built/fabclient" ./cmd/fabclient) || {
-        printf '%s\n' 'stage-fleetd: current compute client (go/cmd/fabclient) did not build' >&2
-        exit 1
-    }
+    if [ -f "$repo/scripts/build-kept-fleet" ]; then
+        sh "$repo/scripts/build-kept-fleet" "$client" "$built/fleetc" "$built/fabc-client" || {
+            printf 'stage-fleetd: the kept client did not build from %s\n' "$client" >&2
+            exit 1
+        }
+    else
+        client_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$repo/rust/Cargo.toml" 2>/dev/null) || client_version=
+        [ -n "$client_version" ] || client_version=${FLEET_RELEASE_VERSION:-$version}
+        case $client_version in *[!0-9A-Za-z.+-]*) client_version= ;; esac
+        client_stamp="commit=$commit"
+        (
+            cd "$client" &&
+            GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
+                GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false" \
+                go build -ldflags "-X main.sourceTree=$client_stamp${client_version:+ -X main.productVersion=$client_version}" -o "$built/fleetc" ./cmd/fleet &&
+            GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
+                GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false" \
+                go build -o "$built/fabc-client" ./cmd/fabc
+        ) || {
+            printf 'stage-fleetd: the client did not build from %s\n' "$client" >&2
+            exit 1
+        }
+    fi
+    build_go_client go fabclient ./cmd/fabclient
+    # The public export omits the checks module and lander but retains a reduced settings file.
+    # Only an internal release ships the Edit/Write advisory, never the rest of checks/.
+    if [ -f "$repo/checks/go.mod" ] || [ -f "$repo/scripts/land" ]; then
+        [ ! -L "$repo/checks" ] && [ -f "$repo/checks/go.mod" ] &&
+            [ -f "$repo/checks/settings.json" ] && [ ! -L "$repo/checks/settings.json" ] || {
+            printf '%s\n' 'stage-fleetd: expected the checks module and regular checks/settings.json' >&2
+            exit 1
+        }
+        build_go_client checks checks .
+    fi
 fi
 # What this makes, a fresh estate's releases/ above $dest too, is writable by its owner alone whatever umask it
 # was run under: the release follower's unit has UMask=0002, so every directory here was 0775.
@@ -172,40 +208,58 @@ cp -R -- "$repo/plugins/fleet-carry" "$dest/plugins/fleet-carry"
 cp -R -- "$repo/contrib/cultures" "$dest/contrib/cultures"
 install -m 0644 -- "$repo/docs/fleet/NEW_AGENT_GUIDE.md" "$dest/docs/fleet/NEW_AGENT_GUIDE.md"
 install -m 0644 -- "$repo/docs/fleet/CONSTITUTION.md" "$dest/docs/fleet/CONSTITUTION.md"
-# The lander this release hands the resident land driver over to (fleetd-release release_follow_repin.rs): scripts/land and the two
-# files its --handover runs beside it, as lander/ (a release needs no scripts/ to run). A tree without one (the public
-# export) ships none and says so.
 if [ -f "$repo/scripts/land" ]; then
     mkdir -p -- "$dest/lander"
-    for file in land land-lock-adopt land-census; do
+    for file in land land-lock-adopt land-census land-flow; do
         install -m 0755 -- "$repo/scripts/$file" "$dest/lander/$file"
     done
+    install -m 0644 -- "$repo/scripts/land-flow.html" "$dest/lander/land-flow.html"
 else
     printf '%s\n' 'stage-fleetd: no scripts/land in this tree: this release ships no lander' >&2
 fi
-install -m 0755 -- "$binary" "$dest/bin/fleetd"
+# Hard-link an already-0755 regular executable on the same filesystem ONLY under test runs (CARGO_MANIFEST_DIR set by
+# cargo test and scripts/cargo-test-par) so test fixtures avoid copying large debug binaries; production callers and
+# cross-fs / symlink / non-0755 sources always use install -m 0755 so a real release never shares a source inode.
+stage_bin() {
+    src=$1
+    dst=$2
+    find_src=$src
+    case "$find_src" in -*) find_src="./$find_src" ;; esac
+    if [ -n "${CARGO_MANIFEST_DIR:-}" ] && [ ! -L "$src" ] && [ -f "$src" ] && [ -x "$src" ] &&
+        [ -n "$(find "$find_src" -prune -perm 0755 2>/dev/null)" ] &&
+        ln -- "$src" "$dst" 2>/dev/null; then
+        return 0
+    fi
+    install -m 0755 -- "$src" "$dst"
+}
+stage_bin "$binary" "$dest/bin/fleetd"
 # bin/fabd from FABD or beside FLEETD (none: this release ships none and says so); its scoreboard follower beside it.
 if [ -f "$fabd" ] && [ -x "$fabd" ]; then
-    install -m 0755 -- "$fabd" "$dest/bin/fabd"
+    stage_bin "$fabd" "$dest/bin/fabd"
 else
     printf 'stage-fleetd: no fabd beside %s: this release ships no bin/fabd\n' "$binary" >&2
 fi
 follow=$(dirname -- "$fabd")/fabd-scoreboard-follow
 if [ -f "$follow" ] && [ -x "$follow" ]; then
-    install -m 0755 -- "$follow" "$dest/bin/fabd-scoreboard-follow"
+    stage_bin "$follow" "$dest/bin/fabd-scoreboard-follow"
 fi
 mint=$(dirname -- "$binary")/fab-gate-mint
 if [ -f "$mint" ] && [ -x "$mint" ]; then
-    install -m 0755 -- "$mint" "$dest/bin/fab-gate-mint"
+    stage_bin "$mint" "$dest/bin/fab-gate-mint"
 else
     printf 'stage-fleetd: no fab-gate-mint beside %s: this release ships no bin/fab-gate-mint\n' "$binary" >&2
 fi
 if [ -n "$client" ]; then
-    install -m 0755 -- "$built/fleetc" "$dest/bin/fleetc"
-    install -m 0755 -- "$built/fabc-client" "$dest/bin/fabc-client"
-    install -m 0755 -- "$built/fabclient" "$dest/bin/fabclient"
+    stage_bin "$built/fleetc" "$dest/bin/fleetc"
+    stage_bin "$built/fabc-client" "$dest/bin/fabc-client"
+    stage_bin "$built/fabclient" "$dest/bin/fabclient"
     install -m 0644 -- "$repo/go/kept-client/routes.json" "$dest/routes.json"
     install -m 0644 -- "$repo/go/kept-client/routes-client.json" "$dest/routes-client.json"
+    if [ -f "$built/checks" ]; then
+        install -m 0755 -- "$built/checks" "$dest/bin/checks"
+        mkdir -- "$dest/checks"
+        install -m 0644 -- "$repo/checks/settings.json" "$dest/checks/settings.json"
+    fi
     mkdir -p -- "$dest/fleetd"
     install -m 0644 -- "$repo/rust/crates/fleetd-store/src/settings/shipped_fleet.json" "$dest/fleetd/defaults.json"
     install -m 0644 -- "$repo/rust/crates/fleetd-store/src/settings/shipped_fab.json" "$dest/fleetd/fab-defaults.json"

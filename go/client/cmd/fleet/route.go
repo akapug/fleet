@@ -2,10 +2,10 @@ package main
 
 // The front of a release: this binary run as `fleet` or `fab`.
 //
-// A release is the whole program: there is no older release beside it to exec, wrap or fall back to (the cut, 11-11;
-// changes/the-cut.md). routes.json at the top of the release says which verbs it serves. A routed verb goes to its
-// service over the socket, the compiled fabd client or a release script. A spelling the table names as not yet ported
-// (`not_yet`) answers one line, "<verb>: not in fleet 0.1 yet", exit 2. Anything else is an unknown command (diagnose).
+// A release is the whole program: there is no older release beside it to exec, wrap or fall back to. routes.json
+// at the top of the release says which verbs it serves. A routed verb goes to its service over the socket, the
+// compiled fabd client or a release script. A spelling the table names as not yet ported (`not_yet`) answers one
+// line, "<verb>: not in fleet 0.1 yet", exit 2. Anything else is an unknown command (diagnose).
 //
 // The table is data the door judged when it minted the release. This file reads it and does what it says, and holds
 // no policy of its own.
@@ -57,10 +57,6 @@ type routeDomain struct {
 	Prefix      string   `json:"prefix"`
 	Writer      string   `json:"writer"`
 	Reads       []string `json:"reads"`
-	// WrittenBy are the verbs under this prefix that write. A verb in Reads and
-	// not here is idempotent: repeating it changes nothing, so a dropped
-	// connection may be retried. A verb here, or one in neither list, is not
-	// (task/12265).
 	WrittenBy []string `json:"written_by"`
 	// Bare is the verb the prefix alone means: `fleet chat --last 5` is a read.
 	Bare string `json:"bare"`
@@ -73,6 +69,8 @@ type routeService struct {
 	// VerbTimeouts are per-verb floors over the ordinary read budget. A selector
 	// key ("fab task list --all-projects") applies only before the argv terminator.
 	VerbTimeouts map[string]int `json:"verb_timeout_ms"`
+	// ReadyWait is a separate budget for a start witnessed before a request could be sent.
+	ReadyWait int `json:"ready_wait_ms"`
 }
 
 func (s routeService) timeoutFor(verb string, args []string) time.Duration {
@@ -88,8 +86,6 @@ func (s routeService) timeoutFor(verb string, args []string) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-// notYetRow is one routes.json `not_yet` row: who is porting the spelling, when known, and why it had no 0.1 handler at the
-// cut (scripts/cut.py writes both). Successor is a local explanation of the replacement or its known absence, never a redirect.
 type notYetRow struct {
 	Owner     string `json:"owner"`
 	Why       string `json:"why"`
@@ -104,21 +100,11 @@ type routeTable struct {
 	// host's inventory, so the shipped table names none: readRoutes adds the `fab-pins` words of the host's local-names
 	// file (localPins).
 	Pins []string `json:"pins"`
-	// Wraps name the hop for a fab dispatch verb routed new, by the file whose rules it keeps (fabd/routewrap.py --serve): a
-	// caller no fabd binds is bound by the front's port of it (computeroute.go computeServe), which normalizes a host-first
-	// line, finds a named job's root or binds the call's project root, and execs this release's client (hopReady). No wrap
-	// runs any other file, and none runs an older release's verb: there is none.
 	Wraps map[string]string `json:"wraps"`
-	// Scripts are verbs a file of this release serves in the caller's own process, with its working directory, environment
-	// and credentials (a land's git push needs the caller's own, and a resident must not borrow them): the front execs the
-	// file with the verb's spelling first, then the rest of the argv. Each routes new, to the serveScript handler; `routes
-	// check` refuses a release that lacks the file or carries it not executable.
 	Scripts map[string]string `json:"scripts"`
 	// Aliases are a verb's other spellings, each naming its home's words. One whose target this release
 	// serves runs as that target (aliasOf).
 	Aliases map[string][]string `json:"aliases"`
-	// NotYet are the spellings gen 1 served that have no 0.1 handler yet: each answers notYetLine, exit 2. A row ending in
-	// flags (`fleet settings set --owner-said`) names only the spellings of a served verb that carry one of them.
 	NotYet map[string]notYetRow `json:"not_yet"`
 	// Retired are the spellings retired natively in this client: each answers retiredAnswer, exit 2, and writes nothing.
 	Retired map[string]notYetRow `json:"retired"`
@@ -128,20 +114,12 @@ type routeTable struct {
 type routeCall struct {
 	socket  string
 	timeout time.Duration
-	// verb and script: the routed verb, and the release file the table's `scripts` names for it ("" when none).
-	verb, script string
+	// verb is the routed verb.
+	verb string
 	// release is the selected release's directory, whose enrol door a seat's first add or launch runs (seatenrol.go).
 	release string
-}
-
-// serveScript execs the release file the table's `scripts` names for the verb, and returns only when that failed, which it says.
-func serveScript(args []string, call routeCall) routeOutcome {
-	if call.script == "" {
-		routeFail("%s routes %q to a release script and its scripts table names none", routesFile, call.verb)
-	}
-	err := syscall.Exec(call.script, append([]string{call.script, call.verb}, args...), os.Environ())
-	routeFail("cannot exec %s, which serves %s: %v", call.script, call.verb, err)
-	return routeOutcome{}
+	// A second dial must not repeat local launch preparation, even if the helper left no file.
+	beforeReady error
 }
 
 // outcome of a served verb: served (printed, this is the exit code), not served
@@ -159,17 +137,15 @@ var frontEntrances = map[string]bool{"fleet door": true}
 // routeHandlers are the verbs this binary can serve. A table that routes any other
 // verb here is refused when the door mints the release (`fleetc routes check`).
 var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
-	"fab ci trunk":           serveScript,
-	"fab gate":               serveScript,
-	"fab land":               serveLand,
-	"fab landmerge":          serveLand,
-	"fab train":              serveScript,
-	"fleet plainland":        serveLand,
-	"fleet land":             serveLand,
-	"fleet corpus backup":    serveScript,
-	"fleet memory check":     serveScript,
-	"fleet fire":             serveScript,
-	"fleet toy witness":      serveScript,
+	"fab init-local":         initLocalHandler,
+	"fab ci trunk":           serveCiTrunk,
+	"fab gate":               serveGateService,
+	"fab land":               serveFabLand,
+	"fab train":              serveTrain,
+	"fleet land":             serveLandService,
+	"fleet corpus backup":    serveCorpusTick,
+	"fleet memory check":     serveCLI("memory", "check"),
+	"fleet fire":             serveFire,
 	"fleet chat join":        servedBy(runChatJoin),
 	"fleet chat seat rename": servedBy(chatSeatAs("rename")),
 	"fleet chat seat disown": servedBy(chatSeatAs("disown")),
@@ -181,14 +157,13 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet chat dm":          servedBy(chatPostAs("dm")),
 	"fleet chat meld":        servedBy(runChatMeld),
 	"fleet chat standup":     serveCLI("chat", "standup"),
-	// The sealed-vote council's spellings fold into the meld: fleetd answers each with the fold refusal that names the meld
-	// (`fleetd/seats/ops.py` council).
 	"fleet chat council":         serveCLI("chat", "council"),
 	"fleet chat council-abort":   serveCLI("chat", "council-abort"),
 	"fleet chat council-status":  serveCLI("chat", "council-status"),
 	"fleet chat verdict":         serveCLI("chat", "verdict"),
 	"fleet chat reveal":          serveCLI("chat", "reveal"),
 	"fleet chat ack":             servedBy(runChatAck),
+	"fleet chat react":           servedBy(runChatReact),
 	"fleet chat redact":          servedBy(runChatRedact),
 	"fleet chat wait":            serveChatWait,
 	"fleet chat search":          serveChatSearch,
@@ -203,8 +178,8 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet dm":                   servedBy(chatPostAs("dm")),
 	"fleet map":                  serveCLI("map"),
 	"fleet loop":                 serveCLI("loop"),
-	"fleet land meter":           serveCLI("landmeter"),
-	"fleet land lease":           serveCLI("landlease"),
+	"fleet land meter":           serveCLI("land", "meter"),
+	"fleet land lease":           serveCLI("land", "lease"),
 	"fleet precompute":           serveCLI("precompute"),
 	"fleet landproj":             serveCLI("landproj"),
 	"fleet offpeak":              serveCLI("offpeak"),
@@ -230,6 +205,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet settings revert":      settingsAs("revert"),
 	"fleet identity grant":       servedBy(runIdentityGrant),
 	"fleet identity reconcile":   servedBy(runIdentityReconcile),
+	"fleet unit enrol":           servedBy(runUnitEnrol),
 	"fleet identity free-slots":  serveCLI("identity", "free-slots"),
 	// Fab's words whose record the fleet service holds: the fleet socket, never fabd.
 	"fab goal":               servedBy(ownerVerb("fab goal")),
@@ -240,14 +216,19 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab projections":        servedBy(ownerVerb("fab projections")),
 	"fab work list":          serveWorkList,
 	"fab work claim":         serveWorkVerb("claim"),
+	"fab work peek":          serveWorkVerb("peek"),
 	"fab work release":       serveWorkVerb("release"),
 	"fab work stash":         serveWorkVerb("stash"),
 	"fab work gc":            serveWorkVerb("gc"),
 	"fab work reap":          serveWorkVerb("reap"),
 	"fab work":               serveWorkBare,
-	"fab work install-guard": serveScript,
-	"fab work clone":         serveScript,
-	"fab test split":         serveScript,
+	"fab release":                         serveCLI("release"),
+	"fab release nightly status":          serveCLI("release", "nightly", "status"),
+	"fab release nightly run":             serveCLI("release", "nightly", "run"),
+	"fab release nightly --install-timer": serveCLI("release", "nightly", "--install-timer"),
+	"fab work install-guard": serveInstallGuard,
+	"fab work clone":         serveWorkClone,
+	"fab test split":         serveTestSplit,
 	"fab task show":          serveTaskRead("show"),
 	"fab task history":       serveTaskRead("history"),
 	"fab task list":          serveTaskRead("list"),
@@ -258,10 +239,10 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab task comment":       serveTaskRead("comment"),
 	"fab task close":         serveTaskRead("close"),
 	"fab task observed":      serveTaskRead("observed"),
+	"fab task standdown":     serveTaskRead("standdown"),
+	"fab task place":         serveTaskRead("place"),
 	"fab task update":        serveTaskRead("update"),
 	"fab task report":        serveTaskRead("report"),
-	// The harness task lists' settle pass, over this release's own follow record (fleetd/taskmirror.py): served through
-	// cli.run's task word, never the old release.
 	"fab task mirror":        serveCLI("task", "mirror"),
 	"fleet seat":             serveCLI("seat"),
 	"fleet seat where":       serveCLI("seat", "where"),
@@ -276,10 +257,11 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet seat freeze":      serveCLI("seat", "freeze"),
 	"fleet seat thaw":        serveCLI("seat", "thaw"),
 	"fleet seat window":      serveCLI("seat", "window"),
+	"fleet seat type":        serveCLI("seat", "type"),
 	"fleet seat add":         serveSeatAdd,
 	"fleet seat set":         serveCLI("seat", "set"),
 	"fleet seat rehome":      serveCLI("seat", "rehome"),
-	"fleet seat spawn":       serveCLI("seat", "spawn"),
+	"fleet seat spawn":       serveSeatSpawn,
 	"fleet seat resume":      serveCLI("seat", "resume"),
 	"fleet seat model":       serveCLI("seat", "model"),
 	"fleet seat silent-drop": serveCLI("seat", "silent-drop"),
@@ -290,16 +272,14 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet seat launch":      serveSeatLaunch,
 	"fleet seat supervise":   serveCLI("seat", "supervise"),
 	"fleet seat rebind":      serveCLI("seat", "rebind"),
-	"fleet seat succeed":     serveCLI("seat", "succeed"),
 	"fleet launch":           serveLaunch,
 	"fleet seat mood":        serveCLI("seat", "mood"),
 	"fleet seat mood set":    serveCLI("seat", "mood", "set"),
 	"fleet seat mood kudos":  serveCLI("seat", "mood", "kudos"),
 	"fleet seat face":        serveCLI("seat", "face"),
 	"fleet seat faces":       serveCLI("seat", "faces"),
+	"fleet seat agent-mint":   serveCLI("seat", "agent-mint"),
 
-	// The rest of `fleet seat` (fleetd/seats/seatwords.py): served reads, and gen 1 words answered by the 0.1 verb that does
-	// their job, exit 2. Neither reaches the old release.
 	"fleet seat board":            serveCLI("seat", "board"),
 	"fleet seat catalog":          serveCLI("seat", "catalog"),
 	"fleet seat composers":        serveCLI("seat", "composers"),
@@ -308,6 +288,8 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet seat key esc":          serveCLI("seat", "key"),
 	"fleet seat key esc-esc":      serveCLI("seat", "key"),
 	"fleet seat key enter":        serveCLI("seat", "key"),
+	"fleet seat key up":           serveCLI("seat", "key"),
+	"fleet seat key down":         serveCLI("seat", "key"),
 	"fleet seat autocompact":      serveCLI("seat", "autocompact"),
 	"fleet seat boot-brief":       serveCLI("seat", "boot-brief"),
 	"fleet seat resume-turn":      serveCLI("seat", "resume-turn"),
@@ -356,6 +338,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet now capture":           serveCLI("now", "capture"),
 	"fleet now carry":             serveCLI("now", "carry"),
 	"fleet sessions":              serveCLI("sessions"),
+	"fleet sessions resume":       serveCLI("sessions", "resume"),
 	"fleet ship":                  serveCLI("ship"),
 	"fleet search":                serveCLI("search"),
 	"fleet session":               serveCLI("session"),
@@ -376,6 +359,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet hooks":                 serveCLI("hooks"),
 	"fleet skills":                serveCLI("skills"),
 	"fleet interview":             serveCLI("interview"),
+	"fleet watch":                 serveWatch,
 	"fleet elder":                 serveHistorical("elder"),
 	"fleet note":                  serveHistorical("note"),
 	"fleet store backup":          serveCLI("store", "backup"),
@@ -414,9 +398,8 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab slice-limits":            serveCLI("slice-limits"),
 	"fab score":                   serveCLI("score"),
 	"fleet projects":              serveCLI("projects"),
+	"fleet team set":              serveCLI("team", "set"),
 	"fleet projects list":         serveCLI("projects", "list"),
-	"fleet projects move":         serveCLI("projects", "move"),
-	"fleet projects publish":      serveCLI("projects", "publish"),
 	"fleet pieces":                serveCLI("pieces"),
 	"fleet modules":               serveCLI("modules"),
 	"fleet models":                serveCLI("models"),
@@ -437,7 +420,6 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet reflex":                serveCLI("reflex"),
 	"fleet inject":                serveInject,
 	"fleet injectbudget":          serveCLI("injectbudget"),
-	"fleet telegram":              serveCLI("telegram"),
 	"fleet notify":                serveCLI("notify"),
 	"fleet beacons":               serveCLI("beacons"),
 	"fleet proxywatch":            serveCLI("proxywatch"),
@@ -446,14 +428,11 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet culture":               serveCLI("culture"),
 	"fleet clarity":               serveCLI("clarity"),
 	"fleet burn":                  serveCLI("burn"),
-	// The capacity roster and the longtail certification door (fleetd/burnroster.py): the burn word's own subverbs.
 	"fleet burn roster":    serveCLI("burn", "roster"),
 	"fleet burn certify":   serveCLI("burn", "certify"),
 	"fleet codex list":     serveCLI("codex", "list"),
 	"fleet codex pooled":   serveCLI("codex", "pooled"),
 	"fleet codex capacity": serveCLI("codex", "capacity"),
-	"fleet codex pool":     serveCLI("codex", "pool"),
-	"fleet codex unpool":   serveCLI("codex", "unpool"),
 	"fleet creds":          serveCLI("creds"),
 	"fleet costprobe":      serveCLI("costprobe"),
 	"fleet prune":          serveCLI("prune"),
@@ -495,9 +474,6 @@ func chatPostAs(verb string) func(args []string) {
 	return func(args []string) { runChatPost(verb, args) }
 }
 
-// nativeCompute identifies the existing project/box binding owner, not a second enrollment table: fabd/routewrap.py's
-// native resolver (`--native`) answers each of these words (its VERBS, READS and NODE_READS) for an unbound caller; a help
-// ask or a bound call runs its client straight from the front (computeclient.go).
 var nativeComputeVerbs = map[string]bool{
 	"fab build": true, "fab capacity": true, "fab job": true, "fab kill": true,
 	"fab nodes": true, "fab run": true, "fab status": true, "fab tail": true, "fab test": true,
@@ -514,7 +490,7 @@ var fabVerbs = map[string]bool{"fab test": true, "fab build": true, "fab run": t
 	"fab ci": true, "fab ci show": true, "fab cell status": true, "fab derive": true,
 	"fab cell": true, "fab modules": true, "fab testset": true, "fab compose": true,
 	"fab trunk": true, "fleet pr": true,
-	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab disk": true, "fab wake": true, "fab want": true,
+	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab disk": true, "fab wake": true, "fab want": true,
 	"fab sleep": true, "fab down": true, "fab up": true,
 	"fab scratch small": true, "fab scratch big": true, "fab scratch durable": true, "fab scratch restore": true, "fab scratch evicted": true,
 	"fab release": true, "fab release nightly run": true, "fab work peek": true,
@@ -522,10 +498,6 @@ var fabVerbs = map[string]bool{"fab test": true, "fab build": true, "fab run": t
 	"fab status": true, "fab tail": true, "fab kill": true, "fab nodes": true, "fab artifacts": true, "fab log": true, "fab logs": true, "fab capacity": true, "fab settings": true, "fab land": true, "fab agreement": true,
 	"fab task": true, "fab work": true, "fab jest": true, "fab js": true, "fab vitest": true}
 
-// routesProjection is the dispatch-only table scripts/routeclient.py derives from routes.json: the keys a
-// routeTable decodes, without the prose (`domains[].doc`) or the tables no client reads. Every `fleet`/`fab`
-// call pays these bytes, and the whole table had grown to 168 KB of which 120 KB was prose and dead tables
-// (task/11906: 167,715 of `chat pending`'s 172,929 bytes was this one file). Absent, the whole table is read.
 const routesProjection = "routes-client.json"
 
 func readRoutes(release string) (*routeTable, error) {
@@ -594,8 +566,6 @@ func underRowSet(rows map[string]notYetRow, verb string) bool {
 	return false
 }
 
-// localNamesFile is the host's local-names file in the fleet global dir: facts about one machine (fleetd/hooks/localnames.py
-// declares its keys).
 const localNamesFile = "local-names.json"
 
 // localPins is the `fab-pins` key of the host's local-names file: the node and role words `fab WORD -- CMD` names. A file
@@ -754,7 +724,6 @@ func (t *routeTable) flaggedSpelling(rows map[string]notYetRow, product string, 
 	return false
 }
 
-// notYetLine is the one line a spelling with no 0.1 handler answers; scripts/cut.py LINE says the same words.
 func notYetLine(spelling string) string {
 	return spelling + ": not in fleet 0.1 yet"
 }
@@ -803,7 +772,6 @@ func answerRetired(spelling string, args []string, successor ...string) {
 	os.Exit(exitRetired)
 }
 
-// keptSpelling splits a not_yet spelling into its verb and its flags (scripts/deploy.py `_kept_spelling`).
 func keptSpelling(kept string) (string, []string) {
 	words := strings.Fields(kept)
 	at := slices.IndexFunc(words, func(w string) bool { return strings.HasPrefix(w, "-") })
@@ -913,9 +881,8 @@ func (t *routeTable) routeOf(product string, args []string) (verb, route string)
 	return verb, routeNew
 }
 
-// servedUnder is the verbs under prefix this release routes new, each spelled after the prefix and sorted: the remedy a
-// refused spelling prints, so a caller with a wrong or stale verb is one step from one that runs (11-07: `fleet chat say`
-// read as a moved tree, with no way on).
+// servedUnder is the verbs under prefix this release routes new, each spelled after the prefix and sorted: the
+// remedy a refused spelling prints, so a caller with a wrong or stale verb is one step from one that runs.
 func (t *routeTable) servedUnder(prefix string) []string {
 	var out []string
 	for verb, route := range t.Routes {
@@ -981,7 +948,7 @@ func runRouted(product string, args []string) {
 		fmt.Println("fleet " + productVersion)
 		return
 	}
-	if doorProbe(product, args) { // gen 1's runner asks what a word is before it snapshots (doorprobe.go)
+	if doorProbe(product, args) {
 		return
 	}
 	unitIdentity() // a systemd unit's enrolled key, before any call or exec reads FLEETD_KEY_FILE (unitkey.go)
@@ -1205,9 +1172,6 @@ func (t *routeTable) spellingPrefix(s string) bool {
 	return false
 }
 
-// piecesOff is where `fleet pieces uninstall` (fleetd/pieces.py) records each uninstalled piece by name, under the fleet
-// home's _global. Absent is the usual case: every piece installed. The verbs a piece serves are read from piecesTable,
-// the running release's own table, so a release answers by its own table, not a stale record.
 const (
 	piecesOff   = "pieces/off.json"
 	piecesTable = "fleetd/pieces.json"
@@ -1279,21 +1243,11 @@ func serve(release string, table *routeTable, product, verb string, domain route
 		}
 	}
 	handler, ok := routeHandlers[verb]
-	if file, script := table.Scripts[verb]; ok && script && fabVerbs[verb] {
-		// A release carrying no script for a verb the compiled client serves too (a try copy, scripts/try.py, ships its clients
-		// and table only, as with bindHop) leaves the call to that client: `fab land`'s fabd forms then still answer.
-		if _, err := os.Stat(filepath.Join(release, file)); err != nil {
-			execFabc(release, args[1:], args)
-			return
-		}
-	}
 	if (product == "fab" || verb == "fleet pr") && !ok {
 		if bindHop(release, verb, args) {
 			computeBind(release, args)
 		}
 		if !fabBound() && table.hopReady(product, args) {
-			// An unbound dispatch binds its project root here (computeroute.go); before 11-08 every such call refused
-			// `no fabd bound`, and until 12-02 the binding was a Python start (fabd/routewrap.py --serve).
 			computeServe(release, args)
 		}
 		execFabc(release, args[1:], args)
@@ -1312,10 +1266,17 @@ func serve(release string, table *routeTable, product, verb string, domain route
 	}
 	timeout := service.timeoutFor(verb, rest)
 	call := routeCall{socket: socket, timeout: timeout, verb: verb, release: release}
-	if file, ok := table.Scripts[verb]; ok {
-		call.script = filepath.Join(release, file)
-	}
 	outcome := handler(rest, call)
+	if dial, ok := sock.IsDialError(outcome.miss); ok && dial.FrontStarting() {
+		bound := time.Duration(max(0, service.ReadyWait)) * time.Millisecond
+		if sock.WaitReady(dial.Path, bound) {
+			call.beforeReady = outcome.miss
+			outcome = handler(rest, call)
+		} else {
+			outcome.miss = fmt.Errorf("%w; the front did not read ready within %s (services.fleetd.ready_wait_ms), so it was not retried",
+				outcome.miss, bound)
+		}
+	}
 	if outcome.served {
 		os.Exit(outcome.exit)
 	}
@@ -1327,13 +1288,6 @@ func serve(release string, table *routeTable, product, verb string, domain route
 		}
 		return // the handler declined this spelling: runRouted answers not-yet
 	}
-	// A connection the front dropped is a transport failure, not a refusal: the
-	// front said nothing about the request. An idempotent verb is retried once,
-	// because repeating it cannot apply anything twice; a verb that writes, or
-	// one the table does not classify, is never retried and says its outcome is
-	// unknown (task/12265: `fleet seat down` read a bare `read: EOF` under hub
-	// load and succeeded on retry, and nothing could say whether the first try
-	// had applied).
 	if sock.IsTransportDrop(outcome.miss) && !sock.IsNativePostConnect(outcome.miss) {
 		// A drop while the request was still going out cannot have run: the front
 		// reads a whole frame before it dispatches. Say so instead of "unknown".
@@ -1341,30 +1295,42 @@ func serve(release string, table *routeTable, product, verb string, domain route
 		if errors.As(outcome.miss, &drop) && drop.Phase == "write" {
 			outcome.miss = fmt.Errorf("%v; the request never reached the front, so nothing ran", outcome.miss)
 		} else if idempotent(verb, domain) && !verbReadsStdin(verb, rest) {
-			if retried := handler(rest, call); retried.served {
-				os.Exit(retried.exit)
-			} else if retried.miss == nil {
-				if product == "fab" {
-					execFabc(release, args[1:], args)
+			// A restart retry already spent the routed verb's one retry.
+			if call.beforeReady == nil {
+				if retried := handler(rest, call); retried.served {
+					os.Exit(retried.exit)
+				} else if retried.miss == nil {
+					if product == "fab" {
+						execFabc(release, args[1:], args)
+					}
+					return
+				} else {
+					outcome.miss = fmt.Errorf("%v; retried once and the front dropped it again", retried.miss)
 				}
-				return
-			} else {
-				outcome.miss = fmt.Errorf("%v; retried once and the front dropped it again", retried.miss)
 			}
 		} else {
 			outcome.miss = fmt.Errorf("%v; this verb writes, so it was NOT retried and its outcome is unknown: "+
 				"check the seat's state before running it again", outcome.miss)
 		}
 	}
-	hookcount.AppendDetail(socket, verb, "route_no_answer", outcome.miss.Error())
+	if call.beforeReady != nil {
+		outcome.miss = fmt.Errorf("%v; retried once after the front read ready, and it failed again: %w", call.beforeReady, outcome.miss)
+	}
+	why := "route_no_answer"
+	var preDial unretried
+	var auth authRefusal
+	if errors.As(outcome.miss, &preDial) {
+		why = "client_refused"
+	} else if errors.As(outcome.miss, &auth) {
+		why = ""
+	}
+	if why != "" {
+		hookcount.AppendDetail(socket, verb, why, outcome.miss.Error())
+	}
 	fmt.Fprintf(os.Stderr, "fleet front: %s: %v\n", verb, outcome.miss)
 	os.Exit(2)
 }
 
-// idempotent says repeating verb changes nothing, so a dropped connection may be
-// retried. It is true only for a verb the table lists as a read and not as a
-// write: a verb in neither list, or in both, is not idempotent, so the default
-// is the safe side (task/12265).
 func idempotent(verb string, domain routeDomain) bool {
 	read := slices.Contains(domain.Reads, verb)
 	write := slices.Contains(domain.WrittenBy, verb)
@@ -1387,21 +1353,12 @@ func fabBound() bool {
 	return os.Getenv("FABD_CLIENT_ROOT") != "" || os.Getenv("FABD_SOCKET") != ""
 }
 
-// bindHops are the workflow verbs the compiled client serves for whatever fabd its call binds, and which the front binds by
-// the project-root resolution (computeroute.go computeBind) when the caller binds none (11-08: both refused `no fabd bound`
-// on every seat).
-// The node verbs the compiled client binds with nodeBinding are here too, as power is: 11-14 (task/12200) `fab gc`, `fab disk`,
-// `fab maint` and `fab want` refused `no fabd bound` from a project's checkout where `fab whoami` bound.
 var bindHops = map[string]bool{"fab trunk": true, "fleet pr": true,
 	"fab sleep": true, "fab down": true, "fab up": true, "fab whoami": true,
 	"fab gc": true, "fab disk": true, "fab book": true, "fab wake": true, "fab want": true,
-	"fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true}
+	"fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true,
+	"fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true}
 
-// bindHop: a workflow call with no fabd bound and no client root of its own is bound here (computeBind); a help ask binds
-// nothing. `fab trunk declare` is bound even when bound: its writer puts the declaration into the call's checkout, the one
-// store every trunk reader reads, and fabd is only read (routewrap.py trunk_declare); straight to the client it reached fabd
-// alone (11-27). That writer is still Python, so a release carrying no fabd/routewrap.py (a try copy, scripts/try.py) leaves
-// a declaration to the client.
 func bindHop(release, verb string, args []string) bool {
 	declaring := verb == "fab trunk" && len(args) > 1 && args[1] == "declare"
 	if !bindHops[verb] || asksHelp(args) || (!declaring && (fabBound() || slices.ContainsFunc(args, func(a string) bool {
@@ -1452,11 +1409,15 @@ func execFabc(release string, rest, args []string) {
 		computeNative(release, append([]string{args[0]}, rest...))
 		return
 	}
-	binary := filepath.Join(release, fabcBinary)
+	binary, label := fabClientBinary(release, append([]string{args[0]}, rest...))
 	if _, err := os.Stat(binary); err != nil {
-		routeFail("this release routes fab %s and carries no %s", strings.Join(args, " "), fabcBinary)
+		routeFail("this release routes fab %s and carries no %s", strings.Join(args, " "), label)
 	}
-	argv := append([]string{"fabc", args[0]}, rest...)
+	argv0 := "fabc"
+	if label == currentFabClient {
+		argv0 = binary
+	}
+	argv := append([]string{argv0, args[0]}, rest...)
 	err := syscall.Exec(binary, argv, os.Environ())
 	routeFail("cannot exec %s: %v", binary, err)
 }
@@ -1470,9 +1431,6 @@ func (t *routeTable) wrapOf(product string, args []string) string {
 	return t.hostWrap(product, args)
 }
 
-// hostWrap is the wrap of a host-first fab line, or "": `fab NODE test|build ARGS` and `fab NODE -- CMD` spell
-// `fab test|build --host NODE ARGS`, so they take that verb's wrap (fabd/routewrap.py host_form). NODE is any word no
-// route names, or a pin (`fab run`).
 func (t *routeTable) hostWrap(product string, args []string) string {
 	if product != "fab" || len(args) < 2 || strings.HasPrefix(args[0], "-") {
 		return ""
@@ -1606,7 +1564,7 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 		return routeOutcome{miss: err}
 	}
 	if !resp.OK {
-		return routeOutcome{miss: errors.New(firstErr(nil, resp.Text()))}
+		return routeOutcome{miss: frontRefusalErr(resp)}
 	}
 	data, err := chatAnswerOf(resp)
 	if err != nil {
@@ -1616,9 +1574,6 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 	return routeOutcome{served: true, exit: data.RC}
 }
 
-// serveChatVerify serves `chat verify [--room R]`: each row's key signature and signed payload, checked by fleetd, whose
-// reader knows this machine's bot key (fleetd/chatread/signing.py). With no --room, fleetd names the caller's home room as
-// a read does. Any other spelling has not moved.
 func serveChatVerify(args []string, call routeCall) routeOutcome {
 	fields := map[string]any{"client": chatClientFacts()}
 	for i := 0; i < len(args); i++ {
@@ -1641,8 +1596,6 @@ func serveChatVerify(args []string, call routeCall) routeOutcome {
 	return chatOpAnswer(call, "chat.verify", fields)
 }
 
-// serveChatTransport serves `chat transport [status]`: the transport's state and the key census (fleetd/chatread/signing.py).
-// Other transport subcommands are unknown.
 func serveChatTransport(args []string, call routeCall) routeOutcome {
 	if len(args) > 1 || len(args) == 1 && args[0] != "status" {
 		return routeOutcome{}
@@ -1657,6 +1610,12 @@ func chatOpAnswer(call routeCall, op string, fields map[string]any) routeOutcome
 		return routeOutcome{miss: err}
 	}
 	if !resp.OK {
+		// The front answered with a refusal. Keep the CLI failure,
+		// but don't send it down the route_no_answer path.
+		if op == "chat.log_flush" && resp.Error == "invalid_request" {
+			fmt.Fprintf(os.Stderr, "fleet front: %s: %s\n", call.verb, resp.Text())
+			return routeOutcome{served: true, exit: 2}
+		}
 		return routeOutcome{miss: errors.New(firstErr(nil, resp.Text()))}
 	}
 	data, err := chatAnswerOf(resp)
@@ -1798,6 +1757,13 @@ func (t *routeTable) unbuilt(release string) []unbuiltRow {
 				if info, err := os.Stat(filepath.Join(release, fabcBinary)); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
 					add(verb, "no executable "+fabcBinary)
 				}
+				if info, err := os.Stat(filepath.Join(release, currentFabClient)); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
+					add(verb, "no executable "+currentFabClient)
+				}
+			} else if currentFabClientVerb(verb) {
+				if info, err := os.Stat(filepath.Join(release, currentFabClient)); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
+					add(verb, "no executable "+currentFabClient)
+				}
 			} else if _, err := os.Stat(filepath.Join(release, fabcBinary)); err != nil {
 				add(verb, "no "+fabcBinary)
 			}
@@ -1823,6 +1789,10 @@ func (t *routeTable) unbuilt(release string) []unbuiltRow {
 func printUnbuilt(table *routeTable, release string, asJSON bool) {
 	rows := table.unbuilt(release)
 	if asJSON {
+		if rows == nil {
+			// A table every verb of which is reachable lists none: an empty list, never null.
+			rows = []unbuiltRow{}
+		}
 		out, _ := json.Marshal(rows)
 		fmt.Println(string(out))
 		return
@@ -1851,8 +1821,6 @@ func (t *routeTable) unserved(release string) []string {
 // restart reads every room whole once. The service's own deadline is for reads that answer in milliseconds.
 const logFlushPatience = 120 * time.Second
 
-// serveChatLogFlush serves `chat log-flush [--room R]`: the resident's journal flush pass (fleetd/chatread/flushwatch.py), the
-// one its timer runs, so the verb and the timer share one cursor. fleetd parses the words and refuses what it does not take.
 func serveChatLogFlush(args []string, call routeCall) routeOutcome {
 	if call.timeout < logFlushPatience {
 		call.timeout = logFlushPatience
@@ -1860,12 +1828,10 @@ func serveChatLogFlush(args []string, call routeCall) routeOutcome {
 	return chatOpAnswer(call, "chat.log_flush", map[string]any{"args": append([]string{}, args...)})
 }
 
-// restoreJournalPatience is how long `chat restore-journal` waits: it reads the whole journal (386 MB on the hub, 11-08) and,
-// applied, rewrites each room the bus lacks rows of, behind any flush pass already holding the flusher's lock.
+// restoreJournalPatience is how long `chat restore-journal` waits: it reads the whole journal and, applied,
+// rewrites each room the bus lacks rows of, behind any flush pass already holding the flusher's lock.
 const restoreJournalPatience = 600 * time.Second
 
-// serveChatRestoreJournal serves `chat restore-journal [--apply]`: fleetd's restore of the bus from the journal
-// (fleetd/chatread/restorejournal.py), the one its flush pass runs once a boot. fleetd parses the words and refuses what it does not take.
 func serveChatRestoreJournal(args []string, call routeCall) routeOutcome {
 	if call.timeout < restoreJournalPatience {
 		call.timeout = restoreJournalPatience

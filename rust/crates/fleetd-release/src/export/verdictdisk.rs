@@ -21,9 +21,13 @@
 //! index: two processes writing disjoint keys at once can briefly hold up to twice it on disk,
 //! which a cache may always do.
 
-use super::blobcache::{push_len_prefixed, VERDICT_CACHE_MAX_BYTES, VERDICT_CACHE_MAX_ENTRIES};
+use super::blobcache::{
+    is_cacheable_check_outcome, push_len_prefixed, CheckCacheKey, CHECK_CACHE_DISK_MAX_ENTRIES,
+    CHECK_CACHE_MAX_BYTES, VERDICT_CACHE_MAX_BYTES, VERDICT_CACHE_MAX_ENTRIES,
+};
 use super::scrub::CachedScrubVerdict;
-use fleetd_infra::crypto::sha256_hex;
+use super::ExportOutcome;
+use fleetd_infra::crypto::{sha256_file, sha256_hex};
 use fleetd_infra::fs::{create_private_dirs, open_no_follow, replace_unsynced, ReplaceOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,7 +54,7 @@ fn running_program() -> Option<PathBuf> {
 /// 154 MB). None when it cannot be read: then there is no disk cache, never a name two builds could share.
 fn program_identity(program: &Path) -> Option<String> {
     // fail-open-allow: a program that cannot be read gets no disk cache, so every file is scanned
-    fs::read(program).ok().map(|bytes| sha256_hex(&bytes))
+    sha256_file(program).ok()
 }
 
 /// `program_identity` of this process, read once.
@@ -119,6 +123,7 @@ pub(crate) struct VerdictDisk {
 struct DiskRoot {
     scrub: Mutex<KindIndex>,
     counts: Mutex<KindIndex>,
+    checks: Mutex<KindIndex>,
 }
 
 struct KindIndex {
@@ -183,14 +188,20 @@ impl KindIndex {
         }
     }
 
-    /// The subset of `digests` present on disk, under the lock; file reads happen after release.
-    fn present(&mut self, digests: &[String]) -> BTreeSet<String> {
-        self.load();
-        digests.iter().filter(|d| self.entries.contains_key(*d)).cloned().collect()
+    /// Candidate digests to probe on disk. When this process already loaded the directory index
+    /// (for eviction accounting on a write), filter through it in memory; on a read-only fresh
+    /// worker process, return the deduplicated requested digests directly without scanning the
+    /// whole directory (which can hold 32k+ files).
+    fn candidates(&self, digests: &[String]) -> BTreeSet<String> {
+        if self.loaded {
+            digests.iter().filter(|d| self.entries.contains_key(*d)).cloned().collect()
+        } else {
+            digests.iter().cloned().collect()
+        }
     }
 
     /// Record a freshly written file; evict oldest-write-first until both bounds hold again.
-    fn record(&mut self, digest: String, len: u64, max_entries: usize) {
+    fn record(&mut self, digest: String, len: u64, cap: usize, max_bytes: u64) {
         self.load();
         let mtime_ns = file_mtime_ns(&self.dir.join(format!("{digest}.json")));
         if let Some((old_mtime, old_len)) = self.entries.insert(digest.clone(), (mtime_ns, len)) {
@@ -199,8 +210,7 @@ impl KindIndex {
         }
         self.order.insert((mtime_ns, digest), ());
         self.bytes = self.bytes.saturating_add(len);
-        let cap = max_entries.min(VERDICT_CACHE_MAX_ENTRIES);
-        while self.entries.len() > cap || self.bytes > VERDICT_CACHE_MAX_BYTES as u64 {
+        while self.entries.len() > cap || self.bytes > max_bytes {
             let Some(((mtime, dg), ())) = self.order.pop_first() else { break };
             if self.entries.get(&dg).is_some_and(|(m, _)| *m == mtime) {
                 if let Some((_, l)) = self.entries.remove(&dg) {
@@ -212,13 +222,13 @@ impl KindIndex {
     }
 
     /// A read or parse failed: the file is not a usable verdict — drop it so the next pass does not
-    /// pay the same corrupt read again.
+    /// pay the same corrupt read again. Works even before `load()` ran on this process.
     fn evict(&mut self, digest: &str) {
         if let Some((mtime, len)) = self.entries.remove(digest) {
             self.order.remove(&(mtime, digest.to_owned()));
             self.bytes = self.bytes.saturating_sub(len);
-            let _ = fs::remove_file(self.dir.join(format!("{digest}.json")));
         }
+        let _ = fs::remove_file(self.dir.join(format!("{digest}.json")));
     }
 }
 
@@ -244,11 +254,25 @@ struct CountsDiskValue {
     count: usize,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CheckDiskValue {
+    v: u32,
+    key: String,
+    outcome: ExportOutcome,
+}
+
+enum ReadStatus {
+    Found(Vec<u8>),
+    Missing,
+    Corrupt,
+}
+
 impl VerdictDisk {
     /// The disk cache under `root` (`<fleet global>/.state/export-verdicts`): `root/scrub` holds
-    /// scrub verdicts, `root/namecounts` the private-name counts. Directories are created on the
-    /// first write only; an unreadable or absent root is simply all-miss, never an error. None when this
-    /// program cannot be identified: its verdicts are neither kept nor looked up.
+    /// scrub verdicts, `root/namecounts` the private-name counts, and `root/checks` commit-level
+    /// `ExportMode::Check` outcomes. Directories are created on the first write only; an unreadable
+    /// or absent root is simply all-miss, never an error. None when this program cannot be
+    /// identified: its verdicts are neither kept nor looked up.
     pub(crate) fn open(root: &Path) -> Option<Self> {
         let program = own_identity()?;
         let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -257,6 +281,7 @@ impl VerdictDisk {
             Arc::new(DiskRoot {
                 scrub: Mutex::new(KindIndex::new(canonical.join("scrub"))),
                 counts: Mutex::new(KindIndex::new(canonical.join("namecounts"))),
+                checks: Mutex::new(KindIndex::new(canonical.join("checks"))),
             })
         });
         Some(Self { root: Arc::clone(disk_root), program })
@@ -285,22 +310,28 @@ impl VerdictDisk {
         sha256_hex(&buf)
     }
 
-    fn read_record(dir: &Path, digest: &str) -> Option<Vec<u8>> {
+    fn read_record(dir: &Path, digest: &str) -> ReadStatus {
         let path = dir.join(format!("{digest}.json"));
         let mut opts = OpenOptions::new();
         opts.read(true);
         // fail-open-allow: a record that cannot be read is a miss, and the file is scanned again
-        let file = open_no_follow(&path, &mut opts, true).ok()?;
-        let meta = file.metadata().ok()?;
+        let Ok(file) = open_no_follow(&path, &mut opts, true) else {
+            return ReadStatus::Missing;
+        };
+        let Ok(meta) = file.metadata() else {
+            return ReadStatus::Missing;
+        };
         if !meta.is_file() || meta.len() > DISK_ENTRY_MAX_BYTES {
-            return None;
+            return ReadStatus::Missing;
         }
         let mut buf = Vec::with_capacity(meta.len() as usize);
-        file.take(DISK_ENTRY_MAX_BYTES + 1).read_to_end(&mut buf).ok()?;
-        if buf.len() as u64 > DISK_ENTRY_MAX_BYTES {
-            return None;
+        if file.take(DISK_ENTRY_MAX_BYTES + 1).read_to_end(&mut buf).is_err() {
+            return ReadStatus::Corrupt;
         }
-        Some(buf)
+        if buf.len() as u64 > DISK_ENTRY_MAX_BYTES {
+            return ReadStatus::Corrupt;
+        }
+        ReadStatus::Found(buf)
     }
 
     fn write_record(dir: &Path, digest: &str, bytes: &[u8]) -> bool {
@@ -315,17 +346,21 @@ impl VerdictDisk {
         F: Fn(&str, &[u8]) -> Option<V>,
     {
         let (dir, present) = {
-            let mut idx = index.lock().unwrap_or_else(PoisonError::into_inner);
-            (idx.dir.clone(), idx.present(&digests))
+            let idx = index.lock().unwrap_or_else(PoisonError::into_inner);
+            (idx.dir.clone(), idx.candidates(&digests))
         };
         let mut found = HashMap::new();
         let mut corrupt = Vec::new();
         for digest in present {
-            match Self::read_record(&dir, &digest).and_then(|raw| parse(&digest, &raw)) {
-                Some(v) => {
-                    found.insert(digest, v);
-                }
-                None => corrupt.push(digest),
+            match Self::read_record(&dir, &digest) {
+                ReadStatus::Found(raw) => match parse(&digest, &raw) {
+                    Some(v) => {
+                        found.insert(digest, v);
+                    }
+                    None => corrupt.push(digest),
+                },
+                ReadStatus::Corrupt => corrupt.push(digest),
+                ReadStatus::Missing => {}
             }
         }
         if !corrupt.is_empty() {
@@ -399,8 +434,49 @@ impl VerdictDisk {
             return;
         }
         let mut index = self.root.scrub.lock().unwrap_or_else(PoisonError::into_inner);
+        let cap = max_entries.min(VERDICT_CACHE_MAX_ENTRIES);
         for (digest, len) in pending {
-            index.record(digest, len, max_entries);
+            index.record(digest, len, cap, VERDICT_CACHE_MAX_BYTES as u64);
+        }
+    }
+
+    /// Disk hit for a commit-level `ExportMode::Check` outcome keyed by `CheckCacheKey` + program.
+    pub(crate) fn check_get(&self, key: &CheckCacheKey) -> Option<ExportOutcome> {
+        let digest = key.digest_with_program(&self.program);
+        let mut by_digest = Self::collect(&self.root.checks, vec![digest.clone()], |d, raw| {
+            let v: CheckDiskValue = serde_json::from_slice(raw).ok()?;
+            (v.v == DISK_VALUE_VERSION
+                && v.key == d
+                && is_cacheable_check_outcome(&v.outcome))
+            .then_some(v.outcome)
+        });
+        by_digest.remove(&digest)
+    }
+
+    /// Persist a commit-level `ExportMode::Check` outcome across isolated worker processes.
+    pub(crate) fn check_insert(&self, key: &CheckCacheKey, outcome: &ExportOutcome, max_entries: usize) {
+        if !is_cacheable_check_outcome(outcome) || max_entries == 0 {
+            return;
+        }
+        let digest = key.digest_with_program(&self.program);
+        let value = CheckDiskValue {
+            v: DISK_VALUE_VERSION,
+            key: digest.clone(),
+            outcome: outcome.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&value) else { return };
+        if bytes.len() as u64 > DISK_ENTRY_MAX_BYTES {
+            return;
+        }
+        let dir = {
+            let mut index = self.root.checks.lock().unwrap_or_else(PoisonError::into_inner);
+            index.ensure_dir();
+            index.dir.clone()
+        };
+        if Self::write_record(&dir, &digest, &bytes) {
+            let mut index = self.root.checks.lock().unwrap_or_else(PoisonError::into_inner);
+            let cap = max_entries.min(CHECK_CACHE_DISK_MAX_ENTRIES);
+            index.record(digest, bytes.len() as u64, cap, CHECK_CACHE_MAX_BYTES as u64);
         }
     }
 
@@ -451,8 +527,9 @@ impl VerdictDisk {
             return;
         }
         let mut index = self.root.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let cap = max_entries.min(VERDICT_CACHE_MAX_ENTRIES);
         for (digest, len) in pending {
-            index.record(digest, len, max_entries);
+            index.record(digest, len, cap, VERDICT_CACHE_MAX_BYTES as u64);
         }
     }
 }
@@ -460,7 +537,8 @@ impl VerdictDisk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export::scrub::{CachedScrubVerdict, ScrubClass, ScrubFinding};
+    use crate::export::scrub::{CachedScrubVerdict, LoadedListRaw, ScrubClass, ScrubFinding};
+    use crate::export::{ExportMode, ExportOptions, ResourceLimits};
 
     /// A fresh `VerdictDisk` on `root`, bypassing the per-process `DISK_ROOTS` registry so a second
     /// handle stands in for a second `fab release export` process.
@@ -474,6 +552,7 @@ mod tests {
             root: Arc::new(DiskRoot {
                 scrub: Mutex::new(KindIndex::new(canonical.join("scrub"))),
                 counts: Mutex::new(KindIndex::new(canonical.join("namecounts"))),
+                checks: Mutex::new(KindIndex::new(canonical.join("checks"))),
             }),
             program: Arc::from(program),
         }
@@ -693,5 +772,242 @@ mod tests {
         assert_eq!(running_program().as_deref(), Some(Path::new("/proc/self/exe")));
         assert_eq!(own_identity().as_deref(), program_identity(&std::env::current_exe().unwrap()).as_deref());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_check_key(commit: &str, names_sha: &str) -> CheckCacheKey {
+        let opts = ExportOptions {
+            repo: PathBuf::from("/tmp/repo"),
+            sha: commit.to_owned(),
+            target: None,
+            mode: ExportMode::Check,
+            names_file: PathBuf::from("/tmp/names.json"),
+            needles_file: PathBuf::from("/tmp/needles.txt"),
+            patterns_setting: None,
+            pull_label: None,
+        };
+        let raw = LoadedListRaw {
+            names_raw: Some(Vec::new()),
+            names_sha256: Some(names_sha.to_owned()),
+            needles_raw: Some(Vec::new()),
+            needles_sha256: Some("needles-sha".to_owned()),
+        };
+        CheckCacheKey::build_if_readable(
+            &opts,
+            Arc::new(PathBuf::from("/tmp/repo/.git")),
+            commit,
+            &ResourceLimits::default(),
+            &raw,
+        )
+        .expect("readable key")
+    }
+
+    fn sample_check_outcome(commit: &str, ok: bool, refusals: Vec<ScrubFinding>) -> ExportOutcome {
+        ExportOutcome {
+            ok,
+            source: commit.to_owned(),
+            commit: None,
+            tag: None,
+            already_exported: false,
+            written: false,
+            kept_files: 12,
+            kept_bytes: 3456,
+            excluded_files: 3,
+            refusals,
+            warnings: vec!["w".to_owned()],
+            summary: "ok".to_owned(),
+        }
+    }
+
+    #[test]
+    fn check_outcome_survives_a_new_process_and_misses_on_other_build_or_corrupt() {
+        let root = scratch("checks");
+        let key_a = sample_check_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "names-1");
+        let key_names2 = sample_check_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "names-2");
+        let outcome = sample_check_outcome("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true, Vec::new());
+
+        let writer = fresh_as(&root, "build-a");
+        writer.check_insert(&key_a, &outcome, 16);
+
+        let reader = fresh_as(&root, "build-a");
+        let got = reader.check_get(&key_a).expect("fresh process must hit persisted check outcome");
+        assert_eq!(got.kept_files, 12);
+        assert_eq!(got.kept_bytes, 3456);
+        assert!(reader.check_get(&key_names2).is_none(), "changed names digest must miss");
+
+        let other_build = fresh_as(&root, "build-b");
+        assert!(other_build.check_get(&key_a).is_none(), "another binary build must miss");
+
+        // Corrupt file must miss and be evicted without loading the full directory index.
+        let digest = key_a.digest_with_program("build-a");
+        let file = root.join("checks").join(format!("{digest}.json"));
+        fs::write(&file, b"{corrupt").unwrap();
+        let after_corrupt = fresh_as(&root, "build-a");
+        assert!(after_corrupt.check_get(&key_a).is_none());
+        assert!(!file.exists(), "corrupt check file must be evicted");
+
+        // Uncacheable refusals (ReachUnavailable / PrivateNamesUnknown / PrivateNeedlesUnknown)
+        // must never be written to disk.
+        for class in [
+            ScrubClass::ReachUnavailable,
+            ScrubClass::PrivateNamesUnknown,
+            ScrubClass::PrivateNeedlesUnknown,
+        ] {
+            let bad = sample_check_outcome(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                false,
+                vec![ScrubFinding::new(class, "x", "transient")],
+            );
+            writer.check_insert(&key_a, &bad, 16);
+            assert!(fresh_as(&root, "build-a").check_get(&key_a).is_none());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_does_not_scan_unrelated_directory_entries() {
+        let root = scratch("lazy-read");
+        let repo = Arc::new(PathBuf::from("/tmp/repo/.git"));
+        let items = [("src/f.rs", "100644", "oid1")];
+
+        let writer = fresh(&root);
+        writer.scrub_insert_many(
+            &repo,
+            "p",
+            vec![("src/f.rs".to_owned(), "100644".to_owned(), "oid1".to_owned(), verdict(42))],
+            1024,
+        );
+        // Plant 500 unrelated <64-hex>.json files simulating a large warm scrub directory.
+        let scrub_dir = root.join("scrub");
+        for i in 0..500u32 {
+            let name = format!("{i:064x}.json");
+            fs::write(scrub_dir.join(name), b"{}").unwrap();
+        }
+
+        let reader = fresh(&root);
+        let hits = reader.scrub_get_many(&repo, "p", &items);
+        assert_eq!(hits.get("src/f.rs").map(|v| v.blob_len), Some(42));
+        assert!(
+            !reader.root.scrub.lock().unwrap().loaded,
+            "read-only scrub lookup must probe requested digests directly without loading the full directory"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn program_identity_matches_one_shot_sha256_across_chunks_and_symlinks() {
+        let dir = scratch("identity-parity");
+        let empty = dir.join("empty");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(program_identity(&empty), Some(sha256_hex(b"")));
+
+        // Span multiple 1 MiB streaming chunks plus a non-aligned tail.
+        let multi = dir.join("multi");
+        let payload: Vec<u8> = (0..(2 * (1 << 20) + 12_345)).map(|i| (i % 251) as u8).collect();
+        fs::write(&multi, &payload).unwrap();
+        let expected = sha256_hex(&fs::read(&multi).unwrap());
+        assert_eq!(program_identity(&multi).as_deref(), Some(expected.as_str()));
+
+        let link = dir.join("multi-link");
+        std::os::unix::fs::symlink(&multi, &link).unwrap();
+        assert_eq!(
+            program_identity(&link).as_deref(),
+            Some(expected.as_str()),
+            "symlink to regular file must match one-shot sha256"
+        );
+
+        assert_eq!(program_identity(&dir), None, "directory must not produce a program identity");
+
+        #[cfg(target_os = "linux")]
+        {
+            let via_proc = program_identity(Path::new("/proc/self/exe")).expect("/proc/self/exe must hash");
+            let via_path = program_identity(&std::env::current_exe().unwrap()).expect("current_exe must hash");
+            assert_eq!(via_proc, via_path);
+            assert_eq!(via_proc.len(), 64);
+            assert!(fleetd_infra::crypto::hex_decode_lower(&via_proc).is_some());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn program_identity_streams_without_full_file_allocation() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        const PROBE_PATH_ENV: &str = "FLEET_TEST_VERDICTDISK_STREAM_PATH";
+        const PROBE_EXPECT_ENV: &str = "FLEET_TEST_VERDICTDISK_STREAM_EXPECT";
+        const FILE_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_HWM_DELTA_BYTES: u64 = 16 * 1024 * 1024;
+
+        if let Some(probe_path) = std::env::var_os(PROBE_PATH_ENV) {
+            let expected = std::env::var(PROBE_EXPECT_ENV).expect("expected digest env var");
+            let before = fleetd_infra::heap::read_process_memory()
+                .vm_hwm_bytes
+                .expect("/proc/self/status must report VmHWM");
+            let got = program_identity(Path::new(&probe_path))
+                .expect("program_identity must hash 64 MiB sparse file");
+            let after = fleetd_infra::heap::read_process_memory()
+                .vm_hwm_bytes
+                .expect("/proc/self/status must report VmHWM");
+            assert_eq!(got, expected, "streamed digest must match exact file sha256");
+            let delta = after.saturating_sub(before);
+            assert!(
+                delta < MAX_HWM_DELTA_BYTES,
+                "program_identity allocated too much peak RSS on a {} MiB file: before={} MiB after={} MiB delta={} MiB (limit {} MiB)",
+                FILE_BYTES / (1024 * 1024),
+                before / (1024 * 1024),
+                after / (1024 * 1024),
+                delta / (1024 * 1024),
+                MAX_HWM_DELTA_BYTES / (1024 * 1024),
+            );
+            return;
+        }
+
+        let dir = scratch("stream-hwm");
+        let big = dir.join("sparse-64mib.bin");
+        let head = b"verdictdisk-head";
+        let tail = b"verdictdisk-tail";
+        {
+            let mut f = fs::File::create(&big).unwrap();
+            f.write_all(head).unwrap();
+            f.set_len(FILE_BYTES).unwrap();
+            f.seek(SeekFrom::Start(FILE_BYTES - tail.len() as u64)).unwrap();
+            f.write_all(tail).unwrap();
+        }
+
+        // Compute the expected digest streamingly so the parent test process stays lean too.
+        let mut expected_hasher = fleetd_infra::crypto::Sha256Running::new();
+        expected_hasher.update(head);
+        let zeros = vec![0u8; 1 << 20];
+        let mut remaining = FILE_BYTES as usize - head.len() - tail.len();
+        while remaining > 0 {
+            let step = remaining.min(zeros.len());
+            expected_hasher.update(&zeros[..step]);
+            remaining -= step;
+        }
+        expected_hasher.update(tail);
+        let expected = expected_hasher.hexdigest();
+
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "export::verdictdisk::tests::program_identity_streams_without_full_file_allocation",
+                "--nocapture",
+            ])
+            .env(PROBE_PATH_ENV, &big)
+            .env(PROBE_EXPECT_ENV, &expected)
+            .output()
+            .expect("spawn isolated VmHWM probe");
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "isolated streaming HWM probe failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 }

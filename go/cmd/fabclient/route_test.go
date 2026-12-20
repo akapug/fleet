@@ -47,7 +47,7 @@ func captureRouted(args []string) (int, string, string) {
 
 func startRouteStub(t *testing.T, handler func(op string, req map[string]any) map[string]any) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "current-cmd-route-")
+	dir, err := os.MkdirTemp("/tmp", "fab-cmd-route-")
 	if err != nil {
 		t.Fatal(err)
 	}

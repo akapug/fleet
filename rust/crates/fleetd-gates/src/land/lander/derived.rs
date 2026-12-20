@@ -180,7 +180,7 @@ fn set_value(v: Option<&String>) -> bool {
 fn is_door_structured(rule: &MergeRule) -> bool {
     !matches!(
         rule,
-        MergeRule::AppendOnly | MergeRule::KeyedJsonl { .. } | MergeRule::ManifestGen3Pin { .. }
+        MergeRule::AppendOnly | MergeRule::KeyedJsonl { .. } | MergeRule::ManifestCommitPin { .. }
     )
 }
 
@@ -453,7 +453,7 @@ impl Lander {
             }
         }
         let regen_on = self.regen_policy(where_).ok().flatten().is_some();
-        let door = MergePolicy::default_current();
+        let door = MergePolicy::default_policy();
         let none = BTreeMap::new();
         let rules: BTreeMap<&str, Option<Rule>> =
             paths.iter().map(|p| (*p, rule_of(p, attrs.get(*p).unwrap_or(&none), regen_on, &door))).collect();

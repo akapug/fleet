@@ -1,6 +1,6 @@
 
 use std::cell::RefCell;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -327,12 +327,55 @@ pub struct Merged {
     pub conflicted: Vec<String>,
 }
 
-/// One repository the land service reads, with its helpers.
+/// Maximum immutable commit headers cached per `Repo` (`CommitCache`).
+pub(crate) const COMMIT_CACHE_MAX: usize = 16_384;
+
+#[derive(Default)]
+struct CommitCache {
+    map: HashMap<String, Commit>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl CommitCache {
+    fn entry_bytes(oid: &str, c: &Commit) -> usize {
+        oid.len() * 2
+            + c.tree.capacity()
+            + c.parents.capacity() * std::mem::size_of::<String>()
+            + c.parents.iter().map(String::capacity).sum::<usize>()
+            + std::mem::size_of::<Commit>()
+            + std::mem::size_of::<String>() * 2
+    }
+
+    fn get(&self, oid: &str) -> Option<Commit> {
+        self.map.get(oid).cloned()
+    }
+
+    fn insert(&mut self, oid: String, commit: Commit) {
+        if self.map.contains_key(&oid) {
+            return;
+        }
+        while self.map.len() >= COMMIT_CACHE_MAX {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(Self::entry_bytes(&oldest, &evicted));
+            }
+        }
+        self.bytes = self.bytes.saturating_add(Self::entry_bytes(&oid, &commit));
+        self.order.push_back(oid.clone());
+        self.map.insert(oid, commit);
+    }
+}
+
+/// One repository the land service reads, with its helpers and bounded immutable commit-header cache.
 pub struct Repo {
     dir: PathBuf,
     env: Arc<[(String, String)]>,
     cat: Mutex<Option<Helper>>,
     merge: Mutex<Option<Helper>>,
+    commits: Mutex<CommitCache>,
 }
 
 impl Repo {
@@ -342,7 +385,12 @@ impl Repo {
             env: current_env().unwrap_or_else(|| Arc::from([])),
             cat: Mutex::new(None),
             merge: Mutex::new(None),
+            commits: Mutex::new(CommitCache::default()),
         }
+    }
+
+    pub(crate) fn commit_cache_stats(&self) -> Option<(usize, usize)> {
+        self.commits.try_lock().ok().map(|g| (g.map.len(), g.bytes))
     }
 
     pub fn dir(&self) -> &Path {
@@ -397,12 +445,18 @@ impl Repo {
         })
     }
 
-    /// A commit's tree, parents and committer time.
+    /// A commit's tree, parents and committer time, served from the bounded immutable OID cache when held.
     pub fn commit(&self, oid: &str) -> Result<Commit, String> {
+        if !is_oid(oid) {
+            return Err(format!("{oid} is not an object id"));
+        }
+        if let Some(cached) = self.commits.lock().unwrap_or_else(|p| p.into_inner()).get(oid) {
+            return Ok(cached);
+        }
         self.commit_and_message(oid).map(|(c, _)| c)
     }
 
-    /// A commit and its message, read through the helper.
+    /// A commit and its message, read through the helper (also populates the immutable commit-header cache).
     pub fn commit_and_message(&self, oid: &str) -> Result<(Commit, String), String> {
         if !is_oid(oid) {
             return Err(format!("{oid} is not an object id"));
@@ -437,6 +491,7 @@ impl Repo {
         if !is_oid(&commit.tree) {
             return Err(format!("commit {oid} names no tree"));
         }
+        self.commits.lock().unwrap_or_else(|p| p.into_inner()).insert(oid.to_owned(), commit.clone());
         Ok((commit, message.to_owned()))
     }
 
@@ -472,61 +527,264 @@ impl Repo {
     }
 
     /// The commits `tip` holds that `base` does not, counted up to `max` (git rev-list --count base..tip).
+    /// Walks `base` and `tip` concurrently in newest-first timestamp order (paint-down-to-common) instead of
+    /// streaming the entire history of `base` down to root.
     pub fn ahead(&self, base: &str, tip: &str, max: usize) -> Result<usize, String> {
-        let mut behind = HashSet::new();
-        let mut stack = vec![base.to_owned()];
-        while let Some(oid) = stack.pop() {
-            if behind.len() >= max {
-                return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(base)));
+        if base == tip {
+            let _ = self.commit(base)?;
+            return Ok(0);
+        }
+        const FLAG_BASE: u8 = 1;
+        const FLAG_TIP: u8 = 2;
+
+        let base_c = self.commit(base)?;
+        let tip_c = self.commit(tip)?;
+
+        let mut flags: HashMap<String, u8> = HashMap::new();
+        let mut heap: BinaryHeap<(i64, String)> = BinaryHeap::new();
+        let mut in_heap_tip_only: HashSet<String> = HashSet::new();
+        let mut tip_only: HashSet<String> = HashSet::new();
+        let mut expanded_base: HashSet<String> = HashSet::new();
+        let mut parents_of: HashMap<String, Vec<String>> = HashMap::new();
+        let mut visited_base = 1usize;
+        let mut visited_tip = 1usize;
+
+        flags.insert(base.to_owned(), FLAG_BASE);
+        flags.insert(tip.to_owned(), FLAG_TIP);
+        in_heap_tip_only.insert(tip.to_owned());
+        heap.push((base_c.time, base.to_owned()));
+        heap.push((tip_c.time, tip.to_owned()));
+
+        let paint_base_visited = |start: &str,
+                                  flags: &mut HashMap<String, u8>,
+                                  tip_only: &mut HashSet<String>,
+                                  in_heap_tip_only: &mut HashSet<String>,
+                                  parents_of: &HashMap<String, Vec<String>>| {
+            let mut stack = vec![start.to_owned()];
+            while let Some(cur) = stack.pop() {
+                tip_only.remove(&cur);
+                in_heap_tip_only.remove(&cur);
+                if let Some(ps) = parents_of.get(&cur) {
+                    for p in ps {
+                        let entry = flags.entry(p.clone()).or_insert(0);
+                        if *entry & FLAG_BASE == 0 {
+                            *entry |= FLAG_BASE;
+                            stack.push(p.clone());
+                        }
+                    }
+                }
             }
-            if behind.insert(oid.clone()) {
-                stack.extend(self.commit(&oid)?.parents);
+        };
+
+        // Dates order work; they never prove non-reachability. Once TIP is exhausted,
+        // try one graph cut. If inconclusive, keep painting BASE under the same walk cap.
+        let mut checked_cut = false;
+        while let Some((_, oid)) = heap.pop() {
+            if in_heap_tip_only.is_empty() {
+                if tip_only.is_empty() {
+                    return Ok(0);
+                }
+                if !checked_cut {
+                    checked_cut = true;
+                    // A meeting point may be queued twice (once per side).
+                    let sole_frontier = heap.iter().all(|(_, other)| *other == oid).then_some(oid.as_str());
+                    if Self::ahead_proven(base, sole_frontier, &tip_only, &parents_of) {
+                        return Ok(tip_only.len());
+                    }
+                }
+            }
+            in_heap_tip_only.remove(&oid);
+            let f = flags.get(&oid).copied().unwrap_or(0);
+            if f & FLAG_BASE != 0 {
+                if !expanded_base.insert(oid.clone()) {
+                    continue;
+                }
+                let c = self.commit(&oid)?;
+                for p in c.parents {
+                    let cur = flags.get(&p).copied().unwrap_or(0);
+                    if cur & FLAG_BASE != 0 {
+                        continue;
+                    }
+                    if cur == 0 {
+                        visited_base += 1;
+                        if visited_base > max {
+                            return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(base)));
+                        }
+                    }
+                    flags.insert(p.clone(), cur | FLAG_BASE);
+                    if cur & FLAG_TIP != 0 {
+                        paint_base_visited(&p, &mut flags, &mut tip_only, &mut in_heap_tip_only, &parents_of);
+                    }
+                    if !expanded_base.contains(&p) {
+                        let pc = self.commit(&p)?;
+                        heap.push((pc.time, p));
+                    }
+                }
+            } else if f & FLAG_TIP != 0 {
+                if tip_only.insert(oid.clone()) && tip_only.len() > max {
+                    return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(tip)));
+                }
+                let c = self.commit(&oid)?;
+                parents_of.insert(oid.clone(), c.parents.clone());
+                for p in c.parents {
+                    let cur = flags.get(&p).copied().unwrap_or(0);
+                    if cur != 0 {
+                        continue;
+                    }
+                    visited_tip += 1;
+                    if visited_tip > max {
+                        return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(tip)));
+                    }
+                    let pc = self.commit(&p)?;
+                    flags.insert(p.clone(), FLAG_TIP);
+                    in_heap_tip_only.insert(p.clone());
+                    heap.push((pc.time, p));
+                }
             }
         }
-        let mut ahead = HashSet::new();
-        let mut stack = vec![tip.to_owned()];
-        while let Some(oid) = stack.pop() {
-            if behind.contains(&oid) || !ahead.insert(oid.clone()) {
-                continue;
-            }
-            if ahead.len() > max {
-                return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(tip)));
-            }
-            stack.extend(self.commit(&oid)?.parents);
-        }
-        Ok(ahead.len())
+
+        Ok(tip_only.len())
     }
 
-    /// Every merge base of two commits (git merge-base --all): the common ancestors no other common ancestor descends from.
-    pub fn merge_bases(&self, a: &str, b: &str, max: usize) -> Result<Vec<String>, String> {
-        let reach = |from: &str| -> Result<HashSet<String>, String> {
-            let mut got = HashSet::new();
-            let mut stack = vec![from.to_owned()];
-            while let Some(oid) = stack.pop() {
-                if got.len() > max {
-                    return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(from)));
-                }
-                if got.insert(oid.clone()) {
-                    stack.extend(self.commit(&oid)?.parents);
-                }
+    /// A strict descendant of BASE cannot also be its ancestor. At a simple fork, every
+    /// unvisited BASE path passes through the sole remaining frontier commit. Its strict
+    /// descendants still marked TIP-only are therefore also safe to count. Never infer
+    /// this from just one arm of a merge when other BASE paths remain.
+    fn ahead_proven(
+        base: &str,
+        sole_frontier: Option<&str>,
+        tip_only: &HashSet<String>,
+        parents_of: &HashMap<String, Vec<String>>,
+    ) -> bool {
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for child in tip_only {
+            for parent in &parents_of[child] {
+                children.entry(parent).or_default().push(child);
             }
-            Ok(got)
-        };
-        let (ra, rb) = (reach(a)?, reach(b)?);
-        let common: HashSet<&String> = ra.intersection(&rb).collect();
-        let mut below = HashSet::new();
-        for oid in &common {
-            for parent in self.commit(oid)?.parents {
-                let mut stack = vec![parent];
-                while let Some(p) = stack.pop() {
-                    if below.insert(p.clone()) {
-                        stack.extend(self.commit(&p)?.parents);
+        }
+        let mut proven = HashSet::new();
+        let mut stack = vec![base];
+        stack.extend(sole_frontier);
+        while let Some(parent) = stack.pop() {
+            if let Some(kids) = children.get(parent) {
+                for &child in kids {
+                    if proven.insert(child) {
+                        stack.push(child);
                     }
                 }
             }
         }
-        let mut bases: Vec<String> = common.into_iter().filter(|c| !below.contains(*c)).cloned().collect();
+        proven.len() == tip_only.len()
+    }
+
+    /// Every merge base of two commits (git merge-base --all): the common ancestors no other common ancestor descends
+    /// from. Uses Git's paint-down-to-common priority walk so near-tip forks stop at the merge base instead of
+    /// streaming the entire repository history three times.
+    pub fn merge_bases(&self, a: &str, b: &str, max: usize) -> Result<Vec<String>, String> {
+        if a == b {
+            let _ = self.commit(a)?;
+            return Ok(vec![a.to_owned()]);
+        }
+        const FLAG_A: u8 = 1;
+        const FLAG_B: u8 = 2;
+        const FLAG_STALE: u8 = 4;
+        const FLAG_RESULT: u8 = 8;
+
+        let ca = self.commit(a)?;
+        let cb = self.commit(b)?;
+
+        let mut flags: HashMap<String, u8> = HashMap::new();
+        let mut heap: BinaryHeap<(i64, String)> = BinaryHeap::new();
+        let mut in_heap: HashSet<String> = HashSet::new();
+        let mut non_stale_in_heap: HashSet<String> = HashSet::new();
+        let mut candidates: Vec<String> = Vec::new();
+        let mut visited = 2usize;
+        if visited > max {
+            return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(a)));
+        }
+
+        flags.insert(a.to_owned(), FLAG_A);
+        flags.insert(b.to_owned(), FLAG_B);
+        in_heap.insert(a.to_owned());
+        in_heap.insert(b.to_owned());
+        non_stale_in_heap.insert(a.to_owned());
+        non_stale_in_heap.insert(b.to_owned());
+        heap.push((ca.time, a.to_owned()));
+        heap.push((cb.time, b.to_owned()));
+
+        while !non_stale_in_heap.is_empty() {
+            let Some((_, oid)) = heap.pop() else {
+                break;
+            };
+            in_heap.remove(&oid);
+            non_stale_in_heap.remove(&oid);
+            let f = flags.get(&oid).copied().unwrap_or(0);
+            let prop = if (f & (FLAG_A | FLAG_B)) == (FLAG_A | FLAG_B) && (f & FLAG_STALE) == 0 {
+                if f & FLAG_RESULT == 0 {
+                    flags.insert(oid.clone(), f | FLAG_RESULT);
+                    candidates.push(oid.clone());
+                }
+                FLAG_A | FLAG_B | FLAG_STALE
+            } else {
+                f & (FLAG_A | FLAG_B | FLAG_STALE)
+            };
+            let c = self.commit(&oid)?;
+            for p in c.parents {
+                let cur = flags.get(&p).copied().unwrap_or(0);
+                if (cur & prop) == prop {
+                    continue;
+                }
+                if cur == 0 {
+                    visited += 1;
+                    if visited > max {
+                        return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(a)));
+                    }
+                }
+                let next = cur | prop;
+                flags.insert(p.clone(), next);
+                let pc = self.commit(&p)?;
+                if in_heap.insert(p.clone()) {
+                    heap.push((pc.time, p.clone()));
+                }
+                if next & FLAG_STALE == 0 {
+                    non_stale_in_heap.insert(p);
+                } else {
+                    non_stale_in_heap.remove(&p);
+                }
+            }
+        }
+
+        let mut bases: Vec<String> = candidates
+            .into_iter()
+            .filter(|c| flags.get(c).copied().unwrap_or(0) & FLAG_STALE == 0)
+            .collect();
         bases.sort();
+        bases.dedup();
+        if bases.len() > 1 {
+            // Criss-cross + skewed timestamp safety: remove any candidate reachable from another candidate.
+            let mut redundant = vec![false; bases.len()];
+            for i in 0..bases.len() {
+                if redundant[i] {
+                    continue;
+                }
+                for j in 0..bases.len() {
+                    if i == j || redundant[j] {
+                        continue;
+                    }
+                    if self.is_ancestor(&bases[i], &bases[j], max, i64::MAX / 2)? {
+                        redundant[i] = true;
+                        break;
+                    }
+                }
+            }
+            let mut keep = Vec::with_capacity(bases.len());
+            for (idx, b_oid) in bases.into_iter().enumerate() {
+                if !redundant[idx] {
+                    keep.push(b_oid);
+                }
+            }
+            bases = keep;
+        }
         Ok(bases)
     }
 

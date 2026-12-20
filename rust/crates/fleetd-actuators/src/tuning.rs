@@ -3,6 +3,7 @@ use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::regex::{python as py_regex, Regex};
 use fleetd_infra::time::{parse_date, UtcTimestamp, Zone};
+use fleetd_store::settings::products_write::{SetOpts, WriteResult};
 use fleetd_store::settings::{catalog::Catalog, products::Product, val as sval};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -20,12 +21,20 @@ const DEFAULT_MAX_AGE_S: f64 = 3600.0;
 const DEFAULT_WINDOW_S: f64 = 21600.0;
 const DEFAULT_OVER: i64 = 5;
 const DEFAULT_RETAIN_DAYS: i64 = 29;
+const DEFAULT_STEP_DWELL_S: f64 = 3600.0;
+const DEFAULT_CAP_BIND_MIN: i64 = 2;
+const DEFAULT_CAP_BIND_WINDOW: usize = 3;
+const DEFAULT_LAND_RUNS: &str = "~/.local/state/current-land/land_runs.jsonl";
+/// The `who` the step arm's ledger rows carry; the dwell clock reads only its own writes back.
+const STEP_WHO: &str = "fleet-tuning";
 
 pub const USAGE: &str = concat!(
     "usage: fleet tuning [--json] [--dry]\n",
     "  each bracketed knob (fleetd/defaults/tuning-brackets.json plus the tuning.overlay_file overlay): its live value,\n",
     "  its strict and loose edges (PROVEN or UNPROVEN), the sensors that fire, and the next value a move would try.\n",
-    "  A read: it posts nothing and writes nothing. --install-timer is refused by name (the door renders the unit).",
+    "  A sensor firing on a knob whose key tuning.apply_keys lists takes ONE bracket step through the settings door,\n",
+    "  at most once per key per tuning.step_dwell_s; every other knob stays a read. --dry reports the step, writes nothing.\n",
+    "  --install-timer is refused by name (the door renders the unit).",
 );
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +123,13 @@ struct SettingsCfg {
     sensor_window_s: f64,
     sensor_over: i64,
     retain_days: i64,
+    apply_keys: Vec<String>,
+    step_dwell_s: f64,
+    cap_keys: Vec<String>,
+    cap_bind_min: i64,
+    cap_bind_window: usize,
+    /// `release.follow.land_runs`: the land driver's outcome ledger the cap gate reads.
+    land_runs: String,
 }
 
 pub fn tick_main(
@@ -140,13 +156,14 @@ pub fn tick_main(
         return 2;
     }
     let as_json = words.contains(&"--json");
+    let dry = words.contains(&"--dry");
     let root = abs_path(Path::new(state_root.as_deref().unwrap_or("")));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    let fleet_prod = Product::fleet(&root, fab_home.as_deref(), Catalog::shipped_fleet());
+    let fleet_prod = Product::fleet(&root, fab_home.as_deref(), Catalog::shipped_fleet_arc());
     let fab_prod = fab_home.as_deref().map(|fh| Product::fab(fh, Some(&root), Catalog::shipped_fab()));
     let cfg = load_settings(&fleet_prod);
     if !cfg.enabled {
@@ -155,7 +172,6 @@ pub fn tick_main(
     }
 
     let overlay_path = expand_overlay(&cfg.overlay_file, &root);
-    let incident_path = expand_path(&cfg.incident_state_file, &root);
     let (knobs, problems) = load_catalog(SHIPPED_BRACKETS, Some(&overlay_path));
 
     let products = Products {
@@ -168,8 +184,8 @@ pub fn tick_main(
         problems,
         &products,
         &root,
-        &incident_path,
         &cfg,
+        dry,
     );
     if as_json {
         let _ = writeln!(out, "{}", pyjson::dumps_spaced(&sort_py(&report.doc)));
@@ -214,6 +230,16 @@ fn load_settings(fleet: &Product) -> SettingsCfg {
     };
     let num_k = |k: &str, def: f64| get(k).and_then(|v| py_to_num(&v)).map_or(def, Num::as_f64);
     let retain = num_k("friction.retain_days", DEFAULT_RETAIN_DAYS as f64) as i64;
+    let apply_keys = get("tuning.apply_keys")
+        .and_then(|v| sval::as_list(&v).map(|xs| {
+            xs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+        }))
+        .unwrap_or_default();
+    let cap_keys = get("tuning.cap_keys")
+        .and_then(|v| sval::as_list(&v).map(|xs| {
+            xs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+        }))
+        .unwrap_or_default();
     SettingsCfg {
         enabled: get("tuning.enabled").and_then(|v| sval::as_bool(&v)).unwrap_or(true),
         overlay_file: str_k("tuning.overlay_file", DEFAULT_OVERLAY),
@@ -222,6 +248,12 @@ fn load_settings(fleet: &Product) -> SettingsCfg {
         sensor_window_s: num_k("tuning.sensor_window_s", DEFAULT_WINDOW_S),
         sensor_over: num_k("tuning.sensor_over", DEFAULT_OVER as f64) as i64,
         retain_days: if retain > 0 { retain } else { DEFAULT_RETAIN_DAYS },
+        apply_keys,
+        step_dwell_s: num_k("tuning.step_dwell_s", DEFAULT_STEP_DWELL_S),
+        cap_keys,
+        cap_bind_min: num_k("tuning.cap_bind_min", DEFAULT_CAP_BIND_MIN as f64) as i64,
+        cap_bind_window: num_k("tuning.cap_bind_window", DEFAULT_CAP_BIND_WINDOW as f64) as usize,
+        land_runs: str_k("release.follow.land_runs", DEFAULT_LAND_RUNS),
     }
 }
 
@@ -785,7 +817,9 @@ fn read_incident_state_result(
     if !matches!(doc, PyJson::Object(_)) {
         return Err("not an object".into());
     }
-    let at = parse_ts(doc.get("at")).ok_or_else(|| "missing at".to_string())?;
+    let at = parse_ts(doc.get("at"))
+        .or_else(|| parse_ts(doc.get("updated_at")))
+        .ok_or_else(|| "missing at or updated_at".to_string())?;
     if now - at > max_age_s {
         return Err("stale at".into());
     }
@@ -793,13 +827,27 @@ fn read_incident_state_result(
     if let Some(incidents @ PyJson::Object(_)) = doc.get("incidents") {
         for id in want {
             if let Some(row @ PyJson::Object(_)) = incidents.get(id) {
-                let status = row.get("status").and_then(PyJson::as_str).map(str::to_string);
-                let detail = row.get("detail").and_then(PyJson::as_str).unwrap_or("").to_string();
-                out.insert(id.clone(), (status, detail));
+                out.insert(id.clone(), incident_row_fields(row));
+            }
+        }
+    } else if let Some(PyJson::Array(rows)) = doc.get("rows") {
+        // Resident shape: {"rows": [{"id": ..., "status": ..., "detail": ...}, ...]}
+        for id in want {
+            if let Some(row) = rows
+                .iter()
+                .find(|row| row.get("id").and_then(PyJson::as_str) == Some(id.as_str()))
+            {
+                out.insert(id.clone(), incident_row_fields(row));
             }
         }
     }
     Ok(out)
+}
+
+fn incident_row_fields(row: &PyJson) -> (Option<String>, String) {
+    let status = row.get("status").and_then(PyJson::as_str).map(str::to_string);
+    let detail = row.get("detail").and_then(PyJson::as_str).unwrap_or("").to_string();
+    (status, detail)
 }
 
 fn friction_generations(global_dir: &Path, since: f64, now: f64, retain_days: i64) -> Vec<PathBuf> {
@@ -1022,15 +1070,191 @@ fn sort_py(v: &PyJson) -> PyJson {
     }
 }
 
+
+fn step_value(n: Num) -> sval::Value {
+    match n {
+        Num::Int(i) => sval::Value::Int(i.to_string()),
+        Num::Float(f) => sval::Value::Float(f),
+    }
+}
+
+/// The epoch of this arm's own last `set` on `key` in the product's settings ledger
+/// (`settings-changes.jsonl`, read a line at a time like `history_lines`): the dwell clock.
+/// Only rows `STEP_WHO` wrote count — a person's write is a new value to judge, not a step.
+fn last_step_at(prod: &Product, key: &str) -> Result<Option<f64>, &'static str> {
+    let file = match open_no_follow(&prod.changes_path(), OpenOptions::new().read(true), true) {
+        Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => file,
+        Ok(_) => return Err("settings ledger is not a regular file"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot open settings ledger"),
+    };
+    let mut newest: Option<f64> = None;
+    for line in fleetd_infra::lines::Lines::new(file, 0).text() {
+        let line = line.map_err(|_| "cannot read settings ledger")?;
+        let t = line.trim();
+        if t.is_empty() || !t.contains(key) {
+            continue;
+        }
+        let obj = sval::loads_strict(t).map_err(|_| "invalid settings ledger row")?;
+        if obj.get("key").and_then(sval::Value::as_str) != Some(key) {
+            continue;
+        }
+        let who = obj.get("who").or_else(|| obj.get("by")).and_then(sval::Value::as_str);
+        if who != Some(STEP_WHO) {
+            continue;
+        }
+        let op = obj
+            .get("op")
+            .or_else(|| obj.get("action"))
+            .and_then(sval::Value::as_str)
+            .unwrap_or("set");
+        if op != "set" {
+            continue;
+        }
+        let ts = parse_ts(obj.get("ts")).ok_or("invalid tuning timestamp")?;
+        newest = Some(newest.map_or(ts, |n: f64| n.max(ts)));
+    }
+    Ok(newest)
+}
+
+/// What the step arm did (or would do under `--dry`) for one fired sensor finding.
+struct StepOutcome {
+    applied: bool,
+    line: String,
+}
+
+fn cap_binding(cfg: &SettingsCfg, global_dir: &Path) -> (usize, usize) {
+    let path = expand_path(&cfg.land_runs, global_dir);
+    let Ok(bytes) = read_regular(&path) else { return (0, 0) };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return (0, 0) };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ready: Vec<bool> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(row) = sval::loads_strict(line) else { continue };
+        if row.get("outcome").and_then(sval::Value::as_str) != Some("pushed") {
+            continue;
+        }
+        let Some(sha) = row
+            .get("pushed")
+            .and_then(|p| p.get("sha"))
+            .and_then(sval::Value::as_str)
+        else {
+            continue;
+        };
+        if !seen.insert(sha.to_string()) {
+            continue;
+        }
+        let bound = row
+            .get("capped_ready")
+            .and_then(sval::as_f64)
+            .unwrap_or(0.0)
+            >= 1.0;
+        ready.push(bound);
+    }
+    let window = cfg.cap_bind_window.max(1);
+    let last: Vec<bool> = ready.iter().rev().take(window).copied().collect();
+    let binding = last.iter().filter(|b| **b).count();
+    (last.len(), binding)
+}
+
+#[allow(clippy::too_many_arguments)] // the finding, the product, the settings and the clock each need their own
+fn attempt_step(
+    entry: &KnobEntry,
+    val: Num,
+    (finding, reading): (&Finding, &str),
+    prod: Option<&Product>,
+    cfg: &SettingsCfg,
+    global_dir: &Path,
+    now: f64,
+    dry: bool,
+) -> StepOutcome {
+    let refused = |line: String| StepOutcome { applied: false, line };
+    if finding.kind != "sensor" {
+        return refused(format!("step: none — a {} finding never writes", finding.kind));
+    }
+    let Some(nxt) = finding.next else {
+        return refused("step: none — the bracket names no next value".into());
+    };
+    if !cfg.apply_keys.iter().any(|k| k == &entry.key) {
+        return refused(format!("step: none — {} is not in tuning.apply_keys", entry.key));
+    }
+    if finding.side == Some(STRICT) && cfg.cap_keys.iter().any(|k| k == &entry.key) {
+        let (trains, binding) = cap_binding(cfg, global_dir);
+        if (binding as i64) < cfg.cap_bind_min {
+            return refused(format!(
+                "step: refused — {} cap not binding: capped_ready {binding} in last {trains} trains",
+                entry.key
+            ));
+        }
+    }
+    let Some(prod) = prod else {
+        return refused(format!("step: none — the {} settings product is not bound here", entry.product));
+    };
+    // A timer and a manual run can overlap. Bind the dwell read to the version
+    // the settings door checks under its writer lock.
+    let version = match prod.version() {
+        Ok(version) => version,
+        Err(why) => return refused(format!("step: refused — settings version unknown: {why}")),
+    };
+    let last = match last_step_at(prod, &entry.key) {
+        Ok(last) => last,
+        Err(why) => return refused(format!("step: refused — dwell unknown: {why}")),
+    };
+    if let Some(last) = last {
+        let ago = now - last;
+        if ago < cfg.step_dwell_s {
+            return refused(format!(
+                "step: refused — {} stepped {:.0}s ago, inside the {}s dwell",
+                entry.key,
+                ago,
+                cfg.step_dwell_s
+            ));
+        }
+    }
+    let because = format!(
+        "fleet tuning bracket step {} -> {} on {} ({}; {reading})",
+        val.display(),
+        nxt.display(),
+        entry.key,
+        finding.sig
+    );
+    if dry {
+        return StepOutcome {
+            applied: false,
+            line: format!("step: dry — would set {} = {}", entry.key, nxt.display()),
+        };
+    }
+    let opts = SetOpts { because: &because, expected_version: Some(version), ..SetOpts::default() };
+    match prod.set_key(&entry.key, step_value(nxt), STEP_WHO, &opts, &|_| Ok(())) {
+        WriteResult::Wrote { new_value, .. } => StepOutcome {
+            applied: true,
+            line: format!("step: wrote {} = {} ({})", entry.key, sval::repr_py(&new_value), because),
+        },
+        WriteResult::Unchanged(line) => StepOutcome {
+            applied: false,
+            line: format!("step: unchanged — {line}"),
+        },
+        WriteResult::Refused(why) => refused(format!("step: refused — {why}")),
+        WriteResult::VersionConflict => refused("step: refused — settings version conflict".into()),
+        WriteResult::AdmitDenied(why) => refused(format!("step: refused — admit: {why}")),
+        WriteResult::UnknownKey(k) => refused(format!("step: refused — {k} is not a settings key")),
+    }
+}
+
 fn run_pass(
     now: f64,
     knobs: &BTreeMap<String, KnobEntry>,
     mut problems: Vec<String>,
     products: &Products<'_>,
     global_dir: &Path,
-    incident_path: &Path,
     cfg: &SettingsCfg,
+    dry: bool,
 ) -> PassReport {
+    let incident_path = expand_path(&cfg.incident_state_file, global_dir);
     let mut want = BTreeSet::new();
     for entry in knobs.values().filter(|e| e.tunable) {
         for spec in entry.strict_sensors.iter().chain(&entry.loose_sensors) {
@@ -1042,7 +1266,7 @@ fn run_pass(
     let incidents = if want.is_empty() {
         None
     } else {
-        read_incident_state_result(incident_path, &want, cfg.sensor_max_age_s, now).ok()
+        read_incident_state_result(&incident_path, &want, cfg.sensor_max_age_s, now).ok()
     };
 
     let mut scans: Vec<LedgerScan<'_>> = Vec::new();
@@ -1068,6 +1292,7 @@ fn run_pass(
     let mut knobs_py = Vec::new();
     let mut text_rows = Vec::new();
     let mut unreadable = 0usize;
+    let mut steps_applied = 0usize;
 
     for (knob, entry) in knobs {
         let (val_opt, source) = resolve_value(products, entry, now);
@@ -1104,7 +1329,14 @@ fn run_pass(
                                     .as_ref()
                                     .map(|(p, _)| format!(" /{p}/"))
                                     .unwrap_or_default();
-                                ("incident", Some(true), format!("incident {id} RED{suffix}"))
+                                // The land probe emits only aggregate measurements. Keep unrelated
+                                // incident details out of the report and the settings ledger.
+                                let clause = if id == "land-flow-speed" {
+                                    format!("incident {id} RED: {detail}")
+                                } else {
+                                    format!("incident {id} RED{suffix}")
+                                };
+                                ("incident", Some(true), clause)
                             }
                             other => ("incident", None, format!("incident {id} {}", other.unwrap_or("None"))),
                         }
@@ -1194,6 +1426,17 @@ fn run_pass(
         let sf = strict_r.iter().any(|(_, f, _)| *f == Some(true));
         let lf = loose_r.iter().any(|(_, f, _)| *f == Some(true));
         let finding = judge_knob(entry, val, sf, lf, schema_min, schema_max);
+        let step = finding
+            .as_ref()
+            .filter(|f| f.kind == "sensor")
+            .and_then(|f| {
+                // judge_knob excludes conflicts, so all firing clauses support this direction.
+                let (_, _, reading) = strict_r.iter().chain(&loose_r).find(|(_, fires, _)| *fires == Some(true))?;
+                Some(attempt_step(entry, val, (f, reading), products.get(&entry.product), cfg, global_dir, now, dry))
+            });
+        if step.as_ref().is_some_and(|s| s.applied) {
+            steps_applied += 1;
+        }
         let finding_py = match &finding {
             None => PyJson::Null,
             Some(f) => {
@@ -1207,6 +1450,15 @@ fn run_pass(
             }
         };
         row_fields.push(("finding".into(), finding_py));
+        if let Some(s) = &step {
+            row_fields.push((
+                "step".into(),
+                PyJson::obj([
+                    ("applied", PyJson::Bool(s.applied)),
+                    ("line", PyJson::str(&s.line)),
+                ]),
+            ));
+        }
         knobs_py.push((knob.clone(), PyJson::Object(row_fields)));
 
         let status = finding.as_ref().map(|f| f.sig.as_str()).unwrap_or("in bracket");
@@ -1217,6 +1469,9 @@ fn run_pass(
                 text_rows.push(format!("      next toward {toward}: {}", nxt.display()));
             }
         }
+        if let Some(s) = &step {
+            text_rows.push(format!("      {}", s.line));
+        }
     }
 
     let ts = UtcTimestamp::from_unix_parts(now as i64, 0)
@@ -1224,7 +1479,7 @@ fn run_pass(
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".into());
     let mut lines = Vec::with_capacity(text_rows.len() + 1);
     lines.push(format!(
-        "fleet tuning: {} knob(s) at {ts}; {unreadable} unreadable, {} flagged",
+        "fleet tuning: {} knob(s) at {ts}; {unreadable} unreadable, {} flagged, {steps_applied} stepped",
         knobs.len(),
         flagged.len()
     ));
@@ -1255,7 +1510,7 @@ mod tests {
                 .collect()
         };
         KnobEntry {
-            key: "land.batch_max".into(),
+            key: "test.knob".into(),
             word: None,
             product: "fab".into(),
             looser_higher,
@@ -1278,8 +1533,8 @@ mod tests {
             names,
             vec![
                 "box_weight.cpu_quota_pct",
-                "land.batch_max",
-                "land.fast.job_timeout_s",
+                "land.pregate_max_concurrent",
+                "land.queue.train_max",
                 "subagent_cap.by_family[anthropic]",
                 "subagent_cap.default",
             ]

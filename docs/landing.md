@@ -41,3 +41,4 @@ A lane that passes ends with `REPO GATE PASS` and `LANDED`. One that fails says 
 
 - One project for each running server.
 - The lane's own copy of the test files is the one that runs. A lane that edits its test is judged by the edited test, so read changes to test files in review.
+- When a trunk keeper is enrolled and main's red minutes over the last 24 hours pass `land.red_minutes_cap_per_day` (default 30, in `fleet settings`) while an open red episode names an owner, ordinary `fleet land` runs pause; fixes land with `fleet land --fix --apply`.

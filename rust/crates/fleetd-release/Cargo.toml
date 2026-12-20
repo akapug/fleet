@@ -15,6 +15,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 
 [dev-dependencies]
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # The flip's seat-config pass runs in the selected release's own binary (fleetd-front's `tick release follow seat-config`);
 # the follower tests stand that binary in with the same passes.
 fleetd-seats = { path = "../fleetd-seats" }

@@ -3,11 +3,13 @@ use crate::events::receipts;
 use crate::store_cmd_argv::{header_end, split_pipe, ParsedArgs};
 use crate::store_cmd_read::{find_typed, kw_list, merge_csv};
 use crate::store_model::{
-    load_all_rows, lock_dir, parse_entry, publish_entry, read_host_generic_words, scoped_roots,
-    slug, unfuse_keywords, write_entry_cas, Fence, Generic, StoreEntry, STATUS_CANDIDATE,
-    STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL, STATUS_RETIRED, STATUS_RETRACTED,
+    cells, load_all_rows, lock_dir, parse_entry, publish_entry, read_host_generic_words,
+    scoped_roots, slug, unfuse_keywords, write_entry_cas, Fence, Generic, StoreEntry,
+    STATUS_CANDIDATE, STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL, STATUS_RETIRED,
+    STATUS_RETRACTED,
 };
 use crate::store_resolve;
+use crate::store_settings::{self, PremiseWarrantMode, RetractPermission};
 use crate::store_verbs::{self, Capture};
 use crate::time;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -454,8 +456,10 @@ pub(crate) fn cmd_add(
     let pflag = project.map(|p| format!(" --project {p}")).unwrap_or_default();
 
     // Supersede-not-duplicate guard for LIVE entries
+    let mut existing_on_disk = false;
     if matches!(etype, "prior" | "premise" | "heuristic" | "reference") {
         if let Some(cur) = find_typed(state_root, eid, project, Some(&[canonical_type]), now) {
+            existing_on_disk = true;
             if cur.status == STATUS_LIVE {
                 let mut err = format!(
                     "fleet store add: '{eid}' is already LIVE [{canonical_type} {}] — refusing to overwrite (supersede-not-duplicate law)\n",
@@ -639,6 +643,27 @@ pub(crate) fn cmd_add(
         _ => unreachable!(),
     };
 
+    if etype == "premise"
+        && !existing_on_disk
+        && !store_settings::has_premise_warrant(state_root, &src)
+    {
+        match store_settings::premise_warrant_mode(state_root) {
+            PremiseWarrantMode::Refuse => {
+                return err_out(
+                    1,
+                    format!(
+                        "fleet store add: premise '{eid}' carries no warrant (source '{src}' is empty, in store.premise_placeholder_sources, or an unfilled <template> slot) — pass --source \"<who, when: their words>\" (or set store.premise_warrant=report)\n{NOTHING_WRITTEN}\n"
+                    ),
+                );
+            }
+            PremiseWarrantMode::Report => {
+                extra.push(format!(
+                    "  note: premise '{eid}' carries no warrant (source '{src}') — record one with `fleet store warrant {eid} \"<who, when: their words>\"` (store.premise_warrant=report)"
+                ));
+            }
+        }
+    }
+
     let host_words = match read_host_generic_words(state_root) {
         Ok(w) => w,
         Err(e) => return err_out(1, format!("fleet store add: {e}\n")),
@@ -652,6 +677,30 @@ pub(crate) fn cmd_add(
         }
         None => keywords,
     };
+
+    if canonical_type == "prior" && store_settings::is_routing_prior(state_root, statement, &keywords) {
+        if let Err(msg) = check_routing_prior_rules(
+            state_root,
+            conf,
+            &valid_until,
+            project.is_some(),
+        ) {
+            return err_out(1, format!("fleet store add: {msg}\n{NOTHING_WRITTEN}\n"));
+        }
+    }
+
+    if !opts.candidate {
+        extra.extend(near_duplicate_notes(
+            state_root,
+            canonical_type,
+            &new_slug,
+            &keywords,
+            &sup_seen,
+            project,
+            &host_words,
+            now,
+        ));
+    }
 
     if !valid_until.is_empty() {
         extra.push(format!(
@@ -830,16 +879,133 @@ pub(crate) fn cmd_add(
     ok_out(out)
 }
 
+fn enforce_retract_permission(
+    perm: RetractPermission,
+    entry: &StoreEntry,
+    is_owner: bool,
+    verb: &str,
+) -> Result<(), String> {
+    let needs_owner = match perm {
+        RetractPermission::Permissive => false,
+        RetractPermission::OwnerForRules => store_settings::is_protected_rule(entry),
+        RetractPermission::ApproveAll => true,
+    };
+    if needs_owner && !is_owner {
+        return Err(format!(
+            "'{0}' cannot be {verb}d without verified owner authority (store.retract_permission)",
+            entry.id
+        ));
+    }
+    Ok(())
+}
+
+fn check_routing_prior_rules(
+    state_root: &Path,
+    confidence: f64,
+    valid_until: &str,
+    project_scoped: bool,
+) -> Result<(), String> {
+    let cap = store_settings::routing_confidence_cap(state_root);
+    let mut errs = Vec::new();
+    if confidence > cap + 1e-9 {
+        errs.push(format!(
+            "confidence {confidence:.2} exceeds store.routing_confidence_cap ({cap:.2})"
+        ));
+    }
+    if valid_until.trim().is_empty() {
+        errs.push("must carry --until <date> (dated)".to_string());
+    }
+    if !project_scoped {
+        errs.push("must carry --project <P> (project-scoped)".to_string());
+    }
+    if errs.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "routing/capacity prior refused ({}): pass --project <P>, --until <date>, and confidence <= {cap:.2}",
+        errs.join("; ")
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn near_duplicate_notes(
+    state_root: &Path,
+    canonical_type: &str,
+    new_slug: &str,
+    keywords: &str,
+    sup_seen: &HashSet<(String, String)>,
+    project: Option<&str>,
+    host_words: &[String],
+    now: f64,
+) -> Vec<String> {
+    let new_cells: Vec<String> = cells(keywords)
+        .into_iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if new_cells.is_empty() {
+        return Vec::new();
+    }
+    let (min_words, min_probes, min_top_cells) = store_settings::dup_note_thresholds(state_root);
+    let generic = Generic::new(host_words);
+    let generic_set = generic.of(canonical_type == "heuristic");
+    let rows = load_all_rows(state_root, project, now);
+    let mut top_hits: BTreeMap<String, usize> = BTreeMap::new();
+    for cell in &new_cells {
+        if let Some((top, _)) = store_verbs::resolve(state_root, cell, project, 1, now).into_iter().next() {
+            if top.entry_type == canonical_type && top.slug != new_slug {
+                *top_hits.entry(top.id).or_default() += 1;
+            }
+        }
+    }
+    let new_set: BTreeSet<&str> = new_cells.iter().map(String::as_str).collect();
+    let mut notes = Vec::new();
+    for existing in &rows {
+        if existing.entry_type != canonical_type
+            || existing.slug == new_slug
+            || !matches!(existing.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
+            || sup_seen.contains(&(existing.entry_type.clone(), existing.slug.clone()))
+        {
+            continue;
+        }
+        let ex_cells: BTreeSet<String> = cells(&existing.keywords)
+            .into_iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let shared: Vec<&str> = new_set
+            .iter()
+            .copied()
+            .filter(|c| ex_cells.contains(*c))
+            .collect();
+        let shared_probes = shared.len();
+        let shared_words: usize = shared
+            .iter()
+            .map(|p| p.split_whitespace().count())
+            .sum();
+        let has_specific = shared.iter().any(|p| !generic_set.contains(*p));
+        let top_cells = top_hits.get(&existing.id).copied().unwrap_or(0);
+        let overlap_leg = shared_probes >= min_probes && has_specific;
+        let rank_leg = top_cells >= min_top_cells;
+        if shared_words >= min_words && (overlap_leg || rank_leg) {
+            notes.push(format!(
+                "  note: near-duplicate of '{}' ({shared_probes} shared probes, {shared_words} words, {top_cells} top cells) — consider `fleet store revise {}`",
+                existing.id, existing.id
+            ));
+        }
+    }
+    notes
+}
+
 pub(crate) fn cmd_lifecycle(
     state_root: &Path,
     cmd: &str,
     ns: &ParsedArgs,
     project: Option<&str>,
     actor: &str,
+    is_owner: bool,
     now: f64,
 ) -> (String, String, u8) {
     let ctx = WriteCtx { state_root, project, now };
-    finish_cmd(cmd_lifecycle_inner(&ctx, cmd, ns, actor))
+    finish_cmd(cmd_lifecycle_inner(&ctx, cmd, ns, actor, is_owner))
 }
 
 fn cmd_lifecycle_inner(
@@ -847,6 +1013,7 @@ fn cmd_lifecycle_inner(
     cmd: &str,
     ns: &ParsedArgs,
     actor: &str,
+    is_owner: bool,
 ) -> Result<String, (String, String, u8)> {
     let ts = time::iso_utc(ctx.now).unwrap_or_default();
     match cmd {
@@ -867,11 +1034,22 @@ fn cmd_lifecycle_inner(
                         e.status
                     ));
                 }
-                e.display.pending_revision_statement = if record_existing {
+                let next_stmt = if record_existing {
                     e.statement.clone()
                 } else {
                     stmt.to_string()
                 };
+                if e.entry_type == "prior"
+                    && store_settings::is_routing_prior(ctx.state_root, &next_stmt, &e.keywords)
+                {
+                    check_routing_prior_rules(
+                        ctx.state_root,
+                        e.confidence,
+                        &e.valid_until,
+                        e.project_owner() != "*",
+                    )?;
+                }
+                e.display.pending_revision_statement = next_stmt;
                 e.display.pending_revision_ts = ts.clone();
                 e.display.pending_revision_by = actor.to_string();
                 Ok(())
@@ -915,6 +1093,16 @@ fn cmd_lifecycle_inner(
                     let next = new_stmt
                         .clone()
                         .unwrap_or_else(|| e.display.pending_revision_statement.clone());
+                    if e.entry_type == "prior"
+                        && store_settings::is_routing_prior(ctx.state_root, &next, &e.keywords)
+                    {
+                        check_routing_prior_rules(
+                            ctx.state_root,
+                            e.confidence,
+                            &e.valid_until,
+                            e.project_owner() != "*",
+                        )?;
+                    }
                     e.statement = next.clone();
                     if e.entry_type == "heuristic" {
                         e.moves = next;
@@ -931,10 +1119,23 @@ fn cmd_lifecycle_inner(
                     }
                 } else {
                     if let Some(ref edit) = new_stmt {
+                        if e.entry_type == "prior"
+                            && store_settings::is_routing_prior(ctx.state_root, edit, &e.keywords)
+                        {
+                            check_routing_prior_rules(
+                                ctx.state_root,
+                                e.confidence,
+                                &e.valid_until,
+                                e.project_owner() != "*",
+                            )?;
+                        }
                         e.statement = edit.clone();
                         if e.entry_type == "heuristic" {
                             e.moves = edit.clone();
                         }
+                    }
+                    if !store_settings::has_premise_warrant(ctx.state_root, &e.display.source) {
+                        e.display.source = "explicit".to_string();
                     }
                     e.status = STATUS_LIVE.to_string();
                 }
@@ -1043,11 +1244,24 @@ fn cmd_lifecycle_inner(
                     return Err(verb_err("warrant", format!("'{eid}' not found")));
                 };
                 let src = e.display.source.trim();
-                let (tag, shown) = if src.is_empty() { ("NO WARRANT", "-") } else { ("warrant", src) };
+                let (tag, shown) = if store_settings::has_premise_warrant(ctx.state_root, src) {
+                    ("warrant", src)
+                } else {
+                    ("NO WARRANT", if src.is_empty() { "-" } else { src })
+                };
                 return Ok(format!("{}:{} source: {shown}  [{tag}]\n", e.entry_type, e.id));
             }
+            let warrant = ns.tail.trim();
+            if !store_settings::has_premise_warrant(ctx.state_root, warrant) {
+                return Err(verb_err(
+                    "warrant",
+                    format!(
+                        "'{warrant}' carries no warrant (empty, in store.premise_placeholder_sources, or an unfilled <template> slot) — pass \"<who, when: their words>\""
+                    ),
+                ));
+            }
             let e = ctx.mutate("warrant", eid, ctype, |e| {
-                e.display.source = ns.tail.trim().to_string();
+                e.display.source = warrant.to_string();
                 Ok(())
             })?;
             Ok(format!("fleet store: WARRANT {}:{} <- {}\n", e.entry_type, e.id, e.display.source))
@@ -1060,8 +1274,18 @@ fn cmd_lifecycle_inner(
             let Ok(delta) = ns.at(2).parse::<f64>() else {
                 return Err(verb_err("evidence", format!("invalid delta '{}'", ns.at(2))));
             };
+            let routing_cap = store_settings::routing_confidence_cap(ctx.state_root);
             let e = ctx.mutate("evidence", eid, None, |e| {
-                e.confidence = (e.confidence + delta).clamp(0.0, 1.0);
+                let raw_next = (e.confidence + delta).clamp(0.0, 1.0);
+                e.confidence = if delta > 0.0
+                    && e.entry_type == "prior"
+                    && store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
+                {
+                    // A routing/capacity prior is never raised above the cap; one already past it keeps its value.
+                    raw_next.min(e.confidence.max(routing_cap))
+                } else {
+                    raw_next
+                };
                 e.evidence.push(format!("{}: {}", ns.at(0), ns.tail));
                 Ok(())
             })?;
@@ -1103,7 +1327,9 @@ fn cmd_lifecycle_inner(
                 return Err(err_out(2, "usage: fleet store retire <ts> <id> [why...]\n"));
             }
             let eid = ns.at(1);
+            let perm = store_settings::retract_permission(ctx.state_root);
             let e = ctx.mutate("retire", eid, None, |e| {
+                enforce_retract_permission(perm, e, is_owner, "retire")?;
                 e.status = STATUS_RETIRED.to_string();
                 e.display.retired_why = ns.tail.clone();
                 Ok(())
@@ -1127,8 +1353,16 @@ fn cmd_lifecycle_inner(
                     "fleet store retract: --owner-said is required — a retraction carries the owner's verbatim, so a reader can tell his withdrawal from an agent demoting canon\n",
                 ));
             }
+            if !store_settings::warrant_names_owner(ctx.state_root, said) {
+                return Err(verb_err(
+                    "retract",
+                    "--owner-said must name the owner ('owner' or a configured store.owner_names word), refusing an agent's own words",
+                ));
+            }
             let rts = ns.at(0);
             let eid = ns.at(1);
+            let perm = store_settings::retract_permission(ctx.state_root);
+            // Standing rule: refuse a second retraction — never stack one over the first.
             if let Some(e) = find_typed(ctx.state_root, eid, ctx.project, None, ctx.now) {
                 if e.status == STATUS_RETRACTED {
                     let when = if e.display.retracted_ts.is_empty() {
@@ -1150,6 +1384,7 @@ fn cmd_lifecycle_inner(
                 }
             }
             let e = ctx.mutate("retract", eid, None, |e| {
+                enforce_retract_permission(perm, e, is_owner, "retract")?;
                 e.status = STATUS_RETRACTED.to_string();
                 e.owner_said = said.to_string();
                 e.display.retracted_ts = rts.to_string();

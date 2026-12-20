@@ -218,7 +218,8 @@ pub fn sample_hub(roots: &Roots, bars: &Bars, hook: Option<&HookCalls>) -> HubRe
     r
 }
 
-pub fn sample_calls(manager: &Path) -> Option<BTreeMap<String, u64>> {
+#[cfg(test)]
+pub(super) fn sample_calls(manager: &Path) -> Option<BTreeMap<String, u64>> {
     let agents = manager.join("agents.slice");
     if !agents.is_dir() {
         return None;
@@ -239,7 +240,7 @@ pub fn sample_calls(manager: &Path) -> Option<BTreeMap<String, u64>> {
                 if let Some(n) = used {
                     usec.insert(entry.path().to_string_lossy().into_owned(), n);
                 }
-            } else if name.ends_with(".slice") && depth < 3 {
+            } else if name.ends_with(".slice") && depth < 3 && !super::look::slice_has_no_children(&entry) {
                 stack.push((entry.path(), depth + 1));
             }
         }
@@ -415,18 +416,24 @@ impl CostSettings {
         Ok(CostSettings { window_s: num("bones.cost.window_s")?, share_pct: num("bones.cost.share_pct")?, tick_ms, family_calls: num("bones.cost.family_calls")? as u64 })
     }
 
+    /// A job's CPU ms a call: the budget its job id (an obligation's family) names, else its legacy `fleet q clock` alias
+    /// ([`legacy_clock_job`]), else `*`.
     pub fn tick_budget(&self, job: &str) -> f64 {
         let star = self.tick_ms.get("*").copied().unwrap_or(250.0);
         self.tick_ms
             .get(job)
-            .or_else(|| prior_job(job).and_then(|named| self.tick_ms.get(&named)))
+            .or_else(|| legacy_clock_job(job).and_then(|named| self.tick_ms.get(&named)))
             .or_else(|| obligation_family(job).and_then(|_| self.tick_ms.get("obligations")))
             .copied()
             .unwrap_or(star)
     }
 }
 
-pub fn prior_job(id: &str) -> Option<String> {
+/// The legacy `fleet q clock` alias for a registered job `id`: a tick,
+/// file tail or deferred source `timer:kernel:<tick|tail|deferred>:<name>` was `source:<name>`, a subscription
+/// `timer:kernel:sub:<name>` was `sub:<name>`; anything else has no legacy alias. So a `bones.cost.tick_ms` entry using
+/// the older alias still budgets the job it named (docs/duty5-bones.md, "bones.cost.tick_ms job names").
+pub fn legacy_clock_job(id: &str) -> Option<String> {
     let (kind, name) = id.strip_prefix("timer:kernel:")?.split_once(':')?;
     match kind {
         "tick" | "tail" | "deferred" => Some(format!("source:{name}")),
@@ -1014,19 +1021,19 @@ fn manifest_faults(dir: &Path, doc: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-pub fn sample_skills_health(
+/// The selected culture's shipped skills, each name with its folder, sorted by name (`skillhub.py:shipped`): the
+/// culture's directory in `culturepaths.py:culture_dir` order, its manifest checked, then each
+/// `<skills part>/<name>/SKILL.md`. Shallow directory read + stat only. One reader for the hub's coverage item and the
+/// release follower, which links each one the hub lacks, so what the follower links is what the coverage expects.
+pub fn culture_skills(
     culture: &str,
     global_dir: &Path,
     installed_dir: Option<&str>,
     release_root: Option<&Path>,
-    skills_hub: Result<Option<PathBuf>, String>,
-) -> SkillsHealth {
+) -> Result<Vec<(String, PathBuf)>, String> {
     let culture = culture.trim();
     if !is_valid_culture_name(culture) {
-        return SkillsHealth::error(
-            culture,
-            format!("fleet.culture is not a culture directory name: {culture:?}"),
-        );
+        return Err(format!("fleet.culture is not a culture directory name: {culture:?}"));
     }
     let installed = installed_dir
         .map(str::trim)
@@ -1046,28 +1053,28 @@ pub fn sample_skills_health(
                 .filter(|p| p.is_dir())
         });
     let Some(dir) = dir else {
-        return SkillsHealth::error(culture, format!("culture manifest is missing: {culture}"));
+        return Err(format!("culture manifest is missing: {culture}"));
     };
     let manifest_path = dir.join("culture.json");
     let raw = match fleetd_infra::fs::read_no_follow(&manifest_path, 256 << 10, false) {
         Ok((bytes, _)) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return SkillsHealth::error(culture, format!("culture manifest is missing: {}", dir.display()));
+            return Err(format!("culture manifest is missing: {}", dir.display()));
         }
         Err(e) => {
-            return SkillsHealth::error(culture, format!("culture.json does not read: {e}"));
+            return Err(format!("culture.json does not read: {e}"));
         }
     };
     let doc: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
-        Err(e) => return SkillsHealth::error(culture, format!("culture.json does not read: {e}")),
+        Err(e) => return Err(format!("culture.json does not read: {e}")),
     };
     let Some(obj) = doc.as_object() else {
-        return SkillsHealth::error(culture, "culture.json is not an object");
+        return Err("culture.json is not an object".into());
     };
     let faults = manifest_faults(&dir, obj);
     if !faults.is_empty() {
-        return SkillsHealth::error(culture, faults.join("; "));
+        return Err(faults.join("; "));
     }
     let mut expected = Vec::new();
     if let Some(rel) = obj
@@ -1079,20 +1086,36 @@ pub fn sample_skills_health(
         let base = dir.join(rel);
         let rd = match std::fs::read_dir(&base) {
             Ok(rd) => rd,
-            Err(e) => return SkillsHealth::error(culture, format!("skills part unreadable: {e}")),
+            Err(e) => return Err(format!("skills part unreadable: {e}")),
         };
         for entry in rd {
             let entry = match entry {
                 Ok(e) => e,
-                Err(e) => return SkillsHealth::error(culture, format!("skills part entry unreadable: {e}")),
+                Err(e) => return Err(format!("skills part entry unreadable: {e}")),
             };
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with('.') && base.join(&name).join("SKILL.md").is_file() {
-                expected.push(name);
+                let path = base.join(&name);
+                expected.push((name, path));
             }
         }
         expected.sort();
     }
+    Ok(expected)
+}
+
+pub fn sample_skills_health(
+    culture: &str,
+    global_dir: &Path,
+    installed_dir: Option<&str>,
+    release_root: Option<&Path>,
+    skills_hub: Result<Option<PathBuf>, String>,
+) -> SkillsHealth {
+    let culture = culture.trim();
+    let expected: Vec<String> = match culture_skills(culture, global_dir, installed_dir, release_root) {
+        Ok(shipped) => shipped.into_iter().map(|(name, _)| name).collect(),
+        Err(e) => return SkillsHealth::error(culture, e),
+    };
     let hub_dir = match skills_hub {
         Ok(Some(p)) if p.is_dir() => p,
         Ok(_) => return SkillsHealth::error(culture, "skills hub is absent or not configured"),

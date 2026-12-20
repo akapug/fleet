@@ -15,19 +15,27 @@
 //! its own manifest; the report carries each root's manifest and totals (`roots`) and their sum (`roots_totals`) beside
 //! the first root's fields.
 //!
-//! A reviewed dry pass binds its apply: `fleet gc --step trash-reap --apply --manifest PATH --manifest-sha256 HEX` reads
-//! that dry manifest once, refuses it unless the very bytes it parses hash to the reviewed HEX, and deletes only the entries it lists that still qualify now (same root, same relative
-//! path, same kind and full identity: device, inode, mode, size and nanosecond mtime; still past the bound; not fenced).
-//! An entry that no longer qualifies is skipped with its reason; an entry the manifest does not list is never touched,
-//! however old it has grown since. A manifest naming a fenced unit is refused whole, a manifest without entry identity
-//! (version 1) is refused, and an incomplete process census is UNKNOWN custody, so nothing is deleted. The apply's report
-//! and its own manifest carry the approved manifest's path and sha256, so a reviewer's AGREE names exactly what ran.
-//! A listed unit must also be unchanged inside, not only at its top: the dry pass reads the wall clock before it reads the
-//! trash (`read_at_ns` in its header), and the apply keeps any unit under which a node's ctime is later than that read
-//! (`unchanged_inside`), so an in-place edit deep in a tree, which leaves the top directory's identity alone, keeps it;
-//! removal reads each node again as it descends, before unlinking it (`delete_unchanged`). Only an absent read time is
-//! a legacy manifest; a present one that is not a positive integer refuses the manifest, and one in the future keeps.
-//! No pass deletes without a reviewer: a scheduled pass only lists, whatever trash.reap_apply reads.
+//! A reviewed dry pass binds its apply: `fleet gc --step trash-reap --apply --manifest PATH --manifest-sha256 HEX`
+//! reads that dry manifest once, refuses it unless the very bytes it parses hash to the reviewed HEX, and deletes
+//! only the entries it lists that still qualify now (same root, same relative path, same kind and full identity:
+//! device, inode, mode, size and nanosecond mtime; still past the bound; not fenced). An entry that no longer
+//! qualifies is skipped with its reason; an entry the manifest does not list is never touched, however old it has
+//! grown since. A manifest naming a fenced unit is refused whole, a manifest without entry identity (version 1) is
+//! refused, and an incomplete process census is UNKNOWN custody, so nothing is deleted. The apply's report and its
+//! own manifest carry the approved manifest's path and sha256, so a reviewer's AGREE names exactly what ran. A
+//! listed unit must also be unchanged inside, not only at its top: the dry pass reads the wall clock before it
+//! reads the trash (`read_at_ns` in its header), and the apply keeps any unit under which a node's ctime is later
+//! than that read (`unchanged_inside`), so an in-place edit deep in a tree, which leaves the top directory's
+//! identity alone, keeps it; removal reads each node again as it descends, before unlinking it
+//! (`delete_unchanged`). Only an absent read time is a legacy manifest; a present one that is not a positive
+//! integer refuses the manifest, and one in the future keeps. The resident's own scheduled pass deletes only with
+//! `trash.reap_apply` on, and only positively released waste (`released`): never a work gc room, never a unit
+//! holding git history; every other entry past the bound is kept with its reason before it can take a slot of the
+//! cap, for a reviewed apply. It writes each root's dry manifest, its writer hashing every byte it writes, then
+//! applies bound to that manifest (`apply_own_pass`): the file must hash to the writer's digest and carry the same
+//! root and read time, and every listed entry is re-qualified; an unlisted one is never touched. The apply stops at
+//! the step's CPU budget (`Opts::cpu_until`) as at the per-pass cap. With it off, a scheduled pass only lists. No
+//! pass deletes by rescan: an asked apply still needs a reviewed manifest and its sha256.
 //!
 //! The per-pass cap is shared across the roots a pass runs: each root gets an even share of what is left, rounded up, and
 //! what a root does not use carries to the roots after it; each pass of several roots starts one root later than the one
@@ -312,7 +320,12 @@ struct Walk {
     newest_at: PathBuf,
 }
 
-fn walk(path: &Path, mut mount_of: impl FnMut(&Path, &EntryStat) -> (u64, Option<u64>)) -> Result<Walk, Why> {
+fn walk(path: &Path, mount_of: impl FnMut(&Path, &EntryStat) -> (u64, Option<u64>)) -> Result<Walk, Why> {
+    walk_checked(path, mount_of, |_, _| Ok(()))
+}
+
+fn walk_checked(path: &Path, mut mount_of: impl FnMut(&Path, &EntryStat) -> (u64, Option<u64>),
+                check: impl Fn(&Path, &str) -> Result<(), Why>) -> Result<Walk, Why> {
     let read_err = |p: &Path, e: std::io::Error| Why::Unknown(format!("{} cannot be read ({})", p.display(), err_name(&e)));
     let (root_parent, unit_name, parent_path) = HeldDirectory::open_parent_of(path).map_err(|e| read_err(path, e))?;
     let parent_st = root_parent.stat().map_err(|e| read_err(&parent_path, e))?;
@@ -337,6 +350,7 @@ fn walk(path: &Path, mut mount_of: impl FnMut(&Path, &EntryStat) -> (u64, Option
         if matches!(kind, "device" | "unknown") {
             return Err(Why::Unknown(format!("{} holds a {kind} ({})", pdisp.display(), here.display())));
         }
+        check(&here, kind)?;
         size = size.saturating_add(blocks_stat(&st));
         nodes = nodes.saturating_add(1);
         let c = st.ctime_ns().unwrap_or(i128::MAX);
@@ -540,6 +554,12 @@ pub struct Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.said) }
 }
+
+/// The setting that arms the resident's scheduled pass to apply its own dry manifest (`apply_own_pass`); off, it only lists.
+pub const REAP_APPLY: &str = "trash.reap_apply";
+
+/// How long one git read of a release receipt's pins may take.
+const RECEIPT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What an apply with no reviewed manifest is told.
 pub const APPLY_NEEDS_MANIFEST: &str = "an apply deletes only a reviewed dry pass's entries: name its manifest with --manifest PATH --manifest-sha256 HEX";
@@ -782,13 +802,19 @@ pub fn manifest_path(settings: &Settings, global_dir: &Path, now: f64) -> std::i
 /// Append-only JSONL, flushed per row, keys sorted as json.dumps(sort_keys=True) writes them.
 pub struct Manifest {
     file: fs::File,
+    /// Every byte this writer wrote, hashed as it wrote them, so the finished file's sha256 is the writer's own
+    /// (`sha256`), never a read-back.
+    hash: fleetd_infra::crypto::Sha256Running,
+}
+
+fn manifest_line(fields: Value) -> String {
+    let mut m: Map<String, Value> = match fields { Value::Object(m) => m, _ => Map::new() };
+    m.insert("v".into(), json!(MANIFEST_VERSION));
+    format!("{}\n", fleetd_infra::pyjson::dumps_value(&Value::Object(m), None, true))
 }
 
 fn write_manifest_row<W: Write>(w: &mut W, fields: Value) -> std::io::Result<()> {
-    let mut m: Map<String, Value> = match fields { Value::Object(m) => m, _ => Map::new() };
-    m.insert("v".into(), json!(MANIFEST_VERSION));
-    let text = fleetd_infra::pyjson::dumps_value(&Value::Object(m), None, true);
-    writeln!(w, "{text}")?;
+    w.write_all(manifest_line(fields).as_bytes())?;
     w.flush()
 }
 
@@ -805,18 +831,25 @@ impl Manifest {
                 "manifest target must be a regular file",
             ));
         }
-        Ok(Manifest { file })
+        Ok(Manifest { file, hash: fleetd_infra::crypto::Sha256Running::new() })
     }
 
     pub fn row(&mut self, fields: Value) -> std::io::Result<()> {
-        write_manifest_row(&mut self.file, fields)
+        let line = manifest_line(fields);
+        self.file.write_all(line.as_bytes())?;
+        self.file.flush()?;
+        self.hash.update(line.as_bytes());
+        Ok(())
     }
 
     /// Write, flush, and `sync_data()` (`fdatasync`) so the row is durable on disk before any mutation.
     pub fn row_durable(&mut self, fields: Value) -> std::io::Result<()> {
-        write_manifest_row(&mut self.file, fields)?;
+        self.row(fields)?;
         self.file.sync_data()
     }
+
+    /// The sha256 of every byte this writer wrote.
+    pub fn sha256(&self) -> String { self.hash.hexdigest() }
 }
 
 /// The record, in [`manifest_dir`], of where the next pass of several roots starts sharing the cap.
@@ -895,6 +928,8 @@ pub struct Report {
     pub roots_totals: Map<String, Value>,
     /// The approved manifest this pass was bound to (path, sha256, root, entries), or None.
     pub approved: Option<Value>,
+    /// The sha256 of the manifest this pass wrote, as its writer hashed it, when the manifest is whole.
+    pub manifest_sha256: Option<String>,
 }
 
 /// The process census the reap keeps a held unit by: (held paths, complete).
@@ -916,6 +951,13 @@ pub struct Opts {
     /// When true (the rare audit walk behind `trash.size_audit_every_s`), dry passes walk every candidate tree on disk
     /// instead of reading move-time manifest sizes.
     pub audit: bool,
+    /// The thread CPU time (s) past which an apply deletes no further entry: it stops before the next one, says so in its
+    /// manifest (`stopped`), and the rest wait for the next pass. None stops only at the per-pass cap. The gc loop's armed
+    /// pass sets it from `gcloop.step_cpu_budget_s`.
+    pub cpu_until: Option<f64>,
+    /// An unattended pass (`trash.reap_apply`): only entries `released` names are listed or deleted; every other entry past
+    /// the bound is kept with its reason, before it can take a slot of the per-pass cap, and waits for a reviewed apply.
+    pub released_only: bool,
 }
 
 /// A request's root names, resolved once, before the request is admitted: each name's realpath must be the configured
@@ -1021,7 +1063,7 @@ fn run_with_proc(settings: &Settings, apply: bool, now: f64, global_dir: &Path, 
             continue;
         }
         let share = left.div_ceil(n - k);
-        let got = run_root(settings, apply, now, configured, root, share, global_dir, opts.early, opts.audit, opts.fill_state.as_deref(), &mut census, approved, proc_root, &chosen_roots, read_at_ns);
+        let got = run_root(settings, apply, now, configured, root, share, global_dir, opts.early, opts.audit, opts.fill_state.as_deref(), &mut census, approved, proc_root, &chosen_roots, read_at_ns, opts.cpu_until, opts.released_only);
         used += got.acts.len() + got.would.len();
         done[i] = Some(got);
     }
@@ -1044,7 +1086,7 @@ fn run_with_proc(settings: &Settings, apply: bool, now: f64, global_dir: &Path, 
             sum[k] = json!(sum[k].as_u64().unwrap_or(0) + add);
         }
         rep.roots.push(json!({"root": root, "configured": configured.to_string_lossy(), "manifest": got.manifest.clone(),
-                              "mode": got.mode.clone(), "totals": got.totals.clone(), "errors": got.errors, "refused": got.refused.clone()}));
+                              "manifest_sha256": got.manifest_sha256.clone(), "read_at_ns": read_at_ns as i64, "mode": got.mode.clone(), "totals": got.totals.clone(), "errors": got.errors, "refused": got.refused.clone()}));
         if i == 0 {
             (rep.manifest, rep.mode, rep.totals, rep.refused) = (got.manifest, got.mode, got.totals, got.refused);
         } else if rep.refused.is_none() {
@@ -1054,6 +1096,69 @@ fn run_with_proc(settings: &Settings, apply: bool, now: f64, global_dir: &Path, 
     sum.insert("roots".into(), json!(rep.roots.len()));
     rep.roots_totals = sum;
     rep
+}
+
+pub fn released(u: &Unit, global_dir: &Path) -> Result<(), String> {
+    let receipt = if u.kind == "directory" && ["collect.json", "worktree", "admin"].iter().any(|n| fs::symlink_metadata(u.path.join(n)).is_ok()) {
+        Some(fleetd_tasks::trash_release::verify(global_dir, &u.path, RECEIPT_GIT_TIMEOUT)
+            .map_err(|e| format!("a work gc room with no valid release receipt ({e}), so a reviewed apply judges it"))?)
+    } else { None };
+    let check = |p: &Path, kind: &str| {
+        let name = p.file_name().unwrap_or_default();
+        let history = name == ".git" || (kind != "directory" && (name == "HEAD" || name == "packed-refs"));
+        if history {
+            let outer = receipt.is_some() && kind == "regular file" && matches!(
+                p.strip_prefix(&u.path).ok().and_then(Path::to_str), Some("worktree/.git" | "admin/HEAD" | "admin/logs/HEAD")
+            );
+            if !outer {
+                return Err(Why::Refused(format!("{} is git metadata: its work is not proven recoverable; a reviewer's to judge", p.display())));
+            }
+        }
+        Ok(())
+    };
+    let got = walk_checked(&u.path, |_, st| (st.dev(), st.mnt_id()), check).map_err(|e| e.to_string())?;
+    if receipt.is_some_and(|read_at| got.newest > read_at) {
+        return Err(format!("{} changed after its release receipt was read", got.newest_at.display()));
+    }
+    Ok(())
+}
+
+/// The resident's armed pass (`REAP_APPLY` on): each root's dry manifest its `released_only` dry pass just wrote
+/// (`dry_roots`, that pass's `Report::roots`) is applied bound to the bytes its writer hashed: the file is read once
+/// through the no-follow read an approved manifest takes and must hash to the digest the writer carried in the root's
+/// report (`manifest_sha256`), name that same root and carry that same read time (`read_at_ns`), else the root is
+/// refused, said and counted. The apply re-qualifies each listed entry (identity, still past the bound, unchanged inside
+/// since the dry read, released, held by no process, not fenced) and never touches an entry the manifest does not list.
+/// A root that listed nothing, was refused or was skipped is not applied. -> one report per root applied or refused.
+pub fn apply_own_pass(settings: &Settings, now: f64, global_dir: &Path, opts: &Opts, dry_roots: &[Value]) -> Vec<Report> {
+    let mut out = Vec::new();
+    for root in dry_roots {
+        let Some(path) = root["manifest"].as_str() else { continue };
+        if root["totals"]["would"].as_u64().unwrap_or(0) == 0 || !root["refused"].is_null() {
+            continue;
+        }
+        let (path, name) = (PathBuf::from(path), root["root"].as_str().unwrap_or_default());
+        let bound = (|| {
+            let sha = root["manifest_sha256"].as_str()
+                .ok_or_else(|| format!("the dry pass under {name} carried no digest of the manifest it wrote"))?;
+            let read_at = root["read_at_ns"].as_i64().ok_or_else(|| format!("the dry pass under {name} carried no read time"))?;
+            let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, MANIFEST_MAX_BYTES, false)
+                .map_err(|e| format!("this pass's own manifest {} cannot be read ({})", path.display(), err_name(&e)))?;
+            let a = parse_manifest(&path, &bytes, sha).map_err(|r| r.said)?;
+            if a.root != name {
+                return Err(format!("this pass's own manifest {} names root {}, not {name}", path.display(), a.root));
+            }
+            if a.read_at_ns != Some(read_at as i128) {
+                return Err(format!("this pass's own manifest {} carries another read time than its dry pass", path.display()));
+            }
+            Ok(a)
+        })();
+        out.push(match bound {
+            Ok(a) => run(settings, true, now, global_dir, &Opts { manifest: Some(a), roots: Vec::new(), released_only: true, ..opts.clone() }, None),
+            Err(e) => Report { lines: vec![format!("trash-reap: REFUSED {e}; nothing deleted under {name}")], errors: 1, refused: Some(e), ..Report::default() },
+        });
+    }
+    out
 }
 
 fn g(x: f64) -> String { crate::py_g(x) }
@@ -1090,7 +1195,7 @@ fn apply_unit(manifest: &mut Option<Manifest>, rep: &mut Report, u: &Unit, root:
 #[allow(clippy::too_many_arguments)]
 fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root: &str, cap: usize, global_dir: &Path,
             early: bool, audit: bool, fill_state: Option<&Path>, census: &mut Option<Result<Census, String>>, approved: Option<&Approved>, proc_root: &Path, census_roots: &[String],
-            read_at_ns: i128) -> Report {
+            read_at_ns: i128, cpu_until: Option<f64>, released_only: bool) -> Report {
     let mut rep = Report::default();
     let retention = settings.number("trash.retention_days") * DAY;
     let floor = settings.number("trash.min_age_h") * HOUR;
@@ -1191,7 +1296,14 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
         match age {
             None if listed.is_some() => skipped.push(Keep { rel: u.rel.clone(), reason: basis }),
             None => keeps.push(Keep { rel: u.rel.clone(), reason: basis }),
-            Some(a) if a >= bound => past.push(u),
+            Some(a) if a >= bound => {
+                if let Err(reason) = if released_only { released(&u, global_dir) } else { Ok(()) } {
+                    let keep = Keep { rel: u.rel.clone(), reason };
+                    if listed.is_some() { skipped.push(keep) } else { keeps.push(keep) }
+                    continue;
+                }
+                past.push(u)
+            }
             Some(a) => {
                 young += 1;
                 let crossing = now + (bound - a);
@@ -1270,6 +1382,12 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
     let n_past = past.len();
     let todo: &[Unit] = if blind { &[] } else { &past };
     for u in todo {
+        if cpu_until.is_some_and(|until| apply && crate::gc_loop::thread_time() >= until) {
+            stopped = Some("the CPU budget is spent");
+            let left = n_past - deleted - would;
+            rep.lines.push(format!("  the CPU budget is spent; {left} older entr{} wait for the next pass", entries(left)));
+            break;
+        }
         if deleted + would >= cap {
             stopped = Some("the per-pass cap is reached");
             let left = n_past - deleted - would;
@@ -1396,6 +1514,7 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
     row["kind"] = json!("totals");
     row["dry"] = json!(!apply);
     if manifest.is_some() { record_row(&mut manifest, &mut rep, row, apply, !apply, "manifest incomplete"); }
+    rep.manifest_sha256 = manifest.as_ref().map(Manifest::sha256);
     rep.totals = totals.as_object().cloned().unwrap_or_default();
     rep
 }
@@ -1430,7 +1549,7 @@ mod tests {
 
     impl TmpDir {
         fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("current-gctrash-hardening-{tag}-{}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("fleetd-gctrash-hardening-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             Self(fs::canonicalize(&p).unwrap())
@@ -1961,7 +2080,7 @@ mod tests {
         let p = tmp.0.join("ro-manifest.jsonl");
         fs::write(&p, b"").unwrap();
         // Read-only File returns EBADF on write(2); Manifest::row MUST propagate the io::Error.
-        let mut m = Manifest { file: fs::File::open(&p).unwrap() };
+        let mut m = Manifest { file: fs::File::open(&p).unwrap(), hash: fleetd_infra::crypto::Sha256Running::new() };
         let write_err = m.row(json!({"kind": "header"}));
         assert!(write_err.is_err(), "Manifest::row must propagate write errors instead of silently succeeding");
 
@@ -2070,7 +2189,7 @@ mod tests {
     #[test]
     fn red_green_codex_f2_delete_refuses_mount_boundary_and_missing_mnt_id() {
         // Optional child entrypoint when spawned inside `unshare -Ur -m` with a live kernel bind mount.
-        if let Ok(bind_trash) = std::env::var("CURRENT_GCTRASH_BIND_TRASH") {
+        if let Ok(bind_trash) = std::env::var("FLEETD_GCTRASH_BIND_TRASH") {
             let trash = PathBuf::from(&bind_trash);
             let (units, _) = scan(&trash).unwrap();
             let u = units.iter().find(|x| x.rel == "20250101T000000Z").expect("bound trash unit");
@@ -2185,7 +2304,7 @@ mod tests {
                     .arg(&ns_src)
                     .arg(&ns_dst)
                     .arg(&exe)
-                    .env("CURRENT_GCTRASH_BIND_TRASH", &ns_trash)
+                    .env("FLEETD_GCTRASH_BIND_TRASH", &ns_trash)
                     .output()
                     .unwrap();
                 assert!(
@@ -2311,7 +2430,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let devnull = OpenOptions::new().write(true).open("/dev/null").unwrap();
-            let mut m_null = Some(Manifest { file: devnull });
+            let mut m_null = Some(Manifest { file: devnull, hash: fleetd_infra::crypto::Sha256Running::new() });
             let mut rep_null = Report::default();
             let res_null = apply_unit(&mut m_null, &mut rep_null, &u_sync, trash_sync.to_str().unwrap(), &[], (4096, 2), None);
             assert!(res_null.is_none(), "sync_data failure on /dev/null must abort BEFORE delete()");
@@ -2325,7 +2444,7 @@ mod tests {
         // Read-only fd (EBADF on write) AND None manifest must also abort before delete().
         let ro_path = tmp.0.join("ro-intent.jsonl");
         fs::write(&ro_path, b"").unwrap();
-        let mut m_ro = Some(Manifest { file: fs::File::open(&ro_path).unwrap() });
+        let mut m_ro = Some(Manifest { file: fs::File::open(&ro_path).unwrap(), hash: fleetd_infra::crypto::Sha256Running::new() });
         let mut rep_ro = Report::default();
         assert!(apply_unit(&mut m_ro, &mut rep_ro, &u_sync, trash_sync.to_str().unwrap(), &[], (4096, 2), None).is_none());
         assert!(rep_ro.errors > 0 && sync_unit.join("precious.bin").exists());

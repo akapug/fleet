@@ -964,7 +964,7 @@ mod tests {
 
     fn temp_root(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("current-regwrite-unit-{tag}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-regwrite-unit-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

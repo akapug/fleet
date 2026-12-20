@@ -74,13 +74,17 @@ impl Ran {
 #[cfg(test)]
 thread_local! {
     static REV_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ALL_GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// stdout of one local git call in `path` through the shared bounded runner (the whole call — exit and both pipes — inside [`GIT_TIMEOUT`], the group killed past it).
 fn git(path: &Path, args: &[&str], read: bool) -> Ran {
     #[cfg(test)]
-    if args.first() == Some(&"rev-list") && args.contains(&"--count") {
-        REV_LIST_CALLS.with(|c| c.set(c.get() + 1));
+    {
+        ALL_GIT_CALLS.with(|c| c.set(c.get() + 1));
+        if args.first() == Some(&"rev-list") && args.contains(&"--count") {
+            REV_LIST_CALLS.with(|c| c.set(c.get() + 1));
+        }
     }
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C"])
@@ -111,8 +115,8 @@ fn read(path: &Path, limit: i64) -> Option<Tree> {
     if path.as_os_str().is_empty() || !path.is_dir() {
         return None;
     }
-    let top = git(path, &["rev-parse", "--show-toplevel"], true).word()?;
-    let top = PathBuf::from(top);
+    let top = fleetd_infra::revlist_cache::show_toplevel_no_spawn(path)
+        .or_else(|| git(path, &["rev-parse", "--show-toplevel"], true).word().map(PathBuf::from))?;
     let (base, base_sha) = BASES.iter().find_map(|r| {
         let sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&top, r)
             .or_else(|| git(&top, &["rev-parse", "--verify", "-q", r], true).word())?;
@@ -149,7 +153,10 @@ fn read(path: &Path, limit: i64) -> Option<Tree> {
         return None;
     }
     let dirty = status.out.lines().filter(|l| !l.trim().is_empty()).count();
-    let branch = git(&top, &["symbolic-ref", "-q", "--short", "HEAD"], true).word();
+    let branch = match fleetd_infra::revlist_cache::symbolic_ref_head_no_spawn(&top) {
+        Some(b) => b,
+        None => git(&top, &["symbolic-ref", "-q", "--short", "HEAD"], true).word(),
+    };
     let age = git(&top, &["log", "-1", "--format=%cr", &full], true).word().unwrap_or_default();
     Some(Tree {
         top: top.to_string_lossy().into_owned(),
@@ -410,6 +417,39 @@ mod hardening_w2_tests {
             "moving HEAD must trigger fresh rev-list --count"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part13q_seattree_warm_read_within_limit_spawns_zero_git() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-seattree-p13q-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["-c", "user.name=test", "-c", "user.email=none", "commit", "--allow-empty", "-q", "-m", "c1"]);
+        run_git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let g0 = ALL_GIT_CALLS.with(std::cell::Cell::get);
+        let t1 = read(&repo, 20).expect("read");
+        let g1 = ALL_GIT_CALLS.with(std::cell::Cell::get);
+        let t2 = read(&repo, 20).expect("warm read");
+        let g2 = ALL_GIT_CALLS.with(std::cell::Cell::get);
+        assert_eq!(t1.behind, 0);
+        assert_eq!(t2.behind, 0);
+        assert_eq!(g1 - g0, 0, "HEAD == origin/main must need 0 git spawns (no rev-parse --show-toplevel)");
+        assert_eq!(g2 - g1, 0, "warm read within limit must spawn 0 git processes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

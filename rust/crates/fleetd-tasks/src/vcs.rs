@@ -118,10 +118,16 @@ impl<'a> Repo<'a> {
         Repo { kept, git, walk_git, root, common, caps, watch_max, deps: None, messages: None }
     }
 
-    /// A repository read in `cwd`, kept on the repository's refs.
+    /// A repository read in `cwd`, kept on the narrowest exact dependency set for `args` (falling back to `repo_deps`).
     pub fn read(&mut self, cwd: &Path, args: &[&str], how: How) -> Ran {
         let (deps, common, limit, git) = (&mut self.deps, &self.common, self.watch_max, self.git);
-        self.kept.run(git, cwd, args, || repo_deps(deps, common, limit), How { read: true, ..how })
+        self.kept.run(
+            git,
+            cwd,
+            args,
+            || scoped_repo_deps(deps, common, cwd, args, limit),
+            How { read: true, ..how },
+        )
     }
 
     pub fn text(&mut self, args: &[&str]) -> Ran {
@@ -781,8 +787,8 @@ impl<'a> Repo<'a> {
         if self.messages.as_ref().is_some_and(|m| m.trunk_sha == trunk_sha) {
             return Some(trunk_sha);
         }
-        let (deps, common, limit, git, root) = (&mut self.deps, &self.common, self.watch_max, self.walk_git, self.root.clone());
-        let walked = self.kept.run(git, &root, &["log", "--format=%H%x00%s%x00%B%x1e", "--grep=^land ", "--grep=This reverts commit ", &trunk_sha], || repo_deps(deps, common, limit), How { read: true, raw: true, ..How::default() });
+        let (common, git, root) = (&self.common, self.walk_git, self.root.clone());
+        let walked = self.kept.run(git, &root, &["log", "--format=%H%x00%s%x00%B%x1e", "--grep=^land ", "--grep=This reverts commit ", &trunk_sha], || crate::kept::object_deps(common), How { read: true, raw: true, ..How::default() });
         if !walked.ok() {
             return None;
         }
@@ -1075,6 +1081,108 @@ fn repo_deps(cache: &mut Option<Vec<Dep>>, common: &Path, limit: usize) -> Vec<D
     cache.get_or_insert_with(|| crate::kept::repo_deps(common, limit).unwrap_or_default()).clone()
 }
 
+/// Whether `tok` is a pure commit-SHA revision token (no symbolic/ref names): `<40hex>`, `^<40hex>`, or `<40hex>..<40hex>`.
+fn is_sha_rev_token(tok: &str) -> bool {
+    if full_sha(tok) {
+        return true;
+    }
+    if let Some(rest) = tok.strip_prefix('^') {
+        return full_sha(rest);
+    }
+    if let Some((a, b)) = tok.split_once("..") {
+        return full_sha(a) && full_sha(b);
+    }
+    false
+}
+
+/// Whether `args` is a pure commit-SHA immutable query whose answer cannot be altered by ref/branch/worktree moves.
+fn is_immutable_sha_query(args: &[&str]) -> bool {
+    // Strip leading `-c key=val` pairs (e.g. `patch_ids`'s `-c diff.noprefix=false log ...`).
+    let mut rest = args;
+    while rest.len() >= 2 && rest[0] == "-c" {
+        rest = &rest[2..];
+    }
+    let Some((&cmd, tail)) = rest.split_first() else {
+        return false;
+    };
+    match cmd {
+        "patch-id" => true,
+        "cat-file" => matches!(
+            tail,
+            ["-e", spec]
+                if full_sha(spec)
+                    || spec.strip_suffix("^{commit}").is_some_and(full_sha)
+                    || spec.strip_suffix("^{tree}").is_some_and(full_sha)
+                    || spec.strip_suffix("^{blob}").is_some_and(full_sha)
+        ),
+        "rev-parse" => {
+            let mut revs = tail.iter().copied().filter(|a| !a.starts_with('-'));
+            let Some(spec) = revs.next() else { return false };
+            revs.next().is_none()
+                && (spec.strip_suffix("^{commit}").is_some_and(full_sha)
+                    || spec.strip_suffix("^{tree}").is_some_and(full_sha)
+                    || spec.split_once(':').is_some_and(|(h, p)| full_sha(h) && !p.is_empty()))
+        }
+        "merge-base" | "diff" | "cherry" | "rev-list" | "log" | "diff-tree" | "merge-tree" => {
+            let mut saw_rev = false;
+            let mut after_eoo = false;
+            for &a in tail {
+                if a == "--" {
+                    break;
+                }
+                if a == "--end-of-options" {
+                    after_eoo = true;
+                    continue;
+                }
+                if !after_eoo && a.starts_with('-') {
+                    continue;
+                }
+                if !is_sha_rev_token(a) {
+                    return false;
+                }
+                saw_rev = true;
+            }
+            saw_rev
+        }
+        _ => false,
+    }
+}
+
+/// Pick the narrowest exact dependency set for a repository git read, falling back to `repo_deps`.
+fn scoped_repo_deps(cache: &mut Option<Vec<Dep>>, common: &Path, cwd: &Path, args: &[&str], limit: usize) -> Vec<Dep> {
+    if is_immutable_sha_query(args) {
+        return crate::kept::object_deps(common);
+    }
+    match args {
+        ["config", "--local", ..] | ["remote"] => {
+            let gitdir = gitdir_of(cwd);
+            return crate::kept::config_deps(common, gitdir.as_deref());
+        }
+        ["for-each-ref", ..]
+        | ["show-ref", ..] => {
+            return crate::kept::refs_deps(common, limit).unwrap_or_default();
+        }
+        ["rev-parse", "--verify", "-q", r]
+        | ["rev-parse", "--abbrev-ref", "--symbolic-full-name", r]
+        | ["symbolic-ref", "-q", r]
+            if r.starts_with("refs/") =>
+        {
+            return crate::kept::refs_deps(common, limit).unwrap_or_default();
+        }
+        ["reflog", "show", ..] => {
+            let before_dd = args.iter().position(|&a| a == "--").unwrap_or(args.len());
+            if let Some(&branch) = args[2..before_dd].last().filter(|a| !a.starts_with('-')) {
+                let deps = crate::kept::reflog_deps(common, branch);
+                if !deps.is_empty() {
+                    return deps;
+                }
+            }
+        }
+        _ => {}
+    }
+    repo_deps(cache, common, limit)
+}
+
 enum Accounting {
     Unknown,
     Unmatched,
@@ -1103,7 +1211,7 @@ fn proof_word(state: &str) -> &'static str {
         LANDED_BY_ROW => "LANDED by its fast land row (that row names this exact tip and the trunk holds the sha it landed as; ancestry and patch identity cannot see a composed land)",
         LANDED_BY_COMMIT => "LANDED by its land commit on the trunk (the composed land names this exact tip; the land row ledger is per-host, so a land run on another node has no row here)",
         LANDED_BY_CONTENT => "LANDED by content (every path the lane changed reads the same on the trunk — a squash merge; ancestry, patch identity and fab's land rows cannot see one)",
-        LANDED_EQUIVALENT => "LANDED-EQUIVALENT (every commit is on the trunk under another sha: its own patch-id, a train merge of this lane or its -rN rebuild that carried it, or a merge that adds nothing; ancestry and whole-branch patch identity say no)",
+        LANDED_EQUIVALENT => "LANDED-EQUIVALENT (every commit is on the trunk under another sha: its own patch-id, a train merge of this lane or its -rN reroll that carried it, or a merge that adds nothing; ancestry and whole-branch patch identity say no)",
         _ => "landedness UNKNOWN (unreadable object, a commit `git cherry` cannot speak for, or a range past the cap)",
     }
 }
@@ -1279,5 +1387,93 @@ mod hardening_w2_tests {
             assert_eq!(kept3.started, 1, "moving HEAD must invalidate and recount");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vcs_immutable_sha_queries_and_worktree_index_writes_hit_kept() {
+        let top = std::env::temp_dir().join(format!(
+            "g5-vcs-kept-scope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&top);
+        let dir = top.join("repo");
+        let wt_b = top.join("wt-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_g = |at: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-C"])
+                .arg(at)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_g(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        run_g(&dir, &["add", "base.txt"]);
+        run_g(&dir, &["commit", "-q", "-m", "base"]);
+        let trunk_sha = run_g(&dir, &["rev-parse", "HEAD"]);
+
+        run_g(&dir, &["checkout", "-q", "-b", "lane/a"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        run_g(&dir, &["add", "a.txt"]);
+        run_g(&dir, &["commit", "-q", "-m", "a1"]);
+        let tip_a = run_g(&dir, &["rev-parse", "HEAD"]);
+        run_g(&dir, &["checkout", "-q", "main"]);
+        run_g(&dir, &["worktree", "add", "-q", "-b", "lane/b", wt_b.to_str().unwrap()]);
+
+        let git = Git { timeout: Duration::from_secs(10) };
+        let walk = Git { timeout: Duration::from_secs(10) };
+        let common = dir.join(".git");
+        let bounds = crate::kept::Bounds {
+            buffer: 64 << 10,
+            watch_max: 10_000,
+            kept_for: Duration::from_secs(900),
+            kept_bytes: 16 << 20,
+            file_bytes: 0, // force git spawn on miss so kept.started strictly measures cache hits
+        };
+        let mut kept = Kept::new(bounds);
+        {
+            let mut repo = Repo::new(&mut kept, &git, &walk, dir.clone(), common.clone(), Caps { sequence: 64, twin_window: 64, cherry: 64 }, 10_000);
+            assert_eq!(repo.ancestry(&tip_a, &trunk_sha), NOT_ANCESTOR);
+            assert_eq!(repo.landed_by_content(&tip_a, &trunk_sha), 0);
+            assert!(repo.text_raw(&["worktree", "list", "--porcelain", "-z"]).ok());
+        }
+        let after_warm = kept.started;
+        assert!(after_warm >= 3, "cold pass must run git when file_bytes=0: {after_warm}");
+
+        // 1. Touch wt-b's index (e.g. git add in another seat's worktree) -> must NOT invalidate worktree list or SHA queries!
+        std::fs::write(wt_b.join("b.txt"), "b\n").unwrap();
+        run_g(&wt_b, &["add", "b.txt"]);
+        {
+            let mut repo = Repo::new(&mut kept, &git, &walk, dir.clone(), common.clone(), Caps { sequence: 64, twin_window: 64, cherry: 64 }, 10_000);
+            assert!(repo.text_raw(&["worktree", "list", "--porcelain", "-z"]).ok());
+            assert_eq!(repo.ancestry(&tip_a, &trunk_sha), NOT_ANCESTOR);
+            assert_eq!(repo.landed_by_content(&tip_a, &trunk_sha), 0);
+        }
+        assert_eq!(
+            kept.started, after_warm,
+            "worktree index write must not invalidate worktree list or immutable SHA queries"
+        );
+
+        // 2. Commit on unrelated branch lane/b (updates refs/heads/lane/b & logs/) -> must NOT invalidate immutable SHA queries for (tip_a, trunk_sha)!
+        run_g(&wt_b, &["commit", "-q", "-m", "b1"]);
+        {
+            let mut repo = Repo::new(&mut kept, &git, &walk, dir.clone(), common.clone(), Caps { sequence: 64, twin_window: 64, cherry: 64 }, 10_000);
+            assert_eq!(repo.ancestry(&tip_a, &trunk_sha), NOT_ANCESTOR);
+            assert_eq!(repo.landed_by_content(&tip_a, &trunk_sha), 0);
+        }
+        assert_eq!(
+            kept.started, after_warm,
+            "unrelated branch commit must not invalidate pure commit-SHA ancestry/diff queries"
+        );
+
+        let _ = std::fs::remove_dir_all(&top);
     }
 }

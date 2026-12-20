@@ -1,10 +1,5 @@
 package main
 
-// Job 25b fallback: the 93 old no-owner spellings measured through the built
-// front on compose ac0dff31e4 (fab job_ef2ee50cecc815b074414883). 84 answer a
-// "not in fleet 0.1 yet" notice; 9 still route to live fleetd-served domains
-// (burn, projects gate, sessions resume*) whose handlers decline them (NotMoved),
-// so all 93 answer the notice by name (retiredFallbackRouted says why). Source list: journal/2026-11-15-pr7-removals-no-owner-verbs-93.json.
 import (
 	"encoding/json"
 	"os"
@@ -94,7 +89,6 @@ var retiredFallbackNotYet = []string{
 	"fleet roots",
 	"fleet route",
 	"fleet saguide",
-	"fleet sessions resume",
 	"fleet sessions resume-brief",
 	"fleet swap",
 	"fleet sweep",
@@ -109,15 +103,9 @@ var retiredFallbackNotYet = []string{
 	"fleet wiring",
 }
 
-// retiredFallbackRouted is every spelling of the 93 that a live fleetd serves. None does: the nine job 25b read as
-// routed (burn calibrate|certify-local|declare|horizon anthropic|reset-seen|spend, projects gate, sessions
-// resume|resume-brief) were measured on a table the rescue rollup c9906ff9e3 had stripped of their not_yet rows,
-// with no seat key, so the front stopped at "no seat key". With a key, fleetd raises NotMoved for each
-// (fleetd/burnverbs.py KEPT_OLD, fleetd/projectverbs.py KEPT_OLD, fleetd/sessions/verbs.py sessions_verb) and the
-// front answered "fleet burn: not in fleet 0.1 yet", naming the parent verb, which is served. Their rows answer
-// by the spelling. A spelling moves here only when its handler serves it, and then its not_yet row goes
-// (tests/test_the_cut.py test_a_spelling_in_the_fronts_fallback_lists_has_one_answer).
-var retiredFallbackRouted = []string{}
+var retiredFallbackRouted = []string{
+	"fleet sessions resume",
+}
 
 func TestRetiredFallback93(t *testing.T) {
 	if len(retiredFallbackNotYet)+len(retiredFallbackRouted) != 93 {

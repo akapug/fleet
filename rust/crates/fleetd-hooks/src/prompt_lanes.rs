@@ -512,7 +512,7 @@ fn fold_owed(line: &str, owed: usize) -> String {
     if owed == 0 {
         return line.to_string();
     }
-    let yours = format!("{owed} yours: fleet chat pending, fleet chat meld status, fleet q lands");
+    let yours = format!("{owed} yours: fleet chat pending, fleet chat meld status, land_runs/tickets/Git/retirement receipts");
     const HEAD: &str = "obligations: ";
     if let Some(at) = line.find(HEAD) {
         let rest = &line[at + HEAD.len()..];
@@ -802,7 +802,7 @@ mod tests {
         );
         assert_eq!(
             owed.as_deref(),
-            Some("[fleet state] obligations: 3 open (3 yours: fleet chat pending, fleet chat meld status, fleet q lands) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+            Some("[fleet state] obligations: 3 open (3 yours: fleet chat pending, fleet chat meld status, land_runs/tickets/Git/retirement receipts) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
         );
     }
 
@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(state_lane(&dir, 640, false, 0), None);
         assert_eq!(
             state_lane(&dir, 640, true, 2).as_deref(),
-            Some("[fleet state] obligations: 2 open (2 yours: fleet chat pending, fleet chat meld status, fleet q lands) \u{00b7} unread: bones pulse not published")
+            Some("[fleet state] obligations: 2 open (2 yours: fleet chat pending, fleet chat meld status, land_runs/tickets/Git/retirement receipts) \u{00b7} unread: bones pulse not published")
         );
         let _ = fs::remove_dir_all(&dir);
     }

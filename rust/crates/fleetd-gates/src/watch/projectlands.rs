@@ -103,6 +103,27 @@ fn run_start(doc: &Value) -> Option<f64> {
     number(seen.get("payload_started_at")).filter(|x| *x != 0.0).or_else(|| number(seen.get("started_at")))
 }
 
+/// Does this `fab job list` row still need a per-job `fab job get` call?
+///
+/// Live `fabd` `job.list` already serializes `argv` (and `serves` whenever set) plus `state`;
+/// only terminal rung jobs need `job.get` for `attempts` contention timing, plus minimal legacy
+/// list rows that omit both `argv` and `serves`.
+fn list_row_needs_get(row: &Value) -> bool {
+    let Some(obj) = row.as_object() else { return false; };
+    let has_rung_fields = obj.get("argv").is_some_and(Value::is_array)
+        || obj.get("serves").is_some_and(Value::is_object);
+    if !has_rung_fields {
+        return true;
+    }
+    if !is_rung_job(row) {
+        return false;
+    }
+    match obj.get("state").and_then(Value::as_str) {
+        Some(s) => matches!(s, "SUCCEEDED" | "FAILED"),
+        None => true,
+    }
+}
+
 fn job_rows(repo: &Path, hours: f64, now: f64, fab: Fab<'_>) -> Result<Vec<Value>, String> {
     let cut = now - hours * 3600.0;
     let Some(raw) = fab(repo, &["job", "list", "--limit", LIST_LIMIT]) else {
@@ -111,28 +132,47 @@ fn job_rows(repo: &Path, hours: f64, now: f64, fab: Fab<'_>) -> Result<Vec<Value
     let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&raw) else {
         return Err("fab job list's answer did not parse".into());
     };
-    let ids: Vec<String> = rows
-        .iter()
-        .filter(|r| r.get("kind").and_then(Value::as_str) == Some("TEST") && number(r.get("created_at")).unwrap_or(0.0) >= cut)
-        .filter_map(|r| r.get("job_id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    let next = AtomicUsize::new(0);
-    let got: Mutex<Vec<(usize, Value)>> = Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..GET_WORKERS.min(ids.len()) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(id) = ids.get(i) else { break };
-                let doc = fab(repo, &["job", "get", id]).and_then(|out| serde_json::from_str::<Value>(&out).ok());
-                if let Some(doc) = doc.filter(Value::is_object) {
-                    got.lock().unwrap_or_else(|p| p.into_inner()).push((i, doc));
-                }
-            });
+    let mut kept: Vec<(usize, Value)> = Vec::new();
+    let mut to_fetch: Vec<(usize, String)> = Vec::new();
+    for (idx, row) in rows.into_iter().enumerate() {
+        if row.get("kind").and_then(Value::as_str) != Some("TEST")
+            || number(row.get("created_at")).unwrap_or(0.0) < cut
+        {
+            continue;
         }
-    });
-    let mut docs = got.into_inner().unwrap_or_else(|p| p.into_inner());
-    docs.sort_by_key(|(i, _)| *i);
-    Ok(docs.into_iter().map(|(_, d)| d).filter(|d| number(d.get("created_at")).unwrap_or(0.0) >= cut).collect())
+        let Some(id) = row.get("job_id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        if list_row_needs_get(&row) {
+            to_fetch.push((idx, id));
+        } else {
+            kept.push((idx, row));
+        }
+    }
+    if !to_fetch.is_empty() {
+        let next = AtomicUsize::new(0);
+        let got: Mutex<Vec<(usize, Value)>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..GET_WORKERS.min(to_fetch.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((orig_idx, id)) = to_fetch.get(i) else { break };
+                    let doc = fab(repo, &["job", "get", id])
+                        .and_then(|out| serde_json::from_str::<Value>(&out).ok());
+                    if let Some(doc) = doc.filter(Value::is_object) {
+                        got.lock().unwrap_or_else(|p| p.into_inner()).push((*orig_idx, doc));
+                    }
+                });
+            }
+        });
+        kept.extend(got.into_inner().unwrap_or_else(|p| p.into_inner()));
+    }
+    kept.sort_by_key(|(i, _)| *i);
+    Ok(kept
+        .into_iter()
+        .map(|(_, d)| d)
+        .filter(|d| number(d.get("created_at")).unwrap_or(0.0) >= cut)
+        .collect())
 }
 
 fn commit_time(repo: &Path, tip: &str) -> Option<f64> {
@@ -331,5 +371,86 @@ mod tests {
         assert_eq!(answer(&words(&["--project", "fleet"]), NOW, 24.0, &reg, &fab).unwrap(),
                    vec!["lands over 24h for fleet: UNKNOWN (no registered git checkout)".to_string()]);
         assert_eq!(answer(&words(&["--all"]), NOW, 24.0, &reg, &fab).unwrap(), Vec::<String>::new());
+    }
+
+    /// Full `fab job list` rows already carry `argv` and optional `serves`/`state`: non-rung TEST jobs
+    /// and non-terminal rung jobs are counted without spawning per-job `fab job get`, while terminal rung
+    /// jobs and minimal legacy list rows (missing both `argv` and `serves`) still call `fab job get`.
+    #[test]
+    fn non_rung_jobs_with_list_argv_skip_fab_job_get() {
+        let s = Scratch::new();
+        let reg = s.registry(json!({"alpha": {"kind": "git", "path": s.0.display().to_string()}}));
+        let mut list_rows = vec![
+            json!({
+                "job_id": "j_push", "kind": "TEST", "state": "SUCCEEDED", "tip": "t1",
+                "created_at": NOW - 3600.0, "finished_at": NOW - 3000.0,
+                "argv": ["bash", "-c", "for m in a; do echo PUSH-START $m; done"],
+            }),
+            json!({
+                "job_id": "j_serves", "kind": "TEST", "state": "FAILED", "tip": "t2",
+                "created_at": NOW - 2400.0, "finished_at": NOW - 1800.0,
+                "argv": ["sh", "-c", "scripts/land-gate"],
+                "serves": {"land": {"head": "t2"}},
+            }),
+            json!({
+                "job_id": "j_running_rung", "kind": "TEST", "state": "RUNNING", "tip": "t3",
+                "created_at": NOW - 600.0,
+                "argv": ["sh", "-c", "scripts/land-gate"],
+                "serves": {"land": {"head": "t3"}},
+            }),
+            json!({
+                "job_id": "j_legacy_stub", "kind": "TEST", "created_at": NOW - 300.0,
+            }),
+        ];
+        for idx in 0..50 {
+            let mut row = json!({
+                "job_id": format!("j_plain_{idx}"),
+                "kind": "TEST",
+                "state": "SUCCEEDED",
+                "created_at": NOW - 120.0 - idx as f64,
+                "argv": ["cargo", "test", "-p", "fleetd-gates"],
+            });
+            if idx % 2 == 0 {
+                row["serves"] = json!({"lane": "lane/demo", "seat": "fleet-neon"});
+            }
+            list_rows.push(row);
+        }
+        let get_docs = [
+            rung("j_push", "t1", "SUCCEEDED", NOW - 3600.0, NOW - 3540.0, NOW - 3000.0),
+            json!({
+                "job_id": "j_serves", "kind": "TEST", "state": "FAILED", "tip": "t2",
+                "created_at": NOW - 2400.0, "finished_at": NOW - 1800.0,
+                "argv": ["sh", "-c", "scripts/land-gate"],
+                "serves": {"land": {"head": "t2"}},
+                "attempts": [{"contention": {"started_at": NOW - 2380.0}}],
+            }),
+            json!({
+                "job_id": "j_legacy_stub", "kind": "TEST", "state": "SUCCEEDED",
+                "created_at": NOW - 300.0,
+                "argv": ["cargo", "test"],
+            }),
+        ];
+        let calls = Mutex::new(Vec::new());
+        let fab = |_: &Path, w: &[&str]| -> Option<String> {
+            calls.lock().unwrap().push(w.join(" "));
+            match w {
+                ["job", "list", "--limit", "500"] => Some(Value::Array(list_rows.clone()).to_string()),
+                ["job", "get", id] => get_docs.iter().find(|j| j["job_id"] == *id).map(Value::to_string),
+                _ => None,
+            }
+        };
+        let tip_time = |_: &Path, tip: &str| (tip == "t1").then_some(NOW - 7200.0);
+        let got = answer_with(&words(&["--project", "alpha"]), NOW, 24.0, &reg, &fab, &tip_time).unwrap();
+        assert_eq!(got, vec![
+            "lands over 24h for alpha: 1; commit-to-main p50 70.0 min, p90 70.0 min; rung run p50 9.0 min, p90 9.7 min; node wait p50 20.0 s (3 rung job(s), 54 TEST job(s) read)".to_string()
+        ]);
+        let mut fetched: Vec<String> = calls.lock().unwrap().iter().filter(|c| c.starts_with("job get ")).cloned().collect();
+        fetched.sort();
+        assert_eq!(fetched.len(), 3, "expected exactly 3 `fab job get` calls in this pass, got {fetched:?}");
+        assert_eq!(fetched, vec![
+            "job get j_legacy_stub".to_string(),
+            "job get j_push".to_string(),
+            "job get j_serves".to_string(),
+        ], "only terminal rung jobs and legacy stub rows without argv/serves should call `fab job get`");
     }
 }

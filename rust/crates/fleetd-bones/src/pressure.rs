@@ -7,6 +7,7 @@ use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_no_follow, repl
 use fleetd_infra::pyjson::dumps_value;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -279,6 +280,48 @@ fn page_size(proc: &Path) -> Option<u64> {
     })
 }
 
+/// Decode Linux `st_dev` into `(major, minor)` matching `<sys/sysmacros.h>` without `libc`.
+fn dev_major_minor(dev: u64) -> (u64, u64) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major, minor)
+}
+
+/// Whether `/proc/self/mountinfo` mounts `dev` as `cgroup2`.
+fn mountinfo_is_cgroup2(mountinfo: &str, dev: u64) -> bool {
+    let (major, minor) = dev_major_minor(dev);
+    let want = format!("{major}:{minor}");
+    mountinfo.lines().any(|line| {
+        let Some((left, right)) = line.split_once(" - ") else {
+            return false;
+        };
+        left.split_whitespace().nth(2) == Some(want.as_str())
+            && right.split_whitespace().next() == Some("cgroup2")
+    })
+}
+
+/// Whether `path` resides on a real Linux `cgroup2` mount, cached per `st_dev`. Fails closed (`false`) so non-cgroup2
+/// trees (tmpfs/ext4 test fixtures) always read every directory's `cgroup.procs`.
+fn path_is_cgroup2(path: &Path, cache: &mut Option<(u64, bool)>) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let dev = meta.dev();
+    if let Some((cached_dev, is_cg2)) = *cache {
+        if cached_dev == dev {
+            return is_cg2;
+        }
+    }
+    let is_cg2 = text(Path::new("/proc/self/mountinfo"), STATE_MAX)
+        .is_some_and(|raw| mountinfo_is_cgroup2(&raw, dev));
+    *cache = Some((dev, is_cg2));
+    is_cg2
+}
+
+fn is_slice_dir_name(name: Option<&std::ffi::OsStr>) -> bool {
+    name.and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".slice"))
+}
+
 pub struct Pressure {
     pub state_dir: PathBuf,
     pub roots: Roots,
@@ -286,13 +329,15 @@ pub struct Pressure {
     /// The ring's row count, known only from a trim's one read.
     ring_rows: Option<u64>,
     page: Option<u64>,
+    /// Cached `(st_dev, is_cgroup2)` for `fleet_slice`, avoiding `/proc/self/mountinfo` reads on every tick.
+    cgroup2_cache: Option<(u64, bool)>,
     pub report: Map<String, Value>,
 }
 
 impl Pressure {
     pub fn new(state_root: &Path, roots: Roots, fleet: Option<PathBuf>) -> Pressure {
         let page = page_size(Path::new("/proc"));
-        Pressure { state_dir: state_root.join(".state"), roots, fleet, ring_rows: None, page, report: Map::new() }
+        Pressure { state_dir: state_root.join(".state"), roots, fleet, ring_rows: None, page, cgroup2_cache: None, report: Map::new() }
     }
 
     // -- the cores arm ------------------------------------------------------------------------------------------------
@@ -339,7 +384,12 @@ impl Pressure {
 
     /// [(rss bytes, pid, comm)] of the `limit` biggest processes in the slice's cgroup tree, by RSS. A process that ends
     /// between the walk and the read is skipped, never a 0.
-    pub fn top_procs(&self, fleet: &Path, limit: usize) -> Vec<(u64, u64, String)> {
+    pub fn top_procs(&mut self, fleet: &Path, limit: usize) -> Vec<(u64, u64, String)> {
+        let cgroup2 = path_is_cgroup2(fleet, &mut self.cgroup2_cache);
+        self.top_procs_with_cgroup2(fleet, limit, cgroup2)
+    }
+
+    fn top_procs_with_cgroup2(&self, fleet: &Path, limit: usize, cgroup2: bool) -> Vec<(u64, u64, String)> {
         let mut out = Vec::new();
         let Some(page) = self.page else { return out };
         if limit == 0 {
@@ -348,28 +398,41 @@ impl Pressure {
         // Check root directory's nlink: on POSIX/kernfs/tmpfs/ext4, nlink == 2 means strictly zero subdirectories,
         // skipping `read_dir` (which on kernfs enumerates ~40 virtual files per leaf cgroup). Filesystems that do not
         // track subdir counts report nlink == 1, which still traverses `read_dir`.
+        // On a real Linux cgroup2 mount, systemd `.slice` units are interior containers (`systemd.slice(5)`) that hold
+        // child `.scope`/`.service` units rather than processes directly, so empty `*.slice` leaves (`nlink == 2`) skip
+        // both `PathBuf` allocation and `cgroup.procs` open/fstat/read/close while `.service`/`.scope` leaves are always read.
         let root_has_subdirs = std::fs::symlink_metadata(fleet).is_ok_and(|m| m.nlink() != 2);
-        let mut folders = vec![(fleet.to_path_buf(), root_has_subdirs)];
+        let root_is_slice = cgroup2 && is_slice_dir_name(fleet.file_name());
+        let mut folders = vec![(fleet.to_path_buf(), root_has_subdirs, root_is_slice)];
         let mut procs_buf = Vec::with_capacity(4096);
         let mut pids = Vec::new();
-        while let Some((folder, may_have_subdirs)) = folders.pop() {
+        while let Some((folder, may_have_subdirs, is_slice)) = folders.pop() {
             if may_have_subdirs {
                 if let Ok(entries) = std::fs::read_dir(&folder) {
                     for entry in entries.flatten() {
                         if entry.file_type().is_ok_and(|t| t.is_dir()) {
                             let sub_has_subdirs = entry.metadata().map(|m| m.nlink() != 2).unwrap_or(true);
-                            folders.push((entry.path(), sub_has_subdirs));
+                            let sub_is_slice = cgroup2 && is_slice_dir_name(Some(entry.file_name().as_os_str()));
+                            if !sub_has_subdirs && sub_is_slice {
+                                continue;
+                            }
+                            folders.push((entry.path(), sub_has_subdirs, sub_is_slice));
                         }
                     }
                 }
             }
-            read_cgroup_pids(&folder.join("cgroup.procs"), &mut procs_buf, &mut pids);
+            if !is_slice {
+                read_cgroup_pids(&folder.join("cgroup.procs"), &mut procs_buf, &mut pids);
+            }
         }
         let mut statm_buf = [0u8; 256];
         let mut candidates: Vec<(u64, u64)> = Vec::with_capacity(pids.len());
         let mut proc_path = self.roots.proc.clone();
+        let mut pid_str = String::with_capacity(20);
         for pid in pids {
-            proc_path.push(pid.to_string());
+            pid_str.clear();
+            let _ = write!(&mut pid_str, "{pid}");
+            proc_path.push(&pid_str);
             proc_path.push("statm");
             if let Some(n) = read_proc_line(&proc_path, &mut statm_buf) {
                 if let Some(rss) = parse_statm_rss(&statm_buf[..n]) {
@@ -387,7 +450,9 @@ impl Pressure {
             if out.len() >= limit {
                 break;
             }
-            proc_path.push(pid.to_string());
+            pid_str.clear();
+            let _ = write!(&mut pid_str, "{pid}");
+            proc_path.push(&pid_str);
             proc_path.push("comm");
             if let Some(comm) = text(&proc_path, 4096).map(|t| t.trim().to_owned()) {
                 out.push((rss_bytes, pid, comm));
@@ -811,5 +876,61 @@ mod hardening_w2_tests {
         assert!(got.is_some(), "trim_ring over 2*memory_ring_max_bytes must stream and trim, never return Ok(None)");
         assert_eq!(got.unwrap().0, 1);
         assert!(trimmed_len < 1024, "ring was not trimmed: {trimmed_len}");
+    }
+
+    #[test]
+    fn mountinfo_detects_cgroup2_and_rejects_tmpfs_and_ext4() {
+        let sample = "\
+29 24 0:30 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n\
+31 24 0:65 / /tmp rw,nosuid,nodev shared:7 - tmpfs tmpfs rw,inode64\n\
+35 1 259:4 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p4 rw\n\
+malformed line without separator\n";
+        assert!(mountinfo_is_cgroup2(sample, 30));
+        assert!(!mountinfo_is_cgroup2(sample, 65));
+        assert!(!mountinfo_is_cgroup2(sample, 66308));
+        assert!(!mountinfo_is_cgroup2(sample, 999999));
+    }
+
+    #[test]
+    fn cgroup2_skips_empty_leaf_slices_while_reading_services_and_active_scopes() {
+        let dir = std::env::temp_dir().join(format!("g5-pressure-cg2-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proc = dir.join("proc");
+        let fleet = dir.join("agents.slice");
+        std::fs::create_dir_all(&proc).unwrap();
+        std::fs::create_dir_all(&fleet).unwrap();
+
+        // Leaf .service directly under agents.slice (nlink == 2) MUST be read in both modes.
+        let svc = fleet.join("helper.service");
+        std::fs::create_dir_all(&svc).unwrap();
+        std::fs::write(svc.join("cgroup.procs"), "101\n").unwrap();
+        // Active .slice (nlink > 2) with child .scope MUST descend and read .scope/cgroup.procs.
+        let scope = fleet.join("agents-seat.slice").join("fleet-call-1.scope");
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(scope.join("cgroup.procs"), "202\n").unwrap();
+        // Empty leaf agents-pid*.slice (nlink == 2) with synthetic pid: read when cgroup2=false, pruned when cgroup2=true.
+        let leaf_slice = fleet.join("agents-pid999.slice");
+        std::fs::create_dir_all(&leaf_slice).unwrap();
+        std::fs::write(leaf_slice.join("cgroup.procs"), "303\n").unwrap();
+
+        for (pid, pages, name) in [(101u64, 500u64, "svc"), (202, 800, "scope"), (303, 900, "leafslice")] {
+            let pdir = proc.join(pid.to_string());
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join("statm"), format!("{} {} 0 0 0 0 0\n", pages * 2, pages)).unwrap();
+            std::fs::write(pdir.join("comm"), format!("{name}\n")).unwrap();
+        }
+
+        let mut p = Pressure::new(&dir, Roots { proc, sys: dir.join("sys") }, Some(fleet.clone()));
+        p.page = Some(4096);
+
+        // Non-cgroup2 (tmpfs/ext4 fixtures): reads all 3 pids including leaf .slice.
+        let non_cg2: Vec<u64> = p.top_procs_with_cgroup2(&fleet, 5, false).into_iter().map(|(_, pid, _)| pid).collect();
+        assert_eq!(non_cg2, vec![303, 202, 101]);
+
+        // Real cgroup2: skips *.slice cgroup.procs (pruning empty leaf slices) while reading .service and .scope.
+        let cg2: Vec<u64> = p.top_procs_with_cgroup2(&fleet, 5, true).into_iter().map(|(_, pid, _)| pid).collect();
+        assert_eq!(cg2, vec![202, 101]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

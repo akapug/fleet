@@ -673,8 +673,8 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		return 1
 	}
 	if fabSource || len(fabSourceParts) > 0 {
-		fmt.Fprintln(os.Stderr, "fab: --fab-source: current fabd lays out no independent source (prior fabd/nodejob.py source_room is"+
-			" not ported), so the job would run without it; nothing was sent")
+		fmt.Fprintln(os.Stderr, "fab: --fab-source: fabd lays out no independent source (separate source-room layout is"+
+			" not supported), so the job would run without it; nothing was sent")
 		return 1
 	}
 	named := 0

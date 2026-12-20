@@ -1,7 +1,7 @@
 
 use crate::backing::PageData;
 use crate::pages_b1::code_path;
-use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qopt, row_window, same_cli, sopt, sv_any, unknown_panel, uopt, val_str};
+use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qopt, queue_count_words, row_window, same_cli, sopt, sv_any, unknown_panel, uopt, val_str};
 use crate::render::{ago_words, esc, utc_ymdhm};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -285,8 +285,19 @@ fn fab_now_html(card: &Value) -> String {
                 let past = n.get("window").filter(|w| fopt(w, "held_used").is_some()).map_or_else(String::new, |w| format!("; {}h held/used {:.2} by core-seconds over {} runs", fmt_g(fopt(w, "window_s").unwrap_or(0.0) / 3600.0), fopt(w, "held_used").unwrap_or(0.0), uopt(w, "runs").unwrap_or(0)));
                 format!(r#"<div class="node"><h3>{}{pill}</h3><p class="sub">grant {} (grant/used {over}), held {}, used {}, free {}, budget {}{use_s}{}</p></div>"#, esc(sopt(n, "host").unwrap_or("?")), opt_cores(n, "granted"), opt_cores(n, "claimed"), opt_cores(n, "used"), opt_cores(n, "free"), opt_cores(n, "budget"), esc(&past))
             }).collect();
-            let qt = sopt(card, "queue_tone").unwrap_or("ok");
-            format!(r#"<div class="nodes">{}</div><p>Queued {}, oldest {} <span class="pill {}">{}</span></p>"#, if cards.is_empty() { r#"<p class="sub">No node in this capacity read.</p>"# } else { &cards }, uopt(card, "queued").unwrap_or(0), ago_words(iopt(card, "oldest_s").unwrap_or(0)), esc(qt), if qt == "ok" { "under 10 min" } else { "10 min or more" })
+            // An absent `queued` is not-read, never 0 (a card without the field is a partial or older read, and
+            // "0 queued" would be a count nobody took); an absent oldest wait is unknown, never "0s".
+            let (queued, oldest) = match (uopt(card, "queued"), iopt(card, "oldest_s")) {
+                (Some(q), Some(o)) => (q.to_string(), ago_words(o)),
+                (Some(q), None) => (q.to_string(), "unknown".to_owned()),
+                (None, o) => ("not read".to_owned(), o.map_or_else(|| "unknown".to_owned(), ago_words)),
+            };
+            let (qt, qt_word) = match (sopt(card, "queue_tone"), iopt(card, "oldest_s")) {
+                (Some(qt), _) => (qt, if qt == "ok" { "under 10 min" } else { "10 min or more" }),
+                (None, Some(_)) => ("ok", "under 10 min"),
+                (None, None) => ("unknown", "not read"),
+            };
+            format!(r#"<div class="nodes">{}</div><p>Queued {queued}, oldest {oldest} <span class="pill {}">{}</span></p>"#, if cards.is_empty() { r#"<p class="sub">No node in this capacity read.</p>"# } else { &cards }, esc(qt), qt_word)
         };
     format!(r#"<h2 id="fab-now">Fab now <small>held/used at most 2.0, oldest wait under 10 min</small></h2>{body}<p class="sub">{}</p><p class="sub">{}</p>{}"#, esc(sopt(card, "lag").unwrap_or("release lag unread")), esc(sopt(card, "reds").unwrap_or("timing reds unread")), same_cli(&["fab capacity --json", "fleet q pulse"]))
 }
@@ -325,7 +336,10 @@ fn draw_pulse(data: &PageData) -> String {
     let cap = snap.and_then(|s| s.get("capacity").or_else(|| (s.get("hub").is_some() && s.get("pools").is_some()).then_some(s)));
     let (pace, pace_warn) = if let Some((c, hub, pools)) = cap.and_then(|c| Some((c, c.get("hub").filter(|v| v.is_object())?, c.get("pools").filter(|v| v.is_object())?))) {
         let idle = fopt(hub, "idle_pct");
-        let hsub = sopt(hub, "why").map_or_else(|| format!("load1 {:.1} on {} cores", fopt(hub, "load1").unwrap_or(0.0), uopt(hub, "cores").unwrap_or(0)), String::from);
+        let hsub = sopt(hub, "why").map_or_else(|| match (fopt(hub, "load1"), uopt(hub, "cores")) {
+            (Some(l), Some(c)) => format!("load1 {l:.1} on {c} cores"),
+            (l, c) => format!("load1 {} on {} cores", l.map_or_else(|| "not read".into(), |l| format!("{l:.1}")), c.map_or_else(|| "?".into(), |c| c.to_string())),
+        }, String::from);
         tiles.push_str(&tile("/health", "Hub", &idle.map_or_else(|| "no reading".into(), |p| format!("{}% idle", p.round() as i64)), &hsub, idle.is_some_and(|p| p < 20.0)));
         if let Some(rooms) = pools.get("rooms").and_then(Value::as_array) {
             for r in rooms { tiles.push_str(&pool_tile(r)); }
@@ -347,7 +361,13 @@ fn draw_pulse(data: &PageData) -> String {
     if let Some(n) = snap.and_then(|s| s.get("nodes")) {
         if n.is_null() { tiles.push_str(&tile("/nodes", "Nodes", "...", "reading fabd", false)); }
         else if sopt(n, "state") != Some("ok") { tiles.push_str(&tile("/nodes", "Nodes", sopt(n, "state").unwrap_or("UNKNOWN"), sopt(n, "why").unwrap_or(""), true)); }
-        else { let (up, tot) = (uopt(n, "up").unwrap_or(0), uopt(n, "total").unwrap_or(0)); tiles.push_str(&tile("/nodes", "Nodes up", &format!("{up} of {tot}"), &format!("{} cores free, {} queued", fmt_g(fopt(n, "free_cores").unwrap_or(0.0)), uopt(n, "queued").unwrap_or(0)), up < tot)); }
+        else {
+            let (up, tot) = (uopt(n, "up").unwrap_or(0), uopt(n, "total").unwrap_or(0));
+            // The same words as the Nodes header and Home tile, from the one formatter: a rows-only count says its
+            // scope, an absent one is unknown (never 0), and an explicit empty list is 0.
+            let queued = queue_count_words(&n["queue"]);
+            tiles.push_str(&tile("/nodes", "Nodes up", &format!("{up} of {tot}"), &format!("{} cores free, {queued}", fmt_g(fopt(n, "free_cores").unwrap_or(0.0))), up < tot));
+        }
     }
     tiles.push_str(&lands_tile(snap.and_then(|s| s.get("lands")), "Lands"));
     if let Some(lm) = snap.and_then(|s| s.get("land_meter")).filter(|v| v.is_object()) {

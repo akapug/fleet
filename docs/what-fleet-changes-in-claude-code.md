@@ -33,6 +33,8 @@ If you give each agent its own folder with `--config-home`, as the Quickstart do
 | `claude` argv | `--permission-mode bypassPermissions` | **Agents start with permission prompts off.** Other values: `acceptEdits`, `auto`, `manual`, `dontAsk`, `plan`. | `seat.launch_permission_mode` |
 | `claude` on `PATH` (`~/.local/bin/claude`) | Fleet's own start script | Sets a temporary folder, finds the right session on `--resume`, and limits memory. The manual install does not add it. | nothing |
 
+Beside the files, Fleet's `PreToolUse` hooks may add short advisory notes when an agent spawns a subagent: the capacity line (running lanes against the limit and, when active, the burn mode), eligible teammates with free lanes, and (when you configure `capacity.homed_pools`) the extra lanes that would spend room a project's homed pool would otherwise waste at its next refill. Those capacity and steer lines advise and never block a spawn. Both the teammate and homed-pool lines turn off with `capacity.teammate_steer`; check `fleet settings` for the other capacity settings.
+
 Fleet also starts Claude Code with these environment variables: `DISABLE_TELEMETRY=1`, `DISABLE_FEEDBACK_COMMAND=1` and `DISABLE_BUG_COMMAND=1`. It removes `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` from a directly connected agent, so the agent uses the account you signed in with.
 
 On the first start in a new folder, Fleet writes the hooks, the `attribution` value, two marker keys of its own (`fleet_hooks` and `seat`), the guide, and a short `CLAUDE.md`. That `CLAUDE.md` also imports your own `~/.claude/CLAUDE.md`, so your personal instructions apply to the agent. The other rows happen later or only when the feature they name is in use.
@@ -43,7 +45,7 @@ On the first start in a new folder, Fleet writes the hooks, the `attribution` va
 
 - "Observed match" means the value equals what Fleet would write. You may have set it yourself.
 - A value of the wrong type is shown by its type only, never its content.
-- The report says `INCOMPLETE`, because it cannot yet check every part of the program that writes settings.
+- The text report always includes `COVERAGE`, which lists what Fleet checks for writers and what it leaves out. `INCOMPLETE` follows if Fleet cannot locate the release folder or cannot read or parse part of the scan. The lines below it say what Fleet skipped and why.
 
 ## Turn one off
 

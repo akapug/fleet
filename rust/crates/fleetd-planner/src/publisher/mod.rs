@@ -4,10 +4,13 @@
 //! past the week.
 
 pub mod adapters;
+mod cache;
 pub mod claude;
 pub mod fold;
 pub mod history;
 pub mod kernel;
+
+pub(crate) use cache::FactsFileCache;
 
 use crate::settings::Settings;
 use fleetd_bones::clock::{Body, Ctx, Input, Outcome};
@@ -126,17 +129,20 @@ pub fn unknown_pool(family: &str, why: &Value, ts: &Value) -> Value {
 }
 
 pub(crate) fn policy(root: &Path, s: &Settings) -> Result<Value, String> {
+    policy_with_cache(root, s, None)
+}
+
+fn policy_with_cache(root: &Path, s: &Settings, cache: Option<&std::sync::Mutex<FactsFileCache>>) -> Result<Value, String> {
     let base = json!({"v": 1, "account_classes": s.get("capacity_pool.account_classes"),
                       "wall_min_hours": s.get("capacity_pool.wall_min_hours")});
     let path = s.path(root, "planner.accounts_file");
     let max = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
     let unknown = |why: String| format!("common cache pool authority UNKNOWN: the account inventory {why}");
-    let bytes = match fleetd_infra::fs::read_no_follow(&path, max, false) {
-        Ok((bytes, _)) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(base),
-        Err(e) => return Err(unknown(format!("did not read ({e})"))),
+    let doc = match cache::read_json_for_policy(cache, &path, max) {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return Ok(base),
+        Err(why) => return Err(unknown(why)),
     };
-    let doc: Value = fleetd_infra::json::decode(&bytes).map_err(|e| unknown(format!("does not read ({e})")))?;
     let Some(rows) = doc["accounts"].as_object() else { return Err(unknown("names no accounts map".into())) };
     if rows.values().any(|r| !r.is_object() || r.get("plan_policy").is_some()) {
         return Err(unknown("declares plan policies, whose plan revision fleet 0.1 does not derive yet".into()));
@@ -327,6 +333,7 @@ struct Reader<'a> {
     root: &'a Path,
     state: PathBuf,
     max: u64,
+    cache: &'a std::sync::Mutex<FactsFileCache>,
 }
 
 impl Reader<'_> {
@@ -336,11 +343,7 @@ impl Reader<'_> {
     }
 
     fn at(&self, path: &Path) -> Result<Option<Value>, String> {
-        match fleetd_infra::fs::read_no_follow(path, self.max, false) {
-            Ok((bytes, _)) => fleetd_infra::json::decode::<Value>(&bytes).map(Some).map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).read_json(path, self.max)
     }
 
     /// The native Codex store's private policy/state records, strictly decoded under the same byte bound.
@@ -444,6 +447,8 @@ pub struct Histories {
     pub requests: history::Requests,
     /// Bounded stat-keyed cache of extracted `.claude.json` / `oauth-account.json` identity blocks.
     pub(crate) identities: std::sync::Mutex<claude::IdentityCache>,
+    /// Bounded stat-keyed cache of settled fact files (`accounts.json`, `usage-stated.jsonl`, etc.).
+    pub(crate) file_cache: std::sync::Mutex<FactsFileCache>,
 }
 
 fn slim(row: &Value) -> Value {
@@ -539,7 +544,14 @@ impl Histories {
             native: history::Native::new(native_pick, slim, retain).with_prefilter(native_prefilter),
             requests: history::Requests::default(),
             identities: std::sync::Mutex::new(claude::IdentityCache::default()),
+            file_cache: std::sync::Mutex::new(FactsFileCache::default()),
         }
+    }
+
+    /// Persist and resume `requests`'s proxy-usage cursor at `path` across process restarts.
+    pub fn with_requests_checkpoint(mut self, path: PathBuf) -> Histories {
+        self.requests = self.requests.with_checkpoint(path);
+        self
     }
 
     /// The histories as the clock's `Ledger` inputs, beneath `root` (the native usage history under `user`'s home).
@@ -566,8 +578,9 @@ impl Histories {
 
 impl Facts {
     pub fn acquire(root: &Path, user: &Path, s: &Settings, cfg: &Cfg, now: f64, held: &Histories) -> Facts {
-        let r = Reader { root, state: root.join(".state"), max: s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64 };
-        let (policies, policy) = match policy(root, s) {
+        let r = Reader { root, state: root.join(".state"), max: s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64,
+                         cache: &held.file_cache };
+        let (policies, policy) = match policy_with_cache(root, s, Some(&held.file_cache)) {
             Ok(p) => (Ok(()), p),
             Err(why) => (Err(why), json!({"v": 1, "account_classes": s.get("capacity_pool.account_classes"),
                                           "wall_min_hours": s.get("capacity_pool.wall_min_hours")})),
@@ -577,12 +590,13 @@ impl Facts {
         let money_ok = money.as_ref().is_some_and(|d| d["v"] == 1 && d["readings"].is_array());
         let devin_meters = crate::meters::catalog(root, s).map(|c| c.declared(Some("devin"), Some("money"), Some(adapters::DEVIN_READER))
             .into_iter().cloned().collect()).unwrap_or_default();
+        let stated = held.file_cache.lock().unwrap_or_else(|e| e.into_inner()).load_stated(&crate::stated::path(root));
         let mut facts = Facts { codex: None, money: money.filter(|_| money_ok), money_rows: held.money.rows(),
                                 longtail_rows: held.longtail.rows(), orca, series: BTreeMap::new(), policies, policy, devin_meters,
-                                stated: crate::stated::load_at(&crate::stated::path(root)).0, claude: None,
+                                stated, claude: None,
                                 agy: crate::agymeter::load(root, s).ok().flatten() };
         facts.codex = facts.codex_facts(&r, cfg, now, &held.codex);
-        facts.claude = Some(claude::ClaudeFacts::acquire(root, user, s, cfg, now, &held.native, facts.orca.as_ref(), &facts.policies, &held.identities));
+        facts.claude = Some(claude::ClaudeFacts::acquire(root, user, s, cfg, now, &held.native, facts.orca.as_ref(), &facts.policies, &held.identities, &held.file_cache));
         facts
     }
 
@@ -594,7 +608,7 @@ impl Facts {
             || n(&reading["bonus_tokens_per_credit"]) != Some(cfg.bonus_calibration) {
             return None;
         }
-        let (withdrawn, revision, updated) = codex_policy(r).ok()?;
+        let (withdrawn, revision, updated) = r.cache.lock().unwrap_or_else(|e| e.into_inner()).read_codex_policy(r.root, || codex_policy(r)).ok()?;
         if revision > 0 && updated >= ts {
             return None;
         }
@@ -702,6 +716,7 @@ fn fold_pool(counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value,
         fold::Account {
             stated,
             quota_read_issue: if newest_said { Value::Null } else { m["quota_read_issue"].clone() },
+            reset_rule: m["reset_rule"].clone(),
             size: sizes.get(&key).copied(),
             size_why: if sizes.contains_key(&key) { Value::Null } else { json!(kernel::unsized_why(m)) },
             credit_pct: n(&m["credit_pct"]),
@@ -767,6 +782,24 @@ pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&
             fams.sort();
             fams.dedup();
             p["families"] = json!(fams);
+            // The seats each member names as drawing it (the Devin reader's per-meter seats), and the reader's dated wall
+            // when every member is walled: the pool is walled until the soonest of them lifts.
+            if members.iter().any(|m| m["drawn_by"].is_array()) {
+                let mut drawn: Vec<String> = members.iter().flat_map(|m| m["drawn_by"].as_array().cloned().unwrap_or_default()).map(|f| text(&f)).collect();
+                drawn.sort();
+                drawn.dedup();
+                p["drawn_by"] = json!(drawn);
+            }
+            // The meter of an account split by model (the Devin reader's `meter` and its free words), when every member
+            // names the same one: crate::modes `meter_draws` lands each seat on the meter its model spends.
+            if let Some(meter) = members[0]["meter"].as_str().filter(|m| members.iter().all(|x| x["meter"].as_str() == Some(m))) {
+                p["meter"] = json!(meter);
+                p["meter_models"] = members[0]["meter_models"].clone();
+            }
+            let walls: Vec<f64> = members.iter().filter_map(|m| n(&m["walled_until"])).collect();
+            if !walls.is_empty() && walls.len() == members.len() {
+                p["walled_until"] = json!(walls.iter().copied().fold(f64::INFINITY, f64::min));
+            }
             if family == "antigravity" && members.len() == 1 && truthy(&members[0]["quota_group"]) && p["accounts"] == 1 {
                 p["quota_group"] = members[0]["quota_group"].clone();
                 p["source"] = members[0]["source"].clone();
@@ -905,29 +938,6 @@ fn records(root: &Path, s: &Settings) -> Vec<PathBuf> {
     out
 }
 
-type HeldMeta = (f64, Option<f64>, Option<f64>);
-type RecordStamp = (u64, u64, u64, i64, i64, i64, i64);
-
-fn record_stat(path: &Path, now: f64) -> Option<(RecordStamp, bool)> {
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    Some((stamp, now - changed >= 2.0))
-}
-
-/// The record on disk as the producer holds it: its decoded doc and `(ts, valid_until, fresh_until)`.
-fn read_held_doc(path: &Path, s: &Settings) -> Option<(Value, HeldMeta)> {
-    let max = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(path, max, false).ok()?;
-    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
-    (doc["v"] == CACHE_VERSION).then_some(())?;
-    let meta = (n(&doc["ts"])?, n(&doc["valid_until"]), n(&doc["fresh_until"]));
-    Some((doc, meta))
-}
-
 pub struct Pass {
     root: PathBuf,
     /// The fleet user's home, where `~` in a path setting points.
@@ -937,13 +947,13 @@ pub struct Pass {
     moved: bool,
     /// Why the last run held off, said once as an event.
     held_why: Option<String>,
-    /// Stat-keyed metadata of the last held `even-pace.json`, avoiding re-reading ~115 KB on every `Unchanged` run.
-    held_meta: Option<(PathBuf, RecordStamp, HeldMeta)>,
+    /// Stat-keyed metadata and decoded doc of the last held `even-pace.json`.
+    held_meta: cache::HeldPaceCache,
 }
 
 impl Pass {
     pub fn new(root: &Path) -> Pass {
-        Pass { root: root.to_path_buf(), user: user_home(), histories: None, moved: false, held_why: None, held_meta: None }
+        Pass { root: root.to_path_buf(), user: user_home(), histories: None, moved: false, held_why: None, held_meta: cache::HeldPaceCache::default() }
     }
 
     /// What wakes it: each record a production reads (`File`) and each history it paces from (`Ledger`, whose appended
@@ -983,7 +993,11 @@ impl Pass {
             Err(outcome) => return outcome,
         };
         // Every run folds what the clock handed it, so the windows stay whole whether or not this run produces.
-        self.histories.get_or_insert_with(|| Histories::new(&s)).feed(&self.root, &s, &self.user, &ctx.deltas);
+        self.histories
+            .get_or_insert_with(|| {
+                Histories::new(&s).with_requests_checkpoint(self.root.join(".state/pace-requests-cursor.bin"))
+            })
+            .feed(&self.root, &s, &self.user, &ctx.deltas);
         self.moved |= ctx.trigger.starts_with("file:") || ctx.trigger.starts_with("ledger:");
         if s.get("paceloop.enabled") == false {
             return self.hold_off(ctx, "paceloop.enabled is off: the producer writes nothing".into());
@@ -1017,24 +1031,7 @@ impl Pass {
         self.held_why = None;
         let num = |k: &str| s.number(k).unwrap_or_default().max(0.0);
         let (slack, gap) = (num("evenpace.refresh_slack_s"), num("paceloop.min_gap_s"));
-        let stat = record_stat(&path, now);
-        let (mut held, mut held_doc) = match (&self.held_meta, stat) {
-            (Some((p, st, meta)), Some((cur, true))) if *p == path && *st == cur => (Some(*meta), None),
-            _ => match read_held_doc(&path, &s) {
-                Some((doc, meta)) => {
-                    if let Some((cur, true)) = stat {
-                        self.held_meta = Some((path.clone(), cur, meta));
-                    } else {
-                        self.held_meta = None;
-                    }
-                    (Some(meta), Some(doc))
-                }
-                None => {
-                    self.held_meta = None;
-                    (None, None)
-                }
-            },
-        };
+        let (mut held, mut held_doc) = self.held_meta.load(&path, &s, now);
         let due = match held {
             None => true,
             Some((ts, until, fresh)) => until.is_some_and(|u| u > ts && now >= u + slack) || fresh.is_some_and(|f| now >= f)
@@ -1043,7 +1040,7 @@ impl Pass {
         let mut outcome = Outcome::Unchanged;
         if due {
             let prior_doc = match held_doc.take() {
-                Some(doc) => prior_from_doc(doc, &s, now),
+                Some(doc) => prior_from_doc((*doc).clone(), &s, now),
                 None => prior(&path, &s, now),
             };
             let histories = self.histories.as_mut().expect("made above");
@@ -1052,7 +1049,7 @@ impl Pass {
                     self.moved = false;
                     let meta = (n(&record["ts"]).unwrap_or(now), n(&record["valid_until"]), n(&record["fresh_until"]));
                     held = Some(meta);
-                    self.held_meta = record_stat(&path, now).map(|(cur, _)| (path.clone(), cur, meta));
+                    self.held_meta.store(&path, now, meta, record);
                     outcome = Outcome::Changed;
                 }
                 Err(why) => {
@@ -1069,6 +1066,11 @@ impl Pass {
         }
         outcome
     }
+
+    fn run_with_dedup_settings(&mut self, ctx: &mut Ctx, mut load: impl FnMut(&Path) -> Result<Settings, String>) -> Outcome {
+        let mut dedup = cache::SettingsDedup::default();
+        self.run_with_settings(ctx, |root| dedup.load(root, &mut load))
+    }
 }
 
 fn safe_secs(secs: f64, min: f64, max: f64, fallback: f64) -> Duration {
@@ -1078,7 +1080,7 @@ fn safe_secs(secs: f64, min: f64, max: f64, fallback: f64) -> Duration {
 
 impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        self.run_with_settings(ctx, Settings::load)
+        self.run_with_dedup_settings(ctx, Settings::load)
     }
 
     fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
@@ -1260,5 +1262,133 @@ mod hardening_w2_tests {
         let d = Pass::first(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(d <= Duration::from_secs(86_400), "Pass::first must clamp huge setting, got {d:?}");
+    }
+
+    #[test]
+    fn dedup_settings_loads_once_when_unchanged_per_tick() {
+        use fleetd_bones::Bones;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        struct DedupProbe {
+            pass: Pass,
+            loads: std::sync::Arc<AtomicUsize>,
+            done: mpsc::Sender<Outcome>,
+        }
+        impl Body for DedupProbe {
+            fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+                let loads = std::sync::Arc::clone(&self.loads);
+                let out = self.pass.run_with_dedup_settings(ctx, |root| {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Settings::load(root)
+                });
+                let _ = self.done.send(out.clone());
+                out
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("g5-pub-dedup-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(crate::settings::OVERRIDES),
+            json!({"planner.pace_record": ".state/dedup-pace.json"}).to_string(),
+        )
+        .unwrap();
+
+        let loads = std::sync::Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let bones = Bones::start(&dir).unwrap();
+        bones
+            .mount(
+                PASS_ID,
+                fleetd_bones::clock::Mount {
+                    inputs: vec![],
+                    due_in: Some(Duration::ZERO),
+                    at_start: false,
+                    doc: "dedup settings probe".into(),
+                    body: Box::new(DedupProbe {
+                        pass: Pass::new(&dir),
+                        loads: std::sync::Arc::clone(&loads),
+                        done: tx,
+                    }),
+                },
+            )
+            .unwrap();
+        let outcome = rx.recv_timeout(Duration::from_secs(10)).expect("dedup turn ran");
+        bones.stop();
+        assert_eq!(outcome, Outcome::Changed);
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "unchanged settings.json must load once per tick, not twice across lock()"
+        );
+        assert!(dir.join(".state/dedup-pace.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn facts_file_cache_skips_settled_rereads_and_invalidates_on_edit() {
+        let dir = std::env::temp_dir().join(format!("g5-pub-facts-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let pad = "p".repeat(64 * 1024);
+        std::fs::write(
+            dir.join("accounts.json"),
+            json!({"accounts": {}, "pad": pad}).to_string(),
+        )
+        .unwrap();
+        let stated_row = json!({
+            "v": 1,
+            "family": "devin",
+            "account": "acct-a",
+            "seats": ["seat-a"],
+            "window": "monthly",
+            "used_pct": 42.0,
+            "resets_at": "2026-12-25T00:00:00Z",
+            "read_at": "2026-12-18T00:00:00Z",
+            "source": "owner",
+            "by": "tester",
+            "note": pad
+        });
+        std::fs::write(crate::stated::path(&dir), format!("{stated_row}\n")).unwrap();
+
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let s = Settings::empty();
+        let cfg = Cfg::of(&s);
+        let held = Histories::new(&s);
+        let now = 1_800_000_000.0;
+
+        let first = Facts::acquire(&dir, &dir, &s, &cfg, now, &held);
+        assert_eq!(first.stated.len(), 1);
+        assert_eq!(first.stated[0].used_pct, 42.0);
+
+        let read_rchar = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .ok()
+                .and_then(|raw| raw.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse().ok()))
+                .unwrap_or(0)
+        };
+        let r0 = read_rchar();
+        let second = Facts::acquire(&dir, &dir, &s, &cfg, now, &held);
+        let r1 = read_rchar();
+        assert_eq!(second.stated, first.stated);
+        assert_eq!(second.policy, first.policy);
+        assert!(
+            r1.saturating_sub(r0) < 32 * 1024,
+            "settled Facts::acquire re-read ~128 KiB of unchanged fact files: delta={} B",
+            r1.saturating_sub(r0)
+        );
+
+        // Editing usage-stated.jsonl invalidates the cache immediately.
+        let mut updated = stated_row;
+        updated["used_pct"] = json!(88.0);
+        updated["note"] = json!("short");
+        std::fs::write(crate::stated::path(&dir), format!("{updated}\n")).unwrap();
+        let third = Facts::acquire(&dir, &dir, &s, &cfg, now, &held);
+        assert_eq!(third.stated.len(), 1);
+        assert_eq!(third.stated[0].used_pct, 88.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

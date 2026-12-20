@@ -7,9 +7,6 @@ import (
 	"github.com/akapug/fleet/client/internal/fabd"
 )
 
-// task/12287: a per-class reap reading that NAMES its node, for every node, or says UNKNOWN for the ones it could not
-// read. Three nodes carry data and one is unreadable; the unreadable one must appear as UNKNOWN, never be dropped or
-// counted as zero, and the Python client (fabd/client.py gc_class_lines) prints the same line.
 func TestCapacityNamesEveryNodesReapBytes(t *testing.T) {
 	rows := []map[string]any{
 		{"host": "a", "gc": map[string]any{"last_gc_classes": map[string]any{
@@ -54,16 +51,16 @@ func TestCapacityRenderPrintsEveryNodesClassLine(t *testing.T) {
 			gc := map[string]any{"last_gc_line": "gc (every 3600s): rc 0: freed 0.0G",
 				"last_gc_classes": classes}
 			return map[string]any{"host": host, "state": "UP", "held": false,
-				"free":    map[string]any{"cores": 1, "slots": 1},
+				"free":    map[string]any{"cores": 1},
 				"running": map[string]any{"jobs": 0, "cores": 0},
-				"probe":   map[string]any{"load": 0}, "slots": 1, "reserve_cores": 0, "budget_cores": 1, "gc": gc}
+				"probe":   map[string]any{"load": 0}, "reserve_cores": 0, "budget_cores": 1, "gc": gc}
 		}
 		a := node("a", map[string]any{"cargo-src": []any{float64(2048), float64(3)}})
 		b := node("b", map[string]any{"docker": []any{float64(5), float64(1)}})
 		c := node("c", map[string]any{"go-build": []any{float64(1), float64(1)}})
-		d := map[string]any{"host": "d", "state": "UP", "held": false, "free": map[string]any{"cores": 1, "slots": 1},
+		d := map[string]any{"host": "d", "state": "UP", "held": false, "free": map[string]any{"cores": 1},
 			"running": map[string]any{"jobs": 0, "cores": 0}, "probe": map[string]any{"load": 0},
-			"slots": 1, "reserve_cores": 0, "budget_cores": 1,
+			"reserve_cores": 0, "budget_cores": 1,
 			"gc": map[string]any{"reachable": false, "error": "d did not answer"}}
 		return map[string]any{"ok": true, "nodes": []any{a, b, c, d}, "queued": []any{}}
 	})

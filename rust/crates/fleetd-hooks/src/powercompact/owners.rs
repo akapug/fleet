@@ -250,6 +250,23 @@ fn extract_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
+/// The words of a transcript record the owner typed into the seat's own pane, else None: the strict reader the carry's
+/// owner words use, shared with the aftlog's reading (crate::aftlog).
+pub(crate) fn owner_words_of(record: &Map<String, Value>) -> Option<String> {
+    passes_owner_provenance(record).or_else(|| passes_agy_owner_provenance(record))
+}
+
+fn passes_agy_owner_provenance(record: &Map<String, Value>) -> Option<String> {
+    if record.get("type").and_then(Value::as_str) != Some("USER_INPUT")
+        || record.get("source").and_then(Value::as_str) != Some("USER_EXPLICIT")
+    {
+        return None;
+    }
+    let content = record.get("content").and_then(Value::as_str)?;
+    let words = crate::adapters::extract_user_request_words(content);
+    (!words.trim().is_empty() && !opens_a_machine_envelope(&words) && !poster_mark(&words)).then_some(words)
+}
+
 fn passes_owner_provenance(record: &Map<String, Value>) -> Option<String> {
     let text = |k: &str| record.get(k).and_then(Value::as_str);
     if text("turnOrigin") != Some("human") || text("type") != Some("user") {
@@ -285,8 +302,8 @@ pub struct OwnerReader {
     settings: OnceLock<std::collections::BTreeMap<String, Value>>,
 }
 
-/// One qualified owner row: (id, at, text).
-struct OwnerRow(String, String, String);
+/// One qualified owner row: (id, at, text, family).
+struct OwnerRow(String, String, String, &'static str);
 
 impl OwnerReader {
     pub fn new(global_dir: &Path) -> Self {
@@ -306,8 +323,26 @@ impl OwnerReader {
     }
 
     fn owner_row(&self, record: &Map<String, Value>) -> Option<OwnerRow> {
-        if record.get("type").and_then(Value::as_str) == Some("attachment") {
-            return self.delivered_owner(record);
+        match record.get("type").and_then(Value::as_str) {
+            Some("attachment") => return self.delivered_owner(record),
+            Some("USER_INPUT") => {
+                let text = passes_agy_owner_provenance(record)?;
+                if self.fleet_typed(&text) != Some(false) {
+                    return None;
+                }
+                let id = record
+                    .get("step_index")
+                    .filter(|v| !v.is_boolean())
+                    .and_then(|v| {
+                        v.as_i64()
+                            .map(|n| format!("step-{n}"))
+                            .or_else(|| v.as_u64().map(|n| format!("step-{n}")))
+                    })
+                    .unwrap_or_default();
+                let at = record.get("created_at").and_then(Value::as_str).unwrap_or("").to_string();
+                return Some(OwnerRow(id, at, text, "agy"));
+            }
+            _ => {}
         }
         let text = passes_owner_provenance(record)?;
         if self.fleet_typed(&text) != Some(false) {
@@ -316,7 +351,7 @@ impl OwnerReader {
         let field = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
         let id = field("uuid").or_else(|| field("promptId")).unwrap_or_default();
         let at = record.get("timestamp").and_then(Value::as_str).unwrap_or("").to_string();
-        Some(OwnerRow(id, at, text))
+        Some(OwnerRow(id, at, text, "claude"))
     }
 
     /// `punt._delivered_owner`: a message typed while a turn ran, as its queued_command attachment.
@@ -364,17 +399,17 @@ impl OwnerReader {
                 .join("\n"),
             _ => String::new(),
         };
-        (!text.trim().is_empty()).then_some(OwnerRow(ident, stamp, text))
+        (!text.trim().is_empty()).then_some(OwnerRow(ident, stamp, text, "claude"))
     }
 
     /// `owner_row` then `_owner_item` for one transcript line: None when it holds no owner word.
     pub fn word(&self, line: &str) -> Option<OwnerWord> {
-        if !line.contains("\"human\"") {
+        if !line.contains("\"human\"") && !line.contains("\"USER_EXPLICIT\"") {
             return None;
         }
         let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.trim().as_bytes()) else { return None };
-        let OwnerRow(id, ts, text) = self.owner_row(&rec)?;
-        (!text.trim().is_empty()).then(|| OwnerWord { is_correction: is_correction(&text), id, ts, text, family: "claude".into() })
+        let OwnerRow(id, ts, text, family) = self.owner_row(&rec)?;
+        (!text.trim().is_empty()).then(|| OwnerWord { is_correction: is_correction(&text), id, ts, text, family: family.into() })
     }
 }
 
@@ -546,7 +581,7 @@ fn resume(cache: &Path, path: &str, meta: &fs::Metadata, fh: &mut File) -> Optio
     let doc = load_owners_doc(cache)?;
     if doc.v != Some(OWNERS_V)
         || doc.path.as_deref() != Some(path)
-        || doc.family.as_deref() != Some("claude")
+        || !matches!(doc.family.as_deref(), Some("claude" | "agy"))
         || doc.dev != Some(meta.dev())
         || doc.ino != Some(meta.ino())
     {
@@ -560,7 +595,12 @@ fn resume(cache: &Path, path: &str, meta: &fs::Metadata, fh: &mut File) -> Optio
 /// `_save_owner_cache`: publish only complete rows, atomically; a cache failure does not invalidate the read.
 fn save(cache: &Path, path: &str, meta: &fs::Metadata, session: &str, offset: u64, fh: &mut File, rows: &[Value]) {
     let Some(digest) = probe(fh, offset) else { return };
-    let doc = json!({"v": OWNERS_V, "path": path, "dev": meta.dev(), "ino": meta.ino(), "family": "claude", "sid": session,
+    let doc_family = rows
+        .iter()
+        .find_map(|r| r.get("family").and_then(Value::as_str))
+        .filter(|f| matches!(*f, "claude" | "agy"))
+        .unwrap_or("claude");
+    let doc = json!({"v": OWNERS_V, "path": path, "dev": meta.dev(), "ino": meta.ino(), "family": doc_family, "sid": session,
                      "offset": offset, "probe": digest, "rows": rows});
     let serialized = fleetd_infra::pyjson::dumps_value(&doc, None, true) + "\n";
     let _ = write_text(cache, &serialized);
@@ -575,7 +615,7 @@ fn save(cache: &Path, path: &str, meta: &fs::Metadata, session: &str, offset: u6
                 Arc::new(CachedOwnersDoc {
                     v: Some(OWNERS_V),
                     path: Some(path.to_owned()),
-                    family: Some("claude".to_owned()),
+                    family: Some(doc_family.to_owned()),
                     dev: Some(meta.dev()),
                     ino: Some(meta.ino()),
                     offset: Some(offset),
@@ -1085,6 +1125,85 @@ mod hardening_w4_tests {
         let cut_snap2 = capture(&dir, &tp_str, Some((cut, meta2.ino(), meta2.dev())), session, &reader);
         assert_eq!(cut_snap2.words.len(), 1, "post-cut owner word must not leak into earlier cut");
         assert_eq!(cut_snap2.words[0].text, "keep this exact owner instruction");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_user_explicit_records_apply_provenance_and_incremental_owners_cache() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-owners-agy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state/powercompact")).unwrap();
+        let reader = OwnerReader::new(&dir);
+
+        let agy_line = |step: i64, source: &str, ts: &str, body: &str| {
+            json!({
+                "step_index": step,
+                "source": source,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": ts,
+                "content": format!("<USER_REQUEST>\n{body}\n</USER_REQUEST>"),
+            })
+            .to_string()
+        };
+
+        assert_eq!(
+            reader.word(&agy_line(0, "USER_EXPLICIT", "2026-12-15T03:45:23Z", "Fresh conversation on release 018b4e9e66 after a planned move")),
+            None
+        );
+        assert_eq!(
+            reader.word(&agy_line(
+                1,
+                "USER_EXPLICIT",
+                "2026-12-15T07:44:55Z",
+                "Back after a restart of your process. Run `fleet seat boot-brief --rearm` (it re-arms your inbox beacon), then `fleet chat read`."
+            )),
+            None
+        );
+        assert_eq!(
+            reader.word(&agy_line(2, "USER_EXPLICIT", "2026-12-16T23:27:20Z", "[from beacons] no live beacon reaches you")),
+            None
+        );
+        assert_eq!(
+            reader.word(&agy_line(3, "USER_EXPLICIT", "2026-12-18T22:56:13Z", "[from seat-events] start your open assignment")),
+            None
+        );
+        assert_eq!(
+            reader.word(&agy_line(4, "SYSTEM", "2026-12-19T19:00:00Z", "Never drop the carry after compaction")),
+            None
+        );
+
+        let real = reader
+            .word(&agy_line(6937, "USER_EXPLICIT", "2026-12-15T22:14:14Z", "Never drop the carry after compaction"))
+            .expect("genuine AGY USER_EXPLICIT prompt qualifies");
+        assert_eq!(real.id, "step-6937");
+        assert_eq!(real.ts, "2026-12-15T22:14:14Z");
+        assert_eq!(real.text, "Never drop the carry after compaction");
+        assert_eq!(real.family, "agy");
+        assert!(real.is_correction);
+
+        let tp = dir.join("agy-transcript.jsonl");
+        let tp_str = tp.to_string_lossy().into_owned();
+        {
+            let mut f = fs::File::create(&tp).unwrap();
+            writeln!(f, "{}", agy_line(6937, "USER_EXPLICIT", "2026-12-15T22:14:14Z", "Never drop the carry after compaction")).unwrap();
+        }
+        let m1 = fs::metadata(&tp).unwrap();
+        let s1 = capture(&dir, &tp_str, Some((m1.len(), m1.ino(), m1.dev())), "agy-sess", &reader);
+        assert_eq!(s1.words.len(), 1);
+        assert_eq!(s1.words[0].family, "agy");
+
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            writeln!(f, "{}", agy_line(7000, "USER_EXPLICIT", "2026-12-15T23:00:00Z", "Keep the incremental cache warm")).unwrap();
+        }
+        let m2 = fs::metadata(&tp).unwrap();
+        let s2 = capture(&dir, &tp_str, Some((m2.len(), m2.ino(), m2.dev())), "agy-sess", &reader);
+        assert_eq!(s2.words.len(), 2);
+        assert_eq!(s2.words[0].id, "step-7000");
+        assert_eq!(s2.words[1].id, "step-6937");
 
         let _ = fs::remove_dir_all(&dir);
     }

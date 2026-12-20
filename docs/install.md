@@ -4,8 +4,8 @@ The [quickstart](../README.md#quickstart) lets you try the console, chat and Fab
 
 For a [source build](#what-you-need), skip the release installer.
 
-- **Read it first.** Download `install` from the [release page](https://github.com/akapug/fleet/releases/latest), inspect it and run `sh install` in the download folder. It checks the archive against the SHA-256 in the script. That checks the pair, not the publisher. For offline use, get both files from the same release. Run `uname -m` to pick the architecture: `x86_64` for Intel or AMD, `aarch64` or `arm64` for ARM. The Mac archives say `darwin`.
-- **Without a network, or from a private page.** Put `install` and your platform's archive (`fleet-linux-x86_64.tar.gz`, `fleet-linux-aarch64.tar.gz`, `fleet-darwin-arm64.tar.gz`, or `fleet-darwin-x86_64.tar.gz`) in one folder and run `sh install` there.
+- **Read it first.** Download `install` from the [release page](https://github.com/akapug/fleet/releases/latest), inspect it and run `sh install` in the download folder. It checks the archive against the SHA-256 in the script. That checks the pair, not the publisher. For offline use, get both files from the same release. The release has prebuilt archives for two platforms: `fleet-linux-x86_64.tar.gz` for Linux x86-64 and `fleet-darwin-arm64.tar.gz` for Apple silicon Macs (the server, console and local Fab jobs run there; see [macOS notes](#macos-notes) for what does not). `uname -sm` names yours. On Linux ARM64 (`aarch64`) or an Intel Mac (`x86_64`), `sh install` stops with `no prebuilt archive` and changes nothing: use the [source build](#what-you-need).
+- **Without a network, or from a private page.** Put `install` and your platform's archive (`fleet-linux-x86_64.tar.gz` or `fleet-darwin-arm64.tar.gz`) in one folder and run `sh install` there.
 - **Start at login (Linux only).** `sh install --service` writes two systemd user units. It doesn't start them. For the quickstart, save the printed `systemctl` command for later: step 5 needs you to restart the server in the practice checkout. After the demo, with the foreground server stopped, run the saved command to enable the services.
 
 Paste the three printed `export` lines into **both terminals**. Start at [section 4](#4-start-the-server).
@@ -87,7 +87,7 @@ To upgrade, pull, build and run this step again, then restart the server. To go 
 
 ## 3. Set up your shell
 
-Paste these three lines into **both terminals**: the server and the commands you run need the same release. Save them in your shell profile (`~/.zshrc` for interactive zsh or `~/.bashrc` for interactive non-login Bash) for future terminals.
+Paste these three lines into **both terminals**: the server and the commands you run need the same release. Save them in your shell profile for future terminals, as the installer says: `~/.zshrc` or `~/.zprofile` on macOS, `~/.profile` or `~/.bashrc` on Linux.
 
 ```sh
 export FLEET_ARTIFACT_ROOT="$HOME/.fleet/_global/artifacts/fleet/runtime"
@@ -119,7 +119,7 @@ Install [Claude Code](https://code.claude.com/docs/en/setup) and read [Security 
 
 ```sh
 fleet projects add "$PWD" --name demo --apply
-fleet seat add demo-claude --harness claude-native --project demo --cwd "$PWD" --config-home "$HOME/.fleet/homes/demo-claude" --room demo
+fleet seat add demo-claude --harness claude-native --family claude --project demo --cwd "$PWD" --config-home "$HOME/.fleet/homes/demo-claude" --room demo
 fleet seat spawn demo-claude --first-turn 'Run "fleet seat boot-brief", then tell the demo room what this project does.'
 ```
 
@@ -141,13 +141,13 @@ Keep the same window host and project. Instead of adding `demo-claude`, choose *
 
 ```sh
 # Antigravity
-fleet seat add demo-neon --harness vendor-cli --cli agy --model gemini-4-neon-high --project demo --cwd "$PWD" --room demo
+fleet seat add demo-neon --harness vendor-cli --cli agy --family gemini --model gemini-4-neon-high --project demo --cwd "$PWD" --room demo
 
 # Devin
-fleet seat add demo-devin --harness vendor-cli --cli devin --model swe-2-flash --project demo --cwd "$PWD" --room demo
+fleet seat add demo-devin --harness vendor-cli --cli devin --family devin --model swe-2-flash --project demo --cwd "$PWD" --room demo
 
 # Grok
-fleet seat add demo-grok --harness vendor-cli --cli grok --model grok-4.7 --project demo --cwd "$PWD" --room demo
+fleet seat add demo-grok --harness vendor-cli --cli grok --family grok --model grok-4.7 --project demo --cwd "$PWD" --room demo
 
 # Claude Code with a proxy that you already run
 fleet seat add demo-kimi --harness claude-proxy --family kimi --model kimi-k3 --proxy-dir "$HOME/my-proxy" --project demo --cwd "$PWD" --config-home "$HOME/.fleet/homes/demo-kimi" --room demo
@@ -156,7 +156,7 @@ fleet seat add demo-kimi --harness claude-proxy --family kimi --model kimi-k3 --
 - Then run the `fleet seat spawn` line above, with the new name.
 - Fleet looks up the model in `seats.name_families`. For example, `gemini-4-neon-high` maps to `neon`, so the seat is `demo-neon`, not `demo-gemini`. If a name does not fit, Fleet refuses it and prints the one to use.
 - `--proxy-dir` is your proxy's own folder. Fleet reads two files in it: `config.yaml`, for its `port:` line, and `token`, which holds only the key your proxy accepts from a client (`chmod 600` it). Start the proxy before you spawn the agent.
-- `--family` says who makes the model. Without it Fleet can't follow the agent's connection.
+- `--family` says who makes the model. `fleet seat add` refuses a seat without it, or with `unknown` or the seat's own name, and records nothing.
 - Fleet shows the agent's limits only if the proxy reports them. With a plain API key they read `UNKNOWN`.
 - [Which agent runs best where](which-agent-runs-best-where.md) lists, for each model family we ran, the program that worked best for it and its recipe line.
 
@@ -199,7 +199,16 @@ From a lane with committed work, preview with `fleet land`. Run `fleet land --ap
 
 ## Pack your own release
 
-`sh scripts/package-release TAG OUT` builds the same three files from this repository. It needs musl (`musl-gcc`), Rust's `x86_64-unknown-linux-musl` target and Python 3.11 or newer for the packaging check. Installing a prebuilt release needs none of these. The packer builds `THIRD-PARTY-LICENSES` from [reviewed inputs](../scripts/release-licenses/crates) and checks the locked sources and bundle digest, even for a staged build. After a dependency change, run `python3 -I scripts/release-notices.py --crates > notices.new` and review the differences before replacing `scripts/release-licenses/crates`. Check the separate upstream texts in that directory, then run `python3 -I scripts/release-notices.py > notices.new && sha256sum < notices.new > scripts/release-licenses/bundle.sha256`. Commit the updated inputs and digest, not `notices.new`. Without a local vendor directory, Cargo may download the locked sources.
+`sh scripts/package-release TAG OUT` builds the Linux x86-64 release from this repository: `fleet-linux-x86_64.tar.gz`, `install` and `SHA256SUMS`. It needs musl (`musl-gcc`), Rust's `x86_64-unknown-linux-musl` target and Python 3.11 or newer for the packaging check.
+
+You can pack more platforms than the release page offers:
+
+- `--target aarch64-unknown-linux-musl` builds the Linux ARM64 release with `aarch64-linux-musl-gcc` or `zig`. It writes `fleet-linux-aarch64.tar.gz`, `install` and `SHA256SUMS`.
+- `--target aarch64-apple-darwin` and `--target x86_64-apple-darwin` build a Mac archive with `zig cc`: `fleet-darwin-arm64.tar.gz` for Apple silicon or `fleet-darwin-x86_64.tar.gz` for Intel. Each build writes `SHA256SUMS` but no `install`.
+
+To make one installer for several platforms, put the archives beside the Linux build's `install` and run `sh scripts/package-release --stamp-install DIR` on that folder. Signing `SHA256SUMS` for a single Linux build, as the script's header shows, adds a fourth file, `SHA256SUMS.sig`. Installing a prebuilt release needs none of these steps.
+
+The packer builds `THIRD-PARTY-LICENSES` from [reviewed inputs](../scripts/release-licenses/crates) and checks the locked sources and bundle digest, even for a staged build. After a dependency change, run `python3 -I scripts/release-notices.py --crates > notices.new` and review the differences before replacing `scripts/release-licenses/crates`. Check the separate upstream texts in that directory, then run `python3 -I scripts/release-notices.py > notices.new && sha256sum < notices.new > scripts/release-licenses/bundle.sha256`. Commit the updated inputs and digest, not `notices.new`. Without a local vendor directory, Cargo may download the locked sources.
 
 ## Check a release yourself
 

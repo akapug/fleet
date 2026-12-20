@@ -271,7 +271,7 @@ mod tests {
             "fix(export): treat same-path replacement as projection\n\n",
             "Generated with [Devin](https://devin.ai)\n\n",
             "Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>\n",
-            "Fleet-Seat: fleet-main-devin-swe21\n",
+            "Fleet-Seat: fleet-worker-devin-1\n",
         );
         let hits = fleetd_infra::attribution::authoring_lines(real_devin_commit, &marks, &models);
         assert_eq!(hits.len(), 2, "must catch both Devin footer and Co-Authored-By trailer: {hits:?}");
@@ -292,7 +292,7 @@ mod tests {
 fix(seats): read devin's temporary walls, park them and wake at the reset
 
 Devin seats sat at a wall until a hand typed into the pane.
-Fleet-Seat: fleet-main-devin-swe21
+Fleet-Seat: fleet-worker-devin-1
 ";
         assert!(fleetd_infra::attribution::authoring_lines(clean_prose, &marks, &models).is_empty());
     }

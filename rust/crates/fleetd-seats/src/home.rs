@@ -565,6 +565,9 @@ pub fn attested_member(top: &Path, admin: &Path, repo: &Path) -> Option<String> 
     None
 }
 
+/// The theme a fresh home's first-run page is answered with when `seats.claude_first_run_theme` is unread (the setting's shipped default).
+pub const FIRST_RUN_THEME_DEFAULT: &str = "dark";
+
 /// Is `path` trusted in `doc`?
 pub fn trusted(doc: &Value, path: &Path) -> bool {
     let key = match path.to_str() {
@@ -746,19 +749,34 @@ pub fn minted_cwd(record: &serde_json::Map<String, Value>) -> Option<PathBuf> {
     cwd.is_absolute().then(|| realpath(cwd).unwrap_or_else(|| normalize(cwd)))
 }
 
-fn owed_seed(doc: &Value, cwd: &Path, top: Option<&Path>, minted: Option<&Path>) -> Result<Option<Value>, Error> {
+/// The `minted_home` stamp a record gets when the operator approves its start (`--approve-start` on `fleet seat add` or
+/// `fleet seat rehome`): the home and the one folder it is approved for, the shape `minted_cwd` reads back.
+pub fn approval_stamp(config_home: &str, worktree: &str) -> Value {
+    serde_json::json!({ "config_home": config_home, "cwd": worktree })
+}
+
+/// PREFERENCES grant nothing and are seeded into any Claude home (`prefs` is the theme, `seats.claude_first_run_theme`);
+/// PERMISSIONS (the folder trust rows, `bypassPermissionsModeAccepted`) only under `minted`, the approval bound to this home
+/// and this folder, and only for a start in that folder.
+fn owed_seed(doc: &Value, cwd: &Path, top: Option<&Path>, minted: Option<&Path>, prefs: Option<&str>) -> Result<Option<Value>, Error> {
     let mut new = doc.clone();
     let obj = new.as_object_mut().ok_or_else(|| Error::unreadable("the trust document is not a JSON object"))?;
     let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(theme) = prefs {
+        obj.entry("hasCompletedOnboarding".to_owned()).or_insert(Value::Bool(true));
+        obj.entry("theme".to_owned()).or_insert_with(|| Value::String(theme.to_owned()));
+    }
     if let Some(approved) = minted {
-        for key in ["hasCompletedOnboarding", "bypassPermissionsModeAccepted"] {
-            obj.entry(key.to_owned()).or_insert(Value::Bool(true));
-        }
-        obj.entry("theme".to_owned()).or_insert_with(|| Value::String("dark".to_owned()));
         if realpath(cwd).as_deref() == Some(approved) {
+            obj.entry("bypassPermissionsModeAccepted".to_owned()).or_insert(Value::Bool(true));
             paths.push(approved.to_path_buf());
             if let Some(t) = top.filter(|t| *t != approved) {
                 paths.push(t.to_path_buf());
+            }
+            // The repository the approved worktree belongs to, when that repository itself attests the worktree.
+            let attested = top.and_then(|t| claimed_admin(t).filter(|(admin, repo)| attested_member(t, admin, repo).is_none()));
+            if let Some((_, repo)) = attested.filter(|(_, repo)| !paths.contains(repo)) {
+                paths.push(repo);
             }
         }
     }
@@ -790,21 +808,21 @@ fn owed_seed(doc: &Value, cwd: &Path, top: Option<&Path>, minted: Option<&Path>)
 }
 
 pub fn seed_claude_state(
-    config_home: &Path, cwd: &Path, minted: Option<&Path>, lock_wait: Duration, attempts: u32,
+    config_home: &Path, cwd: &Path, minted: Option<&Path>, prefs: Option<&str>, lock_wait: Duration, attempts: u32,
 ) -> Result<Option<PathBuf>, Error> {
     let path = config_home.join(CLAUDE_STATE);
     let top = checkout_top(cwd);
-    if owed_seed(&read_trust_doc(&path)?, cwd, top.as_deref(), minted)?.is_none() {
+    if owed_seed(&read_trust_doc(&path)?, cwd, top.as_deref(), minted, prefs)?.is_none() {
         return Ok(None);
     }
     let _lock = ConfigLock::acquire(&path, lock_wait)?;
     for _ in 0..attempts.max(1) {
-        let Some(want) = owed_seed(&read_trust_doc(&path)?, cwd, top.as_deref(), minted)? else {
+        let Some(want) = owed_seed(&read_trust_doc(&path)?, cwd, top.as_deref(), minted, prefs)? else {
             return Ok(Some(path));
         };
         publish_doc(&path, &want)?;
     }
-    if owed_seed(&read_trust_doc(&path)?, cwd, top.as_deref(), minted)?.is_none() {
+    if owed_seed(&read_trust_doc(&path)?, cwd, top.as_deref(), minted, prefs)?.is_none() {
         Ok(Some(path))
     } else {
         Err(Error::refused(format!("{}: the seed of {} did not hold through {attempts} writes", path.display(), cwd.display())))
@@ -813,7 +831,7 @@ pub fn seed_claude_state(
 
 /// Write folder trust for a seat's start cwd into its own config home (unminted home).
 pub fn ensure_claude_trust(config_home: &Path, cwd: &Path, lock_wait: Duration, attempts: u32) -> Result<Option<PathBuf>, Error> {
-    seed_claude_state(config_home, cwd, None, lock_wait, attempts)
+    seed_claude_state(config_home, cwd, None, None, lock_wait, attempts)
 }
 
 /// Where `config_home`'s folder trust leaves a start in a cwd ([`start_trust`]).
@@ -834,6 +852,9 @@ pub enum StartTrust {
 /// The page a start stops at when its home does not trust its folder.
 const TRUST_PAGE: &str = "stop at Claude Code's folder-trust page until someone answers it";
 
+/// What an operator runs to let a start seed the seat's own folder (the stamp [`approval_stamp`] writes).
+const APPROVE_HINT: &str = "`--approve-start` on `fleet seat add` or `fleet seat rehome` approves this seat's own worktree, which the start then trusts";
+
 impl StartTrust {
     /// The warning a verb prints when the seat's next start in `cwd` will or may stop at the folder-trust page, the one
     /// wording of every verb that says it; None when the home holds the trust or a start seeds it.
@@ -841,11 +862,11 @@ impl StartTrust {
         Some(match self {
             StartTrust::Held | StartTrust::Owed => return None,
             StartTrust::Untrusted(repo) => format!(
-                "WARNING the target home does not trust the repository {}, so no trust is seeded: the seat's next start will {TRUST_PAGE}", repo.display()),
+                "WARNING the target home does not trust the repository {}, so no trust is seeded: the seat's next start will {TRUST_PAGE}; {APPROVE_HINT}", repo.display()),
             StartTrust::Declined(top) => format!(
                 "WARNING the target home trusts the repository, but its row for {} does not accept trust, so no trust is seeded: the seat's next start may {TRUST_PAGE}", top.display()),
             StartTrust::Unplaced => format!(
-                "WARNING the target home holds no trust for {}, which is in no main checkout or linked worktree of one, so no trust is seeded: the seat's next start may {TRUST_PAGE}", cwd.display()),
+                "WARNING the target home holds no trust for {}, which is in no main checkout or linked worktree of one, so no trust is seeded: the seat's next start may {TRUST_PAGE}; {APPROVE_HINT}", cwd.display()),
         })
     }
 }
@@ -864,7 +885,7 @@ pub fn start_trust(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Res
     if holds(&doc) {
         return Ok(StartTrust::Held);
     }
-    if owed_seed(&doc, cwd, top.as_deref(), minted)?.is_some_and(|seeded| holds(&seeded)) {
+    if owed_seed(&doc, cwd, top.as_deref(), minted, None)?.is_some_and(|seeded| holds(&seeded)) {
         return Ok(StartTrust::Owed);
     }
     let Some(top) = top else { return Ok(StartTrust::Unplaced) };
@@ -884,7 +905,7 @@ pub fn claude_trust_held(config_home: &Path, cwd: &Path, minted: Option<&Path>) 
             config_home.display(), approved.display()
         )));
     }
-    if owed_seed(&doc, cwd, checkout_top(cwd).as_deref(), minted)?.is_none() {
+    if owed_seed(&doc, cwd, checkout_top(cwd).as_deref(), minted, None)?.is_none() {
         Ok(None)
     } else {
         Ok(Some(format!(
@@ -1536,7 +1557,17 @@ fn notary_block(seat: &str, dir: &Path, fleet_home: &Path, settings: &serde_json
     let key = own.join("box-key.json");
     let core = notary_home_path(get("notary.core").and_then(Value::as_str).unwrap_or(""), fleet_home);
     if core.is_empty() || !key.is_file() { return None; }
-    let seconds = get("notary.sign_interval_s").and_then(Value::as_i64).unwrap_or(60);
+    // Proxies require a positive periodic interval (>= 5 s); values < 5 (including 0, the
+    // non-proxy hook per-entry rollback) fall back to the shipped catalog default (60 s).
+    let default_seconds = crate::duty::shipped_defaults()
+        .get("notary.sign_interval_s")
+        .and_then(Value::as_i64)
+        .filter(|&v| v >= 5)
+        .unwrap_or(60);
+    let seconds = get("notary.sign_interval_s")
+        .and_then(Value::as_i64)
+        .filter(|&v| v >= 5)
+        .unwrap_or(default_seconds);
     let mut out = format!("notary:\n  enabled: true\n  core: {}\n  log: {}\n  key: {}\n  box: {}\n  sign-interval-seconds: {seconds}\n",
         yaml_str(&Path::new(&core).join("notary.py").to_string_lossy()), yaml_str(&own.join("notary.jsonl").to_string_lossy()),
         yaml_str(&key.to_string_lossy()), yaml_str(seat));

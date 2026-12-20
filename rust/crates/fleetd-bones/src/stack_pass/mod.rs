@@ -44,12 +44,28 @@ impl LayerState {
     }
 }
 
+/// One item of a layer. `reading` is what a person reads (the page, the quality card, the release board), so it names a
+/// record by what it is, never by its path; `source` is where a reader digs: the files and commands it was read from
+/// (a state path, a repo, a git command), printed on its own line under the item, empty when the reading names none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StackItem { pub item: String, pub state: LayerState, pub reading: String, pub bar: String }
+pub struct StackItem {
+    pub item: String,
+    pub state: LayerState,
+    pub reading: String,
+    pub bar: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
 
 impl StackItem {
     pub fn new(item: impl Into<String>, state: LayerState, reading: impl Into<String>, bar: impl Into<String>) -> Self {
-        Self { item: item.into(), state, reading: reading.into(), bar: bar.into() }
+        Self { item: item.into(), state, reading: reading.into(), bar: bar.into(), source: String::new() }
+    }
+
+    /// The same item, read from `source` (kept out of the reading).
+    pub fn from_source(mut self, source: impl Into<String>) -> Self {
+        self.source = source.into();
+        self
     }
 }
 
@@ -463,6 +479,64 @@ pub struct EndedFailures {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SiteQueue {
+    pub count: usize,
+    pub visible: usize,
+    pub hidden: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_s: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QueueCoverage {
+    /// Older capacity.read with no `meter.queue` object.
+    Legacy,
+    /// Valid `meter.queue` where every site-queued job is present in `queued[]` (`hidden == 0`).
+    Complete(SiteQueue),
+    /// Valid `meter.queue` with `hidden > 0` site-queued jobs absent from `queued[]`.
+    Partial(SiteQueue),
+    /// `meter.queue` is present but malformed or disagrees with `queued[]`.
+    Invalid(String),
+}
+
+pub fn queue_coverage(reply: &Value) -> QueueCoverage {
+    let Some(meter_queue) = reply.get("meter").and_then(Value::as_object).and_then(|m| m.get("queue")) else {
+        return QueueCoverage::Legacy;
+    };
+    let Some(q) = meter_queue.as_object() else {
+        return QueueCoverage::Invalid("meter.queue is not an object".into());
+    };
+    let parse_usize = |k: &str| {
+        q.get(k).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())
+    };
+    let Some(count) = parse_usize("count") else {
+        return QueueCoverage::Invalid("meter.queue.count missing or invalid".into());
+    };
+    let Some(visible) = parse_usize("visible") else {
+        return QueueCoverage::Invalid("meter.queue.visible missing or invalid".into());
+    };
+    if visible > count {
+        return QueueCoverage::Invalid(format!("meter.queue.visible ({visible}) exceeds count ({count})"));
+    }
+    let Some(rows) = reply.get("queued").and_then(Value::as_array) else {
+        return QueueCoverage::Invalid("queued rows missing or not an array".into());
+    };
+    if rows.len() != visible {
+        return QueueCoverage::Invalid(format!("meter.queue.visible ({visible}) does not match queued rows ({})", rows.len()));
+    }
+    let oldest_s = match q.get("oldest_s") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
+            Some(s) => Some(s),
+            None => return QueueCoverage::Invalid("meter.queue.oldest_s invalid".into()),
+        },
+    };
+    let hidden = count - visible;
+    let sq = SiteQueue { count, visible, hidden, oldest_s };
+    if hidden == 0 { QueueCoverage::Complete(sq) } else { QueueCoverage::Partial(sq) }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FabSummary {
     pub nodes: usize, pub up: usize, pub down: Vec<String>, pub late: Vec<String>, pub queued: usize,
     pub oldest_wait_s: f64, pub pin_waiting: Vec<PinWaiting>, pub hard_pinned: Vec<HardPinned>,
@@ -471,6 +545,10 @@ pub struct FabSummary {
     pub land_placement: Option<LandPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_failures: Option<EndedFailures>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_queue: Option<SiteQueue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_queue_error: Option<String>,
 }
 
 fn hard_pin(q: &Value) -> Option<&str> {
@@ -572,9 +650,14 @@ pub fn summarize_fab(reply: &Value) -> FabSummary {
         }
         Some(EndedFailures { window_s, ended, succeeded, failed, cancelled, infra_failed, test_failed })
     });
+    let (site_queue, site_queue_error) = match queue_coverage(reply) {
+        QueueCoverage::Legacy => (None, None),
+        QueueCoverage::Complete(sq) | QueueCoverage::Partial(sq) => (Some(sq), None),
+        QueueCoverage::Invalid(why) => (None, Some(why)),
+    };
     FabSummary {
         nodes: nodes.len(), up, down, late, queued, oldest_wait_s, pin_waiting, hard_pinned, fill, idle_up,
-        land_placement, ended_failures,
+        land_placement, ended_failures, site_queue, site_queue_error,
     }
 }
 
@@ -672,17 +755,73 @@ pub fn fab_items(settings: &FabSettings, summary: Option<&FabSummary>, read_at: 
             )
         }
     };
-    vec![
-        StackItem::new("nodes up, not held", state, reading, format!(">= {}%", fmt_g(settings.min_up_pct))),
+    let wait_limit_s = settings.queue_wait_max_min * 60.0;
+    let proven_red = s.queued > 0 && s.oldest_wait_s >= wait_limit_s;
+    let unplaced_bar = format!("oldest < {}m", fmt_g(settings.queue_wait_max_min));
+    let unplaced_item = if let Some(sq) = s.site_queue.as_ref().filter(|sq| sq.hidden > 0) {
+        let site_oldest = sq.oldest_s.map(|w| format!("site oldest {}; ", ago_words(w))).unwrap_or_default();
+        if proven_red {
+            StackItem::new(
+                "unplaced jobs", LayerState::Broken,
+                format!("{} queued, oldest {}{idle_part}{pins}; {} hidden of {} site-queued ({site_oldest}unclassifiable)",
+                    s.queued, ago_words(s.oldest_wait_s), sq.hidden, sq.count),
+                unplaced_bar,
+            )
+        } else {
+            StackItem::new(
+                "unplaced jobs", LayerState::Unmeasured,
+                format!("{} visible unplaced, oldest {}{idle_part}{pins}; {} hidden of {} site-queued ({site_oldest}unclassifiable, not charged to fab)",
+                    s.queued, ago_words(s.oldest_wait_s), sq.hidden, sq.count),
+                unplaced_bar,
+            )
+        }
+    } else if let Some(why) = &s.site_queue_error {
+        if proven_red {
+            StackItem::new(
+                "unplaced jobs", LayerState::Broken,
+                format!("{} queued, oldest {}{idle_part}{pins}; site queue unreadable: {why}",
+                    s.queued, ago_words(s.oldest_wait_s)),
+                unplaced_bar,
+            )
+        } else {
+            StackItem::new(
+                "unplaced jobs", LayerState::Unmeasured,
+                format!("{} visible unplaced, oldest {}{idle_part}{pins}; site queue unreadable: {why}",
+                    s.queued, ago_words(s.oldest_wait_s)),
+                unplaced_bar,
+            )
+        }
+    } else {
         StackItem::new(
-            "unplaced jobs", if s.oldest_wait_s >= settings.queue_wait_max_min * 60.0 { LayerState::Broken } else { LayerState::Ok },
+            "unplaced jobs", if proven_red { LayerState::Broken } else { LayerState::Ok },
             format!("{} queued, oldest {}{idle_part}{pins}", s.queued, ago_words(s.oldest_wait_s)),
-            format!("oldest < {}m", fmt_g(settings.queue_wait_max_min)),
-        ),
+            unplaced_bar,
+        )
+    };
+    let site_queue_bar = "site count includes hidden and pinned: never breaks the layer";
+    let site_queue_item = if let Some(sq) = &s.site_queue {
+        let oldest = sq.oldest_s.filter(|_| sq.count > 0).map(|w| format!("; oldest {}", ago_words(w))).unwrap_or_default();
+        Some(StackItem::new(
+            "site queue", LayerState::Ok,
+            format!("{} site-queued ({} visible, {} hidden{oldest})", sq.count, sq.visible, sq.hidden),
+            site_queue_bar,
+        ))
+    } else {
+        s.site_queue_error.as_ref().map(|why| StackItem::new(
+            "site queue", LayerState::Unmeasured,
+            format!("site queue unreadable: {why}"),
+            site_queue_bar,
+        ))
+    };
+    let mut out = vec![
+        StackItem::new("nodes up, not held", state, reading, format!(">= {}%", fmt_g(settings.min_up_pct))),
+        unplaced_item,
         land_queue,
         fill_item,
         infra_item,
-    ]
+    ];
+    out.extend(site_queue_item);
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

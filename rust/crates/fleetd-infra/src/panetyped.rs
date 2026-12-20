@@ -142,7 +142,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_row_is_priors_shape_and_never_the_text() {
+    fn a_row_records_metadata_and_digest_never_the_text() {
         let dir = std::env::temp_dir().join(format!("panetyped-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(record(&dir, "orca/send", Some("term_1"), "ship  it\n now", 1_796_621_930.5).unwrap());

@@ -280,7 +280,7 @@ pub fn claimed_cores(state: &RunningJobGrantState, moment_s: f64) -> f64 {
 
 pub fn movable_least(state: &RunningJobGrantState, policy: &GrantReleasePolicy) -> Option<u32> {
     let (span, seat) = (core_range(&state.ask, policy)?, seat_ask(&state.ask, policy));
-    if state.grant_by.is_some() || !(seat || policy.grant_release_reserve) || state.unmetered.iter().any(|m| !(m == "docker" && state.docker_metered)) { return None; }
+    if state.grant_by.is_some() || !(seat || policy.grant_release_reserve) || !metered(state) { return None; }
     let least = if seat && !state.ask.strict { 0 } else { span.0 };
     Some(least.max(protected_width(state, policy)).max(state.p0_idle_floor))
 }
@@ -306,17 +306,111 @@ impl IdleClaim {
 }
 
 pub fn idle_claim(state: &RunningJobGrantState, samples: &[CpuSample], now_s: f64, policy: &GrantReleasePolicy) -> Option<IdleClaim> {
-    if samples.len() < 2 { return None; }
-    let least = movable_least(state, policy)?;
+    claim_decision(state, samples, now_s, policy).idle
+}
+
+/// Disjoint parts of the current grant. Only the idle remainder is reclaimable.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClaimDecision {
+    pub(crate) held: u32,
+    pub(crate) held_back: u32,
+    pub(crate) sample_unavailable: u32,
+    pub(crate) use_and_margin: u32,
+    /// Only the extra width the minimum protects above use and margin.
+    pub(crate) protected_width: u32,
+    pub idle: Option<IdleClaim>,
+    /// Window mean for capacity.read. Not a claim component or a reclaim recommendation.
+    pub(crate) meter_cores: Option<f64>,
+    pub(crate) meter_rejection: Option<MeterRejection>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MeterRejection {
+    /// The grant ledger and the job's cores disagree (a resize in flight).
+    GrantMismatch,
+    /// A docker launch the meter cannot see: kept, marked, never read as use.
+    Unmetered,
+    /// Fewer than two CPU readings: no window to read.
+    TooFewPoints,
+    /// The readings span less than the effective minimum window.
+    ShortSpan,
+    /// The newest reading is older than the freshness bound: stale.
+    StaleNewest,
+    /// A gap between readings wider than the freshness bound.
+    Gap,
+    /// The job is too young for a window (running less than the window), not a short span.
+    Young,
+    /// The readings cannot form a window at all: a nonfinite span, or a rate the window could not
+    /// compute. Invalid input, distinct from a real gap between readings.
+    Invalid,
+}
+
+fn metered(state: &RunningJobGrantState) -> bool {
+    state.unmetered.iter().all(|m| m == "docker" && state.docker_metered)
+}
+
+pub(crate) fn claim_decision(state: &RunningJobGrantState, samples: &[CpuSample], now_s: f64, policy: &GrantReleasePolicy) -> ClaimDecision {
+    let held = held_cores(state);
+    let window = claim_usage(state, samples, now_s, policy);
+    // The exclusive reason, in the order the decision meets them. A docker launch the meter cannot
+    // see wins first (it filters meter_cores to None even with valid readings); otherwise the sample
+    // read's Err. A job that metered cleanly has no reason.
+    let meter_rejection = if !metered(state) {
+        Some(MeterRejection::Unmetered)
+    } else {
+        window.as_ref().err().copied()
+    };
+    let meter_cores = window.as_ref().ok()
+        .map(|(mean, _)| *mean)
+        .filter(|mean| mean.is_finite() && metered(state));
+    let Some(least) = movable_least(state, policy) else {
+        return ClaimDecision { held, held_back: held, meter_cores, meter_rejection, ..Default::default() };
+    };
+    let Ok((mean, window_s)) = window else {
+        return ClaimDecision { held, sample_unavailable: held, meter_cores, meter_rejection, ..Default::default() };
+    };
+    let used = mean.max(latest_rate(samples).unwrap_or(0.0));
+    let need = used * policy.grant_release_margin;
+    let target = ceil_cores(need, policy.grant_release_floor_cores.max(least)).min(held);
+    let use_and_margin = ceil_cores(need, 0).min(held);
+    ClaimDecision {
+        held, meter_cores, use_and_margin, protected_width: target - use_and_margin,
+        idle: (target < held).then_some(IdleClaim { held, target, used, window_s }),
+        ..Default::default()
+    }
+}
+
+fn claim_usage(state: &RunningJobGrantState, samples: &[CpuSample], now_s: f64, policy: &GrantReleasePolicy) -> Result<(f64, f64), MeterRejection> {
+    let least_window = policy.busy_window_fab_s.min(policy.busy_window_s) as f64;
+    // Youth is told apart from a short span only on the two paths that are already rejected (too few
+    // points, a span under the minimum window), and only when the known age is finite in [0, min):
+    // an age exactly at the minimum window is not young. A valid full window is never rejected for
+    // age alone: a short span never proves youth.
+    let young = state
+        .running_since_s
+        .is_some_and(|since| (now_s - since).is_finite() && (0.0..least_window).contains(&(now_s - since)));
+    if samples.len() < 2 {
+        return Err(if young { MeterRejection::Young } else { MeterRejection::TooFewPoints });
+    }
     let (first, last, fresh) = (samples[0], samples[samples.len() - 1], policy.learned_claim_fresh_s);
     let window_s = last.when_s - first.when_s;
-    let least_window = policy.busy_window_fab_s.min(policy.busy_window_s) as f64;
-    if !window_s.is_finite() || window_s < least_window || !finite_in(now_s - last.when_s, 0.0, fresh) { return None; }
-    if samples.windows(2).any(|w| { let g = w[1].when_s - w[0].when_s; !g.is_finite() || g > fresh }) { return None; }
-    let used = window_rate(samples)?.max(latest_rate(samples).unwrap_or(0.0));
-    let held = held_cores(state);
-    let target = ceil_cores(used * policy.grant_release_margin, policy.grant_release_floor_cores.max(least)).min(held);
-    (target < held).then_some(IdleClaim { held, target, used, window_s })
+    // A nonfinite span is invalid input, not a real gap between readings.
+    if !window_s.is_finite() { return Err(MeterRejection::Invalid); }
+    if !finite_in(now_s - last.when_s, 0.0, fresh) { return Err(MeterRejection::StaleNewest); }
+    // A gap between readings the endpoints alone do not prove (window_rate checks only the
+    // endpoints). A nonfinite internal gap is invalid input; a finite one wider than the freshness
+    // bound is a real gap.
+    if samples.windows(2).any(|w| { let g = w[1].when_s - w[0].when_s; !g.is_finite() }) {
+        return Err(MeterRejection::Invalid);
+    }
+    if samples.windows(2).any(|w| w[1].when_s - w[0].when_s > fresh) {
+        return Err(MeterRejection::Gap);
+    }
+    if window_s < least_window {
+        return Err(if young { MeterRejection::Young } else { MeterRejection::ShortSpan });
+    }
+    // A rate the window could not compute is invalid input, distinct from a gap.
+    Ok((window_rate(samples).ok_or(MeterRejection::Invalid)?, window_s))
 }
 
 /// An automatic resize may return a later growth, not the width a gate started with.
@@ -443,5 +537,175 @@ where FProbe: FnMut() -> Result<PreviewAnswer, PreviewRefusal>, FNow: FnMut() ->
                 delay = delay.saturating_mul(2).min(HUB_PORT_WAIT_DELAYS_S.1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    fn grant() -> RunningJobGrantState {
+        RunningJobGrantState {
+            ask: CoreAsk { cpu_millicores: 16_000, cpu_min_millicores: None, cores_exact: None,
+                is_gate: false, job_class: "bulk".into(), strict: false },
+            granted: Some(8), claim_placed: None, claim_ceiling: None, claim_core_s: None,
+            claim_since_s: None, running_since_s: None, grant_by: None, unmetered: vec![],
+            docker_metered: false, p0_idle_floor: 0,
+        }
+    }
+
+    fn sample(when_s: f64, cpu_usec: u64) -> CpuSample { CpuSample { when_s, cpu_usec } }
+
+    fn parts(state: &RunningJobGrantState, samples: &[CpuSample], policy: &GrantReleasePolicy) -> [u32; 5] {
+        let d = claim_decision(state, samples, 60.0, policy);
+        let parts = [d.held_back, d.sample_unavailable, d.use_and_margin, d.protected_width, d.idle.map_or(0, |ic| ic.idle())];
+        assert_eq!(d.held, 8);
+        assert_eq!(parts.iter().sum::<u32>(), d.held);
+        assert_eq!(d.idle, idle_claim(state, samples, 60.0, policy));
+        parts
+    }
+
+    #[test]
+    fn claim_decision_counts_only_extra_protected_width() {
+        let mut state = grant();
+        let policy = GrantReleasePolicy { grant_release_floor_cores: 3, ..Default::default() };
+        let burst = [sample(0.0, 0), sample(50.0, 0), sample(60.0, 16_000_000)];
+        // Newest rate 1.6 x 1.25 lands exactly on two cores.
+        assert_eq!(parts(&state, &burst, &policy), [0, 0, 2, 1, 5]);
+        state.p0_idle_floor = 6;
+        assert_eq!(parts(&state, &burst, &policy), [0, 0, 2, 4, 2]);
+        state.p0_idle_floor = 12;
+        assert_eq!(parts(&state, &burst, &policy), [0, 0, 2, 6, 0]);
+        assert_eq!(parts(&state, &[sample(0.0, 0), sample(60.0, 600_000_000)], &policy), [0, 0, 8, 0, 0]);
+    }
+
+    #[test]
+    fn live_meter_reads_the_window_not_the_resize_peak_or_a_missing_sample() {
+        let mut state = grant();
+        let policy = GrantReleasePolicy { learned_claim_fresh_s: 30.0, ..Default::default() };
+        let burst = [sample(0.0, 0), sample(30.0, 0), sample(60.0, 60_000_000)];
+        let read = |s: &RunningJobGrantState, now| claim_decision(s, &burst, now, &policy).meter_cores;
+        assert_eq!(read(&state, 60.0), Some(1.0));
+        assert_eq!(read(&state, 91.0), None);
+        state.grant_by = Some("operator".into());
+        assert_eq!(read(&state, 60.0), Some(1.0));
+        state.unmetered.push("docker".into());
+        assert_eq!(read(&state, 60.0), None);
+    }
+
+    #[test]
+    fn claim_decision_distinguishes_missing_evidence_from_immovable_grants() {
+        let mut state = grant();
+        let policy = GrantReleasePolicy { learned_claim_fresh_s: 30.0, ..Default::default() };
+        let gap = [sample(0.0, 0), sample(60.0, 0)];
+        assert_eq!(parts(&state, &[], &policy), [0, 8, 0, 0, 0]);
+        assert_eq!(parts(&state, &gap, &policy), [0, 8, 0, 0, 0]);
+        let full = [gap[0], sample(30.0, 0), gap[1]];
+        assert_eq!(parts(&state, &full, &policy), [0, 0, 0, 1, 7]);
+        state.grant_by = Some("operator".into());
+        assert_eq!(parts(&state, &[], &policy), [8, 0, 0, 0, 0]);
+        assert_eq!(parts(&state, &full, &policy), [8, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn meter_rejection_is_exclusive_and_distinguishes_the_bar_cases() {
+        let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
+        let now = 120.0;
+        let reason = |s: &RunningJobGrantState, samples: &[CpuSample]| claim_decision(s, samples, now, &policy).meter_rejection;
+        // A job that metered cleanly: no reason. A clean read: the span (60..120) is at least the
+        // 60 s least window, every gap (30 s) is within the 30 s freshness bound, the newest is fresh.
+        let mut ok = grant();
+        ok.running_since_s = Some(0.0);
+        let clean = [sample(60.0, 0), sample(90.0, 0), sample(120.0, 60_000_000)];
+        assert_eq!(reason(&ok, &clean), None);
+        // Unmetered: a docker launch the meter cannot see, even with valid readings (meter_cores is
+        // filtered to None, and the reason is still Unmetered).
+        let mut unmetered = grant();
+        unmetered.unmetered.push("docker".into());
+        let d = claim_decision(&unmetered, &clean, now, &policy);
+        assert_eq!(d.meter_rejection, Some(MeterRejection::Unmetered));
+        assert_eq!(d.meter_cores, None, "an unmetered launch never enters the meter");
+        // Fewer than two points: no window to read.
+        assert_eq!(reason(&ok, &[sample(0.0, 0)]), Some(MeterRejection::TooFewPoints));
+        assert_eq!(reason(&ok, &[]), Some(MeterRejection::TooFewPoints));
+        // Stale newest: the last reading is older than the freshness bound.
+        let stale = [sample(0.0, 0), sample(10.0, 60_000_000)];
+        assert_eq!(reason(&ok, &stale), Some(MeterRejection::StaleNewest));
+        // Gap: a gap between readings wider than the freshness bound.
+        let gapped = [sample(0.0, 0), sample(20.0, 0), sample(100.0, 60_000_000)];
+        assert_eq!(reason(&ok, &gapped), Some(MeterRejection::Gap));
+        // Short span: the readings span less than the effective minimum window, and the job is NOT young.
+        ok.running_since_s = Some(0.0); // running since 0, now 120: older than the 60 s window
+        let short = [sample(100.0, 0), sample(120.0, 60_000_000)];
+        assert_eq!(reason(&ok, &short), Some(MeterRejection::ShortSpan));
+        // Young: a short span AND a job running less than the window — young, not a short span.
+        let mut young = grant();
+        young.running_since_s = Some(100.0); // running since 100, now 120: under the 60 s window
+        assert_eq!(reason(&young, &short), Some(MeterRejection::Young));
+        // Exact boundary: a span exactly at the least window (60 s) is not short (the least is the
+        // floor), with every gap within the freshness bound and the newest fresh.
+        let at_boundary = [sample(60.0, 0), sample(90.0, 0), sample(120.0, 60_000_000)];
+        let mut banded = grant();
+        banded.running_since_s = Some(0.0);
+        assert_eq!(reason(&banded, &at_boundary), None);
+        // Known age at zero and one samples: a job running less than the window is Young whether or
+        // not it has two readings yet — age is checked before the sample count, never inferred from
+        // a short span alone.
+        let mut just_started = grant();
+        just_started.running_since_s = Some(100.0); // running since 100, now 120: under the 60 s window
+        assert_eq!(reason(&just_started, &[]), Some(MeterRejection::Young));
+        assert_eq!(reason(&just_started, &[sample(100.0, 0)]), Some(MeterRejection::Young));
+        // Unknown age at zero and one samples: with no running_since_s, age is unknown, so a job with
+        // too few readings is TooFewPoints, never Young.
+        assert_eq!(reason(&ok, &[]), Some(MeterRejection::TooFewPoints));
+        assert_eq!(reason(&ok, &[sample(0.0, 0)]), Some(MeterRejection::TooFewPoints));
+        // Age exactly at the minimum window is NOT young: the youth bound is [0, min), exclusive.
+        // running since 60, now 120: age 60 == least_window 60, so a short span is ShortSpan. Two
+        // readings span 110..120 (span 10 < least 60) so the span path — not the too-few-points path
+        // — decides, and the age at the minimum makes it a short span, not youth.
+        let mut exact_age = grant();
+        exact_age.running_since_s = Some(60.0);
+        let short_two = [sample(110.0, 0), sample(120.0, 60_000_000)]; // span 10 < least 60
+        assert_eq!(reason(&exact_age, &short_two), Some(MeterRejection::ShortSpan));
+        // Age just under the minimum window IS young.
+        let mut under_age = grant();
+        under_age.running_since_s = Some(61.0); // age 59 < 60
+        assert_eq!(reason(&under_age, &short_two), Some(MeterRejection::Young));
+        // Invalid vs a real gap: a nonfinite span (a NaN timestamp) is invalid input; a span between
+        // two finite readings wider than the freshness bound is a real Gap.
+        let nan_span = [sample(f64::NAN, 0), sample(120.0, 60_000_000)];
+        assert_eq!(reason(&ok, &nan_span), Some(MeterRejection::Invalid));
+        let real_gap = [sample(0.0, 0), sample(20.0, 0), sample(100.0, 60_000_000)];
+        assert_eq!(reason(&ok, &real_gap), Some(MeterRejection::Gap));
+        // An internal gap the endpoints hide: [0, NaN, 120] has finite endpoints and a finite full
+        // span, but the middle reading is nonfinite. The window rate checks only the endpoints, so
+        // the internal gap must be caught: a nonfinite gap is invalid input, not a real gap.
+        let nan_internal = [sample(0.0, 0), sample(f64::NAN, 0), sample(120.0, 60_000_000)];
+        assert_eq!(reason(&ok, &nan_internal), Some(MeterRejection::Invalid));
+        // A valid full window is never rejected for age alone: a job with a full window but an
+        // inconsistent (young) stamp still metered — youth is told apart only on the two already-
+        // rejected paths, never over a valid window.
+        let mut inconsistent = grant();
+        inconsistent.running_since_s = Some(100.0); // young stamp, but the window below is full
+        let full_window = [sample(0.0, 0), sample(30.0, 0), sample(60.0, 60_000_000), sample(90.0, 0), sample(120.0, 60_000_000)];
+        assert_eq!(reason(&inconsistent, &full_window), None);
+    }
+
+    #[test]
+    fn meter_rejection_counts_each_job_once_under_one_reason() {
+        // The server folds one reason per job from the one decision; it must never carry two.
+        let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
+        // Unmetered wins over the too-few-points that follows: one reason, Unmetered.
+        let mut state = grant();
+        state.unmetered.push("docker".into());
+        let d = claim_decision(&state, &[sample(0.0, 0)], 120.0, &policy);
+        assert_eq!(d.meter_rejection, Some(MeterRejection::Unmetered));
+        // A clean read carries no reason and no rejection: the job metered.
+        let mut ok = grant();
+        ok.running_since_s = Some(0.0);
+        let clean = [sample(60.0, 0), sample(90.0, 0), sample(120.0, 60_000_000)];
+        let d = claim_decision(&ok, &clean, 120.0, &policy);
+        assert_eq!(d.meter_rejection, None);
+        assert!(d.meter_cores.is_some());
     }
 }

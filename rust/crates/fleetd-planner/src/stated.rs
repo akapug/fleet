@@ -690,18 +690,37 @@ pub fn path(root: &Path) -> PathBuf {
 
 /// (rows, why): every readable row of the ledger, oldest first as written.
 pub fn load_at(file: &Path) -> (Vec<Reading>, Option<String>) {
-    const MAX_LEDGER_BYTES: u64 = 16 << 20;
-    let bytes = match fleetd_infra::fs::read_no_follow(file, MAX_LEDGER_BYTES, false) {
-        Ok((b, _)) => b,
+    let opened = match fleetd_infra::fs::open_no_follow(file, std::fs::OpenOptions::new().read(true), true) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None),
         Err(e) => return (Vec::new(), Some(format!("{} did not read ({e})", file.display()))),
     };
+    let meta = match opened.metadata() {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return (Vec::new(), Some(format!("{} did not read (not a regular file)", file.display()))),
+        Err(e) => return (Vec::new(), Some(format!("{} did not read ({e})", file.display()))),
+    };
     let (mut rows, mut bad) = (Vec::new(), 0usize);
-    for line in String::from_utf8_lossy(&bytes).lines().map(str::trim).filter(|l| !l.is_empty()) {
-        match fleetd_infra::json::decode::<Value>(line.as_bytes()).ok().as_ref().and_then(clean) {
+    let read = fleetd_infra::lines::Lines::new(&opened, 0).for_each(|line| {
+        if line.over_long {
+            bad += 1;
+            return;
+        }
+        let text = String::from_utf8_lossy(line.bytes());
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match fleetd_infra::json::decode::<Value>(trimmed.as_bytes()).ok().as_ref().and_then(clean) {
             Some(r) => rows.push(r),
             None => bad += 1,
         }
+    });
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&opened);
+    }
+    if let Err(e) = read {
+        return (Vec::new(), Some(format!("{} did not read ({e})", file.display())));
     }
     let why = (bad > 0).then(|| format!("{bad} row{} of {} did not read and are left out", if bad == 1 { "" } else { "s" }, file.display()));
     (rows, why)
@@ -1066,7 +1085,7 @@ mod tests {
 
 
     #[test]
-    fn span_reads_priors_countdowns_and_refuses_a_leftover_number() {
+    fn span_reads_countdowns_and_refuses_a_leftover_number() {
         assert_eq!(span("4h 27m"), Some((16020.0, 60.0)));
         assert_eq!(span("2d 5h"), Some((190800.0, 3600.0)));
         assert_eq!(span("16d 8h"), Some((1411200.0, 3600.0)));
@@ -1079,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn window_words_match_prior() {
+    fn window_words_normalize_aliases() {
         for (word, want) in [
             ("5h", "5h"),
             ("5-hour", "5h"),
@@ -1105,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn header_words_match_prior() {
+    fn header_words_normalize_labels() {
         for (head, want) in [
             ("5-hour window", Some("5h")),
             ("Weekly", Some("weekly")),
@@ -1125,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_paste_matches_priors_battery() {
+    fn parse_paste_reads_window_battery() {
         type Reading<'a> = (&'a str, f64, Option<f64>, Option<f64>);
         let cases: &[(&str, &[Reading<'static>])] = &[
             (
@@ -1159,7 +1178,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_paste_refusals_match_prior() {
+    fn parse_paste_refuses_malformed_input() {
         assert!(parse_paste("no windows here", READ).is_err());
         assert!(parse_paste("5h\nno percent", READ).is_err());
         assert!(parse_paste("5h\n10% used\n5h\n20% used", READ).is_err());
@@ -1170,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_refuses_an_unknown_option_before_a_positional_as_prior_orders_it() {
+    fn parse_refuses_an_unknown_option_before_a_positional() {
         let av = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_string()).collect() };
         let msg = |args: Vec<String>| -> String {
             match parse(&args, &[], &[], &[]) {
@@ -1206,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn age_matches_priors_units() {
+    fn age_formats_duration_units() {
         for (s, want) in [
             (0.0, "0s"),
             (45.0, "45s"),
@@ -1251,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn list_lines_match_prior_at_read_and_ten_hours() {
+    fn list_lines_format_at_read_and_ten_hours() {
         let rows = alice_rows();
         assert_eq!(
             list_lines(&rows, READ, 100.0, 12.0 * 3600.0, None, "X"),
@@ -1274,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn json_doc_matches_prior_at_ten_hours() {
+    fn json_doc_formats_at_ten_hours() {
         let rows = alice_rows();
         let got = json_doc(&rows, READ + 36000.0, 100.0, 12.0 * 3600.0, None, "X");
         let reading = |win: &str, resets: &str, passed: bool, wall: bool, used: f64| {
@@ -1292,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_text_and_standing_match_prior() {
+    fn wall_text_and_standing_format_limits() {
         let rows = alice_rows();
         let ws = walls(&rows, READ, 100.0, 12.0 * 3600.0);
         assert_eq!(
@@ -1330,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn make_row_shape_and_refusals_match_prior() {
+    fn make_row_shape_and_refusals() {
         let row = make_row(
             "opencode-go",
             "alice",
@@ -1457,5 +1476,37 @@ mod hardening_tests {
         assert_eq!(ok_rows.len(), 1);
         assert!(ok_why.is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_at_streams_ledger_over_16_mib() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let root = std::env::temp_dir().join(format!("t13639-stated-over16m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let row = make_row(
+            "opencode-go",
+            "alice",
+            "monthly",
+            42.0,
+            Some(1_796_611_800.0),
+            1_795_200_600.0,
+            "owner-paste",
+            "owner-seat",
+            &["seat-a".to_owned()],
+            None,
+        )
+        .unwrap();
+        let path = root.join("usage-stated.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len(16 << 20).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        writeln!(f, "\n{row}").unwrap();
+        drop(f);
+
+        let (rows, _why) = load_at(&path);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 1, "load_at over 16 MiB must stream, never fail to empty");
+        assert_eq!(rows[0].account, "alice");
     }
 }

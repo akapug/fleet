@@ -275,7 +275,7 @@ mod tests {
         assert!(list.hits("this expires soon") && list.hits("expiry"));
         assert!(
             !list.hits("expiration"),
-            "prior's own branches stop at expiry"
+            "word-list branches stop at expiry"
         );
     }
 

@@ -64,6 +64,8 @@ fn recipient_refusal(t: &Tasks, to: &str) -> Option<String> {
     })
 }
 
+pub(crate) const READS: [&str; 1] = ["because"];
+
 /// `fab task handoff ID [ID...] SEAT [--because TEXT]` over the native record.
 pub fn handoff(
     t: &Tasks,
@@ -76,7 +78,7 @@ pub fn handoff(
         Ok(taken) => taken,
         Err(e) => return Ok(say.fail(2, &format!("fab task handoff: {e}"))),
     };
-    let mut foreign: Vec<&String> = fields.keys().filter(|k| k.as_str() != "because").collect();
+    let mut foreign: Vec<&String> = fields.keys().filter(|k| !READS.contains(&k.as_str())).collect();
     foreign.sort();
     if !foreign.is_empty() {
         let named: Vec<String> = foreign
@@ -114,6 +116,16 @@ pub fn handoff(
     let because = crate::verbs::flag(&fields, "because").map(|b| b.trim()).filter(|b| !b.is_empty());
     let to = words.last().expect("two words checked").clone();
     let tokens = &words[..words.len() - 1];
+    let mut say = say;
+    let to = match routed_name(t, &to) {
+        Ok((to, note)) => {
+            if let Some(note) = note {
+                say.out(&note);
+            }
+            to
+        }
+        Err(why) => return Ok(say.fail(2, &format!("fab task handoff: {why}"))),
+    };
     let to = match resolve_owner(roster, &to) {
         Ok(to) => to,
         Err(why) => return Ok(say.fail(2, &format!("fab task handoff: {why}"))),
@@ -145,7 +157,6 @@ pub fn handoff(
         Err(why) => return Ok(say.fail(2, &format!("fab task handoff: {why}"))),
     };
     if let Some(why) = &refused {
-        let mut say = say;
         for rid in &rids {
             say.err(&format!("fab task handoff: {rid} did NOT move to {to}: {why}"));
         }
@@ -181,8 +192,7 @@ pub fn handoff(
     if rids.len() == 1 && legacy_ids.len() == 1 {
         let rows = union_rows.as_ref().expect("union read for legacy id");
         let rid = &legacy_ids[0];
-        let mut say = say;
-        return Ok(match legacy_handoff(t, &st, rows, rid, &to, by, because) {
+        return Ok(match legacy_handoff(t, &st, rows, rid, &to, by, because, Authority::Caller) {
             Ok(LegacyMoved::Unchanged(line)) => {
                 say.out(&line);
                 say
@@ -202,7 +212,6 @@ pub fn handoff(
             let Some(rec) = rec else {
                 return Ok(say.fail(2, &format!("fab task handoff: no follow-through record {rid}")));
             };
-            let mut say = say;
             match move_native(t, &st, rec, &to, by, notice.of(rid, &to), crate::clock::now()) {
                 Ok(Some(row)) => {
                     let _ = crate::automeld::after_native(t, &st, rid, "handoff", by);
@@ -217,11 +226,10 @@ pub fn handoff(
         return many(t, &st, &rids, &to, by, &notice).map(|(say, _)| say);
     }
     let rows = union_rows.as_ref().expect("union read for legacy ids");
-    let mut say = say;
     let mut moved_legacy: Vec<(String, String)> = Vec::new();
     let mut err_ids: Vec<String> = Vec::new();
     for rid in &legacy_ids {
-        match legacy_handoff(t, &st, rows, rid, &to, by, because) {
+        match legacy_handoff(t, &st, rows, rid, &to, by, because, Authority::Caller) {
             Ok(LegacyMoved::Moved { status, title }) => {
                 say.out(&format!("{rid} handoff [{status}]"));
                 moved_legacy.push((rid.clone(), title));
@@ -275,6 +283,13 @@ enum LegacyMoved {
     Unchanged(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Authority {
+    Caller,
+    Sweep,
+}
+
+#[allow(clippy::too_many_arguments)] // the record, settings, union, row, recipient, actor, reason and authority
 fn legacy_handoff(
     t: &Tasks,
     st: &Settings,
@@ -283,6 +298,7 @@ fn legacy_handoff(
     to: &str,
     by: &str,
     because: Option<&str>,
+    authority: Authority,
 ) -> Result<LegacyMoved, String> {
     let paths = crate::union::Paths::of(st)?;
     let (ledger, held) = legacy::home(rows, &paths, rid)?;
@@ -303,7 +319,14 @@ fn legacy_handoff(
             unchanged = true;
             return Ok(None);
         }
-        if !may_move(t.root(), st, prev, by) {
+        // The sweep chose a recipient from the owner's state and the project's lead before it took
+        // the ledger lock. A later assignment or project change belongs to the next pass.
+        if authority == Authority::Sweep && !rows.rows.get(rid).is_some_and(|seen| {
+            owner_of(seen) == owner_of(prev) && verbs::tagged_project(seen) == verbs::tagged_project(prev)
+        }) {
+            return Err(format!("{rid} owner or project changed since the sweep read it"));
+        }
+        if authority == Authority::Caller && !may_move(t.root(), st, prev, by) {
             let shown_old = if old.is_empty() { "none" } else { old.as_str() };
             return Err(format!(
                 "only the row owner ({shown_old}), project lead or integrator may hand {rid} off"
@@ -371,6 +394,31 @@ fn post_with(root: &Path, st: &Settings, owner: &str, text: &str) -> String {
             row.id.unwrap_or_default()
         ),
         Err(why) => format!("{owner} is NOT told: the DM did not leave (ChatError: {why}); tell it yourself"),
+    }
+}
+
+/// The name a handoff routes to, and the line saying so when it is not the name typed: the seat's current name after a
+/// rename, or its cover while it rests, is walled or is gone and the setting names one (`who_is_now`). A name no record
+/// knows stays as typed for the roster check to refuse by name; a record that does not read refuses, naming what.
+fn routed_name(t: &Tasks, to: &str) -> Result<(String, Option<String>), String> {
+    let to = to.trim();
+    if to.eq_ignore_ascii_case("unowned") {
+        return Ok((to.to_owned(), None));
+    }
+    match t.who_is_now(to) {
+        Err(why) => Err(format!("who {} is now is UNKNOWN, so nothing was written: {why}", text::repr(to))),
+        Ok(fleetd_seats::duty::Resolved::Unknown) => Ok((to.to_owned(), None)),
+        Ok(fleetd_seats::duty::Resolved::Known(now)) => {
+            let target = now.route_to().to_owned();
+            let note = (!target.eq_ignore_ascii_case(to)).then(|| {
+                if now.renamed() && target == now.current {
+                    format!("{to} is now {target}: routed there")
+                } else {
+                    format!("{to} is now {} ({:?}): routed to its cover {target}", now.current, now.state)
+                }
+            });
+            Ok((target, note))
+        }
     }
 }
 
@@ -668,6 +716,8 @@ fn tell(root: &Path, st: &Settings, row: &Row, by: &str, because: Option<&str>) 
 #[derive(Debug, Default)]
 pub struct SweepReport {
     pub moved: usize,
+    /// The rows handed back to their seat because the rest that sent them to its lead has ended (`return_rested_rows`).
+    pub returned: usize,
     /// Each row that stayed, with the reason its lead was not taken: a dead, unread or unresolvable lead, or the
     /// handoff door's refusal (a resting lead, a roster that did not read).
     pub stayed: Vec<(String, String)>,
@@ -677,10 +727,24 @@ pub struct SweepReport {
 }
 
 /// LEDGER FOLLOW-ON ITEM (2): the daily sweep of rows a dead seat holds. Every open row whose owner reads Gone or
-/// Archived (DEAD_SEAT_STATES) is handed to that row's project lead (the lead `may_move` resolves) through the bulk
+/// Archived (DEAD_SEAT_STATES), or rests on a person's order (`ordered_rest`: the owner's or a lead's rest, never a
+/// derived one, a lifted one or one past its `until`; `seats.rest_rows_to` hold leaves those rows for its resume, and
+/// `return_rested_rows` hands them back when the rest ends), is
+/// handed to that row's project lead (the lead `may_move` resolves) through the bulk
 /// handoff `many`, ONE notice per recipient, and the notice names the reason for every row: the seat it leaves and the
-/// verdict that seat reads. The land meter's pass (fleetd-gates land/lander/meter.rs `dead_seat_sweep`) runs this through
-/// duty 8's task door on duty 5's clock, with no land bound.
+/// verdict that seat reads.
+///
+/// A seat proven stopped but not dead (Asleep, Crashed or Saved only) whose last live harness is older than
+/// `tasks.stopped_seat_rows_h` is swept the same way, its carried-over rows too, and is handed nothing as a lead
+/// (`stopped_past`): it takes no work, so the rows it holds otherwise wait on capacity nobody reads.
+///
+/// A CARRIED-OVER row (one that lives only in its own ledger of the routed union, `legacy::pick`) held by a Gone or
+/// Archived seat goes to the same lead the same way, written in its own ledger as `fab task handoff` writes one
+/// (`legacy_handoff`), never copied into the native record. A carried-over row whose dead owner has a rest standing
+/// (or one that does not read) stays, and says why in `stayed`: only native rows are handed back when a rest ends
+/// (`return_rested_rows`). A live or rested seat's carried-over rows are never moved. The land meter's pass
+/// (fleetd-gates land/lander/meter.rs `dead_seat_sweep`) runs this through duty 8's task door on duty 5's clock,
+/// with no land bound.
 ///
 /// The row stays where no lead can be resolved (no `about`/`project` tag, no registry entry, no authored lead): a
 /// guessed recipient is worse than a stale row. A lead that reads Gone/Archived, no verdict or is not on the roster is
@@ -688,22 +752,54 @@ pub struct SweepReport {
 /// under its lock; a row whose write is refused stays and is reported, never retried within the pass.
 pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, String> {
     let st = Settings::load(t.root())?;
+    let mut report = SweepReport::default();
+    // The rows an ended rest sent to a lead go home first, so the hand-off below reads the record as they left it.
+    return_rested_rows(t, &st, roster, &mut report)?;
     // One read of the record's open rows (each its id, owner and project tag). The record answers its rows newest first;
     // the sweep sorts them by id, so a lead is told of its rows in id order.
-    let mut open = t.with_record(|record| {
+    // The ids a live native record holds are read too: a carried-over row one of them supersedes is the native row's.
+    let (mut open, live_native) = t.with_record(|record| {
         record.refresh()?;
-        Ok(record
+        let live: BTreeSet<String> = record.records().filter(|r| !closed(r)).map(|r| s(r, "id").to_owned()).collect();
+        let open = record
             .records()
             .filter(|r| !closed(r) && !owner_of(r).is_empty())
             .map(|r| (s(r, "id").to_owned(), owner_of(r).to_owned(), verbs::tagged_project(r).unwrap_or_default().to_owned()))
-            .collect::<Vec<(String, String, String)>>())
+            .collect::<Vec<(String, String, String)>>();
+        Ok((open, live))
     })?;
+    // The carried-over rows: each open row that lives only in its own ledger of the routed union (`legacy::pick` reads it
+    // Legacy), read with the record's lock free, as the handoff verb reads it. A union that does not read sweeps the
+    // native record alone and says why.
+    let carried = match t.union_rows(&st) {
+        Ok(rows) => Some(rows),
+        Err(why) => {
+            report.why.push(format!("no carried-over row was swept: the routed task union is UNKNOWN ({why})"));
+            None
+        }
+    };
+    let mut carried_ids: BTreeSet<String> = BTreeSet::new();
+    for (id, row) in carried.iter().flat_map(|u| u.rows.iter()) {
+        if live_native.contains(id) || !legacy::open(row) || owner_of(row).is_empty() {
+            continue;
+        }
+        carried_ids.insert(id.clone());
+        open.push((id.clone(), owner_of(row).to_owned(), verbs::tagged_project(row).unwrap_or_default().to_owned()));
+    }
     open.sort_by(|a, b| a.0.cmp(&b.0));
     // Every seat verdict the sweep reads is the task door's own (`Tasks::seat_state`, the word `fleet seat state` reads):
     // the owners' here, each lead's below, one read per seat, never under the record's lock.
     let owners: Vec<String> = open.iter().map(|(_, owner, _)| owner.clone()).collect();
     let seats = seat_states(t, owners);
-    let mut report = SweepReport::default();
+    // Each owner not read dead is asked once whether it rests on a person's order (one rest record read per seat).
+    let mut rests: BTreeMap<String, Option<String>> = BTreeMap::new();
+    // Each dead owner of a carried-over row is asked once whether a rest stands on it (any rest, or one that does not
+    // read): its carried-over rows wait for it, since only native rows are handed back when a rest ends.
+    let mut standing: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let now = crate::clock::now();
+    // Each owner and lead whose verdict reads stopped but not dead is asked once whether it has been stopped past
+    // tasks.stopped_seat_rows_h (one slots memo and one rest record read per seat).
+    let mut stopped: BTreeMap<String, Option<String>> = BTreeMap::new();
     // Each project's lead is read once (the authored team is a read per project), as is each lead's verdict.
     let mut leads: BTreeMap<String, Result<String, String>> = BTreeMap::new();
     let mut lead_verdicts: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -713,18 +809,47 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
         id: &'a str,
         owner: &'a str,
         project: &'a str,
-        state: &'a str,
+        state: String,
         lead: Result<String, String>,
     }
     let mut resolved_rows: Vec<SweepRow<'_>> = Vec::new();
     let mut missing_leads: BTreeSet<String> = BTreeSet::new();
     for (id, owner, project) in &open {
-        let Some(Some(state)) = seats.get(owner) else {
-            continue; // the owner's verdict did not read: UNKNOWN, never dead
+        // A verdict that did not read is UNKNOWN, never dead; an ordered rest is read from its own record either way.
+        let carried_row = carried_ids.contains(id);
+        // A seat stopped past tasks.stopped_seat_rows_h takes no work, so it is swept like a dead one, its carried-over rows
+        // too (`stopped_past`, which leaves a rested seat to its rest).
+        let long_stopped = match seats.get(owner) {
+            Some(Some(state)) if !dead(state) => {
+                stopped.entry(owner.clone()).or_insert_with(|| stopped_past(t, &st, owner, state, now)).clone()
+            }
+            _ => None,
         };
-        if !dead(state) {
-            continue;
-        }
+        let state = if let Some(phrase) = long_stopped {
+            phrase
+        } else {
+            match seats.get(owner) {
+                Some(Some(state)) if dead(state) => {
+                    if carried_row {
+                        let rest = standing.entry(owner.clone()).or_insert_with(|| {
+                            let read = fleetd_seats::wake::read::rest_record(t.root(), owner);
+                            fleetd_seats::wake::policy::standing_rest(&read, owner, now, false)
+                        });
+                        if let Some(why) = rest {
+                            report.stayed.push((id.to_owned(), format!("its owner {owner} is {state}, and {why}")));
+                            continue;
+                        }
+                    }
+                    format!("is {state}")
+                }
+                // A live or rested seat's carried-over rows stay put: the rest hand-off and its return read the native record.
+                _ if carried_row => continue,
+                _ => match rests.entry(owner.clone()).or_insert_with(|| ordered_rest(t, &st, owner)) {
+                    Some(rest) => rest.clone(),
+                    None => continue,
+                },
+            }
+        };
         // The lead of the row's project (`about`, else `project`), as `may_move` reads it.
         let lead = match project.is_empty() {
             true => Err("the row names no project".to_owned()),
@@ -744,7 +869,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
             id: id.as_str(),
             owner: owner.as_str(),
             project: project.as_str(),
-            state: state.as_str(),
+            state,
             lead,
         });
     }
@@ -756,7 +881,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
         let lead = match lead {
             Ok(lead) if !lead.eq_ignore_ascii_case(owner) => lead,
             Ok(_) => {
-                report.stayed.push((id.to_owned(), format!("its project {project} lead is {owner} itself, which reads {state}")));
+                report.stayed.push((id.to_owned(), format!("its project {project} lead is {owner} itself, which {state}")));
                 continue;
             }
             Err(why) => {
@@ -774,10 +899,13 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
             Some(reads) if dead(reads) => {
                 report.stayed.push((id.to_owned(), format!("its project {project} lead {lead} reads {reads}")));
             }
-            Some(_) => recipients
-                .entry(lead.clone())
-                .or_default()
-                .push((id.to_owned(), format!("its owner {owner} is {state}; {lead} is its project lead"))),
+            Some(reads) => match stopped.entry(lead.clone()).or_insert_with(|| stopped_past(t, &st, &lead, reads, now)) {
+                Some(phrase) => report.stayed.push((id.to_owned(), format!("its project {project} lead {lead} {phrase}"))),
+                None => recipients
+                    .entry(lead.clone())
+                    .or_default()
+                    .push((id.to_owned(), lead_reason(owner, &state, &lead))),
+            },
         }
     }
     for (lead, rows) in recipients {
@@ -793,17 +921,37 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
             report.why.push(format!("{} held by {} were not moved: {why}", ids_of(&rows), lead));
             continue;
         }
-        let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
-        let reasons: BTreeMap<String, String> = rows.into_iter().collect();
+        let (kept, native): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(id, _)| carried_ids.contains(id));
+        let ids: Vec<String> = native.iter().map(|(id, _)| id.clone()).collect();
+        let reasons: BTreeMap<String, String> = native.into_iter().chain(kept.iter().cloned()).collect();
         // The sweep sends its own single [ACT] notice after the batch, naming only the rows that moved.
-        let notice = Notice { because: None, why: &reasons, act: false };
-        let (say, moved) = many(t, &st, &ids, &to, SWEEP_BY, &notice)?;
-        report.moved += moved.len();
-        report.said.extend(say.lines().iter().cloned());
-        report.why.extend(say.notes().iter().cloned());
-        if !moved.is_empty() {
-            let ids: Vec<&str> = moved.iter().map(|r| s(r, "id")).collect();
-            let listed: Vec<String> = moved.iter().map(|r| listing_for(r, &reasons)).collect();
+        let mut moved_ids: Vec<String> = Vec::new();
+        let mut listed: Vec<String> = Vec::new();
+        if !ids.is_empty() {
+            let notice = Notice { because: None, why: &reasons, act: false };
+            let (say, moved) = many(t, &st, &ids, &to, SWEEP_BY, &notice)?;
+            report.moved += moved.len();
+            report.said.extend(say.lines().iter().cloned());
+            report.why.extend(say.notes().iter().cloned());
+            moved_ids.extend(moved.iter().map(|r| s(r, "id").to_owned()));
+            listed.extend(moved.iter().map(|r| listing_for(r, &reasons)));
+        }
+        // A carried-over row moves in its own ledger, as the handoff verb moves one: no native copy is made.
+        for (id, why) in carried.as_ref().map(|_| kept.iter()).into_iter().flatten() {
+            let Some(union) = carried.as_ref() else { break };
+            match legacy_handoff(t, &st, union, id, &to, SWEEP_BY, Some(why), Authority::Sweep) {
+                Ok(LegacyMoved::Moved { status, .. }) => {
+                    report.moved += 1;
+                    report.said.push(format!("{id} handoff [{status}]"));
+                    listed.push(format!("{id} ({why})"));
+                    moved_ids.push(id.clone());
+                }
+                Ok(LegacyMoved::Unchanged(line)) => report.stayed.push((id.clone(), line)),
+                Err(e) => report.why.push(format!("{id} held by {lead} was not moved: {e}")),
+            }
+        }
+        if !moved_ids.is_empty() {
+            let ids: Vec<&str> = moved_ids.iter().map(String::as_str).collect();
             let text = act_text(&ids, SWEEP_NOTICED_BY, None, &listed.join("; "));
             report.said.push(post_with(t.root(), &st, &to, &text));
         }
@@ -826,6 +974,173 @@ fn seat_states(t: &Tasks, owners: impl IntoIterator<Item = impl AsRef<str>>) -> 
 /// Whether a seat's verdict reads dead: Gone or Archived (DEAD_SEAT_STATES), any case.
 fn dead(state: &str) -> bool {
     DEAD_SEAT_STATES.iter().any(|w| w.eq_ignore_ascii_case(state.trim()))
+}
+
+/// The sweep's phrase for a seat that takes no work although it is not dead (`tasks.stopped_seat_rows_h`): its verdict reads
+/// proven stopped (Asleep, Crashed or Saved only, `fleetd_seats::state::proven_stopped`) and the resident last counted a
+/// live harness of it (its slots memo's stamp, `custodyserve::slots_memo_at`) longer ago than the setting. Its rows go to
+/// the project lead as a Gone seat's do, and such a lead is handed none. None inside the window, for a seat with no slots
+/// memo (when it stopped is UNKNOWN, never long ago), for one under a standing rest (`seats.rest_rows_to` owns a rested
+/// seat's rows and their return), and whenever the setting is 0.
+fn stopped_past(t: &Tasks, st: &Settings, seat: &str, state: &str, now: f64) -> Option<String> {
+    let window = st.stopped_seat_rows_h * 3600.0;
+    if window <= 0.0 || dead(state) || !fleetd_seats::state::proven_stopped(state) {
+        return None;
+    }
+    let at = crate::custodyserve::slots_memo_at(t.root(), seat)?;
+    if now - at < window {
+        return None;
+    }
+    let rest = fleetd_seats::wake::read::rest_record(t.root(), seat);
+    if fleetd_seats::wake::policy::standing_rest(&rest, seat, now, false).is_some() {
+        return None;
+    }
+    Some(format!(
+        "is {}, with no live harness for {} ({} {})",
+        state.trim(),
+        fleetd_bones::seat_passes::format_span(now - at),
+        crate::settings::STOPPED_SEAT_ROWS_H,
+        st.stopped_seat_rows_h
+    ))
+}
+
+/// The words between a seat and its rest-giver in the sweep's hand-off note (`ordered_rest`): `rests on X's order`.
+const RESTS_ON: &str = "rests on ";
+/// The tail of every sweep hand-off note, after the lead's name.
+const LEAD_TAIL: &str = " is its project lead";
+/// The revision kinds that move a row's custody: a hand-off, a claim, and a placement on (or move to) a seat. A comment, an
+/// update, an observation or a revise is none, so a row the lead only read or noted is still the sweep's to return.
+const CUSTODY_EVS: [&str; 4] = ["handoff", "claim", "place", "move"];
+
+/// Whether `ev` moves a row's custody (`add` or `CUSTODY_EVS`): used by `Record`'s incremental fold to track the
+/// latest custody revision without re-reading history slots from disk.
+pub(crate) fn is_custody_ev(ev: &str) -> bool {
+    ev == "add" || CUSTODY_EVS.contains(&ev)
+}
+
+/// If `row` is a sweep ordered-rest hand-off, the `(seat, lead)` pair it took the row from and gave it to.
+pub(crate) fn sweep_rest_handoff(row: &Row) -> Option<(&str, &str)> {
+    (s(row, "ev") == "handoff" && s(row, "by") == SWEEP_BY)
+        .then(|| rest_hand_off(s(row, "note")))
+        .flatten()
+}
+
+/// The note the sweep's hand-off writes on each row it gives a lead: the seat it leaves, that seat's state, the lead.
+fn lead_reason(owner: &str, state: &str, lead: &str) -> String {
+    format!("its owner {owner} {state}; {lead}{LEAD_TAIL}")
+}
+
+/// The seat an ordered rest's hand-off took a row from and the lead it gave it to, read back from that hand-off's note
+/// (`lead_reason` over `ordered_rest`), or None for any other note: a dead seat's hand-off is never undone here.
+fn rest_hand_off(note: &str) -> Option<(&str, &str)> {
+    let (seat, rest) = note.strip_prefix("its owner ")?.split_once(' ')?;
+    let (state, tail) = rest.rsplit_once("; ")?;
+    let lead = tail.strip_suffix(LEAD_TAIL)?;
+    (state.starts_with(RESTS_ON) && !seat.is_empty() && !lead.is_empty()).then_some((seat, lead))
+}
+
+/// The return half of the ordered-rest hand-off. An open row goes back to seat X when: 1. its latest custody
+/// revision (`CUSTODY_EVS`, or its `add`) is the sweep's own hand-off for X's ordered rest (`rest_hand_off`); a
+/// comment, update or observation after it does not count; 2. its owner is still the lead that hand-off gave it to;
+/// and 3. X's verdict read and is not dead, and X's rest record reads and stands as no ordered rest (lifted, past
+/// its `until`, absent, or a derived one since). A record or verdict that does not read is UNKNOWN and moves
+/// nothing.
+///
+/// The rows go through the bulk hand-off `many` as the sweep (`SWEEP_BY`), ONE [ACT] notice per seat naming every row
+/// and its reason, and the door's own refusals (a seat off the roster, one that reads resting or walled) leave them with
+/// the lead and say why. A rest's end writes its record, so the land meter's clock sweeps on its next pass
+/// (`rests_changed_since`); a rest whose `until` passed writes nothing and returns on the sweep's cadence.
+fn return_rested_rows(t: &Tasks, st: &Settings, roster: &dyn Roster, report: &mut SweepReport) -> Result<(), String> {
+    // One in-memory read of the fold's active ordered-rest hand-offs (maintained incrementally in `Record::fold_row`),
+    // so steady-state sweeps read 0 B from `follow.jsonl` instead of re-reading every commented row's history from disk.
+    let mut swept: Vec<(String, String)> = t.with_record(|record| {
+        record.refresh()?;
+        let mut out = Vec::new();
+        for (id, (seat, lead)) in record.rest_handoffs() {
+            let Some(row) = record.get(id) else { continue };
+            if closed(row) || owner_of(row).is_empty() {
+                continue;
+            }
+            if owner_of(row).eq_ignore_ascii_case(lead) && !seat.eq_ignore_ascii_case(lead) {
+                out.push((id.to_owned(), seat.to_owned()));
+            }
+        }
+        Ok(out)
+    })?;
+    if swept.is_empty() {
+        return Ok(());
+    }
+    // The record answers its rows in no fixed order; a seat is told of its rows in id order, as the hand-off tells a lead.
+    swept.sort();
+    let seats = seat_states(t, swept.iter().map(|(_, seat)| seat.clone()));
+    let mut home: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rested: BTreeMap<String, bool> = BTreeMap::new();
+    for (id, seat) in swept {
+        if !matches!(seats.get(&seat), Some(Some(state)) if !dead(state)) {
+            continue;
+        }
+        let back = *rested.entry(seat.clone()).or_insert_with(|| match fleetd_seats::wake::read::rest_record(t.root(), &seat) {
+            fleetd_seats::wake::Reader::Read(rec) => !fleetd_seats::wake::rest::ordered(&rec, crate::clock::now()),
+            fleetd_seats::wake::Reader::Absent => true,
+            _ => false,
+        });
+        if back {
+            home.entry(seat).or_default().push(id);
+        }
+    }
+    for (seat, ids) in home {
+        let to = match resolve_owner(roster, &seat) {
+            Ok(to) => to,
+            Err(e) => {
+                report.why.push(format!("{} were not returned to {seat}: {e}", ids.join(", ")));
+                continue;
+            }
+        };
+        if let Some(why) = recipient_refusal(t, &to) {
+            report.why.push(format!("{} were not returned to {seat}: {why}", ids.join(", ")));
+            continue;
+        }
+        let reason = format!("its rest ended; it returns to {to}, from whom the sweep took it");
+        let reasons: BTreeMap<String, String> = ids.iter().map(|id| (id.clone(), reason.clone())).collect();
+        let notice = Notice { because: None, why: &reasons, act: false };
+        let (say, moved) = many(t, st, &ids, &to, SWEEP_BY, &notice)?;
+        report.returned += moved.len();
+        report.said.extend(say.lines().iter().cloned());
+        report.why.extend(say.notes().iter().cloned());
+        if !moved.is_empty() {
+            let ids: Vec<&str> = moved.iter().map(|r| s(r, "id")).collect();
+            let listed: Vec<String> = moved.iter().map(|r| listing_for(r, &reasons)).collect();
+            report.said.push(post_with(t.root(), st, &to, &act_text(&ids, SWEEP_NOTICED_BY, None, &listed.join("; "))));
+        }
+    }
+    Ok(())
+}
+
+/// How a row's note names `seat`'s state when it rests on a person's order (`fleetd_seats::wake::rest::ordered`), or
+/// None: no rest, a derived, lifted or expired one, a record that does not read (UNKNOWN never moves a row), or
+/// `seats.rest_rows_to` hold (the rows wait for its resume, as its addressed chat rows do).
+fn ordered_rest(t: &Tasks, st: &Settings, seat: &str) -> Option<String> {
+    if st.rest_rows_to.trim() != "lead" {
+        return None;
+    }
+    match fleetd_seats::wake::read::rest_record(t.root(), seat) {
+        fleetd_seats::wake::Reader::Read(rec) if fleetd_seats::wake::rest::ordered(&rec, crate::clock::now()) => {
+            Some(format!("{RESTS_ON}{}'s order", rec.by))
+        }
+        _ => None,
+    }
+}
+
+/// Whether any seat's rest record was written after `since` (epoch seconds): the land meter's clock sweeps at once on
+/// it, so a rest a person orders hands its rows over on the next pass rather than at the sweep's cadence. A rest
+/// directory that does not read answers false; the cadence still sweeps.
+pub fn rests_changed_since(t: &Tasks, since: f64) -> bool {
+    let dir = fleetd_seats::lifecycle::rest_dir(t.root());
+    let mtime = |m: std::fs::Metadata| m.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64());
+    if std::fs::metadata(&dir).ok().and_then(mtime).is_some_and(|at| at > since) {
+        return true;
+    }
+    std::fs::read_dir(&dir).is_ok_and(|entries| entries.flatten().any(|e| e.metadata().ok().and_then(mtime).is_some_and(|at| at > since)))
 }
 
 
@@ -1033,5 +1348,105 @@ mod legacy_handoff_tests {
         assert_eq!(report.moved, 0);
         assert_eq!(batch_calls.load(Ordering::SeqCst), 1, "6 owners must be resolved in ONE batch census walk");
         assert_eq!(single_calls.load(Ordering::SeqCst), 0, "per-owner single seat_state must not be called when batch is bound");
+    }
+
+    /// A carried-over row (one that lives only in its own ledger of the routed union, never in the native record) held by
+    /// a Gone seat goes to its project lead like a native row: written in its own ledger, no native copy, one notice to the
+    /// lead. The same row held by a Gone seat whose rest stands stays put and says why; a live seat's row is never touched.
+    #[test]
+    fn dead_seat_sweep_hands_a_gone_seats_carried_over_rows_to_the_lead_and_leaves_a_rested_seats() {
+        let dir = std::env::temp_dir().join(format!("dead-sweep-carried-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fab = dir.join("fab");
+        let global = fab.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec(&json!({"tasks.fab_home": fab.to_string_lossy()})).unwrap(),
+        )
+        .unwrap();
+        let project = dir.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.to_string_lossy().into_owned();
+        std::fs::write(
+            dir.join("registry.json"),
+            serde_json::to_vec(&json!({"version": 1, "projects": {"proj": {"name": "proj", "path": path}}})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("registry-authored.json"),
+            serde_json::to_vec(&json!({"version": 1, "projects": {"proj": {"path": path, "team": {"v": 1, "members": [
+                {"seat": "lead-seat", "family": "claude", "role": "lead"}]}}}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let ledger = global.join("tasks.jsonl");
+        let rows: String = [("task/901", "gone-seat"), ("task/902", "rested-seat"), ("task/903", "other-seat")]
+            .iter()
+            .map(|(id, owner)| {
+                format!("{}\n", json!({"id": id, "status": "in_progress", "title": format!("carried {id}"), "owner": owner,
+                                       "project": "proj", "refs": [format!("claimed:{owner}")]}))
+            })
+            .collect();
+        std::fs::write(&ledger, rows).unwrap();
+        let now = crate::clock::now();
+        fleetd_seats::wake::rest::mark_with(&dir, "rested-seat", "rested-seat rests", "the-owner", "owner", None, now - 60.0, serde_json::Map::new())
+            .expect("the rest writes");
+        let states: BTreeMap<String, String> =
+            [("gone-seat", "Gone"), ("rested-seat", "Gone"), ("other-seat", "Working"), ("lead-seat", "Listening")]
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+        let (one, batch) = (states.clone(), states);
+        let t = Tasks::open(&dir)
+            .with_seat_state(std::sync::Arc::new(move |seat: &str| one.get(seat).cloned()))
+            .with_seat_states(std::sync::Arc::new(move |names: &[String]| {
+                names.iter().map(|n| (n.clone(), batch.get(n).cloned())).collect()
+            }));
+        let st = Settings::load(&dir).unwrap();
+        // A second sweep took the same snapshot before the first one moved the row.
+        let snapshot = t.union_rows(&st).unwrap();
+        let report = dead_seat_sweep(&t, &TestRoster).expect("sweep runs");
+        let owners: BTreeMap<String, (String, Value)> = t
+            .union_rows(&st)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|(id, r)| (id.clone(), (s(r, "owner").to_owned(), r.get("refs").cloned().unwrap_or(Value::Null))))
+            .collect();
+        let follow = std::fs::read_to_string(dir.join("follow.jsonl")).unwrap_or_default();
+        let store = fleetd_chat::ChatStore::new(dir.join(&st.chat_dir), &dir);
+        let dm_text = std::fs::read_to_string(store.room_path(&fleetd_chat::store::dm_room("lead-seat"))).unwrap_or_default();
+        // Another writer reassigns it or changes its project before the stale sweep takes the ledger lock.
+        for (owner, project) in [("other-seat", "proj"), ("gone-seat", "elsewhere")] {
+            t.legacy_amend(&st, &ledger, "task/901", |prev| {
+                let mut changed = legacy::derived(prev, crate::clock::now());
+                changed.insert("owner".into(), json!(owner));
+                changed.insert("project".into(), json!(project));
+                changed.insert("refs".into(), json!([format!("claimed:{owner}")]));
+                Ok(Some(changed))
+            }).unwrap();
+            let stale = legacy_handoff(&t, &st, &snapshot, "task/901", "lead-seat", SWEEP_BY, None, Authority::Sweep);
+            let current = t.union_rows(&st).unwrap();
+            let row = &current.rows["task/901"];
+            assert_eq!(owner_of(row), owner, "a stale sweep must not take the row");
+            assert_eq!(row["refs"], json!([format!("claimed:{owner}")]));
+            assert!(stale.is_err(), "a changed sweep decision must be reported");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(report.moved, 1, "the Gone seat's carried-over row moves: {report:?}");
+        assert_eq!(owners["task/901"].0, "lead-seat", "{owners:?}");
+        assert_eq!(owners["task/901"].1, json!([]), "the dead holder's claim mark goes with it: {owners:?}");
+        assert_eq!(owners["task/902"].0, "rested-seat", "a rested seat's rows stay put: {owners:?}");
+        assert_eq!(owners["task/903"].0, "other-seat", "a live seat's row is never touched: {owners:?}");
+        assert!(
+            report.stayed.iter().any(|(id, why)| id == "task/902" && why.contains("rest")),
+            "the rested seat's row says why it stays: {report:?}"
+        );
+        assert!(follow.trim().is_empty(), "no native copy is minted: {follow:?}");
+        let acts: Vec<&str> = dm_text.lines().filter(|l| l.contains("[ACT]")).collect();
+        assert_eq!(acts.len(), 1, "one notice to the lead: {dm_text}");
+        assert!(acts[0].contains("task/901") && acts[0].contains("gone-seat is Gone"), "{dm_text}");
     }
 }

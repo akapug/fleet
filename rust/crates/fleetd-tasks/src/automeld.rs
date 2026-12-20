@@ -1,13 +1,14 @@
-//! Task mutations (`claim`, `handoff`, `update`) carry `meld_pending` in the committed row
-//! via [`prepare`]. After the task mutation commits and all ledger/custody locks have been
-//! released, [`after_native`] or [`after_legacy`] reconciles the deterministic room:
+//! The task events named in `meld.auto_open_triggers` (of `claim`, `handoff`, `update`; a handoff is
+//! left out by default, as it is not work beginning) carry `meld_pending` in the committed row via
+//! [`prepare`]. After the task mutation commits and all ledger/custody locks have been released, [`after_native`] or [`after_legacy`] reconciles the deterministic room:
 //! 1. Acquires `<root>/auto-meld-locks/<room>.lock`.
 //! 2. Reads existing rows in `<room>`; if `AUTO_TASK <rid>` is absent, prepares the blind
 //!    converge invite through `fleetd_chat::meld::invite_converge_blind` and posts each
 //!    prepared row as a signed keyed machine row (`from = "auto-meld"`).
 //! 3. When `meld.auto_open_prior_asks` is enabled and no `"PRIOR ASKS"` row is present,
-//!    runs bounded `cv --frozen search` / `cv --frozen show --kind prompt --json` and posts
-//!    the cited block as a keyed machine row (`key = "auto-meld/<rid>/prior-asks-v1"`).
+//!    runs `cv --frozen search` / `cv --frozen show --kind prompt --json`, each call bounded by
+//!    `meld.auto_open_prior_asks_timeout_s` and all of them by `meld.auto_open_prior_asks_budget_s`,
+//!    and posts the cited block as a keyed machine row (`key = "auto-meld/<rid>/prior-asks-v1"`).
 //! 4. Releases the room lock, then links `meld:<room>` onto the task row via CAS and clears
 //!    `meld_pending`.
 //! 5. Any failure is best-effort: it never rolls back the committed task mutation or writes
@@ -39,9 +40,8 @@ pub const PENDING: &str = "meld_pending";
 pub const OPT_OUT: &str = "meld:off";
 const PRIOR_KEY: &str = "prior-asks-v1";
 const PRIORITIES: [&str; 2] = ["P0", "P1"];
-const TRIGGERS: [&str; 3] = ["claim", "handoff", "update"];
-const CV_TIMEOUT_S: u64 = 15;
-const CV_BUDGET: Duration = Duration::from_secs(20);
+/// The trigger whose acting seat is handing the row away, so its meld does not invite that seat.
+const HANDOFF: &str = "handoff";
 const CV_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const CV_MAX_SESSIONS: usize = 50;
 const CV_QUOTES: usize = 3;
@@ -107,7 +107,7 @@ pub fn topic(row: &Row) -> String {
 }
 
 pub fn prepare(row: &mut Row, event: &str, actor: &str, st: &Settings) {
-    if !TRIGGERS.contains(&event) || existing(row).is_some() || !eligible(row, st) {
+    if !is_trigger(event, st) || existing(row).is_some() || !eligible(row, st) {
         return;
     }
     let id = s(row, "id").to_owned();
@@ -129,6 +129,11 @@ pub fn prepare(row: &mut Row, event: &str, actor: &str, st: &Settings) {
     }
 }
 
+/// Whether `event` is one of `meld.auto_open_triggers`.
+fn is_trigger(event: &str, st: &Settings) -> bool {
+    st.auto_meld.triggers.iter().any(|t| t.trim() == event)
+}
+
 fn chat_store(t: &Tasks, st: &Settings) -> fleetd_chat::ChatStore {
     if let Some(domain) = t.custody_domain() {
         fleetd_chat::ChatStore::new(&domain.chat_dir, &domain.state_root)
@@ -138,7 +143,10 @@ fn chat_store(t: &Tasks, st: &Settings) -> fleetd_chat::ChatStore {
     }
 }
 
-fn peers_for(row: &Row, actor: &str, st: &Settings) -> Vec<String> {
+/// The configured peers, then the seat whose event opened the meld, then the row owner. A handoff's acting seat is
+/// handing the row away and has nothing to add, so the meld a handoff opens invites the new owner without it; when a
+/// handoff's pending meld is reconciled by a later claim or update, that event's seat is invited instead.
+fn peers_for(row: &Row, actor: &str, event: &str, st: &Settings) -> Vec<String> {
     let mut peers: Vec<String> = st
         .auto_meld
         .peers
@@ -146,14 +154,26 @@ fn peers_for(row: &Row, actor: &str, st: &Settings) -> Vec<String> {
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty() && p != SENDER)
         .collect();
-    let pending_actor = row
-        .get(PENDING)
+    let pending = row.get(PENDING);
+    let pending_actor = pending
         .and_then(|p| p.get("actor"))
         .and_then(Value::as_str)
         .filter(|a| !a.is_empty())
         .unwrap_or(actor);
+    let trigger = pending
+        .and_then(|p| p.get("trigger"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(event);
+    let starter = if trigger != HANDOFF {
+        Some(pending_actor)
+    } else if event != HANDOFF {
+        Some(actor)
+    } else {
+        None
+    };
     let owner = s(row, "owner");
-    for seat in [pending_actor, owner] {
+    for seat in starter.into_iter().chain([owner]) {
         let seat = seat.trim();
         if !seat.is_empty()
             && seat != SENDER
@@ -539,9 +559,11 @@ fn reconcile_room(
     st: &Settings,
     current: &Row,
     rid: &str,
+    event: &str,
     actor: &str,
-    room: &str,
 ) -> Result<(), String> {
+    let room = room_name(rid);
+    let room = room.as_str();
     let locks_dir = t.root().join("auto-meld-locks");
     std::fs::create_dir_all(&locks_dir)
         .map_err(|e| format!("auto-meld-locks mkdir failed: {e}"))?;
@@ -582,7 +604,7 @@ fn reconcile_room(
 
     let seed = fleetd_chat::machinekey::ensure(&store.global_dir)
         .map_err(|e| format!("machine key unavailable for auto-meld: {e}"))?;
-    let peers = peers_for(current, actor, st);
+    let peers = peers_for(current, actor, event, st);
 
     if !rows.iter().any(|r| row_text(r).contains(&token)) {
         let topic_str = current
@@ -641,8 +663,8 @@ fn reconcile_room(
             current,
             &st.auto_meld.cv_exe,
             &mut run_cv_cmd,
-            Duration::from_secs(CV_TIMEOUT_S),
-            CV_BUDGET,
+            Duration::from_secs(st.auto_meld.prior_asks_timeout_s),
+            Duration::from_secs(st.auto_meld.prior_asks_budget_s),
             CV_MAX_SESSIONS,
             CV_QUOTES,
         )?;
@@ -737,7 +759,7 @@ fn confirm_legacy(
 
 fn should_reconcile(current: &Row, event: &str, st: &Settings) -> bool {
     let pending = current.get(PENDING).is_some_and(Value::is_object);
-    let trigger = TRIGGERS.contains(&event);
+    let trigger = is_trigger(event, st);
     let elig = eligible(current, st);
     if (!trigger && !pending) || (!elig && !pending) {
         return false;
@@ -763,7 +785,7 @@ pub fn after_native(t: &Tasks, st: &Settings, rid: &str, event: &str, actor: &st
     let room = room_name(rid);
     let store = chat_store(t, st);
     let comment = format!("Converge meld: {room} (owner-grounded blind round; AUTO_TASK {rid})");
-    match reconcile_room(t, &store, st, &current, rid, actor, &room)
+    match reconcile_room(t, &store, st, &current, rid, event, actor)
         .and_then(|()| confirm_native(t, rid, &room, &comment))
     {
         Ok(()) => Some(format!("{rid} opened converge meld {room}")),
@@ -802,7 +824,7 @@ pub fn after_legacy(
     let room = room_name(rid);
     let store = chat_store(t, st);
     let comment = format!("Converge meld: {room} (owner-grounded blind round; AUTO_TASK {rid})");
-    match reconcile_room(t, &store, st, committed, rid, actor, &room)
+    match reconcile_room(t, &store, st, committed, rid, event, actor)
         .and_then(|()| confirm_legacy(t, st, target.ledger, target.held, rid, &room, &comment))
     {
         Ok(()) => Some(format!("{rid} opened converge meld {room}")),
@@ -875,6 +897,47 @@ mod tests {
         }));
         prepare(&mut comment_row, "comment", "seat-a", &st_on);
         assert!(!comment_row.contains_key(PENDING));
+    }
+
+    #[test]
+    fn triggers_setting_names_the_events_that_prepare_a_meld() {
+        let mut st = Settings::from_values(&Map::new()).unwrap();
+        assert_eq!(st.auto_meld.triggers, ["claim", "update"]);
+        assert_eq!((st.auto_meld.prior_asks_timeout_s, st.auto_meld.prior_asks_budget_s), (15, 20));
+        let fresh = || {
+            row_of(json!({
+                "id": "task/7", "title": "Handed work", "priority": "P1", "about": "fleet",
+                "owner": "seat-b", "refs": []
+            }))
+        };
+        let mut handed = fresh();
+        prepare(&mut handed, "handoff", "seat-a", &st);
+        assert!(!handed.contains_key(PENDING), "a handoff is not a shipped trigger: {handed:?}");
+        let mut claimed = fresh();
+        prepare(&mut claimed, "claim", "seat-c", &st);
+        assert_eq!(claimed[PENDING]["trigger"], "claim");
+
+        st.auto_meld.triggers.push("handoff".into());
+        prepare(&mut handed, "handoff", "seat-a", &st);
+        assert_eq!(handed[PENDING]["trigger"], "handoff");
+        st.auto_meld.peers = vec!["peer-x".into()];
+        assert_eq!(peers_for(&handed, "seat-a", "handoff", &st), ["peer-x", "seat-b"]);
+        // A handoff's pending meld reconciled by a later claim invites the claimant, not the handing seat.
+        assert_eq!(peers_for(&handed, "seat-c", "claim", &st), ["peer-x", "seat-c", "seat-b"]);
+        assert_eq!(peers_for(&claimed, "seat-c", "claim", &st), ["peer-x", "seat-c", "seat-b"]);
+        // A row with no pending intent reads the event itself.
+        assert_eq!(peers_for(&fresh(), "seat-a", "handoff", &st), ["peer-x", "seat-b"]);
+        assert_eq!(peers_for(&fresh(), "seat-a", "update", &st), ["peer-x", "seat-a", "seat-b"]);
+
+        let mut v = Map::new();
+        v.insert("meld.auto_open_triggers".into(), json!(["claim", "handoff", "update"]));
+        v.insert("meld.auto_open_prior_asks_timeout_s".into(), json!(3));
+        v.insert("meld.auto_open_prior_asks_budget_s".into(), json!(4));
+        let read = Settings::from_values(&v).unwrap();
+        assert_eq!(read.auto_meld.triggers, ["claim", "handoff", "update"]);
+        assert_eq!((read.auto_meld.prior_asks_timeout_s, read.auto_meld.prior_asks_budget_s), (3, 4));
+        v.insert("meld.auto_open_prior_asks_timeout_s".into(), json!(0));
+        assert!(Settings::from_values(&v).is_err(), "a zero cv timeout is refused");
     }
 
     #[test]

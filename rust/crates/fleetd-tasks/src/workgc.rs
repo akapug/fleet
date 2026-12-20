@@ -142,7 +142,7 @@ pub fn trash_root(configured: &str) -> Result<Trash, String> {
     Ok(Trash { dir: path })
 }
 
-fn shellexpand_home(raw: &str) -> String {
+pub(crate) fn shellexpand_home(raw: &str) -> String {
     match (raw, std::env::var_os("HOME")) {
         ("~", Some(home)) => PathBuf::from(home).to_string_lossy().into_owned(),
         (r, Some(home)) => match r.strip_prefix("~/") {
@@ -235,9 +235,13 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let standalone = step.is_none();
     let forecast = step.unwrap_or(&mut single);
     let grants_ref = forecast.grants.get_or_insert_with(|| Book::open(state_root, settings).read().ok()).as_ref();
-    let Plan { mut rooms, judged, max_deferred } = plan(state_root, repo, settings, &gc, now_s, trunk.as_deref(), common.as_deref(), grants_ref, apply)?;
+    let Plan { mut rooms, judged, max_deferred, storage_checked } = plan(state_root, repo, settings, &gc, now_s, trunk.as_deref(), common.as_deref(), grants_ref, apply)?;
     if rooms.iter().any(|r| r.verdict != Verdict::Keep) {
-        if let Some(problem) = storage_problem(repo, common.as_deref(), &gc) {
+        let problem = match storage_checked {
+            Some(p) => p,
+            None => storage_problem(repo, common.as_deref(), &gc),
+        };
+        if let Some(problem) = problem {
             for r in rooms.iter_mut().filter(|r| r.verdict != Verdict::Keep) {
                 r.verdict = Verdict::Keep;
                 r.why = format!("{problem}, so its refs are no proof a commit's payload is held");
@@ -290,7 +294,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                     (v, w)
                 };
                 if verdict != r.verdict { return Err(format!("fresh safety check says KEEP: {why}")); }
-                if why.starts_with(PINNED) != r.why.starts_with(PINNED) {
+                if pin_word(&why) != pin_word(&r.why) {
                     return Err(format!("fresh safety check says KEEP: what holds its commits changed since the scan ({why})"));
                 }
                 // A gone directory is no proof that no pane is bound to its path, so a record is re-proven as a room is.
@@ -313,6 +317,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
             match removed {
                 Ok(line) => {
                     cache::evict_dirty(&r.path);
+                    cache::evict_clean(&r.path);
                     lines.push(format!("  {line}"));
                     collected.push(r.path.display().to_string());
                 }
@@ -456,6 +461,28 @@ const HELD: &str = "clean, held by ";
 /// The word a landed lane room's verdict opens with when its HEAD reflog also names commits only the room holds (an amend, a reset before the land).
 const PINNED: &str = "clean, recorded landed on ";
 
+/// The word an abandoned room's verdict opens with when it names commits no branch, trunk or remote holds (a detached HEAD, an amend, a reset before the push).
+const ABANDONED_PINS: &str = "abandoned: clean, commits only it names are pinned under work.gc_rescue_namespace at removal";
+
+/// Which pin a verdict's words promise: none, a landed lane's reflog commits, or an abandoned room's own commits.
+fn pin_word(why: &str) -> u8 { if why.starts_with(PINNED) { 1 } else if why.starts_with(ABANDONED_PINS) { 2 } else { 0 } }
+
+/// Why an abandoned room stays inside its window: who holds its commits, and when it last moved.
+fn abandoned_keep(private: bool, tip: &str, secs: i64, key: &str, bound: i64) -> String {
+    let holds = if private { "only this room names" } else { "a local branch holds" };
+    format!("unlanded, unpushed commits {holds} (HEAD {}); moved {secs}s ago, inside {key} ({bound}s)", &tip[..tip.len().min(12)])
+}
+
+/// An abandoned room's verdict past its window: a branch keeps its commits, or retire pins the ones only it names.
+fn abandoned_why(private: bool, secs: i64, report: bool) -> String {
+    let what = if private {
+        format!("{ABANDONED_PINS}, idle {secs}s")
+    } else {
+        format!("abandoned: unpushed commits a local branch keeps, clean, idle {secs}s")
+    };
+    if report { format!("{what} (work.reap.enabled=report: named, not moved)") } else { what }
+}
+
 /// What a finished room's verdict says was read: every commit held, or a landed HEAD whose reflog's own commits are pinned.
 fn held_words(pinned: bool, trunk: &str) -> String {
     if pinned {
@@ -474,7 +501,7 @@ fn recorded_lane(path: &Path, settings: &Settings) -> bool {
 
 /// A landed room whose reflog's own commits go to pins. It never goes to the trash: a trashed room's admin is pruned with
 /// its reflog, and those commits would be lost.
-fn pins(room: &Room) -> bool { room.verdict == Verdict::Collect && room.why.starts_with(PINNED) }
+fn pins(room: &Room) -> bool { room.verdict == Verdict::Collect && pin_word(&room.why) != 0 }
 
 /// The lanes the land record says landed: each `lane/*` branch and the tips its `pushed` rows name (scripts/land
 /// `record_land_run`, at `work.gc_land_record`). A missing, unreadable or empty-named record names none, so no room is
@@ -547,10 +574,12 @@ fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Setting
             let branch = snap.branch.as_deref().map(|b| b.strip_prefix("refs/heads/").unwrap_or(b));
             landed_with_private_reflog(true, false, Some(false), branch, &snap.head, &roots, Some(true), &landed_lanes(settings))
         };
-        let pinning = !own.is_empty() && !own.contains(&snap.head) && (pins(room) || recorded());
+        // An abandoned room's HEAD need not be the trunk's: every commit it names off the trunk, HEAD too, is pinned.
+        let abandoned = pin_word(&room.why) == 2;
+        let pinning = !own.is_empty() && (abandoned || (!own.contains(&snap.head) && (pins(room) || recorded())));
         // Once a pin is owed the room never falls back to the trash, even when the pin itself fails (fleet-codex).
         owed.set(owed.get() || pinning);
-        if let Some(tip) = own.iter().find(|tip| !pinning || **tip == snap.head) {
+        if let Some(tip) = own.iter().find(|tip| !pinning || (!abandoned && **tip == snap.head)) {
             return Err(Keep::Refused("not-landed", format!("commit {tip} is not on {trunk}")));
         }
         snap.roots.retain(|tip| own.contains(tip));
@@ -775,7 +804,7 @@ fn collect_key(path: &Path) -> i64 {
 
 /// Every trash the bound covers, the configured `root` first and then each per-mount trash it registered, with this
 /// writer's own collected entries in each (a child directory holding a regular `collect.json`), oldest first.
-fn trash_entries(root: &Path) -> Vec<(PathBuf, Vec<(i64, PathBuf)>)> {
+pub(crate) fn trash_entries(root: &Path) -> Vec<(PathBuf, Vec<(i64, PathBuf)>)> {
     let mut roots = vec![root.to_path_buf()];
     // fail-open-allow: FAIL-CLOSED: an absent or unreadable mount registry bounds only the configured trash; it removes nothing more.
     if let Ok(reg) = fs::read_to_string(root.join(MOUNT_REGISTRY)) {
@@ -1242,6 +1271,7 @@ struct Plan {
     rooms: Vec<Room>,
     judged: Vec<String>,
     max_deferred: Option<i64>,
+    storage_checked: Option<Option<String>>,
 }
 
 struct Phase1Room {
@@ -1415,7 +1445,7 @@ fn plan(
 
     // Zero-worktree fast path: single-room repositories need no lifecycle scan, rotation, or git subprocesses.
     if to_judge.is_empty() && worktree_admins.is_empty() {
-        return Ok(Plan { rooms, judged: Vec::new(), max_deferred: None });
+        return Ok(Plan { rooms, judged: Vec::new(), max_deferred: None, storage_checked: None });
     }
 
     let abandon_s = abandon_bound_s(settings);
@@ -1593,6 +1623,7 @@ fn plan(
 
     let kept_bytes = settings.board.kept_bytes;
     let mut status_candidates: Vec<StatusCandidate> = Vec::new();
+    let mut storage_checked: Option<Option<String>> = None;
 
     // Phase 2 + 3 for linked worktrees and gone records of `root`: batched + O(change)-cached reachability, then idle-age filter.
     if let (false, Some(trunk), Some(repo_common)) = (same_store.is_empty() && gone_candidates.is_empty(), trunk, repo_common_canon.as_deref()) {
@@ -1772,6 +1803,14 @@ fn plan(
                 ));
                 continue;
             }
+            if let Some(problem) = storage_checked.get_or_insert_with(|| storage_problem(root, common, gc)).as_deref() {
+                rooms.push(keep_gone(
+                    g.room_path,
+                    format!("{problem}, so its refs are no proof a commit's payload is held"),
+                    g.admin,
+                ));
+                continue;
+            }
             let (verdict, why) = finalize_held_gone_record(
                 &g.room_path,
                 &g.admin,
@@ -1840,13 +1879,16 @@ fn plan(
             let pinned = landed_with_private_reflog(head_held, reflog_held, r.own, admin_branch(&r.admin_dir, settings).as_deref(),
                 &r.tip, &r.roots, if trunk_unknown { None } else { trunk_held.get(&r.tip).copied() }, &record);
             let mut abandoned = false;
+            let mut private = false;
             if (!head_held || !reflog_held) && !pinned {
                 if abandon_s > 0 && r.own == Some(false) {
                     if br_unknown {
                         rooms.push(keep(r.path, "reachability from the local branches is UNKNOWN".to_owned(), r.scope));
                         continue;
                     }
-                    abandoned = r.roots.iter().all(|o| {
+                    // A commit no branch holds no longer keeps the room for good: past the window it is pinned at removal.
+                    abandoned = true;
+                    private = !r.roots.iter().all(|o| {
                         rem_held.get(o).copied() == Some(true) || br_held.get(o).copied() == Some(true)
                     });
                 }
@@ -1875,14 +1917,14 @@ fn plan(
                     None => rooms.push(keep(r.path, "its last move could not be read".to_owned(), r.scope)),
                     Some(secs) if secs < abandon_s => rooms.push(keep(
                         r.path,
-                        format!("unlanded, unpushed commits a local branch holds (HEAD {}); moved {secs}s ago, inside work.reap.abandon_days ({abandon_s}s)", &r.tip[..12]),
+                        abandoned_keep(private, &r.tip, secs, "work.reap.abandon_days", abandon_s),
                         r.scope,
                     )),
                     Some(secs) => {
                         let (verdict, why) = if settings.reap_enabled != "on" {
-                            (Verdict::Report, format!("abandoned: unpushed commits a local branch keeps, clean, idle {secs}s (work.reap.enabled=report: named, not moved)"))
+                            (Verdict::Report, abandoned_why(private, secs, true))
                         } else {
-                            (Verdict::Collect, format!("abandoned: unpushed commits a local branch keeps, clean, idle {secs}s"))
+                            (Verdict::Collect, abandoned_why(private, secs, false))
                         };
                         status_candidates.push(StatusCandidate {
                             path: r.path,
@@ -1975,6 +2017,9 @@ fn plan(
                 continue;
             };
             let mut abandoned = false;
+            // A foreign store's room is no linked worktree of this repository, so retire cannot pin for it: only a room
+            // whose every commit a branch holds is abandoned here.
+            let private = false;
             if !head_held || !reflog_held {
                 if abandon_s > 0 && r.own == Some(false) {
                     match held(gc, root, trunk, &stdin, true) {
@@ -2011,14 +2056,14 @@ fn plan(
                     None => rooms.push(keep(r.path, "its last move could not be read".to_owned(), r.scope)),
                     Some(secs) if secs < abandon_s => rooms.push(keep(
                         r.path,
-                        format!("unlanded, unpushed commits a local branch holds (HEAD {}); moved {secs}s ago, inside work.reap.abandon_days ({abandon_s}s)", &r.tip[..12]),
+                        abandoned_keep(private, &r.tip, secs, "work.reap.abandon_days", abandon_s),
                         r.scope,
                     )),
                     Some(secs) => {
                         let (verdict, why) = if settings.reap_enabled != "on" {
-                            (Verdict::Report, format!("abandoned: unpushed commits a local branch keeps, clean, idle {secs}s (work.reap.enabled=report: named, not moved)"))
+                            (Verdict::Report, abandoned_why(private, secs, true))
                         } else {
-                            (Verdict::Collect, format!("abandoned: unpushed commits a local branch keeps, clean, idle {secs}s"))
+                            (Verdict::Collect, abandoned_why(private, secs, false))
                         };
                         status_candidates.push(StatusCandidate {
                             path: r.path,
@@ -2081,7 +2126,8 @@ fn plan(
     }
 
     // Phase 4: ONLY rooms that cleared lease, lock, in-flight, reachability, own-repo, and idle-age
-    // run occupancy + dirty-witness cache / live `git status --porcelain`.
+    // run occupancy + dirty/clean scan cache / live `git status --porcelain`.
+    // Destructive collection (`verdict_for_live`) never trusts the clean cache and always re-checks live.
     if !status_candidates.is_empty() {
         let mut live_check: Vec<StatusCandidate> = Vec::new();
         for c in status_candidates {
@@ -2092,39 +2138,52 @@ fn plan(
             }
         }
         if !live_check.is_empty() {
-            let paths: Vec<String> = live_check.iter().map(|c| c.path.to_string_lossy().into_owned()).collect();
-            let keys: Vec<&str> = paths.iter().map(String::as_str).collect();
-            let (found, complete) = crate::board::occupants(&keys);
-            for c in live_check {
-                let pids = found.get(c.path.to_string_lossy().as_ref()).filter(|p| !p.is_empty());
-                if !complete {
-                    rooms.push(keep(c.path, "occupancy UNKNOWN (the process census is incomplete)".to_owned(), c.scope));
-                    continue;
+            // Check shallow/promisor storage BEFORE spawning live `git status` across every clean
+            // candidate: a shallow/partial repository keeps every room regardless of status, so
+            // skipping per-worktree status avoids wasting tens of seconds on repos like shallow clones.
+            if let Some(problem) = storage_checked.get_or_insert_with(|| storage_problem(root, common, gc)).as_deref() {
+                let why = format!("{problem}, so its refs are no proof a commit's payload is held");
+                for c in live_check {
+                    rooms.push(keep(c.path, why.clone(), c.scope));
                 }
-                if let Some(pids) = pids {
-                    rooms.push(keep(c.path, format!("occupied: cwd of pid {}", pids.join(",")), c.scope));
-                    continue;
-                }
-                if crate::retire::runs_from(&c.path) {
-                    rooms.push(keep(c.path, "this running fleet is loaded from it".to_owned(), c.scope));
-                    continue;
-                }
-                let status = gc.call(&c.path, &["status", "--porcelain"], None);
-                if !status.ok() || !status.err.is_empty() {
-                    rooms.push(keep(c.path, "its status did not read, and an unread answer is not proof of safety".to_owned(), c.scope));
-                } else if !status.out.trim().is_empty() {
-                    cache::record_dirty(&c.path, &c.admin_dir, &c.room_common, &status.out, now_s, kept_bytes);
-                    rooms.push(keep(c.path, "it holds uncommitted work".to_owned(), c.scope));
-                } else {
-                    cache::evict_dirty(&c.path);
+            } else {
+                let paths: Vec<String> = live_check.iter().map(|c| c.path.to_string_lossy().into_owned()).collect();
+                let keys: Vec<&str> = paths.iter().map(String::as_str).collect();
+                let (found, complete) = crate::board::occupants(&keys);
+                for c in live_check {
+                    let pids = found.get(c.path.to_string_lossy().as_ref()).filter(|p| !p.is_empty());
+                    if !complete {
+                        rooms.push(keep(c.path, "occupancy UNKNOWN (the process census is incomplete)".to_owned(), c.scope));
+                        continue;
+                    }
+                    if let Some(pids) = pids {
+                        rooms.push(keep(c.path, format!("occupied: cwd of pid {}", pids.join(",")), c.scope));
+                        continue;
+                    }
+                    if crate::retire::runs_from(&c.path) {
+                        rooms.push(keep(c.path, "this running fleet is loaded from it".to_owned(), c.scope));
+                        continue;
+                    }
+                    if !cache::is_clean_cached(&c.path, &c.admin_dir, &c.room_common, now_s, kept_bytes) {
+                        let status = gc.call(&c.path, &["status", "--porcelain"], None);
+                        if !status.ok() || !status.err.is_empty() {
+                            cache::evict_clean(&c.path);
+                            rooms.push(keep(c.path, "its status did not read, and an unread answer is not proof of safety".to_owned(), c.scope));
+                            continue;
+                        }
+                        if !status.out.trim().is_empty() {
+                            cache::record_dirty(&c.path, &c.admin_dir, &c.room_common, &status.out, now_s, kept_bytes);
+                            rooms.push(keep(c.path, "it holds uncommitted work".to_owned(), c.scope));
+                            continue;
+                        }
+                        cache::evict_dirty(&c.path);
+                        cache::record_clean(&c.path, &c.admin_dir, &c.room_common, now_s, kept_bytes);
+                    }
                     match idle_seconds_fast(&c.path, &c.admin_dir, now_s, c.last_event) {
                         None => rooms.push(keep(c.path, "its last move could not be read".to_owned(), c.scope)),
                         Some(secs) if secs < c.bound => {
                             let why = match c.abandoned_tip.as_deref() {
-                                Some(tip) => format!(
-                                    "unlanded, unpushed commits a local branch holds (HEAD {}); moved {secs}s ago, inside {} ({}s)",
-                                    &tip[..12], c.key, c.bound
-                                ),
+                                Some(tip) => abandoned_keep(pin_word(&c.why) == 2, tip, secs, c.key, c.bound),
                                 None => format!("moved {secs}s ago, inside {} ({}s)", c.key, c.bound),
                             };
                             rooms.push(keep(c.path, why, c.scope));
@@ -2137,7 +2196,7 @@ fn plan(
     }
 
     rooms.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Plan { rooms, judged, max_deferred })
+    Ok(Plan { rooms, judged, max_deferred, storage_checked })
 }
 
 fn kind_admits(room: &Path, admin: &Path, root: &Path, settings: &Settings, owners: &[crate::retire::Lifecycle]) -> Result<(), String> {
@@ -2396,13 +2455,21 @@ fn gone_record_idle_s(admin: &Path, now_s: i64, settings: &Settings) -> Option<i
     newest.map(|t| now_s.saturating_sub(t))
 }
 
-/// Live uncached safety recheck for one room immediately before `collect()` moves it to the trash.
+/// Live uncached safety recheck for one room immediately before `collect()` or `remove_landed()`
+/// moves/removes it. Never consults the scan-path clean cache and evicts any stale clean entry if
+/// live `git status --porcelain` finds uncommitted work or fails.
 #[allow(clippy::too_many_arguments)]
 fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Option<&str>, common: Option<&Path>, settings: &Settings, grants: Option<&Grants>, scope: Scope) -> (Verdict, String, Option<PathBuf>) {
     let keep = |why: String| (Verdict::Keep, why, None);
     let status = gc.call(room, &["status", "--porcelain"], None);
-    if !status.ok() || !status.err.is_empty() { return keep("its status did not read, and an unread answer is not proof of safety".to_owned()); }
-    if !status.out.trim().is_empty() { return keep("it holds uncommitted work".to_owned()); }
+    if !status.ok() || !status.err.is_empty() {
+        cache::evict_clean(room);
+        return keep("its status did not read, and an unread answer is not proof of safety".to_owned());
+    }
+    if !status.out.trim().is_empty() {
+        cache::evict_clean(room);
+        return keep("it holds uncommitted work".to_owned());
+    }
     if let Some(why) = lease_keep(room, root, grants) { return keep(why.to_owned()); }
     let Some((admin_dir, room_common, own)) = resolve_room_gitdirs(room, gc) else {
         return keep("its last move could not be read: its HEAD reflog path did not read".to_owned());
@@ -2459,10 +2526,13 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
         if head_held && !reflog_held { on_trunk(gc, root, trunk, &tip) } else { None }, &landed_lanes(settings));
     let abandon_s = abandon_bound_s(settings);
     let mut abandoned = false;
+    let mut private = false;
     if (!head_held || !reflog_held) && !pinned {
         if abandon_s > 0 && own == Some(false) {
             match held(gc, root, trunk, &stdin, true) {
                 Some(true) => abandoned = true,
+                // retire pins only for a linked worktree of this repository (the scan's same-store rooms).
+                Some(false) if same_store => (abandoned, private) = (true, true),
                 Some(false) => {}
                 None => return keep("reachability from the local branches is UNKNOWN".to_owned()),
             }
@@ -2480,9 +2550,9 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
     if abandoned {
         return match idle_seconds_fast(room, &admin_dir, now_s, last_event) {
             None => keep("its last move could not be read".to_owned()),
-            Some(secs) if secs < abandon_s => keep(format!("unlanded, unpushed commits a local branch holds (HEAD {}); moved {secs}s ago, inside work.reap.abandon_days ({abandon_s}s)", &tip[..12])),
-            Some(secs) if settings.reap_enabled != "on" => (Verdict::Report, format!("abandoned: unpushed commits a local branch keeps, clean, idle {secs}s (work.reap.enabled=report: named, not moved)"), linked),
-            Some(secs) => (Verdict::Collect, format!("abandoned: unpushed commits a local branch keeps, clean, idle {secs}s"), linked),
+            Some(secs) if secs < abandon_s => keep(abandoned_keep(private, &tip, secs, "work.reap.abandon_days", abandon_s)),
+            Some(secs) if settings.reap_enabled != "on" => (Verdict::Report, abandoned_why(private, secs, true), linked),
+            Some(secs) => (Verdict::Collect, abandoned_why(private, secs, false), linked),
         };
     }
     let landed_lane = || -> Option<bool> {
@@ -3434,5 +3504,370 @@ mod hardening_w3_tests {
         let _ = c.wait();
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(std::env::temp_dir().join(&tag));
+    }
+
+    #[test]
+    fn clean_cache_skips_status_on_scan_invalidates_on_change_or_ttl_and_apply_verifies_live() {
+        use std::fs::{File, FileTimes};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const TEST_DAY_S: i64 = 86_400;
+        const TEST_LANDED_IDLE_S: i64 = 3_600;
+        const TEST_AGE_DAYS: i64 = 2;
+        const TEST_IDLE_DAYS: i64 = 3;
+        const TEST_ABANDON_DAYS: i64 = 14;
+        const TEST_PER_PASS: usize = 32;
+        const TEST_STEP_S: i64 = 5;
+        const TEST_INDEX_BUMP_S: i64 = 60;
+
+        let _guard = cache::lock_cache_for_test();
+        let dir = tmp("clean-cache").canonicalize().unwrap();
+        let repo = dir.join("repo");
+        let lane_root = dir.join("repo-wt");
+        let state_root = dir.join("state");
+        let trash = dir.join("trash");
+        for d in [&repo, &lane_root, &state_root, &trash] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let age = |room: &Path, at: i64| {
+            let p = PathBuf::from(git(room, &["rev-parse", "--git-path", "logs/HEAD"]));
+            let log = if p.is_absolute() { p } else { room.join(p) };
+            if let Ok(bytes) = fs::read(&log) {
+                let mut out = String::new();
+                for line in String::from_utf8_lossy(&bytes).lines() {
+                    let (h, m) = match line.split_once('\t') { Some((h, m)) => (h, Some(m)), None => (line, None) };
+                    let parts: Vec<&str> = h.rsplitn(3, ' ').collect();
+                    if parts.len() == 3 { out.push_str(&format!("{} {} {}", parts[2], at, parts[0])); } else { out.push_str(h); }
+                    if let Some(m) = m { out.push('\t'); out.push_str(m); }
+                    out.push('\n');
+                }
+                let _ = fs::write(&log, out);
+            }
+            let times = FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(at as u64));
+            let _ = File::open(room).and_then(|f| f.set_times(times));
+            for n in ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "locked", "index", "logs/HEAD"] {
+                let q = PathBuf::from(git(room, &["rev-parse", "--git-path", n]));
+                let path = if q.is_absolute() { q } else { room.join(q) };
+                if path.exists() { let _ = File::open(&path).and_then(|f| f.set_times(times)); }
+            }
+        };
+
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub/nested.txt"), "clean\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let aged = now - TEST_AGE_DAYS * TEST_DAY_S;
+
+        let clean_a = lane_root.join("clean-a");
+        git(&repo, &["worktree", "add", "-q", clean_a.to_str().unwrap(), "-b", "lane/clean-a"]);
+        age(&clean_a, aged);
+        let (admin_a, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(&clean_a).unwrap();
+
+        fs::write(
+            state_root.join("settings.json"),
+            json!({
+                "work.gc_trash_dir": trash.to_string_lossy(),
+                "work.gc_per_pass": TEST_PER_PASS,
+                "work.gc_landed_idle_s": TEST_LANDED_IDLE_S,
+                "work.gc_idle_s": TEST_IDLE_DAYS * TEST_DAY_S,
+                "work.reap.abandon_days": TEST_ABANDON_DAYS,
+                "trash.mount_dir": "",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let settings = Settings::load(&state_root).unwrap();
+
+        // 1. Cold pass runs live `git status` and populates the clean cache.
+        cache::evict_root_for_test(&dir);
+        let p1 = pass_at(&state_root, &repo, &settings, false, now).unwrap();
+        assert_eq!(p1["would"].as_array().map(Vec::len), Some(1), "cold clean room named: {p1}");
+        assert!(p1["git_calls"].as_u64().unwrap_or(0) > 0, "cold pass must run live git: {p1}");
+
+        // 2. Warm second pass over unchanged clean worktree hits clean cache (0 git calls).
+        let p2 = pass_at(&state_root, &repo, &settings, false, now + TEST_STEP_S).unwrap();
+        assert_eq!(p2["would"].as_array().map(Vec::len), Some(1), "warm clean room still named: {p2}");
+        assert_eq!(p2["git_calls"], 0, "warm clean pass must spawn 0 git calls: {p2}");
+
+        // 3. Top-level directory change invalidates clean cache and re-runs `git status`.
+        fs::write(clean_a.join("untracked.txt"), "dirty\n").unwrap();
+        let p3 = pass_at(&state_root, &repo, &settings, false, now + 2 * TEST_STEP_S).unwrap();
+        assert_eq!(p3["kept"]["dirty"], 1, "top-level dir edit must invalidate clean cache: {p3}");
+        assert_eq!(p3["would"].as_array().map(Vec::len), Some(0));
+        assert!(p3["git_calls"].as_u64().unwrap_or(0) > 0, "invalidated pass must re-run git status: {p3}");
+
+        // Clean up and re-warm clean cache.
+        fs::remove_file(clean_a.join("untracked.txt")).unwrap();
+        age(&clean_a, aged);
+        let p4 = pass_at(&state_root, &repo, &settings, false, now + 3 * TEST_STEP_S).unwrap();
+        assert_eq!(p4["would"].as_array().map(Vec::len), Some(1));
+
+        // 4. Touching git index invalidates clean cache and re-runs `git status`.
+        let bumped = FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs((aged + TEST_INDEX_BUMP_S) as u64));
+        File::open(admin_a.join("index")).unwrap().set_times(bumped).unwrap();
+        let p5 = pass_at(&state_root, &repo, &settings, false, now + 4 * TEST_STEP_S).unwrap();
+        assert_eq!(p5["would"].as_array().map(Vec::len), Some(1));
+        assert!(p5["git_calls"].as_u64().unwrap_or(0) > 0, "index touch must invalidate clean cache: {p5}");
+
+        // 5. Expiring CLEAN_CACHE_TTL_S invalidates clean cache and re-runs `git status`.
+        let after_ttl = now + 4 * TEST_STEP_S + cache::CLEAN_CACHE_TTL_S;
+        let p6 = pass_at(&state_root, &repo, &settings, false, after_ttl).unwrap();
+        assert_eq!(p6["would"].as_array().map(Vec::len), Some(1));
+        assert!(p6["git_calls"].as_u64().unwrap_or(0) > 0, "TTL expiry must invalidate clean cache: {p6}");
+
+        // Refreshed clean entry hits again immediately after re-check.
+        let p7 = pass_at(&state_root, &repo, &settings, false, after_ttl + TEST_STEP_S).unwrap();
+        assert_eq!(p7["git_calls"], 0, "refreshed clean entry must hit with 0 git calls: {p7}");
+
+        // 6. CRITICAL SAFETY INVARIANT: nested tracked file edit does NOT bump root dir/index/HEAD,
+        // so the scan clean cache is warm/stale, yet destructive `apply = true` MUST run live
+        // `git status` via `verdict_for_live`, refuse removal, preserve the edit, and evict clean.
+        fs::write(clean_a.join("sub/nested.txt"), "uncommitted nested edit\n").unwrap();
+        let apply_at = after_ttl + 2 * TEST_STEP_S;
+        assert!(
+            cache::is_clean_cached(&clean_a, &admin_a, &common, apply_at, settings.board.kept_bytes),
+            "precondition: scan clean cache is stale for nested in-place edit within TTL"
+        );
+        let p8 = pass_at(&state_root, &repo, &settings, true, apply_at).unwrap();
+        assert_eq!(
+            p8["collected"].as_array().map(Vec::len),
+            Some(0),
+            "destructive apply must never collect a dirty room from stale clean cache: {p8}"
+        );
+        assert!(clean_a.is_dir(), "dirty worktree must remain in place");
+        assert_eq!(
+            fs::read_to_string(clean_a.join("sub/nested.txt")).unwrap(),
+            "uncommitted nested edit\n",
+            "uncommitted nested edit must survive untouched"
+        );
+        let trash_entries = fs::read_dir(&trash).map(|rd| rd.flatten().count()).unwrap_or(0);
+        assert_eq!(trash_entries, 0, "refused apply must leave trash empty");
+        assert!(
+            !cache::is_clean_cached(&clean_a, &admin_a, &common, apply_at, settings.board.kept_bytes),
+            "live dirty recheck must evict stale clean cache entry"
+        );
+
+        let p9 = pass_at(&state_root, &repo, &settings, false, apply_at + TEST_STEP_S).unwrap();
+        assert_eq!(p9["kept"]["dirty"], 1, "next scan must observe dirty after eviction: {p9}");
+        assert_eq!(p9["would"].as_array().map(Vec::len), Some(0));
+
+        cache::evict_root_for_test(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workgc_survives_branch_config_and_packed_refs_churn_hourly_and_shallow_skips_status() {
+        use std::fs::{File, FileTimes};
+        use std::process::Command;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        const WORKTREE_COUNT: usize = 12;
+        const HOURLY_PASS_S: i64 = 3_600;
+        const TEST_DAY_S: i64 = 86_400;
+        const TEST_AGE_DAYS: i64 = 3;
+
+        let _guard = cache::lock_cache_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "workgc-part13i-churn-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let lane_root = dir.join("repo-wt");
+        let state_root = dir.join("state");
+        let trash = dir.join("trash");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&lane_root).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&trash).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let repo = dir.join("repo");
+        let lane_root = dir.join("repo-wt");
+        let state_root = dir.join("state");
+        let trash = dir.join("trash");
+
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let age = |room: &Path, at: i64| {
+            let p = PathBuf::from(git(room, &["rev-parse", "--git-path", "logs/HEAD"]));
+            let log = if p.is_absolute() { p } else { room.join(p) };
+            if let Ok(bytes) = fs::read(&log) {
+                let mut out = String::new();
+                for line in String::from_utf8_lossy(&bytes).lines() {
+                    let (h, m) = match line.split_once('\t') { Some((h, m)) => (h, Some(m)), None => (line, None) };
+                    let parts: Vec<&str> = h.rsplitn(3, ' ').collect();
+                    if parts.len() == 3 { out.push_str(&format!("{} {} {}", parts[2], at, parts[0])); } else { out.push_str(h); }
+                    if let Some(m) = m { out.push('\t'); out.push_str(m); }
+                    out.push('\n');
+                }
+                let _ = fs::write(&log, out);
+            }
+            let times = FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(at as u64));
+            let _ = File::open(room).and_then(|f| f.set_times(times));
+            for n in ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "locked", "index", "logs/HEAD"] {
+                let q = PathBuf::from(git(room, &["rev-parse", "--git-path", n]));
+                let path = if q.is_absolute() { q } else { room.join(q) };
+                if path.exists() { let _ = File::open(&path).and_then(|f| f.set_times(times)); }
+            }
+        };
+
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+        // A branch whose name contains "includes" must not defeat config_fast_checks.
+        git(&repo, &["config", "branch.lane/docs-includes-test.remote", "origin"]);
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let aged = now - TEST_AGE_DAYS * TEST_DAY_S;
+        let mut wts = Vec::new();
+        for i in 0..WORKTREE_COUNT {
+            let wt = lane_root.join(format!("wt-{i:02}"));
+            let br = format!("lane/wt-{i:02}");
+            git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", &br]);
+            if i % 2 == 0 {
+                fs::write(wt.join("dirty.txt"), format!("dirty-{i}\n")).unwrap();
+            }
+            age(&wt, aged);
+            wts.push(wt);
+        }
+        // Pack all refs so every worktree's HEAD resolves through packed-refs (like live hub repos).
+        git(&repo, &["pack-refs", "--all"]);
+
+        fs::write(
+            state_root.join("settings.json"),
+            json!({
+                "work.gc_trash_dir": trash.to_string_lossy(),
+                "work.gc_per_pass": 64,
+                "work.gc_landed_idle_s": 60,
+                "work.gc_idle_s": 60,
+                "work.reap.abandon_days": 3,
+                "trash.mount_dir": "",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let settings = Settings::load(&state_root).unwrap();
+
+        // 1. Cold pass populates cache across all 12 dirty+clean packed-ref worktrees.
+        cache::evict_root_for_test(&dir);
+        let p1 = pass_at(&state_root, &repo, &settings, false, now).unwrap();
+        let cold_git = p1["git_calls"].as_u64().unwrap();
+        assert!(cold_git >= WORKTREE_COUNT as u64, "cold pass must run git status per worktree: {p1}");
+        assert_eq!(p1["kept"]["dirty"], WORKTREE_COUNT / 2);
+        assert_eq!(p1["would"].as_array().map(Vec::len), Some(WORKTREE_COUNT / 2));
+
+        // 2. Simulate 1 hour of hub churn: add unrelated [branch "..."] config entries + unrelated
+        // tag packed into packed-refs, then run the next hourly scheduled pass (+3600s).
+        for j in 0..5 {
+            git(&repo, &["config", &format!("branch.lane/churn-{j}.remote"), "origin"]);
+        }
+        git(&repo, &["tag", "unrelated-pack-bump"]);
+        git(&repo, &["pack-refs"]);
+
+        let p2 = pass_at(&state_root, &repo, &settings, false, now + HOURLY_PASS_S).unwrap();
+        let warm_git = p2["git_calls"].as_u64().unwrap();
+        assert_eq!(p2["kept"]["dirty"], WORKTREE_COUNT / 2, "parity on dirty kept: {p2}");
+        assert_eq!(p2["would"].as_array().map(Vec::len), Some(WORKTREE_COUNT / 2), "parity on clean would: {p2}");
+        assert!(
+            warm_git == 0 || cold_git >= warm_git * 10,
+            "hourly pass after unrelated branch-config + packed-refs churn must cut git calls >10x: cold={cold_git} warm={warm_git} ({p2})"
+        );
+
+        // 3. Real [core] config mutation must invalidate immediately.
+        git(&repo, &["config", "core.autocrlf", "true"]);
+        let p3 = pass_at(&state_root, &repo, &settings, false, now + HOURLY_PASS_S + 10).unwrap();
+        assert!(
+            p3["git_calls"].as_u64().unwrap() >= WORKTREE_COUNT as u64,
+            "real [core] config edit must invalidate status cache: {p3}"
+        );
+        git(&repo, &["config", "--unset", "core.autocrlf"]);
+
+        // 4. Moving one packed worktree's branch OID in packed-refs invalidates that worktree
+        // immediately while leaving sibling packed worktrees warm.
+        let wt0_tip = git(&repo, &["rev-parse", "HEAD"]);
+        let new_commit = git(&repo, &["commit-tree", &format!("{wt0_tip}^{{tree}}"), "-p", &wt0_tip, "-m", "advance"]);
+        let p4_warm = pass_at(&state_root, &repo, &settings, false, now + HOURLY_PASS_S + 20).unwrap();
+        assert_eq!(p4_warm["kept"]["dirty"], WORKTREE_COUNT / 2);
+        let (admin0, common0) = fleetd_infra::revlist_cache::gitdirs_no_spawn(&wts[0]).unwrap();
+        let (admin2, common2) = fleetd_infra::revlist_cache::gitdirs_no_spawn(&wts[2]).unwrap();
+        assert!(cache::is_dirty_cached(&wts[0], &admin0, &common0, settings.board.kept_bytes));
+        assert!(cache::is_dirty_cached(&wts[2], &admin2, &common2, settings.board.kept_bytes));
+        git(&repo, &["update-ref", "refs/heads/lane/wt-00", &new_commit]);
+        git(&repo, &["pack-refs", "--all"]);
+        assert!(
+            !cache::is_dirty_cached(&wts[0], &admin0, &common0, settings.board.kept_bytes),
+            "moving wt-00's packed ref OID must invalidate wt-00 immediately"
+        );
+        assert!(
+            cache::is_dirty_cached(&wts[2], &admin2, &common2, settings.board.kept_bytes),
+            "sibling packed worktree wt-02 must stay warm across wt-00 packed-ref move"
+        );
+        // Remove dirty.txt from wt-00 too and confirm the next pass immediately sees it is no longer dirty.
+        fs::remove_file(wts[0].join("dirty.txt")).unwrap();
+        let p5 = pass_at(&state_root, &repo, &settings, false, now + HOURLY_PASS_S + 30).unwrap();
+        assert_eq!(p5["kept"]["dirty"], WORKTREE_COUNT / 2 - 1, "cleaned wt-00 must no longer report dirty: {p5}");
+
+        // 5. Shallow repository skips live `git status` for all clean candidates with exact Keep parity.
+        let shallow_dir = dir.join("shallow-repo");
+        let shallow_wt_root = dir.join("shallow-repo-wt");
+        fs::create_dir_all(&shallow_dir).unwrap();
+        fs::create_dir_all(&shallow_wt_root).unwrap();
+        git(&shallow_dir, &["init", "-q", "-b", "main"]);
+        fs::write(shallow_dir.join("a.txt"), "a\n").unwrap();
+        git(&shallow_dir, &["add", "."]);
+        git(&shallow_dir, &["commit", "-qm", "base"]);
+        let shallow_tip = git(&shallow_dir, &["rev-parse", "HEAD"]);
+        fs::write(shallow_dir.join(".git/shallow"), format!("{shallow_tip}\n")).unwrap();
+        for i in 0..WORKTREE_COUNT {
+            let wt = shallow_wt_root.join(format!("sw-{i:02}"));
+            git(&shallow_dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", &format!("lane/sw-{i:02}")]);
+            age(&wt, aged);
+        }
+        cache::evict_root_for_test(&shallow_dir);
+        let ps = pass_at(&state_root, &shallow_dir, &settings, false, now).unwrap();
+        assert_eq!(ps["would"].as_array().map(Vec::len), Some(0), "shallow repo must collect nothing: {ps}");
+        assert!(
+            ps["git_calls"].as_u64().unwrap() < WORKTREE_COUNT as u64 / 2,
+            "shallow repo must skip per-worktree git status calls: {ps}"
+        );
+        assert!(
+            ps["lines"].as_array().unwrap().iter().filter(|l| l.as_str().is_some_and(|s| s.contains("its repository is shallow"))).count() == WORKTREE_COUNT,
+            "all {WORKTREE_COUNT} clean rooms in shallow repo must report shallow Keep reason: {ps}"
+        );
+
+        cache::evict_root_for_test(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

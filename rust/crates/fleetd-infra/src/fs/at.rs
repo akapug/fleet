@@ -257,6 +257,35 @@ pub(crate) fn mkdirat(dir: &File, name: &OsStr, mode: u32) -> io::Result<()> {
     }
 }
 
+/// Move one plain name from one held directory to another, never replacing an entry at the target:
+/// `renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS. A taken target is `AlreadyExists`.
+#[allow(unsafe_code)] // reason: a rename that refuses an existing target has no std wrapper
+pub(crate) fn rename_noreplace(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    let x = c_component(from)?;
+    let y = c_component(to)?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: both descriptors are live and both names are single NUL-terminated components; the flag is the kernel's
+    // RENAME_NOREPLACE.
+    let rc = unsafe {
+        libc::syscall(libc::SYS_renameat2, from_dir.as_raw_fd(), x.as_ptr(), to_dir.as_raw_fd(), y.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: both descriptors are live and both names are single NUL-terminated components; RENAME_EXCL refuses an
+    // existing target.
+    let rc = unsafe { libc::renameatx_np(from_dir.as_raw_fd(), x.as_ptr(), to_dir.as_raw_fd(), y.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (from_dir, x, to_dir, y);
+        return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Atomically exchange two plain names in one directory: `renameat2(RENAME_EXCHANGE)` on Linux,
 /// `renameatx_np(RENAME_SWAP)` on macOS.
 #[allow(unsafe_code)] // reason: atomic directory-entry exchange has no std wrapper

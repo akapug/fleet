@@ -44,7 +44,7 @@ pub fn cli_write(
     run(product, argv, who, Some(admit), scope)
 }
 
-fn early_tree(sub: &str) -> Option<&'static str> {
+fn retired_subcommand(sub: &str) -> Option<&'static str> {
     match sub {
         "add-key" => Some(
             "a new key goes in this release's catalog (type, default, min and max or choices, doc) in the change that reads it; legacy settings.d files are no longer written",
@@ -129,7 +129,7 @@ fn run(
         return wrote_err(2, format!("{} settings {sub}: --project is read by get, set and revert only", product.name));
     }
 
-    if let Some(said) = early_tree(sub) {
+    if let Some(said) = retired_subcommand(sub) {
         return wrote_err(2, format!("{} settings {sub}: {said}", product.name));
     }
 
@@ -222,8 +222,39 @@ fn run_explain(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
     }
 }
 
+fn search_limits(product: &Product) -> (usize, usize) {
+    let int_setting = |key: &str, default: usize, min: usize, max: usize| -> usize {
+        product
+            .lookup(key, None)
+            .and_then(|(v, _)| val::as_i64(&v))
+            .and_then(|n| usize::try_from(n).ok())
+            .map(|n| n.clamp(min, max))
+            .unwrap_or(default)
+    };
+    (
+        int_setting("settings.search_doc_chars", 100, 20, 2000),
+        int_setting("settings.search_partial_keys", 8, 1, 200),
+    )
+}
+
+/// First sentence on one line. A dot inside a key such as `settings.search_doc_chars` is not a stop.
+fn search_doc_line(doc: &str, width: usize) -> String {
+    let mut one = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(end) = one.find(". ") {
+        one.truncate(end + 1);
+    }
+    if one.chars().count() <= width {
+        one
+    } else {
+        format!("{}...", one.chars().take(width - 3).collect::<String>().trim_end())
+    }
+}
+
 fn run_search(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<String>) {
-    if tail.is_empty() {
+    let mut seen = std::collections::HashSet::new();
+    let needles: Vec<_> = tail.iter().map(|w| w.trim().to_lowercase())
+        .filter(|w| !w.is_empty() && seen.insert(w.clone())).collect();
+    if needles.is_empty() {
         return tuple_err(
             2,
             format!(
@@ -232,16 +263,42 @@ fn run_search(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Stri
             ),
         );
     }
-    let needles: Vec<String> = tail.iter().map(|w| w.to_ascii_lowercase()).collect();
-    let mut out = Vec::new();
-    for (k, entry) in &product.cat.keys {
+    let (width, cap) = search_limits(product);
+    let mut ranked = Vec::new();
+    for (key, entry) in &product.cat.keys {
         let doc = entry.get("doc").and_then(Value::as_str).unwrap_or("");
-        let hay = format!("{} {}", k.to_ascii_lowercase(), doc.to_ascii_lowercase());
-        if needles.iter().all(|n| hay.contains(n.as_str())) {
-            let def = entry.get("default").unwrap_or(&Value::Null);
-            let snippet: String = doc.chars().take(120).collect();
-            out.push(format!("{k} (default {}) — {snippet}", val::repr_py(def)));
+        let name = key.to_lowercase();
+        let description = doc.to_lowercase();
+        let mut held = Vec::new();
+        let mut by_name = 0;
+        for word in &needles {
+            let named = name.contains(word.as_str());
+            if named || description.contains(word.as_str()) {
+                by_name += usize::from(named);
+                held.push(word.as_str());
+            }
         }
+        if !held.is_empty() {
+            ranked.push((held, by_name, key, entry, doc));
+        }
+    }
+    // Prefer more matched words, then more in the key itself. Only render rows that survive selection.
+    ranked.sort_unstable_by_key(|(held, named, key, _, _)| {
+        (std::cmp::Reverse((held.len(), *named)), *key)
+    });
+    if ranked.first().is_some_and(|hit| hit.0.len() == needles.len()) {
+        ranked.retain(|hit| hit.0.len() == needles.len());
+    } else {
+        ranked.truncate(cap);
+    }
+    let mut out = Vec::with_capacity(ranked.len());
+    for (held, _, key, entry, doc) in ranked {
+        let def = entry.get("default").unwrap_or(&Value::Null);
+        let mut line = format!("{key} (default {}) — {}", val::repr_py(def), search_doc_line(doc, width));
+        if held.len() < needles.len() {
+            line.push_str(&format!("  [{} of {}: {}]", held.len(), needles.len(), held.join(", ")));
+        }
+        out.push(line);
     }
     if out.is_empty() {
         return tuple_err(

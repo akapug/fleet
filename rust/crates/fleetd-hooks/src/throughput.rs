@@ -433,7 +433,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_rate_rule_is_priors_shape() {
+    fn rate_of_parses_units_and_rejects_malformed_rates() {
         assert_eq!(rate_of("18 tok/s"), Some((18.0, "tok")));
         assert_eq!(rate_of("20 tokens / sec"), Some((20.0, "tok")));
         assert_eq!(rate_of("1.5 MiB/s"), Some((1.5, "mib")));

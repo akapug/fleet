@@ -2,21 +2,20 @@
 use crate::backing::{PageData, SourceReport};
 use crate::render::esc;
 use fleetd_infra::fs::read_no_follow;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// The page's route. Served only while the board's host file names its sources (crate::console_board); not a PAGES row.
 pub const PATH: &str = "/activity";
 
 pub static PAGE: crate::registry::Page = crate::registry::Page {
     key: "activity",
     path: PATH,
-    title: "Activity",
-    group: "",
+    title: "Progress board",
+    group: "Experimental",
     state: "experimental",
     cli: "this page with ?format=json; the release board's host file names its sources, and the seat activity graph reads the journal's activity.json",
-    reader: "activity_page.build",
+    reader: "console_board.read + activity_page.enrich",
     source: crate::registry::SourceKind::Activity,
     supports_stream: false,
     parts: &[],
@@ -25,7 +24,7 @@ pub static PAGE: crate::registry::Page = crate::registry::Page {
 const DOC_FILE: &str = "activity.json";
 const DOC_CAP: u64 = 8 << 20;
 /// Rows drawn per table; more seats than this read "…and N more" instead of silently dropping.
-const ROWS_MAX: usize = 24;
+pub(crate) const ROWS_MAX: usize = 24;
 const TICK_EVERY: usize = 6;
 
 /// The activity document's path: the board's journal, when the host file names one.
@@ -33,9 +32,15 @@ pub fn doc_path(journal: Option<&Path>) -> Option<PathBuf> {
     journal.map(|j| j.join(DOC_FILE))
 }
 
-/// The seat activity graph, what waits to land and the gates, from the board's facts plus the activity document.
-pub fn build(board: &PageData, journal: Option<&Path>) -> PageData {
-    let mut facts = Map::new();
+/// Add the seat activity graph to the board's own reading: `board` is the /progress reading (crate::console_board::
+/// ConsoleBoard::read), `journal` is the host file's journal, when it names one. The board's facts stay as they are
+/// (the gates the board draws and the built queue it draws come from them); only the activity document is added here,
+/// and every missing source is UNKNOWN with its why.
+pub fn enrich(board: &PageData, journal: Option<&Path>) -> PageData {
+    // The board's own facts stay as they are: the gates, the built queue and the rest of the reading are what the
+    // one page draws (crate::console_board::draw). Only the seat activity document is added here, beside the land
+    // queue's waiting rows the land table draws.
+    let mut facts = board.facts.clone();
     let board_ok = board.state != "unknown";
     let board_why: String = board
         .sources
@@ -45,16 +50,6 @@ pub fn build(board: &PageData, journal: Option<&Path>) -> PageData {
         .unwrap_or("the release board's reading did not read")
         .to_owned();
     facts.insert("board".into(), json!({"ok": board_ok, "why": if board_ok { Value::Null } else { Value::String(board_why.clone()) }}));
-
-    // Gates, from the board's readings.
-    let gates_rows: Vec<Value> = board
-        .facts
-        .get("gates")
-        .and_then(|g| g.get("rows"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    facts.insert("gates".into(), json!({"n": gates_rows.len(), "rows": gates_rows, "why": if gates_rows.is_empty() { Value::String(board_why.clone()) } else { Value::Null }}));
 
     // What waits to land: the board's built queue, waiting tickets oldest first.
     let queue = board.facts.get("built").and_then(|b| b.get("queue"));
@@ -113,12 +108,15 @@ pub fn build(board: &PageData, journal: Option<&Path>) -> PageData {
     );
 
     let path = doc_path(journal).unwrap_or_else(|| PathBuf::from(DOC_FILE));
-    let sources = match (&activity_why, board_ok) {
-        (Some(why), _) => vec![SourceReport::unknown("seat activity graph", &path, true, why.clone())],
-        (None, true) => vec![SourceReport::ready("seat activity graph", &path, true, 0)],
-        (None, false) => vec![SourceReport::unknown("seat activity graph", &path, true, board_why.clone())],
+    let graph_source = match (&activity_why, board_ok) {
+        (Some(why), _) => SourceReport::unknown("seat activity graph", &path, true, why.clone()),
+        (None, true) => SourceReport::ready("seat activity graph", &path, true, 0),
+        (None, false) => SourceReport::unknown("seat activity graph", &path, true, board_why.clone()),
     };
-    PageData { state: "ok".into(), sources, facts }
+    // The board's own sources come first (the host file the reading read), then the seat activity graph's report.
+    let mut sources = board.sources.clone();
+    sources.push(graph_source);
+    PageData { state: board.state.clone(), sources, facts }
 }
 
 fn journal_why(_key: &str, board_why: String) -> String {
@@ -145,57 +143,20 @@ fn age_s(v: Option<&Value>) -> String {
     }
 }
 
-/// Draw the page: gates, the seat activity graph and what waits to land.
-pub fn draw(data: &PageData) -> String {
+/// Compose the seat activity graph and the per-ticket land queue onto the one page.
+pub fn compose(data: &PageData) -> String {
+    // Composed onto the one page: the seat activity graph, after the page's own gates table and the per-ticket land
+    // queue ("What waits to land", the finished code waiting) that crate::console_board::draw already draws. This
+    // composes NO gates and NO land table of its own — the duplicates the two old pages carried.
     let f = &data.facts;
-    let gates = f.get("gates").cloned().unwrap_or(Value::Null);
-    let queue = f.get("land_queue").cloned().unwrap_or(Value::Null);
     let act = f.get("activity").cloned().unwrap_or(Value::Null);
-    let mut out = String::new();
-    out.push_str(&format!(
-        "<h1>Activity <small>gates, the seat activity graph and what waits to land · <a href=\"{}\">node history</a></small></h1>",
-        crate::node_history::PATH
-    ));
-    out.push_str(&gates_html(&gates));
-    out.push_str(&activity_html(&act));
-    out.push_str(&land_html(&queue));
-    out
+    activity_html(&act)
 }
 
-fn gates_html(gates: &Value) -> String {
-    let rows = gates.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
-    if rows.is_empty() {
-        return format!(
-            "<h2>Gates</h2><p class=\"notice warn\">UNKNOWN: {}</p>",
-            esc(gates.get("why").and_then(Value::as_str).unwrap_or("gates unread"))
-        );
-    }
-    let mut body = String::new();
-    for g in &rows {
-        let verdict = g.get("verdict").and_then(Value::as_str).unwrap_or("?");
-        let cls = match verdict {
-            "GREEN" | "PASS" | "green" | "pass" => "ok",
-            "RED" | "FAIL" | "red" | "fail" | "PARTIAL" => "bad",
-            _ => "warn",
-        };
-        let gate_n = g.get("gate").and_then(Value::as_i64).map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-        let lanes = g.get("a_lanes_left").and_then(Value::as_i64).map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-        let name = clean_label(g.get("name").and_then(Value::as_str).unwrap_or("?"));
-        let verdict_shown = clean_label(verdict);
-        body.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td><span class=\"pill {cls}\">{}</span></td><td>{}</td></tr>",
-            esc(&gate_n),
-            esc(&name),
-            esc(&verdict_shown),
-            esc(&lanes)
-        ));
-    }
-    format!(
-        "<h2>Gates</h2><table><tr><th>Gate</th><th>Name</th><th>Verdict</th><th>(a) lines on lanes</th></tr>{body}</table>"
-    )
-}
+// The gates are drawn ONCE by the one page's own board reading (crate::console_board::draw); this module composes no
+// gates table of its own, so the old duplicate gates_html is gone.
 
-fn activity_html(act: &Value) -> String {
+pub fn activity_html(act: &Value) -> String {
     let why = act.get("why").and_then(Value::as_str).unwrap_or("");
     if act.get("ok").and_then(Value::as_bool) != Some(true) {
         return format!(
@@ -277,17 +238,27 @@ fn chart(doc: &Value) -> String {
     let mut svg = String::from(
         "<svg viewBox=\"0 0 1240 330\" role=\"img\" aria-label=\"Stacked bars: seats per work category per 30-minute bucket\">",
     );
+    let left_i = left.round() as i64;
+    let pw_i = pw.round() as i64;
+    let base_y = (top + ph).round() as i64;
+    let mut grid_d = String::new();
+    let mut grid_labels = String::new();
     let mut g = 0i64;
     while g <= ymax {
-        svg.push_str(&format!(
-            "<line class=\"grid\" x1=\"{:.0}\" x2=\"{:.0}\" y1=\"{:.0}\" y2=\"{:.0}\"/><text x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"end\">{g}</text>",
-            left, w - 8.0, y(g as f64), y(g as f64), left - 6.0, y(g as f64) + 4.0
-        ));
+        let yg = y(g as f64).round() as i64;
+        let _ = write!(grid_d, "M{left_i} {yg}h{pw_i}");
+        let _ = write!(grid_labels, "<text y=\"{}\">{g}</text>", yg + 4);
         g += step;
     }
-    let ticks = every_sixth(&buckets);
+    let _ = write!(
+        svg,
+        "<path class=\"grid\" fill=\"none\" d=\"{grid_d}\"/><g text-anchor=\"end\" transform=\"translate({} 0)\">{grid_labels}</g>",
+        left_i - 6
+    );
+    let zone = fleetd_infra::time::Zone::local();
     let mut paths: Vec<String> = vec![String::new(); stack.len()];
-    let mut tick_svg = String::new();
+    let mut base_d = format!("M{left_i} {base_y}h{pw_i}");
+    let mut tick_labels = String::new();
     let rw = (bw - gap).round().max(1.0) as i64;
     for i in 0..n {
         let x = left + i as f64 * bw;
@@ -301,38 +272,43 @@ fn chart(doc: &Value) -> String {
             let (y0, y1) = (y(acc as f64), y((acc + v) as f64));
             let ry = (y1 + 0.5).round() as i64;
             let rh = (y0 - y1 - 1.0).max(0.5).round().max(1.0) as i64;
-            let _ = write!(paths[ci], "M{rx} {ry}h{rw}v{rh}h-{rw}z");
+            let _ = write!(paths[ci], "M{rx} {ry}v{rh}");
             acc += v;
         }
-        if ticks.contains(&i) {
-            let label = bucket_label(doc, i);
-            tick_svg.push_str(&format!(
-                "<line class=\"base\" x1=\"{x:.0}\" x2=\"{x:.0}\" y1=\"{:.0}\" y2=\"{:.0}\"/><text x=\"{x:.0}\" y=\"{:.0}\" text-anchor=\"middle\">{}</text>",
-                top + ph, top + ph + 5.0, top + ph + 18.0, esc(&label)
-            ));
+        if i % TICK_EVERY == 0 {
+            let xi = x.round() as i64;
+            let _ = write!(base_d, "M{xi} {base_y}v5");
+            let label = bucket_label(doc, &zone, i);
+            let _ = write!(tick_labels, "<text x=\"{xi}\">{}</text>", esc(&label));
         }
     }
-    for (ci, d) in paths.into_iter().enumerate() {
-        if !d.is_empty() {
-            svg.push_str(&format!("<path fill=\"{}\" d=\"{d}\"/>", color(ci, cats_n)));
+    if paths.iter().any(|d| !d.is_empty()) {
+        // Each bar segment is a vertical stroke of width `rw` shifted by `rw/2` (SVG default stroke-linecap="butt"),
+        // producing the exact same [rx, rx+rw] x [ry, ry+rh] rectangle as `M{rx} {ry}h{rw}v{rh}h-{rw}z` in ~60% of the bytes.
+        let half = if rw % 2 == 0 {
+            format!("{}", rw / 2)
+        } else {
+            format!("{}.5", rw / 2)
+        };
+        let _ = write!(svg, "<g fill=\"none\" stroke-width=\"{rw}\" transform=\"translate({half} 0)\">");
+        for (ci, d) in paths.into_iter().enumerate() {
+            if !d.is_empty() {
+                let _ = write!(svg, "<path stroke=\"{}\" d=\"{d}\"/>", color(ci, cats_n));
+            }
         }
+        svg.push_str("</g>");
     }
-    svg.push_str(&tick_svg);
-    svg.push_str(&format!(
-        "<line class=\"base\" x1=\"{left:.0}\" x2=\"{:.0}\" y1=\"{:.0}\" y2=\"{:.0}\"/></svg>",
-        w - 8.0, top + ph, top + ph
-    ));
+    let _ = write!(
+        svg,
+        "<path class=\"base\" fill=\"none\" d=\"{base_d}\"/><g text-anchor=\"middle\" transform=\"translate(0 {})\">{tick_labels}</g></svg>",
+        base_y + 18
+    );
     format!("<div class=\"act-chart\">{svg}</div>")
 }
 
-fn bucket_label(doc: &Value, i: usize) -> String {
+fn bucket_label(doc: &Value, zone: &fleetd_infra::time::Zone, i: usize) -> String {
     let epoch = doc.pointer(&format!("/buckets/{i}")).and_then(Value::as_i64).unwrap_or(0);
-    let zone = fleetd_infra::time::Zone::local();
-    crate::console_board::local_time(&zone, epoch)
-}
-
-fn every_sixth(buckets: &[Value]) -> Vec<usize> {
-    (0..buckets.len()).filter(|i| i % TICK_EVERY == 0).collect()
+    crate::console_board::local_time(zone, epoch)
 }
 
 /// Per seat: the share of its present buckets in each category (activity.py's own share rows).
@@ -351,13 +327,16 @@ fn seats_table(doc: &Value) -> String {
     for s in seats.iter().take(ROWS_MAX) {
         let live = if s.get("live").and_then(Value::as_bool) == Some(true) { " live" } else { "" };
         let mut row = format!(
-            "<tr><td>{}{}</td><td>{}</td><td>{}</td>",
+            "<tr><td>{}{}</td><td data-l=\"posts\">{}</td><td data-l=\"present\">{}</td>",
             esc(s.get("seat").and_then(Value::as_str).unwrap_or("?")),
             esc(live),
             esc(&s.get("posts").and_then(Value::as_i64).map(|n| n.to_string()).unwrap_or_else(|| "?".into())),
             esc(&s.get("buckets_present").and_then(Value::as_i64).map(|n| n.to_string()).unwrap_or_else(|| "?".into()))
         );
         let share = s.get("share").cloned().unwrap_or(Value::Null);
+        // The share columns keep their label in the <th> row only: nine category names repeated across every seat
+        // row cost the page its byte budget (console_overweight_cure), and the legend above already names each
+        // category by its colour. Seat, Posts and Present — the three the row is read by — stay labelled in-cell.
         for c in &cats {
             let key = c.get("key").and_then(Value::as_str).unwrap_or("");
             row.push_str(&format!("<td>{}</td>", esc(&pct(share.pointer(&format!("/{key}"))))));
@@ -367,10 +346,12 @@ fn seats_table(doc: &Value) -> String {
     }
     let more = seats.len().saturating_sub(ROWS_MAX);
     let tail = if more > 0 { format!("<p class=\"sub\">…and {more} more seats (the whole share table reads ?format=json).</p>") } else { String::new() };
-    format!("<h3>Per seat: share of its present buckets in each category</h3><div class=\"scroll\"><table>{head}{body}</table></div>{tail}")
+    // The heading says what the table is; the <th> row says which column is which, so the heading names the subject
+    // only (the page's own byte budget, console_overweight_cure).
+    format!("<h3>Share per seat</h3><div class=\"scroll\"><table>{head}{body}</table></div>{tail}")
 }
 
-fn land_html(queue: &Value) -> String {
+pub fn land_html(queue: &Value) -> String {
     let rows = queue.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
     if rows.is_empty() {
         return format!(
@@ -406,7 +387,7 @@ fn land_html(queue: &Value) -> String {
             }
         }
         body.push_str(&format!(
-            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td><span class=\"pill {cls}\">{}</span></td><td>{}</td></tr>",
+            "<tr><td data-l=\"Tip\"><code>{}</code></td><td data-l=\"Subject\">{}</td><td data-l=\"Waited\">{}</td><td data-l=\"Priority\">{}</td><td data-l=\"Receipt\"><span class=\"pill {cls}\">{}</span></td><td data-l=\"State\">{}</td></tr>",
             esc(r.get("short").and_then(Value::as_str).unwrap_or("?")),
             esc(r.get("subject").and_then(Value::as_str).unwrap_or("")),
             esc(&age_s(r.get("age_s"))),
@@ -429,6 +410,15 @@ fn land_html(queue: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one page as the console draws it: the board's reading (gates, what waits to land, node history) then the
+    /// seat activity graph composed beside it (crate::activity_page::compose). This is what http.rs renders for
+    /// /progress, its retired alias and /activity, so the unit tests measure the same page the operator opens.
+    fn one_page(data: &PageData) -> String {
+        let mut html = crate::console_board::draw(data);
+        html.push_str(&compose(data));
+        html
+    }
 
     fn board_with_gates_and_queue() -> PageData {
         let facts = json!({
@@ -481,8 +471,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("activity.json"), serde_json::to_vec(&activity_doc()).unwrap()).unwrap();
-        let data = build(&board, Some(&dir));
-        let html = draw(&data);
+        let data = enrich(&board, Some(&dir));
+        let html = one_page(&data);
         assert!(html.contains("1 waiting of 2, 1 unproven"), "the queue total must read from the board: {html}");
         assert!(html.contains("; 1 driven p0<"), "the driver-effective p0 count must be a number, never ?: {html}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -496,8 +486,8 @@ mod tests {
         let tmp = dir.join("activity.json");
         std::fs::write(&tmp, serde_json::to_vec(&activity_doc()).unwrap()).unwrap();
         let board = board_with_gates_and_queue();
-        let data = build(&board, Some(&dir));
-        let html = draw(&data);
+        let data = enrich(&board, Some(&dir));
+        let html = one_page(&data);
         assert!(!html.to_ascii_lowercase().contains("current"), "the word current must not be on the page: {html}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -510,12 +500,11 @@ mod tests {
         let tmp = dir.join("activity.json");
         std::fs::write(&tmp, serde_json::to_vec(&activity_doc()).unwrap()).unwrap();
         let board = board_with_gates_and_queue();
-        let data = build(&board, Some(&dir));
+        let data = enrich(&board, Some(&dir));
         assert_eq!(data.state, "ok");
-        let html = draw(&data);
-        // Gates, from the board's readings.
-        assert!(html.contains("land keeps main green") && html.contains("GREEN"), "{html}");
-        assert!(html.contains("console walk") && html.contains("RED"), "{html}");
+        // The one page: the gates ONCE (the board's own reading), the graph, and what waits to land.
+        let html = one_page(&data);
+        assert_eq!(html.matches("land keeps main green").count(), 1, "the gates draw once: {html}");
         // The activity graph: the legend, the SVG chart and the per-seat share table.
         assert!(html.contains("landing &amp; release"), "{html}");
         assert!(html.contains("<svg"), "{html}");
@@ -532,14 +521,43 @@ mod tests {
     #[test]
     fn a_missing_document_or_board_is_unknown_never_empty() {
         let board = board_with_gates_and_queue();
-        let missing = build(&board, Some(Path::new("/nonexistent-journal")));
-        assert!(missing.sources.iter().all(|s| s.why.as_deref().is_some_and(|w| w.contains("/nonexistent-journal"))));
-        let html = draw(&missing);
+        let missing = enrich(&board, Some(Path::new("/nonexistent-journal")));
+        // The seat activity graph reads as UNKNOWN with its why; the board's own reading still reads.
+        let graph = missing.sources.iter().find(|s| s.why.as_deref().is_some_and(|w| w.contains("/nonexistent-journal")));
+        assert!(graph.is_some(), "the activity graph source must name the missing journal: {:?}", missing.sources);
+        let html = one_page(&missing);
         assert!(html.contains("UNKNOWN") && html.contains("/nonexistent-journal"), "{html}");
-        // A board that did not read: everything UNKNOWN with the board's why.
+        // A board that did not read: the activity graph reads UNKNOWN with the board's why, and the sections read so.
         let bad = PageData::unknown(SourceReport::unknown("release board", Path::new("<current>"), true, "board file missing"));
-        let data = build(&bad, None);
-        let html = draw(&data);
+        let data = enrich(&bad, None);
+        let html = one_page(&data);
         assert!(html.contains("UNKNOWN") && html.contains("board file missing"), "{html}");
+    }
+
+    #[test]
+    fn chart_uses_compact_stroked_bars_and_grouped_axes_at_live_scale() {
+        let bucket_end = 1_797_717_600i64;
+        let buckets: Vec<i64> = (0..96).map(|i| bucket_end - (95 - i) * 1800).collect();
+        let cats: Vec<Value> = (0..9)
+            .map(|i| json!({"key": format!("c{i}"), "label": format!("category {i}")}))
+            .collect();
+        let mut stack = serde_json::Map::new();
+        for ci in 0..9 {
+            let vals: Vec<i64> = (0..96).map(|bi| if (bi + ci) % 4 == 0 { 0 } else { ((bi + ci) % 5 + 1) as i64 }).collect();
+            stack.insert(format!("c{ci}"), Value::from(vals));
+        }
+        let doc = json!({"buckets": buckets, "categories": cats, "stack": stack});
+        let html = chart(&doc);
+        assert!(html.contains("<g fill=\"none\" stroke-width=\"11\" transform=\"translate(5.5 0)\">"), "{html}");
+        assert_eq!(html.matches("class=\"grid\"").count(), 1, "grid lines share one path: {html}");
+        assert_eq!(html.matches("class=\"base\"").count(), 1, "baseline and ticks share one path: {html}");
+        assert_eq!(html.matches("text-anchor=\"end\"").count(), 1, "grid labels share one group: {html}");
+        assert_eq!(html.matches("text-anchor=\"middle\"").count(), 1, "tick labels share one group: {html}");
+        assert!(!html.contains("<line "), "no per-line elements: {html}");
+        assert!(
+            html.len() < 9_500,
+            "96-bucket 9-category SVG should stay compact (<9500 B), got {} B",
+            html.len()
+        );
     }
 }

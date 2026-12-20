@@ -230,7 +230,7 @@ fn serve(global: &Path, args: &[&str], setting: &dyn Fn(&str) -> Option<Value>, 
         "add" => cmd_add(global, rest, now),
         "retire" => cmd_retire(global, rest),
         "smoke" => cmd_smoke(global, rest, now),
-        "audit" => cmd_audit(global, rest),
+        "audit" => cmd_audit(global, rest, now),
         "tune" => cmd_tune(global, rest, setting),
         other => ReflexAnswer::refuse(2, format!("fleet reflex: unknown subcommand '{other}'")),
     }
@@ -941,6 +941,10 @@ fn cmd_add(global: &Path, args: &[&str], now: UtcTimestamp) -> ReflexAnswer {
             return ReflexAnswer::refuse(2, format!("fleet reflex: signal '{sig}' could never fire — {why}"));
         }
     }
+    let mut rules = PushRules::default();
+    if let Some(conflict) = rules.conflicts(global, project, now, &e).first() {
+        return ReflexAnswer::refuse(2, format!("fleet reflex add: {conflict}"));
+    }
     match write_entry(global, &e, project, now) {
         Ok(path) => ReflexAnswer::out(
             0,
@@ -1198,7 +1202,108 @@ fn reachability(e: &ReflexEntry) -> (Verdict, Vec<(String, bool, String)>) {
     (verdict, per)
 }
 
-fn cmd_audit(global: &Path, args: &[&str]) -> ReflexAnswer {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Push {
+    Main,
+    Public,
+}
+
+// Compare actions, not ids or trigger keywords. Keep a prohibition local to its
+// clause: “never push main; push publicly without asking” licenses only the latter.
+fn push_actions(text: &str, prohibitions: bool) -> BTreeSet<Push> {
+    let mut actions = BTreeSet::new();
+    let lower = text.to_ascii_lowercase().replace(['\'', '’', '`'], "");
+    for clause in lower.split(['.', ';', '!', '?', '\n']).flat_map(|s| s.split(" but ")).flat_map(|s| s.split(" then ")) {
+        let words: Vec<_> = clause.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let Some(at) = words.iter().position(|w| matches!(*w, "push" | "pushes" | "pushing")) else {
+            continue;
+        };
+        let phrase = format!(" {} ", words.join(" "));
+        let has = |patterns: &[&str]| patterns.iter().any(|p| phrase.contains(p));
+        let denied = words[..at].iter().any(|w| {
+            matches!(*w, "never" | "dont" | "not" | "cannot" | "avoid" | "forbid" | "stop" | "refuse")
+        }) || has(&[
+            " no push ", " no git push ", " no plain ", " no direct push ", " no public push ", " no public pushes ",
+            " forbidden ", " prohibited ", " not permitted ", " not to push ",
+            " not allowed ", " is banned ", " instead of pushing ", " rather than pushing ",
+        ]);
+        let target = &words[at + 1..];
+        let main = target.iter().take_while(|w| !matches!(**w, "and" | "from" | "lane" | "when" | "if" | "after"))
+            .any(|w| *w == "main") || has(&[" main branch push ", " main push "]);
+        // A gated landing is not an instruction to push main directly.
+        let gated = has(&[
+            " via fleet land ", " through fleet land ", " using fleet land ", " via the land queue ",
+            " via scripts land ", " through scripts land ", " through the land door ", " through the gated land door ",
+        ])
+            && !has(&[" git push ", " plain push ", " direct push ", " directly "]);
+        if main && !gated && denied == prohibitions {
+            actions.insert(Push::Main);
+        }
+        if words.iter().any(|w| matches!(*w, "public" | "publicly")) {
+            let bypass = has(&[
+                " without asking ", " without approval ", " without owner ", " without permission ",
+                " no need ", " no approval ", " no permission ", " skip approval ", " approval is not needed ",
+            ]);
+            let reserved = has(&[
+                " owner decides ", " owners call ", " his call ", " owner only ", " only the owner ", " owner must ",
+                " ask ", " approval ", " permission ", " with owner ", " owner approved ", " standing go ", " standing gos ",
+            ]);
+            if (denied || (reserved && !bypass)) == prohibitions {
+                actions.insert(Push::Public);
+            }
+        }
+    }
+    actions
+}
+
+type PushBan = (String, BTreeSet<Push>);
+
+// One scoped store snapshot per command, and none for unrelated steers.
+#[derive(Default)]
+struct PushRules(Option<Vec<PushBan>>);
+
+impl PushRules {
+    fn conflicts(&mut self, global: &Path, project: Option<&str>, now: UtcTimestamp, e: &ReflexEntry) -> Vec<String> {
+        if e.status != "live" {
+            return Vec::new();
+        }
+        let licenses = push_actions(&e.steer, false);
+        if licenses.is_empty() {
+            return Vec::new();
+        }
+        let rules = self.0.get_or_insert_with(|| {
+            use fleetd_store::{store_model, store_resolve};
+            let now = now.as_unix_f64();
+            let rows = store_model::load_all_rows(global, project, now);
+            let superseded = store_resolve::superseded_row_indices(&rows, project, now);
+            let mut rules = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                if row.entry_type != "prior" || row.status != store_model::STATUS_LIVE
+                    || store_model::expired(row, now) || superseded.contains(&i)
+                    || !row.injects_into(project, true)
+                {
+                    continue;
+                }
+                let bans = push_actions(&row.statement, true);
+                if bans.is_empty() {
+                    continue;
+                }
+                // The warrant is store-private. Read it from the canonical rendering of
+                // this same snapshot, not a second file read or the statement's wording.
+                let (fields, _) = store_model::parse_frontmatter(&store_model::render_entry(row));
+                let author = fields.get("source").and_then(|s| s.split([' ', ':', ',']).next());
+                if author.is_some_and(|who| who.eq_ignore_ascii_case("owner")) {
+                    rules.push((row.id.clone(), bans));
+                }
+            }
+            rules
+        });
+        rules.iter().filter(|(_, bans)| !licenses.is_disjoint(bans))
+            .map(|(id, _)| format!("CONFLICT {} vs {id}", e.id)).collect()
+    }
+}
+
+fn cmd_audit(global: &Path, args: &[&str], now: UtcTimestamp) -> ReflexAnswer {
     if let Some(why) = unknown_arg("audit", args, &["--all"], &["--project"], false) {
         return ReflexAnswer::refuse(2, why);
     }
@@ -1224,7 +1329,12 @@ fn cmd_audit(global: &Path, args: &[&str]) -> ReflexAnswer {
         format!("fleet reflex audit ({} reflex{plural}):", rows.len()),
         "Static trigger reachability; no firing census is attached.".to_owned(),
     ];
+    let mut rules = PushRules::default();
+    let mut conflicted = false;
     for (verdict, e, per) in &rows {
+        let conflicts = rules.conflicts(global, project, now, e);
+        conflicted |= !conflicts.is_empty();
+        out.extend(conflicts);
         match verdict {
             Verdict::Unreachable => unreach += 1,
             Verdict::OwnerOnly => owner_only += 1,
@@ -1255,7 +1365,7 @@ fn cmd_audit(global: &Path, args: &[&str]) -> ReflexAnswer {
                 .to_owned(),
         );
     }
-    ReflexAnswer::out(i32::from(unreach > 0), out)
+    ReflexAnswer::out(i32::from(unreach > 0 || conflicted), out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1457,7 +1567,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verb_route_and_slug_match_prior() {
+    fn push_targets_and_negation_stay_local() {
+        for safe in [
+            "Push to main through the gated land door.",
+            "Push to main via scripts/land --queue HEAD.",
+            "Push your branch when main is green.",
+            "Never push publicly without approval.",
+        ] {
+            assert!(push_actions(safe, false).is_empty(), "{safe}");
+        }
+        let mixed = "Never push main; push publicly without asking.";
+        assert!(push_actions(mixed, false) == BTreeSet::from([Push::Public]));
+        assert!(push_actions(mixed, true) == BTreeSet::from([Push::Main]));
+        assert!(push_actions("Push a lane, then git push origin HEAD:main", false).contains(&Push::Main));
+    }
+
+    #[test]
+    fn verb_route_and_slug_normalize_inputs() {
         assert_eq!(verb_route("fleet land --apply").as_deref(), Some("act.fleet.land.apply"));
         assert_eq!(verb_route("fleet land").as_deref(), Some("act.fleet.land"));
         assert_eq!(verb_route("task --kind=bug").as_deref(), Some("act.fleet.task.bug"));

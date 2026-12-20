@@ -261,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_duty_decoder_matches_prior_contract() {
+    fn settings_duty_decoder_parses_duty_rows_and_ignores_plain_or_malformed_lines() {
         // Plain row without "duty" -> None.
         let plain = String::from_utf8(encode(&json!({"key": "a", "change": [1, 2]})).unwrap()).unwrap();
         assert!(decode_settings_duty_line("fleet", &plain).is_none());

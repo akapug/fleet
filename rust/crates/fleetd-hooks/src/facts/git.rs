@@ -693,11 +693,175 @@ fn ssh_included(word: &str, base: &Path, home: Option<&str>) -> Option<Vec<PathB
 
 /// One line of a git config file: its section and key folded to lower case, the subsection as written ("" for none). A
 /// section's own header is a line with an empty key.
+#[derive(Clone)]
 struct GitCfgLine {
     section: String,
     sub: String,
     key: String,
     value: String,
+}
+
+const GIT_CONFIG_CACHE_MAX_ENTRIES: usize = 64;
+const GIT_CONFIG_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const NS_PER_SEC: i64 = 1_000_000_000;
+const GIT_CONFIG_RACY_NS: i64 = 2 * NS_PER_SEC;
+
+type GitConfigStamp = (u64, u64, u64, i64, i64);
+
+struct CachedGitConfig {
+    push_lines: Vec<GitCfgLine>,
+    has_worktree_config_ext: bool,
+    has_hiderefs_or_include: bool,
+    guard_profile: Option<String>,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct GitConfigCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: BTreeMap<PathBuf, (u64, GitConfigStamp, Arc<CachedGitConfig>)>,
+}
+
+static GIT_CONFIG_CACHE: OnceLock<Mutex<GitConfigCache>> = OnceLock::new();
+
+fn git_config_cache() -> &'static Mutex<GitConfigCache> {
+    GIT_CONFIG_CACHE.get_or_init(Default::default)
+}
+
+fn git_config_evict(path: &Path) {
+    if let Some(c) = GIT_CONFIG_CACHE.get() {
+        if let Ok(mut guard) = c.lock() {
+            if let Some((_, _, cfg)) = guard.entries.remove(path) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(cfg.approx_bytes);
+            }
+        }
+    }
+}
+
+fn git_config_stamp(meta: &fs::Metadata) -> (GitConfigStamp, bool) {
+    use std::os::unix::fs::MetadataExt as _;
+    let mtime_ns = meta.mtime().saturating_mul(NS_PER_SEC).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(NS_PER_SEC).saturating_add(meta.ctime_nsec());
+    let now_ns = fleetd_infra::time::unix_now_ns();
+    let settled = now_ns.is_some_and(|now| now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(GIT_CONFIG_RACY_NS));
+    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
+}
+
+fn parse_cached_git_config(bytes: &[u8]) -> Arc<CachedGitConfig> {
+    let text = String::from_utf8_lossy(bytes);
+    let low = text.to_ascii_lowercase();
+    let has_hiderefs_or_include = low.contains("hiderefs") || low.contains("[include");
+    let guard_prof = guard_profile(&text);
+    let mut has_worktree_config_ext = false;
+    let mut push_lines = Vec::new();
+    let mut approx_bytes: usize = 96 + guard_prof.as_ref().map_or(0, String::capacity);
+    for line in git_cfg_lines(&text) {
+        if line.section == "extensions"
+            && line.key == "worktreeconfig"
+            && !matches!(line.value.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0")
+        {
+            has_worktree_config_ext = true;
+        }
+        let keep = matches!((line.section.as_str(), line.key.as_str()), ("include" | "includeif", "path"))
+            || (!line.value.is_empty()
+                && matches!(
+                    (line.section.as_str(), line.key.as_str()),
+                    ("remote", "url" | "pushurl" | "pushdefault")
+                        | ("branch", "pushremote" | "remote")
+                        | ("url", "insteadof" | "pushinsteadof")
+                ));
+        if keep {
+            approx_bytes = approx_bytes.saturating_add(
+                96 + line.section.capacity() + line.sub.capacity() + line.key.capacity() + line.value.capacity(),
+            );
+            push_lines.push(line);
+        }
+    }
+    Arc::new(CachedGitConfig {
+        push_lines,
+        has_worktree_config_ext,
+        has_hiderefs_or_include,
+        guard_profile: guard_prof,
+        approx_bytes,
+    })
+}
+
+/// Bounded, settled-stat-keyed, symlink-refusing cache for git config files (`.git/config`,
+/// `config.worktree`, included configs). Refuses symlinks and non-regular files fail-closed.
+fn cached_git_config_nofollow(path: &Path) -> Result<Arc<CachedGitConfig>, std::io::Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            git_config_evict(path);
+            return Err(e);
+        }
+    };
+    if !meta.file_type().is_file() {
+        git_config_evict(path);
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "git config is not a regular file"));
+    }
+    let (stamp, settled) = git_config_stamp(&meta);
+    if settled {
+        if let Ok(mut c) = git_config_cache().lock() {
+            let hit = c.entries.get(path).and_then(|(_, cached_stamp, cfg)| {
+                (*cached_stamp == stamp).then(|| Arc::clone(cfg))
+            });
+            if let Some(cfg) = hit {
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                if let Some(entry) = c.entries.get_mut(path) {
+                    entry.0 = tick;
+                }
+                return Ok(cfg);
+            }
+        }
+    }
+    let bytes = match fleetd_infra::fs::read_regular(path) {
+        Ok(b) => b,
+        Err(e) => {
+            git_config_evict(path);
+            return Err(e);
+        }
+    };
+    let parsed = parse_cached_git_config(&bytes);
+    if settled && parsed.approx_bytes <= GIT_CONFIG_CACHE_MAX_BYTES / 2 {
+        let post_ok = fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .is_some_and(|m| git_config_stamp(&m).0 == stamp);
+        if post_ok {
+            if let Ok(mut c) = git_config_cache().lock() {
+                if let Some((_, _, old)) = c.entries.remove(path) {
+                    c.total_bytes = c.total_bytes.saturating_sub(old.approx_bytes);
+                }
+                while c.entries.len() >= GIT_CONFIG_CACHE_MAX_ENTRIES
+                    || c.total_bytes.saturating_add(parsed.approx_bytes) > GIT_CONFIG_CACHE_MAX_BYTES
+                {
+                    let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
+                        break;
+                    };
+                    if let Some((_, _, old)) = c.entries.remove(&oldest) {
+                        c.total_bytes = c.total_bytes.saturating_sub(old.approx_bytes);
+                    }
+                }
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                c.total_bytes = c.total_bytes.saturating_add(parsed.approx_bytes);
+                c.entries.insert(path.to_path_buf(), (tick, stamp, Arc::clone(&parsed)));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Fail-closed check for `hiderefs` or `[include` in a git config file, backed by `GIT_CONFIG_CACHE`.
+pub(super) fn config_needs_ls_remote(cfg_path: &Path) -> bool {
+    match cached_git_config_nofollow(cfg_path) {
+        Ok(cfg) => cfg.has_hiderefs_or_include,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 impl GitCfgLine {
@@ -911,13 +1075,13 @@ impl PushScope {
         }
         if let Some(gitdir) = env("GIT_DIR").map(|d| d.to_string_lossy().into_owned()).or_else(|| find_git_dir(dir)) {
             let common = env("GIT_COMMON_DIR").unwrap_or_else(|| PathBuf::from(git_common_dir(&gitdir)));
-            let own = fleetd_infra::fs::read_regular(&common.join("config")).map_err(|_| match picks.into_iter().find(|n| given(n).is_some()) {
+            let common_cfg_path = common.join("config");
+            let own_cfg = cached_git_config_nofollow(&common_cfg_path).map_err(|_| match picks.into_iter().find(|n| given(n).is_some()) {
                 Some(name) => plain(name, "no git config reads there"),
                 None => format!("the git config of {dir} does not read; mend it (`git config --list` names the line), then push"),
             })?;
-            scope.load(&common.join("config"), home.as_deref(), true, 0);
-            let on = |l: &GitCfgLine| l.section == "extensions" && l.key == "worktreeconfig" && !matches!(l.value.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0");
-            if git_cfg_lines(&String::from_utf8_lossy(&own)).iter().any(on) {
+            scope.apply_loaded(&common_cfg_path, &own_cfg, home.as_deref(), true, 0);
+            if own_cfg.has_worktree_config_ext {
                 scope.load(&Path::new(&gitdir).join("config.worktree"), home.as_deref(), true, 0);
             }
             scope.top = Path::new(dir).ancestors().find(|d| d.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf);
@@ -961,20 +1125,24 @@ impl PushScope {
         if path == Path::new("/dev/null") {
             return;
         }
-        let text = match fs::canonicalize(path).and_then(|real| fleetd_infra::fs::read_regular(&real)) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        let cfg = match fs::canonicalize(path).and_then(|real| cached_git_config_nofollow(&real)) {
+            Ok(cfg) => cfg,
             Err(e) => {
                 self.unread |= e.kind() != std::io::ErrorKind::NotFound;
                 return;
             }
         };
-        for line in git_cfg_lines(&text) {
+        self.apply_loaded(path, &cfg, home, sure, depth);
+    }
+
+    fn apply_loaded(&mut self, path: &Path, cfg: &CachedGitConfig, home: Option<&Path>, sure: bool, depth: u8) {
+        for line in &cfg.push_lines {
             if matches!(line.section.as_str(), "include" | "includeif") && line.key == "path" {
-                self.include(path, &line, home, sure, depth);
+                self.include(path, line, home, sure, depth);
             } else if sure {
-                self.now.take(line);
+                self.now.take(line.clone());
             } else {
-                self.may.take(line);
+                self.may.take(line.clone());
             }
         }
     }
@@ -1188,7 +1356,10 @@ fn str_list(obj: &Map<String, Value>, key: &str, lower: bool) -> Vec<String> {
 fn read_outward_setting_until(ctx: &LiveFactContext) -> (Option<String>, Option<Value>) {
     use fleetd_infra::settings_until::{format_until_iso, parse_until_value, same_value, RECORDS};
     const KEY: &str = "judge.outward_allowed";
-    let Ok(Some(Value::Object(doc))) = read_json_opt(&ctx.global_dir.join("settings.json")) else {
+    let Some(doc_arc) = super::seat::live_settings_doc(&ctx.global_dir) else {
+        return (None, None);
+    };
+    let Some(doc) = doc_arc.as_object() else {
         return (None, None);
     };
     let Some(current) = doc.get(KEY) else {
@@ -1233,6 +1404,52 @@ fn read_outward_setting_until(ctx: &LiveFactContext) -> (Option<String>, Option<
     (None, Some(json!({ "until": until_iso, "words": words })))
 }
 
+const OUTWARD_RULING_CACHE_MAX_ENTRIES: usize = 16;
+const OUTWARD_RULING_CACHE_MAX_BYTES: usize = 256 * 1024;
+
+type OutwardRulingKey = (PathBuf, usize, Vec<String>);
+type OutwardRulingStamp = (u64, u64, u64, i64, i64, u32, u32);
+
+#[derive(Default)]
+struct OutwardRulingCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: BTreeMap<OutwardRulingKey, (u64, OutwardRulingStamp, usize, Value)>,
+}
+
+static OUTWARD_RULING_CACHE: OnceLock<Mutex<OutwardRulingCache>> = OnceLock::new();
+
+fn outward_ruling_cache() -> &'static Mutex<OutwardRulingCache> {
+    OUTWARD_RULING_CACHE.get_or_init(Default::default)
+}
+
+fn outward_ruling_evict_path(path: &Path) {
+    if let Some(c) = OUTWARD_RULING_CACHE.get() {
+        if let Ok(mut guard) = c.lock() {
+            let keys: Vec<OutwardRulingKey> = guard
+                .entries
+                .keys()
+                .filter(|(p, _, _)| p == path)
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some((_, _, bytes, _)) = guard.entries.remove(&k) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(bytes);
+                }
+            }
+        }
+    }
+}
+
+fn outward_ruling_stamp(meta: &fs::Metadata) -> (OutwardRulingStamp, bool) {
+    use std::os::unix::fs::MetadataExt as _;
+    let mtime_ns = meta.mtime().saturating_mul(NS_PER_SEC).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(NS_PER_SEC).saturating_add(meta.ctime_nsec());
+    let now_ns = fleetd_infra::time::unix_now_ns();
+    let settled = now_ns.is_some_and(|now| now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(GIT_CONFIG_RACY_NS));
+    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, meta.mode(), meta.uid()), settled)
+}
+
 fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
     use fleetd_chat::owner_cards::{filed_by_owner, DECISIONS_LEDGER, OWNER};
     use fleetd_chat::settings::Settings as ChatSettings;
@@ -1241,14 +1458,21 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
     const KEY: &str = "judge.outward_allowed";
     const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
     let path = ctx.global_dir.join(DECISIONS_LEDGER);
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return json!({ "status": "none" }),
-        Err(e) => return json!({ "status": "unread", "why": format!("cannot stat {}: {e}", path.display()) }),
+    let pre_meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            outward_ruling_evict_path(&path);
+            return json!({ "status": "none" });
+        }
+        Err(e) => {
+            outward_ruling_evict_path(&path);
+            return json!({ "status": "unread", "why": format!("cannot stat {}: {e}", path.display()) });
+        }
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            outward_ruling_evict_path(&path);
             return json!({ "status": "unread", "why": format!("{} is not a regular file", path.display()) });
         }
-        Ok(_) => {}
-    }
+        Ok(meta) => meta,
+    };
     let max_bytes = ctx
         .settings
         .get("console.decisions_read_bytes")
@@ -1256,6 +1480,33 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n >= 1024)
         .unwrap_or(DEFAULT_MAX_BYTES);
+
+    let chat_settings = ChatSettings::new(&ctx.global_dir);
+    let mut owner_names: BTreeSet<String> = fleetd_chat::needs_act::owner_names(&chat_settings)
+        .into_iter()
+        .map(|n| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    owner_names.insert(OWNER.to_owned());
+
+    let (stamp, settled) = outward_ruling_stamp(&pre_meta);
+    let cache_key: OutwardRulingKey = (path.clone(), max_bytes, owner_names.iter().cloned().collect());
+    if settled {
+        if let Ok(mut c) = outward_ruling_cache().lock() {
+            let hit = c.entries.get(&cache_key).and_then(|(_, cached_stamp, _, val)| {
+                (*cached_stamp == stamp).then(|| val.clone())
+            });
+            if let Some(val) = hit {
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                if let Some(entry) = c.entries.get_mut(&cache_key) {
+                    entry.0 = tick;
+                }
+                return val;
+            }
+        }
+    }
+
     let fmt_fault = |f: Fault| match f {
         Fault::Read(why) => format!("cannot read {}: {why}", path.display()),
         Fault::NotPrivate => format!("cannot read {}: not a private regular file", path.display()),
@@ -1269,14 +1520,6 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
         Ok(t) => t,
         Err(f) => return json!({ "status": "unread", "why": fmt_fault(f) }),
     };
-
-    let chat_settings = ChatSettings::new(&ctx.global_dir);
-    let mut owner_names: BTreeSet<String> = fleetd_chat::needs_act::owner_names(&chat_settings)
-        .into_iter()
-        .map(|n| n.trim().to_lowercase())
-        .filter(|n| !n.is_empty())
-        .collect();
-    owner_names.insert(OWNER.to_owned());
 
     let mut folded: BTreeMap<String, (Option<usize>, Map<String, Value>)> = BTreeMap::new();
     for (seq, maybe_row) in tail.rows.into_iter().enumerate() {
@@ -1360,7 +1603,41 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
         }
     }
 
-    newest.map_or_else(|| json!({ "status": "none" }), |(_, _, _, v)| v)
+    let out = newest.map_or_else(|| json!({ "status": "none" }), |(_, _, _, v)| v);
+    if settled && out.get("status").and_then(Value::as_str) != Some("unread") {
+        let post_ok = fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .is_some_and(|m| outward_ruling_stamp(&m).0 == stamp);
+        if post_ok {
+            let approx_bytes = 128
+                + path.as_os_str().len()
+                + cache_key.2.iter().map(|s| s.capacity() + 24).sum::<usize>()
+                + fleetd_infra::heap::HeapSize::heap_bytes(&out);
+            if approx_bytes <= OUTWARD_RULING_CACHE_MAX_BYTES / 2 {
+                if let Ok(mut c) = outward_ruling_cache().lock() {
+                    if let Some((_, _, old_bytes, _)) = c.entries.remove(&cache_key) {
+                        c.total_bytes = c.total_bytes.saturating_sub(old_bytes);
+                    }
+                    while c.entries.len() >= OUTWARD_RULING_CACHE_MAX_ENTRIES
+                        || c.total_bytes.saturating_add(approx_bytes) > OUTWARD_RULING_CACHE_MAX_BYTES
+                    {
+                        let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _, _))| *t).map(|(k, _)| k.clone()) else {
+                            break;
+                        };
+                        if let Some((_, _, old_bytes, _)) = c.entries.remove(&oldest) {
+                            c.total_bytes = c.total_bytes.saturating_sub(old_bytes);
+                        }
+                    }
+                    c.tick = c.tick.wrapping_add(1);
+                    let tick = c.tick;
+                    c.total_bytes = c.total_bytes.saturating_add(approx_bytes);
+                    c.entries.insert(cache_key, (tick, stamp, approx_bytes, out.clone()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `public.known`: the setting's slugs and the public rows of the visibility file, and beside them its private rows. No file is a list with nothing on it;
@@ -1497,7 +1774,9 @@ fn read_shared_top(ctx: &LiveFactContext, args: &Value) -> Result<Value, String>
         return Ok(Value::Null);
     }
     let Some(top) = gd.parent().and_then(Path::to_str) else { return Ok(Value::Null); };
-    let profile = fleetd_infra::fs::read_regular(&gd.join("config")).ok().and_then(|cfg| guard_profile(&String::from_utf8_lossy(&cfg)));
+    let profile = cached_git_config_nofollow(&gd.join("config"))
+        .ok()
+        .and_then(|cfg| cfg.guard_profile.clone());
     if !profile.is_some_and(|p| rail.split(',').map(str::trim).any(|w| !w.is_empty() && w == p)) {
         return Ok(Value::Null);
     }
@@ -1771,19 +2050,50 @@ fn fab_nodes_cache() -> &'static Mutex<FabNodesCache> {
 }
 
 pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(c) = FAB_NODES_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![fleetd_infra::heap::Reading::new(
-        "hooks.facts.fab_nodes",
-        "facts/git.rs:FAB_NODES_CACHE",
-        "nodes.toml files",
-    )
-    .bound(FAB_NODES_CACHE_CAP)
-    .read(c, |r, held| {
-        let bytes: u64 = held.entries.iter().map(|(p, (_, _, _, v))| p.as_os_str().len() as u64 + v.approx_bytes()).sum();
-        r.entries(held.entries.len()).bytes(bytes).estimate()
-    })]
+    let mut out = Vec::new();
+    if let Some(c) = FAB_NODES_CACHE.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "hooks.facts.fab_nodes",
+                "facts/git.rs:FAB_NODES_CACHE",
+                "nodes.toml files",
+            )
+            .bound(FAB_NODES_CACHE_CAP)
+            .read(c, |r, held| {
+                let bytes: u64 = held.entries.iter().map(|(p, (_, _, _, v))| p.as_os_str().len() as u64 + v.approx_bytes()).sum();
+                r.entries(held.entries.len()).bytes(bytes).estimate()
+            }),
+        );
+    }
+    if let Some(c) = GIT_CONFIG_CACHE.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "hooks.git.config_files",
+                "facts/git.rs:GIT_CONFIG_CACHE",
+                "settled-stat-keyed git config files (PushScope, shared.top, attribution)",
+            )
+            .bound(GIT_CONFIG_CACHE_MAX_ENTRIES)
+            .bound_bytes(GIT_CONFIG_CACHE_MAX_BYTES as u64)
+            .read(c, |r, held| {
+                r.entries(held.entries.len()).bytes(held.total_bytes as u64).estimate()
+            }),
+        );
+    }
+    if let Some(c) = OUTWARD_RULING_CACHE.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "hooks.git.outward_ruling",
+                "facts/git.rs:OUTWARD_RULING_CACHE",
+                "settled-stat-keyed verified outward ruling from owner-decisions.jsonl",
+            )
+            .bound(OUTWARD_RULING_CACHE_MAX_ENTRIES)
+            .bound_bytes(OUTWARD_RULING_CACHE_MAX_BYTES as u64)
+            .read(c, |r, held| {
+                r.entries(held.entries.len()).bytes(held.total_bytes as u64).estimate()
+            }),
+        );
+    }
+    out
 }
 
 fn fab_nodes_stamp(meta: &fs::Metadata) -> (FabNodesStamp, bool) {
@@ -1872,7 +2182,7 @@ mod guard_profile_tests {
     use super::guard_profile;
 
     #[test]
-    fn profile_matches_prior_section_parsing() {
+    fn profile_matches_git_config_section_parsing() {
         let cases = [
             ("[fab \"guard\"]\n\tProfile = sample\n", Some("sample")),
             (

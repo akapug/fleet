@@ -1,3 +1,6 @@
+//! A hold may name the one seat it waits for (`--wait-for SEAT`, a seat the project's word names, as a placement's seat
+//! is): the hold carries it as its `seat`, and the width reading (duty 10's fleetd-planner width.rs `Holds`) holds the
+//! row from the lane deficit only while that seat rests. A hold naming no seat holds whatever any seat does.
 
 use crate::clock::{iso, now};
 use crate::record::{closed, f, s, Expect, Record, Row};
@@ -10,11 +13,23 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-pub(crate) const USAGE: &str = "usage: fab task place ID (--on SEAT | --move-to SEAT | --hold WHY) --role ROLE --brief REV [--why TEXT] | place ID --release WHY";
+pub(crate) const USAGE: &str = "usage: fab task place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY";
 pub(crate) const LIST_REF: &str = "place:listed";
 pub(crate) const NEEDS_STRONG: &str = "needs:strong";
 pub(crate) const READER: &str = "reader:";
 const NO_CENSUS: &str = "fleet 0.1 has no lane census yet, so no seat's room reads";
+
+/// The flags `place` parses, each with the field it fills: every one takes a value.
+pub(crate) const NAMES: [(&str, &str); 8] = [
+    ("--on", "on"),
+    ("--move-to", "move"),
+    ("--hold", "hold"),
+    ("--release", "release"),
+    ("--role", "role"),
+    ("--brief", "revision"),
+    ("--why", "why"),
+    ("--wait-for", "wait_for"),
+];
 
 struct Call {
     act: &'static str,
@@ -23,25 +38,18 @@ struct Call {
     role: Option<String>,
     revision: Option<String>,
     why: Option<String>,
+    /// The one seat a hold waits for, carried as the hold's `seat`.
+    wait_for: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Call, String> {
     let Some(id) = args.first().filter(|a| !a.starts_with("--")) else {
         return Err(USAGE.into());
     };
-    let names = [
-        ("--on", "on"),
-        ("--move-to", "move"),
-        ("--hold", "hold"),
-        ("--release", "release"),
-        ("--role", "role"),
-        ("--brief", "revision"),
-        ("--why", "why"),
-    ];
     let mut got: Map<String, Value> = Map::new();
     let mut i = 1;
     while i < args.len() {
-        let name = names
+        let name = NAMES
             .iter()
             .find(|(flag, _)| *flag == args[i])
             .map(|(_, n)| *n);
@@ -72,6 +80,9 @@ fn parse(args: &[String]) -> Result<Call, String> {
         "hold" => "hold",
         _ => "release",
     };
+    if got.contains_key("wait_for") && act != "hold" {
+        return Err(format!("--wait-for goes with --hold; {USAGE}"));
+    }
     let word = |k: &str| got.get(k).and_then(Value::as_str).map(str::to_owned);
     Ok(Call {
         act,
@@ -82,6 +93,7 @@ fn parse(args: &[String]) -> Result<Call, String> {
         why: word("hold")
             .or_else(|| word("release"))
             .or_else(|| word("why")),
+        wait_for: word("wait_for"),
     })
 }
 
@@ -127,7 +139,7 @@ pub(crate) fn command(
     };
     log(
         &root.join(&st.places_ledger_file),
-        &json!({"at": at, "ok": refusal.is_none(), "act": call.act, "row": call.id, "seat": call.seat, "by": by,
+        &json!({"at": at, "ok": refusal.is_none(), "act": call.act, "row": call.id, "seat": call.seat.as_ref().or(call.wait_for.as_ref()), "by": by,
                 "role": call.role, "key": key, "refusal": refusal.as_ref().map(|r| r.0),
                 "why": refusal.map(|r| r.1)}),
     );
@@ -219,7 +231,7 @@ fn act(
 fn said_line(call: &Call, placed: &Row) -> (String, String) {
     let key = s(placed, "key").to_owned();
     let line = match call.act {
-        "hold" => format!("held {} ({key}): {}", call.id, s(placed, "why")),
+        "hold" => format!("held {} ({key}){}: {}", call.id, for_seat(placed), s(placed, "why")),
         _ => format!(
             "released {} from {} ({key}): {}",
             call.id,
@@ -228,6 +240,11 @@ fn said_line(call: &Call, placed: &Row) -> (String, String) {
         ),
     };
     (line, key)
+}
+
+/// The seat a hold waits for, as its line says it (` for SEAT`), or nothing.
+fn for_seat(placed: &Row) -> String {
+    Some(s(placed, "seat")).filter(|seat| !seat.is_empty()).map(|seat| format!(" for {seat}")).unwrap_or_default()
 }
 
 enum Halt {
@@ -310,16 +327,21 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         ));
     }
     let why = call.why.clone().unwrap_or_default();
+    // The seat a hold waits for is one the project's word names, as a placement's seat is.
+    let waits = call.wait_for.as_deref().unwrap_or("");
+    if !waits.is_empty() && !allowed.iter().any(|a| a == waits) {
+        return Err(no(
+            "seat-not-allowed",
+            format!("places.projects does not name {waits} for project {}", project.unwrap_or("")),
+        ));
+    }
+    // The same hold is the same why for the same seat: a hold that names another seat, or none, is a new hold.
     if call.act == "hold"
         && holder.is_none()
-        && placed.is_some_and(|p| s(p, "state") == "held" && s(p, "why") == why)
+        && placed.is_some_and(|p| s(p, "state") == "held" && s(p, "why") == why && s(p, "seat") == waits)
     {
         let p = placed.expect("checked");
-        return Err(Halt::Same(format!(
-            "held ({}): {}",
-            s(p, "key"),
-            s(p, "why")
-        )));
+        return Err(Halt::Same(format!("held ({}){}: {}", s(p, "key"), for_seat(p), s(p, "why"))));
     }
     let (mut drop, mut lapsed_on) = (None, Value::Null);
     if let Some(holder) = holder {
@@ -382,7 +404,7 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         .map(str::to_owned)
         .unwrap_or_else(|| format!("role-{role}-{rid}"));
     if call.act == "hold" {
-        let placed = json!({"key": key, "role": role, "seat": null, "by": by, "at": at, "state": "held",
+        let placed = json!({"key": key, "role": role, "seat": call.wait_for, "by": by, "at": at, "state": "held",
                             "brief": revision, "why": why, "lapsed": lapsed_on});
         return Ok(Plan {
             drop,

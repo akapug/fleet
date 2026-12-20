@@ -1,11 +1,3 @@
-// fabc — the compiled fabd client: `fab test`, `fab build`, `fab job`,
-// `fab config`, `fab status`, `fab tail`, `fab capacity`, `fab land`,
-// `fab agreement`, `fabc whoami`.
-// A port of fabd/client.py's in-scope verbs onto client/internal/fabd;
-// admin and client-init stay on the Python client.
-// Same exit codes: the job's own, 94 UNKNOWN (retry with --key),
-// 2 refusal, 130 cancelled, 1 usage.
-//
 // `fabc settings <tail>` is the exception that proves the domain split:
 // fab's settings verbs are fleetd's (the settings domain owner serves
 // BOTH products), so this one verb dials fleetd's socket with the caller's
@@ -20,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"regexp"
 	"slices"
@@ -29,6 +22,7 @@ import (
 
 	"github.com/akapug/fleet/client/internal/commandhelp"
 	"github.com/akapug/fleet/client/internal/fabd"
+	_ "github.com/akapug/fleet/client/internal/procs" // size this short-lived process before main
 	"github.com/akapug/fleet/client/internal/proto"
 	"github.com/akapug/fleet/client/internal/seatkey"
 	"github.com/akapug/fleet/client/internal/sock"
@@ -59,8 +53,7 @@ func run(argv []string) int {
 		usage()
 		return fabd.ExitRefused
 	}
-	// Help is decided here, before any verb runs: no verb parses help itself, so none can act on it (repo-backup
-	// --help ran a backup, 11-06; here `fab client-init --help` made a key pair and `fab capacity --help` probed nodes).
+	// Help is decided here, before any verb runs: no verb parses help itself, so none can act on it.
 	if verb.help != nil {
 		if page, ok := verb.help(argv[1:]); ok {
 			// job is command-only: help cannot bless a word absent from its
@@ -137,6 +130,7 @@ func init() {
 		"vitest":         {help: asked(helpText), run: func(a []string) int { return cmdJS("vitest", a) }},
 		"js":             {help: asked(helpText), run: func(a []string) int { return cmdJS("js", a) }},
 		"maint":          {help: asked(helpText), run: cmdMaint},
+		"node":           {help: asked(nodeUsage), run: cmdNode},
 		"book":           {help: asked(helpText), run: cmdBook},
 		"gc":             {help: asked(helpText), run: cmdGc},
 		"disk":           {help: asked(helpText), run: cmdDisk},
@@ -313,10 +307,9 @@ func need(reply map[string]any, field string) (any, bool) {
 
 // ------------------------------------------------------------- JS shortcuts
 //
-// `fab jest|vitest|js` are the old runner's thin spellings over a TEST job
-// (2026-08-26: jest ran on the laptop because fab had no door). One table:
-// the verb names the runner the remote script execs; every other word is
-// the job's own flags or the runner's args, unchanged from `fab test`.
+// `fab jest|vitest|js` are the old runner's thin spellings over a TEST job. One table: the verb names the runner
+// the remote script execs; every other word is the job's own flags or the runner's args, unchanged from `fab
+// test`.
 
 // jsRunners is the runner word each spelling sends to jsSteps.
 var jsRunners = map[string]string{"jest": "jest", "vitest": "vitest", "js": "script"}
@@ -447,9 +440,29 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	// Everything after the FIRST "--" is the remote command argv; it is
 	// never flag-parsed.
 	var command []string
-	if i := slices.Index(argv, "--"); i >= 0 {
-		command = argv[i+1:]
-		argv = argv[:i]
+	separator := slices.Index(argv, "--")
+	if separator >= 0 {
+		command = foldModules(argv[separator+1:], fabd.ShippedArgvItems())
+		argv = argv[:separator]
+	}
+	if slices.Contains(argv, rungWaitBrokerFlag) {
+		if defaultKind != "TEST" || observed || separator >= 0 || !isRungWaitBrokerArgs(argv) {
+			return die("fab: invalid rung wait broker invocation")
+		}
+		return cmdRungWaitBroker()
+	}
+	attached, argv := flag(argv, rungWaitClientFlag)
+	var rungConn *net.UnixConn
+	if attached {
+		if defaultKind != "TEST" || observed || slices.Contains(argv, rungWaitClientFlag) {
+			return die("fab: invalid rung wait client invocation")
+		}
+		conn, err := inheritedRungWait()
+		if err != nil {
+			return die("fab: " + err.Error())
+		}
+		rungConn = conn
+		defer conn.Close()
 	}
 	clientRoot, _, argv, err := take(argv, "--client-root")
 	if err != nil {
@@ -491,9 +504,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	// A --host pin moves to the best node that fits after node.pin_patience_s under node.pin_fallback after_patience (the
-	// default); a site that sets queue holds it for its node, and --fallback lets this job's pin move there. --strict WHY
-	// makes a pin or FAB_EXCLUDE_HOSTS hard, WHY recorded (fabd/client.py reads them the same).
 	strict, strictFound, argv, err := take(argv, "--strict")
 	if err != nil {
 		return die(err.Error())
@@ -517,8 +527,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	// A node data volume the job reads or writes in place, by the name the
-	// node inventory declares (fabd/client.py takes it the same way).
 	volumes, argv, err := takeAll(argv, "--volume")
 	if err != nil {
 		return die(err.Error())
@@ -539,8 +547,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 			return die(err.Error())
 		}
 	}
-	// An ask is a range: N is its useful most, MIN:MAX names its least too, and
-	// --exact WHY places it all or nothing on N (fabd/client.py cores_range).
 	exact, exactFound, argv, err := take(argv, "--exact")
 	if err != nil {
 		return die(err.Error())
@@ -576,7 +582,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if _, _, argv, err = take(argv, "--slots"); err != nil {
 		return die(err.Error())
 	}
-	// The ported gen1 value options also accept --name=value, before the opaque command separator.
 	expanded := []string{}
 	for _, word := range argv {
 		name, value, hasValue := strings.Cut(word, "=")
@@ -653,6 +658,15 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if toolchain != "" && toolchain != "private-job-v1" && toolchain != "warm-rust-v1" {
 		return die("--isolated-toolchain needs private-job-v1 or warm-rust-v1")
 	}
+	// --isolated-network none: the job's sandbox gets no network of its own (a private namespace, loopback only), whatever
+	// its node's job.sandbox_network; fabd records it in the job's spec and refuses before launch where it cannot hold.
+	network, networkFound, argv, err := take(argv, "--isolated-network")
+	if err != nil {
+		return die(err.Error())
+	}
+	if networkFound && network != "none" {
+		return die("fab: --isolated-network needs none: a job may narrow its node's network, never widen it")
+	}
 	jobIDFlag, _, argv, err := take(argv, "--job-id") // the runner's name for a run: here, the key that makes a rerun the same run
 	if err != nil {
 		return die(err.Error())
@@ -678,8 +692,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 			return die("fab: " + moved + " is handled by this release's bin/fabc native launcher, not the compiled client directly")
 		}
 	}
-	// --quiet-node: the job measures time (a FLEET_TEST_QUIET module), so fabd starts it only on a node whose measured
-	// load per thread is within placement.timing_max_load_per_thread, as fabd/client.py sends it.
 	var quietNode bool
 	quietNode, argv = flag(argv, "--quiet-node")
 	compilerUse, _, argv, err := take(argv, "--compiler-use")
@@ -715,10 +727,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	// --isolated-home is the default here; accepted so a command line moves
 	// over unchanged. flag() removes one occurrence, as _flag does.
 	_, argv = flag(argv, "--isolated-home")
-	// `fab build` with no `--` is cargo build plus the words left over, which
-	// are cargo's own flags; the job stays a BUILD. Words after `--` are the
-	// command's, never cargo's, and `fab run` takes no sugar (fabd/client.py
-	// reads default_kind CARGO_BUILD the same way).
 	if defaultKind == "CARGO_BUILD" {
 		if len(command) == 0 {
 			command, argv = append([]string{"cargo", "build"}, argv...), nil
@@ -747,15 +755,30 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if project == "" || repoID == "" {
 		return die("fab: no project and repo bound (--project and --fabd-repo, or the client root)")
 	}
+	// The client's disk cushion (diskcushion.go), before any byte is shipped; a --plan creates no job.
+	if !plan {
+		if code := diskCushion(clientRoot); code != 0 {
+			return code
+		}
+	}
+	wait := fabd.CallFollowing
+	if rungConn != nil {
+		if detach || plan {
+			return die("fab: a rung wait client needs an attached job")
+		}
+		if binding.Gateway == nil {
+			rungConn.Close()
+			rungConn = nil
+		} else {
+			if err := matchRungWait(rungConn, binding, project); err != nil {
+				return die("fab: " + err.Error())
+			}
+			wait = func(_ *fabd.Binding, request proto.Request) (map[string]any, error) {
+				return callRungWait(rungConn, request)
+			}
+		}
+	}
 
-	// repo_dir = _git(repo_dir, "rev-parse", "--show-toplevel") if ref is
-	// None or isdir(repo_dir) else None. "ref is None" is --ref ABSENT —
-	// --ref "" is falsy but not None, so it still takes the isdir path.
-	// The else leaves repo_dir None in Python; here "" makes every later
-	// git call fail the way _git(None) does — exit 1 either way.
-	// `--ref +COMMIT:REF` is the old runner's carrier, not the commit to test: COMMIT rides beside the snapshot and the
-	// job's room holds it as REF (gen 2's trunk keeper ships its module-data audit engine so; 11-08 every keeper run read
-	// "git rev-parse failed: Needed a single revision" and judged nothing). The tip stays the checkout's own.
 	var carry []map[string]any
 	if src, dst, ok := carrierRef(ref); refFound && ok {
 		carry = append(carry, map[string]any{"commit": src, "ref": dst})
@@ -789,13 +812,13 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 			return die(err.Error())
 		}
 		if repoDir != "" {
-			if tip, err = fabd.ShallowSafe(repoDir, tip, tree); err != nil {
+			if tip, err = fabd.ShallowSafe(repoDir, tip, tree, fabd.Held(binding, project, repoID)); err != nil {
 				return die(err.Error())
 			}
 		}
 	} else {
 		// One git start reads HEAD, its tree, the git dir and the shallow flag (fabd.SnapshotSafe).
-		tip, tree, err = fabd.SnapshotSafe(repoDir)
+		tip, tree, err = fabd.SnapshotSafe(repoDir, fabd.Held(binding, project, repoID))
 		if err != nil {
 			return die(err.Error())
 		}
@@ -847,6 +870,9 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		}
 		fields["isolated_toolchain"] = toolchain
 		fields["isolated_home"] = true
+	}
+	if network != "" {
+		fields["isolated_network"] = network
 	}
 	if priorityFound {
 		fields["priority"] = priority
@@ -951,8 +977,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if quietNode {
 		placement["quiet"] = true
 	}
-	// The seat's FAB_EXCLUDE_HOSTS rides with the request, as fabd/client.py
-	// sends it; the server refuses to place on any named node (fleet/682).
 	if excluded := excludeHosts(os.Getenv("FAB_EXCLUDE_HOSTS")); len(excluded) > 0 {
 		placement["exclude_hosts"] = excluded
 	}
@@ -985,7 +1009,10 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		fields["secrets"] = secretNames
 	}
 
-	reply, err := submitRetrying(binding, fields, key)
+	if rungConn != nil && !rungWaitIdle(rungConn) {
+		return die("fab: rung wait broker closed or sent unexpected data before submit; no job submitted")
+	}
+	reply, err := submitRetrying(binding, withDrainCanary(fields), key)
 	if err != nil {
 		return classifyTestErr(err, key)
 	}
@@ -1022,7 +1049,6 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if observation, ok := reply["test_options"].(map[string]any); ok && !quiet && observation["cache_reuse"] != nil {
 		errf("cache reuse %s: %s", fabd.Str(observation["cache_reuse"]), fabd.Str(observation["cache_reason"]))
 	}
-	// client.py's ask_note line, even when quiet: an exact ask held past its kind's learned use (fabd/kinduse.py advise).
 	askNote, _ := reply["ask_note"].(string)
 	if askNote != "" {
 		errf("WARNING: %s", askNote)
@@ -1097,8 +1123,11 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		return 0
 	}
 	held := holdJob(binding, projectID, jobID, key, os.Stdout, cancelOnExit)
-	job, err := fabd.FollowSeeing(binding, projectID, jobID, quiet, see)
+	job, err := fabd.FollowSeeingVia(binding, projectID, jobID, quiet, see, wait)
 	held.release()
+	if rungConn != nil {
+		rungConn.Close()
+	}
 	if err != nil {
 		return lost(err)
 	}
@@ -1138,17 +1167,6 @@ func decodeDoc(raw string) (any, error) {
 	return v, nil
 }
 
-// testResources ports the resource flags: float() then int() — truncation
-// toward zero; NaN and Inf are the ValueError/OverflowError exit-1 path.
-// expectFromEnv is fabd/client.py's expect_from_env: FAB_EXPECT_S, the wall
-// the caller expects at core speed 1.0 in seconds, and FAB_REPLACE_X, the
-// multiple of it past which fabd may move the running job once to a faster
-// node. nil when FAB_EXPECT_S is unset, unreadable or not above 0; an
-// unreadable or non-positive FAB_REPLACE_X declares the wall alone.
-// FAB_EXPECT_SPEEDS, NODE=SPEED words split on commas and whitespace, is the
-// core speed the caller measured its own work at on each node (speeds_milli,
-// thousandths, the first 64 names in order); a malformed word is left out.
-// Python's round() is round-half-even, so the same words give the same request.
 func expectFromEnv(wallText, timesText, speedsText string) map[string]any {
 	wall, err := strconv.ParseFloat(strings.TrimSpace(wallText), 64)
 	if err != nil || !(wall > 0) || math.IsInf(wall, 1) {
@@ -1184,15 +1202,11 @@ func expectFromEnv(wallText, timesText, speedsText string) map[string]any {
 	return out
 }
 
-// expectNode is the node name fabd/server.py EXPECT_NODE accepts; expectSpeed
-// the plain decimal fabd/client.py expect_from_env reads.
 var (
 	expectNode  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	expectSpeed = regexp.MustCompile(`^(?:\d+(?:\.\d*)?|\.\d+)$`)
 )
 
-// excludeHosts is fabd/client.py's FAB_EXCLUDE_HOSTS reading: split on
-// commas and whitespace, empties dropped, deduplicated and sorted.
 func excludeHosts(raw string) []string {
 	seen := map[string]bool{}
 	out := []string{}
@@ -1206,8 +1220,6 @@ func excludeHosts(raw string) []string {
 	return out
 }
 
-// coresRange reads --cores as (least, most): "N" is (0, "N"), "MIN:MAX" is
-// (MIN, "MAX"); all, auto and "" pass through (fabd/client.py cores_range).
 func coresRange(word string) (int, string, error) {
 	low, high, ranged := strings.Cut(word, ":")
 	if !ranged {
@@ -1258,8 +1270,6 @@ func testResources(cores, memory, scratch, wall string) (map[string]any, error) 
 const resizeUsage = "usage: fab job resize JOB [--cores N] [--wall-min M]  (cores between 1 and the cores the job asked; " +
 	"the wall in minutes from its start, raised only)"
 
-// resizeFields is `fab job resize`'s --cores and --wall-min as job.resize's cores and wall_ms, one or both (fabd/client.py's
-// resize branch): --wall-min is minutes, a decimal allowed as at submit, sent as whole milliseconds.
 func resizeFields(argv []string) (map[string]any, error) {
 	cores, hasCores, argv, err := take(argv, "--cores")
 	if err != nil {
@@ -1327,7 +1337,7 @@ const jobHelp = `usage: fab job VERB JOB [--project P]
                                    (the stored log keeps only its last log.tail_bytes); --size prints its bytes
   fab job list [--limit N] [--running]   this project's jobs; --running only the live ones (queued through
                                    CANCEL_REQUESTED); any other word is refused
-  fab job cancel JOB [--generation G]   stop it; gate jobs require their accepted generation
+  fab job cancel JOB [--generation G] [--reason TEXT]   stop it; another seat's job needs --reason; gate jobs need their generation
   fab job resize JOB --cores N     move a RUNNING job's cores, between 1 and the cores it asked; a shrink lowers
                                    its CPU share (CPUWeight), a hard cap only where the node sets a CPUQuota; asked
                                    before the job has a node, it is recorded and applies at start
@@ -1389,7 +1399,6 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		argv = rest
 		live, rest := flag(argv, "--running")
 		argv = rest
-		// 11-21: `--running` was dropped unread, so cancelled and finished jobs read as the running list.
 		if job != "" || len(argv) > 0 {
 			words := argv
 			if job != "" {
@@ -1478,10 +1487,14 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		if err != nil {
 			return die(err.Error())
 		}
+		reason, _, rest, err := take(rest, "--reason")
+		if err != nil {
+			return die(err.Error())
+		}
 		if len(rest) != 0 {
 			return die("fab job cancel: unknown argument(s): " + strings.Join(rest, " "))
 		}
-		fields := map[string]any{"project": project, "job": job, "key": key}
+		fields := cancelFields(project, job, key, reason)
 		if hasGeneration {
 			fields["generation"] = generation
 		}

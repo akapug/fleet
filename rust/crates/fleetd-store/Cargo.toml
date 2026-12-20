@@ -15,7 +15,8 @@ test-support = []
 [dependencies]
 base64ct = { version = "=1.8.3", features = ["alloc"] }
 fleetd-infra = { path = "../fleetd-infra" }
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+# Unified rusqlite feature set across the workspace (backup + limits + hooks) so `-p` builds reuse the `--workspace` warm slot.
+rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 
@@ -23,7 +24,6 @@ serde_json = "=1.0.154"
 # The test-only clock shift (`advance_test_clock`) the read-once tooth settles its racy window with,
 # and this crate's own `test-support`, which is what routes `Product::now_secs` through it.
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
-fleetd-store = { path = ".", features = ["test-support"] }
 fleetd-fab = { path = "../fleetd-fab" }
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-bones = { path = "../fleetd-bones" }

@@ -225,6 +225,8 @@ struct TextMentions {
     recip_canon: Vec<String>,
     runs: Vec<String>,
     broadcast: bool,
+    /// Review-ask text predicates computed once during fold so `query_reach_for_sender` can skip non-review peer rows.
+    review: crate::reach::ReviewAskText,
 }
 
 fn at_runs(text: &str) -> Vec<String> {
@@ -246,7 +248,10 @@ fn at_runs(text: &str) -> Vec<String> {
 }
 
 fn scan_text_mentions(text: &str) -> TextMentions {
-    if !text.as_bytes().contains(&b'@') { return TextMentions::default(); }
+    let review = crate::reach::scan_review_ask_text(text);
+    if !text.as_bytes().contains(&b'@') {
+        return TextMentions { review, ..TextMentions::default() };
+    }
     let (runs, broadcast) = (at_runs(text), address::broadcast_token(text));
     let clean = address::strip_code_spans(text);
     let b = clean.as_bytes();
@@ -280,7 +285,7 @@ fn scan_text_mentions(text: &str) -> TextMentions {
         }
         i += 1;
     }
-    TextMentions { answer_named, recip_canon, runs, broadcast }
+    TextMentions { answer_named, recip_canon, runs, broadcast, review }
 }
 
 impl<'de> serde::Deserialize<'de> for TextMentions {
@@ -311,6 +316,8 @@ struct FoldRow {
     ackstate: Option<String>,
     react: bool,
     ambient: bool,
+    redacted: bool,
+    kind: Option<String>,
     dm: Option<Value>,
     dm_display: Option<Value>,
     rfrom: Option<Value>,
@@ -344,6 +351,8 @@ impl<'de> serde::Deserialize<'de> for FoldRow {
                         "ackstate" => r.ackstate = as_opt_str(map.next_value()?),
                         "react" => r.react = truthy(Some(&map.next_value::<Value>()?)),
                         "ambient" => r.ambient = truthy(Some(&map.next_value::<Value>()?)),
+                        "redacted" => r.redacted = truthy(Some(&map.next_value::<Value>()?)),
+                        "kind" => r.kind = as_opt_str(map.next_value()?),
                         "dm" => r.dm = Some(map.next_value()?),
                         "dm_display" => r.dm_display = Some(map.next_value()?),
                         "rfrom" => r.rfrom = Some(map.next_value()?),
@@ -382,8 +391,7 @@ impl PartialEq for AliasPolicySnapshot {
 impl Eq for AliasPolicySnapshot {}
 
 impl AliasPolicySnapshot {
-    fn load(store: &ChatStore) -> Self {
-        let alias_map = crate::roster::load_alias_map(store);
+    fn from_map(alias_map: &BTreeMap<String, BTreeSet<String>>) -> Self {
         let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut lanes_by_name: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut group_lanes: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -525,11 +533,43 @@ impl FoldRow {
         }
         Some(to)
     }
+    fn is_review_ask(&self) -> bool {
+        if truthy(self.ack.as_ref()) || self.react || self.ambient {
+            return false;
+        }
+        let (tagged_review, paged_ask) = match (&self.tagged, self.redacted) {
+            (Some(t), false) => {
+                let mut tmp = Row::new();
+                tmp.insert("tagged".into(), t.clone());
+                let tr = crate::tags::form(&tmp).is_some_and(|items| {
+                    items.iter().any(|it| {
+                        it.get("tag").and_then(Value::as_str) == Some("ask")
+                            && it.get("attrs").and_then(|a| a.get("kind")).and_then(Value::as_str) == Some("review")
+                    })
+                });
+                let pa = self.mentions.review.has_needle
+                    && !self.mentions.review.declared_fyi
+                    && !self.mentions.review.ask_shaped
+                    && crate::tags::paged_ask(&tmp);
+                (tr, pa)
+            }
+            _ => (false, false),
+        };
+        crate::reach::is_review_ask_parts(
+            self.from.as_deref(),
+            self.kind.as_deref(),
+            truthy(self.dm.as_ref()),
+            tagged_review,
+            paged_ask,
+            &self.mentions.review,
+        )
+    }
 }
 
 struct OweSlot {
     room: u32, start: u64, end: u64,
     rid: Arc<str>, frm: u32, frm_fold: u32, key: Option<i128>, to: SmallIds,
+    review_ask: bool,
 }
 
 struct FoldRoomCtx<'a> {
@@ -563,6 +603,7 @@ struct OwedIndex {
     live: usize,
     dead: usize,
     alias_policy: AliasPolicySnapshot,
+    alias_policy_src: Option<Arc<BTreeMap<String, BTreeSet<String>>>>,
     has_alias_policy: bool,
     owners: Vec<String>,
 }
@@ -578,6 +619,7 @@ fn stat_ns(m: &std::fs::Metadata) -> (i64, i64) {
 #[cfg(test)]
 thread_local! {
     pub(crate) static CATCH_UP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ROW_SPAN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl OwedIndex {
@@ -747,6 +789,7 @@ impl OwedIndex {
         self.slots.push(OweSlot {
             room: room_id, start, end,
             rid: Arc::from(rid.as_str()), frm, frm_fold: who_id, key, to: SmallIds::from_sorted(to_ids),
+            review_ask: row.is_review_ask(),
         });
         self.index_slot(idx);
         self.live += 1;
@@ -838,7 +881,16 @@ impl OwedIndex {
         #[cfg(test)]
         CATCH_UP_CALLS.with(|c| c.set(c.get() + 1));
         self.owners = crate::needs_act::owner_names(&store.settings());
-        let policy = AliasPolicySnapshot::load(store);
+        let alias_map = crate::roster::load_alias_map(store);
+        let same_alias_arc = self.has_alias_policy
+            && self.alias_policy_src.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, &alias_map));
+        let (policy, mut need_rescan) = if same_alias_arc {
+            (std::mem::take(&mut self.alias_policy), false)
+        } else {
+            let next = AliasPolicySnapshot::from_map(&alias_map);
+            let changed = self.has_alias_policy && self.alias_policy != next;
+            (next, changed)
+        };
         let mut listed = Vec::new();
         let mut complete = true;
         for (dm, kind, w) in [(false, "room-namespace", "rooms"), (true, "dm-namespace", "dm")] {
@@ -848,10 +900,9 @@ impl OwedIndex {
             }
         }
         let listed_set: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
-        let mut need_rebuild = self.has_alias_policy && self.alias_policy != policy;
         let gone: Vec<String> = self.rooms.keys().filter(|r| !listed_set.contains(r.as_str())).cloned().collect();
         for r in gone {
-            if self.rooms.get(&r).is_some_and(|st| st.had_answers) { need_rebuild = true; }
+            if self.rooms.get(&r).is_some_and(|st| st.had_answers) { need_rescan = true; }
             self.drop_room_slots(&r);
         }
         let mut metas = Vec::with_capacity(listed.len());
@@ -865,24 +916,24 @@ impl OwedIndex {
                             && !st.unterminated
                             && m.size() >= st.off
                             && st.dm_target.as_deref() == dm_target.as_deref();
-                        if !self.unchanged_room(&room, &m, dm_target.as_deref()) && !append_only && st.had_answers { need_rebuild = true; }
+                        if !self.unchanged_room(&room, &m, dm_target.as_deref()) && !append_only && st.had_answers { need_rescan = true; }
                     }
                     metas.push((room, m, dm_target));
                 }
                 Err(e) => {
-                    if self.rooms.get(&room).is_some_and(|st| st.had_answers) { need_rebuild = true; }
+                    if self.rooms.get(&room).is_some_and(|st| st.had_answers) { need_rescan = true; }
                     self.drop_room_slots(&room);
                     faults.push(mk_fault("lane", &room, crate::readop::py_exc_name(&e)));
                 }
             }
         }
         for pass in 0..2 {
-            if need_rebuild { self.clear_all(); need_rebuild = false; }
+            if need_rescan { self.clear_all(); need_rescan = false; }
             let mut restart = false;
             for (room, meta, dm_target) in &metas {
                 if !self.unchanged_room(room, meta, dm_target.as_deref()) {
                     match self.fold_room(store, room, meta, dm_target.as_deref(), &policy) {
-                        Ok(true) if pass == 0 => { need_rebuild = true; restart = true; break; }
+                        Ok(true) if pass == 0 => { need_rescan = true; restart = true; break; }
                         Ok(_) => {}
                         Err(why) => { faults.push(mk_fault("index", room, why)); continue; }
                     }
@@ -892,9 +943,20 @@ impl OwedIndex {
             if !restart { break; }
         }
         self.alias_policy = policy;
+        self.alias_policy_src = Some(alias_map);
         self.has_alias_policy = true;
         self.compact_if_due();
         complete
+    }
+
+    fn sort_slots(&self, picked: BTreeSet<usize>) -> Vec<usize> {
+        let mut out: Vec<usize> = picked.into_iter().collect();
+        out.sort_by(|&a, &b| {
+            let (sa, sb) = (&self.slots[a], &self.slots[b]);
+            let (ra, rb) = (self.strings.resolve(sa.room), self.strings.resolve(sb.room));
+            (ra.starts_with(DM_PREFIX), ra, sa.start).cmp(&(rb.starts_with(DM_PREFIX), rb, sb.start))
+        });
+        out
     }
 
     fn collect_slots(&self, query: &Query<'_>) -> Vec<usize> {
@@ -926,13 +988,7 @@ impl OwedIndex {
                 }
             }
         }
-        let mut out: Vec<usize> = picked.into_iter().collect();
-        out.sort_by(|&a, &b| {
-            let (sa, sb) = (&self.slots[a], &self.slots[b]);
-            let (ra, rb) = (self.strings.resolve(sa.room), self.strings.resolve(sb.room));
-            (ra.starts_with(DM_PREFIX), ra, sa.start).cmp(&(rb.starts_with(DM_PREFIX), rb, sb.start))
-        });
-        out
+        self.sort_slots(picked)
     }
 }
 
@@ -1109,8 +1165,10 @@ fn decode_line(buf: &[u8]) -> Result<Row, &'static str> {
     }
 }
 
-fn read_row_span(store: &ChatStore, files: &mut OpenFiles, cache: &mut RowCache, room: &str, dev: u64, ino: u64, slot: &OweSlot) -> Result<Row, &'static str> {
-    let (start, end) = (slot.start, slot.end);
+#[allow(clippy::too_many_arguments)]
+fn read_row_span(store: &ChatStore, files: &mut OpenFiles, cache: &mut RowCache, room: &str, dev: u64, ino: u64, start: u64, end: u64) -> Result<Row, &'static str> {
+    #[cfg(test)]
+    ROW_SPAN_READS.with(|c| c.set(c.get() + 1));
     const ROTATED: &str = "rotated or unreadable since the ledger read it";
     let entry = files.entry(room.to_string()).or_insert_with(|| {
         // fail-open-allow: open errors return Err(ROTATED) and emit a closed row fault
@@ -1223,6 +1281,143 @@ pub(crate) fn answered(store: &ChatStore, who: &str, rid: &str) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_slot(
+    store: &ChatStore,
+    idx: &mut OwedIndex,
+    s: usize,
+    extra_from_names: Option<&BTreeSet<String>>,
+    acks_by_room: &mut HashMap<u32, Arc<crate::pending::AckMap>>,
+    files: &mut OpenFiles,
+    faults: &mut Vec<Fault>,
+) -> Option<Owe> {
+    let sl_room = idx.slots[s].room;
+    let sl_frm = idx.slots[s].frm;
+    let sl_start = idx.slots[s].start;
+    let sl_end = idx.slots[s].end;
+    let room_name = idx.strings.resolve(sl_room);
+    let frm_name = idx.strings.resolve(sl_frm);
+    let by_room = acks_by_room.entry(sl_room).or_insert_with(|| {
+        let (map, f) = crate::pending::ack_map_shared(store, room_name);
+        if let Some(f) = f { faults.push(mk_fault("acks", room_name, &f)); }
+        map
+    });
+    let sl = &idx.slots[s];
+    let file_by = by_room.get(sl.rid.as_ref());
+    let inline_by = idx.rooms.get(room_name).and_then(|st| st.inline_acks.get(sl.rid.as_ref()));
+    let has_tok = |want: &str| {
+        file_by.is_some_and(|b| b.contains(&Some(want.to_owned())))
+            || inline_by.is_some_and(|toks| toks.as_slice().iter().any(|&tid| idx.strings.resolve(tid) == want))
+    };
+    let withdrawn = has_tok(&format!("withdrawn:{frm_name}"))
+        || idx.alias_policy.groups.get(frm_name).is_some_and(|g| g.iter().any(|a| has_tok(&format!("withdrawn:{a}"))))
+        || extra_from_names.is_some_and(|names| names.iter().any(|n| has_tok(&format!("withdrawn:{n}"))));
+    if withdrawn { return None; }
+    let mut to: BTreeSet<String> = sl.to.as_slice().iter().map(|&id| idx.strings.resolve(id).to_string()).collect();
+    if file_by.is_some() || inline_by.is_some() {
+        let dm_tag = format!("room:{room_name}");
+        let dm_matches_room = |tok: &str| {
+            let lane = dm_room(tok);
+            lane == room_name || idx.alias_policy.links_lanes(&lane, room_name)
+        };
+        let dm_acked = file_by.is_some_and(|b| {
+            b.iter().any(|opt| opt.as_deref().is_some_and(|tok| tok != "withdrawn:None" && dm_matches_room(tok)))
+        }) || inline_by.is_some_and(|toks| {
+            toks.as_slice().iter().any(|&tid| dm_matches_room(idx.strings.resolve(tid)))
+        });
+        let acked_by_alias = |n: &str| {
+            has_tok(n) || idx.alias_policy.groups.get(n).is_some_and(|g| g.iter().any(|a| has_tok(a)))
+        };
+        to.retain(|n| !(acked_by_alias(n) || (*n == dm_tag && dm_acked)));
+    }
+    if to.is_empty() { return None; }
+    let (dev, ino) = idx.rooms.get(room_name).map_or((0, 0), |st| (st.dev, st.ino));
+    let room_owned = room_name.to_string();
+    let frm_owned = frm_name.to_string();
+    let rid_owned = sl.rid.to_string();
+    match read_row_span(store, files, &mut idx.cache, &room_owned, dev, ino, sl_start, sl_end) {
+        Ok(row) => Some(Owe { room: room_owned, dev, ino, end: sl_end, rid: rid_owned, frm: frm_owned, to, row }),
+        Err(why) => { faults.push(mk_fault("row", &room_owned, why)); None }
+    }
+}
+
+/// Scoped owed-index query for `reach::read(..., Some(sender), now)`: resolves only `sender`'s own
+/// outbound rows addressed to `roster_names`, plus peer review-ask rows only for the specific
+/// reviewers `sender` currently has an open review ask targeting (so `queue_position` matches the
+/// full-fleet scan identically without touching unrelated rooms or thrashing `ack_tails`).
+pub(crate) fn query_reach_for_sender(
+    store: &ChatStore,
+    sender_canon: &str,
+    roster_names: &BTreeSet<String>,
+    faults: &mut Vec<Fault>,
+) -> Vec<Owe> {
+    if sender_canon.is_empty() || roster_names.is_empty() {
+        return Vec::new();
+    }
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    idx.catch_up(store, faults);
+    let idx = &mut *idx;
+    idx.cache.resize(store.settings().usize("chat.owed_row_cache_bytes"));
+    let Some(sender_id) = idx.strings.get(sender_canon) else { return Vec::new() };
+    let mut roster_ids: Vec<u32> = roster_names.iter().filter_map(|n| idx.strings.get(n)).collect();
+    if roster_ids.is_empty() {
+        return Vec::new();
+    }
+    roster_ids.sort_unstable();
+    roster_ids.dedup();
+    let mut mine_picked = BTreeSet::new();
+    if let Some(sids) = idx.by_from.get(&sender_id) {
+        for &s in sids {
+            let sl = &idx.slots[s as usize];
+            if sl.to.as_slice().iter().any(|tid| roster_ids.binary_search(tid).is_ok()) {
+                mine_picked.insert(s as usize);
+            }
+        }
+    }
+    if mine_picked.is_empty() {
+        return Vec::new();
+    }
+    let mine_slots = idx.sort_slots(mine_picked);
+    let mut acks_by_room: HashMap<u32, Arc<crate::pending::AckMap>> = HashMap::new();
+    let mut files: OpenFiles = HashMap::new();
+    let mut out = Vec::with_capacity(mine_slots.len());
+    let mut reviewers_needed: Vec<u32> = Vec::new();
+    for s in mine_slots {
+        let is_review = idx.slots[s].review_ask;
+        if let Some(owe) = resolve_slot(store, idx, s, None, &mut acks_by_room, &mut files, faults) {
+            if is_review && crate::pending::epoch(owe.row.get("ts")).is_some() {
+                for cf in owe.to.iter().filter(|cf| cf.as_str() != sender_canon && roster_names.contains(cf.as_str())) {
+                    if let Some(rid) = idx.strings.get(cf) {
+                        insert_sorted(&mut reviewers_needed, rid);
+                    }
+                }
+            }
+            out.push(owe);
+        }
+    }
+    if reviewers_needed.is_empty() {
+        return out;
+    }
+    let mut peer_picked = BTreeSet::new();
+    for &rid in &reviewers_needed {
+        if let Some(sids) = idx.by_to.get(&rid) {
+            for &s in sids {
+                let sl = &idx.slots[s as usize];
+                if sl.review_ask && sl.frm != sender_id && sl.to.contains_sorted(rid) {
+                    peer_picked.insert(s as usize);
+                }
+            }
+        }
+    }
+    for s in idx.sort_slots(peer_picked) {
+        if let Some(owe) = resolve_slot(store, idx, s, None, &mut acks_by_room, &mut files, faults) {
+            out.push(owe);
+        }
+    }
+    out
+}
+
 /// Execute one or more queries against one caught-up snapshot of the incremental owed index.
 pub(crate) fn query_batch(store: &ChatStore, queries: &[Query<'_>], faults: &mut Vec<Fault>) -> Vec<Vec<Owe>> {
     let idx_arc = store_index(&store.chat_dir);
@@ -1230,52 +1425,18 @@ pub(crate) fn query_batch(store: &ChatStore, queries: &[Query<'_>], faults: &mut
     idx.catch_up(store, faults);
     let idx = &mut *idx;
     idx.cache.resize(store.settings().usize("chat.owed_row_cache_bytes"));
-    let mut acks_by_room: HashMap<String, Arc<crate::pending::AckMap>> = HashMap::new();
+    let mut acks_by_room: HashMap<u32, Arc<crate::pending::AckMap>> = HashMap::new();
     let mut files: OpenFiles = HashMap::new();
     let mut results = Vec::with_capacity(queries.len());
     for q in queries {
+        let extra_from = match q {
+            Query::From(names) => Some(names),
+            Query::To { .. } => None,
+        };
         let mut out = Vec::new();
         for s in idx.collect_slots(q) {
-            let sl = &idx.slots[s];
-            let room_name = idx.strings.resolve(sl.room).to_string();
-            let frm_name = idx.strings.resolve(sl.frm).to_string();
-            let by_room = acks_by_room.entry(room_name.clone()).or_insert_with(|| {
-                let (map, f) = crate::pending::ack_map_shared(store, &room_name);
-                if let Some(f) = f { faults.push(mk_fault("acks", &room_name, &f)); }
-                map
-            });
-            let file_by = by_room.get(sl.rid.as_ref());
-            let inline_by = idx.rooms.get(&room_name).and_then(|st| st.inline_acks.get(sl.rid.as_ref()));
-            let has_tok = |want: &str| {
-                file_by.is_some_and(|b| b.contains(&Some(want.to_owned())))
-                    || inline_by.is_some_and(|toks| toks.as_slice().iter().any(|&tid| idx.strings.resolve(tid) == want))
-            };
-            let withdrawn = has_tok(&format!("withdrawn:{frm_name}"))
-                || idx.alias_policy.groups.get(&frm_name).is_some_and(|g| g.iter().any(|a| has_tok(&format!("withdrawn:{a}"))))
-                || matches!(q, Query::From(names) if names.iter().any(|n| has_tok(&format!("withdrawn:{n}"))));
-            if withdrawn { continue; }
-            let mut to: BTreeSet<String> = sl.to.as_slice().iter().map(|&id| idx.strings.resolve(id).to_string()).collect();
-            if file_by.is_some() || inline_by.is_some() {
-                let dm_tag = format!("room:{room_name}");
-                let dm_matches_room = |tok: &str| {
-                    let lane = dm_room(tok);
-                    lane == room_name || idx.alias_policy.links_lanes(&lane, &room_name)
-                };
-                let dm_acked = file_by.is_some_and(|b| {
-                    b.iter().any(|opt| opt.as_deref().is_some_and(|tok| tok != "withdrawn:None" && dm_matches_room(tok)))
-                }) || inline_by.is_some_and(|toks| {
-                    toks.as_slice().iter().any(|&tid| dm_matches_room(idx.strings.resolve(tid)))
-                });
-                let acked_by_alias = |n: &str| {
-                    has_tok(n) || idx.alias_policy.groups.get(n).is_some_and(|g| g.iter().any(|a| has_tok(a)))
-                };
-                to.retain(|n| !(acked_by_alias(n) || (*n == dm_tag && dm_acked)));
-            }
-            if to.is_empty() { continue; }
-            let (dev, ino) = idx.room_dev_ino(sl.room);
-            match read_row_span(store, &mut files, &mut idx.cache, &room_name, dev, ino, sl) {
-                Ok(row) => out.push(Owe { room: room_name, dev, ino, end: sl.end, rid: sl.rid.to_string(), frm: frm_name, to, row }),
-                Err(why) => faults.push(mk_fault("row", &room_name, why)),
+            if let Some(owe) = resolve_slot(store, idx, s, extra_from, &mut acks_by_room, &mut files, faults) {
+                out.push(owe);
             }
         }
         results.push(out);
@@ -1616,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn prior_hotfix_7df0ea0fc148_same_inode_rewrite_reopens_the_fold() {
+    fn hotfix_7df0ea0fc148_same_inode_rewrite_reopens_the_fold() {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!(
             "fleetd-owedindex-7df0ea0fc148-{}-{}",

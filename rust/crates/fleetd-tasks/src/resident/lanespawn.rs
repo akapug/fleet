@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn mount_snapshot_reads_once_per_tick_and_publishes_native_lane_spawn_json() {
-        let dir = std::env::temp_dir().join(format!("current-lanespawn-snap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-lanespawn-snap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));

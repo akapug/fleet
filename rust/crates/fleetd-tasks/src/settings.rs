@@ -166,9 +166,19 @@ pub struct AutoMeld {
     pub prior_asks: bool,
     /// `meld.auto_open_alert_seat`: optional seat paged on auto-meld failure or duplicate seed epochs.
     pub alert_seat: String,
+    /// `meld.auto_open_triggers`: the task events (`claim`, `handoff`, `update`) that open the meld.
+    pub triggers: Vec<String>,
+    /// `meld.auto_open_prior_asks_timeout_s`: seconds one cv call for the `PRIOR ASKS` row may run.
+    pub prior_asks_timeout_s: u64,
+    /// `meld.auto_open_prior_asks_budget_s`: seconds all cv calls for one `PRIOR ASKS` row may take together.
+    pub prior_asks_budget_s: u64,
     /// `sessions.cv_exe`: the cv executable for `PRIOR ASKS` recall (default `"cv"`).
     pub cv_exe: String,
 }
+
+/// The key and named default of [`Settings::stopped_seat_rows_h`] (the dead-seat sweep's stopped-seat half).
+pub const STOPPED_SEAT_ROWS_H: &str = "tasks.stopped_seat_rows_h";
+pub const STOPPED_SEAT_ROWS_H_DEFAULT: f64 = 24.0;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -201,11 +211,20 @@ pub struct Settings {
     pub lanes: Lanes,
     /// `tasks.qa_label`: the label a close that owes a seen-working record holds the row with; empty turns the hold off.
     pub qa_label: String,
+    /// `tasks.roadmap_label`: open rows with this label are excluded from the second list count; empty excludes none.
+    pub roadmap_label: String,
     /// Require project custody and row-specific evidence on terminal task writes.
     pub strict_close: bool,
     pub stale_days: f64,
     pub due_move_max_h: f64,
     pub integrator_seat: String,
+    /// `seats.rest_rows_to` (fleetd-seats ROWS_TO_KEY): `lead` hands a seat's open rows to its project lead while a rest a
+    /// person ordered stands (`handoff::dead_seat_sweep`), as its addressed chat rows are routed; `hold` leaves them. When the
+    /// rest ends the sweep hands back every row its lead still holds from it (`handoff::return_rested_rows`), either way.
+    pub rest_rows_to: String,
+    /// `tasks.stopped_seat_rows_h`: hours a seat may read proven stopped (Asleep, Crashed, Saved only) with no live harness
+    /// before the dead-seat sweep hands its open rows to their project lead (`handoff::dead_seat_sweep`); 0 turns that off.
+    pub stopped_seat_rows_h: f64,
     pub exception_priorities: Vec<String>,
     pub gc_trash_dir: String,
     /// Advisory `stalled_lanes.*` knobs. An invalid value leaves advice UNKNOWN, not task settings unread.
@@ -392,7 +411,7 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("{}: {e}", fab_file.display())),
         };
-        let (fab, fleet) = (Catalog::shipped_fab(), Catalog::shipped_fleet());
+        let (fab, fleet) = (Catalog::shipped_fab(), Catalog::shipped_fleet_arc());
         let mine: Vec<&String> = set.keys().filter(|k| fab.has(k) && !fleet.has(k)).collect();
         let Some(home) = fab_file.parent().and_then(Path::parent).filter(|_| !mine.is_empty()) else { return Ok(()) };
         let product = Product::fab(home, Some(root), fab);
@@ -448,6 +467,7 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
+        by_word(&mut values);
         let fab_file = fab_file(&home_or_empty(&values, "tasks.fab_home")?);
         let fab_stat = fab_stamp(&fab_file);   // before it is read, so a write in between is read again
         Settings::fab_over(root, &fab_file, &mut values)?;
@@ -533,7 +553,7 @@ impl Settings {
                 stale_for: Duration::from_secs(count(v, "work.board_kept_s", 60, 0, 86_400)? + count(v, "work.board_stale_max_s", 600, 0, 86_400)?),
             },
             show_comment_count: count(v, "follow.show_comment_count", 5, 0, 100)? as usize,
-            ledger_seat_projects: list(v, "follow.ledger_seat_projects", &["fleet", "fleet-main", "arc", "fabric"])?,
+            ledger_seat_projects: list(v, "follow.ledger_seat_projects", &["fleet", "arc", "fabric"])?,
             archive_trigger_pct: count(v, "tasks.archive_trigger_pct", 85, 10, 99)?,
             record_history_max_rows: count(v, "tasks.record_history_max_rows", 131_072, 1, 1 << 30)? as usize,
             record_history_max_bytes: count(v, "tasks.record_history_max_bytes", 64 << 20, 1, 1 << 40)? as usize,
@@ -565,15 +585,22 @@ impl Settings {
                 team_roles: words(v, "project_state.team_roles", &["lead", "builder", "reviewer", "checker"])?,
             },
             qa_label: text(v, "tasks.qa_label", "awaiting-qa")?,
+            roadmap_label: text(v, "tasks.roadmap_label", "roadmap")?,
             strict_close: switch(v, "tasks.strict_close", true)?,
             stale_days: number(v, "tasks.stale_days", 14.0, 0.0, 365.0)?,
             due_move_max_h: number(v, "task.due_move_max_h", 24.0, 0.0, 8760.0)?,
             integrator_seat: text(v, "seats.integrator_seat", "")?,
+            rest_rows_to: text(v, fleetd_seats::duty::ROWS_TO_KEY, fleetd_seats::duty::ROWS_TO_DEFAULT)?,
+            stopped_seat_rows_h: number(v, STOPPED_SEAT_ROWS_H, STOPPED_SEAT_ROWS_H_DEFAULT, 0.0, 8760.0)?,
             exception_priorities: list(v, "bones.goal.ledger_exception_priorities", &["P3"])?,
             gc_trash_dir: text(v, "work.gc_trash_dir", "~/.fleet/_global/.state/work-trash")?,
             gc_per_pass: count(v, "work.gc_per_pass", 32, 0, 10_000)? as usize,
             gc_trash_keep: count(v, "work.gc_trash_keep", 256, 0, 1_000_000)? as usize,
-            gc_land_record: text(v, "work.gc_land_record", "~/.local/state/current-land/land_runs.jsonl")?,
+            gc_land_record: text(
+                v,
+                "work.gc_land_record",
+                &format!("~/.local/state/{}/land_runs.jsonl", crate::retire::LAND_QUEUE_NAME),
+            )?,
             gc_landed_idle_s: count(v, "work.gc_landed_idle_s", 3_600, 0, 30 * 86_400)? as i64,
             gc_idle_s: count(v, "work.gc_idle_s", 259_200, 0, 365 * 86_400)? as i64,
             reap_abandon_days: count(v, "work.reap.abandon_days", 14, 0, 365)?,
@@ -698,6 +725,9 @@ impl Settings {
                 peers: list(v, "meld.auto_open_peers", &[])?,
                 prior_asks: switch(v, "meld.auto_open_prior_asks", true)?,
                 alert_seat: text(v, "meld.auto_open_alert_seat", "")?,
+                triggers: list(v, "meld.auto_open_triggers", &["claim", "update"])?,
+                prior_asks_timeout_s: count(v, "meld.auto_open_prior_asks_timeout_s", 15, 1, 600)?,
+                prior_asks_budget_s: count(v, "meld.auto_open_prior_asks_budget_s", 20, 1, 600)?,
                 cv_exe: {
                     let exe = text(v, "sessions.cv_exe", "cv")?;
                     if exe.is_empty() { "cv".to_owned() } else { exe }
@@ -800,6 +830,46 @@ pub(crate) fn list(v: &Map<String, Value>, key: &str, default: &[&str]) -> Resul
     }
 }
 
+fn by_word(values: &mut Map<String, Value>) {
+    if values.is_empty() {
+        return;
+    }
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    for (key, over) in values.iter_mut() {
+        let Some(base) = keyed_base(key) else { continue };
+        let Some(over_words) = words(over) else { continue };
+        *over = Value::Array(
+            fleetd_infra::settings_keyed::merge_words(&base, &over_words)
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        );
+    }
+}
+
+/// The shipped base words of a keyed setting, or None when the catalog does not hold `key` as a keyed list. Built
+/// once per process over the cached catalog's Arcs (a shallow, shared borrow), never a per-call deep clone: the
+/// catalog holds duty 11's own value type (PyJson), not serde_json's, so its two fields are read through it.
+fn keyed_base(key: &str) -> Option<Vec<String>> {
+    static BASES: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>> = std::sync::OnceLock::new();
+    let bases = BASES.get_or_init(|| {
+        let (fleet, _) = fleetd_store::settings::catalog::Catalog::shipped_merged_arcs();
+        let mut out = std::collections::HashMap::new();
+        for (k, entry) in &fleet.keys {
+            if entry.get("keyed") != Some(&fleetd_store::settings::val::Value::Bool(true)) {
+                continue;
+            }
+            let Some(fleetd_store::settings::val::Value::Array(xs)) = entry.get("default") else { continue };
+            out.insert(
+                k.clone(),
+                xs.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect(),
+            );
+        }
+        out
+    });
+    bases.get(key).cloned()
+}
+
 pub(crate) fn text(v: &Map<String, Value>, key: &str, default: &str) -> Result<String, String> {
     match v.get(key) {
         None => Ok(default.to_owned()),
@@ -833,31 +903,31 @@ pub(crate) fn words(v: &Map<String, Value>, key: &str, default: &[&str]) -> Resu
 mod tests {
     use super::*;
 
-    fn root_with(tag: &str, settings: &str, prior_book: bool) -> std::path::PathBuf {
+    fn root_with(tag: &str, settings: &str, shared_book: bool) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!("current-settings-{tag}-{}-{nanos}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleetd-settings-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(root.join("chat")).unwrap();
         std::fs::write(root.join("settings.json"), settings).unwrap();
-        if prior_book {
+        if shared_book {
             std::fs::write(root.join("chat/.claims.json"), b"{}\n").unwrap();
         }
         root
     }
 
     #[test]
-    fn the_old_path_override_is_refused_beside_priors_book() {
+    fn the_old_path_override_is_refused_beside_shared_book() {
         let root = root_with("mixed", r#"{"custody.claims_file": ".claims.json"}"#, true);
-        let why = Settings::load(&root).expect_err("a second book was opened beside prior's");
+        let why = Settings::load(&root).expect_err("a second book was opened beside the shared book");
         assert!(why.contains("custody.claims_file"), "{why}");
         let declared = root_with("declared", r#"{"custody.claims_file": ".claims.json", "custody.mode": "standalone"}"#, true);
-        let why = Settings::load(&declared).expect_err("a declared standalone root beside prior's book opened a second one");
+        let why = Settings::load(&declared).expect_err("a declared standalone root beside the shared book opened a second one");
         assert!(why.contains("in use"), "{why}");
     }
 
     #[test]
     fn a_fresh_mixed_root_with_no_book_yet_refuses_the_override() {
         let root = root_with("fresh-mixed", r#"{"custody.claims_file": ".claims.json"}"#, false);
-        let why = Settings::load(&root).expect_err("absence of prior's book was taken as standalone");
+        let why = Settings::load(&root).expect_err("absence of the shared book was taken as standalone");
         assert!(why.contains("custody.mode"), "{why}");
         let bad = root_with("bad-mode", r#"{"custody.mode": "solo"}"#, false);
         assert!(Settings::load(&bad).expect_err("an unknown mode was taken").contains("custody.mode"));

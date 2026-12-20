@@ -142,7 +142,26 @@ fn fence_timing(store: &ChatStore) -> (Duration, Duration) {
     (fleetd_infra::time::safe_duration_secs(s.number("chat.shared_lock_wait_s")), fleetd_infra::time::safe_duration_secs(s.number("chat.session_fence_retry_s")))
 }
 
-fn session_veto(store: &ChatStore, session: &str) -> Result<bool, String> {
+pub(crate) fn write_veto(store: &ChatStore, session: &str, active: bool, seat: &str) -> Result<(), String> {
+    session_veto(store, session)?;
+    let path = veto_path(store, session)?;
+    let prior: Value = match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "session veto is UNKNOWN".to_string())?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(_) => return Err("session veto is UNKNOWN".into()),
+    };
+    let mut history: Vec<Value> = prior.get("history").and_then(Value::as_array).cloned().unwrap_or_default();
+    history.push(json!({"at": crate::store::now_ts(), "active": active, "seat": seat, "by": "native join/bind"}));
+    let kept = usize::try_from(store.settings().int("seats.session_veto_history_kept").max(1)).unwrap_or(1);
+    let history = history.split_off(history.len().saturating_sub(kept));
+    let generation = prior.get("gen").and_then(Value::as_i64).unwrap_or(0) + 1;
+    let doc = json!({"v": 1, "session": session, "active": active, "seat": seat, "gen": generation, "history": history});
+    let dir = path.parent().ok_or("session veto directory is UNKNOWN")?;
+    std::fs::DirBuilder::new().mode(0o700).recursive(true).create(dir).map_err(|e| format!("session veto directory: {e}"))?;
+    crate::store::atomic_write(&path, doc.to_string().as_bytes()).map_err(|e| format!("session veto: {e}"))
+}
+
+pub(crate) fn session_veto(store: &ChatStore, session: &str) -> Result<bool, String> {
     let err = || "session veto is UNKNOWN".to_string();
     let bytes = match fleetd_infra::fs::read_regular(&veto_path(store, session)?) {
         Ok(b) => b,

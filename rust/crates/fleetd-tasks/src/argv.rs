@@ -1,7 +1,7 @@
 
 use serde_json::{Map, Value};
 
-pub const TASK_USAGE: &str = "usage: fab task show ID [--json] [--ledger native|union] | list [--all] [--all-projects] [--owner SEAT | --mine] [--json] [--evidence] | history ID | priorities [--all] [--json] | handoff ID SEAT [--because TEXT] | claim ID [--because TEXT] [--force --reason TEXT [--apply]] | add TITLE... --act TEXT (--due WHEN | --recheck DUR) [--owner SEAT|UNOWNED] [--priority P0-P3] [--title TEXT] [--criterion TEXT]... [--ref REF]... [--affects SEAT]... [--go-live-down TEXT] | comment ID TEXT... | close ID [--open-children-stay] REASON... | observed ID --evidence TEXT [--close] | update ID (--priority P0-P3 | --project NAME --because TEXT | --due WHEN --because TEXT | --recheck DUR --because TEXT | --add-label LABEL... | --remove-label LABEL...)\n       `observed` RECORDS what was seen and leaves the row OPEN; `close`, or `observed --close`, ENDS it.\n       --affects SEAT STOPS that seat: its process rests until the row's go-live step is recorded. It needs --go-live-down TEXT (what that step does that needs the seat down) and an author who is the owner, the seat itself or its lead, and never names a lead. A row that only concerns a seat mentions it in chat instead.\n       A close or observation that cites a commit is accepted when every sha it names is a commit on the trunk, and, when the row names a path, the commit touches it; a citation that does not verify is refused with the reason.\n       Clock updates require the row owner, project lead or configured integrator; each extension is at most task.due_move_max_h hours.\n       report --producer --cause REF --event-id ID --priority P0-P3 --project NAME [--note TEXT] [--ref REF] [--kind KIND] [--owner SEAT] [--act TEXT (--due WHEN | --recheck DUR)] -- TITLE...\n       place ID (--on SEAT | --move-to SEAT | --hold WHY) --role ROLE --brief REV [--why TEXT] | place ID --release WHY\n       A report creating new work requires --act and a due/recheck clock; counting an open cause keeps its act, owner and clock.\nReads need 3's goal and task record, the same one `fab goal` and `fleet step` write; ID is task/N, goal/N, a project's id (fleet/446), or N or #N, which names only your own project's record and refuses otherwise. A task enters the record with `fab task add TITLE --act TEXT --due WHEN` (which mints the next task/N) or `fleet step task/N --act TEXT --due WHEN` on an id you hold; handoff names its new owner seat. `handoff ID [ID...] SEAT` hands every named row to that seat under one ledger read, and sends one notice per previous holder, naming every row it gave up. `fab task claim ID` is the one door a seat takes a row through: it writes `claimed:<seat>` and refuses a row another seat already holds, naming the holder.";
+pub const TASK_USAGE: &str = "usage: fab task show ID [--json] [--ledger native|union] [--project NAME] | list [--all] [--all-projects] [--owner SEAT | --mine] [--project NAME] [--json] [--evidence] | history ID [--json] | priorities [--all] [--all-projects] [--owner SEAT | --mine] [--project NAME] [--json] | handoff ID SEAT [--because TEXT] | claim ID [--because TEXT] [--force --reason TEXT [--apply]] | add TITLE... --act TEXT (--due WHEN | --recheck DUR) [--owner SEAT|UNOWNED] [--priority P0-P3] [--title TEXT] [--criterion TEXT]... [--ref REF]... [--affects SEAT]... [--go-live-down TEXT] [--project NAME] | comment ID TEXT... | close ID [--open-children-stay] [--repo PATH] [--cause WORD] REASON... | observed ID --evidence TEXT [--close [--cause WORD]] [--open-children-stay] [--repo PATH] | update ID (--priority P0-P3 | --project NAME --because TEXT | --due WHEN --because TEXT | --recheck DUR --because TEXT | --add-label LABEL... | --remove-label LABEL... | --ref PATH [--ref PATH]... --because TEXT)\n       `observed` RECORDS what was seen and leaves the row OPEN; `close`, or `observed --close`, ENDS it.\n       --affects SEAT STOPS that seat: its process rests until the row's go-live step is recorded. It needs --go-live-down TEXT (what that step does that needs the seat down) and an author who is the owner, the seat itself or its lead, and never names a lead. A row that only concerns a seat mentions it in chat instead.\n       A close or observation that cites a commit is accepted when every sha it names is a commit on the trunk, and, when the row names a path, the commit touches it; a citation that does not verify is refused with the reason.\n       Clock updates require the row owner, project lead or configured integrator; each extension is at most task.due_move_max_h hours.\n       `update --ref PATH --because TEXT` corrects the repo-relative path the row named: the row's owner, its project's lead or the configured integrator may do it, the row's own refs take the new path, and the record's history keeps the old one beside the new with the reason. A close after it proves its commit against the corrected path.\n       report --producer --cause REF --event-id ID --priority P0-P3 --project NAME [--note TEXT] [--ref REF] [--kind KIND] [--owner SEAT] [--act TEXT (--due WHEN | --recheck DUR)] -- TITLE...\n       place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY\n       A report creating new work requires --act and a due/recheck clock; counting an open cause keeps its act, owner and clock.\nReads need 3's goal and task record, the same one `fab goal` and `fleet step` write; ID is task/N, goal/N, a project's id (fleet/446), or N or #N, which names only your own project's record and refuses otherwise. A task enters the record with `fab task add TITLE --act TEXT --due WHEN` (which mints the next task/N) or `fleet step task/N --act TEXT --due WHEN` on an id you hold; handoff names its new owner seat. `handoff ID [ID...] SEAT` hands every named row to that seat under one ledger read, and sends one notice per previous holder, naming every row it gave up. `fab task claim ID` is the one door a seat takes a row through: it writes `claimed:<seat>` and refuses a row another seat already holds, naming the holder.";
 
 const SWITCHES: [&str; 11] = [
     "--all",
@@ -75,9 +75,9 @@ pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
         rest: &[],
     }),
     ("comment", FlagSpec { switches: &[], valued: &[], rest: &[] }),
-    ("close", FlagSpec { switches: &["--open-children-stay"], valued: &["--repo"], rest: &[] }),
-    ("observed", FlagSpec { switches: &["--close", "--open-children-stay"], valued: &["--evidence", "--repo"], rest: &[] }),
-    ("update", FlagSpec { switches: &[], valued: &["--priority", "--project", "--due", "--recheck", "--add-label", "--remove-label", "--because"], rest: &[] }),
+    ("close", FlagSpec { switches: &["--open-children-stay"], valued: &["--repo", "--cause"], rest: &[] }),
+    ("observed", FlagSpec { switches: &["--close", "--open-children-stay"], valued: &["--evidence", "--repo", "--cause"], rest: &[] }),
+    ("update", FlagSpec { switches: &[], valued: &["--priority", "--project", "--due", "--recheck", "--add-label", "--remove-label", "--because", "--ref"], rest: &[] }),
     ("standdown", FlagSpec { switches: &[], valued: &["--until"], rest: &[] }),
     ("report", FlagSpec {
         switches: &["--producer"],
@@ -86,7 +86,7 @@ pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
     }),
     ("place", FlagSpec {
         switches: &[],
-        valued: &["--on", "--move-to", "--hold", "--role", "--brief", "--release", "--why"],
+        valued: &["--on", "--move-to", "--hold", "--role", "--brief", "--release", "--why", "--wait-for"],
         rest: &[],
     }),
 ];
@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_reads_the_usage_as_prior_does() {
+    fn the_guard_parses_usage_and_rejects_unknown_flags() {
         assert_eq!(
             unknown_flag(&w(&["add", "x", "--act", "--frob"])),
             None,
@@ -445,54 +445,191 @@ mod tests {
         );
     }
 
-    /// The parity teeth meta asked for: SUBVERB_FLAGS must hold every flag the parser arms accept.
-    fn table_parity(sub: &str, switches: &[&str], valued: &[&str]) {
-        let spec = SUBVERB_FLAGS
-            .iter()
-            .find(|(name, _)| *name == sub)
-            .map(|(_, spec)| spec)
-            .unwrap_or_else(|| panic!("SUBVERB_FLAGS has no {sub} row"));
-        let mut expected: Vec<&str> = switches.to_vec();
-        expected.extend_from_slice(valued);
-        expected.sort_unstable();
-        let mut held: Vec<&str> = spec.switches.to_vec();
-        held.extend_from_slice(spec.valued);
-        held.sort_unstable();
-        assert_eq!(
-            held, expected,
-            "SUBVERB_FLAGS[\"{sub}\"] and its parser arm disagree: the table must hold exactly the flags the parser accepts"
-        );
+    /// What `sub`'s own parser reads, read off the parser's own table, as (switches, valued): leg_flags over TASK_FLAGS
+    /// for the read legs and add (verbs.rs `cmd_task`), handoff.rs READS over TASK_FLAGS, places.rs NAMES, report.rs
+    /// OPTS, and the fenced verbs' argparse table (verbs.rs `fenced_opts`, update.rs OPTS among them). No expectation
+    /// here is copied by hand: a flag a parser gains is a flag these tests demand of the table and of the usage.
+    fn parsed(sub: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+        let (mut switches, mut valued) = (Vec::new(), Vec::new());
+        match sub {
+            "show" | "list" | "history" | "priorities" | "add" | "handoff" => {
+                let reads: &[&str] = if sub == "handoff" { &crate::handoff::READS } else { crate::verbs::leg_flags(sub) };
+                for Flag(flag, dest, arity) in &TASK_FLAGS {
+                    if reads.contains(dest) {
+                        if *arity == Arity::Switch { switches.push(*flag) } else { valued.push(*flag) }
+                    }
+                }
+            }
+            "place" => valued.extend(crate::places::NAMES.iter().map(|(flag, _)| *flag)),
+            "report" => {
+                for Opt(flag, _, takes, _) in &crate::report::OPTS {
+                    if *takes { valued.push(*flag) } else { switches.push(*flag) }
+                }
+            }
+            "claim" | "comment" | "close" | "observed" | "standdown" | "update" => {
+                for Opt(flag, _, takes, _) in crate::verbs::fenced_opts(sub).0 {
+                    if *takes { valued.push(*flag) } else { switches.push(*flag) }
+                }
+            }
+            _ => panic!("name the parser for fab task {sub} instead of assuming observed's flags"),
+        }
+        switches.sort_unstable();
+        valued.sort_unstable();
+        (switches, valued)
+    }
+
+    /// The page `fab task SUB --help` prints (verbs.rs `task_call`).
+    fn help_page(sub: &str) -> &'static str {
+        if sub == "standdown" { crate::verbs::STANDDOWN_USAGE } else { TASK_USAGE }
+    }
+
+    fn task_ops() -> impl Iterator<Item = &'static str> {
+        crate::SERVED_OPS.into_iter().filter_map(|op| op.strip_prefix("task."))
+    }
+
+    /// The grammar of a help page: TASK_USAGE's lines before its closing prose paragraph.
+    fn grammar(page: &str) -> &str {
+        page.split("\nReads need").next().unwrap_or(page)
+    }
+
+    /// The clauses of `page` that spell `sub`: each grammar line, past "usage: fab task ", split at every `|` outside
+    /// brackets, keeping the pieces whose first word is the verb (`place ID ... | place ID --release WHY` is two).
+    fn clauses<'a>(page: &'a str, sub: &str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for line in grammar(page).lines() {
+            let line = line.trim_start();
+            let line = line.strip_prefix("usage: fab task ").unwrap_or(line);
+            let (mut depth, mut start) = (0i32, 0);
+            let mut pieces = Vec::new();
+            for (i, c) in line.char_indices() {
+                match c {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    '|' if depth == 0 => {
+                        pieces.push(&line[start..i]);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            pieces.push(&line[start..]);
+            out.extend(pieces.into_iter().map(str::trim).filter(|p| p.split_whitespace().next() == Some(sub)));
+        }
+        out
+    }
+
+    /// `flag` as a whole word of `text`: `--all` is not named by `--all-projects`.
+    fn names(text: &str, flag: &str) -> bool {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).any(|word| word == flag)
     }
 
     #[test]
+    fn a_clause_only_names_its_own_whole_flags() {
+        let page = "usage: fab task list [--owner SEAT | --mine] [--all-projects] [--bad--json] | history ID [--json]";
+        let list = clauses(page, "list");
+        assert_eq!(list.len(), 1);
+        assert!(names(list[0], "--mine"));
+        assert!(!names(list[0], "--all"));
+        assert!(!names(list[0], "--json"));
+    }
+
+    /// The parity teeth meta asked for: SUBVERB_FLAGS must hold exactly the flags the parser arms accept, read off the arms themselves.
+    #[test]
     fn the_table_holds_every_flag_every_parser_arm_accepts() {
-        // leg_flags (verbs.rs): the read verbs' taker pool, the source of truth cmd_task checks foreign flags against.
-        table_parity("show", &["--json"], &["--ledger", "--project"]);
-        table_parity(
-            "list",
-            &["--all", "--all-projects", "--mine", "--json", "--evidence"],
-            &["--owner", "--project"],
-        );
-        table_parity("history", &["--json"], &[]);
-        table_parity("priorities", &["--all", "--all-projects", "--mine", "--json"], &["--owner", "--project"]);
-        // The fenced Opt match (verbs.rs) and the dedicated parsers behind it.
-        table_parity("handoff", &[], &["--because"]); // handoff.rs: TASK_FLAGS then refuses every field but because
-        table_parity("claim", &["--force", "--apply"], &["--because", "--reason"]);
-        table_parity("comment", &[], &[]);
-        table_parity("close", &["--open-children-stay"], &["--repo"]);
-        table_parity("observed", &["--close", "--open-children-stay"], &["--evidence", "--repo"]); // the fenced `_` default arm
-        table_parity("update", &[], &["--priority", "--project", "--due", "--recheck", "--add-label", "--remove-label", "--because"]); // update.rs OPTS
-        table_parity("standdown", &[], &["--until"]);
-        table_parity(
-            "report",
-            &["--producer"],
-            &["--cause", "--event-id", "--priority", "--project", "--note", "--kind", "--owner", "--act", "--due", "--recheck", "--ref"],
-        ); // report.rs OPTS
-        table_parity(
-            "place",
-            &[],
-            &["--on", "--move-to", "--hold", "--release", "--role", "--brief", "--why"],
-        ); // places.rs `names`
+        // Walking only the table would silently stop checking any verb whose row went missing.
+        let mut served: Vec<_> = task_ops().collect();
+        let mut listed: Vec<_> = SUBVERB_FLAGS.iter().map(|(name, _)| *name).collect();
+        served.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(listed, served, "SUBVERB_FLAGS must have one row per task.* op");
+        for (sub, spec) in SUBVERB_FLAGS {
+            let mut held = (spec.switches.to_vec(), spec.valued.to_vec());
+            held.0.sort_unstable();
+            held.1.sort_unstable();
+            assert_eq!(held, parsed(sub), "SUBVERB_FLAGS[\"{sub}\"] and its parser arm disagree (switches, valued)");
+        }
+    }
+
+    #[test]
+    fn help_lists_every_flag() {
+        let mut unsaid = Vec::new();
+        for sub in task_ops() {
+            let clauses = clauses(help_page(sub), sub);
+            assert!(!clauses.is_empty(), "fab task {sub} --help prints no clause for {sub}");
+            let (switches, valued) = parsed(sub);
+            for flag in switches.iter().chain(&valued) {
+                if !clauses.iter().any(|c| names(c, flag)) {
+                    unsaid.push(format!("fab task {sub} {flag}"));
+                }
+            }
+        }
+        assert!(unsaid.is_empty(), "parsed but not in the verb's usage clause: {}", unsaid.join(", "));
+        // `task mirror` is served through cli.run, past the task.* tables above (lib.rs), with its own page: every flag its
+        // taker reads (taskmirror.rs FLAGS, --dry-run among them) is on that page too.
+        for Flag(flag, _, _) in &crate::taskmirror::FLAGS {
+            if !names(crate::taskmirror::USAGE, flag) {
+                unsaid.push(format!("fab task mirror {flag}"));
+            }
+        }
+        assert!(unsaid.is_empty(), "parsed but not on fab task mirror's page: {}", unsaid.join(", "));
+        // place's own refusal page (places.rs USAGE) is the clause TASK_USAGE prints for it, word for word.
+        assert!(TASK_USAGE.contains(crate::places::USAGE.trim_start_matches("usage: fab task ")), "places::USAGE drifted from TASK_USAGE");
+    }
+
+    /// The Go string literals of one source line, unescaped (\n, \t, \", \\).
+    fn go_literals(line: &str) -> Vec<String> {
+        let (mut out, mut cur, mut inside, mut esc) = (Vec::new(), String::new(), false, false);
+        for c in line.chars() {
+            match (inside, esc, c) {
+                (false, _, '"') => inside = true,
+                (false, _, _) => {}
+                (true, true, c) => {
+                    cur.push(match c { 'n' => '\n', 't' => '\t', c => c });
+                    esc = false;
+                }
+                (true, false, '\\') => esc = true,
+                (true, false, '"') => {
+                    out.push(std::mem::take(&mut cur));
+                    inside = false;
+                }
+                (true, false, c) => cur.push(c),
+            }
+        }
+        out
+    }
+
+    /// The line the shipped client holds that starts with `prefix` in `file`: the last go/kept-client patch (applied in
+    /// name order, as scripts/build-kept-fleet applies them) that writes such a line, else the vendored go/client's.
+    fn client_line(file: &str, prefix: &str) -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../go");
+        let mut patches: Vec<_> = std::fs::read_dir(root.join("kept-client"))
+            .expect("go/kept-client reads")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "patch"))
+            .collect();
+        patches.sort();
+        let mut found = None;
+        for p in &patches {
+            let text = std::fs::read_to_string(p).expect("patch reads");
+            if let Some(line) = text.lines().filter_map(|l| l.strip_prefix('+')).rfind(|l| l.trim_start().starts_with(prefix)) {
+                found = Some(line.to_owned());
+            }
+        }
+        found.unwrap_or_else(|| {
+            let text = std::fs::read_to_string(root.join("client").join(file)).expect("vendored client reads");
+            text.lines().find(|l| l.trim_start().starts_with(prefix)).unwrap_or_else(|| panic!("{file} holds no {prefix}")).to_owned()
+        })
+    }
+
+    #[test]
+    fn the_client_page_is_this_page() {
+        let read = client_line("cmd/fabc/reads.go", "return \"Create a task: \"");
+        let page = go_literals(&read).into_iter().find(|l| l.contains("usage: fab task")).expect("readUsage(\"task\") names the usage");
+        assert_eq!(page, format!(".\n{}\n", grammar(TASK_USAGE)), "fabc readUsage(\"task\") is not TASK_USAGE: add a go/kept-client patch that makes it so");
+        let standdown = client_line("cmd/fleet/commandusage.go", "usage = \"usage: fab task standdown");
+        assert_eq!(go_literals(&standdown).concat(), crate::verbs::STANDDOWN_USAGE, "the client's standdown page drifted");
+        let place = client_line("cmd/fleet/commandusage.go", "usage = \"usage: fab task place");
+        assert_eq!(go_literals(&place).concat().lines().next(), Some(crate::places::USAGE), "the client's place page drifted");
     }
 
     /// The regression itself, from the other side: every flag the parser arms accept must pass the guard, a foreign leg
@@ -501,34 +638,9 @@ mod tests {
     /// task priorities --mine` did exactly that.
     #[test]
     fn the_guard_answers_every_flag_the_arms_accept() {
-        let accepted: &[(&str, &[&str])] = &[
-            ("show", &["--json", "--ledger", "--project"]),
-            ("list", &["--all", "--all-projects", "--mine", "--json", "--evidence", "--owner", "--project"]),
-            ("history", &["--json"]),
-            ("priorities", &["--all", "--all-projects", "--mine", "--json", "--owner", "--project"]),
-            ("handoff", &["--because"]),
-            ("claim", &["--force", "--apply", "--because", "--reason"]),
-            ("comment", &[]),
-            ("close", &["--open-children-stay", "--repo"]),
-            ("observed", &["--close", "--open-children-stay", "--evidence", "--repo"]),
-            ("update", &["--priority", "--project", "--due", "--recheck", "--add-label", "--remove-label", "--because"]),
-            ("standdown", &["--until"]),
-            (
-                "report",
-                &[
-                    "--producer", "--cause", "--event-id", "--priority", "--project", "--note", "--kind", "--owner",
-                    "--act", "--due", "--recheck", "--ref",
-                ],
-            ),
-            ("place", &["--on", "--move-to", "--hold", "--release", "--role", "--brief", "--why"]),
-        ];
-        for (sub, flags) in accepted {
-            let valued = SUBVERB_FLAGS
-                .iter()
-                .find(|(name, _)| *name == *sub)
-                .map(|(_, spec)| spec.valued)
-                .unwrap_or(&[][..]);
-            for flag in *flags {
+        for (sub, _) in SUBVERB_FLAGS {
+            let (switches, valued) = parsed(sub);
+            for flag in switches.iter().chain(&valued) {
                 let mut words = vec![(*sub).to_string()];
                 words.push(flag.to_string());
                 if valued.contains(flag) {

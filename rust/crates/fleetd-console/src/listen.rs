@@ -2,7 +2,7 @@
 
 use crate::door::OwnerDoor;
 use crate::http::{write_http_response, Console, HttpResponse};
-use fleetd_infra::accept::{AcceptLimits, Acceptor};
+use fleetd_infra::accept::{shutdown_tcp_listener, AcceptLimits, Acceptor};
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -12,8 +12,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+/// Which door an accepted stream arrived on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ListenerKind { Loopback, Tailnet, Lan }
+pub enum ListenerKind { Loopback, Tailnet, TailnetTls, Lan }
 
 /// Validated tailnet listener binding and allowed peer set (always includes the bind IP itself).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -293,6 +294,7 @@ pub fn bind_local_ipc(socket: &Path, limits: AcceptLimits) -> Result<Arc<Accepto
 pub struct HttpServerHandle {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    listener: Mutex<Option<Arc<TcpListener>>>,
     join: Mutex<Option<JoinHandle<()>>>,
     #[cfg(all(test, target_os = "linux"))]
     accept_tid_rx: Mutex<Option<std::sync::mpsc::Receiver<u32>>>,
@@ -312,7 +314,12 @@ impl HttpServerHandle {
     pub fn addr(&self) -> SocketAddr { self.addr }
     pub fn stop(&self) {
         if self.stop.swap(true, Ordering::SeqCst) { return; }
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        let woke = lock_unpoison(&self.listener)
+            .take()
+            .is_some_and(|l| shutdown_tcp_listener(&l).is_ok());
+        if !woke || cfg!(not(target_os = "linux")) {
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        }
         if let Some(handle) = lock_unpoison(&self.join).take() { let _ = handle.join(); }
     }
 }
@@ -360,10 +367,13 @@ fn serve_tcp_pool<F, R>(
     refuse: R,
 ) -> io::Result<HttpServerHandle>
 where
-    F: Fn(&mut TcpStream, IpAddr, &AtomicBool) + Send + Sync + 'static,
+    F: Fn(TcpStream, IpAddr, &AtomicBool, u16) + Send + Sync + 'static,
     R: Fn(&mut TcpStream, IpAddr) + Send + 'static,
 {
     let (addr, stop) = (listener.local_addr()?, Arc::new(AtomicBool::new(false)));
+    let listener = Arc::new(listener);
+    let accept_listener = Arc::clone(&listener);
+    let serving_port = addr.port();
     let stop_flag = Arc::clone(&stop);
     #[cfg(all(test, target_os = "linux"))]
     let (accept_tid_tx, accept_tid_rx) = std::sync::mpsc::sync_channel(1);
@@ -382,7 +392,7 @@ where
         let mut err_streak = 0u32;
         loop {
             if stop_flag.load(Ordering::SeqCst) { break; }
-            let (mut stream, peer) = match listener.accept() {
+            let (mut stream, peer) = match accept_listener.accept() {
                 Ok((stream, peer)) => { err_streak = 0; (stream, peer) }
                 Err(err) => {
                     if stop_flag.load(Ordering::SeqCst) { break; }
@@ -432,8 +442,8 @@ where
                                 st.idle = st.idle.saturating_sub(1);
                             }
                         };
-                        let Some((mut s, ip)) = job else { break; };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&mut s, ip, &closing)));
+                        let Some((s, ip)) = job else { break; };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(s, ip, &closing, serving_port)));
                     }
                 }) {
                     Ok(wh) => workers.push(wh),
@@ -441,6 +451,8 @@ where
                 }
             }
         }
+        let _ = shutdown_tcp_listener(&accept_listener);
+        drop(accept_listener);
         {
             let mut st = lock_unpoison(&queue.0);
             st.closed = true;
@@ -452,6 +464,7 @@ where
     Ok(HttpServerHandle {
         addr,
         stop,
+        listener: Mutex::new(Some(listener)),
         join: Mutex::new(Some(handle)),
         #[cfg(all(test, target_os = "linux"))]
         accept_tid_rx: Mutex::new(Some(accept_tid_rx)),
@@ -467,7 +480,43 @@ pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: Li
     if kind == ListenerKind::Loopback { console.warm_on_start(); }
     let metrics = Arc::clone(console.metrics());
     serve_tcp_pool(listener, "fleetd-console-http", "fleetd-console-req", max_workers, timeout,
-        move |s, _ip, closing| { if let Ok(peer) = s.peer_addr() { let _ = console.serve_peer(s, peer, kind, closing); } },
+        move |mut s, _ip, closing, serving_port| { if let Ok(peer) = s.peer_addr() { let _ = console.serve_peer(&mut s, peer, kind, closing, serving_port); } },
+        move |s, _ip| {
+            metrics.note_listener_refusal();
+            let _ = write_http_response(s, HttpResponse::plain(503, "too many connections waiting; retry shortly"), false);
+        })
+}
+
+/// Start serving `console` on an already-bound `TcpListener`, wrapping every accepted stream in the
+/// TLS transport (`crate::tls`) BEFORE the console's HTTP dispatch: same bounds, same peer identity,
+/// same refusal answer, and no plaintext path on this listener. The caller starts it only on the
+/// tailnet door and only when `console.tls` is on (fail closed: a handshake failure ends the
+/// connection, never a downgrade).
+pub fn start_console_tls_http(
+    listener: TcpListener,
+    console: Arc<Console>,
+    kind: ListenerKind,
+    config: Arc<rustls::server::ServerConfig>,
+) -> io::Result<HttpServerHandle> {
+    let (timeout, max_workers) = (console.settings().request_timeout(), console.settings().max_connections.saturating_add(4).max(4));
+    let metrics = Arc::clone(console.metrics());
+    serve_tcp_pool(listener, "fleetd-console-tls", "fleetd-console-tls-req", max_workers, timeout,
+        move |s, _ip, closing, serving_port| {
+            // The wrap is the whole point: a peer that does not complete the handshake never reaches
+            // serve_peer, and its connection ends (fail closed). The peer identity serve_peer sees is
+            // the TCP peer the accept loop read, unchanged.
+            let peer = match s.peer_addr() {
+                Ok(peer) => peer,
+                Err(_) => return,
+            };
+            let Ok(mut tls) = crate::tls::wrap_server(s, Arc::clone(&config)) else {
+                return;
+            };
+            let _ = console.serve_peer(&mut tls, peer, kind, closing, serving_port);
+            // A TLS session ends with close_notify, not a bare TCP close: rustls does not send it on
+            // drop, so without this the peer's read ends in UnexpectedEof instead of a clean EOF.
+            tls.send_close_notify();
+        },
         move |s, _ip| {
             metrics.note_listener_refusal();
             let _ = write_http_response(s, HttpResponse::plain(503, "too many connections waiting; retry shortly"), false);
@@ -479,7 +528,7 @@ pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: Li
 pub fn start_door_http(listener: TcpListener, door: Arc<OwnerDoor>) -> io::Result<HttpServerHandle> {
     let timeout = Duration::from_secs(door.settings().read_timeout_s.max(1));
     serve_tcp_pool(listener, "fleetd-door-http", "fleetd-door-req", DOOR_MAX_WORKERS, timeout,
-        move |s, ip, _| { let _ = door.handle_stream(s, ip); },
+        move |mut s, ip, _, _| { let _ = door.handle_stream(&mut s, ip); },
         move |s, _ip| {
             let _ = write_http_response(s, HttpResponse::plain(503, "owner door busy: too many connections waiting; retry shortly"), true);
         })
@@ -544,8 +593,7 @@ mod tests {
             .count()
     }
 
-    // Reads this server's own accept-thread CPU from Linux `/proc/self/task/<tid>/stat`; off Linux
-    // the reader would return Duration::ZERO and assert vacuously.
+    // Missing schedstat readings are not evidence of an idle accept thread.
     #[cfg(target_os = "linux")]
     #[test]
     fn accept_error_loops_do_not_busy_spin_on_console_and_door() {
@@ -562,9 +610,9 @@ mod tests {
         let console_srv = start_console_http(listener, console, ListenerKind::Loopback).unwrap();
         let console_tid = wait_accept_tid(&console_srv);
         thread::sleep(Duration::from_millis(50));
-        let c0 = fleetd_infra::proc::task_cpu(console_tid).unwrap_or(Duration::ZERO);
+        let c0 = fleetd_infra::proc::task_cpu(console_tid).expect("read console accept thread CPU");
         thread::sleep(Duration::from_millis(300));
-        let c1 = fleetd_infra::proc::task_cpu(console_tid).unwrap_or(Duration::ZERO);
+        let c1 = fleetd_infra::proc::task_cpu(console_tid).expect("read console accept thread CPU");
         console_srv.stop();
         let console_cpu = c1.saturating_sub(c0);
 
@@ -575,9 +623,9 @@ mod tests {
         let door_srv = start_door_http(door_listener, door).unwrap();
         let door_tid = wait_accept_tid(&door_srv);
         thread::sleep(Duration::from_millis(50));
-        let d0 = fleetd_infra::proc::task_cpu(door_tid).unwrap_or(Duration::ZERO);
+        let d0 = fleetd_infra::proc::task_cpu(door_tid).expect("read door accept thread CPU");
         thread::sleep(Duration::from_millis(300));
-        let d1 = fleetd_infra::proc::task_cpu(door_tid).unwrap_or(Duration::ZERO);
+        let d1 = fleetd_infra::proc::task_cpu(door_tid).expect("read door accept thread CPU");
         door_srv.stop();
         let door_cpu = d1.saturating_sub(d0);
 
@@ -596,13 +644,30 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let door = Arc::new(OwnerDoor::new_unpublished(OwnerDoorSettings { port, read_timeout_s: 3, ..Default::default() }, Arc::new(NoDoorBackend)).unwrap());
         let srv = start_door_http(listener, door).unwrap();
-        let mut conns = Vec::with_capacity(48);
-        for _ in 0..48 { conns.push(TcpStream::connect(srv.addr()).unwrap()); }
-        thread::sleep(Duration::from_millis(200));
-        let spawned = count_live_worker_tids(&srv, "fleetd-door-req");
+        assert_eq!(DOOR_MAX_WORKERS, 16, "owner door worker budget");
+        // One more than the workers plus the two-worker-width queue. Any dial
+        // can be refused: a late worker can free a queue slot before the last dial.
+        let conns: Vec<_> = (0..=3 * DOOR_MAX_WORKERS).map(|_| {
+            let s = TcpStream::connect(srv.addr()).unwrap();
+            s.set_nonblocking(true).unwrap();
+            s
+        }).collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let refused = || conns.iter().rev().any(|s| {
+            let mut status = [0; 12];
+            matches!(s.peek(&mut status), Ok(12)) && &status == b"HTTP/1.1 503"
+        });
+        while std::time::Instant::now() < deadline {
+            if lock_unpoison(&srv.worker_tids).len() >= DOOR_MAX_WORKERS && refused() { break; }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        assert!(refused(), "an overflow connection must receive a 503");
+        let live = count_live_worker_tids(&srv, "fleetd-door-req");
         drop(conns);
         srv.stop();
-        assert!(spawned <= 32, "start_door_http spawned {spawned} unbounded request threads for 48 connections");
+        assert_eq!(live, DOOR_MAX_WORKERS, "live door workers under saturation");
+        // stop joins even a surplus worker that had not registered at sampling time.
+        assert_eq!(lock_unpoison(&srv.worker_tids).len(), DOOR_MAX_WORKERS);
     }
 
     #[test]
@@ -728,5 +793,32 @@ mod tests {
             expand_name(DEFAULT_HOST_NAME, "Dev-MacBook.example\n"),
             "fleet-dev-macbook.localhost"
         );
+    }
+
+    /// Regression for `front_keeps_tls_after_setup_and_releases_it_in_stop_web` (`ConnectionReset`
+    /// under parallel load in `job_3df7ff4b43d8c23ce6f48b7b`): if a concurrent `fork()` child still
+    /// holds a `SOCK_CLOEXEC` duplicate of the listening descriptor until `execve()`, `close()` alone
+    /// leaves the socket in `TCP_LISTEN`, so a dial after `stop()` enters the accept queue and fails
+    /// with `ConnectionReset` when the child execs instead of receiving `ConnectionRefused`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_shuts_down_tcp_listener_even_with_inherited_fd() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _inherited = listener.try_clone().unwrap();
+        let door = Arc::new(
+            OwnerDoor::new_unpublished(
+                OwnerDoorSettings { port: addr.port(), read_timeout_s: 1, ..Default::default() },
+                Arc::new(NoDoorBackend),
+            )
+            .unwrap(),
+        );
+        let srv = start_door_http(listener, door).unwrap();
+        srv.stop();
+        let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .expect_err("stop must transition listener out of TCP_LISTEN even while an inherited fd is open");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        let rebound = TcpListener::bind(addr).expect("stopped listener port must be immediately rebindable");
+        drop(rebound);
     }
 }

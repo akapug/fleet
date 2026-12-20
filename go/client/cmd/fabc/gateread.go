@@ -1,11 +1,5 @@
 package main
 
-// fab gate list and fab gate show, served here: the gate receipt ledger's two readers, ported from fabd/gate.py
-// (cmd_list, cmd_show, print_row, evidence, standing) and fabd/gateread.py (find, receipt_rows, newest,
-// _lines_backward, _restore) with fabd/gatereceipt.py's receipt_id, so a read of the ledger runs no Python
-// (the Rust-sole switch's removal witness counted both, 12-02). The output is the Python reader's, byte for byte:
-// tests/fabd/test_gate_read_native.py holds every shape against the Python functions on one ledger. Bare fab gate
-// (run, join, import, reconcile, audits) is still fabd/gate.py, the receipt writer.
 
 import (
 	"bufio"
@@ -30,7 +24,6 @@ import (
 	"github.com/akapug/fleet/client/internal/pyval"
 )
 
-// gatePage is fabd/gate.py's usage block (its docstring's second paragraph), what `fab gate list|show --help` prints.
 const gatePage = "    fab gate [run] [--repo DIR] [--serial] [--json] [--label L] [--host NODE] [--cores N|MIN:MAX] [--min-core-speed D]\n" +
 	"                                          [--p0|--research|--priority C] [--strict WHY]\n" +
 	"                                          [--no-supersede]  keep an older queued run of this branch's gate (default: a newer\n" +
@@ -50,8 +43,6 @@ const gatePage = "    fab gate [run] [--repo DIR] [--serial] [--json] [--label L
 	"    fab gate reconcile [--json]           import every finished gate job whose client died before it could (a client\n" +
 	"                                          signalled away hands its job to a detached `--join` itself; this is for a SIGKILL)\n"
 
-// gateHelp answers fabd/gate.py main's help asks: a list/show child asking help before any --, with gate.py's page.
-// Any other help ask is fabc's own gate usage.
 func gateHelp(args []string) (string, bool) {
 	if len(args) > 0 && (args[0] == "list" || args[0] == "show") {
 		for _, word := range args[1:] {
@@ -67,7 +58,6 @@ func gateHelp(args []string) (string, bool) {
 	return gateUsage, asksHelp(args)
 }
 
-// The receipt ledger's names (fabd/gatereceipt.py RECEIPTS, TEXT_CAP, PROTOCOL_EXIT; fabd/gateread.py ID, BLOCK).
 const (
 	gateLedger       = "gate-receipts.jsonl"
 	gateTextCap      = 500
@@ -186,6 +176,9 @@ func gateIdentity(row *pyval.Obj) string {
 	}
 	if row.Get("quarantine") != nil {
 		parts = append(parts, "quarantine-v1", dump(row.Get("quarantine")))
+	}
+	if row.Has("shards") {
+		parts = append(parts, "gate-shards-v1", dump(row.Get("shards")))
 	}
 	if gateHas(row, "failure_record") {
 		parts = append(parts, "failure-record-v8", row.Get("failure_total"), row.Get("failure_diagnostics_omitted"),
@@ -596,7 +589,6 @@ func pyOr(v any, fallback string) string {
 	return fallback
 }
 
-// gateEvidence is fabd/gate.py evidence: the binding token first, the rest for a human.
 func gateEvidence(row *pyval.Obj) string {
 	host, _ := row.Get("host").(*pyval.Obj)
 	declared, _ := row.Get("suite_command").(*pyval.Obj)
@@ -672,7 +664,6 @@ func gateGit(repo string, args ...string) (int, string) {
 	return rc, strings.TrimFunc(out.String(), pyval.Space)
 }
 
-// gateStanding is fabd/gate.py standing: whether the receipt's head stands on this checkout's trunk, read now.
 func gateStanding(row *pyval.Obj, cwd string) *pyval.Obj {
 	answer := func(state string, ref, sha any, reason string) *pyval.Obj {
 		out := pyval.NewObj()
@@ -712,7 +703,7 @@ func gateStanding(row *pyval.Obj, cwd string) *pyval.Obj {
 			}
 		}
 	}
-	reasons := map[string]string{ // gen 1 trunk_standing's sentences, word for word
+	reasons := map[string]string{
 		"ancestor": "its head is on " + where + " by ancestry",
 		"patch-equivalent": "its head is not on " + where + " by ancestry, but the same CONTENT is — the normal shape " +
 			"after a rebase, and the state an ancestry check would call missing",
@@ -725,7 +716,6 @@ func gateStanding(row *pyval.Obj, cwd string) *pyval.Obj {
 	return answer(state, ref, at, reasons[state])
 }
 
-// gatePrintRow is fabd/gate.py print_row.
 func gatePrintRow(w io.Writer, row *pyval.Obj, asJSON bool) {
 	if asJSON {
 		out := row.Clone()
@@ -791,8 +781,6 @@ func gatePrintRow(w io.Writer, row *pyval.Obj, asJSON bool) {
 	fmt.Fprintln(w, "\n  "+gateEvidence(row))
 }
 
-// gateTake is fabd/gate.py _take: the first name before any --, removed; a valued one takes the next word, or name=V.
-// err is the SystemExit text when a valued flag ends the line.
 func gateTake(args []string, name string, valued bool) (rest []string, value string, found bool, err error) {
 	for i, word := range args {
 		if word == "--" {
@@ -814,7 +802,6 @@ func gateTake(args []string, name string, valued bool) (rest []string, value str
 	return args, "", false, nil
 }
 
-// cmdGateList is fabd/gate.py cmd_list.
 func cmdGateList(args []string) int {
 	args, _, asJSON, _ := gateTake(args, "--json", false)
 	args, raw, found, err := gateTake(args, "--limit", true)
@@ -859,7 +846,6 @@ func cmdGateList(args []string) int {
 	return 0
 }
 
-// cmdGateShow is fabd/gate.py cmd_show.
 func cmdGateShow(args []string) int {
 	args, _, asJSON, _ := gateTake(args, "--json", false)
 	if len(args) != 1 {

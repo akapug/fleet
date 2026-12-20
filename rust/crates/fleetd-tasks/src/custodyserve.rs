@@ -8,6 +8,7 @@ use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::json;
 use fleetd_seats::lifecycle;
 use fleetd_seats::record::Register;
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,12 +46,32 @@ const WIDTHS: [(&str, u64); 7] = [
     ("anthropic", 6),
 ];
 
+/// Initial byte capacity for the reused compact-JSON hashing buffer in `Estate::project_rows`:
+/// sized above a typical projected task row so cold readings avoid repeated reallocations while
+/// keeping per-call scratch memory bounded.
+const ROW_HASH_BUF_CAPACITY: usize = 4096;
+
 #[derive(Clone, Debug)]
 pub struct Domain {
     /// `<state root>` (`<global>/fleetd-front`): `seats/` holds this tree's seat records.
     pub state_root: PathBuf,
     /// The chat store directory (`<state root>/<fleetd.chat_dir>`), for the wake/notice effects.
     pub chat_dir: PathBuf,
+}
+
+impl Domain {
+    /// The seat duty over this domain's records, roster and rest state: what answers "who is this seat now" for a router
+    /// that stored a name earlier ([`fleetd_seats::duty::SeatsDuty::who_is_now`]).
+    pub(crate) fn seats(&self, global: &Path) -> fleetd_seats::duty::SeatsDuty {
+        fleetd_seats::duty::SeatsDuty::new(global, &self.state_root, Some(self.chat_dir.clone()))
+    }
+}
+
+#[derive(Default)]
+struct RowRevCache {
+    finished_view: Option<Arc<union::View>>,
+    finished: Arc<BTreeMap<String, Vec<String>>>,
+    revs: BTreeMap<String, (Arc<crate::ledger::Row>, Value, Value)>,
 }
 
 /// What the reading and effect ports share: the estate's paths and the task folds (`crate::Folds`): the duty's own,
@@ -62,11 +83,52 @@ struct Estate {
     root: PathBuf,
     domain: Domain,
     folds: Arc<crate::Folds>,
+    /// Lightweight per-`Arc<Row>` revision cache (`(Arc<Row>, native_rev, source_rev)`) and cached finished-row
+    /// index so repeated readings skip re-hashing unchanged rows and fail-fast seat checks never hash rows first.
+    rows_cache: Mutex<RowRevCache>,
+}
+
+/// Bit-exact structural JSON equality for row revision cache reuse across fresh `Arc<Row>`
+/// allocations (unsealed/rewritten ledger refolds and rebuilt `current_with_native` overlays):
+/// distinguishes integer vs float (`1` vs `1.0`) and signed zero (`-0.0` vs `0.0`) so identical
+/// rows always produce identical `serde_json` encodings.
+fn value_bit_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => {
+            x == y && (!x.is_f64() || x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits))
+        }
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| value_bit_eq(u, v))
+        }
+        (Value::Object(x), Value::Object(y)) => map_bit_eq(x, y),
+        _ => false,
+    }
+}
+
+fn map_bit_eq(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|((ka, va), (kb, vb))| {
+        if ka == kb {
+            value_bit_eq(va, vb)
+        } else {
+            b.get(ka).is_some_and(|vb| value_bit_eq(va, vb))
+        }
+    })
 }
 
 impl Estate {
     fn new(root: &Path, domain: Domain, folds: Arc<crate::Folds>) -> Estate {
-        Estate { root: root.to_path_buf(), domain, folds }
+        Estate {
+            root: root.to_path_buf(),
+            domain,
+            folds,
+            rows_cache: Mutex::new(RowRevCache::default()),
+        }
     }
 
     /// `queue_pull.read_tasks`' row source over this estate's own union reader: the routed union's view with the
@@ -75,10 +137,86 @@ impl Estate {
         // The duty's own reads save the checkpoint (Tasks::union_rows/task_union); the actuator's never do.
         self.folds.task_union(&self.root, st, false).map(|(view, _)| view)
     }
+
+    /// Finished row ids grouped by owner for `view`, cached by `Arc<union::View>` pointer identity.
+    fn finished_for(&self, view: &Arc<union::View>) -> Arc<BTreeMap<String, Vec<String>>> {
+        {
+            let cache = self.rows_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .finished_view
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, view))
+            {
+                return Arc::clone(&cache.finished);
+            }
+        }
+        let mut finished: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (rid, row) in view.iter() {
+            let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "closed" | "done" | "cancelled") {
+                if let Some(owner) = row.get("owner").and_then(Value::as_str) {
+                    finished.entry(owner.to_owned()).or_default().push(rid.clone());
+                }
+            }
+        }
+        let finished = Arc::new(finished);
+        let mut cache = self.rows_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.finished_view = Some(Arc::clone(view));
+        cache.finished = Arc::clone(&finished);
+        finished
+    }
+
+    /// Project `view` into `task_reading` rows with `id`, `native_rev`, and `source_rev`, reusing cached
+    /// `(native_rev, source_rev)` pairs for every unchanged row (`Arc::ptr_eq` O(1) fast path plus
+    /// bit-exact structural fallback across refolded or overlaid `Arc<Row>` allocations) and streaming
+    /// sorted JSON without cloning.
+    fn project_rows(&self, view: &Arc<union::View>) -> Map<String, Value> {
+        let mut cache = self.rows_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hash_buf = Vec::with_capacity(ROW_HASH_BUF_CAPACITY);
+        let mut rows = Map::new();
+        let mut next_revs = BTreeMap::new();
+        for (rid, row) in view.iter() {
+            let mut value = (**row).clone();
+            value.insert("id".into(), Value::String(rid.clone()));
+            let (native_rev, source_rev) = match cache.revs.get(rid) {
+                Some((cached_row, native, source))
+                    if Arc::ptr_eq(cached_row, row) || map_bit_eq(cached_row, row) =>
+                {
+                    (native.clone(), source.clone())
+                }
+                _ => {
+                    #[cfg(test)]
+                    ROW_REVS_HASHED.with(|n| n.set(n.get() + 1));
+                    let native_rev = if value.get("state").is_some_and(|s| !s.is_null())
+                        && value
+                            .get("native_revision")
+                            .is_some_and(|r| !r.is_null())
+                    {
+                        value.get("native_revision").cloned().unwrap_or(Value::Null)
+                    } else {
+                        revision_map_with_buf(&value, &mut hash_buf)
+                    };
+                    value.insert("native_rev".into(), native_rev.clone());
+                    let source_rev = revision_map_with_buf(&value, &mut hash_buf);
+                    (native_rev, source_rev)
+                }
+            };
+            value.insert("native_rev".into(), native_rev.clone());
+            value.insert("source_rev".into(), source_rev.clone());
+            next_revs.insert(rid.clone(), (Arc::clone(row), native_rev, source_rev));
+            rows.insert(rid.clone(), Value::Object(value));
+        }
+        cache.revs = next_revs;
+        rows
+    }
 }
 
 #[derive(Default)]
-struct OutboxHold { snap: Option<Value>, fp: Option<(usize, usize, usize, usize)>, cursor: Option<String> }
+struct OutboxHold {
+    snap: Option<Arc<Value>>,
+    fp: Option<(usize, usize, usize, usize)>,
+    cursor: Option<String>,
+}
 
 /// The bound custody owner: the Actuator with this estate's ports, plus the estate itself for planning reads.
 pub struct Custody { actuator: Actuator, estate: Arc<Estate>, outbox: Mutex<OutboxHold> }
@@ -95,6 +233,7 @@ impl Custody {
         let (read_estate, effect_estate) = (Arc::clone(&estate), Arc::clone(&estate));
         Custody {
             actuator: Actuator::open(root, st)
+                .with_domain(domain.clone())
                 .reading(move || reading(&read_estate))
                 .effect(move |key, body| effect_inner(&effect_estate, key, body)),
             estate,
@@ -116,17 +255,32 @@ impl Custody {
         }
     }
 
-    fn held_or_snap(&self, now: f64) -> Value {
+    fn held_or_snap(&self, now: f64) -> Arc<Value> {
         let fp = self.actuator.fingerprint().ok();
         {
-            let hold = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(c), Some(s), Some(saved)) = (fp, hold.fp, hold.snap.as_ref()) {
-                if c == s && saved["state"].as_str() == Some("OK") { return Self::redate_snap(saved, now); }
+            let mut hold = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(c), Some(s)) = (fp, hold.fp) {
+                if c == s {
+                    if let Some(saved) = hold.snap.as_mut() {
+                        if saved["state"].as_str() == Some("OK") {
+                            #[cfg(test)]
+                            if Arc::strong_count(saved) > 1 {
+                                SNAP_CLONES.with(|n| n.set(n.get() + 1));
+                            }
+                            Self::redate_snap_in_place(Arc::make_mut(saved), now);
+                            return Arc::clone(saved);
+                        }
+                    }
+                }
             }
         }
-        let fresh = self.snap();
+        let fresh = Arc::new(self.snap());
         let mut hold = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
-        (hold.snap, hold.fp) = if fresh["state"].as_str() == Some("OK") { (Some(fresh.clone()), self.actuator.fingerprint().ok()) } else { (None, None) };
+        (hold.snap, hold.fp) = if fresh["state"].as_str() == Some("OK") {
+            (Some(Arc::clone(&fresh)), self.actuator.fingerprint().ok())
+        } else {
+            (None, None)
+        };
         fresh
     }
 
@@ -149,7 +303,7 @@ impl Custody {
         let snapshot = self.held_or_snap(now);
         let (mut picked, mut refilled) = (None, Value::Null);
         if snapshot["state"].as_str() == Some("OK") {
-            let _ = self.actuator.expire_leases(Some(&snapshot), None, false);
+            let _ = self.actuator.expire_leases(Some(snapshot.as_ref()), None, false);
             let mut candidates: Vec<String> = snapshot["seats"].as_object().into_iter().flat_map(|m| m.iter())
                 .filter(|(_, s)| s["running"].as_u64() == Some(0) && !truthy(&s["parked"]) && s.get("program_alive") != Some(&Value::Bool(false)))
                 .map(|(n, _)| n.clone()).collect();
@@ -223,7 +377,7 @@ impl Custody {
         if state["state"].as_str() != Some("OK") {
             return state.clone();
         }
-        let Some(target) = state["seats"].get(seat).cloned() else {
+        let Some(target) = state["seats"].get(seat) else {
             return json!({"state": "UNKNOWN", "why": "seat absent from custody reading"});
         };
         let live = match self.actuator.live() {
@@ -232,37 +386,32 @@ impl Custody {
                 return json!({"state": "UNKNOWN", "why": format!("custody settings unread: {e}")})
             }
         };
-        // `serving = dict(target, name=seat)`; the folded seat body already carries `name`.
-        let serving = target.clone();
         let st = match self.task_settings() {
             Ok(st) => st,
             Err(e) => {
                 return json!({"state": "UNKNOWN", "why": format!("task settings unread: {e}")})
             }
         };
-        let candidates: Vec<Value> = state["rows"]
+        let candidates: Vec<&Value> = state["rows"]
             .as_object()
             .into_iter()
             .flat_map(|m| m.values())
             .filter(|row| {
                 !truthy(&row["owner"])
                     && row["status"].as_str() == Some("open")
-                    && crate::actuator::serves_of(&serving, row, &live.any_project)
+                    && crate::actuator::serves_of(target, row, &live.any_project)
             })
-            .cloned()
             .collect();
-        let rows = ordered(board_order(candidates, &st), &st);
+        let rows = ordered_refs(candidates, &st);
         let mut reasons: Vec<Value> = Vec::new();
         for row in rows {
             if truthy(&row["owner"])
                 || row["status"].as_str() != Some("open")
-                || !crate::actuator::serves_of(&serving, &row, &live.any_project)
+                || !crate::actuator::serves_of(target, row, &live.any_project)
             {
                 continue;
             }
-            let advice = self
-                .actuator
-                .advise_doc(&row, &target, state, false);
+            let advice = self.actuator.advise_doc(row, target, state, false);
             if advice["state"].as_str() == Some("OK") {
                 let row_rev = row["rev"].as_u64().unwrap_or(0);
                 let seat_rev = target["rev"].as_u64().unwrap_or(0);
@@ -274,7 +423,7 @@ impl Custody {
                     seat_rev,
                     policy_rev,
                     approve,
-                    Actuator::claim_policy(state, &row, &target),
+                    Actuator::claim_policy(state, row, target),
                     actor,
                 );
             }
@@ -409,16 +558,18 @@ impl Custody {
         })
     }
 
-        fn redate_snap(saved: &Value, now: f64) -> Value {
-        let mut out = saved.clone();
-        if let Value::Object(m) = &mut out {
+    fn redate_snap_in_place(out: &mut Value, now: f64) {
+        if let Value::Object(m) = out {
             m.insert("at".into(), Value::from(now));
             m.insert("valid_until".into(), Value::from(now + 30.0));
             if let Some(Value::Array(pools)) = m.get_mut("pools") {
-                for pool in pools.iter_mut() { if let Value::Object(pm) = pool { pm.insert("valid_until".into(), Value::from(now + 30.0)); } }
+                for pool in pools.iter_mut() {
+                    if let Value::Object(pm) = pool {
+                        pm.insert("valid_until".into(), Value::from(now + 30.0));
+                    }
+                }
             }
         }
-        out
     }
 
     pub fn status(&self, seat: &str, limit: Option<u64>) -> Value {
@@ -491,14 +642,89 @@ fn setting_value(st: &Settings, doc: &Map<String, Value>, key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn revision(value: &Value) -> Value {
-    let hex = fleetd_infra::crypto::sha256_hex(
-        json::encode_compact_sorted(value)
-            .unwrap_or_default()
-            .as_bytes(),
-    );
+/// Zero-clone `Serialize` adapter emitting a `Value` with recursively sorted object keys.
+struct SortedValue<'a>(&'a Value);
+
+impl Serialize for SortedValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => SortedMap(map).serialize(serializer),
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&SortedValue(item))?;
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+/// Zero-clone `Serialize` adapter emitting a `Map` with keys in lexicographical order.
+struct SortedMap<'a>(&'a Map<String, Value>);
+
+impl Serialize for SortedMap<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut prev: Option<&str> = None;
+        let mut sorted = true;
+        for k in self.0.keys() {
+            if prev.is_some_and(|p| p > k.as_str()) {
+                sorted = false;
+                break;
+            }
+            prev = Some(k.as_str());
+        }
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        if sorted {
+            for (k, v) in self.0 {
+                map.serialize_entry(k, &SortedValue(v))?;
+            }
+        } else {
+            let mut entries: Vec<(&String, &Value)> = self.0.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in entries {
+                map.serialize_entry(k, &SortedValue(v))?;
+            }
+        }
+        map.end()
+    }
+}
+
+fn revision_map_with_buf(map: &Map<String, Value>, buf: &mut Vec<u8>) -> Value {
+    buf.clear();
+    if serde_json::to_writer(&mut *buf, &SortedMap(map)).is_err() {
+        buf.clear();
+    }
+    let hex = fleetd_infra::crypto::sha256_hex(buf);
     let head = &hex[..16.min(hex.len())];
     Value::from(u64::from_str_radix(head, 16).unwrap_or(0))
+}
+
+fn revision(value: &Value) -> Value {
+    let mut buf = Vec::new();
+    if serde_json::to_writer(&mut buf, &SortedValue(value)).is_err() {
+        buf.clear();
+    }
+    let hex = fleetd_infra::crypto::sha256_hex(&buf);
+    let head = &hex[..16.min(hex.len())];
+    Value::from(u64::from_str_radix(head, 16).unwrap_or(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROW_REVS_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SNAP_CLONES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn row_revs_hashed() -> u64 {
+    ROW_REVS_HASHED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn snap_clones() -> u64 {
+    SNAP_CLONES.with(std::cell::Cell::get)
 }
 
 fn origin_of(row: &Value) -> Option<&str> {
@@ -515,8 +741,15 @@ pub fn filed_epoch(row: &Value) -> Option<f64> {
 type BoardKey = (i64, (u8, f64), (u8, f64), (u8, String, u64, String));
 
 fn board_key(row: &Value, st: &Settings) -> BoardKey {
-    let map: Map<String, Value> = row.as_object().cloned().unwrap_or_default();
-    let (rank, sort) = record::rank_key(&map, &st.priorities, &st.rank);
+    let empty;
+    let map = match row.as_object() {
+        Some(m) => m,
+        None => {
+            empty = Map::new();
+            &empty
+        }
+    };
+    let (rank, sort) = record::rank_key(map, &st.priorities, &st.rank);
     let filed = filed_epoch(row);
     let filed_part = match filed {
         Some(at) => (0u8, at),
@@ -555,19 +788,37 @@ fn ordered(rows: Vec<Value>, st: &Settings) -> Vec<Value> {
         .into_iter()
         .enumerate()
         .map(|(i, r)| {
-            let map: Map<String, Value> = r.as_object().cloned().unwrap_or_default();
-            (
-                (
-                    record::rank_key(&map, &st.priorities, &st.rank).0,
-                    st.owner_first && origin_of(&r) != Some("owner"),
-                ),
-                i,
-                r,
-            )
+            let rank = match r.as_object() {
+                Some(map) => record::rank_key(map, &st.priorities, &st.rank).0,
+                None => record::rank_key(&Map::new(), &st.priorities, &st.rank).0,
+            };
+            let not_owner = st.owner_first && origin_of(&r) != Some("owner");
+            ((rank, not_owner), i, r)
         })
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     keyed.into_iter().map(|(_, _, r)| r).collect()
+}
+
+/// Zero-clone equivalent of `ordered(board_order(rows, st), st)` over borrowed row references for `refill_on`:
+/// identical rank -> owner_first -> board_key -> original-index order without cloning multi-KiB row bodies.
+fn ordered_refs<'a>(rows: Vec<&'a Value>, st: &Settings) -> Vec<&'a Value> {
+    let mut keyed: Vec<(bool, BoardOrd, usize, &'a Value)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let not_owner = st.owner_first && origin_of(r) != Some("owner");
+            (not_owner, board_key(r, st), i, r)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        a.1 .0
+            .cmp(&b.1 .0)
+            .then(a.0.cmp(&b.0))
+            .then_with(|| board_cmp(&a.1, &b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    keyed.into_iter().map(|(_, _, _, r)| r).collect()
 }
 
 type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
@@ -900,12 +1151,35 @@ pub fn slots_memo(
     now: f64,
     memo_s: f64,
 ) -> (Option<Value>, Option<String>, &'static str) {
-    if seat.is_empty() || seat == "." || seat == ".." || seat.contains(['/', '\\', '\0']) {
-        return (
+    let (doc, at) = match named_slots_memo(root, seat) {
+        Ok(read) => read,
+        Err((why, state)) => return (None, Some(why), state),
+    };
+    match at {
+        Some(at) if at >= 0.0 && now - at >= 0.0 && now - at < memo_s => (Some((*doc).clone()), None, "fresh"),
+        _ => (
             None,
-            Some(format!("the resident slots memo for {seat} did not read")),
-            "other",
-        );
+            Some(format!("the resident slots memo for {seat} is stale")),
+            "stale",
+        ),
+    }
+}
+
+/// When the seat's slots memo was last stamped, fresh or not: the last moment the resident counted a live harness of the
+/// seat (fleetd-planner seatlive.rs drops a seat whose harness is gone, so its memo stops moving). None: no memo, one that
+/// does not read, names another seat or is not v1, so the moment is UNKNOWN.
+pub fn slots_memo_at(root: &Path, seat: &str) -> Option<f64> {
+    named_slots_memo(root, seat).ok().and_then(|(_, at)| at).filter(|at| at.is_finite() && *at >= 0.0)
+}
+
+/// A slots memo doc that names its seat, with its `at` when the doc is v1.
+type NamedMemo = (std::sync::Arc<Value>, Option<f64>);
+
+/// The seat's slots memo doc when it reads as an object naming this seat, with its `at` when the doc is v1; Err: why it
+/// did not, and the memo state word (`missing` or `other`).
+fn named_slots_memo(root: &Path, seat: &str) -> Result<NamedMemo, (String, &'static str)> {
+    if seat.is_empty() || seat == "." || seat == ".." || seat.contains(['/', '\\', '\0']) {
+        return Err((format!("the resident slots memo for {seat} did not read"), "other"));
     }
     const SLOTS_MEMO_CACHE_CAP: usize = 512;
     type SlotsMemoCache = std::collections::HashMap<PathBuf, (FileStamp, std::sync::Arc<Value>)>;
@@ -955,43 +1229,21 @@ pub fn slots_memo(
         }
     };
     let Some(doc) = doc else {
-        return if std::fs::symlink_metadata(&path).is_ok() {
-            (
-                None,
-                Some(format!("the resident slots memo for {seat} did not read")),
-                "other",
-            )
+        return Err(if std::fs::symlink_metadata(&path).is_ok() {
+            (format!("the resident slots memo for {seat} did not read"), "other")
         } else {
-            (
-                None,
-                Some(format!("no resident slots memo for {seat}")),
-                "missing",
-            )
-        };
+            (format!("no resident slots memo for {seat}"), "missing")
+        });
     };
-    let named = doc["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat));
-    if !named {
-        return (
-            None,
-            Some(format!(
-                "the resident slots memo for {seat} names another seat"
-            )),
-            "other",
-        );
+    if !doc["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat)) {
+        return Err((format!("the resident slots memo for {seat} names another seat"), "other"));
     }
     let at = if fleetd_infra::json::py_eq_int(doc.get("v"), SLOTS_MEMO_VERSION as i64) {
         doc["at"].as_f64()
     } else {
         None
     };
-    match at {
-        Some(at) if at >= 0.0 && now - at >= 0.0 && now - at < memo_s => (Some((*doc).clone()), None, "fresh"),
-        _ => (
-            None,
-            Some(format!("the resident slots memo for {seat} is stale")),
-            "stale",
-        ),
-    }
+    Ok((doc, at))
 }
 
 pub fn pools_reading(root: &Path, now: f64, snapshot_name: &str) -> (Vec<Value>, Option<String>) {
@@ -1186,10 +1438,16 @@ fn seat_reading(
         lifecycle::RestReading::Unreadable(why) => Some(why.clone()),
         _ => None,
     };
-    let episode = lifecycle::episode(record).map_err(|e| format!("seat record unread: {name} ({e})"))?;
-    let episode_parked = episode
-        .as_ref()
-        .is_some_and(|e| !lifecycle::PARK_TERMINAL.contains(&e.phase.as_str()));
+    // An unreadable or mismatched wall_park custody record holds THIS seat (parked=true, walled=false)
+    // just as an unreadable rest record does, rather than aborting the entire fleet's custody census.
+    let (episode_parked, episode_why) = match lifecycle::episode(record) {
+        Ok(ep) => (
+            ep.as_ref()
+                .is_some_and(|e| !lifecycle::PARK_TERMINAL.contains(&e.phase.as_str())),
+            None,
+        ),
+        Err(why) => (false, Some(why)),
+    };
     let seat_record = register
         .get(name)
         .map_err(|e| format!("seat record unread: {name} ({e})"))?
@@ -1210,7 +1468,10 @@ fn seat_reading(
     // No lane-end reader and no process census are bound: running_rows stays empty, program_alive absent.
     let lanes_why = "no lane-end reader is bound here";
     let (width, width_why) = declared_width(doc, memo.as_ref(), family);
-    let mut why = rest_why.clone().or(memo_why);
+    let mut why = rest_why
+        .clone()
+        .or_else(|| episode_why.clone())
+        .or(memo_why);
     if why.is_none() {
         why = width_why.clone();
     }
@@ -1233,7 +1494,7 @@ fn seat_reading(
     seat.insert("width".into(), width.map(Value::from).unwrap_or(Value::Null));
     seat.insert(
         "parked".into(),
-        Value::Bool(episode_parked || resting || rest_why.is_some()),
+        Value::Bool(episode_parked || resting || rest_why.is_some() || episode_why.is_some()),
     );
     seat.insert("walled".into(), Value::Bool(episode_parked));
     seat.insert("running_rows".into(), json!([]));
@@ -1299,38 +1560,9 @@ fn reading(estate: &Estate) -> Result<Value, String> {
     let doc = settings_doc(&estate.root)?;
     let now = clock::now();
     let view = estate.task_view(&st)?;
-    let mut rows = Map::new();
-    let mut finished: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (rid, row) in view.iter() {
-        let mut value = (**row).clone();
-        let project = value
-            .get("project")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        value.insert("id".into(), Value::String(rid.clone()));
-        if let Some(p) = &project {
-            value.insert("project".into(), Value::String(p.clone()));
-        }
-        let native_rev = if value.get("state").is_some_and(|s| !s.is_null())
-            && value
-                .get("native_revision")
-                .is_some_and(|r| !r.is_null())
-        {
-            value.get("native_revision").cloned().unwrap_or(Value::Null)
-        } else {
-            revision(&Value::Object(value.clone()))
-        };
-        value.insert("native_rev".into(), native_rev);
-        let source_rev = revision(&Value::Object(value.clone()));
-        value.insert("source_rev".into(), source_rev);
-        let status = value.get("status").and_then(Value::as_str).unwrap_or("");
-        if matches!(status, "closed" | "done" | "cancelled") {
-            if let Some(owner) = value.get("owner").and_then(Value::as_str) {
-                finished.entry(owner.to_owned()).or_default().push(rid.clone());
-            }
-        }
-        rows.insert(rid.clone(), Value::Object(value));
-    }
+    let finished = estate.finished_for(&view);
+    // Validate and build seats BEFORE projecting/hashing all task rows so an unreadable seat record
+    // fails fast without burning CPU hashing thousands of rows only to discard them.
     // Seats: the register's names over the live records tree (old tree read for import only).
     let register = Register::new(
         estate.domain.state_root.join("seats"),
@@ -1364,6 +1596,7 @@ fn reading(estate: &Estate) -> Result<Value, String> {
         )?;
         seats.insert(name, body);
     }
+    let rows = estate.project_rows(&view);
     let snapshot_name = doc
         .get("evenpace.snapshot_name")
         .and_then(Value::as_str)
@@ -1374,7 +1607,8 @@ fn reading(estate: &Estate) -> Result<Value, String> {
     for key in POLICY_KEYS.iter().chain(CLAIM_KEYS.iter()) {
         policy.insert(key.to_string(), setting_value(&st, &doc, key));
     }
-    let policy_rev = revision(&Value::Object(policy.clone()));
+    let mut policy_buf = Vec::new();
+    let policy_rev = revision_map_with_buf(&policy, &mut policy_buf);
     let mut out = json!({
         "complete": true,
         "at": now,
@@ -2100,5 +2334,283 @@ mod hardening_w3_tests {
             rows_false[0]["id"], "task/1",
             "runnext.owner_first=false must preserve board order (older agent row first)"
         );
+    }
+
+    #[test]
+    fn ordered_refs_matches_ordered_board_order_across_ranks_origins_and_ties() {
+        let rows = vec![
+            json!({"id": "task/10", "priority": "P2", "status": "open", "origin": "owner", "ts": "2026-12-01T00:00:00Z"}),
+            json!({"id": "task/2", "priority": "P1", "status": "open", "origin": "agent", "ts": "2026-12-01T00:00:00Z"}),
+            json!({"id": "task/3", "priority": "P1", "status": "open", "origin": "owner", "ts": "2026-12-05T00:00:00Z"}),
+            json!({"id": "task/1", "priority": "P0", "status": "open", "origin": "agent", "ts": "2026-12-02T00:00:00Z"}),
+            json!({"id": "task/4", "priority": "P1", "status": "open", "origin": "owner", "ts": "2026-12-01T00:00:00Z"}),
+            json!({"id": "task/5", "priority": "P1", "status": "open", "origin": "agent", "ts": "2026-12-01T00:00:00Z"}),
+        ];
+        for owner_first in [true, false] {
+            let mut vals = Map::new();
+            vals.insert("runnext.owner_first".into(), json!(owner_first));
+            let st = Settings::from_values(&vals).unwrap();
+            let owned_ids: Vec<String> = ordered(board_order(rows.clone(), &st), &st)
+                .into_iter()
+                .map(|v| v["id"].as_str().unwrap().to_owned())
+                .collect();
+            let ref_ids: Vec<String> = ordered_refs(rows.iter().collect(), &st)
+                .into_iter()
+                .map(|v| v["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(ref_ids, owned_ids, "owner_first={owner_first}");
+        }
+    }
+
+    fn seed_outbox_fixture(tag: &str, rows: usize) -> (PathBuf, PathBuf, PathBuf, PathBuf, f64) {
+        let dir = std::env::temp_dir().join(format!("g5-custody-w3-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("global");
+        let state_root = dir.join("state");
+        let chat_dir = state_root.join("chat");
+        let fab_global = dir.join("fab").join("_global");
+        for d in [&global, &chat_dir, &state_root.join("seats"), &global.join(".state"), &fab_global] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            global.join("settings.json"),
+            json!({"custody.trust": "propose", "tasks.fab_home": dir.join("fab").to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join("registry.json"),
+            json!({"projects": {"proj": {"path": dir.join("repo").to_string_lossy()}}}).to_string(),
+        )
+        .unwrap();
+        let mut lines = String::new();
+        for i in 1..=rows {
+            let line = json!({
+                "id": format!("task/{i}"),
+                "project": "proj",
+                "status": "open",
+                "owner": Value::Null,
+                "title": format!("refill task {i}"),
+                "priority": "P1",
+                "refs": [],
+                "ts": "2026-12-05T00:00:00Z"
+            })
+            .to_string();
+            lines.push_str(&line);
+            lines.push('\n');
+        }
+        std::fs::write(fab_global.join("tasks.jsonl"), lines).unwrap();
+        std::fs::write(
+            fab_global.join("ledger-routes.json"),
+            json!({"schema": 1, "kind": "fab-ledger-routes", "projects": {}}).to_string(),
+        )
+        .unwrap();
+        let t = clock::now();
+        std::fs::write(
+            state_root.join("seats/alice.json"),
+            json!({"name": "alice", "family": "claude", "room": "proj"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join(".state/stopguard-slots-alice.json"),
+            json!({"v": 1, "seat": "alice", "at": t, "project": "proj", "family": "claude", "running": 0, "effective": 6}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join(".state/even-pace.json"),
+            json!({"ts": t, "fresh_until": t + 600.0,
+                   "pools": [{"family": "claude", "scope": "shared", "left_pct": 80.0, "state": "ON PACE", "quota_known": true}]})
+            .to_string(),
+        )
+        .unwrap();
+        (dir, global, state_root, chat_dir, t)
+    }
+
+    #[test]
+    fn invalid_wall_park_holds_only_that_seat_and_does_not_freeze_custody_outbox() {
+        let (dir, global, state_root, chat_dir, t) = seed_outbox_fixture("bad-wall-park", 8);
+        std::fs::write(
+            state_root.join("seats/bob.json"),
+            json!({
+                "seat": "bob",
+                "harness": "vendor-cli",
+                "family": "claude",
+                "room": "proj",
+                "wall_park": {
+                    "binding": {
+                        "seat": "old-bob",
+                        "harness": "vendor-cli",
+                        "worktree": "/tmp/old-bob",
+                        "agent_cmd": "agent",
+                        "pane_host": "orca",
+                        "handle": "term_1"
+                    },
+                    "hold": "watch",
+                    "id": "deadbeef",
+                    "phase": "cancelled",
+                    "process": {"pid": 42, "starttime": 100},
+                    "reset_at": t + 3600.0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join(".state/stopguard-slots-bob.json"),
+            json!({"v": 1, "seat": "bob", "at": t, "project": "proj", "family": "claude", "running": 0, "effective": 6}).to_string(),
+        )
+        .unwrap();
+
+        let st = Settings::load(&global).expect("settings load");
+        let domain = Domain { state_root, chat_dir };
+        let custody = Custody::open(&global, &domain, &st);
+
+        let first = custody.outbox_tick(t);
+        assert_eq!(first["state"].as_str(), Some("OK"), "one seat's invalid wall_park must not abort fleet reading: {first}");
+        assert_eq!(first["seat"].as_str(), Some("alice"), "invalid wall_park seat must be excluded from refill: {first}");
+        assert_eq!(first["refill"]["state"].as_str(), Some("proposed"), "{first}");
+
+        let store_doc: Value = serde_json::from_slice(&std::fs::read(global.join("custody.json")).unwrap()).unwrap();
+        let bob_body = &store_doc["bodies"]["seat"]["bob"];
+        assert_eq!(bob_body["parked"].as_bool(), Some(true), "bob must be held parked: {bob_body}");
+        assert_eq!(bob_body["walled"].as_bool(), Some(false), "unreadable wall_park must not claim a proven wall: {bob_body}");
+        assert_eq!(bob_body["why"].as_str(), Some("wall park custody UNKNOWN"), "{bob_body}");
+
+        // Next tick stays warm on the held snapshot: 0 store reads, 0 row re-hashes, 0 snapshot clones.
+        let before_reads = crate::custody::store_reads();
+        let before_hashes = row_revs_hashed();
+        let before_clones = snap_clones();
+        let steady = custody.outbox_tick(t + 60.0);
+        let reads = crate::custody::store_reads() - before_reads;
+        let hashes = row_revs_hashed() - before_hashes;
+        let clones = snap_clones() - before_clones;
+        let bob_advice = custody.advise("bob", "task/1");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(bob_advice["state"].as_str(), Some("FAIL"), "advise must refuse the held seat: {bob_advice}");
+        assert_eq!(steady["state"].as_str(), Some("OK"), "{steady}");
+        assert_eq!(steady["seat"].as_str(), Some("alice"), "bob must remain excluded on subsequent ticks: {steady}");
+        assert_eq!(steady["refill"]["replay"].as_bool(), Some(true), "{steady}");
+        assert_eq!(reads, 0, "steady tick after recovery must not re-read custody.json");
+        assert_eq!(hashes, 0, "steady tick must not re-hash task rows");
+        assert_eq!(clones, 0, "steady tick must redate held snapshot in place without cloning");
+    }
+
+    #[test]
+    fn failed_seat_read_aborts_before_hashing_task_rows() {
+        let (dir, global, state_root, chat_dir, t) = seed_outbox_fixture("fail-fast-seats", 600);
+        std::fs::write(state_root.join("seats/broken.json"), b"{not json").unwrap();
+
+        let st = Settings::load(&global).expect("settings load");
+        let domain = Domain { state_root, chat_dir };
+        let custody = Custody::open(&global, &domain, &st);
+
+        let before_hashes = row_revs_hashed();
+        for n in 0..5 {
+            let tick = custody.outbox_tick(t + 60.0 * n as f64);
+            assert_eq!(tick["state"].as_str(), Some("UNKNOWN"), "corrupt seat file must still fail closed: {tick}");
+        }
+        let hashes = row_revs_hashed() - before_hashes;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            hashes, 0,
+            "failed seat reads hashed {hashes} task rows before aborting; seats must validate before row projection"
+        );
+    }
+
+    #[test]
+    fn reading_reuses_cached_row_revisions_and_held_tick_avoids_snapshot_clone() {
+        // 1) Canonical revision parity against json::encode_compact_sorted on nested/escaped/numeric JSON.
+        let sample = json!({
+            "z": [1, {"b": "quote\"slash\\nl\n", "a": true}, null, 3.5],
+            "a": {"d": 0, "c": "unicode-\u{2603}"},
+            "m": "value"
+        });
+        let legacy_hex = fleetd_infra::crypto::sha256_hex(
+            json::encode_compact_sorted(&sample).unwrap().as_bytes(),
+        );
+        let legacy_rev = Value::from(u64::from_str_radix(&legacy_hex[..16], 16).unwrap());
+        let mut buf = Vec::new();
+        let fast_rev = revision_map_with_buf(sample.as_object().unwrap(), &mut buf);
+        assert_eq!(fast_rev, legacy_rev, "zero-clone sorted revision must match encode_compact_sorted bit-for-bit");
+        assert_eq!(revision(&sample), legacy_rev);
+        assert!(!value_bit_eq(&json!(1), &json!(1.0)), "int vs float must not alias in row revision cache");
+        assert!(!value_bit_eq(&json!(-0.0), &json!(0.0)), "signed zero must not alias in row revision cache");
+
+        // 2) Incremental per-row revision cache + zero-clone held outbox ticks.
+        let (dir, global, state_root, chat_dir, t) = seed_outbox_fixture("row-rev-cache", 600);
+        let st = Settings::load(&global).expect("settings load");
+        let domain = Domain { state_root, chat_dir };
+        let custody = Custody::open(&global, &domain, &st);
+
+        let before = row_revs_hashed();
+        let t_cold = std::time::Instant::now();
+        let first = custody.outbox_tick(t);
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        let cold_hashes = row_revs_hashed() - before;
+        assert_eq!(first["state"].as_str(), Some("OK"), "{first}");
+        assert_eq!(cold_hashes, 600, "cold reading hashes each of the 600 rows once");
+
+        // Second reading with unchanged union reuses all 600 cached (native_rev, source_rev) pairs.
+        let before = row_revs_hashed();
+        let t_warm = std::time::Instant::now();
+        let adv1 = custody.advise("alice", "task/1");
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        let warm_hashes = row_revs_hashed() - before;
+        assert_eq!(adv1["state"].as_str(), Some("OK"), "{adv1}");
+        assert_eq!(warm_hashes, 0, "unchanged task_view must hash 0 rows on repeated reading");
+
+        // Append an update to 1 row; only that 1 changed row should re-hash even when refold yields fresh Arcs.
+        let tasks_path = dir.join("fab/_global/tasks.jsonl");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tasks_path).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "id": "task/1",
+                    "project": "proj",
+                    "status": "open",
+                    "owner": Value::Null,
+                    "title": "refill task 1 updated",
+                    "priority": "P1",
+                    "refs": [],
+                    "ts": "2026-12-05T00:00:00Z"
+                })
+            )
+            .unwrap();
+        }
+
+        let before = row_revs_hashed();
+        let t_delta = std::time::Instant::now();
+        let adv2 = custody.advise("alice", "task/1");
+        let delta_ms = t_delta.elapsed().as_secs_f64() * 1000.0;
+        let delta_hashes = row_revs_hashed() - before;
+        assert_eq!(adv2["state"].as_str(), Some("OK"), "{adv2}");
+        assert_eq!(delta_hashes, 1, "updating 1 of 600 rows must re-hash only that 1 row, got {delta_hashes}");
+
+        // Settle the hold after the advise snapshot moved custody.json, then run 5 steady ticks:
+        // 0 store reads, 0 row hashes, 0 snapshot clones.
+        let _ = custody.outbox_tick(t + 60.0);
+        let before_reads = crate::custody::store_reads();
+        let before_hashes = row_revs_hashed();
+        let before_clones = snap_clones();
+        let t0 = std::time::Instant::now();
+        for n in 2..=6 {
+            let tick = custody.outbox_tick(t + 60.0 * n as f64);
+            assert_eq!(tick["state"].as_str(), Some("OK"), "tick {n}: {tick}");
+            assert_eq!(tick["refill"]["replay"].as_bool(), Some(true), "tick {n}: {tick}");
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let reads = crate::custody::store_reads() - before_reads;
+        let hashes = row_revs_hashed() - before_hashes;
+        let clones = snap_clones() - before_clones;
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "MEASURE 600 rows: cold={cold_ms:.2}ms (600 hashes) warm={warm_ms:.2}ms (0 hashes) delta_1row={delta_ms:.2}ms (1 hash) steady_5ticks={elapsed_ms:.2}ms ({:.2}ms/call)",
+            elapsed_ms / 5.0
+        );
+        assert_eq!(reads, 0, "steady held ticks must perform 0 store reads");
+        assert_eq!(hashes, 0, "steady held ticks must perform 0 row hashes");
+        assert_eq!(clones, 0, "steady held ticks must perform 0 snapshot clones");
     }
 }

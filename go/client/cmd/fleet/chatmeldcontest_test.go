@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestContestsJSONPreservesFullEchoAndUnknown(t *testing.T) {
@@ -25,7 +24,7 @@ func TestContestsJSONPreservesFullEchoAndUnknown(t *testing.T) {
 	}
 	old := os.Stdout
 	os.Stdout = write
-	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, 2*time.Second,
+	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000},
 		map[string]any{"via": "meld", "args": []string{"contests", "meld-3", "--json"}})
 	os.Stdout = old
 	if err := write.Close(); err != nil {

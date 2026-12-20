@@ -38,6 +38,9 @@ const REMOTE_LOCK_CMD: &str = concat!("fl", "ock");
 const DISK_SCHEMA: &str = "fab-disk-policy/2";
 const DISK_KEY_PREFIX: &str = "disk.";
 const ROLE_LEVELS: &[&str] = &["keep_gb", "act_gb", "alarm_gb"];
+const DISK_BASE: &str = include_str!("diskdefaults.json");
+/// Where the door renders each catalog node's disk policy, under its state dir: `<state>/disk/nodes/<host>.json`.
+pub const NODE_DISK_DIR: &str = "disk/nodes";
 const UNIT_READ: &[&str] = &["LoadState", "Transient", "KillMode", "TimeoutStopUSec", "ExecStart", "WorkingDirectory", "Environment", "Slice"];
 const USAGE: &str = "usage: fabd_node {follow,hotfix,state,digest,rows,policy,disk,prune} ...";
 
@@ -83,6 +86,7 @@ const FENCE_ROOM_KEY: &str = "fabd_node.fence_alarm_room";
 const FENCED_KEY: &str = "placement.disk_claims_written";
 
 const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
+const ESTATE_ROOT_LEGACY: &str = "release.follow.estate_root";
 const ESTATE_ROOT_DEFAULT: &str = "{global}/artifacts/fleet/runtime";
 /// fabd_node.root's shipped default: fabd's tree (`state/` is its --state-root) under the fleet home, so it is one
 /// of the datastores a reboot or hub move carries with ~/.fleet. A site's override may name any path; `{global}`,
@@ -165,7 +169,12 @@ pub(crate) fn load_settings(fleet_home: &Path) -> Result<Conf, String> {
         None => Map::new(),
     };
     let mut conf = Conf::new();
-    for &k in NON_INHERIT { if let Some(v) = flat.get(k).cloned().or_else(|| default_value(k)) { conf.insert(k.to_string(), v); } }
+    for &k in NON_INHERIT {
+        let raw = flat.get(k).or_else(|| (k == ESTATE_ROOT_KEY).then(|| flat.get(ESTATE_ROOT_LEGACY)).flatten());
+        if let Some(v) = raw.cloned().or_else(|| default_value(k)) {
+            conf.insert(k.to_string(), v);
+        }
+    }
     for &k in INHERIT { if let Some(v) = flat.get(k) { conf.insert(k.to_string(), v.clone()); } }
     if let Some(Value::String(raw)) = conf.get("fabd_node.root") {
         let root = expand_home_path(raw, fleet_home);
@@ -694,21 +703,30 @@ fn toml_to_json(v: &toml::Value) -> Value {
     }
 }
 
-fn node_disk_catalog(conf: &Conf) -> Map<String, Value> {
+/// Every live `[[node]]` row of the node catalog (`<fab home>/nodes.toml`), as (host, its `[node.disk]` table, empty when
+/// it has none). A decommissioned row is no node.
+fn node_disk_rows() -> Vec<(String, Map<String, Value>)> {
     let fab = TICK_ENV
         .with(|cell| cell.borrow().as_ref().and_then(|e| e.extra.get("FAB_HOME")).map(PathBuf::from))
         .or_else(fleetd_infra::fabhome::fab_home);
-    let Some(fab) = fab else { return Map::new(); };
-    let Ok(text) = read_text(&fab.join("nodes.toml")) else { return Map::new(); };
-    let Ok(doc) = toml::from_str::<toml::Table>(&text) else { return Map::new(); };
-    let Some(nodes) = doc.get("node").and_then(toml::Value::as_array) else { return Map::new(); };
-    for tbl in nodes.iter().filter_map(toml::Value::as_table) {
-        if tbl.get("host").and_then(toml::Value::as_str) == Some(place(conf)) {
-            return tbl.get("disk").and_then(toml::Value::as_table)
+    let Some(fab) = fab else { return Vec::new(); };
+    let Ok(text) = read_text(&fab.join("nodes.toml")) else { return Vec::new(); };
+    let Ok(doc) = toml::from_str::<toml::Table>(&text) else { return Vec::new(); };
+    let Some(nodes) = doc.get("node").and_then(toml::Value::as_array) else { return Vec::new(); };
+    nodes.iter().filter_map(toml::Value::as_table)
+        .filter(|tbl| tbl.get("status").and_then(toml::Value::as_str) != Some("decommissioned"))
+        .filter_map(|tbl| {
+            let host = tbl.get("host").and_then(toml::Value::as_str).filter(|h| !h.is_empty())?;
+            let disk = tbl.get("disk").and_then(toml::Value::as_table)
                 .and_then(|d| toml_to_json(&toml::Value::Table(d.clone())).as_object().cloned()).unwrap_or_default();
-        }
-    }
-    Map::new()
+            Some((host.to_owned(), disk))
+        })
+        .collect()
+}
+
+/// A host that may name its own policy file under [`NODE_DISK_DIR`].
+fn node_file_name_ok(host: &str) -> bool {
+    !host.starts_with('.') && host.len() <= 128 && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn is_disk_name(s: &str) -> bool {
@@ -863,16 +881,15 @@ fn apply_disk_catalog(pol: &mut Map<String, Value>, cat: &Map<String, Value>, w:
     Ok(())
 }
 
-fn merge_disk_policy(base_path: &Path, mut cat: Map<String, Value>, w: &str) -> Result<Value, String> {
-    let text = read_text(base_path).map_err(|e| format!("{}: {e}", base_path.display()))?;
-    let mut pol = parse_json_obj(&text, |e| format!("{}: invalid JSON: {e}", base_path.display()), &format!("{}: policy root must be an object", base_path.display()))?;
-    if obj_str(&pol, "schema") != Some(DISK_SCHEMA) { return Err(format!("{}: schema want {DISK_SCHEMA}", base_path.display())); }
+fn merge_disk_policy(text: &str, base: &str, mut cat: Map<String, Value>, w: &str) -> Result<Value, String> {
+    let mut pol = parse_json_obj(text, |e| format!("{}: invalid JSON: {e}", base), &format!("{}: policy root must be an object", base))?;
+    if obj_str(&pol, "schema") != Some(DISK_SCHEMA) { return Err(format!("{}: schema want {DISK_SCHEMA}", base)); }
     for req in ["settings", "disks", "never", "kept_paths", "content", "classes"] {
-        if !pol.contains_key(req) { return Err(format!("{}: missing {req}", base_path.display())); }
+        if !pol.contains_key(req) { return Err(format!("{}: missing {req}", base)); }
     }
     let defaults: BTreeMap<String, &'static str> = pol["settings"].as_object()
-        .ok_or_else(|| format!("{}: no settings object", base_path.display()))?.iter().map(|(k, v)| (k.clone(), disk_kind_of(v))).collect();
-    check_disk_policy(&pol, &defaults, &base_path.to_string_lossy())?;
+        .ok_or_else(|| format!("{}: no settings object", base))?.iter().map(|(k, v)| (k.clone(), disk_kind_of(v))).collect();
+    check_disk_policy(&pol, &defaults, base)?;
     if !cat.is_empty() {
         pol.insert("node".into(), cat.remove("node").unwrap_or(Value::Null));
         if let Some(sv) = cat.remove("settings") {
@@ -896,24 +913,74 @@ fn write_disk_local(path: &Path, doc: &Value) -> Result<bool, String> {
     write_disk_with(doc, || read_text(path).ok(), |body| write_private_local(path, body, 0o600))
 }
 
-fn apply_disk(conf: &Conf, release: &Path) -> Result<bool, String> {
-    let base = release.join("fabd").join("diskdefaults.json");
-    if !base.is_file() { return Ok(false); }
-    let mut cat = node_disk_catalog(conf);
-    cat.insert("node".into(), Value::String(place(conf).to_string()));
-    let doc = merge_disk_policy(&base, cat, &format!("nodes.toml [node.disk] of {}", place(conf)))
-        .map_err(|e| format!("fabd-node: rendering the disk policy for {} failed: {e}", place(conf)))?;
-    let disk_path = format!("{}/state/disk.json", conf_str(conf, "fabd_node.root"));
+/// Write one rendered policy at `path` in the door's state: here when the door runs on this host, else over its login.
+fn write_disk_at(conf: &Conf, path: &str, doc: &Value) -> Result<bool, String> {
     if !conf_str(conf, "fabd_node.front_host").is_empty() {
-        return write_disk_local(Path::new(&disk_path), &doc)
-            .map_err(|e| format!("fabd-node: writing the door's disk policy into {}:{disk_path} failed: {e}", place(conf)));
+        return write_disk_local(Path::new(path), doc).map_err(|e| format!("fabd-node: writing the disk policy {}:{path} failed: {e}", place(conf)));
     }
     write_disk_with(
-        &doc,
-        || remote_read_opt(conf, &disk_path).ok().flatten().map(|(s, _)| s),
-        |body| remote_write_atomic(conf, &disk_path, 0o600, body.as_bytes())
-            .map_err(|e| format!("fabd-node: writing the door's disk policy into {}:{disk_path} failed: {e}", conf_str(conf, "fabd_node.host"))),
+        doc,
+        || remote_read_opt(conf, path).ok().flatten().map(|(s, _)| s),
+        |body| remote_write_atomic(conf, path, 0o600, body.as_bytes())
+            .map_err(|e| format!("fabd-node: writing the disk policy {}:{path} failed: {e}", conf_str(conf, "fabd_node.host"))),
     )
+}
+
+/// Remove each `<host>.json` in `dir` that `keep` does not name (a node the catalog dropped, or whose row is refused).
+fn prune_node_disk(conf: &Conf, dir: &str, keep: &BTreeSet<String>) -> Result<bool, String> {
+    if !conf_str(conf, "fabd_node.front_host").is_empty() {
+        let Ok(rd) = fs::read_dir(dir) else { return Ok(false) };
+        let mut changed = false;
+        for name in rd.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+            if name.ends_with(".json") && !keep.contains(&name) {
+                fs::remove_file(Path::new(dir).join(&name)).map_err(|e| format!("fabd-node: removing {dir}/{name}: {e}"))?;
+                changed = true;
+            }
+        }
+        return Ok(changed);
+    }
+    let words: Vec<String> = keep.iter().map(|k| sh_quote(k)).collect();
+    let script = format!(
+        "d={}; [ -d \"$d\" ] || exit 0; for f in \"$d\"/*.json; do [ -e \"$f\" ] || continue; n=${{f##*/}}; k=0; for w in {}; do [ \"$w\" = \"$n\" ] && k=1; done; [ $k = 1 ] || {{ rm -f -- \"$f\" && echo \"$n\"; }}; done",
+        sh_quote(dir), if words.is_empty() { "''".to_owned() } else { words.join(" ") });
+    let (rc, said) = remote(conf, &script, None, REMOTE_TIMEOUT_S);
+    if rc != 0 { return Err(format!("fabd-node: pruning {dir} failed (rc {rc}): {}", tail_chars(&said, 300))); }
+    Ok(!said.trim().is_empty())
+}
+
+/// Render the disk policy of this door's own host into `<state>/disk.json` (storage.rs reads its cushion there) and of every catalog node into `<state>/`[`NODE_DISK_DIR`]`/<host>.json`, which node_gc reads for that node's pass (its cold tier and `disk.cold_mirrors_pct`) and carries to the node.
+fn apply_disk(conf: &Conf, release: &Path, say: &mut dyn FnMut(&str)) -> Result<bool, String> {
+    let shipped = release.join("fabd").join("diskdefaults.json");
+    let (text, base) = if shipped.is_file() {
+        (read_text(&shipped).map_err(|e| format!("fabd-node: {}: {e}", shipped.display()))?, shipped.display().to_string())
+    } else {
+        (DISK_BASE.to_owned(), "fabd's shipped diskdefaults.json".to_owned())
+    };
+    let render = |host: &str, mut cat: Map<String, Value>| {
+        cat.insert("node".into(), Value::String(host.to_owned()));
+        merge_disk_policy(&text, &base, cat, &format!("nodes.toml [node.disk] of {host}"))
+    };
+    let rows = node_disk_rows();
+    let own = rows.iter().find(|(h, _)| h == place(conf)).map(|(_, d)| d.clone()).unwrap_or_default();
+    let doc = render(place(conf), own).map_err(|e| format!("fabd-node: rendering the disk policy for {} failed: {e}", place(conf)))?;
+    let state = format!("{}/state", conf_str(conf, "fabd_node.root"));
+    let mut changed = write_disk_at(conf, &format!("{state}/disk.json"), &doc)?;
+    let dir = format!("{state}/{NODE_DISK_DIR}");
+    let mut keep = BTreeSet::new();
+    for (host, cat) in rows {
+        if !node_file_name_ok(&host) {
+            say(&format!("fabd-node: WARNING: node {host:?} gets no disk policy: its name is no plain file name"));
+            continue;
+        }
+        match render(&host, cat) {
+            Ok(node_doc) => {
+                changed |= write_disk_at(conf, &format!("{dir}/{host}.json"), &node_doc)?;
+                keep.insert(format!("{host}.json"));
+            }
+            Err(e) => say(&format!("fabd-node: WARNING: node {host} gets no disk policy, so its gc pass moves nothing to a cold tier: {e}")),
+        }
+    }
+    Ok(prune_node_disk(conf, &dir, &keep)? || changed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,7 +1256,7 @@ fn stop_budget_s(release: &Path) -> i64 {
     let s = release_service_defaults(release);
     let part = |k, d| s.get(k).and_then(Value::as_i64).unwrap_or(d).max(0);
     part("service.drain_s", 0)
-        .saturating_add(part("service.stop_drain_s", 5))
+        .saturating_add(part("service.stop_drain_s", crate::DEFAULT_STOP_DRAIN_S as i64))
         .saturating_add(STORE_CLOSE_S)
         .saturating_add(part("gateway.restart_backoff_s", 2))
 }
@@ -1589,7 +1656,7 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
     let _follow_lock = LockGuard::exclusive_until(&Path::new(root).join(".follow.lock"), Instant::now() + LOCK_WAIT, LOCK_POLL)
         .map_err(|e| format!("fabd-node: locking {root}/.follow.lock (a fabd state move or export holds it while fabd is stopped): {e}"))?;
     let policy_changed = apply_policy(conf, release, say)?;
-    if apply_disk(conf, release)? { say(&format!("fabd-node: {unit}'s disk policy updated on {fh}")); }
+    if apply_disk(conf, release, say)? { say(&format!("fabd-node: {unit}'s disk policy updated on {fh}")); }
     let python = if checked { None } else { resolve_python(conf, release, say) };
     let budget = stop_budget_s(release);
     let (text, path) = (front_unit_text(conf, release, python.as_deref(), budget)?, front_unit_path(conf)?);
@@ -2043,7 +2110,7 @@ fn follow(release_arg: Option<&Path>, fleet_home: &Path, require_schema_check: b
     }
     let policy_changed = apply_policy(&conf, &release, say)?;
     if policy_changed { say(&format!("fabd-node: {unit}'s policy changed (the lines above); it restarts to read it")); }
-    if apply_disk(&conf, &release)? { say(&format!("fabd-node: {unit}'s disk policy updated on {host}")); }
+    if apply_disk(&conf, &release, say)? { say(&format!("fabd-node: {unit}'s disk policy updated on {host}")); }
     let (budget, python, state) = (stop_budget_s(&release), resolve_python(&conf, &release, say), unit_state(&conf));
     let (action, why, warn) = unit_plan(state.as_ref(), budget, &conf, python.as_deref());
     let mismatch = state.as_ref().is_some_and(|st| unit_python_mismatch(st, &conf, python.as_deref()).is_some());
@@ -3040,6 +3107,21 @@ mod fabd_node_hardening_tests {
         ]);
         let (action, _, _) = unit_plan(Some(&st), 47, &conf, None);
         assert_eq!(action, UnitAction::Recreate, "NaN TimeoutStopUSec must not pass stop budget check");
+    }
+
+    // A CLIENT WAITS THROUGH THE WHOLE RESTART THE UNIT ALLOWS. The door's gateway sshd is fabd's child, so from the
+    // stop until the next fabd binds it every door address refuses, and a call that finds it so waits
+    // client.door_restart_wait_s for the next fabd. systemd lets the stop run TimeoutStopSec (the stop budget plus
+    // STOP_MARGIN_S) before its SIGKILL, and the next fabd has DEFAULT_STARTUP_WAIT_MS to bind.
+    #[test]
+    fn shipped_client_door_wait_covers_the_unit_stop_and_the_next_start() {
+        let shipped: Value = serde_json::from_str(include_str!("../../../../go/fabclient/client-settings.json")).unwrap();
+        let wait = shipped["client.door_restart_wait_s"].as_i64().expect("client.door_restart_wait_s is shipped");
+        let s = Scratch::new("door-wait-window");
+        let window = stop_budget_s(s.path())
+            .saturating_add(STOP_MARGIN_S)
+            .saturating_add((crate::DEFAULT_STARTUP_WAIT_MS / 1000) as i64);
+        assert!(wait >= window, "client.door_restart_wait_s {wait} s is shorter than the {window} s a restart may close the door");
     }
 
     #[test]

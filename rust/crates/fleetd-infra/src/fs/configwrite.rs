@@ -451,6 +451,38 @@ pub fn read(path: &Path) -> Result<Read, CwError> {
     })
 }
 
+/// Read-only stat-cached variant of [`read`] backed by [`crate::filecache::read_bounded`].
+/// Serves unchanged settled regular files with zero disk reads (`revision` is empty; writers that
+/// save back must call [`read`]). Missing, symlinked, oversized, or unreadable paths preserve
+/// [`read`]'s exact coded errors.
+pub fn read_cached(path: &Path) -> Result<Read, CwError> {
+    if path.file_name().is_none() {
+        return read(path);
+    }
+    let _ = open_parent(path)?;
+    match crate::filecache::read_bounded(path, MAX_BYTES) {
+        Ok(bytes) => {
+            let (content, _encoding) = decode(&bytes)?;
+            let newline = newline_style(&content);
+            Ok(Read {
+                path: path.to_path_buf(),
+                exists: true,
+                content,
+                revision: String::new(),
+                newline,
+            })
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Read {
+            path: path.to_path_buf(),
+            exists: false,
+            content: String::new(),
+            revision: MISSING.to_owned(),
+            newline: Newline::None,
+        }),
+        Err(_) => read(path),
+    }
+}
+
 /// `configwrite.write(path, content, expected_revision, typ, backups_dir)`: save `content` over `path` only if it is still at `expected_revision`, under the writer's lock.
 pub fn write(
     path: &Path,
@@ -493,14 +525,7 @@ fn publish(
     };
     let name = name.to_os_string();
     let dfd = open_parent(path)?;
-    let tmp = OsStr::new(&format!(
-        ".fleet-config-{}-{}",
-        std::process::id(),
-        hex_encode(
-            &random_bytes::<8>().map_err(|err| io_err(&format!("no staging name ({err})")))?
-        )
-    ))
-    .to_os_string();
+    let tmp = staging_name()?;
     let current = snapshot_at(&dfd, &name)?;
     let current_rev = current
         .as_ref()
@@ -530,6 +555,43 @@ fn publish(
         Some(snap) => Some(backup(backups_dir, path, snap, was_encoding, was_newline)?),
         None => None,
     };
+    stage_and_publish(dfd, path, tmp, current, data, backup_path)?.synced
+}
+
+fn staging_name() -> Result<std::ffi::OsString, CwError> {
+    let nonce = random_bytes::<8>().map_err(|err| io_err(&format!("no staging name ({err})")))?;
+    Ok(format!(".fleet-config-{}-{}", std::process::id(), hex_encode(&nonce)).into())
+}
+
+/// The staged identity is known even when the directory sync or cleanup subsequently fails.
+#[derive(Debug)]
+pub struct Publication {
+    /// Device and inode from the staged descriptor, never a read-back of the destination.
+    pub inode: (u64, u64),
+    /// The durable write receipt or the error after the exchange.
+    pub synced: Result<Written, CwError>,
+}
+
+/// Replace existing state bytes under an already pinned, readable directory. Only the final
+/// component of `path` is used for IO. The caller owns the transaction and its original bytes;
+/// unlike an editor save there is no encoding conversion, backup file or create-if-missing.
+pub fn replace_bytes_at(
+    dfd: File, path: &Path, inode: (u64, u64), mode: u32, original: &[u8], data: &[u8],
+) -> Result<Publication, CwError> {
+    let name = path.file_name().ok_or_else(|| CwError::new("refused", "missing state file name"))?;
+    let current = snapshot_at(&dfd, name)?
+        .filter(|s| (s.dev, s.ino) == inode && s.mode == mode && s.data == original)
+        .ok_or_else(|| CwError::new("conflict", "state changed before exchange"))?;
+    if data.len() as u64 > MAX_BYTES {
+        return Err(CwError::new("too-large", "replacement exceeds the verifiable size limit"));
+    }
+    stage_and_publish(dfd, path, staging_name()?, Some(current), data.to_vec(), None)
+}
+
+fn stage_and_publish(
+    dfd: File, path: &Path, tmp: std::ffi::OsString, current: Option<Snapshot>, data: Vec<u8>, backup_path: Option<PathBuf>,
+) -> Result<Publication, CwError> {
+    let name = path.file_name().ok_or_else(|| CwError::new("refused", "missing file name"))?.to_os_string();
     let stage_err = |message: &str| -> CwError {
         let mut err = CwError::new("stage", format!("{message}; nothing was written"));
         err.backup = backup_path.clone();
@@ -620,21 +682,17 @@ fn publish(
         e.backup = backup_path.clone();
         e
     };
-    if let Err(err) = dfd.sync_all() {
-        return Err(durability(err));
-    }
-    if let Err(err) = unlinkat(&dfd, &tmp) {
-        return Err(durability(err));
-    }
-    if let Err(err) = dfd.sync_all() {
-        return Err(durability(err));
-    }
-    Ok(Written {
-        path: path.to_path_buf(),
-        revision: staged.revision,
-        backup: backup_path,
-        created: current.is_none(),
-    })
+    let synced = dfd.sync_all()
+        .and_then(|()| unlinkat(&dfd, &tmp))
+        .and_then(|()| dfd.sync_all())
+        .map_err(durability)
+        .map(|()| Written {
+            path: path.to_path_buf(),
+            revision: staged.revision,
+            backup: backup_path,
+            created: current.is_none(),
+        });
+    Ok(Publication { inode: (staged.dev, staged.ino), synced })
 }
 
 fn recover(
@@ -702,7 +760,9 @@ mod hardening_tests {
 
     impl Scratch {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("g5cw-hard-{}", std::process::id()));
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("g5cw-hard-{}-{seq}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -713,6 +773,24 @@ mod hardening_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn exchange_puts_back_a_writer_that_won_after_the_snapshot() {
+        let dir = Scratch::new();
+        let path = dir.0.join("state.json");
+        fs::write(&path, b"[1]\n").unwrap();
+        let dfd = open_parent(&path).unwrap();
+        let current = snapshot_at(&dfd, path.file_name().unwrap()).unwrap().unwrap();
+        let other = dir.0.join("other");
+        fs::write(&other, b"[2]\n").unwrap();
+        let other_ino = fs::metadata(&other).unwrap().ino();
+        fs::rename(other, &path).unwrap();
+        let failure = stage_and_publish(dfd, &path, staging_name().unwrap(), Some(current), b"[3]\n".to_vec(), None).unwrap_err();
+        assert!(failure.rolled_back && !failure.published, "{failure:?}");
+        assert_eq!(fs::metadata(&path).unwrap().ino(), other_ino);
+        assert_eq!(fs::read(&path).unwrap(), b"[2]\n");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[test]
@@ -731,5 +809,50 @@ mod hardening_tests {
         assert!(got.exists);
         assert_eq!(got.content, "{}\n");
         assert!(!got.revision.is_empty());
+    }
+
+    #[test]
+    fn read_cached_matches_read_skips_warm_bytes_and_invalidates_on_edit() {
+        let dir = Scratch::new();
+        let path = dir.0.join("guide.md");
+        let payload = format!("# guide\n{}", "line of rules\n".repeat(4096));
+        fs::write(&path, &payload).unwrap();
+        let _clk = crate::time::advance_test_clock(Duration::from_secs(5));
+
+        let cold = read_cached(&path).expect("cold read_cached");
+        let direct = read(&path).expect("direct read");
+        assert!(cold.exists);
+        assert_eq!(cold.content, direct.content);
+        assert_eq!(cold.newline, direct.newline);
+
+        #[cfg(target_os = "linux")]
+        let rchar_now = || -> u64 {
+            fs::read_to_string("/proc/thread-self/io")
+                .expect("read /proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+        #[cfg(target_os = "linux")]
+        let before = rchar_now();
+        for _ in 0..8 {
+            let warm = read_cached(&path).expect("warm read_cached");
+            assert_eq!(warm.content, payload);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let delta = rchar_now().saturating_sub(before);
+            assert!(delta < 4096, "8 warm read_cached calls should read ~0 bytes, moved {delta}");
+        }
+
+        let updated = "# updated\r\nsecond\r\n";
+        fs::write(&path, updated).unwrap();
+        let after = read_cached(&path).expect("post-edit read_cached");
+        assert_eq!(after.content, updated);
+        assert_eq!(after.newline, Newline::Crlf);
+
+        let absent = read_cached(&dir.0.join("missing.md")).expect("missing read_cached");
+        assert!(!absent.exists);
+        assert_eq!(absent.revision, MISSING);
     }
 }

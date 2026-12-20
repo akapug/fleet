@@ -33,6 +33,12 @@ pub(crate) struct CarrySnapshot {
     pub(crate) now: f64,
 }
 
+/// The seats the opt-in file opts in, read by current name through the rename lineage exactly as the compaction hook
+/// reads it ([`fleetd_seats::record::by_current_name`]): the current name's own entry wins, an explicit `false` included.
+fn opted_in(global_dir: &Path, entries: Vec<(String, Value)>) -> HashSet<String> {
+    fleetd_seats::record::by_current_name(global_dir, entries, |v| !matches!(v, Value::Bool(false) | Value::Null)).into_keys().collect()
+}
+
 impl CarrySnapshot {
     pub(crate) fn load(state_root: &Path, global_dir: &Path, max_bytes: usize, now: f64) -> Self {
         let pc_dir = global_dir.join(".state/powercompact");
@@ -40,8 +46,8 @@ impl CarrySnapshot {
         let optin_path = pc_dir.join("optin-seats.json");
         let optin = match read_file_bounded(&optin_path, max_bytes) {
             Ok(Some(bytes)) => Some(match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(map)) => Ok(map.keys().cloned().collect()),
-                Ok(Value::Array(arr)) => Ok(arr.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()),
+                Ok(Value::Object(map)) => Ok(opted_in(global_dir, map.into_iter().collect())),
+                Ok(Value::Array(arr)) => Ok(opted_in(global_dir, arr.into_iter().filter_map(|v| v.as_str().map(|s| (s.to_owned(), Value::Bool(true)))).collect())),
                 Ok(_) => Err(format!("{} is not a JSON object or array", optin_path.display())),
                 Err(e) => Err(format!("{} invalid JSON: {e}", optin_path.display())),
             }),

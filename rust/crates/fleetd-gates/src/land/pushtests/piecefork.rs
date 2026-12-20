@@ -168,3 +168,21 @@ impl TailReleaseState {
         ans
     }
 }
+
+/// Resolve the answer-job `FAB_PUSH_ANSWER_STOP` bound and whether refusal widening is active
+/// (`push.refusal_widen`). Only a receipt-proof land outside the station lock, plain push, and
+/// fix door widens (`stop = 0`, `widened = true`); all other pushes keep `answer_caused_stop`.
+pub(crate) fn effective_answer_stop(
+    answer_caused_stop: usize,
+    refusal_widen: bool,
+    widen_proof: bool,
+    is_land: bool,
+    is_train: bool,
+    is_fix_door: bool,
+) -> (usize, bool) {
+    if refusal_widen && widen_proof && is_land && !is_train && !is_fix_door {
+        (0, true)
+    } else {
+        (answer_caused_stop, false)
+    }
+}

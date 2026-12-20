@@ -949,6 +949,57 @@ fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, no
     Err(format!("the answer of {at} carried no text block"))
 }
 
+pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) -> Result<String, String> {
+    let mut st = Settings::load(global);
+    let timeout_s = st.i64("superfan.model_timeout_s", 60).max(120) as u64;
+    let mut parts = route.splitn(3, ':');
+    let kind = parts.next().unwrap_or("");
+    match kind {
+        "codex" => {
+            // The resident's own PATH may not hold the user's bin folder; codex installs there.
+            let bin = std::env::var_os("HOME")
+                .map(|h| Path::new(&h).join(".local/bin/codex"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("codex"));
+            let mut cmd = Command::new(bin);
+            cmd.args(["exec", "--disable", "hooks", "--ephemeral", "--skip-git-repo-check", "-s", "read-only"]);
+            if let Some(model) = parts.next().filter(|m| !m.is_empty()) {
+                cmd.args(["-m", model]);
+            }
+            cmd.arg("-").current_dir(std::env::temp_dir());
+            let got = capped(&mut cmd, Some(prompt.as_bytes()), Duration::from_secs(timeout_s), 256 * 1024)
+                .map_err(|e| format!("codex exec did not start: {e}"))?;
+            if !got.finished() {
+                return Err(format!("codex exec gave no answer within {timeout_s}s"));
+            }
+            let out = String::from_utf8_lossy(&got.out).trim().to_string();
+            if !got.ok() || out.is_empty() {
+                let err: String = String::from_utf8_lossy(&got.err).chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+                return Err(format!("codex exec answered {:?} with no text: {}", got.code(), err.trim()));
+            }
+            Ok(out)
+        }
+        "seat" | "router" => {
+            if kind == "seat" {
+                let seat = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| format!("route {route:?} names no seat"))?;
+                let rec = key_seat_record(state_root, seat)?;
+                let port = fleetd_seats::proxy::proxy_port(&rec).ok_or_else(|| format!("seat {seat} names no proxy port"))?;
+                st.values.insert("superfan.router_host".into(), Value::String("127.0.0.1".into()));
+                st.values.insert("superfan.router_port".into(), Value::from(port));
+                st.values.insert("superfan.router_key_ref".into(), Value::String(String::new()));
+                st.values.insert("superfan.router_key_seat".into(), Value::String(seat.to_string()));
+            }
+            if let Some(model) = parts.next().filter(|m| !m.trim().is_empty()) {
+                st.values.insert("superfan.model".into(), Value::String(model.trim().to_string()));
+            }
+            let mut notes = Vec::new();
+            call_router(global, state_root, &st, prompt, &mut notes)
+                .map_err(|why| if notes.is_empty() { why } else { format!("{why} ({})", notes.join("; ")) })
+        }
+        _ => Err(format!("route {route:?} is none of codex, seat, router")),
+    }
+}
+
 /// The judge's verdict, else the sentence that says why there is none.
 fn judge(digest: &Value, baseline: &str, ctx: &mut Ctx) -> Result<Verdict, String> {
     let prompt = build_prompt(digest, baseline);
@@ -1919,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn router_key_ref_reads_prior_file_and_age_secrets_put_vaults() {
+    fn router_key_ref_reads_file_and_age_secrets_put_vaults() {
         const PUB: &str = "age1qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce";
         let root = scratch("vault-door-parity");
         let global = root.join("global");

@@ -37,7 +37,6 @@ const COMMANDS: { readonly [angle: string]: string } = {
 };
 const RULE = "heuristic:diagnosis-is-a-portfolio-of-angles-not-one-slow-instrument";
 
-const READ_TOOLS: readonly string[] = ["Read", "Grep", "Glob", "NotebookRead"];
 const JOB_RE = /\bjob_[0-9a-f]{8,}\b|\/tasks\/[A-Za-z0-9_-]+\.output\b/;
 const WAITS_RE = /\bsleep[ \t]+[0-9]|\b(?:until|while)\b[^\n]*?\bdo\b|\b(?:fab|fleet)[ \t]+(?:job[ \t]+)?wait\b|\btail[ \t]+-[A-Za-z]*[fF]|[ \t]--(?:follow|wait)\b/;
 const SCRATCH_RE = /(?:^|\/)(?:tmp|scratch|scratchpad|tasks)(?:\/|$)|\.(?:output|log|jsonl)$/;
@@ -50,6 +49,9 @@ const SEATS_RE = /(?:@|--dm[ \t]+|\bdm[ \t]+|\bstanding[ \t]+|\bpull[ \t]+\S+[ \
 const INVITE_RE = /\binvite[ \t]+([a-z][a-z0-9,-]{2,255})/g;
 const UPSTREAM_TOOLS_RE = /^WebSearch$|^WebFetch$|web_?search|web_?fetch/i;
 const ABSTAIN: Verdict = { kind: "abstain" };
+const EMPTY_STRINGS: string[] = [];
+const EMPTY_ANGLES: [string[], string[]] = [EMPTY_STRINGS, EMPTY_STRINGS];
+const HAS_OWN = Object.prototype.hasOwnProperty;
 
 interface MutableState {
   seen: { [angle: string]: number };
@@ -58,6 +60,8 @@ interface MutableState {
   current: string | null;
   said: string[];
   started: { [toolUseId: string]: number };
+  askedCount: number;
+  startedCount: number;
 }
 
 function isObject(value: Json): value is { readonly [key: string]: Json } {
@@ -85,23 +89,41 @@ function pyInt(value: Json, key: string): number {
 }
 
 function hydrate(raw: Json): MutableState {
-  const out: MutableState = { seen: {}, asked: {}, jobs: {}, current: null, said: [], started: {} };
+  const out: MutableState = {
+    seen: {},
+    asked: {},
+    jobs: {},
+    current: null,
+    said: [],
+    started: {},
+    askedCount: 0,
+    startedCount: 0,
+  };
   if (!isObject(raw)) return out;
   if (isObject(raw.seen)) {
-    for (const k of Object.keys(raw.seen)) {
-      const v = raw.seen[k];
+    const src = raw.seen;
+    for (const k in src) {
+      if (!HAS_OWN.call(src, k)) continue;
+      const v = src[k];
       if (typeof v === "number") out.seen[k] = v;
     }
   }
   if (isObject(raw.asked)) {
-    for (const k of Object.keys(raw.asked)) {
-      const v = raw.asked[k];
-      if (typeof v === "number") out.asked[k] = v;
+    const src = raw.asked;
+    for (const k in src) {
+      if (!HAS_OWN.call(src, k)) continue;
+      const v = src[k];
+      if (typeof v === "number") {
+        out.asked[k] = v;
+        out.askedCount += 1;
+      }
     }
   }
   if (isObject(raw.jobs)) {
-    for (const k of Object.keys(raw.jobs)) {
-      const pair = raw.jobs[k];
+    const src = raw.jobs;
+    for (const k in src) {
+      if (!HAS_OWN.call(src, k)) continue;
+      const pair = src[k];
       if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "number" && typeof pair[1] === "number") {
         out.jobs[k] = [pair[0], pair[1]];
       }
@@ -114,9 +136,14 @@ function hydrate(raw: Json): MutableState {
     }
   }
   if (isObject(raw.started)) {
-    for (const k of Object.keys(raw.started)) {
-      const v = raw.started[k];
-      if (typeof v === "number") out.started[k] = v;
+    const src = raw.started;
+    for (const k in src) {
+      if (!HAS_OWN.call(src, k)) continue;
+      const v = src[k];
+      if (typeof v === "number") {
+        out.started[k] = v;
+        out.startedCount += 1;
+      }
     }
   }
   return out;
@@ -176,19 +203,19 @@ function inputsOf(host: Host): { readonly [key: string]: Json } {
 }
 
 function anglesUsed(tool: string, host: Host, command: string | null): [string[], string[]] {
-  if (READ_TOOLS.indexOf(tool) >= 0) {
+  if (tool === "Read" || tool === "Grep" || tool === "Glob" || tool === "NotebookRead") {
     const tin = inputsOf(host);
     const path = tin.file_path || tin.path || tin.notebook_path || null;
-    return [path === null || readable(path) ? ["read"] : [], []];
+    return [path === null || readable(path) ? ["read"] : EMPTY_STRINGS, EMPTY_STRINGS];
   }
-  if (UPSTREAM_TOOLS_RE.test(tool)) return [["upstream"], []];
+  if (UPSTREAM_TOOLS_RE.test(tool)) return [["upstream"], EMPTY_STRINGS];
   if (tool === "Skill") {
     const tin = inputsOf(host);
     const raw = typeof tin.skill === "string" ? tin.skill : "";
     const skill = raw.trim().replace(/^\/+/, "").toLowerCase();
-    return [skill === "x" || skill.startsWith("x:") ? ["other-family"] : [], []];
+    return [skill === "x" || skill.startsWith("x:") ? ["other-family"] : EMPTY_STRINGS, EMPTY_STRINGS];
   }
-  if (command === null || command.trim() === "") return [[], []];
+  if (command === null || command === "" || command.trim() === "") return EMPTY_ANGLES;
   const shown: string[] = [];
   let hasRead = GIT_READ_RE.test(command);
   if (!hasRead) {
@@ -204,18 +231,17 @@ function anglesUsed(tool: string, host: Host, command: string | null): [string[]
   if (hasRead) shown.push("read");
   if (HISTORY_RE.test(command)) shown.push("history");
   if (UPSTREAM_RE.test(command)) shown.push("upstream");
+  if (!ASK_RE.test(command)) return [shown, EMPTY_STRINGS];
   const askedSet: { [seat: string]: boolean } = {};
-  if (ASK_RE.test(command)) {
-    SEATS_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = SEATS_RE.exec(command)) !== null) {
-      askedSet[m[1]] = true;
-    }
-    INVITE_RE.lastIndex = 0;
-    while ((m = INVITE_RE.exec(command)) !== null) {
-      for (const peer of m[1].split(",")) {
-        if (peer) askedSet[peer] = true;
-      }
+  SEATS_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SEATS_RE.exec(command)) !== null) {
+    askedSet[m[1]] = true;
+  }
+  INVITE_RE.lastIndex = 0;
+  while ((m = INVITE_RE.exec(command)) !== null) {
+    for (const peer of m[1].split(",")) {
+      if (peer) askedSet[peer] = true;
     }
   }
   return [shown, Object.keys(askedSet)];
@@ -248,12 +274,12 @@ function ownFamily(host: Host, families: Json): string {
 
 function unusedAngles(sess: MutableState, now: number, window: number, host: Host): string[] {
   const shown: { [a: string]: boolean } = {};
-  for (const a of Object.keys(sess.seen)) {
-    if (now - sess.seen[a] <= window) shown[a] = true;
+  for (const a in sess.seen) {
+    if (HAS_OWN.call(sess.seen, a) && now - sess.seen[a] <= window) shown[a] = true;
   }
   const recent: string[] = [];
-  for (const seat of Object.keys(sess.asked)) {
-    if (now - sess.asked[seat] <= window) recent.push(seat);
+  for (const seat in sess.asked) {
+    if (HAS_OWN.call(sess.asked, seat) && now - sess.asked[seat] <= window) recent.push(seat);
   }
   if (recent.length > 0) {
     const families = host.fact("setting", FAMILIES_KEY);
@@ -334,12 +360,14 @@ export function judge(facts: Facts, host: Host): Verdict {
 
   if (event === "PreToolUse") {
     if (useId) {
+      if (!HAS_OWN.call(sess.started, useId)) sess.startedCount += 1;
       sess.started[useId] = now;
-      const keys = Object.keys(sess.started);
-      if (keys.length > MAX_STARTED) {
+      if (sess.startedCount > MAX_STARTED) {
+        const keys = Object.keys(sess.started);
         for (let i = 0; i < keys.length - MAX_STARTED; i++) {
           delete sess.started[keys[i]];
         }
+        sess.startedCount = MAX_STARTED;
       }
     }
     const waiting = waitsOn(tool, command);
@@ -351,20 +379,29 @@ export function judge(facts: Facts, host: Host): Verdict {
 
   const [shown, asked] = anglesUsed(tool, host, facts.command);
   for (const a of shown) sess.seen[a] = now;
-  for (const s of asked) sess.asked[s] = now;
-  if (Object.keys(sess.asked).length > MAX_STARTED) {
+  for (const s of asked) {
+    if (!HAS_OWN.call(sess.asked, s)) sess.askedCount += 1;
+    sess.asked[s] = now;
+  }
+  if (sess.askedCount > MAX_STARTED) {
     const pruned: { [seat: string]: number } = {};
-    for (const s of Object.keys(sess.asked)) {
-      if (now - sess.asked[s] <= window) pruned[s] = sess.asked[s];
+    let kept = 0;
+    for (const s in sess.asked) {
+      if (HAS_OWN.call(sess.asked, s) && now - sess.asked[s] <= window) {
+        pruned[s] = sess.asked[s];
+        kept += 1;
+      }
     }
     sess.asked = pruned;
+    sess.askedCount = kept;
   }
   if (!isShell) return finish(null);
 
   let started: number | null = null;
-  if (useId && Object.prototype.hasOwnProperty.call(sess.started, useId)) {
+  if (useId && HAS_OWN.call(sess.started, useId)) {
     started = sess.started[useId];
     delete sess.started[useId];
+    sess.startedCount -= 1;
   }
   let job = waitsOn(tool, command);
   let waitS: number | null = null;

@@ -36,6 +36,9 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("who", "<seat> [--json]", Answer(|d, c, r| Ok(crate::who::seat_serve(d, c, r)))),
         verb("availability", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::availability(d, r)))),
         verb("check", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::check(d, r)))),
+        // The console's seat land share (the seat card's `lands`), bound by the front like `check`; scripts/land prints
+        // its one line at --queue. Always exit 0: a nudge with a measure, never a block.
+        verb("land-rate", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::land_rate(d, r)))),
         verb("doctor", "[<seat>...] [--json]", Elsewhere),
         verb("board", "[--json]", Answer(|d, _, r| Ok(roster::seat_board(d, r)))),
         verb("faces", "[--json]", Answer(|d, _, r| Ok(seatreads::faces(d, r)))),
@@ -64,7 +67,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("set", "<seat> --project NAME ...", Answer(|d, c, r| Ok(seatset::serve(d, c, r)))),
         verb("model", "[<seat> [<model>]] [--dry-run] [--json] [--because TEXT]", Answer(|d, c, r| Ok(model::serve(d, c, r)))),
         verb("window", "<seat> [<tokens>|default] [--json]", Answer(|d, c, r| Ok(seat_window(d, c, r)))),
-        verb("rename", "<seat> <new> [--apply]", Answer(|d, c, r| Ok(seat_rename(d, c, r)))),
+        verb("rename", "<seat> <new> [--apply] (or --migrate-keyed [--apply])", Answer(|d, c, r| Ok(seat_rename(d, c, r)))),
         verb("rehome", "<seat> --config-home DIR [--dry-run]", Answer(|d, c, r| Ok(seat_rehome(d, c, r)))),
         verb("rebind", "<seat>|--all [--apply]", Answer(|d, _, r| Ok(seat_rebind(d, r)))),
         verb("rerender", "<seat>|--all [--hooks] [--apply]", Answer(|d, _, r| Ok(seat_rerender(d, r)))),
@@ -77,7 +80,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
     ("identity", &[
         verb("role", "<seat> <role> [--apply] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "role")))),
         verb("grant", "<seat> <capability>[,...] [--dry-run] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "grant")))),
-        verb("agent-mint", "<seat>... [--dry-run]", Answer(|d, c, r| Ok(seat_agent_mint(d, c, r)))),
+        verb("agent-mint", "[--faces] <seat>... [--dry-run]", Answer(|d, c, r| Ok(seat_agent_mint(d, c, r)))),
         verb("account-select", "<account-id>", Answer(|d, c, r| Ok(seat_account_select(d, c, r)))),
     ]),
     ("lifecycle", &[

@@ -470,13 +470,8 @@ pub fn standup(
     post(store, room, from, &body, opts)
 }
 
-pub fn owner_react(
-    store: &ChatStore,
-    room: &str,
-    row_id: &str,
-    code: &str,
-    who: &str,
-) -> std::result::Result<serde_json::Value, String> {
+/// Expand an emoji literal or `:shortcode:` into its canonical Unicode emoji string.
+pub fn expand_emoji(code: &str) -> std::result::Result<String, String> {
     let raw = code.trim();
     let e = if !raw.chars().any(|c| (c as u32) > 127) {
         let wrapped = if raw.starts_with(':') { raw.to_string() } else { format!(":{}:", raw.trim_matches(':')) };
@@ -487,6 +482,17 @@ pub fn owner_react(
     if e.is_empty() || e.chars().count() > 8 || e.chars().any(|c| (c as u32) < 128) {
         return Err(format!("unknown emoji '{code}'"));
     }
+    Ok(e)
+}
+
+pub fn owner_react(
+    store: &ChatStore,
+    room: &str,
+    row_id: &str,
+    code: &str,
+    who: &str,
+) -> std::result::Result<serde_json::Value, String> {
+    let e = expand_emoji(code)?;
     let guard = store.room_lock(room).map_err(|err| format!("room lock: {err}"))?;
     let checked = crate::rows::read_checked(store, room);
     if checked.fault.as_deref() == Some("unreadable") {

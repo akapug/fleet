@@ -17,7 +17,7 @@ import (
 // fakeRouteFabd starts a minimal unix-socket fabd stub speaking the length-prefixed JSON wire protocol.
 func fakeRouteFabd(t *testing.T, handler func(op string, fields map[string]any) map[string]any) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "current-route-fabd-")
+	dir, err := os.MkdirTemp("/tmp", "fab-route-fabd-")
 	if err != nil {
 		t.Fatal(err)
 	}

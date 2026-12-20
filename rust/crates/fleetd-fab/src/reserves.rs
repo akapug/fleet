@@ -36,14 +36,14 @@ pub const BORROW_KEY: &str = "reserve_borrow";
 pub const YIELD_KEY: &str = "reserve_yield";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Kind { Threads, Land, Project, Booking, Game }
+pub enum Kind { Threads, Land, Project, Booking, Game, Interactive }
 
 impl Kind {
     /// In the order a borrower's lent cores are taken from: the guard first, the owner most likely to wake last.
-    pub const ALL: [Kind; 5] = [Kind::Threads, Kind::Land, Kind::Project, Kind::Booking, Kind::Game];
+    pub const ALL: [Kind; 6] = [Kind::Threads, Kind::Land, Kind::Project, Kind::Booking, Kind::Game, Kind::Interactive];
 
     pub fn word(self) -> &'static str {
-        match self { Kind::Threads => "threads", Kind::Land => "land", Kind::Project => "project", Kind::Booking => "booking", Kind::Game => "game" }
+        match self { Kind::Threads => "threads", Kind::Land => "land", Kind::Project => "project", Kind::Booking => "booking", Kind::Game => "game", Kind::Interactive => "interactive" }
     }
 
     pub fn from_word(w: &str) -> Option<Kind> { Self::ALL.into_iter().find(|k| k.word() == w) }
@@ -51,12 +51,17 @@ impl Kind {
     /// The disk guard lends to every job while the disk is calm and takes nothing back (the I/O stall gate refuses new
     /// starts while it stalls), so only the other kinds stop a borrower.
     pub fn may_stop(self) -> bool { self != Kind::Threads }
+
+    /// An owner of every thread of its node (a game hold's player, a light node's interactive user): its loan covers a
+    /// borrower's whole grant, it stops a borrower whole rather than shrinking it, and it takes back whatever its owner's
+    /// use needs, whatever a borrower's age.
+    pub fn whole_node(self) -> bool { matches!(self, Kind::Game | Kind::Interactive) }
 }
 
 /// The one reserve table (`placement.reserves`): one record per owner, read live (a `config.set` replaces it whole; a kind
 /// it leaves out keeps its shipped record). A record names its owner and how it lends:
 ///
-///   {"owner": "land"|"booking"|"game"|"threads"|"project", "lend_share": 0..1, "yield_s": n,
+///   {"owner": "land"|"booking"|"game"|"interactive"|"threads"|"project", "lend_share": 0..1, "yield_s": n,
 ///    "preempt_age_cap_s": n | null, "project": P, "host": H, "cores": n}
 pub const TABLE_KEY: &str = "placement.reserves";
 
@@ -69,20 +74,25 @@ pub struct Record {
     pub floor: Option<ProjectReserve>,
     /// The game record's hold reason prefixes (`is_game_hold`).
     pub reason_prefixes: Option<Vec<String>>,
+    /// The game record's `lend_to_gates` (`Policy::game_borrower`).
+    pub lend_to_gates: Option<bool>,
 }
 
 /// The shipped table: land lends all its idle part (a gate reclaims it within 60 s, the retired
 /// placement.gate_preempt_after_s); a booking and a game half of theirs (the game-mode script's own split gives fab one CCD,
 /// GAME_FAB_CPUS) and take it back whatever a borrower's age, a game within 10 s; project floors lend all and, as a game,
 /// take it back whatever a borrower's age (their rows are the site policy's: no project name is kept in the tree); the
-/// disk guard lends all while the disk is calm.
+/// disk guard lends all while the disk is calm. The game lends to land gates too (`lend_to_gates`): the game-mode script
+/// confines the player to its own CCD, so a gate on the lent one never contends with the game, and nothing stops it. A
+/// light node lends half its threads, as a game, and takes them back within 10 s whatever a borrower's age.
 pub fn shipped_table() -> Value {
     json!([
         { "owner": "threads", "lend_share": 1.0 },
         { "owner": "land", "lend_share": 1.0, "yield_s": 60 },
         { "owner": "project", "lend_share": 1.0, "yield_s": 60, "preempt_age_cap_s": null },
         { "owner": "booking", "lend_share": 0.5, "yield_s": 30, "preempt_age_cap_s": null },
-        { "owner": "game", "lend_share": 0.5, "yield_s": 10, "preempt_age_cap_s": null },
+        { "owner": "game", "lend_share": 0.5, "yield_s": 10, "preempt_age_cap_s": null, "lend_to_gates": true },
+        { "owner": "interactive", "lend_share": 0.5, "yield_s": 10, "preempt_age_cap_s": null },
     ])
 }
 
@@ -93,10 +103,10 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
     let mut out: Vec<Record> = Vec::new();
     for r in rows {
         let o = r.as_object().ok_or_else(|| bad("rows must be objects".into()))?;
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "owner" | "lend_share" | "yield_s" | "preempt_age_cap_s" | "project" | "host" | "cores" | "reason_prefixes")) {
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "owner" | "lend_share" | "yield_s" | "preempt_age_cap_s" | "project" | "host" | "cores" | "reason_prefixes" | "lend_to_gates")) {
             return Err(bad(format!("names no field {k}")));
         }
-        let owner = o.get("owner").and_then(Value::as_str).and_then(Kind::from_word).ok_or_else(|| bad("needs an owner (land, booking, game, threads or project)".into()))?;
+        let owner = o.get("owner").and_then(Value::as_str).and_then(Kind::from_word).ok_or_else(|| bad("needs an owner (land, booking, game, interactive, threads or project)".into()))?;
         let lend_share = match o.get("lend_share") { None => None, Some(s) => Some(s.as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f)).ok_or_else(|| bad("lend_share must be a share from 0 to 1".into()))?) };
         let yield_s = match o.get("yield_s") { None => None, Some(y) => Some(y.as_u64().ok_or_else(|| bad("yield_s must be whole seconds".into()))?) };
         let age_cap_s = match o.get("preempt_age_cap_s") { None => None, Some(Value::Null) => Some(None), Some(c) => Some(Some(c.as_u64().ok_or_else(|| bad("preempt_age_cap_s must be whole seconds or null".into()))?)) };
@@ -106,6 +116,11 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
             Some(_) if owner != Kind::Game || o.contains_key("project") => return Err(bad("only the game record names reason_prefixes".into())),
             Some(Value::Array(a)) => Some(a.iter().map(|x| x.as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned).ok_or_else(|| bad("reason_prefixes must be non-empty strings".into()))).collect::<Result<Vec<_>, _>>()?),
             Some(_) => return Err(bad("reason_prefixes must be a list".into())),
+        };
+        let lend_to_gates = match o.get("lend_to_gates") {
+            None => None,
+            Some(_) if owner != Kind::Game || o.contains_key("project") => return Err(bad("only the game record names lend_to_gates".into())),
+            Some(v) => Some(v.as_bool().ok_or_else(|| bad("lend_to_gates must be true or false".into()))?),
         };
         let floor = match o.get("project") {
             None => {
@@ -127,7 +142,7 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
                 Some(ProjectReserve { project, host, cores, lend_share })
             }
         };
-        out.push(Record { owner, lend_share, yield_s, age_cap_s, floor, reason_prefixes });
+        out.push(Record { owner, lend_share, yield_s, age_cap_s, floor, reason_prefixes, lend_to_gates });
     }
     Ok(out)
 }
@@ -136,11 +151,13 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
     pub lend: bool,
-    share: [f64; 5],
-    yield_s: [u64; 5],
-    age_cap_s: [Option<Option<u64>>; 5],
+    share: [f64; 6],
+    yield_s: [u64; 6],
+    age_cap_s: [Option<Option<u64>>; 6],
     floors: Vec<ProjectReserve>,
     game_prefixes: Vec<String>,
+    /// The game record's `lend_to_gates`: whether a game lends to land gates, not only to work fab may stop.
+    game_lends_gates: bool,
     pub land_floor_milli: u32,
     pub land_patience_s: u64,
     /// LAND_FIRST_KEY (default true).
@@ -154,7 +171,7 @@ impl Policy {
         let get = |k: &str| settings.get(k).or_else(|| extra.get(k)).filter(|v| validate(k, v).is_some_and(|r| r.is_ok()));
         let mut p = Policy {
             lend: get(LEND_KEY).and_then(Value::as_bool).unwrap_or(true),
-            share: [1.0; 5], yield_s: [60; 5], age_cap_s: [None; 5], floors: Vec::new(), game_prefixes: Vec::new(),
+            share: [1.0; 6], yield_s: [60; 6], age_cap_s: [None; 6], floors: Vec::new(), game_prefixes: Vec::new(), game_lends_gates: false,
             land_floor_milli: get(LAND_FLOOR_KEY).and_then(Value::as_f64).map_or(DEFAULT_LAND_FLOOR_MILLI, |f| (f * 1000.0).round() as u32),
             land_patience_s: get(LAND_PATIENCE_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_PATIENCE_S),
             land_first: get(LAND_FIRST_KEY).and_then(Value::as_bool).unwrap_or(true),
@@ -167,6 +184,7 @@ impl Policy {
                 if let Some(y) = r.yield_s { p.yield_s[idx(k)] = y; }
                 if r.age_cap_s.is_some() { p.age_cap_s[idx(k)] = r.age_cap_s; }
                 if let Some(px) = &r.reason_prefixes { p.game_prefixes = px.clone(); }
+                if let Some(g) = r.lend_to_gates { p.game_lends_gates = g; }
             }
         }
         p.floors = live.into_iter().filter_map(|r| r.floor).collect();
@@ -180,6 +198,11 @@ impl Policy {
     pub fn age_cap_s(&self, k: Kind, preempt_max_age_s: u64) -> Option<u64> { self.age_cap_s[idx(k)].unwrap_or(Some(preempt_max_age_s)) }
     /// Whether `hold` is a game hold under this table's game record.
     pub fn is_game_hold(&self, hold: &NodeHold) -> bool { is_game_hold(hold, &self.game_prefixes) }
+    /// Whether work may borrow a game hold's loan: work fab may stop (`borrower`), or a land gate (`gate`: a declared
+    /// gate or land work, never a plain p0 job or a quiet ask) while the game record's `lend_to_gates` is on.
+    pub fn game_borrower(&self, borrower: bool, gate: bool, quiet: bool) -> bool {
+        self.lend && (borrower || (self.game_lends_gates && gate && !quiet))
+    }
 
     /// The project floors (the table's project records).
     pub fn floors(&self) -> &[ProjectReserve] { &self.floors }
@@ -250,8 +273,8 @@ pub fn attribute(mut cores: u32, lent: &[(Kind, u32)]) -> BTreeMap<Kind, u32> {
 /// The borrow record a placement leaves on its job.
 pub fn borrow_doc(host: &str, kinds: &BTreeMap<Kind, u32>, least: bool) -> Value {
     let by: serde_json::Map<String, Value> = kinds.iter().map(|(k, n)| (k.word().to_owned(), json!(n))).collect();
-    // A game hold covers the whole grant, not additional cores on top of the other loans.
-    let cores = kinds.get(&Kind::Game).copied().unwrap_or_else(|| kinds.values().sum::<u32>());
+    // A whole-node owner's loan (a game, a light node's user) covers the whole grant, not additional cores on top of the other loans.
+    let cores = kinds.iter().find(|(k, _)| k.whole_node()).map(|(_, n)| *n).unwrap_or_else(|| kinds.values().sum::<u32>());
     json!({ "host": host, "cores": cores, "least": least, "kinds": by })
 }
 
@@ -307,6 +330,8 @@ mod tests {
         assert_eq!((p.share(Kind::Game), p.yield_s(Kind::Game), p.age_cap_s(Kind::Game, 1800)), (0.5, 10, None), "a game spares no borrower for its age");
         assert_eq!((p.share(Kind::Booking), p.age_cap_s(Kind::Booking, 1800)), (0.5, None));
         assert_eq!(p.age_cap_s(Kind::Project, 1800), None, "a project floor spares no borrower for its age either");
+        assert_eq!((p.share(Kind::Interactive), p.yield_s(Kind::Interactive), p.age_cap_s(Kind::Interactive, 1800)), (0.5, 10, None), "a light node's user takes back as a player does");
+        assert!(Kind::Interactive.whole_node() && Kind::Game.whole_node() && !Kind::Land.whole_node());
         let mut s = BTreeMap::new();
         s.insert(TABLE_KEY.to_owned(), json!([
             { "owner": "game", "lend_share": 0.25, "reason_prefixes": ["example-game-mode:"] },
@@ -331,11 +356,19 @@ mod tests {
                     json!([{"owner": "project", "project": "p", "host": "h"}]), json!([{"owner": "land", "host": "h"}]),
                     json!([{"owner": "threads", "yield_s": 3}]), json!([{"owner": "game"}, {"owner": "game"}]),
                     json!([{"owner": "game", "share": 0.5}]),
+                    json!([{"owner": "land", "lend_to_gates": true}]), json!([{"owner": "game", "lend_to_gates": "yes"}]),
                     json!([{"owner": "project", "project": "p", "host": "h", "cores": 2, "roles": ["keeper"]}])] {
             assert!(validate(TABLE_KEY, &bad).unwrap().is_err(), "{bad}");
         }
+        // A game lends to land gates as shipped; the game record's lend_to_gates false keeps them off.
+        assert!(p.game_borrower(false, true, false) && !p.game_borrower(false, true, true) && !p.game_borrower(false, false, false));
+        let mut gates_off = BTreeMap::new();
+        gates_off.insert(TABLE_KEY.to_owned(), json!([{"owner": "game", "lend_to_gates": false}]));
+        let gates_off = Policy::read(&gates_off, &BTreeMap::new());
+        assert!(!gates_off.game_borrower(false, true, false) && gates_off.game_borrower(true, false, false));
         s.insert(LEND_KEY.to_owned(), json!(false));
         let off = Policy::read(&s, &BTreeMap::new());
+        assert!(!off.game_borrower(true, true, false), "the kill switch lends a game to nobody");
         assert_eq!((off.share(Kind::Land), off.floor_share(&off.floors()[0])), (0.0, 0.0), "the kill switch lends nothing");
     }
 

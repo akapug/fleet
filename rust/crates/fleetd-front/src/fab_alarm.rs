@@ -33,12 +33,17 @@ const TICKET_AGE_UNREAD: &str = "ticket-age-unread";
 /// The fab setting the ticket-age leg pages past (the shipped fab catalog holds its default and its doc).
 const TICKET_AGE_SETTING: &str = "land.ticket_age_page_s";
 const FAST_IDLE_PREFIX: &str = "fast-idle:";
+/// A node whose claimed cores stand claims_idle_gap_cores or more above its busy cores while a job waits.
+const CLAIMS_IDLE_PREFIX: &str = "claims-idle:";
+/// A node with at least claims_idle_gap_cores lacking a usable grant-release window.
+const CLAIMS_UNREAD_PREFIX: &str = "claims-unread:";
 const UNPARSED_KEY: &str = "unparsed-refusal";
 const FINAL_STATES: [&str; 3] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 const GLOBAL_WAITS: [&str; 6] = ["PROJECT_NODE_CAP:", "NO_NODE_NOW:", "NODE_UNREACHABLE:", "waiting for node authority isolation",
     "CORE_BLOCKED: placement: pinned to ", "CORE_BLOCKED: placement: waiting for "];
 /// fabcap.KEPT_OFF: words of a host's refusal that keep the job off that node whatever its load.
-const KEPT_OFF: [&str; 8] = ["is under the floor", "is not the pinned host", "does not hold the required", "is excluded",
+const KEPT_OFF: [&str; 9] = ["is under the floor", "holds until it has waited that long", "is not the pinned host",
+    "does not hold the required", "is excluded",
     "takes only pinned jobs", "is too small for the ask", "declares no volume", "is the box fabd runs on"];
 const PIN_PHRASE: &str = " is not the pinned host ";
 
@@ -54,6 +59,7 @@ fn defaults() -> Vec<(&'static str, Value)> {
         ("overflow_min_job_min", json!(30)), ("overflow_repeat_min", json!(50)), ("overflow_max_gap_s", json!(4200)),
         ("routing_order", json!([])), ("room", json!("")), ("owner", json!("")), ("chat_name", json!("fab-alarm")),
         ("gate_blocked_page_s", json!(180)), ("gate_room", json!("")), ("gate_seats", json!([])),
+        ("claims_idle_wait_min", json!(10)), ("claims_idle_gap_cores", json!(8)), ("claims_idle_seats", json!([])),
         ("state_file", json!("~/.local/state/fab-native-alarm.json")), ("post_timeout_s", json!(60)),
     ]
 }
@@ -582,7 +588,7 @@ pub fn settings(doc: Option<&Value>) -> Result<Settings, String> {
         }
         s.insert((*key).to_owned(), value.clone());
     }
-    for key in ["fab_argv", "routing_order", "gate_seats"] {
+    for key in ["fab_argv", "routing_order", "gate_seats", "claims_idle_seats"] {
         let items = s.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
         if items.iter().any(|x| !x.as_str().is_some_and(|w| !w.is_empty())) {
             return Err(format!("{key} must contain nonempty strings"));
@@ -1299,6 +1305,37 @@ fn fast_idle_alarms(capacity: &Value, s: &Settings, get_job: &mut dyn FnMut(&Val
     (alarms, reads)
 }
 
+/// keeps_off: whether fabd's refusal of one host (a Refusal.hosts clause, led by the host) keeps the job off that node
+/// whatever its load.
+fn keeps_off(clause: &str) -> bool {
+    let why = clause.split_once(' ').map_or("", |(_, w)| w);
+    KEPT_OFF.iter().any(|w| why.contains(w))
+}
+
+/// Only positive evidence from this pass: a refusal (including a timed floor), the hard floor list even when a
+/// reserve yield replaced the refusal, or binding exclusions. Never infer a floor from a node's measured speed.
+fn kept_off(q: &Value, hosts: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut off = BTreeSet::new();
+    if let Some(r) = refusal(get(q, "reason"), hosts) {
+        off.extend(r.hosts.into_iter().filter(|(_, clause)| keeps_off(clause)).map(|(h, _)| h));
+    }
+    let Some(place) = sub(q, "placement") else { return off };
+    if let Some(floor) = get(place, "floor_kept_off").and_then(Value::as_array) {
+        off.extend(floor.iter().filter_map(Value::as_str).filter(|h| hosts.contains(*h)).map(str::to_owned));
+    }
+    // engine::exclusions_are_hard: without strict or a pin, exclusions can yield after patience expires.
+    if truthy(get(place, "strict")) || truthy(get(place, "host")) {
+        let waiting = sub(q, "queue").and_then(|doc| s_of(get(doc, "waiting_on"))).unwrap_or_default();
+        for part in waiting.split("; ") {
+            let Some((names, _)) = part.strip_prefix("excluding ").and_then(|s| s.split_once(" (FAB_EXCLUDE_HOSTS)")) else { continue };
+            if !names.is_empty() && !names.contains('\n') {
+                off.extend(names.split(", ").filter(|h| hosts.contains(*h)).map(str::to_owned));
+            }
+        }
+    }
+    off
+}
+
 /// gate_job: fabd's own reading of land work, p0 or a LAND job.
 fn gate_job(q: &Value) -> bool {
     s_of(get(q, "priority")) == Some("p0") || s_of(get(q, "kind")) == Some("LAND")
@@ -1309,9 +1346,8 @@ fn gate_line(q: &Value, nodes: &[Value], s: &Settings) -> String {
     let r = refusal(get(q, "reason"), &census_hosts(nodes)).unwrap_or_default();
     let (mut may, mut kept) = (Vec::new(), Vec::new());
     for (host, clause) in &r.hosts {
-        let why = clause.split_once(' ').map_or("", |(_, w)| w);
-        let item = (host.clone(), cut(why, 240));
-        if KEPT_OFF.iter().any(|w| why.contains(w)) { kept.push(item) } else { may.push(item) }
+        let item = (host.clone(), cut(clause.split_once(' ').map_or("", |(_, w)| w), 240));
+        if keeps_off(clause) { kept.push(item) } else { may.push(item) }
     }
     let terms: Vec<String> = r.head.iter().map(|c| cut(c, 240)).collect();
     let w = waited(q).trunc() as i64;
@@ -1452,6 +1488,13 @@ pub fn deaddress(text: &str, names: &BTreeSet<String>) -> String {
 /// pin_policy: the clauses of fabd's reason that name the pinned host's own refusal, else waiting_on.
 fn pin_policy(q: &Value, host: &str) -> String {
     let reason = s_of(get(q, "reason")).unwrap_or("");
+    // light_node::refusal emits a direct policy reason, not an uppercase placement code.
+    // Match the whole host, including the possessive in unread probe messages.
+    if reason.strip_prefix("light_node: ").and_then(|s| s.strip_prefix(host))
+        .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with("'s "))
+    {
+        return cut(reason, 300);
+    }
     let mut hosts: BTreeSet<String> = pin_clause_hosts(reason).into_iter().collect();
     hosts.insert(host.to_owned());
     let r = refusal(Some(&Value::String(reason.to_owned())), &hosts).unwrap_or_default();
@@ -1520,6 +1563,65 @@ fn holder_lines(capacity: &Value, jobs: &[Value], s: &Settings, pins: &[String])
     }
     lines.extend(pins.iter().cloned());
     lines
+}
+
+// The numbers were already in capacity (running.claimed_cores, running.busy_cores, claim_by_reason) and old-queue
+// printed them in its holder lines, but no key paged on the gap itself. The stack layer's "idle claimed cores" bar
+// (fleetd-bones stack_pass::layers) sums the gap fleet-wide as a share and counts a node with any unsampled job as
+// unread; this alarm judges each node and separates claims without a grant-release window, so it reads the same
+// fields with its own per-node rule.
+/// claims_idle_alarms: claims-idle:<host> for each UP node whose claimed cores stand claims_idle_gap_cores or more above
+/// its busy cores while a job that may use that node (kept_off) has waited claims_idle_wait_min, naming the oldest such
+/// job and what holds the claims (fabd's claim_by_reason). A node no old waiter may use pages neither leg.
+/// sample_unavailable counts cores without a usable grant-release window, not jobs missing busy readings (busy_unread).
+/// These cores page apart as claims-unread:<host>. A node whose claimed or busy cores are unread is no gap.
+fn claims_idle_alarms(capacity: &Value, s: &Settings) -> Alarms {
+    // The setting is in minutes; capacity's waited_s is in seconds.
+    const SECS_PER_MIN: f64 = 60.0;
+    let wait_min = s.num("claims_idle_wait_min");
+    let gap = s.num("claims_idle_gap_cores");
+    let nodes: Vec<Value> = get(capacity, "nodes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let hosts = census_hosts(&nodes);
+    let old: Vec<(&Value, BTreeSet<String>)> = get(capacity, "queued").and_then(Value::as_array).into_iter().flatten()
+        .filter(|q| waited(q) >= wait_min * SECS_PER_MIN).map(|q| (q, kept_off(q, &hosts))).collect();
+    let mut alarms = Vec::new();
+    for n in &nodes {
+        if state_of(n) != Some("UP") || truthy(get(n, "excluded")) || truthy(get(n, "held")) {
+            continue;
+        }
+        // Only the waiters that may use this node: idle claims here keep no other waiter waiting.
+        let host = host_of(n);
+        let mine: Vec<&Value> = old.iter().filter(|(_, off)| !off.contains(&host)).map(|(q, _)| *q).collect();
+        // Python's max(old, key=(waited_s, job_id)): the longest wait, the greatest job id on a tie.
+        let Some(oldest) = mine.iter().copied().max_by(|a, b| waited(a).total_cmp(&waited(b))
+            .then_with(|| py_opt(get(a, "job_id")).cmp(&py_opt(get(b, "job_id"))))) else { continue };
+        let waiting = format!("{} job(s) waited {}m or more, oldest {} ({}) {}m", mine.len(), gv(s.val("claims_idle_wait_min")),
+            py_opt(get(oldest, "job_id")), py_opt(get(oldest, "project_id")), f0(waited(oldest) / SECS_PER_MIN));
+        let run = sub(n, "running");
+        let (Some(held), Some(busy)) = (claimed(n), number(run.and_then(|r| get(r, "busy_cores")))) else { continue };
+        let why = run.and_then(|r| sub(r, "claim_by_reason")).and_then(Value::as_object);
+        let unread = number(why.and_then(|w| w.get("sample_unavailable"))).unwrap_or(0.0);
+        let idle = held - busy - unread;
+        let mut named: Vec<(&String, f64)> = why.into_iter().flatten()
+            .filter(|(k, _)| k.as_str() != "sample_unavailable")
+            .filter_map(|(k, v)| number(Some(v)).filter(|v| *v > 0.0).map(|v| (k, v))).collect();
+        named.sort_by(|a, b| a.0.cmp(b.0));
+        let reasons = if named.is_empty() { "none named".to_owned() } else { named.iter().map(|(k, v)| format!("{k} {}", g(*v))).collect::<Vec<_>>().join(", ") };
+        if idle >= gap {
+            let reclaimable = number(run.and_then(|r| get(r, "reclaimable_cores"))).map_or_else(|| "UNKNOWN".to_owned(), g);
+            alarms.push((format!("{CLAIMS_IDLE_PREFIX}{host}"), format!(
+                "{host}: {} cores claimed, {} busy, so {} claimed but idle (claims_idle_gap_cores {}) while {waiting}; claims by reason: \
+                 {reasons}; reclaimable {reclaimable}; {} cores without a usable grant-release window excluded from idle",
+                g(held), g(busy), g(idle), gv(s.val("claims_idle_gap_cores")), g(unread))));
+        }
+        if unread >= gap {
+            alarms.push((format!("{CLAIMS_UNREAD_PREFIX}{host}"), format!(
+                "{host}: {} of {} claimed cores lack a usable grant-release window \
+                 (claim_by_reason.sample_unavailable); reclaimability UNKNOWN while {waiting}; check sample span, gaps and freshness",
+                g(unread), g(held))));
+        }
+    }
+    alarms
 }
 
 /// The pass's alarms, in the order the Python inserted them (its posts list them in this order).
@@ -1617,7 +1719,7 @@ fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, now: f64, get_jo
         }
     }
     let (fast, mut reads) = if open.is_empty() { (Vec::new(), 0) } else { fast_idle_alarms(&cap, s, get_job) };
-    for (k, t) in fast {
+    for (k, t) in fast.into_iter().chain(claims_idle_alarms(&cap, s)) {
         put(&mut alarms, k, t);
     }
     for j in jobs {
@@ -1731,7 +1833,10 @@ fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Val
     let unmade_now = matches!(&result, Err(e) if e.nodes.is_empty() && unmade(&e.cause));
     let keep = (2 * hold - 2).max(0) as usize;
     let mut recent: Vec<u8> = state.get("unmade_recent").and_then(Value::as_array)
-        .map(|a| a.iter().take(keep).map(|v| u8::from(v.as_i64() == Some(1))).collect()).unwrap_or_default();
+        .map(|a| {
+            let start = a.len().saturating_sub(keep);
+            a[start..].iter().map(|v| u8::from(v.as_i64() == Some(1))).collect()
+        }).unwrap_or_default();
     let filled = recent.iter().map(|&u| usize::from(u)).sum::<usize>() + usize::from(unmade_now);
     let looked = recent.len() + 1;
     recent.push(u8::from(unmade_now));
@@ -1931,6 +2036,10 @@ fn ticket_leg(s: &Settings, host: &mut dyn Host, now: f64) -> Result<(Alarms, BT
                 format!("last driver line, before the driver restarted {ago} ago: {}", cut(line, 400))
             }
             (Some((_, line)), _, _) => format!("last driver line: {}", cut(line, 400)),
+            (None, _, _) if t.recorded_pregate_green => {
+                let restart = restarted.as_ref().map(|ago| format!("the driver restarted {ago} ago; ")).unwrap_or_default();
+                format!("{restart}the ticket recorded a green pre-gate; current status unknown")
+            }
             (None, Some(_), Some(ago)) => format!("the driver restarted {ago} ago and no line of its {} log(s) since this ticket was \
                 enqueued names it (last {budget} bytes of each): it has not reached this ticket yet", read.len()),
             (None, Some((_, name)), None) => format!("no driver line names it in the last {budget} bytes of {name}"),
@@ -1944,7 +2053,20 @@ fn ticket_leg(s: &Settings, host: &mut dyn Host, now: f64) -> Result<(Alarms, BT
             };
         }
         let key = format!("{TICKET_AGE_PREFIX}{}", t.ticket_id);
-        put(&mut alarms, key.clone(), format!("land ticket {} ({}, tip {}) has waited {}, past {TICKET_AGE_SETTING} {}; {said}",
+        // What the ticket waits on, read from its own files: the stage its last stamp puts it in and how long it has
+        // sat there, plus the last word its ticket file carries (cut to 120 chars). Missing data prints UNKNOWN,
+        // never nothing.
+        let stage_part = match (&t.stage, t.since_ns) {
+            (Some(stage), Some(since)) => format!("{stage} for {}", m_s(now - since as f64 / 1e9)),
+            (Some(stage), None) => format!("{stage} for an UNKNOWN time"),
+            _ => "UNKNOWN stage".to_owned(),
+        };
+        let waits = match &t.last_word {
+            Some(word) => format!("waits on: {stage_part}; last word: {}", cut(word, 120)),
+            None if t.stage.is_none() => "waits on: UNKNOWN (no word yet)".to_owned(),
+            None => format!("waits on: {stage_part}; last word: UNKNOWN (no word yet)"),
+        };
+        put(&mut alarms, key.clone(), format!("land ticket {} ({}, tip {}) has waited {}, past {TICKET_AGE_SETTING} {}; {said}; {waits}",
             t.ticket_id, t.lane.as_deref().unwrap_or("no lane"), cut(&t.tip, 12), m_s(*age), g(bar)));
         if let Some(seat) = t.seat.as_deref().filter(seat_shaped) {
             seats.insert(key, seat.to_owned());
@@ -2068,7 +2190,7 @@ fn load_state(path: &Path) -> Result<Value, String> {
 }
 
 /// destination: a gate's page and clear go to the gate seats in the gate room, and so does a land ticket's, its own seat
-/// (`ticket_seats`, by alarm key) woken first; the rest go to the owner.
+/// (`ticket_seats`, by alarm key) woken first; a claims gap's to the owner and claims_idle_seats; the rest to the owner.
 fn destination(key: &str, s: &Settings, ticket_seats: &BTreeMap<String, String>) -> (String, Vec<String>) {
     if key.starts_with(GATE_PREFIX) || key.starts_with(TICKET_AGE_PREFIX) || key == TICKET_AGE_UNREAD {
         let room = if s.text("gate_room").is_empty() { s.text("room") } else { s.text("gate_room") };
@@ -2080,6 +2202,15 @@ fn destination(key: &str, s: &Settings, ticket_seats: &BTreeMap<String, String>)
             }
         }
         return (room, seats);
+    }
+    if key.starts_with(CLAIMS_IDLE_PREFIX) || key.starts_with(CLAIMS_UNREAD_PREFIX) {
+        let mut seats = vec![s.text("owner")];
+        for seat in s.words("claims_idle_seats") {
+            if !seats.contains(&seat) {
+                seats.push(seat);
+            }
+        }
+        return (s.text("room"), seats);
     }
     (s.text("room"), vec![s.text("owner")])
 }
@@ -2377,6 +2508,21 @@ mod tests {
     }
 
     #[test]
+    fn hard_pin_reports_the_light_nodes_refusal_instead_of_repeating_the_pin() {
+        let mut q = json!({"job_id":"job_test", "project_id":"example", "waited_s":240,
+            "cpu_millicores":2000, "placement":{"host":"small", "strict":"canary"},
+            "queue":{"waiting_on":"pinned to small, hard: canary"}});
+        let host = hard_pin(&q).unwrap();
+        for reason in ["light_node: small has 6.0 GB free, under this job's 4.0 GB + its memory_floor_gb 3.0 GB",
+                       "light_node: small's power is unread, and capabilities.light ac_only needs it on AC"] {
+            q["reason"] = json!(reason);
+            assert!(hard_pin_line(&q, &host).ends_with(reason), "{}", hard_pin_line(&q, &host));
+        }
+        q["reason"] = json!("light_node: smaller runs on battery");
+        assert_eq!(pin_policy(&q, &host), "pinned to small, hard: canary");
+    }
+
+    #[test]
     fn refusal_reads_fabcaps_shapes() {
         let r = refusal(Some(&json!("CORE_BLOCKED: placement: needs 8 of up to 24 cores, 4 free on the 3 nodes it may use; floor 0.38, waited 60 s; build1 has 4 free cores; claims 1 MB; build2 is under the floor 0.38 (judged 2026-12-11T12:00:00Z)")), &hosts(&["build1", "build2"])).unwrap();
         assert_eq!(r.code.as_deref(), Some("CORE_BLOCKED"));
@@ -2498,5 +2644,87 @@ mod tests {
         assert_eq!(fabd_admin_argv(&mut host, "").unwrap().last().unwrap(), "/opt/release/entry-points/fab");
         host.1.insert(FAB_CLIENT_ENV, "/opt/bin/fab");
         assert_eq!(fabd_admin_argv(&mut host, "").unwrap().last().unwrap(), "/opt/bin/fab");
+    }
+    #[test]
+    fn claims_idle_pages_the_gap_and_keeps_unsampled_claims_apart() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        assert_eq!((s.num("claims_idle_wait_min"), s.num("claims_idle_gap_cores")), (10.0, 8.0));
+        for bad in [json!({"claims_idle_gap_cores": 0}), json!({"claims_idle_seats": [""]}), json!({"claims_idle_seats": "lead"})] {
+            assert!(settings(Some(&bad)).is_err(), "{bad}");
+        }
+        let node = |host: &str, claimed: f64, busy: Value, why: Value| json!({"host": host, "state": "UP", "held": false,
+            "running": {"claimed_cores": claimed, "busy_cores": busy, "busy_unread": 0, "claim_by_reason": why}});
+        let cap = |wait: f64, nodes: Vec<Value>| json!({"nodes": nodes, "queued": [
+            {"job_id": "job_a", "project_id": "prj_a", "waited_s": wait}, {"job_id": "job_b", "project_id": "prj_b", "waited_s": wait}]});
+        let unsampled = node("n1", 30.0, json!(1.67), json!({"use_and_margin": 3, "sample_unavailable": 27}));
+        let gap = node("n2", 20.0, json!(4.0), json!({"use_and_margin": 4, "held_back": 10, "sample_unavailable": 0}));
+        let pages = claims_idle_alarms(&cap(1200.0, vec![unsampled.clone(), gap.clone()]), &s);
+        assert_eq!(pages, vec![
+            ("claims-unread:n1".to_owned(), "n1: 27 of 30 claimed cores lack a usable grant-release window \
+                (claim_by_reason.sample_unavailable); reclaimability UNKNOWN while 2 job(s) waited 10m or more, oldest job_b (prj_b) 20m; \
+                check sample span, gaps and freshness".to_owned()),
+            ("claims-idle:n2".to_owned(), "n2: 20 cores claimed, 4 busy, so 16 claimed but idle (claims_idle_gap_cores 8) while 2 job(s) \
+                waited 10m or more, oldest job_b (prj_b) 20m; claims by reason: held_back 10, use_and_margin 4; reclaimable UNKNOWN; \
+                0 cores without a usable grant-release window excluded from idle".to_owned()),
+        ]);
+        // A young queue, a small gap, a held, excluded or not-UP node, and an unread busy or claim never page.
+        assert!(claims_idle_alarms(&cap(300.0, vec![unsampled, gap.clone()]), &s).is_empty());
+        let mut quiet = vec![node("n3", 20.0, json!(13.0), json!({})), node("n4", 20.0, Value::Null, json!({})), json!({"host": "n5", "state": "UP", "running": {"busy_cores": 0}})];
+        for (k, v) in [("held", json!(true)), ("excluded", json!(true)), ("state", json!("LATE"))] {
+            let mut n = gap.clone();
+            n[k] = v;
+            quiet.push(n);
+        }
+        assert!(claims_idle_alarms(&cap(1200.0, quiet), &s).is_empty());
+        assert_eq!(destination("claims-idle:n2", &s, &BTreeMap::new()), ("r".to_owned(), vec!["own".to_owned()]));
+        let s = settings(Some(&json!({"room": "r", "owner": "own", "claims_idle_seats": ["lead", "own"]}))).unwrap();
+        assert_eq!(destination("claims-unread:n1", &s, &BTreeMap::new()), ("r".to_owned(), vec!["own".to_owned(), "lead".to_owned()]));
+        assert_eq!(destination("old-queue", &s, &BTreeMap::new()), ("r".to_owned(), vec!["own".to_owned()]));
+    }
+    #[test]
+    fn kept_off_combines_timed_and_hard_floors_with_only_binding_exclusions() {
+        let census = hosts(&["slow", "small", "a", "b", "fast"]);
+        let mut q = json!({
+            "reason": "placement: slow would finish it 80 s later than fast: the floor 0.5 holds until it has waited that long; waited 10 s",
+            "placement": {"floor_kept_off": ["small", "unknown", null], "strict": false, "host": null},
+            "queue": {"waiting_on": "floor 0.5, waited 10 s; excluding a, b, absent (FAB_EXCLUDE_HOSTS); preferring fast"}
+        });
+        assert_eq!(kept_off(&q, &census), hosts(&["slow", "small"]));
+        q["placement"]["strict"] = json!(true);
+        assert_eq!(kept_off(&q, &census), hosts(&["slow", "small", "a", "b"]));
+        q["placement"]["strict"] = json!(false);
+        q["placement"]["host"] = json!("fast");
+        assert_eq!(kept_off(&q, &census), hosts(&["slow", "small", "a", "b"]));
+    }
+    /// Each node now counts only the waiters that may use it.
+    #[test]
+    fn claims_legs_count_only_waiters_that_may_use_the_node() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        let node = |host: &str, unread: f64| json!({"host": host, "state": "UP", "held": false,
+            "running": {"claimed_cores": 30, "busy_cores": 10, "busy_unread": 2, "claim_by_reason": {"use_and_margin": 30.0 - unread, "sample_unavailable": unread}}});
+        // Its reason names a yield elsewhere, no floor clause: only placement.floor_kept_off says node-a is under its floor.
+        let floored = json!({"job_id": "job_old", "project_id": "prj_a", "waited_s": 2400.0,
+            "reason": "CORE_BLOCKED: placement: node-b yielded its game reserve", "placement": {"host": null, "strict": null, "floor_kept_off": ["node-a"]}});
+        // (a) idle and unread claims on node-a, its only waiter kept off it by a hard floor: no page.
+        let pages = claims_idle_alarms(&json!({"nodes": [node("node-a", 10.0)], "queued": [floored.clone()]}), &s);
+        assert!(pages.is_empty(), "{pages:?}");
+        // fabd's own KEPT_OFF clause keeps it off the same way (the reading gate_line makes).
+        let clause = json!({"job_id": "job_old", "project_id": "prj_a", "waited_s": 2400.0,
+            "reason": "CORE_BLOCKED: placement: node-a core speed 0.35 is under the floor 0.5"});
+        assert!(claims_idle_alarms(&json!({"nodes": [node("node-a", 10.0)], "queued": [clause]}), &s).is_empty());
+        // (b) a newer waiter that may use node-a: node-a pages naming it, node-b names the older one.
+        let newer = json!({"job_id": "job_new", "project_id": "prj_b", "waited_s": 900.0, "reason": null, "placement": {"floor_kept_off": []}});
+        let pages = claims_idle_alarms(&json!({"nodes": [node("node-a", 10.0), node("node-b", 0.0)], "queued": [floored, newer]}), &s);
+        assert_eq!(pages, vec![
+            ("claims-idle:node-a".to_owned(), "node-a: 30 cores claimed, 10 busy, so 10 claimed but idle (claims_idle_gap_cores 8) while 1 job(s) \
+                waited 10m or more, oldest job_new (prj_b) 15m; claims by reason: use_and_margin 20; reclaimable UNKNOWN; \
+                10 cores without a usable grant-release window excluded from idle".to_owned()),
+            ("claims-unread:node-a".to_owned(), "node-a: 10 of 30 claimed cores lack a usable grant-release window \
+                (claim_by_reason.sample_unavailable); reclaimability UNKNOWN while 1 job(s) waited 10m or more, oldest job_new (prj_b) 15m; \
+                check sample span, gaps and freshness".to_owned()),
+            ("claims-idle:node-b".to_owned(), "node-b: 30 cores claimed, 10 busy, so 20 claimed but idle (claims_idle_gap_cores 8) while 2 job(s) \
+                waited 10m or more, oldest job_old (prj_a) 40m; claims by reason: use_and_margin 30; reclaimable UNKNOWN; \
+                0 cores without a usable grant-release window excluded from idle".to_owned()),
+        ]);
     }
 }

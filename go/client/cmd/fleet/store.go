@@ -1,17 +1,17 @@
 package main
 
-// The store's front. Its grammar and all policy stay with the native hooks.store
-// owner (fleetd/hooks/store/commands.py and writecmd.py). routes.json routes the
-// store's reads and writes here (domain store, writer new); only the unported reads
-// it keeps old reach the old release.
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
+	"github.com/akapug/fleet/client/internal/sock"
 )
 
 // storeVerb serves one store verb; route.go's routeHandlers names each one, so the census reads them there.
@@ -29,13 +29,14 @@ func serveStore(args []string, call routeCall) routeOutcome {
 	// Only an implicit resolve body needs the historical readiness window.
 	// Its policy comes from the same bound settings owner as the old CLI.
 	body := ""
-	if storeNeedsStdin(args) {
+	needsStdin := storeNeedsStdin(args)
+	if needsStdin {
 		resp, err := callOp(call.socket, "", call.timeout, proto.Request{Op: "store.options"})
 		if err != nil {
 			return routeOutcome{miss: err}
 		}
 		if !resp.OK {
-			return routeOutcome{miss: fmt.Errorf("stdin readiness settings: %s", resp.Text())}
+			return routeOutcome{miss: frontRefusalErrText(resp, fmt.Sprintf("stdin readiness settings: %s", resp.Text()))}
 		}
 		var setting struct {
 			Value *int `json:"stdin_window_ms"`
@@ -55,21 +56,46 @@ func serveStore(args []string, call routeCall) routeOutcome {
 		}
 	}
 	whole := len(args) > 0 && (args[0] == "list" || args[0] == "events") && chatFiltered() != ""
-	resp, err := callOp(call.socket, "", call.timeout, proto.Request{Op: "store.command", Fields: map[string]any{
+	// The front answers store.command at its handler deadline (fleetd.handler_deadlines_s[store.command], else
+	// the route table's deadline_s, else fleetd.handler_timeout_s, 30 s): a fence wait or a backup outlasts the
+	// release's 2 s read timeout, and a client that gave up first read a write as failed while it landed. The
+	// budget is the op's client.op_deadline_ms, floored at that deadline; the table's own stays a floor.
+	budget := call.timeout
+	if ms := opTimeoutMs(call.socket, "store.command", -1); time.Duration(ms)*time.Millisecond > budget {
+		budget = time.Duration(ms) * time.Millisecond
+	}
+	request := proto.Request{Op: "store.command", Fields: map[string]any{
 		"args": args, "cwd": cwd, "stdin": body, "whole": whole,
-	}})
+	}}
+	resp, err := callStoreOp(call.socket, budget, request)
 	if err != nil {
-		if id, write := storeWriteID(args); write {
-			// A write whose answer was lost may still have landed (11-12: a store add
-			// timed out at the client and the entry was live in the store). Say so and
-			// name the check, as chat post does for its row; a blind retry of an add
-			// is refused as a duplicate, so the check is the caller's next step.
-			return routeOutcome{miss: fmt.Errorf("the write's outcome is unknown: %v; check with fleet store get %s", err, id)}
+		if needsStdin {
+			err = sock.AfterRequest(err) // store.options already ran and stdin may be spent
 		}
-		return routeOutcome{miss: err}
+		_, dialErr := sock.IsDialError(err)
+		var preDial unretried
+		id, write := storeWriteID(args)
+		if write && !dialErr && !errors.As(err, &preDial) && !sock.IsNativePostConnect(err) {
+			// A try the client stopped waiting for is still running in the front: the same attempt joins
+			// that run instead of writing twice (PROTOCOL.md "Attempts").
+			var retried error
+			resp, retried = callStoreOp(call.socket, budget, request)
+			if retried == nil {
+				err = nil
+			} else {
+				err = retried
+			}
+			if err != nil {
+				// A write whose answer was lost may still have landed. Say so and name the check, as chat post does for its row; a
+				// blind retry of an add is refused as a duplicate, so the check is the caller's next step.
+				return routeOutcome{miss: fmt.Errorf("the write's outcome is unknown: %v; check with fleet store get %s", err, id)}
+			}
+		} else {
+			return routeOutcome{miss: err}
+		}
 	}
 	if !resp.OK {
-		return routeOutcome{miss: fmt.Errorf("%s", resp.Text())}
+		return routeOutcome{miss: frontRefusalErr(resp)}
 	}
 	var answer struct {
 		Stdout string `json:"stdout"`
@@ -89,6 +115,28 @@ func serveStore(args []string, call routeCall) routeOutcome {
 	fmt.Print(answer.Stdout)
 	fmt.Fprint(os.Stderr, answer.Stderr)
 	return routeOutcome{served: true, exit: answer.RC}
+}
+
+// callStoreOp asks the store one request with one attempt id, minted here once so every try of it shares
+// the id: a try the client gave up on is still running in the front, and a later try joins that run
+// instead of starting the write again (PROTOCOL.md "Attempts"). A front from before attempts refuses the
+// field, and then gets the call once more without it.
+func callStoreOp(sockPath string, timeout time.Duration, req proto.Request) (proto.Response, error) {
+	if req.Fields == nil {
+		req.Fields = map[string]any{}
+	}
+	if _, held := req.Fields["attempt"]; !held {
+		id := make([]byte, 16)
+		if _, err := rand.Read(id); err == nil {
+			req.Fields["attempt"] = hex.EncodeToString(id)
+		}
+	}
+	resp, err := callOp(sockPath, "", timeout, req)
+	if err == nil && !resp.OK && resp.Error == "unsupported_field" {
+		delete(req.Fields, "attempt")
+		return callOp(sockPath, "", timeout, req)
+	}
+	return resp, err
 }
 
 func storeNeedsStdin(args []string) bool {
@@ -123,8 +171,6 @@ func storeNeedsStdin(args []string) bool {
 	return true
 }
 
-// storeWrites are the store verbs that change the store (fleetd/hooks/store/writecmd.py's
-// VERBS plus add, keywords and gates): a lost answer from one of these may hide a landed write.
 var storeWrites = map[string]bool{
 	"add": true, "revise": true, "confirm": true, "reject": true, "xrev-clear": true,
 	"practice": true, "warrant": true, "evidence": true, "supersede": true, "retire": true,

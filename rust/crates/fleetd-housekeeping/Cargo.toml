@@ -17,3 +17,6 @@ fleetd-store = { path = "../fleetd-store" }
 fleetd-tasks = { path = "../fleetd-tasks" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
+
+[dev-dependencies]
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

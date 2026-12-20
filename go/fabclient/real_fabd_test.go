@@ -22,7 +22,6 @@ import (
 	"github.com/akapug/fleet/go/fabclient"
 )
 
-
 // Proves every finding from codex's read-first:
 //  1. node.list (not nodes.list)
 //  2. job.get / job.log / job.cancel send "job" (not job_id)
@@ -34,7 +33,7 @@ import (
 //  8. job.list --running --limit 1 --before pagination + job.cancel on a live job
 func TestRealFabdQualification(t *testing.T) {
 	t.Parallel()
-	r := startRealFabd(t, "current-realfabd-")
+	r := startRealFabd(t, "fab-realfabd-")
 	base, cliBin, clientDir, repoDir, b := r.base, r.cliBin, r.clientDir, r.repoDir, r.b
 	bootInfo := struct{ Socket string }{r.socket}
 	inputDir := filepath.Join(base, "input")
@@ -57,7 +56,7 @@ func TestRealFabdQualification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Whoami: %v", err)
 	}
-	if fabclient.Str(who["name"]) != "neon-test" || fabclient.Str(who["fleet"]) != "current" {
+	if fabclient.Str(who["name"]) != "neon-test" || fabclient.Str(who["fleet"]) != "test-fleet" {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
@@ -296,7 +295,7 @@ func TestRealFabdQualification(t *testing.T) {
 		t.Fatal(err)
 	}
 	launchPath := filepath.Join(repoRoot, "go", "staging", "launch.sh")
-	holdKey := "current-hold-request-0123456789abcdef0123456789abcdef"
+	holdKey := "fab-hold-request-0123456789abcdef0123456789abcdef"
 	holdCmd := exec.Command("sh", launchPath, "hold",
 		"--publication", pubDir,
 		"--request", holdKey,
@@ -319,7 +318,7 @@ func TestRealFabdQualification(t *testing.T) {
 	}
 	// Verify the hold job was admitted by real fabd with launch.sh's own hard hub exclusion
 	// (FAB_EXCLUDE_HOSTS=<hub node>, strict=a-staging-fleet-never-runs-on-the-hub) and exact tree!
-	holdList, err := fabclient.JobList(b, "p", false, 5, nil, "current/neon-test")
+	holdList, err := fabclient.JobList(b, "p", false, 5, nil, "test-fleet/neon-test")
 	if err != nil {
 		t.Fatalf("JobList after launch.sh hold: %v", err)
 	}
@@ -350,7 +349,7 @@ func TestRealFabdQualification(t *testing.T) {
 	var cursor *int64
 	pages := 0
 	for {
-		args := []string{"job", "list", "--submitted-by", "current/neon-test", "--limit", "1", "--json"}
+		args := []string{"job", "list", "--submitted-by", "test-fleet/neon-test", "--limit", "1", "--json"}
 		if cursor != nil {
 			args = append(args, "--before", strconv.FormatInt(*cursor, 10))
 		}
@@ -382,7 +381,7 @@ func TestRealFabdQualification(t *testing.T) {
 	if !seen[jobID] || len(seen) < 3 || pages < 3 {
 		t.Fatalf("job list cursor paging saw %d jobs across %d pages (has %s=%v)", len(seen), pages, jobID, seen[jobID])
 	}
-	listPage, err := fabclient.JobList(b, "p", true, 1, nil, "current/neon-test")
+	listPage, err := fabclient.JobList(b, "p", true, 1, nil, "test-fleet/neon-test")
 	if err != nil {
 		t.Fatalf("JobList: %v", err)
 	}
@@ -436,7 +435,7 @@ func TestMain(m *testing.M) {
 func sharedFabclientBin(t *testing.T) string {
 	t.Helper()
 	sharedCliOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "current-fabclient-bin-")
+		dir, err := os.MkdirTemp("", "fabclient-bin-")
 		if err != nil {
 			sharedCliErr = err
 			return
@@ -541,7 +540,7 @@ subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "neon-test"
                check=True, stdin=subprocess.DEVNULL, capture_output=True)
 with open(ident + ".pub") as f:
     pub = f.read()
-pr = client.call(admin, {"op": "admin.principal.add", "name": "neon-test", "public_key": pub, "fleet": "current"})
+pr = client.call(admin, {"op": "admin.principal.add", "name": "neon-test", "public_key": pub, "fleet": "test-fleet"})
 client.call(admin, {"op": "admin.grant.add", "principal": pr["principal"], "project": "p",
                     "capabilities": ["*"], "repos": ["r"]})
 with open(os.path.join(client_dir, "fabd-client.json"), "w") as f:
@@ -623,7 +622,7 @@ var landReceipt = regexp.MustCompile(`(?m)^fab: job (job_[A-Za-z0-9]+) [^ ]+ \(r
 
 func TestRealFabdLandVerbs(t *testing.T) {
 	t.Parallel()
-	r := startRealFabd(t, "current-landverbs-")
+	r := startRealFabd(t, "fab-landverbs-")
 	tip, err := fabclient.Git(r.repoDir, "rev-parse", "HEAD")
 	if err != nil {
 		t.Fatal(err)

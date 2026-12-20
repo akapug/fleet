@@ -517,8 +517,8 @@ impl Checker {
         }
         if recut {
             self.reset();
-            let rebuild_need = target.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.stamp.len()));
-            if rebuild_need > target.left {
+            let recut_need = target.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.stamp.len()));
+            if recut_need > target.left {
                 return Err(io::Error::other(Unproved::Budget));
             }
         }

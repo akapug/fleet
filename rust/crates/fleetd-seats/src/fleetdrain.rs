@@ -613,6 +613,7 @@ pub trait WakePorts: Sync {
     fn end_rest(&self, seat: &str, because: &str) -> Result<(), String>;
     fn desired_down(&self, seat: &str) -> Result<Option<String>, String>;
     fn headless(&self, seat: &str, member: &Member) -> bool;
+    fn is_live(&self, seat: &str) -> Option<bool>;
     fn resume(&self, seat: &str, idle: bool) -> Result<String, String>;
     fn verify(&self, seat: &str, idle: bool) -> Result<(), String>;
     fn now(&self) -> f64;
@@ -716,42 +717,44 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
         write_manifest(global, &manifest, true)?;
     }
 
-    // Phase RESTS: mark every member before stopping any seat.
+    // Phase RESTS: mark every member before stopping any seat, persisting after each rest
+    // so crash recovery mid-drain knows every rest written so far.
     let mut held: Vec<HeldEntry> = Vec::new();
-    for m in &mut members {
-        let mut st = match ports.state(&m.seat) {
+    for idx in 0..members.len() {
+        let seat = members[idx].seat.clone();
+        let mut st = match ports.state(&seat) {
             Ok(s) => s,
             Err(why) => {
-                m.rest = Some("held".to_owned());
-                held.push(HeldEntry { seat: Some(m.seat.clone()), why: format!("state unreadable: {why}") });
+                members[idx].rest = Some("held".to_owned());
+                held.push(HeldEntry { seat: Some(seat), why: format!("state unreadable: {why}") });
                 continue;
             }
         };
-        m.state = Some(st.state.clone());
-        m.live = st.live;
-        m.busy = st.busy;
+        members[idx].state = Some(st.state.clone());
+        members[idx].live = st.live;
+        members[idx].busy = st.busy;
         if st.retired {
-            m.rest = Some("retired".to_owned());
+            members[idx].rest = Some("retired".to_owned());
             continue;
         }
         let now = ports.now();
-        match ports.rest(&m.seat) {
+        match ports.rest(&seat) {
             Reader::Unknown(why) => {
-                m.rest = Some("held".to_owned());
-                held.push(HeldEntry { seat: Some(m.seat.clone()), why: format!("standing rest custody is UNKNOWN: {why}") });
+                members[idx].rest = Some("held".to_owned());
+                held.push(HeldEntry { seat: Some(seat), why: format!("standing rest custody is UNKNOWN: {why}") });
                 continue;
             }
             Reader::Read(r) if !crate::wake::rest::over(&r, now) => {
-                m.was_resting = true;
-                m.rest = Some("resting".to_owned());
-                m.rest_at = Some(r.at);
-                m.rest_kind = r.kind;
+                members[idx].was_resting = true;
+                members[idx].rest = Some("resting".to_owned());
+                members[idx].rest_at = Some(r.at);
+                members[idx].rest_kind = r.kind;
                 continue;
             }
             Reader::Read(_) | Reader::Absent => {}
         }
         if req.dry {
-            m.rest = Some("would-rest".to_owned());
+            members[idx].rest = Some("would-rest".to_owned());
             continue;
         }
         if st.busy {
@@ -762,7 +765,7 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
                 if step > 0.0 {
                     ports.sleep(step);
                 }
-                match ports.state(&m.seat) {
+                match ports.state(&seat) {
                     Ok(next) => st = next,
                     Err(why) => {
                         read_err = Some(why);
@@ -771,37 +774,41 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
                 }
             }
             if let Some(why) = read_err {
-                m.rest = Some("held".to_owned());
-                held.push(HeldEntry { seat: Some(m.seat.clone()), why: format!("turn-end custody is UNKNOWN: {why}") });
+                members[idx].rest = Some("held".to_owned());
+                held.push(HeldEntry { seat: Some(seat), why: format!("turn-end custody is UNKNOWN: {why}") });
                 continue;
             }
-            m.state = Some(st.state.clone());
-            m.live = st.live;
-            m.busy = st.busy;
+            members[idx].state = Some(st.state.clone());
+            members[idx].live = st.live;
+            members[idx].busy = st.busy;
         }
-        match ports.mark_rest(&m.seat, &req.because, req.until, &epoch) {
+        match ports.mark_rest(&seat, &req.because, req.until, &epoch) {
             Ok(marked) if marked.at.is_finite() && marked.at > 0.0 => {
-                m.rest = Some("rested".to_owned());
-                m.rest_at = Some(marked.at);
-                m.rest_epoch = Some(epoch.clone());
+                members[idx].rest = Some("rested".to_owned());
+                members[idx].rest_at = Some(marked.at);
+                members[idx].rest_epoch = Some(epoch.clone());
                 if st.busy {
                     held.push(HeldEntry {
-                        seat: Some(m.seat.clone()),
+                        seat: Some(seat),
                         why: "mid-turn past the bound - its rest stands and takes effect when the turn ends".to_owned(),
                     });
                 }
+                manifest.phase = "rests".to_owned();
+                manifest.members = members.clone();
+                manifest.held = held.clone();
+                write_manifest(global, &manifest, true)?;
             }
             Ok(_) => {
-                m.rest = Some("held".to_owned());
+                members[idx].rest = Some("held".to_owned());
                 held.push(HeldEntry {
-                    seat: Some(m.seat.clone()),
+                    seat: Some(seat),
                     why: "rest persistence acknowledgement is UNKNOWN".to_owned(),
                 });
             }
             Err(why) => {
-                m.rest = Some("held".to_owned());
+                members[idx].rest = Some("held".to_owned());
                 let prefix = if st.busy { "mid-turn past the bound and rest refused" } else { "rest refused" };
-                held.push(HeldEntry { seat: Some(m.seat.clone()), why: format!("{prefix}: {why}") });
+                held.push(HeldEntry { seat: Some(seat), why: format!("{prefix}: {why}") });
             }
         }
     }
@@ -819,32 +826,33 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
         write_manifest(global, &manifest, true)?;
     }
 
-    // Phase EXITS: after every rest stands.
-    for m in &mut members {
-        if !matches!(m.rest.as_deref(), Some("rested" | "resting" | "would-rest")) {
+    // Phase EXITS: after every rest stands, re-reading busy state right before each exit.
+    for idx in 0..members.len() {
+        let seat = members[idx].seat.clone();
+        if !matches!(members[idx].rest.as_deref(), Some("rested" | "resting" | "would-rest")) {
             continue;
         }
-        if m.busy && !req.dry {
-            m.exit = Some("held-busy".to_owned());
+        if members[idx].busy && !req.dry {
+            members[idx].exit = Some("held-busy".to_owned());
             continue;
         }
-        if m.seat.eq_ignore_ascii_case(&req.by) {
-            m.exit = Some(if req.dry { "would-self" } else { "self" }.to_owned());
+        if seat.eq_ignore_ascii_case(&req.by) {
+            members[idx].exit = Some(if req.dry { "would-self" } else { "self" }.to_owned());
             continue;
         }
-        let Some(record) = records.get(&m.seat) else {
-            m.exit = Some("not-running".to_owned());
+        let Some(record) = records.get(&seat) else {
+            members[idx].exit = Some("not-running".to_owned());
             continue;
         };
-        match ports.is_live(&m.seat, record) {
+        match ports.is_live(&seat, record) {
             Some(false) => {
-                m.exit = Some("not-running".to_owned());
+                members[idx].exit = Some("not-running".to_owned());
                 continue;
             }
             None => {
-                m.exit = Some(if req.dry { "would-hold-pane" } else { "held-pane" }.to_owned());
+                members[idx].exit = Some(if req.dry { "would-hold-pane" } else { "held-pane" }.to_owned());
                 held.push(HeldEntry {
-                    seat: Some(m.seat.clone()),
+                    seat: Some(seat),
                     why: "whether its process runs is UNKNOWN; nothing was exited".to_owned(),
                 });
                 continue;
@@ -852,38 +860,79 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
             Some(true) => {}
         }
         if req.dry {
-            m.exit = Some("would-exit".to_owned());
+            members[idx].exit = Some("would-exit".to_owned());
             continue;
         }
-        if let Err(why) = ports.send_exit(&m.seat, record) {
-            m.exit = Some("refused".to_owned());
-            held.push(HeldEntry { seat: Some(m.seat.clone()), why: format!("/exit refused: {why}") });
+        // Re-read live busy state right before sending exit: another seat's busy_wait_s
+        // during the rest phase may have elapsed since this seat's rest-phase snapshot.
+        match ports.state(&seat) {
+            Ok(fresh) => {
+                members[idx].state = Some(fresh.state);
+                if fresh.live {
+                    members[idx].live = true;
+                }
+                members[idx].busy = fresh.busy;
+                if fresh.busy {
+                    members[idx].exit = Some("held-busy".to_owned());
+                    held.push(HeldEntry {
+                        seat: Some(seat),
+                        why: "mid-turn at exit - its rest stands and takes effect when the turn ends".to_owned(),
+                    });
+                    manifest.phase = "exits".to_owned();
+                    manifest.members = members.clone();
+                    manifest.held = held.clone();
+                    write_manifest(global, &manifest, true)?;
+                    continue;
+                }
+            }
+            Err(why) => {
+                members[idx].exit = Some("held-busy".to_owned());
+                held.push(HeldEntry {
+                    seat: Some(seat),
+                    why: format!("state unreadable before exit: {why}"),
+                });
+                manifest.phase = "exits".to_owned();
+                manifest.members = members.clone();
+                manifest.held = held.clone();
+                write_manifest(global, &manifest, true)?;
+                continue;
+            }
+        }
+        if let Err(why) = ports.send_exit(&seat, record) {
+            members[idx].exit = Some("refused".to_owned());
+            held.push(HeldEntry { seat: Some(seat), why: format!("/exit refused: {why}") });
+            manifest.phase = "exits".to_owned();
+            manifest.members = members.clone();
+            manifest.held = held.clone();
+            write_manifest(global, &manifest, true)?;
             continue;
         }
         let deadline = ports.now() + cfg.exit_wait_s;
-        let mut gone = ports.is_live(&m.seat, record) == Some(false);
+        let mut gone = ports.is_live(&seat, record) == Some(false);
         while !gone && ports.now() < deadline {
             let step = cfg.poll_s.min((deadline - ports.now()).max(0.0));
             if step > 0.0 {
                 ports.sleep(step);
             }
-            gone = ports.is_live(&m.seat, record) == Some(false);
+            gone = ports.is_live(&seat, record) == Some(false);
         }
         if gone {
-            m.exit = Some("exited".to_owned());
+            members[idx].exit = Some("exited".to_owned());
         } else {
-            m.exit = Some("unverified".to_owned());
+            members[idx].exit = Some("unverified".to_owned());
             held.push(HeldEntry {
-                seat: Some(m.seat.clone()),
-                why: format!("exit UNVERIFIED: exit was requested but {} is still live past {}", m.seat, KEY_EXIT_WAIT_S),
+                seat: Some(seat.clone()),
+                why: format!("exit UNVERIFIED: exit was requested but {seat} is still live past {KEY_EXIT_WAIT_S}"),
             });
         }
+        manifest.phase = "exits".to_owned();
+        manifest.members = members.clone();
+        manifest.held = held.clone();
+        write_manifest(global, &manifest, true)?;
     }
     manifest.members = members;
     manifest.held = held;
     if !req.dry {
-        manifest.phase = "exits".to_owned();
-        write_manifest(global, &manifest, true)?;
         manifest.phase = "done".to_owned();
         write_manifest(global, &manifest, true)?;
     }
@@ -933,7 +982,7 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
     } else {
         latest_manifest
     };
-    if m.phase != "done" {
+    if !matches!(m.phase.as_str(), "done" | "rests" | "exits") {
         return Err("drain custody is incomplete or UNKNOWN; reconcile before waking".to_owned());
     }
     let scope_norm = req.scope.as_ref().map(Scope::normalized).transpose()?;
@@ -1047,6 +1096,18 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
         if m.members[idx].wake_idle && m.members[idx].live && !headless {
             idle = true;
         }
+        if m.members[idx].rest.is_none() && !m.members[idx].live {
+            // Drain crashed during `rests` before visiting this member: never rested or exited.
+            let seat = m.members[idx].seat.clone();
+            if ports.is_live(&seat) == Some(true) {
+                m.members[idx].wake = Some("woken".to_owned());
+                woken.push(seat);
+            } else {
+                m.members[idx].wake = Some("dormant".to_owned());
+                dormant.push(seat);
+            }
+            continue;
+        }
         if !m.members[idx].live {
             if m.members[idx].rest.as_deref() == Some("rested") && !req.dry {
                 m.members[idx].wake = Some("admitting".to_owned());
@@ -1136,6 +1197,15 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
         legs.push((idx, idle));
     }
 
+    enum WakeStep {
+        AlreadyLive,
+        Resumed,
+    }
+    enum WakeErr {
+        Held(String),
+        Admitting(String),
+    }
+
     // Concurrent resume legs governed by `fleet_wake.resume_concurrency`.
     let mut pending: Vec<(usize, bool)> = Vec::new();
     if !req.dry && !legs.is_empty() {
@@ -1144,17 +1214,24 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
         }
         write_manifest(global, &m, update_latest)?;
         let because = format!("fleet fleet wake (epoch {})", m.epoch);
-        let run_one = |idx: usize, idle: bool| -> Result<(), String> {
+        let run_one = |idx: usize, idle: bool| -> Result<WakeStep, WakeErr> {
             let member = &m.members[idx];
+            let live = ports
+                .is_live(&member.seat)
+                .ok_or_else(|| WakeErr::Held("whether its process runs is UNKNOWN; nothing was resumed".to_owned()))?;
             if (!idle || member.wake_idle) && member.rest.as_deref() == Some("rested") {
-                end_drain_rest(ports, member, &because).map_err(|e| format!("rest not ended: {e}"))?;
+                end_drain_rest(ports, member, &because)
+                    .map_err(|e| WakeErr::Held(format!("rest not ended: {e}")))?;
             }
-            ports.resume(&member.seat, idle).map(|_| ())
+            if live {
+                return Ok(WakeStep::AlreadyLive);
+            }
+            ports.resume(&member.seat, idle).map(|_| WakeStep::Resumed).map_err(WakeErr::Admitting)
         };
-        let results: Vec<Result<(), String>> = if cfg.resume_concurrency <= 1 || legs.len() < MIN_POOL_LEGS {
+        let results: Vec<Result<WakeStep, WakeErr>> = if cfg.resume_concurrency <= 1 || legs.len() < MIN_POOL_LEGS {
             legs.iter().map(|&(idx, idle)| run_one(idx, idle)).collect()
         } else {
-            let slots: Vec<Mutex<Option<Result<(), String>>>> = (0..legs.len()).map(|_| Mutex::new(None)).collect();
+            let slots: Vec<Mutex<Option<Result<WakeStep, WakeErr>>>> = (0..legs.len()).map(|_| Mutex::new(None)).collect();
             let cursor = AtomicUsize::new(0);
             let workers = cfg.resume_concurrency.min(legs.len());
             std::thread::scope(|s| {
@@ -1178,14 +1255,24 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
                     slot.into_inner()
                         .ok()
                         .flatten()
-                        .unwrap_or_else(|| Err("wake worker dropped its result".to_owned()))
+                        .unwrap_or_else(|| Err(WakeErr::Admitting("wake worker dropped its result".to_owned())))
                 })
                 .collect()
         };
         for ((idx, idle), res) in legs.into_iter().zip(results) {
             match res {
-                Ok(()) => pending.push((idx, idle)),
-                Err(why) => {
+                Ok(WakeStep::AlreadyLive) => {
+                    m.members[idx].wake = Some("woken".to_owned());
+                    m.members[idx].wake_why = None;
+                    woken.push(m.members[idx].seat.clone());
+                }
+                Ok(WakeStep::Resumed) => pending.push((idx, idle)),
+                Err(WakeErr::Held(why)) => {
+                    m.members[idx].wake = Some("held".to_owned());
+                    m.members[idx].wake_why = Some(why.clone());
+                    held.push(HeldEntry { seat: Some(m.members[idx].seat.clone()), why });
+                }
+                Err(WakeErr::Admitting(why)) => {
                     m.members[idx].wake = Some("admitting".to_owned());
                     m.members[idx].wake_why = Some(why.clone());
                     held.push(HeldEntry { seat: Some(m.members[idx].seat.clone()), why });

@@ -164,7 +164,7 @@
       "written_by": [
         "fab mirror"
       ],
-      "doc": "The host's bare mirrors, fab-store.json and lane-only receive hooks. fab mirror ensure is client/cmd/fabc/mirror.go, the one writer: a seat's ensure, the fab-mirror-refresh timer's --all and fab work clone --view (the kept client's cmd/fleet/gen5_workclone.go, through --json) all write there. fab mirror status|timer and fab src are fabd/mirror.py's readers. Retained old fabstore.refresh_on_land calls ensure under the same origin-derived mirror-name sibling flock; refresh prunes only compare-and-swap origin refs and keeps lane refs and all objects. Both generations' src telemetry is a best-effort append with no truncation or authority over mirror state. These pins bind that compatibility contract, not scratch retirement. Fixture front coverage: tests/fabd/test_runner_state_machine_property.py."
+      "doc": "The host's bare mirrors, fab-store.json and lane-only receive hooks. fab mirror ensure is client/cmd/fabc/mirror.go, the one writer: a seat's ensure, the fab-mirror-refresh timer's --all and fab work clone --view (the kept client's cmd/fleet/current_workclone.go, through --json) all write there. fab mirror status|timer and fab src are fabd/mirror.py's readers. Retained old fabstore.refresh_on_land calls ensure under the same origin-derived mirror-name sibling flock; refresh prunes only compare-and-swap origin refs and keeps lane refs and all objects. Both generations' src telemetry is a best-effort append with no truncation or authority over mirror state. These pins bind that compatibility contract, not scratch retirement. Fixture front coverage: tests/fabd/test_runner_state_machine_property.py."
     },
     "fab-src": {
       "prefix": "fab src",
@@ -478,7 +478,7 @@
       "written_by": [
         "fleet watch"
       ],
-      "doc": "Watch my terminal: a command run as typed, or a pane the caller already has, watched so a seat is told in chat when it errors, stalls or finishes. fleetd answers with an exec of its own `fleetd watch` (fleetd-seats duty/watch.rs) and the one seat to tell; the client runs it as its child on the caller's terminal, so the command keeps the terminal and its exit code is the verb's, reads its event records off a pipe on descriptor 3, and posts each to that seat itself, signed by its own key and marked as a watched command's automated output (gen5_watch.go). Each row names the log under watch.log_dir."
+      "doc": "Watch my terminal: a command run as typed, or a pane the caller already has, watched so a seat is told in chat when it errors, stalls or finishes. fleetd answers with an exec of its own `fleetd watch` (fleetd-seats duty/watch.rs) and the one seat to tell; the client runs it as its child on the caller's terminal, so the command keeps the terminal and its exit code is the verb's, reads its event records off a pipe on descriptor 3, and posts each to that seat itself, signed by its own key and marked as a watched command's automated output (current_watch.go). Each row names the log under watch.log_dir."
     },
     "jobs": {
       "prefix": "fleet jobs",
@@ -529,7 +529,7 @@
       "written_by": [
         "fleet lanes"
       ],
-      "doc": "Every registered project's lane branches joined to the task each serves, by seat. `fleet lanes check <task-or-commit>` answers read-only, in one line, whether that row's work is ALREADY ON MAIN (YES / NO / UNKNOWN) before a seat opens a lane; it opens none and writes nothing."
+      "doc": "Every registered project's lane branches joined to the task each serves, by seat. `fleet lanes check <task-or-commit>` answers read-only, in one line, whether that row's work is ALREADY ON MAIN (YES / NO / UNKNOWN) before a seat opens a lane; it opens none and writes nothing. `fleet lanes blame <path> <line> [--rev REV] [--project NAME] [--json]` answers who wrote one line: the commit `git blame` names at REV (the project's trunk tip when --rev is absent), joined to the lane that carried it (the land door's own record first, the branch's first-parent line next), that lane's task, and the land receipt (the trunk merge and the land_runs row at its tip). Read-only; a part that cannot be proven reads UNKNOWN and is named, and a --rev that resolves to no commit says so."
     },
     "modules": {
       "prefix": "fleet modules",
@@ -1360,7 +1360,7 @@
       "written_by": [
         "fleet upstream-watch"
       ],
-      "doc": "The daily Claude Code upstream content watch, run as a standalone Python oneshot by fleet-upstream-watch. Its keyed [FYI] row is durable before the cursor advances; failed or bounded-truncated sources are UNAVAILABLE, never quiet success. tracked issue cut the Ember repository digest: its anonymous REST budget cannot cover the measured 459-repository inventory."
+      "doc": "The daily Claude Code upstream content watch, run as a standalone Python oneshot by fleet-upstream-watch. Its keyed [FYI] row is durable before the cursor advances; failed or bounded-truncated sources are UNAVAILABLE, never quiet success."
     },
     "doctor": {
       "prefix": "fleet doctor",
@@ -1770,7 +1770,7 @@
         "fab work reap",
         "fab work clone"
       ],
-      "doc": "Native lane leases in fabd/workverb.py (LeaseVerbs), served by the resident's work.claim|release|stash: one call each, under the claims flock every older writer took, on the chat dir's .claims.json that `fab work list` reads, so a lease the old code wrote releases with its token and no migration runs. Rooms are <root>-wt/<lane> on lane/<lane>, locked lease:<8 hex>. A release refuses another seat's lease, a wrong token, an occupied room and a dirty one (--park WIP-commits); a landed or unstarted room retires through fabd/workretire.py's preservation path and every branch stays. --stale frees an ended lease, or a holder whose recorded session is measured dead on this host, never from an occupied room. `fab work gc` is the resident's work.gc: dry by default; --apply moves a finished room and its registry record to work.gc_trash_dir, never a dirty, unpushed, occupied, pane-bound or leased room, a seat home or the shared checkout, and no branch. `fab work clone` (the kept client's native verb, cmd/fleet/gen5_workclone.go, in the caller's process) is a git clone born under the leak guard when its source is guarded (armed by the installer the source's own guard names), origin the source's own; --view REV a room with no bytes past the root, borrowing the retained mirror. Bare `fab work` prints the supported work verbs; unsupported legacy verbs have no route."
+      "doc": "Native lane leases in fabd/workverb.py (LeaseVerbs), served by the resident's work.claim|release|stash: one call each, under the claims flock every older writer took, on the chat dir's .claims.json that `fab work list` reads, so a lease the old code wrote releases with its token and no migration runs. Rooms are <root>-wt/<lane> on lane/<lane>, locked lease:<8 hex>. A release refuses another seat's lease, a wrong token, an occupied room and a dirty one (--park WIP-commits); a landed or unstarted room retires through fabd/workretire.py's preservation path and every branch stays. --stale frees an ended lease, or a holder whose recorded session is measured dead on this host, never from an occupied room. `fab work gc` is the resident's work.gc: dry by default; --apply moves a finished room and its registry record to work.gc_trash_dir, never a dirty, unpushed, occupied, pane-bound or leased room, a seat home or the shared checkout, and no branch. `fab work clone` (the kept client's native verb, cmd/fleet/current_workclone.go, in the caller's process) is a git clone born under the leak guard when its source is guarded (armed by the installer the source's own guard names), origin the source's own; --view REV a room with no bytes past the root, borrowing the retained mirror. Bare `fab work` prints the supported work verbs; unsupported legacy verbs have no route."
     },
     "task": {
       "prefix": "fab task",
@@ -1788,11 +1788,12 @@
         "fab task close",
         "fab task observed",
         "fab task standdown",
+        "fab task place",
         "fab task update",
         "fab task report",
         "fab task handoff"
       ],
-      "doc": "Native goal/task record in the runtime module, with authenticated evidence and lifecycle writes in the runtime module. history ID prints the record's own event list (Follow.history), one line per entry, --json the whole list; a routed-only row keeps snapshots, not events, and says so. priorities reads that record and handoff names its new owner through the existing authenticated task operations; exact child routes override the not_yet task parent without serving other task verbs. claim ID writes `claimed:SEAT` through the exclusive one-taker door (Follow.claim, the helper pool's own mark) and refuses a row another seat holds, naming the holder. close ID [--open-children-stay] REASON... and observed ID --evidence TEXT [--close] use that same record and its server-owned scope, child and QA checks; observed RECORDS the check and leaves the row OPEN, and only close or observed --close ENDS it. update changes priority, or --project NAME --because TEXT rehomes the row under a witnessed project_move event (fleet or a registry-published project only). update ID --due WHEN|--recheck DUR --because TEXT revises a native clock through Follow's parser and grace/page transition, witnessed as clock_move {from,to,by,at,because}; only its owner, authored project lead or seats.integrator_seat may extend each deadline, bounded per move by task.due_move_max_h (default 24 hours). The exact update parser supports --due=WHEN too; a legacy row without a native clock refuses instead of inventing an unarmed clock. standdown ID REASON... --until WHEN holds a native task until a future instant without changing its state, act, owner or clock. producer report binds an exact request to a principal-scoped event, counting each new event once on an open cause in its identity scope and display project. New reports require an explicit native act and due/recheck clock with valid ownership; a counted occurrence never resets the existing task's act, owner or clock. Unsupported --by-run, --screenshot and --page spellings refuse at the server; neither client falls back to an older writer."
+      "doc": "Native goal/task record in the runtime module, with authenticated evidence and lifecycle writes in the runtime module. history ID prints the record's own event list (Follow.history), one line per entry, --json the whole list; a routed-only row keeps snapshots, not events, and says so. priorities reads that record and handoff names its new owner through the existing authenticated task operations; exact child routes override the not_yet task parent without serving other task verbs. claim ID writes `claimed:SEAT` through the exclusive one-taker door (Follow.claim, the helper pool's own mark) and refuses a row another seat holds, naming the holder. close ID [--open-children-stay] REASON... and observed ID --evidence TEXT [--close] use that same record and its server-owned scope, child and QA checks; observed RECORDS the check and leaves the row OPEN, and only close or observed --close ENDS it. update changes priority, or --project NAME --because TEXT rehomes the row under a witnessed project_move event (fleet or a registry-published project only). update ID --due WHEN|--recheck DUR --because TEXT revises a native clock through Follow's parser and grace/page transition, witnessed as clock_move {from,to,by,at,because}; only its owner, authored project lead or seats.integrator_seat may extend each deadline, bounded per move by task.due_move_max_h (default 24 hours). The exact update parser supports --due=WHEN too; a legacy row without a native clock refuses instead of inventing an unarmed clock. standdown ID REASON... --until WHEN holds a native task until a future instant without changing its state, act, owner or clock. place ID is the placement door: a listed row placed on a seat with room as the row's own claim, moved, held or released, each refusal named and nothing written. producer report binds an exact request to a principal-scoped event, counting each new event once on an open cause in its identity scope and display project. New reports require an explicit native act and due/recheck clock with valid ownership; a counted occurrence never resets the existing task's act, owner or clock. Unsupported --by-run, --screenshot and --page spellings refuse at the server; neither client falls back to an older writer."
     },
     "task_mirror": {
       "prefix": "fab task mirror",
@@ -1989,6 +1990,7 @@
         "fab task close": 120000,
         "fab task observed": 120000,
         "fab task standdown": 120000,
+        "fab task place": 120000,
         "fab task update": 120000,
         "fab task report": 120000,
         "fab task handoff": 120000,
@@ -2295,7 +2297,7 @@
     },
     "fleet-friction-autopilot": {
       "verb": "fleet friction autopilot",
-      "why": "Its read, `fleet friction`, ran 120 s and 56 CPU-s without finishing because it re-read transcripts around every refusal.",
+      "why": "",
       "answered_by": "`fleet friction` reads the same fold, and its outcome table reads calibration's labels."
     },
     "fleet-features-audit": {
@@ -2416,6 +2418,7 @@
     ]
   },
   "routes": {
+    "fleet chat react": "new",
     "lab eval": "new",
     "fab book": "new",
     "fab sleep": "new",
@@ -2481,6 +2484,7 @@
     "fab task close": "new",
     "fab task observed": "new",
     "fab task standdown": "new",
+    "fab task place": "new",
     "fab task update": "new",
     "fab task report": "new",
     "fab task list": "new",
@@ -3191,12 +3195,6 @@
       "why": "Observed retired spelling; explanation only, never execution.",
       "successor": "no known successor in this release; legacy behavior remains unavailable",
       "provenance": "journal/2026-11-15-path-usage-census.md:369; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
-    },
-    "fleet chat react": {
-      "owner": "",
-      "why": "Observed retired spelling; explanation only, never execution.",
-      "successor": "no known successor in this release; legacy behavior remains unavailable",
-      "provenance": "journal/2026-11-15-path-usage-census.md:254; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
     },
     "fleet chat receipts": {
       "owner": "",

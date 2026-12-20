@@ -205,8 +205,14 @@ pub struct Pane {
     pub shell: bool,
     /// The CLI the host names in the pane (`claude`, `devin`).
     pub agent: Option<String>,
-    /// Seconds since the pane last printed, when the host names a stamp.
+    /// Seconds since the pane last printed, when the host names a stamp: an age read on the host's clock as its list
+    /// returned, for a reader's quiet thresholds. Never a cursor: a reader that re-bases it on its own clock read reads
+    /// the stall between the two reads as output.
     pub last_output_s: Option<f64>,
+    /// When the pane last printed (epoch seconds, as the host stamped it: Orca's `lastOutputAt`, tmux's
+    /// `pane_activity`, a headless log's mtime). The pane's output cursor: two lists name the same stamp for a pane that
+    /// did not print, however long either took.
+    pub last_output_at: Option<f64>,
     /// The host's lasting name for the pane's place in the window, when it has one: Orca's `<tabId>:<leafId>`, which
     /// stays through a restart where the handle does not. A seat's record keeps it (`record::PANE_KEY`).
     pub pane_key: Option<String>,
@@ -592,6 +598,33 @@ pub fn host_of(settings: &dyn Settings, name: &str) -> Result<Box<dyn PaneHost>,
         Some(global) => Box::new(Typing::over(built, global, settings)),
         None => built,
     })
+}
+
+/// A settings MAP as a [`Settings`] reader, for a caller that holds the resolved map and no reader of
+/// its own. A key the map holds none of answers unread, never a default invented here.
+pub struct MapSettings<'a>(pub &'a BTreeMap<String, serde_json::Value>);
+
+impl Settings for MapSettings<'_> {
+    fn get(&self, key: &str) -> Result<serde_json::Value, String> {
+        self.0.get(key).cloned().ok_or_else(|| format!("{key}: no setting names it"))
+    }
+}
+
+/// The pane host [`host_of`] builds for the `seats.pane_host` the `settings` MAP names, as [`host_of`] hands it back. A map that names
+/// no host, or one whose keys do not build, is `Err`: the caller keeps its own protection, never a
+/// default host.
+///
+/// [`host_of`] itself takes a [`Settings`] reader; this is the one place a caller holding only the
+/// resolved MAP is asked for a host. Each call builds a fresh adapter and holds no registry of its own:
+/// the adapters cache per process where they hold (the runtime capabilities, [`PaneHost::parked`]'s
+/// fresh read), so a caller that asks often keeps the answer itself, per call.
+pub fn shared_for(settings: &BTreeMap<String, serde_json::Value>) -> Result<Option<Box<dyn PaneHost>>, HostError> {
+    let map = MapSettings(settings);
+    match map.text("seats.pane_host") {
+        Err(HostError::Unreadable(why)) => Err(HostError::unreadable(why)),
+        Err(other) => Err(other),
+        Ok(name) => host_of(&map, &name).map(Some),
+    }
 }
 
 /// The caller's environment word that names the adapter in effect, or turns it off (`none`, `off`).
@@ -1092,6 +1125,14 @@ impl Relay {
         })
     }
 
+    /// A relay judged by ANOTHER path's own classifier — a rule host that proved the shape from the
+    /// argv (static text with an explicit Enter, `rules/pane_typing.ts`'s `ordinaryRelay`) and never saw
+    /// the text. Conjunct 2 is the SHAPE and only that, so no text is invented here: the caller's
+    /// measured shape stands in, and the other three conjuncts are proved as usual.
+    pub fn judged() -> Self {
+        Self { text: String::new() }
+    }
+
     /// The text this relay types.
     pub fn text(&self) -> &str {
         &self.text
@@ -1155,25 +1196,9 @@ pub fn pane_of<'a>(leader: Option<i64>, handle: Option<&str>, rows: &'a [Pane]) 
     live.into_iter().find(|row| row.handle == handle)
 }
 
-/// The clock and sleep are parameters so the decision is deterministic under test: `now` is epoch
-/// seconds and `sleep` advances the caller's clock by `seats.presence_settle_s`.
-pub fn attended(
-    read: &mut dyn FnMut() -> Draft,
-    owner_prompt_at: Option<f64>,
-    transcript_prompt_s: Option<f64>,
-    settle_s: f64,
-    now: f64,
-    sleep: &mut dyn FnMut(f64),
-) -> Option<String> {
-    if let (Some(window), Some(at)) = (transcript_prompt_s, owner_prompt_at) {
-        let ago = now - at;
-        if window > 0.0 && ago < window {
-            return Some(format!(
-                "the owner prompted in this pane {}s ago (seats.presence_prompt_s {window}s)",
-                ago.max(0.0) as i64
-            ));
-        }
-    }
+/// The sleep is a parameter so the decision is deterministic under test: it advances the caller's clock by
+/// `seats.presence_settle_s`.
+pub fn attended(read: &mut dyn FnMut() -> Draft, settle_s: f64, sleep: &mut dyn FnMut(f64)) -> Option<String> {
     if settle_s > 0.0 {
         let (first, second) = match (read(), {
             sleep(settle_s);
@@ -1222,14 +1247,21 @@ pub struct BoxClock<'a> {
     pub now: &'a mut dyn FnMut() -> f64,
 }
 
+/// Why a send refused on text at rest in the box that is not the program's grey suggestion: a person's unsent line (or a
+/// line a send left there), which nothing types over. The waker counts how long it stands (`seats.box_stuck_s`) by these
+/// words.
+pub const PERSONS_LINE: &str = "a person's line is in the box";
+
 /// Type `text` and Enter into a Claude Code box the one-key probe ([`box_probe`]) proves empty.
 ///
 /// `ready`, when given, is the caller's last check: it runs once the box is proven empty and before the line is typed, and an
 /// `Err` types nothing. Enter goes only while the box reads exactly the line; a key that landed beside it is left in the box.
 pub fn probed_send(host: &dyn PaneHost, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Result<(), String> {
     let keys = |k: &str, clock: &mut BoxClock<'_>| box_keys(host, handle, k, clock).map_err(|e| e.to_string());
-    if box_probe(host, handle, clock).map_err(|e| e.to_string())?.is_none_or(|left| holds_text(&left)) {
-        return Err("its input box holds text or could not be proved empty; nothing was typed or set aside".to_owned());
+    match box_probe(host, handle, clock).map_err(|e| e.to_string())? {
+        Some(left) if !holds_text(&left) => {}
+        Some(_) => return Err(format!("{PERSONS_LINE}; nothing was typed or set aside")),
+        None => return Err("its input box could not be proved empty; nothing was typed or set aside".to_owned()),
     }
     still_idle(host, handle, None)?;
     if let Some(check) = ready { check((clock.now)())?; }
@@ -1272,7 +1304,7 @@ pub(crate) fn box_probe(host: &dyn PaneHost, handle: &str, clock: &mut BoxClock<
 fn still_idle(host: &dyn PaneHost, handle: &str, was: Option<&str>) -> Result<(), String> {
     let (screen, draft) = host.look(handle, SUBMIT_TAIL_LINES).map_err(|e| e.to_string())?;
     if matches!(&draft, Ok((held, DraftState::String)) if holds_text(held) && was.is_some_and(|was| box_fold(was) != box_fold(held))) {
-        return Err("a half-written line stands in its input box".to_owned());
+        return Err(PERSONS_LINE.to_owned());
     }
     if claude_turn_runs(&screen) { return Err("a turn started as its input box was read".to_owned()); }
     Ok(())
@@ -1448,10 +1480,7 @@ fn episode_of(why: &str) -> String {
 pub struct Gated<'a> {
     host: &'a dyn PaneHost,
     holds: Option<&'a dyn Holds>,
-    presence_prompt_s: Option<f64>,
     settle_s: f64,
-    owner_prompt_at: Option<f64>,
-    now: f64,
     harness: Option<String>,
     /// `seats.parked_relay_enabled`, shipped `false`: the parked-relay exception ([`parked_relay_waives`])
     /// is consulted on [`Gated::relay_into`]'s send path only, and only when this is on.
@@ -1472,20 +1501,12 @@ pub enum Typed {
 }
 
 impl<'a> Gated<'a> {
-    /// Wrap a host with the hold gate and the presence windows.
-    pub fn new(
-        host: &'a dyn PaneHost,
-        holds: Option<&'a dyn Holds>,
-        presence_prompt_s: Option<f64>,
-        settle_s: f64,
-    ) -> Self {
+    /// Wrap a host with the hold gate and the presence window (`seats.presence_settle_s`).
+    pub fn new(host: &'a dyn PaneHost, holds: Option<&'a dyn Holds>, settle_s: f64) -> Self {
         Self {
             host,
             holds,
-            presence_prompt_s,
             settle_s,
-            owner_prompt_at: None,
-            now: 0.0,
             harness: None,
             parked_relay_enabled: false,
         }
@@ -1493,12 +1514,6 @@ impl<'a> Gated<'a> {
 
     pub fn with_harness(mut self, harness: Option<&str>) -> Self {
         self.harness = harness.map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned);
-        self
-    }
-
-    pub fn with_owner_prompt(mut self, owner_prompt_at: Option<f64>, now: f64) -> Self {
-        self.owner_prompt_at = owner_prompt_at;
-        self.now = now;
         self
     }
 
@@ -1516,7 +1531,7 @@ impl<'a> Gated<'a> {
     /// Type `text` into `seat`'s pane `handle`, through the hold gate and the presence gate. A person's text in the box, moving
     /// or at rest, is [`Typed::Present`]: nothing is typed and the caller asks again later.
     pub fn type_into(&self, seat: &str, handle: &str, text: &str, sleep: &mut dyn FnMut(f64)) -> Typed {
-        let t = std::cell::Cell::new(self.now);
+        let t = std::cell::Cell::new(0.0);
         let mut advance = |s: f64| { sleep(s); t.set(t.get() + s); };
         let mut clock_at = || t.get();
         let mut clock = BoxClock { sleep: &mut advance, now: &mut clock_at };
@@ -1558,7 +1573,7 @@ impl<'a> Gated<'a> {
     ///
     /// A blocking modal dialog has no empty CLI composer on screen (Orca reads `DraftState::Missing`/`Null`; tmux's
     /// cursor sits on a menu row), so this path cannot require `gate_send`'s empty-composer proof: it gates on holds,
-    /// owner presence (`owner_prompt_at` and settle stability), fails closed on an unreadable draft slot, and refuses
+    /// a box that moves between two reads (`seats.presence_settle_s`), fails closed on an unreadable draft slot, and refuses
     /// a non-empty composer when the host reads one.
     ///
     /// The answer is `prompt`'s own ([`crate::cliprompt::answer`]), `step_s` the longest one arrow key may take to show.
@@ -1575,7 +1590,7 @@ impl<'a> Gated<'a> {
             return Some(Typed::Held { why, episode });
         }
         let mut read = || -> Draft { self.host.draft(handle).unwrap_or(Err(HostError::unreadable("no draft slot"))) };
-        if let Some(why) = attended(&mut read, self.owner_prompt_at, self.presence_prompt_s, self.settle_s, self.now, sleep) {
+        if let Some(why) = attended(&mut read, self.settle_s, sleep) {
             return Some(Typed::Present(why));
         }
         match self.host.draft(handle) {
@@ -1616,42 +1631,40 @@ impl<'a> Gated<'a> {
         let agent = self.agent_in(handle);
         let counts = draft_counts(agent.as_deref());
         let mut read = || -> Draft { self.host.draft(handle).unwrap_or(Err(HostError::unreadable("no draft slot"))) };
-        let now = (clock.now)();
-        let mut person = if counts { None } else { attended(&mut read, self.owner_prompt_at, self.presence_prompt_s, self.settle_s, now, clock.sleep) };
-        let mut waived = false;
+        let mut person = if counts { None } else { attended(&mut read, self.settle_s, clock.sleep) };
         if let Some(caller) = relay_caller {
             if let Some(relay) = Relay::new(text).as_ref().filter(|_| person.is_some()) {
                 let parked = self.host.parked(handle);
                 if parked_relay_waives(self.parked_relay_enabled, Some(relay), Some(caller), handle, parked) {
                     person = None;
-                    waived = true;
                 }
             }
         }
         let draft = read();
+        // TEXT AT REST IN A CLAUDE CODE BOX IS ASKED, NOT GUESSED: it is the program's grey suggestion or a person's half line,
+        // and the line and its Enter went in behind either. One key tells them apart ([`box_probe`]): a suggestion is gone
+        // and the line goes as before; a half line is a person's, and nothing is typed. A box the host answered without a
+        // rendered screen is asked the same way. Only a host that reads the box itself is asked so: another one's draft is a
+        // screen row, its prompt glyph in it. A person's line is refused in words that say so ([`PERSONS_LINE`]).
         let asked = match &draft {
             Ok((held, DraftState::String)) => holds_text(held),
             Ok((_, state)) => *state == DraftState::Unknown,
             Err(_) => false,
         };
-        if !waived && person.is_none() && asked && !counts && self.host.reads_composer() {
+        if person.is_none() && asked && !counts && self.host.reads_composer() {
             match box_probe(self.host, handle, clock) {
                 Ok(Some(left)) if !holds_text(&left) => {
                     if let Err(why) = still_idle(self.host, handle, draft.as_ref().ok().map(|(was, _)| was.as_str())) { return Typed::Present(why); }
                 }
-                Ok(Some(_)) => return Typed::Present("a half-written line stands in its input box".to_owned()),
+                Ok(Some(_)) => return Typed::Present(PERSONS_LINE.to_owned()),
                 Ok(None) => return Typed::Refused("its input box could not be read".to_owned()),
                 Err(e) => return Self::unsent(e.to_string()),
             }
         }
-        // A waived relay is admitted: the hold gate ran above, the waiver is the one exception the
-        // setting's doc names, and the box proof is the presence inference the waiver stands in for.
-        if !waived {
-            match gate_send(&draft, agent.as_deref(), person) {
-                Gate::Pass => {}
-                Gate::Refuse { why } => return Typed::Refused(why),
-                Gate::Person { why } => return Typed::Present(why),
-            }
+        match gate_send(&draft, agent.as_deref(), person) {
+            Gate::Pass => {}
+            Gate::Refuse { why } => return Typed::Refused(why),
+            Gate::Person { why } => return Typed::Present(why),
         }
         if let Some(check) = ready {
             if let Err(why) = check((clock.now)()) { return Typed::Refused(why); }
@@ -2113,6 +2126,38 @@ pub mod orca {
 
     mod samepane;
 
+    /// The longest frame line a runtime may send (16 MiB), node_runner's `WATCH_LINE_MAX_BYTES`: one JSON frame of
+    /// Orca's runtime is far under it, and a longer line is refused rather than held in memory.
+    const RUNTIME_LINE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Read one `\n`-terminated line into `raw`, at most `max_bytes` (the bounded reader node_runner uses for its
+    /// watch lines): false at EOF with nothing read. A line past the bound is an InvalidData error, never a truncation.
+    fn read_frame_line_bounded(reader: &mut impl std::io::BufRead, raw: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<bool> {
+        raw.clear();
+        loop {
+            let avail = match reader.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if avail.is_empty() {
+                return Ok(!raw.is_empty());
+            }
+            let remaining = max_bytes.saturating_sub(raw.len());
+            let chunk = &avail[..avail.len().min(remaining)];
+            let newline = chunk.iter().position(|&b| b == b'\n');
+            if newline.is_none() && avail.len() > remaining {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame line exceeds {max_bytes} bytes")));
+            }
+            let take = newline.map_or(chunk.len(), |i| i + 1);
+            raw.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            if newline.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+
     /// The CLI effect seam. Injected runners receive the same argv, cwd and timeout as the CLI;
     /// runtime-backed CLI shortcuts are disabled so a fixture call cannot escape to a live socket.
     /// `seats.orca_retry_wait_submit_s`'s shipped value, used when the knob does not read.
@@ -2524,6 +2569,7 @@ pub mod orca {
             strict_parked_from_reply(&reply, handle)
         }
 
+
     }
 
     pub const ACCOUNT_LAYOUTS: [(&str, &str); 2] = [("claude-profiles", "home"), ("claude-accounts", "auth")];
@@ -2832,7 +2878,7 @@ pub mod orca {
 
         /// One request on a fresh connection: `{...envelope, id, authToken, method, params}`, its reply's `result`.
         fn exchange(&self, method: &str, params: Option<serde_json::Value>, envelope: Option<serde_json::Value>, timeout_s: f64) -> Result<serde_json::Value, Failed> {
-            use std::io::{BufRead, BufReader, Write};
+            use std::io::{BufReader, Write};
             use std::os::unix::net::UnixStream;
             let endpoint = self.endpoint.as_str();
             let mut stream = UnixStream::connect(endpoint).map_err(|e| Failed::unsent(format!("connect {endpoint}: {e}")))?;
@@ -2851,10 +2897,24 @@ pub mod orca {
             // From here the request has left: a failure may follow a write the runtime already made.
             let sent = |err: HostError| Failed { err, sent: true, refused: false };
             let mut reader = BufReader::new(stream);
+            // ONE deadline for the whole reply (audit 12): every read, keepalive and blank line counts against it, and
+            // each read waits only what is left. A frame line is bounded (16 MiB, node_runner's WATCH_LINE_MAX_BYTES):
+            // an unbounded read_line would let the runtime grow this process's memory with one line.
+            let deadline = std::time::Instant::now() + dur;
+            let mut raw: Vec<u8> = Vec::new();
             loop {
-                let mut line = String::new();
-                let n = reader.read_line(&mut line).map_err(|e| sent(HostError::coded(format!("{method}: timeout: {e}"), "runtime_timeout")))?;
-                if n == 0 { return Err(sent(HostError::coded(format!("{method}: runtime closed before replying"), "runtime_unavailable"))); }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(sent(HostError::coded(format!("{method}: total deadline {dur:?} spent"), "runtime_timeout")));
+                }
+                let _ = reader.get_ref().set_read_timeout(Some(left));
+                let read = read_frame_line_bounded(&mut reader, &mut raw, RUNTIME_LINE_MAX_BYTES).map_err(|e| {
+                    // A line past the bound is a bad frame, never a timeout: the runtime answered, just too big.
+                    let code = if e.kind() == std::io::ErrorKind::InvalidData { "invalid_runtime_response" } else { "runtime_timeout" };
+                    sent(HostError::coded(format!("{method}: {e}"), code))
+                })?;
+                if !read { return Err(sent(HostError::coded(format!("{method}: runtime closed before replying"), "runtime_unavailable"))); }
+                let line = String::from_utf8_lossy(&raw).into_owned();
                 if line.trim().is_empty() { continue; }
                 let frame: serde_json::Value = serde_json::from_str(&line).map_err(|_| sent(HostError::coded(format!("{method}: invalid frame"), "invalid_runtime_response")))?;
                 let Some(obj) = frame.as_object() else { return Err(sent(HostError::coded(format!("{method}: invalid frame"), "invalid_runtime_response"))); };
@@ -3341,7 +3401,7 @@ pub mod orca {
                 let leader = pty
                     .as_deref()
                     .and_then(|p| leaders::leader_of(p, &led, self.pty_start_slack_s, &self.proc_root, boot));
-                let last_output_ms = row.get("lastOutputAt").and_then(|v| v.as_f64());
+                let last_output_at = row.get("lastOutputAt").and_then(|v| v.as_f64()).map(|ms| ms / 1000.0);
                 rows.push(Pane {
                     handle: handle.to_owned(),
                     title,
@@ -3355,7 +3415,8 @@ pub mod orca {
                     shell,
                     agent,
                     pane_key: samepane::pane_key(row),
-                    last_output_s: last_output_ms.map(|ms| (now - ms / 1000.0).max(0.0)),
+                    last_output_s: last_output_at.map(|at| (now - at).max(0.0)),
+                    last_output_at,
                 });
             }
             Ok(rows)
@@ -4151,6 +4212,130 @@ pub mod orca {
             assert!(r1.is_err());
             assert!(r2.is_err());
         }
+
+        fn read_request_id(stream: &std::os::unix::net::UnixStream) -> String {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(stream.try_clone().expect("clone unix stream"));
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).expect("read request line");
+            let doc: serde_json::Value = serde_json::from_str(&req_line).expect("parse request json");
+            doc.get("id").and_then(|v| v.as_str()).expect("request id").to_owned()
+        }
+
+        #[test]
+        fn audit12_runtime_exchange_rejects_oversized_response_line() {
+            use std::io::Write;
+            let dir = std::env::temp_dir().join(format!("audit12-orca-line-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("orca.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let srv = std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+                let rid = read_request_id(&stream);
+                // 17 MiB payload (> 16 MiB frame ceiling matching node_runner WATCH_LINE_MAX_BYTES).
+                let payload = serde_json::json!({
+                    "id": rid,
+                    "ok": true,
+                    "result": { "pad": "x".repeat(17 * 1024 * 1024) },
+                });
+                let mut bytes = fleetd_infra::json::encode(&payload).expect("encode oversized frame");
+                bytes.push(b'\n');
+                for chunk in bytes.chunks(64 * 1024) {
+                    if stream.write_all(chunk).is_err() { return; }
+                }
+                let _ = stream.flush();
+            });
+            let meta = RuntimeMeta {
+                endpoint: sock.to_string_lossy().into_owned(),
+                token: "tok".into(),
+                runtime_id: None,
+            };
+            let res = meta.exchange("status.get", None, None, 5.0);
+            let _ = srv.join();
+            let _ = std::fs::remove_dir_all(&dir);
+            let failed = match res {
+                Ok(_) => panic!("RuntimeMeta::exchange must reject oversized (>16 MiB) response lines instead of reading unboundedly, got Ok"),
+                Err(f) => f,
+            };
+            assert_ne!(
+                failed.err.code(),
+                Some("runtime_timeout"),
+                "oversized response line must fail as an oversized/invalid frame, not timeout: {:?}",
+                failed.err
+            );
+        }
+
+        fn assert_total_deadline_across_non_reply_frames(tag: &str, filler: Vec<u8>) {
+            use std::io::Write;
+            use std::sync::mpsc;
+            let dir = std::env::temp_dir().join(format!("audit12-orca-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("orca.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let srv = std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+                let rid = read_request_id(&stream);
+                for _ in 0..30 {
+                    match stop_rx.recv_timeout(std::time::Duration::from_millis(45)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    if stream.write_all(&filler).is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                }
+                let mut reply = fleetd_infra::json::encode(&serde_json::json!({
+                    "id": rid,
+                    "ok": true,
+                    "result": { "late": true },
+                }))
+                .expect("encode late reply");
+                reply.push(b'\n');
+                let _ = stream.write_all(&reply);
+                let _ = stream.flush();
+            });
+            let meta = RuntimeMeta {
+                endpoint: sock.to_string_lossy().into_owned(),
+                token: "tok".into(),
+                runtime_id: None,
+            };
+            let res = meta.exchange("status.get", None, None, 0.25);
+            drop(stop_tx);
+            let _ = srv.join();
+            let _ = std::fs::remove_dir_all(&dir);
+            let failed = match res {
+                Ok(_) => panic!(
+                    "RuntimeMeta::exchange must enforce total deadline (0.25s) across {tag} frames, got Ok"
+                ),
+                Err(f) => f,
+            };
+            assert_eq!(
+                failed.err.code(),
+                Some("runtime_timeout"),
+                "expected runtime_timeout for {tag} deadline exhaustion, got: {:?}",
+                failed.err
+            );
+        }
+
+        #[test]
+        fn audit12_runtime_exchange_enforces_total_deadline_across_keepalives() {
+            let mut ka = fleetd_infra::json::encode(&serde_json::json!({ "_keepalive": true }))
+                .expect("encode keepalive");
+            ka.push(b'\n');
+            assert_total_deadline_across_non_reply_frames("keepalive", ka);
+        }
+
+        #[test]
+        fn audit12_runtime_exchange_enforces_total_deadline_across_blank_lines() {
+            assert_total_deadline_across_non_reply_frames("blank", b"\n".to_vec());
+        }
     }
 }
 
@@ -4411,10 +4596,8 @@ pub mod tmux {
         }
         let alive = dead != "1";
         let leader = if alive { pid.parse::<i64>().ok() } else { None };
-        let quiet = activity
-            .parse::<i64>()
-            .ok()
-            .map(|at| (now - at as f64).max(0.0));
+        let at = activity.parse::<i64>().ok().map(|at| at as f64);
+        let quiet = at.map(|at| (now - at).max(0.0));
         Ok(Some(Pane {
             handle: name.to_owned(),
             title: Some(name[prefix.len()..].to_owned()),
@@ -4422,6 +4605,7 @@ pub mod tmux {
             alive,
             leader,
             last_output_s: quiet,
+            last_output_at: at,
             agent: if alive { agent_of(command) } else { None },
             ..Pane::default()
         }))
@@ -5129,20 +5313,21 @@ pub mod headless {
                     (Some(pid), Some(start)) => self.starttime(pid).map_err(|why| HostError::unreadable(format!("headless pane {handle}: {why}, so whether it is alive is UNKNOWN")))? == Some(start),
                     _ => false,
                 };
-                let quiet = record
+                let at = record
                     .get("log")
                     .and_then(|v| v.as_str())
                     .and_then(|log| std::fs::metadata(log).ok())
                     .and_then(|meta| meta.modified().ok())
                     .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|at| now - at.as_secs_f64())
-                    .filter(|age| *age >= 0.0);
+                    .map(|at| at.as_secs_f64());
+                let quiet = at.map(|at| now - at).filter(|age| *age >= 0.0);
                 rows.push(Pane {
                     handle: handle.to_owned(),
                     title: record.get("title").and_then(|v| v.as_str()).map(str::to_owned),
                     cwd: record.get("cwd").and_then(|v| v.as_str()).map(str::to_owned),
                     alive,
                     last_output_s: quiet,
+                    last_output_at: at,
                     ..Pane::default()
                 });
             }
@@ -5707,7 +5892,7 @@ mod typing_tests {
                 let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 let pane = Page { screen: page, drafts: std::sync::Mutex::new(drafts.clone()), keys: keys.clone() };
                 let host = Typing::over(Box::new(pane), dir.clone(), &Shipped(dir.clone()));
-                let gated = Gated::new(&host, None, Some(300.0), 1.0).with_harness(Some("claude-native"));
+                let gated = Gated::new(&host, None, 1.0).with_harness(Some("claude-native"));
                 let clock = std::cell::Cell::new(0.0);
                 let mut sleep = |s: f64| clock.set(clock.get() + s);
                 let mut now = || clock.get();
@@ -5794,7 +5979,7 @@ mod typing_tests {
         for (drafts, chose, keys) in [(vec![""], Some("Yes, proceed"), vec!["\x1b[B", "\r"]), (vec!["", "h", "he"], None, vec![])] {
             let menu = std::sync::Arc::new(std::sync::Mutex::new(Menu { text: row.text.clone(), options: vec!["No, exit", "Yes, proceed"], ..Menu::default() }));
             let host = Typing::over(Box::new(Asks { menu: menu.clone(), drafts: std::sync::Mutex::new(drafts) }), dir.clone(), &Shipped(dir.clone()));
-            let gated = Gated::new(&host, None, Some(300.0), 1.0).with_harness(Some("vendor-cli"));
+            let gated = Gated::new(&host, None, 1.0).with_harness(Some("vendor-cli"));
             assert!(host.send("p", "go on", true).is_err_and(|e| e.code() == Some(crate::cliprompt::ASKING)));
             let typed = gated.answer_into("seat-x", "p", &row, 1.0, &mut |_| {});
             let menu = menu.lock().unwrap();
@@ -5852,30 +6037,24 @@ mod typing_tests {
 
         // 1. Orca modal dialog: no composer box (DraftState::Missing) on vendor-cli -> sends raw keys, enter=false.
         let orca_modal = DialogHost::new(true, vec![Some(Ok((String::new(), DraftState::Missing)))]);
-        let g = Gated::new(&orca_modal, None, Some(300.0), 1.0).with_harness(Some("vendor-cli")).with_owner_prompt(None, 1000.0);
+        let g = Gated::new(&orca_modal, None, 1.0).with_harness(Some("vendor-cli"));
         assert_eq!(g.answer_into("grok", "h1", &one, 1.0, &mut noop), Typed::Sent);
         assert_eq!(*orca_modal.sent.lock().unwrap(), vec![("1".to_owned(), false)]);
 
         // 2. Tmux modal dialog: cursor sits on a menu row, stationary across settle -> sends raw keys, enter=false.
         let tmux_modal = DialogHost::new(false, vec![Some(Ok(("\u{2503} 2 (\u{25cf}) Yes, proceed".to_owned(), DraftState::String)))]);
-        let g = Gated::new(&tmux_modal, None, Some(300.0), 1.0).with_harness(Some("vendor-cli")).with_owner_prompt(None, 1000.0);
+        let g = Gated::new(&tmux_modal, None, 1.0).with_harness(Some("vendor-cli"));
         assert_eq!(g.answer_into("grok", "h1", &one, 1.0, &mut noop), Typed::Sent);
         assert_eq!(*tmux_modal.sent.lock().unwrap(), vec![("1".to_owned(), false)]);
 
         // 3. Held seat -> Typed::Held, never sends.
         let held_host = DialogHost::new(true, vec![Some(Ok((String::new(), DraftState::Missing)))]);
         let held = HeldSeat;
-        let g = Gated::new(&held_host, Some(&held), Some(300.0), 0.0).with_harness(Some("vendor-cli"));
+        let g = Gated::new(&held_host, Some(&held), 0.0).with_harness(Some("vendor-cli"));
         assert!(matches!(g.answer_into("grok", "h1", &one, 1.0, &mut noop), Typed::Held { .. }));
         assert!(held_host.sent.lock().unwrap().is_empty());
 
-        // 4. Owner prompted recently -> Typed::Present, never sends.
-        let recent_host = DialogHost::new(true, vec![Some(Ok((String::new(), DraftState::Missing)))]);
-        let g = Gated::new(&recent_host, None, Some(300.0), 0.0).with_harness(Some("vendor-cli")).with_owner_prompt(Some(950.0), 1000.0);
-        assert!(matches!(g.answer_into("grok", "h1", &one, 1.0, &mut noop), Typed::Present(_)));
-        assert!(recent_host.sent.lock().unwrap().is_empty());
-
-        // 5. Screen/cursor moving during settle -> Typed::Present, never sends.
+        // 4. Screen/cursor moving during settle -> Typed::Present, never sends.
         let moving_host = DialogHost::new(
             false,
             vec![
@@ -5883,19 +6062,19 @@ mod typing_tests {
                 Some(Ok(("\u{2503} 2 (\u{25cf}) Yes, proceed".to_owned(), DraftState::String))),
             ],
         );
-        let g = Gated::new(&moving_host, None, Some(300.0), 1.0).with_harness(Some("vendor-cli"));
+        let g = Gated::new(&moving_host, None, 1.0).with_harness(Some("vendor-cli"));
         assert!(matches!(g.answer_into("grok", "h1", &one, 1.0, &mut noop), Typed::Present(_)));
         assert!(moving_host.sent.lock().unwrap().is_empty());
 
-        // 6. Orca pane with non-empty composer draft -> Typed::Refused, never sends.
+        // 5. Orca pane with non-empty composer draft -> Typed::Refused, never sends.
         let draft_host = DialogHost::new(true, vec![Some(Ok(("half typed".to_owned(), DraftState::String)))]);
-        let g = Gated::new(&draft_host, None, Some(300.0), 0.0).with_harness(Some("vendor-cli"));
+        let g = Gated::new(&draft_host, None, 0.0).with_harness(Some("vendor-cli"));
         assert!(matches!(g.answer_into("grok", "h1", &one, 1.0, &mut noop), Typed::Refused(ref w) if w.contains("holds text")));
         assert!(draft_host.sent.lock().unwrap().is_empty());
 
-        // 7. Unreadable draft slot (transport error) -> fails closed Typed::Refused, never sends.
+        // 6. Unreadable draft slot (transport error) -> fails closed Typed::Refused, never sends.
         let err_host = DialogHost::new(true, vec![Some(Err(HostError::unreadable("pane gone")))]);
-        let g = Gated::new(&err_host, None, Some(300.0), 0.0).with_harness(Some("vendor-cli"));
+        let g = Gated::new(&err_host, None, 0.0).with_harness(Some("vendor-cli"));
         assert!(matches!(g.answer_into("grok", "h1", &one, 1.0, &mut noop), Typed::Refused(ref w) if w.contains("pane gone")));
         assert!(err_host.sent.lock().unwrap().is_empty());
     }

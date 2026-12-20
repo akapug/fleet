@@ -33,6 +33,21 @@ pub fn homed_accounts(pools: Option<&Value>) -> Vec<String> {
     }).flat_map(|a| a.split('+').map(|x| x.trim().to_lowercase()).collect::<Vec<_>>()).filter(|a| !a.is_empty()).collect()
 }
 
+/// Each account `capacity.homed_pools` homes to a project (`POOL=FAMILY:ACCOUNT[+ACCOUNT]:project=NAME`), as
+/// (family, account, project): the family and account lowercased, the account as written (an address or its `m-` measured
+/// key), the project trimmed and possibly blank. A word with no family, no account or no `project=` homes nothing. Whose
+/// account it is, by the owner's own word; a reader that acts on it judges blank or conflicting projects itself.
+pub fn homed_owners(pools: Option<&Value>) -> Vec<(String, String, String)> {
+    words(pools).iter().filter_map(|w| w.split_once('=')).filter_map(|(_, spec)| {
+        let mut parts = spec.split(':');
+        let family = parts.next()?.trim().to_lowercase();
+        let accounts = parts.next()?;
+        let project = parts.find_map(|p| p.trim().strip_prefix("project="))?.trim().to_owned();
+        (!family.is_empty()).then(|| accounts.split('+').map(|x| x.trim().to_lowercase()).filter(|a| !a.is_empty())
+            .map(|a| (family.clone(), a, project.clone())).collect::<Vec<_>>())
+    }).flatten().collect()
+}
+
 /// A words setting's entries, trimmed, empties dropped.
 pub fn words(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_owned).collect()

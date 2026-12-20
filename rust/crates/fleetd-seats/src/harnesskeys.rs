@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_description_is_read_only_inside_the_frontmatter() {
-        let dir = std::env::temp_dir().join(format!("current-harnesskeys-desc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-harnesskeys-desc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let body_only = dir.join("body.md");
         std::fs::write(&body_only, "---\nname: x\n---\ndescription: not the frontmatter\n").unwrap();
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn the_need_is_measured_under_the_overrides_the_render_writes() {
-        let hub = std::env::temp_dir().join(format!("current-harnesskeys-need-{}", std::process::id()));
+        let hub = std::env::temp_dir().join(format!("fleetd-harnesskeys-need-{}", std::process::id()));
         for (name, desc) in [("alpha", "Alpha does a thing."), ("beta", "Beta does another.")] {
             std::fs::create_dir_all(hub.join(name)).unwrap();
             std::fs::write(hub.join(name).join("SKILL.md"), format!("---\ndescription: {desc}\n---\n")).unwrap();
@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn non_positive_headroom_or_negative_bundled_leaves_listing_as_is() {
-        let hub = std::env::temp_dir().join(format!("current-harnesskeys-bounds-{}", std::process::id()));
+        let hub = std::env::temp_dir().join(format!("fleetd-harnesskeys-bounds-{}", std::process::id()));
         std::fs::create_dir_all(&hub).unwrap();
         for (bundled, headroom) in [(9000, 0.0), (9000, -1.25), (-1, 1.25)] {
             let s = map(json!({

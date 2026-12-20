@@ -151,7 +151,7 @@ fn actuators(global: &Path, args: &[String]) -> CliAnswer {
     match words.as_slice() {
         ["sample"] => {
             let product = fleetd_store::settings::products::Product::fleet(
-                global, None, fleetd_store::settings::catalog::Catalog::shipped_fleet(),
+                global, None, fleetd_store::settings::catalog::Catalog::shipped_fleet_arc(),
             );
             let (doc, fault) = fleetd_store::settings::products::read_file_shared(&product.own_path);
             if fault.is_none() {
@@ -283,7 +283,7 @@ fn learned_part(global: &Path) -> Result<Value, String> {
         if row.get("kind").and_then(Value::as_str) == Some("guard_scaffold") {
             row.insert(
                 "binding".into(),
-                json!({"state": "UNKNOWN", "why": "current has no Python ast guard_binding reader"}),
+                json!({"state": "UNKNOWN", "why": "fleetd has no Python ast guard_binding reader"}),
             );
         }
         let receipt: Option<i64> = conn
@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_stores_and_bound_goal_match_prior_format() {
+    fn absent_stores_and_bound_goal_format_json_and_text() {
         let dir = scratch("absent");
         let summary = json!({
             "headline": "h",

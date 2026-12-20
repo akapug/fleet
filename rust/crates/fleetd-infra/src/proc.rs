@@ -330,9 +330,10 @@ pub fn end_children() -> Vec<u32> {
     end_children_except(&[])
 }
 
-/// Parse `(pgrp, starttime)` from `/proc/<pid>/stat`: `Ok(None)` when the process is gone (no stat file, ESRCH) or
-/// a zombie (`Z`) or its line does not parse; `Err` when the stat exists but will not read (EACCES, EIO, a dangling
-/// link), which is UNKNOWN and must never read as a gone process.
+/// Parse `(pgrp, starttime)` from `/proc/<pid>/stat`: `Ok(None)` when the process is gone (no stat file, ESRCH),
+/// a zombie (`Z`), dead (`X`/`x`, `EXIT_DEAD` during concurrent `release_task`), or its line does not parse; `Err`
+/// when the stat exists but will not read (EACCES, EIO, a dangling link), which is UNKNOWN and must never read as a
+/// gone process.
 #[cfg(target_os = "linux")]
 fn process_stat_identity(pid: u32) -> io::Result<Option<(libc::pid_t, i64)>> {
     let raw = match std::fs::read(format!("/proc/{pid}/stat")) {
@@ -347,7 +348,7 @@ fn process_stat_identity(pid: u32) -> io::Result<Option<(libc::pid_t, i64)>> {
 fn parse_stat_identity(raw: &[u8]) -> Option<(libc::pid_t, i64)> {
     let end = raw.iter().rposition(|b| *b == b')')?;
     let mut fields = raw.get(end + 2..)?.split(|b| *b == b' ');
-    if fields.next() == Some(b"Z".as_slice()) {
+    if matches!(fields.next(), Some(b"Z" | b"X" | b"x")) {
         return None;
     }
     let _ppid = fields.next()?;
@@ -1915,7 +1916,7 @@ pub fn process_life_sid(pid: u32) -> Option<(u64, i64)> {
         .split(|b| b.is_ascii_whitespace())
         .filter(|s| !s.is_empty())
         .collect();
-    if matches!(*fields.first()?, b"Z" | b"X") {
+    if matches!(*fields.first()?, b"Z" | b"X" | b"x") {
         return None;
     }
     let sid = std::str::from_utf8(fields.get(3)?).ok()?.parse().ok()?;
@@ -2383,6 +2384,21 @@ mod tests {
         assert_eq!(process_tree_births_in(proc, 999_999_999), None);
         assert!(process_starttime(std::process::id()).is_some());
         assert_eq!(process_starttime(999_999_999), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_stat_identity_treats_exit_dead_and_zombie_as_gone() {
+        let stat_with_state = |state: &str| {
+            format!(
+                "3213505 (sh) {state} 3212634 3213505 3212633 34848 3212633 4228108 26 0 0 0 0 0 0 0 20 0 1 0 33850369 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 1 0 0 17 28 0 0 0 0 0 0 0 0 0 0 0 0 15\n"
+            )
+            .into_bytes()
+        };
+        assert_eq!(parse_stat_identity(&stat_with_state("S")), Some((3213505, 33850369)));
+        assert_eq!(parse_stat_identity(&stat_with_state("Z")), None, "EXIT_ZOMBIE must be treated as gone");
+        assert_eq!(parse_stat_identity(&stat_with_state("X")), None, "EXIT_DEAD ('X') must be treated as gone");
+        assert_eq!(parse_stat_identity(&stat_with_state("x")), None, "EXIT_DEAD ('x') must be treated as gone");
     }
 
     #[test]

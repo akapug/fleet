@@ -54,12 +54,13 @@ fn valid_chat_name(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn resolved_seat(ctx: &LiveFactContext) -> Option<String> {
-    seat_of(ctx.scalars.seat.as_deref(), &ctx.environ, ctx.session_id(), &ctx.state_root, &ctx.chat_dir(), &ctx.global_dir)
+    seat_of(ctx.scalars.seat.as_deref(), &ctx.environ, ctx.session_id(), &ctx.state_root, &ctx.chat_dir(), &ctx.global_dir, ctx.front_state_root())
 }
 
 pub(crate) fn seat_of(named: Option<&str>, environ: &std::collections::BTreeMap<String, String>, session: Option<&str>,
-                      state_root: &std::path::Path, chat_dir: &std::path::Path, global_dir: &std::path::Path) -> Option<String> {
-    let seat = seat_named(named, environ, session, state_root, chat_dir)?;
+                      state_root: &std::path::Path, chat_dir: &std::path::Path, global_dir: &std::path::Path,
+                      front_root: &std::path::Path) -> Option<String> {
+    let seat = seat_named(named, environ, session, state_root, chat_dir, global_dir, front_root)?;
     Some(match session {
         Some(sid) if !seat.ends_with(fleetd_seats::foldswitch::KEEPER_SUFFIX) => fleetd_seats::foldswitch::as_keeper(global_dir, &seat, sid),
         _ => seat,
@@ -67,16 +68,39 @@ pub(crate) fn seat_of(named: Option<&str>, environ: &std::collections::BTreeMap<
 }
 
 fn seat_named(named: Option<&str>, environ: &std::collections::BTreeMap<String, String>, session: Option<&str>,
-              state_root: &std::path::Path, chat_dir: &std::path::Path) -> Option<String> {
+              state_root: &std::path::Path, chat_dir: &std::path::Path, global_dir: &std::path::Path,
+              front_root: &std::path::Path) -> Option<String> {
     if let Some(s) = named.filter(|s| !s.is_empty()) { return Some(s.to_string()); }
     if let Some(found) = session.and_then(|sid| roster_seat(chat_dir, sid)) { return Some(found); }
-    for key in ["FLEET_SEAT", "FLEET_CHAT_NAME", "MELD_CHAT_NAME"] {
-        if let Some(val) = environ.get(key).and_then(|v| valid_chat_name(v)) { return Some(val); }
-    }
-    session
+    ["FLEET_SEAT", "FLEET_CHAT_NAME", "MELD_CHAT_NAME"].iter()
+        .find_map(|key| environ.get(*key).and_then(|v| valid_chat_name(v)))
+        .or_else(|| session.and_then(|sid| session_record_seat(state_root, sid)))
+        .map(|frozen| current_name(global_dir, front_root, frozen))
+}
+
+/// The seat a session's own record (`<state root>/sessions/<sid>.json`) names, as its start wrote it.
+pub(crate) fn session_record_seat(state_root: &std::path::Path, session: &str) -> Option<String> {
+    Some(session)
         .filter(|sid| single_path_segment(sid))
         .and_then(|sid| read_json_opt(&state_root.join("sessions").join(format!("{sid}.json"))).ok().flatten())
         .and_then(|d| d.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// A seat name a running process froze at its start, read under the seat's current name. `fleet seat rename A B` moves the
+/// record, key, rows and chat, but the process keeps FLEET_CHAT_NAME=A, and its session record says A, until it restarts
+/// (which can cost its live helpers). The rename lineage says B ([`fleetd_seats::record::current_names`], the reader the
+/// census files renamed processes by and the session title follows). A stays A while a seat record of its own still holds
+/// it in the front's register (`<front_root>/seats`), or that record will not read: the census's rule (fleetd-seats
+/// `by_current_names`) and the session title's. The lineage costs one stat per call; the register is read only for a
+/// name the lineage renamed.
+pub(crate) fn current_name(global_dir: &std::path::Path, front_root: &std::path::Path, frozen: String) -> String {
+    let current = fleetd_seats::record::current_names(global_dir);
+    let Some(now) = current.get(&frozen.to_lowercase()).filter(|now| fleetd_infra::seat_name::valid_name(now)) else { return frozen };
+    let register = fleetd_seats::record::Register::new(front_root.join("seats"), global_dir.join("seats")).with_global_dir(global_dir);
+    match register.peek_map(&frozen) {
+        Ok(None) => now.clone(),
+        Ok(Some(_)) | Err(_) => frozen,
+    }
 }
 
 /// `seatwho.seat_for_session`: the roster's seat whose current session is `session`, else one that held it.
@@ -130,12 +154,13 @@ fn read_sessionstart_answer(ctx: &LiveFactContext, _: &Value) -> Result<Value, S
 
 fn read_seat_of(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> { Ok(json!({ "seat": resolved_seat(ctx) })) }
 
-pub(crate) fn chat_name(environ: &std::collections::BTreeMap<String, String>) -> Option<String> {
+pub(crate) fn chat_name(environ: &std::collections::BTreeMap<String, String>, global_dir: &std::path::Path, front_root: &std::path::Path) -> Option<String> {
     environ.get("FLEET_CHAT_NAME").or_else(|| environ.get("MELD_CHAT_NAME")).and_then(|v| valid_chat_name(v))
+        .map(|frozen| current_name(global_dir, front_root, frozen))
 }
 
 fn read_seat_chat_name(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    Ok(chat_name(&ctx.environ).map_or(Value::Null, Value::String))
+    Ok(chat_name(&ctx.environ, &ctx.global_dir, ctx.front_state_root()).map_or(Value::Null, Value::String))
 }
 
 fn read_seat_chat_session(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
@@ -581,6 +606,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
             ctx.lane.as_deref(),
             ctx.fallback_root.get().map(std::path::PathBuf::as_path),
             beside,
+            Some(ctx.now_epoch),
         )?
     } else {
         None
@@ -1121,7 +1147,7 @@ mod rest_record_tests {
 
         // seat_of must reject traversal in session id.
         let empty_env = std::collections::BTreeMap::new();
-        assert_eq!(super::seat_of(None, &empty_env, Some("../escape"), &state, &dir.join("chat"), &global), None);
+        assert_eq!(super::seat_of(None, &empty_env, Some("../escape"), &state, &dir.join("chat"), &global, &state), None);
 
         let make_ctx = |sid: &str, tpath: &std::path::Path| {
             let mut payload = serde_json::Map::new();
@@ -1215,13 +1241,13 @@ mod rest_record_tests {
 mod keeper_step {
     #[test]
     fn the_hook_derivation_folds_the_keeper_step_in() {
-        let root = std::env::temp_dir().join(format!("current-hooks-keeper-step-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleetd-hooks-keeper-step-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".state/recuts")).unwrap();
         let doc = serde_json::json!({"seat": "me", "keeper_session": "old", "lead_session": "new", "ended": null});
         std::fs::write(root.join(".state/recuts/me.json"), doc.to_string()).unwrap();
         let env: std::collections::BTreeMap<String, String> = [("FLEET_CHAT_NAME".to_owned(), "me".to_owned())].into();
-        let of = |named: Option<&str>, session: Option<&str>| super::seat_of(named, &env, session, &root, &root.join("chat"), &root);
+        let of = |named: Option<&str>, session: Option<&str>| super::seat_of(named, &env, session, &root, &root.join("chat"), &root, &root);
         assert_eq!(of(None, Some("old")).as_deref(), Some("me.keeper"));
         assert_eq!(of(Some("me"), Some("old")).as_deref(), Some("me.keeper"), "an authenticated seat's keeper session too");
         assert_eq!(of(None, Some("new")).as_deref(), Some("me"), "the new session IS the seat");
@@ -1236,7 +1262,7 @@ mod keeper_step {
     #[test]
     fn seat_record_cache_cuts_rchar_and_invalidates_on_change() {
         let _serial = SEAT_RECORD_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let root = std::env::temp_dir().join(format!("current-hooks-seat-record-cache-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleetd-hooks-seat-record-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("seats")).unwrap();
         let rec_path = root.join("seats/bench-seat.json");
@@ -1304,7 +1330,7 @@ mod keeper_step {
     #[test]
     fn seat_record_cache_bounds_total_bytes_and_skips_oversized_values() {
         let _serial = SEAT_RECORD_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let root = std::env::temp_dir().join(format!("current-hooks-seat-record-bytes-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleetd-hooks-seat-record-bytes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -1371,6 +1397,189 @@ mod keeper_step {
             "census bytes={reported} must stay within bound_bytes={}",
             super::SEAT_RECORD_CACHE_MAX_BYTES
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slow_session_start_scores_from_ask_time_not_composition_time() {
+        use serde_json::{json, Value};
+        use std::io::Write as _;
+        let root = std::env::temp_dir().join(format!("fleetd-hooks-fold-asked-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let state_root = global.join("fleetd-front");
+        let store = state_root.join(".state").join("powercompact");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+
+        let transcript = root.join("s-fold.jsonl");
+        let mut f = std::fs::File::create(&transcript).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"type": "user", "turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "typed",
+                   "sessionId": "s-fold", "promptId": "prompt-0", "uuid": "uuid-0",
+                   "timestamp": "2026-12-05T08:00:00.000Z", "isSidechain": false,
+                   "message": {"role": "user", "content": "the first fold's words"}})
+        )
+        .unwrap();
+
+        let settings = std::collections::BTreeMap::from([("inject.enabled".into(), json!(true))]);
+        let environ = std::collections::BTreeMap::from([
+            ("HOME".into(), global.to_string_lossy().into_owned()),
+            ("FLEET_CHAT_NAME".into(), "heron".into()),
+            ("FLEET_POWER_COMPACT".into(), "1".into()),
+        ]);
+        let mut payload = crate::Object::new();
+        payload.insert("session_id".into(), json!("s-fold"));
+        payload.insert("transcript_path".into(), json!(transcript.to_string_lossy()));
+        payload.insert("cwd".into(), json!(global.to_string_lossy()));
+        payload.insert("source".into(), json!("compact"));
+
+        let (_hint, pre_eff) = crate::powercompact::precompact(&global, &settings, &environ, &payload, Some("heron"), false);
+        crate::powercompact::settle_precompact(&global, &settings, pre_eff.as_ref().expect("precompact effect"));
+
+        // The kept client missed its deadline first and claimed `after-start`.
+        let missed = json!({"v": 1, "session_id": "s-fold", "fold_id": "", "after_fold": "start", "status": "fallback", "reason": "no-answer"});
+        assert_eq!(fleetd_seats::carry::record_fold_score(&store, &missed).unwrap(), fleetd_seats::carry::FoldScore::Recorded);
+
+        // Simulate SessionStart(compact) asked 2.5 s ago (> FOLD_OWN_SLACK_S), with Claude Code
+        // writing this fold's own compact_boundary 0.3 s after the ask.
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let t_ask = now - 2.5;
+        let boundary_ts = t_ask + 0.3;
+        let secs = boundary_ts.floor() as i64;
+        let nanos = ((boundary_ts - secs as f64) * 1e9).clamp(0.0, 999_999_999.0) as u32;
+        let stamp = fleetd_infra::time::UtcTimestamp::from_unix_parts(secs, nanos).unwrap().to_string();
+        writeln!(
+            f,
+            "{}",
+            json!({"parentUuid": null, "isSidechain": false, "type": "system", "subtype": "compact_boundary",
+                   "content": "Conversation compacted", "uuid": "fold-0", "timestamp": stamp})
+        )
+        .unwrap();
+        drop(f);
+
+        let staged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fallback = std::sync::Arc::new(std::sync::OnceLock::new());
+        fallback.set(state_root.clone()).unwrap();
+        let mut ctx = crate::facts::LiveFactContext::new(
+            global.clone(),
+            state_root.clone(),
+            crate::facts::Scalars::from_payload_with_seat(crate::Event::SessionStart, &payload, Some("heron")),
+            payload,
+            environ,
+            settings,
+            crate::facts::FactCaps::default(),
+            None,
+        )
+        .with_staged(std::sync::Arc::clone(&staged))
+        .with_fallback_root(fallback);
+        ctx.now_epoch = t_ask;
+
+        super::read_compaction_carry(&ctx, &Value::Null).expect("compaction.carry succeeds");
+        let score_eff = staged
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.op == crate::powercompact::SCORE)
+            .cloned()
+            .expect("powercompact_score staged");
+        let asked_at = score_eff.args["row"]["asked_at"].as_f64().expect("asked_at present");
+        assert!(
+            (asked_at - t_ask).abs() < 1e-3,
+            "score asked_at ({asked_at}) must reflect call ask time ({t_ask}), not late composition time ({now})"
+        );
+
+        crate::powercompact::settle_score(&state_root, &score_eff, std::time::Duration::ZERO);
+        let rows: Vec<Value> = std::fs::read_to_string(store.join("scores.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1, "late fleetd score must dedup on after-start, not add a second row: {rows:?}");
+        assert!(
+            !store.join("folds").join("s-fold.after-fold-0.json").exists(),
+            "late fleetd score must not poison the next fold's after-fold-0 claim"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod renamed_seat {
+    //! A seat renamed while it runs keeps the name its start froze in its environ (and its session record) until it
+    //! restarts; the fact readers read it under its current name from the rename lineage, and leave a name a seat of its
+    //! own still holds alone.
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("hooks-renamed-seat-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        root
+    }
+
+    /// `fleet seat rename old-seat new-seat`'s lineage: both names point at the actor now called new-seat.
+    fn renamed(global: &Path) {
+        let doc = serde_json::json!({"v": 1, "by_name": {"old-seat": "a1", "new-seat": "a1"},
+            "actors": {"a1": {"canonical_name": "new-seat", "aliases": ["old-seat"]}}});
+        std::fs::write(fleetd_seats::record::lineage_path(global), doc.to_string()).unwrap();
+    }
+
+    fn env(name: &str) -> BTreeMap<String, String> {
+        [("FLEET_CHAT_NAME".to_owned(), name.to_owned())].into()
+    }
+
+    #[test]
+    fn the_env_name_a_rename_moved_on_reads_as_the_current_one() {
+        let root = root("env");
+        renamed(&root);
+        let of = |env: &BTreeMap<String, String>| super::seat_of(None, env, None, &root, &root.join("chat"), &root, &root);
+        assert_eq!(of(&env("old-seat")).as_deref(), Some("new-seat"), "the frozen name reads as the seat's current one");
+        assert_eq!(of(&env("OLD-SEAT")).as_deref(), Some("new-seat"), "the lineage is casefolded");
+        assert_eq!(of(&env("other-seat")).as_deref(), Some("other-seat"), "a seat no rename moved is unchanged");
+        assert_eq!(of(&env("new-seat")).as_deref(), Some("new-seat"));
+        assert_eq!(super::chat_name(&env("old-seat"), &root, &root).as_deref(), Some("new-seat"),
+            "seat.chat_name, the stamp the Stop's beacon read matches against seat.of, reads the same name");
+        assert_eq!(super::chat_name(&env("other-seat"), &root, &root).as_deref(), Some("other-seat"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_session_record_that_names_the_former_name_reads_as_the_current_one() {
+        let root = root("session");
+        renamed(&root);
+        std::fs::create_dir_all(root.join("sessions")).unwrap();
+        std::fs::write(root.join("sessions/s1.json"), r#"{"seat":"old-seat"}"#).unwrap();
+        let none = BTreeMap::new();
+        assert_eq!(super::seat_of(None, &none, Some("s1"), &root, &root.join("chat"), &root, &root).as_deref(), Some("new-seat"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_former_name_a_record_still_holds_is_that_seats_own() {
+        let root = root("reused");
+        renamed(&root);
+        let front = root.join("fleetd-front");
+        std::fs::create_dir_all(front.join("seats")).unwrap();
+        std::fs::write(front.join("seats/old-seat.json"), r#"{"seat":"old-seat","harness":"claude-native"}"#).unwrap();
+        let of = |front: &Path| super::seat_of(None, &env("old-seat"), None, &root, &root.join("chat"), &root, front);
+        assert_eq!(of(&front).as_deref(), Some("old-seat"), "a record of its own under the name keeps it");
+        std::fs::write(front.join("seats/old-seat.json"), "not json").unwrap();
+        assert_eq!(of(&front).as_deref(), Some("old-seat"), "a record that will not read proves no rename");
+        std::fs::remove_file(front.join("seats/old-seat.json")).unwrap();
+        assert_eq!(of(&front).as_deref(), Some("new-seat"), "the register the front keeps is the one read");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_lineage_leaves_every_name_alone() {
+        let root = root("none");
+        let of = super::seat_of(None, &env("old-seat"), None, &root, &root.join("chat"), &root, &root);
+        assert_eq!(of.as_deref(), Some("old-seat"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

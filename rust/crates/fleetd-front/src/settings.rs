@@ -290,6 +290,11 @@ pub const SPECS: &[Spec] = &[
         kind: Kind::Count { default: 1000, min: 50, max: 1_000_000 },
         doc: "Newest land admission receipts kept by the front's store at each start.",
     },
+    Spec {
+        key: "keeper_lag.git_timeout_s",
+        kind: Kind::Count { default: 60, min: 5, max: 600 },
+        doc: "Seconds each git or systemctl call in fleetd and the keeper lag script may take; one that runs past it reads UNKNOWN, never GREEN.",
+    },
 ];
 
 /// The settings the front runs under, read once at start (the heap census reads its own keys again as the host override
@@ -348,6 +353,8 @@ pub struct Settings {
     pub store_keep_land_settlements: u64,
     /// Newest land admission receipts kept by the front's store (`fleetd.store_keep_land_admissions`).
     pub store_keep_land_admissions: u64,
+    /// The trunk keeper's git bound in seconds (`keeper_lag.git_timeout_s`, duty 5's threads git source reads it too).
+    pub keeper_lag_git_timeout_s: u64,
 }
 
 impl Settings {
@@ -427,6 +434,7 @@ impl Settings {
         let ledger_line_max_bytes = count("fleetd.ledger_line_max_bytes") as usize;
         let store_keep_land_settlements = count("fleetd.store_keep_land_settlements");
         let store_keep_land_admissions = count("fleetd.store_keep_land_admissions");
+        let keeper_lag_git_timeout_s = count("keeper_lag.git_timeout_s");
         let mut secs =
             |key: &str| fleetd_infra::time::safe_duration_secs(get(key).as_f64().expect("checked as seconds"));
         let hello_timeout = secs("fleetd.hello_timeout_s");
@@ -501,6 +509,7 @@ impl Settings {
             ledger_line_max_bytes,
             store_keep_land_settlements,
             store_keep_land_admissions,
+            keeper_lag_git_timeout_s,
         };
         (settings, refused)
     }
@@ -652,17 +661,17 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_priors() {
+    fn defaults_match_front_spec() {
         let s = Settings::defaults();
         assert_eq!(s.max_connections, 64);
-        assert_eq!(s.page_bytes, 1 << 20, "list pages default to 1 MiB, not prior's 8 MiB (divergence fleetd-page-bytes-1mib)");
+        assert_eq!(s.page_bytes, 1 << 20, "list pages default to 1 MiB, not legacy 8 MiB (divergence fleetd-page-bytes-1mib)");
         assert_eq!(s.request_timeout, Duration::from_secs(5));
         assert_eq!(s.max_frame_bytes, 16 << 20);
         assert_eq!(s.ledger_line_max_bytes, fleetd_infra::lines::LINE_MAX_BYTES);
     }
 
     #[test]
-    fn a_refused_value_reads_its_default_and_is_said_in_priors_words() {
+    fn a_refused_value_reads_its_default_and_reports_reason() {
         let (s, said) = with(json!({
             "fleetd.max_connections": "many", "fleetd.stop_budget_s": 100, "fleetd.stop_drain_fraction": 0.95,
             "fleetd.request_timeout_s": 0.05, "fleetd.page_hold_s": true, "fleetd.chat_dir": "",
@@ -737,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn a_front_key_nobody_reads_is_left_and_said_as_prior_says_it() {
+    fn a_front_key_nobody_reads_is_left_and_reported() {
         let doc = json!({"fleetd.max_conections": 8, "fleetd.rust_tasks": true,
                          "fleetd.hook_policy_workers": 4, "ptyhold.enabled": true});
         assert!(
@@ -754,17 +763,17 @@ mod tests {
         );
         assert!(
             catalog().contains("fleetd.max_connections") && catalog().len() > 2000,
-            "the ledger's setting rows are prior's whole catalog"
+            "the ledger's setting rows cover the whole catalog"
         );
         assert!(
             retired().len() >= 112
                 && !retired()["fleetd.rust_chat"].is_empty(),
-            "the ledger's setting_retired rows are prior's whole retired map, with its reasons"
+            "the ledger's setting_retired rows cover the whole retired map, with its reasons"
         );
     }
 
     #[test]
-    fn a_timed_write_reads_as_prior_reads_it() {
+    fn a_timed_write_reads_with_deadline_semantics() {
         let doc = json!({
             "fleetd.request_timeout_s": 7, "fleetd.stop_budget_s": 9, "fleetd.hello_timeout_s": 8,
             "fleetd.max_connections": 3,
@@ -825,7 +834,7 @@ mod tests {
     fn heap_census_keys_are_accepted_and_not_refused() {
         let doc = json!({
             "fleetd.heap_census_s": 120,
-            "fleetd.heap_census_file": "heap-census.current.jsonl",
+            "fleetd.heap_census_file": "heap-census.jsonl",
             "fleetd.heap_census_max_bytes": 67_108_864u64,
             "fleetd.heap_census_budget_ms": 250,
         });

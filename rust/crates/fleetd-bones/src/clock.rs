@@ -1228,13 +1228,13 @@ impl Clock {
                 Ok(d) => {
                     // Rule 4: the rest of a read cut at the cap comes on the next run, which the clock asks for itself
                     // (`more`); waiting for the next append would leave a backlog unread until the record moved again.
-                    let start = tail.at() - d.bytes.len() as u64;
+                    let start = tail.at().saturating_sub(d.bytes.len() as u64);
                     let size = std::fs::metadata(&path).map_or(0, |m| m.len());
                     if size.saturating_sub(start) > max {
                         left = Some(format!(
                             "ledger {}: {} bytes past bones.ledger_read_max_bytes",
                             path.display(),
-                            size - tail.at()
+                            size.saturating_sub(tail.at())
                         ));
                     }
                     if !d.bytes.is_empty() || d.reset {
@@ -1278,20 +1278,97 @@ impl Clock {
     fn unmount(&mut self, job: &str) {
         self.inbox.remove(job);
         self.again.retain(|(j, _)| j != job);
+        if let Some(held) = self.held.as_mut() {
+            held.retain(|(j, _)| j != job);
+        }
         if let Some(at) = self.due.remove(job) {
             self.wheel.remove(&(at, job.to_string()));
         }
+        let mut release_dirs: Vec<PathBuf> = Vec::new();
         for input in self.inputs_of.remove(job).unwrap_or_default() {
             let iid = input.id();
-            if let Some(jobs) = self.by_input.get_mut(&iid) {
-                jobs.retain(|j| j != job);
+            let iid_str = iid.as_str();
+            let last_subscriber = match self.by_input.get_mut(&iid) {
+                Some(jobs) => {
+                    jobs.retain(|j| j != job);
+                    jobs.is_empty()
+                }
+                None => true,
+            };
+            if last_subscriber {
+                self.by_input.remove(&iid);
             }
-            if let Some(ib) = hold(&self.shared.book).inputs.get_mut(&iid) {
-                ib.jobs.retain(|j| j != job);
+            {
+                let mut book = hold(&self.shared.book);
+                let remove_input = match book.inputs.get_mut(&iid) {
+                    Some(ib) => {
+                        ib.jobs.retain(|j| j != job);
+                        ib.jobs.is_empty()
+                    }
+                    None => false,
+                };
+                if remove_input {
+                    book.inputs.remove(&iid);
+                }
             }
             if let Input::Ledger(p) = &input {
                 self.tails.remove(&(job.to_string(), p.clone()));
             }
+            if !last_subscriber {
+                continue;
+            }
+            match &input {
+                Input::File(path) | Input::Ledger(path) => {
+                    self.keys.remove(&iid);
+                    self.paths.remove(&iid);
+                    if let Ok((dir, name)) = split(path) {
+                        let key = (dir.clone(), name);
+                        let remove_file = match self.files.get_mut(&key) {
+                            Some(ids) => {
+                                ids.retain(|i| i.as_str() != iid_str);
+                                ids.is_empty()
+                            }
+                            None => false,
+                        };
+                        if remove_file {
+                            self.files.remove(&key);
+                        }
+                        release_dirs.push(dir);
+                    }
+                }
+                Input::Dir(dir) => {
+                    let remove_dir = match self.dirs.get_mut(dir) {
+                        Some(ids) => {
+                            ids.retain(|i| i.as_str() != iid_str);
+                            ids.is_empty()
+                        }
+                        None => false,
+                    };
+                    if remove_dir {
+                        self.dirs.remove(dir);
+                    }
+                    release_dirs.push(dir.clone());
+                }
+                Input::Process(_) | Input::Pressure { .. } => {
+                    self.tokens.retain(|_, v| v.as_str() != iid_str);
+                }
+                Input::Event(_) | Input::Job(_) => {}
+            }
+            let mut emptied_ancestors: Vec<PathBuf> = Vec::new();
+            for (anc, entries) in &mut self.waiting {
+                let before = entries.len();
+                entries.retain(|(_, i)| i.as_str() != iid_str);
+                if entries.len() != before && entries.is_empty() {
+                    emptied_ancestors.push(anc.clone());
+                }
+            }
+            for anc in emptied_ancestors {
+                self.waiting.remove(&anc);
+                release_dirs.push(anc);
+            }
+        }
+        for dir in release_dirs {
+            self.release(&dir);
         }
     }
 }
@@ -1448,10 +1525,13 @@ const JSONL_FILTER_MAX_BYTES: u64 = 256 * 1024;
 /// Lightweight byte-offset cursor over an append-only JSONL ledger (e.g. `follow.jsonl` or `tasks.jsonl`),
 /// used from [`Body::wants`] to skip `file:` wakes whose newly appended task rows cannot affect a consumer.
 ///
-/// Fail-open by construction: unsynced state, file creation/truncation/rotation/inode change, identical-length
-/// overwrite (new mtime/ctime), read error, burst above [`JSONL_FILTER_MAX_BYTES`], incomplete trailing line,
-/// or any line that is not a valid JSON object carrying a non-empty string `"id"` returns `true` so the job
-/// runs normally.
+/// Fail-open by construction: unsynced state, file creation/truncation/rotation/inode change, unlocked
+/// identical-length overwrite (new mtime/ctime), read error, burst above [`JSONL_FILTER_MAX_BYTES`], unlocked
+/// incomplete trailing line, or any line that is not a valid JSON object carrying a non-empty string `"id"`
+/// returns `true` so the job runs normally. An in-flight ledger append holding `<path>.lock` (e.g. a
+/// concurrent `write(2)` split across a 4096 B page boundary by Linux `generic_perform_write`, or
+/// `file_update_time` ahead of `i_size_write`) defers to its imminent `IN_CLOSE_WRITE` after checking all
+/// complete lines ahead of it.
 #[derive(Debug, Default)]
 pub struct JsonlCursor {
     id: Option<(u64, u64)>,
@@ -1489,8 +1569,11 @@ impl JsonlCursor {
 
     /// Inspect only the bytes appended to `path` past the cursor. Returns `false` (skip the wake and advance the
     /// cursor) ONLY when the file strictly grew on the same inode with complete newline-terminated JSON objects
-    /// carrying a non-empty string `"id"` and `relevant` returned `false` for every one of them — or when the
-    /// exact `StatKey` was already inspected and rejected on the immediately preceding coalesced event.
+    /// carrying a non-empty string `"id"` and `relevant` returned `false` for every one of them — when the
+    /// exact `StatKey` was already inspected and rejected on the immediately preceding coalesced event — or
+    /// when a concurrent ledger writer holding `<path>.lock` is mid-`write(2)` (leaving a partial tail or
+    /// same-size mtime bump whose `IN_CLOSE_WRITE` has not yet landed, after every preceding complete line
+    /// proved unrelated).
     pub fn any_relevant(
         &mut self,
         path: &Path,
@@ -1499,14 +1582,27 @@ impl JsonlCursor {
         let Some(prev_id) = self.id else {
             return true;
         };
-        let Ok(Some(cur_key)) = stat_key(path) else {
+        let Ok(Some(mut cur_key)) = stat_key(path) else {
             return true;
         };
         if self.last_key == Some(cur_key) {
             return false;
         }
-        if (cur_key.dev, cur_key.ino) != prev_id || cur_key.size <= self.offset {
+        if (cur_key.dev, cur_key.ino) != prev_id || cur_key.size < self.offset {
             return true;
+        }
+        if cur_key.size == self.offset {
+            if fleetd_infra::fs::chain::lock_held(path) {
+                self.last_key = None;
+                return false;
+            }
+            let Ok(Some(rechecked)) = stat_key(path) else {
+                return true;
+            };
+            if (rechecked.dev, rechecked.ino) != prev_id || rechecked.size <= self.offset {
+                return true;
+            }
+            cur_key = rechecked;
         }
         if cur_key.size - self.offset > JSONL_FILTER_MAX_BYTES {
             return true;
@@ -1519,48 +1615,80 @@ impl JsonlCursor {
         ) else {
             return true;
         };
-        let Ok(opened) = file.metadata() else {
-            return true;
-        };
-        if !opened.is_file() {
-            return true;
-        }
-        let opened_key = meta_stat_key(&opened);
-        if (opened_key.dev, opened_key.ino) != prev_id || opened_key.size <= self.offset {
-            return true;
-        }
-        let delta = opened_key.size - self.offset;
-        if delta > JSONL_FILTER_MAX_BYTES {
-            return true;
-        }
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return true;
-        }
-        let mut buf = Vec::with_capacity(delta as usize);
-        if Read::by_ref(&mut file).take(delta).read_to_end(&mut buf).is_err() {
-            return true;
-        }
-        if buf.len() as u64 != delta || buf.is_empty() || *buf.last().unwrap_or(&0) != b'\n' {
-            return true;
-        }
-        for raw in buf.split(|b| *b == b'\n') {
-            if raw.is_empty() {
-                continue;
-            }
-            let Ok(Value::Object(map)) = fleetd_infra::json::decode::<Value>(raw) else {
+        for _ in 0..4 {
+            let Ok(opened) = file.metadata() else {
                 return true;
             };
-            if !map.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            if !opened.is_file() {
                 return true;
             }
-            if relevant(&map) {
+            let opened_key = meta_stat_key(&opened);
+            if (opened_key.dev, opened_key.ino) != prev_id || opened_key.size < self.offset {
                 return true;
             }
+            if opened_key.size == self.offset {
+                if fleetd_infra::fs::chain::lock_held(path) {
+                    self.last_key = None;
+                    return false;
+                }
+                return true;
+            }
+            let delta = opened_key.size - self.offset;
+            if delta > JSONL_FILTER_MAX_BYTES {
+                return true;
+            }
+            if file.seek(SeekFrom::Start(self.offset)).is_err() {
+                return true;
+            }
+            let mut buf = Vec::with_capacity(delta as usize);
+            if Read::by_ref(&mut file).take(delta).read_to_end(&mut buf).is_err() {
+                return true;
+            }
+            if buf.len() as u64 != delta || buf.is_empty() {
+                return true;
+            }
+            let complete = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            for raw in buf[..complete].split(|b| *b == b'\n') {
+                if raw.is_empty() {
+                    continue;
+                }
+                let Ok(Value::Object(map)) = fleetd_infra::json::decode::<Value>(raw) else {
+                    return true;
+                };
+                if !map.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                    return true;
+                }
+                if relevant(&map) {
+                    return true;
+                }
+            }
+            if complete == buf.len() {
+                self.offset += delta;
+                let after_key = file.metadata().ok().map(|m| meta_stat_key(&m));
+                self.last_key = (after_key == Some(opened_key)).then_some(opened_key);
+                return false;
+            }
+            // Mid-write page-boundary split (`generic_perform_write` updates `i_size` per 4096 B page):
+            // advance only past the verified complete prefix, never past the partial tail.
+            self.offset += complete as u64;
+            self.last_key = None;
+            let grew = |f: &std::fs::File| {
+                f.metadata()
+                    .ok()
+                    .is_some_and(|m| m.is_file() && m.size() > opened_key.size)
+            };
+            if grew(&file) {
+                continue;
+            }
+            if fleetd_infra::fs::chain::lock_held(path) {
+                return false;
+            }
+            if grew(&file) {
+                continue;
+            }
+            return true;
         }
-        self.offset += delta;
-        let after_key = file.metadata().ok().map(|m| meta_stat_key(&m));
-        self.last_key = (after_key == Some(opened_key)).then_some(opened_key);
-        false
+        true
     }
 }
 
@@ -1799,6 +1927,148 @@ mod tests {
     }
 
     #[test]
+    fn unmount_releases_unshared_watches_maps_and_book_inputs_while_preserving_shared() {
+        let root = std::env::temp_dir().join(format!("g5-clock-unmount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        let dir_shared = root.join("dir_shared");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_shared).unwrap();
+
+        let waiter = Waiter::new(4096).unwrap();
+        let mut jobs = BTreeMap::new();
+        for name in ["job:solo", "job:shared1", "job:shared2"] {
+            jobs.insert(
+                name.to_string(),
+                JobBook {
+                    duty: None,
+                    kind: "test".into(),
+                    doc: String::new(),
+                    mounted: true,
+                    ledgered: false,
+                    inputs: Vec::new(),
+                    runs: 0,
+                    last: None,
+                    cost: Cost::default(),
+                    due: None,
+                    period: None,
+                    mounted_at: None,
+                    queryable: false,
+                    look: false,
+                    more: None,
+                    no_body: None,
+                },
+            );
+        }
+        let shared = Arc::new(Shared {
+            settings: Settings::defaults(),
+            book: Mutex::new(Book {
+                jobs,
+                inputs: BTreeMap::new(),
+                ring: VecDeque::new(),
+                seq: 0,
+                wakeups: 0,
+                runs: 0,
+                clock_tid: None,
+                started: Instant::now(),
+                rested_at: Instant::now(),
+                rest_cpu_from: None,
+                error: None,
+                running: BTreeSet::new(),
+            }),
+            idle: Condvar::new(),
+            bodies: Mutex::new(HashMap::new()),
+            commands: Mutex::new(Vec::new()),
+            waker: waiter.waker(),
+            pass_records: Mutex::new(VecDeque::new()),
+            muted: false,
+            warming: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut clock = Clock {
+            shared: Arc::clone(&shared),
+            waiter,
+            files: HashMap::new(),
+            dirs: HashMap::new(),
+            keys: HashMap::new(),
+            paths: HashMap::new(),
+            tails: HashMap::new(),
+            by_input: HashMap::new(),
+            tokens: HashMap::new(),
+            next_token: 0,
+            wheel: BTreeSet::new(),
+            due: HashMap::new(),
+            inputs_of: HashMap::new(),
+            again: Vec::new(),
+            inbox: HashMap::new(),
+            looked: HashSet::new(),
+            look: None,
+            waiting: HashMap::new(),
+            held: Some(vec![("job:solo".into(), "start".into())]),
+        };
+
+        let solo_file = dir_a.join("solo.txt");
+        let missing_file = dir_b.join("missing/sub/file.txt");
+        let shared_file = dir_shared.join("common.txt");
+        let sibling_file = dir_shared.join("sibling.txt");
+        clock
+            .mount(
+                "job:solo",
+                vec![
+                    Input::File(solo_file.clone()),
+                    Input::Dir(dir_a.clone()),
+                    Input::File(missing_file.clone()),
+                ],
+                None,
+            )
+            .unwrap();
+        clock
+            .mount("job:shared1", vec![Input::File(shared_file.clone())], None)
+            .unwrap();
+        clock
+            .mount(
+                "job:shared2",
+                vec![Input::File(shared_file.clone()), Input::File(sibling_file.clone())],
+                None,
+            )
+            .unwrap();
+        assert_eq!(clock.waiter.watch_count(), 3, "dir_a, dir_b (ancestor), dir_shared");
+
+        // Unmounting job:solo releases dir_a, dir_b ancestor wait, held entry, and all solo maps.
+        clock.unmount("job:solo");
+        assert_eq!(clock.waiter.watch_count(), 1, "only dir_shared must stay watched");
+        assert!(clock.waiting.is_empty(), "waiting ancestor must be cleared");
+        assert!(clock.dirs.is_empty(), "solo dir subscription must be removed");
+        assert!(clock.held.as_ref().is_some_and(Vec::is_empty), "held entry must be dropped");
+        assert!(!clock.paths.contains_key(&Input::File(solo_file.clone()).id()));
+        assert!(!clock.keys.contains_key(&Input::File(solo_file.clone()).id()));
+        assert!(!clock.by_input.contains_key(&Input::File(solo_file.clone()).id()));
+        assert!(!hold(&shared.book).inputs.contains_key(&Input::File(solo_file).id()));
+        assert!(!hold(&shared.book).inputs.contains_key(&Input::File(missing_file).id()));
+
+        // Unmounting job:shared1 keeps shared_file and dir_shared alive for job:shared2.
+        clock.unmount("job:shared1");
+        assert_eq!(clock.waiter.watch_count(), 1);
+        assert!(clock.paths.contains_key(&Input::File(shared_file.clone()).id()));
+        assert_eq!(
+            hold(&shared.book).inputs.get(&Input::File(shared_file.clone()).id()).map(|i| i.jobs.clone()),
+            Some(vec!["job:shared2".to_string()])
+        );
+
+        // Unmounting job:shared2 frees every remaining map entry and releases dir_shared.
+        clock.unmount("job:shared2");
+        assert_eq!(clock.waiter.watch_count(), 0);
+        assert!(clock.files.is_empty());
+        assert!(clock.keys.is_empty());
+        assert!(clock.paths.is_empty());
+        assert!(clock.by_input.is_empty());
+        assert!(hold(&shared.book).inputs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn spurious_waker_turn_skips_stale_woken_and_keeps_real_signals() {
         let now = Instant::now();
         let future = Some(now + Duration::from_secs(30));
@@ -1939,6 +2209,88 @@ mod hardening_tests {
         // Truncation / rewrite fails open.
         std::fs::write(&path, "start\n").unwrap();
         assert!(cur.any_relevant(&path, |_| false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jsonl_cursor_defers_inflight_locked_page_split_and_wakes_on_relevant_completion() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("g5-jcursor-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("follow.jsonl");
+        let lock_path = dir.join("follow.jsonl.lock");
+        std::fs::write(&path, "{\"id\":\"task/1\",\"refs\":[]}\n").unwrap();
+
+        let is_match = |m: &serde_json::Map<String, Value>| {
+            m.get("refs")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|r| r == "match"))
+        };
+
+        let mut cur = JsonlCursor::default();
+        cur.sync(&path);
+
+        // 1. Writer holds <path>.lock and exposes a complete unrelated line plus an in-flight
+        //    partial line (simulating Linux generic_perform_write between 4096 B pages).
+        let guard = fleetd_infra::fs::LockGuard::try_exclusive(&lock_path).unwrap();
+        let prefix = b"{\"id\":\"task/2\",\"refs\":[]}\n";
+        let partial = b"{\"id\":\"task/3\",\"refs\":[\"mat";
+        let rest = b"ch\"]}\n";
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(prefix).unwrap();
+            f.write_all(partial).unwrap();
+        }
+        let expected_offset = cur.offset + prefix.len() as u64;
+        assert!(
+            !cur.any_relevant(&path, is_match),
+            "in-flight locked page-split tail must defer instead of waking spuriously"
+        );
+        assert_eq!(
+            cur.offset, expected_offset,
+            "cursor must advance only past the verified complete prefix, not the partial tail"
+        );
+
+        // 2. While the writer still holds the lock, a same-size re-check with no cached last_key
+        //    (e.g. file_update_time ahead of i_size_write) also defers.
+        cur.sync(&path);
+        assert!(!cur.any_relevant(&path, is_match));
+
+        // 3. Rewind cursor to before the partial tail, finish the write, release the lock:
+        //    the completed relevant row MUST wake immediately.
+        cur.offset = expected_offset;
+        cur.last_key = None;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(rest).unwrap();
+        }
+        drop(guard);
+        assert!(
+            cur.any_relevant(&path, is_match),
+            "completed relevant row after deferred page split must wake"
+        );
+        cur.sync(&path);
+
+        // 4. A relevant complete row followed by an in-flight locked partial tail MUST wake immediately.
+        let guard = fleetd_infra::fs::LockGuard::try_exclusive(&lock_path).unwrap();
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"id\":\"task/4\",\"refs\":[\"match\"]}\n{\"id\":\"task/5\",\"re").unwrap();
+        }
+        assert!(
+            cur.any_relevant(&path, is_match),
+            "relevant complete row before locked partial tail must wake immediately"
+        );
+        drop(guard);
+
+        // 5. Same-size unlocked check with no cached last_key still fails open.
+        cur.sync(&path);
+        assert!(
+            cur.any_relevant(&path, |_| false),
+            "unlocked same-size stat mismatch must fail open"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

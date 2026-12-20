@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_BUSY: i32 = 3;
@@ -199,6 +199,159 @@ impl std::fmt::Display for TamperError {
     }
 }
 
+const SEALED_LEDGER_BUF_BYTES: usize = 8 * 1024;
+const SEALED_LEDGER_CACHE_MAX: usize = 64;
+const SEALED_LEDGER_ENTRIES_CACHE_MAX_BYTES: u64 = 256 * 1024;
+const SEALED_LEDGER_RACY_CLEAN_NS: i128 = 2_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LedgerStatKey {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+#[derive(Clone)]
+enum CachedLedgerVerdict {
+    Tampered(TamperError),
+    Valid {
+        tail: Option<(u64, String)>,
+        entries: Option<Vec<SealedEntry>>,
+    },
+}
+
+struct SealedLedgerMemo {
+    used: u64,
+    stat: LedgerStatKey,
+    racy_clean: bool,
+    verdict: CachedLedgerVerdict,
+}
+
+#[derive(Default)]
+struct SealedLedgerCache {
+    clock: u64,
+    entries: BTreeMap<PathBuf, SealedLedgerMemo>,
+}
+
+static SEALED_LEDGER_CACHE: OnceLock<Mutex<SealedLedgerCache>> = OnceLock::new();
+
+fn ledger_stat_key(meta: &fs::Metadata) -> LedgerStatKey {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        LedgerStatKey {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+        LedgerStatKey {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime_ns,
+            ctime_ns: mtime_ns,
+        }
+    }
+}
+
+fn now_unix_ns() -> i128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+fn is_racy_clean(stat: &LedgerStatKey, now_ns: i128) -> bool {
+    let latest_ts = stat.mtime_ns.max(stat.ctime_ns);
+    latest_ts > 0 && now_ns.saturating_sub(latest_ts) >= SEALED_LEDGER_RACY_CLEAN_NS
+}
+
+fn evict_sealed_ledger_cache(path: &Path) {
+    let Some(cache) = SEALED_LEDGER_CACHE.get() else { return };
+    if let Ok(mut guard) = cache.lock() {
+        guard.entries.remove(path);
+    }
+}
+
+type VerifiedLedger = (Option<(u64, String)>, Vec<SealedEntry>);
+
+fn lookup_sealed_ledger_cache(
+    path: &Path,
+    stat: LedgerStatKey,
+    want_entries: bool,
+) -> Option<Result<VerifiedLedger, TamperError>> {
+    let cache = SEALED_LEDGER_CACHE.get()?;
+    let mut guard = cache.lock().ok()?;
+    let tick = guard.clock.wrapping_add(1);
+    guard.clock = tick;
+    let memo = guard.entries.get_mut(path)?;
+    if memo.stat != stat || !memo.racy_clean {
+        return None;
+    }
+    match &memo.verdict {
+        CachedLedgerVerdict::Tampered(err) => {
+            memo.used = tick;
+            Some(Err(err.clone()))
+        }
+        CachedLedgerVerdict::Valid { tail, entries } => {
+            if want_entries {
+                let rows = entries.as_ref()?.clone();
+                memo.used = tick;
+                Some(Ok((tail.clone(), rows)))
+            } else {
+                memo.used = tick;
+                Some(Ok((tail.clone(), Vec::new())))
+            }
+        }
+    }
+}
+
+fn store_sealed_ledger_cache(
+    path: &Path,
+    stat: LedgerStatKey,
+    racy_clean: bool,
+    verdict: CachedLedgerVerdict,
+) {
+    let cache = SEALED_LEDGER_CACHE.get_or_init(|| Mutex::new(SealedLedgerCache::default()));
+    let Ok(mut guard) = cache.lock() else { return };
+    let tick = guard.clock.wrapping_add(1);
+    guard.clock = tick;
+    if guard.entries.len() >= SEALED_LEDGER_CACHE_MAX && !guard.entries.contains_key(path) {
+        let drop_n = (SEALED_LEDGER_CACHE_MAX / 4).max(1);
+        let mut by_age: Vec<(u64, PathBuf)> = guard
+            .entries
+            .iter()
+            .map(|(k, m)| (m.used, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(u, _)| *u);
+        for (_, old_path) in by_age.into_iter().take(drop_n) {
+            guard.entries.remove(&old_path);
+        }
+    }
+    guard.entries.insert(
+        path.to_path_buf(),
+        SealedLedgerMemo {
+            used: tick,
+            stat,
+            racy_clean,
+            verdict,
+        },
+    );
+}
+
 pub struct SealedLedger {
     path: PathBuf,
 }
@@ -232,49 +385,119 @@ impl SealedLedger {
         sha256_hex(&canonical)
     }
 
-    /// Read and cryptographically verify every link in the hash chain.
-    pub fn verify_and_read(&self) -> Result<Vec<SealedEntry>, TamperError> {
+    fn verify_stream_at(
+        &self,
+        want_entries: bool,
+        now_ns: i128,
+    ) -> Result<VerifiedLedger, TamperError> {
         // A ledger that is not there is empty; one whose path cannot be checked (a parent with no search
         // permission, a dangling link) is TAMPERED, never an empty chain an append could restart at seq 1.
-        match absent(&self.path) {
-            Ok(true) => return Ok(Vec::new()),
-            Ok(false) => {}
-            Err(e) => {
-                return Err(self.err(0, format!("cannot check ledger path {}: {e}", self.path.display())))
+        let meta = match fs::symlink_metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                evict_sealed_ledger_cache(&self.path);
+                return Ok((None, Vec::new()));
             }
+            Err(e) => {
+                evict_sealed_ledger_cache(&self.path);
+                return Err(self.err(0, format!("cannot check ledger path {}: {e}", self.path.display())));
+            }
+        };
+        if !meta.file_type().is_file() {
+            evict_sealed_ledger_cache(&self.path);
+            return Err(self.err(0, "read error: target is not a regular file"));
         }
-        let bytes = read_regular(&self.path).map_err(|e| TamperError {
-            path: self.path.clone(),
-            line: 0,
-            reason: format!("read error: {e}"),
+        let stat = ledger_stat_key(&meta);
+        if let Some(hit) = lookup_sealed_ledger_cache(&self.path, stat, want_entries) {
+            return hit;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let file = open_no_follow(&self.path, &mut opts, true).map_err(|e| {
+            evict_sealed_ledger_cache(&self.path);
+            self.err(0, format!("read error: {e}"))
         })?;
-        let raw = String::from_utf8(bytes).map_err(|e| TamperError {
-            path: self.path.clone(),
-            line: 0,
-            reason: format!("read error: {e}"),
+        let opened = file.metadata().map_err(|e| {
+            evict_sealed_ledger_cache(&self.path);
+            self.err(0, format!("read error: {e}"))
         })?;
+        if !opened.is_file() {
+            evict_sealed_ledger_cache(&self.path);
+            return Err(self.err(0, "read error: target is not a regular file"));
+        }
+        let opened_stat = ledger_stat_key(&opened);
+        let racy_clean = is_racy_clean(&opened_stat, now_ns);
+        let mut reader = io::BufReader::with_capacity(SEALED_LEDGER_BUF_BYTES, file);
         let mut entries = Vec::new();
         let mut expected_prev = GENESIS_HASH.to_string();
         let mut expected_seq = 1u64;
+        let mut last: Option<(u64, String)> = None;
+        let mut line = String::new();
+        let mut line_no = 0usize;
 
-        for (idx, line) in raw.lines().enumerate() {
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    let err = self.err(0, format!("read error: {e}"));
+                    if e.kind() == io::ErrorKind::InvalidData {
+                        store_sealed_ledger_cache(
+                            &self.path,
+                            opened_stat,
+                            racy_clean,
+                            CachedLedgerVerdict::Tampered(err.clone()),
+                        );
+                    } else {
+                        evict_sealed_ledger_cache(&self.path);
+                    }
+                    return Err(err);
+                }
+            }
+            line_no += 1;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let entry: SealedEntry = serde_json::from_str(trimmed)
-                .map_err(|e| self.err(idx + 1, format!("invalid json: {e}")))?;
+            let entry: SealedEntry = match serde_json::from_str(trimmed) {
+                Ok(e) => e,
+                Err(e) => {
+                    let err = self.err(line_no, format!("invalid json: {e}"));
+                    store_sealed_ledger_cache(
+                        &self.path,
+                        opened_stat,
+                        racy_clean,
+                        CachedLedgerVerdict::Tampered(err.clone()),
+                    );
+                    return Err(err);
+                }
+            };
             if entry.seq != expected_seq {
-                return Err(self.err(
-                    idx + 1,
+                let err = self.err(
+                    line_no,
                     format!("seq mismatch: expected {expected_seq}, got {}", entry.seq),
-                ));
+                );
+                store_sealed_ledger_cache(
+                    &self.path,
+                    opened_stat,
+                    racy_clean,
+                    CachedLedgerVerdict::Tampered(err.clone()),
+                );
+                return Err(err);
             }
             if entry.prev_hash != expected_prev {
-                return Err(self.err(
-                    idx + 1,
+                let err = self.err(
+                    line_no,
                     format!("prev_hash mismatch: expected {expected_prev}, got {}", entry.prev_hash),
-                ));
+                );
+                store_sealed_ledger_cache(
+                    &self.path,
+                    opened_stat,
+                    racy_clean,
+                    CachedLedgerVerdict::Tampered(err.clone()),
+                );
+                return Err(err);
             }
             let recomputed = Self::compute_hash(
                 entry.seq,
@@ -284,16 +507,50 @@ impl SealedLedger {
                 &entry.payload,
             );
             if entry.hash != recomputed {
-                return Err(self.err(
-                    idx + 1,
+                let err = self.err(
+                    line_no,
                     format!("hash mismatch: expected {recomputed}, got {}", entry.hash),
-                ));
+                );
+                store_sealed_ledger_cache(
+                    &self.path,
+                    opened_stat,
+                    racy_clean,
+                    CachedLedgerVerdict::Tampered(err.clone()),
+                );
+                return Err(err);
             }
             expected_prev = entry.hash.clone();
             expected_seq += 1;
-            entries.push(entry);
+            last = Some((entry.seq, entry.hash.clone()));
+            if want_entries {
+                entries.push(entry);
+            }
         }
-        Ok(entries)
+        let cached_entries = if want_entries && opened_stat.size <= SEALED_LEDGER_ENTRIES_CACHE_MAX_BYTES {
+            Some(entries.clone())
+        } else {
+            None
+        };
+        store_sealed_ledger_cache(
+            &self.path,
+            opened_stat,
+            racy_clean,
+            CachedLedgerVerdict::Valid {
+                tail: last.clone(),
+                entries: cached_entries,
+            },
+        );
+        Ok((last, entries))
+    }
+
+    /// Read and cryptographically verify every link in the hash chain.
+    pub fn verify_and_read(&self) -> Result<Vec<SealedEntry>, TamperError> {
+        self.verify_stream_at(true, now_unix_ns()).map(|(_, entries)| entries)
+    }
+
+    /// Cryptographically verify every link in the hash chain and return only the tail `(seq, hash)`.
+    fn verify_tail(&self) -> Result<Option<(u64, String)>, TamperError> {
+        self.verify_stream_at(false, now_unix_ns()).map(|(tail, _)| tail)
     }
 
     /// Verify existing chain, then append a new sealed entry.
@@ -301,9 +558,8 @@ impl SealedLedger {
         if let Some(parent) = self.path.parent() {
             ensure_dir_0700(parent).map_err(|e| self.err(0, format!("mkdir failed: {e}")))?;
         }
-        let existing = self.verify_and_read()?;
-        let (seq, prev_hash) = match existing.last() {
-            Some(last) => (last.seq + 1, last.hash.clone()),
+        let (seq, prev_hash) = match self.verify_tail()? {
+            Some((last_seq, last_hash)) => (last_seq + 1, last_hash),
             None => (1, GENESIS_HASH.to_string()),
         };
         let hash = Self::compute_hash(seq, ts, &prev_hash, kind, &payload);
@@ -342,6 +598,7 @@ impl SealedLedger {
             .map_err(|e| self.err(seq as usize, format!("write error: {e}")))?;
         f.sync_all()
             .map_err(|e| self.err(seq as usize, format!("sync error: {e}")))?;
+        evict_sealed_ledger_cache(&self.path);
         Ok(entry)
     }
 }
@@ -851,7 +1108,7 @@ impl FireHome {
 
         // Verify all sealed ledgers before mutating anything.
         for ledger in [self.log_ledger(traj_id), self.admissions_ledger(), self.corrections_ledger()] {
-            if let Err(e) = ledger.verify_and_read() {
+            if let Err(e) = ledger.verify_tail() {
                 return CommandResult::fail(EXIT_TAMPERED, e.to_string());
             }
         }
@@ -1411,16 +1668,32 @@ pub fn dispatch(args: &[&str], ctx: &Duty14Context) -> CommandResult {
     }
 }
 
-/// The console's fire fold, one per fire root, replaced when its fingerprint moves; bounded LRU.
+/// The console's fire fold and sealed-ledger verification cache; both are bounded LRUs.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(cache) = FIRE_FOLD_CACHE.get() else { return Vec::new() };
-    vec![fleetd_infra::heap::Reading::new(
-        "actuators.fire_fold",
-        "fire.rs:FIRE_FOLD_CACHE",
-        "FIRE_FOLD_CACHE_MAX",
-    )
-    .bound(FIRE_FOLD_CACHE_MAX)
-    .read(cache, |r, held| r.of(held.entries.len(), &held.entries))]
+    let mut out = Vec::new();
+    if let Some(cache) = FIRE_FOLD_CACHE.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "actuators.fire_fold",
+                "fire.rs:FIRE_FOLD_CACHE",
+                "FIRE_FOLD_CACHE_MAX",
+            )
+            .bound(FIRE_FOLD_CACHE_MAX)
+            .read(cache, |r, held| r.of(held.entries.len(), &held.entries)),
+        );
+    }
+    if let Some(cache) = SEALED_LEDGER_CACHE.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "actuators.sealed_ledger",
+                "fire.rs:SEALED_LEDGER_CACHE",
+                "SEALED_LEDGER_CACHE_MAX",
+            )
+            .bound(SEALED_LEDGER_CACHE_MAX)
+            .read(cache, |r, held| r.entries(held.entries.len())),
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1430,7 +1703,7 @@ mod tests {
     #[test]
     fn an_uncheckable_sealed_ledger_is_a_tamper_error_not_an_empty_chain() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("current-fire-uncheckable-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-fire-uncheckable-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let home = FireHome::open(&root).unwrap();
         // A ledger that is genuinely absent still reads empty (the control).
@@ -1484,7 +1757,7 @@ mod tests {
     #[test]
     fn a_dangling_link_at_a_sealed_ledger_path_refuses_an_append() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!("current-fire-dangling-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fleet-fire-dangling-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let home = FireHome::open(&root).unwrap();
         let target = root.join("nowhere.jsonl");
@@ -1579,6 +1852,111 @@ mod tests {
         assert_eq!(rc["auto_route"], json!(false));
         assert_eq!(rc["repo"], json!("/srv/repo"));
         assert_eq!(rc["login_home"], json!("/var/lib/fire-login"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Steady-state racy-clean stat cache hits read 0 bytes for both valid and tampered ledgers,
+    /// and invalidate immediately on mutation or symlink swap.
+    #[test]
+    fn sealed_ledger_racy_clean_stat_cache_reads_zero_bytes_and_invalidates_on_change() {
+        let root = std::env::temp_dir().join(format!(
+            "fire-racy-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let home = FireHome::open(&root).unwrap();
+
+        // 1. Valid multi-entry ledger: populate cache with a clock 5s past the file's timestamps.
+        let stops = home.stops_ledger();
+        for i in 0..30u64 {
+            stops
+                .append(1_700_000_000 + i, "stop", json!({"id": i, "pad": "x".repeat(512)}))
+                .unwrap();
+        }
+        let stat = ledger_stat_key(&fs::symlink_metadata(stops.path()).unwrap());
+        let future_ns = stat.mtime_ns.max(stat.ctime_ns) + SEALED_LEDGER_RACY_CLEAN_NS + 3_000_000_000;
+        let (_, entries1) = stops.verify_stream_at(true, future_ns).unwrap();
+        assert_eq!(entries1.len(), 30);
+
+        // Measure `/proc/thread-self/io` self-probe cost right before each loop because writing or
+        // reading a 1 MiB ledger grows the decimal digit lengths of `rchar`/`wchar`/`write_bytes`
+        // inside `/proc/thread-self/io` itself (e.g. 101 B -> 104 B). Allow +16 B slack for a
+        // power-of-10 digit rollover during the probe; any real ledger read pulls at least a full
+        // BufReader fill (thousands of bytes).
+        let self_probe_bytes = || {
+            fleetd_infra::proc::thread_read_bytes()
+                .zip(fleetd_infra::proc::thread_read_bytes())
+                .map(|(a, b)| b.saturating_sub(a))
+                .unwrap_or(0)
+        };
+        let self_probe_valid = self_probe_bytes();
+        let r0 = fleetd_infra::proc::thread_read_bytes();
+        for _ in 0..5 {
+            let (_, rows) = stops.verify_stream_at(true, future_ns).unwrap();
+            assert_eq!(rows.len(), 30);
+            let (tail, _) = stops.verify_stream_at(false, future_ns).unwrap();
+            assert_eq!(tail.map(|(s, _)| s), Some(30));
+        }
+        if let Some(delta) = r0
+            .zip(fleetd_infra::proc::thread_read_bytes())
+            .map(|(a, b)| b.saturating_sub(a))
+        {
+            assert!(
+                delta <= self_probe_valid.saturating_add(16),
+                "racy-clean unchanged valid ledger must read 0 file bytes (got delta={delta}, self_probe={self_probe_valid})"
+            );
+        }
+
+        // Appending invalidates the cache immediately.
+        stops
+            .append(1_700_000_999, "stop", json!({"id": 999}))
+            .unwrap();
+        assert_eq!(stops.verify_and_read().unwrap().len(), 31);
+
+        let adm = home.admissions_ledger();
+        let legacy_line = "{\"what\":\"start\",\"competency\":\"inbox-row\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n";
+        let mut buf = String::with_capacity(1_050_000);
+        while buf.len() < 1_048_576 {
+            buf.push_str(legacy_line);
+        }
+        fs::write(adm.path(), &buf).unwrap();
+        let adm_stat = ledger_stat_key(&fs::symlink_metadata(adm.path()).unwrap());
+        let adm_future = adm_stat.mtime_ns.max(adm_stat.ctime_ns) + SEALED_LEDGER_RACY_CLEAN_NS + 3_000_000_000;
+
+        let r_cold0 = fleetd_infra::proc::thread_read_bytes();
+        let err1 = adm.verify_stream_at(false, adm_future).unwrap_err();
+        assert_eq!(err1.line, 1);
+        if let Some(cold) = r_cold0
+            .zip(fleetd_infra::proc::thread_read_bytes())
+            .map(|(a, b)| b.saturating_sub(a))
+        {
+            assert!(cold <= 32 * 1024, "cold line-1 tamper must stop early, read {cold} B");
+        }
+
+        let self_probe_tampered = self_probe_bytes();
+        let r_warm0 = fleetd_infra::proc::thread_read_bytes();
+        for _ in 0..5 {
+            let err = adm.verify_stream_at(false, adm_future).unwrap_err();
+            assert_eq!(err.line, 1);
+        }
+        if let Some(warm) = r_warm0
+            .zip(fleetd_infra::proc::thread_read_bytes())
+            .map(|(a, b)| b.saturating_sub(a))
+        {
+            assert!(
+                warm <= self_probe_tampered.saturating_add(16),
+                "racy-clean unchanged tampered ledger must read 0 file bytes (got warm={warm}, self_probe={self_probe_tampered})"
+            );
+        }
+
+        // Removing the tampered file immediately clears the cached verdict.
+        fs::remove_file(adm.path()).unwrap();
+        assert!(adm.verify_and_read().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

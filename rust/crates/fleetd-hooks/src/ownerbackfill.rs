@@ -138,8 +138,9 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
                 if !row.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty() && seen.insert(id.to_owned())) {
                     continue;
                 }
-                // The transcript's re-written copy of a prompt the record already holds (a new uuid, same session, stamp
-                // and words) is the same directive, never a second row (fleetd_infra::ownerwords::twin_key).
+                // The transcript's re-written copy of a prompt the record already holds (a new uuid, the same stamp and
+                // words, in its session or a resumed one) is the same directive, never a second row
+                // (fleetd_infra::ownerwords::twin_key).
                 if twin_of(&row).is_some_and(|key| !twins.insert(key)) {
                     continue;
                 }
@@ -336,7 +337,7 @@ fn recorded_ids(path: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
 
 fn twin_of(row: &serde_json::Map<String, Value>) -> Option<String> {
     let s = |k: &str| row.get(k).and_then(Value::as_str);
-    fleetd_infra::ownerwords::twin_key(s("session"), s("at").unwrap_or(""), s("text").unwrap_or(""))
+    fleetd_infra::ownerwords::twin_key(s("at").unwrap_or(""), s("text").unwrap_or(""))
 }
 
 fn read_cursors(path: &Path) -> BTreeMap<String, (Option<u64>, u64)> {

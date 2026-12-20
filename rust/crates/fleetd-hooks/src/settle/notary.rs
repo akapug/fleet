@@ -23,6 +23,17 @@ fn seat_listed(settings: &BTreeMap<String, Value>, seat: &str) -> bool {
     }
 }
 
+fn sign_interval_s(settings: &BTreeMap<String, Value>) -> f64 {
+    let raw = settings
+        .get("notary.sign_interval_s")
+        .or_else(|| crate::facts::catalog_default("notary.sign_interval_s"));
+    match raw.and_then(Value::as_f64) {
+        Some(v) if v.is_finite() => v.max(0.0),
+        // Fail closed to per-entry signing if neither settings nor catalog yields a finite value.
+        _ => 0.0,
+    }
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_owned();
@@ -168,7 +179,13 @@ pub(crate) fn record(
     } else {
         UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0)
     };
-    if let Err(err) = fleetd_infra::notary_chain::append_for_non_proxy_seat(global_dir, seat, body, at) {
+    let interval_s = sign_interval_s(settings);
+    let res = if interval_s <= 0.0 {
+        fleetd_infra::notary_chain::append_for_non_proxy_seat(global_dir, seat, body, at)
+    } else {
+        fleetd_infra::notary_chain::append_for_non_proxy_seat_with_cadence(global_dir, seat, body, at, interval_s)
+    };
+    if let Err(err) = res {
         eprintln!("fleetd-hooks: notary record skipped for {seat}: {err}");
     }
 }

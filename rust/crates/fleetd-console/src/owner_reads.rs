@@ -221,7 +221,7 @@ fn uncapped_width(settings: &Map<String, Value>) -> Option<i64> {
         return Some(n);
     }
     // Else the shipped catalog's default (12): the same key fleetd-planner's Settings reads when no override saved it.
-    fleetd_store::settings::catalog::Catalog::shipped_fleet()
+    fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
         .default_of(KEY)
         .and_then(|v| val::to_serde(v).as_i64())
 }

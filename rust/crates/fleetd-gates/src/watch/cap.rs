@@ -39,7 +39,7 @@ impl Body for Pass {
             None => Err("no Fab job reader is bound to the land meter".into()),
         };
         let meter_err = (self.meter)(&w.repo, now, jobs.as_ref().ok().map(Vec::as_slice));
-        hold(&self.land).meter_published = Some(super::lands::PublishedMeter { at: now, jobs });
+        hold(&self.land).meter_published = Some(super::lands::PublishedMeter { at: now, jobs: Arc::new(jobs) });
         match meter_err {
             None => Outcome::Changed,
             Some(why) => Outcome::Failed(why),
@@ -321,7 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prior_4228dc105198_published_red_opens_owed_episode_in_cap_meter() {
+    fn published_red_opens_owed_episode_in_cap_meter() {
         let dir = std::env::temp_dir().join(format!("fleet-cap-4228-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

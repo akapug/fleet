@@ -11,10 +11,118 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const MAIN: &str = "refs/heads/main";
-const FETCHED: &str = "refs/current-main-watch/fetched";
+pub(super) const FETCHED: &str = "refs/current-main-watch/fetched";
 const RECORD_BYTES: u64 = 4096;
 const PENDING_BYTES: u64 = 2 * BODY_BYTES as u64 + 1024;
 const PACK_BYTES: usize = 64 * 1024 * 1024;
+const IDLE_RACY_NS: i128 = 2_000_000_000;
+const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+#[cfg(test)]
+static TEST_IDLE_NOW_SHIFT_NS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[cfg(test)]
+pub(super) struct IdleClockShiftGuard(i64);
+
+#[cfg(test)]
+impl Drop for IdleClockShiftGuard {
+    fn drop(&mut self) {
+        TEST_IDLE_NOW_SHIFT_NS.store(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn shift_idle_clock_ns(shift_ns: i64) -> IdleClockShiftGuard {
+    let prev = TEST_IDLE_NOW_SHIFT_NS.swap(shift_ns, std::sync::atomic::Ordering::SeqCst);
+    IdleClockShiftGuard(prev)
+}
+
+fn idle_now_ns() -> Option<i128> {
+    let base = fleetd_infra::time::unix_now_ns()?;
+    #[cfg(test)]
+    let base = base.saturating_add(i128::from(
+        TEST_IDLE_NOW_SHIFT_NS.load(std::sync::atomic::Ordering::SeqCst),
+    ));
+    Some(base)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    uid: u32,
+    mode: u32,
+    nlink: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+impl FileStamp {
+    fn from_meta(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            uid: m.uid(),
+            mode: m.mode(),
+            nlink: m.nlink(),
+            mtime_ns: i128::from(m.mtime()) * NANOS_PER_SEC + i128::from(m.mtime_nsec()),
+            ctime_ns: i128::from(m.ctime()) * NANOS_PER_SEC + i128::from(m.ctime_nsec()),
+        }
+    }
+
+    fn is_settled(&self, now_ns: i128) -> bool {
+        now_ns - self.mtime_ns.max(self.ctime_ns) >= IDLE_RACY_NS
+    }
+}
+
+fn regular_stamp(path: &Path) -> Option<FileStamp> {
+    let m = path.symlink_metadata().ok()?;
+    m.is_file().then(|| FileStamp::from_meta(&m))
+}
+
+fn opt_regular_stamp(path: &Path) -> Option<Option<FileStamp>> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => Some(Some(FileStamp::from_meta(&m))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
+}
+
+fn dir_stamp(path: &Path) -> Option<FileStamp> {
+    let m = path.symlink_metadata().ok()?;
+    m.is_dir().then(|| FileStamp::from_meta(&m))
+}
+
+fn opt_dir_stamp(path: &Path) -> Option<Option<FileStamp>> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => Some(Some(FileStamp::from_meta(&m))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
+}
+
+/// Filesystem-verified idle snapshot of a settled `main-steps` handoff (`tip == cursor == fetched`,
+/// no pending work, no legacy pager failure). When every checked path's ownership, permissions,
+/// absence invariants, and settled stat stamps still match under the exclusive lock, an unchanged
+/// wakeup proves idle with zero `git` subprocess spawns; any mismatch or racy timestamp falls
+/// straight through to the full `Handoff::open` + `Handoff::mirror` path.
+#[derive(Clone, Debug)]
+pub(super) struct VerifiedIdle {
+    dir: PathBuf,
+    source: PathBuf,
+    trunk_ref: String,
+    tip: String,
+    uid: u32,
+    cursor_file: FileStamp,
+    source_config: FileStamp,
+    cache_config: FileStamp,
+    fetched_loose: Option<FileStamp>,
+    packed_refs: Option<FileStamp>,
+    objects_pack_dir: FileStamp,
+    fetched_dir: Option<FileStamp>,
+}
 
 fn digest(value: &Value) -> String {
     sha256_hex(pyjson::dumps_value(value, None, false).as_bytes())
@@ -92,6 +200,12 @@ pub(super) struct Git {
     per_call: Duration,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HANDOFF_GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_CONFIG_AFTER_ORIGIN: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+}
+
 impl Git {
     pub(super) fn new(per_call: Duration, job_until: Option<Instant>) -> Self {
         let until = Instant::now() + per_call;
@@ -99,6 +213,8 @@ impl Git {
     }
 
     fn run(&self, git_dir: &Path, args: &[&str], stdin: Option<&[u8]>, cap: usize) -> Result<child::Bounded, String> {
+        #[cfg(test)]
+        TEST_HANDOFF_GIT_CALLS.with(|c| c.set(c.get() + 1));
         let left = self.deadline.saturating_duration_since(Instant::now()).min(self.per_call);
         if left.is_zero() {
             return Err(say("local Git", "watch deadline expired"));
@@ -164,6 +280,10 @@ impl Git {
         let remote = ref_name.strip_prefix("refs/remotes/").and_then(|r| r.strip_suffix("/main"))
             .filter(|r| !r.is_empty() && !r.contains('/')).ok_or_else(|| say("source", "expected a remote's main ref"))?;
         let out = self.check(source, &["remote", "get-url", "--all", "--end-of-options", remote])?;
+        #[cfg(test)]
+        if let Some(replacement) = TEST_CONFIG_AFTER_ORIGIN.with(std::cell::Cell::take) {
+            std::fs::rename(replacement, source.join("config")).unwrap();
+        }
         std::str::from_utf8(&out).ok().and_then(|s| s.strip_suffix('\n'))
             .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control()))
             .map(str::to_owned).ok_or_else(|| say("source", "expected one remote URL"))
@@ -177,6 +297,10 @@ pub(super) struct Handoff {
     pub cursor: String,
     pub pending: Option<Pending>,
     _lock: io_fs::LockGuard,
+}
+
+fn fetched_dir_rel() -> &'static Path {
+    Path::new(FETCHED).parent().unwrap_or_else(|| Path::new("refs"))
 }
 
 impl Handoff {
@@ -282,6 +406,142 @@ impl Handoff {
 
     pub(super) fn repo(&self) -> &Path {
         &self.cache
+    }
+
+    pub(super) fn source_config_stamp(source: &Path) -> Option<FileStamp> {
+        regular_stamp(&source.join("config"))
+    }
+
+    pub(super) fn capture_idle(
+        dir: &Path,
+        source: &Path,
+        trunk_ref: &str,
+        tip: &str,
+        uid: u32,
+        before_origin: Option<FileStamp>,
+    ) -> Option<VerifiedIdle> {
+        let cache = dir.join("cache.git");
+        if absent(&dir.join("pending.json")).is_err()
+            || absent(&dir.join("pager-failure.json")).is_err()
+            || absent(&cache.join("commondir")).is_err()
+            || absent(&cache.join("objects/info/alternates")).is_err()
+            || absent(&cache.join("info/grafts")).is_err()
+            || absent(&cache.join("shallow")).is_err()
+            || absent(&cache.join("reftable")).is_err()
+        {
+            return None;
+        }
+        Some(VerifiedIdle {
+            dir: dir.to_path_buf(),
+            source: source.to_path_buf(),
+            trunk_ref: trunk_ref.to_owned(),
+            tip: tip.to_owned(),
+            uid,
+            cursor_file: regular_stamp(&dir.join("cursor.json"))?,
+            // Never pair an already validated origin with a replacement config.
+            source_config: Self::source_config_stamp(source).filter(|stamp| Some(*stamp) == before_origin)?,
+            cache_config: regular_stamp(&cache.join("config"))?,
+            fetched_loose: opt_regular_stamp(&cache.join(FETCHED))?,
+            packed_refs: opt_regular_stamp(&cache.join("packed-refs"))?,
+            objects_pack_dir: dir_stamp(&cache.join("objects/pack"))?,
+            fetched_dir: opt_dir_stamp(&cache.join(fetched_dir_rel()))?,
+        })
+    }
+
+    pub(super) fn verify_idle(
+        cached: &VerifiedIdle,
+        dir: &Path,
+        source: &Path,
+        trunk_ref: &str,
+        tip: &str,
+        uid: u32,
+    ) -> bool {
+        if cached.dir != dir
+            || cached.source != source
+            || cached.trunk_ref != trunk_ref
+            || cached.tip != tip
+            || cached.uid != uid
+            || !is_oid(tip)
+        {
+            return false;
+        }
+        let Some(now_ns) = idle_now_ns() else {
+            return false;
+        };
+        let Ok(meta) = dir.symlink_metadata() else { return false };
+        if !dir.is_absolute()
+            || !meta.is_dir()
+            || meta.uid() != uid
+            || meta.mode() & 0o077 != 0
+            || dir.canonicalize().ok().as_deref() != Some(dir)
+        {
+            return false;
+        }
+        let lock_path = dir.join("lock");
+        let Ok(lock) = io_fs::LockGuard::try_existing(&lock_path) else { return false };
+        let Ok(opened) = lock.metadata() else { return false };
+        if !private_file(&opened, uid) || !lock.names(&lock_path).unwrap_or(false) {
+            return false;
+        }
+        let cache = dir.join("cache.git");
+        if source == cache.as_path() {
+            return false;
+        }
+        let Ok(cm) = cache.symlink_metadata() else { return false };
+        if !cm.is_dir() || cm.uid() != uid || cm.mode() & 0o022 != 0 {
+            return false;
+        }
+        if absent(&dir.join("pending.json")).is_err()
+            || absent(&dir.join("pager-failure.json")).is_err()
+            || absent(&cache.join("commondir")).is_err()
+            || absent(&cache.join("objects/info/alternates")).is_err()
+            || absent(&cache.join("info/grafts")).is_err()
+            || absent(&cache.join("shallow")).is_err()
+            || absent(&cache.join("reftable")).is_err()
+        {
+            return false;
+        }
+        for component in [Path::new("objects"), Path::new("objects/pack"), Path::new("refs"), fetched_dir_rel()] {
+            match cache.join(component).symlink_metadata() {
+                Ok(m) if m.is_dir() && m.uid() == uid => (),
+                Err(e) if component == fetched_dir_rel() && e.kind() == ErrorKind::NotFound => (),
+                _ => return false,
+            }
+        }
+        let check_req = |path: &Path, want: FileStamp| -> bool {
+            regular_stamp(path).is_some_and(|got| got == want && got.is_settled(now_ns))
+        };
+        let check_opt = |path: &Path, want: Option<FileStamp>| -> bool {
+            match (opt_regular_stamp(path), want) {
+                (Some(None), None) => true,
+                (Some(Some(got)), Some(w)) => got == w && got.is_settled(now_ns),
+                _ => false,
+            }
+        };
+        let check_dir = |path: &Path, want: FileStamp| -> bool {
+            dir_stamp(path).is_some_and(|got| got == want && got.is_settled(now_ns))
+        };
+        let check_opt_dir = |path: &Path, want: Option<FileStamp>| -> bool {
+            match (opt_dir_stamp(path), want) {
+                (Some(None), None) => true,
+                (Some(Some(got)), Some(w)) => got == w && got.is_settled(now_ns),
+                _ => false,
+            }
+        };
+        // cursor.json must still be a private regular file owned by uid.
+        if cached.cursor_file.uid != uid
+            || cached.cursor_file.nlink != 1
+            || cached.cursor_file.mode & 0o077 != 0
+        {
+            return false;
+        }
+        check_req(&dir.join("cursor.json"), cached.cursor_file)
+            && check_req(&source.join("config"), cached.source_config)
+            && check_req(&cache.join("config"), cached.cache_config)
+            && check_opt(&cache.join(FETCHED), cached.fetched_loose)
+            && check_opt(&cache.join("packed-refs"), cached.packed_refs)
+            && check_dir(&cache.join("objects/pack"), cached.objects_pack_dir)
+            && check_opt_dir(&cache.join(fetched_dir_rel()), cached.fetched_dir)
     }
 
     pub(super) fn store(&self, p: &Pending) -> Result<(), String> {

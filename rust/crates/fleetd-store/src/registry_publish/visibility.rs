@@ -37,7 +37,7 @@ pub fn read(path: &Path) -> Result<Option<(Vec<u8>, Value)>, String> {
 }
 
 pub(super) fn refresh(global: &Path, fab: &Path) -> Result<(), String> {
-    let settings = Product::fleet(global, Some(fab), Catalog::shipped_fleet());
+    let settings = Product::fleet(global, Some(fab), Catalog::shipped_fleet_arc());
     let setting = settings.lookup_host_authority("judge.visibility_cache").map_err(|_| "invalid visibility setting")?;
     let Some(name) = setting.as_str().filter(|s| !s.is_empty()) else { return Ok(()) };
     if Path::new(name).file_name() != Some(name.as_ref()) {

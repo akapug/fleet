@@ -8,6 +8,8 @@
 package sock
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -67,8 +69,6 @@ func Dial(sockPath string, timeout time.Duration) (*Client, error) {
 	return dial(sockPath, timeout, nil)
 }
 
-// DialKey is Dial plus a proof: Call signs this connection's challenge with the
-// caller's own key (fleetd/seatauth.py), so a captured proof answers nothing else.
 func DialKey(sockPath string, timeout time.Duration, key *seatkey.Key) (*Client, error) {
 	return dial(sockPath, timeout, key)
 }
@@ -79,33 +79,63 @@ func dial(sockPath string, timeout time.Duration, key *seatkey.Key) (*Client, er
 	}
 	conn, err := dialUnix(net.Dialer{Timeout: timeout}, sockPath)
 	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", sockPath, err)
+		return nil, &DialError{Path: sockPath, Err: fmt.Errorf("dial %s: %w", sockPath, err)}
 	}
 	c := &Client{conn: conn, path: sockPath, key: key}
 	if err := c.handshake(timeout); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, &DialError{Path: sockPath, Err: err, Hello: true}
 	}
 	return c, nil
+}
+
+// DialError marks a primary-socket connect or hello failure, before any request
+// could have been sent. TransportDrop is on the other side of that boundary.
+type DialError struct {
+	Path  string
+	Err   error
+	Hello bool // the socket accepted the connect, but the hello failed
+}
+
+func (e *DialError) Error() string { return e.Err.Error() }
+func (e *DialError) Unwrap() error { return e.Err }
+
+// IsDialError recognizes the pre-request marker through error wrappers.
+func IsDialError(err error) (*DialError, bool) {
+	var dial *DialError
+	if errors.As(err, &dial) && !IsTransportDrop(err) && !IsNativePostConnect(err) {
+		return dial, true
+	}
+	return nil, false
+}
+
+// AfterRequest drops the marker when a subsequent connection fails but the
+// operation already sent a request on an earlier connection.
+func AfterRequest(err error) error {
+	if dial, ok := err.(*DialError); ok {
+		return dial.Err
+	}
+	return err
 }
 
 // sunPathBytes is struct sockaddr_un.sun_path on Linux, terminator included.
 const sunPathBytes = 108
 
-// dialUnix connects however long the path: a home's depth must not break the
-// client. Past sun_path it goes through a held descriptor on the directory,
-// the same spelling fleetd/server.py binds with; the endpoint itself does not
-// move, so an absent socket is still a dial error.
 func dialUnix(d net.Dialer, sockPath string) (net.Conn, error) {
+	return DialUnix(context.Background(), d, sockPath)
+}
+
+// DialUnix is dialUnix under a context, for the fabd client (internal/fabd), whose fabd binds the same way.
+func DialUnix(ctx context.Context, d net.Dialer, sockPath string) (net.Conn, error) {
 	if len(sockPath) < sunPathBytes {
-		return d.Dial("unix", sockPath)
+		return d.DialContext(ctx, "unix", sockPath)
 	}
 	dir, err := os.Open(filepath.Dir(sockPath))
 	if err != nil {
 		return nil, err
 	}
 	defer dir.Close()
-	return d.Dial("unix", fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(sockPath)))
+	return d.DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(sockPath)))
 }
 
 func (c *Client) handshake(timeout time.Duration) error {
@@ -114,6 +144,10 @@ func (c *Client) handshake(timeout time.Duration) error {
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
 	}
+	return c.handshakeUntil(deadline)
+}
+
+func (c *Client) handshakeUntil(deadline time.Time) error {
 	c.conn.SetDeadline(deadline)
 	if err := proto.WriteFrame(c.conn, proto.HelloMsg("")); err != nil {
 		return fmt.Errorf("hello write: %w", err)
@@ -133,6 +167,55 @@ func (c *Client) handshake(timeout time.Duration) error {
 	return nil
 }
 
+// FrontGeneration identifies the release and instance on a single handshaken connection.
+type FrontGeneration struct {
+	Release    string `json:"release"`
+	InstanceID string `json:"instance_id"`
+}
+
+// FrontGeneration reads the connected peer's hello, never the install on disk.
+// A nil client or a hello without both nonempty strings gives no attribution.
+func (c *Client) FrontGeneration() *FrontGeneration {
+	if c == nil || len(c.ack.Release) == 0 || len(c.ack.InstanceID) == 0 {
+		return nil
+	}
+	var generation FrontGeneration
+	if json.Unmarshal(c.ack.Release, &generation.Release) != nil || generation.Release == "" ||
+		json.Unmarshal(c.ack.InstanceID, &generation.InstanceID) != nil || generation.InstanceID == "" {
+		return nil
+	}
+	return &generation
+}
+
+// MaxFrameBytes is the largest request body the connected front reads: the max_frame_bytes its hello says
+// (fleetd.max_frame_bytes) when that is a whole number inside the protocol's bound, else the protocol's MaxFrameBytes.
+func (c *Client) MaxFrameBytes() int {
+	if c == nil || len(c.ack.MaxFrameBytes) == 0 {
+		return proto.MaxFrameBytes
+	}
+	var n int64
+	if json.Unmarshal(c.ack.MaxFrameBytes, &n) != nil || n <= 0 || n > proto.MaxFrameBytes {
+		return proto.MaxFrameBytes
+	}
+	return int(n)
+}
+
+// RequestFrame is the body Call writes for req on this connection: its proof added, encoded by json.Marshal, byte
+// for byte what goes on the wire after the length prefix.
+func (c *Client) RequestFrame(req proto.Request) ([]byte, error) {
+	if c.key != nil {
+		req.Auth = &proto.Auth{Key: c.key.Public, Sig: c.key.Sign(c.ack.DomainID, c.ack.Challenge)}
+	}
+	return json.Marshal(req)
+}
+
+// FrameTooLarge is a request Call refused to write: its body passes the front's bound.
+type FrameTooLarge struct{ Size, Limit int }
+
+func (e *FrameTooLarge) Error() string {
+	return fmt.Sprintf("request of %d bytes passes the %d bytes the front reads (fleetd.max_frame_bytes); nothing was sent", e.Size, e.Limit)
+}
+
 // Call sends one request and reads its response. The deadline covers the
 // whole round trip; callers pick it (hook budget ~50ms target, backstop
 // seconds). A connection carries the handshake and exactly ONE request —
@@ -144,8 +227,15 @@ func (c *Client) Call(req proto.Request, timeout time.Duration) (proto.Response,
 		return resp, errors.New("fleetd connection already served its one request")
 	}
 	c.used = true
-	if c.key != nil {
-		req.Auth = &proto.Auth{Key: c.key.Public, Sig: c.key.Sign(c.ack.DomainID, c.ack.Challenge)}
+	body, err := c.RequestFrame(req)
+	if err != nil {
+		if c.native {
+			return resp, &NativePostConnectError{Err: fmt.Errorf("write: %w", err)}
+		}
+		return resp, fmt.Errorf("write: %w", err)
+	}
+	if limit := c.MaxFrameBytes(); len(body) > limit {
+		return resp, &FrameTooLarge{Size: len(body), Limit: limit}
 	}
 	// Match net.Dialer's zero timeout: clear the deadline, do not expire now.
 	deadline := time.Time{}
@@ -159,7 +249,7 @@ func (c *Client) Call(req proto.Request, timeout time.Duration) (proto.Response,
 		}
 		return err
 	}
-	if err := proto.WriteFrame(c.conn, req); err != nil {
+	if err := proto.WriteBody(c.conn, body); err != nil {
 		if dropped(err) {
 			return resp, wrapNative(&TransportDrop{Phase: "write", Err: err})
 		}
@@ -174,13 +264,6 @@ func (c *Client) Call(req proto.Request, timeout time.Duration) (proto.Response,
 	return resp, nil
 }
 
-// TransportDrop is a call the front ended without an answer: the connection was
-// closed, reset or its pipe broken between the request leaving and one frame
-// coming back. It is a TRANSPORT failure, not a refusal — the front said nothing
-// about the request — and a dropped connection reads exactly like one the front
-// refused, so it is named rather than printed as a bare `read: EOF` (task/12265:
-// `fleet seat down` read `read: EOF` under hub load, succeeded on retry, and
-// nothing could say whether the first try had applied).
 type TransportDrop struct {
 	// Phase is where the call was when the connection went: "read" (the request
 	// was sent and no answer came) or "write" (it was still going out).
@@ -231,24 +314,18 @@ func SplitClientFlags(args []string) (sockPath *string, timeoutMs *int, keyFile 
 	return sockPath, timeoutMs, keyFile, argv
 }
 
-// WriteDeadlineMs bounds a settings write given no --timeout: fleetd's own handler deadline (fleetd/server.py
-// Limits.handler_timeout, 30 s), past which the front itself answers that the outcome is unknown. A write is not
-// cancelled when its client stops waiting, so a shorter bound reports a write that lands as a failed one: 11-30 the
-// Python front, starved for its first minutes after each restart, took 5.4-7.4 s per settings write; `fab settings set
-// release.lag_page_seat` read `i/o timeout` at the read deadline of 2 s and its ledger row says it landed.
-const WriteDeadlineMs = 30000
-
 // SettingsTail is SplitClientFlags for a `fleet settings` / `fab settings` tail, with the op the tail rides and its
-// deadline: set and revert take settings.cli_write and, with no --timeout, WriteDeadlineMs; every other tail (none
-// included: a bare `settings` lists every key) is a settings.cli_read at the read deadline.
+// deadline: set and revert take settings.cli_write; every other tail (none included: a bare `settings` lists every
+// key) is a settings.cli_read. With no --timeout the op's client.op_deadline_ms answers (OpDeadlineMs), so a write
+// keeps the handler-deadline budget it always had and a raised handler deadline is never cut by the client.
 func SettingsTail(args []string) (sockPath, keyFile, op string, timeout time.Duration, argv []string) {
 	sockPathP, timeoutMs, keyFileP, argv, timed := splitClientFlags(args)
 	op = "settings.cli_read"
 	if len(argv) > 0 && (argv[0] == "set" || argv[0] == "revert") {
 		op = "settings.cli_write"
-		if !timed {
-			*timeoutMs = WriteDeadlineMs
-		}
+	}
+	if !timed && *timeoutMs < 0 {
+		*timeoutMs = OpDeadlineMs(*sockPathP, op)
 	}
 	return *sockPathP, *keyFileP, op, time.Duration(*timeoutMs) * time.Millisecond, argv
 }
@@ -257,7 +334,7 @@ func SettingsTail(args []string) (sockPath, keyFile, op string, timeout time.Dur
 func splitClientFlags(args []string) (sockPath *string, timeoutMs *int, keyFile *string, argv []string, timed bool) {
 	sockPath = new(string)
 	timeoutMs = new(int)
-	*timeoutMs = 2000
+	*timeoutMs = -1 // auto: the op's client.op_deadline_ms (opdeadline.go); an explicit --timeout is >= 0
 	keyFile = new(string)
 	argv = make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {

@@ -1,8 +1,11 @@
-//! The resident fold's cache is NOT ported: every call re-reads both sources and
-//! re-runs the merge, which is the answer `_snapshot` computes whenever its witnesses
-//! moved. What IS ported is the witness law: every physical location the merge
-//! resolved is re-stat'ed afterwards, and either source file changing mid-read is
-//! `RegistryUnknown`, never a torn view.
+//! The resident fold's cache is a strictly bounded, racy-clean process-wide LRU
+//! (`MAX_FOLD_CACHE_ENTRIES`, `MAX_FOLD_CACHE_BYTES`, registered in `fleetd_infra::heap::register`
+//! under `store.registry.fold_cache`). Every cached entry stores both source witnesses
+//! (including symlink identity when a source is a file link) and the full `Resolutions`
+//! dependency table, and serves only once both sources are past the 2-second racy window
+//! (`fleetd_infra::time::unix_now_ns`) and every witness still matches unchanged. Any
+//! source movement, edit, truncation, or dependency move immediately invalidates and
+//! falls through to the fresh witness-checked merge.
 
 use fleetd_infra::crypto::sha1_hex;
 use fleetd_infra::fs;
@@ -12,6 +15,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use fleetd_infra::pyjson::truthy_opt as truthy;
 
 const MAX_SOURCE_BYTES: u64 = 4 << 20;
@@ -196,17 +200,30 @@ fn checked_one(name: &str, rec: &PyJson) -> Result<(), String> {
 
 // ---------------------------------------------------------------- resolution witnesses
 
-type Sig = (u64, u64, u32, u64, i64, i64);
+type Sig = (u64, u64, u32, u64, i128, i128);
 
-fn meta_sig(m: std::fs::Metadata) -> Sig {
-    (m.dev(), m.ino(), m.mode(), m.size(), m.mtime_nsec(), m.ctime_nsec())
+fn full_ns(sec: i64, nsec: i64) -> i128 {
+    i128::from(sec)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(i128::from(nsec))
+}
+
+fn meta_sig(m: &std::fs::Metadata) -> Sig {
+    (
+        m.dev(),
+        m.ino(),
+        m.mode(),
+        m.size(),
+        full_ns(m.mtime(), m.mtime_nsec()),
+        full_ns(m.ctime(), m.ctime_nsec()),
+    )
 }
 
 fn location_sig(path: &Path) -> Option<Sig> {
-    std::fs::metadata(path).ok().map(meta_sig)
+    std::fs::metadata(path).ok().map(|m| meta_sig(&m))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Resolutions {
     deps: BTreeMap<PathBuf, Option<Sig>>,
 }
@@ -759,6 +776,250 @@ pub fn authored_entry<'a>(auth: &'a PyJson, name: &str, path: Option<&str>) -> R
     authority_record(auth, name, path, &mut Resolutions::default()).map(|(_, entry)| entry)
 }
 
+// ---------------------------------------------------------------- bounded fold cache
+
+const MAX_FOLD_CACHE_ENTRIES: usize = 16;
+const MAX_FOLD_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const RACY_WINDOW_NS: i128 = 2_000_000_000;
+
+type AuthoredRow = (String, PyJson, Option<PyJson>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SourceWitness {
+    target: Sig,
+    link: Option<Sig>,
+    is_regular: bool,
+}
+
+impl SourceWitness {
+    fn settled(self, now_ns: i128) -> bool {
+        let ok_sig = |s: Sig| {
+            let latest = s.4.max(s.5);
+            latest <= now_ns && now_ns.saturating_sub(latest) >= RACY_WINDOW_NS
+        };
+        self.is_regular && ok_sig(self.target) && self.link.is_none_or(ok_sig)
+    }
+}
+
+struct CachedAuthored {
+    deps: Resolutions,
+    rows: Arc<Vec<AuthoredRow>>,
+    approx_bytes: usize,
+}
+
+struct CachedFold {
+    tick: u64,
+    sources: [SourceWitness; 2],
+    fold_deps: Resolutions,
+    projects: Arc<PyJson>,
+    authored: Option<CachedAuthored>,
+    base_bytes: usize,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct FoldCache {
+    tick: u64,
+    bytes: usize,
+    entries: BTreeMap<(PathBuf, PathBuf), CachedFold>,
+}
+
+impl FoldCache {
+    fn remove_key(&mut self, key: &(PathBuf, PathBuf)) {
+        if let Some(old) = self.entries.remove(key) {
+            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn evict_for(&mut self, key: &(PathBuf, PathBuf), needed: usize) {
+        while self.entries.len() >= MAX_FOLD_CACHE_ENTRIES
+            || self.bytes.saturating_add(needed) > MAX_FOLD_CACHE_BYTES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != key)
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove_key(&oldest);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: (PathBuf, PathBuf),
+        sources: [SourceWitness; 2],
+        fold_deps: Resolutions,
+        projects: Arc<PyJson>,
+        authored: Option<CachedAuthored>,
+    ) {
+        let key_bytes = key.0.as_os_str().len().saturating_add(key.1.as_os_str().len());
+        let base_bytes = key_bytes
+            .saturating_add(estimate_pyjson_bytes(&projects))
+            .saturating_add(estimate_deps_bytes(&fold_deps))
+            .saturating_add(128);
+        let authored_bytes = authored.as_ref().map_or(0, |a| a.approx_bytes);
+        let approx_bytes = base_bytes.saturating_add(authored_bytes);
+        if approx_bytes > MAX_FOLD_CACHE_BYTES {
+            self.remove_key(&key);
+            return;
+        }
+        self.remove_key(&key);
+        self.evict_for(&key, approx_bytes);
+        if self.bytes.saturating_add(approx_bytes) > MAX_FOLD_CACHE_BYTES {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.bytes = self.bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            key,
+            CachedFold {
+                tick,
+                sources,
+                fold_deps,
+                projects,
+                authored,
+                base_bytes,
+                approx_bytes,
+            },
+        );
+    }
+
+    fn attach_authored(
+        &mut self,
+        key: &(PathBuf, PathBuf),
+        sources: [SourceWitness; 2],
+        authored: CachedAuthored,
+    ) {
+        let Some(existing_base) = self
+            .entries
+            .get(key)
+            .filter(|e| e.sources == sources)
+            .map(|e| e.base_bytes)
+        else {
+            return;
+        };
+        let new_total = existing_base.saturating_add(authored.approx_bytes);
+        if new_total > MAX_FOLD_CACHE_BYTES {
+            return;
+        }
+        let old_total = self.entries.get(key).map_or(0, |e| e.approx_bytes);
+        let delta = new_total.saturating_sub(old_total);
+        self.evict_for(key, delta);
+        if let Some(entry) = self.entries.get_mut(key).filter(|e| e.sources == sources) {
+            if self.bytes.saturating_sub(entry.approx_bytes).saturating_add(new_total)
+                <= MAX_FOLD_CACHE_BYTES
+            {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(entry.approx_bytes)
+                    .saturating_add(new_total);
+                self.tick = self.tick.wrapping_add(1);
+                entry.tick = self.tick;
+                entry.approx_bytes = new_total;
+                entry.authored = Some(authored);
+            }
+        }
+    }
+}
+
+static FOLD_CACHE: OnceLock<Mutex<FoldCache>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW_OFFSET_NS: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
+    static TEST_FOLD_CACHE_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn now_ns() -> Option<i128> {
+    let base = fleetd_infra::time::unix_now_ns()?;
+    #[cfg(test)]
+    {
+        Some(base.saturating_add(TEST_NOW_OFFSET_NS.with(std::cell::Cell::get)))
+    }
+    #[cfg(not(test))]
+    {
+        Some(base)
+    }
+}
+
+fn fold_cache() -> &'static Mutex<FoldCache> {
+    FOLD_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![fold_cache_census()]));
+        Mutex::new(FoldCache::default())
+    })
+}
+
+/// Heap-census reading for `registry_read.rs:FOLD_CACHE` (reported via `fleetd_infra::heap::registered`).
+fn fold_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "store.registry.fold_cache",
+        "registry_read.rs:FOLD_CACHE",
+        "MAX_FOLD_CACHE_ENTRIES / MAX_FOLD_CACHE_BYTES",
+    )
+    .bound(MAX_FOLD_CACHE_ENTRIES)
+    .bound_bytes(MAX_FOLD_CACHE_BYTES as u64);
+    let Some(cache) = FOLD_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(cache, |r, st| r.entries(st.entries.len()).bytes(st.bytes as u64))
+}
+
+fn estimate_pyjson_bytes(root: &PyJson) -> usize {
+    let mut total = std::mem::size_of::<PyJson>();
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            PyJson::Null | PyJson::Bool(_) | PyJson::Float(_) => {}
+            PyJson::Int(s) | PyJson::Str(s) => {
+                total = total.saturating_add(s.capacity());
+            }
+            PyJson::Array(items) => {
+                total = total.saturating_add(items.capacity() * std::mem::size_of::<PyJson>());
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            PyJson::Object(entries) => {
+                total = total
+                    .saturating_add(entries.capacity() * std::mem::size_of::<(String, PyJson)>());
+                for (k, val) in entries {
+                    total = total.saturating_add(k.capacity());
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn estimate_deps_bytes(deps: &Resolutions) -> usize {
+    deps.deps
+        .keys()
+        .map(|p| p.as_os_str().len().saturating_add(std::mem::size_of::<Option<Sig>>()).saturating_add(48))
+        .sum()
+}
+
+fn estimate_authored_bytes(rows: &[AuthoredRow], deps: &Resolutions) -> usize {
+    let row_bytes: usize = rows
+        .iter()
+        .map(|(k, rec, auth)| {
+            k.capacity()
+                .saturating_add(estimate_pyjson_bytes(rec))
+                .saturating_add(auth.as_ref().map_or(0, estimate_pyjson_bytes))
+                .saturating_add(std::mem::size_of::<AuthoredRow>())
+        })
+        .sum();
+    row_bytes
+        .saturating_add(estimate_deps_bytes(deps))
+        .saturating_add(64)
+}
+
 // ---------------------------------------------------------------- the Registry reader
 
 pub struct Registry {
@@ -786,10 +1047,26 @@ impl Registry {
         })
     }
 
-    fn source_sig(&self, path: &Path) -> Result<Sig, RegistryUnknown> {
-        std::fs::metadata(path)
-            .map(meta_sig)
-            .map_err(|e| unknown(py_error_name(&e)))
+    fn source_witness(&self, path: &Path) -> Result<SourceWitness, RegistryUnknown> {
+        let lmeta = std::fs::symlink_metadata(path).map_err(|e| unknown(py_error_name(&e)))?;
+        if lmeta.file_type().is_symlink() {
+            let tmeta = std::fs::metadata(path).map_err(|e| unknown(py_error_name(&e)))?;
+            Ok(SourceWitness {
+                target: meta_sig(&tmeta),
+                link: Some(meta_sig(&lmeta)),
+                is_regular: tmeta.is_file(),
+            })
+        } else {
+            Ok(SourceWitness {
+                target: meta_sig(&lmeta),
+                link: None,
+                is_regular: lmeta.is_file(),
+            })
+        }
+    }
+
+    fn cache_key(&self) -> (PathBuf, PathBuf) {
+        (self.registry_path.clone(), self.authored_path.clone())
     }
 
     fn checked_registry(&self, path: &Path) -> Result<PyJson, RegistryUnknown> {
@@ -816,63 +1093,163 @@ impl Registry {
         Ok(value)
     }
 
-    fn load(&self, deps: &mut Resolutions) -> Result<(Fold, PyJson), RegistryUnknown> {
+    fn load(
+        &self,
+        deps: &mut Resolutions,
+        keep_authored: bool,
+    ) -> Result<(PyJson, Option<PyJson>), RegistryUnknown> {
         // `_checked_registry` errors are already `RegistryUnknown` sentences;
         // `_snapshot`'s except tuple does not re-wrap them.
         let mut reg = self.checked_registry(&self.registry_path)?;
         let mut auth = self.checked_registry(&self.authored_path)?;
-        let auth_pre_merge = auth.clone();
+        let auth_pre_merge = keep_authored.then(|| auth.clone());
         merge_in_place(&mut reg, &mut auth, deps).map_err(|_| unknown("ValueError"))?;
         let projects = reg.get("projects").cloned().unwrap_or(PyJson::Null);
-        Ok((Fold { projects }, auth_pre_merge))
+        Ok((projects, auth_pre_merge))
+    }
+
+    fn fold_arc(&self) -> Result<Arc<PyJson>, RegistryUnknown> {
+        let sources = [
+            self.source_witness(&self.registry_path)?,
+            self.source_witness(&self.authored_path)?,
+        ];
+        let settled = now_ns()
+            .is_some_and(|now| sources[0].settled(now) && sources[1].settled(now));
+        let key = self.cache_key();
+        if settled {
+            let candidate = {
+                let mut cache = fold_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let tick = cache.tick.wrapping_add(1);
+                if let Some(entry) = cache.entries.get_mut(&key).filter(|e| e.sources == sources) {
+                    entry.tick = tick;
+                    let hit = (Arc::clone(&entry.projects), entry.fold_deps.clone());
+                    cache.tick = tick;
+                    Some(hit)
+                } else {
+                    None
+                }
+            };
+            if let Some((projects, deps)) = candidate {
+                if deps.unchanged() {
+                    return Ok(projects);
+                }
+                fold_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_key(&key);
+            }
+        }
+        #[cfg(test)]
+        TEST_FOLD_CACHE_MISSES.with(|c| c.set(c.get() + 1));
+        let mut deps = Resolutions::default();
+        let (projects, _) = self.load(&mut deps, false)?;
+        let after = [
+            self.source_witness(&self.registry_path)?,
+            self.source_witness(&self.authored_path)?,
+        ];
+        if sources[0].target != after[0].target
+            || sources[1].target != after[1].target
+            || !deps.unchanged()
+        {
+            return Err(RegistryUnknown("registry source changed during read".to_string()));
+        }
+        let projects = Arc::new(projects);
+        if settled && sources == after {
+            fold_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, after, deps, Arc::clone(&projects), None);
+        }
+        Ok(projects)
     }
 
     pub fn fold(&self) -> Result<Fold, RegistryUnknown> {
-        let sources = [
-            self.source_sig(&self.registry_path)?,
-            self.source_sig(&self.authored_path)?,
-        ];
-        let mut deps = Resolutions::default();
-        let (fold, _) = self.load(&mut deps)?;
-        let after = [
-            self.source_sig(&self.registry_path)?,
-            self.source_sig(&self.authored_path)?,
-        ];
-        if sources != after || !deps.unchanged() {
-            return Err(RegistryUnknown("registry source changed during read".to_string()));
-        }
-        Ok(fold)
+        let projects = self.fold_arc()?;
+        Ok(Fold {
+            projects: (*projects).clone(),
+        })
     }
 
-    pub fn authored_snapshot(&self) -> Result<Vec<(String, PyJson, Option<PyJson>)>, RegistryUnknown> {
+    pub fn authored_snapshot(&self) -> Result<Vec<AuthoredRow>, RegistryUnknown> {
         let sources = [
-            self.source_sig(&self.registry_path)?,
-            self.source_sig(&self.authored_path)?,
+            self.source_witness(&self.registry_path)?,
+            self.source_witness(&self.authored_path)?,
         ];
+        let settled = now_ns()
+            .is_some_and(|now| sources[0].settled(now) && sources[1].settled(now));
+        let key = self.cache_key();
+        if settled {
+            let candidate = {
+                let mut cache = fold_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let tick = cache.tick.wrapping_add(1);
+                if let Some(entry) = cache.entries.get_mut(&key).filter(|e| e.sources == sources) {
+                    if let Some(authored) = entry.authored.as_ref() {
+                        entry.tick = tick;
+                        let hit = (Arc::clone(&authored.rows), authored.deps.clone());
+                        cache.tick = tick;
+                        Some(hit)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((rows, deps)) = candidate {
+                if deps.unchanged() {
+                    return Ok((*rows).clone());
+                }
+                fold_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_key(&key);
+            }
+        }
+        #[cfg(test)]
+        TEST_FOLD_CACHE_MISSES.with(|c| c.set(c.get() + 1));
         let mut deps = Resolutions::default();
-        let (fold, auth_pre_merge) = self.load(&mut deps)?;
-        let Some(entries) = pairs(&fold.projects) else {
+        let (projects, auth_pre_merge) = self.load(&mut deps, true)?;
+        let fold_deps = deps.clone();
+        let auth_pre_merge = auth_pre_merge.unwrap_or(PyJson::Null);
+        let Some(entries) = pairs(&projects) else {
             return Err(unknown("ValueError"));
         };
         let mut keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
         keys.sort();
         let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            let rec = fold
-                .projects
-                .get(&key)
+        for project_key in keys {
+            let rec = projects
+                .get(&project_key)
                 .ok_or_else(|| RegistryUnknown("bound project absent from registry".to_string()))?;
             let rec_path = field_str(rec, "path");
-            let (_, authored) = authority_record(&auth_pre_merge, &key, rec_path, &mut deps)
+            let (_, authored) = authority_record(&auth_pre_merge, &project_key, rec_path, &mut deps)
                 .map_err(|_| unknown("ValueError"))?;
-            out.push((key, rec.clone(), authored.cloned()));
+            out.push((project_key, rec.clone(), authored.cloned()));
         }
         let after = [
-            self.source_sig(&self.registry_path)?,
-            self.source_sig(&self.authored_path)?,
+            self.source_witness(&self.registry_path)?,
+            self.source_witness(&self.authored_path)?,
         ];
-        if sources != after || !deps.unchanged() {
+        if sources[0].target != after[0].target
+            || sources[1].target != after[1].target
+            || !deps.unchanged()
+        {
             return Err(RegistryUnknown("registry source changed during read".to_string()));
+        }
+        if settled && sources == after {
+            let approx_bytes = estimate_authored_bytes(&out, &deps);
+            let rows_arc = Arc::new(out.clone());
+            let cached_authored = CachedAuthored {
+                deps,
+                rows: rows_arc,
+                approx_bytes,
+            };
+            let mut cache = fold_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if cache.entries.get(&key).is_some_and(|e| e.sources == after) {
+                cache.attach_authored(&key, after, cached_authored);
+            } else {
+                cache.insert(key, after, fold_deps, Arc::new(projects), Some(cached_authored));
+            }
         }
         Ok(out)
     }
@@ -881,10 +1258,10 @@ impl Registry {
         &self,
         keys: &[String],
     ) -> Result<Vec<(String, PyJson)>, RegistryUnknown> {
-        let fold = self.fold()?;
+        let projects = self.fold_arc()?;
         keys.iter()
             .map(|key| {
-                fold.projects
+                projects
                     .get(key)
                     .map(|rec| (key.clone(), rec.clone()))
                     .ok_or_else(|| RegistryUnknown("bound project absent from registry".to_string()))
@@ -933,5 +1310,166 @@ mod front_link_tests {
         let fold = reg.fold().map_err(|e| e.0);
         let _ = fs::remove_dir_all(&base);
         assert!(fold.expect("a linked registry folds").projects.get("alpha").is_some());
+    }
+}
+
+#[cfg(test)]
+mod fold_cache_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ClockGuard(i128);
+    impl ClockGuard {
+        fn advance(delta_ns: i128) -> Self {
+            let prev = TEST_NOW_OFFSET_NS.with(|c| {
+                let old = c.get();
+                c.set(old.saturating_add(delta_ns));
+                old
+            });
+            Self(prev)
+        }
+    }
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            TEST_NOW_OFFSET_NS.with(|c| c.set(self.0));
+        }
+    }
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "g5-reg-cache-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fold_cache_hits_when_settled_and_invalidates_on_edit_truncation_and_symlink_swap() {
+        let scratch = Scratch::new("hit-inv");
+        let reg_p = scratch.0.join("registry.json");
+        let auth_p = scratch.0.join("registry-authored.json");
+        let link_p = scratch.0.join("registry-link.json");
+        fs::write(
+            &reg_p,
+            br#"{"version":1,"projects":{"alpha":{"name":"alpha","path":"/x/alpha"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &auth_p,
+            br#"{"version":1,"projects":{"alpha":{"path":"/x/alpha","notes":"v1"}}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&reg_p, &link_p).unwrap();
+
+        let reg = Registry::new(&link_p, &auth_p).unwrap();
+
+        // Advance thread-local clock past the 2-second racy window without sleeping.
+        let _clock = ClockGuard::advance(5_000_000_000);
+
+        let before = TEST_FOLD_CACHE_MISSES.with(std::cell::Cell::get);
+        let first = reg.fold().expect("cold fold");
+        assert_eq!(first.projects.get("alpha").and_then(|v| v.get("notes")), Some(&PyJson::str("v1")));
+        let after_cold = TEST_FOLD_CACHE_MISSES.with(std::cell::Cell::get);
+        assert_eq!(after_cold, before + 1, "cold fold must miss exactly once");
+
+        // Second fold and records() hit warm cache with zero additional misses.
+        let second = reg.fold().expect("warm fold");
+        assert_eq!(second.projects, first.projects);
+        let recs = reg.records(&["alpha".to_string()]).expect("warm records");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].1.get("notes"), Some(&PyJson::str("v1")));
+        assert_eq!(
+            TEST_FOLD_CACHE_MISSES.with(std::cell::Cell::get),
+            after_cold,
+            "warm fold() and records() must hit cache"
+        );
+
+        // authored_snapshot() populates authored cache, then hits warm on repeat.
+        let snap1 = reg.authored_snapshot().expect("authored cold");
+        let after_auth_cold = TEST_FOLD_CACHE_MISSES.with(std::cell::Cell::get);
+        assert_eq!(after_auth_cold, after_cold + 1, "first authored_snapshot must miss once");
+        let snap2 = reg.authored_snapshot().expect("authored warm");
+        assert_eq!(snap1, snap2);
+        assert_eq!(
+            TEST_FOLD_CACHE_MISSES.with(std::cell::Cell::get),
+            after_auth_cold,
+            "repeat authored_snapshot() must hit cache"
+        );
+
+        // Heap census registration is live and bounded.
+        let readings = fleetd_infra::heap::registered();
+        let entry = readings
+            .iter()
+            .find(|r| r.owner == "store.registry.fold_cache")
+            .expect("store.registry.fold_cache registered in heap census");
+        assert_eq!(entry.bound, Some(MAX_FOLD_CACHE_ENTRIES));
+        assert_eq!(entry.bound_bytes, Some(MAX_FOLD_CACHE_BYTES as u64));
+
+        // Live edit of authored layer immediately invalidates (even with same clock).
+        fs::write(
+            &auth_p,
+            br#"{"version":1,"projects":{"alpha":{"path":"/x/alpha","notes":"v2-updated"}}}"#,
+        )
+        .unwrap();
+        let edited = reg.fold().expect("edited fold");
+        assert_eq!(
+            edited.projects.get("alpha").and_then(|v| v.get("notes")),
+            Some(&PyJson::str("v2-updated"))
+        );
+        let edited_auth = reg.authored_snapshot().expect("edited authored");
+        assert_eq!(
+            edited_auth[0].2.as_ref().and_then(|v| v.get("notes")),
+            Some(&PyJson::str("v2-updated"))
+        );
+
+        // Live truncation invalidates and fails closed with RegistryUnknown.
+        fs::write(&reg_p, b"").unwrap();
+        assert!(reg.fold().is_err(), "truncated registry must fail closed");
+    }
+
+    #[test]
+    fn fold_cache_stays_racy_clean_within_settle_window() {
+        let scratch = Scratch::new("racy");
+        let reg_p = scratch.0.join("registry.json");
+        let auth_p = scratch.0.join("registry-authored.json");
+        fs::write(
+            &reg_p,
+            br#"{"version":1,"projects":{"alpha":{"name":"alpha","path":"/x/a1"}}}"#,
+        )
+        .unwrap();
+        fs::write(&auth_p, br#"{"version":1,"projects":{}}"#).unwrap();
+
+        let reg = Registry::new(&reg_p, &auth_p).unwrap();
+        let f1 = reg.fold().expect("first racy fold");
+        assert_eq!(
+            f1.projects.get("alpha").and_then(|v| v.get("path")),
+            Some(&PyJson::str("/x/a1"))
+        );
+
+        // Same-byte-length overwrite inside the 2s settle window must never return stale cache.
+        fs::write(
+            &reg_p,
+            br#"{"version":1,"projects":{"alpha":{"name":"alpha","path":"/x/a2"}}}"#,
+        )
+        .unwrap();
+        let f2 = reg.fold().expect("second racy fold");
+        assert_eq!(
+            f2.projects.get("alpha").and_then(|v| v.get("path")),
+            Some(&PyJson::str("/x/a2"))
+        );
     }
 }

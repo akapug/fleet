@@ -4,8 +4,11 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use fleetd_infra::crypto;
 use fleetd_infra::pyjson::{self, PyJson};
@@ -135,6 +138,12 @@ fn words(c: &shell::Command) -> Vec<&str> {
 
 /// A git command's subcommand: its first word past the global options (`-C DIR`, `-c K=V`, ...).
 fn git_sub<'a>(words: &[&'a str]) -> Option<&'a str> {
+    git_sub_at(words).map(|at| words[at])
+}
+
+/// Where a git command's subcommand sits among its words ([`git_sub`]); the grep hint reads the words after it
+/// (crate::pa_hint).
+pub(crate) fn git_sub_at(words: &[&str]) -> Option<usize> {
     let mut i = 0;
     while i < words.len() {
         if GIT_OPT_WITH_ARG.contains(&words[i]) {
@@ -142,7 +151,7 @@ fn git_sub<'a>(words: &[&'a str]) -> Option<&'a str> {
         } else if words[i].starts_with('-') {
             i += 1;
         } else {
-            return Some(words[i]);
+            return Some(i);
         }
     }
     None
@@ -171,46 +180,19 @@ pub struct Mix {
 }
 
 const SEARCHES: &[&str] = &["grep", "egrep", "fgrep", "rg"];
-/// The shells a fleet rewrite can wrap a call in by script path (`bash <trap>.sh '<cmd>'`).
-const TRAP_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
-/// `rules/hub_cost.ts`'s trap folder under the front's state root; its scripts end `eval "$1"`, so the first operand
-/// after the script path IS the command the call runs.
-const TRAP_SCRIPTS: &str = ".state/hub-cost/scripts";
-const TRAP_SCRIPT_MAX: u64 = 64 * 1024;
-
-/// The commands a hub-cost trap wrapper hides: `bash|sh <state>/.state/hub-cost/scripts/<id>.sh '<cmd>'` runs `<cmd>`
-/// through the script's `eval "$1"`, so the seat-tools counter reads that payload as a command line of its own.
-/// Only OUR trap scripts unwrap — the file must exist, stay small, and carry the `eval "$1"` tail the rule writes;
-/// a foreign script's operand is data, not a command. Bounded: one payload level per wrapper, at most `depth` deep.
+/// The commands a hub-cost trap wrapper hides (crate::hubcost::trap_operand): `bash <trap_root>/.state/hub-cost/scripts/
+/// <id>.sh '<cmd>'` runs `<cmd>` through the script's `eval "$1"`, so the seat-tools counter reads that operand as a
+/// command line of its own. The wrappers live under the hook chain's state root (`<global>/.state/hooks`), never the
+/// front's (`env.state_root`), and are swept once the call ends, so the folder decides, not the file. A script
+/// anywhere else runs its operand as data. Bounded: one payload level per wrapper, at most `depth` deep.
 fn trap_commands(env: &Env<'_>, commands: &[shell::Command], depth: usize) -> Vec<shell::Command> {
     if depth == 0 {
         return Vec::new();
     }
-    let scripts = env.state_root.join(TRAP_SCRIPTS);
+    let trap_root = crate::hubcost::trap_root(env.global_dir);
     let mut out = Vec::new();
     for c in commands {
-        if !TRAP_SHELLS.contains(&c.program()) {
-            continue;
-        }
-        let args: Vec<&str> = c.args().iter().map(|w| w.text.as_str()).collect();
-        // The rewrite writes the absolute path; only a file directly inside the trap folder, `.sh`-named, unwraps.
-        let Some(at) = args.iter().position(|w| {
-            let p = std::path::Path::new(w);
-            p.is_absolute()
-                && p.starts_with(&scripts)
-                && p.strip_prefix(&scripts).is_ok_and(|r| r.components().count() == 1)
-                && w.ends_with(".sh")
-        }) else {
-            continue;
-        };
-        let script = std::path::Path::new(args[at]);
-        let Ok((bytes, cut)) = fleetd_infra::fs::read_no_follow(script, TRAP_SCRIPT_MAX, true) else {
-            continue;
-        };
-        if cut || !String::from_utf8_lossy(&bytes).contains("eval \"$1\"") {
-            continue;
-        }
-        let Some(payload) = args.get(at + 1).copied().filter(|w| !w.is_empty()) else {
+        let Some(payload) = crate::hubcost::trap_operand(&trap_root, c).filter(|w| !w.is_empty()) else {
             continue;
         };
         let inner = shell::read(payload, None, &BTreeMap::new(), depth - 1);
@@ -289,7 +271,7 @@ pub(super) fn coord_write(verb: &str, sub: Option<&str>) -> bool {
             "add", "revise", "supersede", "retire", "retract", "rescope", "keywords", "gates", "gloss", "evidence",
             "confirm", "reject", "xrev-clear", "demote",
         ],
-        "dispatch" => &["send", "add", "verdict", "cancel", "rebind", "retip", "hold", "release", "attach-task"],
+        "dispatch" => &["send", "add", "verdict", "verify", "cancel", "rebind", "retip", "hold", "release", "attach-task"],
         "reflex" => &["add", "retire", "rescope"],
         _ => return false,
     };
@@ -375,7 +357,340 @@ fn claim_probe(env: &Env<'_>, sd: &Path, is_commit: bool) -> bool {
 }
 
 thread_local! {
-    static RECORD_GIT_BIN: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    static RECORD_GIT_BIN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Maximum worktrees kept in the process-wide `git_dirty` cache; past this the oldest entry is evicted.
+const WORKTREE_DIRTY_CACHE_MAX: usize = 512;
+/// Upper bound (seconds) on reusing an unmutated worktree's cached `git_dirty` answer for read-only Bash calls.
+const READONLY_DIRTY_CACHE_MAX_S: f64 = 300.0;
+/// Maximum bytes read from `.git` pointer, `HEAD`, or `commondir` when building [`GitStatKey`].
+const GIT_META_READ_MAX: u64 = 16 * 1024;
+
+const READONLY_PROGRAMS: &[&str] = &[
+    "cd", "pwd", "ls", "ll", "la", "cat", "head", "tail", "wc", "stat", "file", "readlink", "realpath", "echo",
+    "printf", "true", "false", "test", "[", "grep", "egrep", "fgrep", "rg", "ag", "ack", "which", "type",
+    "basename", "dirname", "cut", "tr", "uniq", "diff", "cmp", "comm", "jq", "ps", "pgrep", "df", "du", "free",
+    "uptime", "uname", "id", "whoami", "date", "printenv", "ss", "journalctl", "lsblk", "lscpu", "nproc",
+];
+const READONLY_GIT_SUBS: &[&str] = &[
+    "status", "log", "diff", "show", "rev-parse", "rev-list", "grep", "ls-files", "ls-tree", "cat-file",
+    "for-each-ref", "show-ref", "merge-base", "merge-tree", "symbolic-ref", "describe", "shortlog", "blame",
+    "reflog", "check-ignore", "check-attr", "diff-tree", "diff-index", "diff-files", "count-objects", "name-rev",
+    "version",
+];
+const READONLY_FLEET_SUBS: &[&str] = &[
+    "q", "chat", "task", "hooks", "status", "now", "capacity", "settings", "store", "decide", "meld", "health",
+    "pieces", "version", "--help", "-h",
+];
+const READONLY_FAB_SUBS: &[&str] = &["status", "job", "jobs", "task", "queue", "nodes", "version", "--help", "-h"];
+const READONLY_ASSISTANT_SUBS: &[&str] = &[
+    "def", "refs", "grep", "read", "check", "scan", "seam", "--guide", "--help", "-h",
+];
+const READONLY_WRAPPERS: &[&str] = &["timeout", "env", "nice", "time", "command"];
+
+/// `(dev, ino, size, mtime_ns)` of one path, read without following symlinks.
+type FileStamp = (u64, u64, u64, i128);
+
+/// Stat fingerprint of a worktree's `.git/index`, `HEAD`, resolved ref (or `packed-refs`), worktree root directory,
+/// and `HEAD` contents. Staging, commit, checkout, branch switch, or root-level file create/delete moves it at once.
+#[derive(Clone, PartialEq, Eq)]
+struct GitStatKey {
+    index: FileStamp,
+    head: FileStamp,
+    tip: FileStamp,
+    root_dir: FileStamp,
+    head_bytes: Vec<u8>,
+}
+
+/// Cache key: normalized worktree root + optional custom git binary override (keeps test shims isolated).
+type WorktreeCacheKey = (String, Option<PathBuf>);
+
+struct WorktreeDirtyEntry {
+    stat_key: GitStatKey,
+    dirty: bool,
+    probed_at: Instant,
+    possibly_mutated: bool,
+}
+
+static WORKTREE_MUTATION_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn worktree_dirty_cache() -> &'static Mutex<BTreeMap<WorktreeCacheKey, WorktreeDirtyEntry>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<WorktreeCacheKey, WorktreeDirtyEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn current_git_bin_key() -> Option<PathBuf> {
+    RECORD_GIT_BIN.with(|slot| slot.borrow().clone())
+}
+
+fn meta_stamp(m: &fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino(), m.size(), i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()))
+}
+
+/// Stamp a regular file without following symlinks: `Some(stamp)` if regular, `Some(default)` if missing,
+/// `None` (fail closed) on symlinks, non-regular files, or other I/O errors.
+fn stamp_optional_regular(path: &Path) -> Option<FileStamp> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => Some(meta_stamp(&m)),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(FileStamp::default()),
+        Err(_) => None,
+    }
+}
+
+/// Resolve a worktree's `.git` directory without following symlinks (fail-closed `None` on symlinks or unreadable files).
+fn git_dir_no_follow(worktree: &Path) -> Option<PathBuf> {
+    let dot = worktree.join(".git");
+    let dot_meta = fs::symlink_metadata(&dot).ok()?;
+    if dot_meta.file_type().is_dir() {
+        return Some(dot);
+    }
+    if !dot_meta.file_type().is_file() {
+        return None;
+    }
+    let (bytes, cut) = fleetd_infra::fs::read_no_follow(&dot, GIT_META_READ_MAX, false).ok()?;
+    if cut {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let named = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim).filter(|s| !s.is_empty())?;
+    let resolved = if Path::new(named).is_absolute() { PathBuf::from(named) } else { worktree.join(named) };
+    let dir_meta = fs::symlink_metadata(&resolved).ok()?;
+    dir_meta.file_type().is_dir().then_some(resolved)
+}
+
+fn git_stat_key(worktree: &Path) -> Option<GitStatKey> {
+    let root_meta = fs::symlink_metadata(worktree).ok()?;
+    if !root_meta.file_type().is_dir() {
+        return None;
+    }
+    let root_dir = meta_stamp(&root_meta);
+    let dir = git_dir_no_follow(worktree)?;
+    let head_path = dir.join("HEAD");
+    let head_meta = fs::symlink_metadata(&head_path).ok()?;
+    if !head_meta.file_type().is_file() {
+        return None;
+    }
+    let head = meta_stamp(&head_meta);
+    let (head_bytes, head_cut) = fleetd_infra::fs::read_no_follow(&head_path, GIT_META_READ_MAX, false).ok()?;
+    if head_cut {
+        return None;
+    }
+    let head_text = std::str::from_utf8(&head_bytes).ok()?;
+    let commondir_path = dir.join("commondir");
+    let common = match fs::symlink_metadata(&commondir_path) {
+        Ok(m) if m.file_type().is_file() => {
+            let (bytes, cut) = fleetd_infra::fs::read_no_follow(&commondir_path, GIT_META_READ_MAX, false).ok()?;
+            if cut {
+                return None;
+            }
+            let raw = std::str::from_utf8(&bytes).ok()?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let resolved = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { dir.join(raw) };
+            if !fs::symlink_metadata(&resolved).ok()?.file_type().is_dir() {
+                return None;
+            }
+            resolved
+        }
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => dir.clone(),
+        Err(_) => return None,
+    };
+    if common.join("reftable").exists() {
+        return None;
+    }
+    let tip = match head_text.trim().strip_prefix("ref:").map(str::trim) {
+        Some(named) => {
+            if !named.starts_with("refs/") || named.contains("..") || named.contains('\0') {
+                return None;
+            }
+            let ref_path = common.join(named);
+            match fs::symlink_metadata(&ref_path) {
+                Ok(m) if m.file_type().is_file() => meta_stamp(&m),
+                Ok(_) => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    stamp_optional_regular(&common.join("packed-refs"))?
+                }
+                Err(_) => return None,
+            }
+        }
+        None => FileStamp::default(),
+    };
+    let index = stamp_optional_regular(&dir.join("index"))?;
+    Some(GitStatKey { index, head, tip, root_dir, head_bytes })
+}
+
+fn readonly_redirect(op: &str, target: &shell::Word) -> bool {
+    if !op.contains('>') {
+        return true;
+    }
+    if target.dynamic {
+        return false;
+    }
+    if target.text == "/dev/null" {
+        return true;
+    }
+    op.contains(">&") && matches!(target.text.as_str(), "1" | "2" | "-")
+}
+
+fn git_sub_static(args: &[shell::Word]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if w.dynamic {
+            return None;
+        }
+        let t = w.text.as_str();
+        if t.starts_with("-c") || t == "--config-env" || t.starts_with("--config-env=") {
+            return None;
+        }
+        if GIT_OPT_WITH_ARG.contains(&t) {
+            i += 2;
+        } else if t.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn readonly_command(c: &shell::Command, assistant_prog: Option<&str>, assistant_sub: Option<&str>) -> bool {
+    if c.words.is_empty() || c.words[0].dynamic {
+        return false;
+    }
+    if !c.wrapped.iter().all(|w| READONLY_WRAPPERS.contains(&w.as_str())) {
+        return false;
+    }
+    if !c.redirects.iter().all(|(op, target)| readonly_redirect(op, target)) {
+        return false;
+    }
+    let prog = c.program();
+    if READONLY_PROGRAMS.contains(&prog) {
+        return true;
+    }
+    let args = c.args();
+    if assistant_prog.is_some_and(|p| p == prog) {
+        let sub_idx = match assistant_sub {
+            Some(sub) => {
+                if !args.first().is_some_and(|w| !w.dynamic && w.text == sub) {
+                    return false;
+                }
+                1
+            }
+            None => 0,
+        };
+        return args.get(sub_idx).is_some_and(|w| !w.dynamic && READONLY_ASSISTANT_SUBS.contains(&w.text.as_str()));
+    }
+    match prog {
+        "git" => git_sub_static(args).is_some_and(|sub| READONLY_GIT_SUBS.contains(&sub)),
+        "fleet" => args.first().is_some_and(|w| !w.dynamic && READONLY_FLEET_SUBS.contains(&w.text.as_str())),
+        "fab" => args.first().is_some_and(|w| !w.dynamic && READONLY_FAB_SUBS.contains(&w.text.as_str())),
+        _ => false,
+    }
+}
+
+/// True only when every simple command in `cmd` is provably unable to mutate the git worktree
+/// (no command/process substitutions, no file output redirects, only allowlisted read-only commands).
+fn readonly_bash(env: &Env<'_>, cmd: &str, cache: &mut Option<Vec<shell::Command>>) -> bool {
+    if cmd.is_empty() || cmd.contains('`') || cmd.contains("$(") || cmd.contains("<(") || cmd.contains(">(") {
+        return false;
+    }
+    let assistant: Vec<&str> = env
+        .setting("assistant.command")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let assistant_prog = assistant.first().copied();
+    let assistant_sub = assistant.get(1).copied();
+    let cmds = cached_commands(env, cmd, cache);
+    !cmds.is_empty() && cmds.iter().all(|c| readonly_command(c, assistant_prog, assistant_sub))
+}
+
+fn mark_worktree_mutated(cache_root: &str) {
+    WORKTREE_MUTATION_GEN.fetch_add(1, Ordering::Release);
+    let mut guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for ((root, _), entry) in guard.iter_mut() {
+        if root == cache_root {
+            entry.possibly_mutated = true;
+        }
+    }
+}
+
+/// Process-wide per-worktree cached wrapper around [`git_dirty`]:
+/// - Deduplicates concurrent/sibling sessions sharing one worktree inside `record.dirty_probe_s` when `.git`
+///   metadata and worktree root dir are unchanged (except an explicit `Edit`/`Write` flipping `clean -> dirty`).
+/// - Extends reuse for provably read-only Bash calls on an unmutated worktree up to a bounded ceiling
+///   (10x `record.dirty_probe_s`, capped at 300 s), invalidated at once by any edit/mutating Bash/index/HEAD change.
+/// - Always probes on `is_commit`, `record.dirty_probe_s == 0`, or any unreadable/symlinked `.git` (fail-closed).
+fn git_dirty_cached(
+    env: &Env<'_>,
+    wd: &str,
+    cache_root: &str,
+    is_commit: bool,
+    readonly: bool,
+    edit_tool: bool,
+) -> Option<bool> {
+    let window = env.seconds("record.dirty_probe_s", 30.0);
+    let cache_allowed = !is_commit && window > 0.0;
+    let cache_key: WorktreeCacheKey = (cache_root.to_string(), current_git_bin_key());
+    let stat_before = git_stat_key(Path::new(cache_root));
+
+    if let (true, Some(current_stat)) = (cache_allowed, stat_before.as_ref()) {
+        let guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get(&cache_key).filter(|e| &e.stat_key == current_stat) {
+            let age = entry.probed_at.elapsed().as_secs_f64();
+            // Read-only commands reuse an unmutated worktree's git status up to 10x the dirty probe window, capped at READONLY_DIRTY_CACHE_MAX_S.
+            const READONLY_DIRTY_WINDOW_SCALE: f64 = 10.0;
+            let readonly_ttl = window.max((window * READONLY_DIRTY_WINDOW_SCALE).min(READONLY_DIRTY_CACHE_MAX_S));
+            if readonly && !entry.possibly_mutated && age < readonly_ttl {
+                return Some(entry.dirty);
+            }
+            if age < window && !(edit_tool && !entry.dirty) {
+                return Some(entry.dirty);
+            }
+        }
+    }
+
+    let gen_before = WORKTREE_MUTATION_GEN.load(Ordering::Acquire);
+    let dirty = git_dirty(env, wd)?;
+    let gen_after = WORKTREE_MUTATION_GEN.load(Ordering::Acquire);
+
+    if let Some(after) = stat_before.and_then(|before| git_stat_key(Path::new(cache_root)).filter(|a| *a == before)) {
+        let mut guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evict = (guard.len() >= WORKTREE_DIRTY_CACHE_MAX && !guard.contains_key(&cache_key))
+            .then(|| guard.iter().min_by_key(|(_, e)| e.probed_at).map(|(k, _)| k.clone()))
+            .flatten();
+        if let Some(oldest) = evict {
+            guard.remove(&oldest);
+        }
+        guard.insert(
+            cache_key,
+            WorktreeDirtyEntry {
+                stat_key: after,
+                dirty,
+                probed_at: Instant::now(),
+                possibly_mutated: gen_before != gen_after,
+            },
+        );
+    }
+    Some(dirty)
+}
+
+#[cfg(test)]
+fn test_age_worktree_cache(cache_root: &str, age: std::time::Duration) {
+    let mut guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(past) = Instant::now().checked_sub(age) {
+        for ((root, _), entry) in guard.iter_mut() {
+            if root == cache_root {
+                entry.probed_at = past;
+            }
+        }
+    }
 }
 
 /// Run `f` with this thread's `git_dirty` probes routed to `bin` (when `Some`), restoring the prior binding on return or panic.
@@ -426,7 +741,8 @@ fn git_dirty(env: &Env<'_>, wd: &str) -> Option<bool> {
 
 /// `seatwho._git_root`: the nearest directory at or above `cwd` holding `.git` (never the filesystem root); "" for none.
 fn git_root(cwd: &str) -> String {
-    let mut at = Path::new(cwd);
+    let trimmed = cwd.trim_end_matches('/');
+    let mut at = Path::new(if trimmed.is_empty() { cwd } else { trimmed });
     while let Some(up) = at.parent().filter(|_| !at.as_os_str().is_empty()) {
         if at.join(".git").exists() {
             return at.to_string_lossy().into_owned();
@@ -437,7 +753,7 @@ fn git_root(cwd: &str) -> String {
 }
 
 /// `record._event_exit`: an explicit int exit in the response wins; else the event kind decides.
-pub(super) fn event_exit(payload: &Map<String, Value>, resp: Option<&Value>, failed: bool) -> i64 {
+pub(crate) fn event_exit(payload: &Map<String, Value>, resp: Option<&Value>, failed: bool) -> i64 {
     if let Some(Value::Object(map)) = resp {
         for k in ["exitCode", "exit_code", "returncode", "code"] {
             if let Some(n) = map.get(k).and_then(Value::as_i64) {
@@ -690,10 +1006,23 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
         || (tool == "Bash" && !failed && coordination_write(env, &cmd, &mut cmd_cache));
     let sidechain = payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.is_empty());
     let (mut probed, mut root) = (None, String::new());
-    if DIRTYING.contains(&tool) && !sidechain && !event_wd.is_empty() && claim_probe(env, &sd, is_commit) {
-        probed = git_dirty(env, &event_wd);
-        if probed.is_some() {
-            root = git_root(&event_wd);
+    if DIRTYING.contains(&tool) && !sidechain && !event_wd.is_empty() {
+        let resolved_root = git_root(&event_wd);
+        let outside_git = Path::new(&event_wd).is_absolute() && resolved_root.is_empty();
+        if !outside_git {
+            let cache_root = if resolved_root.is_empty() { event_wd.as_str() } else { resolved_root.as_str() };
+            let readonly = tool == "Bash" && !is_commit && readonly_bash(env, &cmd, &mut cmd_cache);
+            let edit_tool = EDITS.contains(&tool) && !failed;
+            let may_mutate = is_commit || edit_tool || (tool == "Bash" && !readonly);
+            if may_mutate {
+                mark_worktree_mutated(cache_root);
+            }
+            if claim_probe(env, &sd, is_commit) {
+                probed = git_dirty_cached(env, &event_wd, cache_root, is_commit, readonly, edit_tool);
+                if probed.is_some() {
+                    root = if resolved_root.is_empty() { git_root(&event_wd) } else { resolved_root };
+                }
+            }
         }
     }
     let rc = event_exit(payload, resp, failed);
@@ -1132,5 +1461,336 @@ mod hardening_tests {
                 panic!("loop_signature blocked on FIFO");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dirty_cache_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fresh_dir(tag: &str) -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("record-dirty-cache-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_real_git(repo: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .status()
+            .expect("spawn real git");
+        assert!(st.success(), "git {args:?} failed in {}", repo.display());
+    }
+
+    fn init_clean_repo(repo: &Path) {
+        fs::create_dir_all(repo).unwrap();
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .arg(repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .expect("git init");
+        assert!(st.success());
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        run_real_git(repo, &["add", "a.txt"]);
+        run_real_git(repo, &["commit", "-q", "-m", "init"]);
+    }
+
+    fn make_counting_git_shim(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let log = dir.join("git-spawns.log");
+        let shim = dir.join("git-shim.sh");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        );
+        fs::write(&shim, body).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        (shim, log)
+    }
+
+    fn spawn_count(log: &Path) -> usize {
+        match fleetd_infra::fs::read_regular(log) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).lines().count(),
+            Err(_) => 0,
+        }
+    }
+
+    fn read_last_dirty(global_dir: &Path, sid: &str) -> Option<i64> {
+        let path = session_dir(global_dir, sid).join("counters.json");
+        let doc = read(&path)?;
+        Some(py_int(doc.get("last-dirty")))
+    }
+
+    fn backdate_probe_stamp(global_dir: &Path, sid: &str, secs_ago: f64) {
+        let path = session_dir(global_dir, sid).join("counters.json");
+        let mut doc = read(&path).expect("counters.json must exist");
+        doc.set("last-dirty-probe-at", PyJson::Float(now() - secs_ago));
+        write(&path, &doc);
+    }
+
+    fn bash_payload(sid: &str, wd: &Path, cmd: &str) -> Map<String, Value> {
+        serde_json::json!({
+            "session_id": sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "cwd": wd.to_string_lossy(),
+            "tool_input": { "command": cmd },
+            "tool_response": { "exitCode": 0, "stdout": "ok" },
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn write_payload(sid: &str, wd: &Path, file: &Path) -> Map<String, Value> {
+        serde_json::json!({
+            "session_id": sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Write",
+            "cwd": wd.to_string_lossy(),
+            "tool_input": { "file_path": file.to_string_lossy() },
+            "tool_response": { "ok": true },
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn dirty_probe_dedups_across_sessions_and_readonly_bash_and_invalidates_on_change() {
+        let dir = fresh_dir("dedup-inval");
+        let repo = dir.join("repo");
+        init_clean_repo(&repo);
+        let (shim, log) = make_counting_git_shim(&dir);
+        let settings = BTreeMap::new();
+        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+
+        with_git_bin(Some(&shim), || {
+            // 1. Cold cache: first read-only Bash spawns git status once -> clean (0).
+            record(&env, &bash_payload("s1", &repo, "git log -n 1"), 1_700_000_001.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 1, "cold probe must spawn git status once");
+            assert_eq!(read_last_dirty(&dir, "s1"), Some(0));
+
+            // 2. Sibling session on the exact same unchanged worktree: hits worktree cache (0 new spawns).
+            record(&env, &bash_payload("s2", &repo, "fleet q clock"), 1_700_000_002.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 1, "sibling session on unchanged worktree must reuse cached status");
+            assert_eq!(read_last_dirty(&dir, "s2"), Some(0));
+
+            // 3. Same session past its 30s probe window running read-only Bash on an unmutated worktree:
+            //    stat key unchanged and no mutating tool ran -> reuses cached status (0 new spawns).
+            backdate_probe_stamp(&dir, "s1", 60.0);
+            record(&env, &bash_payload("s1", &repo, "ls -la"), 1_700_000_062.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 1, "post-window read-only Bash on unmutated worktree must not respawn git status");
+            assert_eq!(read_last_dirty(&dir, "s1"), Some(0));
+
+            // 4. Real file edit + PostToolUse Write invalidates clean cache immediately -> detects dirty (1).
+            fs::write(repo.join("a.txt"), "two\n").unwrap();
+            record(&env, &write_payload("s3", &repo, &repo.join("a.txt")), 1_700_000_063.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 2, "Write after file edit must invalidate clean cache and re-probe");
+            assert_eq!(read_last_dirty(&dir, "s3"), Some(1));
+
+            // 5. Sibling session on the same dirty worktree within window reuses dirty=1 (0 new spawns).
+            record(&env, &bash_payload("s4", &repo, "git log -n 1"), 1_700_000_064.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 2, "sibling session on unchanged dirty worktree must reuse cached status");
+            assert_eq!(read_last_dirty(&dir, "s4"), Some(1));
+
+            // 6. Staging changes `.git/index` -> stat key changes -> invalidates immediately.
+            run_real_git(&repo, &["add", "a.txt"]);
+            record(&env, &bash_payload("s5", &repo, "ls"), 1_700_000_065.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 3, "index change must invalidate worktree cache immediately");
+            assert_eq!(read_last_dirty(&dir, "s5"), Some(1));
+
+            // 7. Real git commit + PostToolUse `git commit` probes immediately -> clean (0).
+            run_real_git(&repo, &["commit", "-q", "-m", "update a"]);
+            record(&env, &bash_payload("s1", &repo, "git commit -m 'update a'"), 1_700_000_066.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 4, "git commit must always probe immediately");
+            assert_eq!(read_last_dirty(&dir, "s1"), Some(0));
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_probe_skips_outside_git_and_honors_zero_window_and_symlink_fail_closed() {
+        let dir = fresh_dir("guards");
+        let (shim, log) = make_counting_git_shim(&dir);
+        let settings = BTreeMap::new();
+        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+
+        // 1. Outside any git repository: absolute cwd with no ancestor `.git` spawns zero git children.
+        let non_git = dir.join("not-a-repo");
+        fs::create_dir_all(&non_git).unwrap();
+        with_git_bin(Some(&shim), || {
+            record(&env, &bash_payload("s-out", &non_git, "ls"), 1_700_000_001.0, None).unwrap();
+        });
+        assert_eq!(spawn_count(&log), 0, "outside-git absolute cwd must not spawn git status");
+
+        // 2. `record.dirty_probe_s = 0` means every call probes (no cache reuse).
+        let repo = dir.join("repo-zero");
+        init_clean_repo(&repo);
+        let mut zero_settings = BTreeMap::new();
+        zero_settings.insert("record.dirty_probe_s".to_string(), serde_json::json!(0));
+        let zero_env = Env { global_dir: &dir, state_root: &dir, settings: &zero_settings, home: None };
+        with_git_bin(Some(&shim), || {
+            record(&zero_env, &bash_payload("s-z1", &repo, "ls"), 1_700_000_002.0, None).unwrap();
+            record(&zero_env, &bash_payload("s-z2", &repo, "ls"), 1_700_000_003.0, None).unwrap();
+        });
+        assert_eq!(spawn_count(&log), 2, "record.dirty_probe_s=0 must probe every call without cache reuse");
+
+        // 3. Symlinked `.git`: fail closed (must not cache).
+        let real_git_repo = dir.join("real-git-target");
+        init_clean_repo(&real_git_repo);
+        let sym_repo = dir.join("sym-repo");
+        fs::create_dir_all(&sym_repo).unwrap();
+        std::os::unix::fs::symlink(real_git_repo.join(".git"), sym_repo.join(".git")).unwrap();
+        with_git_bin(Some(&shim), || {
+            record(&env, &bash_payload("s-sym1", &sym_repo, "ls"), 1_700_000_004.0, None).unwrap();
+            record(&env, &bash_payload("s-sym2", &sym_repo, "ls"), 1_700_000_005.0, None).unwrap();
+        });
+        assert_eq!(spawn_count(&log), 4, "symlinked .git must fail closed and not reuse cache");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutating_bash_inside_window_invalidates_readonly_fast_path_for_subdir_edit() {
+        let dir = fresh_dir("subdir-mut");
+        let repo = dir.join("repo");
+        init_clean_repo(&repo);
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub/nested.txt"), "v1\n").unwrap();
+        run_real_git(&repo, &["add", "sub/nested.txt"]);
+        run_real_git(&repo, &["commit", "-q", "-m", "add nested"]);
+
+        let (shim, log) = make_counting_git_shim(&dir);
+        let settings = BTreeMap::new();
+        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+        let repo_root = repo.to_string_lossy().into_owned();
+
+        with_git_bin(Some(&shim), || {
+            // 1. Cold read-only Bash probes once -> clean.
+            record(&env, &bash_payload("s1", &repo, "ls"), 1_700_000_001.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 1);
+            assert_eq!(read_last_dirty(&dir, "s1"), Some(0));
+
+            // 2. Mutating Bash modifies a nested file inside the 30s session throttle window
+            //    (root dir mtime & .git/index unchanged; claim_probe returns false, but possibly_mutated is set).
+            fs::write(repo.join("sub/nested.txt"), "v2\n").unwrap();
+            record(
+                &env,
+                &bash_payload("s1", &repo, "echo v2 > sub/nested.txt"),
+                1_700_000_005.0,
+                None,
+            )
+            .unwrap();
+            assert_eq!(spawn_count(&log), 1, "still inside session 30s throttle window");
+
+            // 3. Past the 30s window (45s < 300s readonly_ttl), a read-only Bash must NOT hit readonly_ttl
+            //    because possibly_mutated was armed -> re-probes and detects dirty=1 immediately.
+            backdate_probe_stamp(&dir, "s1", 60.0);
+            test_age_worktree_cache(&repo_root, std::time::Duration::from_secs(45));
+            record(&env, &bash_payload("s1", &repo, "ls"), 1_700_000_065.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 2, "mutating Bash inside window must invalidate readonly fast path");
+            assert_eq!(read_last_dirty(&dir, "s1"), Some(1));
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_worktree_caches_and_invalidates_on_head_ref_move() {
+        let dir = fresh_dir("linked-wt");
+        let main_repo = dir.join("main");
+        init_clean_repo(&main_repo);
+        let linked_wt = dir.join("wt-linked");
+        run_real_git(
+            &main_repo,
+            &["worktree", "add", "-q", "-b", "feat-linked", linked_wt.to_str().unwrap()],
+        );
+
+        let (shim, log) = make_counting_git_shim(&dir);
+        let settings = BTreeMap::new();
+        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+
+        with_git_bin(Some(&shim), || {
+            // Cold probe on linked worktree (`.git` is a regular gitdir pointer file + `commondir`).
+            record(&env, &bash_payload("s1", &linked_wt, "git log -n 1"), 1_700_000_001.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 1);
+            assert_eq!(read_last_dirty(&dir, "s1"), Some(0));
+
+            // Sibling session on the same linked worktree hits cache (0 new spawns).
+            record(&env, &bash_payload("s2", &linked_wt, "fleet q clock"), 1_700_000_002.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 1, "linked worktree must cache across sibling sessions");
+            assert_eq!(read_last_dirty(&dir, "s2"), Some(0));
+
+            // External commit advances the linked worktree's branch ref in common dir -> invalidates cache!
+            fs::write(linked_wt.join("a.txt"), "branch edit\n").unwrap();
+            run_real_git(&linked_wt, &["add", "a.txt"]);
+            run_real_git(&linked_wt, &["commit", "-q", "-m", "advance branch"]);
+            record(&env, &bash_payload("s3", &linked_wt, "ls"), 1_700_000_003.0, None).unwrap();
+            assert_eq!(spawn_count(&log), 2, "ref/index move in linked worktree must invalidate cache");
+            assert_eq!(read_last_dirty(&dir, "s3"), Some(0));
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_bash_classifier_fails_closed_on_mutations_and_redirects() {
+        let dir = fresh_dir("ro-cls");
+        let mut settings = BTreeMap::new();
+        settings.insert("assistant.command".to_string(), serde_json::json!(["codeassist", "pa"]));
+        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+
+        let check = |cmd: &str| {
+            let mut cache = None;
+            readonly_bash(&env, cmd, &mut cache)
+        };
+
+        for safe in [
+            "ls -la 2>/dev/null",
+            "git log -n 5 --oneline",
+            "cd /example/wt && git diff HEAD --stat",
+            "fleet q clock --passes 2>&1",
+            "fleet chat wait --seat demo-seat",
+            "fab job status job_123",
+            "codeassist pa check src/lib.rs",
+            "cat Cargo.toml | grep name | head -n 5",
+        ] {
+            assert!(check(safe), "expected read-only Bash: {safe}");
+        }
+
+        for unsafe_cmd in [
+            "echo hi > out.txt",
+            "echo hi >> out.txt",
+            "ls $(touch pwn)",
+            "ls `touch pwn`",
+            "sort -o out.txt in.txt",
+            "fd -x rm",
+            "git -c core.fsmonitor=x status",
+            "git add a.txt",
+            "git commit -m msg",
+            "python3 -c 'print(1)'",
+            "rm -f a.txt",
+            "sed -i 's/a/b/' a.txt",
+            "fleet land --apply",
+            "codeassist pa pa_run src/lib.rs",
+        ] {
+            assert!(!check(unsafe_cmd), "expected mutating/unsafe Bash: {unsafe_cmd}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

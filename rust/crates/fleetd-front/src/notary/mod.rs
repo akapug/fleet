@@ -21,7 +21,7 @@ use witness::Witnesses;
 
 pub const USAGE: &str = "usage: fleet notary status SEAT [--log PATH] [--audit] [--json]
        fleet notary digest SEAT [--log PATH] [--since ISO] [--until ISO] [--embedder URL] [--json]
-What a seat's agents asked to run through its model proxy, from the proxy's notary log: `status` is one line (entries recorded, the last head fabd's witness kept, and whether the log is unaltered since witnessed, self-signed only or ALTERED at entry N); `digest` sorts a period's calls for a person, the record and the sorter's opinion shown apart. SEAT's log is the `notary.log` in its proxy config, or --log. `status` checks the log against the witness's FIRST and LATEST kept heads: an endpoint check, which does not look at the heads kept between them. `status --audit` is the whole check: it reads every head the witness keeps and verifies the log from its first byte against each one, exits 3 when any page of them did not arrive, and runs outside the resident (fleet notary answers with the line to run), since it takes longer than a resident call may.";
+What a seat's agents asked to run, from its proxy or hook-recorded notary log: `status` is one line (entries recorded, the last head fabd's witness kept, and whether the log is unaltered since witnessed, self-signed only or ALTERED at entry N); `digest` sorts a period's calls for a person, the record and the sorter's opinion shown apart. SEAT's log is the `notary.log` in its proxy config, its hook-recorded `notary/notary.jsonl`, or --log. `status` checks the log against the witness's FIRST and LATEST kept heads: an endpoint check, which does not look at the heads kept between them. `status --audit` is the whole check: it reads every head the witness keeps and verifies the log from its first byte against each one, exits 3 when any page of them did not arrive, and runs outside the resident (fleet notary answers with the line to run), since it takes longer than a resident call may.";
 const DISCLAIMER: &str = "Notary receipt shows the record unaltered, its origin, and what that executor saw; not that the work is right.";
 const MIN_BUDGET: i64 = 1 << 20;
 
@@ -397,7 +397,10 @@ impl Notary {
             Err(why) => (None, None, why, None),
         };
         let bad_value = || answer(vec![format!("{seat}: the notary log could not be read: ValueError")], 3);
-        let param = fleetd_infra::slhdsa::param(&limits.param).ok_or_else(bad_value)?;
+        let param_name = chain::text(genesis, "param")
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&limits.param);
+        let param = fleetd_infra::slhdsa::param(param_name).ok_or_else(bad_value)?;
         let box_hex = witnessed.iter().flatten().find_map(|w| chain::text(w, "box_pk").filter(|k| !k.is_empty())).or_else(|| chain::text(genesis, "pk")).unwrap_or("");
         let (box_pk, witness_pk) = fleetd_infra::crypto::hex_decode_lower(box_hex).zip(pk.as_deref().map_or(Some(None), |p| fleetd_infra::crypto::hex_decode_lower(p).map(Some))).ok_or_else(bad_value)?;
         let (words, at, entries, cold) = if audit && witnessed.is_none() {
@@ -799,6 +802,26 @@ pub fn cold_main(args: &[String]) -> i32 {
             return 1;
         }
         let (rc, stdout, stderr) = witness::witness_put_cli(&args[1..], &buf);
+        if !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        return rc;
+    }
+    if matches!(args.first().map(String::as_str), Some("witness-seat" | "witness_seat")) {
+        let (rc, stdout, stderr) = witness::witness_seat_cli(&args[1..]);
+        if !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        return rc;
+    }
+    if matches!(args.first().map(String::as_str), Some("write-land-receipt" | "write_land_receipt")) {
+        let (rc, stdout, stderr) = receipt::write_land_receipt_cli(&args[1..]);
         if !stdout.is_empty() {
             print!("{stdout}");
         }

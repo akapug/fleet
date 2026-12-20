@@ -74,8 +74,51 @@ pub const GC_FACTS: &[&str] = &[
 ];
 
 const GC_KEEP_PREFIXES: &[&str] = &[
-    "reaped ", "SKIP ", "FAILED", "fill:", "target-cap:", "class ", "gc:", "out-volume:",
+    "reaped ", "SKIP ", "FAILED", "fill:", "target-cap:", "class ", "gc:", "out-volume:", "cold:",
 ];
+
+/// disk.cold_mirrors_pct as fabd ships it (src/diskdefaults.json): 0, so no node moves a mirror to its cold tier until its
+/// catalog row sets the line (`[node.disk.settings] "disk.cold_mirrors_pct"`).
+pub const DEFAULT_COLD_MIRRORS_PCT: u64 = 0;
+
+/// What one node's pass reads of its rendered disk policy (`<state>/disk/nodes/<host>.json`, fabd_node::apply_disk) for its
+/// cold mirrors (REMOTE_GC_SH $16-$23). No policy, or one that does not read, is the shipped default: nothing moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdMirrors {
+    pub pct: u64, pub cold: String, pub subdir: String, pub node: String,
+    pub keep_free_permille: u64, pub max_move_gb: u64, pub max_moves: u64,
+    /// The rendered policy itself, which the pass keeps on the node as `<root>/state/disk.json`.
+    pub doc: String,
+}
+
+impl ColdMirrors {
+    fn off(host: &str) -> Self {
+        Self { pct: DEFAULT_COLD_MIRRORS_PCT, cold: String::new(), subdir: "fab-disk".into(), node: host.to_owned(),
+            keep_free_permille: 100, max_move_gb: 60, max_moves: 4, doc: String::new() }
+    }
+
+    /// `host`'s policy as the door rendered it under `state_dir`.
+    pub fn read(state_dir: &Path, host: &str) -> Self {
+        let off = Self::off(host);
+        if host.is_empty() || host.starts_with('.') || host.contains('/') { return off; }
+        let Ok(bytes) = read_regular(&state_dir.join(crate::fabd_node::NODE_DISK_DIR).join(format!("{host}.json"))) else { return off };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { return off };
+        if doc.get("schema").and_then(Value::as_str) != Some("fab-disk-policy/2") { return off; }
+        let s = &doc["settings"];
+        let u = |k: &str, d: u64| s.get(k).and_then(Value::as_u64).unwrap_or(d);
+        let frac = s.get("cold_keep_free_frac").and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(0.1).clamp(0.0, 1.0);
+        Self {
+            pct: u("cold_mirrors_pct", off.pct),
+            cold: doc["disks"]["cold"]["path"].as_str().filter(|p| !p.contains('{')).unwrap_or("").to_owned(),
+            subdir: s.get("cold_subdir").and_then(Value::as_str).unwrap_or(&off.subdir).to_owned(),
+            node: doc.get("node").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(host).to_owned(),
+            keep_free_permille: (frac * 1000.0).round() as u64,
+            max_move_gb: u("max_move_gb_per_run", off.max_move_gb),
+            max_moves: u("max_moves_per_run", off.max_moves),
+            doc: serde_json::to_string(&doc).unwrap_or_default(),
+        }
+    }
+}
 
 pub const HOT_FILL_SH: &str = r#"H=${FAB_HOT_BASE:-$R/hot}; [ -e "$H" ] || H=$R
 df -Pk -- "$H" 2>/dev/null | awk 'NR==2 {print $3, $4}'
@@ -480,7 +523,10 @@ impl NodeGcBook {
         let docker_s = if pol.gc_docker { "1" } else { "0" };
         let (grace_s, keep_s, keep_max_s) = (pol.gc_docker_grace_s.to_string(), pol.gc_docker_keep_default_s.to_string(), pol.gc_docker_keep_max_s.to_string());
         let opts = SshCallOpts { timeout: Some(Duration::from_secs(self.policy.gc_timeout_s)), own: true, ..SshCallOpts::default() };
-        let out = runner.ssh(host, REMOTE_GC_SH, &[&days_s, &fill_s, reclaim_s, &pol.gc_docker_reclaim_image, &cap_s, &idle_s, &sweep_s, &child_s, &cache_s, &floor_s, &waiter_s, docker_s, &grace_s, &keep_s, &keep_max_s], opts).map_err(|e| e.message)?;
+        let cold = self.path.parent().map_or_else(|| ColdMirrors::off(host), |dir| ColdMirrors::read(dir, host));
+        let (cpct, cpm, cgb, cn) = (cold.pct.to_string(), cold.keep_free_permille.to_string(), cold.max_move_gb.to_string(), cold.max_moves.to_string());
+        let out = runner.ssh(host, REMOTE_GC_SH, &[&days_s, &fill_s, reclaim_s, &pol.gc_docker_reclaim_image, &cap_s, &idle_s, &sweep_s, &child_s, &cache_s, &floor_s, &waiter_s, docker_s, &grace_s, &keep_s, &keep_max_s,
+            &cpct, &cold.cold, &cold.subdir, &cold.node, &cpm, &cgb, &cn, &cold.doc], opts).map_err(|e| e.message)?;
         if out.rc == 75 && out.stdout.starts_with("gc: busy: ") {
             return Ok(Err(out.stdout.lines().next().unwrap_or("gc: busy: busy").to_owned()));
         }

@@ -130,7 +130,7 @@ pub(crate) fn ended(proc_root: &Path, pid: i32, born: Option<u64>) -> bool {
     match crate::wake::relaunch::stat_info(proc_root, pid) {
         Err(std::io::ErrorKind::NotFound) => true,
         Err(_) => false,
-        Ok((state, _)) if state == "Z" => true,
+        Ok((state, _)) if matches!(state.as_str(), "Z" | "X" | "x") => true,
         Ok((_, now)) => born.is_some_and(|b| b != now),
     }
 }
@@ -193,7 +193,7 @@ fn still_in_pane(host: &dyn PaneHost, target: &crate::host::Pane, pids: &BTreeMa
     pids.iter().any(|(&pid, born)| {
         let in_session = i64::from(pid) == leader || census.rows.iter().any(|r| r.pid == pid && r.leader.map(i64::from) == Some(leader));
         in_session && born.is_some() && crate::wake::relaunch::stat_info(proc_root, pid)
-            .is_ok_and(|(state, at)| state != "Z" && *born == Some(at))
+            .is_ok_and(|(state, at)| !matches!(state.as_str(), "Z" | "X" | "x") && *born == Some(at))
     })
 }
 
@@ -235,7 +235,7 @@ fn escalate_live(live: &BTreeMap<i32, Option<u64>>, sig: i32) -> bool {
 /// End `seat`'s live process `how` and wait for it: `Ok(typed)` (what went into its pane) once every one of its processes
 /// is gone, else `Err(why)`, with nothing started. `still` is asked last before the first key or close: an `Err` of it
 /// leaves the process untouched ([`TURN_STARTED`]). `verb` heads each refusal (`fleet seat relaunch --now`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // stop-and-start inputs: seat, record, census, pane host, bounds, clock
 pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, how: &Stop<'_>, still: &dyn Fn() -> Result<(), String>, bounds: &Bounds, verb: &str, clock: &mut BoxClock<'_>) -> Result<Vec<String>, String> {
     let (target, pids) = custody_target(host, seat, record, census, proc_root, verb)?;
     let handle = target.handle.clone();
@@ -502,6 +502,42 @@ mod hardening_w3_tests {
         assert!(!ended(proc_root, pid, Some(stat.starttime)), "matching birth must not read as ended");
         assert!(ended(proc_root, pid, Some(stat.starttime.wrapping_add(1))), "mismatched birth proves pid reuse");
         assert!(ended(proc_root, 999_999_999, None), "absent pid must read as ended");
+    }
+
+    #[test]
+    fn exit_dead_stat_reads_as_ended_and_gone() {
+        let root = std::env::temp_dir().join(format!("fleet-relaunchstop-exit-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pid_dir = root.join("4242");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let write_state = |state: &str| {
+            let line = format!(
+                "4242 (sh) {state} 1 4242 4242 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0 0\n"
+            );
+            std::fs::write(pid_dir.join("stat"), line).unwrap();
+        };
+        let mark = crate::wake::relaunch::ResidentMark { pid: 4242, born: Some(777) };
+
+        write_state("S");
+        assert!(!ended(&root, 4242, Some(777)));
+        assert_eq!(crate::wake::relaunch::check_writer(&root, &mark), crate::wake::relaunch::WriterState::Alive);
+        assert_eq!(crate::wake::rebind::proc_birth_identity(&root, 4242).as_deref(), Some("proc:777"));
+
+        for dead in ["Z", "X", "x"] {
+            write_state(dead);
+            assert!(ended(&root, 4242, Some(777)), "state {dead} must read as ended");
+            assert_eq!(
+                crate::wake::relaunch::check_writer(&root, &mark),
+                crate::wake::relaunch::WriterState::Gone,
+                "state {dead} must read as WriterState::Gone",
+            );
+            assert_eq!(
+                crate::wake::rebind::proc_birth_identity(&root, 4242),
+                None,
+                "state {dead} must carry no live birth identity",
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

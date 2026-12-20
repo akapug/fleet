@@ -406,18 +406,18 @@ mod tests {
     fn suite_allow_non_snake_case_with_comment_stays_atomic_and_composes() {
         let base_entry = concat!(
             "#[allow(non_snake_case)] // the duty ledger's settings_read case name maps '.' to '__'\n",
-            "#[path = \"prior_setting_friction__cost_top.rs\"]\n",
-            "mod prior_setting_friction__cost_top;\n",
+            "#[path = \"setting_friction__cost_top.rs\"]\n",
+            "mod setting_friction__cost_top;\n",
         );
         let ours_entry = concat!(
             "#[allow(non_snake_case)] // the duty ledger's settings_read case name maps '.' to '__'\n",
-            "#[path = \"prior_setting_friction__why_shown.rs\"]\n",
-            "mod prior_setting_friction__why_shown;\n",
+            "#[path = \"setting_friction__why_shown.rs\"]\n",
+            "mod setting_friction__why_shown;\n",
         );
         let theirs_entry = concat!(
             "#[allow(non_snake_case)] // the duty ledger's settings_read case name maps '.' to '__'\n",
-            "#[path = \"prior_setting_hook_tail__start_bound_ms.rs\"]\n",
-            "mod prior_setting_hook_tail__start_bound_ms;\n",
+            "#[path = \"setting_hook_tail__start_bound_ms.rs\"]\n",
+            "mod setting_hook_tail__start_bound_ms;\n",
         );
 
         // Two lanes appending non-snake-case suite entries compose cleanly, preserving each allow->path->mod unit.
@@ -433,8 +433,8 @@ mod tests {
             "#[allow(non_snake_case)] // the duty ledger's settings_read case name maps '.' to '__'\n",
             "#[path = \"intruder.rs\"]\n",
             "mod intruder;\n",
-            "#[path = \"prior_setting_friction__cost_top.rs\"]\n",
-            "mod prior_setting_friction__cost_top;\n",
+            "#[path = \"setting_friction__cost_top.rs\"]\n",
+            "mod setting_friction__cost_top;\n",
         );
         let split_outcome = merge_mod_decls(base_entry, split_ours, &theirs);
         assert!(

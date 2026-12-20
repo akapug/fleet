@@ -12,7 +12,7 @@
   "client.keep_on_loss": 1,
   "client.door_probe_s": 2,
   "client.door_remember_s": 60,
-  "client.door_restart_wait_s": 20,
+  "client.door_restart_wait_s": 60,
   "client.submit_full_attempts": 6,
   "client.submit_full_backoff_s": 2,
   "client.hub_port_place_wait_s": 1800,

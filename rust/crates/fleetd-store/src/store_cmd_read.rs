@@ -169,7 +169,7 @@ fn hooktext_from_store_id(eid: &str) -> Option<String> {
             "A row you called paused on capacity has an idle capable seat: move it, or say what actually blocks it. A re-stop ",
             "passes. ",
             "The claim is false when the row's own holder is in a dry family (capacity `dry_mode`: WALLED, or a ",
-            "table mode whose pace rule is zero; SIP is not dry, it rebuilds room) AND a seat of a family that can still ",
+            "table mode whose pace rule is zero; SIP is not dry, it recovers room) AND a seat of a family that can still ",
             "take work has idle lanes. A line that names no row, a row whose holder is not dry, or a row with no idle ",
             "capable seat passes; a row whose holder's family or the idle reading did not read is UNKNOWN and passes. The ",
             "same line never blocks twice."

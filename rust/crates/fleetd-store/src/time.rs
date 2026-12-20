@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn prior_offset_iso8601_round_trip() {
+    fn offset_iso8601_round_trip() {
         const TARGET_SECS: i64 = 1_796_289_938;
         const TARGET_ISO: &str = "2026-12-03T09:25:38Z";
 

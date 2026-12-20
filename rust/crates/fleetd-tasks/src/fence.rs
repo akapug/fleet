@@ -215,7 +215,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_file_and_its_token_are_priors_bytes() {
+    fn the_file_and_its_token_match_canonical_utf8_bytes() {
         let before = Point {
             path: "/s/_global/follow.jsonl".into(),
             identity: [2049, 131, 10, 1700000000000000000, 1700000000000000001],

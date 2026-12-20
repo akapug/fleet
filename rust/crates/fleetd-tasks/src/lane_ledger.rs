@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_listing_is_priors_shape_own_work_only_on_the_sessions_own() {
+    fn the_shell_listing_carries_own_work_only_on_the_sessions_own() {
         let shells = SessionShells {
             own: vec![shell("bwork001", true)],
             unknown: vec![shell("bunproven1", false)],
@@ -319,7 +319,7 @@ mod tests {
             ..SessionShells::default()
         };
         let listed = shells_json(&shells, 160.0);
-        assert_eq!(listed["own"][0]["age_s"], json!(60), "age_s is whole seconds, as prior's int(now - started): {listed}");
+        assert_eq!(listed["own"][0]["age_s"], json!(60), "age_s is whole seconds (truncated now - started): {listed}");
         assert!(listed["unknown"][0].get("work").is_none(), "an unproven shell carries no work key: {listed}");
         assert!(listed["pending"][0].get("work").is_none(), "a pending shell carries no work key: {listed}");
         let unread = shells_json(&SessionShells::unread("the process table did not read (proc gone)"), 160.0);

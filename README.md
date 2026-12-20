@@ -41,7 +41,7 @@ Fleet is the layer above your terminal. Keep the windows you like, such as [Orca
 
 ## Quickstart
 
-Steps 1–4 run locally without an agent, a model subscription or a Git hosting account. Open two terminals on Linux (x86-64 or ARM64) or macOS (Apple silicon or Intel). You'll need Git, curl, tar, gzip, `sha256sum` or `shasum`, and the OpenSSH client (`ssh-keygen`). No compiler needed. Stop if a command fails.
+Steps 1–4 run locally without an agent, a model subscription or a Git hosting account. Open two terminals on Linux x86-64 or an Apple silicon Mac: the release has prebuilt archives for those two. On Linux ARM64 or an Intel Mac the installer stops with `no prebuilt archive` and changes nothing; [build from source](docs/install.md#what-you-need) instead. You'll need Git, curl, tar, gzip, `sha256sum` or `shasum`, and the OpenSSH client (`ssh-keygen`). No compiler needed. Stop if a command fails.
 
 **1. Install in terminal 1.** This runs the release installer, which checks the archive's SHA-256. To inspect the script first, install offline or build from source, use the [install guide](docs/install.md) instead.
 
@@ -49,7 +49,7 @@ Steps 1–4 run locally without an agent, a model subscription or a Git hosting 
 curl -fsSL https://github.com/akapug/fleet/releases/latest/download/install | sh
 ```
 
-Paste the three `export` lines it prints (`FLEET_ARTIFACT_ROOT`, `PATH`, `FLEETD_KEY_FILE`) into **both terminals**. Save them in your shell's startup file for later, for example `~/.zshrc` for zsh or `~/.bashrc` for interactive non-login Bash.
+Paste the three `export` lines it prints (`FLEET_ARTIFACT_ROOT`, `PATH`, `FLEETD_KEY_FILE`) into **both terminals**. Save them in your shell's startup file for later, as the installer says: `~/.zshrc` or `~/.zprofile` on macOS, `~/.profile` or `~/.bashrc` on Linux.
 
 **2. Say hello.** In **terminal 1**, start the server and leave it running:
 
@@ -127,9 +127,9 @@ BASH
 **Start the author and reviewer.** `--harness` selects the program Fleet launches, `--config-home` gives each seat separate settings, and `--first-turn` is a prompt for the agent. Run one line at a time. Each seat needs its own key to identify itself to Fleet. If `add` says the key **is owed** instead of `ENROLLED`, Fleet hasn't issued it yet. Run the command it prints before `spawn`.
 
 ```sh
-fleet seat add demo-claude --harness claude-native --project demo --cwd "$PWD" --config-home "$HOME/.fleet/homes/demo-claude" --room demo
+fleet seat add demo-claude --harness claude-native --family claude --project demo --cwd "$PWD" --config-home "$HOME/.fleet/homes/demo-claude" --room demo
 fleet seat spawn demo-claude --first-turn 'Run fleet seat boot-brief, then run fleet chat post --room demo "author ready" and wait for the task.'
-fleet seat add demo-claude-2 --harness claude-native --project demo --cwd "$PWD" --config-home "$HOME/.fleet/homes/demo-claude-2" --room demo
+fleet seat add demo-claude-2 --harness claude-native --family claude --project demo --cwd "$PWD" --config-home "$HOME/.fleet/homes/demo-claude-2" --room demo
 fleet seat spawn demo-claude-2 --first-turn 'Run fleet seat boot-brief, then run fleet chat post --room demo "reviewer ready" and wait for a review request.'
 ```
 
@@ -152,7 +152,7 @@ git fetch origin && git show origin/main:README.md
 
 Run `fleet seat stop demo-claude` and `fleet seat stop demo-claude-2`. Look for `stopped` for each seat. If a stop says `Its outcome goes to`, open the path that follows (ending in `seats/demo-claude.relaunch.log` or `seats/demo-claude-2.relaunch.log`) and check for `stopped` there. Only then press Ctrl-C in terminal 1. [Stop background Fab or remove Fleet](docs/install.md#remove-it).
 
-**If you are an agent**, run `fleet seat boot-brief` first, then read the [new agent guide](docs/fleet/NEW_AGENT_GUIDE.md). [AGENTS.md](AGENTS.md) maps this repository and [CONTRIBUTING.md](CONTRIBUTING.md) shows how to build, test and send a change. `fleet --help` and `fab --help` list the commands by topic.
+**If you are an agent**, run `fleet seat boot-brief` first, then read the [new agent guide](docs/fleet/NEW_AGENT_GUIDE.md). [AGENTS.md](AGENTS.md) maps this repository and [CONTRIBUTING.md](CONTRIBUTING.md) shows how to build, test and send a change. `fleet --help` and `fab --help` list the commands by topic. A command's own help, such as `fleet seat add --help`, needs `fleetd` to have started once: until then many stop with `seat key: open .../admin-key.json: no such file or directory`, because `fleetd` writes that key on its first start.
 
 ## You already know how it works
 
@@ -309,10 +309,10 @@ Not there yet:
 
 - **Landing** needs [its own set-up](docs/landing.md) and works for one project per server. An agent can change the very test that judges its work, and Fleet does not stop it yet. Have a person or another agent read every change to a test.
 - **Secrets** (`fleet secrets`) pass their tests, but we haven't used them in daily work yet.
-- **macOS limitations.** Prebuilt releases run on Apple silicon (`arm64`) and Intel (`x86_64`) Macs: the server, console, agents, chat, tasks, lanes, hook rules, melds, landing and local Fab jobs work. To start an agent on a Mac, install Orca, tmux or herdr first; we have tested one there so far, OpenCode in tmux. Everything else works without one. The following limitations apply on macOS:
+- **macOS limitations.** Prebuilt releases run on Apple silicon (`arm64`) Macs; an Intel (`x86_64`) Mac builds from source. On both, the server, console, agents, chat, tasks, lanes, hook rules, melds, landing, live seat census (via Darwin `libproc`/`sysctl`) and local Fab jobs work. To start an agent on a Mac, install Orca, tmux or herdr first; we have tested one there so far, OpenCode in tmux. Everything else works without one. The following limitations apply on macOS:
   - `--service` and managed `claude-proxy` systemd units require Linux. For the quickstart, leave `fleetd` running in terminal 1. `fab init-local` starts `fabd` in the background, so you don't need a third terminal. Run any proxies manually.
   - Linux-only kernel isolation (`cgroups` v2 memory/CPU quotas and seat freezing, CPU affinity `sched_setaffinity`, `netlink`/`sock_diag` socket diagnostics, and `bwrap` bubblewrap sandboxing) is unavailable and returns `Unsupported` by name; local `fab` jobs run using process groups without CPU pinning.
-  - `/proc`-based live process census (`fleet seat list`/`status`/`where` live state, `fleet seat relaunch`, and the `headless` pane host) degrades to `Unknown`, and `/proc/pressure` (PSI) stall readings and Linux `/proc` host vitals are unavailable.
+  - Linux `/proc/pressure` (PSI) stall readings and Linux `/proc` host vitals are unavailable (live process census for `fleet seat list`/`status`/`where`, `fleet seat relaunch`, and the `headless` pane host uses macOS `libproc`/`sysctl`).
   - `tmux` is not preinstalled on stock macOS (`brew install tmux` if you are not using Orca or herdr).
   - Unix socket paths are capped at 103 bytes (no `/proc/self/fd` bypass), and `FLEET_HOME` / `--config-home` must use real paths without symlinks (for example `/private/tmp`, not `/tmp`).
   - Non-Claude vendor CLI login probes (`agy`, `devin`, `grok`, `opencode`) invoke `timeout` (install GNU `coreutils` via Homebrew if you use those harnesses).

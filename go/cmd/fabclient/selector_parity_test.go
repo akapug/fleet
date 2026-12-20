@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestSelectorResourcePreviewFlagsMatchPrior(t *testing.T) {
+func TestSelectorResourcePreviewFlags(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	for _, name := range []string{"FAB_MIN_CORE_SPEED", "FAB_EXCLUDE_HOSTS"} {
 		t.Setenv(name, "") // restored after the test
@@ -71,7 +71,7 @@ func TestSelectorResourcePreviewFlagsMatchPrior(t *testing.T) {
 		for _, bad := range [][]string{{"--exact", "why"}, {"--cores", "2:8", "--exact", "why"}, {"--cores", "all", "--exact", "why"}} {
 			code, stderr, req = submit(append(bad, "--", "true")...)
 			if code == 0 || req != nil || !strings.Contains(stderr, "fab: --exact WHY needs --cores N (one number, no MIN:MAX)") {
-				t.Fatalf("%v: exit=%d req=%v stderr=%q, want prior's --exact refusal", bad, code, req, stderr)
+				t.Fatalf("%v: exit=%d req=%v stderr=%q, want --exact refusal", bad, code, req, stderr)
 			}
 		}
 	})
@@ -86,7 +86,7 @@ func TestSelectorResourcePreviewFlagsMatchPrior(t *testing.T) {
 		for _, pair := range [][]string{{"--p0", "--research"}, {"--p0", "--priority", "normal"}, {"--research", "--priority=p0"}} {
 			code, stderr, req := submit(append(pair, "--", "true")...)
 			if code == 0 || req != nil || !strings.Contains(stderr, "fab: --p0, --research and --priority are one option; name only one") {
-				t.Fatalf("%v: exit=%d req=%v stderr=%q, want prior's one-option refusal", pair, code, req, stderr)
+				t.Fatalf("%v: exit=%d req=%v stderr=%q, want one-option refusal", pair, code, req, stderr)
 			}
 		}
 	})

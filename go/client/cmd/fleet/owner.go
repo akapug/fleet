@@ -15,8 +15,6 @@ import (
 	"github.com/akapug/fleet/client/internal/sock"
 )
 
-const ownerTimeoutMs = 30000
-
 // ownerBodyVerbs always read stdin for their body.
 var ownerBodyVerbs = map[string]bool{"fleet decide file": true, "fleet decide revise": true, "fleet asks add": true}
 
@@ -42,8 +40,6 @@ func ownerReadsBody(verb string, args []string) bool {
 		}
 	}
 	if args[0] == "revise" && len(args) > 1 {
-		// A criteria revise takes no word but the id (fleetd/goalcriteria.py FLAGS); any other word (--next, --due, --bar)
-		// is a timed revise, which has no body. Reading for one hung seats' `fab goal revise task/N --next ...` in read(0).
 		if !strings.Contains(args[1], "/") || strings.HasPrefix(args[1], "goal/") {
 			return false
 		}
@@ -96,7 +92,7 @@ func ownerVerb(verb string) func(args []string) {
 }
 
 func runOwner(verb string, args []string) {
-	sockPath, keyFile, timeoutMs := "", "", ownerTimeoutMs
+	sockPath, keyFile, timeoutMs := "", "", -1 // auto: owner.run's client.op_deadline_ms (30000, floored at the handler deadline)
 	if verb == "fab preread" {
 		// Each configured provider leg has its own timeout. The caller may still
 		// give --timeout, but a whole council is not capped by the queue default.
@@ -143,8 +139,7 @@ parsed:
 			fields["body"] = body
 		}
 	}
-	// A listing past one page (fab dispatch list, fab owed) prints page by page as it arrives (fleetd/pager.py); resp is then
-	// the rest of it, its lines already printed.
+	timeoutMs = opTimeoutMs(sockPath, "owner.run", timeoutMs)
 	resp, err := callOpTo(sockPath, chatKeyPath(keyFile), time.Duration(timeoutMs)*time.Millisecond, proto.Request{Op: "owner.run", Fields: fields}, os.Stdout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", verb, err)

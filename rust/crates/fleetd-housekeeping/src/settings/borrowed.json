@@ -154,6 +154,17 @@
       "min": 0,
       "max": 365,
       "doc": "How many days a binary or Orca daemon may run behind the newest before Health and the upgrades watcher flag it overdue."
+    },
+    "seats.estate_defaults_file": {
+      "type": "text",
+      "default": "estate-defaults.json",
+      "empty_ok": true,
+      "doc": "This node's estate defaults file, whose `home_settings` effort rows are the effort policy each claude seat's home is judged by: a row's `keys` name the settings.json key path ([\"effortLevel\"] for every name Claude Code does not list, [\"modelSettings\", model, \"effortLevel\"] for one it does), `value` the level it must hold, and `retired` the values an earlier policy wrote. A relative name is under the fleet global dir; an absolute one stands; empty means no policy, so the seat doctor's `effort` check reads n/a. Read whole by fleetd's effort module; only the effort rows are read today, and nothing writes them (the provisioning act, has no 0.1 verb)."
+    },
+    "seat.model_window_suffix": {
+      "type": "text",
+      "default": "[1m]",
+      "doc": "The suffix that names a model's widest context-window variant, tried first by `fleet seat model`. A model that already carries it is used as given. Empty tries the bare model alone."
     }
   }
 }

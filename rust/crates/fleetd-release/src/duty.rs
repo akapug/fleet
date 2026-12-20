@@ -255,6 +255,7 @@ pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_s
                     public_repo,
                     as_json,
                     fab_home: settings.fab_home.clone(),
+                    harm1_launch: settings.harm1_launch.clone(),
                 };
                 crate::export::follow::run_export_follow_pass(global, &settings.estate_root, &settings.door, &opts, now_secs)
             }
@@ -451,7 +452,10 @@ fn export_onto_inner(repo: &Path, tip: &str, onto: &str, names: &Path, needles: 
     // caches in export/blobcache.rs, whose entries are keyed on content OIDs and policy digests, so
     // concurrent hits and inserts answer exactly what the serial order answered (a verdict computed
     // by either thread is the deterministic scrub of the same bytes under the same digest).
-    let (b, m) = if !parallel {
+    let (b, m) = if merged == base {
+        let b = run(&base)?;
+        (b.clone(), b)
+    } else if !parallel {
         (run(&base)?, run(&merged)?)
     } else {
         let (rb, rm) = std::thread::scope(|s| {
@@ -632,7 +636,7 @@ fn execute_parsed_release(
             force,
             scheduled,
             apply,
-            current,
+            follower,
         } => {
             if dry_run && apply {
                 return Err(ReleaseError::Usage("--dry-run and --apply disagree".to_owned()));
@@ -652,7 +656,7 @@ fn execute_parsed_release(
             } else {
                 (GcMode::HubTrash, false)
             };
-            let mut out = if current == crate::argv::GcCurrent::Only {
+            let mut out = if follower == crate::argv::GcFollower::Only {
                 CommandOutput::ok(String::new(), None)
             } else {
                 dispatch(
@@ -665,17 +669,18 @@ fn execute_parsed_release(
                     now_secs,
                 )?
             };
-            if current != crate::argv::GcCurrent::Skip {
-                let line = match crate::door::current_estate_root(&settings.door) {
-                    None if current == crate::argv::GcCurrent::Only => {
+            // The follower's estate is a second folder of releases; one pass collects both, so the one timer covers it.
+            if follower != crate::argv::GcFollower::Skip {
+                let line = match crate::door::follower_estate_root(&settings.door) {
+                    None if follower == crate::argv::GcFollower::Only => {
                         return Err(ReleaseError::Usage("no release follower estate here (release.follow.estate_root has no live link)".to_owned()))
                     }
                     None => String::new(),
                     Some(root) => {
                         let snapshot = scan(&root.join(&settings.door.releases_dir), &root);
-                        match crate::door::run_current_gc(&root, estate, mode, &snapshot, &settings.door, now_secs)? {
-                            crate::door::CurrentGc::Busy(why) => format!("follower gc skipped: {why}"),
-                            crate::door::CurrentGc::Ran(report) => {
+                        match crate::door::run_follower_gc(&root, estate, mode, &snapshot, &settings.door, now_secs)? {
+                            crate::door::FollowerGc::Busy(why) => format!("follower gc skipped: {why}"),
+                            crate::door::FollowerGc::Ran(report) => {
                                 let line = format!("follower gc {}", report.summary());
                                 let value = serde_json::to_value(&report)?;
                                 out.payload = Some(match out.payload.take() {

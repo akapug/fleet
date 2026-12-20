@@ -169,6 +169,9 @@ pub struct Census {
     /// Reads this pass bounded or refused, named (never silently dropped).
     pub skipped: Vec<Skip>,
     pub unclassified: Vec<i32>,
+    /// Seats, by current name, whose process set this pass could not prove: a process runs under a former name of the
+    /// seat, and whether that name is still another seat's own did not read. Such a seat is never read gone.
+    pub names_unproven: BTreeMap<String, String>,
 }
 
 impl Default for Census {
@@ -185,7 +188,7 @@ impl Default for Census {
             Source::HarnessSession,
         ]
             .into_iter().map(|s| (s, SourceState::Read)).collect();
-        Self { rows: Vec::new(), by_seat: BTreeMap::new(), waiters: BTreeMap::new(), waiters_unproven: BTreeMap::new(), waiter_lineage: BTreeMap::new(), sources, skipped: Vec::new(), unclassified: Vec::new() }
+        Self { rows: Vec::new(), by_seat: BTreeMap::new(), waiters: BTreeMap::new(), waiters_unproven: BTreeMap::new(), waiter_lineage: BTreeMap::new(), sources, skipped: Vec::new(), unclassified: Vec::new(), names_unproven: BTreeMap::new() }
     }
 }
 
@@ -206,22 +209,43 @@ impl Census {
         }
     }
 
-    /// Files under `seat` every process the walk filed under one of its `former` names. A seat renamed while it runs keeps
-    /// the name its start froze in its environ (crate::rename), so the walk, which reads that environ, files it under the
-    /// name it had; a reader asking by the new name alone reads it gone. The caller proves each name is `seat`'s own
-    /// (its lineage, and no seat record of its own).
-    pub fn adopt_former_names(&mut self, seat: &str, former: &[String]) {
-        for old in former.iter().filter(|old| !old.eq_ignore_ascii_case(seat)) {
-            for row in self.rows.iter_mut().filter(|r| r.seat.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(old))) {
-                row.seat = Some(seat.to_owned());
+    /// Files every process and every waiter under its seat's current name. A seat renamed while it runs keeps the name its
+    /// start froze in its environ (crate::rename), and a waiter armed before the rename keeps it too, so the walk files both
+    /// under the name it had; a reader asking by the new name alone would read the seat gone or deaf, and the former name a
+    /// seat of its own. `current` answers a filed name's current name, or None to keep it (the name is current, or a seat
+    /// record of its own still holds it), or the current name with why it could not be proven either way: everything filed
+    /// under that name stays where it is and that seat is marked in [`Census::names_unproven`]. Each per-seat map
+    /// (`rows[].seat`, `by_seat`, `waiters`, `waiters_unproven`) moves, merged into what the current name already holds.
+    pub fn file_under_current_names(&mut self, current: impl Fn(&str) -> Option<Result<String, (String, String)>>) {
+        let filed: BTreeSet<&str> = self.by_seat.keys().chain(self.waiters.keys()).chain(self.waiters_unproven.keys()).map(String::as_str)
+            .chain(self.rows.iter().filter_map(|r| r.seat.as_deref())).collect();
+        let mut moves: Vec<(String, String)> = Vec::new();
+        let mut unproven: Vec<(String, String)> = Vec::new();
+        for old in filed {
+            match current(old) {
+                Some(Ok(new)) if !new.eq_ignore_ascii_case(old) => moves.push((old.to_owned(), new)),
+                Some(Err((new, why))) if !new.eq_ignore_ascii_case(old) => unproven.push((new, format!("a process runs under {old}, a former name of it, and {why}"))),
+                _ => {}
             }
-            let keys: Vec<String> = self.by_seat.keys().filter(|k| k.eq_ignore_ascii_case(old)).cloned().collect();
-            for key in keys {
-                let pids = self.by_seat.remove(&key).unwrap_or_default();
-                let mine = self.by_seat.entry(seat.to_owned()).or_default();
-                mine.extend(pids);
-                mine.sort_unstable();
-                mine.dedup();
+        }
+        self.names_unproven.extend(unproven);
+        for (old, new) in moves {
+            for row in self.rows.iter_mut().filter(|r| r.seat.as_deref() == Some(old.as_str())) {
+                row.seat = Some(new.clone());
+            }
+            for pids in [&mut self.by_seat, &mut self.waiters] {
+                if let Some(moved) = pids.remove(&old) {
+                    let mine = pids.entry(new.clone()).or_default();
+                    mine.extend(moved);
+                    mine.sort_unstable();
+                    mine.dedup();
+                }
+            }
+            if let Some(moved) = self.waiters_unproven.remove(&old) {
+                let mine = self.waiters_unproven.entry(new).or_default();
+                mine.extend(moved);
+                mine.sort_by_key(|&(pid, _)| pid);
+                mine.dedup_by_key(|&mut (pid, _)| pid);
             }
         }
     }
@@ -1278,7 +1302,9 @@ fn cli_word(kind: &Kind) -> &'static str {
     }
 }
 
-fn is_pid_gone(err: &io::Error) -> bool {
+/// A read of a pid's /proc entry that failed because the task is gone (ENOENT, or ESRCH from a task that exited under an
+/// open entry): the pid holds and names nothing, which is an answer, not an unread pid.
+pub fn is_pid_gone(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3)
 }
 
@@ -1575,8 +1601,13 @@ where
     let mut unreadable_cmdline: Option<io::Error> = None;
     for name in proc.list()? {
         let Ok(pid) = name.parse::<i32>() else { continue };
+        // Check ownership via stat("/proc/<pid>") (0 read bytes) BEFORE opening/reading `/proc/<pid>/stat`,
+        // skipping kernel threads and other-user processes on every waiter scan.
+        if !matches!(proc.owned(pid), Ok(true)) {
+            continue;
+        }
         let Ok(Some(stat)) = proc.stat(pid) else { continue };
-        if !WAITER_COMMS.contains(&stat.comm.as_str()) || !matches!(proc.owned(pid), Ok(true)) {
+        if !WAITER_COMMS.contains(&stat.comm.as_str()) {
             continue;
         }
         let argv = match read_cmdline(proc, pid) {
@@ -2180,7 +2211,7 @@ mod subagent_transcript_tests {
     use super::*;
 
     #[test]
-    fn prior_hotfix_98ddbbe44d_claude_sessions_never_binds_a_subagent_transcript() {
+    fn claude_sessions_never_binds_a_subagent_transcript() {
         let root = std::env::temp_dir().join(format!(
             "fleetd-seats-98ddbbe44d-{}",
             std::process::id()
@@ -2365,5 +2396,66 @@ mod darwin_proc_seam_tests {
         assert_eq!(fd0_kind, FdKind::Char);
         assert_eq!(fd0_link, "/dev/null");
         assert_eq!(fd1_kind, FdKind::Fifo);
+    }
+}
+
+#[cfg(test)]
+mod waiter_owned_first_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingProc {
+        unowned_stats: AtomicUsize,
+        owned_stats: AtomicUsize,
+    }
+
+    impl ProcFs for CountingProc {
+        fn list(&self) -> io::Result<Vec<String>> {
+            Ok((1..=50).map(|p| p.to_string()).collect())
+        }
+        fn stat(&self, pid: i32) -> io::Result<Option<Stat>> {
+            if pid <= 40 {
+                self.unowned_stats.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.owned_stats.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(Some(Stat {
+                comm: "bash".to_string(),
+                ppid: 1,
+                session: 1,
+                starttime: 100,
+            }))
+        }
+        fn exists(&self, _pid: i32) -> bool {
+            true
+        }
+        fn owned(&self, pid: i32) -> io::Result<bool> {
+            Ok(pid > 40)
+        }
+        fn file(&self, _pid: i32, _name: &str) -> io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        fn link(&self, _pid: i32, _name: &str) -> io::Result<String> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "none"))
+        }
+        fn fd_kind(&self, _pid: i32, _fd: u32) -> io::Result<FdKind> {
+            Ok(FdKind::Other)
+        }
+    }
+
+    #[test]
+    fn seat_waiter_checks_owned_before_reading_proc_stat() {
+        let proc = CountingProc {
+            unowned_stats: AtomicUsize::new(0),
+            owned_stats: AtomicUsize::new(0),
+        };
+        let got = seat_waiter_inner(&proc, "seat-a", None, || std::borrow::Cow::Owned(WalkOptions::default())).unwrap();
+        assert_eq!(got, None);
+        assert_eq!(
+            proc.unowned_stats.load(Ordering::Relaxed),
+            0,
+            "seat_waiter_inner must never read /proc/<pid>/stat for unowned pids"
+        );
+        assert_eq!(proc.owned_stats.load(Ordering::Relaxed), 10);
     }
 }

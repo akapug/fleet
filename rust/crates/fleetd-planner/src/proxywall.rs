@@ -538,6 +538,14 @@ impl WallPass {
 
     /// One pass at `now`: the fold's catch-up, then every retained seat judged.
     fn tick(&mut self, now: f64, ctx: &mut Ctx) -> Result<Vec<String>, String> {
+        self.tick_at(now, |etype, key, data| ctx.emit(etype, key, data))
+    }
+
+    fn tick_at(
+        &mut self,
+        now: f64,
+        mut emit: impl FnMut(&str, &str, Value),
+    ) -> Result<Vec<String>, String> {
         let settings = Settings::load(&self.root)?;
         let path = ledger_path(&self.root);
         let mut fold_why: Option<String> = None;
@@ -577,15 +585,19 @@ impl WallPass {
                 Err(e) => {
                     self.slot = None;
                     self.saved = None;
+                    self.emitted.clear();
                     fold_why = Some(format!("the proxy-usage fold did not read: {e}"));
                 }
             }
         } else {
+            self.emitted.clear();
             fold_why = Some("no proxy-usage ledger".to_owned());
         }
         let Some((_, state)) = self.slot.as_ref() else {
+            self.emitted.clear();
             return Ok(Vec::new());
         };
+        self.emitted.retain(|seat, _| state.seats.contains_key(seat));
         if !truthy(&settings.get(ENABLED_KEY)) || fold_why.is_some() || state.seats.is_empty() {
             return Ok(Vec::new());
         }
@@ -634,7 +646,7 @@ impl WallPass {
                 &fold_why,
                 &dead,
                 now,
-                ctx,
+                &mut emit,
                 &mut said,
             );
         }
@@ -654,7 +666,7 @@ fn record_wall_outcome(
     fold_why: &Option<String>,
     dead: &ProxyWall,
     now: f64,
-    ctx: &mut Ctx,
+    emit: &mut impl FnMut(&str, &str, Value),
     said: &mut Vec<String>,
 ) {
     if dead.verdict.is_some() {
@@ -680,7 +692,7 @@ fn record_wall_outcome(
                 },
             );
             annotate(&mut reading, dead);
-            ctx.emit(
+            emit(
                 "seat.api",
                 seat,
                 json!({
@@ -777,5 +789,80 @@ mod wave3_hardening_tests {
             Some(Verdict::Wall),
             "negative proxy_dead_window_s must not drop all rows and fail open"
         );
+    }
+
+    #[test]
+    fn wallpass_prunes_emitted_entries_for_retired_and_aged_out_seats() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("fleetd-proxywall-emitted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let mut cfg = serde_json::Map::new();
+        cfg.insert(ENABLED_KEY.into(), json!(true));
+        cfg.insert(WINDOW_KEY.into(), json!(900.0));
+        cfg.insert(MIN_KEY.into(), json!(5.0));
+        std::fs::write(dir.join("settings.json"), Value::Object(cfg).to_string()).unwrap();
+
+        let ledger = ledger_path(&dir);
+        let append_wall = |seat: &str, base_at: f64| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&ledger).unwrap();
+            for i in 0..5usize {
+                let ts = base_at + i as f64;
+                let row = json!({
+                    "kind": "request",
+                    "v": 1,
+                    "at": ts,
+                    "ts": ts,
+                    "seat": seat,
+                    "session_id": "s1",
+                    "failed": true,
+                    "fail": {"status_code": 429, "body": "Service temporarily overloaded"}
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+        };
+
+        let t0 = 1_800_000_000.0;
+        append_wall("retired-seat", t0 - 30.0);
+        append_wall("live-seat", t0 - 30.0);
+
+        let mut pass = WallPass::new(&dir);
+        let mut emitted_keys: Vec<String> = Vec::new();
+        pass.tick_at(t0, |_, key, _| emitted_keys.push(key.to_owned())).unwrap();
+        assert!(pass.emitted.contains_key("retired-seat"));
+        assert!(pass.emitted.contains_key("live-seat"));
+        assert_eq!(emitted_keys.iter().filter(|k| k.as_str() == "retired-seat").count(), 1);
+
+        // Advance past API_WINDOW_S with new walled traffic only for live-seat: retired-seat ages out.
+        let t1 = t0 + API_WINDOW_S + 60.0;
+        append_wall("live-seat", t1 - 30.0);
+        emitted_keys.clear();
+        pass.tick_at(t1, |_, key, _| emitted_keys.push(key.to_owned())).unwrap();
+        assert!(
+            !pass.emitted.contains_key("retired-seat"),
+            "aged-out seat must be evicted from WallPass::emitted"
+        );
+        assert!(pass.emitted.contains_key("live-seat"));
+
+        // If retired-seat returns later and hits the wall again, it must emit seat.api freshly.
+        let t2 = t1 + 10.0;
+        append_wall("retired-seat", t2 - 5.0);
+        emitted_keys.clear();
+        pass.tick_at(t2, |_, key, _| emitted_keys.push(key.to_owned())).unwrap();
+        assert_eq!(
+            emitted_keys.iter().filter(|k| k.as_str() == "retired-seat").count(),
+            1,
+            "returning seat must emit seat.api after prior eviction"
+        );
+
+        // Advance past API_WINDOW_S with no new traffic so state.seats becomes empty: emitted must empty too.
+        let t3 = t2 + API_WINDOW_S + 60.0;
+        pass.tick_at(t3, |_, _, _| {}).unwrap();
+        assert!(
+            pass.emitted.is_empty(),
+            "WallPass::emitted must clear when all seats age out of state.seats"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

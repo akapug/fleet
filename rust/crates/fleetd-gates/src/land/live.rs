@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FRONTS_KEY: &str = "land.run.front_units";
 const CURRENT_FRONT_UNIT_KEY: &str = "release.follow.front_unit";
+const FOLLOW_FRONT_UNIT_LEGACY: &str = "release.follow.front_unit";
 const PORT_KEY: &str = "console.port";
 const PROBES_KEY: &str = "land.run.probe_paths";
 const PROBE_WAIT_KEY: &str = "land.run.probe_wait_s";
@@ -39,7 +40,7 @@ pub struct LiveSettings {
 
 impl Default for LiveSettings {
     fn default() -> Self {
-        let catalog = Catalog::shipped_fleet();
+        let catalog = Catalog::shipped_fleet_arc();
         let fab_catalog = Catalog::shipped_fab();
         Self {
             residents: fab_catalog.default_of(FRONTS_KEY).map(to_serde).as_ref().and_then(str_list).unwrap_or_default(),
@@ -72,7 +73,9 @@ impl LiveSettings {
         if let Some(v) = over(&doc, FRONTS_KEY, now).and_then(str_list) {
             s.residents = v;
         }
-        if let Some(v) = over(&fdoc, CURRENT_FRONT_UNIT_KEY, now).and_then(Value::as_str)
+        if let Some(v) = over(&fdoc, CURRENT_FRONT_UNIT_KEY, now)
+            .or_else(|| over(&fdoc, FOLLOW_FRONT_UNIT_LEGACY, now))
+            .and_then(Value::as_str)
             .filter(|v| valid_unit_name(unit_base(v)))
         {
             s.current_front_unit = v.to_owned();
@@ -1022,7 +1025,9 @@ mod hardening_tests {
         });
         let url = format!("http://127.0.0.1:{port}/health");
         let got_wait = probe(&url, Duration::MAX, Duration::from_millis(50), true);
-        let got_retry = probe(&url, Duration::from_millis(10), Duration::MAX, false);
+        // The wait also bounds socket I/O. Give the responder the same budget as the settling-console
+        // test, not a 10 ms scheduling deadline. MAX still forces the retry check on the first 500.
+        let got_retry = probe(&url, Duration::from_secs(1), Duration::MAX, false);
         stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(("127.0.0.1", port));
         let _ = handle.join();

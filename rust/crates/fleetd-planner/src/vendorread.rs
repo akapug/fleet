@@ -227,7 +227,7 @@ pub fn proxy_credentials(dirs: &[ProxyDir]) -> Vec<Cred> { one_per_account(dirs.
 
 pub fn credentials(root: &Path, s: &Settings) -> Vec<Cred> {
     let mut all = proxy_credentials(&proxy_dirs(root, s));
-    let register = crate::capacity::read_register_with_current(root, s).unwrap_or_default();
+    let register = crate::capacity::read_register_with_front(root, s).unwrap_or_default();
     let records: Vec<&Value> = register.values().filter_map(|seat| seat.record.as_ref()).collect();
     all.extend(key_cards(root, &records));
     one_per_account(all)
@@ -507,7 +507,7 @@ pub fn state_walls(root: &Path, s: &Settings, rec: &Value, creds: &[Cred], now: 
 
 pub fn proxy_dirs(root: &Path, s: &Settings) -> Vec<ProxyDir> {
     let (seats_dir, mut by_dir) = (s.path(root, "planner.seats_dir"), BTreeMap::<PathBuf, ProxyDir>::new());
-    for (name, seat) in &crate::capacity::read_register_with_current(root, s).unwrap_or_default() {
+    for (name, seat) in &crate::capacity::read_register_with_front(root, s).unwrap_or_default() {
         let Some(rec) = seat.record.as_ref() else { continue };
         let text = |k: &str| rec[k].as_str().filter(|v| !v.is_empty());
         // No folder of its own: `<seats dir>/<seat>`, which a name that is no seat name (`..`, a `/`) never names.

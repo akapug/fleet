@@ -41,7 +41,7 @@ pub type ProofJobsRead = Arc<dyn Fn(f64) -> Result<Vec<ProofJob>, String> + Send
 #[derive(Clone, Debug)]
 pub struct PublishedMeter {
     pub at: f64,
-    pub jobs: Result<Vec<ProofJob>, String>,
+    pub jobs: Arc<Result<Vec<ProofJob>, String>>,
 }
 
 /// The land meter's proof-job state as `land_phases` sees it.
@@ -373,7 +373,7 @@ impl Body for LandsProjection {
         let meter = match (&meter_mounted, &meter_published) {
             (false, _) => MeterProof::NotMounted,
             (true, None) => MeterProof::Pending,
-            (true, Some(pub_m)) => MeterProof::Published(&pub_m.jobs),
+            (true, Some(pub_m)) => MeterProof::Published(pub_m.jobs.as_ref()),
         };
         Some(query_lands(
             LandsRead {
@@ -593,6 +593,16 @@ fn is_hex40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// `scripts/land` may append gate notes to `detail`. Only tickets predating the
+/// typed push receipt use that field as the main commit. Never parse a prefix.
+pub(crate) fn driver_main(row: &Map<String, Value>) -> Option<&str> {
+    let Some(push) = row.get("pushed") else { return row.get("detail")?.as_str() };
+    if push.get("ref")?.as_str()? != "refs/heads/main" || push.get("repo")?.as_str()?.trim().is_empty() {
+        return None;
+    }
+    push.get("sha")?.as_str().filter(|s| crate::land::git::is_oid(s))
+}
+
 pub fn current_driver_row(row: &Value) -> Option<Value> {
     let obj = row.as_object()?;
     // A backfill may know the exact pushed commit but no longer have its branch. Keep its
@@ -617,8 +627,11 @@ pub fn current_driver_row(row: &Value) -> Option<Value> {
     out.insert("lane".into(), lane);
     out.insert("outcome".into(), Value::String(norm_outcome.to_owned()));
     if raw_outcome == "pushed" {
-        if let Some(detail) = obj.get("detail").and_then(Value::as_str).filter(|s| is_hex40(s)) {
-            out.insert("pushed".into(), Value::String(detail.to_owned()));
+        if let Some(main) = driver_main(obj).filter(|s| is_hex40(s)) {
+            out.insert("pushed".into(), Value::String(main.to_owned()));
+        } else if obj.contains_key("pushed") {
+            // land_call otherwise falls back to the attempted tip for a malformed receipt.
+            return None;
         }
     }
     if let Some(tip) = obj.get("tip").and_then(Value::as_str).filter(|s| is_hex40(s)) {
@@ -657,12 +670,18 @@ fn read_current_driver_runs(path: &Path, tail_bytes: u64) -> Result<(Vec<Value>,
     Ok((rows, truncated))
 }
 
+/// The extra ledger for the meter and the trunk fold. Never count the measured checkout's own ledger twice.
 pub fn current_runs_path(land_runs: &Path, repo: &Path, fleet_home: &Path, fab_home: &Path) -> Option<PathBuf> {
+    followed_runs_path(repo, fleet_home, fab_home).filter(|p| p != land_runs)
+}
+
+/// The resident's ledger and its sibling gate claims belong only to the followed project.
+fn followed_runs_path(repo: &Path, fleet_home: &Path, fab_home: &Path) -> Option<PathBuf> {
     let global = fleet_home.join("_global");
     let fleet = fleetd_store::settings::products::Product::fleet(
         &global,
         Some(fab_home),
-        fleetd_store::settings::catalog::Catalog::shipped_fleet(),
+        fleetd_store::settings::catalog::Catalog::shipped_fleet_arc(),
     );
     let lookup_path = |key: &str| {
         fleet
@@ -672,15 +691,15 @@ pub fn current_runs_path(land_runs: &Path, repo: &Path, fleet_home: &Path, fab_h
             .map(|s| expand_path(&s, &global))
     };
     let (followed, current_path) = (lookup_path("release.follow.repo")?, lookup_path("release.follow.land_runs")?);
-    (current_path != land_runs
-        && crate::land::lander::project_identity(&crate::land::lander::project_root(&followed))
-            == crate::land::lander::project_identity(&crate::land::lander::project_root(repo)))
+    (crate::land::lander::project_identity(&crate::land::lander::project_root(&followed))
+        == crate::land::lander::project_identity(&crate::land::lander::project_root(repo)))
     .then_some(current_path)
 }
 
-fn read_all_runs(land_runs: &Path, tail_bytes: u64, repo: &Path, fleet_home: &Path, fab_home: &Path) -> Result<(Vec<Value>, bool), String> {
+/// Read the measured checkout's `land_runs.jsonl` plus the resident's record if distinct.
+fn read_all_runs(land_runs: &Path, tail_bytes: u64, driver: Option<&Path>) -> Result<(Vec<Value>, bool), String> {
     let primary = read_runs(land_runs, tail_bytes);
-    let current_extra = current_runs_path(land_runs, repo, fleet_home, fab_home).and_then(|p| read_current_driver_runs(&p, tail_bytes).ok());
+    let current_extra = driver.filter(|p| *p != land_runs).and_then(|p| read_current_driver_runs(p, tail_bytes).ok());
     match (primary, current_extra) {
         (Ok((mut rows, trunc)), Some((extra, extra_trunc))) => {
             rows.extend(extra);
@@ -1398,8 +1417,54 @@ fn merge_flight(lanes: &mut BTreeMap<String, Flight>, where_: String, got: Fligh
     }
 }
 
-fn in_flight(repo: &Path, dir: &Path, _now: f64) -> Vec<Flight> {
-    let now = _now;
+/// scripts/land can hand over while an older driver still holds gates. Join each live driver's
+/// claims to the door's published, unsettled tickets. Neither a claim nor enqueue time is a job clock.
+fn resident_flights(queue: &Path, now: f64) -> Result<BTreeMap<String, Flight>, String> {
+    fn entries(path: &Path) -> Result<impl Iterator<Item = std::io::Result<fs::DirEntry>>, String> {
+        let entries = match fs::read_dir(path) {
+            Ok(dir) => Some(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, // idle or just released
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok(entries.into_iter().flatten())
+    }
+    let mut holds = BTreeMap::new();
+    for driver in entries(&queue.join("inflight"))? {
+        let driver = driver.map_err(|e| e.to_string())?;
+        let Some(pid) = driver.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if !driver.file_type().is_ok_and(|t| t.is_dir()) || !fleetd_infra::proc::pid_alive(pid) { continue; }
+        for claim in entries(&driver.path())? {
+            let claim = claim.map_err(|e| e.to_string())?;
+            let Ok(name) = claim.file_name().into_string() else { continue };
+            let Some((kind @ ("train" | "pregate"), ticket)) = name.split_once('.') else { continue };
+            if !claim.file_type().is_ok_and(|t| t.is_file()) { continue; }
+            // Train wins over a simultaneous pre-gate, both for this ticket and for a retry on its lane.
+            let hold = holds.entry(ticket.to_owned()).or_insert((kind == "train", pid));
+            if kind == "train" { *hold = (true, pid); }
+        }
+    }
+    let mut lanes = BTreeMap::new();
+    if holds.is_empty() { return Ok(lanes); }
+    for ticket in crate::land::door::shadow::pending_tickets(queue)? {
+        let Some((train, pid)) = holds.remove(&ticket.ticket_id) else { continue };
+        let Some(lane) = ticket.lane else { continue };
+        if !train && lanes.contains_key(&lane) { continue; }
+        // A train's own clock is its train_start (or train_end/push) stamp: the ticket's since_ns while its stage is
+        // train or push. Any other stage, or no stamp, leaves the age UNKNOWN ('?'); wait and run are never invented.
+        let age_s = if train && matches!(ticket.stage.as_deref(), Some("train" | "push")) {
+            ticket.since_ns.map(|ns| (now - ns as f64 / 1e9).max(0.0))
+        } else {
+            None
+        };
+        lanes.insert(lane.clone(), Flight {
+            lane, state: if train { "train" } else { "pre-gate" }.into(),
+            age_s, wait_s: None, run_s: None, runs: 1, pids: vec![pid], driving: None, first: None,
+        });
+    }
+    Ok(lanes)
+}
+
+fn in_flight(repo: &Path, dir: &Path, queue: Option<&Path>, now: f64) -> Result<Vec<Flight>, String> {
     let mut lanes = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for (where_, f) in marker_flights(dir, now).unwrap_or_default() {
@@ -1413,8 +1478,14 @@ fn in_flight(repo: &Path, dir: &Path, _now: f64) -> Vec<Flight> {
         merge_flight(&mut lanes, where_, f);
     }
     let mut rows: Vec<Flight> = lanes.into_values().collect();
+    if let Some(queue) = queue {
+        let mut claimed = resident_flights(queue, now)?;
+        // A checkout marker already reporting this lane carries richer phase and timing evidence.
+        for row in &rows { claimed.remove(&row.lane); }
+        rows.extend(claimed.into_values());
+    }
     rows.sort_by(|a, b| b.age_s.unwrap_or(0.0).total_cmp(&a.age_s.unwrap_or(0.0)));
-    rows
+    Ok(rows)
 }
 
 pub fn wait_markers(land: &Held, now: f64) -> Result<Vec<Value>, String> {
@@ -1434,12 +1505,13 @@ fn minutes(x: Option<f64>) -> String {
 
 fn flight_summary(rows: &[Flight]) -> String {
     let mut states: BTreeMap<&str, usize> = BTreeMap::new();
+    let order = ["driving", "train", "pre-gate", "queued", "running", "other", "unmarked"];
     for r in rows {
-        let key = match r.state.as_str() { "driving" | "queued" | "running" | "unmarked" => r.state.as_str(), _ => "other" };
+        let key = if order.contains(&r.state.as_str()) { r.state.as_str() } else { "other" };
         *states.entry(key).or_insert(0) += 1;
     }
     let mut parts = Vec::new();
-    for k in ["driving", "queued", "running", "other", "unmarked"] {
+    for k in order {
         if let Some(n) = states.get(k) {
             parts.push(format!("{n} {k}"));
         }
@@ -1807,7 +1879,8 @@ fn query_lands(read: LandsRead<'_>, args: &[String], now: f64) -> Vec<String> {
     out.push(recovery_line(&recovery));
 
     if let Some(w) = where_ {
-        match read_all_runs(&w.land_runs, conf.phases_run_tail_bytes, &w.repo, fleet_home, fab_home) {
+        let driver = followed_runs_path(&w.repo, fleet_home, fab_home);
+        match read_all_runs(&w.land_runs, conf.phases_run_tail_bytes, driver.as_deref()) {
             Ok((runs, truncated)) => {
                 out.extend(phases_lines(&rows.iter().copied().cloned().collect::<Vec<_>>(), &runs, truncated, meter, conf.phases_top_modules));
                 out.push(fleetd_bones::land_passes::call_phases_line(&fleetd_bones::land_passes::call_phases(&runs, start, None)));
@@ -1817,7 +1890,10 @@ fn query_lands(read: LandsRead<'_>, args: &[String], now: f64) -> Vec<String> {
             }
         }
         let inflight_dir = w.land_runs.parent().unwrap_or(&w.repo).join("inflight");
-        out.extend(inflight_lines(&in_flight(&w.repo, &inflight_dir, now)));
+        match in_flight(&w.repo, &inflight_dir, driver.as_deref().and_then(Path::parent), now) {
+            Ok(rows) => out.extend(inflight_lines(&rows)),
+            Err(why) => out.push(format!("in flight: UNKNOWN (resident gate claims: {why})")),
+        }
     } else {
         out.push(format!("  phases over {} lands: UNKNOWN (the measured checkout is not found yet)", rows.len()));
         out.push("in flight: UNKNOWN (the measured checkout is not found yet)".into());
@@ -1956,6 +2032,99 @@ mod tests {
         fs::remove_file(global.join("registry.json")).unwrap();
         let refused = body.answer(&words(&["--project", "fleet"])).expect("lands is a projection");
         assert_eq!(refused, Err(format!("lands --project: the project registry did not read ({}: not there)", global.join("registry.json").display())));
+    }
+
+    #[test]
+    fn lands_counts_live_resident_gate_lanes_only_for_the_followed_project() {
+        let s = Scratch::new();
+        let repo = s.0.join("repo");
+        let queue = s.0.join("queue");
+        let local = s.0.join("local");
+        let pid = std::process::id();
+        let live = queue.join("inflight").join(pid.to_string());
+        let stale = queue.join("inflight").join(u32::MAX.to_string());
+        for dir in [&live, &stale, &queue.join("tickets"), &queue.join("results"), &s.0.join("_global"), &local.join("inflight")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(s.0.join("_global/settings.json"), serde_json::json!({
+            "release.follow.repo": repo, "release.follow.land_runs": queue.join("land_runs.jsonl")
+        }).to_string()).unwrap();
+        for (id, lane) in [("a", "a"), ("b", "b"), ("c", "c"), ("retry", "b"), ("dead", "dead"), ("done", "done"), ("waiting", "waiting")] {
+            fs::write(queue.join("tickets").join(id), format!("tip {}\nlane lane/{lane}\n", "a".repeat(40))).unwrap();
+        }
+        for claim in ["train.a", "pregate.a", "train.b", "pregate.retry", "pregate.c", "train.done", "train.missing", "other.waiting"] {
+            fs::write(live.join(claim), "").unwrap();
+        }
+        fs::write(stale.join("train.dead"), "").unwrap();
+        fs::write(queue.join("results/done"), "pushed").unwrap();
+        let query = |project: &Path| {
+            let land = super::super::Land {
+                where_: Some(super::super::Where {
+                    repo: project.to_owned(), land_runs: local.join("land_runs.jsonl"), trunk_ref: String::new(),
+                    reflog: local.join("log"), keeper_record: local.join("keeper"),
+                }),
+                ..Default::default()
+            };
+            let body = LandsProjection {
+                land: std::sync::Arc::new(std::sync::Mutex::new(land)), conf: Conf::read(&|_| None),
+                records: s.0.join("seats"), fleet_home: s.0.clone(), fab_home: s.0.join("fab"),
+            };
+            body.answer(&[]).unwrap().unwrap().into_iter().skip_while(|l| !l.starts_with("in flight")).collect::<Vec<_>>()
+        };
+        let got = query(&repo);
+        assert!(got[0].starts_with("in flight 3 lands (2 train, 1 pre-gate)"), "{got:?}");
+        for (lane, phase) in [("lane/a", "train"), ("lane/b", "train"), ("lane/c", "pre-gate")] {
+            let row = got.iter().find(|l| l.trim_start().starts_with(lane)).expect("claimed lane");
+            assert_eq!(row.split_whitespace().collect::<Vec<_>>(), [lane, phase, "age", "?", "min", "wait", "?", "min", "run", "?", "min"]);
+        }
+        assert!(query(&s.0.join("elsewhere"))[0].starts_with("in flight 0 lands"));
+        for lane in ["a", "extra"] {
+            fs::write(local.join(format!("inflight/{lane}.json")), serde_json::json!({
+                "where": format!("/wt/{lane}"), "lane": format!("lane/{lane}"), "pid": pid, "phase": "push", "first": "kept"
+            }).to_string()).unwrap();
+        }
+        let both = query(&repo);
+        assert!(both[0].starts_with("in flight 4 lands"), "{both:?}");
+        assert_eq!(both.iter().filter(|l| l.ends_with("FIRST: kept")).count(), 2);
+    }
+
+    /// fleet q lands printed '?' for age on every resident train: resident_flights set age_s None on purpose. The
+    /// train_start (or train_end/push) stamp IS the train's clock, so a train hold under that stage prints its age
+    /// (now - since_ns); a pre-gate hold, an earlier stage or no stamp still prints '?' and wait/run stay '?'.
+    #[test]
+    fn resident_flights_a_train_hold_prints_its_age_from_the_train_start_stamp_and_no_stamp_prints_unknown() {
+        let s = Scratch::new();
+        let queue = s.0.join("queue");
+        let live = queue.join("inflight").join(std::process::id().to_string());
+        for dir in [&live, &queue.join("tickets"), &queue.join("stamps")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let tip = "a".repeat(40);
+        for (id, lane) in [("t1", "t1"), ("t2", "t2"), ("t3", "t3"), ("p1", "p1")] {
+            fs::write(queue.join("tickets").join(id), format!("tip {tip}\nlane lane/{lane}\n")).unwrap();
+        }
+        for claim in ["train.t1", "train.t2", "train.t3", "pregate.p1"] {
+            fs::write(live.join(claim), "").unwrap();
+        }
+        let t = 1_797_773_300.0_f64;
+        fs::write(queue.join("stamps/t1"), format!("queued {}\ntrain_start {t:.3}\n", t - 60.0)).unwrap();
+        fs::write(queue.join("stamps/t2"), format!("train_start {t:.3}\ntrain_end {:.3} job_x\n", t + 10.0)).unwrap();
+        fs::write(queue.join("stamps/t3"), format!("pregate_start {t:.3}\n")).unwrap();
+        fs::write(queue.join("stamps/p1"), format!("train_start {t:.3}\n")).unwrap();
+        let now = t + 600.0;
+        let got = resident_flights(&queue, now).unwrap();
+        let f = |lane: &str| got.get(&format!("lane/{lane}")).unwrap_or_else(|| panic!("no hold for {lane}"));
+        let secs = |x: Option<f64>| x.map(|v| v.round() as i64);
+        assert_eq!((f("t1").state.as_str(), secs(f("t1").age_s), f("t1").wait_s, f("t1").run_s), ("train", Some(600), None, None));
+        assert_eq!((f("t2").state.as_str(), secs(f("t2").age_s)), ("train", Some(590)), "the push stage's stamp is the train's clock too");
+        assert_eq!((f("t3").state.as_str(), f("t3").age_s), ("train", None), "a pre-gate stage is not the train's clock");
+        assert_eq!((f("p1").state.as_str(), f("p1").age_s), ("pre-gate", None), "a pre-gate hold keeps its unknown age");
+        // Through the row printer: t1 reads a real age in minutes, t3 and p1 still read '?'.
+        let lines = inflight_lines(&got.into_values().collect::<Vec<_>>());
+        let row = |lane: &str| lines.iter().find(|l| l.trim_start().starts_with(lane)).unwrap_or_else(|| panic!("no row {lane}")).clone();
+        assert!(row("lane/t1").contains("age   10.0 min  wait      ? min  run      ? min"), "{}", row("lane/t1"));
+        assert!(row("lane/t3").contains("age      ? min"), "{}", row("lane/t3"));
+        assert!(row("lane/p1").contains("age      ? min"), "{}", row("lane/p1"));
     }
 
     #[test]
@@ -2196,13 +2365,13 @@ mod tests {
         // Shift the test clock past the filecache 2 s racy window so both stamps settle deterministically without sleeping.
         let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
-        let repo = scratch.0.join("repo");
+        let driver = || followed_runs_path(&scratch.0.join("repo"), &scratch.0, &scratch.0.join("fab"));
         // A 256 KiB window over the ~460 KiB record: the append's re-read is the window, not the file.
         let window = 256u64 << 10;
-        let first = read_all_runs(&land_runs, window, &repo, &scratch.0, &scratch.0.join("fab"));
+        let first = read_all_runs(&land_runs, window, driver().as_deref());
         assert!(first.is_ok(), "{first:?}");
         let before = rchar();
-        let second = read_all_runs(&land_runs, window, &repo, &scratch.0, &scratch.0.join("fab"));
+        let second = read_all_runs(&land_runs, window, driver().as_deref());
         assert!(second.is_ok(), "{second:?}");
         let held = rchar() - before;
         assert!(held < 64 << 10, "an unchanged record's second read moved {held} rchar bytes");
@@ -2213,7 +2382,7 @@ mod tests {
         grown.push('\n');
         fs::write(&land_runs, &grown).unwrap();
         let before = rchar();
-        let third = read_all_runs(&land_runs, window, &repo, &scratch.0, &scratch.0.join("fab"));
+        let third = read_all_runs(&land_runs, window, driver().as_deref());
         assert!(third.is_ok(), "{third:?}");
         let paid = rchar() - before;
         assert!(paid < grown.len() as u64, "the append's read moved {paid} bytes for a {}-byte record", grown.len());

@@ -32,7 +32,7 @@ pub fn seat_name<'a>(store: &ChatStore, name: &'a str) -> Result<&'a str> {
     Ok(name)
 }
 
-type Rows = serde_json::Map<String, serde_json::Value>;
+pub(crate) type Rows = serde_json::Map<String, serde_json::Value>;
 
 const ROSTER_CACHE_MAX: usize = 32;
 const ALIAS_CACHE_MAX: usize = 32;
@@ -736,6 +736,13 @@ fn load_actor_lineage(root: &std::path::Path, map: &mut BTreeMap<String, BTreeSe
 }
 
 pub fn load_alias_map(store: &ChatStore) -> Arc<BTreeMap<String, BTreeSet<String>>> {
+    load_alias_map_with_roster(store, None)
+}
+
+fn load_alias_map_with_roster(
+    store: &ChatStore,
+    preloaded: Option<(&Rows, bool)>,
+) -> Arc<BTreeMap<String, BTreeSet<String>>> {
     let key = (store.chat_dir.clone(), store.global_dir.clone());
     let pre = alias_stamp(store);
     if let Some(stamp) = pre {
@@ -754,7 +761,14 @@ pub fn load_alias_map(store: &ChatStore) -> Arc<BTreeMap<String, BTreeSet<String
         }
     }
     let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let (roster, failed) = roster_checked_shared(store);
+    let loaded;
+    let (roster, failed): (&Rows, bool) = match preloaded {
+        Some(pair) => pair,
+        None => {
+            loaded = roster_checked_shared(store);
+            (&loaded.0, loaded.1)
+        }
+    };
     if !failed {
         for (k, row) in roster.iter() {
             let mut names = vec![k.clone()];
@@ -791,8 +805,16 @@ pub fn load_alias_map(store: &ChatStore) -> Arc<BTreeMap<String, BTreeSet<String
 
 /// Return every name `seat` may act as (itself + all historical aliases).
 pub fn aliases_for(store: &ChatStore, seat: &str) -> BTreeSet<String> {
+    aliases_for_with_roster(store, seat, None)
+}
+
+fn aliases_for_with_roster(
+    store: &ChatStore,
+    seat: &str,
+    preloaded: Option<(&Rows, bool)>,
+) -> BTreeSet<String> {
     let norm = seat.trim().to_lowercase();
-    let map = load_alias_map(store);
+    let map = load_alias_map_with_roster(store, preloaded);
     let mut out = map.get(&norm).cloned().unwrap_or_default();
     out.insert(norm);
     out
@@ -801,8 +823,19 @@ pub fn aliases_for(store: &ChatStore, seat: &str) -> BTreeSet<String> {
 /// Resolve `seat` (a live roster key, a live rename hop, or a permanent rename alias) to its
 /// current live roster key in `<chat>/.roster.json`, if one exists.
 pub(crate) fn resolve_live_seat(store: &ChatStore, seat: &str, now: i64) -> Option<String> {
-    let want = crate::names::canonical(seat)?;
     let (rows, failed) = roster_checked_shared(store);
+    resolve_live_seat_in(store, &rows, failed, seat, now, None)
+}
+
+fn resolve_live_seat_in(
+    store: &ChatStore,
+    rows: &Rows,
+    failed: bool,
+    seat: &str,
+    now: i64,
+    precomputed_aliases: Option<&BTreeSet<String>>,
+) -> Option<String> {
+    let want = crate::names::canonical(seat)?;
     if failed || rows.is_empty() {
         return None;
     }
@@ -811,11 +844,18 @@ pub(crate) fn resolve_live_seat(store: &ChatStore, seat: &str, now: i64) -> Opti
     }
     if let Some(key) = rows
         .keys()
-        .find(|k| alias_names(k, &rows, now).iter().any(|old| old.to_lowercase() == want))
+        .find(|k| alias_names(k, rows, now).iter().any(|old| old.to_lowercase() == want))
     {
         return Some(key.clone());
     }
-    let aliases = aliases_for(store, &want);
+    let owned;
+    let aliases = match precomputed_aliases {
+        Some(a) => a,
+        None => {
+            owned = aliases_for_with_roster(store, &want, Some((rows, failed)));
+            &owned
+        }
+    };
     if aliases.len() > 1 {
         if let Some(key) = rows.keys().find(|k| aliases.contains(&k.to_lowercase())) {
             return Some(key.clone());
@@ -827,6 +867,19 @@ pub(crate) fn resolve_live_seat(store: &ChatStore, seat: &str, now: i64) -> Opti
 /// Every name `seat` owns across permanent rename lineage (`aliases_for`) and live rename hops
 /// (`alias_names` on `seat` or its resolved live roster row).
 pub(crate) fn seat_all_aliases(store: &ChatStore, seat: &str, now: i64) -> Vec<String> {
+    let (rows, failed) = roster_checked_shared(store);
+    seat_all_aliases_with_roster(store, &rows, failed, seat, now)
+}
+
+/// Same as [`seat_all_aliases`], reusing an already-loaded shared roster view so callers do not
+/// re-read `.roster.json` multiple times inside the racy window.
+pub(crate) fn seat_all_aliases_with_roster(
+    store: &ChatStore,
+    rows: &Rows,
+    failed: bool,
+    seat: &str,
+    now: i64,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |name: String| {
         if let Some(c) = crate::names::canonical(&name) {
@@ -836,17 +889,20 @@ pub(crate) fn seat_all_aliases(store: &ChatStore, seat: &str, now: i64) -> Vec<S
         }
     };
     push(seat.to_string());
-    for alias in aliases_for(store, seat) {
-        push(alias);
+    let aliases = aliases_for_with_roster(store, seat, Some((rows, failed)));
+    for alias in &aliases {
+        push(alias.clone());
     }
-    let (rows, failed) = roster_checked_shared(store);
     if !failed && !rows.is_empty() {
-        for old in alias_names(seat, &rows, now) {
+        for old in alias_names(seat, rows, now) {
             push(old);
         }
-        if let Some(live) = resolve_live_seat(store, seat, now) {
+        let reused_aliases = crate::names::canonical(seat)
+            .is_some_and(|w| w == seat.trim().to_lowercase())
+            .then_some(&aliases);
+        if let Some(live) = resolve_live_seat_in(store, rows, failed, seat, now, reused_aliases) {
             push(live.clone());
-            for old in alias_names(&live, &rows, now) {
+            for old in alias_names(&live, rows, now) {
                 push(old);
             }
         }
@@ -934,8 +990,8 @@ mod persistence_audit11_teeth {
         }
         fs::write(chat.join(".roster.json"), serde_json::Value::Object(roster).to_string()).unwrap();
 
-        // Wait past the 2s racy window so settled stamps populate the cache.
-        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        // Shift thread-local clock past the 2s racy window so settled stamps populate the cache.
+        let clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
 
         // Warm once.
         let warm = aliases_for(&store, "seat-005");
@@ -965,6 +1021,7 @@ mod persistence_audit11_teeth {
         );
 
         // Retarget symlink -> must invalidate immediately even inside racy window.
+        drop(clk);
         let target_b = shared_dir.join("actors-b.json");
         fs::write(
             &target_b,

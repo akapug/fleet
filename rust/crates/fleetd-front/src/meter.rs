@@ -223,7 +223,10 @@ impl Meter {
     /// `hook_unavailable` refusal's detail names the unanswered ring's `why`.
     pub(crate) fn record(&self, op: &str, refusal: Option<&str>, refusal_detail: Option<&str>, took: Duration, settled: Option<Duration>, hook_answer: Option<HookAnswer>) {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        let row = rows.entry(op.to_string()).or_default();
+        let row = match rows.get_mut(op) {
+            Some(row) => row,
+            None => rows.entry(op.to_string()).or_default(),
+        };
         row.calls += 1;
         match hook_answer {
             Some(HookAnswer::Answered) => row.hook_answers += 1,
@@ -232,7 +235,13 @@ impl Meter {
         }
         match refusal {
             None => row.answered += 1,
-            Some(reason) => *row.refusals.entry(reason.to_string()).or_default() += 1,
+            Some(reason) => {
+                if let Some(count) = row.refusals.get_mut(reason) {
+                    *count += 1;
+                } else {
+                    row.refusals.insert(reason.to_string(), 1);
+                }
+            }
         }
         row.wall.note(took);
         if let Some(settled) = settled { row.settle.note(settled); }
@@ -244,7 +253,10 @@ impl Meter {
     /// One call to a table op whose client hung up before the answer left: counted as `abandoned`, never as answered or refused (the client saw neither).
     pub fn record_abandoned(&self, op: &str, took: Duration, settled: Option<Duration>) {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        let row = rows.entry(op.to_string()).or_default();
+        let row = match rows.get_mut(op) {
+            Some(row) => row,
+            None => rows.entry(op.to_string()).or_default(),
+        };
         row.calls += 1;
         row.abandoned += 1;
         row.wall.note(took);
@@ -567,5 +579,23 @@ mod hardening_tests {
         let s2 = m.snapshot_window(f64::MAX);
         assert_eq!(s1.total_calls, 1);
         assert_eq!(s2.total_calls, 1);
+    }
+
+    #[test]
+    fn repeated_op_and_refusal_updates_keep_exact_totals() {
+        let m = Meter::default();
+        for _ in 0..5 {
+            m.record("hook", None, None, Duration::from_millis(2), None, Some(HookAnswer::Answered));
+        }
+        for _ in 0..3 {
+            m.record("hook", Some("rate_limited"), None, Duration::from_millis(1), None, None);
+        }
+        m.record_abandoned("hook", Duration::from_millis(4), None);
+        let report = m.report();
+        assert_eq!(report["ops"]["hook"]["calls"], 9);
+        assert_eq!(report["ops"]["hook"]["answered"], 5);
+        assert_eq!(report["ops"]["hook"]["refused"], 3);
+        assert_eq!(report["ops"]["hook"]["abandoned"], 1);
+        assert_eq!(report["ops"]["hook"]["refusals"]["rate_limited"], 3);
     }
 }

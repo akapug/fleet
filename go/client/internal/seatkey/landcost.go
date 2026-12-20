@@ -10,12 +10,6 @@ import (
 // The named telemetry pushtests.RUN and DECISION freeze. These are actor claims,
 // never a grant or evidence that a remote accepted a push. Unknown fields still
 // refuse, including inside prior counter rows (which contain only prior hashes).
-//
-// LAND-ROW-CAP: a land row over the canonical ledger bound (64 KiB) is now STORED
-// TRUNCATED rather than refused, because the biggest lands are the ones the meter
-// most needs (land/landrow.py _bounded, setting land.row.list_keep). The field it
-// trims is `prior`; the count it leaves behind is `prior_of`, named here because
-// this grammar is closed and a count it does not name would refuse the signature.
 type landZeroRun struct {
 	Case   *string `json:"case"`
 	Answer *string `json:"answer"`
@@ -171,7 +165,6 @@ type landCounter struct {
 	CleanMerge              landBool           `json:"clean_merge"`
 	Modules                 *float64           `json:"modules"`
 	Prior                   landStrings        `json:"prior"`
-	// PriorOf is the count `land/landrow.py _bounded` adds beside a capped `prior` (see LAND-ROW-CAP below).
 	PriorOf                 landKeeperCount    `json:"prior_of"`
 	JobIDs                  landStrings        `json:"job_ids"`
 	QueueS                  *float64           `json:"queue_s"`
@@ -232,9 +225,6 @@ func closedLandValue(raw []byte, into any) error {
 
 type landCost struct {
 	Modules *int `json:"modules"`
-	// The tree-audit cone cache's skipped count, written by the all-audit-hit rung (land/pushhook/pushtests.py RUN.update;
-	// land/custody.py names the same one). The module cone cache's cone_selected/cone_eligible/cone_hits/cone_s are gone
-	// with that cache (task/12364), and DisallowUnknownFields refuses a row that still carries them.
 	AuditConeHits landKeeperCount `json:"audit_cone_hits"`
 	TestS         *float64        `json:"test_s"`
 	WallS         *float64        `json:"wall_s"`
@@ -275,9 +265,6 @@ type landCost struct {
 		Left                    landStrings        `json:"left"`
 		Misses                  landStrings        `json:"misses"`
 		Prior                   landPriors         `json:"prior"`
-		// PriorOf is the count `land/landrow.py _bounded` adds beside `prior` when it keeps only the first
-		// `land.row.list_keep` entries: a capped row is STORED, never refused, so this closed grammar must name the count
-		// or every capped land reads as an unsigned row. See LAND-ROW-CAP below.
 		PriorOf landKeeperCount `json:"prior_of"`
 		ZeroRun landZeroRun     `json:"zero_run"`
 	} `json:"verdict"`
@@ -317,6 +304,7 @@ func (c landCost) valid() bool {
 			AuditsSkipped  landStrings `json:"audits_skipped"`
 			Still          landStrings `json:"still"`
 			Reported       landStrings `json:"reported"`
+			CouldNot       landStrings `json:"could_not"`
 		}
 		if closedLandValue(c.FixDoor, &fix) != nil {
 			return false

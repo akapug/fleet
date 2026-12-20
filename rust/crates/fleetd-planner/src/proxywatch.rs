@@ -1,5 +1,5 @@
 //! Probes and canaries each watched `claude-proxy` seat in the seat register (`planner.seats_dir` overlaid by
-//! `planner.current_seats_dir`), folds per-seat and per-family upstream health into `<global>/.state/proxywatch.json`
+//! `planner.front_seats_dir`), folds per-seat and per-family upstream health into `<global>/.state/proxywatch.json`
 //! and `.state/proxywatch.json.last-good` atomically under `.state/.proxywatch.lock`, carries unknown/rung keys
 //! intact, and runs on duty 5's Bones clock (`Planner::bodies`).
 
@@ -841,9 +841,9 @@ impl Pass {
             watched.extend(up.keys().cloned());
         }
         let mut dirs = vec![s.path(&self.root, "planner.seats_dir")];
-        let current = s.text("planner.current_seats_dir");
-        if !current.is_empty() {
-            dirs.push(self.root.join(current));
+        let front = s.text("planner.front_seats_dir");
+        if !front.is_empty() {
+            dirs.push(self.root.join(front));
         }
         let mut by_seat: BTreeMap<String, Option<Map<String, Value>>> = BTreeMap::new();
         let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1483,7 +1483,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_and_transport_error_match_prior() {
+    fn classify_and_transport_error_labels() {
         assert_eq!(classify(402, "insufficient credit", None), QUOTA_WALL);
         assert_eq!(classify(429, "Weekly Limit Exhausted", None), QUOTA_WALL);
         assert_eq!(classify(429, "too many requests per minute", None), RATE_LIMITED);
@@ -1608,7 +1608,7 @@ mod tests {
         for i in 0..60 {
             let rec = json!({"harness": "claude-native", "family": "claude", "pad": pad});
             std::fs::write(root.join(format!("seats/native-{i:03}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
-            std::fs::write(root.join(format!("fleetd-front/seats/current-{i:03}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
+            std::fs::write(root.join(format!("fleetd-front/seats/front-{i:03}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
         }
         let d_codex = root.join("seats/codex/instances/s1");
         std::fs::create_dir_all(&d_codex).unwrap();

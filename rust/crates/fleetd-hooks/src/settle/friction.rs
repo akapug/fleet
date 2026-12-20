@@ -410,7 +410,7 @@ fn first_day(dest: &Path) -> Option<String> {
     opts.read(true);
     let file = match open_no_follow(dest, &mut opts, true) {
         Ok(f) => f,
-        Err(_) => return None,
+        Err(_) => return None, // fail-open-allow: first_day falls back to mtime on unreadable file
     };
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return None;

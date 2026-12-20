@@ -9,7 +9,232 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
+
+const INCIDENT_CACHE_MAX_ENTRIES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+fn path_stamp(path: &Path) -> Option<StatStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = fs::symlink_metadata(path).ok()?;
+    Some(StatStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime_sec: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+        ctime_sec: m.ctime(),
+        ctime_nsec: m.ctime_nsec(),
+    })
+}
+
+#[cfg(not(unix))]
+fn path_stamp(path: &Path) -> Option<StatStamp> {
+    let m = fs::symlink_metadata(path).ok()?;
+    let (s, ns) = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
+    Some(StatStamp {
+        dev: 0,
+        ino: 0,
+        len: m.len(),
+        mtime_sec: s,
+        mtime_nsec: ns,
+        ctime_sec: s,
+        ctime_nsec: ns,
+    })
+}
+
+struct CachedReleaseUnits {
+    root: PathBuf,
+    routes_stamp: Option<StatStamp>,
+    duties_stamp: Option<StatStamp>,
+    rendered_timers: Vec<String>,
+    dropped_units: BTreeSet<String>,
+}
+
+static RELEASE_UNITS_CACHE: OnceLock<Mutex<Vec<CachedReleaseUnits>>> = OnceLock::new();
+
+fn release_units_cache() -> &'static Mutex<Vec<CachedReleaseUnits>> {
+    RELEASE_UNITS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "housekeeping.incidents.release_units_cache",
+                "incidents_probes.rs:RELEASE_UNITS_CACHE",
+                "stat-keyed release routes.json and unit_duties.json cache",
+            )
+            .bound(INCIDENT_CACHE_MAX_ENTRIES);
+            let Some(held) = RELEASE_UNITS_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn load_release_units_cached(root: &Path) -> (Vec<String>, BTreeSet<String>) {
+    let routes_path = root.join("routes.json");
+    let duties_path = root.join("scripts").join("unit_duties.json");
+    let routes_stamp = path_stamp(&routes_path);
+    let duties_stamp = path_stamp(&duties_path);
+    if let Ok(held) = release_units_cache().lock() {
+        if let Some(hit) = held.iter().find(|e| {
+            e.root == root && e.routes_stamp == routes_stamp && e.duties_stamp == duties_stamp
+        }) {
+            return (hit.rendered_timers.clone(), hit.dropped_units.clone());
+        }
+    }
+    let read_json = |p: &Path| -> Value {
+        read_regular(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null)
+    };
+    let rendered_timers: Vec<String> = read_json(&routes_path)
+        .get("timers")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .map(|(name, row)| {
+                    format!(
+                        "{}.timer",
+                        row.get("unit").and_then(Value::as_str).unwrap_or(name)
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut dropped_units = BTreeSet::new();
+    if let Some(units_obj) = read_json(&duties_path)
+        .get("units")
+        .and_then(Value::as_object)
+    {
+        for (base, row) in units_obj {
+            if row.get("owner").and_then(Value::as_str) == Some("DROPPED") {
+                for kind in row
+                    .get("kinds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    dropped_units.insert(format!("{base}.{kind}"));
+                }
+            }
+        }
+    }
+    if let Ok(mut held) = release_units_cache().lock() {
+        held.retain(|e| e.root != root);
+        if held.len() >= INCIDENT_CACHE_MAX_ENTRIES {
+            held.remove(0);
+        }
+        held.push(CachedReleaseUnits {
+            root: root.to_path_buf(),
+            routes_stamp,
+            duties_stamp,
+            rendered_timers: rendered_timers.clone(),
+            dropped_units: dropped_units.clone(),
+        });
+    }
+    (rendered_timers, dropped_units)
+}
+
+struct CachedSeatRecords {
+    key: (PathBuf, Option<PathBuf>),
+    dir_stamps: Vec<(PathBuf, Option<StatStamp>)>,
+    file_stamps: Vec<(PathBuf, Option<StatStamp>)>,
+    records: BTreeMap<String, serde_json::Map<String, Value>>,
+}
+
+static ACTIVE_SEAT_RECORDS_CACHE: OnceLock<Mutex<Vec<CachedSeatRecords>>> = OnceLock::new();
+
+fn active_seat_records_cache() -> &'static Mutex<Vec<CachedSeatRecords>> {
+    ACTIVE_SEAT_RECORDS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "housekeeping.incidents.active_seat_records_cache",
+                "incidents_probes.rs:ACTIVE_SEAT_RECORDS_CACHE",
+                "stat-keyed active seat records cache for incidents probes",
+            )
+            .bound(INCIDENT_CACHE_MAX_ENTRIES);
+            let Some(held) = ACTIVE_SEAT_RECORDS_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+struct CachedBudgetsDuties {
+    path: PathBuf,
+    stamp: Option<StatStamp>,
+    duties: Option<Vec<Value>>,
+}
+
+static BUDGETS_DUTIES_CACHE: OnceLock<Mutex<Vec<CachedBudgetsDuties>>> = OnceLock::new();
+
+fn budgets_duties_cache() -> &'static Mutex<Vec<CachedBudgetsDuties>> {
+    BUDGETS_DUTIES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "housekeeping.incidents.budgets_duties_cache",
+                "incidents_probes.rs:BUDGETS_DUTIES_CACHE",
+                "stat-keyed checks/budgets.json duties cache",
+            )
+            .bound(INCIDENT_CACHE_MAX_ENTRIES);
+            let Some(held) = BUDGETS_DUTIES_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn load_budgets_duties_cached(repo: &Path) -> Option<Vec<Value>> {
+    let path = repo.join("checks/budgets.json");
+    let stamp = path_stamp(&path);
+    if let Ok(held) = budgets_duties_cache().lock() {
+        if let Some(hit) = held.iter().find(|e| e.path == path && e.stamp == stamp) {
+            return hit.duties.clone();
+        }
+    }
+    let duties = read_no_follow(&path, 256 * 1024, false)
+        .ok()
+        .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|doc| doc.get("duties").and_then(Value::as_array).cloned());
+    if let Ok(mut held) = budgets_duties_cache().lock() {
+        held.retain(|e| e.path != path);
+        if held.len() >= INCIDENT_CACHE_MAX_ENTRIES {
+            held.remove(0);
+        }
+        held.push(CachedBudgetsDuties {
+            path,
+            stamp,
+            duties: duties.clone(),
+        });
+    }
+    duties
+}
 
 use fleetd_infra::fs::{read_no_follow, read_regular};
 use fleetd_infra::time::UtcTimestamp;
@@ -274,13 +499,14 @@ pub enum HttpJsonError {
     Failed(String),
 }
 
-/// Bounded HTTP/1.1 JSON GET over TCP with `Transfer-Encoding: chunked` support.
-pub fn fetch_http_json(
+/// Bounded HTTP/1.1 JSON GET over TCP with `Transfer-Encoding: chunked` support,
+/// deserializing into `T` (e.g. `serde::de::IgnoredAny` for health checks without building a DOM).
+fn fetch_http_json_as<T: serde::de::DeserializeOwned>(
     addr: &str,
     path: &str,
     timeout: Duration,
     max_bytes: u64,
-) -> Result<Value, HttpJsonError> {
+) -> Result<T, HttpJsonError> {
     let sock: SocketAddr = addr
         .parse()
         .map_err(|e| HttpJsonError::InvalidAddr(format!("invalid probe address {addr}: {e}")))?;
@@ -357,8 +583,18 @@ pub fn fetch_http_json(
     } else {
         raw_body
     };
-    serde_json::from_slice::<Value>(body)
+    serde_json::from_slice::<T>(body)
         .map_err(|e| HttpJsonError::Failed(format!("{addr}{path} 200 OK but invalid JSON: {e}")))
+}
+
+/// Bounded HTTP/1.1 JSON GET over TCP with `Transfer-Encoding: chunked` support.
+pub fn fetch_http_json(
+    addr: &str,
+    path: &str,
+    timeout: Duration,
+    max_bytes: u64,
+) -> Result<Value, HttpJsonError> {
+    fetch_http_json_as(addr, path, timeout, max_bytes)
 }
 
 /// Minimum byte cap for bounded HTTP JSON reads so response headers always fit.
@@ -369,13 +605,14 @@ const MIN_HTTP_JSON_CAP_BYTES: u64 = 4096;
 pub(crate) const DEFAULT_HTTP_JSON_MAX_BYTES: u64 = 4 * MIB;
 
 /// Bounded HTTP/1.1 JSON GET probe over TCP with an explicit byte cap.
+/// Validates JSON syntax via `serde::de::IgnoredAny` without allocating a full `Value` DOM.
 pub(crate) fn probe_http_json_bounded(
     addr: &str,
     path: &str,
     timeout: Duration,
     max_bytes: u64,
 ) -> ProbeReading {
-    match fetch_http_json(addr, path, timeout, max_bytes) {
+    match fetch_http_json_as::<serde::de::IgnoredAny>(addr, path, timeout, max_bytes) {
         Ok(_) => ProbeReading::green(format!("{addr}{path} 200 OK")),
         Err(HttpJsonError::InvalidAddr(msg)) => ProbeReading::unknown(msg),
         Err(HttpJsonError::Timeout(msg)) => ProbeReading::red_timeout(msg),
@@ -611,18 +848,22 @@ fn is_unit_inactive_or_retired(key: &str, unit_files: &BTreeMap<String, String>)
     }
 }
 
-pub fn probe_paused_past_due_with_units(
-    path: &Path,
-    now: f64,
-    unit_file_states: Option<&BTreeMap<String, String>>,
-    fenced_units: &BTreeSet<String>,
-) -> ProbeReading {
+/// Parsed state of `pauses.jsonl`, shared across `paused-past-due` and `timer-failed` in one pass.
+#[derive(Clone, Debug)]
+pub enum PauseRegistryLoad {
+    Loaded {
+        open: BTreeMap<String, f64>,
+        malformed: usize,
+    },
+    Absent,
+    Unreadable(String),
+}
+
+pub fn load_pause_registry(path: &Path) -> PauseRegistryLoad {
     let bytes = match read_regular(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return ProbeReading::unknown("not read: pause registry file absent");
-        }
-        Err(e) => return ProbeReading::unknown(format!("cannot read {}: {e}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => return PauseRegistryLoad::Absent,
+        Err(e) => return PauseRegistryLoad::Unreadable(format!("cannot read {}: {e}", path.display())),
     };
     let mut open: BTreeMap<String, f64> = BTreeMap::new();
     let mut malformed = 0usize;
@@ -648,7 +889,9 @@ pub fn probe_paused_past_due_with_units(
             Some("add") => {
                 let due = match row.get("due") {
                     Some(Value::Number(n)) => n.as_f64(),
-                    Some(Value::String(s)) => UtcTimestamp::parse_iso_utc(s.trim()).map(UtcTimestamp::as_unix_f64),
+                    Some(Value::String(s)) => {
+                        UtcTimestamp::parse_iso_utc(s.trim()).map(UtcTimestamp::as_unix_f64)
+                    }
                     _ => None,
                 };
                 match due {
@@ -661,13 +904,32 @@ pub fn probe_paused_past_due_with_units(
             _ => malformed += 1,
         }
     }
+    PauseRegistryLoad::Loaded { open, malformed }
+}
+
+/// Probe a pre-parsed pause registry for overdue open pauses and malformed lines,
+/// skipping overdue entries for fenced legacy units or retired/masked/disabled/uninstalled
+/// systemd units when `unit_file_states` is available.
+pub fn evaluate_paused_past_due(
+    loaded: &PauseRegistryLoad,
+    now: f64,
+    unit_file_states: Option<&BTreeMap<String, String>>,
+    fenced_units: &BTreeSet<String>,
+) -> ProbeReading {
+    let (open, malformed) = match loaded {
+        PauseRegistryLoad::Loaded { open, malformed } => (open, *malformed),
+        PauseRegistryLoad::Absent => {
+            return ProbeReading::unknown("not read: pause registry file absent");
+        }
+        PauseRegistryLoad::Unreadable(msg) => return ProbeReading::unknown(msg.clone()),
+    };
     let overdue: Vec<String> = open
-        .into_iter()
+        .iter()
         .filter(|(k, due)| {
-            if *due > now {
+            if **due > now {
                 return false;
             }
-            if fenced_units.contains(k)
+            if fenced_units.contains(k.as_str())
                 || fenced_units.contains(&format!("{k}.timer"))
                 || fenced_units.contains(&format!("{k}.service"))
             {
@@ -680,7 +942,7 @@ pub fn probe_paused_past_due_with_units(
             }
             true
         })
-        .map(|(k, due)| format!("{k} overdue by {:.0}m", ((now - due) / 60.0).max(0.0)))
+        .map(|(k, due)| format!("{k} overdue by {:.0}m", ((now - *due) / 60.0).max(0.0)))
         .collect();
     if overdue.is_empty() && malformed == 0 {
         return ProbeReading::green("no pauses past due");
@@ -692,56 +954,27 @@ pub fn probe_paused_past_due_with_units(
     ProbeReading::red(parts.into_iter().take(6).collect::<Vec<_>>().join("; "))
 }
 
-/// Live `paused-past-due` probe: parses `pauses.jsonl` to find overdue non-fenced units first
-/// (0 `systemctl` calls when none are overdue), queries `systemctl --user is-enabled` ONLY for
-/// overdue candidates, and evaluates via [`probe_paused_past_due_with_units`].
-pub(crate) fn probe_paused_past_due_live(
-    path: &Path,
+/// Live `paused-past-due` probe over a pre-parsed [`PauseRegistryLoad`]: finds overdue non-fenced
+/// units (0 `systemctl` calls when none are overdue), queries `systemctl --user is-enabled` ONLY
+/// for overdue candidates, and evaluates without re-reading `pauses.jsonl`.
+pub(crate) fn probe_paused_past_due_live_loaded(
+    loaded: &PauseRegistryLoad,
     now: f64,
     fenced_units: &BTreeSet<String>,
     timeout: Duration,
 ) -> ProbeReading {
     let mut query_units: Vec<String> = Vec::new();
-    if let Ok(bytes) = read_regular(path) {
-        let mut open: BTreeMap<String, f64> = BTreeMap::new();
-        for raw_line in String::from_utf8_lossy(&bytes).lines() {
-            let Ok(row) = serde_json::from_str::<Value>(raw_line.trim()) else {
-                continue;
-            };
-            let item = row.get("item").and_then(Value::as_str).unwrap_or("").trim();
-            let key = item.strip_suffix(".timer").unwrap_or(item).to_string();
-            if key.is_empty() {
-                continue;
-            }
-            match row.get("op").and_then(Value::as_str) {
-                Some("resume") => {
-                    open.remove(&key);
-                }
-                Some("add") => {
-                    let due = match row.get("due") {
-                        Some(Value::Number(n)) => n.as_f64(),
-                        Some(Value::String(s)) => {
-                            UtcTimestamp::parse_iso_utc(s.trim()).map(UtcTimestamp::as_unix_f64)
-                        }
-                        _ => None,
-                    };
-                    if let Some(d) = due {
-                        open.insert(key, d);
-                    }
-                }
-                _ => {}
-            }
-        }
+    if let PauseRegistryLoad::Loaded { open, .. } = loaded {
         for (k, due) in open {
-            if due > now
-                || fenced_units.contains(&k)
+            if *due > now
+                || fenced_units.contains(k.as_str())
                 || fenced_units.contains(&format!("{k}.timer"))
                 || fenced_units.contains(&format!("{k}.service"))
             {
                 continue;
             }
             if k.contains('.') {
-                query_units.push(k);
+                query_units.push(k.clone());
             } else {
                 query_units.push(format!("{k}.timer"));
                 query_units.push(format!("{k}.service"));
@@ -755,7 +988,7 @@ pub(crate) fn probe_paused_past_due_live(
     } else {
         read_user_unit_file_states_for(&query_units, timeout)
     };
-    probe_paused_past_due_with_units(path, now, unit_files.as_ref(), fenced_units)
+    evaluate_paused_past_due(loaded, now, unit_files.as_ref(), fenced_units)
 }
 
 /// Probe `quota-underburn`: projects `used_at_reset = (100 - room_pct) + burn_pct_h * (reset_in_s / 3600)`
@@ -913,6 +1146,132 @@ pub fn read_slice_oom_kills(_slice: &str) -> Option<u64> {
     None
 }
 
+/// The `land-flow-speed` bars, each a fleet setting (`incidents.land_flow.*`): the file's freshness
+/// bound, the queue-stall bar on `scoreboard.oldest_min`, the landed-per-hour floor on
+/// `scoreboard.h6.landed_per_h` (asked only while `scoreboard.depth` is nonzero), and the red-share
+/// ceiling on the train gates' red share — `gates.h6.train` when the script emits it, else the
+/// widest window it does (`h24`, then `h1`).
+#[derive(Debug, Clone, Copy)]
+pub struct LandFlowBars {
+    pub max_age_s: f64,
+    pub oldest_bar_min: f64,
+    pub landed_per_h_min: f64,
+    pub train_red_max: f64,
+}
+
+fn land_flow_num(v: Option<&Value>) -> Option<f64> {
+    v.and_then(Value::as_f64).filter(|f| f.is_finite())
+}
+
+fn land_flow_fmt(v: f64) -> String {
+    let s = format!("{v}");
+    if s.ends_with(".0") { s[..s.len() - 2].to_string() } else { s }
+}
+
+/// `land-flow-speed` over the JSON `scripts/land-flow` writes: UNKNOWN when the document is stale
+/// (its `now` epoch, else the file's mtime age, older than `bars.max_age_s`), RED on the first bar
+/// that trips — "stall" (`oldest_min`), "p50" (`depth` > 0 and `h6.landed_per_h` under its floor),
+/// "eject" (the train gates' red share over its ceiling, `h6` window else the widest emitted) —
+/// else GREEN. The detail starts with the
+/// bar's word: `fleet tuning`'s brackets match `stall|p50` strict and `eject` loose on it.
+pub fn probe_land_flow(doc: &Value, file_age_s: Option<f64>, bars: &LandFlowBars, now: f64) -> ProbeReading {
+    let age_s = land_flow_num(doc.get("now")).map(|t| now - t).or(file_age_s);
+    let Some(age_s) = age_s else {
+        return ProbeReading::unknown("not read: land-flow.json carries no timestamp");
+    };
+    if age_s > bars.max_age_s {
+        return ProbeReading::unknown(format!(
+            "not read: land-flow.json stale ({}s old > {}s bound)",
+            land_flow_fmt(age_s),
+            land_flow_fmt(bars.max_age_s)
+        ));
+    }
+    let scoreboard = &doc["scoreboard"];
+    let (Some(oldest_min), Some(depth)) = (
+        land_flow_num(scoreboard.get("oldest_min")).filter(|n| *n >= 0.0),
+        scoreboard.get("depth").and_then(Value::as_u64),
+    ) else {
+        return ProbeReading::unknown("not read: incomplete land-flow scoreboard");
+    };
+    let depth = depth as f64;
+    let landed_per_h = land_flow_num(scoreboard["h6"].get("landed_per_h")).filter(|n| *n >= 0.0);
+    if oldest_min < bars.oldest_bar_min && depth > 0.0 && landed_per_h.is_none() {
+        return ProbeReading::unknown("not read: queued work without h6.landed_per_h");
+    }
+    // scripts/land-flow emits gates.h1 and gates.h24 today; h6 is the window the bar names, so it
+    // wins when present and the widest emitted window stands in otherwise.
+    let gates = doc.get("gates");
+    let picked = ["h6", "h24", "h1"].iter().find_map(|w| {
+        gates
+            .and_then(|g| g.get(*w))
+            .and_then(|h| h.get("train"))
+            .map(|t| (*w, t))
+    });
+    // No train window is normal when no gate ran. An incomplete window is not a measurement.
+    let (window, train_n, train_green) = match picked {
+        Some((w, train)) => match (train["n"].as_u64(), train["green"].as_u64()) {
+            (Some(n), Some(green)) if green <= n => (Some(w), n, green),
+            _ => return ProbeReading::unknown("not read: inconsistent land-flow train counts"),
+        },
+        None => (None, 0, 0),
+    };
+    let train_red_share = (train_n > 0).then(|| (train_n - train_green) as f64 / train_n as f64);
+    let mut meta = serde_json::Map::new();
+    meta.insert("oldest_min".into(), Value::from(oldest_min));
+    meta.insert("depth".into(), Value::from(depth));
+    if let Some(lph) = landed_per_h {
+        meta.insert("h6_landed_per_h".into(), Value::from(lph));
+    }
+    if let Some(w) = window {
+        meta.insert("train_gates_window".into(), Value::from(w));
+    }
+    if let Some(share) = train_red_share {
+        meta.insert("train_red_share".into(), Value::from(share));
+    }
+    let with_meta = |mut r: ProbeReading| {
+        r.meta = Some(Value::Object(meta.clone()));
+        r
+    };
+    if oldest_min >= bars.oldest_bar_min {
+        return with_meta(ProbeReading::red(format!(
+            "stall oldest_min={} >= {} depth={}",
+            land_flow_fmt(oldest_min),
+            land_flow_fmt(bars.oldest_bar_min),
+            land_flow_fmt(depth)
+        )));
+    }
+    if depth > 0.0 {
+        if let Some(lph) = landed_per_h {
+            if lph < bars.landed_per_h_min {
+                return with_meta(ProbeReading::red(format!(
+                    "p50 h6 landed_per_h={} < {} depth={}",
+                    land_flow_fmt(lph),
+                    land_flow_fmt(bars.landed_per_h_min),
+                    land_flow_fmt(depth)
+                )));
+            }
+        }
+    }
+    if let Some(share) = train_red_share {
+        if share > bars.train_red_max {
+            return with_meta(ProbeReading::red(format!(
+                "eject {} train gates red share {} > {} (n={} green={})",
+                window.unwrap_or("?"),
+                land_flow_fmt(share),
+                land_flow_fmt(bars.train_red_max),
+                train_n,
+                train_green
+            )));
+        }
+    }
+    with_meta(ProbeReading::green(format!(
+        "green oldest_min={} depth={} h6 landed_per_h={}",
+        land_flow_fmt(oldest_min),
+        land_flow_fmt(depth),
+        landed_per_h.map(land_flow_fmt).unwrap_or_else(|| "unread".into())
+    )))
+}
+
 /// Probe `dead-lead` 3-arm check over lead seats:
 /// (a) trailing failed deliveries >= `failed_bar`,
 /// (b) newest turn is an API error / StopFailure,
@@ -1004,21 +1363,27 @@ pub(crate) fn probe_chat_signing_gap_incremental(
     let live_set: BTreeSet<&str> = rooms.iter().take(512).map(String::as_str).collect();
     cursors.retain(|k, _| live_set.contains(k.as_str()));
 
+    // Floor for the per-pass cursor byte budget so a `0` setting cannot stall progress.
+    const MIN_CURSOR_BUDGET_BYTES: u64 = 1;
+    let lane_cap = cursor_bytes.max(MIN_CURSOR_BUDGET_BYTES);
+    let mut pass_budget_left = lane_cap;
     let mut bad = Vec::new();
     let mut backlog = Vec::new();
     for room in rooms.into_iter().take(512) {
         let cursor = cursors.entry(room.clone()).or_default();
-        let verdict = store.verify_room_incremental(
+        let verdict = store.verify_room_incremental_bounded(
             &room,
             &ctx,
             cutoff,
             proof_bytes,
-            cursor_bytes,
+            pass_budget_left,
+            lane_cap,
             cursor,
         );
+        pass_budget_left = pass_budget_left.saturating_sub(verdict.bytes_read);
         if verdict.bad_sig > 0 || verdict.mismatch > 0 {
             bad.push(format!("{room}: {} BAD-SIG, {} MISMATCH", verdict.bad_sig, verdict.mismatch));
-        } else if !cursor.caught_up() {
+        } else if verdict.deferred || !cursor.caught_up() {
             backlog.push(format!("{room} (backlog)"));
         } else if let Some(fault) = verdict.fault.filter(|f| f.contains("cursor_bytes")) {
             backlog.push(format!("{room} ({fault})"));
@@ -1265,12 +1630,24 @@ pub fn evaluate_timer_failed(
 
 /// Live `timer-failed` probe filtering out retired/masked/disabled/fenced timers, reusing the pass's
 /// shared `user_units()` snapshot and querying `systemctl --user is-enabled` ONLY for the needed units.
+#[cfg(test)]
 pub(crate) fn probe_timer_failed_live(
     global: &Path,
     settings: &crate::settings::Settings,
     now: f64,
     limits: TimerCensusLimits,
     shared_units: &crate::doctor_estate::Units,
+) -> ProbeReading {
+    probe_timer_failed_live_with_pauses(global, settings, now, limits, shared_units, None)
+}
+
+pub(crate) fn probe_timer_failed_live_with_pauses(
+    global: &Path,
+    settings: &crate::settings::Settings,
+    now: f64,
+    limits: TimerCensusLimits,
+    shared_units: &crate::doctor_estate::Units,
+    shared_pauses: Option<&PauseRegistryLoad>,
 ) -> ProbeReading {
     let live_units = match shared_units {
         Ok(u) => u,
@@ -1284,55 +1661,21 @@ pub(crate) fn probe_timer_failed_live(
         ));
     }
     let release_root = crate::doctor_estate::release_tree();
-    let read_rel = |parts: &[&str]| -> Value {
-        let Some(root) = release_root.as_deref() else {
-            return Value::Null;
-        };
-        let mut p = root.to_path_buf();
-        for part in parts {
-            p.push(part);
-        }
-        read_regular(&p)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(Value::Null)
+    let (rendered_timers, dropped_units) = match release_root.as_deref() {
+        Some(root) => load_release_units_cached(root),
+        None => (Vec::new(), BTreeSet::new()),
     };
-    let rendered_timers: Vec<String> = read_rel(&["routes.json"])
-        .get("timers")
-        .and_then(Value::as_object)
-        .map(|obj| {
-            obj.iter()
-                .map(|(name, row)| {
-                    format!(
-                        "{}.timer",
-                        row.get("unit").and_then(Value::as_str).unwrap_or(name)
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut dropped_units = BTreeSet::new();
-    if let Some(units_obj) = read_rel(&["scripts", "unit_duties.json"])
-        .get("units")
-        .and_then(Value::as_object)
-    {
-        for (base, row) in units_obj {
-            if row.get("owner").and_then(Value::as_str) == Some("DROPPED") {
-                for kind in row
-                    .get("kinds")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    dropped_units.insert(format!("{base}.{kind}"));
-                }
-            }
+    let fenced_units = fenced_legacy_units(settings);
+    let owned_pauses;
+    let pauses = match shared_pauses {
+        Some(loaded) => loaded,
+        None => {
+            let pause_path = global.join(".state").join(settings.text("pause.registry_file"));
+            owned_pauses = load_pause_registry(&pause_path);
+            &owned_pauses
         }
-    }
-    let fenced_units = fenced_prior_units(settings);
-    let pause_path = global.join(".state").join(settings.text("pause.registry_file"));
-    let paused_keys = active_pause_keys(&pause_path, now);
+    };
+    let paused_keys = active_pause_keys_from_loaded(pauses, now);
 
     // Collect only the exact units `evaluate_timer_failed` inspects so we run `is-enabled` (~15 ms)
     // instead of `list-unit-files` (~1900 ms).
@@ -1382,51 +1725,27 @@ pub(crate) fn probe_dropped_units_live(shared_units: &crate::doctor_estate::Unit
     }
 }
 
-pub(crate) fn fenced_prior_units(settings: &crate::settings::Settings) -> BTreeSet<String> {
-    let mut set: BTreeSet<String> = settings.words("prior_fence.units").into_iter().collect();
-    // Ensure default fenced legacy follower units are always included even when settings catalog omits prior_fence.units.
+pub(crate) fn fenced_legacy_units(settings: &crate::settings::Settings) -> BTreeSet<String> {
+    let key = match settings.value("legacy_fence.units").is_array() {
+        true => "legacy_fence.units",
+        false => "prior_fence.units",
+    };
+    let mut set: BTreeSet<String> = settings.words(key).into_iter().collect();
+    // Ensure default fenced legacy follower units are always included even when settings catalog omits legacy_fence.units.
     set.insert("fab-release-follow.timer".into());
     set.insert("fab-release-follow.service".into());
     set
 }
 
-fn active_pause_keys(path: &Path, now: f64) -> BTreeSet<String> {
-    let Ok(bytes) = read_regular(path) else {
-        return BTreeSet::new();
-    };
-    let mut open: BTreeMap<String, f64> = BTreeMap::new();
-    for line in String::from_utf8_lossy(&bytes).lines() {
-        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let item = row.get("item").and_then(Value::as_str).unwrap_or("").trim();
-        let key = item.strip_suffix(".timer").unwrap_or(item).to_string();
-        if key.is_empty() {
-            continue;
-        }
-        match row.get("op").and_then(Value::as_str) {
-            Some("resume") => {
-                open.remove(&key);
-            }
-            Some("add") => {
-                let due = match row.get("due") {
-                    Some(Value::Number(n)) => n.as_f64(),
-                    Some(Value::String(s)) => {
-                        UtcTimestamp::parse_iso_utc(s.trim()).map(UtcTimestamp::as_unix_f64)
-                    }
-                    _ => None,
-                };
-                if let Some(d) = due {
-                    open.insert(key, d);
-                }
-            }
-            _ => {}
-        }
+fn active_pause_keys_from_loaded(loaded: &PauseRegistryLoad, now: f64) -> BTreeSet<String> {
+    match loaded {
+        PauseRegistryLoad::Loaded { open, .. } => open
+            .iter()
+            .filter(|(_, due)| **due > now)
+            .map(|(k, _)| k.clone())
+            .collect(),
+        PauseRegistryLoad::Absent | PauseRegistryLoad::Unreadable(_) => BTreeSet::new(),
     }
-    open.into_iter()
-        .filter(|(_, due)| *due > now)
-        .map(|(k, _)| k)
-        .collect()
 }
 
 fn record_is_inactive(rec: &serde_json::Map<String, Value>) -> bool {
@@ -1468,10 +1787,13 @@ fn load_seat_record_map(
 
 /// Filter `door.hook_homes` to skip archived, retired, `desired_down`, or unregistered seat folders
 /// under `<global>/seats/<seat>/...` while NEVER skipping live active seats or shared hook homes.
-pub(crate) fn filter_active_hook_homes(
+/// When `active_records` is already loaded in the same pass, membership is answered directly without
+/// re-reading per-seat JSON or archive files.
+pub(crate) fn filter_active_hook_homes_with_records(
     homes: &[PathBuf],
     global: &Path,
     front_state_root: Option<&Path>,
+    active_records: Option<&BTreeMap<String, serde_json::Map<String, Value>>>,
 ) -> Vec<PathBuf> {
     let seats_root = global.join("seats");
     let mut out = Vec::new();
@@ -1485,6 +1807,12 @@ pub(crate) fn filter_active_hook_homes(
             out.push(home.clone());
             continue;
         };
+        if let Some(active) = active_records {
+            if active.contains_key(seat) {
+                out.push(home.clone());
+            }
+            continue;
+        }
         if matches!(
             fleetd_seats::record::archive_read(global, seat),
             Ok(Some(rec)) if rec.get("ended").is_none_or(Value::is_null)
@@ -1503,13 +1831,10 @@ pub(crate) fn filter_active_hook_homes(
     out
 }
 
-fn discover_active_seat_records(
+pub(crate) fn discover_active_seat_records(
     fleet_global: &Path,
     front_state_root: Option<&Path>,
 ) -> Result<BTreeMap<String, serde_json::Map<String, Value>>, String> {
-    let mut records: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
-    let mut saw_dir = false;
-
     let mut flat_dirs = Vec::new();
     if let Some(sr) = front_state_root {
         flat_dirs.push(sr.join("seats"));
@@ -1519,9 +1844,31 @@ fn discover_active_seat_records(
         flat_dirs.push(default_front_seats);
     }
     flat_dirs.push(fleet_global.join("seats"));
+    let archive_dir = fleet_global.join(".state").join("seat-archive");
 
-    for dir in flat_dirs {
-        let entries = match fs::read_dir(&dir) {
+    let mut dir_stamps: Vec<(PathBuf, Option<StatStamp>)> =
+        flat_dirs.iter().map(|d| (d.clone(), path_stamp(d))).collect();
+    dir_stamps.push((archive_dir.clone(), path_stamp(&archive_dir)));
+
+    let cache_key = (
+        fleet_global.to_path_buf(),
+        front_state_root.map(Path::to_path_buf),
+    );
+    if let Ok(held) = active_seat_records_cache().lock() {
+        if let Some(hit) = held.iter().find(|e| e.key == cache_key && e.dir_stamps == dir_stamps) {
+            if hit.file_stamps.iter().all(|(p, st)| path_stamp(p) == *st) {
+                return Ok(hit.records.clone());
+            }
+        }
+    }
+
+    let mut records: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    let mut file_stamps: Vec<(PathBuf, Option<StatStamp>)> = Vec::new();
+    let mut saw_dir = false;
+    let mut seen_seats: BTreeSet<String> = BTreeSet::new();
+
+    for dir in &flat_dirs {
+        let entries = match fs::read_dir(dir) {
             Ok(e) => {
                 saw_dir = true;
                 e
@@ -1529,26 +1876,31 @@ fn discover_active_seat_records(
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("seat records dir {} unreadable: {e}", dir.display())),
         };
+        let mut items: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let (seat, rec_path) = if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
                 if stem.starts_with('.') {
                     continue;
                 }
-                (stem.to_string(), path)
+                items.push((stem.to_string(), path));
             } else if path.is_dir() {
-                let cand = path.join("record.json");
-                if !cand.is_file() {
-                    continue;
-                }
-                (entry.file_name().to_string_lossy().into_owned(), cand)
-            } else {
+                items.push((entry.file_name().to_string_lossy().into_owned(), path.join("record.json")));
+            }
+        }
+        // Match load_seat_record_map: try flat records before nested fallbacks.
+        items.sort_by_key(|(_, path)| path.parent() != Some(dir.as_path()));
+        for (seat, rec_path) in items {
+            if seen_seats.contains(&seat) {
                 continue;
-            };
-            if records.contains_key(&seat) {
+            }
+            // Creating a nested record does not change the flat directory stamp.
+            let stamp = path_stamp(&rec_path);
+            file_stamps.push((rec_path.clone(), stamp));
+            if stamp.is_none() {
                 continue;
             }
             let Ok(bytes) = read_regular(&rec_path) else {
@@ -1557,9 +1909,12 @@ fn discover_active_seat_records(
             let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
+            seen_seats.insert(seat.clone());
             if record_is_inactive(&rec) {
                 continue;
             }
+            let arch_path = fleetd_seats::record::archive_path(fleet_global, &seat);
+            file_stamps.push((arch_path.clone(), path_stamp(&arch_path)));
             if matches!(
                 fleetd_seats::record::archive_read(fleet_global, &seat),
                 Ok(Some(ar)) if ar.get("ended").is_none_or(Value::is_null)
@@ -1572,24 +1927,36 @@ fn discover_active_seat_records(
     if !saw_dir {
         return Err("not read: no seat homes yet".into());
     }
+    if let Ok(mut held) = active_seat_records_cache().lock() {
+        held.retain(|e| e.key != cache_key);
+        if held.len() >= INCIDENT_CACHE_MAX_ENTRIES {
+            held.remove(0);
+        }
+        held.push(CachedSeatRecords {
+            key: cache_key,
+            dir_stamps,
+            file_stamps,
+            records: records.clone(),
+        });
+    }
     Ok(records)
 }
 
-pub fn probe_seat_skills_links_live(
+pub(crate) fn probe_seat_skills_links_live_with_records(
     global: &Path,
-    front_state_root: Option<&Path>,
+    records: &Result<BTreeMap<String, serde_json::Map<String, Value>>, String>,
     settings: &crate::settings::Settings,
 ) -> ProbeReading {
-    let (fleet_global, fleet_home, fab_global) = crate::estate_roots(global);
-    let records = match discover_active_seat_records(&fleet_global, front_state_root) {
+    let (_fleet_global, fleet_home, fab_global) = crate::estate_roots(global);
+    let records = match records {
         Ok(r) => r,
-        Err(why) => return ProbeReading::unknown(why),
+        Err(why) => return ProbeReading::unknown(why.clone()),
     };
     let hub_once = crate::doctor::read_skills_hub(Some(&fab_global)).ok().flatten();
     let mut missing = Vec::new();
     let mut elsewhere = Vec::new();
     let checked = records.len();
-    for (seat, rec) in &records {
+    for (seat, rec) in records {
         let chk = crate::doctor::seat_skills_link_check(
             rec,
             settings,
@@ -1745,12 +2112,138 @@ pub fn probe_front_socket_hello(_sock_path: &Path, _timeout: Duration) -> bool {
 /// The most processes one scan reads. Past it the scan says so instead of calling the unread rest clean.
 const HOG_SCAN_MAX_PIDS: usize = 16_384;
 
-/// Linux `/proc` scan for orphaned tool children inside `agents.slice` (report-only). An orphan of a user's session is
-/// taken in by that user's service manager, not by pid 1, so a parent whose name is `systemd` counts as well; the main
-/// process of a `.service` is that manager's own child and no orphan. `Err` when `/proc`, or every process of the slice,
-/// could not be read: "no orphan" is said only by a scan that saw the slice.
 #[cfg(target_os = "linux")]
-pub fn scan_hog_tool_children(proc_root: &Path) -> Result<Vec<HogCandidate>, String> {
+fn parse_proc_stat(bytes: &[u8]) -> Option<(String, u32, f64, f64, f64)> {
+    let stat_text = String::from_utf8_lossy(bytes);
+    let open_paren = stat_text.find('(')?;
+    let close_paren = stat_text.rfind(')')?;
+    if close_paren <= open_paren {
+        return None;
+    }
+    let name = stat_text[open_paren + 1..close_paren].to_string();
+    let after = &stat_text[close_paren + 1..];
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?; // field 3 (index 0)
+    let ppid = fields.next()?.parse::<u32>().ok()?; // field 4 (index 1)
+    let utime = fields.nth(9)?.parse::<f64>().unwrap_or(0.0); // field 14 (index 11)
+    let stime = fields.next()?.parse::<f64>().unwrap_or(0.0); // field 15 (index 12)
+    let starttime = fields.nth(6)?.parse::<f64>().unwrap_or(0.0); // field 22 (index 19)
+    Some((name, ppid, utime, stime, starttime))
+}
+
+#[cfg(target_os = "linux")]
+fn dev_major_minor(dev: u64) -> (u64, u64) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major, minor)
+}
+
+#[cfg(target_os = "linux")]
+fn path_is_cgroup2_cached(dev: u64) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(u64, bool)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((cached_dev, is_cg2)) = *guard {
+            if cached_dev == dev {
+                return is_cg2;
+            }
+        }
+    }
+    let (major, minor) = dev_major_minor(dev);
+    let want = format!("{major}:{minor}");
+    let is_cg2 = match read_no_follow(Path::new("/proc/self/mountinfo"), 256 * 1024, false) {
+        Ok((bytes, _)) => String::from_utf8_lossy(&bytes).lines().any(|line| {
+            let Some((left, right)) = line.split_once(" - ") else {
+                return false;
+            };
+            left.split_whitespace().nth(2) == Some(want.as_str())
+                && right.split_whitespace().next() == Some("cgroup2")
+        }),
+        Err(_) => false,
+    };
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((dev, is_cg2));
+    }
+    is_cg2
+}
+
+#[cfg(target_os = "linux")]
+fn is_slice_dir_name(name: Option<&std::ffi::OsStr>) -> bool {
+    name.and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".slice"))
+}
+
+#[cfg(target_os = "linux")]
+fn live_agents_slice(proc_root: &Path) -> Option<(PathBuf, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    if proc_root != Path::new("/proc") {
+        return None;
+    }
+    let manager = fleetd_bones::stack_pass::look::user_manager(
+        &fleetd_bones::stack_pass::look::Roots::live(),
+    )?;
+    let slice = manager.join("agents.slice");
+    let meta = fs::symlink_metadata(&slice).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    Some((slice, path_is_cgroup2_cached(meta.dev())))
+}
+
+#[cfg(target_os = "linux")]
+fn collect_cgroup_slice_pids(slice: &Path, cgroup2: bool) -> Result<Vec<(u32, bool)>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let root_has_subdirs = fs::symlink_metadata(slice).is_ok_and(|m| m.nlink() != 2);
+    let root_is_slice = cgroup2 && is_slice_dir_name(slice.file_name());
+    let mut folders = vec![(slice.to_path_buf(), root_has_subdirs, root_is_slice)];
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut pids: Vec<(u32, bool)> = Vec::new();
+    while let Some((folder, may_have_subdirs, is_slice)) = folders.pop() {
+        if may_have_subdirs {
+            if let Ok(entries) = fs::read_dir(&folder) {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        let sub_has_subdirs = entry.metadata().map(|m| m.nlink() != 2).unwrap_or(true);
+                        let sub_is_slice = cgroup2 && is_slice_dir_name(Some(entry.file_name().as_os_str()));
+                        if !sub_has_subdirs && sub_is_slice {
+                            continue;
+                        }
+                        folders.push((entry.path(), sub_has_subdirs, sub_is_slice));
+                    }
+                }
+            }
+        }
+        if !is_slice {
+            let is_service = folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".service"));
+            if let Ok((bytes, _)) = read_no_follow(&folder.join("cgroup.procs"), 256 * 1024, false) {
+                for tok in String::from_utf8_lossy(&bytes).split_whitespace() {
+                    if let Ok(pid) = tok.parse::<u32>() {
+                        if seen.insert(pid) {
+                            pids.push((pid, is_service));
+                            if pids.len() > HOG_SCAN_MAX_PIDS {
+                                return Err(format!(
+                                    "not read: more than {HOG_SCAN_MAX_PIDS} processes"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_hog_tool_children_with_slice(
+    proc_root: &Path,
+    agents_slice: Option<&Path>,
+    cgroup2: bool,
+) -> Result<Vec<HogCandidate>, String> {
     let uptime_bytes = read_no_follow(&proc_root.join("uptime"), 256, false)
         .map_err(|e| format!("not read: {}/uptime ({e})", proc_root.display()))?
         .0;
@@ -1760,55 +2253,32 @@ pub fn scan_hog_tool_children(proc_root: &Path) -> Result<Vec<HogCandidate>, Str
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|x| x.is_finite() && *x >= 0.0)
         .ok_or_else(|| "not read: malformed /proc/uptime".to_string())?;
-    let entries = fs::read_dir(proc_root).map_err(|e| format!("not read: {} ({e})", proc_root.display()))?;
     let mut hogs = Vec::new();
     let mut ppid_is_systemd: BTreeMap<u32, bool> = BTreeMap::new();
-    let (mut scanned, mut in_slice) = (0usize, 0usize);
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let Some(pid_str) = fname.to_str() else { continue };
-        let Ok(pid) = pid_str.parse::<u32>() else { continue };
-        scanned += 1;
-        if scanned > HOG_SCAN_MAX_PIDS {
-            return Err(format!("not read: more than {HOG_SCAN_MAX_PIDS} processes"));
+    let mut in_slice = 0usize;
+    let mut inspect_pid = |pid: u32, is_service: bool| {
+        if is_service && in_slice > 0 {
+            return;
         }
-        let pdir = entry.path();
-        let Ok((cg_bytes, _)) = read_no_follow(&pdir.join("cgroup"), 4096, false) else { continue };
-        let cg = String::from_utf8_lossy(&cg_bytes);
-        if !cg.contains("agents.slice") {
-            continue;
-        }
-        let Ok((st_bytes, _)) = read_no_follow(&pdir.join("status"), 8192, false) else { continue };
-        let mut ppid: Option<u32> = None;
-        let mut name = String::new();
-        for line in String::from_utf8_lossy(&st_bytes).lines() {
-            if let Some(v) = line.strip_prefix("PPid:") {
-                ppid = v.trim().parse::<u32>().ok();
-            } else if let Some(v) = line.strip_prefix("Name:") {
-                name = v.trim().to_string();
-            }
-        }
-        let Some(ppid) = ppid else { continue };
+        let pdir = proc_root.join(pid.to_string());
+        let Ok((stat_bytes, _)) = read_no_follow(&pdir.join("stat"), 4096, false) else {
+            return;
+        };
+        let Some((name, ppid, utime, stime, starttime)) = parse_proc_stat(&stat_bytes) else {
+            return;
+        };
         in_slice += 1;
+        if is_service {
+            return;
+        }
         let adopted = ppid == 1
             || *ppid_is_systemd.entry(ppid).or_insert_with(|| {
                 read_no_follow(&proc_root.join(ppid.to_string()).join("comm"), 64, false)
                     .is_ok_and(|(b, _)| String::from_utf8_lossy(&b).trim() == "systemd")
             });
-        if !adopted || cg.trim().ends_with(".service") {
-            continue;
+        if !adopted {
+            return;
         }
-        let Ok((stat_bytes, _)) = read_no_follow(&pdir.join("stat"), 4096, false) else { continue };
-        let stat_text = String::from_utf8_lossy(&stat_bytes);
-        let Some(after) = stat_text.rfind(')').map(|i| &stat_text[i + 1..]) else { continue };
-        let fields: Vec<&str> = after.split_whitespace().collect();
-        // After ')': index 0 is state (field 3), 11 is utime (field 14), 12 is stime (field 15), 19 is starttime (field 22).
-        if fields.len() <= 19 {
-            continue;
-        }
-        let utime: f64 = fields[11].parse().unwrap_or(0.0);
-        let stime: f64 = fields[12].parse().unwrap_or(0.0);
-        let starttime: f64 = fields[19].parse().unwrap_or(0.0);
         let hz = 100.0;
         let age_s = (uptime_s - (starttime / hz)).max(0.0);
         let cpu_s = (utime + stime) / hz;
@@ -1819,6 +2289,34 @@ pub fn scan_hog_tool_children(proc_root: &Path) -> Result<Vec<HogCandidate>, Str
             cpu_pct,
             label: if name.is_empty() { format!("pid-{pid}") } else { name },
         });
+    };
+
+    if let Some(slice) = agents_slice {
+        for (pid, is_service) in collect_cgroup_slice_pids(slice, cgroup2)? {
+            inspect_pid(pid, is_service);
+        }
+    } else {
+        let entries = fs::read_dir(proc_root)
+            .map_err(|e| format!("not read: {} ({e})", proc_root.display()))?;
+        let mut scanned = 0usize;
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(pid_str) = fname.to_str() else { continue };
+            let Ok(pid) = pid_str.parse::<u32>() else { continue };
+            scanned += 1;
+            if scanned > HOG_SCAN_MAX_PIDS {
+                return Err(format!("not read: more than {HOG_SCAN_MAX_PIDS} processes"));
+            }
+            let pdir = entry.path();
+            let Ok((cg_bytes, _)) = read_no_follow(&pdir.join("cgroup"), 4096, false) else {
+                continue;
+            };
+            let cg = String::from_utf8_lossy(&cg_bytes);
+            if !cg.contains("agents.slice") {
+                continue;
+            }
+            inspect_pid(pid, cg.trim().ends_with(".service"));
+        }
     }
     if in_slice == 0 {
         return Err("not read: no process of agents.slice seen".into());
@@ -1826,24 +2324,47 @@ pub fn scan_hog_tool_children(proc_root: &Path) -> Result<Vec<HogCandidate>, Str
     Ok(hogs)
 }
 
+/// Linux `/proc` scan for orphaned tool children inside `agents.slice` (report-only). An orphan of a user's session is
+/// taken in by that user's service manager, not by pid 1, so a parent whose name is `systemd` counts as well; the main
+/// process of a `.service` is that manager's own child and no orphan. `Err` when `/proc`, or every process of the slice,
+/// could not be read: "no orphan" is said only by a scan that saw the slice.
+///
+/// On live `/proc` when the user manager's `agents.slice` directory exists, enumerates candidate PIDs directly from
+/// `agents.slice/**/cgroup.procs` (skipping empty `*.slice` containers via `nlink == 2` on cgroup2) instead of opening
+/// `/proc/<pid>/cgroup` for every process on the host; falls back to the `/proc` walk whenever `proc_root != /proc`
+/// or the slice directory is absent.
+#[cfg(target_os = "linux")]
+pub fn scan_hog_tool_children(proc_root: &Path) -> Result<Vec<HogCandidate>, String> {
+    let slice = live_agents_slice(proc_root);
+    let (slice_ref, cgroup2) = match &slice {
+        Some((p, cg2)) => (Some(p.as_path()), *cg2),
+        None => (None, false),
+    };
+    scan_hog_tool_children_with_slice(proc_root, slice_ref, cgroup2)
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn scan_hog_tool_children(_proc_root: &Path) -> Result<Vec<HogCandidate>, String> {
     Err("not read: procfs hog scan unsupported on non-Linux".into())
 }
 
+/// Live systemd user unit name for the resident front daemon (external host unit contract).
+pub(crate) const FRONT_SYSTEMD_UNIT: &str = "fleet-fleetd-current.service";
+
+/// Bounded Tier-3 resident restart via `systemctl --user restart` on Linux.
 #[cfg(target_os = "linux")]
 pub fn restart_residents_systemd(timeout: Duration) -> Result<String, String> {
     let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(["--user", "restart", "fleet-fleetd-current.service"]);
+    cmd.args(["--user", "restart", FRONT_SYSTEMD_UNIT]);
     match fleetd_infra::child::bounded(&mut cmd, None, timeout) {
         Ok(o) if o.status.is_some_and(|s| s.success()) => {
-            Ok("restarted fleet-fleetd-current.service".into())
+            Ok(format!("restarted {FRONT_SYSTEMD_UNIT}"))
         }
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.err);
             let msg = err.trim();
             if msg.is_empty() {
-                Err("systemctl --user restart fleet-fleetd-current.service failed".into())
+                Err(format!("systemctl --user restart {FRONT_SYSTEMD_UNIT} failed"))
             } else {
                 Err(format!("systemctl restart failed: {msg}"))
             }
@@ -2161,6 +2682,10 @@ fn push_generic_lines(
     }
 }
 
+/// Extract all `FAIL`, `DISAGREE`, `UNKNOWN`, and rested-owner findings from the board digest
+/// (accepts either the `/progress?format=json` `{data: ...}` envelope or the unwrapped board object),
+/// applying recorded board-line owners from `incidents.board_owners` (and any `board_owners.owners`
+/// table carried by `/progress?format=json`).
 pub fn extract_board_findings(
     raw_doc: &Value,
     is_rested: &dyn Fn(&str) -> Option<bool>,
@@ -2510,9 +3035,7 @@ pub fn extract_board_findings(
             .and_then(Value::as_str)
             .map(Path::new)
             .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|repo| read_no_follow(&repo.join("checks/budgets.json"), 256 * 1024, false).ok())
-            .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|doc| doc.get("duties").and_then(Value::as_array).cloned())
+            .and_then(load_budgets_duties_cached)
     };
     let duties_slice: &[Value] = root
         .get("duties")
@@ -2693,5 +3216,314 @@ mod timer_census_limit_tests {
         );
         assert_eq!(res.status, Status::Unknown, "{res:?}");
         assert!(res.detail.contains("health.timer_max_units"), "{res:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_hog_tool_children_cgroup_slice_matches_proc_fallback_and_skips_empty_slices() {
+        let root = std::env::temp_dir().join(format!(
+            "fleet-hog-slice-parity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        let slice_root = root.join("cgroup").join("agents.slice");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&slice_root).unwrap();
+        fs::write(proc_root.join("uptime"), "5000.00 1.00\n").unwrap();
+
+        let plant_proc = |pid: u32, ppid: u32, comm: &str, unit: &str| {
+            let dir = proc_root.join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            fs::write(dir.join("cgroup"), format!("0::/user.slice/{unit}\n")).unwrap();
+            fs::write(
+                dir.join("stat"),
+                format!("{pid} ({comm}) R {ppid} 0 0 0 0 0 0 0 0 0 400000 0 0 0 0 0 0 0 0\n"),
+            )
+            .unwrap();
+        };
+
+        // Outside agents.slice (should be ignored by both paths)
+        plant_proc(700, 1, "systemd", "init.scope");
+        plant_proc(701, 700, "outside", "app.slice/other.scope");
+
+        // Empty interior slice leaf (nlink == 2) + populated seat scope + .service unit + non-adopted child
+        let empty_slice = slice_root.join("agents-pid999.slice");
+        let seat_scope = slice_root.join("agents-lead.slice").join("seat.scope");
+        let svc_dir = slice_root.join("forward.service");
+        fs::create_dir_all(&empty_slice).unwrap();
+        fs::create_dir_all(&seat_scope).unwrap();
+        fs::create_dir_all(&svc_dir).unwrap();
+
+        plant_proc(801, 700, "node (worker)", "agents.slice/agents-lead.slice/seat.scope");
+        plant_proc(802, 700, "ssh", "agents.slice/forward.service");
+        plant_proc(803, 801, "cargo", "agents.slice/agents-lead.slice/seat.scope");
+        fs::write(seat_scope.join("cgroup.procs"), "801\n803\n").unwrap();
+        fs::write(svc_dir.join("cgroup.procs"), "802\n").unwrap();
+
+        let via_proc = scan_hog_tool_children_with_slice(&proc_root, None, false).unwrap();
+        let via_cg2 =
+            scan_hog_tool_children_with_slice(&proc_root, Some(&slice_root), true).unwrap();
+        let via_non_cg2 =
+            scan_hog_tool_children_with_slice(&proc_root, Some(&slice_root), false).unwrap();
+
+        assert_eq!(via_cg2.len(), 1);
+        assert_eq!(via_cg2[0].pid, 801);
+        assert_eq!(via_cg2[0].label, "node (worker)");
+        assert_eq!(via_cg2[0].cpu_pct.round(), 80.0);
+        assert_eq!(via_proc.len(), via_cg2.len());
+        assert_eq!(via_proc[0].pid, via_cg2[0].pid);
+        assert_eq!(via_proc[0].label, via_cg2[0].label);
+        assert_eq!(via_non_cg2[0].pid, via_cg2[0].pid);
+
+        // Slice with only a .service process still counts as seen (clean, not Err).
+        fs::write(seat_scope.join("cgroup.procs"), "").unwrap();
+        let svc_only =
+            scan_hog_tool_children_with_slice(&proc_root, Some(&slice_root), true).unwrap();
+        assert!(svc_only.is_empty());
+
+        // Empty slice fails closed as "not read".
+        fs::write(svc_dir.join("cgroup.procs"), "").unwrap();
+        let err = scan_hog_tool_children_with_slice(&proc_root, Some(&slice_root), true)
+            .expect_err("empty slice must fail closed");
+        assert!(err.starts_with("not read"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pause_registry_load_serves_overdue_and_active_keys_without_reread() {
+        let root = std::env::temp_dir().join(format!(
+            "fleet-pause-single-read-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let pauses = root.join("pauses.jsonl");
+        fs::write(
+            &pauses,
+            concat!(
+                "{\"op\":\"add\",\"item\":\"alpha.timer\",\"due\":1500}\n",
+                "{\"op\":\"add\",\"item\":\"beta.timer\",\"due\":2500}\n",
+                "{\"op\":\"add\",\"item\":\"gamma.timer\",\"due\":1200}\n",
+                "{\"op\":\"resume\",\"item\":\"gamma.timer\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let loaded = load_pause_registry(&pauses);
+        let active = active_pause_keys_from_loaded(&loaded, 2000.0);
+        assert_eq!(active, BTreeSet::from(["beta".to_string()]));
+
+        let reading = evaluate_paused_past_due(&loaded, 2000.0, None, &BTreeSet::new());
+        assert_eq!(reading.status, Status::Red);
+        assert!(reading.detail.contains("alpha overdue"), "{reading:?}");
+
+        let absent = load_pause_registry(&root.join("missing.jsonl"));
+        assert!(active_pause_keys_from_loaded(&absent, 2000.0).is_empty());
+        assert_eq!(
+            evaluate_paused_past_due(&absent, 2000.0, None, &BTreeSet::new()).status,
+            Status::Unknown
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn warm_read_sees_nested_record_and_keeps_legacy_fallback() {
+        let root = std::env::temp_dir().join(format!("fleet-inc-nested-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("seats/bravo");
+        let front = root.join("fleetd-front/seats");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&front).unwrap();
+        fs::write(front.join("alpha.json"), "{").unwrap();
+        fs::write(root.join("seats/alpha.json"), r#"{"seat":"alpha"}"#).unwrap();
+        let read = || discover_active_seat_records(&root, None).unwrap().into_keys().collect::<Vec<_>>();
+        let before = read();
+        fs::write(nested.join("record.json"), r#"{"seat":"bravo"}"#).unwrap();
+        assert_eq!(before, ["alpha"]);
+        assert_eq!(read(), ["alpha", "bravo"]);
+        // A valid inactive front record, unlike a malformed one, overrides the legacy record.
+        fs::write(front.join("alpha.json"), r#"{"seat":"alpha","retired":true}"#).unwrap();
+        assert_eq!(read(), ["bravo"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incidents_caches_hit_invalidate_on_change_and_register_with_heap() {
+        let root = std::env::temp_dir().join(format!(
+            "fleet-inc-caches-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let front_seats = root.join("fleetd-front/seats");
+        fs::create_dir_all(&front_seats).unwrap();
+        fs::write(
+            front_seats.join("seat-alpha.json"),
+            r#"{"seat":"seat-alpha","project":"fleet","state":"active"}"#,
+        )
+        .unwrap();
+
+        let first = discover_active_seat_records(&root, Some(&root.join("fleetd-front"))).unwrap();
+        assert!(first.contains_key("seat-alpha"));
+        let second = discover_active_seat_records(&root, Some(&root.join("fleetd-front"))).unwrap();
+        assert_eq!(first, second);
+
+        // Adding a new seat file must immediately invalidate and surface it fail-closed.
+        fs::write(
+            front_seats.join("seat-beta.json"),
+            r#"{"seat":"seat-beta","project":"fleet","state":"active"}"#,
+        )
+        .unwrap();
+        let third = discover_active_seat_records(&root, Some(&root.join("fleetd-front"))).unwrap();
+        assert!(third.contains_key("seat-beta"), "new seat file must invalidate cache: {third:?}");
+
+        // Exercise release_units_cache & budgets_duties_cache hit + invalidation.
+        let rel = root.join("release");
+        fs::create_dir_all(rel.join("scripts")).unwrap();
+        fs::write(rel.join("routes.json"), r#"{"timers":{"a":{"unit":"fleet-a"}}}"#).unwrap();
+        fs::write(
+            rel.join("scripts/unit_duties.json"),
+            r#"{"units":{"old":{"owner":"DROPPED","kinds":["timer"]}}}"#,
+        )
+        .unwrap();
+        let (t1, d1) = load_release_units_cached(&rel);
+        assert_eq!(t1, vec!["fleet-a.timer"]);
+        assert!(d1.contains("old.timer"));
+        fs::write(rel.join("routes.json"), r#"{"timers":{"b":{"unit":"fleet-b"}}}"#).unwrap();
+        let (t2, _) = load_release_units_cached(&rel);
+        assert_eq!(t2, vec!["fleet-b.timer"], "updated routes.json must invalidate cache");
+
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("checks")).unwrap();
+        fs::write(repo.join("checks/budgets.json"), r#"{"duties":[{"duty":1}]}"#).unwrap();
+        assert_eq!(load_budgets_duties_cached(&repo).unwrap().len(), 1);
+        fs::write(repo.join("checks/budgets.json"), r#"{"duties":[{"duty":1},{"duty":2}]}"#).unwrap();
+        assert_eq!(load_budgets_duties_cached(&repo).unwrap().len(), 2);
+
+        // Verify all three bounded incident caches are registered with fleetd_infra::heap.
+        let names: Vec<String> = fleetd_infra::heap::registered()
+            .into_iter()
+            .map(|r| r.owner.to_string())
+            .collect();
+        for want in [
+            "housekeeping.incidents.active_seat_records_cache",
+            "housekeeping.incidents.release_units_cache",
+            "housekeeping.incidents.budgets_duties_cache",
+        ] {
+            assert!(
+                names.iter().any(|n| n == want),
+                "{want} must be registered with fleetd_infra::heap; got {names:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod land_flow_tests {
+    use super::*;
+    use crate::incidents::Status;
+    use serde_json::json;
+
+    const NOW: f64 = 1_800_000_000.0;
+
+    fn bars() -> LandFlowBars {
+        LandFlowBars {
+            max_age_s: 300.0,
+            oldest_bar_min: 60.0,
+            landed_per_h_min: 8.0,
+            train_red_max: 0.7,
+        }
+    }
+
+    fn doc(now: f64, scoreboard: Value, gates: Value) -> Value {
+        json!({"schema": 1, "now": now, "scoreboard": scoreboard, "gates": gates})
+    }
+
+    #[test]
+    fn land_flow_stale_missing_and_barred_readings() {
+        // A document older than max_age_s is UNKNOWN, never quiet.
+        let stale = doc(NOW - 400.0, json!({"oldest_min": 1, "depth": 0}), json!({}));
+        let r = probe_land_flow(&stale, None, &bars(), NOW);
+        assert_eq!(r.status, Status::Unknown, "{r:?}");
+        assert!(r.detail.contains("stale"), "{r:?}");
+
+        // No `now` and no mtime fallback is UNKNOWN too.
+        let no_ts = json!({"scoreboard": {"oldest_min": 1}});
+        let r = probe_land_flow(&no_ts, None, &bars(), NOW);
+        assert_eq!(r.status, Status::Unknown, "{r:?}");
+
+        // Missing readings are not an empty queue or a train with zero greens.
+        for partial in [
+            json!({"now": NOW}),
+            doc(NOW, json!({"oldest_min": 2, "depth": 3}), json!({})),
+            doc(NOW, json!({"oldest_min": 0, "depth": 0}), json!({"h24": {"train": {"n": 5}}})),
+            doc(NOW, json!({"oldest_min": 0, "depth": 0}), json!({"h1": {"train": {"n": 1, "green": 2}}})),
+        ] {
+            let r = probe_land_flow(&partial, None, &bars(), NOW);
+            assert_eq!(r.status, Status::Unknown, "{partial}: {r:?}");
+        }
+
+        let stall = doc(
+            NOW - 30.0,
+            json!({"oldest_min": 67, "depth": 9, "h6": {"landed_per_h": 13.3}}),
+            json!({"h24": {"train": {"n": 10, "green": 9}}}),
+        );
+        let r = probe_land_flow(&stall, None, &bars(), NOW);
+        assert_eq!(r.status, Status::Red, "{r:?}");
+        assert!(r.detail.starts_with("stall "), "{r:?}");
+        assert_eq!(r.meta.as_ref().unwrap()["oldest_min"], json!(67.0));
+
+        let p50 = doc(
+            NOW - 30.0,
+            json!({"oldest_min": 55, "depth": 7, "h6": {"landed_per_h": 5.0}}),
+            json!({"h24": {"train": {"n": 10, "green": 9}}}),
+        );
+        let r = probe_land_flow(&p50, None, &bars(), NOW);
+        assert_eq!(r.status, Status::Red, "{r:?}");
+        assert!(r.detail.starts_with("p50 "), "{r:?}");
+
+        // Train gates red share over the ceiling -> RED "eject" naming the window it read.
+        // scripts/land-flow emits gates.h1 and gates.h24 today; h6 wins when present.
+        let eject = doc(
+            NOW - 30.0,
+            json!({"oldest_min": 55, "depth": 0, "h6": {"landed_per_h": 12.0}}),
+            json!({"h24": {"train": {"n": 10, "green": 2}}, "h1": {"train": {"n": 4, "green": 4}}}),
+        );
+        let r = probe_land_flow(&eject, None, &bars(), NOW);
+        assert_eq!(r.status, Status::Red, "{r:?}");
+        assert!(r.detail.starts_with("eject h24 "), "{r:?}");
+        assert_eq!(r.meta.as_ref().unwrap()["train_gates_window"], json!("h24"));
+        assert_eq!(r.meta.as_ref().unwrap()["train_red_share"], json!(0.8));
+
+        let eject_h6 = doc(
+            NOW - 30.0,
+            json!({"oldest_min": 55, "depth": 0}),
+            json!({"h6": {"train": {"n": 5, "green": 1}}, "h24": {"train": {"n": 10, "green": 10}}}),
+        );
+        let r = probe_land_flow(&eject_h6, None, &bars(), NOW);
+        assert_eq!(r.status, Status::Red, "{r:?}");
+        assert!(r.detail.starts_with("eject h6 "), "{r:?}");
+
+        // Everything under its bar -> GREEN; depth 0 skips the landed_per_h arm entirely.
+        let green = doc(
+            NOW - 30.0,
+            json!({"oldest_min": 55, "depth": 7, "h6": {"landed_per_h": 12.8}}),
+            json!({"h24": {"train": {"n": 10, "green": 8}}}),
+        );
+        let r = probe_land_flow(&green, None, &bars(), NOW);
+        assert_eq!(r.status, Status::Green, "{r:?}");
+        assert!(r.detail.starts_with("green "), "{r:?}");
+
+        // mtime fallback freshness: no `now` in the doc, file_age_s inside the bound reads fine.
+        let no_now = json!({"scoreboard": {"oldest_min": 1, "depth": 0}});
+        let r = probe_land_flow(&no_now, Some(60.0), &bars(), NOW);
+        assert_eq!(r.status, Status::Green, "{r:?}");
+        let r = probe_land_flow(&no_now, Some(400.0), &bars(), NOW);
+        assert_eq!(r.status, Status::Unknown, "{r:?}");
     }
 }

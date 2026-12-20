@@ -420,8 +420,8 @@ mod tests {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(
-            sha1_hex(b"restore-marker|rebuild"),
-            "7af3b4f9ec7acdb6d86e2aad9075f6db214e0b65"
+            sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
     }
 
@@ -500,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn blake2b_matches_an_independent_implementation_at_every_digest_size_prior_uses() {
+    fn blake2b_matches_an_independent_implementation_at_every_fleet_digest_size() {
         let corpus: [(usize, &str, &str, &str, &str); 11] = [
         (0, "1271cf25", "e4a6a0577479b2b4", "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8", "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"),
         (1, "0ad83173", "94f6d9cdd1ea8248", "03170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c111314", "2fa3f686df876995167e7c2e5d74c4c7b6e48f8068fe0e44208344d480f7904c36963e44115fe3eb2a3ac8694c28bcb4f5a0f3276f2e79487d8219057a506e4b"),

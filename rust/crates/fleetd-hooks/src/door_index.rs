@@ -114,20 +114,40 @@ pub fn scope_rules(global_dir: &Path, settings: &BTreeMap<String, Value>) -> BTr
             rules.insert(r.to_string());
         }
     }
-    if let Ok(bytes) = fleetd_infra::fs::read_regular(&global_dir.join("local-names.json")) {
-        if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(arr) = doc.get("door-rules").and_then(Value::as_array) {
-                for r in arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    rules.insert(r.to_string());
+    let local_path = global_dir.join("local-names.json");
+    let (fstamp, settled) = file_stamp(&local_path);
+    if settled {
+        if let Some(cached) = with_memo(|m| {
+            m.local_door_rules
+                .get(global_dir)
+                .filter(|(s, _)| *s == fstamp)
+                .map(|(_, v)| v.clone())
+        }) {
+            rules.extend(cached);
+            return rules;
+        }
+    }
+    let mut extra = Vec::new();
+    if fstamp.0 {
+        if let Ok(bytes) = fleetd_infra::fs::read_regular(&local_path) {
+            if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(arr) = doc.get("door-rules").and_then(Value::as_array) {
+                    for r in arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        extra.push(r.to_string());
+                    }
                 }
             }
         }
     }
+    if settled {
+        with_memo(|m| hold(&mut m.local_door_rules, global_dir.to_path_buf(), (fstamp, extra.clone())));
+    }
+    rules.extend(extra);
     rules
 }
 
@@ -152,8 +172,8 @@ pub fn publish(
     now: f64,
 ) -> Report {
     let mut report = Report::default();
-    let rules = scope_rules(global_dir, settings);
-    let adopted = adopted_dir(global_dir, environ);
+    let rules = Arc::new(scope_rules(global_dir, settings));
+    let adopted = Arc::new(adopted_dir(global_dir, environ));
     let Some((scopes_gen, table)) = publish_scopes(global_dir) else {
         return report;
     };
@@ -167,75 +187,165 @@ pub fn publish(
         }
     }
 
-    let mut base: Option<Loaded> = None;
+    let base = load_base(global_dir, environ, now);
+    let index_root = door_index_root(global_dir);
     // The held-scope memo is bounded by this round's scopes, not a count: a count under the registry's scope total
     // evicted every round and the skip never held.
     let mut round_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for (idx, project) in targets.iter().enumerate() {
-        let loaded = load_rows(global_dir, environ, project.as_deref(), now, base.as_ref());
-        for path in &loaded.unread {
-            report.unread.push((project.clone(), path.clone()));
-        }
-        // Nothing read and something unread: keep the previous bundle rather than replace a good
-        // index with an empty one (a door note that cannot see the store must not read "no rule").
-        if !loaded.unread.is_empty() && loaded.rows().is_empty() {
-            continue;
+        let (proj_roots, extra_files, extra_unread) = match project.as_deref() {
+            None => (Vec::new(), Vec::new(), Vec::new()),
+            Some(proj) => {
+                let proj_roots = store_model::project_roots(global_dir, proj);
+                let (mut extra, unread_raw) = store_model::scoped_walk(&proj_roots);
+                let offset = base.roots.len();
+                let total_roots = offset + proj_roots.len();
+                for file in &mut extra {
+                    file.root_idx += offset;
+                }
+                extra.retain(|f| f.root_idx < total_roots);
+                let unread: Vec<String> = unread_raw.iter().map(|u| u.named()).collect();
+                (proj_roots, extra, unread)
+            }
+        };
+        if !base.unread.is_empty() || !extra_unread.is_empty() {
+            let mut merged = base.unread.clone();
+            merged.extend(extra_unread);
+            merged.sort();
+            merged.dedup();
+            for path in &merged {
+                report.unread.push((project.clone(), path.clone()));
+            }
+            // Nothing read and something unread: keep the previous bundle rather than replace a good
+            // index with an empty one (a door note that cannot see the store must not read "no rule").
+            let empty_rows = if extra_files.is_empty() {
+                base.rows().is_empty()
+            } else {
+                load_project_rows(&base, &proj_roots, &extra_files).is_empty()
+            };
+            if empty_rows {
+                continue;
+            }
         }
         let key = scope_key(project.as_deref(), &adopted, &rules);
-        let dir = door_index_root(global_dir).join(&key);
+        let dir = index_root.join(&key);
         round_dirs.insert(dir.clone());
-        match publish_scope(
-            &dir,
-            project.as_deref(),
-            &loaded,
-            &rules,
-            &adopted,
-            scopes_gen,
-            now,
-        ) {
-            ScopeOutcome::Published => report.scopes_published += 1,
-            ScopeOutcome::Skipped => report.scopes_skipped += 1,
-            ScopeOutcome::Failed => report.scopes_failed += 1,
+        let memo_hit = with_memo(|m| {
+            m.scopes_by_dir.get(&dir).is_some_and(|held| {
+                same_base(&held.base_files, &base.files)
+                    && same_files(&held.extra_files, &extra_files)
+                    && *held.rules == *rules
+                    && *held.adopted == *adopted
+                    && held.scopes_gen == scopes_gen
+                    && held.next_expiry_epoch.is_none_or(|exp| now < exp)
+                    && held.bundle.is_file()
+            })
+        });
+        if memo_hit {
+            report.scopes_skipped += 1;
+        } else {
+            match publish_scope_miss(
+                &dir,
+                project.as_deref(),
+                &base,
+                &proj_roots,
+                extra_files,
+                &rules,
+                &adopted,
+                scopes_gen,
+                now,
+            ) {
+                ScopeOutcome::Published => report.scopes_published += 1,
+                ScopeOutcome::Skipped => report.scopes_skipped += 1,
+                ScopeOutcome::Failed => report.scopes_failed += 1,
+            }
         }
         // The gloss is one global view (project None, no scope fence), built on the round that
         // already read the global roots.
-        if idx == 0 && publish_gloss(global_dir, &loaded, &rules) {
+        if idx == 0 && publish_gloss(global_dir, &base, &rules) {
             report.gloss_written = true;
         }
-        if idx == 0 {
-            base = Some(loaded);
-        }
     }
-    let index_root = door_index_root(global_dir);
     with_memo(|m| m.scopes_by_dir.retain(|dir, _| !dir.starts_with(&index_root) || round_dirs.contains(dir)));
     report
 }
 
 thread_local! {
-    /// Store parses (`rows_of`) this thread ran: an unchanged round must run none (gate 2's read rate).
+    /// Store parses (`rows_of_read_shared`) this thread ran: an unchanged round must run none.
     static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `build_scope` calls this thread ran: global-equivalent projects share one global build.
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Previous `gen-*.json` bundle reads this thread ran: `core_hash` in `manifest.json` skips them.
+    static BUNDLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-struct Loaded {
-    /// Loaded on first use: a scope and gloss whose files did not move never pay the load. The load
-    /// reads through the store's stat-keyed parsed-file cache (`rows_of_read_shared`, the JIT lens's
-    /// read), so the scopes of one round share each settled file's parse instead of each reading it.
+struct SharedCore {
+    core: Value,
+    core_bytes: Vec<u8>,
+    core_hash: String,
+    next_expiry_epoch: Option<f64>,
+    project_owners: BTreeSet<String>,
+}
+
+struct BaseLoaded {
+    /// Loaded on first use: a scope and gloss whose files did not move never pay the load.
     rows: std::cell::OnceCell<Vec<Arc<StoreEntry>>>,
-    scoped: Vec<ScopedFile>,
+    files: Arc<[ScopedFile]>,
     roots: Vec<StoreRoot>,
     unread: Vec<String>,
     global_dir: PathBuf,
     now: f64,
+    /// Built lazily once per round when at least one global-equivalent scope misses the memo.
+    shared_core: std::cell::OnceCell<SharedCore>,
 }
 
-impl Loaded {
+impl BaseLoaded {
     fn rows(&self) -> &[Arc<StoreEntry>] {
         self.rows.get_or_init(|| {
             PARSES.with(|c| c.set(c.get() + 1));
             let racy = fleetd_store::store_jit::racy_s(&self.global_dir);
-            store_model::rows_of_read_shared(&self.global_dir, &self.roots, &self.scoped, racy, self.now).rows
+            store_model::rows_of_read_shared(&self.global_dir, &self.roots, &self.files, racy, self.now).rows
         })
     }
+
+    fn shared_core(&self, rules: &BTreeSet<String>, scopes_gen: u64) -> &SharedCore {
+        self.shared_core.get_or_init(|| {
+            let rows = self.rows();
+            let built = build_scope(None, rows, rules, scopes_gen, self.now);
+            let core_bytes = serde_json::to_vec(&built.core).unwrap_or_default();
+            let core_hash = blake2b_hex(&core_bytes, 16);
+            let mut project_owners = BTreeSet::new();
+            for e in rows {
+                let owner = e.project_owner();
+                if owner != "*" {
+                    project_owners.insert(owner.to_string());
+                }
+            }
+            SharedCore {
+                core: built.core,
+                core_bytes,
+                core_hash,
+                next_expiry_epoch: built.next_expiry_epoch,
+                project_owners,
+            }
+        })
+    }
+}
+
+fn load_project_rows(
+    base: &BaseLoaded,
+    proj_roots: &[StoreRoot],
+    extra_files: &[ScopedFile],
+) -> Vec<Arc<StoreEntry>> {
+    PARSES.with(|c| c.set(c.get() + 1));
+    let mut roots = Vec::with_capacity(base.roots.len() + proj_roots.len());
+    roots.extend(base.roots.iter().cloned());
+    roots.extend(proj_roots.iter().cloned());
+    let mut scoped = Vec::with_capacity(base.files.len() + extra_files.len());
+    scoped.extend(base.files.iter().cloned());
+    scoped.extend(extra_files.iter().cloned());
+    let racy = fleetd_store::store_jit::racy_s(&base.global_dir);
+    store_model::rows_of_read_shared(&base.global_dir, &roots, &scoped, racy, base.now).rows
 }
 
 /// Whether two walks found the same files under the same roots (the memo's change test).
@@ -243,51 +353,66 @@ fn same_files(a: &[ScopedFile], b: &[ScopedFile]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.root_idx == y.root_idx && x.sig == y.sig)
 }
 
-fn load_rows(
+fn same_base(a: &Arc<[ScopedFile]>, b: &Arc<[ScopedFile]>) -> bool {
+    Arc::ptr_eq(a, b) || same_files(a, b)
+}
+
+/// Walk the shared global roots once per round and reuse the held `Arc<[ScopedFile]>` when nothing
+/// moved so every project scope's base comparison is an O(1) pointer check with zero clones.
+fn load_base(
     global_dir: &Path,
     environ: &BTreeMap<String, String>,
-    project: Option<&str>,
     now: f64,
-    base: Option<&Loaded>,
-) -> Loaded {
-    let roots: Vec<StoreRoot> = store_model::scoped_roots(global_dir, environ, project);
-    let (mut scoped, mut unread) = match base {
-        Some(base) if project.is_some() && roots.starts_with(&base.roots) => {
-            let offset = base.roots.len();
-            let (mut extra, extra_unread) = store_model::scoped_walk(&roots[offset..]);
-            for file in &mut extra {
-                file.root_idx += offset;
-            }
-            let mut scoped = base.scoped.clone();
-            scoped.extend(extra);
-            let mut unread = base.unread.clone();
-            unread.extend(extra_unread.iter().map(|u| u.named()));
-            (scoped, unread)
-        }
-        _ => {
-            let (files, unread) = store_model::scoped_walk(&roots);
-            (files, unread.iter().map(|u| u.named()).collect())
-        }
-    };
-    // One coherent list: a root that appeared between the two walks is still read next round.
-    scoped.retain(|f| f.root_idx < roots.len());
+) -> BaseLoaded {
+    let roots = store_model::scoped_roots(global_dir, environ, None);
+    let (mut files_vec, unread_raw) = store_model::scoped_walk(&roots);
+    files_vec.retain(|f| f.root_idx < roots.len());
+    let mut unread: Vec<String> = unread_raw.iter().map(|u| u.named()).collect();
     unread.sort();
     unread.dedup();
-    Loaded { rows: std::cell::OnceCell::new(), scoped, roots, unread, global_dir: global_dir.to_path_buf(), now }
+    let files: Arc<[ScopedFile]> = with_memo(|m| {
+        if let Some(prev) = m.last_base.get(global_dir) {
+            if same_files(prev, &files_vec) {
+                return Arc::clone(prev);
+            }
+        }
+        let fresh: Arc<[ScopedFile]> = Arc::from(files_vec);
+        hold(&mut m.last_base, global_dir.to_path_buf(), Arc::clone(&fresh));
+        fresh
+    });
+    BaseLoaded {
+        rows: std::cell::OnceCell::new(),
+        files,
+        roots,
+        unread,
+        global_dir: global_dir.to_path_buf(),
+        now,
+        shared_core: std::cell::OnceCell::new(),
+    }
 }
 
 // ---------------------------------------------------------------- memo
 
+/// File stat stamp for memoized config inputs: `(exists, mtime_ns, ctime_ns, size, ino)`.
+type FileStamp = (bool, Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+
 /// Per global dir: the registry stamp, the scope table and the published generation.
-type ScopesMemo = (Stamp, Vec<(String, String)>, u64);
+type ScopesMemo = (FileStamp, Vec<(String, String)>, u64);
+
+/// Per global dir: the store files and rules the gloss was built from.
+type GlossMemo = (Arc<[ScopedFile]>, Arc<BTreeSet<String>>);
 
 #[derive(Default)]
 struct Memo {
     /// Per global dir: the registry stamp, the scope table and the published generation.
     scopes: BTreeMap<PathBuf, ScopesMemo>,
+    /// Per global dir: cached `local-names.json` `door-rules` keyed by stat stamp.
+    local_door_rules: BTreeMap<PathBuf, (FileStamp, Vec<String>)>,
+    /// Per global dir: the latest shared global walk slice so unchanged rounds compare by `Arc::ptr_eq`.
+    last_base: BTreeMap<PathBuf, Arc<[ScopedFile]>>,
     scopes_by_dir: BTreeMap<PathBuf, HeldScope>,
     /// Per global dir: the store files and rules the gloss was built from.
-    gloss: BTreeMap<PathBuf, (Vec<ScopedFile>, BTreeSet<String>)>,
+    gloss: BTreeMap<PathBuf, GlossMemo>,
 }
 
 /// Keep a per-path memo bounded: a hundred globals in one process is a test's shape, not a front's.
@@ -303,10 +428,12 @@ fn hold<K: Ord + Clone, V>(map: &mut BTreeMap<K, V>, key: K, value: V) {
 
 /// What one scope last published, so a round with nothing moved can skip it without reading its bundle.
 struct HeldScope {
-    files: Vec<ScopedFile>,
-    rules: BTreeSet<String>,
-    adopted: String,
+    base_files: Arc<[ScopedFile]>,
+    extra_files: Vec<ScopedFile>,
+    rules: Arc<BTreeSet<String>>,
+    adopted: Arc<String>,
     scopes_gen: u64,
+    next_expiry_epoch: Option<f64>,
     bundle: PathBuf,
 }
 
@@ -319,19 +446,29 @@ fn with_memo<T>(f: impl FnOnce(&mut Memo) -> T) -> T {
 
 type Stamp = (bool, Option<u64>, Option<u64>, Option<u64>);
 
-fn registry_stamp(global_dir: &Path) -> Stamp {
+fn wall_now_s() -> f64 {
+    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9)
+}
+
+fn file_stamp(path: &Path) -> (FileStamp, bool) {
     use std::os::unix::fs::MetadataExt;
-    match fs::metadata(global_dir.join("registry.json")) {
-        Ok(meta) => (
-            true,
-            meta.modified()
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as u64),
-            Some(meta.len()),
-            Some(meta.ino()),
-        ),
-        Err(_) => (false, None, None, None),
+                .map(|d| d.as_nanos() as u64);
+            let ctime_ns = u64::try_from(meta.ctime())
+                .ok()
+                .and_then(|s| s.checked_mul(1_000_000_000))
+                .and_then(|ns| ns.checked_add(u64::try_from(meta.ctime_nsec()).unwrap_or(0)));
+            let changed_s = (meta.mtime() as f64 + meta.mtime_nsec() as f64 * 1e-9)
+                .max(meta.ctime() as f64 + meta.ctime_nsec() as f64 * 1e-9);
+            let settled = wall_now_s() - changed_s >= 2.0;
+            ((true, mtime_ns, ctime_ns, Some(meta.len()), Some(meta.ino())), settled)
+        }
+        Err(_) => ((false, None, None, None, None), true),
     }
 }
 
@@ -346,11 +483,19 @@ fn stamp_matches(doc: &Value, stamp: &Stamp) -> bool {
 
 fn publish_scopes(global_dir: &Path) -> Option<(u64, Vec<(String, String)>)> {
     let path = door_index_root(global_dir).join("scopes.json");
-    let stamp = registry_stamp(global_dir);
+    let (fstamp, settled) = file_stamp(&global_dir.join("registry.json"));
+    if settled {
+        if let Some((held_stamp, held_table, gen)) = with_memo(|m| m.scopes.get(global_dir).cloned()) {
+            if held_stamp == fstamp && path.is_file() {
+                return Some((gen, held_table));
+            }
+        }
+    }
+    let stamp: Stamp = (fstamp.0, fstamp.1, fstamp.3, fstamp.4);
     let table = fleetd_store::scope_table(global_dir);
 
     if let Some((held_stamp, held_table, gen)) = with_memo(|m| m.scopes.get(global_dir).cloned()) {
-        if held_stamp == stamp && held_table == table && path.is_file() {
+        if held_stamp == fstamp && held_table == table && path.is_file() {
             return Some((gen, table));
         }
     }
@@ -370,7 +515,7 @@ fn publish_scopes(global_dir: &Path) -> Option<(u64, Vec<(String, String)>)> {
                 && prev.get("scopes") == Some(&Value::Array(rows.clone()))
                 && stamp_matches(prev, &stamp)
             {
-                with_memo(|m| hold(&mut m.scopes, global_dir.to_path_buf(), (stamp, table.clone(), gen)));
+                with_memo(|m| hold(&mut m.scopes, global_dir.to_path_buf(), (fstamp, table.clone(), gen)));
                 return Some((gen, table));
             }
         }
@@ -395,7 +540,7 @@ fn publish_scopes(global_dir: &Path) -> Option<(u64, Vec<(String, String)>)> {
         "scopes": rows,
     });
     write_json(&path, &doc).ok()?;
-    with_memo(|m| hold(&mut m.scopes, global_dir.to_path_buf(), (stamp, table.clone(), gen)));
+    with_memo(|m| hold(&mut m.scopes, global_dir.to_path_buf(), (fstamp, table.clone(), gen)));
     Some((gen, table))
 }
 
@@ -407,28 +552,99 @@ enum ScopeOutcome {
     Failed,
 }
 
-fn publish_scope(
+enum CoreSource<'a> {
+    Shared(&'a SharedCore),
+    Own {
+        core: Value,
+        core_bytes: Vec<u8>,
+        core_hash: String,
+        next_expiry_epoch: Option<f64>,
+    },
+}
+
+impl<'a> CoreSource<'a> {
+    fn parts(&self) -> (&Value, &[u8], &str, Option<f64>) {
+        match self {
+            Self::Shared(s) => (&s.core, &s.core_bytes, &s.core_hash, s.next_expiry_epoch),
+            Self::Own { core, core_bytes, core_hash, next_expiry_epoch } => {
+                (core, core_bytes, core_hash, *next_expiry_epoch)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_held_scope(
+    dir: &Path,
+    base: &BaseLoaded,
+    extra_files: Vec<ScopedFile>,
+    rules: &Arc<BTreeSet<String>>,
+    adopted: &Arc<String>,
+    scopes_gen: u64,
+    next_expiry_epoch: Option<f64>,
+    bundle: PathBuf,
+) {
+    with_memo(|m| {
+        m.scopes_by_dir.insert(
+            dir.to_path_buf(),
+            HeldScope {
+                base_files: Arc::clone(&base.files),
+                extra_files,
+                rules: Arc::clone(rules),
+                adopted: Arc::clone(adopted),
+                scopes_gen,
+                next_expiry_epoch,
+                bundle,
+            },
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_scope_miss(
     dir: &Path,
     project: Option<&str>,
-    loaded: &Loaded,
-    rules: &BTreeSet<String>,
-    adopted: &str,
+    base: &BaseLoaded,
+    proj_roots: &[StoreRoot],
+    extra_files: Vec<ScopedFile>,
+    rules: &Arc<BTreeSet<String>>,
+    adopted: &Arc<String>,
     scopes_gen: u64,
     now: f64,
 ) -> ScopeOutcome {
-    if with_memo(|m| {
-        m.scopes_by_dir.get(dir).is_some_and(|held| {
-            same_files(&held.files, &loaded.scoped)
-                && held.rules == *rules
-                && held.adopted == adopted
-                && held.scopes_gen == scopes_gen
-                && held.bundle.is_file()
-        })
-    }) {
-        return ScopeOutcome::Skipped;
-    }
+    let source = match project {
+        None => CoreSource::Shared(base.shared_core(rules, scopes_gen)),
+        Some(proj) if extra_files.is_empty() => {
+            let shared = base.shared_core(rules, scopes_gen);
+            if !shared.project_owners.contains(proj) {
+                CoreSource::Shared(shared)
+            } else {
+                let built = build_scope(Some(proj), base.rows(), rules, scopes_gen, now);
+                let core_bytes = serde_json::to_vec(&built.core).unwrap_or_default();
+                let core_hash = blake2b_hex(&core_bytes, 16);
+                CoreSource::Own {
+                    core: built.core,
+                    core_bytes,
+                    core_hash,
+                    next_expiry_epoch: built.next_expiry_epoch,
+                }
+            }
+        }
+        Some(proj) => {
+            let rows = load_project_rows(base, proj_roots, &extra_files);
+            let built = build_scope(Some(proj), &rows, rules, scopes_gen, now);
+            let core_bytes = serde_json::to_vec(&built.core).unwrap_or_default();
+            let core_hash = blake2b_hex(&core_bytes, 16);
+            CoreSource::Own {
+                core: built.core,
+                core_bytes,
+                core_hash,
+                next_expiry_epoch: built.next_expiry_epoch,
+            }
+        }
+    };
+    let (core, core_bytes, core_hash, next_expiry_epoch) = source.parts();
 
-    let built = build_scope(project, loaded.rows(), &loaded.roots, rules, scopes_gen, now);
     let manifest_path = dir.join("manifest.json");
     let previous = read_json(&manifest_path);
     let prev_gen = previous
@@ -437,55 +653,74 @@ fn publish_scope(
         .and_then(Value::as_u64)
         .unwrap_or(0);
     if prev_gen > 0 {
-        if let Some(prev) = previous
+        if let Some(name) = previous
             .as_ref()
-            .and_then(|d| d.get("bundle").and_then(Value::as_str).map(str::to_string))
+            .and_then(|d| d.get("bundle").and_then(Value::as_str))
             .filter(|name| safe_bundle_name(name))
-            .and_then(|name| {
-                let bundle = dir.join(&name);
-                read_json(&bundle).map(|doc| (bundle, doc))
-            })
         {
-            let (prev_bundle, mut prev_core) = prev;
-            if let Some(obj) = prev_core.as_object_mut() {
-                obj.remove("generation");
-            }
-            if prev_core == built.core {
-                with_memo(|m| {
-                    m.scopes_by_dir.insert(
-                        dir.to_path_buf(),
-                        HeldScope {
-                            files: loaded.scoped.clone(),
-                            rules: rules.clone(),
-                            adopted: adopted.to_string(),
-                            scopes_gen,
-                            bundle: prev_bundle,
-                        },
-                    )
-                });
+            let prev_bundle = dir.join(name);
+            let prev_hash = previous
+                .as_ref()
+                .and_then(|d| d.get("core_hash"))
+                .and_then(Value::as_str);
+            if prev_hash == Some(core_hash) && prev_bundle.is_file() {
+                record_held_scope(
+                    dir,
+                    base,
+                    extra_files,
+                    rules,
+                    adopted,
+                    scopes_gen,
+                    next_expiry_epoch,
+                    prev_bundle,
+                );
                 return ScopeOutcome::Skipped;
+            }
+            // Legacy manifest without `core_hash`: compare the bundle body once on upgrade.
+            if prev_hash.is_none() {
+                BUNDLE_READS.with(|c| c.set(c.get() + 1));
+                if let Some(mut prev_core) = read_json(&prev_bundle) {
+                    if let Some(obj) = prev_core.as_object_mut() {
+                        obj.remove("generation");
+                    }
+                    if prev_core == *core {
+                        record_held_scope(
+                            dir,
+                            base,
+                            extra_files,
+                            rules,
+                            adopted,
+                            scopes_gen,
+                            next_expiry_epoch,
+                            prev_bundle,
+                        );
+                        return ScopeOutcome::Skipped;
+                    }
+                }
             }
         }
     }
 
     let gen = prev_gen + 1;
     let bundle_name = format!("gen-{gen}.json");
-    let mut bundle = built.core;
-    if let Some(obj) = bundle.as_object_mut() {
-        obj.insert("generation".into(), json!(gen));
-    }
+    let Ok(bundle_bytes) = bundle_bytes_with_generation(core, core_bytes, gen) else {
+        return ScopeOutcome::Failed;
+    };
+    let (watched_dirs, missing_root_paths, missing_root_parents) =
+        watch_targets_slices(&base.roots, proj_roots);
     let manifest = json!({
         "version": SNAPSHOT_VERSION,
         "scope_key": dir.file_name().and_then(|n| n.to_str()).unwrap_or(""),
         "generation": gen,
         "scopes_generation": scopes_gen,
+        "core_hash": core_hash,
         "bundle": bundle_name,
-        "watched_dirs": built.watched_dirs,
-        "missing_root_paths": built.missing_root_paths,
-        "missing_root_parents": built.missing_root_parents,
-        "next_expiry_epoch": built.next_expiry_epoch,
+        "watched_dirs": watched_dirs,
+        "missing_root_paths": missing_root_paths,
+        "missing_root_parents": missing_root_parents,
+        "next_expiry_epoch": next_expiry_epoch,
     });
-    if write_json(&dir.join(&bundle_name), &bundle).is_err()
+    if write_bytes(&dir.join(&bundle_name), &bundle_bytes).is_err()
         || write_json(&manifest_path, &manifest).is_err()
     {
         return ScopeOutcome::Failed;
@@ -504,37 +739,51 @@ fn publish_scope(
             }
         }
     }
-    with_memo(|m| {
-        m.scopes_by_dir.insert(
-                        dir.to_path_buf(),
-                        HeldScope {
-                files: loaded.scoped.clone(),
-                rules: rules.clone(),
-                adopted: adopted.to_string(),
-                scopes_gen,
-                bundle: dir.join(&bundle_name),
-            },
-        )
-    });
+    record_held_scope(
+        dir,
+        base,
+        extra_files,
+        rules,
+        adopted,
+        scopes_gen,
+        next_expiry_epoch,
+        dir.join(&bundle_name),
+    );
     ScopeOutcome::Published
+}
+
+fn bundle_bytes_with_generation(core: &Value, core_bytes: &[u8], gen: u64) -> std::io::Result<Vec<u8>> {
+    if core_bytes.starts_with(b"{\"") {
+        let header = serde_json::to_vec(&json!({ "generation": gen }))
+            .map_err(std::io::Error::other)?;
+        if header.last() == Some(&b'}') {
+            let mut out = Vec::with_capacity(header.len() + core_bytes.len() - 1);
+            out.extend_from_slice(&header[..header.len() - 1]);
+            out.push(b',');
+            out.extend_from_slice(&core_bytes[1..]);
+            return Ok(out);
+        }
+    }
+    let mut bundle = core.clone();
+    if let Some(obj) = bundle.as_object_mut() {
+        obj.insert("generation".into(), json!(gen));
+    }
+    serde_json::to_vec(&bundle).map_err(std::io::Error::other)
 }
 
 struct BuiltScope {
     core: Value,
-    watched_dirs: Vec<String>,
-    missing_root_paths: Vec<String>,
-    missing_root_parents: Vec<String>,
     next_expiry_epoch: Option<f64>,
 }
 
 fn build_scope(
     project: Option<&str>,
     rows: &[Arc<StoreEntry>],
-    roots: &[StoreRoot],
     rules: &BTreeSet<String>,
     scopes_gen: u64,
     now: f64,
 ) -> BuiltScope {
+    BUILDS.with(|c| c.set(c.get() + 1));
     struct Row {
         id: String,
         confidence: f64,
@@ -648,7 +897,6 @@ fn build_scope(
         .filter_map(fleetd_store::time::iso_epoch)
         .filter(|t| *t > now)
         .fold(f64::INFINITY, f64::min);
-    let (watched_dirs, missing_root_paths, missing_root_parents) = watch_targets(roots);
     BuiltScope {
         core: json!({
             "version": SNAPSHOT_VERSION,
@@ -657,18 +905,18 @@ fn build_scope(
             "edit_routes": edit_routes,
             "buckets": buckets_json,
         }),
-        watched_dirs,
-        missing_root_paths,
-        missing_root_parents,
         next_expiry_epoch: next_expiry_epoch.is_finite().then_some(next_expiry_epoch),
     }
 }
 
-fn watch_targets(roots: &[StoreRoot]) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn watch_targets_slices(
+    base_roots: &[StoreRoot],
+    proj_roots: &[StoreRoot],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut watched = BTreeSet::new();
     let mut missing = BTreeSet::new();
     let mut parents = BTreeSet::new();
-    for root in roots {
+    for root in base_roots.iter().chain(proj_roots.iter()) {
         for dir in root.dirs() {
             if dir.is_dir() {
                 watched.insert(dir);
@@ -692,19 +940,18 @@ fn watch_targets(roots: &[StoreRoot]) -> (Vec<String>, Vec<String>, Vec<String>)
 // ---------------------------------------------------------------- gloss.json
 
 /// Publish the flat `{route: gloss}` map `store.gloss` reads.
-fn publish_gloss(global_dir: &Path, loaded: &Loaded, rules: &BTreeSet<String>) -> bool {
-    let files = &loaded.scoped;
+fn publish_gloss(global_dir: &Path, base: &BaseLoaded, rules: &Arc<BTreeSet<String>>) -> bool {
     let path = gloss_path(global_dir);
     if with_memo(|m| {
         m.gloss
             .get(global_dir)
-            .is_some_and(|(f, r)| same_files(f, files) && r == rules)
+            .is_some_and(|(f, r)| same_base(f, &base.files) && **r == **rules)
             && path.is_file()
     }) {
         return false;
     }
     let mut best: BTreeMap<String, (f64, f64, String)> = BTreeMap::new();
-    for e in loaded.rows() {
+    for e in base.rows() {
         if !fleetd_store::store_resolve::jit_candidate(e) || e.gloss.trim().is_empty() {
             continue;
         }
@@ -733,7 +980,7 @@ fn publish_gloss(global_dir: &Path, loaded: &Loaded, rules: &BTreeSet<String>) -
         .collect();
     let ok = write_json(&path, &Value::Object(doc)).is_ok();
     if ok {
-        with_memo(|m| hold(&mut m.gloss, global_dir.to_path_buf(), (files.to_vec(), rules.clone())));
+        with_memo(|m| hold(&mut m.gloss, global_dir.to_path_buf(), (Arc::clone(&base.files), Arc::clone(rules))));
     }
     ok
 }
@@ -788,13 +1035,17 @@ fn read_json(path: &Path) -> Option<Value> {    match fleetd_infra::fs::read_reg
     }
 }
 
-fn write_json(path: &Path, doc: &Value) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(doc).map_err(std::io::Error::other)?;
+fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 })
+    replace_atomic(path, bytes, ReplaceOptions { mode: 0o600 })
         .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+fn write_json(path: &Path, doc: &Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(doc).map_err(std::io::Error::other)?;
+    write_bytes(path, &bytes)
 }
 
 #[cfg(test)]
@@ -1066,5 +1317,90 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert("FLEET_ADOPTED_DIR".to_string(), "/tmp/adopted".to_string());
         assert_eq!(adopted_dir(&global, &env), "/tmp/adopted");
+    }
+
+    #[test]
+    fn shared_global_build_and_core_hash_skip_redundant_builds_and_bundle_reads() {
+        let s = Scratch::new("shared-core");
+        let mut projects = Map::new();
+        for i in 0..80 {
+            let name = format!("proj-{i:02}");
+            projects.insert(name.clone(), json!({"name": name, "path": format!("/srv/{name}")}));
+        }
+        fs::write(s.global.join("registry.json"), json!({"projects": projects}).to_string()).unwrap();
+        entry(&s.global.join("premises"), "global-rule", 0.90, "Global.", "route:act.cmd.git.push", "");
+        // One global entry scoped specifically to `proj-01`.
+        entry(
+            &s.global.join("premises"),
+            "proj01-global",
+            0.80,
+            "Only proj-01.",
+            "route:act.fleet.proj01",
+            "  project: proj-01\n",
+        );
+        // One project-own file under `proj-02`.
+        let proj02_dir = s.root.join("home").join(".fleet").join("proj-02");
+        entry(
+            &proj02_dir.join("premises"),
+            "proj02-own",
+            0.70,
+            "Only proj-02.",
+            "route:act.fleet.proj02",
+            "  project: proj-02\n",
+        );
+
+        let settings = settings(&[]);
+        let builds = || BUILDS.with(std::cell::Cell::get);
+        let bundle_reads = || BUNDLE_READS.with(std::cell::Cell::get);
+
+        // Cold initial publish: 81 scopes, only 3 distinct builds (global + proj-01 + proj-02).
+        let b0 = builds();
+        let r0 = bundle_reads();
+        let first = publish(&s.global, &settings, &environ(), now());
+        assert_eq!(first.scopes_published, 81, "{first:?}");
+        assert_eq!(builds() - b0, 3, "global-equivalent projects must share one build");
+        assert_eq!(bundle_reads() - r0, 0);
+
+        // Verify exact scope parity: proj-00 == global, proj-01 has proj01-global, proj-02 has proj02-own.
+        let adopted = adopted_dir(&s.global, &environ());
+        let rules = scope_rules(&s.global, &settings);
+        let load_bundle = |proj: Option<&str>| {
+            let dir = door_index_root(&s.global).join(scope_key(proj, &adopted, &rules));
+            let m = read_json(&dir.join("manifest.json")).unwrap();
+            assert!(m["core_hash"].as_str().is_some_and(|h| h.len() == 32));
+            read_json(&dir.join(m["bundle"].as_str().unwrap())).unwrap()
+        };
+        let b_global = load_bundle(None);
+        let b_p00 = load_bundle(Some("proj-00"));
+        let b_p01 = load_bundle(Some("proj-01"));
+        let b_p02 = load_bundle(Some("proj-02"));
+        assert_eq!(b_p00["buckets"], b_global["buckets"]);
+        assert!(b_p01["buckets"].get("act.fleet.proj01").is_some());
+        assert!(b_p00["buckets"].get("act.fleet.proj01").is_none());
+        assert!(b_p02["buckets"].get("act.fleet.proj02").is_some());
+        assert!(b_p00["buckets"].get("act.fleet.proj02").is_none());
+
+        // Simulate cold process restart by clearing this test's in-process memo entries: core_hash
+        // in manifest.json skips reading all 81 previous gen-*.json bundles while keeping builds at 3.
+        let my_root = door_index_root(&s.global);
+        with_memo(|m| m.scopes_by_dir.retain(|dir, _| !dir.starts_with(&my_root)));
+        let b1 = builds();
+        let r1 = bundle_reads();
+        let restarted = publish(&s.global, &settings, &environ(), now());
+        assert_eq!(restarted.scopes_published, 0, "{restarted:?}");
+        assert_eq!(restarted.scopes_skipped, 81, "{restarted:?}");
+        assert_eq!(builds() - b1, 3, "cold restart must still share the global build");
+        assert_eq!(bundle_reads() - r1, 0, "cold restart must skip reading gen-*.json via core_hash");
+
+        // Edit a global store entry: immediate invalidation across all scopes, still 0 bundle reads.
+        entry(&s.global.join("premises"), "global-rule-2", 0.85, "New global.", "route:act.fleet.new", "");
+        let b2 = builds();
+        let r2 = bundle_reads();
+        let edited = publish(&s.global, &settings, &environ(), now());
+        assert_eq!(edited.scopes_published, 81, "{edited:?}");
+        assert_eq!(builds() - b2, 3, "global edit must build only 3 distinct scopes");
+        assert_eq!(bundle_reads() - r2, 0, "mismatched core_hash must skip reading old bundle");
+        let b_p00_after = load_bundle(Some("proj-00"));
+        assert!(b_p00_after["buckets"].get("act.fleet.new").is_some());
     }
 }

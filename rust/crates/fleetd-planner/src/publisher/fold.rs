@@ -150,6 +150,8 @@ pub struct Account {
     pub meters: Vec<Value>,
     /// {read_at, source, by} when stated readings (crate::stated) joined the series.
     pub stated: Option<Value>,
+    /// The reset rule the member's meter states when its reading dates none (crate::meters `MeterRow::reset_rule`).
+    pub reset_rule: Value,
 }
 
 fn drawn_word(base: bool, drawn: &Value) -> &'static str {
@@ -169,6 +171,9 @@ fn account(a: &Account, now: f64, cfg: &FoldCfg, base_key: Option<&str>) -> Valu
         "why": a.why, "taken": [], "base": base, "pace": [],
         "size": a.size.filter(|s| *s > 0.0), "size_why": a.size_why, "credit_pct": a.credit_pct.unwrap_or(0.0).max(0.0),
         "meters": meters});
+    if a.reset_rule.is_string() {
+        row["reset_rule"] = a.reset_rule.clone();
+    }
     if !a.quota_read_issue.is_null() {
         row["quota_read_issue"] = a.quota_read_issue.clone();
         row["why"] = a.quota_read_issue["why"].clone();
@@ -362,7 +367,8 @@ pub(crate) fn refill_walk(draw: &[&Value], rate: f64, now: f64, window_h: f64, e
         if base_draw != 0.0 && base_key.is_some_and(|k| r["key"].as_str() == Some(k)) && sz > 0.0 {
             left = (left - base_draw / sz).max(0.0);
         }
-        (json!({"key": key, "label": r["label"]}),
+        // The member's catalog reset rule rides along, so a walk no reading dates names the rule (kernel `no_horizon`).
+        (json!({"key": key, "label": r["label"], "reset_rule": r["reset_rule"]}),
          json!({"used_pct": 100.0 - left, "reset_at": r["next_reset_at"], "banked": null}))
     }).collect();
     let credit = draw.iter().map(|r| n(&r["credit_pct"]).unwrap_or(0.0)).sum::<f64>() + extra_credit;

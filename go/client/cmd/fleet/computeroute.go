@@ -1,24 +1,7 @@
 package main
 
-// The front's own resolver for an unbound fab call (the port of fabd/routewrap.py --native, --serve and --bind, 12-02).
-//
-// A fab compute, read or workflow call that binds no fabd (no FABD_CLIENT_ROOT, FABD_SOCKET or --client-root) needs its
-// client root found: the project its checkout serves and that project's root, the root holding a named job, or any root
-// that binds a fabd for a node-wide read. Until 12-02 the front execed fabd/routewrap.py for that, a Python start on
-// every cold call (the live-population replay counted 89 failing call shapes, weight 556 of a day's calls, all of them
-// fab status, tail, job, nodes, test and book through that hop; a warm memo, warmroute.go, served only a repeat of
-// `fab test|run [--repo DIR] -- CMD`). This file reads the same files the hop read, in this process: the registry
-// (<fleet home>/_global/registry.json), the fab settings product's files (fleetd/fab-defaults.json under
-// <fab home>/_global/settings.json under <fab home>/<project>/settings.json), the onboarding records
-// (<fab home>/<project>/fabd-onboarded.json), the job-roots cache (<fab home>/_global/.state/job-roots.json), and asks fabd
-// what only fabd knows (project.onboard, job.get, node.pin) through the compiled client's own transport.
-//
-// Python is left for one form only, and says so on stderr: `fab trunk declare` (its writer is
-// fleetd/workread_landed.py NativeLanded). fabd/routewrap.py stays the Python library its importers use (gate.py, keeper.py,
-// client.py's job reads); its resolution and this one must say the same (tests/fabd/test_routewrap*.py are its spec).
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
@@ -40,6 +23,7 @@ import (
 	"github.com/akapug/fleet/client/internal/envhome"
 	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/fabsettings"
+	"github.com/akapug/fleet/client/internal/jobroot"
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
@@ -53,8 +37,6 @@ var (
 	routeNotProjects   = []string{"_global"}
 	fabdJobID          = regexp.MustCompile(`^job_[0-9a-f]{24}$`)
 	fabdAtom           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	// gen 1 landfast's module step (routewrap.py ENGINE_STEP); Go's regexp has no lookahead, so the tail it asserts is
-	// captured and put back.
 	engineStep      = regexp.MustCompile(`FAB_GATESLICE_LEAKS=fail timeout ([0-9]+) ([A-Za-z0-9_./+-]+) "\$FAB_AUDIT_ENGINE" --serial "\$1"( >"\$2/\$1\.log" 2>&1; rc=\$\?;)`)
 	runnerWord      = regexp.MustCompile(`^[A-Za-z0-9_./=:+,-]+$`)
 	remoteSCP       = regexp.MustCompile(`^[\w.+-]+@([^:]+):(.+)$`)
@@ -82,8 +64,6 @@ const (
 	// JOB_ROOT_PROBE_TIMEOUT_S, JOB_ROOT_PROBE_PATIENCE_S); the worker and binding bounds are fab settings.
 	probeFast     = 1500 * time.Millisecond
 	probePatience = 30 * time.Second
-	// jobRootsCacheMax is routewrap.py _JOB_ROOT_CACHE_MAX (client/cmd/fabc/jobroots.go holds the same number).
-	jobRootsCacheMax = 2048
 )
 
 // routeState is one resolution's reads: the release tree, the two homes, and the fab settings read once each.
@@ -108,7 +88,6 @@ func newRouteState(release string) (*routeState, error) {
 	return &routeState{tree: tree, fabHome: fab, registry: registry, settings: fabsettings.New(tree, fab)}, nil
 }
 
-// setting is fabd/routeread.py fab_setting, read through the one Go fab settings reader (client/internal/fabsettings).
 func (s *routeState) setting(key, project string) (any, error) {
 	return s.settings.Setting(key, project)
 }
@@ -245,6 +224,68 @@ func (s *routeState) registered() ([]registryRecord, error) {
 	return out, nil
 }
 
+// pathResolver memoizes realPath across directory prefixes so resolving many sibling paths
+// (such as every entry in registry.json) stats each shared ancestor once instead of once per path.
+type pathResolver struct {
+	cache map[string]cachedRealPath
+}
+
+type cachedRealPath struct {
+	path   string
+	exists bool
+}
+
+func newPathResolver() *pathResolver {
+	return &pathResolver{cache: map[string]cachedRealPath{}}
+}
+
+func (r *pathResolver) real(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	return r.eval(filepath.Clean(abs)).path
+}
+
+func (r *pathResolver) eval(clean string) cachedRealPath {
+	if got, ok := r.cache[clean]; ok {
+		return got
+	}
+	parent := filepath.Dir(clean)
+	if parent == clean {
+		res := cachedRealPath{path: clean, exists: true}
+		r.cache[clean] = res
+		return res
+	}
+	rp := r.eval(parent)
+	if !rp.exists {
+		res := cachedRealPath{path: clean, exists: false}
+		r.cache[clean] = res
+		return res
+	}
+	joined := filepath.Join(rp.path, filepath.Base(clean))
+	info, err := os.Lstat(joined)
+	if err != nil {
+		res := cachedRealPath{path: clean, exists: false}
+		r.cache[clean] = res
+		return res
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		res := cachedRealPath{path: joined, exists: true}
+		r.cache[clean] = res
+		return res
+	}
+	resolved, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		res := cachedRealPath{path: clean, exists: false}
+		r.cache[clean] = res
+		return res
+	}
+	res := cachedRealPath{path: resolved, exists: true}
+	r.cache[clean] = res
+	return res
+}
+
 // projectOf is routeread.py project_of: the registered project this checkout, linked worktree or unambiguous remote
 // serves, followed up to projectHops clones of local checkouts; "" for none.
 func (s *routeState) projectOf(root string) (string, error) {
@@ -252,18 +293,35 @@ func (s *routeState) projectOf(root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	resolver := newPathResolver()
+	here := resolver.real(root)
+	hop0Common := commonGitDir(here)
+	hop0Parent := ""
+	if hop0Common != "" && filepath.Base(hop0Common) == ".git" {
+		hop0Parent = filepath.Dir(hop0Common)
+	}
 	type checkout struct{ real, name string }
-	var checkouts []checkout
-	seen := map[string]bool{}
+	checkouts := make([]checkout, 0, len(records))
+	seen := make(map[string]bool, len(records))
+	commonHit := ""
 	for _, rec := range records {
 		if rec.path == "" {
 			continue
 		}
-		real := realPath(rec.path)
+		real := resolver.real(rec.path)
 		if !seen[real] {
 			seen[real] = true
+			if real == here {
+				return rec.name, nil
+			}
+			if commonHit == "" && hop0Parent != "" && real == hop0Parent {
+				commonHit = rec.name
+			}
 			checkouts = append(checkouts, checkout{real, rec.name})
 		}
+	}
+	if commonHit != "" {
+		return commonHit, nil
 	}
 	find := func(real string) (string, bool) {
 		for _, c := range checkouts {
@@ -273,15 +331,19 @@ func (s *routeState) projectOf(root string) (string, error) {
 		}
 		return "", false
 	}
-	here := realPath(root)
 	for hop := 0; hop < projectHops; hop++ {
-		if name, ok := find(here); ok {
-			return name, nil
-		}
-		common := commonGitDir(here)
-		if common != "" && filepath.Base(common) == ".git" {
-			if name, ok := find(filepath.Dir(common)); ok {
+		var common string
+		if hop == 0 {
+			common = hop0Common
+		} else {
+			if name, ok := find(here); ok {
 				return name, nil
+			}
+			common = commonGitDir(here)
+			if common != "" && filepath.Base(common) == ".git" {
+				if name, ok := find(filepath.Dir(common)); ok {
+					return name, nil
+				}
 			}
 		}
 		url := ""
@@ -310,7 +372,6 @@ func (s *routeState) projectOf(root string) (string, error) {
 	return "", nil
 }
 
-// commonGitDir is fleetd/gitident.py _common_gitdir: the shared .git directory's real path, read from the files.
 func commonGitDir(root string) string {
 	dot := filepath.Join(realPath(root), ".git")
 	info, err := os.Stat(dot)
@@ -452,11 +513,169 @@ func repoOf(args []string) string {
 			here = v
 		}
 	}
+	if top, ok := gitTopLevel(here); ok {
+		return top
+	}
 	out, err := exec.Command("git", "-C", here, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+var gitOverrideEnv = []string{
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_COMMON_DIR",
+	"GIT_CEILING_DIRECTORIES",
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+}
+
+func statDevice(info os.FileInfo) (uint64, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true
+}
+
+// gitConfigDefaultWorktree checks that a .git/config file does not override core.bare, core.worktree,
+// or include external files that might do so. Any uncertainty returns false so git itself decides.
+func gitConfigDefaultWorktree(configPath string) bool {
+	raw, err := os.ReadFile(configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	inCore := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			lower := strings.ToLower(line)
+			if strings.HasPrefix(lower, "[include]") || strings.HasPrefix(lower, "[includeif") {
+				return false
+			}
+			inCore = lower == "[core]"
+			continue
+		}
+		if !inCore {
+			continue
+		}
+		name, val, hasEq := strings.Cut(line, "=")
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "worktree" {
+			return false
+		}
+		if key == "bare" {
+			if !hasEq {
+				return false
+			}
+			if idx := strings.IndexAny(val, "#;"); idx >= 0 {
+				val = val[:idx]
+			}
+			if strings.ToLower(strings.TrimSpace(val)) != "false" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// gitTopLevel resolves `git -C dir rev-parse --show-toplevel` in-process for ordinary checkouts and linked
+// worktrees, returning ok=false to fall back to git on overrides, symlinks, bare repos, or mount crossings.
+func gitTopLevel(dir string) (string, bool) {
+	if dir == "" {
+		return "", false
+	}
+	for _, name := range gitOverrideEnv {
+		if _, set := os.LookupEnv(name); set {
+			return "", false
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false
+	}
+	startInfo, err := os.Stat(real)
+	if err != nil || !startInfo.IsDir() {
+		return "", false
+	}
+	startDev, haveDev := statDevice(startInfo)
+	cur := real
+	for {
+		if filepath.Base(cur) == ".git" {
+			return "", false
+		}
+		dot := filepath.Join(cur, ".git")
+		linfo, err := os.Lstat(dot)
+		if err == nil {
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return "", false
+			}
+			if linfo.IsDir() {
+				if _, herr := os.Stat(filepath.Join(dot, "HEAD")); herr != nil {
+					return "", false
+				}
+				if !gitConfigDefaultWorktree(filepath.Join(dot, "config")) {
+					return "", false
+				}
+				return cur, true
+			}
+			if linfo.Mode().IsRegular() {
+				raw, rerr := readHead(dot, 4096)
+				if rerr != nil || !strings.HasPrefix(raw, "gitdir: ") {
+					return "", false
+				}
+				gitdir := strings.TrimSpace(strings.SplitN(strings.TrimPrefix(raw, "gitdir: "), "\n", 2)[0])
+				if gitdir == "" {
+					return "", false
+				}
+				if !filepath.IsAbs(gitdir) {
+					gitdir = filepath.Join(cur, gitdir)
+				}
+				if _, herr := os.Stat(filepath.Join(gitdir, "HEAD")); herr != nil {
+					return "", false
+				}
+				if !gitConfigDefaultWorktree(filepath.Join(gitdir, "config")) {
+					return "", false
+				}
+				return cur, true
+			}
+			return "", false
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		if _, herr := os.Stat(filepath.Join(cur, "HEAD")); herr == nil {
+			if oinfo, oerr := os.Stat(filepath.Join(cur, "objects")); oerr == nil && oinfo.IsDir() {
+				return "", false
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", true
+		}
+		if haveDev {
+			pinfo, perr := os.Stat(parent)
+			if perr != nil {
+				return "", false
+			}
+			if pdev, pok := statDevice(pinfo); !pok || pdev != startDev {
+				return "", false
+			}
+		}
+		cur = parent
+	}
 }
 
 // flagValue is routewrap.py flag_value: the word after --NAME.
@@ -567,6 +786,12 @@ func (s *routeState) onboard(project, root, name string) string {
 
 // resolve is routewrap.py resolve: (root, the binding it is used under, refusal) for a project's call.
 func (s *routeState) resolve(project string, onboardProject bool) (string, map[string]string, string, error) {
+	return s.resolveBinding(project, onboardProject, onboardProject)
+}
+
+// A rung's wait broker needs the same canonical project as its test clients, without onboarding the project or
+// opening a separate gateway channel. The clients' regular submit route still owns onboarding.
+func (s *routeState) resolveBinding(project string, canonicalName, onboardProject bool) (string, map[string]string, string, error) {
 	route, err := s.text(routeKey, project)
 	if err != nil {
 		return "", nil, "", err
@@ -586,19 +811,20 @@ func (s *routeState) resolve(project string, onboardProject bool) (string, map[s
 		return "", nil, "", err
 	}
 	if !holdsClient(box) {
-		return "", nil, fmt.Sprintf("%s has no fabd client root of its own (%s), and the box root %s holds no %s: enroll this box "+
-			"once (`python3 -I scripts/fabd_enroll.py enroll --fleet-home FLEET_HOME` from the release, with "+
-			"fabd_node.onboard_fleets naming its fleet), or enroll %s by hand", project, own, box, routeClientFile, project), nil
+		return "", nil, fmt.Sprintf("%s has no fabd client root of its own (%s), and the box root %s holds no %s: initialize a client root "+
+			"(`fabd client-init DIR --socket PATH --project P --repo R`), or enroll %s by hand", project, own, box, routeClientFile, project), nil
 	}
-	if !onboardProject {
+	if !canonicalName {
 		return box, nil, "", nil
 	}
 	name, err := s.boxName(project, box)
 	if err != nil {
 		return "", nil, "", err
 	}
-	if refused := s.onboard(project, box, name); refused != "" {
-		return "", nil, refused, nil
+	if onboardProject {
+		if refused := s.onboard(project, box, name); refused != "" {
+			return "", nil, refused, nil
+		}
 	}
 	return box, map[string]string{"FABD_PROJECT": name, "FABD_REPO": name}, "", nil
 }
@@ -622,6 +848,11 @@ func computeNative(release string, args []string) {
 func computeServe(release string, args []string) {
 	s := routeStateOrExit(release)
 	refuseUnbound(args)
+	// These reports parse their own explicit root. Do not require a second, enrolled
+	// box root or resolve a --job filter against a different server first.
+	if args[0] == "status" && currentComputeFlagsMatch(args[0], args[1:]) && carriesAny(args[1:], []string{"--client-root"}) {
+		s.runClient(args, map[string]string{})
+	}
 	if slices.Contains(routeJobReads, args[0]) {
 		if job := jobNamed(args); job != "" {
 			s.readJob(job, args)
@@ -635,7 +866,7 @@ func computeServe(release string, args []string) {
 		line = hostForm(args)
 	}
 	if line == nil && slices.Contains(routeJobReads, args[0]) {
-		routeRefuse(2, "fab %s: name a fabd job (job_ and 24 hex); a gen 1 runner's job is not read in fleet 0.1", args[0])
+		routeRefuse(2, "fab %s: name a fabd job (job_ and 24 hex); legacy runner jobs are not read here", args[0])
 	}
 	if line == nil {
 		routeRefuse(2, "fab %s: not in fleet 0.1 yet", args[0])
@@ -649,8 +880,7 @@ func computeServe(release string, args []string) {
 func computeBind(release string, args []string) {
 	if len(args) > 1 && args[0] == "trunk" && args[1] == "declare" {
 		script := filepath.Join(release, bindHopFile)
-		fmt.Fprintf(os.Stderr, "fab trunk declare: its writer (fleetd/workread_landed.py NativeLanded) has no Go port, so "+
-			"%s --bind writes the declaration\n", bindHopFile)
+		fmt.Fprintf(os.Stderr, "fab trunk declare: handled via %s --bind\n", bindHopFile)
 		err := syscall.Exec(script, append([]string{script, "--bind", "--"}, args...), os.Environ())
 		routeFail("cannot exec %s, which writes the trunk declaration: %v", script, err)
 	}
@@ -691,8 +921,12 @@ func computeBind(release string, args []string) {
 	for name, value := range bound {
 		set[name] = value
 	}
-	binary := filepath.Join(s.tree, fabcBinary)
-	err = syscall.Exec(binary, append([]string{"fabc"}, args...), routeEnv(set))
+	binary, label := fabClientBinary(s.tree, args)
+	argv0 := "fabc"
+	if label == currentFabClient {
+		argv0 = binary
+	}
+	err = syscall.Exec(binary, append([]string{argv0}, args...), routeEnv(set))
 	routeFail("cannot exec %s: %v", binary, err)
 }
 
@@ -747,7 +981,8 @@ func namesAJob(args []string) bool {
 		if word == "--job" || strings.HasPrefix(word, "--job=") {
 			return true
 		}
-		if word == "--limit" || word == "--client-root" || word == "--project" {
+		// fab status --waits --window-min M --until T: each flag's value is no job word.
+		if word == "--limit" || word == "--client-root" || word == "--project" || word == "--window-min" || word == "--until" {
 			i++
 			continue
 		}
@@ -821,8 +1056,6 @@ func roleForm(line []string, root string) []string {
 	return append([]string{line[0], "--role", word}, kept...)
 }
 
-// moduleRunner is routewrap.py module_runner: a gen 1 landfast module job's engine step swapped for the project's
-// fabd.module_runner when it is set: (line, refusal, error).
 func (s *routeState) moduleRunner(line []string, project string) ([]string, string, error) {
 	cut := slices.Index(line, "--")
 	if cut < 0 {
@@ -847,13 +1080,13 @@ func (s *routeState) moduleRunner(line []string, project string) ([]string, stri
 	}
 	for _, word := range words {
 		if !runnerWord.MatchString(word) {
-			return nil, fmt.Sprintf("%s for %s holds %q, which gen 1's module step cannot carry unquoted; set words of %s only",
+			return nil, fmt.Sprintf("%s for %s holds %q, which the module step cannot carry unquoted; set words of %s only",
 				moduleRunnerKey, project, word, runnerWord.String()), nil
 		}
 	}
 	found := len(engineStep.FindAllStringIndex(command[2], -1))
 	if found != 1 || strings.Count(command[2], engineModuleRun) != 1 {
-		return nil, fmt.Sprintf("%s is set for %s, and this gen 1 module job's engine step is not the one shape the hop swaps "+
+		return nil, fmt.Sprintf("%s is set for %s, and this module job's engine step is not the one shape the hop swaps "+
 			"(%d found), so its engine's verdict would stand for the project's tests. Nothing ran. Roll back: drop %s from "+
 			"<fab home>/%s/settings.json", moduleRunnerKey, project, found, moduleRunnerKey, project), nil
 	}
@@ -862,7 +1095,7 @@ func (s *routeState) moduleRunner(line []string, project string) ([]string, stri
 		m := engineStep.FindStringSubmatch(hit)
 		return "timeout " + m[1] + " " + m[2] + " " + runner + ` "$1"` + m[3]
 	})
-	fmt.Fprintf(os.Stderr, "fab: %s for %s: each module runs under `%s`, not gen 1's engine (its LANDFAST-ENGINE line names "+
+	fmt.Fprintf(os.Stderr, "fab: %s for %s: each module runs under `%s`, not the default engine (its LANDFAST-ENGINE line names "+
 		"what was shipped and checked, not what ran)\n", moduleRunnerKey, project, runner)
 	return append(append(append([]string(nil), line[:cut+1]...), "bash", "-c"), script), "", nil
 }
@@ -908,7 +1141,8 @@ func (s *routeState) dispatch(line []string) {
 	var root, refused string
 	var bound map[string]string
 	if err == nil {
-		root, bound, refused, err = s.resolve(project, true)
+		broker := len(line) == 4 && line[0] == "test" && line[1] == "--repo" && line[3] == "--rung-wait-broker"
+		root, bound, refused, err = s.resolveBinding(project, true, !broker)
 	}
 	if err != nil {
 		routeRefuse(2, "fab: REFUSED: the front could not read this call's project, route or client root (%v); nothing was sent", err)
@@ -954,20 +1188,23 @@ func (s *routeState) nodeRead(args []string) {
 
 // readRoot is routewrap.py read_root: the project's own root, the box's, then any enrolled root, one per door.
 func (s *routeState) readRoot(project string) (string, error) {
-	var roots []string
 	if project != "" {
 		own, err := s.rootOf(project)
 		if err != nil {
 			return "", err
 		}
-		roots = append(roots, own)
+		if holdsClient(own) {
+			return own, nil
+		}
 	}
 	box, err := s.boxRoot()
 	if err != nil {
 		return "", err
 	}
-	roots = append(append(roots, box), s.enrolledRoots()...)
-	for _, root := range roots {
+	if holdsClient(box) {
+		return box, nil
+	}
+	for _, root := range s.enrolledRoots() {
 		if holdsClient(root) {
 			return root, nil
 		}
@@ -1064,13 +1301,24 @@ func envLookup(environ []string) func(string) (string, bool) {
 
 // readJob is routewrap.py's job read: the root holding the job, its client bound there; UNKNOWN when none reads it.
 func (s *routeState) readJob(job string, args []string) {
-	held, bound := s.rootHolding(job)
+	held, bound, notes := s.rootHolding(job)
 	if held != "" {
 		set := map[string]string{"FABD_CLIENT_ROOT": held}
 		for name, value := range bound {
 			set[name] = value
 		}
 		s.runClient(args, set)
+	}
+	if current, ok := currentFabClientUsable(s.tree); ok {
+		err := syscall.Exec(current, append([]string{current}, args...), os.Environ())
+		routeFail("cannot exec %s: %v", current, err)
+	}
+	said := map[string]bool{}
+	for _, note := range notes {
+		if !said[note] {
+			said[note] = true
+			fmt.Fprintln(os.Stderr, note)
+		}
 	}
 	fmt.Fprintf(os.Stderr, "fab: UNKNOWN: no enrolled fabd client root could read %s; nothing was sent\n", job)
 	unknown, err := computeUnknownExit(s.tree)
@@ -1150,7 +1398,7 @@ func (s *routeState) askedProjects(own string) []string {
 
 // rootHolding is routewrap.py root_holding: the root (and binding) holding the job, asked the cached root first, else the
 // caller's own project's, then the rest at once; a root that only went silent is asked again with patience.
-func (s *routeState) rootHolding(job string) (string, map[string]string) {
+func (s *routeState) rootHolding(job string) (string, map[string]string, []string) {
 	own := s.ownProject()
 	type candidate struct {
 		real string
@@ -1191,7 +1439,7 @@ func (s *routeState) rootHolding(job string) (string, map[string]string) {
 		}
 	}
 	if len(ordered) == 0 {
-		return "", nil
+		return "", nil, nil
 	}
 	groups := map[string]*rootGroup{}
 	var order []string
@@ -1255,16 +1503,9 @@ func (s *routeState) rootHolding(job string) (string, map[string]string) {
 	}
 	if hit != nil {
 		writeCachedJobRoot(s.fabHome, job, hit.root, hit.bound)
-		return hit.root, hit.bound
+		return hit.root, hit.bound, nil
 	}
-	said := map[string]bool{}
-	for _, note := range notes {
-		if !said[note] {
-			said[note] = true
-			fmt.Fprintln(os.Stderr, note)
-		}
-	}
-	return "", nil
+	return "", nil, notes
 }
 
 // probeLimit is routewrap.py _probe_limit: a discovery bound from the fab settings, its default when it does not read.
@@ -1417,64 +1658,7 @@ func readCachedJobRoot(fabHome, job string) (rootBinding, bool) {
 	return rootBinding{root, bound}, true
 }
 
-// writeCachedJobRoot is routewrap.py _write_cached_job_root: the job moves to the newest place, the oldest past
-// jobRootsCacheMax drop; best-effort.
+// writeCachedJobRoot refreshes the same ordered, locked index as the kept submit client.
 func writeCachedJobRoot(fabHome, job, root string, bound map[string]string) {
-	path := filepath.Join(fabHome, envhome.Global, ".state", "job-roots.json")
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
-		return
-	}
-	type entry struct {
-		key   string
-		value json.RawMessage
-	}
-	var entries []entry
-	if raw, err := os.ReadFile(path); err == nil {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		if tok, err := dec.Token(); err == nil && tok == json.Delim('{') {
-			for dec.More() {
-				tok, err := dec.Token()
-				key, isKey := tok.(string)
-				var value json.RawMessage
-				if err != nil || !isKey || dec.Decode(&value) != nil {
-					entries = nil
-					break
-				}
-				if key != job {
-					entries = append(entries, entry{key, value})
-				}
-			}
-		}
-	}
-	if bound == nil {
-		bound = map[string]string{}
-	}
-	value, err := json.Marshal(map[string]any{"root": root, "bound": bound})
-	if err != nil {
-		return
-	}
-	entries = append(entries, entry{job, value})
-	if len(entries) > jobRootsCacheMax {
-		entries = entries[len(entries)-jobRootsCacheMax:]
-	}
-	var out bytes.Buffer
-	out.WriteByte('{')
-	for i, e := range entries {
-		if i > 0 {
-			out.WriteString(", ")
-		}
-		key, _ := json.Marshal(e.key)
-		out.Write(key)
-		out.WriteString(": ")
-		out.Write(e.value)
-	}
-	out.WriteByte('}')
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".job-roots-")
-	if err != nil {
-		return
-	}
-	_, werr := tmp.Write(out.Bytes())
-	if cerr := tmp.Close(); werr != nil || cerr != nil || os.Rename(tmp.Name(), path) != nil {
-		os.Remove(tmp.Name())
-	}
+	_ = jobroot.Write(filepath.Join(fabHome, envhome.Global, ".state", "job-roots.json"), job, root, bound)
 }

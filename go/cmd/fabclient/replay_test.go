@@ -160,7 +160,7 @@ func TestLaneCObservationsNeedACleanCheckoutUnlessControl(t *testing.T) {
 	}
 }
 
-func TestLaneCStepsAndOnlyAsPrior(t *testing.T) {
+func TestLaneCStepsAndOnlyValidation(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repo, tree := initGitBranchRepo(t, "main")
 	s := startLaneC(t, closedFabd, tree, nil)
@@ -282,7 +282,7 @@ func TestLaneCAgainReadsTheRecordedRootEvenWithinTheSameProject(t *testing.T) {
 	}
 }
 
-func TestLaneCAgainRefusesAsPrior(t *testing.T) {
+func TestLaneCAgainRefusals(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repo, tree := initGitBranchRepo(t, "main")
 	head := headOf(t, repo)

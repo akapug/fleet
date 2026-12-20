@@ -73,6 +73,11 @@ fn norm_seat(s: &str) -> String {
     s.trim().trim_start_matches('@').to_ascii_lowercase()
 }
 
+/// First choice for a land breach, before the ordinary stack lead (stack_breaches.py `_owner`).
+pub(super) fn land_owner(path: &str, meter: &str) -> Option<String> {
+    [path, meter].into_iter().map(norm_seat).find(|s| !s.is_empty())
+}
+
 pub struct BreachEpisodes {
     pub settings: BreachSettings,
     pub path: Option<PathBuf>,
@@ -160,19 +165,8 @@ impl BreachEpisodes {
     }
 
     fn owner_for(&self, part: &str, lead: &str) -> String {
-        let pref = if part == "land" {
-            norm_seat(&self.settings.land_path_seat)
-        } else {
-            norm_seat(&self.settings.meter_seat)
-        };
-        if !pref.is_empty() {
-            return pref;
-        }
-        let meter = norm_seat(&self.settings.meter_seat);
-        if !meter.is_empty() {
-            return meter;
-        }
-        lead.to_string()
+        let path = if part == "land" { self.settings.land_path_seat.as_str() } else { "" };
+        land_owner(path, &self.settings.meter_seat).unwrap_or_else(|| lead.to_owned())
     }
 
     fn targets(&self, owner: &str, lead: &str) -> Vec<String> {
@@ -496,6 +490,48 @@ pub struct ResidentGrowth {
     pub peak_mb: Option<f64>,
 }
 
+/// Snapshot of cumulative isolated check-child counters (`fleetd_infra::child::check_children`) taken on one hub look.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckChildrenSample {
+    pub runs: u64,
+    pub rchar: u64,
+    pub wchar: u64,
+    pub unknown_io: u64,
+    pub fallback_runs: u64,
+    pub by_label: BTreeMap<String, u64>,
+}
+
+impl CheckChildrenSample {
+    pub fn from_rows(rows: &[fleetd_infra::child::CheckChildIo]) -> Self {
+        let mut out = Self::default();
+        for row in rows {
+            out.runs = out.runs.saturating_add(row.runs);
+            out.rchar = out.rchar.saturating_add(row.rchar);
+            out.wchar = out.wchar.saturating_add(row.wchar);
+            out.unknown_io = out.unknown_io.saturating_add(row.unknown_io);
+            out.fallback_runs = out.fallback_runs.saturating_add(row.fallback_runs);
+            if row.runs > 0 {
+                *out.by_label.entry(row.label.clone()).or_insert(0) += row.runs;
+            }
+        }
+        out
+    }
+}
+
+/// Windowed check-children I/O rate derived over the same `read_window_s` span as `resident read rate`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckChildrenRate {
+    pub read_mbps: f64,
+    pub write_mbps: f64,
+    pub span_s: f64,
+    pub window_runs: u64,
+    pub window_unknown_io: u64,
+    pub window_fallback_runs: u64,
+    pub window_by_label: BTreeMap<String, u64>,
+    pub total_runs: u64,
+    pub total_fallback_runs: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ResidentState {
     pub ring: Vec<(f64, BTreeMap<String, ResidentUnitSample>)>,
@@ -507,6 +543,8 @@ pub struct ResidentState {
     pub call_cores: Option<(f64, Option<f64>, usize, Option<usize>)>,
     pub cores: usize,
     pub has_call_usec: bool,
+    pub check_ring: Vec<(f64, CheckChildrenSample)>,
+    pub check_io: Option<CheckChildrenRate>,
 }
 
 fn floor_slope_bounded(
@@ -948,6 +986,69 @@ impl ResidentState {
         self.last_call_usec = snap.call_usec.clone();
     }
 
+    /// Fold one look's cumulative isolated check-child I/O counters over the same `read_window_s` span as
+    /// `resident read rate`, so check I/O is surfaced on its own `check children io` line without altering resident bars.
+    pub fn derive_check_children(&mut self, at: f64, sample: CheckChildrenSample, settings: &ResidentSettings) {
+        self.check_ring.push((at, sample));
+        self.check_ring.retain(|(t, _)| at - *t <= settings.read_window_s);
+        if self.check_ring.len() > RESIDENTS_RING_MAX {
+            let drop_n = self.check_ring.len() - RESIDENTS_RING_MAX;
+            self.check_ring.drain(0..drop_n);
+        }
+        let Some((last_at, last)) = self.check_ring.last() else {
+            self.check_io = None;
+            return;
+        };
+        if last.runs == 0 && last.fallback_runs == 0 {
+            self.check_io = None;
+            return;
+        }
+        let Some((first_at, first)) = self.check_ring.first() else {
+            self.check_io = None;
+            return;
+        };
+        const MIN_RATE_SAMPLES: usize = 2;
+        let span_s = last_at - first_at;
+        if self.check_ring.len() >= MIN_RATE_SAMPLES && span_s > 0.0 && span_s.is_finite() {
+            let delta_r = last.rchar.saturating_sub(first.rchar);
+            let delta_w = last.wchar.saturating_sub(first.wchar);
+            let window_runs = last.runs.saturating_sub(first.runs);
+            let window_unknown_io = last.unknown_io.saturating_sub(first.unknown_io);
+            let window_fallback_runs = last.fallback_runs.saturating_sub(first.fallback_runs);
+            let mut window_by_label = BTreeMap::new();
+            for (label, &count) in &last.by_label {
+                let prev = first.by_label.get(label).copied().unwrap_or(0);
+                let delta = count.saturating_sub(prev);
+                if delta > 0 {
+                    window_by_label.insert(label.clone(), delta);
+                }
+            }
+            self.check_io = Some(CheckChildrenRate {
+                read_mbps: delta_r as f64 / span_s / MB,
+                write_mbps: delta_w as f64 / span_s / MB,
+                span_s,
+                window_runs,
+                window_unknown_io,
+                window_fallback_runs,
+                window_by_label,
+                total_runs: last.runs,
+                total_fallback_runs: last.fallback_runs,
+            });
+        } else {
+            self.check_io = Some(CheckChildrenRate {
+                read_mbps: 0.0,
+                write_mbps: 0.0,
+                span_s: 0.0,
+                window_runs: last.runs,
+                window_unknown_io: last.unknown_io,
+                window_fallback_runs: last.fallback_runs,
+                window_by_label: last.by_label.clone(),
+                total_runs: last.runs,
+                total_fallback_runs: last.fallback_runs,
+            });
+        }
+    }
+
     pub fn items(&self, settings: &ResidentSettings) -> Vec<StackItem> {
         let mut out = Vec::new();
         let need = settings.read_window_s / 2.0;
@@ -996,6 +1097,52 @@ impl ResidentState {
                 format!("{unit} {mbps:.1} MB/s over {}m ({coverage})", (span / 60.0) as i64),
                 bar,
             ));
+        }
+        if let Some(ch) = &self.check_io {
+            if ch.total_runs > 0 || ch.total_fallback_runs > 0 {
+                let mut labels: Vec<(&String, &u64)> = ch.window_by_label.iter().collect();
+                labels.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                let breakdown = labels
+                    .iter()
+                    .map(|(l, n)| format!("{l} x{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let unmeasured = if ch.window_unknown_io > 0 {
+                    format!(", {} unmeasured", ch.window_unknown_io)
+                } else {
+                    String::new()
+                };
+                let fallback = if ch.window_fallback_runs > 0 {
+                    format!(", {} direct fallback (billed to resident)", ch.window_fallback_runs)
+                } else {
+                    String::new()
+                };
+                let detail = if breakdown.is_empty() {
+                    format!("{} runs{unmeasured}{fallback}", ch.window_runs)
+                } else {
+                    format!("{} runs: {breakdown}{unmeasured}{fallback}", ch.window_runs)
+                };
+                const SECS_PER_MIN: f64 = 60.0;
+                let reading = if ch.span_s > 0.0 {
+                    let span_str = if ch.span_s >= SECS_PER_MIN {
+                        format!("{}m", (ch.span_s / SECS_PER_MIN) as i64)
+                    } else {
+                        format!("{}s", ch.span_s.round() as i64)
+                    };
+                    format!(
+                        "{:.1} MB/s read, {:.1} MB/s write over {span_str} ({detail})",
+                        ch.read_mbps, ch.write_mbps
+                    )
+                } else {
+                    format!("1 sample so far ({detail})")
+                };
+                out.push(StackItem::new(
+                    "check children io",
+                    LayerState::Ok,
+                    reading,
+                    "tracked separately from resident",
+                ));
+            }
         }
         if let Some(detail) = &self.resident_growth {
             let need = settings.growth_min_s;
@@ -1443,8 +1590,8 @@ mod resident_growth_tests {
     use crate::stack_pass::layer_state;
     use crate::stack_pass::look::{self, LookSettings};
 
-    const FRONT: &str = "fleet-fleetd-current.service";
-    const RS: &str = "fleet-fleetd-current-peer.service";
+    const FRONT: &str = "fleet-fleetd-resident.service";
+    const RS: &str = "fleet-fleetd-peer.service";
     const STEP: f64 = 30.0;
     const T0: f64 = 10_000.0;
     const WARM_UPTIME: f64 = 10_000.0;
@@ -1610,7 +1757,7 @@ mod resident_growth_tests {
         let item = growth_item(&st, &settings);
         assert_eq!(item.state, LayerState::Unmeasured, "{item:?}");
         assert!(
-            item.reading.contains("1 of 2 residents measured; under 900s: fleet-fleetd-current-peer.service"),
+            item.reading.contains("1 of 2 residents measured; under 900s: fleet-fleetd-peer.service"),
             "{item:?}"
         );
         let (agree, said) = check_resident_growth(&st, &settings, 25.0);
@@ -1957,5 +2104,152 @@ mod resident_growth_tests {
         assert!(ep_absent.error.is_none(), "absent path must have no error");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_children_io_surfaces_on_own_line_without_altering_resident_rate() {
+        let settings = ResidentSettings {
+            read_window_s: 600.0,
+            read_mbps: 2.0,
+            read_warmup_s: 0.0,
+            write_mbps: 2.0,
+            growth_window_s: 3600.0,
+            growth_min_s: 900.0,
+            growth_floor_s: 300.0,
+            growth_mb_h: 200.0,
+            growth_warmup_s: 0.0,
+            call_cores_pct: 50.0,
+        };
+        let mut st = ResidentState::default();
+        let make_res = |at: f64, rchar: u64, wchar: u64| ResidentSnapshot {
+            at,
+            cores: 4,
+            residents: Some(BTreeMap::from([(
+                FRONT.to_string(),
+                ResidentUnitSample {
+                    identity: Some(vec![(10, 100)]),
+                    rchar: Some(rchar),
+                    wchar: Some(wchar),
+                    rss_kb: Some(100_000),
+                    smaps_rss_kb: Some(100_000),
+                    procs: Some(BTreeMap::from([((10, 100), (Some(100_000), Some(100_000)))])),
+                    proc_io: Some(BTreeMap::from([((10, 100), (Some(rchar), Some(wchar)))])),
+                },
+            )])),
+            call_usec: None,
+            call_tracked: None,
+            uptime_s: Some(5000.0),
+        };
+        let mb = 1024 * 1024u64;
+        // t=1000: resident starts at 0, check children start at 0 runs (must not emit item yet).
+        st.derive(&make_res(1000.0, 0, 0), &settings);
+        st.derive_check_children(1000.0, CheckChildrenSample::default(), &settings);
+        assert!(
+            st.items(&settings).iter().all(|i| i.item != "check children io"),
+            "zero-run check children should not emit an item"
+        );
+
+        // t=1600 (10m later): resident read 300 MiB (0.5 MB/s) & wrote 60 MiB (0.1 MB/s);
+        // isolated checks read 1800 MiB (3.0 MB/s) & wrote 600 MiB (1.0 MB/s) across 5 runs.
+        st.derive(&make_res(1600.0, 300 * mb, 60 * mb), &settings);
+        st.derive_check_children(
+            1600.0,
+            CheckChildrenSample {
+                runs: 5,
+                rchar: 1800 * mb,
+                wchar: 600 * mb,
+                unknown_io: 1,
+                fallback_runs: 0,
+                by_label: BTreeMap::from([
+                    ("editcheck".to_string(), 3),
+                    ("tick-release-export-check".to_string(), 2),
+                ]),
+            },
+            &settings,
+        );
+        let items = st.items(&settings);
+        let read_idx = items.iter().position(|i| i.item == "resident read rate").unwrap();
+        let write_idx = items.iter().position(|i| i.item == "resident write rate").unwrap();
+        let check_idx = items.iter().position(|i| i.item == "check children io").unwrap();
+        assert_eq!(check_idx, write_idx + 1, "check children io must sit right under resident write rate");
+        assert_eq!(items[read_idx].state, LayerState::Ok);
+        assert!(items[read_idx].reading.contains("0.5 MB/s"), "{:?}", items[read_idx]);
+        assert_eq!(items[write_idx].state, LayerState::Ok);
+        assert!(items[write_idx].reading.contains("0.1 MB/s"), "{:?}", items[write_idx]);
+        assert_eq!(items[check_idx].state, LayerState::Ok);
+        assert_eq!(items[check_idx].bar, "tracked separately from resident");
+        assert_eq!(
+            items[check_idx].reading,
+            "3.0 MB/s read, 1.0 MB/s write over 10m (5 runs: editcheck x3, tick-release-export-check x2, 1 unmeasured)"
+        );
+    }
+
+    #[test]
+    fn check_children_io_surfaces_direct_fallback_runs_without_hiding_them() {
+        let settings = ResidentSettings {
+            read_window_s: 600.0,
+            read_mbps: 2.0,
+            read_warmup_s: 0.0,
+            write_mbps: 2.0,
+            growth_window_s: 3600.0,
+            growth_min_s: 900.0,
+            growth_floor_s: 300.0,
+            growth_mb_h: 200.0,
+            growth_warmup_s: 0.0,
+            call_cores_pct: 50.0,
+        };
+        let mb = 1024 * 1024u64;
+
+        // Case 1: pure fallback (0 isolated runs, 3 direct fallbacks) must still surface on check children io.
+        let mut st = ResidentState::default();
+        st.derive_check_children(1000.0, CheckChildrenSample::default(), &settings);
+        st.derive_check_children(
+            1600.0,
+            CheckChildrenSample::from_rows(&[fleetd_infra::child::CheckChildIo {
+                label: "editcheck".into(),
+                runs: 0,
+                rchar: 0,
+                wchar: 0,
+                unknown_io: 0,
+                fallback_runs: 3,
+                last_fallback_reason: Some("no_user_bus"),
+            }]),
+            &settings,
+        );
+        let fallback_only = st
+            .items(&settings)
+            .into_iter()
+            .find(|i| i.item == "check children io")
+            .expect("fallback-only runs must surface check children io");
+        assert_eq!(
+            fallback_only.reading,
+            "0.0 MB/s read, 0.0 MB/s write over 10m (0 runs, 3 direct fallback (billed to resident))"
+        );
+
+        // Case 2: mixed isolated + fallback runs report both cleanly without inflating isolated MB/s.
+        let mut st2 = ResidentState::default();
+        st2.derive_check_children(1000.0, CheckChildrenSample::default(), &settings);
+        st2.derive_check_children(
+            1600.0,
+            CheckChildrenSample::from_rows(&[fleetd_infra::child::CheckChildIo {
+                label: "editcheck".into(),
+                runs: 2,
+                rchar: 600 * mb,
+                wchar: 120 * mb,
+                unknown_io: 0,
+                fallback_runs: 4,
+                last_fallback_reason: Some("unit_not_started"),
+            }]),
+            &settings,
+        );
+        let mixed = st2
+            .items(&settings)
+            .into_iter()
+            .find(|i| i.item == "check children io")
+            .expect("mixed runs surface check children io");
+        assert_eq!(
+            mixed.reading,
+            "1.0 MB/s read, 0.2 MB/s write over 10m (2 runs: editcheck x2, 4 direct fallback (billed to resident))"
+        );
     }
 }

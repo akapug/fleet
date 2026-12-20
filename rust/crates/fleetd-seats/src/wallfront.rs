@@ -464,7 +464,12 @@ fn read_headers(reader: &mut BufReader<TcpStream>, start_len: usize, strict_cl: 
         let line = read_line_bounded(reader, MAX_HEADER_BYTES)?;
         if line.is_empty() || line == "\r\n" || line == "\n" { break; }
         total += line.len();
-        if strict_cl && total > MAX_HEADER_BYTES { return Err(io::Error::new(io::ErrorKind::InvalidData, "headers exceed limit")); }
+        // The whole header block is bounded, not each line alone (audit 12): a client or upstream that sends many
+        // lines under the per-line cap still cannot grow the block past MAX_HEADER_BYTES. A content-length past it is
+        // still read as a number when the caller is not strict (the wall-hold path), as before.
+        if total > MAX_HEADER_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "headers exceed limit"));
+        }
         if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
             let (key, val) = (k.trim().to_owned(), v.trim().to_owned());
             if key.eq_ignore_ascii_case("content-length") {
@@ -489,6 +494,24 @@ fn parse_chunk_size(line: &str, msg: &str) -> io::Result<usize> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, msg))
 }
 
+/// Reads exactly `len` bytes into `out`, growing it only as bytes arrive.
+fn read_exact_incremental<R: Read>(reader: &mut R, len: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    let mut scratch = [0u8; 16_384];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        let n = match reader.read(&mut scratch[..want]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of file")); }
+        out.extend_from_slice(&scratch[..n]);
+        remaining -= n;
+    }
+    Ok(())
+}
+
 fn read_chunked_into_vec(reader: &mut BufReader<TcpStream>, limit: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -496,16 +519,20 @@ fn read_chunked_into_vec(reader: &mut BufReader<TcpStream>, limit: usize) -> io:
         if line.is_empty() { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete chunk header")); }
         let size = parse_chunk_size(&line, "invalid chunk size")?;
         if size == 0 {
+            // Trailers are bounded together, as one block (audit 12): each line is under the per-line cap, the sum is not.
+            let mut trailers = 0usize;
             loop {
                 let t = read_line_bounded(reader, MAX_HEADER_BYTES)?;
                 if t == "\r\n" || t == "\n" { return Ok(out); }
                 if t.is_empty() { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete chunk trailers")); }
+                trailers += t.len();
+                if trailers > MAX_HEADER_BYTES {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk trailers exceed limit"));
+                }
             }
         }
         if out.len().saturating_add(size) > limit { return Err(io::Error::new(io::ErrorKind::InvalidData, "wall-hold request body exceeds its bound")); }
-        let prev = out.len();
-        out.resize(prev + size, 0);
-        reader.read_exact(&mut out[prev..])?;
+        read_exact_incremental(reader, size, &mut out)?;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
         if crlf != *b"\r\n" { return Err(io::Error::new(io::ErrorKind::InvalidData, "incomplete chunk")); }
@@ -521,8 +548,8 @@ fn read_client_request(reader: &mut BufReader<TcpStream>, max_body: usize) -> io
     let body = if let Some(len) = cl {
         let len = usize::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "wall-hold request body exceeds its bound"))?;
         if len > max_body { return Err(io::Error::new(io::ErrorKind::InvalidData, "wall-hold request body exceeds its bound")); }
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
+        let mut buf = Vec::new();
+        read_exact_incremental(reader, len, &mut buf)?;
         buf
     } else if chunked { read_chunked_into_vec(reader, max_body)? } else { Vec::new() };
     Ok(HttpRequest { method, target, headers, body })
@@ -552,8 +579,8 @@ fn forward_upstream(upstream_port: u16, timeout_s: f64, req: &HttpRequest) -> io
 fn read_upstream_body(reader: &mut BufReader<TcpStream>, is_chunked: bool, content_length: Option<u64>, limit: usize) -> io::Result<Vec<u8>> {
     if is_chunked { return read_chunked_into_vec(reader, limit); }
     if let Some(len) = content_length {
-        let mut buf = vec![0u8; (len as usize).min(limit)];
-        reader.read_exact(&mut buf)?;
+        let mut buf = Vec::new();
+        read_exact_incremental(reader, (len as usize).min(limit), &mut buf)?;
         return Ok(buf);
     }
     let mut buf = Vec::new();
@@ -1487,5 +1514,159 @@ mod hardening_tests {
         let mut out = Vec::new();
         relay_body(&mut reader, &mut out, Some(7)).expect("body relay must retry EINTR");
         assert_eq!(out, b"payload");
+    }
+
+    #[test]
+    fn audit12_upstream_headers_exceeding_max_header_bytes_are_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local_addr").port();
+        let srv = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut req_reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match req_reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) if line == "\r\n" || line == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            if stream.write_all(b"HTTP/1.1 200 OK\r\n").is_err() { return; }
+            let pad = "a".repeat(4000);
+            for i in 0..20 {
+                let hdr = format!("X-Pad-{i:02}: {pad}\r\n");
+                if stream.write_all(hdr.as_bytes()).is_err() { return; }
+            }
+            let _ = stream.write_all(b"Content-Length: 0\r\n\r\n");
+            let _ = stream.flush();
+        });
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            target: "/v1/messages".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let res = forward_upstream(port, 2.0, &req);
+        let err = match res {
+            Ok(_) => {
+                let _ = srv.join();
+                panic!("upstream response headers exceeding MAX_HEADER_BYTES ({MAX_HEADER_BYTES}) must be rejected, got Ok");
+            }
+            Err(err) => err,
+        };
+        let _ = srv.join();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "expected InvalidData for oversized upstream headers, got: {err}");
+    }
+
+    #[test]
+    fn audit12_chunked_trailers_exceeding_max_header_bytes_are_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let srv = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            if stream.write_all(b"5\r\nhello\r\n0\r\n").is_err() { return; }
+            let pad = "t".repeat(4000);
+            for i in 0..20 {
+                let trailer = format!("X-Trailer-{i:02}: {pad}\r\n");
+                if stream.write_all(trailer.as_bytes()).is_err() { return; }
+            }
+            let _ = stream.write_all(b"\r\n");
+            let _ = stream.flush();
+        });
+        let stream = TcpStream::connect(addr).expect("connect loopback");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut reader = BufReader::new(stream);
+        let res = read_chunked_into_vec(&mut reader, 4096);
+        drop(reader);
+        let _ = srv.join();
+        let err = res.expect_err("chunked trailers exceeding MAX_HEADER_BYTES must be rejected, got Ok");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "expected InvalidData for oversized chunked trailers, got: {err}");
+    }
+
+    const DECLARED: usize = 256 * 1024 * 1024;
+    const HEAP_BOUND: u64 = 64 * 1024 * 1024;
+
+    fn heap_bytes() -> u64 {
+        fleetd_infra::heap::mallinfo().map(|m| m.in_use + m.mmap).unwrap_or(0)
+    }
+
+    /// Runs `f` on a thread while polling the process heap; returns f's result and the peak heap delta.
+    /// A polling loop without sleeps is the check-sanctioned wait (checks/wallclock.go).
+    fn heap_peak_while<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> (R, u64) {
+        let base = heap_bytes();
+        let handle = thread::spawn(f);
+        let mut peak = base;
+        let mut polls = 0usize;
+        while !handle.is_finished() && polls < 50_000_000 {
+            peak = peak.max(heap_bytes());
+            polls += 1;
+            thread::yield_now();
+        }
+        (handle.join().expect("read thread panicked"), peak.saturating_sub(base))
+    }
+
+    /// A peer that writes `head`, then holds the connection open without a body until the client goes
+    /// away — the read under test blocks on its socket timeout with the declared length already in
+    /// hand, which is exactly the window an up-front allocation would sit in.
+    fn held_stream(head: Vec<u8>) -> (BufReader<TcpStream>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let writer = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                if s.write_all(&head).is_ok() {
+                    let _ = s.flush();
+                    let mut sink = [0u8; 1];
+                    let _ = s.read(&mut sink);   // returns when the client closes, or the timeout
+                }
+            }
+        });
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        (BufReader::new(client), writer)
+    }
+
+    #[test]
+    fn bounded_body_client_request_allocates_only_arrivals() {
+        let head = format!("POST /v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {DECLARED}\r\n\r\n").into_bytes();
+        let (mut reader, writer) = held_stream(head);
+        let (err, peak) = heap_peak_while(move || {
+            read_client_request(&mut reader, DECLARED).expect_err("a peer that never sends the body must fail")
+        });
+        let _ = writer.join();
+        assert!(matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof),
+            "expected a read-side failure, got {err}");
+        assert!(peak < HEAP_BOUND, "a {DECLARED}-byte declared body with none delivered took the heap up {peak} bytes");
+    }
+
+    #[test]
+    fn bounded_body_upstream_allocates_only_arrivals() {
+        let (mut reader, writer) = held_stream(Vec::new());
+        let (err, peak) = heap_peak_while(move || {
+            read_upstream_body(&mut reader, false, Some(DECLARED as u64), DECLARED)
+                .expect_err("a peer that never sends the body must fail")
+        });
+        let _ = writer.join();
+        assert!(matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof),
+            "expected a read-side failure, got {err}");
+        assert!(peak < HEAP_BOUND, "a {DECLARED}-byte upstream body with none delivered took the heap up {peak} bytes");
+    }
+
+    #[test]
+    fn bounded_body_chunked_allocates_only_arrivals() {
+        let head = b"10000000\r\n".to_vec();   // one 256 MiB chunk, the limit allows it exactly
+        let (mut reader, writer) = held_stream(head);
+        let (err, peak) = heap_peak_while(move || {
+            read_chunked_into_vec(&mut reader, DECLARED).expect_err("a peer that never sends the chunk must fail")
+        });
+        let _ = writer.join();
+        assert!(matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof),
+            "expected a read-side failure, got {err}");
+        assert!(peak < HEAP_BOUND, "a 256 MiB declared chunk with none delivered took the heap up {peak} bytes");
     }
 }

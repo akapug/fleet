@@ -64,12 +64,21 @@ pub struct PaneHeld {
     seen: BTreeMap<String, f64>,
     last_wake: BTreeMap<String, f64>,
     last_attention: BTreeMap<String, f64>,
+    box_since: BTreeMap<String, f64>,
+    box_told: BTreeSet<String>,
     origin: Instant,
 }
 
 impl Default for PaneHeld {
     fn default() -> Self {
-        PaneHeld { seen: BTreeMap::new(), last_wake: BTreeMap::new(), last_attention: BTreeMap::new(), origin: Instant::now() }
+        PaneHeld {
+            seen: BTreeMap::new(),
+            last_wake: BTreeMap::new(),
+            last_attention: BTreeMap::new(),
+            box_since: BTreeMap::new(),
+            box_told: BTreeSet::new(),
+            origin: Instant::now(),
+        }
     }
 }
 
@@ -409,8 +418,21 @@ impl Beacons {
         // The door marks the line `[from beacons]`, so the nag's own `[fleet]` mark would say the source twice.
         let line = p.line.strip_prefix("[fleet] ").unwrap_or(p.line);
         match if p.in_turn { side.type_in_turn(p.seat, line) } else { side.type_line(p.seat, line) } {
-            TypeAs::Sent(_) => {}
+            TypeAs::Sent(_) => {
+                held.box_since.remove(p.seat);
+                held.box_told.remove(p.seat);
+            }
             TypeAs::Held(why) => return Some(("held-seat", why)),
+            TypeAs::Refused(why) if why.contains(fleetd_seats::host::PERSONS_LINE) => {
+                let since = *held.box_since.entry(p.seat.to_owned()).or_insert(at);
+                let span = setting_num(side, "seats.box_stuck_s");
+                let tell = span > 0.0 && at - since >= span && held.box_told.insert(p.seat.to_owned());
+                drop(held);
+                if tell && !self.tell_box_stuck(p.seat, at - since) {
+                    self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).box_told.remove(p.seat);
+                }
+                return Some(("held", why));
+            }
             TypeAs::Refused(why) if why.contains(fleetd_seats::duty::HOLDS_TEXT) || why.contains("present") => return Some(("held", why)),
             TypeAs::Refused(why) => return Some(("skipped", why)),
             TypeAs::Usage => return Some(("skipped", "the line was empty".to_owned())),
@@ -441,6 +463,19 @@ impl Beacons {
             return Some(("busy", why));
         }
         self.put(side, &Put { seat, line: &line, row_id: Some(&row.id), reserve: None, typed: None, what: "one read line", beaconless: rearm, respect_attention: false, in_turn: false })
+    }
+
+    /// A person's line has stood in `seat`'s input box for `stood_s`, past `seats.box_stuck_s`, and every line fleet owes
+    /// the seat waits behind it: one row in the pass's room, addressed to its project lead, once a standing (the waker
+    /// forgets it once a line goes in). Nothing is ever typed over the line. -> the row was delivered.
+    fn tell_box_stuck(&self, seat: &str, stood_s: f64) -> bool {
+        let mention = self.lead_for(seat).map(|lead| format!("@{lead} ")).unwrap_or_default();
+        let text = format!(
+            "{mention}beacons: A LINE STANDS IN THE BOX — seat {seat}: a person's line has stood in its input box for {}, past seats.box_stuck_s. Fleet types nothing over it, so the lines it owes the seat wait until the box is empty or the line is sent. Look at the pane (`fleet seat where {seat}`).",
+            age(stood_s)
+        );
+        let key = format!("box-stuck:{seat}:{}", (now_epoch() - stood_s) as i64);
+        self.machine_post(&text, &key).unwrap_or(false)
     }
 
     fn nag(&self, side: &dyn PaneSide, seat: &str, ask: &NagAsk<'_>) -> Status {

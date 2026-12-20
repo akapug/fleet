@@ -1034,7 +1034,7 @@ mod tests {
             .unwrap()
             .with_global_root(g.clone());
 
-        let (status, body) = http_get(&c, "/current?format=json");
+        let (status, body) = http_get(&c, "/progress?format=json");
         assert_eq!(status, 200, "{body}");
         let doc: Value = serde_json::from_str(&body).unwrap();
         let data = &doc["data"];
@@ -1056,7 +1056,7 @@ mod tests {
         assert_eq!(pub_r["value"], json!("owner's call"), "{pub_r}");
         assert!(pub_r["ok"].is_null(), "{pub_r}");
 
-        let (status_html, html) = http_get(&c, "/current");
+        let (status_html, html) = http_get(&c, "/progress");
         assert_eq!(status_html, 200, "{html}");
         assert!(html.contains("export follow") && html.contains("naive review"), "{html}");
         assert!(html.contains("PASS"), "{html}");

@@ -583,7 +583,7 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
             "median_notice_s": median(&w.notice_s),
             "median_fix_s": median(&w.fix_s),
         }));
-        monday += 7;
+        monday += 7; // a DAY number: calendar week advance is +7 days, not 7*86400 seconds
     }
 
     let window_start = epoch_ts_f64(since);
@@ -1369,7 +1369,7 @@ mod tests {
         std::fs::write(root.join(".state/friction.jsonl"), r#"{"id":"x","ts":"2026-12-05T18:00:00Z","guard":"g","seat":"s","reason":"PreToolUse:Bash:r"}"#).unwrap();
         let bare = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
         let alias = serve(&root, &settings_map(), &["report".into(), "--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
-        assert_eq!(alias.lines, bare.lines, "report is the bare verb in prior");
+        assert_eq!(alias.lines, bare.lines, "report is an alias for the bare verb");
         assert_eq!(alias.rc, bare.rc);
     }
 

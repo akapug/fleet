@@ -376,6 +376,11 @@ fn env_home_dir(vars: &[&str], fallback_sub: &str) -> Option<std::path::PathBuf>
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| std::path::PathBuf::from(h).join(fallback_sub)))
 }
 
+fn keeper_record_for(estate_root: &Path, settings: &ReleaseSettings, live: &str) -> Option<crate::releaselag::KeeperRecord> {
+    let fab = settings.fab_home.as_deref().map(std::path::Path::to_path_buf).or_else(fleetd_infra::fabhome::fab_home);
+    crate::releaselag::keeper_record_for(fab.as_deref(), crate::releaselag::home_repo(estate_root, live, &settings.door).as_deref())
+}
+
 fn read_follow_enabled_and_pause(fab_home: Option<&Path>) -> Result<(bool, Option<crate::releaselag::DeclaredPause>), String> {
     let Some(fab) = fab_home.map(Path::to_path_buf).or_else(fleetd_infra::fabhome::fab_home) else { return Ok((true, None)); };
     let settings_path = fab.join("_global/settings.json");
@@ -408,6 +413,25 @@ fn record_last_decision(fab_home: Option<&Path>, now_secs: u64, action: &str, wh
         "action": action, "at": at, "candidate": short(candidate), "epoch": now_secs,
         "live": short(live), "verdict": "unknown", "verdict_age_s": null, "verdict_why": "", "why": why,
     }));
+}
+
+/// When the live release arrived: the oldest `ts` in the estate journal that names it, falling back to the release's own `artifact-manifest.json` `minted_at`.
+fn read_arrival_at(estate_root: &Path, target_sha: &str, settings: &ReleaseSettings) -> Option<i64> {
+    // An unreadable journal must not hide the manifest clock: both are door-stamped arrival evidence.
+    let journal = door::read_journal(&estate_root.join(&settings.door.journal_filename)).unwrap_or_default();
+    // `recovered` rows carry the recovery clock, not the arrival clock: never age from them.
+    let mut arrival: Option<i64> = journal.iter()
+        .filter(|e| e.to_sha == target_sha && !e.recovered && e.ts > 0)
+        .map(|e| i64::try_from(e.ts).unwrap_or(i64::MAX))
+        .min();
+    let manifest = estate_root.join(&settings.door.releases_dir).join(target_sha).join(&settings.door.manifest_filename);
+    if let Ok(bytes) = fleetd_infra::fs::read_regular(&manifest) {
+        if let Ok(m) = serde_json::from_slice::<door::ArtifactManifest>(&bytes) {
+            let minted = i64::try_from(m.minted_at).unwrap_or(i64::MAX);
+            arrival = Some(arrival.map_or(minted, |a| a.min(minted)));
+        }
+    }
+    arrival
 }
 
 pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &ReleaseSettings, now_secs: u64) -> Result<CommandOutput, ReleaseError> {
@@ -444,7 +468,7 @@ pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &Re
                     let lag = crate::releaselag::evaluate_lag_with_pause(&crate::releaselag::LagInput {
                         live: target_sha.clone(), arrival_at: None, newest_at: None, now: now_secs as i64,
                         facts: crate::releaselag::FollowFact::None { candidate: None, live: Some(target_sha.clone()), why: Some("release.follow_enabled is off".to_owned()) },
-                        keeper_lock_began: None, keeper_record: None, decided_at: None, behind: None,
+                        keeper_lock_began: None, keeper_record: keeper_record_for(estate_root, settings, &target_sha), decided_at: None, behind: None,
                     }, &settings.lag, false, pause.as_ref());
                     let held = lag.state == crate::releaselag::LagState::Held;
                     let msg = if held { lag.held_line.clone().unwrap_or_default() } else { format!("release stuck: {}", lag.reason.as_deref().unwrap_or("release.follow_enabled is off")) };
@@ -461,10 +485,11 @@ pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &Re
                 HandoverStrategy::WarmSighup { .. } => Some(evaluate_handover_polls(&probes, &target_sha, &realpath, &settings.follow)),
                 HandoverStrategy::ColdRestart { .. } => None,
             };
+            let arrival = read_arrival_at(estate_root, &target_sha, settings);
             let release_lag = crate::releaselag::evaluate_lag(&crate::releaselag::LagInput {
-                live: target_sha.clone(), arrival_at: None, newest_at: None, now: now_secs as i64,
+                live: target_sha.clone(), arrival_at: arrival, newest_at: None, now: now_secs as i64,
                 facts: crate::releaselag::FollowFact::None { candidate: Some(target_sha.clone()), live: Some(target_sha.clone()), why: Some("follow run completed".to_owned()) },
-                keeper_lock_began: None, keeper_record: None, decided_at: None, behind: None,
+                keeper_lock_began: None, keeper_record: keeper_record_for(estate_root, settings, &target_sha), decided_at: i64::try_from(now_secs).ok(), behind: None,
             }, &settings.lag);
             record_last_decision(settings.fab_home.as_deref(), now_secs, "none", "follow run completed", Some(&target_sha), Some(&target_sha));
             Ok(CommandOutput::ok(format!("follow run sha={target_sha} strategy={strategy:?}"), Some(serde_json::json!({ "timer": timer, "sha": target_sha, "strategy": strategy, "poll_outcome": poll_outcome, "release_lag": release_lag }))))

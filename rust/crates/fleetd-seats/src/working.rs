@@ -237,10 +237,13 @@ pub fn pane_in_flight(global: &Path, proc_root: &Path, record: &Map<String, Valu
         if let Some(at) = chat_seen.filter(|at| *at <= now + 60.0 && now - *at <= window) {
             return Some(format!("it was active in chat {} ago ({WORKING_WRITE_S} {})", age((now - at).max(0.0)), window as i64));
         }
-        let seat = record.get("seat").and_then(Value::as_str).filter(|s| crate::record::valid_name(s));
-        let dir = record.get("directory").and_then(Value::as_str).filter(|d| !d.is_empty()).map(PathBuf::from)
-            .or_else(|| seat.map(|s| global.join("seats").join(s)));
-        let ledger = dir.map(|d| d.join("pi").join("pi-local-ledger.jsonl"));
+        // A named run directory wins even if its ledger is absent: an old default ledger is not this turn.
+        let dir = crate::recipe::pi_run_dir(record).map(PathBuf::from).or_else(|| {
+            let seat = record.get("seat").and_then(Value::as_str).filter(|s| crate::record::valid_name(s));
+            record.get("directory").and_then(Value::as_str).filter(|d| !d.is_empty()).map(PathBuf::from)
+                .or_else(|| seat.map(|s| global.join("seats").join(s))).map(|d| d.join("pi"))
+        });
+        let ledger = dir.map(|d| d.join("pi-local-ledger.jsonl"));
         if let Some((ledger, st)) = ledger.and_then(|l| std::fs::metadata(&l).ok().map(|st| (l, st))) {
             let at = st.mtime() as f64 + st.mtime_nsec() as f64 / 1e9;
             if now - at <= window && !pi_turn_ended(&ledger) {

@@ -8,7 +8,8 @@ use std::path::Path;
 
 pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --cwd PATH | --directory PATH \
 | --external-proxy-port PORT [--unit UNIT] | --pane-host NAME | --qualified N --why TEXT [--until T] [--pool ID] \
-| --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T]\n\
+| --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T] \
+| (--env KEY=VALUE | --unset-env KEY)...\n\
 --cwd PATH moves the seat's working folder everywhere its record spells it: worktree, the cwd and\n\
 room_worktree it carries, minted_home.cwd, and a wall park's binding, re-bound so a parked seat still wakes.\n\
 --launcher PATH records the seat's own launcher, an executable on the host this verb runs on: a start\n\
@@ -28,7 +29,14 @@ start that finds the port down asks the user manager to start it, and never stop
 --engine-held TEXT [--until T] states that the seat's model engine holds its turn (its local engine is down, its gate waits\n\
 on it): the seat keeps its program and its turn, reads Cut off naming TEXT on seat state, seat status and the boards, and\n\
 seat-events pages no seat-stall for it. Nothing is stopped, frozen or typed. The seat itself (or the engine gate its\n\
-harness runs) may say it; `none` ends it, and a passed --until ends it by itself.";
+harness runs) may say it; `none` ends it, and a passed --until ends it by itself.\n\
+--env KEY=VALUE and --unset-env KEY, each repeatable and together one leg, edit the leading environment\n\
+assignments of the record's agent_cmd: a KEY it spells is replaced in place (or dropped), a KEY it does not\n\
+spell is added at the front in the order asked, and every other byte of the command stays. A line that opens\n\
+`cd DIR &&` takes them after it, so they reach the program. require_cmd moves with it where it spells the\n\
+same assignment (KEY with the same old value). KEY is [A-Z_][A-Z0-9_]*; a VALUE is shell-quoted when it needs\n\
+it and may hold no NUL or line break. A KEY naming KEY, TOKEN, SECRET, PASS or AUTH has its values printed as\n\
+<redacted>. A record with no agent_cmd refuses.";
 
 const LEGS: [&str; 12] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
     "--qualified", "--repo", "--model", "--launcher", "--engine-held"];
@@ -73,7 +81,11 @@ pub(super) fn not_served(note: String) -> CliAnswer { CliAnswer { lines: Vec::ne
 pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let mut valued: Vec<&str> = LEGS.to_vec();
     valued.extend(["--until", "--why", "--pool", "--unit"]);
-    let (words, flags) = match parse(rest, &valued, &[]) {
+    let (rest, env) = match env_asks(rest) {
+        Ok(got) => got,
+        Err(answer) => return answer,
+    };
+    let (words, flags) = match parse(&rest, &valued, &[]) {
         Parsed::Words(w, f) => (w, f),
         Parsed::Usage(why) => return CliAnswer::refuse(2, format!("fleet seat set: {why}\n{USAGE}")),
         Parsed::NotServed(note) => return not_served(note),
@@ -84,11 +96,12 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     // --until is a leg of its own only beside no leg that takes it as a companion (--qualified, --engine-held).
     let until_companion = has("--qualified") || has("--engine-held");
     if has("--until") && !until_companion { legs.push("--until"); }
+    if !env.is_empty() { legs.push("--env"); }
     let extras = has("--why") || has("--pool");
     if words.len() != 1 || !record::valid_name(&words[0]) || legs.len() != 1 || (extras && !has("--qualified")) || (has("--unit") && !has("--external-proxy-port")) {
         return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --cwd PATH, \
 --directory PATH, --external-proxy-port PORT [--unit UNIT], --pane-host NAME, --qualified N --why TEXT, --until T|none, --repo PATH, --model M, \
---launcher PATH|none or --engine-held TEXT|none\n{USAGE}"));
+--launcher PATH|none, --engine-held TEXT|none or (--env KEY=VALUE | --unset-env KEY)...\n{USAGE}"));
     }
     let seat = words[0].as_str();
     if !until_companion && (has("--until") || has("--repo") || has("--model")) { return set_driver(duty, call, seat, &flags); }
@@ -102,6 +115,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         "--pane-host" => set_pane_host(duty, call, seat, &val("--pane-host")),
         "--launcher" => set_launcher(duty, call, seat, &val("--launcher")),
         "--engine-held" => set_engine_held(duty, call, seat, &flags),
+        "--env" => set_env(duty, call, seat, &env),
         _ => set_project(duty, call, seat, &val("--project")),
     }
 }
@@ -245,7 +259,7 @@ fn set_cwd(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> CliAnsw
             moved.insert("cwd".into(), to.clone());
             fields.insert("minted_home".into(), Value::Object(moved));
         }
-        match crate::wallpark::rebind_worktree(rec, path) {
+        match crate::lifecycle::rebind_episode(rec, "worktree", path) {
             Ok(Some(held)) => { fields.insert(crate::lifecycle::PARK_FIELD.into(), Value::Object(held)); }
             Ok(None) => {}
             Err(why) => return Err(refuse(format!("{seat} cannot move: {why}"))),
@@ -521,6 +535,172 @@ fn set_driver(duty: &SeatsDuty, call: &Call<'_>, seat: &str, flags: &BTreeMap<St
     });
     match done {
         Ok(_) => CliAnswer::out(0, vec![format!("fleet seat set: {seat}'s {}; every other field of its record is unchanged (the register stamps the write's own time)", said.join("; "))]),
+        Err(answer) => answer,
+    }
+}
+
+/// One `--env KEY=VALUE` (value Some) or `--unset-env KEY` (value None) ask, in the order given.
+struct EnvAsk {
+    key: String,
+    value: Option<String>,
+}
+
+/// The words of a key whose value is a credential: its values print as `<redacted>` in every answer this verb gives.
+/// A const, not a setting: no setting holds such a word list (the judge.secret_* settings name files and value shapes, not
+/// variable names), and the list only decides what an answer shows, never what is written.
+const SECRET_KEY_WORDS: [&str; 5] = ["KEY", "TOKEN", "SECRET", "PASS", "AUTH"];
+
+/// An environment KEY this verb writes: `[A-Z_][A-Z0-9_]*`.
+fn env_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    !b.is_empty() && (b[0].is_ascii_uppercase() || b[0] == b'_') && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// A value as an answer may show it: `<redacted>` for a key whose name looks secret.
+fn shown(key: &str, value: &str) -> String {
+    if SECRET_KEY_WORDS.iter().any(|w| key.contains(w)) { "<redacted>".into() } else { value.to_owned() }
+}
+
+/// `rest` without its `--env KEY=VALUE` and `--unset-env KEY` words, and the asks they made, each judged: the shared
+/// [`parse`] binds a flag once, and these repeat. A refusal never echoes a value, which may be a credential.
+fn env_asks(rest: &[String]) -> Result<(Vec<String>, Vec<EnvAsk>), CliAnswer> {
+    let (mut kept, mut asks, mut i) = (Vec::new(), Vec::<EnvAsk>::new(), 0);
+    while i < rest.len() {
+        let word = rest[i].as_str();
+        if word != "--env" && word != "--unset-env" {
+            kept.push(rest[i].clone());
+            i += 1;
+            continue;
+        }
+        let Some(arg) = rest.get(i + 1) else { return Err(CliAnswer::refuse(2, format!("fleet seat set: {word} wants one value\n{USAGE}"))) };
+        let ask = if word == "--env" {
+            let Some((key, value)) = arg.split_once('=') else { return Err(refuse("--env wants KEY=VALUE (the word given has no =)")) };
+            if value.contains(['\0', '\n', '\r']) { return Err(refuse(format!("--env {key}: a value holding a NUL or a line break is not taken"))); }
+            EnvAsk { key: key.to_owned(), value: Some(value.to_owned()) }
+        } else {
+            EnvAsk { key: arg.clone(), value: None }
+        };
+        if !env_key(&ask.key) { return Err(refuse(format!("{word} {} is not an environment key ([A-Z_][A-Z0-9_]*)", crate::pytext::py_repr(&ask.key)))); }
+        if asks.iter().any(|a| a.key == ask.key) { return Err(refuse(format!("{} is asked more than once", ask.key))); }
+        asks.push(ask);
+        i += 2;
+    }
+    Ok((kept, asks))
+}
+
+/// One leading `NAME=VALUE` word of a shell line: its name, its value as the shell reads it, its byte span, and the
+/// span an unset cuts (the word and the blank after it).
+struct Assign {
+    name: String,
+    value: String,
+    start: usize,
+    end: usize,
+    cut: (usize, usize),
+}
+
+/// The name of an assignment word as written (`NAME=` unquoted at its start), else None.
+fn assign_name(raw: &str) -> Option<&str> {
+    let b = raw.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') { return None; }
+    let n = 1 + b[1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+    (b.get(n) == Some(&b'=')).then(|| &raw[..n])
+}
+
+/// The leading assignments of a shell line's program and the byte a new one goes at. A line that opens with `cd DIR &&`
+/// (the shape [`crate::recipe::with_cwd`] aims) holds them after it, since an assignment before the `cd` reaches only
+/// the `cd`; an `env` word before them is read through, as [`crate::recipe::antigravity_model`] reads it.
+fn assignments(line: &str) -> Result<(usize, Vec<Assign>), String> {
+    let toks = crate::recipe::tokens(line)?;
+    let mut i = if toks.len() >= 3 && toks[0].0 == "cd" && toks[2].0 == "&&" { 3 } else { 0 };
+    let Some(first) = toks.get(i) else { return Err("it names no program to give an environment to".into()) };
+    let at = first.1;
+    let mut out = Vec::new();
+    while let Some((word, start, end)) = toks.get(i) {
+        // A previous edit may have prepended assignments before `env`. Keep reading through it:
+        // its own assignments win over those before it, so prepending a replacement would not work.
+        if word == "env" {
+            i += 1;
+            continue;
+        }
+        let Some(name) = assign_name(&line[*start..*end]) else { break };
+        let cut = (*start, toks.get(i + 1).map_or(*end, |next| next.1));
+        out.push(Assign { name: name.to_owned(), value: word[name.len() + 1..].to_owned(), start: *start, end: *end, cut });
+        i += 1;
+    }
+    if i >= toks.len() { return Err("it names no program after its assignments".into()); }
+    Ok((at, out))
+}
+
+/// `line` with each ask applied to its leading assignments: a key it spells is replaced (or cut) in place, a key it does
+/// not spell is added at the front in the order asked when `add`, and every other byte stays the byte it was.
+/// -> the line and each ask's old value (None: the line did not spell it).
+fn with_env(line: &str, asks: &[&EnvAsk], add: bool) -> Result<(String, Vec<Option<String>>), String> {
+    let (mut out, mut olds, mut fresh) = (line.to_owned(), Vec::new(), String::new());
+    for ask in asks {
+        let (_, run) = assignments(&out)?;
+        let hits: Vec<&Assign> = run.iter().filter(|a| a.name == ask.key).collect();
+        if hits.len() > 1 { return Err(format!("it spells {} more than once among its leading assignments", ask.key)); }
+        match (hits.first(), &ask.value) {
+            (Some(a), Some(v)) if a.value != *v => out = format!("{}{}={}{}", &out[..a.start], ask.key, crate::recipe::quote(v), &out[a.end..]),
+            (Some(a), None) => out = format!("{}{}", &out[..a.cut.0], &out[a.cut.1..]),
+            (None, Some(v)) if add => fresh.push_str(&format!("{}={} ", ask.key, crate::recipe::quote(v))),
+            _ => {}
+        }
+        olds.push(hits.first().map(|a| a.value.clone()));
+    }
+    if !fresh.is_empty() {
+        let (at, _) = assignments(&out)?;
+        out.insert_str(at, &fresh);
+    }
+    Ok((out, olds))
+}
+
+/// `--env KEY=VALUE` / `--unset-env KEY`, repeatable: the record's `agent_cmd` environment, and the same assignment in its
+/// `require_cmd` (KEY with the old value the command spelled), moved together as `--model` moves the model token and the
+/// login check's pattern. A `require_cmd` that spells KEY otherwise, or no new KEY, is left as written.
+fn set_env(duty: &SeatsDuty, call: &Call<'_>, seat: &str, asks: &[EnvAsk]) -> CliAnswer {
+    if let Some(no) = denied(duty, call, seat) { return no; }
+    let mut said: Vec<String> = Vec::new();
+    let done = fenced_put(duty, seat, |rec| {
+        let Some(line) = rec.get("agent_cmd").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) else {
+            return Err(refuse(format!("{seat}'s record carries no agent_cmd whose environment could be set")));
+        };
+        let all: Vec<&EnvAsk> = asks.iter().collect();
+        let (agent_cmd, olds) = with_env(line, &all, true).map_err(|why| refuse(format!("{seat}'s agent_cmd cannot be edited: {why}")))?;
+        let require = rec.get("require_cmd").and_then(Value::as_str);
+        let twins: Vec<&EnvAsk> = match require.map(assignments) {
+            Some(Ok((_, run))) => asks.iter().zip(&olds)
+                .filter(|(a, old)| old.as_ref().is_some_and(|o| run.iter().any(|r| r.name == a.key && r.value == *o)))
+                .map(|(a, _)| a).collect(),
+            _ => Vec::new(),
+        };
+        let require_cmd = match require {
+            Some(req) if !twins.is_empty() => with_env(req, &twins, false).map_err(|why| refuse(format!("{seat}'s require_cmd cannot be edited: {why}")))?.0,
+            _ => require.unwrap_or_default().to_owned(),
+        };
+        let mut moved = Vec::new();
+        for (ask, old) in asks.iter().zip(&olds) {
+            let key = ask.key.as_str();
+            let twin = if twins.iter().any(|t| t.key == key) { ", and in its require_cmd" } else { "" };
+            match (&ask.value, old) {
+                (Some(v), Some(o)) if v == o => said.push(format!("{key}={}", shown(key, v))),
+                (Some(v), Some(o)) => moved.push(format!("{key}={} (was {}){twin}", shown(key, v), shown(key, o))),
+                (Some(v), None) => moved.push(format!("{key}={} (was unset)", shown(key, v))),
+                (None, Some(o)) => moved.push(format!("{key} unset (was {}){twin}", shown(key, o))),
+                (None, None) => said.push(format!("{key} unset")),
+            }
+        }
+        if moved.is_empty() {
+            return Err(unchanged(&format!("fleet seat set {seat}"), &format!("its agent_cmd env, {}", said.join(", "))));
+        }
+        said = moved;
+        let mut fields = Map::from_iter([("agent_cmd".to_owned(), json!(agent_cmd))]);
+        if require.is_some_and(|r| r != require_cmd) { fields.insert("require_cmd".into(), json!(require_cmd)); }
+        Ok(fields)
+    });
+    match done {
+        Ok(_) => CliAnswer::out(0, vec![format!("fleet seat set: {seat}'s agent_cmd env: {}; every other byte of its agent_cmd and require_cmd \
+and every other field of its record is unchanged (the register stamps the write's own time)", said.join("; "))]),
         Err(answer) => answer,
     }
 }

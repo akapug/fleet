@@ -38,7 +38,7 @@ pub fn settled_opt(path: &Path) -> Option<Option<Stamp>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
         _ => return None,
     };
-    let now = i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()).ok()?;
+    let now = i64::try_from(fleetd_infra::time::unix_now_ns()?).ok()?;
     let (m, c) = settled_times(st.mtime(), st.mtime_nsec(), st.ctime(), st.ctime_nsec(), now)?;
     Some(Some((st.dev(), st.ino(), st.size(), m, c)))
 }
@@ -52,11 +52,10 @@ pub fn stamp_of(st: &fs::Metadata) -> Stamp {
 
 /// Whether `stamp` is older than the racy window (git's racy-clean rule).
 pub fn is_settled(stamp: Stamp) -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0);
-    now - stamp.3.max(stamp.4) > RACY_NS
+    let Some(now) = fleetd_infra::time::unix_now_ns() else {
+        return false;
+    };
+    now - i128::from(stamp.3.max(stamp.4)) > i128::from(RACY_NS)
 }
 
 pub struct StatCache<T> {
@@ -264,7 +263,8 @@ mod tests {
         fs::create_dir(&dir).expect("create subdir");
         fs::write(&overflow, "row\n").expect("write overflow");
 
-        std::thread::sleep(Duration::from_millis(2_100));
+        assert_eq!(settled_opt(&real), None, "freshly written file must stay inside racy window");
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
         assert!(matches!(settled_opt(&real), Some(Some(_))), "settled regular file must yield a stamp");
         assert!(settled(&real).is_some(), "settled() must return Some for settled regular file");

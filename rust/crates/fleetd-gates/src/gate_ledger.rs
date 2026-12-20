@@ -43,7 +43,7 @@ fn cut_path(path: &Path) -> PathBuf {
     sidecar(path, CUT_SUFFIX)
 }
 
-fn is_early_event(event: Option<&str>) -> bool {
+fn is_legacy_archive_event(event: Option<&str>) -> bool {
     matches!(event, Some("gate-receipt-fragment" | "gate-receipt-reference"))
 }
 
@@ -382,7 +382,7 @@ fn scan_ledger_delta(path: &Path, state: &mut Map<String, Value>) -> Result<bool
                         }
                     }
                 }
-                ev if is_early_event(ev) => {
+                ev if is_legacy_archive_event(ev) => {
                     state.insert("ledger_has_fragments".into(), json!(true));
                     saw_frag = true;
                 }
@@ -577,7 +577,7 @@ fn write_cut_receipt(cut_file: &Path, entry: Value) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", cut_file.display()))
 }
 
-fn archive_early_rows(path: &Path) -> Result<Value, String> {
+fn archive_legacy_rows(path: &Path) -> Result<Value, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -616,11 +616,11 @@ fn archive_early_rows(path: &Path) -> Result<Value, String> {
     let mut arch_new = Vec::new();
     let (mut moved, mut kept) = (0u64, 0u64);
     for raw_line in raw.split_inclusive(|b| *b == b'\n') {
-        let is_early = serde_json::from_slice::<Value>(raw_line)
+        let is_legacy = serde_json::from_slice::<Value>(raw_line)
             .ok()
             .and_then(|v| v.get("event").and_then(Value::as_str).map(str::to_owned))
-            .is_some_and(|ev| is_early_event(Some(&ev)));
-        if is_early {
+            .is_some_and(|ev| is_legacy_archive_event(Some(&ev)));
+        if is_legacy {
             arch_new.extend_from_slice(raw_line);
             moved += 1;
         } else {
@@ -750,7 +750,7 @@ fn cmd_compact(fab_home: &Path, rest: &[String]) -> CliAnswer {
         };
     }
     let as_json = rest.iter().any(|a| a == "--json");
-    match archive_early_rows(&ledger_path(fab_home)) {
+    match archive_legacy_rows(&ledger_path(fab_home)) {
         Ok(summary) => {
             let line = if as_json {
                 fleetd_infra::pyjson::dumps_value(&summary, None, true)

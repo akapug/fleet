@@ -1,7 +1,8 @@
-// Reads `post_guard.rules` (`["<project>:<regex>=>refuse|note"]`), resolves the seat's project from
-// its cwd via the project registry (falling back to seat.record.project when cwd is unregistered),
-// extracts outbound chat body text from `fleet chat post`, `fleet chat dm`, `fleet chat meld say`,
-// and `fleet chat meld rapid`, and refuses or notes matching posts. Empty disables the guard.
+// Reads `post_guard.rules` (`["<project>:<regex>=>refuse|note"]`), matches against all candidate
+// projects for the caller (registry `cwd_project` and `seat.record.project`, with `*` or trailing
+// `<prefix>*` project selectors), extracts outbound chat body text from `fleet chat post`,
+// `fleet chat dm`, `fleet chat meld say`, and `fleet chat meld rapid`, and refuses or notes
+// matching posts. Empty disables the guard.
 import type { Facts, Host, Json, RungDescriptor, ShellCommand, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -196,16 +197,23 @@ function chatPostText(host: Host): string | null {
   return joined !== "" ? joined : null;
 }
 
-function resolveProject(facts: Facts, host: Host): string | null {
+function resolveProjects(facts: Facts, host: Host): readonly string[] {
+  const projects: string[] = [];
+  const add = (value: unknown): void => {
+    if (typeof value !== "string") return;
+    const norm = value.trim().toLowerCase();
+    if (norm !== "" && !projects.includes(norm)) projects.push(norm);
+  };
+
   let cwd: string | null = typeof facts.cwd === "string" && facts.cwd.trim() !== "" ? facts.cwd.trim() : null;
   if (cwd === null) {
     const payloadCwd = host.fact("payload", "cwd");
     if (typeof payloadCwd === "string" && payloadCwd.trim() !== "") cwd = payloadCwd.trim();
   }
   if (cwd !== null) {
-    const proj = host.fact("registry.cwd_project", cwd);
-    if (typeof proj === "string" && proj.trim() !== "") return proj.trim().toLowerCase();
+    add(host.fact("registry.cwd_project", cwd));
   }
+
   let seat: string | null = typeof facts.seat === "string" && facts.seat.trim() !== "" ? facts.seat.trim() : null;
   if (seat === null) {
     const of = host.fact("seat.of");
@@ -217,13 +225,23 @@ function resolveProject(facts: Facts, host: Host): string | null {
     const cn = host.fact("seat.chat_name");
     if (typeof cn === "string" && cn.trim() !== "") seat = cn.trim();
   }
-  if (seat === null) return null;
-  const rec = host.fact("seat.record", seat);
-  if (!isObject(rec) || "not_moved" in rec) return null;
-  if (typeof rec.project === "string" && rec.project.trim() !== "") {
-    return rec.project.trim().toLowerCase();
+  if (seat !== null) {
+    const rec = host.fact("seat.record", seat);
+    if (isObject(rec) && !("not_moved" in rec)) {
+      add(rec.project);
+    }
   }
-  return null;
+  return projects;
+}
+
+function matchesProject(selector: string, projects: readonly string[]): boolean {
+  if (selector === "*") return true;
+  if (projects.length === 0) return false;
+  if (selector.endsWith("*")) {
+    const prefix = selector.slice(0, -1);
+    return projects.some((p) => p.startsWith(prefix));
+  }
+  return projects.includes(selector);
 }
 
 function parseRule(raw: string): ParsedRule | null {
@@ -258,14 +276,14 @@ export function judge(facts: Facts, host: Host): Verdict {
   const text = chatPostText(host);
   if (text === null) return ABSTAIN;
 
-  const project = resolveProject(facts, host);
+  const projects = resolveProjects(facts, host);
   let refused: { readonly rule: ParsedRule; readonly matched: string } | null = null;
   const notes: string[] = [];
 
   for (let i = 0; i < rawRules.length; i++) {
     const rule = parseRule(rawRules[i]);
     if (rule === null) continue;
-    if (rule.project !== "*" && (project === null || rule.project !== project)) continue;
+    if (!matchesProject(rule.project, projects)) continue;
     const m = rule.re.exec(text);
     if (m === null) continue;
     if (rule.action === "refuse") {

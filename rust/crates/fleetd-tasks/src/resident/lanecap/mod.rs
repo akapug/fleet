@@ -8,7 +8,7 @@
 //! and the memo adapter that feeds it. An input that does not read FAILS the pass (nothing is appended), never a row of
 //! zeros: a ledger row of empty counts would read as "no lanes run" and is worse than no row.
 
-use super::{safe_duration, values};
+use super::{safe_duration, values_arc};
 use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
 use fleetd_bones::lane_passes::{idle_families, lanecap_offer_text, offer_sig, LaneCapOffer};
 use fleetd_bones::lanecap_sample::{record, sample, SampleInput, SampleSeat, LEDGER};
@@ -31,6 +31,8 @@ const DEFAULT_IDLE_SHARE: f64 = 0.5;
 const DEFAULT_OFFER_ESCALATE_S: f64 = 1800.0;
 const DEFAULT_ALERT_REPEAT_S: f64 = 3600.0;
 const FOLLOW_CAP_BYTES: u64 = 8 << 20;
+const FOLLOW_PROBE_BYTES: usize = 128;
+const FOLLOW_RACY_NS: i128 = 2_000_000_000;
 const MAX_OFFERS: usize = 400;
 const OFFER_SENDER: &str = "bones";
 
@@ -76,6 +78,7 @@ struct Tick {
     pace: Pace,
     labels: Mutex<BTreeMap<String, (String, f64)>>,
     memos: BTreeMap<String, (MemoStamp, Option<MemoRow>)>,
+    unclaimed: UnclaimedCache,
     idle: IdleAlertState,
     deliver: DeliverFn,
 }
@@ -103,55 +106,380 @@ fn dm_deliver(global: PathBuf) -> DeliverFn {
     })
 }
 
-/// Unclaimed open rows by project read from `<global>/follow.jsonl` (bounded, no-follow).
-fn unclaimed_rows_by_project(global: &Path) -> BTreeMap<String, Vec<String>> {
-    let path = global.join("follow.jsonl");
-    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&path, FOLLOW_CAP_BYTES, false) else {
-        return BTreeMap::new();
-    };
-    let mut latest: BTreeMap<String, Value> = BTreeMap::new();
-    for line in String::from_utf8_lossy(&bytes).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(trimmed.as_bytes()) {
-            if let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                latest.insert(id.to_owned(), Value::Object(obj));
-            }
+/// Compact parsed record from one `follow.jsonl` line: only the fields needed for unclaimed-row indexing.
+#[derive(Clone, Debug)]
+struct FollowRow {
+    id: String,
+    unclaimed_project: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct FollowLine {
+    start: u64,
+    row: FollowRow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FollowStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+impl FollowStamp {
+    #[cfg(unix)]
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+            ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
         }
     }
-    let mut by_project: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, rec) in latest {
-        let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
-        if matches!(state, "done" | "closed" | "archived" | "abandoned") {
-            continue;
-        }
-        let claimed = rec
+
+    fn is_settled(&self) -> bool {
+        fleetd_infra::time::unix_now_ns()
+            .is_some_and(|now| now - self.mtime_ns.max(self.ctime_ns) >= FOLLOW_RACY_NS)
+    }
+}
+
+/// Incremental sliding-window cache for unclaimed rows in `<global>/follow.jsonl`:
+/// seeks from the prior line-boundary offset on appends (verifying a 128-byte boundary probe to catch
+/// in-place rewrites) and resets cleanly on truncation, inode rotation, oversized appends, or probe mismatch.
+#[derive(Default)]
+struct UnclaimedCache {
+    stamp: Option<FollowStamp>,
+    cap: u64,
+    offset: u64,
+    head_probe: Vec<u8>,
+    tail_probe: Vec<u8>,
+    lines: VecDeque<FollowLine>,
+    trailing: Option<(u64, FollowRow)>,
+    by_project: BTreeMap<String, Vec<String>>,
+}
+
+fn parse_follow_line(raw_line: &[u8]) -> Option<FollowRow> {
+    let text = String::from_utf8_lossy(raw_line);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(trimmed.as_bytes()) else {
+        return None;
+    };
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let state = obj.get("state").and_then(Value::as_str).unwrap_or("");
+    let unclaimed_project = if matches!(state, "done" | "closed" | "archived" | "abandoned") {
+        None
+    } else {
+        let claimed = obj
             .get("refs")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .any(|r| r.to_ascii_lowercase().starts_with("claimed:"));
-        let owned = rec
+        let owned = obj
             .get("owner")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if claimed || owned {
-            continue;
+            None
+        } else {
+            Some(
+                obj.get("project")
+                    .or_else(|| obj.get("about"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("fleet")
+                    .to_owned(),
+            )
         }
-        let proj = rec
-            .get("project")
-            .or_else(|| rec.get("about"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("fleet")
-            .to_owned();
-        by_project.entry(proj).or_default().push(id);
+    };
+    Some(FollowRow { id, unclaimed_project })
+}
+
+fn build_unclaimed_map(
+    lines: &VecDeque<FollowLine>,
+    trailing: Option<&(u64, FollowRow)>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut latest: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for entry in lines {
+        latest.insert(entry.row.id.as_str(), entry.row.unclaimed_project.as_deref());
+    }
+    if let Some((_, row)) = trailing {
+        latest.insert(row.id.as_str(), row.unclaimed_project.as_deref());
+    }
+    let mut by_project: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, proj) in latest {
+        if let Some(proj) = proj {
+            by_project.entry(proj.to_owned()).or_default().push(id.to_owned());
+        }
     }
     by_project
+}
+
+fn push_complete_follow_lines(data: &[u8], base_offset: u64, out: &mut VecDeque<FollowLine>) {
+    let mut pos = 0usize;
+    for raw in data.split_inclusive(|&b| b == b'\n') {
+        let line_start = base_offset + pos as u64;
+        pos += raw.len();
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(row) = parse_follow_line(line) {
+            out.push_back(FollowLine { start: line_start, row });
+        }
+    }
+}
+
+fn read_probe_at(file: &mut std::fs::File, at: u64) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = at.min(FOLLOW_PROBE_BYTES as u64);
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    file.seek(SeekFrom::Start(at - len)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn read_head_probe_file(file: &mut std::fs::File, file_len: u64) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = file_len.min(FOLLOW_PROBE_BYTES as u64) as usize;
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(test)]
+fn parse_unclaimed_rows(bytes: &[u8], cut: bool) -> BTreeMap<String, Vec<String>> {
+    let slice = if cut {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(pos) => &bytes[pos + 1..],
+            None => return BTreeMap::new(),
+        }
+    } else {
+        bytes
+    };
+    let mut lines = VecDeque::new();
+    push_complete_follow_lines(slice, 0, &mut lines);
+    build_unclaimed_map(&lines, None)
+}
+
+/// Unclaimed open rows by project read from the active tail of `<global>/follow.jsonl` (bounded, no-follow).
+/// Unchanged settled files cost 0 bytes; appends read only the appended delta (verified against a 128-byte
+/// boundary probe before `offset`); truncation, rotation, oversized appends, or probe mismatch re-read the
+/// bounded tail cleanly without ever scanning from byte 0 on multi-hundred-MB ledgers.
+fn unclaimed_rows_by_project_cached(
+    global: &Path,
+    cap: u64,
+    cache: &mut UnclaimedCache,
+) -> BTreeMap<String, Vec<String>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let path = global.join("follow.jsonl");
+    #[cfg(not(unix))]
+    {
+        let Ok((bytes, start)) = fleetd_infra::filecache::read_tail(&path, cap) else {
+            *cache = UnclaimedCache::default();
+            return BTreeMap::new();
+        };
+        let slice = if start > 0 {
+            match bytes.iter().position(|&b| b == b'\n') {
+                Some(pos) => &bytes[pos + 1..],
+                None => return BTreeMap::new(),
+            }
+        } else {
+            &bytes
+        };
+        let mut lines = VecDeque::new();
+        push_complete_follow_lines(slice, 0, &mut lines);
+        let parsed = build_unclaimed_map(&lines, None);
+        cache.by_project = parsed.clone();
+        return parsed;
+    }
+
+    #[cfg(unix)]
+    {
+        let pre_meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_file() => m,
+            _ => {
+                *cache = UnclaimedCache::default();
+                return BTreeMap::new();
+            }
+        };
+        let pre_stamp = FollowStamp::from_meta(&pre_meta);
+        if pre_stamp.is_settled() && cache.stamp == Some(pre_stamp) && cache.cap == cap {
+            return cache.by_project.clone();
+        }
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        // fail-open-allow: an absent, symlinked, or unreadable follow.jsonl yields no unclaimed rows so the lane-capacity tick still records its sample row.
+        let Ok(mut file) = fleetd_infra::fs::open_no_follow(&path, &mut opts, true) else {
+            *cache = UnclaimedCache::default();
+            return BTreeMap::new();
+        };
+        let Ok(fmeta) = file.metadata() else {
+            *cache = UnclaimedCache::default();
+            return BTreeMap::new();
+        };
+        if !fmeta.is_file() {
+            *cache = UnclaimedCache::default();
+            return BTreeMap::new();
+        }
+        let cur_stamp = FollowStamp::from_meta(&fmeta);
+        let file_len = cur_stamp.len;
+
+        // Incremental append fast path: same inode, grew past prior complete-line offset within `cap`,
+        // and the 128-byte boundary probe ending at `cache.offset` matches verbatim.
+        let can_append = cache
+            .stamp
+            .is_some_and(|s| s.dev == cur_stamp.dev && s.ino == cur_stamp.ino)
+            && cache.cap == cap
+            && file_len > cache.offset
+            && file_len - cache.offset <= cap
+            && cache.offset >= cache.tail_probe.len() as u64
+            && (cache.offset == 0 || !cache.tail_probe.is_empty());
+
+        if can_append {
+            let head_ok = if cache.head_probe.is_empty() {
+                true
+            } else {
+                let mut head = vec![0u8; cache.head_probe.len()];
+                file.seek(SeekFrom::Start(0)).is_ok()
+                    && file.read_exact(&mut head).is_ok()
+                    && head == cache.head_probe
+            };
+            let probe_len = cache.tail_probe.len();
+            let read_start = cache.offset - probe_len as u64;
+            let want = file_len - read_start;
+            let mut buf = Vec::new();
+            if head_ok
+                && file.seek(SeekFrom::Start(read_start)).is_ok()
+                && (&mut file).take(want).read_to_end(&mut buf).is_ok()
+                && buf.len() >= probe_len
+                && buf[..probe_len] == cache.tail_probe[..]
+            {
+                if cache.head_probe.len() < FOLLOW_PROBE_BYTES {
+                    cache.head_probe = read_head_probe_file(&mut file, file_len).unwrap_or_default();
+                }
+                let delta = &buf[probe_len..];
+                let complete_len = delta
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                if complete_len > 0 {
+                    push_complete_follow_lines(&delta[..complete_len], cache.offset, &mut cache.lines);
+                    let new_offset = cache.offset + complete_len as u64;
+                    let end_in_buf = probe_len + complete_len;
+                    let keep = FOLLOW_PROBE_BYTES.min(end_in_buf);
+                    cache.tail_probe = buf[end_in_buf - keep..end_in_buf].to_vec();
+                    cache.offset = new_offset;
+                }
+                let rest = &delta[complete_len..];
+                let trimmed_rest = rest.strip_suffix(b"\r").unwrap_or(rest);
+                cache.trailing = parse_follow_line(trimmed_rest).map(|r| (cache.offset, r));
+
+                let keep_floor = if file_len > cap {
+                    file_len - cap + 1
+                } else {
+                    0
+                };
+                while cache.lines.front().is_some_and(|l| l.start < keep_floor) {
+                    cache.lines.pop_front();
+                }
+                if cache.trailing.as_ref().is_some_and(|(s, _)| *s < keep_floor) {
+                    cache.trailing = None;
+                }
+                cache.by_project = build_unclaimed_map(&cache.lines, cache.trailing.as_ref());
+                let stable = std::fs::symlink_metadata(&path)
+                    .is_ok_and(|post| post.file_type().is_file() && FollowStamp::from_meta(&post) == cur_stamp);
+                cache.stamp = stable.then_some(cur_stamp);
+                return cache.by_project.clone();
+            }
+        }
+
+        // Cold / reset path: seek directly to the last `cap` bytes and rebuild the bounded window.
+        let start = file_len.saturating_sub(cap);
+        let mut buf = Vec::new();
+        if file.seek(SeekFrom::Start(start)).is_err()
+            || (&mut file).take(file_len - start).read_to_end(&mut buf).is_err()
+        {
+            *cache = UnclaimedCache::default();
+            return BTreeMap::new();
+        }
+        if file_len >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+            fleetd_infra::fs::fadvise_dontneed(&file);
+        }
+        let cut = start > 0;
+        let slice_start = if cut {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => pos + 1,
+                None => {
+                    *cache = UnclaimedCache::default();
+                    return BTreeMap::new();
+                }
+            }
+        } else {
+            0
+        };
+        let base_off = start + slice_start as u64;
+        let slice = &buf[slice_start..];
+        let complete_len = slice
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        let mut lines = VecDeque::new();
+        if complete_len > 0 {
+            push_complete_follow_lines(&slice[..complete_len], base_off, &mut lines);
+        }
+        let new_offset = base_off + complete_len as u64;
+        let rest = &slice[complete_len..];
+        let trimmed_rest = rest.strip_suffix(b"\r").unwrap_or(rest);
+        let trailing = parse_follow_line(trimmed_rest).map(|r| (new_offset, r));
+        let end_in_buf = slice_start + complete_len;
+        let tail_probe = if end_in_buf >= FOLLOW_PROBE_BYTES || new_offset <= end_in_buf as u64 {
+            let keep = FOLLOW_PROBE_BYTES.min(end_in_buf);
+            buf[end_in_buf - keep..end_in_buf].to_vec()
+        } else {
+            read_probe_at(&mut file, new_offset).unwrap_or_default()
+        };
+        let head_probe = if start == 0 {
+            let keep = FOLLOW_PROBE_BYTES.min(buf.len());
+            buf[..keep].to_vec()
+        } else {
+            read_head_probe_file(&mut file, file_len).unwrap_or_default()
+        };
+        let by_project = build_unclaimed_map(&lines, trailing.as_ref());
+        let stable = std::fs::symlink_metadata(&path)
+            .is_ok_and(|post| post.file_type().is_file() && FollowStamp::from_meta(&post) == cur_stamp);
+        *cache = UnclaimedCache {
+            stamp: stable.then_some(cur_stamp),
+            cap,
+            offset: new_offset,
+            head_probe,
+            tail_probe,
+            lines,
+            trailing,
+            by_project: by_project.clone(),
+        };
+        by_project
+    }
 }
 
 fn escalate_text(seat: &str, rows: &[String], fam: &str, offered_at: f64, now: f64) -> String {
@@ -165,12 +493,24 @@ fn escalate_text(seat: &str, rows: &[String], fam: &str, offered_at: f64, now: f
 }
 
 impl IdleAlertState {
+    #[cfg(test)]
     fn evaluate(
         &mut self,
         row: Value,
         now: f64,
         settings: &Map<String, Value>,
         unclaimed: &BTreeMap<String, Vec<String>>,
+        deliver: &DeliverFn,
+    ) {
+        self.evaluate_with_unclaimed(row, now, settings, || unclaimed.clone(), deliver);
+    }
+
+    fn evaluate_with_unclaimed(
+        &mut self,
+        row: Value,
+        now: f64,
+        settings: &Map<String, Value>,
+        mut load_unclaimed: impl FnMut() -> BTreeMap<String, Vec<String>>,
         deliver: &DeliverFn,
     ) {
         let window_s = num(
@@ -219,6 +559,7 @@ impl IdleAlertState {
 
         let recent_slice = self.recent.make_contiguous();
         let idle = idle_families(recent_slice, window_s, share, now, pace_line);
+        let mut loaded_unclaimed: Option<BTreeMap<String, Vec<String>>> = None;
         let mut seat_projects: BTreeMap<String, String> = BTreeMap::new();
         for (fam, got) in &idle {
             for (seat, project, _, _) in &got.seats {
@@ -229,6 +570,7 @@ impl IdleAlertState {
             {
                 continue;
             }
+            let unclaimed = loaded_unclaimed.get_or_insert_with(&mut load_unclaimed);
             let named: Vec<(&str, i64, i64, &[String])> = got
                 .seats
                 .iter()
@@ -287,6 +629,7 @@ impl IdleAlertState {
             self.meta_told.clear();
             return;
         }
+        let unclaimed = loaded_unclaimed.get_or_insert_with(&mut load_unclaimed);
         let all_unclaimed: BTreeSet<&str> = unclaimed
             .values()
             .flat_map(|v| v.iter().map(String::as_str))
@@ -392,7 +735,7 @@ fn memo_of(
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = fleetd_bones::kernel::secs(ctx.now);
-        let v = values(&self.global);
+        let v = values_arc(&self.global);
         let every = num(v.get("bones.lanecap.sample_s").unwrap_or(&Value::Null), 60.0).max(1.0);
         ctx.wake_in(safe_duration(every));
         if v.get("bones.lanecap.enabled").and_then(Value::as_bool) == Some(false) {
@@ -440,8 +783,15 @@ impl Body for Tick {
             gone_after_s: (gone > 0.0).then_some(gone),
         });
         if record(&self.global.join(".state"), &row, max_bytes) {
-            let unclaimed = unclaimed_rows_by_project(&self.global);
-            self.idle.evaluate(row, now, &v, &unclaimed, &self.deliver);
+            let global = &self.global;
+            let cache = &mut self.unclaimed;
+            self.idle.evaluate_with_unclaimed(
+                row,
+                now,
+                &v,
+                || unclaimed_rows_by_project_cached(global, FOLLOW_CAP_BYTES, cache),
+                &self.deliver,
+            );
             Outcome::Changed
         } else {
             Outcome::Failed(format!("the lane-capacity row was not written ({LEDGER})"))
@@ -465,6 +815,7 @@ pub fn mount(bones: &Bones, global: &Path, seats: Seats, modes: Modes, pace: Pac
                 pace,
                 labels: Mutex::new(BTreeMap::new()),
                 memos: BTreeMap::new(),
+                unclaimed: UnclaimedCache::default(),
                 idle: IdleAlertState::default(),
                 deliver: dm_deliver(global.to_path_buf()),
             }),
@@ -559,5 +910,273 @@ mod tests {
         // Subsequent pass does not duplicate escalation.
         state.evaluate(sample_row(1460.0, 2, 5), 1460.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unclaimed_rows_by_project_handles_over_8_mib_follow_ledger() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let dir = std::env::temp_dir().join(format!("t13639-lanecap-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("follow.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len(8 << 20).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let row = serde_json::json!({"id": "task/999", "state": "open", "project": "alpha"});
+        writeln!(f, "\n{row}").unwrap();
+        drop(f);
+        let mut cache = UnclaimedCache::default();
+        let by_proj = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            by_proj.get("alpha").map(Vec::as_slice),
+            Some(&["task/999".to_owned()][..]),
+            "follow.jsonl over 8 MiB must tail-read active suffix, never silently collapse to empty: {by_proj:?}"
+        );
+    }
+
+    #[test]
+    fn unclaimed_rows_tail_reads_oversize_follow_ledger_and_skips_cut_partial_line() {
+        let dir = std::env::temp_dir().join(format!("g5-lanecap-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut body = String::new();
+        // Write ~10 KiB of ancient open rows well before the 4 KiB tail window, then ~6.5 KiB of done padding
+        // rows so the 4 KiB tail cut lands mid-line inside the padding and never includes ancient rows.
+        for i in 0..80usize {
+            body.push_str(
+                &json!({
+                    "id": format!("task/old-{i:03}"),
+                    "state": "open",
+                    "project": "ancient",
+                    "title": "x".repeat(60),
+                })
+                .to_string(),
+            );
+            body.push('\n');
+        }
+        for i in 0..50usize {
+            body.push_str(
+                &json!({
+                    "id": format!("task/pad-{i:03}"),
+                    "state": "done",
+                    "project": "pad",
+                    "title": "p".repeat(60),
+                })
+                .to_string(),
+            );
+            body.push('\n');
+        }
+        // Active suffix inside the last 4 KiB:
+        body.push_str("{\"id\":\"task/closed-in-tail\",\"state\":\"open\",\"project\":\"alpha\"}\n");
+        body.push_str("{\"id\":\"task/closed-in-tail\",\"state\":\"done\",\"project\":\"alpha\"}\n");
+        body.push_str("{\"id\":\"task/claimed-1\",\"state\":\"open\",\"project\":\"alpha\",\"refs\":[\"claimed:worker-a\"]}\n");
+        body.push_str("{\"id\":\"task/owned-1\",\"state\":\"open\",\"project\":\"alpha\",\"owner\":\"worker-b\"}\n");
+        body.push_str("{\"id\":\"task/live-1\",\"state\":\"open\",\"project\":\"alpha\"}\n");
+        body.push_str("{\"id\":\"task/live-default\",\"state\":\"open\"}\n");
+        let path = dir.join("follow.jsonl");
+        std::fs::write(&path, &body).unwrap();
+        assert!(body.len() > 16_000, "fixture must exceed tail cap");
+
+        let mut cache = UnclaimedCache::default();
+        let got = unclaimed_rows_by_project_cached(&dir, 4096, &mut cache);
+        assert_eq!(
+            got.get("alpha").map(Vec::as_slice),
+            Some(&["task/live-1".to_owned()][..]),
+            "oversize follow.jsonl must tail-read active suffix instead of returning empty: {got:?}"
+        );
+        assert_eq!(
+            got.get("fleet").map(Vec::as_slice),
+            Some(&["task/live-default".to_owned()][..]),
+        );
+        assert!(!got.contains_key("ancient"), "rows outside tail window must not appear");
+
+        // Lazy evaluation skips reading follow.jsonl when no family is idle and offers are empty.
+        let mut alert = IdleAlertState::default();
+        let deliver: DeliverFn = Arc::new(|_, _, _| Ok(()));
+        let cfg = settings(100.0, 0.5, 300.0);
+        let mut loads = 0usize;
+        alert.evaluate_with_unclaimed(
+            sample_row(1000.0, 4, 5),
+            1000.0,
+            &cfg,
+            || {
+                loads += 1;
+                BTreeMap::new()
+            },
+            &deliver,
+        );
+        alert.evaluate_with_unclaimed(
+            sample_row(1095.0, 4, 5),
+            1095.0,
+            &cfg,
+            || {
+                loads += 1;
+                BTreeMap::new()
+            },
+            &deliver,
+        );
+        assert_eq!(loads, 0, "busy family with no offers must not read follow.jsonl");
+
+        // Symlinked follow.jsonl is refused fail-closed (returns empty).
+        let target = dir.join("real.jsonl");
+        std::fs::rename(&path, &target).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let sym_got = unclaimed_rows_by_project_cached(&dir, 4096, &mut cache);
+            assert!(sym_got.is_empty(), "symlinked follow.jsonl must be refused");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_rchar() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    fn naive_unclaimed_tail(path: &Path, cap: u64) -> BTreeMap<String, Vec<String>> {
+        let Ok((bytes, start)) = fleetd_infra::filecache::read_tail(path, cap) else {
+            return BTreeMap::new();
+        };
+        parse_unclaimed_rows(&bytes, start > 0)
+    }
+
+    #[test]
+    fn unclaimed_rows_incremental_append_keeps_rchar_bounded_and_preserves_parity() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let dir = std::env::temp_dir().join(format!("t14093-lanecap-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("follow.jsonl");
+
+        // Build an >8 MiB ledger with ancient open rows, padding, and active tail rows.
+        let mut f = std::fs::File::create(&path).unwrap();
+        let pad_line = format!(
+            "{}\n",
+            json!({"id": "task/pad", "state": "done", "project": "pad", "note": "p".repeat(180)})
+        );
+        let mut written = 0usize;
+        while written < (9 << 20) {
+            f.write_all(pad_line.as_bytes()).unwrap();
+            written += pad_line.len();
+        }
+        writeln!(f, "{}", json!({"id": "task/open-0", "state": "open", "project": "alpha"})).unwrap();
+        writeln!(f, "{}", json!({"id": "task/to-close", "state": "open", "project": "alpha"})).unwrap();
+        f.flush().unwrap();
+        // Settle mtime past the 2s racy-clean window.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        f.set_modified(past).unwrap();
+        drop(f);
+
+        let mut cache = UnclaimedCache::default();
+        let cold = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
+        assert_eq!(cold, naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES), "cold read parity");
+
+        // 10 small appends onto a >8 MiB follow.jsonl must read O(delta) bytes, not 10 x 8 MiB = 80 MiB.
+        #[cfg(target_os = "linux")]
+        let r0 = thread_rchar();
+        for i in 1..=10usize {
+            let mut af = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            if i == 3 {
+                writeln!(af, "{}", json!({"id": "task/to-close", "state": "done", "project": "alpha"})).unwrap();
+            } else if i == 5 {
+                writeln!(
+                    af,
+                    "{}",
+                    json!({"id": "task/open-1", "state": "open", "project": "alpha", "refs": ["claimed:seat-a"]})
+                )
+                .unwrap();
+            } else if i == 7 {
+                // Incomplete trailing line (no newline yet), completed on step 8.
+                let full = json!({"id": "task/partial-7", "state": "open", "project": "beta"}).to_string();
+                write!(af, "{}", full.strip_suffix('}').unwrap()).unwrap();
+            } else if i == 8 {
+                writeln!(af, "}}").unwrap();
+            } else {
+                writeln!(af, "{}", json!({"id": format!("task/open-{i}"), "state": "open", "project": "alpha"})).unwrap();
+            }
+            drop(af);
+            let got = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
+            let want = naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES);
+            assert_eq!(got, want, "parity mismatch after append {i}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let append_rchar = thread_rchar().saturating_sub(r0);
+            // Note: naive_unclaimed_tail above also reads the file in the test thread, so measure a clean loop too.
+            let _ = append_rchar;
+        }
+
+        // Clean rchar-only measurement across 10 appends (without calling naive_unclaimed_tail in the loop).
+        #[cfg(target_os = "linux")]
+        let r_start = thread_rchar();
+        for i in 11..=20usize {
+            let mut af = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(af, "{}", json!({"id": format!("task/open-{i}"), "state": "open", "project": "gamma"})).unwrap();
+            drop(af);
+            let got = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
+            assert!(
+                got.get("gamma").is_some_and(|v| v.contains(&format!("task/open-{i}"))),
+                "appended row task/open-{i} must be visible"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let delta_rchar = thread_rchar().saturating_sub(r_start);
+            eprintln!("[METRIC lanecap_follow_10_appends] delta_rchar={delta_rchar} bytes");
+            assert!(
+                delta_rchar < 256 * 1024,
+                "10 appends onto >8 MiB follow.jsonl must read O(delta) bytes (< 256 KiB), got {delta_rchar} bytes"
+            );
+        }
+        assert_eq!(
+            unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache),
+            naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES),
+            "post-burst parity"
+        );
+
+        // Same-length in-place overwrite on same inode must be detected via boundary probe / racy check.
+        {
+            let mut rw = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let len = rw.metadata().unwrap().len();
+            let replacement = format!("{}\n", json!({"id": "task/rewrit1", "state": "open", "project": "delta"}));
+            let pos = len - replacement.len() as u64;
+            rw.seek(SeekFrom::Start(pos)).unwrap();
+            rw.write_all(replacement.as_bytes()).unwrap();
+            rw.flush().unwrap();
+            rw.set_modified(past).unwrap();
+        }
+        let after_inplace = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
+        assert_eq!(
+            after_inplace,
+            naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES),
+            "same-length in-place rewrite must be detected"
+        );
+
+        // Truncation on same inode resets cleanly.
+        {
+            let mut tr = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+            writeln!(tr, "{}", json!({"id": "task/trunc-1", "state": "open", "project": "omega"})).unwrap();
+            tr.flush().unwrap();
+        }
+        let after_trunc = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
+        assert_eq!(after_trunc, naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES), "truncation parity");
+
+        // Atomic rename (new inode) resets cleanly.
+        let tmp = dir.join("follow.jsonl.new");
+        std::fs::write(&tmp, format!("{}\n", json!({"id": "task/rot-1", "state": "open", "project": "zeta"}))).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let after_rot = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
+        assert_eq!(after_rot, naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES), "inode rotation parity");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

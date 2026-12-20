@@ -1,5 +1,5 @@
 
-pub use crate::gc_holds::{gc_auto_apply_enabled, current_estate_root};
+pub use crate::gc_holds::{gc_auto_apply_enabled, follower_estate_root};
 
 use crate::{
     append_jsonl_line, atomic_write_file, units, validate_sha, CommandOutput,
@@ -732,6 +732,29 @@ impl Drop for StageDirGuard {
     }
 }
 
+/// The two paths a harness writes into a plugin it loads: the folder `plugins/<name>/.claude-plugin/types/...` (Claude Code lays its type contracts there on every plugin load) and the one file beside it, `plugins/<name>/tsconfig.json`.
+fn engine_written(rel: &Path, root: &Path, manifest: &ArtifactManifest) -> bool {
+    use std::path::Component;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => parts.push(s),
+            _ => return false,
+        }
+    }
+    if parts.len() < 3 || parts[0] != "plugins" || parts[1].is_empty() { return false; }
+    if parts.len() != 3 || parts[2] != "tsconfig.json" {
+        return parts.len() >= 5 && parts[2] == ".claude-plugin" && parts[3] == "types";
+    }
+    // Only the measured harness stub for a plugin in the sealed manifest, not arbitrary configuration.
+    const STUB: &[u8] = b"{\n  \"extends\": \"./.claude-plugin/types/tsconfig.json\"\n}\n";
+    let Some(name) = parts[1].to_str() else { return false };
+    let descriptor = format!("plugins/{name}/.claude-plugin/plugin.json");
+    manifest.record_digests.get(&descriptor).is_some_and(|entry| entry.kind == EntryKind::File)
+        && fleetd_infra::fs::read_no_follow(&root.join(rel), STUB.len() as u64, false)
+            .is_ok_and(|(bytes, cut)| !cut && bytes == STUB)
+}
+
 /// Verify an artifact directory against its `artifact-manifest.json`, checking:
 /// schema, file/symlink completeness, contained symlinks, SHA-256 digests, tree_digest,
 /// and optional Ed25519 signature.
@@ -749,7 +772,7 @@ pub fn verify_artifact(release_dir: &Path, expected_public_key: Option<&[u8; 32]
     };
     let raw_manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
     if raw_manifest.get("schema").and_then(serde_json::Value::as_u64) == Some(1) {
-        return verify_prior_artifact(release_dir, &raw_manifest, expected_public_key, settings);
+        return verify_legacy_artifact(release_dir, &raw_manifest, expected_public_key, settings);
     }
     let manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes)?;
     if manifest.schema != settings.manifest_schema {
@@ -760,6 +783,10 @@ pub fn verify_artifact(release_dir: &Path, expected_public_key: Option<&[u8; 32]
     let mut seen_keys = BTreeSet::new();
     for rel in actual_rel_paths {
         let rel_key = rel.to_string_lossy().replace('\\', "/");
+        if !manifest.record_digests.contains_key(&rel_key) && fs::symlink_metadata(release_dir.join(&rel))?.file_type().is_file()
+            && engine_written(&rel, release_dir, &manifest) {
+            continue;
+        }
         seen_keys.insert(rel_key.clone());
         let expected = manifest.record_digests.get(&rel_key).ok_or_else(|| ReleaseError::Tampered { path: rel_key.clone(), detail: "unexpected extra file in sealed artifact".to_owned() })?;
         let full_path = release_dir.join(&rel);
@@ -811,18 +838,18 @@ pub fn verify_artifact(release_dir: &Path, expected_public_key: Option<&[u8; 32]
     Ok(VerifyReport { sha: manifest.sha, channel: manifest.channel, file_count: manifest.record_digests.len(), tree_digest: manifest.tree_digest, signature_verified })
 }
 
-const PRIOR_DIGEST_EXCLUDED: &[&str] = &["artifact-manifest.json", "artifact-bytecode.json", "bin/fleetc", "artifact-fleetc.json", "bin/fabc-client", "help.json"];
-const PRIOR_RECORD_MANIFESTS: &[&str] = &["artifact-bytecode.json", "artifact-fleetc.json"];
+const LEGACY_DIGEST_EXCLUDED: &[&str] = &["artifact-manifest.json", "artifact-bytecode.json", "bin/fleetc", "artifact-fleetc.json", "bin/fabc-client", "help.json"];
+const LEGACY_RECORD_MANIFESTS: &[&str] = &["artifact-bytecode.json", "artifact-fleetc.json"];
 
 fn is_valid_sha256_prefixed(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-fn is_declarable_prior_excluded(name: &str) -> bool {
+fn is_declarable_legacy_excluded(name: &str) -> bool {
     name.strip_suffix(".json").is_some_and(|stem| !stem.is_empty() && stem.as_bytes()[0].is_ascii_alphanumeric() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
 }
 
-fn prior_digest_domain(release_dir: &Path) -> Result<Vec<u8>, ReleaseError> {
+fn legacy_digest_domain(release_dir: &Path) -> Result<Vec<u8>, ReleaseError> {
     if fs::symlink_metadata(release_dir.join("routes.json")).is_ok() { return Ok(b"fleet-artifact-content-v1\0".to_vec()); }
     let bytes = read_regular(&release_dir.join("fab").join("fleetlegacy.py")).map_err(|_| ReleaseError::ManifestInvalid("legacy release has neither routes.json nor fab/fleetlegacy.py".into()))?;
     let raw = String::from_utf8_lossy(&bytes);
@@ -836,7 +863,7 @@ fn prior_digest_domain(release_dir: &Path) -> Result<Vec<u8>, ReleaseError> {
     Err(ReleaseError::ManifestInvalid("cannot parse OLD_PRODUCT_NAME for legacy digest domain".into()))
 }
 
-fn walk_prior_nodes(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u32, u64)>) -> Result<(), ReleaseError> {
+fn walk_legacy_nodes(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u32, u64)>) -> Result<(), ReleaseError> {
     let mut children: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     children.sort_by(|a, b| a.file_name().as_bytes().cmp(b.file_name().as_bytes()));
     for child in children {
@@ -845,7 +872,7 @@ fn walk_prior_nodes(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u3
         let path = child.path();
         let md = fs::symlink_metadata(&path)?;
         let ftype = md.mode() & 0o170000;
-        if ftype == 0o040000 { walk_prior_nodes(&path, &rel, out)?; } else if ftype != 0o100000 && ftype != 0o120000 {
+        if ftype == 0o040000 { walk_legacy_nodes(&path, &rel, out)?; } else if ftype != 0o100000 && ftype != 0o120000 {
             return Err(ReleaseError::ManifestInvalid(format!("unsupported artifact node: {rel}")));
         }
         out.push((path, rel, md.mode(), md.size()));
@@ -853,23 +880,23 @@ fn walk_prior_nodes(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u3
     Ok(())
 }
 
-fn verify_prior_artifact(release_dir: &Path, raw: &serde_json::Value, expected_public_key: Option<&[u8; 32]>, settings: &DoorSettings) -> Result<VerifyReport, ReleaseError> {
+fn verify_legacy_artifact(release_dir: &Path, raw: &serde_json::Value, expected_public_key: Option<&[u8; 32]>, settings: &DoorSettings) -> Result<VerifyReport, ReleaseError> {
     let tampered = |path: String, detail: &str| ReleaseError::Tampered { path, detail: detail.to_owned() };
     if expected_public_key.is_some() { return Err(tampered(settings.manifest_filename.clone(), "missing required Ed25519 signature")); }
     let commit = raw.get("commit").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| ReleaseError::ManifestInvalid("legacy manifest missing commit".into()))?;
     let expected_digest = raw.get("content_digest").and_then(serde_json::Value::as_str).filter(|s| is_valid_sha256_prefixed(s)).ok_or_else(|| ReleaseError::ManifestInvalid("legacy manifest missing valid sha256 content_digest".into()))?;
     let excluded: BTreeSet<String> = match raw.get("digest_excluded") {
-        None | Some(serde_json::Value::Null) => PRIOR_DIGEST_EXCLUDED.iter().map(|s| (*s).to_owned()).collect(),
+        None | Some(serde_json::Value::Null) => LEGACY_DIGEST_EXCLUDED.iter().map(|s| (*s).to_owned()).collect(),
         Some(serde_json::Value::Array(items)) => items.iter().map(|item| {
             let name = item.as_str().ok_or_else(|| ReleaseError::ManifestInvalid("digest_excluded must be strings".into()))?;
-            if !PRIOR_DIGEST_EXCLUDED.contains(&name) && !is_declarable_prior_excluded(name) { return Err(ReleaseError::ManifestInvalid(format!("unsupported digest_excluded entry: {name}"))); }
+            if !LEGACY_DIGEST_EXCLUDED.contains(&name) && !is_declarable_legacy_excluded(name) { return Err(ReleaseError::ManifestInvalid(format!("unsupported digest_excluded entry: {name}"))); }
             Ok(name.to_owned())
         }).collect::<Result<_, _>>()?,
         Some(_) => return Err(ReleaseError::ManifestInvalid("digest_excluded must be an array".into())),
     };
-    let domain = prior_digest_domain(release_dir)?;
+    let domain = legacy_digest_domain(release_dir)?;
     let mut nodes = Vec::new();
-    walk_prior_nodes(release_dir, "", &mut nodes)?;
+    walk_legacy_nodes(release_dir, "", &mut nodes)?;
     let root_md = fs::symlink_metadata(release_dir)?;
     nodes.push((release_dir.to_path_buf(), ".".to_owned(), root_md.mode(), root_md.size()));
     nodes.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
@@ -878,7 +905,7 @@ fn verify_prior_artifact(release_dir: &Path, raw: &serde_json::Value, expected_p
     let mut file_count = 0usize;
     for (path, rel, mode, size) in nodes {
         let ftype = mode & 0o170000;
-        if excluded.contains(&rel) && !PRIOR_DIGEST_EXCLUDED.contains(&rel.as_str()) && ftype != 0o100000 { return Err(tampered(rel, "excluded path is not a regular file")); }
+        if excluded.contains(&rel) && !LEGACY_DIGEST_EXCLUDED.contains(&rel.as_str()) && ftype != 0o100000 { return Err(tampered(rel, "excluded path is not a regular file")); }
         if excluded.contains(&rel) || rel.split('/').any(|p| p == "__pycache__") { continue; }
         let kind = match ftype { 0o040000 => "dir", 0o100000 => "file", _ => "link" };
         hasher.update(kind.as_bytes());
@@ -903,12 +930,12 @@ fn verify_prior_artifact(release_dir: &Path, raw: &serde_json::Value, expected_p
     if let Some(rec_val) = raw.get("record_digests").filter(|v| !v.is_null()) {
         let rec_map = rec_val.as_object().ok_or_else(|| ReleaseError::ManifestInvalid("legacy record_digests must be an object".into()))?;
         for (name, val) in rec_map {
-            if !PRIOR_RECORD_MANIFESTS.contains(&name.as_str()) && !is_declarable_prior_excluded(name) { return Err(ReleaseError::ManifestInvalid(format!("unsupported record_digests key: {name}"))); }
+            if !LEGACY_RECORD_MANIFESTS.contains(&name.as_str()) && !is_declarable_legacy_excluded(name) { return Err(ReleaseError::ManifestInvalid(format!("unsupported record_digests key: {name}"))); }
             let want = val.as_str().filter(|s| is_valid_sha256_prefixed(s)).ok_or_else(|| ReleaseError::ManifestInvalid(format!("malformed sha256 digest for record {name}")))?;
             let bytes = read_regular(&release_dir.join(name)).map_err(|_| tampered(name.clone(), "missing or non-regular bound record"))?;
             if format!("sha256:{}", sha256_hex(&bytes)) != want { return Err(tampered(name.clone(), "legacy record digest mismatch")); }
         }
-        for known in PRIOR_RECORD_MANIFESTS {
+        for known in LEGACY_RECORD_MANIFESTS {
             if fs::symlink_metadata(release_dir.join(known)).is_ok() && !rec_map.contains_key(*known) { return Err(tampered((*known).to_owned(), "present record omitted from record_digests")); }
         }
     }
@@ -2245,21 +2272,21 @@ pub fn seat_pin(
         }
         Err(e) => return Err(ReleaseError::Blocked(format!("seat register unreadable at {}: {e}", register.display()))),
     }
-    let current = crate::release_follower::estate_root(&global);
-    let in_current = current.join(&settings.door.releases_dir).join(target);
-    let in_prior = Channel::Prod.releases_root(estate_root, &settings.door).join(target);
+    let follower = crate::release_follower::estate_root(&global);
+    let in_follower = follower.join(&settings.door.releases_dir).join(target);
+    let in_door = Channel::Prod.releases_root(estate_root, &settings.door).join(target);
     // (the link's text, the directory it resolves to)
-    let (link_target, resolved) = if in_current.is_dir() {
-        (in_current.clone(), in_current)
-    } else if in_prior.is_dir() {
+    let (link_target, resolved) = if in_follower.is_dir() {
+        (in_follower.clone(), in_follower)
+    } else if in_door.is_dir() {
         // The judge's shape, relative (`../releases/<sha>`), so gc rule 3 (the census's pin links) holds it.
         let mut rel = PathBuf::new();
         for _ in Path::new(&settings.door.front_pins_dir).components() {
             rel.push("..");
         }
-        (rel.join(&settings.door.releases_dir).join(target), in_prior)
+        (rel.join(&settings.door.releases_dir).join(target), in_door)
     } else {
-        return Err(ReleaseError::NotFound(format!("release {target} is in neither {} nor {}", in_current.display(), in_prior.display())));
+        return Err(ReleaseError::NotFound(format!("release {target} is in neither {} nor {}", in_follower.display(), in_door.display())));
     };
     require_seat_client(&resolved, &settings.door)?;
     let dir = estate_root.join(&settings.door.front_pins_dir);
@@ -2539,36 +2566,42 @@ pub fn run_gc(
     now_secs: u64,
 ) -> Result<GcReport, ReleaseError> {
     let _lock = EstateLockGuard::acquire(estate_root, settings)?;
-    let current = crate::gc_holds::current_estate_root(settings);
-    let link_roots: Vec<&Path> = current.as_deref().into_iter().collect();
-    run_gc_locked(estate_root, channel, mode, proc_snapshot, settings, now_secs, GcScope { current_holds: None, link_roots: &link_roots })
+    let follower = crate::gc_holds::follower_estate_root(settings);
+    let link_roots: Vec<&Path> = follower.as_deref().into_iter().collect();
+    run_gc_locked(estate_root, channel, mode, proc_snapshot, settings, now_secs, GcScope { follower_holds: None, link_roots: &link_roots })
 }
 
+/// What a gc pass over the follower estate did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CurrentGc {
+pub enum FollowerGc {
     /// A follow tick or a hand mint holds `follow.lock`; the next pass collects.
     Busy(String),
     Ran(GcReport),
 }
 
-pub fn run_current_gc(
-    runtime_root: &Path,
+/// The door's gc over the release follower's estate (`follower_estate_root`): its `releases/<sha>` under the same 7 rules and
+/// census as the door's channels, plus what only the follower records (`gc_holds::follower_holds`: `live`, an armed watch's
+/// release and its pre-flip one, a pending activation's ends, a top-level estate link). It runs under `follow.lock`, the
+/// lock every follower mint takes, so a release mid-stage is never read; a held lock skips the pass. A moved release
+/// is rebuilt by the follower from its commit if it is ever wanted again (`follow_in` builds a missing `releases/<sha>`).
+pub fn run_follower_gc(
+    follower_root: &Path,
     door_estate: &Path,
     mode: GcMode,
     proc_snapshot: &ProcSnapshot,
     settings: &DoorSettings,
     now_secs: u64,
-) -> Result<CurrentGc, ReleaseError> {
-    let _follow = match fleetd_infra::fs::LockGuard::try_exclusive(&runtime_root.join("follow.lock")) {
+) -> Result<FollowerGc, ReleaseError> {
+    let _follow = match fleetd_infra::fs::LockGuard::try_exclusive(&follower_root.join("follow.lock")) {
         Ok(g) => g,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            return Ok(CurrentGc::Busy(format!("{} is held (a follow tick or mint)", runtime_root.join("follow.lock").display())))
+            return Ok(FollowerGc::Busy(format!("{} is held (a follow tick or mint)", follower_root.join("follow.lock").display())))
         }
         Err(e) => return Err(ReleaseError::Io(e)),
     };
-    let holds = crate::gc_holds::current_holds(runtime_root, settings.release_sha_hex_len)?;
-    let _lock = EstateLockGuard::acquire(runtime_root, settings)?;
-    run_gc_locked(runtime_root, Channel::Prod, mode, proc_snapshot, settings, now_secs, GcScope { current_holds: Some(&holds), link_roots: &[door_estate] }).map(CurrentGc::Ran)
+    let holds = crate::gc_holds::follower_holds(follower_root, settings.release_sha_hex_len)?;
+    let _lock = EstateLockGuard::acquire(follower_root, settings)?;
+    run_gc_locked(follower_root, Channel::Prod, mode, proc_snapshot, settings, now_secs, GcScope { follower_holds: Some(&holds), link_roots: &[door_estate] }).map(FollowerGc::Ran)
 }
 
 fn effective_gc_keep_n(settings: &DoorSettings) -> Result<usize, ReleaseError> {
@@ -2590,7 +2623,7 @@ fn effective_gc_keep_n(settings: &DoorSettings) -> Result<usize, ReleaseError> {
 
 #[derive(Clone, Copy)]
 struct GcScope<'a> {
-    current_holds: Option<&'a BTreeMap<String, Vec<String>>>,
+    follower_holds: Option<&'a BTreeMap<String, Vec<String>>>,
     link_roots: &'a [&'a Path],
 }
 
@@ -2603,9 +2636,9 @@ fn run_gc_locked(
     now_secs: u64,
     scope: GcScope<'_>,
 ) -> Result<GcReport, ReleaseError> {
-    let GcScope { current_holds, link_roots } = scope;
+    let GcScope { follower_holds, link_roots } = scope;
     let no_holds = BTreeMap::new();
-    let extra_holds = current_holds.unwrap_or(&no_holds);
+    let extra_holds = follower_holds.unwrap_or(&no_holds);
     let keep_n = effective_gc_keep_n(settings)?;
     let channel_root = channel.releases_root(estate_root, settings);
     let sha_len = settings.release_sha_hex_len;
@@ -2816,7 +2849,7 @@ fn run_gc_locked(
                     from_path: path.display().to_string(),
                     to_path: dst.display().to_string(),
                     reason: "gc_eligible_hub_trash".to_owned(),
-                    extra: current_holds
+                    extra: follower_holds
                         .map(|_| BTreeMap::from([("estate".to_owned(), serde_json::Value::from("current"))]))
                         .unwrap_or_default(),
                 };

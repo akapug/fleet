@@ -42,6 +42,11 @@ type cliAnswer struct {
 		Cwd   string            `json:"cwd"`
 		Unset []string          `json:"unset"`
 	} `json:"exec"`
+	// Watch rides an exec answer of `fleet watch` only (current_watch.go): the one seat its rows go to and their byte bound.
+	Watch *struct {
+		To       string `json:"to"`
+		BytesMax int    `json:"bytes_max"`
+	} `json:"watch"`
 }
 
 // Consumed stdin cannot be replayed by a fallback; distinguish unsent from uncertain outcomes.
@@ -145,6 +150,7 @@ func cliCallKey(socket string, words []string, readsStdin bool, text *string, ke
 	}
 	retryUntil := time.Now().Add(retryWindow)
 	backoff := 25 * time.Millisecond
+	sent := false
 	for {
 		left := time.Until(deadline)
 		if left <= 0 {
@@ -155,8 +161,12 @@ func cliCallKey(socket string, words []string, readsStdin bool, text *string, ke
 			if stdinConsumed {
 				return answer, fmt.Errorf("%w (%v)", errStdinNotSent, err)
 			}
+			if sent {
+				err = sock.AfterRequest(err)
+			}
 			return answer, err
 		}
+		sent = true
 		resp, err := c.Call(proto.Request{Op: "cli.run", Fields: fields}, left)
 		c.Close()
 		if err != nil {
@@ -181,7 +191,7 @@ func cliCallKey(socket string, words []string, readsStdin bool, text *string, ke
 				}
 				continue
 			}
-			return answer, errors.New(resp.Text())
+			return answer, frontRefusalErr(resp)
 		}
 		if err := json.Unmarshal(resp.Data, &answer); err != nil {
 			return answer, fmt.Errorf("cli.run answer: %w", err)
@@ -190,8 +200,6 @@ func cliCallKey(socket string, words []string, readsStdin bool, text *string, ke
 	}
 }
 
-// readsStdin names the verbs that take a body on stdin. `configs edit` reads a pipe or a file, never a terminal:
-// gen 1 refused an interactive write, so a terminal sends no body and the verb refuses it as empty.
 func readsStdin(words []string) bool {
 	if len(words) > 1 && words[0] == "configs" && words[1] == "edit" {
 		info, err := os.Stdin.Stat()
@@ -218,22 +226,18 @@ func readsStdin(words []string) bool {
 		return err == nil && info.Mode()&os.ModeCharDevice == 0
 	}
 	if len(words) > 1 && words[0] == "clarity" && words[1] == "check" && !asksHelp(words[2:]) {
-		// The text to judge: a pipe or a file, never a terminal (a tty means gen 1's no-input refusal, not a wait).
 		info, err := os.Stdin.Stat()
 		return err == nil && info.Mode()&os.ModeCharDevice == 0
 	}
 	if len(words) == 3 && words[0] == "secrets" && (words[1] == "put" || words[1] == "rotate") && !asksHelp(words[2:]) {
-		// The value comes on stdin, never in argv: both ops that store one (fleetd/toolsecrets.py USAGE).
 		return true
 	}
 	if len(words) > 2 && words[0] == "capacity" && words[1] == "stated" && words[2] == "paste" && !asksHelp(words[3:]) &&
 		!slices.Contains(words[3:], "--text") {
-		// The owner's console usage block (fleetd/usagestated.py parse_paste): a pipe or a file, never a terminal.
 		info, err := os.Stdin.Stat()
 		return err == nil && info.Mode()&os.ModeCharDevice == 0
 	}
 	if len(words) > 1 && words[0] == "secrets" && words[1] == "run" && !asksHelp(words[2:]) {
-		// The bound tool's body: a pipe or a file, never a terminal, and nothing after `--` is a body (fleetd/toolsecrets.py).
 		info, err := os.Stdin.Stat()
 		return err == nil && info.Mode()&os.ModeCharDevice == 0
 	}
@@ -248,6 +252,12 @@ func cliFinish(answer cliAnswer) int {
 // (restoreLaunchEnd).
 func cliFinishEnd(answer cliAnswer, end string) int {
 	if answer.Exec != nil {
+		// A note (a start's folder-trust warning) is said before the exec: exec replaces this
+		// process, so anything printed after it would never be.
+		for _, note := range answer.Notes {
+			fmt.Fprintln(os.Stderr, note)
+		}
+		answer.Notes = nil
 		cliExec(answer)
 	}
 	for _, line := range answer.Lines {
@@ -309,6 +319,16 @@ func scheduledServiceWords(words []string) []string {
 	return words
 }
 
+// cliTimeout is one routed cli.run call's bound: --timeout when given, else the routed verb's own (routes.json
+// verb_timeout_ms, which reaches here as call.timeout) when it is longer than the default. A verb that waits on a person
+// (`fleet seat type`) must not be cut at 60 s while fleetd may still be typing.
+func cliTimeout(timeoutMs int, routed time.Duration) time.Duration {
+	if timeoutMs > 0 {
+		return time.Duration(timeoutMs) * time.Millisecond
+	}
+	return max(cliCallTimeout, routed)
+}
+
 // serveCLIText is serveCLI handing a stdin text the front already read (nil: the verb reads its own, or none).
 func serveCLIText(text *string, verb ...string) func(args []string, call routeCall) routeOutcome {
 	return func(args []string, call routeCall) routeOutcome {
@@ -333,10 +353,7 @@ func serveCLIText(text *string, verb ...string) func(args []string, call routeCa
 			}
 			return routeOutcome{}
 		}
-		timeout := cliCallTimeout
-		if timeoutMs > 0 {
-			timeout = time.Duration(timeoutMs) * time.Millisecond
-		}
+		timeout := cliTimeout(timeoutMs, call.timeout)
 		all := append(append([]string{}, verb...), forwarded...)
 		answer, err := cliCallKey(call.socket, all, readsStdin(all), text, keyPath, timeout)
 		if errors.Is(err, errStdinSpent) || errors.Is(err, errStdinNotSent) || errors.Is(err, errStdinTimeout) {
@@ -356,11 +373,6 @@ func serveCLIText(text *string, verb ...string) func(args []string, call routeCa
 	}
 }
 
-// restoreLaunchEnd ends each line of a `fleet seat restore-launch` answer: NUL when the words after the verb open with --nul,
-// the verb's own rule (fleetd/seats/restorelaunch.py serve), else a newline. The claude entry shim asks with --nul and reads
-// the launch words NUL-delimited (fleetd/seats/claude_shim.sh), so a newline-ended answer is one word naming no program:
-// 11-25 a keyed shell's restore went through cli.run, printed newlines, and the shim's exec failed "No such file or
-// directory". Both doors print through it: the keyless seat.restore (serveRestoreAsk) and the keyed cli.run.
 func restoreLaunchEnd(words []string) string {
 	if len(words) > 0 && words[0] == "--nul" {
 		return "\x00"
@@ -407,10 +419,10 @@ func splitTransport(args []string) (keyFile string, timeoutMs int, socket string
 	return keyFile, timeoutMs, socket, forwarded
 }
 
-// serveRestoreAsk is the claude entry shim's restore question (`fleet seat restore-launch -- <claude argv>`) from a shell with no
-// seat key: a pane host restoring a window carries none (11-11 night, three seats came up bare). fleetd's seat.restore answers it
-// with no proof, to the socket peer that is fleetd's own user, and only maps a session id to its seat's `fleet launch` words; no
-// credential travels either way, and that start finds the seat's own key file by its path (serveLaunch).
+// serveRestoreAsk is the claude entry shim's restore question (`fleet seat restore-launch -- <claude argv>`) from
+// a shell with no seat key: a pane host restoring a window carries none. fleetd's seat.restore answers it with no
+// proof, to the socket peer that is fleetd's own user, and only maps a session id to its seat's `fleet launch`
+// words; no credential travels either way, and that start finds the seat's own key file by its path (serveLaunch).
 func serveRestoreAsk(words []string, call routeCall) routeOutcome {
 	c, err := sock.Dial(call.socket, cliCallTimeout)
 	if err != nil {
@@ -422,7 +434,7 @@ func serveRestoreAsk(words []string, call routeCall) routeOutcome {
 		return routeOutcome{miss: err}
 	}
 	if !resp.OK {
-		return routeOutcome{miss: errors.New(resp.Text())}
+		return routeOutcome{miss: frontRefusalErr(resp)}
 	}
 	var answer cliAnswer
 	if err := json.Unmarshal(resp.Data, &answer); err != nil {
@@ -431,7 +443,6 @@ func serveRestoreAsk(words []string, call routeCall) routeOutcome {
 	return routeOutcome{served: true, exit: cliFinishEnd(answer, restoreLaunchEnd(words))}
 }
 
-// launchSeatName is a seat name `fleet launch` may read a key file for: the register's own grammar (fleetd/seats/register.py).
 var launchSeatName = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,64}\z`)
 
 // launchKeyDir is where each seat's enrolled key file lives under the fleet global dir (fleetd setting seats.key_dir's default).
@@ -441,7 +452,7 @@ const launchKeyDir = "keys"
 // is `fleet launch --seat S -- ...`), so with FLEETD_KEY_FILE unset the seat's own key file is the caller's: fleetd starts a
 // seat only for itself or a seats.manage holder, and that key names the seat.
 func serveLaunch(args []string, call routeCall) routeOutcome {
-	if seat := launchSeat(args); seat != "" && !planOnly(args) {
+	if seat := launchSeat(args); call.beforeReady == nil && seat != "" && !planOnly(args) {
 		enrolSeat(call.release, seat) // a seat's first launch with no key of its own gets one (seatenrol.go)
 	}
 	if os.Getenv("FLEETD_KEY_FILE") == "" {
@@ -515,9 +526,6 @@ func serveSeatList(args []string, call routeCall) routeOutcome {
 	return answer
 }
 
-// `fleet chat seats --for X` is the review eligibility list (fleetd/seats/review_reason.py), the same answer a meld invite
-// with --tip refuses on; bare `fleet chat seats [--all] [--room R]` is the roster (fleetd/seats/roster_view.py). A --for that
-// reaches no native answer is UNKNOWN, never an unqualified old roster.
 func serveChatSeats(args []string, call routeCall) routeOutcome {
 	asked := false
 	for _, arg := range args {
@@ -529,7 +537,6 @@ func serveChatSeats(args []string, call routeCall) routeOutcome {
 		}
 	}
 	if !asked {
-		// The roster: fleetd's (fleetd/seats/roster_view.py). Its domain's writer is this tree, so a miss is refused, never gen 1's.
 		return serveCLI("chat", "seats")(args, call)
 	}
 	if chatKeyPath("") == "" {

@@ -123,6 +123,21 @@ fn refusal(dispatch: bool, why: &str) -> Say {
 
 fn shown(text: &str) -> String { text.chars().take(12).collect() }
 
+pub(super) fn verify(seat: &str, row: &Value, patch: &str, words: &[String]) -> Result<Value, Say> {
+    let refuse = |why: &str| Say::default().fail(1, &format!("fab dispatch verify: {why}"));
+    let words = match words { [sep, rest @ ..] if sep == "--" => rest, _ => words };
+    let evidence = clean(&words.join(" "));
+    if evidence.is_empty() { return Err(refuse("name the evidence for this patch")); }
+    let seq = row["seq"].as_u64().and_then(|n| n.checked_add(1)).ok_or_else(|| refuse("invalid row sequence"))?;
+    let ev = json!({"v":4,"event":"author-verification","id":row["id"],"seq":seq,"ts":super::now_ts(),
+        "sender":seat,"patch_tip":patch,"evidence":evidence});
+    super::reviewrows::check_verification(row, &ev).map_err(refuse)?;
+    if !row["author_verification"].is_null() {
+        return Err(super::say_line(&format!("patch {patch} already verified; nothing was written")));
+    }
+    Ok(ev)
+}
+
 impl Request {
     pub(super) fn prepare(&self, seat: &str, row: &Value) -> Result<Value, Say> {
         let refuse = |why: &str| refusal(self.tip.is_some(), why);
@@ -141,6 +156,13 @@ impl Request {
         ev["seq"] = json!(seq);
         ev["ts"] = json!(super::now_ts());
         ev["reviewed_tip"] = json!(head);
+        ev["sender"] = json!(seat);
+        if super::truthy(row.get("land_ticket")) {
+            if self.tip.as_deref() != Some(head) {
+                return Err(refuse("a land review requires fab dispatch verdict with the full reviewed tip"));
+            }
+            super::reviewrows::check_land_read(row, &ev).map_err(refuse)?;
+        }
         if !model && !recipient_matches(seat, recipient) {
             return self.unbound(row, ev, seat, format!("row {short} is addressed to {recipient}, and its read is that seat's to record; you are {seat}. A model run's read names --reviewer-model and --reviewer-run"));
         }
@@ -165,7 +187,6 @@ impl Request {
         }
         ev["event"] = json!("verdict");
         ev["v"] = json!(4);
-        ev["sender"] = json!(seat);
         Ok(ev)
     }
 
@@ -175,7 +196,7 @@ impl Request {
             "findings", "findings_carried", "notes", "design_findings", "worse_than_main_paths",
         ];
         let fields = ev.as_object_mut().unwrap();
-        fields.retain(|k, v| !matches!(k.as_str(), "reviewer_model" | "reviewer_run" | "author_model") && super::truthy(Some(v)));
+        fields.retain(|k, v| !matches!(k.as_str(), "sender" | "reviewer_model" | "reviewer_run" | "author_model") && super::truthy(Some(v)));
         ev["event"] = json!("unbound-verdict");
         ev["v"] = json!(3);
         ev["refused"] = json!(clean(&why));
@@ -307,6 +328,30 @@ mod tests {
         }
         let short = read(&["verdict","row","bbb","--concur","proof"]);
         assert!(short.prepare("seat-x", &row()).unwrap_err().notes()[0].contains("exact tip"));
+    }
+
+    #[test]
+    fn land_review_requires_recipient_and_full_distinct_ids() {
+        let mut target = row();
+        target["sender"] = json!("seat-y");
+        target["land_ticket"] = json!("ticket");
+        for (seat, args) in [
+            ("seat-y", &["verdict", "row", TIP, "--concur", "proof"][..]),
+            ("seat-x", &["verdict", "row", TIP, "--concur", "--reviewer-model", "m", "--reviewer-run", "r", "proof"]),
+            ("seat-x", &["verdict", "row", "aaa", "--fix", "proof"]),
+            ("seat-x", &["done", "row", "fix", "proof"]),
+            ("seat-x", &["verdict", "row", TIP, "--fix", "--patch-tip", TIP, "proof"]),
+            ("seat-x", &["verdict", "row", TIP, "--fix", "--patch-tip", "bbb", "proof"]),
+            ("seat-x", &["verdict", "row", TIP, "--concur", "--patch-tip", OTHER, "proof"]),
+        ] {
+            assert_eq!(read(args).prepare(seat, &target).unwrap_err().code, 1, "{args:?}");
+        }
+        for polarity in ["--concur", "--fix"] {
+            let req = read(&["verdict", "row", TIP, polarity, "proof"]);
+            assert_eq!(event(&req, "seat-x", &target)["event"], "verdict");
+        }
+        let req = read(&["verdict", "row", TIP, "--fix", "--patch-tip", OTHER, "proof"]);
+        assert_eq!(event(&req, "seat-x", &target)["patch_tip"], OTHER);
     }
 
     #[test]

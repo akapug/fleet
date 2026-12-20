@@ -173,17 +173,6 @@ fn rehash(mut held: Map<String, Value>) -> Result<Map<String, Value>, Refused> {
     Ok(held)
 }
 
-/// The record's wall episode re-bound to a moved worktree (`fleet seat set --cwd`): its binding's `worktree` re-spelled as `to` and its id re-hashed over it, so the wake's identity check (`binding(record) == held.binding`) reads the moved record as the same seat.
-pub fn rebind_worktree(record: &Map<String, Value>, to: &str) -> Result<Option<Map<String, Value>>, String> {
-    let Some(held) = held_of(record).map_err(|e| e.to_string())? else { return Ok(None) };
-    if !PARK_TERMINAL.contains(&phase(&held)) && !matches!(phase(&held), "parked" | "wake_due") {
-        return Err(format!("its wall episode is {}, an in-flight effect that needs reconciliation before its seat moves", phase(&held)));
-    }
-    let mut bound = held.get("binding").and_then(Value::as_object).cloned().unwrap_or_default();
-    bound.insert("worktree".into(), json!(to));
-    rehash(with(&held, &[("binding", Value::Object(bound))])).map(Some).map_err(|e| e.to_string())
-}
-
 fn py_num(v: Option<&Value>) -> String {
     match v.and_then(Value::as_f64) {
         Some(f) if f.fract() == 0.0 && f.abs() < 1e16 => format!("{f:.1}"),

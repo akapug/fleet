@@ -692,8 +692,8 @@ mod tests {
         std::fs::write(
             dir.join(".roster.json"),
             json!({
-                "good-seat": {"project": "current", "home_room": "fleet-main", "last_seen": now},
-                "bad-seat": {"project": "current", "home_room": "fleet-main", "last_seen": now}
+                "good-seat": {"project": "fleet", "home_room": "ops", "last_seen": now},
+                "bad-seat": {"project": "fleet", "home_room": "ops", "last_seen": now}
             })
             .to_string(),
         )
@@ -724,8 +724,8 @@ mod tests {
         std::fs::write(
             dir.join(".roster.json"),
             json!({
-                "seat-a": {"project": "current", "home_room": "lab-one", "last_seen": now},
-                "seat-b": {"project": "current", "home_room": "lab-two", "last_seen": now}
+                "seat-a": {"project": "fleet", "home_room": "lab-one", "last_seen": now},
+                "seat-b": {"project": "fleet", "home_room": "lab-two", "last_seen": now}
             })
             .to_string(),
         )

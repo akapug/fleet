@@ -570,7 +570,7 @@ fn start_rehearsal_timeout_secs(settings: &DoorSettings) -> Result<u64, String> 
     let value = crate::gc_holds::door_setting_override(settings, START_REHEARSAL_TIMEOUT_KEY)
         .map_err(|e| format!("{START_REHEARSAL_TIMEOUT_KEY} will not read: {e}"))?
         .or_else(|| {
-            fleetd_store::settings::catalog::Catalog::shipped_fleet()
+            fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
                 .default_of(START_REHEARSAL_TIMEOUT_KEY)
                 .map(fleetd_store::settings::val::to_serde)
         });
@@ -591,7 +591,7 @@ fn start_rehearsal_choice(settings: &DoorSettings) -> Result<bool, String> {
     let value = crate::gc_holds::door_setting_override(settings, START_REHEARSAL_KEY)
         .map_err(|e| format!("{START_REHEARSAL_KEY} will not read: {e}"))?
         .or_else(|| {
-            fleetd_store::settings::catalog::Catalog::shipped_fleet()
+            fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
                 .default_of(START_REHEARSAL_KEY)
                 .map(fleetd_store::settings::val::to_serde)
         });

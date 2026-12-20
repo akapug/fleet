@@ -28,7 +28,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -43,18 +42,22 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/hookcount"
+	_ "github.com/akapug/fleet/client/internal/procs" // size this short-lived process before main
 	"github.com/akapug/fleet/client/internal/projectmap"
 	"github.com/akapug/fleet/client/internal/proto"
 	"github.com/akapug/fleet/client/internal/seatkey"
 	"github.com/akapug/fleet/client/internal/sock"
 )
 
-const productVersion = "0.1"
-const version = "fleetc/" + productVersion
+// productVersion is the release this client ships in. scripts/build-kept-fleet stamps it with -X from rust/Cargo.toml's
+// workspace version, the one fleetd --version prints, so fleet --version names the release (0.1.2), not the product line.
+var productVersion = "0.1"
+var version = "fleetc/" + productVersion
 
 // sourceTree is the git tree of client/ this binary was built from, set by
 // scripts/build-fleetc.sh. The release door compares it with the commit it
@@ -77,6 +80,11 @@ func main() {
 		os.Exit(2)
 	}
 	verb := os.Args[1]
+	if verb == "install-console-url" && len(os.Args) == 2 {
+		hostname, _ := os.Hostname()
+		fmt.Println(installConsoleURL(filepath.Join(os.Getenv("HOME"), ".fleet", "_global"), hostname))
+		return
+	}
 	if verb == "routes" {
 		runRoutes(os.Args[2:])
 		return
@@ -97,7 +105,7 @@ func main() {
 		runCLIVerb(os.Args[2:])
 		return
 	}
-	if verb == "roots" || verb == "team" {
+	if verb == "roots" || (verb == "team" && (len(os.Args) < 3 || os.Args[2] != "set")) {
 		runProjectState(verb, os.Args[2:])
 		return
 	}
@@ -135,6 +143,9 @@ func main() {
 		case "ack":
 			runChatAck(os.Args[3:])
 			return
+		case "react":
+			runChatReact(os.Args[3:])
+			return
 		case "redact":
 			runChatRedact(os.Args[3:])
 			return
@@ -153,7 +164,7 @@ func main() {
 	}
 	fs := flag.NewFlagSet(verb, flag.ExitOnError)
 	sockPath := fs.String("sock", "", "fleetd socket path (default: resolve)")
-	timeoutMs := fs.Int("timeout", 2000, "per-call deadline ms")
+	timeoutMs := fs.Int("timeout", -1, "per-call deadline ms (default: the op's client.op_deadline_ms)")
 	helloMs := fs.Int("hello", 0, "hook: connect and hello deadline ms (default: --timeout)")
 	event := fs.String("event", "", "hook event name override")
 	fs.Parse(os.Args[2:])
@@ -162,14 +173,13 @@ func main() {
 	if path == "" {
 		path = sock.Resolve()
 	}
-	timeout := time.Duration(*timeoutMs) * time.Millisecond
-
 	switch verb {
 	case "version":
 		fmt.Println(version)
 	case "source-tree":
 		fmt.Println(sourceTree)
 	case "ping":
+		timeout := time.Duration(opTimeoutMs(path, "ping", *timeoutMs)) * time.Millisecond
 		c, err := sock.Dial(path, timeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "fleetc:", err)
@@ -183,6 +193,7 @@ func main() {
 		}
 		fmt.Printf("%s server=%s\n", version, c.ServerVersion())
 	case "hook":
+		timeout := time.Duration(opTimeoutMs(path, "hook", *timeoutMs)) * time.Millisecond
 		hello := timeout
 		if *helloMs > 0 {
 			hello = time.Duration(*helloMs) * time.Millisecond
@@ -203,9 +214,10 @@ func runProjectMap(args []string) { os.Exit(projectmap.Run(args, os.Stdout, os.S
 // a hung one spends this. timeout bounds the call itself.
 func runHook(path string, timeout, hello time.Duration, eventOverride string, tail []string) {
 	began := time.Now()
-	// NO REFUSAL IS SILENT (meta 12-02: PreToolUse calls denied as "hook error" with no row): every row this call writes
-	// says how long it had waited (waited_ms), and every way it can end without an answer writes one.
+	// NO REFUSAL IS SILENT: every row this call writes says how long it had waited (waited_ms), and every way it can
+	// end without an answer writes one.
 	hookcount.Begin(began)
+	hookSock.begin()
 	payload, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		hookcount.AppendDetail(path, eventOverride, "stdin_failed", err.Error())
@@ -228,28 +240,32 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 	if json.Unmarshal(payload, &toolHead) == nil {
 		hookcount.Tool(toolHead.Tool)
 	}
+	// Only a call, not a dial, associates the peer. The signal path can count the miss while a call is still in flight.
+	var terminal atomic.Pointer[sock.Client]
+	unreadHook := func(why, detail string) {
+		unread(path, event, payload, why, detail, began, terminal.Load().FrontGeneration())
+	}
 	// A caller that gives up first (the harness's own hook timeout signals the client) still leaves its row: the call
 	// had no answer, and without this the client died with nothing counted.
 	killed := make(chan os.Signal, 1)
-	signal.Notify(killed, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	// Fast calls do not need os/signal to start its watcher threads. Zero preserves eager registration.
+	armKill := func() { signal.Notify(killed, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP) }
+	if wait := envMs(killArmEnv, killArmDefault); wait > 0 {
+		timer := time.AfterFunc(wait, armKill)
+		defer timer.Stop()
+	} else {
+		armKill()
+	}
 	go func() {
 		s := <-killed
-		hookcount.AppendDetail(path, event, "killed", "the caller stopped the call with "+s.String())
+		hookcount.AppendFromFront(path, event, "killed", "the caller stopped the call with "+s.String(), terminal.Load().FrontGeneration())
 		fmt.Fprintf(os.Stderr, "fleetc: stopped by %s after %d ms with no answer; counted unanswered\n", s, time.Since(began).Milliseconds())
-		os.Exit(1)
+		exitMiss(event)
 	}()
-	// NO ANSWER: counted either way. First the always-hold denials fleetd
-	// published (holds.go): a match is the one exit 2 a miss makes, with the
-	// hold's own stderr, counted with "held:<name>" in its detail. Otherwise,
-	// with a tail and allowWrapper, the wrapper takes the call and speaks for
-	// it; without one, or when it cannot start, one stderr line and exit 1,
-	// and a second when the published holds could not be read. Attempted native
-	// calls deny the wrapper: a transport failure cannot prove its claim did
-	// not commit, and only a typed not_moved response proved zero side effects.
-	// A call that reached a front and lost its answer never reaches the exit 1:
-	// with no wrapper to speak it is unread before miss runs (exit 0, owner
-	// 12-02). A dial with no front at all stays the loud, non-blocking exit 1.
 	miss := func(why, detail, line string, allowWrapper bool) {
+		if over := hookPayloadOverProtocol(event, payload); over != "" {
+			refuseOversizeHook(path, event, over)
+		}
 		wrapped := len(tail) > 0 && allowWrapper
 		carry, fold, owed := "", "", false
 		if !wrapped {
@@ -271,7 +287,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 			}
 			detail += note
 		}
-		hookcount.AppendDetail(path, event, why, detail)
+		hookcount.AppendFromFront(path, event, why, detail, terminal.Load().FrontGeneration())
 		if held != nil {
 			refuse(event, held.Stderr)
 		}
@@ -298,7 +314,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		if note != "" {
 			fmt.Fprintln(os.Stderr, "fleetc:", note)
 		}
-		os.Exit(1)
+		exitMiss(event)
 	}
 	// A restart of fleetd is seconds without a socket, or seconds in which the
 	// socket the service manager holds has no resident behind it and a hello
@@ -330,11 +346,6 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 	mayWait := func() bool { return sock.Starting(path) || !downRecently(path) }
 	c, waited, tries, err := sock.DialWaitForHook(path, event, hello, patience, dialStep(), mayWait)
 	if err != nil && !sock.IsNativePostConnect(err) && sock.Starting(path) {
-		// A start the front declares gets the caller's whole --timeout, not the
-		// restart wait (task/12029). The phase read runs only once a dial has
-		// failed: on a healthy call it cost three file opens the answer never
-		// used (the gate-2 files rows). The second wait keeps the uncapped hello
-		// a starting front always had.
 		if left := timeout - waited; left > 0 {
 			var again time.Duration
 			var more int
@@ -351,11 +362,12 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		// inside the hello deadline (a cold front that already said ready
 		// included), is a front whose state this call could not read.
 		if sock.Restarting(path, err) || errors.Is(err, os.ErrDeadlineExceeded) {
-			unread(path, event, payload, "dial_failed", "", began)
+			unreadHook("dial_failed", "")
 		}
 		miss("dial_failed", "", err.Error(), true)
 	}
 	defer c.Close()
+	hookSock.dialed(c)
 	_ = os.Remove(filepath.Join(sock.StateRoot(path), dialDownFile))
 	left := timeout - waited
 	if left <= 0 {
@@ -363,7 +375,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		// send, and a zero deadline here would be no deadline at all.
 		c.Close()
 		markDown(path)
-		unread(path, event, payload, "dial_failed", "waited out --timeout for the front's start", began)
+		unreadHook("dial_failed", "waited out --timeout for the front's start")
 	}
 	nativeCallAttempted := c.IsNative()
 	// One attempt id per hook invocation, carried unchanged on every retry of this call (the native refusal's primary
@@ -372,8 +384,20 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 	if raw := make([]byte, 16); func() bool { _, rerr := rand.Read(raw); return rerr == nil }() {
 		attemptFields = map[string]any{"attempt": hex.EncodeToString(raw)}
 	}
-	hookRequest := func() proto.Request {
-		return proto.Request{Op: "hook", Event: event, Payload: payload, Fields: attemptFields}
+	callHook := func(peer *sock.Client, within time.Duration) (proto.Response, error) {
+		terminal.Store(peer)
+		payload = capHookPayload(path, payload)
+		req := proto.Request{Op: "hook", Event: event, Payload: payload, Fields: attemptFields}
+		// A request past the peer's frame is never written: a PostToolUse goes on unread, any other event is refused
+		// (current_hook_frame_cap.go). Both exit.
+		if over := hookFrameOver(req, peer); over != "" {
+			peer.Close()
+			if outputOnlyEvent(event) {
+				unreadHook("payload_too_large", over)
+			}
+			refuseOversizeHook(path, event, over)
+		}
+		return peer.Call(req, within)
 	}
 	// An older front refuses `attempt` (unsupported_field) before any rung runs. A connection carries exactly one
 	// request (sock.Client.Call), so the call is asked once more without the field on a FRESH dial of the same front.
@@ -386,6 +410,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		if within <= 0 {
 			return resp, err
 		}
+		terminal.Store(nil) // the refused request is being replaced, not answered by a failed redial
 		c.Close()
 		c3, _, _, derr := redial(within)
 		if derr != nil {
@@ -395,9 +420,9 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		if within = timeout - time.Since(began); within <= 0 {
 			return resp, os.ErrDeadlineExceeded
 		}
-		return c.Call(hookRequest(), within)
+		return callHook(c, within)
 	}
-	resp, err := c.Call(hookRequest(), left)
+	resp, err := callHook(c, left)
 	resp, err = dropAttempt(resp, err, func(within time.Duration) (*sock.Client, time.Duration, int, error) {
 		return sock.DialWaitForHook(path, event, fullHello, within, dialStep(), mayWait)
 	})
@@ -439,25 +464,20 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 				err = os.ErrDeadlineExceeded
 				break
 			}
-			resp, err = c.Call(hookRequest(), callLeft)
+			resp, err = callHook(c, callLeft)
 			if err == nil || !(sock.IsTransportDrop(err) || errors.Is(err, os.ErrDeadlineExceeded)) {
 				break
 			}
 		}
 	}
-	// THE RESTART GAP (meld-1796150478 row 18fa05a81b97: three release restarts let 296, 249 and 126 hook calls through
-	// unchecked, 112 of the last 126 front_unready). While the Python front restarts, the Rust front answers every call
-	// it can natively and says front_unready for one only Python can answer: the deferral has no taker yet. That is no
-	// answer to run the call on at once. The same call is asked of the native socket again, each unreadyStep, inside
-	// the caller's own --timeout: the Rust front re-reads the front's phase on each ask and, once the front can take the
-	// deferral, hands it back (not_moved), which the primary retry below takes. Past the bound the call is unread as
-	// before, counted with how long it waited (hooks-unanswered.jsonl), never silent.
 	var unreadyWaited time.Duration
 	if err == nil && !resp.OK && c.IsNative() && sock.IsFrontUnready(resp.Error, resp.Detail) {
 		nativePath := c.Path()
 		waitFrom := time.Now()
 		step := unreadyStep()
-		for timeout-time.Since(began) > step {
+		// Each retry pauses one step and is sent only while a whole step is still left to hear its answer: a call sent
+		// into the last milliseconds of the caller's bound is one no front can answer in time.
+		for timeout-time.Since(began) >= 2*step {
 			c.Close()
 			time.Sleep(step)
 			tryHello := fullHello
@@ -470,11 +490,22 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 			}
 			c = cNext
 			callLeft := timeout - time.Since(began)
-			if callLeft <= 0 {
+			// The two-step admission holds after the retry's hello too: a slow hello that leaves less
+			// than one whole step sends no call, so the last front_unready answer stands inside the bound.
+			if callLeft < step {
 				break
 			}
-			resp, err = c.Call(hookRequest(), callLeft)
-			if err != nil || resp.OK || !sock.IsFrontUnready(resp.Error, resp.Detail) {
+			last := resp
+			lastPeer := terminal.Load()
+			resp, err = callHook(c, callLeft)
+			if err != nil {
+				// A retry that brought no answer changes nothing: the front's last word, front_unready, stands, and the call is
+				// unread as that, with its wait. Nothing is handed on either way.
+				resp, err = last, nil
+				terminal.Store(lastPeer) // the restored response belongs to the previous peer
+				break
+			}
+			if resp.OK || !sock.IsFrontUnready(resp.Error, resp.Detail) {
 				break
 			}
 		}
@@ -487,11 +518,13 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		// Typed zero-side-effect refusal from the native endpoint (e.g. op_not_native
 		// or hook_unavailable not_moved:*): retry the exact same hook request ONCE on
 		// primarySock so the caller's own FD and SO_PEERCRED reach Python's guard.
+		terminal.Store(nil) // the native refusal is not the peer of the primary attempt
+		hookSock.handBack(handbackReason(resp))
 		c.Close()
 		retryLeft := timeout - time.Since(began)
 		if retryLeft <= 0 {
 			markDown(path)
-			unread(path, event, payload, "dial_failed", "waited out --timeout after native refusal", began)
+			unreadHook("dial_failed", "waited out --timeout after native refusal")
 		}
 		retryPatience := patience
 		if retryLeft < retryPatience {
@@ -514,19 +547,20 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 				markDown(path)
 			}
 			if sock.Restarting(path, derr) || errors.Is(derr, os.ErrDeadlineExceeded) {
-				unread(path, event, payload, "dial_failed", "", began)
+				unreadHook("dial_failed", "")
 			}
 			miss("dial_failed", "", derr.Error(), true)
 		}
 		defer c2.Close()
+		hookSock.dialed(c2)
 		callLeft := timeout - time.Since(began)
 		if callLeft <= 0 {
 			c2.Close()
 			markDown(path)
-			unread(path, event, payload, "dial_failed", "waited out --timeout for the front's start", began)
+			unreadHook("dial_failed", "waited out --timeout for the front's start")
 		}
 		c = c2
-		resp, err = c.Call(hookRequest(), callLeft)
+		resp, err = callHook(c, callLeft)
 		resp, err = dropAttempt(resp, err, func(within time.Duration) (*sock.Client, time.Duration, int, error) {
 			return sock.DialWait(path, fullHello, within, dialStep(), mayWait)
 		})
@@ -535,35 +569,20 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 	// moved. Preserve that attempt across the primary retry, so a lost retry
 	// answer cannot hand the same payload to yet another consumer.
 	replayBlocked := nativeCallAttempted || c.IsNative()
+	hookSock.dialed(c)
 	if err != nil {
 		c.Close()
-		// NO TRANSPORT FAILURE DENIES (owner 12-02, P0: 26 calls on 12 seats in an hour went out as hook errors). A lost
-		// answer is never a rule's decision, so the call goes on unread (exit 0, one line, one row). A native request
-		// may already have committed its claim, so its payload is never handed to the Python wrapper (only a typed
-		// not_moved answer proved it did not move, and that path retried above); it is counted transport_failed. A
-		// primary call with a rendered wrapper behind `--` still lets that wrapper speak for it (miss resumes it).
 		if replayBlocked {
-			unread(path, event, payload, "transport_failed", fmt.Sprintf("native call attempted, nothing handed on, after %d ms: %v",
-				time.Since(began).Milliseconds(), err), began)
+			unreadHook("transport_failed", fmt.Sprintf("native call attempted, nothing handed on, after %d ms: %v",
+				time.Since(began).Milliseconds(), err))
 		}
 		if len(tail) == 0 {
-			unread(path, event, payload, "call_failed", err.Error(), began)
+			unreadHook("call_failed", err.Error())
 		}
 		miss("call_failed", "", err.Error(), true)
 	}
-	// Three outcomes (PROTOCOL.md v1.1): ok:true prints action verbatim —
-	// "" means nothing to inject, a gate refusal is action=<refusal payload>.
-	// ok:false is NO ANSWER. A front that could not answer in time or had no
-	// room (coldNoAnswer) is UNREAD: exit 0 with one line saying so (unread).
-	// Any other ok:false (a body that crashed, a reason this client does not
-	// know) is the loud miss: empty stdout + stderr + exit 1, never 2: on
-	// Claude Code exit 2 with empty stdout is a documented REFUSAL that blocks
-	// the call, while any other non-zero exit is the non-blocking error — a
-	// miss must never arrest the harness (task/10251). Every NO ANSWER is
-	// counted in the client's own hooks-unanswered.jsonl (internal/hookcount,
-	// ACT fd09a5ad5cff), with the response's detail when the server sent one.
 	if !resp.OK {
-		msg := resp.Error // the miss line is code-only by contract (task/10251); hookcount keeps the detail
+		msg := resp.Error
 		if msg == "" {
 			msg = "server returned ok:false"
 		}
@@ -571,9 +590,9 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		// A rendered wrapper behind `--` still takes a call the front had no
 		// room for (resume.go); a deadline never starts it, it is spent.
 		if coldNoAnswer[msg] && (len(tail) == 0 || msg == "hook_deadline" || msg == "handler_deadline") {
-			unread(path, event, payload, resp.Error, resp.Detail, began)
+			unreadHook(resp.Error, resp.Detail)
 		}
-		miss(resp.Error, resp.Detail, msg, !replayBlocked) // hookcount.AppendDetail counts the code and keeps the detail; the line stays code-only
+		miss(resp.Error, resp.Detail, msg, !replayBlocked) // the counter keeps the detail; the line stays code-only
 	}
 	// ok:true is an ANSWER — action verbatim on stdout, the body's own
 	// stderr when it wrote any, and the body's exit status when the
@@ -609,11 +628,6 @@ var coldNoAnswer = map[string]bool{
 	"work_saturated":   true,
 }
 
-// contextEvents are the events whose plain stdout the harness reads into the
-// model's context on exit 0 (fleetd/hooks/prompt.py answers UserPromptSubmit
-// as plain text). There the unread line goes on stdout too, so the agent reads
-// that fleet's state is unknown this turn rather than reading nothing. A tool
-// event's stdout is the harness's decision channel, so it stays empty there.
 var contextEvents = map[string]bool{"UserPromptSubmit": true}
 
 // unread is the answer to a front that did not answer inside the deadline: it
@@ -623,7 +637,10 @@ var contextEvents = map[string]bool{"UserPromptSubmit": true}
 // code; the counter keeps it. A published hold still exits 2 with the hold's
 // own stderr; corrupt/unreadable holds.json also fails closed (exit 2) so
 // holds cannot be bypassed via malformed data.
-func unread(path, event string, payload []byte, why, detail string, began time.Time) {
+func unread(path, event string, payload []byte, why, detail string, began time.Time, front *sock.FrontGeneration) {
+	if over := hookPayloadOverProtocol(event, payload); over != "" {
+		refuseOversizeHook(path, event, over)
+	}
 	carry, fold, owed := carryOnMiss(path, event, payload)
 	detail = joinDetail(detail, fold)
 	if owed {
@@ -635,7 +652,7 @@ func unread(path, event string, payload []byte, why, detail string, began time.T
 			detail += "; "
 		}
 		detail += "held:" + held.Name
-		hookcount.AppendDetail(path, event, why, detail)
+		hookcount.AppendFromFront(path, event, why, detail, front)
 		refuse(event, held.Stderr)
 	}
 	if note != "" {
@@ -644,7 +661,7 @@ func unread(path, event string, payload []byte, why, detail string, began time.T
 		}
 		detail += note
 	}
-	hookcount.AppendDetail(path, event, why, detail)
+	hookcount.AppendFromFront(path, event, why, detail, front)
 	if corrupt {
 		if corruptHoldBlocks(event, payload) {
 			refuse(event, fmt.Sprintf("[fleet holds] BLOCKED: %s\n", note))
@@ -706,6 +723,10 @@ const (
 	// while it answers front_unready (default unreadyStepDefault).
 	unreadyStepEnv     = "FLEET_HOOK_UNREADY_STEP_MS"
 	unreadyStepDefault = 250 * time.Millisecond
+
+	// killArmEnv is the delay before a hook starts watching for caller signals.
+	killArmEnv     = "FLEET_HOOK_KILL_ARM_MS"
+	killArmDefault = 250 * time.Millisecond
 )
 
 func envMs(name string, def time.Duration) time.Duration {
@@ -754,6 +775,14 @@ func markDown(path string) {
 	sock.MarkDown(path)
 }
 
+func chatWaitRearms(code string) bool {
+	switch code {
+	case "too_many_waits", "work_saturated", "authority_lost", "authority_unconfirmed", "handler_deadline":
+		return true
+	}
+	return false
+}
+
 func chatWaitTransientRefusal(resp proto.Response) bool {
 	return resp.Error == "authentication_required" ||
 		resp.Error == "authentication_failed" ||
@@ -795,7 +824,8 @@ func isDomainVerb(verb string) bool {
 		"settings-version", "settings-set", "settings-revert",
 		"settings-snapshot", "settings-effective", "settings-explain",
 		"settings-stamped", "events-append", "events-tail",
-		"identity-add", "identity-grant", "identity-reconcile", "identity-revoke", "session-open", "records-attest":
+		"identity-add", "identity-grant", "identity-reconcile", "identity-revoke", "records-attest",
+		"unit":
 		return true
 	}
 	return false
@@ -827,6 +857,12 @@ func runDomain(verb string, args []string) {
 		runEventsAppend(args)
 	case "events-tail":
 		runEventsTail(args)
+	case "unit":
+		if len(args) < 2 || args[0] != "enrol" {
+			fmt.Fprintln(os.Stderr, "usage: fleet unit enrol <unit> [--name N] [--apply]")
+			os.Exit(2)
+		}
+		runUnitEnrol(args[1:])
 	case "identity-add":
 		runIdentityAdd(args)
 	case "identity-grant":
@@ -835,8 +871,6 @@ func runDomain(verb string, args []string) {
 		runIdentityReconcile(args)
 	case "identity-revoke":
 		runIdentityRevoke(args)
-	case "session-open":
-		runSessionOpen(args)
 	case "records-attest":
 		runRecordsAttest(args)
 	}
@@ -848,7 +882,7 @@ func runDomain(verb string, args []string) {
 // stays denied.
 func domainFlags(fs *flag.FlagSet) (sockPath *string, timeoutMs *int, keyFile *string) {
 	sockPath = fs.String("sock", "", "fleetd socket path (default: resolve)")
-	timeoutMs = fs.Int("timeout", 2000, "per-call deadline ms")
+	timeoutMs = fs.Int("timeout", -1, "per-call deadline ms (default: the op's client.op_deadline_ms)")
 	keyFile = fs.String("key-file", "",
 		"the caller's own <seat>.json (default: $FLEETD_KEY_FILE)")
 	return sockPath, timeoutMs, keyFile
@@ -939,7 +973,10 @@ func callTarget(sockPath, keyFile string) (string, *seatkey.Key, error) {
 		return "", nil, unretried{errors.New("no seat key (pass --key-file or set FLEETD_KEY_FILE)")}
 	}
 	key, err := seatkey.Load(keyFile)
-	return sockPath, key, err
+	if err != nil {
+		return "", nil, unretried{err}
+	}
+	return sockPath, key, nil
 }
 
 // callAndPrint is the shared tail of every domain verb: one authenticated
@@ -948,6 +985,7 @@ func callTarget(sockPath, keyFile string) (string, *seatkey.Key, error) {
 // stdout — so a refused call is indistinguishable from a dead daemon,
 // which is the fail-closed shape the ops were designed under.
 func callAndPrint(sockPath, keyFile string, timeoutMs int, req proto.Request) {
+	timeoutMs = opTimeoutMs(sockPath, req.Op, timeoutMs)
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 	resp, err := callOp(sockPath, keyFile, timeout, req)
 	if err != nil {
@@ -1121,9 +1159,6 @@ func runSettingsSet(args []string) {
 		fields["expected_version"] = *expectedVersion
 	}
 	dutyFields(seen, fields, *heldBy, *acceptLoss)
-	if !seen["timeout"] {
-		*timeoutMs = sock.WriteDeadlineMs
-	}
 	callAndPrint(*sockPath, *keyFile, *timeoutMs,
 		proto.Request{Op: "settings.set", Fields: fields})
 }
@@ -1163,15 +1198,10 @@ func runSettingsRevert(args []string) {
 		fields["expected_version"] = *expectedVersion
 	}
 	dutyFields(seen, fields, *heldBy, *acceptLoss)
-	if !seen["timeout"] {
-		*timeoutMs = sock.WriteDeadlineMs
-	}
 	callAndPrint(*sockPath, *keyFile, *timeoutMs,
 		proto.Request{Op: "settings.revert", Fields: fields})
 }
 
-// dutyFlags declares the two flags a write leaving a key's declared duty carries (fleetd/settingsduty.py): the live
-// holder that keeps the duty, or why losing it is accepted. fleetd judges both; neither is checked here.
 func dutyFlags(fs *flag.FlagSet) (*string, *string) {
 	heldBy := fs.String("held-by", "", "a write leaving a key's duty: the settings key or mechanism that holds it after")
 	acceptLoss := fs.String("accept-loss", "", "a write leaving a key's duty: why nothing holding it is accepted")
@@ -1332,6 +1362,7 @@ func chatSession() string {
 }
 
 func chatCall(sockPath, keyFile string, timeoutMs int, op string, fields map[string]any) chatAnswer {
+	timeoutMs = opTimeoutMs(sockPath, op, timeoutMs)
 	resp, err := callOp(sockPath, keyFile, time.Duration(timeoutMs)*time.Millisecond, proto.Request{Op: op, Fields: fields})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fleetc:", err)
@@ -1371,89 +1402,10 @@ func chatPrint(data chatAnswer) {
 	}
 }
 
-// chatFiltered says why this process's stdout may not reach its reader whole, or "" when nothing filters it: a pipe that
-// another process of this session holds open (pull_delivery.filtered). A process exiting mid-scan is skipped; a table that
-// cannot be read says so.
-func chatFiltered() string {
-	st, err := os.Stdout.Stat()
-	if err != nil {
-		return "its stdout could not be examined (" + err.Error() + ")"
-	}
-	if st.Mode()&os.ModeNamedPipe == 0 {
-		return ""
-	}
-	sys, ok := st.Sys().(*syscall.Stat_t)
-	if !ok {
-		return "its stdout could not be examined (no inode)"
-	}
-	link := fmt.Sprintf("pipe:[%d]", sys.Ino)
-	mine := map[int]bool{os.Getpid(): true}
-	for pid := os.Getppid(); pid > 1 && !mine[pid]; {
-		mine[pid] = true
-		ppid, _, err := procStat(pid)
-		if err != nil {
-			return "its stdout could not be examined (" + err.Error() + ")"
-		}
-		pid = ppid
-	}
-	_, session, err := procStat(os.Getpid())
-	if err != nil {
-		return "its stdout could not be examined (" + err.Error() + ")"
-	}
-	names, err := os.ReadDir("/proc")
-	if err != nil {
-		return "its stdout could not be examined (" + err.Error() + ")"
-	}
-	for _, entry := range names {
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || mine[pid] {
-			continue
-		}
-		if _, sess, err := procStat(pid); err != nil || sess != session {
-			continue
-		}
-		fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return "its stdout could not be examined (" + err.Error() + ")"
-		}
-		for _, fd := range fds {
-			if target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name())); err == nil && target == link {
-				return fmt.Sprintf("its output is piped to another program (pid %d), which may not show every row", pid)
-			}
-		}
-	}
-	return ""
-}
-
-// procStat reads (ppid, session) from a stat line; the command name may hold spaces and parentheses, so the fields are
-// read after its last ')'.
-func procStat(pid int) (int, int, error) {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return 0, 0, err
-	}
-	rest := strings.Fields(string(raw[bytes.LastIndexByte(raw, ')')+1:]))
-	if len(rest) < 4 {
-		return 0, 0, errors.New("short stat line")
-	}
-	ppid, err := strconv.Atoi(rest[1])
-	if err != nil {
-		return 0, 0, err
-	}
-	session, err := strconv.Atoi(rest[3])
-	if err != nil {
-		return 0, 0, err
-	}
-	return ppid, session, nil
-}
-
 // parseChatReadArgs accepts flags before or after the seat name (`read --dm X --last 3`), and `--dm X`/`--dm=X` as the seat.
 func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeoutMs int, keyFile string, deliver bool, errMsg string) {
 	fields = map[string]any{"client": chatClientFacts()}
-	timeoutMs = 2000
+	timeoutMs = -1 // auto: the op's client.op_deadline_ms; an explicit --timeout is >= 0
 	valued := map[string]bool{"room": true, "seat": true, "last": true, "limit": true, "since": true, "after": true, "recent": true, "id": true, "offset": true, "artifact": true, "reviewed-tip": true, "output": true, "sock": true, "key-file": true, "timeout": true}
 	var positional []string
 	dmSeen := false
@@ -1511,7 +1463,7 @@ func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeo
 			keyFile = value
 		case "timeout":
 			ms, err := strconv.Atoi(value)
-			if err != nil {
+			if err != nil || ms < 0 {
 				return nil, "", 0, "", false, fmt.Sprintf("fleetc: chat read: --timeout wants milliseconds, got %q", value)
 			}
 			timeoutMs = ms
@@ -1553,10 +1505,10 @@ func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeo
 	return fields, sock, timeoutMs, keyFile, deliver, ""
 }
 
-// caughtUpRequest is `read --caught-up`'s chat.caught_up fields: one verb for "caught up", the read positions moved to now and the
-// answer counting what they passed. It takes --room and nothing a caller typed besides; the session is the one parseChatReadArgs
-// read from the runtime's environment for every read, never a flag a caller can type, so it rides along. On 11-11 the check
-// refused that injected session as if typed, so every seat with a session id got "takes only --room, not --session".
+// caughtUpRequest is `read --caught-up`'s chat.caught_up fields: one verb for "caught up", the read positions
+// moved to now and the answer counting what they passed. It takes --room and nothing a caller typed besides; the
+// session is the one parseChatReadArgs read from the runtime's environment for every read, never a flag a caller
+// can type, so it rides along.
 func caughtUpRequest(fields map[string]any) (map[string]any, string) {
 	up := map[string]any{"client": fields["client"]}
 	for name, value := range fields {
@@ -1620,6 +1572,7 @@ func runChatRead(args []string) {
 }
 
 func chatDelivered(sockPath, keyFile string, timeoutMs int, fields map[string]any) []string {
+	timeoutMs = opTimeoutMs(sockPath, "chat.delivered", timeoutMs)
 	resp, err := callOp(sockPath, keyFile, time.Duration(timeoutMs)*time.Millisecond, proto.Request{Op: "chat.delivered", Fields: fields})
 	if err != nil {
 		return []string{"[fleet chat] the rows this read printed stay owed (" + err.Error() + ")"}
@@ -1685,6 +1638,7 @@ const chatUsage = "usage: fleet chat <verb> [args]\n  read [--room R|--dm [SEAT]
 type chatTransport struct {
 	sock, keyFile, bodyFile, note string
 	timeoutMs                     int
+	timed                         bool // --timeout was given: it always wins over the op's setting
 	stdin                         bool
 	rest                          []string
 }
@@ -1725,6 +1679,7 @@ func chatScan(args []string, valued map[string]bool, noteEats bool) chatTranspor
 						os.Exit(2)
 					}
 					out.timeoutMs = ms
+					out.timed = true
 				}
 				continue
 			case "--stdin":
@@ -1752,19 +1707,48 @@ func chatKeyPath(keyFile string) string {
 	return os.Getenv("FLEETD_KEY_FILE")
 }
 
-// unretried is a call that failed before any dial, on what this process was given: no socket path, no seat key. A restarting
-// fleetd cannot change it, so chatRetry answers it at once (11-12: `fleet chat post` with no key waited out the whole 30 s
-// patience before it said "no seat key").
+// unretried is a call that failed before any dial, on what this process was given: no socket path, no seat key. A
+// restarting fleetd cannot change it, so chatRetry answers it at once.
 type unretried struct{ error }
 
 func (e unretried) Unwrap() error { return e.error }
 
+type authRefusal struct{ code, text string }
+
+func (e authRefusal) Error() string { return e.text }
+
+// authRefusalCode says code is an authentication refusal code of the front or of the native identity
+// snapshot (proto.RefusalMeaning; auth.rs ERR_IDENTITY_SNAPSHOT_*).
+func authRefusalCode(code string) bool {
+	switch code {
+	case "authentication_required", "authentication_failed", "authority_lost", "authority_unconfirmed",
+		"identity_snapshot_stale", "identity_snapshot_unconfirmed":
+		return true
+	}
+	return false
+}
+
+// frontRefusalErr is a routed handler's error for an ok:false front answer: an authentication refusal is typed
+// authRefusal so serve() writes no unanswered row; every other refusal (a missing route's not_implemented or
+// unsupported_operation included) keeps plain text and stays a route_no_answer row.
+func frontRefusalErr(resp proto.Response) error {
+	return frontRefusalErrText(resp, resp.Text())
+}
+
+// frontRefusalErrText is frontRefusalErr with the handler's own prefix on the printed text.
+func frontRefusalErrText(resp proto.Response, text string) error {
+	if authRefusalCode(resp.Error) {
+		return authRefusal{code: resp.Error, text: text}
+	}
+	return errors.New(text)
+}
+
 // chatRetry repeats one idempotent call across a restarting fleetd: a connection that fails is not an answer. The call is safe to repeat
 // because its id is fixed before the first try.
 //
-// Every try carries one `attempt`, minted here once per call (PROTOCOL.md "Attempts"): a try this process gave up on is still running
-// in fleetd, and fleetd joins a later try to that run instead of starting the write again (11-15: a `meld say` slower than its 2 s
-// try ran a dozen times at once). A fleetd from before attempts refuses the field, and then gets the call once more without it.
+// Every try carries one `attempt`, minted here once per call (PROTOCOL.md "Attempts"): a try this process gave up
+// on is still running in fleetd, and fleetd joins a later try to that run instead of starting the write again. A
+// fleetd from before attempts refuses the field, and then gets the call once more without it.
 func chatRetry(sockPath, keyFile string, timeout, patience time.Duration, req proto.Request) (proto.Response, error) {
 	return chatRetryUntil(sockPath, keyFile, timeout, time.Now().Add(patience), false, req)
 }
@@ -1777,12 +1761,11 @@ func jittered(d time.Duration) time.Duration {
 	return d/2 + mathrand.N(d/2+1)
 }
 
-// chatRetryUntil asks again, inside its patience, every answer by which a front says the call never started: its handler
-// ran past the deadline before it began, or no worker thread was free for it (work_saturated, "nothing ran"). Asking again
-// can double nothing; a saturated front is load, never the call's answer (12-02: a vendor seat's acks were refused
-// work_saturated once each, its rings were never recorded and every later wait rang the same rows). It is chatRetry to an
-// absolute deadline; `bounded` also holds every dial, hello and call to it (callBefore): a wait with a cutoff owed
-// acknowledges its ring inside that one cutoff, never on a budget of its own.
+// chatRetryUntil asks again, inside its patience, every answer by which a front says the call never started: its
+// handler ran past the deadline before it began, or no worker thread was free for it (work_saturated, "nothing
+// ran"). Asking again can double nothing; a saturated front is load, never the call's answer. It is chatRetry to
+// an absolute deadline; `bounded` also holds every dial, hello and call to it (callBefore): a wait with a cutoff
+// owed acknowledges its ring inside that one cutoff, never on a budget of its own.
 func chatRetryUntil(sockPath, keyFile string, timeout time.Duration, deadline time.Time, bounded bool, req proto.Request) (proto.Response, error) {
 	backoff := 100 * time.Millisecond
 	fields := make(map[string]any, len(req.Fields)+1)
@@ -1824,9 +1807,8 @@ func chatRetryUntil(sockPath, keyFile string, timeout time.Duration, deadline ti
 	}
 }
 
-// chatNotStored ends a write the front did not store: its last line starts NOT STORED with the front's reason, and the exit is
-// non-zero (rc, or 2 for none), so no script reads a refusal as a post. 11-25 01:21Z a post waited 34 s on a busy session fence,
-// the front answered session_busy and stored nothing, and the caller's script took it for sent. An outcome the client cannot
+// chatNotStored ends a write the front did not store: its last line starts NOT STORED with the front's reason, and
+// the exit is non-zero (rc, or 2 for none), so no script reads a refusal as a post. An outcome the client cannot
 // know (no answer at all) is not this: it says UNKNOWN, since the row may be on disk.
 func chatNotStored(reason string, rc int) {
 	if line, _, _ := strings.Cut(strings.TrimSpace(reason), "\n"); line != "" {
@@ -1903,7 +1885,6 @@ func runChatPost(verb string, args []string) {
 		fmt.Fprintln(os.Stderr, keyErr)
 		os.Exit(2)
 	}
-	timeout := time.Duration(t.timeoutMs) * time.Millisecond
 	fields := map[string]any{"verb": verb, "args": t.rest, "client": chatClientFacts()}
 	if operationKey != "" {
 		fields["key"] = operationKey
@@ -1919,9 +1900,9 @@ func runChatPost(verb string, args []string) {
 		fields["body"] = body
 		bodyText = &body
 	}
-	// The row id is minted once per LOGICAL post, not per process: a rerun of the same command after a timeout, an UNKNOWN or a
-	// NOT STORED that had in fact stored carries the same id, and the front dedupes it (12-02 20:23Z: one WITHDRAWN row stored 4x,
-	// another 6x, each rerun under a fresh random id). A keyed post's id comes from its key, so it keeps no intent here.
+	// The row id is minted once per LOGICAL post, not per process: a rerun of the same command after a timeout, an
+	// UNKNOWN or a NOT STORED that had in fact stored carries the same id, and the front dedupes it. A keyed post's id
+	// comes from its key, so it keeps no intent here.
 	var intent chatIntent
 	if operationKey == "" {
 		var err error
@@ -1946,7 +1927,7 @@ func runChatPost(verb string, args []string) {
 		fields["id"] = hex.EncodeToString(idBytes)
 	}
 	chatMeasureShas(fields, t.rest)
-	resp, err := chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "chat.post_prepare", Fields: fields})
+	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.post_prepare"), chatPatience, proto.Request{Op: "chat.post_prepare", Fields: fields})
 	if err != nil {
 		chatNotStored("nothing was sent: "+err.Error(), 2)
 	}
@@ -1995,13 +1976,13 @@ func runChatPost(verb string, args []string) {
 		chatNotStored(err.Error(), 2)
 	}
 	for _, row := range prepared.Before {
-		chatCommitRow(t, timeout, row)
+		chatCommitRow(t, row)
 	}
 	commit := map[string]any{"row": prepared.Row, "room": prepared.Room, "sig": sig, "typed": prepared.Typed}
 	if prepared.To != nil {
 		commit["to"] = *prepared.To
 	}
-	resp, err = chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "chat.post", Fields: commit})
+	resp, err = chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.post"), chatPatience, proto.Request{Op: "chat.post", Fields: commit})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fleetc: row %s: outcome UNKNOWN (not posted, not rejected): %v — rerun the same command: it keeps row id %s, so it is stored at most once\n", fields["id"], err, fields["id"])
 		os.Exit(2)
@@ -2022,7 +2003,7 @@ func runChatPost(verb string, args []string) {
 	if intent.rerun && data.Wrote != nil && !*data.Wrote {
 		fmt.Fprintf(os.Stderr, "fleet chat: note: row %s was already stored by an earlier run of this post; nothing new was written\n", fields["id"])
 	}
-	chatForwardBlock(t, timeout, data.Block)
+	chatForwardBlock(t, data.Block)
 	os.Exit(data.RC)
 }
 
@@ -2105,8 +2086,6 @@ func chatNoText(rest []string, verb string) bool {
 	return words <= skip
 }
 
-// breakGlassAckMs bounds `fleet chat ack --break-glass` when no --timeout is given: fleetd materializes origin/main and runs
-// its ack door in a fresh interpreter (fleetd/chatread/ackbreakglass.py TIMEOUT_S, 120 s), far past a plain ack's 2 s.
 const breakGlassAckMs = 150000
 
 // runChatAck is `fleet chat ack`: the ids and state word go to fleetd as typed, and --note eats the rest of the line.
@@ -2137,7 +2116,7 @@ func runChatAck(args []string) {
 	if session := chatSession(); session != "" {
 		fields["session"] = session
 	}
-	resp, err := chatRetry(t.sock, t.keyFile, time.Duration(t.timeoutMs)*time.Millisecond, chatPatience,
+	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.ack"), chatPatience,
 		proto.Request{Op: "chat.ack", Fields: fields})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fleetc:", err)
@@ -2156,6 +2135,119 @@ func runChatAck(args []string) {
 	os.Exit(data.RC)
 }
 
+// parseChatReactArgs extracts transport flags, positional <id> <emoji>, and optional flags for `fleet chat react`.
+func parseChatReactArgs(args []string) (chatTransport, map[string]any, error) {
+	t := chatTransport{timeoutMs: 2000}
+	fields := map[string]any{}
+	var pos []string
+	valueFlags := map[string]string{
+		"--room":  "room",
+		"--sha":   "sha",
+		"--task":  "task",
+		"--reply": "reply",
+		"--seat":  "seat",
+	}
+	takeVal := func(w string, i *int) (string, error) {
+		if eq := strings.IndexByte(w, '='); eq > 0 {
+			return w[eq+1:], nil
+		}
+		if *i+1 >= len(args) {
+			return "", fmt.Errorf("flag %s requires a value", w)
+		}
+		*i++
+		return args[*i], nil
+	}
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if w == "--no-ack" {
+			fields["no_ack"] = true
+			continue
+		}
+		flagName := w
+		if eq := strings.IndexByte(w, '='); eq > 0 {
+			flagName = w[:eq]
+		}
+		switch flagName {
+		case "--sock":
+			v, err := takeVal(w, &i)
+			if err != nil {
+				return t, nil, err
+			}
+			t.sock = v
+			continue
+		case "--key-file":
+			v, err := takeVal(w, &i)
+			if err != nil {
+				return t, nil, err
+			}
+			t.keyFile = v
+			continue
+		case "--timeout":
+			v, err := takeVal(w, &i)
+			if err != nil {
+				return t, nil, err
+			}
+			ms, err := strconv.Atoi(v)
+			if err != nil || ms < 0 {
+				return t, nil, fmt.Errorf("--timeout wants milliseconds, got %q", v)
+			}
+			t.timeoutMs = ms
+			t.timed = true
+			continue
+		}
+		if key, ok := valueFlags[flagName]; ok {
+			v, err := takeVal(w, &i)
+			if err != nil {
+				return t, nil, err
+			}
+			fields[key] = v
+			continue
+		}
+		if strings.HasPrefix(w, "-") {
+			return t, nil, fmt.Errorf("unknown flag %s", w)
+		}
+		pos = append(pos, w)
+	}
+	if len(pos) != 2 {
+		return t, nil, fmt.Errorf("usage: fleet chat react ID EMOJI [--room R] [--no-ack] [--sha SHA] [--task ID] [--reply ROWID] [--seat S]")
+	}
+	fields["id"] = pos[0]
+	fields["emoji"] = pos[1]
+	return t, fields, nil
+}
+
+// runChatReact is `fleet chat react ID EMOJI`: toggles a reaction on a chat or DM row via chat.react.
+func runChatReact(args []string) {
+	if commandUsage("fleet chat react", args) {
+		return
+	}
+	t, fields, err := parseChatReactArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fleetc:", err)
+		os.Exit(2)
+	}
+	if session := chatSession(); session != "" {
+		fields["session"] = session
+	}
+	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.react"), chatPatience,
+		proto.Request{Op: "chat.react", Fields: fields})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fleetc:", err)
+		os.Exit(2)
+	}
+	if !resp.OK {
+		fmt.Fprintln(os.Stderr, "fleetc:", resp.Text())
+		os.Exit(2)
+	}
+	var data chatAnswer
+	if err := json.Unmarshal(resp.Data, &data); err != nil {
+		fmt.Fprintln(os.Stderr, "fleetc: chat.react answer:", err)
+		os.Exit(2)
+	}
+	chatPrint(data)
+	os.Exit(data.RC)
+}
+
 const chatRedactTimeout = 60 * time.Second
 
 // runChatRedact is `fleet chat redact ID --because TEXT`: replaces a row's body with a tombstone across the store,
@@ -2165,8 +2257,8 @@ func runChatRedact(args []string) {
 		return
 	}
 	t := chatScan(args, map[string]bool{"--because": true}, false)
-	timeout := time.Duration(t.timeoutMs) * time.Millisecond
-	if t.timeoutMs == 2000 && !chatHas(args, "--timeout") {
+	timeout := t.callTimeout(t.sock, "chat.redact")
+	if !t.timed && timeout < chatRedactTimeout {
 		timeout = chatRedactTimeout
 	}
 	fields := map[string]any{"args": t.rest}
@@ -2266,6 +2358,7 @@ func runChatWait(args []string) {
 	once := fs.Bool("once", false, "with --follow: end after one ring")
 	replace := fs.Bool("replace", false, "rotate the last wait: your own seat's, which the newest wait always does, or, when --seat names another seat, take that seat's waits down (needs seats.manage) and arm nothing")
 	down := fs.Bool("down", false, "retire this seat's wait and arm nothing")
+	caughtUp := fs.Bool("caught-up", false, "advance this seat's delivery and wake cursors to the room end and exit")
 	waiter := fs.String("waiter", "", "with --down: PID:START, one waiter as a census record names it; only the wait of that exact process incarnation is retired, and nothing when it is not parked")
 	// The folded spellings refuse by name before Go's own "flag provided but not defined": each names the one live path
 	// (chatWaitFolded), and the refusal never depends on the flags a seat happened to type around it.
@@ -2283,6 +2376,17 @@ func runChatWait(args []string) {
 		fmt.Fprintln(os.Stderr, why)
 		os.Exit(2)
 	}
+	if *caughtUp {
+		up := map[string]any{}
+		if *room != "" {
+			up["room"] = *room
+		}
+		if session := chatSession(); session != "" {
+			up["session"] = session
+		}
+		chatPrint(chatCall(*sockPath, *keyFile, chatJoinCallMs, "chat.caught_up", up))
+		return
+	}
 	if *down || *replace {
 		other, err := chatOtherSeat(*sockPath, *keyFile, *seat)
 		if err != nil {
@@ -2297,7 +2401,8 @@ func runChatWait(args []string) {
 	}
 	// A wait that arms, whose ring could reach no one, refuses before it takes one: its rows stay unread for a wait that is read (fleet/446).
 	if why := chatWaitNoReader(); why != "" {
-		fmt.Fprintln(os.Stderr, chatNoReaderText(*seat, why, *follow))
+		resp, err := callOp(*sockPath, *keyFile, 10*time.Second, chatNoReaderRequest(why, *follow, chatSession()))
+		fmt.Fprintln(os.Stderr, chatNoReaderText(*seat, why, resp, err))
 		os.Exit(2)
 	}
 	client := chatClientFacts()
@@ -2341,20 +2446,10 @@ func runChatWait(args []string) {
 	backoff := 100 * time.Millisecond
 	var transientSince time.Time
 	joined := false
-	// A carry that could not be made is asked again, not given up on (11-25, fleet-rebuild-morph-ultra-ds41f, row
-	// 9e962a35f1fe: fleetd named release 5043b8c7 while the estate's pointer still named the old one, the wait stopped
-	// naming a release for good and stood on the old client until its Monitor ended it). Between asks it holds as it is,
-	// so its rows still ring; each reason is said once. One cutoff bounds a pending carry's every dial, hello, call and
-	// backoff (callBefore): a carry still owed when FLEET_CHAT_WAIT_CARRY_WINDOW_MS or --timeout passes, answered
-	// or not, ends the wait NOT ARMED (exit 2), so its seat re-arms instead of standing on a client the front has left.
 	carryRelease, _ := client["release"].(string)
 	var carryUntil, carryAgain time.Time
 	var carryTarget, carryWhy string
 	carrySaid := map[string]bool{}
-	// The ring an earlier wait of this key printed and could not get recorded (chatrung.go). It is recorded when fleetd offers
-	// it again, inside the loop's cutoffs, so this wait parks on rows newer than it rather than returning at once with the same
-	// ones. Never before the loop: a record there ran on a 30 s budget of its own, past --timeout and the carry window, so a
-	// stalled front held an unarmed wait long after its cutoff (12-02, tests.test_wait_carry_e red on lane tip 405da83a).
 	printedPath := chatPrintedRingPath(*keyFile)
 	printed := chatPrintedRing(printedPath)
 	for {
@@ -2408,9 +2503,7 @@ func runChatWait(args []string) {
 					continue
 				}
 			}
-			if err == nil && resp.Error != "" &&
-				resp.Error != "too_many_waits" && resp.Error != "work_saturated" &&
-				resp.Error != "authority_lost" && resp.Error != "handler_deadline" {
+			if err == nil && resp.Error != "" && !chatWaitRearms(resp.Error) {
 				if !chatWaitTransientRefusal(resp) {
 					fmt.Fprintln(os.Stderr, "fleetc:", resp.Text())
 					os.Exit(2)
@@ -2444,6 +2537,7 @@ func runChatWait(args []string) {
 		var data struct {
 			Ring       *string `json:"ring"`
 			Line       string  `json:"line"`
+			Digest     string  `json:"digest"`
 			Token      string  `json:"token"`
 			Superseded bool    `json:"superseded"`
 			Moved      string  `json:"moved"`
@@ -2480,6 +2574,10 @@ func runChatWait(args []string) {
 		if _, named := client["release"]; named {
 			// Answered with the release named and no `moved`: the front runs this wait's release, so no carry is owed.
 			carryUntil = time.Time{}
+		}
+		if data.Digest != "" {
+			fmt.Println(data.Digest)
+			os.Stdout.Sync()
 		}
 		if data.Ring != nil && *data.Ring != "" {
 			rung := proto.Request{Op: "chat.rung", Fields: map[string]any{"ring": *data.Ring}}
@@ -2551,18 +2649,6 @@ func runIdentityAdd(args []string) {
 	callAndPrint(*sockPath, *keyFile, *timeoutMs, proto.Request{Op: "identity.add", Fields: fields})
 }
 
-// runSessionOpen starts a new launch under the caller's key. --key names the
-// launch: asking again with the same one after a lost reply is the same launch.
-func runSessionOpen(args []string) {
-	fs := flag.NewFlagSet("session-open", flag.ExitOnError)
-	sockPath, timeoutMs, keyFile := domainFlags(fs)
-	key := fs.String("key", "", "this launch's id")
-	fs.Parse(args)
-	noPositional(fs, "usage: fleetc session-open --key LAUNCH [--sock PATH] [--timeout MS] [--key-file PATH]")
-	callAndPrint(*sockPath, *keyFile, *timeoutMs,
-		proto.Request{Op: "session.open", Fields: map[string]any{"key": *key}})
-}
-
 // runIdentityGrant opts an existing identity into explicitly named capabilities.
 // fleetd owns target matching and authorization; no role defaults are added here.
 func runIdentityGrant(args []string) {
@@ -2573,8 +2659,10 @@ func runIdentityGrant(args []string) {
 	caps := fs.String("capabilities", "", "explicit comma-separated opt-in capabilities (no default)")
 	project := fs.String("project", "", "authored target project, required only for settings.scoped_set")
 	key := fs.String("key", "", "this grant's request id, reused on retry")
+	principal := fs.String("principal", "", "the target's principal_id, required only for autoswitch.run")
+	revoke := fs.Bool("revoke", false, "take back autoswitch.run (alone): terminal for that key, its other grants kept")
 	fs.Parse(args)
-	const usage = "usage: fleet identity grant --name N --public-key HEX --capabilities A,B --key REQUEST [--project P (settings.scoped_set only)] [--sock PATH] [--timeout MS] [--key-file PATH]"
+	const usage = "usage: fleet identity grant --name N --public-key HEX --capabilities A,B --key REQUEST [--project P (settings.scoped_set only)] [--principal ID [--revoke] (autoswitch.run only)] [--sock PATH] [--timeout MS] [--key-file PATH]"
 	noPositional(fs, usage)
 	if *name == "" || *public == "" || *caps == "" || *key == "" {
 		fmt.Fprintln(os.Stderr, usage)
@@ -2584,11 +2672,21 @@ func runIdentityGrant(args []string) {
 		fmt.Fprintln(os.Stderr, "fleet identity grant: settings.scoped_set alone requires a plain --project; secret opt-ins take no --project\n"+usage)
 		os.Exit(2)
 	}
+	if (*caps == "autoswitch.run") != (*principal != "") || (*revoke && *caps != "autoswitch.run") {
+		fmt.Fprintln(os.Stderr, "fleet identity grant: autoswitch.run alone requires --principal, and --revoke goes only with it\n"+usage)
+		os.Exit(2)
+	}
 	fields := map[string]any{
 		"name": *name, "public_key": *public, "capabilities": strings.Split(*caps, ","), "key": *key,
 	}
 	if *project != "" {
 		fields["project"] = *project
+	}
+	if *principal != "" {
+		fields["principal"] = *principal
+	}
+	if *revoke {
+		fields["revoke"] = true
 	}
 	callAndPrint(*sockPath, *keyFile, *timeoutMs, proto.Request{Op: "identity.grant", Fields: fields})
 }

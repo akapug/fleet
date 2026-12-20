@@ -125,7 +125,7 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Scratch {
-            let p = std::env::temp_dir().join(format!("current-diskfill-unit-{tag}-{}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("fleetd-diskfill-unit-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             Scratch(p)

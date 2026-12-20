@@ -24,7 +24,9 @@ use serde_json::{json, Value};
 
 use super::driver::{wait_with_stdin, TreeEntry as DriverTreeEntry};
 use super::journal::parse_jsonl;
-use super::merge::{validate_prior_commit_pin, MergePolicy, MergeRule};
+use super::merge::{
+    validate_manifest_pin_field, MergePolicy, MergeRule, DEFAULT_MANIFEST_PIN_FIELD,
+};
 use super::plan::{
     plan_delta, DoorSettings, PlannedSelectionStatus, SelectionClosure, TreeEntry as PlanTreeEntry,
 };
@@ -54,7 +56,7 @@ struct ShadowArgs {
     journal: Option<PathBuf>,
     settings_path: Option<PathBuf>,
     gate_env_digest: String,
-    prior_commit_pin: Option<String>,
+    manifest_commit_pin: Option<String>,
     selections: Vec<(String, Vec<String>)>,
     toolchain_paths: Vec<String>,
     modeled_paths: BTreeSet<String>,
@@ -80,6 +82,9 @@ struct QueueTicket {
     dest: Option<String>,
     enqueued_ns: u128,
     pregate: Option<PregateStamp>,
+    /// The last word the ticket's own file carries: the last `pregate <word>` or `restacked <word>` line's word
+    /// (scripts/land write_back), with the base=/gate= fields dropped. None when the file has no such line yet.
+    last_word: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,7 +167,7 @@ fn parse_args(args: &[String]) -> Result<ShadowArgs, (i32, String)> {
         journal: None,
         settings_path: None,
         gate_env_digest: "shadow".to_owned(),
-        prior_commit_pin: None,
+        manifest_commit_pin: None,
         selections: Vec::new(),
         toolchain_paths: Vec::new(),
         modeled_paths: BTreeSet::new(),
@@ -190,7 +195,10 @@ fn parse_args(args: &[String]) -> Result<ShadowArgs, (i32, String)> {
             "--journal" => cfg.journal = Some(PathBuf::from(next_val(args, &mut i, "--journal")?)),
             "--settings" => cfg.settings_path = Some(PathBuf::from(next_val(args, &mut i, "--settings")?)),
             "--gate-env-digest" => cfg.gate_env_digest = next_val(args, &mut i, "--gate-env-digest")?.to_owned(),
-            "--prior-commit-pin" => cfg.prior_commit_pin = Some(next_val(args, &mut i, "--prior-commit-pin")?.to_owned()),
+            "--manifest-commit-pin" | "--prior-commit-pin" => {
+                let flag = args[i].as_str();
+                cfg.manifest_commit_pin = Some(next_val(args, &mut i, flag)?.to_owned());
+            }
             "--selection" => {
                 let spec = next_val(args, &mut i, "--selection")?;
                 let (id, csv) = spec.split_once(':').ok_or_else(|| {
@@ -438,7 +446,7 @@ fn is_safe_tip(s: &str) -> bool {
 
 fn parse_ticket_content(ticket_id: String, content: &str, mtime_ns: u128) -> Option<QueueTicket> {
     let (mut tip, mut is_p0, mut seat, mut lane, mut dest) = (String::new(), false, None, None, None);
-    let (mut enqueued_ns, mut pregate) = (mtime_ns, None);
+    let (mut enqueued_ns, mut pregate, mut last_word) = (mtime_ns, None, None);
     for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let Some((key, val)) = split_kv(line) else { continue };
         match key {
@@ -448,11 +456,23 @@ fn parse_ticket_content(ticket_id: String, content: &str, mtime_ns: u128) -> Opt
             "lane" if !val.is_empty() => lane = Some(val.to_owned()),
             "dest" if !val.is_empty() => dest = Some(val.to_owned()),
             "enqueued_ns" => if let Ok(n) = val.parse::<u128>() { enqueued_ns = n; },
-            "pregate" => if let Some(s) = parse_pregate_value(val) { pregate = Some(s); },
+            "pregate" => {
+                if let Some(s) = parse_pregate_value(val) {
+                    last_word = Some(s.word.clone());
+                    pregate = Some(s);
+                }
+            }
+            "restacked" => {
+                // scripts/land `write_back <id> green restacked`: "restacked green base=... gate=..." (a green that
+                // answered a restack). Its word reads the same way, and it is the ticket's latest word.
+                if let Some(s) = parse_pregate_value(val) {
+                    last_word = Some(format!("restacked {}", s.word));
+                }
+            }
             _ => {}
         }
     }
-    (!tip.is_empty()).then_some(QueueTicket { ticket_id, tip, is_p0, seat, lane, dest, enqueued_ns, pregate })
+    (!tip.is_empty()).then_some(QueueTicket { ticket_id, tip, is_p0, seat, lane, dest, enqueued_ns, pregate, last_word })
 }
 
 fn check_tickets_dir(tickets_dir: &Path) -> Result<bool, String> {
@@ -517,6 +537,41 @@ pub struct PendingTicket {
     pub seat: Option<String>,
     pub lane: Option<String>,
     pub enqueued_ns: u128,
+    /// Historical only: the last parsed pre-gate says green, not necessarily reusable on today's base.
+    pub recorded_pregate_green: bool,
+    /// The last word the ticket file itself carries (its latest `pregate <word>` or `restacked <word>` line), None when
+    /// no such line is written yet.
+    pub last_word: Option<String>,
+    /// The stage the ticket's last stamp (`stamps/<id>`, scripts/land `stamp()`) puts it in, named as land-flow names
+    /// it (queue, pregate, compose, train, push), and that stamp's epoch in ns; None when the ticket has no stamp.
+    pub stage: Option<String>,
+    pub since_ns: Option<u128>,
+}
+
+/// The stage a ticket's last stamp word (`stamps/<id>`, scripts/land `stamp()`) names, as land-flow names it. A word
+/// this reader does not know is reported as itself, never misfiled under another stage.
+fn stage_of_stamp(what: &str) -> String {
+    match what {
+        "queued" => "queue".to_owned(),
+        "pregate_filed" | "pregate_selected" | "pregate_start" => "pregate".to_owned(),
+        "pregate_end" => "compose".to_owned(),
+        "train_start" | "regen_commit" => "train".to_owned(),
+        "train_end" => "push".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// (stage, since_ns) from the ticket's own clock file `stamps/<id>`: its last "<what> <epoch> [job]" line.
+fn ticket_stage(queue_dir: &Path, ticket_id: &str) -> (Option<String>, Option<u128>) {
+    let path = queue_dir.join("stamps").join(ticket_id);
+    let Ok(bytes) = read_regular(&path) else { return (None, None) };
+    let text = String::from_utf8_lossy(&bytes);
+    let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty()) else { return (None, None) };
+    let mut parts = last.split_whitespace();
+    let Some(what) = parts.next() else { return (None, None) };
+    let since = parts.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)
+        .map(|s| (s * 1e9) as u128);
+    (Some(stage_of_stamp(what)), since)
 }
 
 /// The queue's waiting tickets, read by the door's own ticket reader ([`read_queue_tickets`], every destination): the
@@ -524,7 +579,16 @@ pub struct PendingTicket {
 pub fn pending_tickets(queue_dir: &Path) -> Result<Vec<PendingTicket>, String> {
     Ok(read_queue_tickets(queue_dir, None)?
         .into_iter()
-        .map(|t| PendingTicket { ticket_id: t.ticket_id, tip: t.tip, seat: t.seat, lane: t.lane, enqueued_ns: t.enqueued_ns })
+        .map(|t| {
+            let (stage, since_ns) = ticket_stage(queue_dir, &t.ticket_id);
+            PendingTicket {
+                ticket_id: t.ticket_id, tip: t.tip, seat: t.seat, lane: t.lane, enqueued_ns: t.enqueued_ns,
+                recorded_pregate_green: t.pregate.is_some_and(|stamp| stamp.word.split_whitespace().next() == Some("green")),
+                last_word: t.last_word,
+                stage,
+                since_ns,
+            }
+        })
         .collect())
 }
 
@@ -595,7 +659,8 @@ fn parse_snapshot_ticket(idx: usize, item: &Value) -> Result<QueueTicket, String
         .and_then(|v| v.as_u64().map(u128::from).or_else(|| v.as_str().and_then(|s| s.parse::<u128>().ok())))
         .unwrap_or(0);
     let pregate = m.get("pregate").and_then(Value::as_str).and_then(parse_pregate_value);
-    Ok(QueueTicket { ticket_id: tid, tip, is_p0, seat, lane, dest, enqueued_ns, pregate })
+    let last_word = pregate.as_ref().map(|s| s.word.clone());
+    Ok(QueueTicket { ticket_id: tid, tip, is_p0, seat, lane, dest, enqueued_ns, pregate, last_word })
 }
 
 fn load_tickets_for_run(cfg: &ShadowArgs) -> Result<SnapshotLoad, String> {
@@ -750,7 +815,7 @@ fn classify_path(path: &str, policy: &MergePolicy, attrs: &BTreeMap<String, Path
         MergeRule::AppendOnly => "door:append_only",
         MergeRule::KeyedJsonl { .. } => "door:keyed_jsonl",
         MergeRule::KeyedJson { .. } => "door:keyed_json",
-        MergeRule::ManifestGen3Pin { .. } => "door:manifest_prior_pin",
+        MergeRule::ManifestCommitPin { .. } => "door:manifest_commit_pin",
         MergeRule::DutyBudgets { .. } => "door:duty_budgets",
         MergeRule::ModDeclUnion => "door:mod_decl_union",
     });
@@ -846,12 +911,12 @@ fn diff_tree_paths(git: &ScratchGitEnv, base_tree: &str, composed_tree: &str) ->
     Ok(paths)
 }
 
-fn resolve_prior_pin(git: &ScratchGitEnv, composed_tree: &str, base_sha: &str, explicit: Option<&str>) -> String {
+fn resolve_manifest_pin(git: &ScratchGitEnv, composed_tree: &str, base_sha: &str, explicit: Option<&str>) -> String {
     if let Some(pin) = explicit { return pin.to_owned(); }
     let spec = format!("{composed_tree}:ledger/manifest.json");
     if let Ok(out) = git.run_git(&["show", &spec], None) {
         if out.code == 0 {
-            if let Ok(pin) = validate_prior_commit_pin(&String::from_utf8_lossy(&out.stdout)) {
+            if let Ok(pin) = validate_manifest_pin_field(&String::from_utf8_lossy(&out.stdout), DEFAULT_MANIFEST_PIN_FIELD) {
                 return pin;
             }
         }
@@ -976,17 +1041,17 @@ fn hash_selection_digest(
     selection: &[DriverTreeEntry],
     toolchain: &[DriverTreeEntry],
     gate_env_digest: &str,
-    prior_commit_pin: &str,
+    manifest_commit_pin: &str,
 ) -> Result<String, String> {
-    if !is_sha1_40(prior_commit_pin) {
-        return Err(format!("prior_commit_pin must be a 40-char lowercase hex SHA-1, got {prior_commit_pin:?}"));
+    if !is_sha1_40(manifest_commit_pin) {
+        return Err(format!("manifest_commit_pin must be a 40-char lowercase hex SHA-1, got {manifest_commit_pin:?}"));
     }
     if !is_git_oid(tree_oid) {
         return Err(format!("tree_oid must be a full git OID, got {tree_oid:?}"));
     }
     let mut payload = Vec::with_capacity(512);
     push_len_prefixed(&mut payload, DIGEST_DOMAIN);
-    push_len_prefixed(&mut payload, prior_commit_pin);
+    push_len_prefixed(&mut payload, manifest_commit_pin);
     push_len_prefixed(&mut payload, gate_env_digest);
     push_driver_entries(&mut payload, "selection", selection);
     push_driver_entries(&mut payload, "toolchain", toolchain);
@@ -1017,7 +1082,7 @@ fn compute_shadow_plan_delta(
         None => (DoorState::new(settings), false),
     };
     let changed_paths = diff_tree_paths(git, base_tree, composed_tree)?;
-    let prior_pin = resolve_prior_pin(git, composed_tree, base_sha, cfg.prior_commit_pin.as_deref());
+    let manifest_pin = resolve_manifest_pin(git, composed_tree, base_sha, cfg.manifest_commit_pin.as_deref());
     let default_sel = vec![("train-gate".to_owned(), vec![".".to_owned()])];
     let using_default = cfg.selections.is_empty();
     let specs = if using_default { &default_sel } else { &cfg.selections };
@@ -1033,14 +1098,14 @@ fn compute_shadow_plan_delta(
     for (sel_id, sel_paths) in specs {
         let sel_refs: Vec<&str> = sel_paths.iter().map(String::as_str).collect();
         let sel_raw = inspect_tree_entries_in(git, composed_tree, &sel_refs)?;
-        let drv = hash_selection_digest(composed_tree, &sel_raw, &tc_raw, &cfg.gate_env_digest, &prior_pin)?;
+        let drv = hash_selection_digest(composed_tree, &sel_raw, &tc_raw, &cfg.gate_env_digest, &manifest_pin)?;
         driver_digests.insert(sel_id.clone(), drv);
         closures.push(SelectionClosure {
             selection_id: sel_id.clone(),
             entries: convert_plan_entries(&sel_raw)?,
             toolchain_inputs: tc_entries.clone(),
             gate_env_digest: cfg.gate_env_digest.clone(),
-            pinned_prior_commit: Some(prior_pin.clone()),
+            pinned_manifest_commit: Some(manifest_pin.clone()),
         });
     }
     let delta = plan_delta(&closures, &changed_paths, &modeled_paths, &state.kept_verdicts)
@@ -1118,7 +1183,7 @@ pub fn cli_run(args: &[String], stdout: &mut dyn Write) -> Result<i32, (i32, Str
     let mut attr_cache = BTreeMap::new();
     batch_check_attrs(&git, &base_sha, &stage1_paths, &mut attr_cache).map_err(runtime_err)?;
 
-    let policy = MergePolicy::default_current();
+    let policy = MergePolicy::default_policy();
     let (mut early_conflicts, mut auto_resolvable_only, mut stage2_eligible) = (Vec::new(), Vec::new(), Vec::new());
     let mut auto_resolvable_excluded_ids: Vec<String> = Vec::new();
     let mut all_divergent: BTreeMap<String, Value> = BTreeMap::new();
@@ -1534,7 +1599,7 @@ mod tests {
             "shadow-train", "--repo", work.to_str().unwrap(),
             "--queue-dir", queue.to_str().unwrap(), "--base", &base_sha, "--train-max", "6",
             "--journal", journal.to_str().unwrap(),
-            "--gate-env-digest", "env-shadow-v1", "--prior-commit-pin", &base_sha,
+            "--gate-env-digest", "env-shadow-v1", "--manifest-commit-pin", &base_sha,
         ]);
         assert_eq!(code_j1, 0, "stderr={err_j1}");
         assert!(!journal.exists(), "shadow-train must never create a missing --journal file");
@@ -1558,7 +1623,7 @@ mod tests {
             "shadow-train", "--repo", work.to_str().unwrap(),
             "--queue-dir", queue.to_str().unwrap(), "--base", &base_sha, "--train-max", "6",
             "--journal", journal.to_str().unwrap(),
-            "--gate-env-digest", "env-shadow-v1", "--prior-commit-pin", &base_sha,
+            "--gate-env-digest", "env-shadow-v1", "--manifest-commit-pin", &base_sha,
         ]);
         assert_eq!(code_j2, 0, "stderr={err_j2}");
         assert_eq!(fs::read(&journal).expect("read journal after"), journal_bytes_before);
@@ -1653,7 +1718,7 @@ mod tests {
             "shadow-train", "--repo", work.to_str().unwrap(),
             "--queue-dir", queue.to_str().unwrap(), "--base", &base_sha,
             "--journal", missing_journal.to_str().unwrap(),
-            "--gate-env-digest", "env-ro-v1", "--prior-commit-pin", &base_sha,
+            "--gate-env-digest", "env-ro-v1", "--manifest-commit-pin", &base_sha,
         ]);
         assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
         assert!(!missing_journal.exists(), "missing --journal must not be created");
@@ -1662,7 +1727,7 @@ mod tests {
             "shadow-train", "--repo", work.to_str().unwrap(),
             "--queue-dir", queue.to_str().unwrap(), "--base", &base_sha,
             "--journal", existing_journal.to_str().unwrap(),
-            "--gate-env-digest", "env-ro-v1", "--prior-commit-pin", &base_sha,
+            "--gate-env-digest", "env-ro-v1", "--manifest-commit-pin", &base_sha,
         ]);
         assert_eq!(code2, 0, "stderr={stderr2} stdout={stdout2}");
 
@@ -1967,7 +2032,7 @@ mod tests {
             journal.to_str().unwrap(),
             "--gate-env-digest",
             "env-zero-v1",
-            "--prior-commit-pin",
+            "--manifest-commit-pin",
             &base_sha,
         ]);
         assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
@@ -2295,5 +2360,42 @@ mod tests {
             leaked.is_empty(),
             "run_git_raw leaked unreaped child/zombie after stdin write error: {leaked:?}"
         );
+    }
+
+    #[test]
+    fn pending_tickets_reads_last_word_and_stage_from_the_tickets_own_files() {
+        let dir = TempDir::new("pending-waits-on");
+        let q = &dir.path;
+        fs::create_dir_all(q.join("tickets")).unwrap();
+        fs::create_dir_all(q.join("stamps")).unwrap();
+        let tip = "a".repeat(40);
+        let id = "1797753231164591807-1-1";
+        fs::write(
+            q.join("tickets").join(id),
+            format!(
+                "tip {tip}\ndest https://example.invalid/repo\npriority normal\nenqueued_ns 1797753231164591807\nseat seat-a\nlane lane/x\npregate green job_a {0} base={1} gate={2}\npregate restack red job_b {0} base={1} gate={2}\n",
+                "c".repeat(40), "b".repeat(40), "d".repeat(64)
+            ),
+        )
+        .unwrap();
+        fs::write(q.join("stamps").join(id), "queued 1797753231.100\ntrain_start 1797753300.000\n").unwrap();
+        let id_unknown = "1797753231164591808-2-2";
+        fs::write(q.join("tickets").join(id_unknown), format!("tip {tip}\npriority normal\nenqueued_ns 1797753231164591808\n")).unwrap();
+        fs::write(q.join("stamps").join(id_unknown), "bisect 1797753301.000 job_x\n").unwrap();
+        let id_plain = "1797753231164591809-3-3";
+        fs::write(q.join("tickets").join(id_plain), format!("tip {tip}\npriority normal\nenqueued_ns 1797753231164591809\n")).unwrap();
+        let got = super::pending_tickets(q).unwrap();
+        let by = |i: &str| got.iter().find(|t| t.ticket_id == i).unwrap_or_else(|| panic!("missing {i}"));
+        let a = by(id);
+        let lw = a.last_word.as_deref().unwrap_or("");
+        assert!(lw.starts_with("restack red job_b ") && lw.contains(&"c".repeat(40)), "the last pre-gate/restack line wins: {lw}");
+        assert!(!lw.contains("base=") && !lw.contains("gate="), "base=/gate= fields are dropped from the word: {lw}");
+        assert_eq!(a.stage.as_deref(), Some("train"));
+        assert_eq!(a.since_ns, Some(1_797_753_300_000_000_000));
+        let u = by(id_unknown);
+        assert_eq!(u.last_word, None);
+        assert_eq!(u.stage.as_deref(), Some("bisect"), "an unknown stamp word is reported as itself, never misfiled as queue");
+        let p = by(id_plain);
+        assert_eq!((p.last_word.as_deref(), p.stage.as_deref(), p.since_ns), (None, None, None));
     }
 }

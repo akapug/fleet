@@ -28,6 +28,7 @@ pub(super) struct Fold<'a> {
     pub epoch: &'a str,
     pub witness: &'a str,
     pub transcript: &'a str,
+    pub asked_at: f64,
 }
 
 /// `score_compaction` (with `score_unverified_fold`'s empty manifest when `manifest` is None): the fold's row, measured
@@ -83,7 +84,7 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
         "safety": {"over_budget": false, "witness_verified": matches!(status, "ok" | "stale")},
         // When the fold's SessionStart(compact) was asked: its own boundary is the one Claude Code stamps from then on
         // (fleetd_seats::carry::fold_marks, read at settle_score).
-        "asked_at": fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64),
+        "asked_at": fold.asked_at,
     });
     ValidatedEffect::from_value(&json!({"op": SCORE, "args": {"row": row, "transcript": fold.transcript}})).ok()
 }
@@ -105,16 +106,20 @@ fn settled_marks_with(transcript: &str, asked_at: Option<f64>, fold_wait: Durati
     }
     let asked_at = asked_at.unwrap_or(f64::INFINITY);
     let deadline = Instant::now() + fold_wait;
-    // One tail read, then only the lines appended since (fleetd_seats::carry::FoldScan).
-    let mut scan = fleetd_seats::carry::FoldScan::default();
-    loop {
-        scan.read(Path::new(transcript));
+    let path = Path::new(transcript);
+    // Reuse the process-wide incremental FoldScan cursor across folds (and progressive tail windows on cold start)
+    // so SessionStart(compact) never re-reads 16 MiB per fold when only newly appended bytes changed.
+    let mut scan = fleetd_seats::carry::cached_fold_scan(path);
+    let marks = loop {
+        scan.read_for(path, asked_at);
         let marks = scan.marks(asked_at);
         if marks.fold.is_some() || !asked_at.is_finite() || Instant::now() >= deadline {
-            return marks;
+            break marks;
         }
         wait(FOLD_POLL.min(deadline.saturating_duration_since(Instant::now())));
-    }
+    };
+    fleetd_seats::carry::save_fold_scan(path, scan);
+    marks
 }
 
 /// Once the fold's answer has reached the seat: its row, named by the fold it scores and stamped when scored, is the
@@ -203,7 +208,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn measured_numbers_read_as_priors_pattern() {
+    fn measured_numbers_match_expected_pattern() {
         let got = measured_numbers(&["took 31.5s of 13.75s, 42/42 ok, 5KB and 1,234x at 7 and v2 x12 12%".to_string()]);
         assert_eq!(got, ["31.5s", "13.75s", "42/42", "5KB", "12%"]);
         assert_eq!(measured_numbers(&["1/2/3/4/5/6 and 10/20x".to_string()]), ["1/2/3/4/5", "10"]);

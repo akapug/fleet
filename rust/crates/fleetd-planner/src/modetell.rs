@@ -63,7 +63,7 @@ fn lead_line(m: &Mode, seat: &str) -> String {
         " Lead seats run {model} in {mode}: `fleet seat model {seat} {model} --because 'capacity mode {} {mode}'`.", m.family, mode = m.mode))
 }
 
-fn ledger_row(m: &Mode, kinds: &[String], hold_room: f64, was: Option<&str>) -> Value {
+fn ledger_row(m: &Mode, kinds: &[String], hold_room: Option<f64>, was: Option<&str>) -> Value {
     let mut row = m.to_json();
     let doc = row.as_object_mut().expect("a mode is an object");
     doc.remove("held");
@@ -154,6 +154,30 @@ fn told_names(seats: &[Known], spends: impl Fn(&Known) -> bool) -> (BTreeSet<&st
     (names, leads)
 }
 
+/// Who hears one family's rows: `told_names` over the seats that spend the family's pool.
+fn told_of<'a>(seats: &'a [Known], m: &Mode, s: &Settings) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    let base = m.family.split('@').next().unwrap_or(&m.family);
+    told_names(seats, |k: &Known| modes::spends_parts(k.family.as_deref(), k.project.as_deref(), base, &m.members, m.project.as_deref(),
+                                                    &m.not_projects, s, false))
+}
+
+/// The sensor incident a lane jump raises (modes.rs step_lanes): the lanes moved past capacity.lane_step_max in one pass,
+/// which only the data gap the jump names allows (the room rose since the family's last row: a refill, a reset). A
+/// pacing decision that moves that far is never silent: ONE row, keyed `capacity-lane-jump/<family>@<pass>`, to
+/// `incidents.lead_seat`, else to each lead who draws the pool, and a `capacity.lane_jump` event on the ring.
+/// -> (key, words) for a row that jumped.
+fn jump_page(m: &Mode) -> Option<(String, String)> {
+    let said: Vec<&str> = m.events.iter().filter(|e| e.0 == "lane_jump").map(|e| e.1.as_str()).collect();
+    if said.is_empty() {
+        return None;
+    }
+    let lanes = m.lanes.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string());
+    Some((format!("capacity-lane-jump/{}@{}", m.family, m.at as i64),
+          format!("[capacity lane_jump {}] {}. Lanes move past capacity.lane_step_max in one pass only on the data gap named \
+                   here: check that reading (`fleet creds`, the modes ledger row of {}); the family's lanes now {lanes}.",
+                  m.family, said.join("; "), modes::stamp(m.at))))
+}
+
 /// Progress on the latest edge. Only failed seats still drawing the pool are owed a retry;
 /// a newer edge supersedes the old one, just as it does in chat.
 struct Delivery {
@@ -210,6 +234,25 @@ impl Pass {
         let quiet = s.number("capacity.mode.notice_quiet_s").unwrap_or(0.0);
         let seats = known(&self.root, &inputs, &room, &s, now);
         let mut sent = 0;
+        let lead_seat = s.text("incidents.lead_seat");
+        for (m, _, _) in rows.iter().filter(|r| r.1) {
+            let Some((key, words)) = jump_page(m) else { continue };
+            let to: Vec<String> = match lead_seat.trim() {
+                "" => told_of(&seats, m, &s).1.into_iter().map(str::to_owned).collect(),
+                seat => vec![seat.to_owned()],
+            };
+            ctx.emit("capacity.lane_jump", &m.family, json!({"key": key, "to": to.join(", "), "why": words}));
+            for name in &to {
+                let result = match &self.tell {
+                    Some(tell) => tell(name, &words, &key),
+                    None => Err("no delivery is bound".to_owned()),
+                };
+                match result {
+                    Ok(()) => sent += 1,
+                    Err(why) => ctx.emit("capacity.mode.delivery_failed", name, json!({"family": m.family, "page": key, "why": why})),
+                }
+            }
+        }
         for (m, _, was) in &rows {
             let retry = match self.told.get(&m.family) {
                 Some(t) if m.since == t.since && !t.pending.is_empty() => Some(&t.pending),
@@ -222,10 +265,7 @@ impl Pass {
                 || (quiet > 0.0 && said.is_some_and(|s| s.mode == m.mode && now - s.at < quiet))) {
                 continue;
             }
-            let base = m.family.split('@').next().unwrap_or(&m.family);
-            let spends = |k: &Known| modes::spends_parts(k.family.as_deref(), k.project.as_deref(), base, &m.members, m.project.as_deref(),
-                                                          &m.not_projects, &s, false);
-            let (mut names, leads) = told_names(&seats, spends);
+            let (mut names, leads) = told_of(&seats, m, &s);
             if let Some(pending) = retry {
                 names.retain(|name| pending.contains(*name));
             }
@@ -280,7 +320,13 @@ fn record(path: &Path, modes: BTreeMap<String, Mode>, prev: &mut BTreeMap<String
         // A lane step is a decision too: its count and clock are the next pass's step base.
         let changed = moved || pending || last["kinds"] != json!(kinds) || m.applied != saved || last["lanes"] != json!(m.lanes);
         let was = moved.then(|| last["mode"].as_str().map(str::to_owned)).flatten();
-        let hold_room = if moved { m.reading } else { last["hold_room"].as_f64().unwrap_or(m.reading) };
+        let hold_room = if m.mode == "UNKNOWN" {
+            None
+        } else if moved {
+            m.reading
+        } else {
+            modes::edge_hold_room(&last).or(m.reading)
+        };
         let row = ledger_row(&m, &kinds, hold_room, was.as_deref());
         let mut edge = false;
         if changed {

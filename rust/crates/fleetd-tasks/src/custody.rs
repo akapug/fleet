@@ -4,12 +4,16 @@ use crate::settings::Settings;
 use crate::text::repr;
 
 pub use crate::actuator::Actuator;
-use fleetd_infra::fs::{replace_atomic, replace_atomic_checked, LockGuard, ReplaceError, ReplaceOptions};
+use fleetd_infra::fs::{
+    open_no_follow, replace_atomic, replace_atomic_checked, LockGuard, ReplaceError, ReplaceOptions,
+};
 use serde_json::{Map, Value};
-use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const FENCE: &str = "_fence";
@@ -291,18 +295,66 @@ impl Book {
     }
 }
 
-type StoreStamp = (u64, u64, u64, i64, i64, i64, i64);
+type StoreStamp = (u64, u64, u64, i128, i128);
+/// Combined on-disk identity of `custody.json` and its optional `custody.delta.jsonl` sidecar.
+type CombinedStamp = (StoreStamp, Option<StoreStamp>);
+/// Cached incremental base returned by `DocCache::incremental_base` when only the delta sidecar grew.
+type IncrementalBase = (Arc<Value>, u64, usize, bool);
+
+/// Racy-clean settle window for externally written custody store files (2 s, matching
+/// `fleetd_infra::filecache::RACY_NS`): an external read younger than this is never cached so a
+/// same-size in-place overwrite inside one filesystem timestamp tick cannot leave stale data held.
+const STORE_RACY_NS: i128 = 2_000_000_000;
+/// Nanoseconds per second for combining Unix metadata timestamp seconds and subseconds.
+const NS_PER_SEC: i128 = 1_000_000_000;
+/// Maximum distinct custody store paths retained in `SUMMARY_CACHE`; past this bound the least recently used entry is evicted.
+const SUMMARY_CACHE_MAX: usize = 16;
+/// Maximum distinct custody store paths retained in `DOC_CACHE` (each holds the full parsed store document including `bodies`).
+const DOC_CACHE_MAX: usize = 4;
+/// Schema version for records appended to `custody.delta.jsonl`.
+const DELTA_VERSION: u64 = 1;
+/// Minimum base `custody.json` size (16 KiB) before `write_row` appends to `custody.delta.jsonl`
+/// instead of rewriting the base file directly; tiny fixtures stay standalone while multi-hundred-KiB
+/// stores stay O(change) per tracked mutation.
+const DELTA_MIN_BASE_BYTES: u64 = 16 * 1024;
+/// Compact `custody.delta.jsonl` back into `custody.json` (and prune finished row bodies) once the
+/// sidecar reaches 256 KiB.
+const DELTA_COMPACT_BYTES: u64 = 256 * 1024;
+/// Compact `custody.delta.jsonl` back into `custody.json` once the sidecar reaches 256 records.
+const DELTA_COMPACT_OPS: usize = 256;
+/// Maximum allowed byte size when reading `custody.delta.jsonl` (64 MiB, matching `read_no_follow`).
+const MAX_DELTA_READ_BYTES: u64 = 64 << 20;
+/// Finished task-row statuses whose stored bodies can be pruned once unprotected by any active
+/// lease, active override, or prepared force receipt.
+const FINISHED_ROW_STATUSES: [&str; 4] = ["closed", "archived", "done", "cancelled"];
+/// Live native states that must never be pruned even if a legacy status disagrees.
+const ACTIVE_ROW_STATES: [&str; 3] = ["open", "active", "late"];
+
+fn delta_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("custody.json");
+    let delta_name = match name.strip_suffix(".json") {
+        Some(stem) => format!("{stem}.delta.jsonl"),
+        None => format!("{name}.delta.jsonl"),
+    };
+    path.with_file_name(delta_name)
+}
 
 fn stamp_of(meta: &std::fs::Metadata) -> StoreStamp {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
+    let mtime_ns = i128::from(meta.mtime()) * NS_PER_SEC + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * NS_PER_SEC + i128::from(meta.ctime_nsec());
+    (meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns)
+}
+
+fn is_settled(stamp: StoreStamp) -> bool {
+    let newest = stamp.3.max(stamp.4);
+    fleetd_infra::time::unix_now_ns().is_some_and(|now| now - newest > STORE_RACY_NS)
+}
+
+fn is_combined_settled(stamp: CombinedStamp) -> bool {
+    is_settled(stamp.0) && stamp.1.is_none_or(is_settled)
 }
 
 fn regular_stamp(path: &Path) -> Option<StoreStamp> {
@@ -319,6 +371,220 @@ fn empty_store_doc() -> Value {
     Value::Object(doc)
 }
 
+/// Whether a folded task-row body represents a finished row eligible for body compaction.
+pub(crate) fn is_finished_row_body(body: &Map<String, Value>) -> bool {
+    let finished_status = body
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| FINISHED_ROW_STATUSES.contains(&s));
+    if !finished_status {
+        return false;
+    }
+    !body
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|s| ACTIVE_ROW_STATES.contains(&s))
+}
+
+/// Row ids that must keep their `bodies.row` entry because an active lease, active override, or
+/// prepared force receipt currently references them.
+pub(crate) fn protected_row_ids(doc: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(leases) = doc.get("leases").and_then(Value::as_object) {
+        out.extend(leases.keys().cloned());
+    }
+    if let Some(items) = doc
+        .get("overrides")
+        .and_then(|o| o.get("items"))
+        .and_then(Value::as_object)
+    {
+        for rec in items.values() {
+            if rec.get("active") == Some(&Value::Bool(true)) {
+                if let Some(row_id) = rec.get("row_id").and_then(Value::as_str) {
+                    out.insert(row_id.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(receipts) = doc.get("receipts").and_then(Value::as_object) {
+        for rec in receipts.values() {
+            if rec.get("state").and_then(Value::as_str) == Some("prepared") {
+                if let Some(row_id) = rec
+                    .get("payload")
+                    .and_then(|p| p.get("row_id"))
+                    .and_then(Value::as_str)
+                {
+                    out.insert(row_id.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Drop unprotected finished task-row entries from `doc["bodies"]["row"]` while preserving every
+/// open/in-progress row, every protected row, `nouns`, `status`, `receipts`, `leases`, and `overrides`.
+pub(crate) fn prune_finished_bodies(doc: &mut Value) -> usize {
+    let protected = protected_row_ids(doc);
+    let Some(rows) = doc
+        .get_mut("bodies")
+        .and_then(Value::as_object_mut)
+        .and_then(|b| b.get_mut("row"))
+        .and_then(Value::as_object_mut)
+    else {
+        return 0;
+    };
+    let before = rows.len();
+    rows.retain(|row_id, body| {
+        protected.contains(row_id) || !body.as_object().is_some_and(is_finished_row_body)
+    });
+    before.saturating_sub(rows.len())
+}
+
+/// One incremental mutation applied by `Store::write_row`, appended as one JSONL line to
+/// `custody.delta.jsonl` so tracked writes stay O(change) instead of rewriting all of `custody.json`.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+struct RowDelta {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    row_revs: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    seat_revs: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stale_seats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deactivated_overrides: Vec<String>,
+}
+
+impl RowDelta {
+    fn is_empty(&self) -> bool {
+        self.row_revs.is_empty()
+            && self.seat_revs.is_empty()
+            && self.stale_seats.is_empty()
+            && self.deactivated_overrides.is_empty()
+    }
+
+    fn apply(&self, doc: &mut Value) {
+        for (id, rev) in &self.row_revs {
+            if let Some(slot) = doc
+                .get_mut("nouns")
+                .and_then(Value::as_object_mut)
+                .and_then(|n| n.get_mut("row"))
+                .and_then(Value::as_object_mut)
+            {
+                slot.insert(id.clone(), Value::from(*rev));
+            }
+        }
+        for (seat, rev) in &self.seat_revs {
+            if let Some(slot) = doc
+                .get_mut("nouns")
+                .and_then(Value::as_object_mut)
+                .and_then(|n| n.get_mut("seat"))
+                .and_then(Value::as_object_mut)
+            {
+                slot.insert(seat.clone(), Value::from(*rev));
+            }
+        }
+        if !self.stale_seats.is_empty() {
+            if let Some(seats) = doc
+                .get_mut("status")
+                .and_then(Value::as_object_mut)
+                .and_then(|s| s.get_mut("seats"))
+                .and_then(Value::as_object_mut)
+            {
+                for seat in &self.stale_seats {
+                    if let Some(entry) = seats.get_mut(seat).and_then(Value::as_object_mut) {
+                        entry.insert("current".into(), Value::Bool(false));
+                    }
+                }
+            }
+        }
+        if !self.deactivated_overrides.is_empty() {
+            if let Some(items) = doc
+                .get_mut("overrides")
+                .and_then(Value::as_object_mut)
+                .and_then(|o| o.get_mut("items"))
+                .and_then(Value::as_object_mut)
+            {
+                for oid in &self.deactivated_overrides {
+                    if let Some(entry) = items.get_mut(oid).and_then(Value::as_object_mut) {
+                        entry.insert("active".into(), Value::Bool(false));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct DeltaLine {
+    v: u64,
+    base_dev: u64,
+    base_ino: u64,
+    base_size: u64,
+    #[serde(flatten)]
+    delta: RowDelta,
+}
+
+fn compute_row_delta(
+    summary: &Value,
+    body_owner: Option<&str>,
+    row_id: &str,
+    holder: Option<&str>,
+    new_holder: Option<&str>,
+) -> RowDelta {
+    let mut delta = RowDelta::default();
+    if let Some(rev) = summary["nouns"]
+        .get("row")
+        .and_then(|r| r.get(row_id))
+        .and_then(Value::as_u64)
+    {
+        delta.row_revs.insert(row_id.to_owned(), rev.saturating_add(1));
+    }
+    if let Some(h) = holder {
+        if let Some(rev) = summary["nouns"]
+            .get("seat")
+            .and_then(|s| s.get(h))
+            .and_then(Value::as_u64)
+        {
+            delta.seat_revs.insert(h.to_owned(), rev.saturating_add(1));
+        }
+    }
+    if let Some(owner) = new_holder {
+        if let Some(seats) = summary.get("status").and_then(|s| s.get("seats")) {
+            for seat in [body_owner, Some(owner)].into_iter().flatten() {
+                if seats.get(seat).is_some_and(Value::is_object)
+                    && !delta.stale_seats.iter().any(|s| s == seat)
+                {
+                    delta.stale_seats.push(seat.to_owned());
+                }
+            }
+        }
+        if let Some(items) = summary
+            .get("overrides")
+            .and_then(|o| o.get("items"))
+            .and_then(Value::as_object)
+        {
+            for (oid, r) in items {
+                if r["row_id"] == row_id
+                    && r["active"] == Value::Bool(true)
+                    && r["new_holder"]
+                        .as_str()
+                        .is_some_and(|h| h.to_lowercase() != owner.to_lowercase())
+                {
+                    delta.deactivated_overrides.push(oid.clone());
+                }
+            }
+        }
+    }
+    delta
+}
+
+enum TailRead {
+    Absent,
+    Shrank,
+    Bytes(Vec<u8>),
+}
+
 /// Project a validated store document into its compact metadata summary by omitting the large
 /// `bodies` table (~19 MiB on the hub), which read-only custody queries never inspect.
 fn strip_bodies(doc: &Value) -> Arc<Value> {
@@ -333,34 +599,536 @@ fn strip_bodies(doc: &Value) -> Arc<Value> {
     Arc::new(Value::Object(out))
 }
 
+struct DocCacheEntry {
+    stamp: CombinedStamp,
+    doc: Arc<Value>,
+    /// True when this process published the base or appended the delta under the store lock and
+    /// recorded the post-write stat before releasing it; such entries may hit before `STORE_RACY_NS`.
+    own_write: bool,
+    delta_offset: u64,
+    delta_ops: usize,
+    tick: u64,
+}
+
+fleetd_infra::heap_size!(DocCacheEntry; doc);
+
+#[derive(Default)]
+struct DocCache {
+    tick: u64,
+    entries: BTreeMap<PathBuf, DocCacheEntry>,
+}
+
+impl DocCache {
+    fn get(&mut self, path: &Path, stamp: CombinedStamp) -> Option<(Arc<Value>, usize)> {
+        let hit = self
+            .entries
+            .get(path)
+            .filter(|e| e.stamp == stamp && (e.own_write || is_combined_settled(stamp)))
+            .map(|e| (Arc::clone(&e.doc), e.delta_ops))?;
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.tick = tick;
+        }
+        Some(hit)
+    }
+
+    fn incremental_base(
+        &self,
+        path: &Path,
+        base_stamp: StoreStamp,
+        delta_stamp: Option<StoreStamp>,
+    ) -> Option<IncrementalBase> {
+        let ds = delta_stamp?;
+        let entry = self.entries.get(path)?;
+        if entry.stamp.0 != base_stamp || !(entry.own_write || is_settled(base_stamp)) {
+            return None;
+        }
+        let same_stream = match entry.stamp.1 {
+            None => entry.delta_offset == 0,
+            Some(prev_ds) => prev_ds.0 == ds.0 && prev_ds.1 == ds.1 && ds.2 >= entry.delta_offset,
+        };
+        if !same_stream {
+            return None;
+        }
+        Some((
+            Arc::clone(&entry.doc),
+            entry.delta_offset,
+            entry.delta_ops,
+            entry.own_write,
+        ))
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        stamp: CombinedStamp,
+        doc: Arc<Value>,
+        own_write: bool,
+        delta_offset: u64,
+        delta_ops: usize,
+    ) {
+        if !self.entries.contains_key(&path) {
+            while self.entries.len() >= DOC_CACHE_MAX {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.tick)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.insert(
+            path,
+            DocCacheEntry {
+                stamp,
+                doc,
+                own_write,
+                delta_offset,
+                delta_ops,
+                tick,
+            },
+        );
+    }
+
+    fn apply_own_delta(
+        &mut self,
+        path: &Path,
+        prev_stamp: CombinedStamp,
+        next_stamp: CombinedStamp,
+        delta: &RowDelta,
+        delta_offset: u64,
+    ) {
+        let Some(entry) = self.entries.get_mut(path) else {
+            return;
+        };
+        if entry.stamp != prev_stamp {
+            self.entries.remove(path);
+            return;
+        }
+        delta.apply(Arc::make_mut(&mut entry.doc));
+        self.tick = self.tick.wrapping_add(1);
+        entry.stamp = next_stamp;
+        entry.own_write = true;
+        entry.delta_offset = delta_offset;
+        entry.delta_ops = entry.delta_ops.saturating_add(1);
+        entry.tick = self.tick;
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+}
+
+struct SummaryCacheEntry {
+    stamp: CombinedStamp,
+    summary: Arc<Value>,
+    delta_ops: usize,
+    tick: u64,
+}
+
+fleetd_infra::heap_size!(SummaryCacheEntry; summary);
+
+#[derive(Default)]
+struct SummaryCache {
+    tick: u64,
+    entries: BTreeMap<PathBuf, SummaryCacheEntry>,
+}
+
+impl SummaryCache {
+    fn get(&mut self, path: &Path, stamp: CombinedStamp) -> Option<Arc<Value>> {
+        let hit = self
+            .entries
+            .get(path)
+            .filter(|e| e.stamp == stamp)
+            .map(|e| Arc::clone(&e.summary))?;
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.tick = tick;
+        }
+        Some(hit)
+    }
+
+    fn delta_ops(&self, path: &Path, stamp: CombinedStamp) -> Option<usize> {
+        self.entries
+            .get(path)
+            .filter(|e| e.stamp == stamp)
+            .map(|e| e.delta_ops)
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        stamp: CombinedStamp,
+        summary: Arc<Value>,
+        delta_ops: usize,
+    ) {
+        if !self.entries.contains_key(&path) {
+            while self.entries.len() >= SUMMARY_CACHE_MAX {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.tick)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.insert(
+            path,
+            SummaryCacheEntry {
+                stamp,
+                summary,
+                delta_ops,
+                tick,
+            },
+        );
+    }
+
+    fn apply_own_delta(
+        &mut self,
+        path: &Path,
+        prev_stamp: CombinedStamp,
+        next_stamp: CombinedStamp,
+        delta: &RowDelta,
+    ) {
+        let Some(entry) = self.entries.get_mut(path) else {
+            return;
+        };
+        if entry.stamp != prev_stamp {
+            self.entries.remove(path);
+            return;
+        }
+        delta.apply(Arc::make_mut(&mut entry.summary));
+        self.tick = self.tick.wrapping_add(1);
+        entry.stamp = next_stamp;
+        entry.delta_ops = entry.delta_ops.saturating_add(1);
+        entry.tick = self.tick;
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+}
+
+/// Process-wide stat-keyed full custody document cache shared across `Store::open` instances so
+/// repeated resident writes (`write_row` / `change`) and `doc()` calls against an unchanged store
+/// read 0 bytes from disk while invalidating immediately on any external replacement or modification.
+static DOC_CACHE: OnceLock<Mutex<DocCache>> = OnceLock::new();
+
+/// Process-wide stat-keyed metadata summary cache (omits `bodies`) shared across `Store::open` instances so repeated
+/// `task_write` / `Record::publish` / read-only custody calls against an unchanged multi-MiB store read 0 bytes from disk.
+static SUMMARY_CACHE: OnceLock<Mutex<SummaryCache>> = OnceLock::new();
+
+fn doc_cache() -> &'static Mutex<DocCache> {
+    DOC_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![doc_cache_census()]));
+        Mutex::new(DocCache::default())
+    })
+}
+
+fn summary_cache() -> &'static Mutex<SummaryCache> {
+    SUMMARY_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![summary_cache_census()]));
+        Mutex::new(SummaryCache::default())
+    })
+}
+
+fn doc_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new("tasks.custody.doc_cache", "custody.rs:DOC_CACHE", "DOC_CACHE_MAX")
+        .bound(DOC_CACHE_MAX);
+    let Some(held) = DOC_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(held, |r, c| r.of(c.entries.len(), &c.entries))
+}
+
+fn summary_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "tasks.custody.summary_cache",
+        "custody.rs:SUMMARY_CACHE",
+        "SUMMARY_CACHE_MAX",
+    )
+    .bound(SUMMARY_CACHE_MAX);
+    let Some(held) = SUMMARY_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(held, |r, c| r.of(c.entries.len(), &c.entries))
+}
+
 pub struct Store {
     path: PathBuf,
+    delta: PathBuf,
     lock: PathBuf,
     wait: Duration,
     poll: Duration,
-    /// Stat-keyed metadata summary (omits `bodies`) so repeated read-only custody queries on an
-    /// unchanged store avoid re-reading and strict-parsing the entire multi-MiB document.
-    summary: Mutex<Option<(StoreStamp, Arc<Value>)>>,
 }
 
 impl Store {
     pub fn open(root: &Path, settings: &Settings) -> Store {
+        let path = root.join(&settings.custody_store_file);
+        let delta = delta_path_for(&path);
         Store {
-            path: root.join(&settings.custody_store_file),
+            path,
+            delta,
             lock: root.join(format!("{}.lock", settings.custody_store_file)),
             wait: settings.ledger.lock_wait,
             poll: settings.ledger.lock_poll,
-            summary: Mutex::new(None),
         }
     }
 
-    fn clear_summary(&self) {
-        *self.summary.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    fn clear_caches(&self) {
+        doc_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path);
+        summary_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path);
     }
 
-    fn cache_after_write(&self, doc: &Value) {
-        let next = regular_stamp(&self.path).map(|stamp| (stamp, strip_bodies(doc)));
-        *self.summary.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    fn delta_stamp_checked(&self) -> Result<Option<StoreStamp>, String> {
+        match std::fs::symlink_metadata(&self.delta) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(meta) if meta.is_file() => Ok(Some(stamp_of(&meta))),
+            Ok(_) => Err(format!(
+                "the custody delta {} is unreadable: not a regular file",
+                self.delta.display()
+            )),
+            Err(e) => Err(format!(
+                "the custody delta {} is unreadable: {e}",
+                self.delta.display()
+            )),
+        }
+    }
+
+    fn combined_stamp_opt(&self) -> Option<CombinedStamp> {
+        let base = regular_stamp(&self.path)?;
+        let delta = self.delta_stamp_checked().ok()?;
+        Some((base, delta))
+    }
+
+    fn cached_delta_ops(&self, stamp: CombinedStamp) -> Option<usize> {
+        if let Some(ops) = summary_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delta_ops(&self.path, stamp)
+        {
+            return Some(ops);
+        }
+        doc_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(&self.path)
+            .filter(|e| e.stamp == stamp)
+            .map(|e| e.delta_ops)
+    }
+
+    /// Record the post-rename stat of a full base document this process just published under
+    /// `self.lock` into both `DOC_CACHE` (marked `own_write = true`) and `SUMMARY_CACHE`.
+    fn cache_after_write(&self, doc: &Arc<Value>) {
+        match self.combined_stamp_opt() {
+            Some(stamp) if stamp.1.is_none() => {
+                let summary = strip_bodies(doc);
+                doc_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.path.clone(), stamp, Arc::clone(doc), true, 0, 0);
+                summary_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.path.clone(), stamp, summary, 0);
+            }
+            _ => self.clear_caches(),
+        }
+    }
+
+    /// Encode and atomically replace `custody.json` under the held lock, removing any folded
+    /// `custody.delta.jsonl` sidecar and updating both caches on success or clearing them on failure.
+    fn write_locked(&self, doc: Value) -> Result<Arc<Value>, String> {
+        let mut bytes = fleetd_infra::json::encode(&doc).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        if let Err(e) = replace_atomic(&self.path, &bytes, ReplaceOptions { mode: 0o600 }) {
+            self.clear_caches();
+            return Err(e.to_string());
+        }
+        match std::fs::remove_file(&self.delta) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                self.clear_caches();
+                return Err(format!("custody delta cleanup failed ({e})"));
+            }
+        }
+        let next = Arc::new(doc);
+        self.cache_after_write(&next);
+        Ok(next)
+    }
+
+    /// If `custody.delta.jsonl` contains lines bound to a prior base snapshot (e.g. from an
+    /// interrupted compaction), unlink the stale sidecar before appending a new delta for `base`.
+    fn drop_stale_delta_locked(&self, base: StoreStamp) -> Result<bool, String> {
+        let bytes = match self.read_delta_tail(0)? {
+            TailRead::Absent | TailRead::Shrank => return Ok(false),
+            TailRead::Bytes(b) => b,
+        };
+        let Some(first_line) = bytes.split_inclusive(|&b| b == b'\n').next() else {
+            return Ok(false);
+        };
+        if !first_line.ends_with(b"\n") {
+            return Ok(false);
+        }
+        let Ok(raw) = fleetd_infra::json::decode_strict(first_line) else {
+            return Ok(false);
+        };
+        let Ok(rec) = serde_json::from_value::<DeltaLine>(raw) else {
+            return Ok(false);
+        };
+        if rec.v == DELTA_VERSION
+            && rec.base_dev == base.0
+            && rec.base_ino == base.1
+            && rec.base_size == base.2
+        {
+            return Ok(false);
+        }
+        match std::fs::remove_file(&self.delta) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(format!(
+                "stale custody delta {} could not be removed ({e})",
+                self.delta.display()
+            )),
+        }
+    }
+
+    /// Append one O(change) delta record to `custody.delta.jsonl` under `self.lock` and fold it
+    /// into `SUMMARY_CACHE`, `DOC_CACHE`, and any open pass in place without cloning `bodies`.
+    fn append_delta_locked(
+        &self,
+        base: StoreStamp,
+        prev_delta: Option<StoreStamp>,
+        delta: &RowDelta,
+    ) -> Result<(), String> {
+        let prev_stamp = (base, prev_delta);
+        if prev_delta.is_some() && self.cached_delta_ops(prev_stamp).is_none() {
+            let _ = self.drop_stale_delta_locked(base)?;
+        }
+        let line_rec = DeltaLine {
+            v: DELTA_VERSION,
+            base_dev: base.0,
+            base_ino: base.1,
+            base_size: base.2,
+            delta: delta.clone(),
+        };
+        let mut bytes = fleetd_infra::json::encode(&line_rec).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true).mode(0o600);
+        let mut file = open_no_follow(&self.delta, &mut opts, true).map_err(|e| {
+            self.clear_caches();
+            format!("custody delta {} did not open ({e})", self.delta.display())
+        })?;
+        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_data()) {
+            self.clear_caches();
+            return Err(format!("custody delta {} write failed ({e})", self.delta.display()));
+        }
+        drop(file);
+        let next_delta = self.delta_stamp_checked().inspect_err(|_| self.clear_caches())?;
+        let next_stamp = (base, next_delta);
+        let next_offset = next_delta.map_or(0, |s| s.2);
+        summary_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_own_delta(&self.path, prev_stamp, next_stamp, delta);
+        doc_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_own_delta(&self.path, prev_stamp, next_stamp, delta, next_offset);
+        in_pass(&self.path, |p| {
+            if let Some(doc) = p.doc.as_mut() {
+                delta.apply(Arc::make_mut(doc));
+            }
+        });
+        Ok(())
+    }
+
+    fn read_delta_tail(&self, offset: u64) -> Result<TailRead, String> {
+        let unread = |why: &str| format!("the custody delta {} is unreadable: {why}", self.delta.display());
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let mut file = match open_no_follow(&self.delta, &mut opts, true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TailRead::Absent),
+            Err(e) => return Err(unread(&e.to_string())),
+        };
+        let meta = file.metadata().map_err(|e| unread(&e.to_string()))?;
+        if !meta.is_file() {
+            return Err(unread("not a regular file"));
+        }
+        let len = meta.len();
+        if len > MAX_DELTA_READ_BYTES {
+            return Err(unread("exceeds size cap"));
+        }
+        if offset > len {
+            return Ok(TailRead::Shrank);
+        }
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| unread(&e.to_string()))?;
+        }
+        let cap = MAX_DELTA_READ_BYTES.saturating_sub(offset);
+        let mut bytes = Vec::new();
+        file.take(cap.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| unread(&e.to_string()))?;
+        if bytes.len() as u64 > cap {
+            return Err(unread("exceeds size cap"));
+        }
+        Ok(TailRead::Bytes(bytes))
+    }
+
+    fn replay_delta_bytes(
+        &self,
+        doc: &mut Value,
+        base: StoreStamp,
+        bytes: &[u8],
+    ) -> Result<(usize, u64), String> {
+        let unread = |why: &str| format!("the custody delta {} is unreadable: {why}", self.delta.display());
+        let mut ops = 0usize;
+        let mut consumed = 0u64;
+        for line in bytes.split_inclusive(|&b| b == b'\n') {
+            if !line.ends_with(b"\n") {
+                // Incomplete/torn trailing line without newline: stop replay safely before it.
+                break;
+            }
+            consumed = consumed.saturating_add(line.len() as u64);
+            let trimmed = line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let raw = fleetd_infra::json::decode_strict(trimmed)
+                .map_err(|e| unread(&e.to_string()))?;
+            let rec: DeltaLine = serde_json::from_value(raw)
+                .map_err(|e| unread(&e.to_string()))?;
+            if rec.v != DELTA_VERSION {
+                return Err(unread("unsupported delta version"));
+            }
+            if rec.base_dev != base.0 || rec.base_ino != base.1 || rec.base_size != base.2 {
+                // Stale line left from a prior base snapshot before compaction cleanup.
+                continue;
+            }
+            rec.delta.apply(doc);
+            ops = ops.saturating_add(1);
+        }
+        Ok((ops, consumed))
     }
 
     pub fn task_write<T>(
@@ -385,20 +1153,66 @@ impl Store {
     ) -> Result<T, String> {
         let _held = LockGuard::exclusive_until(&self.lock, lock_deadline(self.wait), self.poll)
             .map_err(|e| format!("the custody store's lock was not had ({e}); nothing was written"))?;
-        let mut doc = self.read().map_err(|e| format!("{e}; nothing was written"))?;
+        let summary = self.doc_summary().map_err(|e| format!("{e}; nothing was written"))?;
         // Keep the exact before/after witness intact between durable preparation and settlement, even after a crash.
-        if crate::actuator::prepared_on(&doc, row_id)?.is_some() {
+        if crate::actuator::prepared_on(&summary, row_id)?.is_some() {
             return Err(format!("{row_id}: UNKNOWN: a prepared force needs recovery before another write"));
         }
-        check_fence(&doc, row_id, seat)?;
-        let holder = doc["leases"].get(row_id).and_then(|l| l["seat"].as_str()).map(str::to_owned);
+        // A seat an override force-moved off the row writes nothing more on it until the row moves again or the
+        // override is undone.
+        check_fence(&summary, row_id, seat)?;
+        let holder = summary["leases"].get(row_id).and_then(|l| l["seat"].as_str()).map(str::to_owned);
         if let Some(holder) = holder.as_deref().filter(|h| verb == "claim" && *h != seat) {
             return Err(format!("row already has active custody with {holder} (--force --reason TEXT takes it)"));
         }
+        let would_move = new_holder.is_some()
+            || summary["nouns"].get("row").and_then(|r| r.get(row_id)).is_some()
+            || holder.as_deref().is_some_and(|h| summary["nouns"].get("seat").and_then(|s| s.get(h)).is_some());
         let (value, wrote) = write()?;
-        if !wrote {
+        if !wrote || !would_move {
             return Ok(value);
         }
+        let move_err = |e: String| {
+            format!(
+                "{} was written, but its custody revision did not move ({e}); a custody reading taken before it may still act",
+                repr(row_id)
+            )
+        };
+        if let Some(base) = regular_stamp(&self.path).filter(|s| s.2 >= DELTA_MIN_BASE_BYTES) {
+            let prev_delta = self.delta_stamp_checked().map_err(&move_err)?;
+            let body_owner = match new_holder {
+                Some(_) => {
+                    let full = self.read().map_err(&move_err)?;
+                    full["bodies"]["row"][row_id]["owner"].as_str().map(str::to_owned)
+                }
+                None => None,
+            };
+            let delta = compute_row_delta(
+                &summary,
+                body_owner.as_deref(),
+                row_id,
+                holder.as_deref(),
+                new_holder,
+            );
+            if delta.is_empty() {
+                return Ok(value);
+            }
+            let prev_size = prev_delta.map_or(0, |s| s.2);
+            let prev_ops = self.cached_delta_ops((base, prev_delta)).unwrap_or(0);
+            if prev_size >= DELTA_COMPACT_BYTES
+                || prev_ops.saturating_add(1) >= DELTA_COMPACT_OPS
+            {
+                let mut doc = (*self.read().map_err(&move_err)?).clone();
+                delta.apply(&mut doc);
+                prune_finished_bodies(&mut doc);
+                self.write_locked(doc).map_err(&move_err)?;
+            } else {
+                self.append_delta_locked(base, prev_delta, &delta)
+                    .map_err(&move_err)?;
+            }
+            return Ok(value);
+        }
+        let mut doc = (*self.read().map_err(|e| format!("{e}; nothing was written"))?).clone();
         let mut moved = bump(&mut doc, "row", row_id);
         if let Some(holder) = &holder {
             moved |= bump(&mut doc, "seat", holder);
@@ -407,29 +1221,20 @@ impl Store {
             moved |= crate::actuator::Actuator::moved_in(&mut doc, row_id, owner);
         }
         if moved {
-            let mut bytes = fleetd_infra::json::encode(&doc).map_err(|e| e.to_string())?;
-            bytes.push(b'\n');
-            if let Err(e) = replace_atomic(&self.path, &bytes, ReplaceOptions { mode: 0o600 }) {
-                self.clear_summary();
-                return Err(format!(
-                    "{} was written, but its custody revision did not move ({e}); a custody reading taken before it may still act",
-                    repr(row_id)
-                ));
-            }
-            self.cache_after_write(&doc);
+            self.write_locked(doc).map_err(&move_err)?;
         }
         Ok(value)
     }
 
     /// The store document as one unlocked read sees it — no lock, no write; for callers that need `bodies`. Inside a
     /// pass ([`pass_scope`]) this is the pass's one document, refreshed by every change the pass makes under the lock.
-    pub(crate) fn doc(&self) -> Result<Value, String> {
+    pub(crate) fn doc(&self) -> Result<Arc<Value>, String> {
         if let Some(Some(hit)) = in_pass(&self.path, |p| p.doc.clone()) {
             return Ok(hit);
         }
         let got = self.read();
         if let Ok(doc) = &got {
-            in_pass(&self.path, |p| p.doc = Some(doc.clone()));
+            in_pass(&self.path, |p| p.doc = Some(Arc::clone(doc)));
         }
         got
     }
@@ -440,35 +1245,46 @@ impl Store {
     }
 
     /// Unlocked stat-keyed metadata summary of the store document (omits `bodies`, ~99% of the hub
-    /// file): serves fingerprints, pending-effect scans, digests, lease lookups, and propose-mode
-    /// replays with zero disk reads when the regular file's identity has not moved, while failing
-    /// closed on symlinks, unreadable files, or corrupt JSON.
+    /// file): serves fingerprints, pending-effect scans, digests, lease lookups, `Record::publish`
+    /// fences, and propose-mode replays with zero disk reads when the regular file's identity and
+    /// delta sidecar have not moved, while failing closed on symlinks, unreadable files, or corrupt JSON.
     pub(crate) fn doc_summary(&self) -> Result<Arc<Value>, String> {
         match std::fs::symlink_metadata(&self.path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.clear_summary();
+                self.clear_caches();
                 Ok(Arc::new(empty_store_doc()))
             }
             Ok(meta) if meta.is_file() => {
-                let stamp = stamp_of(&meta);
-                {
-                    let held = self.summary.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((cached, doc)) = held.as_ref() {
-                        if *cached == stamp {
-                            return Ok(Arc::clone(doc));
-                        }
+                let base_stamp = stamp_of(&meta);
+                let delta_stamp = match self.delta_stamp_checked() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.clear_caches();
+                        return Err(e);
                     }
+                };
+                let combined: CombinedStamp = (base_stamp, delta_stamp);
+                if let Some(hit) = summary_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&self.path, combined)
+                {
+                    return Ok(hit);
                 }
-                let doc = self.read()?;
+                let (doc, delta_ops) = self.read_with_ops()?;
                 let summary = strip_bodies(&doc);
-                let next = (regular_stamp(&self.path) == Some(stamp))
-                    .then(|| (stamp, Arc::clone(&summary)));
-                *self.summary.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                let after = self.combined_stamp_opt();
+                let mut held = summary_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if after == Some(combined) {
+                    held.insert(self.path.clone(), combined, Arc::clone(&summary), delta_ops);
+                } else {
+                    held.remove(&self.path);
+                }
                 Ok(summary)
             }
             _ => {
-                self.clear_summary();
-                self.read().map(|doc| strip_bodies(&doc))
+                self.clear_caches();
+                self.read_from_disk().map(|doc| strip_bodies(&doc))
             }
         }
     }
@@ -480,7 +1296,8 @@ impl Store {
     ) -> Result<T, E> {
         let _held = LockGuard::exclusive_until(&self.lock, lock_deadline(self.wait), self.poll)
             .map_err(|e| format!("the custody store's lock was not had ({e}); nothing was written"))?;
-        let mut doc = self.read().map_err(|e| format!("{e}; nothing was written"))?;
+        let base = self.read().map_err(|e| format!("{e}; nothing was written"))?;
+        let mut doc = (*base).clone();
         let (value, write) = match change(&mut doc) {
             Ok(got) => got,
             Err(e) => {
@@ -488,28 +1305,118 @@ impl Store {
                 return Err(e);
             }
         };
-        if write {
-            let mut bytes = fleetd_infra::json::encode(&doc).map_err(|e| e.to_string())?;
-            bytes.push(b'\n');
-            if let Err(e) = replace_atomic(&self.path, &bytes, ReplaceOptions { mode: 0o600 }) {
-                in_pass(&self.path, |p| p.doc = None);
-                self.clear_summary();
-                return Err(E::from(format!(
-                    "{} was written inside the act, but its publication failed ({e})",
-                    self.path.display()
-                )));
+        let next = if write {
+            match self.write_locked(doc) {
+                Ok(published) => published,
+                Err(e) => {
+                    in_pass(&self.path, |p| p.doc = None);
+                    return Err(E::from(format!(
+                        "{} was written inside the act, but its publication failed ({e})",
+                        self.path.display()
+                    )));
+                }
             }
-            self.cache_after_write(&doc);
-        }
+        } else {
+            base
+        };
         // The pass's next read answers what this change left under the lock: the published document, or the one it
         // read when it answered that nothing needed writing.
-        in_pass(&self.path, |p| p.doc = Some(doc));
+        in_pass(&self.path, |p| p.doc = Some(next));
         Ok(value)
     }
 
-    /// The store as one object with its two tables. An absent store is an empty one; one that does not read, or whose
-    /// revisions are not counts or whose leases name no seat, is UNKNOWN.
-    fn read(&self) -> Result<Value, String> {
+    /// Stat-keyed full custody document read backed by `DOC_CACHE` and incremental `custody.delta.jsonl`
+    /// tail replay: serves unchanged resident writes and settled external files with 0 disk bytes
+    /// read, replays only appended delta tail bytes when the base snapshot is unchanged, and fails
+    /// closed on symlinks, unreadable files, or corrupt JSON.
+    fn read(&self) -> Result<Arc<Value>, String> {
+        self.read_with_ops().map(|(doc, _)| doc)
+    }
+
+    fn read_with_ops(&self) -> Result<(Arc<Value>, usize), String> {
+        match std::fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.clear_caches();
+                Ok((Arc::new(empty_store_doc()), 0))
+            }
+            Ok(meta) if meta.is_file() => {
+                let base_stamp = stamp_of(&meta);
+                let delta_stamp = match self.delta_stamp_checked() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.clear_caches();
+                        return Err(e);
+                    }
+                };
+                let combined: CombinedStamp = (base_stamp, delta_stamp);
+                let incremental = {
+                    let mut held = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(hit) = held.get(&self.path, combined) {
+                        return Ok(hit);
+                    }
+                    held.incremental_base(&self.path, base_stamp, delta_stamp)
+                };
+                if let Some((cached_doc, prev_offset, prev_ops, base_own)) = incremental {
+                    if let TailRead::Bytes(tail) = self.read_delta_tail(prev_offset)? {
+                        let mut doc = (*cached_doc).clone();
+                        let (new_ops, consumed) = self.replay_delta_bytes(&mut doc, base_stamp, &tail)?;
+                        let next_offset = prev_offset.saturating_add(consumed);
+                        let next_ops = prev_ops.saturating_add(new_ops);
+                        let doc = Arc::new(doc);
+                        let after = self.combined_stamp_opt();
+                        let delta_settled = delta_stamp.is_none_or(is_settled);
+                        let cacheable = after == Some(combined)
+                            && (is_combined_settled(combined) || (base_own && delta_settled));
+                        let mut held = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        if cacheable {
+                            held.insert(
+                                self.path.clone(),
+                                combined,
+                                Arc::clone(&doc),
+                                false,
+                                next_offset,
+                                next_ops,
+                            );
+                        }
+                        return Ok((doc, next_ops));
+                    }
+                }
+                let mut doc = self.read_from_disk()?;
+                let (ops, consumed) = match delta_stamp {
+                    Some(_) => match self.read_delta_tail(0)? {
+                        TailRead::Absent | TailRead::Shrank => (0, 0),
+                        TailRead::Bytes(bytes) => self.replay_delta_bytes(&mut doc, base_stamp, &bytes)?,
+                    },
+                    None => (0, 0),
+                };
+                let doc = Arc::new(doc);
+                let after = self.combined_stamp_opt();
+                let mut held = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if after == Some(combined) && is_combined_settled(combined) {
+                    held.insert(
+                        self.path.clone(),
+                        combined,
+                        Arc::clone(&doc),
+                        false,
+                        consumed,
+                        ops,
+                    );
+                } else {
+                    held.remove(&self.path);
+                }
+                Ok((doc, ops))
+            }
+            _ => {
+                self.clear_caches();
+                self.read_from_disk().map(|doc| (Arc::new(doc), 0))
+            }
+        }
+    }
+
+    /// The store as one object with its two tables, read directly from disk without following
+    /// symlinks. An absent store is an empty one; one that does not read, or whose revisions are
+    /// not counts or whose leases name no seat, is UNKNOWN.
+    fn read_from_disk(&self) -> Result<Value, String> {
         #[cfg(any(test, feature = "test-support"))]
         STORE_READS.with(|n| n.set(n.get() + 1));
         let unread = |why: &str| format!("the custody store {} is unreadable: {why}", self.path.display());
@@ -540,7 +1447,7 @@ impl Store {
 /// live settings it loaded, so a pass takes each once and the next pass sees whatever changed.
 #[derive(Default)]
 pub(crate) struct Pass {
-    pub(crate) doc: Option<Value>,
+    pub(crate) doc: Option<Arc<Value>>,
     pub(crate) settings: Option<Settings>,
 }
 
@@ -648,7 +1555,7 @@ mod tests {
 
     fn scratch(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("current-custody-{tag}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetd-custody-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(dir.join("chat")).unwrap();
         dir
     }
@@ -949,11 +1856,48 @@ mod hardening_w3_tests {
         assert!(res.is_err(), "read_no_follow must cap file size");
     }
 
+    /// Serializes `hardening_w3_tests` that assert exact `DOC_CACHE`/`SUMMARY_CACHE` hit counts
+    /// and census entries so sibling tests in the same parallel binary cannot evict each other out
+    /// of the 4-slot process-wide `DOC_CACHE` mid-loop.
+    static CUSTODY_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_cache_test() -> std::sync::MutexGuard<'static, ()> {
+        CUSTODY_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Read one registered heap-census owner, synchronizing on the contended cache mutex only when a
+    /// concurrent test thread briefly holds it (`Skip::Busy`). Live census probes intentionally use
+    /// non-blocking `peek()` (`Mutex::try_lock`), so a single one-shot `registered()` call in a
+    /// parallel test binary legitimately yields `skipped: Some("skipped: busy")` with `entries == 0`.
+    fn registered_reading_when_free(
+        owner: &str,
+        wait_until_free: impl Fn(),
+    ) -> fleetd_infra::heap::Reading {
+        let busy = fleetd_infra::heap::Skip::Busy.said();
+        for _ in 0..256 {
+            let reading = fleetd_infra::heap::registered()
+                .into_iter()
+                .find(|r| r.owner == owner)
+                .unwrap_or_else(|| panic!("{owner} must be registered in heap census"));
+            if reading.skipped.is_none() {
+                return reading;
+            }
+            assert_eq!(
+                reading.skipped.as_deref(),
+                Some(busy),
+                "unexpected heap-census skip for {owner}: {reading:?}"
+            );
+            wait_until_free();
+        }
+        panic!("{owner} remained `{busy}` across 256 heap-census attempts");
+    }
+
     /// A write inside a pass refreshes the summary cache (`cache_after_write`) rather than invalidating it: the
     /// next summary read answers what the write left, with no second disk read of the store. RED when the write
     /// only clears the summary: the read after it takes the document again.
     #[test]
     fn a_write_inside_a_pass_refreshes_the_summary_without_a_reread() {
+        let _serial = lock_cache_test();
         let root = std::env::temp_dir().join(format!(
             "g5-custody-write-summary-{}-{}",
             std::process::id(),
@@ -989,5 +1933,649 @@ mod hardening_w3_tests {
             );
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn task_write_on_untracked_row_reuses_shared_summary_without_rereading_store() {
+        let _serial = lock_cache_test();
+        /// Padding size representing a multi-hundred-KiB `bodies` section in `custody.json`.
+        const BODY_PAD_BYTES: usize = 256 * 1024;
+        let root = std::env::temp_dir().join(format!(
+            "custody-task-write-cache-{}-{}",
+            std::process::id(),
+            crate::clock::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = Settings::from_values(&Map::new()).unwrap();
+        let store = Store::open(&root, &settings);
+        let pad = "x".repeat(BODY_PAD_BYTES);
+        store
+            .change::<_, String>(|doc| {
+                doc["nouns"] = serde_json::json!({"row": {"task/tracked": 1}});
+                doc["bodies"] = serde_json::json!({"seat": {"s": pad}});
+                Ok(((), true))
+            })
+            .unwrap();
+
+        // A freshly opened Store instance hits the process-wide summary cache on an untracked row.
+        let fresh = Store::open(&root, &settings);
+        let before = store_reads();
+        fresh
+            .task_write("task/untracked", "admin", "observed", || Ok(((), true)))
+            .unwrap();
+        let reads = store_reads() - before;
+        assert_eq!(
+            reads, 0,
+            "task_write on an untracked row must reuse the cached summary instead of re-reading custody.json"
+        );
+
+        // A tracked row reuses the resident-written DOC_CACHE with 0 disk reads, bumps its revision on disk,
+        // and refreshes both DOC_CACHE and SUMMARY_CACHE.
+        let before_tracked = store_reads();
+        fresh
+            .task_write("task/tracked", "admin", "observed", || Ok(((), true)))
+            .unwrap();
+        assert_eq!(store_reads() - before_tracked, 0);
+        assert_eq!(fresh.doc_summary().unwrap()["nouns"]["row"]["task/tracked"], 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resident_writes_and_reads_hit_doc_and_summary_caches_with_zero_disk_bytes() {
+        let _serial = lock_cache_test();
+        const BODY_PAD_BYTES: usize = 512 * 1024;
+        const WRITE_ROUNDS: u64 = 5;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "custody-doc-cache-warm-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = Settings::from_values(&Map::new()).unwrap();
+        let store = Store::open(&root, &settings);
+        let pad = "b".repeat(BODY_PAD_BYTES);
+
+        store
+            .change::<_, String>(|doc| {
+                doc["nouns"] = serde_json::json!({"row": {"task/1": 1}, "seat": {"alice": 1}});
+                doc["leases"] = serde_json::json!({"task/1": {"seat": "alice"}});
+                doc["bodies"] = serde_json::json!({"row": {"task/1": {"pad": pad}}});
+                Ok(((), true))
+            })
+            .unwrap();
+
+        // Both caches must be registered in fleetd_infra::heap::registered() with explicit bounds.
+        // Retry only on `Skip::Busy` because census probes use non-blocking `peek()` (`try_lock`)
+        // and sibling tests in this binary concurrently lock `DOC_CACHE`/`SUMMARY_CACHE`.
+        let doc_reading = registered_reading_when_free("tasks.custody.doc_cache", || {
+            drop(doc_cache().lock().unwrap_or_else(|e| e.into_inner()));
+        });
+        assert_eq!(doc_reading.bound, Some(DOC_CACHE_MAX));
+        assert!(doc_reading.entries >= 1, "{doc_reading:?}");
+        assert!(doc_reading.bytes.unwrap_or(0) > 0, "{doc_reading:?}");
+        let summary_reading = registered_reading_when_free("tasks.custody.summary_cache", || {
+            drop(summary_cache().lock().unwrap_or_else(|e| e.into_inner()));
+        });
+        assert_eq!(summary_reading.bound, Some(SUMMARY_CACHE_MAX));
+        assert!(summary_reading.entries >= 1, "{summary_reading:?}");
+        assert!(summary_reading.bytes.unwrap_or(0) > 0, "{summary_reading:?}");
+
+        let before_reads = store_reads();
+        let before_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        for round in 1..=WRITE_ROUNDS {
+            let fresh = Store::open(&root, &settings);
+            fresh
+                .task_write("task/1", "alice", "comment", || Ok(((), true)))
+                .unwrap();
+            let doc = fresh.doc().unwrap();
+            let summary = fresh.doc_summary().unwrap();
+            let expected_rev = 1 + round;
+            assert_eq!(doc["nouns"]["row"]["task/1"], expected_rev);
+            assert_eq!(doc["nouns"]["seat"]["alice"], expected_rev);
+            assert_eq!(summary["nouns"]["row"]["task/1"], expected_rev);
+            assert_eq!(summary["nouns"]["seat"]["alice"], expected_rev);
+            assert!(doc["bodies"]["row"]["task/1"]["pad"].is_string());
+            assert!(summary.get("bodies").is_none());
+            // Read-only change under the lock also hits DOC_CACHE with 0 disk reads.
+            fresh
+                .change::<_, String>(|d| {
+                    assert_eq!(d["nouns"]["row"]["task/1"], expected_rev);
+                    Ok(((), false))
+                })
+                .unwrap();
+        }
+        let reads = store_reads() - before_reads;
+        let rchar_delta = fleetd_infra::proc::thread_read_bytes()
+            .unwrap_or(0)
+            .saturating_sub(before_rchar);
+        assert_eq!(
+            reads, 0,
+            "repeated resident task_write + doc + doc_summary + read-only change must perform 0 disk reads"
+        );
+        assert!(
+            rchar_delta < 64 * 1024,
+            "5 resident write+read cycles over a {BODY_PAD_BYTES} B custody.json read {rchar_delta} B"
+        );
+
+        // 5 resident writes over a 512 KiB base append tiny O(change) lines to custody.delta.jsonl;
+        // cold reopen reconstructs the exact merged state from base + delta.
+        let delta_len = std::fs::metadata(&store.delta).expect("delta sidecar written").len();
+        assert!(delta_len < 4096, "5 delta appends should stay < 4 KiB, got {delta_len} B");
+        store.clear_caches();
+        let reopened = Store::open(&root, &settings).doc().unwrap();
+        assert_eq!(reopened["nouns"]["row"]["task/1"], 1 + WRITE_ROUNDS);
+        assert_eq!(reopened["nouns"]["seat"]["alice"], 1 + WRITE_ROUNDS);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Regression guard for the parallel-suite `Skip::Busy` census race: while another thread holds
+    /// `DOC_CACHE` or `SUMMARY_CACHE`, a single non-blocking `heap::registered()` snapshot returns
+    /// `skipped: Some("skipped: busy")` with `entries == 0`; `registered_reading_when_free` retries
+    /// through `Skip::Busy` and observes the live bounded entry count once the lock clears.
+    #[test]
+    fn heap_census_skip_busy_under_contended_cache_lock_is_retried_until_unskipped() {
+        let _serial = lock_cache_test();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "custody-census-skip-busy-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = Settings::from_values(&Map::new()).unwrap();
+        let store = Store::open(&root, &settings);
+        store
+            .change::<_, String>(|doc| {
+                doc["nouns"] = serde_json::json!({"row": {"task/1": 1}});
+                Ok(((), true))
+            })
+            .unwrap();
+
+        let busy = fleetd_infra::heap::Skip::Busy.said();
+        for (owner, bound, lock_doc) in [
+            ("tasks.custody.doc_cache", DOC_CACHE_MAX, true),
+            ("tasks.custody.summary_cache", SUMMARY_CACHE_MAX, false),
+        ] {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                if lock_doc {
+                    let _g = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    locked_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                } else {
+                    let _g = summary_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    locked_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }
+            });
+            locked_rx.recv().unwrap();
+
+            let contended = fleetd_infra::heap::registered()
+                .into_iter()
+                .find(|r| r.owner == owner)
+                .unwrap_or_else(|| panic!("{owner} must be registered in heap census"));
+            assert_eq!(contended.bound, Some(bound));
+            assert_eq!(contended.entries, 0, "contended peek must leave entries unknown (0): {contended:?}");
+            assert_eq!(contended.bytes, None, "contended peek must leave bytes unknown (None): {contended:?}");
+            assert_eq!(contended.skipped.as_deref(), Some(busy), "{contended:?}");
+
+            release_tx.send(()).unwrap();
+            let settled = registered_reading_when_free(owner, || {
+                if lock_doc {
+                    drop(doc_cache().lock().unwrap_or_else(|e| e.into_inner()));
+                } else {
+                    drop(summary_cache().lock().unwrap_or_else(|e| e.into_inner()));
+                }
+            });
+            holder.join().unwrap();
+
+            assert_eq!(settled.bound, Some(bound));
+            assert_eq!(settled.skipped, None, "{settled:?}");
+            assert!(settled.entries >= 1, "{settled:?}");
+            assert!(settled.bytes.unwrap_or(0) > 0, "{settled:?}");
+        }
+
+        store.clear_caches();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn external_replace_and_unsettled_overwrite_invalidate_doc_cache_immediately() {
+        let _serial = lock_cache_test();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "custody-doc-cache-inval-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = Settings::from_values(&Map::new()).unwrap();
+        let store = Store::open(&root, &settings);
+        let store_path = root.join(&settings.custody_store_file);
+
+        let encode_rev = |rev: u64| -> Vec<u8> {
+            let mut bytes = fleetd_infra::json::encode(&serde_json::json!({
+                "nouns": {"row": {"task/1": rev}},
+                "leases": {},
+                "bodies": {"row": {"task/1": {"tag": "same-len"}}}
+            }))
+            .unwrap();
+            bytes.push(b'\n');
+            bytes
+        };
+
+        // 1) Resident write populates DOC_CACHE with own_write = true.
+        store
+            .change::<_, String>(|doc| {
+                doc["nouns"] = serde_json::json!({"row": {"task/1": 1}});
+                doc["bodies"] = serde_json::json!({"row": {"task/1": {"tag": "same-len"}}});
+                Ok(((), true))
+            })
+            .unwrap();
+        let before = store_reads();
+        assert_eq!(store.doc().unwrap()["nouns"]["row"]["task/1"], 1);
+        assert_eq!(store_reads() - before, 0);
+
+        // 2) External same-size atomic replacement (new inode) immediately invalidates DOC_CACHE & SUMMARY_CACHE.
+        let v2 = encode_rev(2);
+        let v3 = encode_rev(3);
+        let v4 = encode_rev(4);
+        assert_eq!(v2.len(), v3.len());
+        assert_eq!(v3.len(), v4.len());
+        replace_atomic(&store_path, &v2, ReplaceOptions { mode: 0o600 }).unwrap();
+        let before = store_reads();
+        assert_eq!(store.doc().unwrap()["nouns"]["row"]["task/1"], 2);
+        assert_eq!(store_reads() - before, 1, "atomic replace must miss DOC_CACHE");
+        assert_eq!(store.doc_summary().unwrap()["nouns"]["row"]["task/1"], 2);
+
+        // 3) Unsettled external write is NOT cached in DOC_CACHE, so an immediate same-size in-place
+        //    overwrite inside the same kernel timestamp tick still reads fresh bytes.
+        std::fs::write(&store_path, &v3).unwrap();
+        let before = store_reads();
+        assert_eq!(store.doc().unwrap()["nouns"]["row"]["task/1"], 3);
+        assert_eq!(
+            store_reads() - before,
+            1,
+            "unsettled external file must not serve stale DOC_CACHE bytes after same-size in-place overwrite"
+        );
+
+        // 4) Once the external file settles past STORE_RACY_NS (shifted deterministically, 0 sleep),
+        //    the first read warms DOC_CACHE and subsequent reads return the exact Arc with 0 disk reads.
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let before = store_reads();
+        let first_settled = store.doc().unwrap();
+        assert_eq!(first_settled["nouns"]["row"]["task/1"], 3);
+        assert_eq!(store_reads() - before, 1);
+        let before = store_reads();
+        let second_settled = store.doc().unwrap();
+        assert_eq!(store_reads() - before, 0, "settled external file must hit DOC_CACHE");
+        assert!(Arc::ptr_eq(&first_settled, &second_settled));
+
+        // 5) External same-size atomic replacement after settling immediately invalidates DOC_CACHE.
+        replace_atomic(&store_path, &v4, ReplaceOptions { mode: 0o600 }).unwrap();
+        let before = store_reads();
+        assert_eq!(store.doc().unwrap()["nouns"]["row"]["task/1"], 4);
+        assert_eq!(store_reads() - before, 1);
+        assert_eq!(store.doc_summary().unwrap()["nouns"]["row"]["task/1"], 4);
+
+        // 6) Symlink substitution fails closed; removal clears cache and reads empty store.
+        let other = root.join("other.json");
+        std::fs::write(&other, &v4).unwrap();
+        std::fs::remove_file(&store_path).unwrap();
+        std::os::unix::fs::symlink(&other, &store_path).unwrap();
+        assert!(store.doc().is_err());
+        assert!(store.doc_summary().is_err());
+        std::fs::remove_file(&store_path).unwrap();
+        assert!(store.doc().unwrap()["nouns"].as_object().unwrap().is_empty());
+        assert!(store.doc_summary().unwrap()["nouns"].as_object().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Part 13H tooth 1: 20 consecutive tracked `write_row` mutations over a 512 KiB `custody.json`
+    /// append O(change) records (< 64 KiB total) to `custody.delta.jsonl`, never rewrite the 512 KiB
+    /// base snapshot, and read 0 bytes from the base snapshot after initial load.
+    #[test]
+    fn twenty_tracked_write_row_calls_append_o_change_deltas_without_rewriting_base() {
+        let _serial = lock_cache_test();
+        const BODY_PAD_BYTES: usize = 512 * 1024;
+        const WRITE_COUNT: u64 = 20;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "custody-ochange-20-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = Settings::from_values(&Map::new()).unwrap();
+        let store = Store::open(&root, &settings);
+        let pad = "w".repeat(BODY_PAD_BYTES);
+
+        store
+            .change::<_, String>(|doc| {
+                doc["nouns"] = serde_json::json!({"row": {"task/1": 1}, "seat": {"alice": 1}});
+                doc["leases"] = serde_json::json!({"task/1": {"seat": "alice"}});
+                doc["bodies"] = serde_json::json!({"row": {"task/1": {"status": "open", "pad": pad}}});
+                Ok(((), true))
+            })
+            .unwrap();
+
+        let base_before = regular_stamp(&store.path).expect("base stamp");
+        assert!(base_before.2 >= BODY_PAD_BYTES as u64);
+
+        let before_reads = store_reads();
+        let before_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        for step in 1..=WRITE_COUNT {
+            let fresh = Store::open(&root, &settings);
+            fresh
+                .task_write("task/1", "alice", "comment", || Ok(((), true)))
+                .unwrap();
+            assert_eq!(fresh.doc_summary().unwrap()["nouns"]["row"]["task/1"], 1 + step);
+        }
+        let reads = store_reads() - before_reads;
+        let rchar_delta = fleetd_infra::proc::thread_read_bytes()
+            .unwrap_or(0)
+            .saturating_sub(before_rchar);
+        let base_after = regular_stamp(&store.path).expect("base stamp after");
+        let delta_len = std::fs::metadata(&store.delta).expect("delta sidecar").len();
+
+        assert_eq!(base_before, base_after, "base custody.json must not be rewritten on O(change) writes");
+        assert_eq!(reads, 0, "20 tracked writes must read 0 times from base custody.json");
+        assert!(
+            rchar_delta < 64 * 1024,
+            "20 tracked writes over {BODY_PAD_BYTES} B base read {rchar_delta} B"
+        );
+        assert!(
+            delta_len > 0 && delta_len < 64 * 1024,
+            "20 O(change) delta records must stay < 64 KiB total, got {delta_len} B"
+        );
+        assert_eq!(store.doc().unwrap()["nouns"]["row"]["task/1"], 1 + WRITE_COUNT);
+        assert_eq!(store.doc().unwrap()["nouns"]["seat"]["alice"], 1 + WRITE_COUNT);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Part 13H tooth 2: cold reopen reconstructs the exact merged state (row revs, seat revs,
+    /// invalidated seat status, deactivated overrides) from `custody.json` + `custody.delta.jsonl`;
+    /// incremental external delta tail replay reads 0 bytes from base; torn trailing line is safely
+    /// ignored; corrupt complete delta lines and symlinked delta sidecars fail closed.
+    #[test]
+    fn cold_reopen_and_incremental_tail_reconstruct_merged_state_and_fail_closed_on_corrupt_or_symlink_delta() {
+        let _serial = lock_cache_test();
+        const BODY_PAD_BYTES: usize = 256 * 1024;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "custody-delta-cold-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = Settings::from_values(&Map::new()).unwrap();
+        let store = Store::open(&root, &settings);
+        let pad = "c".repeat(BODY_PAD_BYTES);
+
+        store
+            .change::<_, String>(|doc| {
+                doc["nouns"] = serde_json::json!({"row": {"task/1": 5}, "seat": {"alice": 3}});
+                doc["leases"] = serde_json::json!({"task/1": {"seat": "alice"}});
+                doc["status"] = serde_json::json!({
+                    "seats": {
+                        "alice": {"current": true, "rev": 3},
+                        "bob": {"current": true, "rev": 1}
+                    }
+                });
+                doc["overrides"] = serde_json::json!({
+                    "items": {
+                        "1": {"id": 1, "row_id": "task/1", "active": true, "new_holder": "alice", "old_holder": "carol"}
+                    }
+                });
+                doc["bodies"] = serde_json::json!({
+                    "row": {"task/1": {"status": "open", "owner": "alice", "pad": pad}}
+                });
+                Ok(((), true))
+            })
+            .unwrap();
+
+        // Handoff mutates row rev, seat rev, stale status seats, and deactivates override via delta.
+        store
+            .task_handoff("task/1", "alice", "bob", || Ok(((), true)))
+            .unwrap();
+        assert!(store.delta.exists(), "handoff over >16 KiB store should append to delta sidecar");
+
+        // Cold reopen (clear all in-process caches) reconstructs exact merged state from disk.
+        store.clear_caches();
+        let cold = Store::open(&root, &settings);
+        let doc = cold.doc().unwrap();
+        assert_eq!(doc["nouns"]["row"]["task/1"], 6);
+        assert_eq!(doc["nouns"]["seat"]["alice"], 4);
+        assert_eq!(doc["status"]["seats"]["alice"]["current"], false);
+        assert_eq!(doc["status"]["seats"]["bob"]["current"], false);
+        assert_eq!(doc["overrides"]["items"]["1"]["active"], false);
+        let summary = cold.doc_summary().unwrap();
+        assert_eq!(summary["nouns"]["row"]["task/1"], 6);
+        assert_eq!(summary["overrides"]["items"]["1"]["active"], false);
+
+        // Settle the base+delta so DOC_CACHE caches them, then simulate an external append to delta:
+        // reading the new delta tail must replay incrementally with 0 reads of base custody.json!
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        assert_eq!(cold.doc().unwrap()["nouns"]["row"]["task/1"], 6);
+        let base_stamp = regular_stamp(&cold.path).unwrap();
+        let ext_line = DeltaLine {
+            v: DELTA_VERSION,
+            base_dev: base_stamp.0,
+            base_ino: base_stamp.1,
+            base_size: base_stamp.2,
+            delta: RowDelta {
+                row_revs: BTreeMap::from([("task/1".to_owned(), 7)]),
+                seat_revs: BTreeMap::new(),
+                stale_seats: Vec::new(),
+                deactivated_overrides: Vec::new(),
+            },
+        };
+        let mut ext_bytes = fleetd_infra::json::encode(&ext_line).unwrap();
+        ext_bytes.push(b'\n');
+        // Append valid external line plus a torn trailing fragment (no newline).
+        {
+            let mut f = OpenOptions::new().append(true).open(&cold.delta).unwrap();
+            f.write_all(&ext_bytes).unwrap();
+            f.write_all(b"{\"v\":1,\"torn").unwrap();
+        }
+        let before_reads = store_reads();
+        let before_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let merged = cold.doc().unwrap();
+        let reads = store_reads() - before_reads;
+        let rchar_delta = fleetd_infra::proc::thread_read_bytes()
+            .unwrap_or(0)
+            .saturating_sub(before_rchar);
+        assert_eq!(merged["nouns"]["row"]["task/1"], 7);
+        assert_eq!(reads, 0, "incremental external delta tail replay must not re-read base custody.json");
+        assert!(
+            rchar_delta < 64 * 1024,
+            "incremental delta tail replay read {rchar_delta} B on a {BODY_PAD_BYTES} B base"
+        );
+
+        // A corrupt COMPLETE delta line (terminated by newline) must fail closed.
+        {
+            let mut f = OpenOptions::new().append(true).open(&cold.delta).unwrap();
+            f.write_all(b"}\n").unwrap();
+        }
+        assert!(cold.doc().is_err(), "corrupt complete delta line must fail closed");
+        assert!(cold.doc_summary().is_err(), "corrupt complete delta line must fail closed in summary");
+
+        // A symlinked delta sidecar must fail closed.
+        let target = root.join("other-delta.jsonl");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::remove_file(&cold.delta).unwrap();
+        std::os::unix::fs::symlink(&target, &cold.delta).unwrap();
+        assert!(cold.doc().is_err(), "symlinked delta sidecar must fail closed");
+        assert!(cold.doc_summary().is_err(), "symlinked delta sidecar must fail closed in summary");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Part 13H tooth 3: compaction (triggered both by `DELTA_COMPACT_OPS` in `Store::write_row`
+    /// and by `Actuator::snapshot`) folds `custody.delta.jsonl` into `custody.json`, unlinks the
+    /// delta sidecar, prunes unprotected finished (`closed`/`archived`/`done`/`cancelled`) bodies
+    /// shrinking file size dramatically, and preserves open/in_progress rows, protected finished
+    /// rows (active lease, active override, prepared force receipt), `nouns`, `status`, `receipts`,
+    /// `leases`, and `overrides`.
+    #[test]
+    fn compaction_and_snapshot_fold_deltas_and_prune_finished_bodies_while_preserving_active_and_protected() {
+        let _serial = lock_cache_test();
+        const FINISHED_ROWS: usize = 160;
+        const ROW_PAD_BYTES: usize = 4 * 1024;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "custody-compact-prune-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = Settings::from_values(&Map::new()).unwrap();
+        let store = Store::open(&root, &settings);
+        let pad = "f".repeat(ROW_PAD_BYTES);
+
+        store
+            .change::<_, String>(|doc| {
+                let mut nouns_row = Map::new();
+                let mut bodies_row = Map::new();
+                for i in 0..FINISHED_ROWS {
+                    let id = format!("task/fin-{i}");
+                    let status = FINISHED_ROW_STATUSES[i % FINISHED_ROW_STATUSES.len()];
+                    nouns_row.insert(id.clone(), Value::from(10));
+                    bodies_row.insert(
+                        id.clone(),
+                        serde_json::json!({"id": id, "status": status, "title": "done", "pad": pad}),
+                    );
+                }
+                // Active/open rows + finished rows protected by lease, override, and prepared force receipt.
+                for (id, status) in [
+                    ("task/open-1", "open"),
+                    ("task/prog-1", "in_progress"),
+                    ("task/leased-closed", "closed"),
+                    ("task/override-closed", "closed"),
+                    ("task/prepared-closed", "closed"),
+                ] {
+                    nouns_row.insert(id.into(), Value::from(1));
+                    bodies_row.insert(
+                        id.into(),
+                        serde_json::json!({"id": id, "status": status, "title": id, "owner": "alice"}),
+                    );
+                }
+                doc["nouns"] = serde_json::json!({"row": nouns_row, "seat": {"alice": 1}});
+                doc["leases"] = serde_json::json!({"task/leased-closed": {"seat": "alice", "iid": 1, "receipt_id": "r-lease"}});
+                doc["overrides"] = serde_json::json!({
+                    "items": {
+                        "1": {"id": 1, "row_id": "task/override-closed", "active": true, "old_holder": "bob", "new_holder": "alice"}
+                    }
+                });
+                doc["receipts"] = serde_json::json!({
+                    "r-prep": {"state": "prepared", "payload": {"action": "force", "row_id": "task/prepared-closed"}}
+                });
+                doc["status"] = serde_json::json!({"reading": {"generation": 1}, "seats": {"alice": {"current": true}}});
+                doc["bodies"] = serde_json::json!({"row": bodies_row, "seat": {"alice": {"name": "alice"}}});
+                Ok(((), true))
+            })
+            .unwrap();
+
+        let size_before = std::fs::metadata(&store.path).unwrap().len();
+        assert!(size_before > 512 * 1024, "seeded store must exceed 512 KiB, got {size_before} B");
+
+        // Run DELTA_COMPACT_OPS - 1 writes (stays in delta sidecar), then 1 more write triggers compaction.
+        for _ in 0..(DELTA_COMPACT_OPS - 1) {
+            store
+                .task_write("task/open-1", "alice", "comment", || Ok(((), true)))
+                .unwrap();
+        }
+        assert!(store.delta.exists(), "delta sidecar must exist before compaction threshold");
+
+        // The DELTA_COMPACT_OPS-th write triggers compaction + finished-body pruning.
+        store
+            .task_write("task/open-1", "alice", "comment", || Ok(((), true)))
+            .unwrap();
+        assert!(!store.delta.exists(), "compaction must unlink custody.delta.jsonl");
+
+        let size_after = std::fs::metadata(&store.path).unwrap().len();
+        assert!(
+            size_after * 10 < size_before,
+            "compaction must prune finished bodies and shrink store >10x: before={size_before} B, after={size_after} B"
+        );
+
+        // Cold reopen verifies folded delta state, pruned finished bodies, preserved nouns, and protected rows.
+        store.clear_caches();
+        let after = Store::open(&root, &settings).doc().unwrap();
+        assert_eq!(after["nouns"]["row"]["task/open-1"], 1 + DELTA_COMPACT_OPS as u64);
+        assert_eq!(after["nouns"]["row"]["task/fin-0"], 10, "pruned finished row must keep its CAS noun rev");
+        assert!(after["bodies"]["row"].get("task/fin-0").is_none(), "unprotected finished body must be pruned");
+        assert!(after["bodies"]["row"].get("task/open-1").is_some(), "open row body must be preserved");
+        assert!(after["bodies"]["row"].get("task/prog-1").is_some(), "in_progress row body must be preserved");
+        assert!(after["bodies"]["row"].get("task/leased-closed").is_some(), "leased closed row must be preserved");
+        assert!(after["bodies"]["row"].get("task/override-closed").is_some(), "overridden closed row must be preserved");
+        assert!(after["bodies"]["row"].get("task/prepared-closed").is_some(), "prepared-force closed row must be preserved");
+        assert!(after["bodies"]["seat"].get("alice").is_some(), "seat bodies must be preserved");
+        assert_eq!(after["status"]["reading"]["generation"], 1);
+        assert!(after["receipts"].get("r-prep").is_some());
+        assert!(after["leases"].get("task/leased-closed").is_some());
+        assert!(after["overrides"]["items"].get("1").is_some());
+
+        // Actuator::snapshot() also avoids re-storing finished rows and bumps rev monotonically when reopened.
+        let reopen_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_ref = std::sync::Arc::clone(&reopen_flag);
+        let actuator = Actuator::open(&root, &settings).reading(move || {
+            let now = crate::clock::now();
+            let status = if flag_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                "open"
+            } else {
+                "closed"
+            };
+            Ok(serde_json::json!({
+                "complete": true,
+                "at": now,
+                "valid_until": now + 30.0,
+                "policy_rev": 1,
+                "pools": [],
+                "rows": {
+                    "task/fin-0": {"id": "task/fin-0", "status": status, "title": "reopened"},
+                    "task/open-1": {"id": "task/open-1", "status": "open", "title": "still open"}
+                },
+                "seats": {
+                    "alice": {"name": "alice", "running": 0, "width": 6}
+                }
+            }))
+        });
+        let snap1 = actuator.snapshot();
+        assert_eq!(snap1["state"], "OK", "{snap1}");
+        let doc1 = store.doc().unwrap();
+        assert!(doc1["bodies"]["row"].get("task/fin-0").is_none(), "snapshot must not re-store finished row body");
+        assert_eq!(doc1["nouns"]["row"]["task/fin-0"], 10, "already-pruned finished row must not churn rev");
+
+        // Reopening task/fin-0 restores its body and advances its preserved CAS revision monotonically (10 -> 11).
+        reopen_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let snap2 = actuator.snapshot();
+        assert_eq!(snap2["state"], "OK", "{snap2}");
+        let doc2 = store.doc().unwrap();
+        assert!(doc2["bodies"]["row"].get("task/fin-0").is_some(), "reopened row must store its body");
+        assert_eq!(doc2["nouns"]["row"]["task/fin-0"], 11, "reopened row must bump preserved rev monotonically");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

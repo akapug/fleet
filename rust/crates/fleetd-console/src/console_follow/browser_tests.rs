@@ -229,8 +229,15 @@ impl Served {
     /// The hub's window asks, the person compares the code on their device and approves it there, and the window checks.
     fn approve_window(&self, page: &mut Page, path: &str) {
         page.open(&self.url(path));
+        // Navigation and a nonempty rectangle do not prove the first click will land on the button.
+        // Wait for the page to draw it under the pointer, then distinguish a missed click from a failed response.
+        assert!(page.within(STEP, "document.readyState === 'complete' && document.querySelector('#ask-window')"));
+        assert!(page.mouse("#ask-window", false) && page.within(STEP, "document.querySelector('#ask-window:hover')"),
+            "the request button is under the pointer");
+        page.js("document.querySelector('#ask-window').addEventListener('click', () => window.askClicked = true, {once:true})");
         assert!(page.mouse("#ask-window", true), "the window offers to ask for approval");
-        assert!(page.within(STEP, "document.querySelector('#hub-window p').textContent.startsWith('Code ')"), "the window shows a code");
+        assert!(page.is("window.askClicked"), "the request button received the browser click");
+        assert!(page.within(STEP, "document.querySelector('#hub-window p').textContent.startsWith('Code ')"), "the window shows a code after receiving the click");
         let signed = self.device("/api/owner/device", "X-Fleet-Device: sign-in\r\n", "");
         let cookie = signed.split("Set-Cookie: ").nth(1).expect("the device signs in").split(';').next().unwrap();
         let head = format!("Cookie: {cookie}\r\nX-Fleet-Page: tok\r\n");
@@ -545,7 +552,8 @@ fn conversation(mut p: Page, s: &Served, door: Door) {
     if window {
         check(!p.is("document.querySelector('button[data-read]')"), "an approved window offers no Mark read it would be refused");
         p.mouse("#rows article .txt", false);
-        check(p.is("[...document.querySelectorAll('.reacts button')].map(b => b.textContent).join() === 'Reply'"), "and Reply alone under the mouse");
+        check(p.is("[...document.querySelectorAll('.reacts button')].map(b => b.textContent).join() === '👍,🎉,🔥,❤️,👀,Reply'"), "and reactions plus Reply under the mouse");
+        check(p.mouse("#rows article .reacts button[title='React 👍']", true) && p.within(STEP, "document.querySelector('#rows article .rx-pill.mine')?.textContent === '👍 1'"), "a click reacts from an approved window");
     } else {
         check(p.mouse("button[data-read]", true), "a room with something new offers Mark read");
         check(p.within(STEP, "!document.querySelector('button[data-read]')"), "the button goes when the room is read");
