@@ -91,11 +91,15 @@ export const descriptor: RungDescriptor = {
     "path.read",
     "path.entries",
     "path.listdir",
+    "path.walk",
     "env:HOME",
     "setting:hub_cost.scan_max_entries",
     "setting:hub_cost.glob_max_entries",
     "setting:hub_cost.unsettled_recursive",
+    "setting:hub_cost.walk_max_entries",
+    "setting:hub_cost.walk_max_bytes",
     "setting:hub_cost.refuse",
+    "setting:hub_cost.cv_search",
     "setting:hub_cost.remote_suite",
     "setting:hub_cost.pyspy_nonblocking",
     "setting:hub_cost.loop_burst",
@@ -148,7 +152,6 @@ export const descriptor: RungDescriptor = {
     "setting:hub_cost.scope_adopt",
     "setting:hub_cost.scope_adopt_wait_s",
     "setting:slicelimits.oom_score_adj_tool",
-    "setting:slicelimits.oom_score_adj_harness",
     "setting:callbound.call_max_s",
     "setting:callbound.loop_max_s",
     "setting:callbound.bound_slack_s",
@@ -2796,16 +2799,58 @@ function pyLoopBurst(parsed: ShellRead, spawns: (program: string) => boolean, li
   return null;
 }
 
+function forItemCount(host: Host, w: ShellReadWord, cwd: string | null, globstar: boolean, budget: number): number | null {
+  if (!w.dynamic && !w.glob && !w.split) return braceExpansionCount(w.text);
+  // Quoting suppresses word splitting, but not the multiple elements of "$@" or "${array[@]}".
+  if (w.dynamic && !w.glob && !w.split) {
+    if (w.text.includes("$@") || /\$\{[^}]*@/.test(w.text)) return null;
+    return braceExpansionCount(w.text);
+  }
+  if (w.dynamic) return substitutionCount(w.text);
+  if (w.split || w.text.includes("{")) return null;
+  const word = starsAsBash(scanWordOf(w), globstar);
+  if (!scanListable(word) || budget <= 0) return null;
+  const [names] = globNames(host, word, cwd, budget);
+  if (names === null || (names.length === 1 && names[0] === word.text)) return null;
+  return names.length;
+}
+
+const SUBST_WHOLE = /^\$\(([\s\S]*)\)$/;
+// `head` limits lines, not words. Only credit the plain one-hash-per-line Git forms, including a simple pickaxe.
+const SUBST_HEAD = /^git[ \t]+log[ \t]+--format=%[hH](?:[ \t]+[A-Za-z0-9_./][A-Za-z0-9_./~-]*)?(?:[ \t]+-S[ \t]+(?:'[A-Za-z0-9_. /-]+'|[A-Za-z0-9_./-]+))?[ \t]*\|[ \t]*head[ \t]+(?:-n[ \t]*|--lines[= ]|-)([0-9]+)$/;
+const SUBST_SEQ = /^seq[ \t]+(?:(-?[0-9]+)[ \t]+)?(?:(-?[0-9]+)[ \t]+)?(-?[0-9]+)$/;
+const SUBST_ECHO = /^echo((?:[ \t]+[A-Za-z0-9_.:@\/+=,%-]+)+)$/;
+
+/** The words an unquoted command substitution yields, when its own text bounds them; null otherwise. */
+function substitutionCount(text: string): number | null {
+  const whole = SUBST_WHOLE.exec(text);
+  if (!whole) return null;
+  const inner = whole[1].trim();
+  const head = SUBST_HEAD.exec(inner);
+  if (head) return Number(head[1]);
+  const seq = SUBST_SEQ.exec(inner);
+  if (seq) {
+    const nums = [seq[1], seq[2], seq[3]].filter((x) => x !== undefined).map(Number);
+    const [from, step, last] = nums.length === 1 ? [1, 1, nums[0]] : nums.length === 2 ? [nums[0], 1, nums[1]] : nums;
+    if (step === 0 || !nums.every(Number.isSafeInteger) || !Number.isSafeInteger(last - from)) return null;
+    return Math.max(0, Math.floor((last - from) / step) + 1);
+  }
+  const echo = SUBST_ECHO.exec(inner);
+  if (echo) return echo[1].trim().split(/[ \t]+/).length;
+  return null;
+}
+
 function loopBurstRefusal(burst: string): string {
   return "Refused before exec: this call starts " + burst + " (hub_cost.loop_burst). A loop like it ran 372 git execs "
     + "in 20 s on the hub (12-08) and starved the owner's window. Run one process over the whole set: "
     + "`git rev-list --stdin`, `git cat-file --batch`, `git for-each-ref`, one `git log` over the range, one `jq` over "
     + "many files, or a python script that loops internally; or move it off the hub as a fab job: "
-    + "`fab test --repo . -- <cmd>`. A `for` over at most hub_cost.loop_literal_max literal words, or a loop that "
+    + "`fab test --repo . -- <cmd>`. A `for` over at most hub_cost.loop_literal_max items (literal words, a quoted "
+    + "expansion, a glob of files that exist, `$(seq 1 N)`, `$(git log --format=%h | head -N)`), or a loop that "
     + "sleeps at least hub_cost.loop_paced_sleep_s each time round, runs as written.";
 }
 
-function loopBurst(parsed: ShellRead, setting: (key: string) => Json): string | null {
+function loopBurst(host: Host, parsed: ShellRead, setting: (key: string) => Json): string | null {
   const programs = new Set(stringList(setting("hub_cost.loop_burst_programs"), "hub_cost.loop_burst_programs"));
   if (programs.size === 0) return null;
   const spawns = (program: string): boolean => programs.has(program) || (programs.has("python") && PYTHON_PROGRAM.test(program));
@@ -2835,17 +2880,29 @@ function loopBurst(parsed: ShellRead, setting: (key: string) => Json): string | 
       if (body.items === null) {
         over = "a `for` loop with no bounded literal list";
       } else {
-        const open = body.items.find((w) => w.dynamic || w.glob || w.split);
+        const first = commands[body.first];
+        const cwd = first && !first.cwd_unsettled ? first.cwd : null;
+        const budget = Math.trunc(Number(setting("hub_cost.glob_max_entries")));
+        const globstar = globstarNamed(commands);
+        let open: ShellReadWord | null = null;
+        let literal = true;
+        let totalItems = 0;
+        for (const w of body.items) {
+          const n = forItemCount(host, w, cwd, globstar, budget);
+          if (n === null) {
+            open = w;
+            break;
+          }
+          literal = literal && !w.dynamic && !w.glob && !w.split;
+          totalItems += n;
+        }
         if (open) {
           over = "a `for` over `" + open.text + "`, a list only the shell's expansion knows the length of";
+        } else if (totalItems > literalMax) {
+          over = "a `for` over " + totalItems + (literal ? " literal words" : " items") + ", over hub_cost.loop_literal_max ("
+            + literalMax + ")";
         } else {
-          let totalItems = 0;
-          for (const w of body.items) totalItems += braceExpansionCount(w.text);
-          if (totalItems > literalMax) {
-            over = "a `for` over " + totalItems + " literal words, over hub_cost.loop_literal_max (" + literalMax + ")";
-          } else {
-            continue;
-          }
+          continue;
         }
       }
     } else if (body.kind === "xargs") {
@@ -3316,16 +3373,14 @@ function pyFloatStr(value: number): string {
   return Number.isInteger(value) ? value.toFixed(1) : String(value);
 }
 
-/** `slicelimits.oom_value("tool", settings.get)`. */
+/** Floor above Orca's inherited 200 and root protect-agent-oom.service's 0 for harnesses. */
+const OOM_HARNESS_FLOOR = 200;
+
+/** `slicelimits.oom_value("tool", settings.get)`: strictly above the harness ceiling, else 900. */
 function oomToolValue(setting: (key: string) => Json): number {
-  const read = (key: string, def: number): number => {
-    const raw = setting(key);
-    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < -1000 || raw > 1000) return def;
-    return raw;
-  };
-  const tool = read("slicelimits.oom_score_adj_tool", 900);
-  const harness = read("slicelimits.oom_score_adj_harness", 100);
-  return tool > harness ? tool : 900;
+  const raw = setting("slicelimits.oom_score_adj_tool");
+  const tool = typeof raw === "number" && Number.isInteger(raw) && raw >= -1000 && raw <= 1000 ? raw : 900;
+  return tool > OOM_HARNESS_FLOOR ? tool : 900;
 }
 
 function trapOn(sig: string, body: string): string {
@@ -3676,11 +3731,24 @@ function scanListable(w: ScanWord): boolean {
   return w.glob && !(w.dynamic || w.split) && !["**", "{", "["].some((t) => w.text.includes(t));
 }
 
-/** `_expandable`. */
+// `_expandable`: a glob the scan lists itself, one bounded `path.listdir` per wildcard component (`globNames`), so
+// a wildcard in a directory component (`rust/crates/*/src`) expands to the roots it names, judged as literal roots
+// are.
 function scanExpandable(w: ScanWord): boolean {
-  const cut = w.text.lastIndexOf("/");
-  const head = cut >= 0 ? w.text.slice(0, cut) : "";
-  return scanListable(w) && !/[*?]/.test(head);
+  return scanListable(w);
+}
+
+// Whether any command of the call names bash's `globstar` (`shopt -s globstar`, `bash -O globstar`). Without it bash
+// reads `**` as `*` (the harness's shell snapshot runs `shopt -u globstar`), so `src/**/*.rs` names what `src/*/*.rs`
+// names and the scan lists it the same way.
+function globstarNamed(commands: readonly ShellCommand[]): boolean {
+  return commands.some((c) => c.words.some((w: ShellReadWord) => w.text.includes("globstar")));
+}
+
+/** A glob word as bash reads it with globstar off: a run of `*` is one `*`. */
+function starsAsBash(w: ScanWord, globstar: boolean): ScanWord {
+  if (globstar || !w.glob || w.dynamic || !w.text.includes("**")) return w;
+  return { ...w, text: w.text.replace(/\*{2,}/g, "*") };
 }
 
 /** `_computed_operand`. */
@@ -4456,18 +4524,57 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
     if (follows) unsettled.push(["recursive", unsettledWalk(program)]);
     return null;
   }
+  const measured = measuredWalk(host, program, checked, memo, follows, setting);
+  if (measured === null) {
+    if (follows) unsettled.push(["recursive", unsettledWalk(program)]);
+    return null;
+  }
   if (setting("hub_cost.unsettled_recursive") === "refuse") {
     let where: string;
     if (checked.some((p) => p === null)) {
       where = "a root this guard cannot resolve";
     } else if (homes.has(null)) {
-      where = "a root outside any git checkout";
+      where = "a root outside any git checkout" + measured;
     } else {
       where = "roots in more than one git checkout";
     }
     return "`" + program + "` walks the tree from " + where + " " + WALK_MARK;
   }
   unsettled.push(["recursive", unsettledWalk(program)]);
+  return null;
+}
+
+/** The walkers that read every file's bytes, so hub_cost.walk_max_bytes bounds their walk too; find, du, bfs, fd and a
+ *  built-in Glob read names and metadata only. */
+const WALK_CONTENT: ReadonlySet<string> = new Set(["grep", "rg", "Grep"]);
+
+function measuredWalk(host: Host, program: string, checked: readonly (string | null)[], memo: Map<string, string | null>,
+  follows: boolean, setting: (key: string) => Json): string | null {
+  const maxEntries = Math.trunc(Number(setting("hub_cost.walk_max_entries")));
+  if (!(maxEntries > 0) || checked.some((p) => p === null)) return "";
+  const content = WALK_CONTENT.has(program);
+  const maxBytes = content ? Math.trunc(Number(setting("hub_cost.walk_max_bytes"))) : 0;
+  if (content && !(maxBytes > 0)) return "";
+  const inside: Set<string> = new Set();
+  const outside: string[] = [];
+  for (const p of checked as readonly string[]) {
+    const home = checkoutOf(host, p, memo);
+    if (home === null) outside.push(p);
+    else inside.add(home);
+  }
+  if (inside.size > 1) return "";
+  const bound = "hub_cost.walk_max_entries=" + String(maxEntries) + (content ? " or hub_cost.walk_max_bytes=" + String(maxBytes) : "");
+  for (const root of outside) {
+    if (root.includes("\u0000")) return "";
+    const ask = content
+      ? { path: root, follow: follows, cap: maxEntries, names: [], max_bytes: maxBytes }
+      : { path: root, follow: follows, cap: maxEntries, names: [] };
+    const walked = host.fact("path.walk", ask) as { ok?: boolean; overflow?: boolean; bytes?: number } | null;
+    if (!walked || walked.ok !== true) {
+      return walked && walked.overflow ? " that holds more than " + bound + " (`" + root + "`)" : "";
+    }
+    if (content && typeof walked.bytes !== "number") return "";
+  }
   return null;
 }
 
@@ -4499,21 +4606,68 @@ function cvOneSession(args: readonly ScanWord[]): boolean {
   return query !== null && CV_EXACT_ID.test(query);
 }
 
-function cvReason(args: readonly ScanWord[]): string | null {
+const CV_FREEZE = "export CV_FROZEN=1\n";
+const CV_FROZEN_FORM = "`cv --frozen search 'QUERY' --limit 20`";
+const CV_RUN_HINT = "It runs as " + CV_FROZEN_FORM + " (index-only: measured 15.5 s, 8 CPU-s, 15 MB written; a search "
+  + "that is not frozen measured 60 s+ and 5.4 GB written in cv's store bookkeeping, hub_cost.cv_search). "
+  + "Exit 75 (HUB_CV_BUSY) means cv-index holds the hub's one cv lock: retry in a minute. "
+  + "`cv show <id>` reads one session, `fleet chat search WORDS` the rooms";
+
+type CvJudgement = { readonly reason: string } | "freeze" | null;
+
+function cvFrozenWord(w: ScanWord | undefined): boolean | null {
+  if (!w || w.dynamic || w.glob || w.split) return null;
+  return w.text === "1" || w.text === "true";
+}
+
+function cvJudge(args: readonly ScanWord[], frozenAssign: ScanWord | undefined, mode: string, rewritable: boolean): CvJudgement {
   let at = 0;
-  while (at < args.length && args[at].text === "--frozen" && !args[at].dynamic) at++;
+  let frozen = false;
+  while (at < args.length && args[at].text === "--frozen" && !args[at].dynamic) {
+    at++;
+    frozen = true;
+  }
   if (at === args.length || args[at].dynamic) return null;
   const verb = args[at].text;
   if (verb !== "search" && verb !== "stats") return null;
   const tail = args.slice(at + 1);
+  let scan = false;
+  let split = false;
   for (const w of tail) {
-    if (w.dynamic || w.glob || w.split || w.text === "--") break;
+    if (w.text === "--" && !w.dynamic) break;
+    if (w.split || w.glob) {
+      split = true;
+      break;
+    }
+    if (w.dynamic) continue;
     if (w.text === "-h" || w.text === "--help") return null;
+    if (w.text === "--frozen") frozen = true;
+    if (w.text === "--scan") scan = true;
   }
-  if (verb === "stats" && cvOneSession(tail)) return null;
-  return CV_MARK + verb + "` is a corpus-wide session operation, not allowed on the shared hub. "
-    + "Use `cv show <id>` for one session or `cv stats -q 'id=<id>'` for exact-ID statistics. "
-    + "For a known chat row use `fleet chat read --id <id>`. Use Fab only for an already-authorized staged corpus";
+  if (mode === "refuse") {
+    if (verb === "stats" && cvOneSession(tail)) return null;
+    return { reason: CV_MARK + verb + "` is refused on the shared hub by hub_cost.cv_search=refuse. "
+      + "Use `cv show <id>` for one session or `cv stats -q 'id=<id>'` for exact-ID statistics. "
+      + "For a known chat row use `fleet chat read --id <id>`. With hub_cost.cv_search=frozen (the shipped default) "
+      + CV_FROZEN_FORM + " runs here" };
+  }
+  if (mode === "live" || verb === "stats") return null;
+  if (scan) {
+    return { reason: CV_MARK + "search --scan` streams every transcript live instead of reading the index, the shape that "
+      + "drove the hub's load from 19 to 51 on 12-06. Drop --scan. " + CV_RUN_HINT };
+  }
+  if (split) {
+    return { reason: CV_MARK + "search` has an unquoted expansion the shell may split into flags (--scan), so its cost "
+      + "can't be judged before it runs. Quote it (`cv search \"$Q\"`). " + CV_RUN_HINT };
+  }
+  const assigned = frozenAssign === undefined ? null : cvFrozenWord(frozenAssign);
+  if (frozenAssign !== undefined && assigned !== true) {
+    return { reason: CV_MARK + "search` with CV_FROZEN set to anything but 1 or true runs cv's store bookkeeping on the "
+      + "shared hub. Drop that assignment. " + CV_RUN_HINT };
+  }
+  if (frozen || assigned === true) return null;
+  if (!rewritable) return { reason: CV_MARK + "search` from this tool is not frozen and this rule can't add it. " + CV_RUN_HINT };
+  return "freeze";
 }
 
 const SCAN_PROGRAMS: ReadonlySet<string> = new Set(["find", "bfs", "fd", "rg", "grep", "du", "journalctl"]);
@@ -4533,21 +4687,26 @@ function literalCdDir(commands: readonly ShellCommand[], target: ShellCommand): 
 /** `scan_reason(scan_commands(call), call.environ, call.read.cwd_unsettled)` on the host's reads: the refusal reason,
  *  null when the scan passes, or SCAN_DEFER (thrown) where only a read this host does not make could say. */
 function nativeScanReason(host: Host, parsed: { readonly commands: readonly ShellCommand[]; readonly cwd_unsettled: boolean },
-  setting: (key: string) => Json, unsettled: Unsettled[]): string | null {
+  setting: (key: string) => Json, unsettled: Unsettled[], cv: { freeze: boolean; readonly rewritable: boolean }): string | null {
   let protectedRoots: string[] | null = null;
   let cap: number | null = null;
   let entriesCap = 0;
   let used = 0;
   let named = 0;
+  const globstar = globstarNamed(parsed.commands);
   for (const c of parsed.commands) {
     if (c.origin === "remote") continue;
     if (CV_PROGRAM.test(c.program)) {
-      const cv = cvReason(c.args.map(scanWordOf));
-      if (cv !== null) return cv;
+      const said = setting("hub_cost.cv_search");
+      const frozenAssign = c.assigns.CV_FROZEN;
+      const judged = cvJudge(c.args.map(scanWordOf), frozenAssign === undefined ? undefined : scanWordOf(frozenAssign),
+        typeof said === "string" ? said : "frozen", cv.rewritable);
+      if (judged === "freeze") cv.freeze = true;
+      else if (judged !== null) return judged.reason;
       continue;
     }
     if (!SCAN_PROGRAMS.has(c.program)) continue;
-    const args = c.args.map(scanWordOf);
+    const args = c.args.map((w: ShellReadWord) => starsAsBash(scanWordOf(w), globstar));
     const journal = journalReason(c.program, args);
     if (journal) return journal;
     const roots = scanRoots(c.program, args);
@@ -5587,8 +5746,9 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   }
   // `refused = tail.measured("hub-cost/scan", scan_refusal, call)`: first, before any other part of the rung.
   let scanWhy: string | null = null;
+  const cv = { freeze: false, rewritable: facts.tool === "Bash" };
   try {
-    scanWhy = nativeScanReason(host, { commands: scanCommands, cwd_unsettled: parsed.cwd_unsettled }, setting, unsettled);
+    scanWhy = nativeScanReason(host, { commands: scanCommands, cwd_unsettled: parsed.cwd_unsettled }, setting, unsettled, cv);
   } catch (raised) {
     if (raised === SCAN_DEFER) {
       unsettled.push(["scan", "filesystem metadata could not be read for scan precheck"]);
@@ -5697,6 +5857,8 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       found = found.filter((entry) => !movedIds.has(entry.id));
     }
   }
+  // `hub_cost.cv_search=frozen`: an unfrozen `cv search` runs index-only, every cv of the call inheriting the export.
+  if (cv.freeze) rewritten = CV_FREEZE + (rewritten ?? facts.command ?? "");
 
   for (const entry of found) {
     const rawCmd = rawById.get(entry.id);
@@ -5802,6 +5964,11 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       : {};
   const background = facts.tool === "Monitor" || given.run_in_background === true;
   const notes: string[] = [];
+  if (cv.freeze) {
+    notes.push("[fleet] `cv search` runs index-only on the hub (CV_FROZEN=1 exported first, hub_cost.cv_search=frozen): the "
+      + "unfrozen form measured 60 s+ and 5.4 GB written in cv's store bookkeeping, the frozen one 15.5 s. The index is at "
+      + "most cv-index.timer's interval behind; `cv show <id>` reads one session as it is now.");
+  }
   let notedLong = false;
 
   if (keys.length > 0) {
@@ -6013,7 +6180,7 @@ function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsett
   if (facts.tool !== null && SEARCH_TOOLS.includes(facts.tool)) return judgeSearchTool(facts, host, setting, unsettled);
 
   if ((facts.tool === "Bash" || facts.tool === "Monitor") && Boolean(setting("hub_cost.loop_burst"))) {
-    const burst = loopBurst(host.fact("shell.parse"), setting);
+    const burst = loopBurst(host, host.fact("shell.parse"), setting);
     if (burst !== null) {
       return { kind: "refuse", reason: loopBurstRefusal(burst) };
     }

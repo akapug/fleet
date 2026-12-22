@@ -7,7 +7,7 @@ use crate::render::{
 };
 use crate::rows::{read_checked, Checked};
 use crate::settings::Settings;
-use crate::store::{dm_room, seat_key, slug, ChatStore, DM_PREFIX};
+use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
 use fleetd_infra::duty::Refusal;
 use serde_json::{json, Map, Value};
 
@@ -561,24 +561,22 @@ pub(crate) fn receipt(printed: &[(usize, &Row, Option<Line>)]) -> Value {
 
 /// delivery.py remember: the [n] -> row id pairs one read printed, for the seat it ran as. Never fails the read.
 fn remember(r: &Reader, room: &str, prefix: &Prefix, printed: &[(usize, &Row, Option<Line>)], session: Option<&str>) {
-    let (mut numbers, mut cut) = (Map::new(), Map::new());
+    let mut ords = std::collections::BTreeMap::new();
+    let mut items = Vec::new();
     for (i, m, line) in printed {
         let (Some(line), Some(n)) = (line, prefix.ordinal(*i)) else { continue };
         let id = field(m, "id", "");
         if is_row_id(&id) {
-            (if line.partial { &mut cut } else { &mut numbers }).insert(n.to_string(), Value::String(id));
+            ords.insert(*i, n.to_string());
+            items.push(crate::delivery::Printed {
+                index: *i,
+                id: Some(id),
+                text: Some(line.text.clone()),
+                partial: line.partial,
+            });
         }
     }
-    let sid8 = session.filter(|s| !s.is_empty()).map(|s| slug(s).chars().take(8).collect::<String>());
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    let doc = json!({"room": room, "ts": now, "session": sid8, "delegate": false, "rows": numbers, "cut": cut});
-    let path = r.store.state_path("lastread", &format!("{}.json", seat_key(r.seat)));
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(bytes) = serde_json::to_vec(&doc) {
-        let _ = crate::store::atomic_write(&path, &bytes);
-    }
+    crate::delivery::remember(r.store, r.settings, room, &ords, &items, r.seat, session);
 }
 
 /// A room authorized for reading, with its canonical storage target and exact path pinned at
@@ -1109,7 +1107,9 @@ pub fn read_answer(
         total = fallback_src.total();
         fault = fallback_src.fault.clone();
         if let Some(anchor) = after {
-            let matches = fallback_src.matching(anchor);
+            // The printed short id is a prefix: exact matches win, else a unique prefix of 4+ chars.
+            let exact = fallback_src.matching(anchor);
+            let matches = if exact.is_empty() { fallback_src.matching_prefix(anchor) } else { exact };
             if fault.is_some() || matches.len() != 1 {
                 let reason = fault.clone().unwrap_or_else(|| if matches.is_empty() { "anchor absent".into() } else { "anchor ambiguous".into() });
                 return Ok(refused(format!("fleet chat: --after continuation unavailable ({reason}); reset required, nothing printed or consumed. Read the room deliberately with --since 0 (budgeted pages), or inspect only its newest rows with --limit N; that is not a complete unread recovery.")));

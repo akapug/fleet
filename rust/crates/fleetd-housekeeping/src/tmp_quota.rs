@@ -968,7 +968,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tmp-quota-unreadable-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let conf = TmpQuotaConfig { paths: vec![root.to_string_lossy().into_owned()], ..Default::default() };
+        // This pass owns the simulated 95% reading even when the temp directory shares a device with / or ~.
+        let conf = TmpQuotaConfig { paths: vec![root.to_string_lossy().into_owned()], disk_paths: vec![], ..Default::default() };
         let pager = |_: &str| true;
         // Positive control: no record yet reads as none and a RED pass writes one.
         let (rc, lines) = run_pass_with(&conf, &root, 1_800_000_000.0, true, 1000, &|_| Ok((95.0, 10.0)), &|_, _| None, &|_, _| None, &[], &pager);

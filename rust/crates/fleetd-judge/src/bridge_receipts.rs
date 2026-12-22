@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Durable transition receipt persistence for `fleetd-gates::bridge::GateLandCoordinator`.
+//! Durable transition receipt persistence for `fleetd-judge::bridge::GateLandCoordinator`.
 //!
 //! Every admitted CAS ref transition is bound to the exact tuple:
 //! `(trunk, destination_ref, observed_base, candidate_tree, declaration_version)`

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use super::git::Repo;
+use super::git::{Repo, GIT_TIMEOUT};
 use super::hostpath;
 
 pub const TAG: &str = "[fab shared-history]";
@@ -72,13 +72,13 @@ fn git(repo: &Repo, args: &[&str], feed: Option<&str>, timeout: Duration, env: &
 }
 
 fn g(repo: &Repo, args: &[&str], feed: Option<&str>) -> Result<(i32, String, String), String> {
-    git(repo, args, feed, Duration::from_secs(60), &[], &[])
+    git(repo, args, feed, GIT_TIMEOUT, &[], &[])
 }
 
 type Config = Vec<(String, String)>;
 
 fn remote_config(repo: &Repo) -> Option<Config> {
-    let (rc, out, _) = git(repo, &["config", "-z", "--get-regexp", r"^(remote|url)\."], None, Duration::from_secs(60), &[], &["GIT_CONFIG"]).ok()?;
+    let (rc, out, _) = git(repo, &["config", "-z", "--get-regexp", r"^(remote|url)\."], None, GIT_TIMEOUT, &[], &["GIT_CONFIG"]).ok()?;
     if rc != 0 && rc != 1 {
         return None;
     }

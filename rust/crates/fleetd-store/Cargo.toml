@@ -17,6 +17,9 @@ base64ct = { version = "=1.8.3", features = ["alloc"] }
 fleetd-infra = { path = "../fleetd-infra" }
 # Unified rusqlite feature set across the workspace (backup + limits + hooks) so `-p` builds reuse the `--workspace` warm slot.
 rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
+# Transitive feature unification (rusqlite -> hashlink -> hashbrown -> ahash -> once_cell): rustls enables once_cell/std,
+# so unifying std here keeps every rusqlite-reaching `-p <crate>` build on the same metadata hash as `--workspace`.
+once_cell = { version = "=1.21.4", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 

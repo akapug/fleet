@@ -152,6 +152,7 @@ struct ProofCache {
     root_cache: Option<RootCache>,
     conn: Option<Connection>,
     has_attempts: Option<bool>,
+    has_jobs_queue: Option<bool>,
     data_version: Option<i64>,
     watermark: i64,
     disk_loaded: bool,
@@ -827,6 +828,7 @@ impl FabProofReader {
             let _ = conn.execute_batch("PRAGMA cache_size = -1024;");
             cache.conn = Some(conn);
             cache.has_attempts = None;
+            cache.has_jobs_queue = None;
             cache.data_version = None;
         }
 
@@ -879,6 +881,23 @@ impl FabProofReader {
                     .query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'", [], |_| Ok(true))
                     .unwrap_or(false);
                 cache.has_attempts = Some(v);
+                v
+            }
+        };
+        let has_jobs_queue = match cache.has_jobs_queue {
+            Some(v) if key_same => v,
+            _ => {
+                let v = cache
+                    .conn
+                    .as_ref()
+                    .expect("connection opened")
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='jobs' AND name='jobs_queue'",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                cache.has_jobs_queue = Some(v);
                 v
             }
         };
@@ -941,25 +960,57 @@ impl FabProofReader {
             }
             let pending: Vec<(String, String)> = cache.pending.keys().cloned().collect();
             if !pending.is_empty() {
-                let mut state_stmt = conn
-                    .prepare_cached("SELECT state FROM jobs WHERE project_id = ?1 AND job_id = ?2")
-                    .map_err(|e| format!("the fab job database {} did not prepare ({e})", db_path.display()))?;
+                // When `jobs_queue(state, project_id, job_id)` exists, one static query over the
+                // four non-terminal states is satisfied entirely from the covering index, touching
+                // zero wide `jobs` table pages when held pending jobs remain active, with no
+                // dynamic SQL, no cross-product false matches, and no SQLite variable-limit cap.
+                // Only keys that left the active set (or all pending keys when the index is
+                // absent) fall through to the exact per-key state lookup.
+                let to_probe: Vec<(String, String)> = if has_jobs_queue {
+                    let mut active_stmt = conn
+                        .prepare_cached(
+                            "SELECT project_id, job_id FROM jobs \
+                             WHERE state IN ('ACCEPTED','DISPATCHED','RUNNING','CANCEL_REQUESTED')",
+                        )
+                        .map_err(|e| format!("the fab job database {} did not prepare ({e})", db_path.display()))?;
+                    let active_rows = active_stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(|e| format!("the fab job database {} did not query ({e})", db_path.display()))?;
+                    let mut active_keys: std::collections::HashSet<(String, String)> =
+                        std::collections::HashSet::new();
+                    for row in active_rows {
+                        let key = row
+                            .map_err(|e| format!("the fab job database {} did not read ({e})", db_path.display()))?;
+                        active_keys.insert(key);
+                    }
+                    pending
+                        .into_iter()
+                        .filter(|key| !active_keys.contains(key))
+                        .collect()
+                } else {
+                    pending
+                };
                 let mut finished_keys: Vec<(String, String)> = Vec::new();
-                for key in pending {
-                    match state_stmt.query_row(params![&key.0, &key.1], |r| r.get::<_, String>(0)) {
-                        Ok(state) if is_terminal_state(&state) => {
-                            cache.pending.remove(&key);
-                            delta.record_pending_del(key.clone());
-                            finished_keys.push(key);
-                            dirty = true;
+                if !to_probe.is_empty() {
+                    let mut state_stmt = conn
+                        .prepare_cached("SELECT state FROM jobs WHERE project_id = ?1 AND job_id = ?2")
+                        .map_err(|e| format!("the fab job database {} did not prepare ({e})", db_path.display()))?;
+                    for key in to_probe {
+                        match state_stmt.query_row(params![&key.0, &key.1], |r| r.get::<_, String>(0)) {
+                            Ok(state) if is_terminal_state(&state) => {
+                                cache.pending.remove(&key);
+                                delta.record_pending_del(key.clone());
+                                finished_keys.push(key);
+                                dirty = true;
+                            }
+                            Ok(_) => {}
+                            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                                cache.pending.remove(&key);
+                                delta.record_pending_del(key);
+                                dirty = true;
+                            }
+                            Err(e) => return Err(format!("the fab job database {} did not read ({e})", db_path.display())),
                         }
-                        Ok(_) => {}
-                        Err(rusqlite::Error::QueryReturnedNoRows) => {
-                            cache.pending.remove(&key);
-                            delta.record_pending_del(key);
-                            dirty = true;
-                        }
-                        Err(e) => return Err(format!("the fab job database {} did not read ({e})", db_path.display())),
                     }
                 }
                 if !finished_keys.is_empty() {
@@ -2402,6 +2453,98 @@ mod hardening_tests {
         assert!(reloaded.iter().any(|j| j.job_id == "j_legacy_pend" && j.finished == Some(2200.0)));
         assert!(reloaded.iter().any(|j| j.job_id == "j_after_legacy" && j.finished == Some(2265.0)));
         assert_eq!(file_identity(&base_file), legacy_id);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof_jobs_pending_covering_index_handles_multi_project_large_pending_and_deletes() {
+        let dir = std::env::temp_dir().join(format!(
+            "proof-jobs-covering-qc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fab_home = dir.join("fab");
+        let global = dir.join("global");
+        let fabd_root = dir.join("fabd-node");
+        let state = fabd_root.join("state");
+        std::fs::create_dir_all(fab_home.join("_global")).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::to_vec(&json!({"fabd_node.root": fabd_root.to_str().unwrap()})).unwrap(),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(state.join("fabd.sqlite3")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE jobs (project_id TEXT, job_id TEXT, repo_id TEXT, state TEXT, revision INTEGER, kind TEXT, cpu_millicores INTEGER, scratch_bytes INTEGER, wall_ms INTEGER, selected_node_id TEXT, op_id TEXT, PRIMARY KEY (project_id, job_id));
+             CREATE INDEX jobs_queue ON jobs (state, project_id, job_id);
+             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec BLOB, created_at INTEGER, PRIMARY KEY (project_id, job_id));
+             CREATE TABLE job_results (project_id TEXT, job_id TEXT, exit_code INTEGER, reason TEXT, log_ref TEXT, finished_at INTEGER, PRIMARY KEY (project_id, job_id));
+             CREATE TABLE attempts (project_id TEXT, job_id TEXT, effect_key TEXT, attempt_id TEXT, fence INTEGER, node_id TEXT, node_fence INTEGER, lease_until INTEGER, state TEXT, executor_report BLOB, PRIMARY KEY (project_id, job_id, attempt_id));",
+        )
+        .unwrap();
+
+        let insert_row = |tx: &rusqlite::Transaction<'_>, proj: &str, jid: &str, st: &str, kind: &str, cr: i64| {
+            let spec = with_record_blob(
+                json!({"argv": ["cargo", "test"], "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+                json!({"created_ms": cr * 1000, "extra": {"kind": kind}}),
+            );
+            tx.execute(
+                "INSERT INTO jobs VALUES (?1, ?2, 'r', ?3, 1, ?4, 1000, 0, 60000, 'n1', ?2)",
+                rusqlite::params![proj, jid, st, kind],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO job_specs VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![proj, jid, spec, cr],
+            )
+            .unwrap();
+        };
+
+        // 1. Cross-product pair: (proj_a, j_cross_1) and (proj_b, j_cross_2) are RUNNING,
+        //    while (proj_a, j_cross_2) and (proj_b, j_cross_1) are already SUCCEEDED (out of window).
+        // 2. 1,100 RUNNING pending TEST jobs across two projects (exceeds SQLite's historical 999
+        //    variable limit by >2x if bound via IN-lists).
+        let tx = conn.unchecked_transaction().unwrap();
+        insert_row(&tx, "proj_a", "j_cross_2", "SUCCEEDED", "TEST", 500);
+        insert_row(&tx, "proj_b", "j_cross_1", "SUCCEEDED", "TEST", 500);
+        insert_row(&tx, "proj_a", "j_cross_1", "RUNNING", "TEST", 2000);
+        insert_row(&tx, "proj_b", "j_cross_2", "RUNNING", "TEST", 2001);
+        for i in 0..1100i64 {
+            let proj = if i % 2 == 0 { "proj_a" } else { "proj_b" };
+            insert_row(&tx, proj, &format!("j_many_{i:04}"), "RUNNING", "TEST", 2100 + i);
+        }
+        tx.commit().unwrap();
+
+        let reader = proof_jobs(&fab_home, &global);
+        let p1 = reader(1500.0).expect("cold pass with 1102 pending jobs");
+        assert!(p1.is_empty(), "all in-window jobs are RUNNING");
+
+        // Trigger a data_version bump with an unrelated BUILD row: must neither fail SQLite's
+        // variable limit nor false-match cross-product terminal rows (proj_a, j_cross_2) / (proj_b, j_cross_1).
+        conn.execute(
+            "INSERT INTO jobs VALUES ('proj_c', 'j_build', 'r', 'SUCCEEDED', 1, 'BUILD', 1000, 0, 1000, 'n1', 'jb')",
+            [],
+        )
+        .unwrap();
+        let p2 = reader(1500.0).expect("steady pass with 1102 pending jobs");
+        assert!(p2.is_empty(), "cross-product terminal rows must not leak into proof_jobs: {p2:?}");
+
+        // Delete (proj_a, j_cross_1) and finish (proj_b, j_cross_2): deleted job disappears cleanly
+        // without error or phantom ProofJob, finished job appears immediately.
+        conn.execute("DELETE FROM jobs WHERE project_id = 'proj_a' AND job_id = 'j_cross_1'", []).unwrap();
+        conn.execute("UPDATE jobs SET state = 'SUCCEEDED' WHERE project_id = 'proj_b' AND job_id = 'j_cross_2'", []).unwrap();
+        conn.execute("INSERT INTO job_results VALUES ('proj_b', 'j_cross_2', 0, '', NULL, 2500)", []).unwrap();
+        let p3 = reader(1500.0).expect("pass after delete + finish");
+        assert_eq!(p3.len(), 1, "only finished (proj_b, j_cross_2) should appear: {p3:?}");
+        assert_eq!(p3[0].job_id, "j_cross_2");
+        assert_eq!(p3[0].finished, Some(2500.0));
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);

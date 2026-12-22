@@ -14,12 +14,14 @@ pub mod alloc;
 pub mod account;
 pub mod argv;
 pub mod attribution;
+pub mod breakglass;
 #[cfg(unix)]
 pub mod checkpoint;
 pub mod child;
 pub mod claimsbook;
 pub mod codexreset;
 pub mod crypto;
+pub mod device_map;
 pub mod duty;
 pub mod fabhome;
 /// A stat-keyed cache of whole and tail file reads: an unchanged file's second read moves 0 bytes.
@@ -31,8 +33,11 @@ pub mod friction;
 pub mod fs;
 pub mod glob;
 #[cfg(unix)]
+pub mod hand_start;
+#[cfg(unix)]
 pub mod heap;
 pub mod http;
+pub mod install_kind;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod isolation;
 pub mod json;
@@ -68,6 +73,7 @@ pub mod revlist_cache;
 pub mod routeread;
 pub mod scoped_env;
 pub mod seat_exemption;
+pub mod spawnreserve;
 pub mod seat_name;
 pub mod session_gate;
 pub mod settings_keyed;

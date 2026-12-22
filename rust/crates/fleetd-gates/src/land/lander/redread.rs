@@ -18,6 +18,10 @@ pub(crate) fn run_key(tip: &str, since: f64) -> String {
     format!("cure-{}-{}", &digest[..12], since as i64)
 }
 
+pub(crate) fn holds_red(state: Option<&str>) -> bool {
+    matches!(state, Some("OPEN" | "CONFLICT" | "NO_CURE"))
+}
+
 pub(crate) fn owed_episode(judged: Option<&Map<String, Value>>, episodes: &[Value]) -> Vec<Value> {
     let Some(judged) = judged else { return Vec::new() };
     let Some(sha) = judged.get("sha").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Vec::new() };
@@ -34,7 +38,7 @@ pub(crate) fn owed_episode(judged: Option<&Map<String, Value>>, episodes: &[Valu
         .collect();
     let covered: Vec<&str> = episodes
         .iter()
-        .filter(|e| e.get("state").and_then(Value::as_str) == Some("OPEN"))
+        .filter(|e| holds_red(e.get("state").and_then(Value::as_str)))
         .flat_map(|e| e.get("tests").and_then(Value::as_array).into_iter().flatten())
         .filter_map(Value::as_str)
         .collect();

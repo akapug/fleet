@@ -83,12 +83,16 @@ fn lane_name(lane: &str) -> &str {
     name.strip_prefix("lane/").unwrap_or(name)
 }
 
+/// The latch lock's poll interval: well under the shortest wait bound any caller passes (git timeouts and the
+/// push.tests_reuse_lock_s wait), so a queued land notices release promptly without spinning.
+const LATCH_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
 pub(super) fn latch_lock(path: &Path, bound: std::time::Duration) -> Result<fleetd_infra::fs::LockGuard, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let lock = PathBuf::from(format!("{}.lock", path.display()));
-    fleetd_infra::fs::LockGuard::exclusive_until(&lock, std::time::Instant::now() + bound, std::time::Duration::from_millis(10))
+    fleetd_infra::fs::LockGuard::exclusive_until(&lock, std::time::Instant::now() + bound, LATCH_POLL)
         .map_err(|e| format!("{}: {e}", lock.display()))
 }
 

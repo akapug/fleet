@@ -11,9 +11,12 @@ pub mod backlog;
 pub mod agentmint;
 pub mod bodies;
 pub mod carry;
+pub mod carryoptin;
 pub mod now;
+pub mod openrows;
 pub mod census;
 pub mod census_cache;
+pub mod accountpage;
 pub mod cliprompt;
 pub mod clock;
 pub mod corpus;
@@ -56,6 +59,7 @@ pub mod lead;
 pub mod lifecycle;
 pub mod nodedrain;
 pub mod notes;
+pub mod orcaroll;
 pub mod panewake_watches;
 pub mod panequota;
 pub mod panetail;
@@ -98,6 +102,7 @@ pub mod walldoor;
 pub mod wallfront;
 pub mod wallpark;
 pub mod wallparksrc;
+pub mod wallstate;
 pub mod wallturn;
 pub mod fleet;
 pub mod fleetdrain;
@@ -116,6 +121,9 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(who::census());
     out.extend(working::census());
     out.extend(carry::census());
+    out.extend(exemptions::census());
+    out.extend(devinstore::census());
+    out.extend(identity::census());
     out
 }
 

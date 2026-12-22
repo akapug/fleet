@@ -11,9 +11,9 @@ mod alone;
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fab: jobs, nodes, placement, execution";
 
-pub mod client_cli; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon;
+pub mod accepts; pub mod client_cli; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon;
 pub mod write_rate;
-pub mod docker_gc; pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod job_secrets; pub mod jobmeter; pub mod kind_identity;
+pub mod docker_gc; pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod jobmeter; pub mod kind_identity;
 pub mod measured_speed;
 mod node_defaults;
 pub mod node_gc;
@@ -21,6 +21,7 @@ pub mod node_gc_classes;
 pub mod event_ledger; pub mod failures; pub mod finished_history; pub mod gate_calm; pub mod grant_release; pub mod reserves; pub mod light_node; pub mod land_bridge;
 pub mod pass_overs;
 pub mod queue_waits;
+mod admission;
 pub mod resource_meter;
 mod requirements;
 pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
@@ -120,6 +121,8 @@ pub const DEFAULT_CONFIG_FILE_NAME: &str = "fabd.json";
 pub const DEFAULT_SOCKET_FILE_NAME: &str = "fabd.sock"; pub const DEFAULT_CLAIMS_FILE_NAME: &str = ".claims.json";
 pub const DEFAULT_DISK_WORK_PATH: &str = "/work"; pub const DEFAULT_DISK_WORK_WARN_PCT: u64 = 90; pub const DEFAULT_DISK_WORK_REFUSE_PCT: u64 = 97;
 pub const DEFAULT_RANK_TIE_MARGIN: f64 = 0.2;
+/// placement.floor_reads_measured_speed: a speed floor reads the speed the ranking reads (declared x measured factor).
+pub const DEFAULT_FLOOR_READS_MEASURED_SPEED: bool = true;
 pub const DEFAULT_MEASURED_SPEED_MIN_WALL_S: u64 = 30;
 pub const DEFAULT_MEASURED_SPEED_HALF_LIFE_S: u64 = 10_800;
 pub const DEFAULT_MEASURED_SPEED_PRIOR: f64 = 2.0;
@@ -265,6 +268,56 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// `base64_encode`'s inverse: padded standard base64 and nothing else (no whitespace, no stray low bits).
+pub(crate) fn base64_decode_strict(input: &str) -> Result<Vec<u8>, FabError> {
+    let bad = || FabError::bad_request("not strict base64");
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(bad());
+    }
+    let decode_char = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let total_chunks = bytes.len() / 4;
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        if pad > 2 || (pad > 0 && !is_last) {
+            return Err(bad());
+        }
+        let v0 = decode_char(chunk[0]).ok_or_else(bad)?;
+        let v1 = decode_char(chunk[1]).ok_or_else(bad)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if pad == 2 {
+            if chunk[2] != b'=' || (v1 & 0x0f) != 0 {
+                return Err(bad());
+            }
+        } else {
+            let v2 =
+                decode_char(chunk[2]).ok_or_else(bad)?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if pad == 1 {
+                if (v2 & 0x03) != 0 {
+                    return Err(bad());
+                }
+            } else {
+                let v3 = decode_char(chunk[3])
+                    .ok_or_else(bad)?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -303,11 +356,19 @@ pub struct FabConfig {
     /// placement.admit_overcommit_max x the node's measured free threads above placement.admit_idle_floor_pct of them;
     /// placement.admit_by_measured false counts every grant whole against claim capacity (the rollback).
     pub admit_overcommit_max: f64, pub admit_idle_floor_pct: f64, pub admit_by_measured: bool,
+    /// placement.pin_hold_overcommit: the overcommit an elastic ask beside a strict pin's hold (JobEngine PinHold) is
+    /// admitted at, over the measured free threads that already leave the pin's kept cores out. None (the default): the
+    /// placement.admit_overcommit_max in force. 1.0 admits nothing past those free threads.
+    pub pin_hold_overcommit: Option<f64>,
     /// placement.gate_min_cores: the most of a running land gate's grant its node guarantees (JobEngine::guaranteed_of),
     /// and the idle-resize floor for a non-strict p0 job, up to its ask (JobEngine::p0_idle_floor).
     pub gate_min_cores: u32,
     pub rank_by_finish_all: bool, pub finish_wait_max_s: u64, pub finish_runs_min: usize,
     pub pack_first: bool,
+    /// placement.floor_reads_measured_speed: a speed floor reads each node's declared speed times its measured factor
+    /// once that evidence weighs at least placement.measured_speed_prior (JobEngine::floor_speeds); false reads the
+    /// catalog speed alone.
+    pub floor_reads_measured_speed: bool,
     /// placement.pack_sleepable_last: inside that band, after the class and before the busier node, an always-on node
     /// takes the job before one autosleep can turn off (node_power::can_autosleep), so the node that can sleep drains
     /// and does.
@@ -345,6 +406,9 @@ pub struct FabConfig {
     #[serde(skip)] pub settings_ledger: Option<PathBuf>,
     /// fabd's `--settings` file, read over fabd.json at each start: config.set refuses a key it names (policy_file).
     #[serde(skip)] pub settings_overlay: Option<PathBuf>,
+    /// The fleet's settings file, whose device map a new node must be in (server::enrol_refusal); `fabd serve` sets it.
+    /// None: a service no console reads.
+    #[serde(skip)] pub fleet_settings: Option<PathBuf>,
     pub reboot_refuse_transient_listeners: bool,
     pub reboot_drop_ok: Vec<String>, pub reboot_listeners_back_s: u64,
     pub wait_mux_max_jobs: usize, pub max_connections_per_principal: usize,
@@ -406,9 +470,9 @@ impl Default for FabConfig {
             scheduler_role: SchedulerRole::Leader, scheduler_host: None, scheduler_reserve_threads: DEFAULT_SCHEDULER_RESERVE_THREADS,
             local_fallback_enabled: true, local_cpu_weight: DEFAULT_LOCAL_CPU_WEIGHT,
             node_quarantine_ms: DEFAULT_NODE_QUARANTINE_MS, min_measured_idle_pct: 15.0,
-            admit_overcommit_max: 1.6, admit_idle_floor_pct: 15.0, admit_by_measured: true, gate_min_cores: DEFAULT_GATE_MIN_CORES,
+            admit_overcommit_max: 1.6, admit_idle_floor_pct: 15.0, admit_by_measured: true, pin_hold_overcommit: None, gate_min_cores: DEFAULT_GATE_MIN_CORES,
             rank_by_finish_all: true, finish_wait_max_s: DEFAULT_FINISH_WAIT_MAX_S, finish_runs_min: DEFAULT_FINISH_RUNS_MIN,
-            pack_first: true, pack_sleepable_last: true,
+            pack_first: true, pack_sleepable_last: true, floor_reads_measured_speed: DEFAULT_FLOOR_READS_MEASURED_SPEED,
             family_prefer: DEFAULT_FAMILY_PREFER.iter().map(|(f, l)| ((*f).to_owned(), *l)).collect(),
             max_cpu_pressure_some_pct: 25.0, measured_gate_enabled: true,
             reading_max_age_ms: DEFAULT_READING_MAX_AGE_MS, local_cgroup_root: None, local_executor_host: None,
@@ -428,7 +492,7 @@ impl Default for FabConfig {
             admit_io_pressure_max_pct: 5.0, stall_psi_scope: "fab".to_owned(), host_io_pressure_max_pct: crate::probe::DEFAULT_HOST_IO_BAR,
             job_tmp_min_mb: node_runner::DEFAULT_JOB_TMP_MIN_MB, disk_full_requeue: true, restart_requeue: true,
             node_exit_watch: true, node_watch_calls: node_runner::NODE_WATCH_CALLS_DEFAULT_OFF.default,
-            node_ssh_config: None, settings_ledger: None, settings_overlay: None,
+            node_ssh_config: None, settings_ledger: None, settings_overlay: None, fleet_settings: None,
             reboot_refuse_transient_listeners: true,
             reboot_drop_ok: Vec::new(), reboot_listeners_back_s: 600,
             wait_mux_max_jobs: 0, max_connections_per_principal: DEFAULT_MAX_CONNECTIONS_PER_PRINCIPAL,
@@ -539,8 +603,13 @@ pub enum ErrorCode {
     QueueBlocked, ExecutorRefused, PlacementUnsatisfiable, PlacementUnknown, ForkRefused, LeaseExpired, Expired,
     Unavailable, Backpressure, TooLarge, DataHostUnavailable, DataHostTimeout, Internal,
     PowerUnsafe,
+    /// A submit that asks what this fabd never reads (accepts.rs).
+    UnknownField,
     NoArtifacts, NotFinished, ExecutorUnreachable,
     StateUnconfigured,
+    /// A job that asks for secrets: this fabd holds no authority that could release one. The client's remedy table
+    /// (proto.go) keys on this word.
+    SecretAuthorityUnbound,
     WallRefused, NotLive,
     CancelReasonRequired,
 }
@@ -558,9 +627,10 @@ impl ErrorCode {
             Self::ForkRefused => "FORK_REFUSED", Self::LeaseExpired => "LEASE_EXPIRED", Self::Expired => "EXPIRED",
             Self::Unavailable => "UNAVAILABLE", Self::Backpressure => "BACKPRESSURE", Self::TooLarge => "TOO_LARGE",
             Self::DataHostUnavailable => "DATA_HOST_UNAVAILABLE", Self::DataHostTimeout => "DATA_HOST_TIMEOUT", Self::Internal => "INTERNAL",
-            Self::PowerUnsafe => "POWER_UNSAFE",
+            Self::PowerUnsafe => "POWER_UNSAFE", Self::UnknownField => "UNKNOWN_FIELD",
             Self::NoArtifacts => "NO_ARTIFACTS", Self::NotFinished => "NOT_FINISHED", Self::ExecutorUnreachable => "EXECUTOR_UNREACHABLE",
             Self::StateUnconfigured => "STATE_UNCONFIGURED",
+            Self::SecretAuthorityUnbound => "secret_authority_unbound",
             Self::WallRefused => "WALL_REFUSED", Self::NotLive => "NOT_LIVE",
             Self::CancelReasonRequired => "CANCEL_REASON_REQUIRED",
         }
@@ -701,6 +771,7 @@ pub struct FabService {
     sources: Arc<SourceStore>, storage: Arc<StorageManager>, worktree: Arc<WorktreeBroker>,
     land_bridge: Option<Arc<dyn LandBridge>>, probe_runner: Arc<NodeProbeRunner>, node_runner: Arc<node_runner::NodeRunner>,
     draining: Arc<AtomicBool>, draining_refusals: Arc<(Mutex<u64>, Condvar)>,
+    inventory_error: Mutex<Option<(String, String)>>,
     admission_closed: Arc<AtomicBool>, admission_reason: Arc<Mutex<Option<String>>>,
     acceptor: Mutex<Option<Arc<Acceptor>>>, bridge_acceptor: Mutex<Option<Arc<Acceptor>>>,
     gateway: Mutex<Option<Arc<door_bridge::GatewayDaemon>>>,
@@ -821,6 +892,7 @@ impl FabService {
         let svc = Self {
             config, store: store_arc, policy, engine, sources, storage, worktree, land_bridge, probe_runner, node_runner,
             draining: Arc::new(AtomicBool::new(false)), draining_refusals: Arc::new((Mutex::new(0), Condvar::new())),
+            inventory_error: Mutex::new(None),
             admission_closed: Arc::new(AtomicBool::new(false)), admission_reason: Arc::new(Mutex::new(None)),
             acceptor: Mutex::new(None), bridge_acceptor: Mutex::new(None), gateway: Mutex::new(None),
             conn_accounting: Arc::new(Mutex::new(ConnAccounting { principal_conns: BTreeMap::new(), job_waits: BTreeMap::new() })),
@@ -1135,6 +1207,7 @@ impl FabService {
             conn_accounting: &self.conn_accounting,
             idempotency_gate: &self.idempotency_gate,
             admission_closed: &self.admission_closed,
+            inventory_error: &self.inventory_error,
             admission_reason: &self.admission_reason,
             gateway: gw_ref.as_ref(),
             node_power: self.node_power.as_ref(),

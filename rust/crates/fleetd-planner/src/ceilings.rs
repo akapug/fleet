@@ -19,6 +19,12 @@ pub struct Seat<'a> {
     pub parked: bool,
 }
 
+impl Seat<'_> {
+    fn takes_lanes(&self) -> bool {
+        self.running.is_some() && !self.parked
+    }
+}
+
 /// Each live working seat's constant lane count (`lane_plan.seat_floor_lanes`); a null setting restores the shipped number.
 pub fn seat_floor_lanes(s: &Settings) -> i64 {
     let number = |key: &str| s.number(key).or_else(|| Settings::empty().number(key));
@@ -148,20 +154,23 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
             (Group::Window(fam, _), Share::Window { lanes, admits, row }) => {
                 let lead_floor = (admits && lanes > 0).then_some(floor).filter(|f| *f > 0);
                 let kept = if admits && seat_floor > 0 { format!("; each working seat keeps {seat_floor} (lane_plan.seat_floor_lanes)") } else { String::new() };
-                let source = format!("mode {fam} {}: {lanes} lane{} for {} seat{}{kept} ({}; {})", row.mode, if lanes == 1 { "" } else { "s" },
-                                     rows.len(), if rows.len() == 1 { "" } else { "s" }, row.basis, row.why);
+                // The window's lanes split over the seats that can use them, never over every seat that draws the pool.
+                let live: Vec<&Seat<'_>> = rows.iter().copied().filter(|x| x.takes_lanes()).collect();
+                let source = format!("mode {fam} {}: {lanes} lane{} for {} live seat{} (of {}){kept} ({}; {})", row.mode,
+                                     if lanes == 1 { "" } else { "s" }, live.len(), if live.len() == 1 { "" } else { "s" }, rows.len(),
+                                     row.basis, row.why);
                 let ev = Ceiling { source: Some(source), pool_id: Some(row.pool.clone()), mode: Some(row.mode.clone()),
                                    measured_at: row.read_at, ..Ceiling::default() };
-                let mut alloc = water_fill(&rows, lanes, |name| modes::main_burst(name, s, row.at).is_some());
+                let mut alloc = water_fill(&live, lanes, |name| modes::main_burst(name, s, row.at).is_some());
                 // A family in WALLED, EMPTY or RESERVED admits no lane, and a parked seat or one with no live memo keeps none.
                 if admits && seat_floor > 0 {
-                    for x in rows.iter().filter(|x| x.running.is_some() && !x.parked) {
+                    for x in &live {
                         let got = alloc.entry(x.name).or_default();
                         *got = (*got).max(x.cap.map_or(seat_floor, |c| c.min(seat_floor)));
                     }
                 }
                 if let Some(f) = lead_floor {
-                    for x in rows.iter().filter(|x| x.role == Some("lead")) {
+                    for x in live.iter().filter(|x| x.role == Some("lead")) {
                         let want = x.cap.map_or(f, |c| c.min(f));
                         let got = alloc.entry(x.name).or_default();
                         *got = (*got).max(want);
@@ -315,8 +324,15 @@ mod tests {
     use super::*;
 
     fn seat<'a>(name: &'a str, cap: Option<i64>, role: Option<&'a str>) -> Seat<'a> {
-        // These teeth read the split alone, so their seats keep no constant lane (seat_floor reads the floor).
-        Seat { name, family: Some("codex"), project: Some("p"), role, cap, uncapped: false, running: Some(0), parked: true }
+        // Live seats, so the window splits over them; the teeth that read the split alone set lane_plan.seat_floor_lanes 0
+        // (no_floor), so their seats keep no constant lane (seat_floor reads the floor).
+        Seat { name, family: Some("codex"), project: Some("p"), role, cap, uncapped: false, running: Some(0), parked: false }
+    }
+
+    /// `doc` with the constant lane off: the split alone.
+    fn no_floor(mut doc: serde_json::Map<String, Value>) -> Settings {
+        doc.insert("lane_plan.seat_floor_lanes".into(), json!(0));
+        Settings::from_doc(doc)
     }
 
     #[test]
@@ -332,7 +348,7 @@ mod tests {
     #[test]
     fn an_owner_burst_only_prioritizes_the_window_remainder_at_decision_time() {
         let now = 1_735_689_600.0;
-        let s = Settings::from_doc(serde_json::Map::from_iter([("pace.main_burst".into(), json!([
+        let s = no_floor(serde_json::Map::from_iter([("pace.main_burst".into(), json!([
             "a=burst:until=20250101T0001Z", "b=burst:until=20250101T0002Z"
         ]))]));
         let pool = crate::pools::from_room(&json!({"name": "pool", "family": "codex", "scope": "shared", "left_pct": 0}), now).unwrap();
@@ -447,12 +463,18 @@ mod tests {
         row.basis = "measured over 1 running".into();
         let seats = [seat("a", Some(4), None), seat("b", Some(3), Some("lead"))];
         let read = |modes: &BTreeMap<String, Mode>, floor| {
-            let s = Settings::from_doc(serde_json::Map::from_iter([("capacity.lead_lane_floor".into(), floor)]));
+            let s = no_floor(serde_json::Map::from_iter([("capacity.lead_lane_floor".into(), floor)]));
             seat_caps(&seats, Ok(()), modes, &Value::Null, &s)["b"].cap
         };
         assert_eq!(read(&modes, Value::Null), Some(2)); // null restores the shipped floor
         assert_eq!(read(&modes, json!(0)), Some(0));
         assert_eq!(read(&modes, json!(8)), Some(3));
+        // The lead floor cannot put a sleeping or parked lead back into the allocation.
+        let leads = [seat("a", Some(4), Some("lead")),
+                     Seat { running: None, ..seat("b", Some(4), Some("lead")) },
+                     Seat { parked: true, ..seat("c", Some(4), Some("lead")) }];
+        let got = seat_caps(&leads, Ok(()), &modes, &Value::Null, &Settings::empty());
+        assert_eq!([got["a"].cap, got["b"].cap, got["c"].cap], [Some(2), Some(0), Some(0)]);
         modes.get_mut("codex").unwrap().basis = "default rate".into();
         assert_eq!(read(&modes, json!(2)), None);
     }

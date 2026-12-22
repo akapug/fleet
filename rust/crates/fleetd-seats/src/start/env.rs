@@ -17,6 +17,10 @@ const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
 const ESTATE_ROOT_LEGACY_KEY: &str = "release.follow.estate_root";
 const DEFAULT_ESTATE_ROOT: &str = "{global}/artifacts/fleet/runtime";
 pub const SUBAGENT_MODEL_ENV: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
+/// A headless helper's marker carried from its start to its hook calls: the hooks duty promotes it to the payload's
+/// `agent_id`/`agent_type` (the fields a Claude subagent's own hook payload carries), so every hook treats the helper
+/// as a child agent of its seat, never as the seat's main process.
+pub const HELPER_AGENT_ENV: &str = "FLEET_HELPER_AGENT";
 pub const MODEL_LABEL: &str = "FLEET_MODEL_ID";
 pub const LSP_KEY: &str = "seat.lsp_memory_max_mb";
 pub const LSP_ENV: &str = "FLEET_LSP_MEMORY_MAX_MB";

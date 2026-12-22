@@ -35,7 +35,7 @@ pub const HOMED_WASTE: &str = "homed.waste";
 pub(crate) fn capacity_note_read(mut reading: Value) -> Value {
     let wall = crate::reading::wall(&reading);
     let Some(fields) = reading.as_object_mut() else { return reading };
-    fields.retain(|key, _| matches!(key.as_str(), "seat" | "at" | "running" | "limit" | "limit_why" | "family_lanes" | "mode" | "seats_room"));
+    fields.retain(|key, _| matches!(key.as_str(), "seat" | "at" | "running" | "limit" | "limit_why" | "limit_bound" | "family_lanes" | "mode" | "seats_room"));
     if let Some(room) = fields.get_mut("seats_room").and_then(Value::as_object_mut) {
         room.retain(|key, _| key == "seats");
         if let Some(rows) = room.get_mut("seats").and_then(Value::as_array_mut) {
@@ -101,6 +101,13 @@ pub fn homed_waste(seat: &crate::capacity::Seat, args: Option<&Value>, room_rows
         .unwrap_or_else(|| fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0));
     // The rows the reading carries (its `pools.rooms`), else the record's own rows.
     let carried: Vec<Value> = reading["pools"]["rooms"].as_array().cloned().unwrap_or_else(|| room_rows.to_vec());
+    // A seat spends its family's pool only through a model of its family: a Claude pool is never a savant seat's to
+    // spend, however much room the spawn guard offers it (the cross-family leak demo-gemini's read named).
+    let own_family = reading["family_lanes"]["family"].as_str().filter(|f| !f.is_empty());
+    let carried: Vec<Value> = carried.into_iter().filter(|r| match own_family {
+        Some(f) => r["family"].as_str().is_none_or(|rf| rf == f),
+        None => true,
+    }).collect();
     // A row is the project's own pool when the settings home it there (by pool name) or the producer stamped it homed to it.
     let homed: std::collections::BTreeMap<String, String> = carried.iter().filter_map(|r| {
         let name = r["name"].as_str()?;

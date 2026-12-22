@@ -40,7 +40,7 @@ fn exit_budget(cfg: &fleetd_fab::FabConfig) -> Duration {
     Duration::from_secs(cfg.drain_wait_s).mul_f64(cfg.stop_drain_fraction)
 }
 
-fn repo_root() -> PathBuf {
+fn repo_root() -> PathBuf { // not-tree-reader: blackbox/ and the op names of ledger/rows.jsonl
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .canonicalize()
@@ -208,6 +208,9 @@ impl RunningFabd {
         if let Some(sp) = extra_settings {
             cmd.args(["--settings", sp.to_str().expect("utf8 settings")]);
         }
+        let fleet = state_root.with_extension("fleet");
+        common::map_workers(&fleet, &["local-box", "gc-dry-fixture", "gc-worker-a", "gc-worker-b", "gc-worker-missing-root"]);
+        cmd.env("FLEET_HOME", &fleet);
         cmd.arg("serve")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1034,6 +1037,8 @@ fn node_gc_dry_reports_the_worker_inventory_unknown_without_mutation_or_key_conf
     assert_eq!(preview["old_logs"], json!(null), "no worker inventory is not zero: {preview}");
     let report = preview["report"].as_str().expect("report text");
     assert!(report.lines().any(|l| l.starts_with("inventory: UNKNOWN")), "{report}");
+    // Its zero is no reading of the node: it says what the node's last real pass did, here none.
+    assert!(report.lines().any(|l| l == "last pass (not this dry run): none recorded for this node"), "{report}");
     assert_eq!(row["gc_runs"], 0, "gc_runs must remain 0");
     assert_state_unchanged_except_local_probe(
         &before_state,

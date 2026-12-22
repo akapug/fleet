@@ -423,15 +423,33 @@ type Held = Arc<Mutex<Watch>>;
 type ViewMap = BTreeMap<String, Arc<fleetd_bones::bnw::Row>>;
 
 /// Cached `IdleIndex` keyed by the exact `Arc<ViewMap>` allocation (held as `Weak` and upgraded for strong
-/// `Arc::ptr_eq`, preventing both ABA pointer reuse and stale `ViewMap` heap pinning) plus `include_stale`.
+/// `Arc::ptr_eq`, preventing both ABA pointer reuse and stale `ViewMap` heap pinning), seat rename-alias
+/// snapshot (`Weak<BTreeMap<String, String>>`), and `include_stale`.
 struct CachedIndex {
     rows: Weak<ViewMap>,
+    aliases: Weak<BTreeMap<String, String>>,
     include_stale: bool,
     index: IdleIndex,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_idle_index<'a, F>(
     rows_fn: &Rows,
+    cache: &'a mut Option<CachedIndex>,
+    include_stale: bool,
+    build: F,
+) -> Option<&'a IdleIndex>
+where
+    F: FnOnce(&ViewMap, bool) -> IdleIndex,
+{
+    static EMPTY: std::sync::OnceLock<Arc<BTreeMap<String, String>>> = std::sync::OnceLock::new();
+    let aliases = EMPTY.get_or_init(|| Arc::new(BTreeMap::new()));
+    resolve_idle_index_with_aliases(rows_fn, aliases, cache, include_stale, build)
+}
+
+fn resolve_idle_index_with_aliases<'a, F>(
+    rows_fn: &Rows,
+    aliases: &Arc<BTreeMap<String, String>>,
     cache: &'a mut Option<CachedIndex>,
     include_stale: bool,
     build: F,
@@ -449,11 +467,13 @@ where
     let hit = cache.as_ref().is_some_and(|c| {
         c.include_stale == include_stale
             && c.rows.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, &rows))
+            && c.aliases.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, aliases))
     });
     if !hit {
         let index = build(&rows, include_stale);
         *cache = Some(CachedIndex {
             rows: Arc::downgrade(&rows),
+            aliases: Arc::downgrade(aliases),
             include_stale,
             index,
         });
@@ -485,7 +505,26 @@ impl Body for Tick {
             return Outcome::Unchanged;
         }
         let seats = (self.seats)().unwrap_or_default();
-        let index = resolve_idle_index(&self.rows, &mut self.cached_index, k.stale_s.is_some(), IdleIndex::build_maps);
+        let seat_aliases = fleetd_seats::record::current_names(&self.root);
+        let root = &self.root;
+        let index = resolve_idle_index_with_aliases(
+            &self.rows,
+            &seat_aliases,
+            &mut self.cached_index,
+            k.stale_s.is_some(),
+            |rows, stale| {
+                let mut proj_cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                let mut canon = |raw: &str| -> String {
+                    if let Some(hit) = proj_cache.get(raw) {
+                        return hit.clone();
+                    }
+                    let resolved = crate::custodyserve::project_key(root, Some(raw)).unwrap_or_else(|| raw.to_owned());
+                    proj_cache.insert(raw.to_owned(), resolved.clone());
+                    resolved
+                };
+                IdleIndex::build_maps_resolved(rows, stale, &seat_aliases, |a, b| a == b || canon(a) == canon(b))
+            },
+        );
         let mut candidates = BTreeSet::new();
         let mut w = hold(&self.watch);
         for (seat, facts) in &seats {

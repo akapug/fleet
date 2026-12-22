@@ -1,14 +1,22 @@
-//! THE FIRE is the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`), [`step`] per record:
-//! * the queued process still runs and its pane shows Claude Code's exit dialog (`seats.relaunch_now_dialog`, "Exit and
-//!   stop tasks", shown when background work runs, which the seat's own waiter always is): the dialog is confirmed with
-//!   Enter only when no background work of its own is live ([`live_work`]); while some is, or its reading is UNKNOWN, the
-//!   dialog stays up and the record says why, so a relaunch never ends an agent or a shell mid-flight. `--force` confirms;
-//! * every queued process has ended and the seat runs nothing: the seat is started again by the relaunch verb itself (its
-//!   rest, proxy and placement refusals asked again), the same start `--now` makes; a refusal keeps the record and says why;
-//! * every queued process has ended and the seat runs another one: another hand started it, so the record is dropped;
-//! * an unread census or register: nothing is decided, the record stays.
+//! THE FIRE is the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`), [`step`] per record: * the
+//! queued process still runs and its pane shows Claude Code's exit dialog (its "Background work is running"
+//! question, a `seats.blocking_prompts` row, whose menu draws `seats.relaunch_now_dialog`, "Exit and stop tasks";
+//! shown when background work runs, which the seat's own waiter always is; crate::relaunchstop::exit_dialog): the
+//! dialog is confirmed on that option only when no background work of its own is live ([`live_work`]); while some
+//! is, or its reading is UNKNOWN, Esc backs the dialog out and the record becomes a [`TURN_END`] one with
+//! [`WAITS`], nothing typed, so a relaunch never ends an agent or a shell mid-flight and the seat is never left
+//! deaf at the dialog. Both keys go through the one gated key door. `--force` confirms; * every queued process has
+//! ended and the seat runs nothing: the seat is started again by the relaunch verb itself (its rest, proxy and
+//! placement refusals asked again), the same start `--now` makes; a refusal keeps the record and says why; * every
+//! queued process has ended and the seat runs another one: another hand started it, so the record is dropped; * an
+//! unread census or register: nothing is decided, the record stays.
 //!
 //! No record expires: it stays in `fleet seat status` until it fires, and asking again re-types the exit and replaces it.
+//!
+//! THE CLASS: that work REFUSED the ask instead. Busy lead seats nearly always run subagents, so the Orca seat roll
+//! (crate::orcaroll) asked six of them every look, every ask was refused, none ever moved, and each refused ask
+//! re-read the lead's whole transcript (0.14-2.2 GB; the background scan's cache held no lead transcript,
+//! crate::foldswitch), 4.9 GB a look.
 
 use crate::foldswitch::{running_background_of, Censuses};
 use serde_json::{json, Map, Value};
@@ -21,6 +29,10 @@ pub const QUEUED: &str = ".relaunch.queued";
 pub const AGENT_MARKS: &str = "seats.relaunch_agent_row_marks";
 /// A vendor CLI's queue: nothing was typed, and it waits for the seat's turn to end (true when so).
 pub const TURN_END: &str = "turn_end";
+/// A Claude Code drain held by its seat's own background work: nothing was typed, and `live_work`'s words at the ask
+/// say what it waits on. The look types the exit (by asking the relaunch again) at the first look the seat reads between
+/// turns with none running.
+pub const WAITS: &str = "waits";
 /// When a [`TURN_END`] queue was first asked (epoch seconds): its `seats.relaunch_drain_s` runs from here, past which its
 /// status names the pid that outlived the bound.
 pub const QUEUED_AT: &str = "queued_at";
@@ -84,7 +96,9 @@ pub fn pids(doc: &Map<String, Value>) -> Vec<(i32, Option<u64>)> {
 /// What `fleet seat status` says of a queued relaunch.
 pub fn phrase(doc: &Map<String, Value>) -> String {
     let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("?");
-    let mut said = if doc.get(TURN_END).and_then(Value::as_bool) == Some(true) {
+    let mut said = if let Some(waits) = doc.get(WAITS).and_then(Value::as_str) {
+        format!("queued at {} by {}: nothing typed into pane {}, while {waits}; at the first look its turn has ended with no background work of its own, {} is typed, and it starts again once its process is gone", text("at"), text("by"), text("handle"), text("exit"))
+    } else if doc.get(TURN_END).and_then(Value::as_bool) == Some(true) {
         let ends = match text("exit") { "" | "?" => "its pane's process is ended".to_owned(), exit => format!("{exit} is typed") };
         let pids = pids(doc).iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>().join(", ");
         format!("queued at {} by {}: nothing typed into pane {}, whose pid {pids} runs; once its turn ends {ends}, and it starts again once that pid has ended", text("at"), text("by"), text("handle"))
@@ -99,8 +113,12 @@ pub fn phrase(doc: &Map<String, Value>) -> String {
 pub fn live_work(record: &Map<String, Value>, tail: Option<&str>, marks: &[String], censuses: Option<&Censuses>, procs: Option<(&Path, &[i64])>) -> Result<(), String> {
     let mut work: Vec<String> = tail.into_iter().flat_map(str::lines).map(str::trim)
         .filter(|l| marks.iter().any(|m| !m.is_empty() && l.starts_with(m.as_str())))
-        .map(|l| format!("agent row \"{}\"", l.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>()))
+        .map(|l| format!("agent row \"{}\"", l.split_whitespace().filter(|w| !elapsed(w)).collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>()))
         .collect();
+    // A row the pane shows already answers: the transcript, which on a lead seat runs to gigabytes, is not read for it.
+    if !work.is_empty() {
+        return Err(format!("live background work ({})", work.join("; ")));
+    }
     let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let unknown = match (text("config_home"), text("session")) {
         (Some(home), Some(session)) => match live_transcript(home, text("launched_home"), session) {
@@ -132,6 +150,13 @@ pub fn live_work(record: &Map<String, Value>, tail: Option<&str>, marks: &[Strin
         Some(why) => Err(format!("whether background work runs is UNKNOWN: {why}")),
         None => Ok(()),
     }
+}
+
+/// A row's running time ("2h", "38m", "27s"): dropped from the words that name the row, so a queue held by it says so once,
+/// not once a look as its clock moves.
+fn elapsed(word: &str) -> bool {
+    let digits = word.trim_end_matches(['h', 'm', 's']);
+    digits.len() < word.len() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The transcript the live process writes.

@@ -99,6 +99,31 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// THE OWNER DOOR'S MARK: the seat record field every `fleet seat rehome` off the fleet home writes, `{home, at,
+/// by}`. Autoswitch (fleetd-planner `autoswitch::off_home`) reads it through [`rehomed_onto`]: while the record
+/// still starts the seat on the home the mark names, no reset-order or wall move takes it off. Any move onto the
+/// fleet home drops it.
+pub const HOMED_FIELD: &str = "rehomed_by";
+
+/// The mark a rehome onto `home` writes ([`HOMED_FIELD`]).
+pub fn homed_mark(home: &str, at: f64, by: &str) -> Value {
+    json!({"home": home, "at": at, "by": by})
+}
+
+/// Why the owner door put `record` on `home` and it still starts there, or None: its [`HOMED_FIELD`] names `home` and
+/// so does its `config_home` (a later writer that moved the record elsewhere leaves a mark that holds nothing).
+pub fn rehomed_onto(record: &Map<String, Value>, home: &Path) -> Option<String> {
+    let mark = record.get(HOMED_FIELD)?;
+    let marked = mark.get("home").and_then(Value::as_str).filter(|h| !h.is_empty())?;
+    let current = record.get("config_home").and_then(Value::as_str).filter(|h| !h.is_empty())?;
+    if !same_dir(Path::new(marked), home) || !same_dir(Path::new(current), home) {
+        return None;
+    }
+    let by = mark.get("by").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("an unnamed caller");
+    let at = mark.get("at").and_then(Value::as_f64).and_then(crate::record::epoch_ts).unwrap_or_else(|| "an unrecorded time".into());
+    Some(format!("homed by rehome (owner door): {by} put it on {marked} at {at}"))
+}
+
 /// The pin record a pinned rehome writes.
 pub fn pin(until: f64, because: &str, home: &str, at: f64, by: &str) -> Value {
     json!({"until": until, "because": because, "home": home, "at": at, "by": by})

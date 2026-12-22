@@ -34,7 +34,7 @@ To build only the server and Fab by hand:
 | `rust/crates/fleetd-seats` | agents: start, stop, resume, fold, keys |
 | `rust/crates/fleetd-chat`, `fleetd-tasks`, `fleetd-planner` | rooms and melds; tasks and lanes; accounts and quota |
 | `rust/crates/fleetd-hooks`, `fleetd-store`, `fleetd-bones` | hook rules; saved facts and settings; timers and background checks |
-| `rust/crates/fleetd-gates`, `fleetd-release`, `fleetd-housekeeping`, `fleetd-actuators`, `fleetd-infra` | testing and landing; releases; health and cleanup; phone, secrets and fixes; shared code |
+| `rust/crates/fleetd-gates`, `fleetd-judge`, `fleetd-release`, `fleetd-housekeeping`, `fleetd-actuators`, `fleetd-infra` | testing and landing; releases; health and cleanup; phone, secrets and fixes; shared code |
 | `go/client` | the Go command line, built as `fleetc` |
 | `rules/` | hook rules (TypeScript), listed in `rules/files.txt` |
 | `culture/`, `contrib/cultures/` | rule sets and team styles |

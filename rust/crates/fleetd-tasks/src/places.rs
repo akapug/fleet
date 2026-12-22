@@ -31,15 +31,55 @@ pub(crate) const NAMES: [(&str, &str); 8] = [
     ("--wait-for", "wait_for"),
 ];
 
-struct Call {
-    act: &'static str,
-    id: String,
-    seat: Option<String>,
-    role: Option<String>,
-    revision: Option<String>,
-    why: Option<String>,
+pub(crate) struct Call {
+    pub act: &'static str,
+    pub id: String,
+    pub seat: Option<String>,
+    pub role: Option<String>,
+    pub revision: Option<String>,
+    pub why: Option<String>,
     /// The one seat a hold waits for, carried as the hold's `seat`.
     wait_for: Option<String>,
+}
+
+/// One act the placer leads, as `fab task place` would spell it: the same judgement, under the same lock.
+pub(crate) struct Clause {
+    pub act: String,
+    pub id: String,
+    pub seat: Option<String>,
+    pub role: String,
+    pub revision: String,
+    pub why: String,
+    pub by: String,
+    pub at: f64,
+    pub kind: String,
+    // The seat's declared lanes, when the caller already resolved them (the placer's door reads duty 10's capacity
+    // resolver); None (the verb, which binds no census) refuses the room `unknown-occupancy` by name.
+    pub declared: Option<i64>,
+    /// The one seat a hold waits for (`--wait-for`), which the verb's parse fills and the placer leaves None.
+    pub wait_for: Option<String>,
+}
+
+impl Clause {
+    pub fn call(&self) -> Call {
+        let act = match self.act.as_str() {
+            "place" => "place",
+            "move" => "move",
+            "hold" => "hold",
+            "release" => "release",
+            _ => "",
+        };
+        Call {
+            act,
+            id: self.id.clone(),
+            seat: self.seat.clone(),
+            role: Some(self.role.clone()).filter(|r| !r.is_empty()),
+            revision: Some(self.revision.clone()).filter(|r| !r.is_empty()),
+            why: Some(self.why.clone()).filter(|w| !w.is_empty()),
+            // The placer's acts never wait on a seat: --wait-for is the verb's hold only (parse below).
+            wait_for: self.wait_for.clone(),
+        }
+    }
 }
 
 fn parse(args: &[String]) -> Result<Call, String> {
@@ -111,16 +151,23 @@ pub(crate) fn command(
     let st = Settings::load(root)?;
     let by = caller.name.unwrap_or("");
     let at = now();
-    let outcome = act(record, &st, &call, by, at)?;
-    let (key, refusal) = match &outcome {
-        Outcome::Same(line) => {
-            say.out(line);
-            return Ok(say);
-        }
-        Outcome::Acted { line, key } => {
-            say.out(line);
-            (Some(key.clone()), None)
-        }
+    let clause = Clause {
+        act: call.act.to_owned(),
+        id: call.id.clone(),
+        seat: call.seat.clone(),
+        role: call.role.clone().unwrap_or_default(),
+        revision: call.revision.clone().unwrap_or_default(),
+        why: call.why.clone().unwrap_or_default(),
+        by: by.to_owned(),
+        at,
+        kind: String::new(),
+        declared: None,
+        wait_for: call.wait_for.clone(),
+    };
+    let outcome = perform(record, &st, &clause)?;
+    match &outcome {
+        Outcome::Same(line) => say.out(line),
+        Outcome::Acted { line, .. } => say.out(line),
         Outcome::Refused(name, why) => {
             let on = call
                 .seat
@@ -134,41 +181,54 @@ pub(crate) fn command(
                     call.act, call.id
                 ),
             );
-            (None, Some((*name, why.clone())))
         }
-    };
-    log(
-        &root.join(&st.places_ledger_file),
-        &json!({"at": at, "ok": refusal.is_none(), "act": call.act, "row": call.id, "seat": call.seat.as_ref().or(call.wait_for.as_ref()), "by": by,
-                "role": call.role, "key": key, "refusal": refusal.as_ref().map(|r| r.0),
-                "why": refusal.map(|r| r.1)}),
-    );
+    }
     Ok(say)
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Acted { line: String, key: String },
     Same(String),
     Refused(&'static str, String),
 }
 
-/// What the judgement writes: a ref dropped in the same append, and the door's claim record.
+/// One act through the whole door, as the placer leads it: the call is judged and written exactly as the verb's is (`act`), and the outcome is the placer's word for it.
+pub(crate) fn perform(record: &mut Record, st: &Settings, clause: &Clause) -> Result<Outcome, String> {
+    perform_with_census(record, st, clause, Census::None)
+}
+
+pub(crate) fn perform_with_census(record: &mut Record, st: &Settings, clause: &Clause, census: Census<'_>) -> Result<Outcome, String> {
+    let outcome = act(record, st, clause, census)?;
+    let (key, refusal) = match &outcome {
+        Outcome::Same(_) => return Ok(outcome),
+        Outcome::Acted { key, .. } => (Some(key.clone()), None),
+        Outcome::Refused(name, why) => (None, Some((*name, why.clone()))),
+    };
+    log(
+        &record.root().join(&st.places_ledger_file),
+        &json!({"at": clause.at, "ok": refusal.is_none(), "act": clause.act, "row": clause.id, "seat": clause.seat.as_ref().or(clause.wait_for.as_ref()),
+                "by": clause.by, "role": Some(clause.role.clone()).filter(|r| !r.is_empty()), "key": key,
+                "refusal": refusal.as_ref().map(|r| r.0), "why": refusal.map(|r| r.1)}),
+    );
+    Ok(outcome)
+}
+
 struct Plan {
+    take: Option<String>,
     drop: Option<String>,
     placed: Row,
 }
 
 /// Err is a record that did not read or write: UNKNOWN, never a refusal.
-fn act(
-    record: &mut Record,
-    st: &Settings,
-    call: &Call,
-    by: &str,
-    at: f64,
-) -> Result<Outcome, String> {
+fn act(record: &mut Record, st: &Settings, clause: &Clause, census: Census<'_>) -> Result<Outcome, String> {
+    let call = clause.call();
+    let (by, at, kind, declared) = (clause.by.as_str(), clause.at, clause.kind.as_str(), clause.declared);
     let bad = |why: String| Outcome::Refused("bad-call", why);
     if by.is_empty() {
         return Ok(bad("no proved acting seat".into()));
+    }
+    if call.act.is_empty() {
+        return Ok(bad("act is one of place, move, hold, release".into()));
     }
     if matches!(call.act, "hold" | "release")
         && call.why.as_deref().is_none_or(|w| w.trim().is_empty())
@@ -186,10 +246,45 @@ fn act(
     }
     let wrote = record.locked(|r| {
         let rec = r.get(&call.id).cloned();
-        let plan = match judge(st, rec.as_ref(), call, by, at) {
+        let plan = match judge(st, rec.as_ref(), &call, by, at, census, kind) {
             Ok(plan) => plan,
             Err(halt) => return Ok(Err(halt)),
         };
+        if let (Census::Read(Ok(lanes)), Some(seat)) = (census, call.seat.as_deref()) {
+            if matches!(call.act, "place" | "move") {
+                let Some(declared) = declared else {
+                    return Ok(Err(no("unknown-occupancy", format!("{seat}'s declared lanes do not read: the composition bound no capacity resolver"))));
+                };
+                let running: std::collections::BTreeSet<&str> = lanes
+                    .iter()
+                    .filter(|l| l.get("running").and_then(Value::as_bool) == Some(true))
+                    .filter_map(|l| l.get("row").and_then(Value::as_str))
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                let claims_now: Vec<String> = r
+                    .items_where(|row| !closed(row) && row.get("refs").and_then(Value::as_array).into_iter().flatten()
+                        .any(|x| x.as_str() == Some(&format!("{CLAIM_REF}{seat}"))))
+                    .iter()
+                    .filter(|row| s(row, "id") != call.id)
+                    .filter(|row| door_claim(row, Some(seat)).is_none_or(|live| running.contains(s(row, "id")) || !lapsed(live, at)))
+                    .map(|row| s(row, "id").to_owned())
+                    .collect();
+                let room = room_facts(lanes, seat, &claims_now, declared, at, st.places_sensor_max_age_s).room;
+                if !room.ok {
+                    // The judgement's refusals are a closed set of literals; the reading's name is matched back onto it.
+                    let name = match room.refusal.as_str() {
+                        "stale-sensor" => "stale-sensor",
+                        "unknown-occupancy" => "unknown-occupancy",
+                        _ => "no-room",
+                    };
+                    return Ok(Err(no(name, room.why)));
+                }
+                if room.free <= 0 {
+                    return Ok(Err(no("no-room", format!("{seat}: {} declared, {} open claims ({}), {} running lanes no claim holds",
+                        room.declared, room.claims.len(), room.claims.join(", "), room.declared - room.claims.len() as i64 - room.free))));
+                }
+            }
+        }
         let rec = rec.expect("judged present");
         let mut refs: Vec<Value> = rec
             .get("refs")
@@ -198,6 +293,9 @@ fn act(
             .unwrap_or_default();
         if let Some(drop) = &plan.drop {
             refs.retain(|r| r.as_str() != Some(drop));
+        }
+        if let Some(take) = &plan.take {
+            refs.push(Value::from(take.clone()));
         }
         let key = s(&plan.placed, "key").to_owned();
         let mut row = rec.clone();
@@ -217,7 +315,7 @@ fn act(
         );
         stamp(&mut row, call.act, by, Value::from(note), at);
         r.publish(row, Expect::Row(&rec))?;
-        Ok(Ok(said_line(call, &plan.placed)))
+        Ok(Ok(said_line(&call, &plan.placed)))
     });
     Ok(match wrote? {
         Ok((line, key)) => Outcome::Acted { line, key },
@@ -228,15 +326,36 @@ fn act(
     })
 }
 
+fn pickup_s(words: &[String], seat: &str, kind: &str) -> f64 {
+    let pairs: std::collections::BTreeMap<String, String> = words
+        .iter()
+        .filter_map(|w| w.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
+        .collect();
+    for name in [seat, kind, "hookless"] {
+        if let Some(n) = pairs.get(name).and_then(|v| v.parse::<f64>().ok()) {
+            return n.max(1.0);
+        }
+    }
+    1500.0
+}
+
 fn said_line(call: &Call, placed: &Row) -> (String, String) {
     let key = s(placed, "key").to_owned();
     let line = match call.act {
         "hold" => format!("held {} ({key}){}: {}", call.id, for_seat(placed), s(placed, "why")),
-        _ => format!(
-            "released {} from {} ({key}): {}",
+        "release" => format!("released {} from {} ({key}): {}", call.id, s(placed, "seat"), s(placed, "why")),
+        act => format!(
+            "{} {} on {} ({key}), until {} unless picked up (`fab task claim {}` by {}){}",
+            if act == "move" { "moved" } else { "placed" },
             call.id,
             s(placed, "seat"),
-            s(placed, "why")
+            iso(f(placed, "until").unwrap_or(0.0)),
+            call.id,
+            s(placed, "seat"),
+            match s(placed, "from") {
+                "" => String::new(),
+                from => format!("; released from {from} first"),
+            }
         ),
     };
     (line, key)
@@ -256,7 +375,7 @@ fn no(name: &'static str, why: String) -> Halt {
     Halt::Refused(name, why)
 }
 
-fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Result<Plan, Halt> {
+fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64, census: Census<'_>, kind: &str) -> Result<Plan, Halt> {
     let rid = call.id.as_str();
     let Some(rec) = rec else {
         return Err(no("empty-demand", format!("no record {rid}")));
@@ -306,6 +425,7 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
             released.insert(k.into(), v);
         }
         return Ok(Plan {
+            take: None,
             drop: Some(format!("{CLAIM_REF}{holder}")),
             placed: released,
         });
@@ -343,7 +463,7 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         let p = placed.expect("checked");
         return Err(Halt::Same(format!("held ({}){}: {}", s(p, "key"), for_seat(p), s(p, "why"))));
     }
-    let (mut drop, mut lapsed_on) = (None, Value::Null);
+    let (mut drop, mut from, mut lapsed_on) = (None, None, Value::Null);
     if let Some(holder) = holder {
         let Some(live) = live else {
             return Err(no(
@@ -381,6 +501,7 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
                 return Err(no("move-unreleased", format!("{holder} picked {rid} up at {}; it releases it first (`fab task place {rid} --release WHY`)", iso(picked))));
             }
             drop = Some(format!("{CLAIM_REF}{holder}"));
+            from = Some(holder.to_owned());
         } else {
             let hint = if call.act == "place" && seat != Some(holder) {
                 "; MOVE moves it"
@@ -407,6 +528,7 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         let placed = json!({"key": key, "role": role, "seat": call.wait_for, "by": by, "at": at, "state": "held",
                             "brief": revision, "why": why, "lapsed": lapsed_on});
         return Ok(Plan {
+            take: None,
             drop,
             placed: placed.as_object().cloned().unwrap_or_default(),
         });
@@ -443,18 +565,75 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         };
         return Err(no("seat-not-allowed", format!("{rid} needs a strong seat (places.strong_families: {named}); {seat}'s family is UNKNOWN")));
     }
-    room(call)
+    match census {
+        Census::Read(Ok(_)) => {}
+        Census::None => return Err(no("stale-sensor", format!("the lane record of {seat} did not read: {NO_CENSUS}"))),
+        Census::Read(Err(why)) => return Err(no("stale-sensor", format!("the lane record of {seat} did not read: {why}"))),
+    }
+    let kind = if kind.is_empty() { "hookless".to_owned() } else { kind.to_owned() };
+    let mut placed = Map::new();
+    for (k, v) in [("key", json!(key)), ("role", json!(role)), ("seat", json!(seat)), ("by", json!(by)),
+                   ("at", json!(at)), ("state", json!("placed")), ("brief", json!(revision)),
+                   ("until", json!(at + pickup_s(&st.places_pickup_s, seat, &kind))), ("kind", json!(&kind)),
+                   ("picked", Value::Null), ("renewed", Value::Null), ("lapsed", lapsed_on)] {
+        placed.insert(k.to_owned(), v);
+    }
+    // `from` is the seat a move took the row off, and `why` the act's reason: absent when it is neither.
+    if let Some(from) = from { placed.insert("from".into(), json!(from)); }
+    if let Some(why) = &call.why { placed.insert("why".into(), json!(why)); }
+    Ok(Plan {
+        take: Some(format!("{CLAIM_REF}{seat}")),
+        drop,
+        placed,
+    })
 }
 
-fn room(call: &Call) -> Result<Plan, Halt> {
-    Err(no(
-        "stale-sensor",
-        format!(
-            "the lane record of {} did not read: {NO_CENSUS}",
-            call.seat.as_deref().unwrap_or("")
-        ),
-    ))
+/// The room step of the judgement, as the caller can read it: no census bound (the verb), or the seat's census at this
+/// act, `Ok(rows)` or the reason it did not read. Closed, so the judgement can only read a room the caller measured.
+#[derive(Clone, Copy)]
+pub(crate) enum Census<'a> {
+    None,
+    Read(&'a Result<Vec<Value>, String>),
 }
+
+
+pub(crate) struct RoomFacts {
+    pub room: crate::placer::Room,
+}
+
+/// The room facts one seat's census gives, or the refusal it reads as.
+pub(crate) fn room_facts(lanes: &[Value], seat: &str, claims: &[String], declared: i64, now: f64, max_age_s: f64) -> RoomFacts {
+    let newest = lanes.iter().filter_map(|l| l.get("at").and_then(Value::as_f64)).fold(None, |acc: Option<f64>, at| Some(acc.map_or(at, |a| a.max(at))));
+    if let Some(at) = newest {
+        if now - at > max_age_s {
+            return refused_room("stale-sensor", format!("the lane record of {seat} was read {}s ago", (now - at) as i64));
+        }
+    }
+    let claims: std::collections::BTreeSet<&str> = claims.iter().map(String::as_str).collect();
+    let running: Vec<&Value> = lanes.iter().filter(|l| l.get("running").and_then(Value::as_bool) == Some(true)).collect();
+    let running_rows: std::collections::BTreeSet<&str> =
+        running.iter().filter_map(|l| l.get("row").and_then(Value::as_str)).filter(|r| !r.is_empty()).collect();
+    let unclaimed_running = running_rows.iter().filter(|r| !claims.contains(*r)).count() as i64
+        + (running.len() as i64 - running_rows.len() as i64).max(0);
+    let hooked = !lanes.is_empty() || !running.is_empty();
+    if !hooked && claims.is_empty() {
+        return refused_room("unknown-occupancy", format!("no hook sees {seat} and it holds no claim; it claims a row itself (`fab task claim ID`) to be known"));
+    }
+    // Uncapped is no room bound (the capacity resolver's -1), not a budget of minus one: every claim fits.
+    let declared = if declared < 0 { i64::MAX / 4 } else { declared };
+    let free = declared - claims.len() as i64 - unclaimed_running;
+    RoomFacts {
+        room: crate::placer::Room { ok: true, free, declared, claims: claims.iter().map(|c| (*c).to_owned()).collect(), refusal: String::new(), why: String::new() },
+    }
+}
+
+fn refused_room(name: &str, why: String) -> RoomFacts {
+    RoomFacts { room: crate::placer::Room { ok: false, free: 0, declared: 0, claims: Vec::new(), refusal: name.to_owned(), why } }
+}
+
+/// places.sensor_max_age_s's default (120): how old the lane census may be before it is a stale sensor. The placer's door
+/// reads the setting where it binds the census; this is the judgement's floor for a caller that passes no age.
+pub(crate) const SENSOR_MAX_AGE_S: f64 = 120.0;
 
 fn project_seats(words: &[String], project: Option<&str>) -> Option<Vec<String>> {
     let want = project.unwrap_or("");
@@ -551,6 +730,46 @@ pub(crate) fn lapsed(live: &Row, at: f64) -> bool {
     }
 }
 
+/// Placement custody of a task row at a sample clock, via the door's `door_claim` and `!lapsed` rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowPlacement<'a> {
+    /// Deliberately held (`placed.state == "held"`): excluded from runnable work.
+    Held,
+    /// Live door placement (`door_claim` matches `claimed:<seat>` in `refs` and `!lapsed` at `at`).
+    Live(&'a str),
+    /// No live door placement (unplaced, released, lapsed, absent/mismatched `claimed:` ref, or blank seat).
+    None,
+}
+
+/// Classify a task row's placement custody at `at`, reusing `door_claim` and `!lapsed` directly.
+pub fn row_placement<'a>(row: &'a Value, at: f64) -> RowPlacement<'a> {
+    let Some(rec) = row.as_object() else {
+        return RowPlacement::None;
+    };
+    if obj(rec, "placed").is_some_and(|p| s(p, "state") == "held") {
+        return RowPlacement::Held;
+    }
+    let holder = rec
+        .get("refs")
+        .and_then(Value::as_array)
+        .and_then(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .find_map(|r| r.strip_prefix(CLAIM_REF))
+        });
+    match door_claim(rec, holder).filter(|live| !lapsed(live, at)) {
+        Some(live) => {
+            let seat = s(live, "seat");
+            if seat.trim().is_empty() {
+                RowPlacement::None
+            } else {
+                RowPlacement::Live(seat)
+            }
+        }
+        None => RowPlacement::None,
+    }
+}
+
 fn log(path: &Path, doc: &Value) {
     let Ok(line) = serde_json::to_string(doc) else {
         return;
@@ -566,7 +785,105 @@ fn log(path: &Path, doc: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{expanduser, passwd_home};
+    use super::{act, expanduser, passwd_home, row_placement, Census, Clause, Outcome, RowPlacement};
+    use crate::record::Record;
+    use crate::settings::Settings;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn row_placement_reuses_door_claim_lapsed_and_held_rules() {
+        let now = 1_796_000_000.0;
+        let future = now + 3600.0;
+
+        // Held rows are always RowPlacement::Held.
+        assert_eq!(
+            row_placement(
+                &json!({"placed": {"state": "held", "seat": "seat-b", "why": "wait"}}),
+                now
+            ),
+            RowPlacement::Held
+        );
+        // Live placed and picked claims require matching claimed:<seat> ref and until > now.
+        assert_eq!(
+            row_placement(
+                &json!({"refs": ["claimed:seat-b"], "placed": {"state": "placed", "seat": "seat-b", "until": future}}),
+                now
+            ),
+            RowPlacement::Live("seat-b")
+        );
+        assert_eq!(
+            row_placement(
+                &json!({"refs": ["place:listed", "claimed:seat-c"], "placed": {"state": "picked", "seat": "seat-c", "until": future}}),
+                now
+            ),
+            RowPlacement::Live("seat-c")
+        );
+        // Absent or mismatched refs, missing/expired until, blank seat, or unplaced -> None.
+        for case in [
+            json!({"placed": {"state": "placed", "seat": "seat-b", "until": future}}),
+            json!({"refs": ["claimed:other"], "placed": {"state": "placed", "seat": "seat-b", "until": future}}),
+            json!({"refs": ["claimed:seat-b"], "placed": {"state": "placed", "seat": "seat-b"}}),
+            json!({"refs": ["claimed:seat-b"], "placed": {"state": "picked", "seat": "seat-b", "until": null}}),
+            json!({"refs": ["claimed:seat-b"], "placed": {"state": "picked", "seat": "seat-b", "until": now - 1.0}}),
+            json!({"refs": ["claimed:seat-b"], "placed": {"state": "placed", "seat": "seat-b", "until": now}}),
+            json!({"refs": ["claimed:   "], "placed": {"state": "placed", "seat": "   ", "until": future}}),
+            json!({"id": "task/1"}),
+        ] {
+            assert_eq!(row_placement(&case, now), RowPlacement::None, "{case}");
+        }
+    }
+
+    #[test]
+    fn row_placement_clears_after_door_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-tasks-places-release-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_796_000_000.0;
+        let row = json!({
+            "id": "task/9",
+            "kind": "task",
+            "state": "open",
+            "ev": "place",
+            "at": now - 60.0,
+            "by": "lead",
+            "owner": "seat-a",
+            "project": "fleet",
+            "refs": ["place:listed", "claimed:seat-b"],
+            "placed": {
+                "key": "role-coder-task/9",
+                "role": "coder",
+                "seat": "seat-b",
+                "by": "lead",
+                "at": now - 60.0,
+                "until": now + 3600.0,
+                "state": "placed"
+            }
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        let mut st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        st.places_projects = vec!["fleet=seat-a+seat-b".into()];
+        let mut record = Record::open(&dir, st.clone()).unwrap();
+        let before = Value::Object(record.get("task/9").unwrap().clone());
+        assert_eq!(row_placement(&before, now), RowPlacement::Live("seat-b"));
+
+        // The merged act takes the clause and the census reading (the lane's door shape); this test binds no census.
+        let clause = Clause {
+            act: "release".into(), id: "task/9".into(), seat: None, role: String::new(), revision: String::new(),
+            why: "handing back".into(), by: "seat-b".into(), at: now, kind: String::new(), declared: None,
+            wait_for: None,
+        };
+        let outcome = act(&mut record, &st, &clause, Census::None).unwrap();
+        assert!(matches!(outcome, Outcome::Acted { .. }), "release must succeed");
+        let after = Value::Object(record.get("task/9").unwrap().clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(row_placement(&after, now), RowPlacement::None, "{after}");
+    }
 
     #[test]
     fn expanduser_matches_pythons_rule_for_a_leading_tilde() {

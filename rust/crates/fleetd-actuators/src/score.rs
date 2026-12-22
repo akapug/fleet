@@ -24,7 +24,7 @@ pub const TICK_USAGE: &str = "The score board's clock: one `fab score refresh` p
 
 pub const USAGE: &str = "usage: fab score [refresh] [--json]\n  refresh samples each declared metric's sources once and publishes the snapshot; the bare verb reads it and\n  samples nothing. Every metric is declared in `scoreboard.metrics` (key -> PROBLEM row, target, better).";
 
-const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down", "project": "fleet"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down", "project": "fleet"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down", "project": "fleet"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down", "project": "fleet"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down", "project": "fleet"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up", "project": "fleet"}, "lands_24h": {"row": "fleet/443", "target": 24, "better": "up", "project": "fleet"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down", "project": "fleet"}}"#;
+const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down", "project": "fleet"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down", "project": "fleet"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down", "project": "fleet"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down", "project": "fleet"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down", "project": "fleet"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up", "project": "fleet"}, "lands_24h": {"row": "fleet/443", "target": 24, "better": "up", "project": "fleet"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down", "project": "fleet"}, "owner_repeats_today": {"row": "fleet/446", "target": 0, "better": "down"}}"#;
 const DEFAULT_STATE: &str = "{state}/score-readings.json";
 const DEFAULT_KEEP: i64 = 60;
 const DEFAULT_AGE: f64 = 7.0 * DAY;
@@ -33,7 +33,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum stdout bytes accepted from a single `git` read in `src_trunk_git`.
 const GIT_OUTPUT_MAX: usize = 8 * 1024 * 1024;
 
-const MEASURES: [(&str, &[&str]); 8] = [
+const MEASURES: [(&str, &[&str]); 9] = [
     ("main_reds", &["trunk_ci"]),
     ("land_to_verdict_minutes", &["trunk_ci", "trunk_git"]),
     ("open_fleet_rows", &["task_list"]),
@@ -42,6 +42,7 @@ const MEASURES: [(&str, &[&str]); 8] = [
     ("lanes_running", &["capacity_board"]),
     ("lands_24h", &["trunk_git"]),
     ("landed_rows_still_open", &["task_work"]),
+    ("owner_repeats_today", &["task_list"]),
 ];
 
 const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
@@ -462,6 +463,31 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
             let tw = &s["task_work"];
             got(None, tw.unread.clone().unwrap_or_else(|| "no composed work-state join".into()))
         }
+        "owner_repeats_today" => {
+            let tl = &s["task_list"];
+            if let Some(why) = &tl.unread {
+                return got(None, format!("task ledger unread: {why}"));
+            }
+            let rows = project_rows(tl, decl.project.as_deref());
+            if rows.is_empty() {
+                return got(None, "empty list");
+            }
+            // An unreadable date is UNKNOWN, never "": an empty day key would silently sum nothing and
+            // read a confident zero on a broken clock.
+            let Some(today) = fleetd_infra::time::UtcTimestamp::from_unix_parts(now.floor() as i64, 0)
+                .map(|t| t.format_utc_date())
+            else {
+                return got(None, format!("no UTC day for now={now}"));
+            };
+            let n: u64 = rows
+                .iter()
+                .filter_map(|r| r.get("reask_days"))
+                .filter_map(Value::as_object)
+                .filter_map(|days| days.get(today.as_str()))
+                .filter_map(Value::as_u64)
+                .sum();
+            got(Some(n as f64), format!("reasks today (UTC) = {n} of {} rows", rows.len()))
+        }
         other => got(None, format!("no measure named {other}")),
     }
 }
@@ -859,7 +885,7 @@ mod tests {
         let table = serve(&binds, &[], &no_settings, 1_700_000_001.0);
         assert_eq!(table.rc, 0);
         assert_eq!(table.lines[0], "  metric                     value   target   status      detail");
-        assert_eq!(table.lines.len(), 9);
+        assert_eq!(table.lines.len(), 10);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1069,5 +1095,71 @@ mod tests {
         };
         let kept = trim(history, &bad, now);
         assert_eq!(kept.len(), 1, "NaN/Inf settings must fall back to defaults instead of wiping history");
+    }
+
+    #[test]
+    fn owner_repeats_today_sums_only_the_current_utc_day_buckets() {
+        let now = 1_777_000_000.0;
+        let day_of = |at: f64| {
+            fleetd_infra::time::UtcTimestamp::from_unix_parts(at.floor() as i64, 0)
+                .unwrap()
+                .format_utc_date()
+        };
+        let today = day_of(now);
+        let yesterday = day_of(now - DAY);
+        let decl = Decl {
+            key: "owner_repeats_today".into(),
+            row: "fleet/446".into(),
+            target: json!(0),
+            better: "down".into(),
+            project: None,
+            repo: None,
+            sources: vec!["task_list"],
+        };
+        let bucket_row = |days: &[(&str, u64)]| {
+            let mut buckets = Map::new();
+            for (day, n) in days {
+                buckets.insert((*day).to_owned(), json!(*n));
+            }
+            let mut row = Map::new();
+            row.insert("reask_days".to_owned(), Value::Object(buckets));
+            row
+        };
+        let mut rows: TaskRows = BTreeMap::new();
+        rows.insert("task/a".into(), bucket_row(&[(today.as_str(), 2), (yesterday.as_str(), 5)]));
+        rows.insert("task/b".into(), bucket_row(&[(yesterday.as_str(), 3)]));
+        rows.insert("task/c".into(), Map::from_iter([("title".to_owned(), json!("no buckets"))]));
+        rows.insert("task/d".into(), bucket_row(&[(today.as_str(), 0)]));
+        // A non-numeric bucket value is ignored, never read as a count.
+        if let Some(buckets) = rows.get_mut("task/d").and_then(|r| r.get_mut("reask_days")).and_then(Value::as_object_mut) {
+            buckets.insert(today.clone(), json!("junk"));
+        }
+        // A row carrying a day bucket under another key is not today's: only the exact UTC day counts.
+        let mut other = Map::new();
+        other.insert("reask_days".to_owned(), json!({"1999-01-01": 7}));
+        rows.insert("task/e".into(), other);
+        // A `reask_days` that is not an object is skipped, never read as a count.
+        rows.insert("task/f".into(), Map::from_iter([("reask_days".to_owned(), json!([1, 2]))]));
+        let mut sources = BTreeMap::new();
+        sources.insert("task_list", Src { rows, ..Src::default() });
+        let got = measure(&decl, &sources, now);
+        assert_eq!(got.value, Some(2.0), "{}", got.detail);
+        assert!(got.detail.contains("UTC"), "{}", got.detail);
+
+        // A `now` no UTC calendar names (outside years 0001-9999) is UNKNOWN, never summed under an
+        // empty day key: with the empty key, a bucket stored under "" would read as a confident count.
+        let mut odd = BTreeMap::new();
+        let mut weird = Map::new();
+        weird.insert("reask_days".to_owned(), json!({"": 4}));
+        odd.insert("task_list", Src { rows: BTreeMap::from_iter([("task/g".to_owned(), weird)]), ..Src::default() });
+        assert_eq!(measure(&decl, &odd, 1e18).value, None, "an unreadable day is UNKNOWN");
+
+        // An unread ledger and an empty row set both read UNKNOWN, never a zero.
+        let mut blind = BTreeMap::new();
+        blind.insert("task_list", unread("ledger torn"));
+        assert_eq!(measure(&decl, &blind, now).value, None);
+        let mut empty = BTreeMap::new();
+        empty.insert("task_list", Src::default());
+        assert_eq!(measure(&decl, &empty, now).value, None);
     }
 }

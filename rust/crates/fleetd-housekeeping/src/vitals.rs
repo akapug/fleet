@@ -1062,9 +1062,8 @@ pub fn gpu_reading(smi_out: &str, drm_root: &Path, dev_dri: &Path) -> (String, O
 }
 
 /// the source implementation `sysfs_number`: one sysfs number scaled, or None where the card gives no reading. A
-/// value the card does not report is None, never 0 (the MI25's own sensors give none for some fields).
-fn sysfs_number(path: &Path, scale: f64) -> Option<Value> {
-    let text = read_bounded(path, 64);
+/// value the card does not report is None, never 0 (some card sensors give none for some fields).
+fn sysfs_number_text(text: &str, scale: f64) -> Option<Value> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -1127,6 +1126,38 @@ fn pci_name(pci_id: &str) -> Option<String> {
     None
 }
 
+/// Parse merged `fuser` output (`path: pid ...`) against `paths`, resolving each PID's process name via `comm_for_pid`.
+fn parse_fuser_output(
+    out: &str,
+    paths: &[String],
+    comm_for_pid: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in out.lines() {
+        let Some((path, rest)) = paths
+            .iter()
+            .find_map(|p| line.strip_prefix(p.as_str()).and_then(|r| r.strip_prefix(':')).map(|r| (p, r)))
+        else {
+            continue;
+        };
+        let entry = by_path.entry(path.clone()).or_default();
+        for word in rest.split_whitespace() {
+            let pid: String = word.chars().filter(char::is_ascii_digit).collect();
+            if pid.is_empty() {
+                continue;
+            }
+            let name = comm_for_pid(&pid)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "?".to_string());
+            let label = format!("{name}[{pid}]");
+            if !entry.contains(&label) {
+                entry.push(label);
+            }
+        }
+    }
+    by_path
+}
+
 /// the source implementation `render_users`: {render node path: [process]} from ONE fuser call over every amdgpu
 /// render node. fuser sees the processes of the probe's own user (root sees all); None when fuser is missing or failed.
 fn render_users(paths: &[String]) -> Option<BTreeMap<String, Vec<String>>> {
@@ -1144,46 +1175,131 @@ fn render_users(paths: &[String]) -> Option<BTreeMap<String, Vec<String>>> {
     if rc != 0 && rc != 1 {
         return None;
     }
-    let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for line in out.lines() {
-        let Some((path, rest)) = paths
-            .iter()
-            .find_map(|p| line.strip_prefix(p.as_str()).and_then(|r| r.strip_prefix(':')).map(|r| (p, r)))
-        else {
-            continue;
-        };
-        let entry = by_path.entry(path.clone()).or_default();
-        for word in rest.split_whitespace() {
-            let pid: String = word.chars().filter(char::is_ascii_digit).collect();
-            if pid.is_empty() {
-                continue;
+    Some(parse_fuser_output(&out, paths, |pid| {
+        fleetd_infra::fs::read_no_follow(&Path::new("/proc").join(pid).join("comm"), 256, false)
+            .ok()
+            .map(|(buf, _)| String::from_utf8_lossy(&buf).trim().to_string())
+    }))
+}
+
+#[derive(Default)]
+struct RawAmdgpuCard {
+    dir_name: String,
+    slot: String,
+    pci_id: String,
+    product_name: String,
+    gpu_busy_percent: String,
+    mem_busy_percent: String,
+    mem_info_vram_used: String,
+    mem_info_vram_total: String,
+    temps: [(String, String); 3],
+    power1_average: String,
+    power1_input: String,
+    fan1_input: String,
+    pwm1: String,
+    pwm1_max: String,
+    render: Vec<String>,
+}
+
+/// Turn raw amdgpu sysfs readings (from local sysfs or the remote SSH probe) into schema card objects: sorted by
+/// card directory name, deduplicated by PCI slot, with hwmon scaling and render-node holders resolved once.
+fn build_amdgpu_cards(
+    mut raw_cards: Vec<RawAmdgpuCard>,
+    resolve_users: impl FnOnce(&[String]) -> Option<BTreeMap<String, Vec<String>>>,
+) -> Vec<Value> {
+    if raw_cards.is_empty() {
+        return Vec::new();
+    }
+    // Sort so the slot-dedup keeps the lowest card dir deterministically.
+    raw_cards.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
+    let mut seen_slots: BTreeSet<String> = BTreeSet::new();
+    raw_cards.retain(|c| seen_slots.insert(c.slot.clone()));
+
+    let mut all_render: Vec<String> = Vec::new();
+    for raw in &raw_cards {
+        for r in &raw.render {
+            if !all_render.contains(r) {
+                all_render.push(r.clone());
             }
-            let name = fleetd_infra::fs::read_no_follow(&Path::new("/proc").join(&pid).join("comm"), 256, false)
-                .ok()
-                .map(|(buf, _)| String::from_utf8_lossy(&buf).trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "?".to_string());
-            entry.push(format!("{name}[{pid}]"));
         }
     }
-    Some(by_path)
+    let users = resolve_users(&all_render);
+
+    let mut cards: Vec<Value> = Vec::with_capacity(raw_cards.len());
+    for raw in raw_cards {
+        let mut temps: Map<String, Value> = Map::new();
+        let mut temp_c: Option<Value> = None;
+        for (idx, (input, label_raw)) in raw.temps.iter().enumerate() {
+            if let Some(t) = sysfs_number_text(input, 1000.0) {
+                let l = label_raw.trim();
+                let label = if l.is_empty() { format!("temp{}", idx + 1) } else { l.to_string() };
+                temps.insert(label, t.clone());
+                let t_f = t.as_f64().unwrap_or(0.0);
+                if temp_c.as_ref().and_then(Value::as_f64).is_none_or(|cur_f| t_f > cur_f) {
+                    temp_c = Some(t);
+                }
+            }
+        }
+        let power_w = sysfs_number_text(&raw.power1_average, 1_000_000.0)
+            .or_else(|| sysfs_number_text(&raw.power1_input, 1_000_000.0));
+        let fan_rpm = sysfs_number_text(&raw.fan1_input, 1.0);
+        let fan_pct = (|| {
+            let pwm = sysfs_number_text(&raw.pwm1, 1.0)?;
+            let max = sysfs_number_text(&raw.pwm1_max, 1.0)?;
+            let (a, m) = (pwm.as_f64()?, max.as_f64()?);
+            (m > 0.0).then(|| json!((100.0 * a / m).round() as i64))
+        })();
+        let p = raw.product_name.trim();
+        let name_text = if !p.is_empty() {
+            p.to_string()
+        } else {
+            pci_name(&raw.pci_id).unwrap_or_else(|| format!("AMD {}", raw.pci_id))
+        };
+        let procs = match users.as_ref() {
+            Some(m) => Value::Array(
+                raw.render
+                    .iter()
+                    .flat_map(|r| m.get(r).into_iter().flatten().cloned())
+                    .map(Value::String)
+                    .collect(),
+            ),
+            None => Value::Null,
+        };
+        cards.push(json!({
+            "vendor": "amdgpu",
+            "name": name_text,
+            "slot": raw.slot,
+            "pci_id": raw.pci_id,
+            "busy_pct": sysfs_number_text(&raw.gpu_busy_percent, 1.0),
+            "mem_busy_pct": sysfs_number_text(&raw.mem_busy_percent, 1.0),
+            "mem_used_mb": sysfs_number_text(&raw.mem_info_vram_used, 1_048_576.0),
+            "mem_total_mb": sysfs_number_text(&raw.mem_info_vram_total, 1_048_576.0),
+            "temp_c": temp_c,
+            "temps": Value::Object(temps),
+            "power_w": power_w,
+            "fan_rpm": fan_rpm,
+            "fan_pct": fan_pct,
+            "procs": procs,
+        }));
+    }
+    cards
 }
 
 /// the source implementation `collect_amdgpu`: one card row per amdgpu card, read from the driver's own sysfs files
 /// (no rocm-smi). A reading the card does not give is None, never a 0. `drm_root` and `dev_dri` stand in for
 /// /sys/class/drm and /dev/dri in tests; `pci_ids` names the pci.ids files to name a card the driver gives no name.
 pub fn collect_amdgpu(drm_root: &Path, dev_dri: &Path) -> Vec<Value> {
-    let mut cards: Vec<Value> = Vec::new();
     let mut names: Vec<String> = match fs::read_dir(drm_root) {
         Ok(entries) => entries
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with("card") && n[4..].bytes().all(|b| b.is_ascii_digit()) && !n[4..].is_empty())
             .collect(),
-        Err(_) => return cards,
+        Err(_) => return Vec::new(),
     };
-    // read_dir order is not sorted: sort so the slot-dedup keeps the lowest card dir deterministically.
     names.sort();
+    let mut seen_slots: BTreeSet<String> = BTreeSet::new();
+    let mut raw_cards: Vec<RawAmdgpuCard> = Vec::new();
     for name in names {
         let dev = drm_root.join(&name).join("device");
         let uevent = read_bounded(&dev.join("uevent"), 4096);
@@ -1200,49 +1316,13 @@ pub fn collect_amdgpu(drm_root: &Path, dev_dri: &Path) -> Vec<Value> {
                 }
             }
         }
-        if driver != "amdgpu" || cards.iter().any(|c| c["slot"] == Value::String(pci_slot.clone())) {
+        if driver != "amdgpu" || !seen_slots.insert(pci_slot.clone()) {
             continue;
         }
-        // The card's hwmon dir (amdgpu gives exactly one).
         let hwmon = fs::read_dir(dev.join("hwmon")).ok().and_then(|entries| {
             entries.flatten().map(|e| e.path()).find(|p| p.is_dir())
         });
-        let mut temps: Map<String, Value> = Map::new();
-        let mut temp_c: Option<Value> = None;
-        if let Some(hw) = &hwmon {
-            for i in 1..=3 {
-                if let Some(t) = sysfs_number(&hw.join(format!("temp{i}_input")), 1000.0) {
-                    let label = {
-                        let l = read_bounded(&hw.join(format!("temp{i}_label")), 64);
-                        let l = l.trim();
-                        if l.is_empty() { format!("temp{i}") } else { l.to_string() }
-                    };
-                    temps.insert(label, t.clone());
-                    // temp_c is the hottest of the labelled temps (the source implementation collect_amdgpu).
-                    let t_f = t.as_f64().unwrap_or(0.0);
-                    let cur_f = temp_c.as_ref().map(|c| c.as_f64().unwrap_or(0.0)).unwrap_or(-1.0);
-                    if t_f > cur_f {
-                        temp_c = Some(t);
-                    }
-                }
-            }
-        }
-        let mut power_w: Option<Value> = None;
-        if let Some(hw) = &hwmon {
-            for f in ["power1_average", "power1_input"] {
-                if let Some(p) = sysfs_number(&hw.join(f), 1_000_000.0) {
-                    power_w = Some(p);
-                    break;
-                }
-            }
-        }
-        let fan_rpm = hwmon.as_ref().and_then(|hw| sysfs_number(&hw.join("fan1_input"), 1.0));
-        let fan_pct = hwmon.as_ref().and_then(|hw| {
-            let pwm = sysfs_number(&hw.join("pwm1"), 1.0)?;
-            let max = sysfs_number(&hw.join("pwm1_max"), 1.0)?;
-            let (a, m) = (pwm.as_f64()?, max.as_f64()?);
-            if m > 0.0 { Some(json!((100.0 * a / m).round() as i64)) } else { None }
-        });
+        let read_hw = |file: &str| hwmon.as_ref().map_or_else(String::new, |hw| read_bounded(&hw.join(file), 64));
         let render: Vec<String> = fs::read_dir(dev.join("drm")).ok().map(|entries| {
             entries
                 .flatten()
@@ -1251,42 +1331,106 @@ pub fn collect_amdgpu(drm_root: &Path, dev_dri: &Path) -> Vec<Value> {
                 .map(|n| dev_dri.join(n).to_string_lossy().into_owned())
                 .collect()
         }).unwrap_or_default();
-        let name_text = {
-            let p = read_bounded(&dev.join("product_name"), 256);
-            let p = p.trim();
-            if !p.is_empty() { p.to_string() } else { pci_name(&pci_id).unwrap_or_else(|| format!("AMD {pci_id}")) }
-        };
-        cards.push(json!({
-            "vendor": "amdgpu",
-            "name": name_text,
-            "slot": pci_slot,
-            "pci_id": pci_id,
-            "busy_pct": sysfs_number(&dev.join("gpu_busy_percent"), 1.0),
-            "mem_busy_pct": sysfs_number(&dev.join("mem_busy_percent"), 1.0),
-            "mem_used_mb": sysfs_number(&dev.join("mem_info_vram_used"), 1_048_576.0),
-            "mem_total_mb": sysfs_number(&dev.join("mem_info_vram_total"), 1_048_576.0),
-            "temp_c": temp_c,
-            "temps": Value::Object(temps),
-            "power_w": power_w,
-            "fan_rpm": fan_rpm,
-            "fan_pct": fan_pct,
-            "render": render,
-        }));
-    }
-    // The processes holding each card's render nodes, from ONE fuser call over every node.
-    let all: Vec<String> = cards.iter().flat_map(|c| c["render"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string)).collect();
-    let users = render_users(&all);
-    for card in &mut cards {
-        let render = card["render"].as_array().cloned().unwrap_or_default();
-        let procs: Option<Vec<String>> = users.as_ref().map(|m| {
-            render.iter().filter_map(Value::as_str).flat_map(|r| m.get(r).into_iter().flatten().cloned()).collect()
+        raw_cards.push(RawAmdgpuCard {
+            dir_name: name,
+            slot: pci_slot,
+            pci_id,
+            product_name: read_bounded(&dev.join("product_name"), 256),
+            gpu_busy_percent: read_bounded(&dev.join("gpu_busy_percent"), 64),
+            mem_busy_percent: read_bounded(&dev.join("mem_busy_percent"), 64),
+            mem_info_vram_used: read_bounded(&dev.join("mem_info_vram_used"), 64),
+            mem_info_vram_total: read_bounded(&dev.join("mem_info_vram_total"), 64),
+            temps: [
+                (read_hw("temp1_input"), read_hw("temp1_label")),
+                (read_hw("temp2_input"), read_hw("temp2_label")),
+                (read_hw("temp3_input"), read_hw("temp3_label")),
+            ],
+            power1_average: read_hw("power1_average"),
+            power1_input: read_hw("power1_input"),
+            fan1_input: read_hw("fan1_input"),
+            pwm1: read_hw("pwm1"),
+            pwm1_max: read_hw("pwm1_max"),
+            render,
         });
-        if let Some(map) = card.as_object_mut() {
-            map.insert("procs".into(), match procs { Some(p) => Value::Array(p.into_iter().map(Value::String).collect()), None => Value::Null });
-            map.remove("render");
+    }
+    build_amdgpu_cards(raw_cards, render_users)
+}
+
+/// Parse the `@@vitals:amdgpu` section emitted by [`remote_probe_script`] into the same card rows [`collect_amdgpu`] produces.
+pub fn parse_remote_amdgpu(section: &str) -> Vec<Value> {
+    let mut raw_cards: Vec<RawAmdgpuCard> = Vec::new();
+    let mut fuser_rc: Option<i32> = None;
+    let mut fuser_out = String::new();
+    let mut comms: BTreeMap<String, String> = BTreeMap::new();
+    for raw_line in section.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some((tag, rest)) = line.split_once('\t') else { continue };
+        match tag {
+            "card" => {
+                raw_cards.push(RawAmdgpuCard { dir_name: rest.trim().to_string(), ..Default::default() });
+            }
+            "f" => {
+                let Some(card) = raw_cards.last_mut() else { continue };
+                let Some((k, v)) = rest.split_once('\t') else { continue };
+                let val = v.trim().to_string();
+                match k {
+                    "slot" => card.slot = val,
+                    "pci_id" => card.pci_id = val,
+                    "product_name" => card.product_name = val,
+                    "gpu_busy_percent" => card.gpu_busy_percent = val,
+                    "mem_busy_percent" => card.mem_busy_percent = val,
+                    "mem_info_vram_used" => card.mem_info_vram_used = val,
+                    "mem_info_vram_total" => card.mem_info_vram_total = val,
+                    "temp1_input" => card.temps[0].0 = val,
+                    "temp1_label" => card.temps[0].1 = val,
+                    "temp2_input" => card.temps[1].0 = val,
+                    "temp2_label" => card.temps[1].1 = val,
+                    "temp3_input" => card.temps[2].0 = val,
+                    "temp3_label" => card.temps[2].1 = val,
+                    "power1_average" => card.power1_average = val,
+                    "power1_input" => card.power1_input = val,
+                    "fan1_input" => card.fan1_input = val,
+                    "pwm1" => card.pwm1 = val,
+                    "pwm1_max" => card.pwm1_max = val,
+                    _ => {}
+                }
+            }
+            "r" => {
+                if let Some(card) = raw_cards.last_mut() {
+                    let path = rest.trim();
+                    if !path.is_empty() && !card.render.iter().any(|p| p == path) {
+                        card.render.push(path.to_string());
+                    }
+                }
+            }
+            "fuser_rc" => {
+                fuser_rc = rest.trim().parse::<i32>().ok();
+            }
+            "u" => {
+                fuser_out.push_str(rest);
+                fuser_out.push('\n');
+            }
+            "c" => {
+                if let Some((pid, comm)) = rest.split_once('\t') {
+                    let pid = pid.trim();
+                    let comm = comm.trim();
+                    if !pid.is_empty() && !comm.is_empty() {
+                        comms.insert(pid.to_string(), comm.to_string());
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    cards
+    build_amdgpu_cards(raw_cards, |paths| {
+        if paths.is_empty() {
+            return Some(BTreeMap::new());
+        }
+        if !matches!(fuser_rc, Some(0 | 1)) {
+            return None;
+        }
+        Some(parse_fuser_output(&fuser_out, paths, |pid| comms.get(pid).cloned()))
+    })
 }
 
 /// the source implementation `age_hm`: left_s as "2h16m" / "45m" — age_m_hm's own rule (no seconds word).
@@ -1418,6 +1562,8 @@ pub struct BoxReading {
     pub cpus_online: String,
     /// nvidia-smi's csv rows, empty on a box with no NVIDIA card.
     pub smi: String,
+    /// The remote probe's amdgpu sysfs section (`@@vitals:amdgpu`), empty on a box with no amdgpu card or for local reads.
+    pub amdgpu: String,
     /// The claim file's text, empty when there is none.
     pub claim: String,
     /// The box's $HOME, against which fab's relative hot path (`fabd-rb/hot`) is read.
@@ -1454,7 +1600,10 @@ pub fn payload_from_reading(settings: &VitalsSettings, r: &BoxReading) -> Map<St
     let (total, free) = (mem.get("MemTotal").copied().unwrap_or(0), mem.get("MemAvailable").copied().unwrap_or(0));
     let (display, temp, power_w, cards) = match &r.gpu_roots {
         Some((drm_root, dev_dri)) => gpu_reading(&r.smi, drm_root, dev_dri),
-        None => gpu_summary(&r.smi, &[]),
+        None => {
+            let amd = parse_remote_amdgpu(&r.amdgpu);
+            gpu_summary(&r.smi, &amd)
+        }
     };
     let load: f64 = r.loadavg.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let root_free = filesystems.iter().find(|d| d["mount"] == "/").and_then(|d| d["free"].as_str()).unwrap_or("?").to_string();
@@ -1511,6 +1660,7 @@ pub fn probe_local_box(settings: &VitalsSettings) -> Map<String, Value> {
         loadavg: read_bounded(Path::new("/proc/loadavg"), 256),
         cpus_online: read_bounded(Path::new("/sys/devices/system/cpu/online"), 4096),
         smi: probe_child_refs(&smi_argv(), settings.probe_timeout_s).unwrap_or_default(),
+        amdgpu: String::new(),
         claim: if settings.claim_file.is_empty() {
             String::new()
         } else {
@@ -1533,6 +1683,7 @@ fn sh_quote(word: &str) -> String {
 
 pub fn remote_probe_script(settings: &VitalsSettings) -> String {
     let child_s = (settings.probe_timeout_s / 3).max(1);
+    let fuser_s = ((settings.probe_timeout_s - 2 * child_s) / 2).max(1);
     let named: Vec<String> = settings
         .excluded_fs_types
         .iter()
@@ -1548,7 +1699,7 @@ pub fn remote_probe_script(settings: &VitalsSettings) -> String {
     };
     let smi = SMI_QUERY.iter().map(|w| sh_quote(w)).collect::<Vec<_>>().join(" ");
     format!(
-        "T=; command -v timeout >/dev/null 2>&1 && T='timeout {child_s}'\n\
+        "T=; TF=; command -v timeout >/dev/null 2>&1 && T='timeout {child_s}' && TF='timeout {fuser_s}'\n\
          echo '{SECTION}hot_base'; printf '%s\\n' \"${{FAB_HOT_BASE:-$HOME/fab}}\"\n\
          echo '{SECTION}home'; printf '%s\\n' \"$HOME\"\n\
          echo '{SECTION}mounts'; cat /proc/mounts 2>/dev/null\n\
@@ -1559,6 +1710,43 @@ pub fn remote_probe_script(settings: &VitalsSettings) -> String {
          echo '{SECTION}loadavg'; cat /proc/loadavg 2>/dev/null\n\
          echo '{SECTION}cpus_online'; cat /sys/devices/system/cpu/online 2>/dev/null\n\
          echo '{SECTION}smi'; command -v nvidia-smi >/dev/null 2>&1 && $T {smi} 2>/dev/null\n\
+         echo '{SECTION}amdgpu'\n\
+         drm=${{FLEET_VITALS_DRM_ROOT:-/sys/class/drm}}; dri=${{FLEET_VITALS_DEV_DRI:-/dev/dri}}; set --\n\
+         for c in \"$drm\"/card*; do\n\
+           [ -d \"$c/device\" ] || continue\n\
+           b=${{c##*/}}; n=${{b#card}}; case \"$n\" in ''|*[!0-9]*) continue ;; esac\n\
+           d=$c/device; [ -r \"$d/uevent\" ] || continue\n\
+           drv=; slot=; pci=\n\
+           while IFS='=' read -r k v || [ -n \"$k\" ]; do\n\
+             case \"$k\" in DRIVER) drv=$v ;; PCI_SLOT_NAME) slot=$v ;; PCI_ID) pci=$v ;; esac\n\
+           done < \"$d/uevent\"\n\
+           [ \"$drv\" = amdgpu ] || continue\n\
+           printf 'card\\t%s\\n' \"$b\"; printf 'f\\tslot\\t%s\\n' \"$slot\"; printf 'f\\tpci_id\\t%s\\n' \"$pci\"\n\
+           for k in product_name gpu_busy_percent mem_busy_percent mem_info_vram_used mem_info_vram_total; do\n\
+             if [ -r \"$d/$k\" ]; then v=; IFS= read -r v < \"$d/$k\" 2>/dev/null || :; [ -n \"$v\" ] && printf 'f\\t%s\\t%s\\n' \"$k\" \"$v\"; fi\n\
+           done\n\
+           hw=; for h in \"$d\"/hwmon/*; do if [ -d \"$h\" ]; then hw=$h; break; fi; done\n\
+           if [ -n \"$hw\" ]; then\n\
+             for k in temp1_input temp1_label temp2_input temp2_label temp3_input temp3_label power1_average power1_input fan1_input pwm1 pwm1_max; do\n\
+               if [ -r \"$hw/$k\" ]; then v=; IFS= read -r v < \"$hw/$k\" 2>/dev/null || :; [ -n \"$v\" ] && printf 'f\\t%s\\t%s\\n' \"$k\" \"$v\"; fi\n\
+             done\n\
+           fi\n\
+           for rn in \"$d\"/drm/renderD*; do\n\
+             [ -e \"$rn\" ] || continue\n\
+             rp=$dri/${{rn##*/}}; printf 'r\\t%s\\n' \"$rp\"; set -- \"$@\" \"$rp\"\n\
+           done\n\
+         done\n\
+         if [ \"$#\" -gt 0 ] && command -v fuser >/dev/null 2>&1; then\n\
+           fo=$($TF fuser \"$@\" 2>&1); frc=$?\n\
+           printf 'fuser_rc\\t%s\\n' \"$frc\"\n\
+           if [ \"$frc\" -eq 0 ] || [ \"$frc\" -eq 1 ]; then\n\
+             printf '%s\\n' \"$fo\" | while IFS= read -r fl; do [ -n \"$fl\" ] && printf 'u\\t%s\\n' \"$fl\"; done\n\
+             pids=$(printf '%s\\n' \"$fo\" | awk 'index($0,\":\")>0{{sub(/^.*:/,\"\");for(i=1;i<=NF;i++){{p=$i;gsub(/[^0-9]/,\"\",p);if(p!=\"\")print p}}}}' | sort -u)\n\
+             for p in $pids; do\n\
+               if [ -r \"/proc/$p/comm\" ]; then cm=; IFS= read -r cm < \"/proc/$p/comm\" 2>/dev/null || :; [ -n \"$cm\" ] && printf 'c\\t%s\\t%s\\n' \"$p\" \"$cm\"; fi\n\
+             done\n\
+           fi\n\
+         fi\n\
          echo '{SECTION}claim'; c={claim}; [ -n \"$c\" ] && head -c 256 \"$c\" 2>/dev/null\n\
          echo '{SECTION}end'\n\
          exit 0\n",
@@ -1582,6 +1770,7 @@ pub fn parse_remote_reading(out: &str) -> Option<BoxReading> {
                 "loadavg" => Some(&mut r.loadavg),
                 "cpus_online" => Some(&mut r.cpus_online),
                 "smi" => Some(&mut r.smi),
+                "amdgpu" => Some(&mut r.amdgpu),
                 "claim" => Some(&mut r.claim),
                 "end" => {
                     ended = true;

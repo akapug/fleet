@@ -28,6 +28,8 @@ pub struct Bounds {
     pub dialog: String,
     pub tail_lines: usize,
     pub presence_settle_s: f64,
+    /// The `seats.blocking_prompts` table the exit dialog's question is read by ([`exit_dialog`]).
+    pub questions: Vec<crate::cliprompt::Prompt>,
 }
 
 impl Bounds {
@@ -45,8 +47,41 @@ impl Bounds {
             dialog: settings.text("seats.relaunch_now_dialog")?,
             tail_lines: finite("seats.pane_tail_lines")?.max(1.0) as usize,
             presence_settle_s: finite("seats.presence_settle_s")?,
+            questions: crate::cliprompt::guarding(settings),
         })
     }
+}
+
+/// CLAUDE CODE'S EXIT DIALOG. It is a `seats.blocking_prompts` row, NAMED ONLY: whether an exit may end the seat's
+/// background work is the relaunch's call ([`crate::relaunchqueue`]), never a start watch's or the health sensor's,
+/// and while it shows every typed line is refused, as at every row. The page is known by its row's question AND by
+/// its menu drawing `option` (`seats.relaunch_now_dialog`, "Exit and stop tasks"), read as every question is read
+/// (crate::cliprompt: its drawing stripped, wrapped lines joined, no input box under it), never by a bare
+/// substring. -> the question the screen waits on, and whether it is the exit dialog; None when no row's question
+/// shows.
+pub fn exit_dialog<'a>(screen: &str, rows: &'a [crate::cliprompt::Prompt], option: &str) -> Option<(&'a crate::cliprompt::Prompt, bool)> {
+    let asked = crate::cliprompt::asking(screen, rows)?;
+    Some((asked, !option.is_empty() && crate::cliprompt::draws_option(screen, asked, option)))
+}
+
+/// `prompt` (the exit dialog's row, named only) answered by `answer`: its `option` (the cursor walked there and Enter
+/// pressed only on a screen that shows it there), or Escape, which backs out of it with the exit not taken.
+pub fn exit_dialog_answer(prompt: &crate::cliprompt::Prompt, answer: crate::cliprompt::Answer) -> crate::cliprompt::Prompt {
+    let spelled = match &answer {
+        crate::cliprompt::Answer::Option(option) => format!("option: {option}"),
+        crate::cliprompt::Answer::Keys(_) => "esc".to_owned(),
+    };
+    crate::cliprompt::Prompt { text: prompt.text.clone(), answer: Some(answer), spelled }
+}
+
+/// `--now`'s confirm: when `handle`'s screen shows the exit dialog, its option is chosen through [`PaneHost::answer`]
+/// (every other send is refused at a `seats.blocking_prompts` question). True once Enter went on it.
+fn confirm_exit_dialog(host: &dyn PaneHost, handle: &str, bounds: &Bounds, step_s: f64, clock: &mut BoxClock<'_>) -> bool {
+    let read = || host.tail(handle, bounds.tail_lines).map_err(|e| e.to_string());
+    let Some((prompt, true)) = read().ok().and_then(|screen| exit_dialog(&screen, &bounds.questions, &bounds.dialog).map(|(p, is)| (p.clone(), is))) else { return false };
+    let answer = exit_dialog_answer(&prompt, crate::cliprompt::Answer::Option(bounds.dialog.clone()));
+    let send = |keys: &str| host.answer(handle, keys).map_err(|e| e.to_string());
+    crate::cliprompt::answer(&answer, step_s, &read, &send, &mut |s| (clock.sleep)(s)).is_ok()
 }
 
 pub fn exit_text(record: &Map<String, Value>, settings: &dyn Settings) -> Option<String> {
@@ -359,8 +394,8 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             left.min(look_s)
         };
         (clock.sleep)(next_step);
-        if !confirmed && host.tail(&handle, bounds.tail_lines).is_ok_and(|tail| tail.contains(&bounds.dialog)) && host.send(&handle, ENTER, false).is_ok() {
-            typed.push("Enter (its exit dialog)".to_owned());
+        if !confirmed && confirm_exit_dialog(host, &handle, bounds, look_s, clock) {
+            typed.push(format!("Enter on {:?} (its exit dialog)", bounds.dialog));
             confirmed = true;
         }
     }
@@ -440,7 +475,7 @@ mod hardening_w3_tests {
         let mut census = Census::default();
         census.by_seat.insert("s".into(), vec![pid]);
         let bounds = Bounds { draft_wait_s: 0.0, settle_s: 0.0, exit_s: 2.0, look_s: 0.1,
-            dialog: String::new(), tail_lines: 1, presence_settle_s: 0.0 };
+            dialog: String::new(), tail_lines: 1, presence_settle_s: 0.0, questions: Vec::new() };
         let pane = Pane { handle: "p1".into(), leader: Some(leader), pty: Some("orig".into()), alive: true, ..Pane::default() };
         for (after_wait, close) in [
             (Some(vec![Pane { leader: Some(leader + 1), ..pane.clone() }]), false),
@@ -471,6 +506,7 @@ mod hardening_w3_tests {
             dialog: String::new(),
             tail_lines: 10,
             presence_settle_s: 0.0,
+            questions: Vec::new(),
         };
         let mut sleeps = 0usize;
         let mut now = || 1000.0;
@@ -678,6 +714,7 @@ mod stop_escalation_tests {
             dialog: String::new(),
             tail_lines: 1,
             presence_settle_s: 0.0,
+            questions: Vec::new(),
         }
     }
 

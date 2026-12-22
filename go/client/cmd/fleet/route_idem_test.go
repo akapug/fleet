@@ -45,6 +45,7 @@ func TestTransportDropRetryFollowsTheWritesTable(t *testing.T) {
 		{[]string{"seat", "mood", "kudos", "seat-a", "nice"}, false, "kudos gives a sticker once"},
 		{[]string{"seat", "face", "(^_^)"}, false, "face claims a glyph once"},
 		{[]string{"seat", "type", "peer", "--text", "hi"}, false, "type submits a line into a pane once"},
+		{[]string{"seat", "lead-handoff", "peer", "--until", "2h"}, false, "lead-handoff moves lead settings once"},
 		{[]string{"accounts", "store", "--retire", "--apply"}, false, "--retire --apply renames files"},
 		{[]string{"accounts", "short", "add", "a@b.c"}, false, "add writes the shortname table"},
 		{[]string{"accounts", "short", "alias", "s", "l"}, false, "alias writes the shortname table"},

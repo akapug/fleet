@@ -139,6 +139,7 @@ pub fn room(p: &Value, now: f64, expired: Option<&str>, reader: Option<&ReaderSa
         out.insert("reset_walk".into(), p["reset_walk"].clone());
     }
     out.insert("account_rows".into(), Value::Array(account_rows(p, now)));
+    out.insert("accounts".into(), p.get("accounts").filter(|a| a.is_i64() || a.is_u64()).cloned().unwrap_or(Value::Null));
     for k in ["failover_order", "failover_basis"] {
         out.insert(k.into(), p.get(k).cloned().unwrap_or(Value::Null));
     }
@@ -650,11 +651,29 @@ pub fn pool_lines(pools: &[&crate::pools::Pool], unread: usize, sense: impl Fn(&
 /// One line per model group read in more than one account (the agy meter's one pool per account, crate::agymeter):
 /// the group as one family, each account's room and reset side by side.
 fn group_lines(meters: &[&crate::pools::Pool]) -> Vec<String> {
+    let rank = |p: &crate::pools::Pool| (
+        p.scope.as_deref() != Some("detail"),
+        p.quota_known && p.remaining_pct.is_some(),
+        p.why.is_none(),
+    );
     let mut groups: std::collections::BTreeMap<&str, Vec<&crate::pools::Pool>> = std::collections::BTreeMap::new();
     for p in meters {
-        if let Some(g) = p.room.get("quota_group").and_then(Value::as_str) {
-            groups.entry(g).or_default().push(p);
+        let Some(g) = p.room.get("quota_group").and_then(Value::as_str) else { continue };
+        let entry = groups.entry(g).or_default();
+        if let Some(acct) = p.room.get("account").and_then(Value::as_str).filter(|a| !a.is_empty()) {
+            if let Some(slot) = entry.iter_mut().find(|q| {
+                q.room
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case(acct))
+            }) {
+                if rank(p) > rank(slot) {
+                    *slot = p;
+                }
+                continue;
+            }
         }
+        entry.push(p);
     }
     groups.into_iter().filter(|(_, ps)| ps.len() > 1).map(|(group, ps)| {
         let said: Vec<String> = ps.iter().map(|p| {

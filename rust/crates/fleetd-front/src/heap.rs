@@ -43,6 +43,7 @@ pub const CRATE_STATICS: &[(&str, CrateCensus)] = &[
     ("fleetd-release", fleetd_release::heap_census),
     ("fleetd-seats", fleetd_seats::heap_census),
     ("fleetd-store", fleetd_store::heap_census),
+    ("fleetd-tasks", fleetd_tasks::heap_census),
 ];
 
 /// fleetd-infra's own statics: the session gates (one per session, dropped when the session's last call ends).
@@ -552,17 +553,35 @@ pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
 
     // The hooks' seat-attribution clean-history tips (fleetd-hooks facts/attribution_clean.rs), a process-wide static.
     census.register(|| {
-        let (tips, bound, _, _, _, _) = fleetd_hooks::facts::attribution_clean_census();
+        let (tips, bound, _, _, _, _, _, _, _) = fleetd_hooks::facts::attribution_clean_census();
         reading("hooks.attribution.clean_tips", "attribution_clean.rs:CleanState::tips", tips, Some(bound), None, None, "attribution_clean.TIPS_PER_REPO*REPOS_MAX")
     });
     census.register(|| {
-        let (_, _, pushes, bound, _, _) = fleetd_hooks::facts::attribution_clean_census();
+        let (_, _, pushes, bound, _, _, _, _, _) = fleetd_hooks::facts::attribution_clean_census();
         reading("hooks.attribution.not_clean", "attribution_clean.rs:CleanState::not_clean", pushes, Some(bound), None, None, "attribution_clean.NOT_CLEAN_MAX")
     });
     census.register(|| {
-        let (_, _, _, _, counts, bound) = fleetd_hooks::facts::attribution_clean_census();
+        let (_, _, _, _, counts, bound, _, _, _) = fleetd_hooks::facts::attribution_clean_census();
         reading("hooks.attribution.revlist_counts", "attribution_clean.rs:CleanState::revlist_counts", counts, Some(bound), None, None, "attribution_clean.REVLIST_CACHE_MAX")
     });
+    census.register(|| {
+        let (_, _, _, _, _, _, entries, bound, bytes) = fleetd_hooks::facts::attribution_clean_census();
+        reading(
+            "hooks.attribution.bound_for_push",
+            "attribution_clean.rs:BoundCache::entries",
+            entries,
+            Some(bound),
+            Some(bytes),
+            None,
+            "attribution_clean.BOUND_CACHE_MAX",
+        )
+    });
+
+    // The front's bounded /proc/<pid>/environ cache (caller.rs).
+    census.register(crate::caller::proc_environ_cache_reading);
+
+    // The agreements the agreed-owed look has heard (land_autoland.rs).
+    crate::land_autoland::register_said(census);
 
     // The front's incremental Fab proof-job cache feeding `fleet q lands` (landfab.rs).
     census.register(|| {
@@ -629,7 +648,15 @@ pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
     });
     census.register(|| {
         let (entries, bytes) = crate::proxyusage::proxy_usage_seen_census();
-        reading("proxyusage.seen", "proxyusage.rs:ProxyUsageMeter::seen", entries, None, Some(bytes), None, UNBOUNDED)
+        reading(
+            "proxyusage.seen",
+            "proxyusage.rs:ProxyUsageMeter::seen",
+            entries,
+            Some(crate::proxyusage::SEEN_CACHE_MAX),
+            Some(bytes),
+            None,
+            "proxyusage.seen_cache_max",
+        )
     });
 }
 
@@ -826,6 +853,20 @@ mod tests {
         assert_eq!(line["skipped"]["test.held"], "skipped: busy", "{}", line["skipped"]);
         assert!(line["estimated"].as_array().unwrap().contains(&json!("test.big")), "{}", line["estimated"]);
         assert_eq!(line["budget_ms"], 200);
+    }
+
+    #[test]
+    fn crate_statics_registers_tasks_lane_census_kept() {
+        let out = line(&HeapCensus::new(), &[], None, BUDGET);
+        let kept = out["structures"]
+            .as_array()
+            .expect("structures array")
+            .iter()
+            .find(|r| r["owner"] == "tasks.lane_census.kept")
+            .expect("tasks.lane_census.kept must be reported via CRATE_STATICS");
+        assert_eq!(kept["source_field"], "lane_census.rs:KEPT");
+        assert_eq!(kept["bound_kind"], "lane_ledger.read_cache_bytes");
+        assert_eq!(kept["bound_bytes"], fleetd_tasks::lane_census::READ_CACHE_BYTES);
     }
 }
 

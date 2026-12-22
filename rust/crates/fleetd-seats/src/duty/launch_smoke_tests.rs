@@ -99,7 +99,7 @@ impl Estate {
 
         let (w, dcfg, acfg) = (wt.to_string_lossy().into_owned(), devin_cli.join("config"), agy.join(".config"));
         let seats = [
-            ("fleet-seats-expert", json!({"harness": "claude-native", "claude_exe": claude.to_string_lossy(), "config_home": fleet_home.join("fleet-claude-home").to_string_lossy()})),
+            ("demo-expert", json!({"harness": "claude-native", "claude_exe": claude.to_string_lossy(), "config_home": fleet_home.join("fleet-claude-home").to_string_lossy()})),
             ("codex", json!({"harness": "claude-proxy", "family": "codex", "directory": codex.to_string_lossy(), "config_home": codex.join("claude").to_string_lossy()})),
             ("vendor-devin-a", json!({"harness": "vendor-cli", "family": "vendor-devin-a", "config_home": dcfg.to_string_lossy(),
                 "agent_cmd": format!("env XDG_DATA_HOME={} XDG_CONFIG_HOME={} devin --config {}/config.json --permission-mode dangerous", devin_cli.display(), dcfg.display(), dcfg.display())})),
@@ -158,7 +158,7 @@ fn every_launch_rendering_family_starts_in_the_estate_layout() {
     for culture in ["arc", "plain"] {
         let e = Estate::new(culture);
         let wanted: [(&str, &[&str]); 4] = [
-            ("fleet-seats-expert", &["CLAUDE_CONFIG_DIR=", "claude"]),
+            ("demo-expert", &["CLAUDE_CONFIG_DIR=", "claude"]),
             ("codex", &["CLAUDE_CONFIG_DIR=", "claude"]),
             ("vendor-devin-a", &["devin --config", "--permission-mode dangerous"]),
             ("vendor-agy-a", &["agy --dangerously-skip-permissions"]),
@@ -289,7 +289,7 @@ fn a_launch_seeds_the_seat_rules_file_once_and_keeps_the_seats_lines() {
 /// A START SAYS WHEN IT WILL STOP AT THE TRUST PAGE.
 #[test]
 fn a_start_says_when_it_will_stop_at_the_folder_trust_page() {
-    const SEAT: &str = "fleet-seats-expert";
+    const SEAT: &str = "demo-expert";
     for trusted in [false, true] {
         for verb in ["start", "resume"] {
             for dry in [false, true] {
@@ -329,7 +329,7 @@ stop at Claude Code's folder-trust page until someone answers it", wt.display())
 /// notes (printed before the exec, go/client/cmd/fleet/seat.go cliFinishEnd), and nothing is printed for a trusted folder.
 #[test]
 fn seat_launch_says_when_it_will_stop_at_the_folder_trust_page() {
-    const SEAT: &str = "fleet-seats-expert";
+    const SEAT: &str = "demo-expert";
     for trusted in [false, true] {
         let e = Estate::new("arc");
         fs::create_dir_all(e.wt.join(".git")).unwrap();
@@ -349,7 +349,7 @@ fn seat_launch_says_when_it_will_stop_at_the_folder_trust_page() {
 /// same words, and nothing for a trusted folder.
 #[test]
 fn fleet_launch_says_when_it_will_stop_at_the_folder_trust_page() {
-    const SEAT: &str = "fleet-seats-expert";
+    const SEAT: &str = "demo-expert";
     for trusted in [false, true] {
         let e = Estate::new("arc");
         fs::create_dir_all(e.wt.join(".git")).unwrap();
@@ -370,7 +370,7 @@ fn fleet_launch_says_when_it_will_stop_at_the_folder_trust_page() {
 /// trusted its checkout would resume deaf at the folder-trust page, so the relaunch's own answer says it, as start does.
 #[test]
 fn the_autoswitch_relaunch_says_when_it_will_stop_at_the_folder_trust_page() {
-    const SEAT: &str = "fleet-seats-expert";
+    const SEAT: &str = "demo-expert";
     for trusted in [false, true] {
         let e = Estate::new("arc");
         fs::create_dir_all(e.wt.join(".git")).unwrap();
@@ -413,7 +413,7 @@ fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-const PREFLIGHT_SEAT: &str = "fleet-seats-expert";
+const PREFLIGHT_SEAT: &str = "demo-expert";
 
 fn assert_spawn_refuses_missing_argv0(flag: Option<&str>) {
     let mut e = Estate::new("arc");
@@ -545,7 +545,7 @@ fn spawn_refuses_a_missing_folder_before_pane_or_home_effects() {
         words.extend(flag);
         let (rc, text) = e.words(&words);
         assert_eq!(rc, 1, "{text}");
-        for word in [gone.to_str().unwrap(), "is not there", "git worktree add", "--cwd", "no session was started"] {
+        for word in [gone.to_str().unwrap(), "is not there", &format!("fleet seat set {PREFLIGHT_SEAT} --cwd {} --move", gone.display()), "no session was started"] {
             assert!(text.contains(word), "{words:?}: the refusal must say {word}: {text}");
         }
     }
@@ -750,4 +750,97 @@ fn an_agy_start_refuses_a_trust_file_it_cannot_read() {
         assert_eq!(fs::read_to_string(&named).unwrap(), bytes);
         assert!(e.host.starts.lock().unwrap().is_empty(), "{text}");
     }
+}
+
+/// The paid-family money gate (`recipe::paid_refusal`) must hold on every served seat-start path:
+/// start, spawn, resume, relaunch, and `fleet launch --seat` refuse a family in `seat.metered_families`
+/// not admitted in `seat.paid_families_allowed` (including a native Claude seat resolved through
+/// `seats.native_family`), fail closed on an unreadable `seat.metered_families`, and still admit
+/// non-metered or explicitly allowed families.
+#[test]
+fn paid_refusal_gates_served_seat_start_paths() {
+    let e = Estate::new("plain");
+    fs::create_dir_all(e.global.join("keys")).unwrap();
+    fs::write(e.global.join("keys/vendor-devin-a.json"), "{}").unwrap();
+    let write_settings = |doc: Value| {
+        fs::write(e.global.join("settings.json"), doc.to_string()).unwrap();
+    };
+    write_settings(json!({
+        "fleet.culture": "plain",
+        "seats.start_confirm_s": 0,
+        "seats.blocking_prompt_watch_s": 0,
+        "ram.work_tmp": "",
+        "seat.metered_families": ["vendor-devin-a", "claude"],
+        "seat.paid_families_allowed": []
+    }));
+
+    // 1. Served `fleet seat start`, `spawn`, and `relaunch` on a metered vendor family refuse with zero panes started.
+    for argv in [
+        &["seat", "start", "vendor-devin-a", "--no-first-turn"][..],
+        &["seat", "spawn", "vendor-devin-a", "--no-first-turn"][..],
+        &["seat", "relaunch", "vendor-devin-a", "--now", "--no-first-turn"][..],
+    ] {
+        let (rc, text) = e.words(argv);
+        assert_ne!(rc, 0, "{argv:?} must refuse metered family: {text}");
+        assert!(text.contains("METERED") && text.contains("seat.paid_families_allowed"), "{argv:?}: {text}");
+        assert!(!text.contains(": fleet seat "), "{argv:?} must not double-prefix verb label: {text}");
+    }
+
+    // 2. Served `fleet launch --seat` refuses a metered family before returning an exec spec.
+    let launch_ans = e.front_launch(&["launch", "--seat", "vendor-devin-a"]);
+    let launch_rc = launch_ans["rc"].as_i64().unwrap_or(0);
+    let launch_text = ["lines", "notes"].iter().filter_map(|k| launch_ans.get(*k).and_then(Value::as_array))
+        .flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert_ne!(launch_rc, 0, "fleet launch --seat must refuse metered family: {launch_ans}");
+    assert!(launch_text.contains("METERED") && launch_text.contains("seat.paid_families_allowed"), "{launch_text}");
+    assert!(launch_ans.get("exec").is_none(), "refused fleet launch must not emit exec spec: {launch_ans}");
+
+    // 3. A native Claude seat with no explicit `family` resolves via shipped `seats.native_family` ("claude") and refuses.
+    let (rc, text) = e.start("demo-expert");
+    assert_ne!(rc, 0, "native claude seat must refuse when 'claude' is metered: {text}");
+    assert!(text.contains("METERED") && text.contains("'claude'"), "{text}");
+
+    // 4. Served `fleet seat resume` refuses a metered family too.
+    {
+        let register = e.duty.register();
+        let mut rec = register.get_map("demo-expert").unwrap().unwrap();
+        rec.insert("session".into(), json!("11111111-2222-3333-4444-555555555555"));
+        record::put_map(&register, "demo-expert", &mut rec).unwrap();
+    }
+    let (rc, text) = e.words(&["seat", "resume", "demo-expert", "--no-first-turn"]);
+    assert_ne!(rc, 0, "fleet seat resume must refuse metered family: {text}");
+    assert!(text.contains("METERED"), "{text}");
+
+    // None of the refused starts opened a pane.
+    assert!(e.host.starts.lock().unwrap().is_empty(), "refused starts must not invoke host.start");
+
+    // 5. A non-metered family (`codex`) still starts normally.
+    let (rc, text) = e.start("codex");
+    assert_eq!(rc, 0, "non-metered family must still start: {text}");
+    assert_eq!(e.host.starts.lock().unwrap().len(), 1);
+
+    // 6. Once the owner admits `vendor-devin-a` in `seat.paid_families_allowed`, it starts.
+    write_settings(json!({
+        "fleet.culture": "plain",
+        "seats.start_confirm_s": 0,
+        "seats.blocking_prompt_watch_s": 0,
+        "ram.work_tmp": "",
+        "seat.metered_families": ["vendor-devin-a", "claude"],
+        "seat.paid_families_allowed": ["vendor-devin-a"]
+    }));
+    let (rc, text) = e.start("vendor-devin-a");
+    assert_eq!(rc, 0, "allow-listed metered family must start: {text}");
+    assert_eq!(e.host.starts.lock().unwrap().len(), 2);
+
+    // 7. A corrupt `seat.metered_families` fails closed instead of silently admitting starts.
+    write_settings(json!({
+        "fleet.culture": "plain",
+        "seats.start_confirm_s": 0,
+        "seats.blocking_prompt_watch_s": 0,
+        "ram.work_tmp": "",
+        "seat.metered_families": 42
+    }));
+    let (rc, text) = e.start("vendor-devin-a");
+    assert_ne!(rc, 0, "corrupt seat.metered_families must fail closed: {text}");
+    assert_eq!(e.host.starts.lock().unwrap().len(), 2);
 }

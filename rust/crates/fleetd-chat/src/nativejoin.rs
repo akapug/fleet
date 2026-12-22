@@ -9,7 +9,7 @@ use fleetd_infra::{duty::Refusal, fs::LockGuard};
 use serde_json::{json, Map, Value};
 
 use crate::error::{ChatError, Result as ChatResult};
-use crate::roster::{canonical_keys, roster_checked, seat_name};
+use crate::roster::{canonical_keys, roster_checked, roster_checked_shared, seat_name};
 use crate::store::{dm_room, slug, ChatStore};
 
 pub const BINDING: &str = "native_binding";
@@ -72,7 +72,7 @@ pub(crate) struct WaitFence<'a> {
 
 impl<'a> WaitFence<'a> {
     pub fn for_caller(store: &ChatStore, authority: WaitAuthority<'a>) -> Result<Option<Self>, Refusal> {
-        let (rows, failed) = roster_checked(store);
+        let (rows, failed) = roster_checked_shared(store);
         if !failed && !authority.native_joined && !canonical_keys(&authority.context.name, &rows).iter().any(|k| rows.get(k).and_then(|r| r.get(BINDING)).is_some()) {
             return Ok(None);
         }
@@ -102,7 +102,7 @@ impl<'a> WaitFence<'a> {
         let guard = LockGuard::exclusive_until(&fence_file(store, &self.session).map_err(io_refusal)?, deadline, self.retry).map_err(io_refusal)?;
         if Instant::now() >= deadline { return Err(session_busy()); }
         if !(self.authority.still_current)() { return Err(Refusal::new("authority_lost")); }
-        let (rows, failed) = roster_checked(store);
+        let (rows, failed) = roster_checked_shared(store);
         self.check(store, &rows, failed)?;
         Ok(guard)
     }

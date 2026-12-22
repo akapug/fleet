@@ -118,6 +118,83 @@ impl<P: Pass> Body for Tick<P> {
     }
 }
 
+/// One finished pass on a [`Worker`]: its events, and why it read or acted short.
+type Answer = (Vec<Emitted>, Option<String>);
+
+pub(crate) struct Worker<P: Pass + 'static> {
+    pass: Arc<Mutex<P>>,
+    name: &'static str,
+    setting: Setting,
+    look_key: &'static str,
+    look_default: f64,
+    fold: Fold,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    last: Arc<Mutex<Option<Answer>>>,
+}
+
+impl<P: Pass + 'static> Worker<P> {
+    pub(crate) fn new(pass: P, name: &'static str, setting: Setting, look_key: &'static str, look_default: f64, fold: Fold) -> Self {
+        Worker { pass: Arc::new(Mutex::new(pass)), name, setting, look_key, look_default, fold, busy: Arc::default(), last: Arc::default() }
+    }
+
+    /// The last finished pass's answer, taken once.
+    fn take(&self) -> Option<Answer> {
+        hold(&self.last).take()
+    }
+
+    /// Ok(false) while a pass runs or its answer has not yet been booked.
+    fn start(&self, now: f64) -> Result<bool, String> {
+        use std::sync::atomic::Ordering;
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Ok(false);
+        }
+        // The previous worker may have published between run's take and our claim of busy.
+        if hold(&self.last).is_some() {
+            self.busy.store(false, Ordering::SeqCst);
+            return Ok(false);
+        }
+        let (pass, busy, last, name) = (Arc::clone(&self.pass), Arc::clone(&self.busy), Arc::clone(&self.last), self.name);
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut pass = hold(&pass);
+                let out = pass.tick(now);
+                (out, pass.why())
+            })).unwrap_or_else(|_| (Vec::new(), Some(format!("the {name} worker panicked"))));
+            *hold(&last) = Some(answer);
+            busy.store(false, Ordering::SeqCst);
+        });
+        spawned.map(|_| true).map_err(|e| {
+            self.busy.store(false, Ordering::SeqCst);
+            format!("the {name} worker did not start: {e}")
+        })
+    }
+}
+
+impl<P: Pass + 'static> Body for Worker<P> {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(num(&self.setting, self.look_key, self.look_default).max(1.0)));
+        let now = epoch(ctx.now);
+        let outcome = match self.take() {
+            Some((out, why)) => {
+                for (etype, key, data) in &out {
+                    (self.fold)(etype, now, data);
+                    ctx.emit(etype, key, data.clone());
+                }
+                match (why, out.is_empty()) {
+                    (Some(why), _) => Outcome::Failed(why),
+                    (None, true) => Outcome::Unchanged,
+                    (None, false) => Outcome::Changed,
+                }
+            }
+            None => Outcome::Unchanged,
+        };
+        match self.start(now) {
+            Ok(_) => outcome,
+            Err(e) => Outcome::Failed(e),
+        }
+    }
+}
+
 /// A projection `fleet q <name>` reads: a state its job folds, queried with the reader's args and now.
 pub(crate) struct Projection<S: Send> {
     pub state: Arc<Mutex<S>>,
@@ -188,6 +265,60 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<cr
     crate::restlive::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-affects: {e}"))?;
     crate::seatmem::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-memory: {e}"))?;
     crate::harnessver::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-harness: {e}"))?;
-    crate::seatvalue::mount(bones, duty.fleet_global()).map_err(|e| format!("duty 2 seat-value: {e}"))?;
+    crate::orcaroll::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 orca-roll: {e}"))?;
+    let land_runs = duty.fold_setting(crate::seatvalue::LAND_RUNS_KEY);
+    let land_runs = crate::seatvalue::land_runs_path(land_runs.as_ref().and_then(serde_json::Value::as_str), duty.fleet_global());
+    crate::seatvalue::mount(bones, duty.fleet_global(), &land_runs).map_err(|e| format!("duty 2 seat-value: {e}"))?;
     crate::moodsub::mount(bones, duty.fleet_global(), duty.state_root(), duty.chat_dir(), seams).map_err(|e| format!("duty 2 mood: {e}"))
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A pass that holds until released, as the Orca roll's report and asks did (26-46 s a look).
+    struct Slow {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Pass for Slow {
+        fn tick(&mut self, now: f64) -> Vec<Emitted> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(60));
+            vec![("seat.slow".to_owned(), "k".to_owned(), serde_json::json!({"now": now}))]
+        }
+        fn why(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_slow_pass_never_holds_the_clock_and_its_answer_is_booked_by_a_later_look() {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let setting: Setting = Arc::new(|_: &str| Value::Null);
+        let w = Worker::new(Slow { entered: entered_tx, release }, "slow-pass", setting, "bones.slow.look_s", 60.0, Box::new(|_, _, _| {}));
+        let first = w.start(100.0);
+        let in_pass = entered.recv_timeout(Duration::from_secs(30)).is_ok();
+        let second = w.start(130.0);
+        let booked_while_running = w.take();
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while w.busy.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        // The worker finished after the look's empty take but before its start. Its answer still owns the slot.
+        assert_eq!(w.start(140.0), Ok(false), "a second pass could overwrite the unbooked answer");
+        let booked = w.take();
+        assert_eq!(first, Ok(true), "the first look starts a worker");
+        assert!(in_pass, "the look returned while its pass still runs on the worker");
+        assert_eq!(second, Ok(false), "a look while the pass runs starts no second one");
+        assert!(booked_while_running.is_none(), "nothing is booked before the pass answers");
+        let (out, why) = booked.expect("the pass's answer is booked");
+        assert_eq!((out.len(), out[0].0.as_str(), why), (1, "seat.slow", None));
+        assert!(w.take().is_none(), "an answer is booked once");
+    }
 }

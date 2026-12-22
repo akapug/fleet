@@ -242,6 +242,11 @@ impl ChatDuty {
         crate::pending::Pending { store: &self.store, settings: &self.settings }.owed_counts(seats)
     }
 
+    /// Oldest unanswered Layer-7 A2A comms row timestamp (epoch seconds) per seat, or `Err(why)` on read fault.
+    pub fn oldest_comms_owed_at(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<Option<f64>, String>> {
+        crate::pending::Pending { store: &self.store, settings: &self.settings }.oldest_comms_owed_at(seats)
+    }
+
     pub fn beacon_reader(&self, reads: Arc<crate::beaconcensus::SeatsReads>) -> crate::board_beacons::BeaconReader {
         crate::board_beacons::reader(Arc::clone(&self.wake), reads, self.store.clone(), self.store.global_dir.clone(), self.settings.clone())
     }
@@ -417,8 +422,8 @@ impl ChatDuty {
     /// cache lives beside the store so a page redraws without re-scanning every file.
     fn op_activity(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let _me = caller_name(call)?;
-        let cache = self.store.chat_dir.join("activity-cache.json");
-        crate::activity::refresh(&self.store.chat_dir, &cache)
+        let cache = crate::activity::cache_path(&self.store.chat_dir);
+        crate::activity::refresh(&self.store.chat_dir, &self.settings, &cache)
             .map_err(|why| Refusal::with("activity_unread", why))
     }
 
@@ -427,8 +432,8 @@ impl ChatDuty {
         let _me = caller_name(call)?;
         let seat = call.request.get("seat").and_then(Value::as_str)
             .ok_or_else(|| Refusal::new("seat_required"))?;
-        let cache = self.store.chat_dir.join("activity-cache.json");
-        let day = crate::activity::seat_last_24h(&self.store.chat_dir, &cache, seat)
+        let cache = crate::activity::cache_path(&self.store.chat_dir);
+        let day = crate::activity::seat_last_24h(&self.store.chat_dir, &self.settings, &cache, seat)
             .map_err(|why| Refusal::with("seat_day_unread", why))?;
         serde_json::to_value(&day).map_err(|e| Refusal::with("seat_day_unread", e.to_string()))
     }

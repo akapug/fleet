@@ -104,24 +104,33 @@ mod tests {
         assert_eq!(job.no_body(&services), None);
     }
 
+    /// The live timer rows of the ledger, counted apart from `registrations`: the ledger is the count, so no test, doc
+    /// or comment keeps one by hand.
+    fn live_timer_rows() -> usize {
+        LEDGER
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["class"] == "timer" && v["status"] != "delete")
+            .count()
+    }
+
     #[test]
     fn every_scheduled_job_of_the_map_is_registered_once_with_its_owner() {
         let regs = registrations().unwrap();
-        assert_eq!(
-            regs.len(),
-            211,
-            "docs/duty5-bones.md: the clock's 211 scheduled jobs (the owner-wait tick added by the owner-ask whose-move lane; the row-first-commit tick and its three remedies added by task/24091; pressure-stall retired in c51563298d; lane-slots and lane-slot-empty retired by task/24035; main-steps added by task/23713; the seat-harness stale-binary tick added by the 12-12 seat-stale-binary-1212 lane; desktop-wake probe added for gate 1; the owner-push-retry pass added by the 12-14 duty-8 reach lane)"
-        );
+        let rows = live_timer_rows();
+        assert!(rows >= 200, "the ledger holds the clock's scheduled jobs: {rows}");
+        assert_eq!(regs.len(), rows, "one registration per timer row of ledger/duty5.jsonl not retired");
         assert!(!regs.iter().any(|r| r.id == "timer:kernel:tick:pressure-stall"), "a retired row is no job");
         let mut ids: Vec<&str> = regs.iter().map(|r| r.id.as_str()).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 211, "one registration per job");
+        assert_eq!(ids.len(), rows, "one registration per job");
         assert!(ids.contains(&"timer:kernel:tick:stalled-lanes"));
         assert!(ids.contains(&"timer:kernel:tick:desktop-wake"));
         assert_eq!(regs.iter().filter(|r| r.is_unit_timer()).count(), 25);
         let owned = regs.iter().filter(|r| r.duty().is_some()).count();
-        assert_eq!(owned, 211, "each body names its duty");
+        assert_eq!(owned, rows, "each body names its duty");
         let others = regs
             .iter()
             .filter(|r| r.duty().is_some_and(|d| d != 5))
@@ -129,6 +138,37 @@ mod tests {
         assert!(others >= 150, "most bodies are other duties': {others}");
         let dropped: Vec<&str> = regs.iter().filter(|r| r.dropped().is_some()).map(|r| r.id.as_str()).collect();
         assert_eq!(dropped, ["timer:pass:autofold", "timer:pass:sidecar-fold"], "the owner's drops (divergence drop-autofold)");
+    }
+
+    #[test]
+    fn the_map_keeps_no_hand_count_of_the_clocks_jobs() {
+        // docs/duty5-bones.md is the private map (the public copy ships the ledger, not the map): absent, nothing to judge.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../docs/duty5-bones.md");
+        let Ok(map) = std::fs::read_to_string(path) else { return };
+        let num = |s: &str| {
+            let s = s.trim_start_matches('(').trim_end_matches(&[')', ',', ';'][..]);
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+        };
+        let mut pinned = Vec::new();
+        for line in map.lines() {
+            let mut t: Vec<&str> = line.split_whitespace().collect();
+            t.extend(["", ""]);
+            for i in 0..t.len() - 2 {
+                // "213 scheduled jobs", "the 212 `timer` rows", "Timers (214)", "timer 216 (213 scheduled jobs ..."
+                if (num(t[i]) && t[i + 1] == "scheduled" && t[i + 2].starts_with("job"))
+                    || (num(t[i]) && t[i + 1] == "`timer`")
+                    || (t[i] == "Timers" && t[i + 1].starts_with('(') && num(t[i + 1]))
+                    || (t[i] == "timer" && num(t[i + 1]))
+                {
+                    pinned.push(t[i..i + 3].join(" "));
+                }
+            }
+        }
+        assert!(
+            pinned.is_empty(),
+            "docs/duty5-bones.md keeps a hand count of the ledger's jobs: {pinned:?}. The ledger is the count; a count kept by \
+             hand is the hunk every lane adding a job edits, so two such lanes conflict at the land"
+        );
     }
 
     #[test]

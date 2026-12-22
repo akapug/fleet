@@ -6,17 +6,26 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --cwd PATH | --directory PATH \
+pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD | --cwd PATH [--move] | --directory PATH \
 | --external-proxy-port PORT [--unit UNIT] | --pane-host NAME | --qualified N --why TEXT [--until T] [--pool ID] \
 | --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T] \
 | (--env KEY=VALUE | --unset-env KEY)...\n\
 --cwd PATH moves the seat's working folder everywhere its record spells it: worktree, the cwd and\n\
 room_worktree it carries, minted_home.cwd, and a wall park's binding, re-bound so a parked seat still wakes.\n\
+--cwd NEW --move also moves the room itself: `git worktree move` in the repository that owns it, `git worktree\n\
+repair` for each worktree nested in it, and a Claude seat's transcript folder for that cwd, then the record as --cwd\n\
+writes it. A failure at any step moves everything back and writes nothing. NEW must not be there yet. A seat that\n\
+is running is never moved under its process: the move is checked now and waits on its record (pending_move), and\n\
+its next relaunch or start applies it after the old process has ended and before the new one starts; a move that\n\
+fails there starts it in its old room, keeps the move pending and tells the integrator. --cwd OLD --move withdraws it.\n\
+A room that is gone is made fresh by --cwd NEW --move (NEW may be the record's own path): a detached worktree at\n\
+origin/main of the repository whose <repo>-wt room directory holds NEW, the seat-room door (a hand-typed\n\
+`git worktree add` there is refused, and `fab work claim` makes lane rooms). NEW must not be there, or be empty.\n\
+A running seat whose room is gone is refused: a missing room is no proof its process is gone, and nothing is written.\n\
 --launcher PATH records the seat's own launcher, an executable on the host this verb runs on: a start\n\
 runs `PATH --fleet SEAT CWD -- [--resume SESSION] [FIRST TURN]` in the seat's pane, and that script is its\n\
 recipe (a direct-vendor node seat: its node kit's launch script). `none` clears it.\n\
---until T|none, --repo PATH and --model M are a DRIVEN vendor-cli seat's driver fields (11-18, rows\n\
-50d2e029/7b5e31d2): the coordinator's stop instant, the clone it confirms a claimed sha in, and the model\n\
+--until T|none, --repo PATH and --model M are a DRIVEN vendor-cli seat's driver fields: the coordinator's stop instant, the clone it confirms a claimed sha in, and the model\n\
 its command runs. --model moves the record's model, the `--model` token in `agent_cmd` and the model its\n\
 `require_cmd` names, because those three are one fact; --repo moves the clone and the `cd` the command\n\
 opens with. T is YYYY-MM-DDTHH:MM:SSZ or epoch seconds, and `none` clears it. A seat whose record names\n\
@@ -38,8 +47,8 @@ same assignment (KEY with the same old value). KEY is [A-Z_][A-Z0-9_]*; a VALUE 
 it and may hold no NUL or line break. A KEY naming KEY, TOKEN, SECRET, PASS or AUTH has its values printed as\n\
 <redacted>. A record with no agent_cmd refuses.";
 
-const LEGS: [&str; 12] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
-    "--qualified", "--repo", "--model", "--launcher", "--engine-held"];
+const LEGS: [&str; 13] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
+    "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role"];
 
 pub(super) fn unchanged(subject: &str, state: &str) -> CliAnswer {
     CliAnswer::out(0, vec![format!("{subject}: already {state}: nothing was written and nobody was told")])
@@ -85,7 +94,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         Ok(got) => got,
         Err(answer) => return answer,
     };
-    let (words, flags) = match parse(&rest, &valued, &[]) {
+    let (words, flags) = match parse(&rest, &valued, &["--move"]) {
         Parsed::Words(w, f) => (w, f),
         Parsed::Usage(why) => return CliAnswer::refuse(2, format!("fleet seat set: {why}\n{USAGE}")),
         Parsed::NotServed(note) => return not_served(note),
@@ -98,8 +107,8 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     if has("--until") && !until_companion { legs.push("--until"); }
     if !env.is_empty() { legs.push("--env"); }
     let extras = has("--why") || has("--pool");
-    if words.len() != 1 || !record::valid_name(&words[0]) || legs.len() != 1 || (extras && !has("--qualified")) || (has("--unit") && !has("--external-proxy-port")) {
-        return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --cwd PATH, \
+    if words.len() != 1 || !record::valid_name(&words[0]) || legs.len() != 1 || (extras && !has("--qualified")) || (has("--unit") && !has("--external-proxy-port")) || (has("--move") && !has("--cwd")) {
+        return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --cwd PATH [--move], \
 --directory PATH, --external-proxy-port PORT [--unit UNIT], --pane-host NAME, --qualified N --why TEXT, --until T|none, --repo PATH, --model M, \
 --launcher PATH|none, --engine-held TEXT|none or (--env KEY=VALUE | --unset-env KEY)...\n{USAGE}"));
     }
@@ -108,6 +117,8 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     match legs[0] {
         "--node" => set_node(duty, call, seat, &val("--node")),
         "--family" => set_family(duty, call, seat, &val("--family")),
+        "--role" => set_role(duty, call, seat, &val("--role")),
+        "--cwd" if has("--move") => move_cwd(duty, call, seat, &val("--cwd")),
         "--cwd" => set_cwd(duty, call, seat, &val("--cwd")),
         "--directory" => set_directory(duty, call, seat, &val("--directory")),
         "--external-proxy-port" => set_external_proxy(duty, call, seat, &val("--external-proxy-port"), flags.get("--unit").cloned().flatten()),
@@ -228,6 +239,24 @@ fn set_family(duty: &SeatsDuty, call: &Call<'_>, seat: &str, family: &str) -> Cl
     put_one(duty, seat, "family", "family", json!(family), Map::new())
 }
 
+/// `--role WORD`: the role word the record names, by which the seat-key check grants the seat's key its role's capabilities
+/// (`seats.role_grants`, at its next pass) and the first turn reads its purpose line. The seat itself or a `seats.manage`
+/// holder, and a role that gives capabilities asks the promote capability, as `fleet seat add --role` does. A role
+/// dropped here leaves its grants on the key: the pass names them beyond the role and never revokes them.
+fn set_role(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str) -> CliAnswer {
+    if let Some(no) = denied(duty, call, seat) { return no; }
+    let word = role.trim().to_lowercase();
+    if !crate::identity::valid_label(&word) {
+        return refuse(format!("--role {} is not a role word", crate::pytext::py_repr(role)));
+    }
+    if let Some(no) = super::enrolment::role_refusal(duty, call, Some(&word), "fleet seat set") { return no; }
+    let mut answer = put_one(duty, seat, "role", "role", json!(word), Map::new());
+    if answer.rc == 0 {
+        answer.lines.extend(super::enrolment::role_grant_now(duty, call, seat, &word));
+    }
+    answer
+}
+
 /// A path leg's value: absolute, no NUL, and an existing directory on the host this verb runs on.
 fn path_refused(path: &str, flag: &str) -> Option<CliAnswer> {
     if !is_abs_path(path) { return Some(refuse(format!("{flag} {} is not an absolute path", crate::pytext::py_repr(path)))); }
@@ -246,39 +275,10 @@ const CWD_TWINS: [&str; 2] = ["cwd", "room_worktree"];
 
 fn set_cwd(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> CliAnswer {
     if let Some(no) = denied(duty, call, seat).or_else(|| path_refused(path, "--cwd")) { return no; }
-    let to = json!(path);
     let mut said: Vec<String> = Vec::new();
     let done = fenced_put(duty, seat, |rec| {
-        let mut fields = Map::new();
-        fields.insert("worktree".into(), to.clone());
-        for key in CWD_TWINS.into_iter().filter(|k| rec.get(*k).is_some_and(|v| !v.is_null())) {
-            fields.insert(key.into(), to.clone());
-        }
-        if let Some(stamp) = rec.get("minted_home").and_then(Value::as_object).filter(|s| s.contains_key("cwd")) {
-            let mut moved = stamp.clone();
-            moved.insert("cwd".into(), to.clone());
-            fields.insert("minted_home".into(), Value::Object(moved));
-        }
-        match crate::lifecycle::rebind_episode(rec, "worktree", path) {
-            Ok(Some(held)) => { fields.insert(crate::lifecycle::PARK_FIELD.into(), Value::Object(held)); }
-            Ok(None) => {}
-            Err(why) => return Err(refuse(format!("{seat} cannot move: {why}"))),
-        }
-        let moved: Vec<&String> = fields.iter().filter(|(k, want)| rec.get(*k) != Some(*want)).map(|(k, _)| k).collect();
-        if moved.is_empty() {
-            return Err(unchanged(&format!("fleet seat set {seat}"), &format!("its cwd, {path}, everywhere its record spells it")));
-        }
-        for key in moved {
-            said.push(match key.as_str() {
-                "minted_home" => format!("minted_home.cwd (was {})", was(rec.get("minted_home").and_then(|s| s.get("cwd")))),
-                k if k == crate::lifecycle::PARK_FIELD => {
-                    let old = rec.get(k).and_then(|p| p.get("binding")).and_then(|b| b.get("worktree"));
-                    format!("wall_park.binding.worktree (was {}; its {} episode re-bound as {})", was(old),
-                        crate::pytext::py_str(fields[k].get("phase")), crate::pytext::py_str(fields[k].get("id")))
-                }
-                k => format!("{k} (was {})", was(rec.get(k))),
-            });
-        }
+        let (fields, moved) = cwd_fields(seat, rec, path)?;
+        said = moved;
         Ok(fields)
     });
     match done {
@@ -286,6 +286,385 @@ fn set_cwd(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> CliAnsw
 (the register stamps the write's own time)", said.join(", "))]),
         Err(answer) => answer,
     }
+}
+
+/// The record fields --cwd writes to make `path` the seat's one working folder, and a line for each that moves; the
+/// Unchanged answer when none does, a refusal when its wall episode cannot be re-bound.
+fn cwd_fields(seat: &str, rec: &Map<String, Value>, path: &str) -> Result<(Map<String, Value>, Vec<String>), CliAnswer> {
+    let to = json!(path);
+    let mut fields = Map::new();
+    fields.insert("worktree".into(), to.clone());
+    for key in CWD_TWINS.into_iter().filter(|k| rec.get(*k).is_some_and(|v| !v.is_null())) {
+        fields.insert(key.into(), to.clone());
+    }
+    if let Some(stamp) = rec.get("minted_home").and_then(Value::as_object).filter(|s| s.contains_key("cwd")) {
+        let mut moved = stamp.clone();
+        moved.insert("cwd".into(), to.clone());
+        fields.insert("minted_home".into(), Value::Object(moved));
+    }
+    match crate::lifecycle::rebind_episode(rec, "worktree", path) {
+        Ok(Some(held)) => { fields.insert(crate::lifecycle::PARK_FIELD.into(), Value::Object(held)); }
+        Ok(None) => {}
+        Err(why) => return Err(refuse(format!("{seat} cannot move: {why}"))),
+    }
+    let moved: Vec<&String> = fields.iter().filter(|(k, want)| rec.get(*k) != Some(*want)).map(|(k, _)| k).collect();
+    if moved.is_empty() {
+        return Err(unchanged(&format!("fleet seat set {seat}"), &format!("its cwd, {path}, everywhere its record spells it")));
+    }
+    let said = moved.into_iter().map(|key| match key.as_str() {
+        "minted_home" => format!("minted_home.cwd (was {})", was(rec.get("minted_home").and_then(|s| s.get("cwd")))),
+        k if k == crate::lifecycle::PARK_FIELD => {
+            let old = rec.get(k).and_then(|p| p.get("binding")).and_then(|b| b.get("worktree"));
+            format!("wall_park.binding.worktree (was {}; its {} episode re-bound as {})", was(old),
+                crate::pytext::py_str(fields[k].get("phase")), crate::pytext::py_str(fields[k].get("id")))
+        }
+        k => format!("{k} (was {})", was(rec.get(k))),
+    }).collect();
+    Ok((fields, said))
+}
+
+/// Whether `seat` runs in its room, by the program fact the seat state verdict reads (the console's own read, the one
+/// `fleet seat list` and /seats show): Ok(None) when it says NOT running, Ok(Some(what it reads)) when it runs, Err when
+/// it does not read. A room moved under a live process leaves it working in a folder that is gone.
+fn running(duty: &SeatsDuty, seat: &str) -> Result<Option<String>, String> {
+    match duty.verdict_with_fresh_panes(seat) {
+        Ok((_, facts)) if facts.program == crate::Fact::word(crate::state::NOT_RUNNING) => Ok(None),
+        Ok((v, facts)) => Ok(Some(format!("{} (its program {})", v.state,
+            match &facts.program { crate::Fact::Word(w) => w.clone(), crate::Fact::Bool(b) => b.to_string(), crate::Fact::Unknown => "unread".into() }))),
+        Err(why) => Err(why.to_string()),
+    }
+}
+
+/// The record field a running seat's `--cwd NEW --move` waits in: `{"from": OLD, "to": NEW, "asked_at", "by"}`, and once a try failed, `failed` (why) and `tries`.
+pub(crate) const PENDING_MOVE: &str = "pending_move";
+
+/// The NEW a seat's pending move names, if any.
+pub(crate) fn pending_to(rec: &Map<String, Value>) -> Option<String> {
+    rec.get(PENDING_MOVE).and_then(|p| p.get("to")).and_then(Value::as_str).filter(|t| is_abs_path(t)).map(str::to_owned)
+}
+
+/// What `fleet seat status` says of a pending move.
+pub(crate) fn pending_phrase(rec: &Map<String, Value>) -> Option<String> {
+    let to = pending_to(rec)?;
+    let p = &rec[PENDING_MOVE];
+    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("?").to_owned();
+    let failed = p.get("failed").and_then(Value::as_str).map(|f| format!("; its last try failed: {f}")).unwrap_or_default();
+    Some(format!("move to {to} pending since {} by {}: it applies at its next relaunch or start{failed}", text("asked_at"), text("by")))
+}
+
+/// `--cwd NEW --move`: the room the record names (`worktree`) moved to NEW through the repository that owns it, its
+/// nested worktrees repaired, a Claude seat's transcript folder for that cwd moved beside it, and then the record written
+/// as [`set_cwd`] writes it, all inside one hold of the seat's custody fence. A seat that runs is never moved under its
+/// process: its ask is checked whole now and recorded as [`PENDING_MOVE`], and its next start applies it.
+fn move_cwd(duty: &SeatsDuty, call: &Call<'_>, seat: &str, new: &str) -> CliAnswer {
+    if let Some(no) = denied(duty, call, seat) { return no; }
+    if !is_abs_path(new) { return refuse(format!("--cwd {} is not an absolute path", crate::pytext::py_repr(new))); }
+    match room_move(duty, seat, new, Some(call.caller_text("name").unwrap_or("caller"))) {
+        Ok(line) => CliAnswer::out(0, vec![line]),
+        Err(answer) => answer,
+    }
+}
+
+/// Whether `new` names the same existing room as `old`, accounting for trailing slashes, `.`/`..`,
+/// and symlinked ancestors (while never treating a leaf symlink as the worktree itself).
+fn same_existing_room(old: &str, new: &str) -> bool {
+    if old.trim_end_matches('/') == new.trim_end_matches('/') { return true; }
+    let leaf_not_symlink = std::fs::symlink_metadata(new).is_ok_and(|m| !m.file_type().is_symlink());
+    if !leaf_not_symlink { return false; }
+    matches!((std::fs::canonicalize(old), std::fs::canonicalize(new)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether two destination spellings resolve to the same path, accounting for trailing slashes,
+/// `.`/`..`, and symlinked ancestors.
+fn same_target_path(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+        || crate::seattree::resolve_room_path(a, false) == crate::seattree::resolve_room_path(b, false)
+}
+
+/// Whether another seat already holds `new` as its registered room or pending move destination.
+fn destination_claimed(duty: &SeatsDuty, seat: &str, new: &str) -> Option<String> {
+    let reg = duty.register();
+    let names = reg.names().ok()?;
+    for other in names.into_iter().filter(|n| n != seat) {
+        let Ok(Some(rec)) = reg.get_map(&other) else { continue };
+        if rec.get("worktree").and_then(Value::as_str).is_some_and(|w| is_abs_path(w) && same_target_path(w, new)) {
+            return Some(format!("{new} is already seat {other}'s room"));
+        }
+        if pending_to(&rec).is_some_and(|to| same_target_path(&to, new)) {
+            return Some(format!("{new} is already claimed by seat {other}'s pending move"));
+        }
+    }
+    None
+}
+
+/// The move itself. `asker` is the verb's caller, for whom a running seat's move is recorded pending; None is a start
+/// that proved the seat's process gone ([`apply_pending_move`]), which moves at once and clears the pending field. Every
+/// check runs before anything moves; a failure after the move moves the room (and the transcript folder) back, so OLD and
+/// its record stand as they were.
+fn room_move(duty: &SeatsDuty, seat: &str, new: &str, asker: Option<&str>) -> Result<String, CliAnswer> {
+    let _fence = duty.chat_dir.as_deref().map(|c| record::enter_custody(c, seat)).transpose().map_err(refuse)?;
+    let rec = read_record(duty, seat)?;
+    if let Some(node) = crate::census::remote_node(&Value::Object(rec.clone())) {
+        return Err(refuse(format!("{seat} runs on node {node}, not this host, so --move cannot verify or move its room here")));
+    }
+    let Some(old) = rec.get("worktree").and_then(Value::as_str).filter(|o| is_abs_path(o)).map(str::to_owned) else {
+        return Err(refuse(format!("{seat}'s record names no worktree to move")));
+    };
+    // The start read the target before taking custody. Never act on a withdrawn or replaced request,
+    // or let a plain --cwd rebind turn a deferred A -> B into a move of an unrelated C -> B.
+    if asker.is_none() {
+        if pending_to(&rec).as_deref() != Some(new) {
+            return Err(refuse(format!("{seat}'s pending move changed before it could be applied")));
+        }
+        if !same_existing_room(&old, new) && !pending_from(&rec, &old) {
+            return Err(refuse(format!("{seat}'s pending move does not name its current room {old} as the source; ask again to move that room")));
+        }
+    }
+    let runs = || match asker {
+        Some(_) => running(duty, seat).map_err(|why| refuse(format!("whether {seat} is running does not read ({why}), so its room is neither moved, made nor recorded pending; ask again"))),
+        None => Ok(None),
+    };
+    // A gone room has nothing to move: it is made fresh at NEW (the seat-room door). A missing room is no proof its
+    // process is gone, so a running seat is refused here and nothing is written. A start reaches here only after the
+    // guard above bound its pending move to this record's room, so both paths compose.
+    if std::fs::symlink_metadata(&old).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        if let Some(reads) = runs()? {
+            return Err(refuse(format!("{seat}'s room {old} is not there, but {seat} reads {reads}: a missing room is no proof its process is gone, \
+and a room is never made, its transcript folder moved or its record rebound under a running seat, so nothing was made or written; \
+ask again once it rests (`fleet seat stop {seat}` ends it)")));
+        }
+        return room_make(duty, seat, &rec, &old, new);
+    }
+    if same_existing_room(&old, new) {
+        // The room is where the move would put it: a pending move is withdrawn (or was done by another hand).
+        if rec.contains_key(PENDING_MOVE) {
+            let mut after = rec.clone();
+            let was = pending_to(&rec).unwrap_or_default();
+            after.remove(PENDING_MOVE);
+            record::put_map(&duty.register(), seat, &mut after).map_err(refuse)?;
+            return Ok(format!("fleet seat set: {seat} is already in its room {new}, so its pending move to {was} was withdrawn"));
+        }
+        return Err(unchanged(&format!("fleet seat set {seat}"), &format!("in its room {new}")));
+    }
+    let runs = runs()?;
+    let plan = crate::seattree::plan_room_move(&old, new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
+    if let Some(conflict) = destination_claimed(duty, seat, &plan.new) {
+        return Err(refuse(format!("{seat}'s room cannot move: {conflict}")));
+    }
+    let (fields, said) = cwd_fields(seat, &rec, &plan.new)?;
+    let mut talk = transcript_move(&rec, &plan.old, &plan.new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
+    if let (Some(by), Some(reads)) = (asker, runs) {
+        return pend(duty, seat, &rec, &plan, by, &reads);
+    }
+    // A rehomed seat whose transcript has not been carried yet must carry from OLD_HOME under OLD's slug BEFORE
+    // moving worktree to NEW, then move that carried transcript folder along with the room.
+    let mut carried_rehome = false;
+    if let (Some(from), Some(home), Some(sid)) = (
+        rec.get("rehomed_from").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        rec.get("config_home").and_then(Value::as_str).filter(|h| is_abs_path(h)),
+        rec.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()),
+    ) {
+        super::rehome::carry_session(&rec, Some(from), Path::new(home), sid)
+            .map_err(|why| refuse(format!("{seat}'s session did not reach its new home{why}")))?;
+        carried_rehome = true;
+        talk = transcript_move(&rec, &plan.old, &plan.new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
+    }
+    if let Err(why) = crate::seattree::move_room(&plan) { return Err(refuse(format!("{seat}'s room did not move: {why}"))); }
+    let undo_room = |why: String| refuse(match crate::seattree::move_back(&plan) {
+        Ok(()) => format!("{why}; the room was moved back to {}", plan.old),
+        Err(b) => format!("{why}; restoring the room failed too ({b}); check {} and {} before starting {seat}", plan.old, plan.new),
+    });
+    if let Some((from, to)) = &talk {
+        if let Err(e) = rename_transcript(from, to) {
+            return Err(undo_room(format!("{seat}'s transcript folder {} did not move ({e})", from.display())));
+        }
+    }
+    let mut after = rec.clone();
+    after.extend(fields);
+    after.remove(PENDING_MOVE);
+    if carried_rehome { after.remove("rehomed_from"); }
+    if let Err(e) = record::put_map(&duty.register(), seat, &mut after) {
+        let mut why = format!("{seat}'s record did not write ({e})");
+        // Only here did the transcript move. A failure to restore it must not prevent the Git rollback.
+        if let Some((from, to)) = &talk {
+            if let Err(e) = rename_transcript(to, from) {
+                why.push_str(&format!("; restoring its transcript folder from {} failed ({e})", to.display()));
+            }
+        }
+        return Err(undo_room(why));
+    }
+    let nested = if plan.nested.is_empty() { String::new() } else { format!(", its nested worktrees {} repaired there", plan.nested.join(", ")) };
+    let talked = talk.map(|(from, to)| format!(", its transcript folder {} moved to {}", from.display(), to.display())).unwrap_or_default();
+    Ok(format!("fleet seat set: {seat}'s room moved from {} to {} (git worktree move in {}){nested}{talked}; its cwd is {}, \
+moved in {}; every other field of its record is unchanged (the register stamps the write's own time)", plan.old, plan.new, plan.main.display(), plan.new, said.join(", ")))
+}
+
+fn pending_from(rec: &Map<String, Value>, old: &str) -> bool {
+    rec.get(PENDING_MOVE).and_then(|p| p.get("from")).and_then(Value::as_str).is_some_and(|from| same_existing_room(from, old))
+}
+
+/// A gone room made fresh at NEW, the seat-room door.
+fn room_make(duty: &SeatsDuty, seat: &str, rec: &Map<String, Value>, old: &str, new: &str) -> Result<String, CliAnswer> {
+    let plan = crate::seattree::plan_room_make(new).map_err(|why| refuse(format!("{seat}'s room {old} is not there, and none can be made at {new}: {why}")))?;
+    if let Some(conflict) = destination_claimed(duty, seat, &plan.new) {
+        return Err(refuse(format!("{seat}'s room cannot be made: {conflict}")));
+    }
+    let same = same_target_path(old, &plan.new);
+    let (fields, said) = if same { (Map::new(), Vec::new()) } else { cwd_fields(seat, rec, &plan.new)? };
+    let mut talk = transcript_move(rec, old, &plan.new).map_err(|why| refuse(format!("{seat}'s room cannot be made: {why}")))?;
+    // A rehomed seat whose transcript has not been carried yet must carry from OLD_HOME under OLD's slug BEFORE
+    // binding worktree to NEW, then move that carried transcript folder along with the room (as room_move does).
+    let mut carried_rehome = false;
+    if !same {
+        if let (Some(from), Some(home), Some(sid)) = (
+            rec.get("rehomed_from").and_then(Value::as_str).filter(|s| !s.is_empty()),
+            rec.get("config_home").and_then(Value::as_str).filter(|h| is_abs_path(h)),
+            rec.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        ) {
+            super::rehome::carry_session(rec, Some(from), Path::new(home), sid)
+                .map_err(|why| refuse(format!("{seat}'s session did not reach its new home{why}")))?;
+            carried_rehome = true;
+            talk = transcript_move(rec, old, &plan.new).map_err(|why| refuse(format!("{seat}'s room cannot be made: {why}")))?;
+        }
+    }
+    crate::seattree::make_room(&plan).map_err(|why| refuse(format!("{seat}'s room was not made, and its record was not written: {why}")))?;
+    let undo = |why: String| refuse(match crate::seattree::unmake_room(&plan) {
+        Ok(()) => format!("{why}; the fresh room {} was taken away again", plan.new),
+        Err(b) => format!("{why}; taking the fresh room {} away failed too ({b}); check it before starting {seat}", plan.new),
+    });
+    if let Some((from, to)) = &talk {
+        if let Err(e) = rename_transcript(from, to) {
+            return Err(undo(format!("{seat}'s transcript folder {} did not move ({e})", from.display())));
+        }
+    }
+    if !fields.is_empty() || carried_rehome || rec.contains_key(PENDING_MOVE) {
+        let mut after = rec.clone();
+        after.extend(fields);
+        after.remove(PENDING_MOVE);
+        if carried_rehome { after.remove("rehomed_from"); }
+        if let Err(e) = record::put_map(&duty.register(), seat, &mut after) {
+            let mut why = format!("{seat}'s record did not write ({e})");
+            if let Some((from, to)) = &talk {
+                if let Err(e) = rename_transcript(to, from) {
+                    why.push_str(&format!("; restoring its transcript folder from {} failed ({e})", to.display()));
+                }
+            }
+            return Err(undo(why));
+        }
+    }
+    let talked = talk.map(|(from, to)| format!(", its transcript folder {} moved to {}", from.display(), to.display())).unwrap_or_default();
+    let made = format!("fleet seat set: {seat}'s room {old} was not there, so it was made fresh at {}: a detached worktree of {} at {} ({}){talked}",
+        plan.new, plan.main.display(), plan.base, &plan.sha[..plan.sha.len().min(12)]);
+    Ok(if same {
+        format!("{made}; its record already names it, and is unchanged")
+    } else {
+        format!("{made}; its cwd is {}, moved in {}; every other field of its record is unchanged (the register stamps the write's own time)", plan.new, said.join(", "))
+    })
+}
+
+/// A running seat's move, checked whole by [`room_move`], recorded on its record for its next start to apply.
+fn pend(duty: &SeatsDuty, seat: &str, rec: &Map<String, Value>, plan: &crate::seattree::RoomMove, by: &str, reads: &str) -> Result<String, CliAnswer> {
+    let was = pending_to(rec);
+    if pending_from(rec, &plan.old) && was.as_deref().is_some_and(|w| same_target_path(w, &plan.new)) {
+        return Err(unchanged(&format!("fleet seat set {seat}"), &format!("waiting to move to {} at its next relaunch or start", plan.new)));
+    }
+    let mut after = rec.clone();
+    after.insert(PENDING_MOVE.into(), json!({"from": plan.old, "to": plan.new, "asked_at": record::now_ts(), "by": by}));
+    record::put_map(&duty.register(), seat, &mut after).map_err(refuse)?;
+    let replaced = was.map(|w| format!(" (it replaces the move to {w} that waited)")).unwrap_or_default();
+    Ok(format!("fleet seat set: {seat} reads {reads}, and a room is never moved under a running seat, so its move from {} to {} \
+waits on its record ({PENDING_MOVE}){replaced}: its next relaunch or start applies it after its old process has ended and before the new \
+one starts, and a move that fails there starts it in {} with the move still pending and the integrator told. Nothing moved now; \
+`fleet seat relaunch {seat}` asks a relaunch at its turn end, and `fleet seat set {seat} --cwd {} --move` withdraws the move",
+        plan.old, plan.new, plan.old, plan.old))
+}
+
+/// A pending move applied by a start that proved `seat`'s process gone (its stop ended it, or none ran). Ok(None): none
+/// pending. Ok(Some((line, moved))): the field is gone, and `moved` says whether the room moved (else it already stood
+/// there). Err(line): it did not move, so the seat starts in its old room; the field stays, carrying why, and the
+/// integrator gets one row for each new why.
+pub(super) fn apply_pending_move(duty: &SeatsDuty, seat: &str) -> Result<Option<(String, bool)>, String> {
+    let Ok(Some(rec)) = duty.register().get_map(seat) else { return Ok(None) };
+    let Some(to) = pending_to(&rec) else { return Ok(None) };
+    if rec.get("worktree").and_then(Value::as_str).is_some_and(|w| same_existing_room(w, &to)) {
+        // Another hand already put the room there: the field is withdrawn through the verb's own path, and nothing moves.
+        let line = room_move(duty, seat, &to, None).unwrap_or_else(|a| a.lines.join(" "));
+        return Ok(Some((line, false)));
+    }
+    match room_move(duty, seat, &to, None) {
+        Ok(line) => Ok(Some((format!("its pending move applied: {}", line.trim_start_matches("fleet seat set: ")), true))),
+        Err(answer) => {
+            let why = answer.lines.iter().chain(&answer.notes).cloned().collect::<Vec<_>>().join(" ");
+            let why = why.trim_start_matches("fleet seat set: ").to_owned();
+            note_failed_move(duty, seat, &to, &why);
+            Err(format!("its pending move to {to} did not apply ({why}), so it starts in its old room and the move stays pending"))
+        }
+    }
+}
+
+/// The pending move's failure kept on its field, and the integrator told once for each new why.
+fn note_failed_move(duty: &SeatsDuty, seat: &str, to: &str, why: &str) {
+    let Ok(_fence) = duty.chat_dir.as_deref().map(|c| record::enter_custody(c, seat)).transpose() else { return };
+    let Ok(Some(mut rec)) = duty.register().get_map(seat) else { return };
+    let Some(Value::Object(mut p)) = rec.get(PENDING_MOVE).cloned() else { return };
+    if p.get("to").and_then(Value::as_str) != Some(to) || p.get("failed").and_then(Value::as_str) == Some(why) { return; }
+    let tries = p.get("tries").and_then(Value::as_u64).unwrap_or(0) + 1;
+    p.insert("failed".into(), json!(why));
+    p.insert("tries".into(), json!(tries));
+    let asked = p.get("asked_at").and_then(Value::as_str).unwrap_or("").to_owned();
+    rec.insert(PENDING_MOVE.into(), Value::Object(p));
+    let _ = record::put_map(&duty.register(), seat, &mut rec);
+    let settings = super::read_settings_map(&duty.global_dir).unwrap_or_default();
+    let lead = ["seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"].iter()
+        .find_map(|k| settings.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
+    if let (Some(tell), Some(lead)) = (&duty.seat_tell, lead) {
+        let body = format!("[ACT] @{lead} {seat}'s pending room move to {to} did not apply at its start ({why}); it started in its old room \
+and the move stays pending for its next relaunch or start. `fleet seat status {seat}` shows it; `fleet seat set {seat} --cwd OLD --move` withdraws it");
+        let _ = tell(&lead, &body, &format!("seats/pending-move/{seat}@{asked}/{tries}"));
+    }
+}
+
+/// A start's look at a pending move, before it reads its cwd: when the record names one and the seat's process reads
+/// gone, the move is applied now and the record re-read, so the start runs in NEW. -> the record to start from and the
+/// line that says what the move came to (None when nothing was pending, or the seat still runs and it waits).
+pub(super) fn pending_at_start(duty: &SeatsDuty, seat: &str, rec: Map<String, Value>) -> (Map<String, Value>, Option<String>) {
+    if pending_to(&rec).is_none() || crate::census::remote_node(&Value::Object(rec.clone())).is_some() { return (rec, None); }
+    if duty.process_gone(seat, &rec, &duty.walk_census()).0 != crate::wake::relaunch::ProcessGone::Gone { return (rec, None); }
+    match apply_pending_move(duty, seat) {
+        Ok(Some((line, _))) => match duty.register().get_map(seat) {
+            Ok(Some(after)) => (after, Some(line)),
+            _ => (rec, Some(line)),
+        },
+        Ok(None) => (rec, None),
+        Err(line) => (rec, Some(line)),
+    }
+}
+
+/// `--resume` looks under the cwd's slug. Distinct paths can share a slug, but two distinct
+/// transcript folders cannot be merged by a move. Refuse before touching the room in that case.
+fn transcript_move(rec: &Map<String, Value>, old: &str, new: &str) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, String> {
+    let Some(home) = rec.get("config_home").and_then(Value::as_str).filter(|h| is_abs_path(h)) else { return Ok(None) };
+    let from = std::path::PathBuf::from(crate::census::claude_project(home, old));
+    let to = std::path::PathBuf::from(crate::census::claude_project(home, new));
+    if from == to { return Ok(None); }
+    match std::fs::symlink_metadata(&from) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("transcript folder {} does not read ({e})", from.display())),
+        Ok(m) if !m.is_dir() => return Err(format!("transcript folder {} is not a plain directory", from.display())),
+        Ok(_) => {}
+    }
+    match std::fs::symlink_metadata(&to) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some((from, to))),
+        Err(e) => Err(format!("transcript destination {} does not read ({e})", to.display())),
+        Ok(_) => Err(format!("transcript destination {} already exists", to.display())),
+    }
+}
+
+/// A destination that appeared since planning must not be replaced, in either direction.
+fn rename_transcript(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (projects, name, _) = fleetd_infra::fs::HeldDirectory::open_parent_of(from)?;
+    let target = to.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    projects.rename_child_noreplace(&name, &projects, target)
 }
 
 fn config_port(record: &Map<String, Value>) -> Result<Option<u64>, String> {

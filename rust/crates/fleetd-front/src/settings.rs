@@ -84,6 +84,13 @@ fn rows(class: &'static str) -> impl Iterator<Item = Row> {
         .filter(move |row| row.class == class)
 }
 
+/// How many keys of the host's own settings file this release does not know: an update leaves them where they are, and they
+/// change nothing.
+pub fn unread(global: &std::path::Path) -> usize {
+    use fleetd_store::settings::{catalog::Catalog, products::Product};
+    Product::fleet(global, None, Catalog::shipped_fleet_arc()).unread_keys().len()
+}
+
 pub fn ignored(values: &Map<String, Value>) -> Vec<String> {
     let mut keys: Vec<&String> = values
         .keys()
@@ -273,7 +280,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "fleetd.heap_census_max_bytes",
         kind: Kind::Count { default: 64 << 20, min: 64 << 10, max: 4 << 30 },
-        doc: "The heap census file's size past which it is renamed to <file>.1 (the one older generation kept) before the next line, so the census never grows with the front's age.",
+        doc: "The heap census file's size past which it is renamed to <file>.1 (the one older generation kept) before the next line, so the census never grows with the front's age. The log of a fleetd started by hand in a terminal (fleetd.log beneath the state root) keeps the same bound.",
     },
     Spec {
         key: "fleetd.heap_census_budget_ms",
@@ -843,6 +850,25 @@ mod tests {
         assert!(refused.is_empty(), "valid heap census settings must not be refused: {refused:?}");
         let ign = ignored(map);
         assert!(ign.is_empty(), "heap census settings must be recognized by SPECS, not refused as unknown: {ign:?}");
+    }
+
+    /// NNUTS tooth: duty 5's threads git source read `keeper_lag.git_timeout_s` straight from the flat file, so a
+    /// malformed value fell back to 60 silently. Through the catalog it is refused by name, and unset is still 60.
+    #[test]
+    fn the_keeper_lag_git_timeout_is_refused_by_name_and_defaults_to_60() {
+        assert_eq!(Settings::defaults().keeper_lag_git_timeout_s, 60);
+        assert!(with(json!({"keeper_lag.git_timeout_s": 60})).1.is_empty());
+        assert_eq!(with(json!({"keeper_lag.git_timeout_s": 30})).0.keeper_lag_git_timeout_s, 30);
+        let (s, said) = with(json!({"keeper_lag.git_timeout_s": "abc"}));
+        assert_eq!(
+            said,
+            vec!["keeper_lag.git_timeout_s: REFUSED (keeper_lag.git_timeout_s must be a whole number, not 'abc'); the default stands"]
+        );
+        assert_eq!(s.keeper_lag_git_timeout_s, 60, "a refused value reads its default");
+        assert_eq!(
+            with(json!({"keeper_lag.git_timeout_s": 2})).1,
+            vec!["keeper_lag.git_timeout_s: REFUSED (keeper_lag.git_timeout_s 2 is under its floor of 5); the default stands"]
+        );
     }
 
     #[test]

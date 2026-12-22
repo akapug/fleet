@@ -6,6 +6,7 @@ license.workspace = true
 description = "Duty 10: planner, capacity, creds, quota."
 autotests = false
 
+# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # Duty 5's clock: `fleet q code-mode` is a projection body this duty owns (codemode.rs).

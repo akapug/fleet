@@ -205,6 +205,14 @@ pub struct Settings {
     pub page_tries: u64,
     /// `tasks.priorities`: the ranks a row may carry, highest first.
     pub priorities: Vec<String>,
+    pub work_default: String,
+    /// `tasks.work_uses_threshold`: how many distinct successful uses of a work artifact make a VERDICT
+    /// due (the POS cycle's "five uses or three days"), read from settings, not a code constant.
+    pub work_uses_threshold: u64,
+    /// `tasks.work_days_threshold`: how many active days of a work artifact make a VERDICT due, on the
+    /// same reading as `work_uses_threshold` (distinct UTC days, `fleetd_infra::ledger_resume::utc_day`),
+    /// the same event set.
+    pub work_days_threshold: u64,
     /// The task rank's vocabulary beside `priorities`.
     pub rank: Rank,
     /// `fleet lanes`.
@@ -304,6 +312,12 @@ pub struct Settings {
     pub places_ledger_file: String,
     pub places_placer_role: String,
     pub places_book_refusals: usize,
+    pub places_placer_window_s: f64,
+    pub places_placer_rows: i64,
+    pub places_sensor_max_age_s: f64,
+    /// `places.pickup_s` (`seat=N`, else `hooked=N`/`hookless=N`): seconds a placement waits for its seat to pick it up
+    /// before it lapses and holds no room (crate::places).
+    pub places_pickup_s: Vec<String>,
     pub lanecap_claim_tip_after_s: u64,
     pub lanecap_alert_repeat_s: u64,
     pub note_file: String,
@@ -349,11 +363,10 @@ pub struct Settings {
     pub git_bin: Option<std::path::PathBuf>,
 }
 
-const HOOK_HOMES: [&str; 6] = [
-    "~/.claude",
-    "~/.claude-homes/*",
-    "~/.config/orca/claude-profiles/*/home",
+/// The shipped `door.hook_homes` (fleetd-store shipped_fleet.json): homes under the fleet home, none of the user's own.
+const HOOK_HOMES: [&str; 4] = [
     "{fleet_home}/fleet-claude-home",
+    "{fleet_home}/homes/*",
     "{fleet_home}/_global/seats/*/claude",
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
@@ -438,7 +451,7 @@ impl Settings {
                 let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
                 let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
                 let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-                Some((stamp, now - changed >= 2.0))
+                Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
             }
             _ => None,
         };
@@ -568,6 +581,9 @@ impl Settings {
             page_retry_s: count(v, "follow.page_retry_s", 600, 10, 86_400)? as f64,
             page_tries: count(v, "follow.page_tries", 3, 1, 20)?,
             priorities: words(v, "tasks.priorities", &["P0", "P1", "P2", "P3"])?,
+            work_default: choice(v, "tasks.work_default", "work", &["work", "scale"])?,
+            work_uses_threshold: count(v, "tasks.work_uses_threshold", 5, 1, 1_000_000)?,
+            work_days_threshold: count(v, "tasks.work_days_threshold", 3, 1, 1_000_000)?,
             rank: Rank {
                 labels: list(v, "tasks.labels", &["live-agents", "awaiting-qa", "roadmap"])?,
                 unranked_labels: list(v, "tasks.unranked_labels", &["awaiting-qa", "roadmap", "small"])?,
@@ -667,6 +683,10 @@ impl Settings {
             places_ledger_file: file_name(v, "places.ledger_file", "places.jsonl")?,
             places_placer_role: text(v, "places.placer_role", "seat-manager")?,
             places_book_refusals: count(v, "places.book_refusals", 40, 1, 1000)? as usize,
+            places_placer_window_s: number(v, "places.placer_window_s", 900.0, 60.0, 86_400.0)?,
+            places_placer_rows: count(v, "places.placer_rows", 3, 0, 50)? as i64,
+            places_sensor_max_age_s: number(v, "places.sensor_max_age_s", 120.0, 1.0, 86_400.0)?,
+            places_pickup_s: words(v, "places.pickup_s", &["hooked=600", "hookless=1500"])?,
             lanecap_claim_tip_after_s: count(
                 v,
                 "bones.lanecap.claim_tip_after_s",

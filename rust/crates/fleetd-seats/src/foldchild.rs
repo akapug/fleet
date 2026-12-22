@@ -122,11 +122,16 @@ pub fn answer_for(job: serde_json::Value) -> serde_json::Value {
                 }
                 None => None,
             };
-            json!({"report": {
+            let mut report = json!({
                 "records": made.records.len(), "harness_size": made.size.harness_size, "estimate": made.estimate,
                 "threshold": made.size.threshold, "bound": made.size.bound, "violation_count": 0, "written": made.records,
                 "new_session": new_id, "out": out,
-            }})
+            });
+            if let Some(w) = &made.window {
+                report["source_tail_bytes"] = json!(w.tail_bytes);
+                report["source_bytes"] = json!(w.source_bytes);
+            }
+            json!({"report": report})
         }
         Some(place) => place.place_made(path, new_id, made),
     }

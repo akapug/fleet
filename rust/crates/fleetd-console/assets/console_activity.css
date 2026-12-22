@@ -1,7 +1,19 @@
 
-.legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:var(--t-sm);color:var(--mut);margin:6px 0 10px}
-.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
-.act-chart{overflow-x:auto;max-width:100%}
-.act-chart svg{display:block;width:100%;height:auto}
-.act-chart .grid{stroke:var(--line);stroke-width:1}
-.act-chart .base{stroke:var(--line2);stroke-width:1}
+table.act :is(td,th){padding:4px 5px;white-space:nowrap;vertical-align:middle}
+.act th{font-size:var(--t-xs);vertical-align:bottom}
+.act th i{display:block;margin:0 0 3px auto}
+table.act td:first-child{width:1%}
+.sheet td[data-l=Subject]{width:42%}
+.sheet td[data-l=When]{white-space:nowrap}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.none{color:var(--mut);opacity:.6}
+.sbar{display:flex;gap:1px;height:12px;min-width:90px;border-radius:0 3px 3px 0;overflow:hidden}
+.vbar{display:block;width:100%;height:10px}
+.pair{display:grid;gap:8px 28px}
+.readings,.readings tbody{display:block}
+.readings tbody{columns:24rem;column-gap:28px}
+.readings tr{display:block;break-inside:avoid;padding:4px 0;border-bottom:1px solid var(--line)}
+.readings :is(th,td){display:block;border:0;padding:0;font-size:var(--t-xs);line-height:1.4;overflow-wrap:anywhere}
+@media (min-width:761px){#seats .legend{display:none}}
+@media (min-width:1200px){.pair{grid-template-columns:1fr 1fr}}
+@media (max-width:760px){table.act{display:table}.act tr{display:table-row}.act :is(th,td){display:table-cell;width:auto}.act :is(th,td):nth-child(n+5){display:none}table.act td:first-child{white-space:normal;overflow-wrap:normal;width:auto}.sheet td[data-l]{display:inline-block;width:auto;padding:0 12px 2px 0}.sheet td:is([data-l=Subject],[data-l=Why],[data-l=What]){display:block}.sheet .readings td{display:block}.readings td::before{content:none}}

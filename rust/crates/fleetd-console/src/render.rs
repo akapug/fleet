@@ -76,6 +76,8 @@ pub(crate) enum Entry<'a> {
     Device,
     /// A device nobody added as the owner's.
     Viewer,
+    /// A tailnet device whose daemon whois found no owner (unreachable, tagged, or another login).
+    Unidentified(&'a str),
     /// The owner's device, while this Fab worker has no verified Tailscale ID that rules the device out.
     Unproven(&'a str),
     /// A window drawn on the computer fleet runs on, whose owner signs in on a device of their own at this base
@@ -85,20 +87,36 @@ pub(crate) enum Entry<'a> {
     Here,
 }
 
+/// The door address as link text: a `<wbr>` after each "/" and ":" and before each ".", so the browser may break the address at its separators and never inside a word — the same cure break_identities (pages_ops_supply.rs) gives account names.
+fn break_url(s: &str) -> String {
+    let e = esc(s);
+    let mut out = String::with_capacity(e.len() + 16);
+    for ch in e.chars() {
+        match ch {
+            '/' | ':' => { out.push(ch); out.push_str("<wbr>"); }
+            '.' => { out.push_str("<wbr>"); out.push('.'); }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// The card above a page for a reader who is not signed in: what signing in allows, and the one way to do it from here.
 pub(crate) fn sign_in_card(entry: Entry<'_>) -> String {
     let body = match entry {
         Entry::Device => "<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Signing in lets this device answer questions and change settings.</p>\
             <button type=\"button\" data-win id=\"owner-device-sign-in\">Sign in on this device</button><noscript><p class=\"sub\">The button needs JavaScript, which is off in this browser.</p></noscript>".to_owned(),
-        Entry::Viewer => "<h2>You can look around here, but not answer</h2><p>To answer, open this page on a laptop or phone the owner has added, in that device’s own browser (not a tab inside another app).</p>".to_owned(),
-        Entry::Unproven(worker) => format!("<h2>You can look around here, but not answer</h2><p>Fleet cannot yet tell this device from one of its worker machines.</p>\
-            <details><summary>How to fix it</summary><p>Reading only: Fleet can’t rule out that this device is the Fab worker <code>{}</code>. Reload after its Tailscale ID is verified and listed in <code>console.worker_devices</code>.</p></details>", esc(worker)),
+        Entry::Viewer => return r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong> Open this page in an added laptop or phone’s own browser to answer.</p></section>"#.to_owned(),
+        Entry::Unidentified(why) => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong></p><details><summary>Why</summary><p>Fleet could not identify this device on the tailnet: {}.</p></details></section>"#, esc(why)),
+        Entry::Unproven(worker) => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong></p><details><summary>How to fix it</summary><p>Fleet cannot yet tell this device from one of its worker machines. Reading only: Fleet can’t rule out that this device is the Fab worker <code>{}</code>. Reload after its Tailscale ID is verified and listed in <code>console.worker_devices</code>.</p></details></section>"#, esc(worker)),
         Entry::Hub(base, None) => {
-            let base = esc(base);
-            format!(r#"<h2>Sign in to answer</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="{base}/on-you" rel="noreferrer">{base}/on-you</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#)
+            let url = format!("{base}/on-you");
+            let (href, text) = (esc(&url), break_url(&url));
+            format!(r#"<h2>Sign in to answer</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="{href}" rel="noreferrer">{text}</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#)
         }
         Entry::Hub(base, Some(ttl)) => {
-            let base = esc(base);
+            let url = format!("{base}/on-you");
+            let (href, text) = (esc(&url), break_url(&url));
             let duration = match ttl {
                 3600 => "1 hour".to_owned(),
                 n if n % 3600 == 0 => format!("{} hours", n / 3600),
@@ -110,7 +128,7 @@ pub(crate) fn sign_in_card(entry: Entry<'_>) -> String {
             // One line and its button, above every page: what happens after the press is said after the press.
             return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Approve this window from your phone or laptop to write here for {duration}.</p>
                 <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
-                <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{base}/on-you" rel="noreferrer">{base}/on-you</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
+                <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
         }
         Entry::Here => r#"<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
     };
@@ -190,11 +208,18 @@ pub fn render_html_with_meta(
     if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\"", esc(token)); }
     if opts.read_only { html.push_str(" data-readonly=\"1\""); }
     html.push_str("><header class=\"bar\"><a class=\"brand\" href=\"/\">fleet</a>");
-    if opts.advanced { html.push_str("<span class=\"basic\">advanced</span>"); }
     html.push_str("<input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
     nav_into(page, opts.advanced, meta.badges, opts.extras, &mut html);
-    html.push_str("</nav><button type=\"button\" id=\"palette-open\" aria-haspopup=\"dialog\" aria-controls=\"palette\" \
-         aria-keyshortcuts=\"Control+k Meta+k\">Find</button><span class=\"asof\">as of ");
+    let _ = write!(
+        html,
+        "</nav><a class=\"adv-toggle{}\" href=\"?advanced={}\" aria-pressed=\"{}\">Advanced: {}</a>\
+         <button type=\"button\" id=\"palette-open\" aria-haspopup=\"dialog\" aria-controls=\"palette\" \
+         aria-keyshortcuts=\"Control+k Meta+k\">Find</button><span class=\"asof\">as of ",
+        if opts.advanced { " on" } else { "" },
+        u8::from(!opts.advanced),
+        if opts.advanced { "true" } else { "false" },
+        if opts.advanced { "on" } else { "off" },
+    );
     let stamp = meta.stamp.unwrap_or_else(|| Stamp::from_page_data(data, None, UtcTimestamp::now()));
     let zone = display_zone(settings);
     stamp_into(&stamp, &zone, &mut html);
@@ -271,8 +296,7 @@ fn nav_into(current: &Page, advanced: bool, badges: &[(&str, &str)], extras: &[&
             if !label.is_empty() { let _ = write!(out, "<hr><small class=\"sect\">{label}</small>"); }
             for row in rows { link_into(row, current, badges, out); }
         }
-        let _ = write!(out, "<hr><a href=\"?advanced={}\">Advanced: {}</a></div></div>",
-            u8::from(!advanced), if advanced { "on" } else { "off" });
+        out.push_str("</div></div>");
     }
     let members: Vec<&Page> = PAGES.iter().filter(|p| p.group == "Experimental").collect();
     if !members.is_empty() {
@@ -565,5 +589,34 @@ mod tests {
         }
         assert!(!shipped_css(&["a { color: red; }\nb{color:blue}\n"]).contains("}\nb"), "no newline after a closing brace");
         assert!(!shipped_css(&["a { color: red; }\n"]).contains("\n\n"), "no blank lines");
+    }
+
+    #[test]
+    fn sign_in_door_url_breaks_at_its_separators_and_never_mid_word() {
+        for card in [
+            sign_in_card(Entry::Hub("https://hub.example.com:7443", None)),
+            sign_in_card(Entry::Hub("https://hub.example.com:7443", Some(3600))),
+        ] {
+            let url = "https://hub.example.com:7443/on-you";
+            // The href is the address, whole — no break hint inside the attribute.
+            assert!(card.contains(&format!("href=\"{url}\"")), "{card}");
+            let text = card
+                .split("rel=\"noreferrer\">")
+                .nth(1)
+                .and_then(|s| s.split("</a>").next())
+                .unwrap_or_else(|| panic!("no door link in {card}"));
+            assert!(text.contains("<wbr>"), "the door address offers break hints: {text}");
+            assert_eq!(text.replace("<wbr>", ""), url, "the hints are zero-width: {text}");
+            // Every hint sits at a separator: the text with hints removed has no hint inside a word — check that
+            // removing all hints leaves no "<wbr>" glued mid-token by verifying each hint is adjacent to one.
+            for (i, _) in text.match_indices("<wbr>") {
+                let before = text[..i].chars().last();
+                let after = text[i + 5..].chars().next();
+                assert!(
+                    matches!(before, Some('/') | Some(':')) || matches!(after, Some('.')),
+                    "a <wbr> sits inside a word, not at a separator: {text}",
+                );
+            }
+        }
     }
 }

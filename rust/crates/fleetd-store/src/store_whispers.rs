@@ -117,6 +117,13 @@ fn id_text(v: &Value) -> String {
 }
 
 const HELD_MAX_FILES: usize = 256;
+const HELD_MAX_BYTES: usize = 16 << 20;
+const WHISPER_TAIL_HASH_BYTES: usize = 4096;
+const WHISPER_RACY_NS: i128 = 2_000_000_000;
+const WHISPER_SEEK_GRAIN: u64 = 64 << 10;
+const WHISPER_SEEK_PROBE_CHUNK: usize = 16 << 10;
+const WHISPER_SEEK_STRIDES: [u64; 6] = [0, 16 << 10, 64 << 10, 256 << 10, 1 << 20, 2 << 20];
+const WHISPER_SEEK_MARGIN_S: f64 = 60.0;
 
 type TimedRow = (f64, Row);
 
@@ -124,17 +131,45 @@ type TimedRow = (f64, Row);
 struct HeldCache {
     files: HashMap<PathBuf, HeldFile>,
     tick: u64,
+    bytes: usize,
+}
+
+impl HeldCache {
+    fn remove(&mut self, path: &Path) {
+        if let Some(old) = self.files.remove(path) {
+            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn evict_to_limits(&mut self) {
+        while self.files.len() > HELD_MAX_FILES || self.bytes > HELD_MAX_BYTES {
+            let Some(oldest) = self
+                .files
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+    }
 }
 
 struct HeldFile {
     dev: u64,
     ino: u64,
-    mtime: (i64, i64),
+    mtime_ns: i128,
+    ctime_ns: i128,
+    covered_from: f64,
     offset: u64,
     file_len: u64,
+    offset_tail_sha256: [u8; 32],
+    file_tail_sha256: [u8; 32],
     rows: Vec<TimedRow>,
     trailing: Option<TimedRow>,
     last_used: u64,
+    approx_bytes: usize,
 }
 
 struct ParsedChunk {
@@ -151,8 +186,206 @@ fn held_cache() -> &'static Mutex<HeldCache> {
 
 fn evict_path(path: &Path) {
     if let Some(lock) = HELD.get() {
-        lock.lock().unwrap_or_else(|p| p.into_inner()).files.remove(path);
+        lock.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
     }
+}
+
+fn whisper_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.capacity(),
+        Value::Array(arr) => arr
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Value>())
+            .saturating_add(arr.iter().map(whisper_value_bytes).sum::<usize>()),
+        Value::Object(map) => whisper_row_bytes(map),
+        _ => 0,
+    }
+}
+
+fn whisper_row_bytes(row: &Row) -> usize {
+    row.len()
+        .saturating_mul(std::mem::size_of::<(String, Value)>())
+        .saturating_add(
+            row.iter()
+                .map(|(k, v)| k.capacity().saturating_add(whisper_value_bytes(v)))
+                .sum::<usize>(),
+        )
+}
+
+fn held_entry_bytes(path: &Path, rows: &[TimedRow], rows_cap: usize, trailing: &Option<TimedRow>) -> usize {
+    let mut n = std::mem::size_of::<(PathBuf, HeldFile)>()
+        .saturating_add(path.as_os_str().len())
+        .saturating_add(rows_cap.saturating_mul(std::mem::size_of::<TimedRow>()));
+    for (_, r) in rows {
+        n = n.saturating_add(whisper_row_bytes(r));
+    }
+    if let Some((_, r)) = trailing {
+        n = n.saturating_add(whisper_row_bytes(r));
+    }
+    n
+}
+
+fn meta_stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, i128, i128, bool) {
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    let now_ns = fleetd_infra::time::unix_now_ns();
+    let settled = now_ns.is_some_and(|now| now - mtime_ns.max(ctime_ns) > WHISPER_RACY_NS);
+    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, settled)
+}
+
+fn read_tail_sha256(file: &mut std::fs::File, end_offset: u64) -> std::io::Result<[u8; 32]> {
+    if end_offset == 0 {
+        return Ok(fleetd_infra::crypto::sha256(&[&[]]));
+    }
+    let tail_len = usize::try_from(end_offset.min(WHISPER_TAIL_HASH_BYTES as u64))
+        .unwrap_or(WHISPER_TAIL_HASH_BYTES);
+    let start = end_offset.saturating_sub(tail_len as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = [0u8; WHISPER_TAIL_HASH_BYTES];
+    file.read_exact(&mut buf[..tail_len])?;
+    Ok(fleetd_infra::crypto::sha256(&[&buf[..tail_len]]))
+}
+
+fn read_bounded_at(file: &mut std::fs::File, offset: u64, limit: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    if offset >= limit {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let want = usize::try_from(limit - offset).unwrap_or(buf.len()).min(buf.len());
+    let mut got = 0usize;
+    while got < want {
+        match file.read(&mut buf[got..want]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// Fast extractor for `"t": <unix_seconds>` on one JSONL fire-log line without full JSON parse.
+fn find_whisper_t(buf: &[u8]) -> Option<f64> {
+    const NEEDLE: &[u8] = b"\"t\":";
+    let mut pos = 0usize;
+    while pos + NEEDLE.len() <= buf.len() {
+        let rel = buf[pos..].windows(NEEDLE.len()).position(|w| w == NEEDLE)?;
+        let idx = pos + rel;
+        pos = idx + NEEDLE.len();
+        if idx > 0 && buf[idx - 1] == b'\\' {
+            continue;
+        }
+        let mut i = pos;
+        while i < buf.len() && matches!(buf[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let start = i;
+        while i < buf.len()
+            && matches!(buf[i], b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E')
+        {
+            i += 1;
+        }
+        if i > start {
+            if let Ok(s) = std::str::from_utf8(&buf[start..i]) {
+                if let Ok(v) = s.parse::<f64>() {
+                    if v.is_finite() && v > 1_000_000_000.0 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn probe_whisper_ts(file: &mut std::fs::File, offset: u64, limit: u64) -> Option<(f64, u64)> {
+    let mut buf = [0u8; WHISPER_SEEK_PROBE_CHUNK];
+    for &stride in &WHISPER_SEEK_STRIDES {
+        let pos = offset.saturating_add(stride);
+        if pos >= limit {
+            break;
+        }
+        let Ok(n) = read_bounded_at(file, pos, limit, &mut buf) else {
+            return None;
+        };
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n];
+        let (line_start, line_slice) = if pos > 0 {
+            match slice.iter().position(|&b| b == b'\n') {
+                Some(nl) if nl + 1 < slice.len() => (pos + nl as u64 + 1, &slice[nl + 1..]),
+                _ => continue,
+            }
+        } else {
+            (0, slice)
+        };
+        let end = line_slice.iter().position(|&b| b == b'\n').unwrap_or(line_slice.len());
+        if let Some(ts) = find_whisper_t(&line_slice[..end]) {
+            return Some((ts, line_start));
+        }
+    }
+    None
+}
+
+/// Gallop backwards from `limit` in powers of `WHISPER_SEEK_GRAIN` and bisect with bounded 16 KiB
+/// probes to find a line boundary at or before the first row with `t >= target`.
+/// Returns 0 for small files or when timestamps cannot be located.
+fn seek_whisper_since(file: &mut std::fs::File, limit: u64, target: f64) -> u64 {
+    if limit <= WHISPER_SEEK_GRAIN || !target.is_finite() || target <= 0.0 {
+        return 0;
+    }
+    let mut step = WHISPER_SEEK_GRAIN;
+    let mut hi = limit;
+    let lo;
+    loop {
+        let cand = limit.saturating_sub(step);
+        if let Some((ts, found_at)) = probe_whisper_ts(file, cand, limit) {
+            if ts < target {
+                lo = found_at.min(hi);
+                break;
+            }
+            if found_at < hi {
+                hi = found_at;
+            }
+        }
+        if cand == 0 {
+            return 0;
+        }
+        step = step.saturating_mul(2);
+    }
+    let mut lo = lo;
+    while hi.saturating_sub(lo) > WHISPER_SEEK_GRAIN {
+        let mid = lo + (hi - lo) / 2;
+        match probe_whisper_ts(file, mid, limit) {
+            Some((ts, found_at)) if ts < target => {
+                lo = if found_at < hi { mid.max(found_at) } else { mid };
+            }
+            _ => hi = mid,
+        }
+    }
+    if lo == 0 {
+        return 0;
+    }
+    let mut prev = [0u8; 1];
+    if read_bounded_at(file, lo - 1, lo, &mut prev).ok() == Some(1) && prev[0] == b'\n' {
+        return lo.min(limit);
+    }
+    let mut scan = [0u8; 4096];
+    let mut pos = lo;
+    while pos < limit {
+        let Ok(n) = read_bounded_at(file, pos, limit, &mut scan) else {
+            return 0;
+        };
+        if n == 0 {
+            break;
+        }
+        if let Some(nl) = scan[..n].iter().position(|&b| b == b'\n') {
+            return (pos + nl as u64 + 1).min(limit);
+        }
+        pos += n as u64;
+    }
+    0
 }
 
 /// Non-blocking heap census reading for the bounded incremental fire-log cache.
@@ -162,12 +395,11 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
         "store_whispers.rs:HELD",
         "HELD_MAX_FILES",
     )
-    .bound(HELD_MAX_FILES);
+    .bound(HELD_MAX_FILES)
+    .bound_bytes(HELD_MAX_BYTES as u64);
     let reading = match HELD.get() {
         Some(lock) => base.read(lock, |r, cache| {
-            let rows: usize = cache.files.values().map(|f| f.rows.len()).sum();
-            r.entries(cache.files.len())
-                .bytes((rows.saturating_mul(std::mem::size_of::<(f64, Row)>())) as u64)
+            r.entries(cache.files.len()).bytes(cache.bytes as u64)
         }),
         None => base.entries(0).bytes(0),
     };
@@ -229,6 +461,24 @@ fn push_matching(entry: &HeldFile, since: f64, out: &mut Vec<Row>) {
 }
 
 fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut ReadMetrics) {
+    enum Plan {
+        Cold,
+        VerifyUnchanged {
+            dev: u64,
+            ino: u64,
+            file_len: u64,
+            mtime_ns: i128,
+            ctime_ns: i128,
+            file_tail_sha256: [u8; 32],
+        },
+        Append {
+            dev: u64,
+            ino: u64,
+            offset: u64,
+            offset_tail_sha256: [u8; 32],
+        },
+    }
+
     for attempt in 0..2 {
         let Ok(smeta) = std::fs::symlink_metadata(path) else {
             evict_path(path);
@@ -238,26 +488,51 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             evict_path(path);
             return;
         }
-        let (sdev, sino, slen) = (smeta.dev(), smeta.ino(), smeta.len());
-        let smtime = (smeta.mtime(), smeta.mtime_nsec());
+        let (sdev, sino, slen, smtime_ns, sctime_ns, settled) = meta_stamp(&smeta);
+        if slen == 0 {
+            evict_path(path);
+            return;
+        }
 
-        let resume = {
+        let plan = {
             let mut guard = held_cache().lock().unwrap_or_else(|p| p.into_inner());
-            let mut hit = false;
-            let mut next_resume = None;
+            let mut settled_hit = false;
+            let mut next_plan = Plan::Cold;
             if let Some(entry) = guard.files.get(path) {
-                if entry.dev == sdev && entry.ino == sino && entry.file_len == slen && entry.mtime == smtime {
-                    hit = true;
+                let same_stamp = entry.dev == sdev
+                    && entry.ino == sino
+                    && entry.file_len == slen
+                    && entry.mtime_ns == smtime_ns
+                    && entry.ctime_ns == sctime_ns
+                    && entry.covered_from <= since;
+                if same_stamp && settled {
+                    settled_hit = true;
+                } else if same_stamp && attempt == 0 {
+                    next_plan = Plan::VerifyUnchanged {
+                        dev: entry.dev,
+                        ino: entry.ino,
+                        file_len: entry.file_len,
+                        mtime_ns: entry.mtime_ns,
+                        ctime_ns: entry.ctime_ns,
+                        file_tail_sha256: entry.file_tail_sha256,
+                    };
                 } else if attempt == 0
                     && entry.dev == sdev
                     && entry.ino == sino
                     && slen > entry.file_len
-                    && smtime >= entry.mtime
+                    // A restore can grow the same inode without disturbing the old boundary.
+                    && smtime_ns >= entry.mtime_ns
+                    && entry.covered_from <= since
                 {
-                    next_resume = Some((entry.dev, entry.ino, entry.offset));
+                    next_plan = Plan::Append {
+                        dev: entry.dev,
+                        ino: entry.ino,
+                        offset: entry.offset,
+                        offset_tail_sha256: entry.offset_tail_sha256,
+                    };
                 }
             }
-            if hit {
+            if settled_hit {
                 guard.tick = guard.tick.saturating_add(1);
                 let tick = guard.tick;
                 if let Some(entry) = guard.files.get_mut(path) {
@@ -266,7 +541,7 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
                     return;
                 }
             }
-            next_resume
+            next_plan
         };
 
         let Ok(mut file) = fleetd_infra::fs::open_no_follow(path, OpenOptions::new().read(true), true) else {
@@ -281,13 +556,168 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             evict_path(path);
             return;
         }
-        let (fdev, fino, flen) = (fmeta.dev(), fmeta.ino(), fmeta.len());
-        let fmtime = (fmeta.mtime(), fmeta.mtime_nsec());
-        let seek_off = match resume {
-            Some((edev, eino, eoff)) if fdev == edev && fino == eino && flen >= eoff => eoff,
-            _ => 0,
-        };
-        if seek_off > 0 && file.seek(SeekFrom::Start(seek_off)).is_err() {
+        let (fdev, fino, flen, fmtime_ns, fctime_ns, _) = meta_stamp(&fmeta);
+        if flen == 0 {
+            evict_path(path);
+            return;
+        }
+
+        if let Plan::VerifyUnchanged {
+            dev,
+            ino,
+            file_len,
+            mtime_ns,
+            ctime_ns,
+            file_tail_sha256,
+        } = plan
+        {
+            if fdev == dev
+                && fino == ino
+                && flen == file_len
+                && fmtime_ns == mtime_ns
+                && fctime_ns == ctime_ns
+                && read_tail_sha256(&mut file, flen).ok() == Some(file_tail_sha256)
+            {
+                let mut guard = held_cache().lock().unwrap_or_else(|p| p.into_inner());
+                let same = guard.files.get(path).is_some_and(|e| {
+                    e.dev == dev
+                        && e.ino == ino
+                        && e.file_len == file_len
+                        && e.mtime_ns == mtime_ns
+                        && e.ctime_ns == ctime_ns
+                        && e.file_tail_sha256 == file_tail_sha256
+                        && e.covered_from <= since
+                });
+                if same {
+                    guard.tick = guard.tick.saturating_add(1);
+                    let tick = guard.tick;
+                    if let Some(entry) = guard.files.get_mut(path) {
+                        entry.last_used = tick;
+                        push_matching(entry, since, out);
+                        return;
+                    }
+                }
+            }
+            // File changed inside racy window (or entry evicted concurrently): fall through to cold seek.
+        } else if let Plan::Append {
+            dev: edev,
+            ino: eino,
+            offset: eoff,
+            offset_tail_sha256: expected_tail,
+        } = plan
+        {
+            if fdev == edev
+                && fino == eino
+                && flen == slen
+                && fmtime_ns == smtime_ns
+                && fctime_ns == sctime_ns
+                && read_tail_sha256(&mut file, eoff).ok() == Some(expected_tail)
+            {
+                if eoff > 0 && file.seek(SeekFrom::Start(eoff)).is_err() {
+                    evict_path(path);
+                    return;
+                }
+                let to_read = flen.saturating_sub(eoff);
+                let mut buf = Vec::with_capacity(usize::try_from(to_read.min(4 << 20)).unwrap_or(0));
+                if (&file).take(to_read).read_to_end(&mut buf).is_err() {
+                    evict_path(path);
+                    return;
+                }
+                metrics.bytes_read += buf.len() as u64;
+                if buf.len() as u64 >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+                    fleetd_infra::fs::fadvise_dontneed_range(&file, eoff, buf.len() as u64);
+                }
+                let ParsedChunk {
+                    rows: new_rows,
+                    trailing,
+                    complete_bytes: complete_delta,
+                } = parse_chunk(&buf, metrics);
+                let new_offset = eoff + complete_delta;
+                let new_file_len = eoff + buf.len() as u64;
+                let new_offset_tail = if new_offset == eoff {
+                    Some(expected_tail)
+                } else {
+                    read_tail_sha256(&mut file, new_offset).ok()
+                };
+                let new_file_tail = if new_file_len == new_offset {
+                    new_offset_tail
+                } else {
+                    read_tail_sha256(&mut file, new_file_len).ok()
+                };
+                let still_same = std::fs::symlink_metadata(path).ok().is_some_and(|m| {
+                    m.file_type().is_file() && {
+                        let (d2, i2, l2, m2, c2, _) = meta_stamp(&m);
+                        (d2, i2, l2, m2, c2) == (fdev, fino, flen, fmtime_ns, fctime_ns)
+                    }
+                });
+
+                let mut guard = held_cache().lock().unwrap_or_else(|p| p.into_inner());
+                guard.tick = guard.tick.saturating_add(1);
+                let tick = guard.tick;
+                let mut updated_delta: Option<(usize, usize)> = None;
+                let mut evict_after = false;
+                let mut done = false;
+                if let Some(entry) = guard.files.get_mut(path) {
+                    if entry.dev == fdev
+                        && entry.ino == fino
+                        && entry.offset == eoff
+                        && entry.offset_tail_sha256 == expected_tail
+                        && entry.covered_from <= since
+                    {
+                        if let (Some(off_sha), Some(file_sha)) = (new_offset_tail, new_file_tail) {
+                            let old_b = entry.approx_bytes;
+                            entry.rows.extend(new_rows);
+                            entry.trailing = trailing;
+                            entry.offset = new_offset;
+                            entry.file_len = new_file_len;
+                            entry.mtime_ns = fmtime_ns;
+                            entry.ctime_ns = fctime_ns;
+                            entry.offset_tail_sha256 = off_sha;
+                            entry.file_tail_sha256 = file_sha;
+                            entry.last_used = tick;
+                            let new_b = held_entry_bytes(
+                                path,
+                                &entry.rows,
+                                entry.rows.capacity(),
+                                &entry.trailing,
+                            );
+                            entry.approx_bytes = new_b;
+                            updated_delta = Some((old_b, new_b));
+                            push_matching(entry, since, out);
+                            if !still_same || new_b > HELD_MAX_BYTES {
+                                evict_after = true;
+                            }
+                            done = true;
+                        }
+                    } else if entry.dev == fdev
+                        && entry.ino == fino
+                        && entry.file_len >= new_file_len
+                        && entry.covered_from <= since
+                    {
+                        entry.last_used = tick;
+                        push_matching(entry, since, out);
+                        done = true;
+                    }
+                }
+                if let Some((old_b, new_b)) = updated_delta {
+                    guard.bytes = guard.bytes.saturating_sub(old_b).saturating_add(new_b);
+                }
+                if evict_after {
+                    guard.remove(path);
+                }
+                guard.evict_to_limits();
+                if done {
+                    return;
+                }
+                continue;
+            }
+            // Tail hash mismatch (in-place prefix rewrite) or inode/size change: fall through to cold seek.
+        }
+
+        // Cold / rotation / tamper / wider-window path: seek backwards to `since - WHISPER_SEEK_MARGIN_S`.
+        let target = since - WHISPER_SEEK_MARGIN_S;
+        let seek_off = seek_whisper_since(&mut file, flen, target);
+        if file.seek(SeekFrom::Start(seek_off)).is_err() {
             evict_path(path);
             return;
         }
@@ -302,59 +732,76 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             fleetd_infra::fs::fadvise_dontneed_range(&file, seek_off, buf.len() as u64);
         }
         let ParsedChunk {
-            rows: new_rows,
+            rows: mut new_rows,
             trailing,
             complete_bytes: complete_delta,
         } = parse_chunk(&buf, metrics);
         let new_offset = seek_off + complete_delta;
         let new_file_len = seek_off + buf.len() as u64;
-
-        let mut guard = held_cache().lock().unwrap_or_else(|p| p.into_inner());
-        guard.tick = guard.tick.saturating_add(1);
-        let tick = guard.tick;
-        if seek_off > 0 {
-            if let Some(entry) = guard.files.get_mut(path) {
-                if entry.dev == fdev && entry.ino == fino && entry.offset == seek_off {
-                    entry.rows.extend(new_rows);
-                    entry.trailing = trailing;
-                    entry.offset = new_offset;
-                    entry.file_len = new_file_len;
-                    entry.mtime = fmtime;
-                    entry.last_used = tick;
-                    push_matching(entry, since, out);
-                    return;
-                }
-                if entry.dev == fdev && entry.ino == fino && entry.file_len >= new_file_len {
-                    entry.last_used = tick;
-                    push_matching(entry, since, out);
-                    return;
-                }
-            }
-            // Entry vanished or changed concurrently while we only read the tail; retry once from 0.
-            continue;
-        }
-        if !guard.files.contains_key(path) && guard.files.len() >= HELD_MAX_FILES {
-            if let Some(oldest) = guard
-                .files
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-            {
-                guard.files.remove(&oldest);
-            }
-        }
-        let entry = HeldFile {
-            dev: fdev,
-            ino: fino,
-            mtime: fmtime,
-            offset: new_offset,
-            file_len: new_file_len,
-            rows: new_rows,
-            trailing,
-            last_used: tick,
+        let covered_from = if seek_off == 0 {
+            f64::NEG_INFINITY
+        } else {
+            new_rows.retain(|(t, _)| *t >= target);
+            new_rows.shrink_to_fit();
+            since
         };
-        push_matching(&entry, since, out);
-        guard.files.insert(path.to_path_buf(), entry);
+        for (t, row) in &new_rows {
+            if *t >= since {
+                out.push(row.clone());
+            }
+        }
+        if let Some((t, row)) = &trailing {
+            if *t >= since {
+                out.push(row.clone());
+            }
+        }
+        let still_same = std::fs::symlink_metadata(path).ok().is_some_and(|m| {
+            m.file_type().is_file() && {
+                let (d2, i2, l2, m2, c2, _) = meta_stamp(&m);
+                (d2, i2, l2, m2, c2) == (fdev, fino, flen, fmtime_ns, fctime_ns)
+            }
+        });
+        if !still_same {
+            evict_path(path);
+            return;
+        }
+        let Ok(offset_tail_sha256) = read_tail_sha256(&mut file, new_offset) else {
+            evict_path(path);
+            return;
+        };
+        let Ok(file_tail_sha256) = (if new_file_len == new_offset {
+            Ok(offset_tail_sha256)
+        } else {
+            read_tail_sha256(&mut file, new_file_len)
+        }) else {
+            evict_path(path);
+            return;
+        };
+        let approx_bytes = held_entry_bytes(path, &new_rows, new_rows.capacity(), &trailing);
+        let mut guard = held_cache().lock().unwrap_or_else(|p| p.into_inner());
+        guard.remove(path);
+        if approx_bytes <= HELD_MAX_BYTES {
+            guard.tick = guard.tick.saturating_add(1);
+            let tick = guard.tick;
+            let entry = HeldFile {
+                dev: fdev,
+                ino: fino,
+                mtime_ns: fmtime_ns,
+                ctime_ns: fctime_ns,
+                covered_from,
+                offset: new_offset,
+                file_len: new_file_len,
+                offset_tail_sha256,
+                file_tail_sha256,
+                rows: new_rows,
+                trailing,
+                last_used: tick,
+                approx_bytes,
+            };
+            guard.bytes = guard.bytes.saturating_add(approx_bytes);
+            guard.files.insert(path.to_path_buf(), entry);
+            guard.evict_to_limits();
+        }
         return;
     }
 }
@@ -897,6 +1344,26 @@ mod tests {
         assert_eq!(r3["s3"].len(), 1);
         assert_eq!(r3["s3"][0]["turn"], json!(8));
         assert_eq!(m3.bytes_read, repl.len() as u64);
+    }
+
+    #[test]
+    fn held_cache_rereads_growth_with_an_older_mtime_and_unchanged_boundary() {
+        let dir = TempDir::new("backdated");
+        let path = dir.0.join("s3.jsonl");
+        let now = now_f64();
+        let line = |turn| format!("{}\n", json!({"t": now, "seat": "s3", "turn": turn, "fired": ["note"]}));
+        let boundary = format!("{}\n", json!({"t": now, "seat": "s3", "turn": 2, "fired": ["x".repeat(WHISPER_TAIL_HASH_BYTES)]}));
+        std::fs::write(&path, format!("{}{boundary}", line(1))).unwrap();
+        let (before, _) = read_log_measured(&dir.0, now - 3600.0, None);
+        assert_eq!(before["s3"][0]["turn"], json!(1));
+
+        // An in-place restore can preserve the entire boundary hash while replacing the prefix.
+        let prior = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, format!("{}{boundary}{}", line(9), line(3))).unwrap();
+        std::fs::File::open(&path).unwrap().set_modified(prior - std::time::Duration::from_secs(10)).unwrap();
+        let (after, _) = read_log_measured(&dir.0, now - 3600.0, None);
+        assert_eq!(after["s3"].len(), 3);
+        assert_eq!(after["s3"][0]["turn"], json!(9));
     }
 
     #[test]

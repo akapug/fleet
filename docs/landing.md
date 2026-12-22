@@ -6,13 +6,15 @@ It works with any git remote that your own `git push` can reach: a folder on dis
 
 ## Set it up once
 
-You need a working install with Fab on this machine: [docs/install.md](install.md), sections 1 to 6. Each project needs its own access to Fab: if you ran `fab init-local` before `fleet projects add`, run it once more in this project.
+You need a working install with Fab on this machine: [docs/install.md](install.md), sections 1 to 6. This page is section 7. Each project needs its own access to Fab: if you ran `fab init-local` before `fleet projects add`, run it once more in this project.
 
 **1. Start the server for your project.** Stop the running `fleetd`. From the main checkout of your project, which `fleet projects add` already knows, start it again with this option, and use it on every later start:
 
 ```sh
 fleetd --registry-binding-home "$PWD"
 ```
+
+If you installed Fleet with `--service`, add the option to the service instead: the [install guide](install.md#other-ways-to-install) has the lines. A server that starts without the option refuses `fleet land` with `binding absent`, and nothing is pushed.
 
 The server does the push, so start it where `git push` to your remote already works without a question.
 

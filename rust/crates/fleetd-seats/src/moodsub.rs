@@ -129,7 +129,7 @@ struct MoodCache {
     rotated: Option<(FileStamp, HistoryMap)>,
     live: Option<(FileStamp, HistoryMap)>,
     merged: Option<(HistoryKey, HistoryKey, Arc<HistoryMap>)>,
-    json_files: BTreeMap<String, (FileStamp, Option<Report>)>,
+    json_files: BTreeMap<String, (FileStamp, Option<(Report, bool)>)>,
     measured_files: BTreeMap<String, (FileStamp, Option<(String, f64)>)>,
     asked_files: BTreeMap<String, (FileStamp, Option<Vec<f64>>)>,
 }
@@ -208,8 +208,8 @@ impl MoodCache {
         mdir: &Path,
         listed: &BTreeSet<&str>,
         seat: &str,
-        pass: &mut BTreeMap<String, Option<Report>>,
-    ) -> Option<Report> {
+        pass: &mut BTreeMap<String, Option<(Report, bool)>>,
+    ) -> Option<(Report, bool)> {
         let key = seat.to_lowercase();
         if !seat_ok(&key) {
             return None;
@@ -236,7 +236,8 @@ impl MoodCache {
         }
         let parsed = read_json(&path).and_then(|g| {
             let at = g.get("at").and_then(Value::as_f64);
-            reading(&g, at, None)
+            let is_system = g.get("kind").is_some_and(|k| !k.is_null() && k != false && k != "");
+            reading(&g, at, None).map(|r| (r, is_system))
         });
         if let Some((stamp, true)) = before {
             if file_stat(&path).is_some_and(|(after, settled)| settled && after == stamp) {
@@ -300,7 +301,7 @@ impl MoodCache {
         parsed
     }
 
-    fn own_report_direct(&mut self, mdir: &Path, seat: &str) -> Option<Report> {
+    fn own_report_direct(&mut self, mdir: &Path, seat: &str) -> Option<(Report, bool)> {
         let key = seat.to_lowercase();
         if !seat_ok(&key) {
             return None;
@@ -317,7 +318,8 @@ impl MoodCache {
         }
         let parsed = read_json(&path).and_then(|g| {
             let at = g.get("at").and_then(Value::as_f64);
-            reading(&g, at, None)
+            let is_system = g.get("kind").is_some_and(|k| !k.is_null() && k != false && k != "");
+            reading(&g, at, None).map(|r| (r, is_system))
         });
         if let Some((stamp, true)) = before {
             if file_stat(&path).is_some_and(|(after, settled)| settled && after == stamp) {
@@ -409,16 +411,25 @@ impl MoodCache {
     }
 }
 
-fn combine_latest(own: Option<Report>, seat: &str, history: &HistoryMap) -> Option<Report> {
+fn combine_latest(own: Option<(Report, bool)>, seat: &str, history: &HistoryMap) -> Option<(Report, bool)> {
     if let Some((row, at)) = history.get(&seat.to_lowercase()) {
         let lane = row.get("lane").and_then(Value::as_str).filter(|l| lane_ok(l));
         if let Some(lane) = lane {
-            if own.as_ref().is_none_or(|o| *at >= o.at.trunc()) {
-                return reading(row, Some(*at), Some(lane.to_owned())).or(own);
+            if own.as_ref().is_none_or(|(o, _)| *at >= o.at.trunc()) {
+                return reading(row, Some(*at), Some(lane.to_owned())).map(|r| (r, false)).or(own);
             }
         }
     }
     own
+}
+
+/// The seat's latest real (non-system) check-in timestamp: a system `kind: "limit"` row flags a blocker without
+/// counting as the seat answering its mood asks, so ask-staleness falls back to the seat's last real check-in in history.
+fn real_checkin_at(entry: Option<&(Report, bool)>, seat: &str, history: &HistoryMap) -> Option<f64> {
+    if let Some((r, false)) = entry {
+        return Some(r.at);
+    }
+    history.get(&seat.to_lowercase()).map(|(_, at)| *at)
 }
 
 fn reading(got: &Value, at: Option<f64>, lane: Option<String>) -> Option<Report> {
@@ -441,8 +452,12 @@ pub fn checkins(state_dir: &Path) -> BTreeMap<String, (Value, f64)> {
 
 pub fn latest(state_dir: &Path, seat: &str, history: &BTreeMap<String, (Value, f64)>) -> Option<Report> {
     let path = seat_file(state_dir, seat)?;
-    let own = read_json(&path).and_then(|g| { let at = g.get("at").and_then(Value::as_f64); reading(&g, at, None) });
-    combine_latest(own, seat, history)
+    let own = read_json(&path).and_then(|g| {
+        let at = g.get("at").and_then(Value::as_f64);
+        let is_system = g.get("kind").is_some_and(|k| !k.is_null() && k != false && k != "");
+        reading(&g, at, None).map(|r| (r, is_system))
+    });
+    combine_latest(own, seat, history).map(|(r, _)| r)
 }
 
 fn level(report: Option<&Report>, happy: &BTreeSet<String>, unhappy: &BTreeSet<String>) -> Option<i64> {
@@ -569,6 +584,23 @@ pub struct MoodState {
     pub stale_s: f64,
 }
 
+/// Whether `seat` rests or is set aside right now (its rest record stands, or its archive record has not ended). A record
+/// that does not read is no hold, as the seat-health Tick reads it (`health_read::seat_hold`).
+fn held_aside(global: &Path, seat: &str, now: f64) -> bool {
+    use crate::wake::{read::rest_record, rest, Reader};
+    if matches!(rest_record(global, seat), Reader::Read(r) if !rest::over(&r, now)) {
+        return true;
+    }
+    matches!(crate::record::archive_live(global, seat), Ok((Some(_), None)))
+}
+
+/// A measurement can refresh the mood level, never the words that opened a blocker.
+/// Apply the same check-in clock at projection and at the obligation's deadline.
+fn blocker_current(global: &Path, s: &Setting, seat: &str, at: f64, now: f64, fresh_s: f64) -> bool {
+    let age = (now - at).max(0.0);
+    age <= fresh_s || (age <= num(s, "mood.blocker_hold_s", 259_200.0) && !held_aside(global, seat, now))
+}
+
 pub fn refresh(global: &Path, s: &Setting, now: f64) -> MoodState {
     let mut cache = MoodCache::default();
     refresh_with_cache(global, s, now, &mut cache)
@@ -599,7 +631,7 @@ fn refresh_with_cache(global: &Path, s: &Setting, now: f64, cache: &mut MoodCach
     let mut st = MoodState { counts: LEVELS.iter().map(|(l, _)| (*l, 0)).collect(), ..MoodState::default() };
     for seat in &seats {
         let own_report = cache.own_report(&mdir, &listed_set, seat, &mut pass_json);
-        let report = combine_latest(own_report, seat, &history);
+        let report = combine_latest(own_report, seat, &history).map(|(r, _)| r);
         let mut lvl = level(report.as_ref(), &happy, &unhappy);
         let mut stale = report.as_ref().is_some_and(|r| (now - r.at).max(0.0) > fresh_s);
         if report.is_none() || stale {
@@ -613,17 +645,26 @@ fn refresh_with_cache(global: &Path, s: &Setting, now: f64, cache: &mut MoodCach
         if let (Some(l), false) = (lvl, stale) {
             *st.counts.entry(l).or_insert(0) += 1;
         }
-        let Some(r) = report.filter(|_| !stale) else { continue };
+        let Some(r) = report else { continue };
         let pains = extract_pains(&r, &known);
-        for slug in &pains {
-            st.pain_seats.entry(slug.clone()).or_default().push(seat.clone());
+        let blocked = r.blocker.is_some() || !pains.is_empty();
+        if stale && !blocked {
+            continue;
         }
-        if r.blocker.is_some() || !pains.is_empty() {
+        if blocked && !blocker_current(global, s, seat, r.at, now, fresh_s) {
+            continue;
+        }
+        if !stale {
+            for slug in &pains {
+                st.pain_seats.entry(slug.clone()).or_default().push(seat.clone());
+            }
+            if let Some(rating) = r.rating.filter(|x| *x <= low_bar) {
+                st.low_ratings.push(Low { seat: seat.clone(), rating, blocker: r.blocker.clone(), why: r.why.clone() });
+            }
+        }
+        if blocked {
             st.flagged.push(Flagged { seat: seat.clone(), rating: r.rating, blocker: r.blocker.clone(),
                                       why: r.why.clone(), pains });
-        }
-        if let Some(rating) = r.rating.filter(|x| *x <= low_bar) {
-            st.low_ratings.push(Low { seat: seat.clone(), rating, blocker: r.blocker.clone(), why: r.why.clone() });
         }
     }
     let mut ranked: Vec<(&String, usize)> = st.pain_seats.iter().map(|(k, v)| (k, v.len())).collect();
@@ -636,9 +677,9 @@ fn refresh_with_cache(global: &Path, s: &Setting, now: f64, cache: &mut MoodCach
             .and_then(|(state, at)| levels.get(&state).map(|&mlvl| (state, mlvl, at)));
         let Some((state, _, at)) = meas.filter(|m| now - m.2 <= st.stale_s) else { continue };
         let own_report = cache.own_report(&mdir, &listed_set, &seat, &mut pass_json);
-        let report = combine_latest(own_report, &seat, &history);
-        let checkin_at = report.as_ref().map(|r| r.at);
-        st.live.push(LiveRow { seat, word: report.map(|r| r.word), measured_at: at, state,
+        let entry = combine_latest(own_report, &seat, &history);
+        let checkin_at = real_checkin_at(entry.as_ref(), &seat, &history);
+        st.live.push(LiveRow { seat, word: entry.map(|(r, _)| r.word), measured_at: at, state,
                                stale: checkin_at.is_none_or(|c| now - c > st.stale_s), checkin_at });
     }
     st.live.sort_by(|a, b| (a.checkin_at.is_some(), a.checkin_at.unwrap_or(0.0)).partial_cmp(&(b.checkin_at.is_some(), b.checkin_at.unwrap_or(0.0)))
@@ -982,8 +1023,9 @@ impl Shared {
         })
     }
 
-    /// Targeted single-seat active check-in lookup (no `read_dir` over unrelated seats).
-    fn active_seat_report(&self, seat: &str, now: f64) -> Option<Report> {
+    /// The seat's latest check-in report and whether it is stale, with no `read_dir` over unrelated seats: a report
+    /// older than `mood.fresh_s` is fresh while a measured reading inside the bound stands in for it.
+    fn seat_report_state(&self, seat: &str, now: f64) -> Option<(Report, bool)> {
         let s = &self.seams.setting;
         let fresh_s = num(s, "mood.fresh_s", 86_400.0);
         let levels = measured_levels(&words(s, "mood.measured_levels"));
@@ -992,7 +1034,7 @@ impl Shared {
         let mut cache = hold(&self.cache);
         let history = cache.checkins(&state_dir);
         let own = cache.own_report_direct(&mdir, seat);
-        let report = combine_latest(own, seat, &history)?;
+        let (report, _) = combine_latest(own, seat, &history)?;
         let mut stale = (now - report.at).max(0.0) > fresh_s;
         if stale {
             let meas = cache
@@ -1002,7 +1044,12 @@ impl Shared {
                 stale = false;
             }
         }
-        (!stale).then_some(report)
+        Some((report, stale))
+    }
+
+    /// Targeted single-seat active check-in lookup (no `read_dir` over unrelated seats).
+    fn active_seat_report(&self, seat: &str, now: f64) -> Option<Report> {
+        self.seat_report_state(seat, now).and_then(|(report, stale)| (!stale).then_some(report))
     }
 
     fn seat_is_low(&self, seat: &str, now: f64) -> bool {
@@ -1012,10 +1059,13 @@ impl Shared {
             .is_some_and(|rating| rating <= low_bar)
     }
 
+    /// Check the same eligibility as the projection, without scanning other seats.
     fn seat_is_flagged(&self, seat: &str, now: f64) -> bool {
-        let known = words(&self.seams.setting, "mood.known_pains");
-        self.active_seat_report(seat, now)
-            .is_some_and(|r| r.blocker.is_some() || !extract_pains(&r, &known).is_empty())
+        let s = &self.seams.setting;
+        self.seat_report_state(seat, now).is_some_and(|(r, _)| {
+            (r.blocker.is_some() || !extract_pains(&r, &words(s, "mood.known_pains")).is_empty())
+                && blocker_current(&self.global, s, seat, r.at, now, num(s, "mood.fresh_s", 86_400.0))
+        })
     }
 
     fn seat_is_ask_stale(&self, seat: &str, now: f64) -> bool {
@@ -1035,7 +1085,8 @@ impl Shared {
         }
         let history = cache.checkins(&state_dir);
         let own = cache.own_report_direct(&mdir, seat);
-        let checkin_at = combine_latest(own, seat, &history).map(|r| r.at);
+        let entry = combine_latest(own, seat, &history);
+        let checkin_at = real_checkin_at(entry.as_ref(), seat, &history);
         if !checkin_at.is_none_or(|c| now - c > stale_s) {
             return false;
         }

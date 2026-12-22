@@ -95,15 +95,29 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
         // A pin left from when the seat was a pool seat: once it is project-homed the pin guards nothing, and at its end
         // autoswitch would move the seat onto the fleet home. Only the record changes, and only autoswitch reads the pin,
         // so a live seat needs no stop.
-        if let (Some(why), None, true) = (&homed, &pin_until, record.contains_key(crate::rehome::PIN_FIELD)) {
+        let pin_ends = homed.is_some() && pin_until.is_none() && record.contains_key(crate::rehome::PIN_FIELD);
+        // THE OWNER DOOR'S MARK, owed. A project-homed seat named its own home again is marked homed there; nothing else
+        // moves, so a live seat needs no stop either.
+        let onto_fleet = crate::rehome::fleet_home(setting("accounts.fleet_home_path").as_ref(), &duty.global_dir)
+            .is_some_and(|f| crate::rehome::same_dir(&f, &target_path));
+        let mark_owed = homed.is_some() && pin_until.is_none() && !onto_fleet && crate::rehome::rehomed_onto(&record, &target_path).is_none();
+        if pin_ends || mark_owed {
+            let why = homed.as_deref().unwrap_or_default();
+            let said: Vec<String> = [pin_ends.then(|| format!("its rehome pin {} ({why})", if dry { "ends" } else { "ended" })),
+                mark_owed.then(|| format!("marked homed on {target}, nothing moved"))].into_iter().flatten().collect();
             if dry {
-                return CliAnswer::out(0, vec![format!("fleet seat rehome {seat} - plan (nothing recorded): it stays on {target}; its rehome pin ends ({why})")]);
+                return CliAnswer::out(0, vec![format!("fleet seat rehome {seat} - plan (nothing recorded): it stays on {target}; {}", said.join("; "))]);
             }
-            record.remove(crate::rehome::PIN_FIELD);
+            if pin_ends { record.remove(crate::rehome::PIN_FIELD); }
+            if mark_owed {
+                let at = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+                let by = call.caller_text("name").filter(|c| !c.is_empty()).unwrap_or("an unnamed caller");
+                record.insert(crate::rehome::HOMED_FIELD.into(), crate::rehome::homed_mark(&target, at, by));
+            }
             if let Err(err) = record::put_map(&register, seat, &mut record) {
                 return CliAnswer::refuse(1, format!("fleet seat rehome: the record: {err}; nothing was written"));
             }
-            return CliAnswer::out(0, vec![format!("fleet seat rehome: {seat} stays on {target}; its rehome pin ended ({why})")]);
+            return CliAnswer::out(0, vec![format!("fleet seat rehome: {seat} stays on {target}; {}", said.join("; "))]);
         }
         return CliAnswer::refuse(1, format!("fleet seat rehome: {seat} is already on {target}; nothing to move"));
     }
@@ -159,6 +173,15 @@ switchrule.excluded_homes account), so it lives on the fleet home {fleet_said}. 
     match &pin {
         Some((until, words, at)) => { record.insert(crate::rehome::PIN_FIELD.into(), crate::rehome::pin(*until, words, &target, *at, &caller)); }
         None => { record.remove(crate::rehome::PIN_FIELD); }
+    }
+    // THE OWNER DOOR'S MARK (crate::rehome::HOMED_FIELD): who put the seat on this home and when, so autoswitch's off-home
+    // moves leave it there. A rehome onto the fleet home is home again, and holds nothing.
+    if onto_fleet {
+        record.remove(crate::rehome::HOMED_FIELD);
+    } else {
+        let at = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+        let by = if caller.is_empty() { "an unnamed caller" } else { caller.as_str() };
+        record.insert(crate::rehome::HOMED_FIELD.into(), crate::rehome::homed_mark(&target, at, by));
     }
     // The home it left, so a later `relaunch --resume` can top up the carried transcript once the old process has ended.
     match &before { Some(b) if carry => { record.insert("rehomed_from".into(), Value::String(b.clone())); } _ => { record.remove("rehomed_from"); } }

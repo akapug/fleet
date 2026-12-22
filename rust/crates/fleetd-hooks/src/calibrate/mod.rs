@@ -326,6 +326,15 @@ where
         let complete = recs.iter().filter(|r| jbool(r, "complete")).count();
         let _ = writeln!(out, "{}: {} interval(s) recorded, {complete} complete", fires::FIRES_V, recs.len());
     }
+    let per_day = scan::corrections_per_day(&cfg);
+    if !per_day.is_empty() {
+        let total: usize = per_day.iter().filter_map(|d| d.get("count").and_then(Value::as_u64)).map(|n| n as usize).sum();
+        let days_n = per_day.len();
+        let parts: Vec<String> = per_day.iter().map(|d| format!("{} {}", jstr(d, "day"), d.get("count").and_then(Value::as_u64).unwrap_or(0))).collect();
+        let _ = writeln!(out, "corrections-census: INFERRED (keyword) {total} corrections over {days_n} day(s): {}", parts.join(", "));
+    } else {
+        let _ = writeln!(out, "corrections-census: INFERRED (keyword) 0 corrections in the ledger");
+    }
     if cli.verb == "scan" { return 0; }
 
     let (snap, doors) = (propose::StoreSnap::load(&cfg, now), propose::door_rules(&cfg));

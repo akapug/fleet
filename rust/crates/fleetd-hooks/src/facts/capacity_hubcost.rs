@@ -11,14 +11,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fleetd_bones::sensors;
-use fleetd_bones::stack_pass::{self, LayerRow, LayerState, LAYERS};
+use fleetd_bones::stack_pass::{self, LayerRow, LayerState};
 use fleetd_infra::crypto::{blake2b_hex, sha256_hex};
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 
 use super::git::{find_git_dir, git_common_dir};
-use super::{read_json_opt, realpath, LiveFactContext, LiveReader};
+use super::{realpath, LiveFactContext, LiveReader};
 
 /// The hub-cost, capacity, stack, team, plan-pace, proxy, subagent-cap and family-lanes readers, by fact name
 /// ([`super::live_reader`]).
@@ -66,10 +66,10 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
 // Each path a reader joins is read inside a fn of its own, where checks/statecensus.go sees it.
 /// One verdict of the board duty 5's sensor look publishes every `stack.look_s` (fleetd-bones sensors.rs `publish`): `board`, or `current`, the same look's before the sensors' second methods.
 fn fresh_stack(c: &LiveFactContext, verdict: &str) -> Value {
-    let Ok(Some(mut doc)) = read_json_opt(&sensors::board_path(&c.global_dir)) else { return Value::Null };
+    let Ok(Some(doc)) = super::seat::read_json_cached(&sensors::board_path(&c.global_dir)) else { return Value::Null };
     let num = |key: &str| doc.get(key).and_then(Value::as_f64);
     let fresh = num("at").zip(num("max_age_s")).is_some_and(|(at, max_age)| (0.0..=max_age).contains(&(c.now_epoch - at)));
-    if fresh { doc.get_mut(verdict).map_or(Value::Null, Value::take) } else { Value::Null }
+    if fresh { doc.get(verdict).cloned().unwrap_or(Value::Null) } else { Value::Null }
 }
 
 fn read_stack_board(c: &LiveFactContext, _: &Value) -> Result<Value, String> {
@@ -486,7 +486,7 @@ fn read_hubcost_release_daemons(ctx: &LiveFactContext, args: &Value) -> Result<V
 fn read_capacity_read(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = args.as_str().unwrap_or("");
     if seat.is_empty() { return Ok(Value::Null); }
-    Ok(read_json_opt(&ctx.global_dir.join(".state/capacity").join(format!("{seat}.json"))).ok().flatten().unwrap_or(Value::Null))
+    Ok(super::seat::read_json_cached(&ctx.global_dir.join(".state/capacity").join(format!("{seat}.json"))).ok().flatten().map_or(Value::Null, |v| (*v).clone()))
 }
 
 fn read_capacity_line(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -503,12 +503,16 @@ fn read_stack_phrase(ctx: &LiveFactContext, args: &Value) -> Result<Value, Strin
         state: LayerState::Broken,
         items: serde_json::from_value(args.get("items").cloned().unwrap_or(json!([]))).map_err(|e| format!("the lowest broken layer's items: {e}"))?,
         read_at: args.get("read_at").and_then(Value::as_f64).map(|at| at as i64),
+        owner: word("owner"),
     };
     Ok(json!(stack_pass::lowest_phrase(Some(&row), Some(ctx.now_epoch))))
 }
 
 fn read_stack_layer_index(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    LAYERS.iter().position(|(name, _)| args == name).map(|i| json!(i)).ok_or_else(|| format!("{args} is no layer of the stack"))
+    args.as_str()
+        .and_then(stack_pass::layer_index)
+        .map(|i| json!(i))
+        .ok_or_else(|| format!("{args} is no layer of the stack"))
 }
 
 fn read_stack_named_layers(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -517,7 +521,8 @@ fn read_stack_named_layers(_: &LiveFactContext, args: &Value) -> Result<Value, S
 
 fn read_team_roles(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let Some(p) = args.as_str().filter(|s| !s.is_empty()) else { return Ok(Value::Null); };
-    let Ok(Some(Value::Object(map))) = read_json_opt(&ctx.global_dir.join("teams").join(format!("{p}.json"))) else { return Ok(Value::Null); };
+    let Ok(Some(doc)) = super::seat::read_json_cached(&ctx.global_dir.join("teams").join(format!("{p}.json"))) else { return Ok(Value::Null); };
+    let Some(map) = doc.as_object() else { return Ok(Value::Null); };
     let mut roles = Map::new();
     for (s, v) in map {
         if let Some(r) = v.as_str().or_else(|| v.get("role").and_then(Value::as_str)) { roles.insert(s.to_lowercase(), Value::String(r.to_string())); }
@@ -801,7 +806,7 @@ fn snap_file_stat(path: &Path) -> Option<(SnapFileStamp, bool)> {
     let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
     let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
         .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    Some((stamp, now - changed >= 2.0))
+    Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
 }
 
 fn publish_enabled(global_dir: &Path, settings: &BTreeMap<String, Value>) -> bool {

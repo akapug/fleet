@@ -1,4 +1,5 @@
 
+mod prior_art;
 pub mod selection;
 
 use std::time::Instant;
@@ -624,7 +625,7 @@ impl Composition {
             let reason = if self.missing {
                 let full = format!(
                     "{reason}\n{}",
-                    self.missing_reason(Some("Before that retry, the brief also lacks:"), options)
+                    self.missing_reason(true, call, options)
                 );
                 cap_refusal(&full, options.refusal_max_chars)
             } else {
@@ -636,7 +637,7 @@ impl Composition {
             for line in &self.lines {
                 unique(&mut checks, line.check.clone());
             }
-            let reason = cap_refusal(&self.missing_reason(None, options), options.refusal_max_chars);
+            let reason = cap_refusal(&self.missing_reason(false, call, options), options.refusal_max_chars);
             Verdict::Missing { reason, checks }
         } else if let Some(reason) = deferral_refusal {
             Verdict::Refuse { reason }
@@ -672,25 +673,45 @@ impl Composition {
         ))
     }
 
-    fn missing_reason(&self, head: Option<&str>, options: &ComposeOptions) -> String {
+    fn missing_reason(&self, beside_refusal: bool, call: &Call, options: &ComposeOptions) -> String {
         let sweep = options.prior_art_sweep.as_str();
-        let n = self.lines.len();
+        let owed = |check: &str| self.lines.iter().any(|line| line.check == check);
+        let corrected = prior_art::correction(call.payload(), owed("prior-art"), owed("prior-art-history"));
+        let lines: Vec<&Line> = self
+            .lines
+            .iter()
+            .filter(|line| corrected.is_none() || !PRIOR_ART_CHECKS.contains(&line.check.as_str()))
+            .collect();
+        let n = lines.len();
         let (suffix, pronoun) = if n == 1 { ("", "it") } else { ("s", "them") };
         // Every owed line is NAMED beside the count, and a line whose rule shipped no paste text stands in its own name,
         // so no count is ever the whole answer.
-        let names = self
-            .lines
+        let names = lines
             .iter()
             .map(|line| line.check.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let mut parts = vec![head.map(str::to_owned).unwrap_or_else(|| {
-            format!("[fleet brief-lines] REFUSED before send: this brief lacks {n} line{suffix}: {names}. Paste {pronoun}, fill each <...>, and send once:")
-        })];
-        parts.extend(self.lines.iter().map(|line| {
+        let opens = if beside_refusal { "Before that retry, " } else { "[fleet brief-lines] REFUSED before send: " };
+        let mut parts = Vec::new();
+        if let Some(fix) = &corrected {
+            parts.push(format!(
+                "{opens}this brief has a PRIOR-ART line, but not in the accepted form: {}. Put this line in its place, fill each <...>, and send once:",
+                fix.wrong
+            ));
+            parts.push(fix.line.clone());
+            if n > 0 {
+                parts.push(format!("The brief also lacks {n} line{suffix}: {names}. Paste {pronoun} too:"));
+            }
+        } else if beside_refusal {
+            parts.push(format!("{opens}the brief also lacks:"));
+        } else {
+            parts.push(format!("{opens}this brief lacks {n} line{suffix}: {names}. Paste {pronoun}, fill each <...>, and send once:"));
+        }
+        parts.extend(lines.iter().map(|line| {
             if line.paste.is_empty() { line.check.clone() } else { line.paste.clone() }
         }));
-        if !sweep.is_empty() && self.lines.iter().any(|line| PRIOR_ART_CHECKS.contains(&line.check.as_str())) {
+        parts.extend(corrected.iter().map(|fix| fix.how.clone()).filter(|how| !how.is_empty()));
+        if !sweep.is_empty() && lines.iter().any(|line| PRIOR_ART_CHECKS.contains(&line.check.as_str())) {
             parts.push(format!(
                 "Sweep first: `{sweep}` (fleet checkout) lists unlanded lanes and existing crates on the topic \
                  and prints the PRIOR-ART line to paste."
@@ -700,7 +721,7 @@ impl Composition {
             parts.push(options.pa.angle.clone());
         }
         parts.extend(
-            self.lines
+            lines
                 .iter()
                 .filter(|line| !line.why.is_empty())
                 .map(|line| line.why.clone()),

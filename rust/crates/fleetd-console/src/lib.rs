@@ -13,6 +13,7 @@ pub mod goal;
 pub(crate) mod door_pages;
 pub(crate) mod due_truth;
 pub(crate) mod activity_page;
+pub(crate) mod look;
 pub(crate) mod estate_readers;
 pub mod console_board;
 pub(crate) mod console_board_g10;
@@ -22,6 +23,7 @@ pub(crate) mod map_page;
 pub mod http;
 pub mod listen;
 pub mod land_share;
+pub mod land_flow;
 pub mod live;
 pub mod navplan;
 pub(crate) mod node_history;
@@ -48,6 +50,7 @@ pub(crate) mod sensors;
 pub mod sessions;
 pub mod settings;
 pub mod tls;
+pub(crate) mod voice_front;
 pub(crate) mod console_board_g9;
 
 pub use backing::{
@@ -55,16 +58,17 @@ pub use backing::{
     ReadLimits, SeatRecord, SigningEntry, SigningSeats, SourceReport,
 };
 pub use chat::{ChatPage, UnreadSummary};
+pub use voice_front::LiveBriefing as VoiceBriefing;
 pub use home_work::TaskRows;
 pub use decisions::{ConsoleDoorBackend, DecisionStore};
 /// The board's host file under the estate's global dir (crate::console_board::CONFIG_FILE), for callers that plant one.
 pub use console_board::{ConsoleBoard, ConsoleSources, CONFIG_FILE as BOARD_HOST_FILE, PAGE as BOARD_PAGE};
-pub use activity_page::{enrich as activity_enrich, compose as activity_compose, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
+pub use activity_page::{enrich as activity_enrich, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
 pub use health::{FrontGaugesSnapshot, FrontHealth, UnansweredCall};
 pub use sessions::SessionStore;
 pub use cache::{
     over_budget, page_weight, CacheLookup, OverBudgetEntry, PageCache, PageMetrics,
-    PageTiming, PageWeight, PostWriteInvalidator, WalkTiming,
+    PageReads, PageTiming, PageWeight, PostWriteInvalidator, WalkTiming,
 };
 pub use door::{validate_post_shape, BackendOutcome, OwnerDoor, OwnerDoorBackend, WriteReceipt};
 pub use http::{

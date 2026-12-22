@@ -359,7 +359,7 @@ mod tests {
         let ans = bones.cli(&["q".to_string(), "dissent".to_string()]);
         assert_eq!(ans.rc, 0, "{ans:?}");
         assert_eq!(ans.lines.len(), 2, "{ans:?}");
-        assert!(ans.lines[0].starts_with("dissents in the last 30d: 1 found (1 open, 0 resolved since; 1 never re-raised; none a week old)"), "{}", ans.lines[0]);
+        assert!(ans.lines[0].starts_with("dissents in the last 30d: 1 found (1 open, 0 resolved since; 1 never re-raised; none older than 7d)"), "{}", ans.lines[0]);
         assert!(ans.lines[1].contains("OPEN") && ans.lines[1].contains("meld-1-ship-it e1") && ans.lines[1].contains("ship the cache?") && ans.lines[1].contains("never re-raised"), "{:?}", ans.lines);
 
         let json_ans = bones.cli(&["q".to_string(), "dissent".to_string(), "--json".to_string()]);

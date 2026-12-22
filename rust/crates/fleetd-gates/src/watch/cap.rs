@@ -1,5 +1,5 @@
 
-use super::{open_episodes, Binds, Conf, Held, Land, SOURCE};
+use super::{holding_episodes, Binds, Conf, Held, Land, SOURCE};
 use crate::keeper::mainstate::{self, Lands};
 use crate::land::lander::redcap::{red_cap_door, Door};
 use crate::land::lander::{redread, Lander};
@@ -216,7 +216,7 @@ impl Cap {
             ),
         };
         let episodes: Vec<Value> = if breached == Some(true) {
-            let mut eps: Vec<Value> = open_episodes(&l).into_iter().map(|e| Value::Object(e.clone())).collect();
+            let mut eps: Vec<Value> = holding_episodes(&l).into_iter().map(|e| Value::Object(e.clone())).collect();
             let judged = l.snapshot.as_ref().and_then(|s| s.get("judged")).and_then(Value::as_object);
             eps.extend(redread::owed_episode(judged, &eps));
             eps
@@ -270,11 +270,16 @@ impl Cap {
 impl Body for Cap {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(self.conf.meter_every_s));
-        let Some(cap) = self.judge(secs(ctx.now)) else { return Outcome::Unchanged };
+        self.keep(secs(ctx.now))
+    }
+}
+
+impl Cap {
+    /// One pass at `now`: the answer judged and kept in land-red-cap.json.
+    fn keep(&mut self, now: f64) -> Outcome {
+        let Some(cap) = self.judge(now) else { return Outcome::Unchanged };
         let fact = |c: &Value| ["breached", "red_min", "cap", "repo", "current", "halts"].map(|k| c.get(k).cloned().unwrap_or(Value::Null));
-        if self.written.as_ref().is_some_and(|w| fact(w) == fact(&cap)) {
-            return Outcome::Unchanged;
-        }
+        let same = self.written.as_ref().is_some_and(|w| fact(w) == fact(&cap));
         let path = self.binds.fleet_home.join("_global").join(".state").join("land-red-cap.json");
         let bytes = fleetd_infra::pyjson::dumps_value(&cap, None, true);
         let kept = path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| e.to_string()).and_then(|()| {
@@ -283,7 +288,7 @@ impl Body for Cap {
         match kept {
             Ok(()) => {
                 self.written = Some(cap);
-                Outcome::Changed
+                if same { Outcome::Unchanged } else { Outcome::Changed }
             }
             Err(why) => Outcome::Failed(format!("{}: {why}", path.display())),
         }
@@ -292,7 +297,7 @@ impl Body for Cap {
 
 pub(super) fn mount(bones: &Bones, land: &Held, conf: &Conf, binds: &Binds) -> Result<(), String> {
     let body = Cap::new(Arc::clone(land), conf.clone(), binds.clone(), bones.state_root());
-    let doc = "land.red_minutes_cap_per_day judged from the keeper's verdicts, written to land-red-cap.json on a change".into();
+    let doc = "land.red_minutes_cap_per_day judged from the keeper's verdicts, written to land-red-cap.json each pass".into();
     bones.mount(CAP, Mount { inputs: vec![Input::Job(SOURCE.into())], due_in: None, at_start: false, doc, body: Box::new(body) })
 }
 
@@ -319,6 +324,49 @@ pub(super) fn checkout(land: &Held, conf: &Conf, release_root: Option<&Path>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_revert_keeps_the_cap_holding() {
+        let dir = std::env::temp_dir().join(format!("fleet-cap-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_797_300_000.0;
+        let main_sha = "f044f7a2e25f7939e013eb0b88cab1df982aa1b2";
+        let red = "tests.sample::red_a";
+        let row = |at: f64| JudgedRow {
+            at, published_at: Some(at), tip: Some(main_sha.into()), main_tip: Some(main_sha.into()), colour: "RED".into(),
+            provenance: None, modules: Some(1), red: 1, unread: 0, stale: false, gap: false, why: None, run_since: None,
+            run_tip: None, reds: vec![red.into()], charge: None,
+        };
+        let binds = || Binds {
+            tell: Arc::new(|_, _, _| Ok(())), push: Arc::new(|_| true), wake: Arc::new(|_, _| String::new()),
+            fetch: Arc::new(|_, _, _| Ok(())), meter: None, proof_jobs: None, fleet_home: dir.join("fleet"),
+            fab_home: dir.join("fab"), release_root: None,
+        };
+        for (state, halts, door) in [("CONFLICT", true, "BREACHED"), ("NO_CURE", true, "BREACHED"), ("OPEN", true, "BREACHED"), ("FIXED", false, "BREACHED, unowned")] {
+            let ep = json!({"state": state, "seat": "seat-red", "culprit": main_sha, "tests": [red], "routed_at": now - 600.0});
+            let mut land = Land {
+                where_: Some(super::super::Where {
+                    repo: dir.join("repo"), trunk_ref: "refs/remotes/origin/main".into(), reflog: dir.join("reflog"),
+                    keeper_record: dir.join("trunk-keeper.json"), land_runs: dir.join("land_runs.jsonl"),
+                }),
+                snapshot: json!({"judged": {"sha": main_sha, "green": false, "red": [red], "new": [red]}, "converge": {"episodes": [ep]}})
+                    .as_object()
+                    .cloned(),
+                ..Default::default()
+            };
+            land.episodes.insert("e".into(), ep.as_object().unwrap().clone());
+            land.episode_order.push("e".into());
+            land.main.published = vec![row(now - 3600.0), row(now - 60.0)];
+            let mut conf = Conf::read(&|_| None);
+            conf.red_cap = 1;
+            let mut cap = Cap::new(Arc::new(std::sync::Mutex::new(land)), conf, binds(), &dir.join("fleet/_global"));
+            let ans = cap.judge(now).expect("cap judges");
+            assert_eq!(ans["breached"], json!(true), "{state}: {ans}");
+            assert_eq!((ans["halts"].clone(), ans["door"].clone()), (json!(halts), json!(door)), "{state}: {ans}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn published_red_opens_owed_episode_in_cap_meter() {
@@ -435,6 +483,51 @@ mod tests {
             .and_then(Value::as_object)
             .cloned();
         assert!(crate::land::lander::redread::owed_episode(judged_green.as_ref(), &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// land-red-cap.json is the land path's answer and front_read's freshness (scripts/land land.front.cap_max_age_min): a
+    /// steady fact must still move measured_at each pass, or the front reads a held reading as stale and falls wide forever.
+    #[test]
+    fn steady_red_cap_refreshes_measured_at_each_pass() {
+        let dir = std::env::temp_dir().join(format!("fleet-cap-steady-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let land = Land {
+            where_: Some(super::super::Where {
+                repo: dir.join("repo"),
+                trunk_ref: "refs/remotes/origin/main".into(),
+                reflog: dir.join("reflog"),
+                keeper_record: dir.join("trunk-keeper.json"),
+                land_runs: dir.join("land_runs.jsonl"),
+            }),
+            snapshot: json!({"converge": {"episodes": []}}).as_object().cloned(),
+            ..Default::default()
+        };
+        let held = Arc::new(std::sync::Mutex::new(land));
+        let binds = Binds {
+            tell: Arc::new(|_, _, _| Ok(())),
+            push: Arc::new(|_| true),
+            wake: Arc::new(|_, _| String::new()),
+            fetch: Arc::new(|_, _, _| Ok(())),
+            meter: None,
+            proof_jobs: None,
+            fleet_home: dir.join("fleet"),
+            fab_home: dir.join("fab"),
+            release_root: None,
+        };
+        let mut cap = Cap::new(held, Conf::read(&|_| None), binds, &dir.join("fleet/_global"));
+        let file = dir.join("fleet/_global/.state/land-red-cap.json");
+        let stamp = || -> f64 {
+            let v: Value = serde_json::from_slice(&std::fs::read(&file).expect("land-red-cap.json written")).unwrap();
+            v["measured_at"].as_f64().expect("measured_at is a number")
+        };
+        let now = 1_797_300_000.0;
+        assert!(matches!(cap.keep(now), Outcome::Changed), "the first answer is a change");
+        assert_eq!(stamp(), now);
+        let later = now + 3_600.0;
+        assert!(matches!(cap.keep(later), Outcome::Unchanged), "the same fact is no change");
+        assert_eq!(stamp(), later, "the same fact an hour on is measured an hour on, never left at its first stamp");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

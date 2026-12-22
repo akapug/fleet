@@ -10,7 +10,7 @@
 //   - a write into a shared checkout that `work.shared_checkout_projects` opts in: admitting it reads the lease ledger
 //     and git status and ACQUIRES a path lease, a write no verdict carries (`file-write.shared_lease`). A shared
 //     checkout no word opts in is refused here, as Python refuses it; a lane, a plain clone and no repository pass.
-import type { Effect, Facts, GitCall, Host, Json, PathStat, RungDescriptor, ShellRead, Verdict } from "../host.d.ts";
+import type { Effect, Facts, GitCall, Host, Json, PathStat, RungDescriptor, ShellCommand, ShellRead, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "file-write",
@@ -21,11 +21,13 @@ export const descriptor: RungDescriptor = {
     "PreToolUse:MultiEdit",
     "PreToolUse:Bash",
     "PreToolUse:Monitor",
+    "PreToolUse:mcp__",
   ],
   phase: "judge",
   cost: "cheap",
   facts: [
     "shell.parse",
+    "shell.python",
     "git.calls",
     "payload:tool_input",
     "env:HOME",
@@ -60,6 +62,17 @@ export const descriptor: RungDescriptor = {
 
 const ABSTAIN: Verdict = { kind: "abstain" };
 const SHELL_TOOLS: readonly string[] = ["Bash", "Monitor"];
+/** `mcp__` prefix: an MCP server's tool (mcp_call.rs, the host's reading of the same shape). */
+const MCP_PREFIX = "mcp__";
+/** The keys an MCP call's written text arrives in (mcp_call.rs `TEXT_KEYS`, kept in step by the MCP write test). */
+const MCP_TEXT_KEYS: readonly string[] = ["content", "new_string", "newString", "new_str", "patch", "text", "new_source", "edits"];
+/** A `code` argument that holds a program rather than prose or a search pattern: a call, an import, a statement. */
+const CODE_SHAPE = /(?:^|\n)\s*(?:import|from|def|class|for|while|if|with|try|async|await|return|print|open|subprocess|os\.|exec|eval|shutil|pathlib|fs\.|require|const|let|var|function)|[(){};=]\s*(?:\n|$)|\w+\s*\(/;
+/** The key an MCP tool's action arrives in, and the actions that take a file away (a delete writes by removal). */
+const MCP_REMOVAL_KEY = "action";
+const MCP_REMOVALS: readonly string[] = ["delete", "remove", "unlink", "rm", "delete_file", "remove_file"];
+/** The words an MCP tool's `action` uses when it writes (create_file, edit_file, apply_patch, write, append, ...). */
+const MCP_WRITE_ACTIONS: readonly string[] = ["write", "create", "edit", "patch", "append", "insert", "replace", "update", "save"];
 /** `file_write.WRITE_OPS`: the redirects that write their target. */
 const WRITE_OPS: readonly string[] = [">", ">>", ">|", "<>", ">&"];
 /** `file_write.POSTURE_NAMES`. */
@@ -1050,8 +1063,8 @@ interface Word {
   readonly glob: boolean;
 }
 
-/** (path, its source or null, a removal): one path a command writes, as `shell_write` lists them. */
-type Write = readonly [string, string | null, boolean, boolean?];
+/** (path, its source or null, a removal, noFollow, fromScript): one path a command writes, as `shell_write` lists them. */
+type Write = readonly [string, string | null, boolean, boolean?, boolean?];
 
 /** `file_write._WRITERS`: the programs whose operands this rung reads as writes (rm/rmdir remove; sed writes only with -i). */
 const WRITERS: readonly string[] = ["mv", "cp", "install", "rm", "rmdir", "tee", "touch", "truncate", "chmod", "chown"];
@@ -1623,9 +1636,58 @@ function sedInPlace(args: readonly Word[]): { readonly inPlace: boolean; readonl
   return { inPlace: true, files: hasScript ? operands : operands.slice(1) };
 }
 
+/** The interpreters whose `-c`/`-e` text, or here-document, the rule reads directly for literal write targets
+ *  (`fleetd-infra`'s `INTERPRETERS` list). A shell's own `-c` text is already read as the commands it runs. */
+const INTERPRETERS: readonly string[] = ["python", "python3", "python3.12", "python3.13", "python3.14", "perl", "ruby", "node"];
+/** Python interpreter names whose scripts can be scanned by `shell.python` (`py_spawns.rs`). */
+const PYTHON_INTERPRETERS: readonly string[] = ["python", "python3", "python3.12", "python3.13", "python3.14"];
+/** Fast ASCII pre-filter matching `py_spawns.rs`: only bodies naming `os`/`subprocess` (or non-ASCII) call `shell.python`. */
+const PYTHON_SPAWN_HINT = /\b(?:os|subprocess)\b|[^\x00-\x7f]/;
+
+/** The program texts THIS command runs: its own `-c`/`-e` argument (bound to this command's `cwd`) and its own
+ *  here-document. Reading from `command` rather than call-wide `read.scripts` keeps scripts bound to their own `cwd`. */
+function commandScripts(command: ShellCommand): readonly string[] {
+  const out: string[] = [];
+  if (!INTERPRETERS.includes(command.program)) return out;
+  for (let k = 0; k + 1 < command.args.length; k += 1) {
+    const flag = command.args[k].text;
+    if (flag === "-c" || flag === "-e") {
+      out.push(command.args[k + 1].text);
+      break;
+    }
+  }
+  if (command.stdin_body) out.push(command.stdin_body[0]);
+  return out;
+}
+
+/** Every path a program text names as a literal write target, paired with whether the construct removes it:
+ *  `open(p, "w"|"a"|"x"|"r+"|mode=...)`, `Path(p).write_text|write_bytes|touch|open(...)`, `Path(p).unlink()`,
+ *  `p.write(...)`, and Node's `fs` write calls. Shell redirects inside Python `os.system`/`subprocess` calls are
+ *  decoded via `shell.python` (`py_spawns.rs`), never by scanning raw source for `>`/`>>` operators.
+ */
+const PROGRAM_WRITES: readonly (readonly [RegExp, boolean])[] = [
+  [/\bopen\(\s*(['"`])([^'"`]+)\1\s*,\s*(?:mode\s*=\s*)?(?:'[^'\n]*(?:[wax]|\+)|"[^"\n]*(?:[wax]|\+))/g, false], // open(p, "w" / "r+" / mode="w")
+  [/\bPath\(\s*(['"`])([^'"`]+)\1\s*\)\.(?:write_text|write_bytes|touch)\s*\(/g, false], // Path(p).write_text(...)
+  [/\bPath\(\s*(['"`])([^'"`]+)\1\s*\)\.open\(\s*(?:mode\s*=\s*)?(?:'[^'\n]*(?:[wax]|\+)|"[^"\n]*(?:[wax]|\+))/g, false], // Path(p).open("w")
+  [/\bPath\(\s*(['"`])([^'"`]+)\1\s*\)\.unlink\s*\(/g, true], // Path(p).unlink()
+  [/(['"`])([^'"`]+)\1\s*\.\s*write\(/g, false], // p.write(...)
+  [/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream)\(\s*(['"`])([^'"`]+)\1/g, false], // node's fs
+];
+
+function programTextWrites(text: string): readonly (readonly [string, boolean])[] {
+  const out: [string, boolean][] = [];
+  for (const [writes, removal] of PROGRAM_WRITES) {
+    for (const m of text.matchAll(writes)) {
+      const path = m[2];
+      if (path) out.push([path, removal]);
+    }
+  }
+  return out;
+}
+
 /** `file_write.shell_write(call)`: the destructive git verbs, then every path each command writes, judged in order. */
-function shellWrite(facts: Facts, host: Host, read: ShellRead): Verdict | null {
-  const git = destructiveGit(host);
+function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0): Verdict | null {
+  const git = depth === 0 ? destructiveGit(host) : null;
   if (git) return git;
   const nodes: [string, string][] = [];
   const hub: string[] = [];
@@ -1691,6 +1753,37 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead): Verdict | null {
         for (const text of sed.files) writes.push([text, null, false]);
       }
     }
+    // The text an interpreter runs names its writes in its own words: judged here as writes of this call.
+    const scripts = commandScripts(command);
+    for (const text of scripts) {
+      for (const [path, removal] of programTextWrites(text)) writes.push([path, null, removal, false, true]);
+    }
+    if (depth < 2 && here && PYTHON_INTERPRETERS.includes(program)) {
+      const spawned: ShellCommand[] = [];
+      let home: string | null | undefined = undefined;
+      for (const text of scripts) {
+        if (!PYTHON_SPAWN_HINT.test(text)) continue;
+        if (home === undefined) {
+          if (CALL_MEMO !== null && CALL_MEMO.envHome !== undefined) home = CALL_MEMO.envHome;
+          else {
+            home = host.fact("env", "HOME");
+            if (CALL_MEMO !== null) CALL_MEMO.envHome = home;
+          }
+        }
+        const sp = host.fact("shell.python", {
+          code: text,
+          cwd: cwdOf(host, cwd),
+          home: typeof home === "string" ? home : "",
+        });
+        if (Array.isArray(sp)) {
+          for (const sub of sp) spawned.push(sub as unknown as ShellCommand);
+        }
+      }
+      if (spawned.length > 0) {
+        const subVerdict = shellWrite(facts, host, { commands: spawned, scripts: [] } as unknown as ShellRead, depth + 1);
+        if (subVerdict !== null && subVerdict.kind === "refuse") return subVerdict;
+      }
+    }
     const append = command.redirects.some(([op]) => op === ">>");
     const base = cwdOf(host, cwd);
     const ahead: string[] = [];
@@ -1699,7 +1792,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead): Verdict | null {
       if (source !== null) ahead.push(source.startsWith("/") ? source : join(base, source));
     }
     prefetchRealpaths(host, ahead);
-    for (const [path, source, removal, noFollow] of writes) {
+    for (const [path, source, removal, noFollow, fromScript] of writes) {
       if (removal) {
         const why = staleGitLock(host, path, cwd);
         if (why === "") continue;
@@ -1731,8 +1824,8 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead): Verdict | null {
       }
       if (noFollow) continue;
       if (!removal && program !== "chmod" && program !== "chown") {
-        let content: Content = command.stdin_body ? { heredoc: command.stdin_body[0] } : null;
-        if (program === "echo") content = args.join(" ") + "\n";
+        let content: Content = !fromScript && command.stdin_body ? { heredoc: command.stdin_body[0] } : null;
+        if (!fromScript && program === "echo") content = args.join(" ") + "\n";
         // A recursive copy names every leaf. The size and the body are read only when this leaf can be a staging
         // dump or an instruction file. Reading both for an ordinary tree was the rest of the 50 ms wall.
         const at = cwdOf(host, cwd);
@@ -1863,6 +1956,116 @@ function judgeFile(facts: Facts, host: Host): Verdict {
   return system ? { kind: "note", text: hubNote([tool]) } : ABSTAIN;
 }
 
+/** The MCP entry point: an MCP server's tool, whose arguments are that server's own schema. Its file (any of the keys
+ *  servers name one by, facts.target) is judged exactly as a file tool's path is; the text it writes is judged by the
+ *  staging and instruction checks a shell write's body meets; and code it hands to a runner is read as a script, so
+ *  the commands it spawns meet the shell judgement. A read-only server tool names a path with no text and passes. */
+function judgeMcp(facts: Facts, host: Host): Verdict {
+  const tool = facts.tool ?? "";
+  const path = facts.target ?? "";
+  const given = host.fact("payload", "tool_input");
+  const inputs: { readonly [key: string]: Json } =
+    given !== null && typeof given === "object" && !Array.isArray(given) ? (given as { readonly [key: string]: Json }) : {};
+  const workdir = typeof inputs["workdir"] === "string" && inputs["workdir"].trim() !== "" ? inputs["workdir"].trim() : null;
+  const mcpCwd = workdir ? (workdir.startsWith("/") ? workdir : facts.cwd ? join(facts.cwd, workdir) : workdir) : facts.cwd;
+  const bodies = mcpSpawnBodies(inputs);
+  let code: Verdict | null = null;
+  let bodyHubSystem = false;
+  if (bodies.length > 0) {
+    for (const body of bodies) {
+      for (const [target, removal] of programTextWrites(body)) {
+        const boundary = isProtected(host, target, mcpCwd, true);
+        if (boundary === HUB_SYSTEM) {
+          bodyHubSystem = true;
+        } else if (boundary) {
+          return boundary;
+        }
+        if (!removal) {
+          const staging = stagingDump(host, target, mcpCwd, null, null, false, null);
+          if (staging) return staging;
+          const growth = instructionGrowth(host, target, mcpCwd, null, null, false, null, null);
+          if (growth) return growth;
+        }
+      }
+    }
+    const commands: ShellCommand[] = [];
+    const settled: string[] = [];
+    const cwd = mcpCwd ?? "/";
+    const home = host.fact("env", "HOME");
+    for (const body of bodies) {
+      const read = host.fact("shell.python", { code: body, cwd, home: typeof home === "string" ? home : "" });
+      if (read === null || typeof read !== "object" || !Array.isArray(read)) {
+        settled.push(body);
+        continue;
+      }
+      for (const command of read) commands.push(command as unknown as ShellCommand);
+    }
+    if (commands.length > 0) code = shellWrite(facts, host, { commands, scripts: [] } as unknown as ShellRead, 1);
+    if (code !== null && code.kind === "refuse") return code;
+    if (settled.length > 0) {
+      // The code could not be read: an MCP tool that runs code is a write vector, so its unread body is unsettled,
+      // not passed. The note names the tool and what was left.
+      const note: Verdict = {
+        kind: "note",
+        text: "[fleet file-write] " + tool + " hands code to a runner that could not be read for the files it writes: " +
+          "judge it by the tool's own manifest, or write through a file tool.",
+      };
+      return code !== null && code.kind === "note" ? { kind: "note", text: code.text + " " + note.text } : note;
+    }
+  }
+  if (!path) return code ?? (bodyHubSystem ? { kind: "note", text: hubNote([tool]) } : ABSTAIN);
+  const text = mcpWrittenText(inputs);
+  // A tool that names a path and writes nothing (a read, a stat, a list) is not a write of it, except a removal:
+  // `delete`/`remove`/`unlink` takes the path away.
+  const removal = typeof inputs[MCP_REMOVAL_KEY] === "string" && MCP_REMOVALS.includes(casefold(inputs[MCP_REMOVAL_KEY] as string));
+  if (text === null && !removal) return code ?? (bodyHubSystem ? { kind: "note", text: hubNote([tool]) } : ABSTAIN);
+  const boundary = isProtected(host, path, mcpCwd, true);
+  const system = boundary === HUB_SYSTEM;
+  if (boundary && !system) return boundary;
+  if (text !== null) {
+    const staging = stagingDump(host, path, mcpCwd, text, null, false, null);
+    if (staging) return staging;
+    const growth = instructionGrowth(host, path, mcpCwd, text, null, false, null, null);
+    if (growth) return growth;
+  }
+  if (code !== null) return code;
+  return system || bodyHubSystem ? { kind: "note", text: hubNote([tool]) } : ABSTAIN;
+}
+
+/** The written text of an MCP call, flattened, or null when it holds none (a read, a stat, a list). An `action` of
+ *  create_file/edit_file/apply_patch/write is itself a write's word: a server that names its file by a key not in
+ *  MCP_TEXT_KEYS still writes, so the call is judged on its path with an empty text. */
+function mcpWrittenText(inputs: { readonly [key: string]: Json }): string | null {
+  for (const key of MCP_TEXT_KEYS) {
+    const held = inputs[key];
+    if (held === undefined || held === null) continue;
+    if (typeof held === "string") return held;
+    return JSON.stringify(held);
+  }
+  const action = inputs["action"];
+  if (typeof action === "string" && MCP_WRITE_ACTIONS.some((a) => casefold(action).includes(a))) return "";
+  return null;
+}
+
+/** The code an MCP call hands to a runner: its `code`, or a script key beside a `language`. */
+function mcpSpawnBodies(inputs: { readonly [key: string]: Json }): string[] {
+  const out: string[] = [];
+  const code = inputs["code"];
+  const language = typeof inputs["language"] === "string";
+  // `code` is code when the call says so (`language`) or holds a program, not prose or a search pattern.
+  if (typeof code === "string" && code.trim() !== "" && (language || CODE_SHAPE.test(code))) out.push(code);
+  if (language) {
+    for (const key of ["source", "script", "body", "command"]) {
+      const held = inputs[key];
+      if (typeof held === "string" && held.trim() !== "") {
+        out.push(held);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 export function judge(facts: Facts, host: Host): Verdict {
   CALL_MEMO = {
     realpath: new Map(),
@@ -1873,7 +2076,10 @@ export function judge(facts: Facts, host: Host): Verdict {
     envHome: undefined,
   };
   try {
-    return SHELL_TOOLS.includes(facts.tool ?? "") ? judgeShell(facts, host) : judgeFile(facts, host);
+    const tool = facts.tool ?? "";
+    if (SHELL_TOOLS.includes(tool)) return judgeShell(facts, host);
+    if (tool.startsWith(MCP_PREFIX)) return judgeMcp(facts, host);
+    return judgeFile(facts, host);
   } catch (raised) {
     if (raised !== null && typeof raised === "object") {
       if (typeof (raised as FailClosed).failClosed === "string") {

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const DECISIONS_LEDGER: &str = "owner-decisions.jsonl";
@@ -899,8 +899,8 @@ fn unreadable(path: &str, fault: Fault) -> String {
 pub trait Chat: Send + Sync {
     /// Write a DM from `sender` to `to`: its row id, or why not.
     fn dm(&self, to: &str, text: &str, sender: &str) -> Result<String, String>;
-    /// Post a verified dispatch to its pair room; only a confirmed id can mark it delivered.
-    fn dispatch_ask(&self, _room: &str, _text: &str, _key: &str) -> Result<String, String> {
+    /// Post a verified dispatch of `kind` to its pair room; only a confirmed id can mark it delivered.
+    fn dispatch_ask(&self, _room: &str, _kind: &str, _text: &str, _key: &str) -> Result<String, String> {
         Err(NO_CHAT.into())
     }
     /// Dispatches are verified machine rows, never a plain DM using a subsystem name.
@@ -956,10 +956,12 @@ impl Chat for StoreChat {
         Ok(row.id.unwrap_or_default())
     }
 
-    fn dispatch_ask(&self, room: &str, text: &str, key: &str) -> Result<String, String> {
+    fn dispatch_ask(&self, room: &str, kind: &str, text: &str, key: &str) -> Result<String, String> {
         let store = self.store();
         let seed = crate::agreement::load_machine_seed(&store).map_err(|e| e.to_string())?;
-        crate::post::machine_row(&store, room, "dispatches", text, seed.as_ref(), Some(key))
+        let mut opts = crate::post::machine_options("dispatches", seed.as_ref(), Some(key), None).map_err(|e| e.to_string())?;
+        opts.kind = Some(kind.to_owned());
+        crate::post::post(&store, room, "dispatches", text, &opts)
             .map_err(|e| e.to_string())?.id.filter(|id| !id.is_empty()).ok_or_else(|| "no dispatch receipt".into())
     }
 
@@ -979,12 +981,60 @@ impl Chat for StoreChat {
         let Ok(target) = store.resolve_dm_target(&crate::store::dm_room(to)) else {
             return None;
         };
+        // An oversized DM room (past `chat.rows_hold_bytes`) streams whole on every `read_checked`; the presence answer
+        // is held by the lane file's settled stamp (2 s racy-clean), so a warm `/home` draw pays one stat per
+        // delivered card, never the room's bytes. A change to the file moves its stamp and the answer is re-read.
+        let path = store.room_path(&target);
+        let pre = crate::statkey::settled(&path);
+        let key = |stamp: crate::statkey::Stamp| (path.clone(), stamp, id.to_owned());
+        if let Some(stamp) = pre {
+            if let Some(&present) = dm_present_hold().lock().ok().as_ref().and_then(|m| m.get(&key(stamp))) {
+                return Some(present);
+            }
+        }
         let checked = read_checked(&store, &target);
         if checked.fault.is_some() {
             return None;
         }
-        Some(!checked.matching(id).is_empty())
+        let present = !checked.matching(id).is_empty();
+        if let Some(one) = pre {
+            // Only an answer read from a settled lane is held: the read and the check are separated by the lane's
+            // full read, so a second stat must still match, and a lane written inside the racy window re-reads.
+            if crate::statkey::settled(&path) == Some(one) {
+                if let Ok(mut held) = dm_present_hold().lock() {
+                    if held.len() >= DM_PRESENT_CACHE_MAX {
+                        held.clear();
+                    }
+                    held.insert(key(one), present);
+                }
+            }
+        }
+        Some(present)
     }
+}
+
+/// Bounded per-(lane path, settled stamp, id) memory of [`StoreChat::dm_present`] answers.
+const DM_PRESENT_CACHE_MAX: usize = 2048;
+
+type DmPresentKey = (PathBuf, crate::statkey::Stamp, String);
+
+static DM_PRESENT_HOLD: OnceLock<Mutex<HashMap<DmPresentKey, bool>>> = OnceLock::new();
+
+fn dm_present_hold() -> &'static Mutex<HashMap<DmPresentKey, bool>> {
+    DM_PRESENT_HOLD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Bounded `StoreChat::dm_present` stat cache for the front's heap census.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::{shallow_hash, Reading};
+    let Some(held) = DM_PRESENT_HOLD.get() else { return Vec::new() };
+    vec![Reading::new(
+        "chat.owner_cards.dm_present",
+        "owner_cards.rs:DM_PRESENT_HOLD",
+        "DM_PRESENT_CACHE_MAX",
+    )
+    .bound(DM_PRESENT_CACHE_MAX)
+    .read(held, |r, map| r.entries(map.len()).bytes(shallow_hash(map) as u64))]
 }
 
 #[derive(Clone, Copy, Debug)]

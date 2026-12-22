@@ -214,23 +214,6 @@
         "steers": "whether the scheduled gc pass retires idle meld rooms into the trash rather than report only; an explicit verb run is unaffected"
       }
     },
-    "gcloop.worktree_backup_remotes": {
-      "type": "words",
-      "default": [],
-      "empty_ok": true,
-      "doc": "Remote URLs the native worktree cleaner may push a room's backup to before it quarantines a room that is dirty or holds commits the trunk does not. Only the trunk remote, and only when its URL is listed here: name private remotes only.",
-      "authority": {
-        "write": "seats.manage",
-        "act": "seats.manage",
-        "read": "fleetd/gcwork.py",
-        "steers": "which remote URLs may receive a worktree's backup commit and ref (refs/backup/...) before the room is quarantined"
-      },
-      "off_because": "which remotes are private enough to take a room's dirt is the operator's naming, set with the worktree_auto_apply rollout; class site: the operator names which remotes are private enough to take a room's dirt (default-off sweep)",
-      "off_class": "site",
-      "flip_row": "task/22364",
-      "until": "2026-12-15",
-      "on_test": "tests/fleetd/test_gcwork.py"
-    },
     "gcloop.cache_dir": {
       "type": "text",
       "default": "~/.cache/fleet",

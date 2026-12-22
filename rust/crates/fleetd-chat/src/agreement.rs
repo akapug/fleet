@@ -270,7 +270,6 @@ pub fn agreements_of(rows: &[JudgeRow], min_seats: usize, holds: &[Hold]) -> (Op
 pub struct RoomRecord {
     pub outcome: String, pub why: String, pub tip: Option<String>, pub seats: Vec<String>, pub heard: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub notes: WordingNotes,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub landing: Option<LandingState>,
     #[serde(skip)] pub blocking_holds: Vec<Hold>, #[serde(skip)] pub follow_up_holds: Vec<Hold>,
 }
 
@@ -287,17 +286,22 @@ fn evaluate_rows(store: &ChatStore, settings: &AgreementSettings, ctx: &TargetCo
     agreements_of(&resolve_targets(settings, ctx, &rows.iter().map(JudgeRow::of).collect::<Vec<_>>()), settings.min_seats, &room_holds(store, room, rows))
 }
 
-pub fn room_record_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, room: &str, include_landing: bool) -> Result<RoomRecord> {
-    let (settings, rows) = (load_settings(state_root)?, read_blocks_for(store, ctx.project_id, room)?);
+pub fn room_record_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, room: &str) -> Result<RoomRecord> {
+    room_record_of_rows(store, state_root, ctx, room, &read_blocks_for(store, ctx.project_id, room)?)
+}
+
+/// The same record from block rows the caller already read: a reader walking `meld_blocks` itself, whose file names are
+/// scoped by a caller project the rows do not record (`blocks_path_for`), judges each file it read by this one rule.
+pub fn room_record_of_rows(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, room: &str, rows: &[MeldBlockRow]) -> Result<RoomRecord> {
+    let settings = load_settings(state_root)?;
     if rows.is_empty() {
-        return Ok(RoomRecord { outcome: "WAITING".into(), why: "fleetd has heard no block in this room".into(), landing: include_landing.then(|| LandingState::unknown(None)), ..RoomRecord::default() });
+        return Ok(RoomRecord { outcome: "WAITING".into(), why: "fleetd has heard no block in this room".into(), ..RoomRecord::default() });
     }
-    let cur = evaluate_rows(store, &settings, ctx, room, &rows).0.unwrap_or_else(|| Verdict { outcome: "WAITING".into(), why: "fleetd has heard no block in this room".into(), ..Verdict::default() });
-    let landing = include_landing.then(|| landing_state(&settings, &json!({"outcome": cur.outcome, "project": cur.project, "repo": cur.repo, "tip": cur.tip, "patch": cur.patch})));
+    let cur = evaluate_rows(store, &settings, ctx, room, rows).0.unwrap_or_else(|| Verdict { outcome: "WAITING".into(), why: "fleetd has heard no block in this room".into(), ..Verdict::default() });
     Ok(RoomRecord {
         outcome: cur.outcome, why: cur.why, tip: cur.tip, seats: cur.seats,
         heard: rows.iter().map(|r| r.seat.clone()).collect::<BTreeSet<_>>().into_iter().collect(),
-        notes: cur.notes, landing, blocking_holds: cur.blocking_holds, follow_up_holds: cur.follow_up_holds,
+        notes: cur.notes, blocking_holds: cur.blocking_holds, follow_up_holds: cur.follow_up_holds,
     })
 }
 

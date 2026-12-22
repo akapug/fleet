@@ -77,9 +77,33 @@ pub(super) fn seat_promote(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], w
         Ok(id) => format!("{which}:{id}"),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat {which}: {err}")),
     };
+    // A seats.role_grants role (expert) is no identity role: `fleet seat set --role` records it and grants its key.
+    if role_verb && crate::identity::role_capabilities(what).is_err() {
+        let gives = start_settings_map(&duty.global_dir).ok()
+            .and_then(|map| crate::identity::role_grants(map.get(crate::identity::ROLE_GRANTS), what).ok())
+            .filter(|gives| !gives.is_empty());
+        if let Some(gives) = gives {
+            return CliAnswer::refuse(2, format!(
+                "fleet seat role: {what} is a {} role, not an identity role (integrator, seat): `fleet seat set {seat} --role {what}` records it and grants {seat}'s key {}",
+                crate::identity::ROLE_GRANTS, gives.join(", ")));
+        }
+    }
     let mut request = Map::new();
     request.insert("name".to_owned(), Value::String(seat.to_owned()));
     request.insert("by".to_owned(), Value::String(by.to_owned()));
+    if !context.capabilities.iter().any(|cap| cap == by) {
+        let wanted: Vec<&str> = if role_verb {
+            crate::identity::role_capabilities(what).unwrap_or_default()
+        } else {
+            what.split(',').filter(|cap| !cap.is_empty()).collect()
+        };
+        if let Ok((_, true)) = may_promote(&duty.global_dir, call.caller, &wanted) {
+            let words = start_settings_map(&duty.global_dir).ok().and_then(|map| map.get(crate::identity::ROLE_GRANTS).cloned());
+            if let Ok(grantable) = crate::identity::role_grantable(words.as_ref()) {
+                request.insert("delegate".to_owned(), Value::Array(grantable.into_iter().map(|cap| Value::String(cap.to_owned())).collect()));
+            }
+        }
+    }
     request.insert("key".to_owned(), Value::String(key));
     request.insert("dry_run".to_owned(), Value::Bool(dry_run));
     if role_verb {
@@ -147,6 +171,65 @@ pub(crate) fn require_manage(duty: &SeatsDuty, call: &Call<'_>, label: &str, tar
     }
 }
 
+const LEAD_HANDOFF_USAGE: &str = "usage: fleet seat lead-handoff <seat> --until <when> [--because TEXT] [--dry-run] [--json]\n       fleet seat lead-handoff --end [--because TEXT] [--dry-run] [--json]";
+
+fn verify_handoff_target(duty: &SeatsDuty, call: &Call<'_>, target: &str) -> Result<(), String> {
+    let registered = match duty.register().peek_map(target) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => {
+            return Err(format!(
+                "target seat {target:?} could not be checked (seat register unreadable: {e}); nothing was written"
+            ));
+        }
+    };
+    if registered {
+        return Ok(());
+    }
+    match call.roster.seat_label(target) {
+        Some(Some(label)) if label == target => Ok(()),
+        Some(Some(label)) => Err(format!(
+            "target seat {target:?} is enrolled as {label:?}; pass the exact seat name — nothing was written"
+        )),
+        Some(None) => Err(format!(
+            "target seat {target:?} is not a registered or enrolled seat on the roster; nothing was written"
+        )),
+        None => Err(format!(
+            "target seat {target:?} is not registered and the seat roster is unknown; nothing was written"
+        )),
+    }
+}
+
+pub(super) fn seat_lead_handoff(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
+    if rest.is_empty() || rest.iter().any(|w| w == "--help" || w == "-h") {
+        return CliAnswer::out(0, LEAD_HANDOFF_USAGE.lines().map(str::to_owned).collect());
+    }
+    if let Err(denied) = require_manage(duty, call, "fleet seat lead-handoff", None) {
+        return denied;
+    }
+    let deny = match duty.deny_gate() {
+        Ok(d) => d,
+        Err(err) => {
+            return CliAnswer::refuse(
+                1,
+                format!(
+                    "fleet seat lead-handoff: refused - {}",
+                    err.detail.unwrap_or_else(|| err.reason.to_owned())
+                ),
+            );
+        }
+    };
+    let actor = call.caller_text("name").filter(|s| !s.is_empty()).unwrap_or("caller");
+    let held: BTreeSet<String> = call.caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let effective = identity::effective(&held, &deny);
+    let check_target = |target: &str| verify_handoff_target(duty, call, target);
+    match &duty.lead_handoff {
+        Some(run) => run(&effective, actor, rest, &check_target),
+        None => CliAnswer::refuse(1, "fleet seat lead-handoff: no settings writer is bound to this front's duty 2".into()),
+    }
+}
+
 pub(super) fn add_may_act(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> Option<CliAnswer> { may_act(duty, call, "add", seat) }
 
 fn deny_gate(global_dir: &Path) -> Result<identity::Deny, Refusal> {
@@ -165,6 +248,29 @@ pub fn may_act_on_seat(global_dir: &Path, caller: Option<&Value>, seat: &str) ->
     let held: BTreeSet<String> = caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     may_manage(global_dir, &held)
+}
+
+pub(crate) fn may_promote(global_dir: &Path, caller: Option<&Value>, gives: &[&str]) -> Result<(&'static str, bool), String> {
+    let settings = start_settings_map(global_dir).map_err(|err| format!("the settings did not read ({err})"))?;
+    let by = identity::promotion_policy(&mut |key| settings.get(key).cloned().map_or(identity::SettingRead::Absent, identity::SettingRead::Value))
+        .map_err(|err| match err { crate::Error::Refused(text) => text.strip_prefix("INVALID_CONFIGURATION: ").unwrap_or(&text).to_owned(), other => other.to_string() })?;
+    let held: BTreeSet<String> = caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let deny = deny_gate(global_dir).map_err(|err| err.detail.unwrap_or_else(|| err.reason.to_owned()))?;
+    let held = identity::effective(&held, &deny);
+    Ok((by, held.contains(by) || identity::role_grants_held_by(settings.get(identity::ROLE_GRANTS), &held, gives)))
+}
+
+/// What the name `new` earns a seat's key that `old` does not ([`crate::keycheck::name_grants`]), in `new`'s order: what a
+/// rename from `old` to `new` gives the seat at the seat-key check's next pass.
+pub(crate) fn name_gain(global_dir: &Path, old: &str, new: &str) -> Result<Vec<String>, String> {
+    let settings = start_settings_map(global_dir).map_err(|err| format!("the settings did not read ({err})"))?;
+    let setting = |key: &str| settings.get(key).cloned().unwrap_or(Value::Null);
+    let fab_global = fab_home(global_dir.parent().unwrap_or(global_dir)).join("_global");
+    let was = crate::keycheck::name_grants(&setting, global_dir, &fab_global, old)?;
+    let now = crate::keycheck::name_grants(&setting, global_dir, &fab_global, new)?;
+    let was = was.earned();
+    Ok(now.earned().into_iter().filter(|cap| !was.contains(cap)).map(str::to_owned).collect())
 }
 
 pub(super) fn may_act(duty: &SeatsDuty, call: &Call<'_>, verb: &str, seat: &str) -> Option<CliAnswer> {
@@ -272,9 +378,6 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
         Ok(None) => return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat}: no seat record names it, so its pane is unknown"))),
         Err(e) => return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat}: the register did not read: {e}"))),
     };
-    if crate::host::keys::is_turn_ending(name) {
-        return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} {name}: the key that ends a turn is typed only through the interrupt note door, so the seat knows fleet typed it rather than the user; that door serves `fleet seat rest` and `fleet seat relaunch --now`. Ctrl+B backgrounds the subagent and keeps its work: `fleet seat key {seat} ctrl+b`")));
-    }
     if let Err(ans) = require_manage(duty, call, "fleet seat key", Some(seat)) { return Ok(ans); }
     let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat}: no live pane is its; nothing was typed")));
@@ -285,6 +388,10 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
     let questions = crate::cliprompt::guarding(&hs);
     let read = || if questions.is_empty() { Ok(String::new()) } else { host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| e.to_string()) };
     let before = read().map(|screen| crate::cliprompt::cursor(&screen, &questions));
+    if crate::host::keys::refused_here(name, matches!(before, Ok(Some(_)))) {
+        return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} {name}: the key that ends a turn is typed only through the interrupt note door, so the seat knows fleet typed it rather than the user; that door serves `fleet seat rest` and `fleet seat relaunch --now`. `esc` goes in only while its pane waits on its CLI's own question (seats.blocking_prompts), which it dismisses; {}. Ctrl+B backgrounds the subagent and keeps its work: `fleet seat key {seat} ctrl+b`",
+            match &before { Ok(Some((question, _))) => format!("its page asks {question:?}, where one `esc` dismisses it and `{name}` is more than that"), Ok(None) => "no such question shows on its screen".to_owned(), Err(why) => format!("its screen did not read ({why})") })));
+    }
     // An Enter takes the row the cursor is on, and grok's limit page, whose first row buys credits, marks none.
     if let ("enter", Ok(Some((question, Err(why))))) = (crate::host::keys::name_of(name).as_str(), &before) {
         return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} enter: its page asks {question:?} and the cursor's row is UNKNOWN ({why}), so what Enter would choose is unknown; nothing was typed. `up` or `down` moves the cursor and names its row; else a person answers in the pane")));
@@ -452,5 +559,12 @@ impl SeatsDuty {
 
     pub fn may_manage(&self, held: &BTreeSet<String>) -> Result<bool, Refusal> {
         may_manage(&self.global_dir, held)
+    }
+
+    /// The first of `caps` the caller holds once the deny policy has struck its grants (the reading [`Self::may_manage`]
+    /// makes for `seats.manage` alone), or None.
+    pub fn holds_any(&self, held: &BTreeSet<String>, caps: &[String]) -> Result<Option<String>, Refusal> {
+        let effective = identity::effective(held, &deny_gate(&self.global_dir)?);
+        Ok(caps.iter().find(|cap| effective.contains(cap.as_str())).cloned())
     }
 }

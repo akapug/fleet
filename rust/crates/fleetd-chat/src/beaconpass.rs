@@ -26,8 +26,6 @@ use std::path::{Path, PathBuf};
 pub const CARDINALITY_STATE: &str = "beacon-cardinality.json";
 /// The pane-unread ledger under `<global>/.state`: {seat: the last wake said}.
 pub const PANE_UNREAD: &str = "beacons-pane-unread.json";
-/// The A2A SLO page ledger under `<global>/.state`: {"seat:row": stamp}, the newest 500.
-pub const A2A_SLO: &str = "beacons-a2a-slo-paged.json";
 
 /// The last attended pass's cost by part under `<global>/.state` ([Parts::publish]).
 pub const PARTS_STATE: &str = "beacon-pass-parts.json";
@@ -700,54 +698,6 @@ impl Beacons {
         procs.waiters.iter().any(|(k, w)| k.eq_ignore_ascii_case(seat) && !w.is_empty())
     }
 
-    fn page_a2a_slo_lead(&self, seat: &str, rid: &str, room: Option<&str>, age_s: f64, now: f64) -> bool {
-        let path = self.state_file(A2A_SLO);
-        let mut said = match read_doc(&path) {
-            Ok(Some(Value::Object(m))) => m,
-            _ => Map::new(),
-        };
-        let key = format!("{seat}:{rid}");
-        if said.contains_key(&key) {
-            return false;
-        }
-        let lead = self.lead_for(seat).map(|l| format!("@{l} ")).unwrap_or_default();
-        let place = room.map_or_else(|| "DM".to_owned(), |r| format!("room #{r}"));
-        let text = format!("{lead}[ACT] beacons: A2A answer SLO — seat {seat} has unanswered ask {rid} ({place}) for {} (past beacons.a2a_page_lead_s). Check the seat (`fleet seat where {seat}`).", age(age_s));
-        if !self.machine_post(&text, &format!("a2a-slo:{seat}:{rid}")).unwrap_or(false) {
-            return false;
-        }
-        said.insert(key, json!(now));
-        if said.len() > 500 {
-            let mut ordered: Vec<(String, Value)> = said.into_iter().collect();
-            ordered.sort_by(|a, b| num(Some(&a.1)).unwrap_or(0.0).partial_cmp(&num(Some(&b.1)).unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
-            said = ordered.split_off(ordered.len() - 500).into_iter().collect();
-        }
-        write_doc(&path, &Value::Object(said)).is_ok()
-    }
-
-    fn a2a_slo_step(&self, side: &dyn PaneSide, seat: &str, row: &Value, now: f64) -> bool {
-        if field(row, "verdict") == "RESTING" || !self.seats.rest(seat, now).0.is_empty() {
-            return false;
-        }
-        let Some(evidence) = row.get("undrained_evidence").filter(|e| e.is_object()) else { return false };
-        let owed = owed_stamps(row);
-        let Some((offer, room)) = (!owed.is_empty()).then(|| pane_offer(evidence)).flatten() else { return false };
-        let (oldest, newest) = (owed.iter().copied().fold(f64::INFINITY, f64::min), owed.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-        let age_s = now - oldest;
-        let mut did_type = false;
-        if age_s >= self.settings.number("beacons.a2a_redeliver_s") && self.seen(seat) != Some(newest) {
-            let status = self.wake(side, seat, &offer, room.as_deref()).map(|s| s.0);
-            if matches!(status, Some("sent" | "queued" | "cooldown" | "already")) {
-                self.mark_seen(seat, newest);
-            }
-            did_type = matches!(status, Some("sent" | "queued"));
-        }
-        if age_s >= self.settings.number("beacons.a2a_page_lead_s") {
-            self.page_a2a_slo_lead(seat, &offer.id, room.as_deref(), age_s, now);
-        }
-        did_type
-    }
-
     fn mark_seen(&self, seat: &str, newest: f64) {
         self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.insert(seat.to_owned(), newest);
     }
@@ -786,9 +736,6 @@ impl Beacons {
                 continue;
             }
             if !NO_BEACON.contains(&verdict) && !pane {
-                if self.settings.flag("beacons.a2a_slo_enabled") && self.a2a_slo_step(side, seat, row, now) {
-                    typed.push(seat.to_owned());
-                }
                 continue;
             }
             let image = images.get(seat).filter(|i| i.is_object());

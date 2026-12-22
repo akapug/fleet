@@ -1,12 +1,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use fleetd_infra::fs::{open_no_follow, LockGuard};
+use fleetd_infra::fs::{open_no_follow, replace_unsynced, LockGuard, ReplaceOptions};
 use fleetd_infra::pyjson;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
@@ -670,12 +671,23 @@ fn lock(path: &Path) -> Option<LockGuard> {
 fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
     let slug = super::pk_slug(session);
     let path = seen_dir.join(format!("{slug}.json"));
-    if fs::symlink_metadata(&path).is_err() {
+    let fresh = || {
         let mut s = SeenState::fresh();
         s.epoch = load_epoch(seen_dir, &slug);
-        return s;
+        s
+    };
+    if fs::symlink_metadata(&path).is_err() && !crate::sessionstart::reset_pending(&path) {
+        return fresh();
     }
-    let _held = lock(&seen_dir.join(format!("{slug}.json.lock")));
+    let held = lock(&seen_dir.join(format!("{slug}.json.lock")));
+    // Render treats a deferred drop as absent. Finish it only at settlement under the
+    // usual writer lock; if still busy, leave the marker for the next turn.
+    if crate::sessionstart::reset_pending(&path) {
+        if let Some(guard) = &held {
+            let _ = crate::sessionstart::drop_locked_seen(&path, guard);
+        }
+        return fresh();
+    }
     let Some(Value::Object(d)) = read_doc(&path) else {
         return SeenState::fresh();
     };
@@ -865,6 +877,11 @@ impl HeardPinned {
         next_turn.saturating_sub(last_turn) < cadence
     }
 
+    /// Whether this seen record already reflects a pinned delivery at or after `checkpoint_step`.
+    pub(crate) fn pinned_checkpoint_covered(&self, checkpoint_step: i64) -> bool {
+        self.pinned_checkpoint.is_some_and(|prev| prev >= checkpoint_step)
+    }
+
     /// Whether an AGY transcript `CHECKPOINT` compaction boundary has occurred since pinned advice
     /// was last delivered in this conversation.
     pub(crate) fn checkpoint_crossed(
@@ -905,6 +922,9 @@ pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<Hear
         return Ok(None);
     }
     let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    if crate::sessionstart::reset_pending(&path) {
+        return Ok(None);
+    }
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -937,6 +957,9 @@ pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<Hear
 /// that is there but does not read, which the lane answers by saying its line (never by staying silent).
 pub(crate) fn heard_ending(seen_dir: &Path, session: &str) -> Result<Option<Value>, String> {
     let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    if crate::sessionstart::reset_pending(&path) {
+        return Ok(None);
+    }
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -955,6 +978,9 @@ pub(crate) fn seen_jit(seen_dir: &Path, session: &str) -> BTreeMap<String, (f64,
         return BTreeMap::new();
     }
     let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    if crate::sessionstart::reset_pending(&path) {
+        return BTreeMap::new();
+    }
     let Some(Value::Object(d)) = read_doc(&path) else {
         return BTreeMap::new();
     };
@@ -979,6 +1005,10 @@ pub(crate) fn seen_jit(seen_dir: &Path, session: &str) -> BTreeMap<String, (f64,
 }
 
 fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
+    seen_save_with_reset(seen_dir, session, seen, ts, false);
+}
+
+fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str, clear_reset: bool) {
     let lines: Map<String, Value> = seen
         .lines
         .iter()
@@ -1024,9 +1054,19 @@ fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
         return;
     }
     {
-        let Some(_held) = lock(&seen_dir.join(format!("{slug}.json.lock"))) else {
+        let Some(held) = lock(&seen_dir.join(format!("{slug}.json.lock"))) else {
             return;
         };
+        // Only a caller that intentionally skipped `seen_load` after resetting context
+        // (`record_agy_wake(..., reset_seen = true)`) clears a pending `.json.reset` here.
+        // Ordinary saves keep `.json.reset` intact so a slow pre-compact writer cannot
+        // wipe out a deferred compaction reset.
+        if clear_reset
+            && crate::sessionstart::reset_pending(&target)
+            && !crate::sessionstart::drop_locked_seen(&target, &held)
+        {
+            return;
+        }
         write(&target, &doc);
     }
     // The stale-sibling sweep: a seen file untouched past its TTL goes, unless its own writer holds it.
@@ -1132,41 +1172,6 @@ fn hook_probe(payload: &Map<String, Value>) -> Option<Map<String, Value>> {
     (!out.is_empty()).then_some(out)
 }
 
-pub(crate) fn local_sub_32b(family: &str) -> bool {
-    let low = family.to_ascii_lowercase();
-    let b = low.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if (i == 0 || matches!(b[i - 1], b'-' | b'_')) && b[i].is_ascii_digit() {
-            let start = i;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < b.len() && b[i] == b'.' {
-                i += 1;
-                let frac = i;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i == frac {
-                    continue;
-                }
-            }
-            let end = i;
-            if i < b.len()
-                && b[i] == b'b'
-                && (i + 1 == b.len() || matches!(b[i + 1], b'-' | b'_'))
-                && low[start..end].parse::<f64>().is_ok_and(|n| n < 32.0)
-            {
-                return true;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
 pub(crate) fn bg_result(prompt: &str) -> bool {
     let t = prompt.trim_start();
     if !t.starts_with(NOTICE_OPEN) || t.contains("[Monitor expired after ") {
@@ -1189,8 +1194,8 @@ pub(crate) fn bg_result(prompt: &str) -> bool {
     true
 }
 
-fn whisper_enabled(prompt: &str, inject_enabled: bool, words: &BTreeMap<String, String>) -> bool {
-    inject_enabled && !bg_result(prompt) && !local_sub_32b(words.get("FLEET_MODEL_FAMILY").map_or("", String::as_str))
+fn whisper_enabled(prompt: &str, inject_enabled: bool) -> bool {
+    inject_enabled && !bg_result(prompt)
 }
 
 /// True when a machine-envelope prompt is a fresh peer chat wake or subagent handback (`moments.py` `PEER`/`HANDBACK`/`AGENT_MSG`).
@@ -1218,6 +1223,12 @@ pub struct Rendered {
     pub has_project: bool,
     pub seat: Option<String>,
     pub fired: Vec<String>,
+    /// Delivered IDs split by lane for the inject ledger's `fired` block (`pinned`, `jit`, `reflex`).
+    pub fired_pinned: Vec<String>,
+    pub fired_jit: Vec<String>,
+    pub fired_reflex: Vec<String>,
+    /// Final delivered contextual notes `(candidate_id, normalized_note)` offered to the relevance observer.
+    pub score_candidates: Vec<(String, String)>,
     pub withheld_budget: Vec<String>,
     pub withheld_cap: Vec<String>,
     pub withheld_cooled: Vec<String>,
@@ -1229,6 +1240,9 @@ pub struct Rendered {
     pub(crate) jit_delivered: Vec<(String, f64, String)>,
     /// Staged ghost-tip pilot log/trace/follow-up payload settled once the answer has left (`ghosttip::settle_after`).
     pub(crate) ghost_tip: Option<Value>,
+    /// The digest of the first-turn message after a compaction (crate::powercompact::practices) this answer carried,
+    /// removed once the answer has left with it.
+    pub(crate) first_turn: Option<String>,
 }
 
 impl Rendered {
@@ -1257,6 +1271,14 @@ impl Rendered {
                     "project": self.project,
                     "seat": self.seat,
                     "fired": self.fired,
+                    "fired_pinned": self.fired_pinned,
+                    "fired_jit": self.fired_jit,
+                    "fired_reflex": self.fired_reflex,
+                    "score_candidates": self
+                        .score_candidates
+                        .iter()
+                        .map(|(id, note)| json!([id, note]))
+                        .collect::<Vec<_>>(),
                     "withheld_budget": self.withheld_budget,
                     "withheld_cap": self.withheld_cap,
                     "withheld_cooled": self.withheld_cooled,
@@ -1264,6 +1286,7 @@ impl Rendered {
                     "posture_ending": self.posture_ending,
                     "jit_delivered": jit_delivered,
                     "ghost_tip": self.ghost_tip,
+                    "first_turn": self.first_turn,
                 },
             },
         }))
@@ -1312,6 +1335,25 @@ impl Rendered {
             has_project: r.get("project").is_some(),
             seat: text(r.get("seat")),
             fired: strings(r.get("fired")),
+            fired_pinned: strings(r.get("fired_pinned")),
+            fired_jit: strings(r.get("fired_jit")),
+            fired_reflex: strings(r.get("fired_reflex")),
+            score_candidates: r
+                .get("score_candidates")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let pair = item.as_array()?;
+                            if pair.len() == 2 {
+                                Some((pair[0].as_str()?.to_string(), pair[1].as_str()?.to_string()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             withheld_budget: strings(r.get("withheld_budget")),
             withheld_cap: strings(r.get("withheld_cap")),
             withheld_cooled: strings(r.get("withheld_cooled")),
@@ -1320,6 +1362,7 @@ impl Rendered {
             posture_over_budget: None,
             jit_delivered,
             ghost_tip: r.get("ghost_tip").filter(|v| v.is_object()).cloned(),
+            first_turn: text(r.get("first_turn")),
         })
     }
 }
@@ -1443,6 +1486,199 @@ fn census_read(path: &Path) -> (i64, BTreeMap<String, i64>) {
     (turns, df)
 }
 
+const PROMPT_CENSUS_CACHE_CAP: usize = 16;
+const PROMPT_CENSUS_PROBE: usize = 64;
+/// Nanoseconds per second for comparing POSIX `(sec, nsec)` timestamps in `i128` against
+/// `unix_now_ns()` without truncation or overflow.
+const NANOS_PER_SEC: i128 = 1_000_000_000;
+type PromptCensusStamp = (u64, u64, u64, i128, i128);
+
+struct PromptCensusEntry {
+    stamp: PromptCensusStamp,
+    head_probe: [u8; PROMPT_CENSUS_PROBE],
+    head_len: u8,
+    tail_probe: [u8; PROMPT_CENSUS_PROBE],
+    tail_len: u8,
+    turns: i64,
+    df: BTreeMap<String, i64>,
+    approx_bytes: usize,
+}
+
+static PROMPT_CENSUS_CACHE: OnceLock<Mutex<Vec<(PathBuf, PromptCensusEntry)>>> = OnceLock::new();
+
+fn prompt_census_cache() -> &'static Mutex<Vec<(PathBuf, PromptCensusEntry)>> {
+    PROMPT_CENSUS_CACHE.get_or_init(Default::default)
+}
+
+fn prompt_census_stamp(meta: &fs::Metadata) -> Option<PromptCensusStamp> {
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_ns = i128::from(meta.mtime())
+        .checked_mul(NANOS_PER_SEC)?
+        .checked_add(i128::from(meta.mtime_nsec()))?;
+    let ctime_ns = i128::from(meta.ctime())
+        .checked_mul(NANOS_PER_SEC)?
+        .checked_add(i128::from(meta.ctime_nsec()))?;
+    Some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
+}
+
+fn prompt_census_probes(bytes: &[u8]) -> ([u8; PROMPT_CENSUS_PROBE], u8, [u8; PROMPT_CENSUS_PROBE], u8) {
+    let mut head = [0u8; PROMPT_CENSUS_PROBE];
+    let head_len = bytes.len().min(PROMPT_CENSUS_PROBE);
+    head[..head_len].copy_from_slice(&bytes[..head_len]);
+    let mut tail = [0u8; PROMPT_CENSUS_PROBE];
+    let tail_len = bytes.len().min(PROMPT_CENSUS_PROBE);
+    tail[..tail_len].copy_from_slice(&bytes[bytes.len() - tail_len..]);
+    (head, head_len as u8, tail, tail_len as u8)
+}
+
+fn verify_prompt_census_probes(
+    path: &Path,
+    expected_stamp: PromptCensusStamp,
+    head: &[u8],
+    tail: &[u8],
+) -> std::io::Result<bool> {
+    let mut f = open_no_follow(path, OpenOptions::new().read(true), true)?;
+    let meta = f.metadata()?;
+    if prompt_census_stamp(&meta) != Some(expected_stamp) {
+        return Ok(false);
+    }
+    let size = meta.len();
+    if (head.len() as u64) > size || (tail.len() as u64) > size {
+        return Ok(false);
+    }
+    let mut got_head = [0u8; PROMPT_CENSUS_PROBE];
+    if !head.is_empty() {
+        f.read_exact(&mut got_head[..head.len()])?;
+        if &got_head[..head.len()] != head {
+            return Ok(false);
+        }
+    }
+    if !tail.is_empty() {
+        let start = size - tail.len() as u64;
+        f.seek(SeekFrom::Start(start))?;
+        let mut got_tail = [0u8; PROMPT_CENSUS_PROBE];
+        f.read_exact(&mut got_tail[..tail.len()])?;
+        if &got_tail[..tail.len()] != tail {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn evict_prompt_census_cache(path: &Path) {
+    if let Some(cache) = PROMPT_CENSUS_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+    }
+}
+
+fn put_prompt_census_cache(
+    path: PathBuf,
+    stamp: PromptCensusStamp,
+    bytes: &[u8],
+    turns: i64,
+    df: BTreeMap<String, i64>,
+) {
+    let (head_probe, head_len, tail_probe, tail_len) = prompt_census_probes(bytes);
+    let df_bytes: usize = df
+        .keys()
+        .map(|k| k.capacity().saturating_add(std::mem::size_of::<(String, i64)>()))
+        .sum();
+    let approx_bytes = path
+        .as_os_str()
+        .len()
+        .saturating_add(df_bytes)
+        .saturating_add(std::mem::size_of::<PromptCensusEntry>());
+    let mut held = prompt_census_cache().lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(p, _)| p != &path);
+    while held.len() >= PROMPT_CENSUS_CACHE_CAP {
+        held.remove(0);
+    }
+    held.push((
+        path,
+        PromptCensusEntry {
+            stamp,
+            head_probe,
+            head_len,
+            tail_probe,
+            tail_len,
+            turns,
+            df,
+            approx_bytes,
+        },
+    ));
+}
+
+/// Process-wide heap census reading for the bounded stat-keyed `prompt-census.json` cache.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::Reading;
+    let base = Reading::new(
+        "hooks.settle.prompt_census",
+        "settle/prompt.rs:PROMPT_CENSUS_CACHE",
+        "PROMPT_CENSUS_CACHE_CAP (16) stat+probe-keyed prompt-census.json cache",
+    )
+    .bound(PROMPT_CENSUS_CACHE_CAP);
+    match PROMPT_CENSUS_CACHE.get() {
+        Some(m) => vec![base.read(m, |r, held| {
+            let bytes: usize = held
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(PathBuf, PromptCensusEntry)>())
+                .saturating_add(held.iter().map(|(_, e)| e.approx_bytes).sum::<usize>());
+            r.entries(held.len()).bytes(bytes as u64)
+        })],
+        None => vec![base.entries(0).bytes(0)],
+    }
+}
+
+/// Read `(turns, df)` for `prompt-census.json` using the bounded stat+probe cache when valid
+/// under `prompt-census.json.lock`, falling back to full [`census_read`] on any miss or mismatch.
+///
+/// Every hit re-checks the head/tail probes: an entry is only ever cached right after this process
+/// wrote the file, inside git's racy-clean window, so its stamp alone never proves the bytes (a second
+/// write in the same timestamp tick keeps it). The window passing later does not make that stamp any
+/// truer (`fleetd_infra::filecache`, `Census::load_cached` and `reply_cache` trust only a stamp that
+/// was already settled when they read it).
+fn census_read_cached(path: &Path) -> (i64, BTreeMap<String, i64>) {
+    let Some(stamp) = fs::symlink_metadata(path).ok().and_then(|m| prompt_census_stamp(&m)) else {
+        evict_prompt_census_cache(path);
+        return census_read(path);
+    };
+    let candidate = {
+        let mut held = prompt_census_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, _)| p == path) {
+            if held[pos].1.stamp == stamp {
+                let entry = held.remove(pos);
+                let out = (
+                    entry.1.head_probe,
+                    entry.1.head_len,
+                    entry.1.tail_probe,
+                    entry.1.tail_len,
+                    entry.1.turns,
+                    entry.1.df.clone(),
+                );
+                held.push(entry);
+                Some(out)
+            } else {
+                held.remove(pos);
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((head, head_len, tail, tail_len, turns, df)) = candidate {
+        if matches!(
+            verify_prompt_census_probes(path, stamp, &head[..head_len as usize], &tail[..tail_len as usize]),
+            Ok(true)
+        ) {
+            return (turns, df);
+        }
+        evict_prompt_census_cache(path);
+    }
+    census_read(path)
+}
+
 fn record_census(state_dir: &Path, substance: &str) {
     const WINDOW: i64 = 4000;
     const CAP: usize = 6000;
@@ -1455,7 +1691,7 @@ fn record_census(state_dir: &Path, substance: &str) {
         return;
     };
     let path = state_dir.join("prompt-census.json");
-    let (mut turns, mut df) = census_read(&path);
+    let (mut turns, mut df) = census_read_cached(&path);
     turns = turns.saturating_add(1);
     for form in forms {
         let count = df.entry(form).or_default();
@@ -1475,7 +1711,17 @@ fn record_census(state_dir: &Path, substance: &str) {
         df = ranked.into_iter().collect();
     }
     let out = json!({"v": 1, "turns": turns, "df": df});
-    write(&path, &pyjson::PyJson::from(&out));
+    let text = format!("{}\n", pyjson::dumps_indented(&pyjson::PyJson::from(&out), 2));
+    if replace_unsynced(&path, text.as_bytes(), ReplaceOptions { mode: 0o644 }).is_ok() {
+        match fs::symlink_metadata(&path).ok().and_then(|m| prompt_census_stamp(&m)) {
+            Some(stamp) if stamp.2 == text.len() as u64 => {
+                put_prompt_census_cache(path, stamp, text.as_bytes(), turns, df);
+            }
+            _ => evict_prompt_census_cache(&path),
+        }
+    } else {
+        evict_prompt_census_cache(&path);
+    }
 }
 
 fn attempt_hex() -> String {
@@ -1494,8 +1740,19 @@ pub(crate) fn now_iso() -> String {
 // ---------- the settlement ----------
 
 pub fn record(env: &Env<'_>, s: &Settlement) {
+    let _ = record_observed(env, env.settings, s, None);
+}
+
+/// Like [`record`], also preparing an optional slow-lane relevance observation ticket when contextual
+/// notes (`jit` or `reflex`) were delivered.
+pub(crate) fn record_observed(
+    env: &Env<'_>,
+    live_settings: &BTreeMap<String, Value>,
+    s: &Settlement,
+    observer: Option<&std::sync::Arc<crate::fireobserve::FireObserver>>,
+) -> Option<crate::fireobserve::Ticket> {
     if s.event != crate::Event::UserPromptSubmit || blocks(&s.action, s.exit) {
-        return;
+        return None;
     }
     let began = Instant::now();
     let field = |k: &str| s.payload.get(k).and_then(Value::as_str).unwrap_or("");
@@ -1522,7 +1779,7 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
         }
     }
     let inject_enabled = setting(INJECT_ENABLED_KEY).and_then(Value::as_bool).unwrap_or(false);
-    let fast_path = is_fast_path_kind(arrival.kind) || !whisper_enabled(prompt, inject_enabled, words);
+    let fast_path = is_fast_path_kind(arrival.kind) || !whisper_enabled(prompt, inject_enabled);
     let ts = now_iso();
     let bytes = delivered_bytes(&s.action);
     let cap = if fast_path {
@@ -1530,13 +1787,8 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     } else {
         let flat = arrival_cap(arrival.kind, &setting);
         if matches!(arrival.kind, TYPED | PEER | AGENT_MSG | HANDBACK) && flat > 0 {
-            let win = crate::inject_format::seat_window_tokens(
-                env.global_dir,
-                env.settings,
-                words,
-                rendered.seat.as_deref(),
-            );
-            crate::inject_format::window_cap(env.settings, win, flat as usize) as i64
+            crate::inject_format::seat_prose_budget(env.global_dir, env.settings, words, rendered.seat.as_deref())
+                .map_or(flat, |n| i64::try_from(n).unwrap_or(i64::MAX))
         } else {
             flat
         }
@@ -1598,6 +1850,37 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
         }
     }
     let attempt = attempt_hex();
+    row.insert(
+        "fired".into(),
+        json!({
+            "pinned": rendered.fired_pinned,
+            "jit": rendered.fired_jit,
+            "reflex": rendered.fired_reflex,
+        }),
+    );
+    let has_contextual = !rendered.fired_jit.is_empty() || !rendered.fired_reflex.is_empty();
+    let observe_ticket = if has_contextual {
+        observer.and_then(|obs| {
+            let candidates = rendered
+                .score_candidates
+                .iter()
+                .map(|(id, note)| crate::fireobserve::ScoreCandidate {
+                    id: id.clone(),
+                    note: note.clone(),
+                })
+                .collect();
+            let (cr, ticket) = obs.prepare(
+                crate::fireobserve::observe_enabled(live_settings),
+                &attempt,
+                prompt,
+                candidates,
+            );
+            row.insert("contextual_relevance".into(), cr);
+            ticket
+        })
+    } else {
+        None
+    };
     row.insert("writer".into(), json!(LEDGER_WRITER));
     row.insert("_fleet_inject_ledger".into(), json!({"protocol": LEDGER_PROTOCOL, "attempt": attempt}));
 
@@ -1634,6 +1917,11 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     // 2a. Ghost-tip pilot follow-up, predictions, tip and trace (written only after answer left).
     if let Some(gt) = rendered.ghost_tip.as_ref() {
         crate::ghosttip::settle_after(env.global_dir, env.settings, gt);
+    }
+
+    // 2a. The first-turn message after a compaction is said once: removed only when the answer left with it.
+    if let Some(digest) = rendered.first_turn.as_deref().filter(|_| !s.denied && bytes > 0 && !session.is_empty()) {
+        crate::powercompact::first_turn_delivered(env.state_root, session, digest);
     }
 
     // 2a. The aftlog line this answer carried is said once: marked delivered only when the answer left with it.
@@ -1691,6 +1979,7 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
             },
         );
     }
+    observe_ticket
 }
 
 pub(crate) fn record_prompt_census(state_dir: &Path, text: &str) {
@@ -1763,7 +2052,7 @@ pub(crate) fn record_agy_wake(
                 seen.pinned_step = Some(step);
             }
         }
-        seen_save(&seen_dir, rec.session, &seen, &ts);
+        seen_save_with_reset(&seen_dir, rec.session, &seen, &ts, reset_seen);
     }
 }
 
@@ -1820,7 +2109,26 @@ pub(crate) fn postcompact_reset(env: &Env<'_>, s: &Settlement) {
 #[cfg(test)]
 mod hardening_w4_tests {
     use super::*;
-    use std::io::Read as _;
+
+    #[test]
+    fn prompt_census_cache_never_trusts_a_stamp_it_cached_inside_the_racy_window() {
+        let dir = std::env::temp_dir().join(format!("g5-prompt-census-racy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prompt-census.json");
+        let old = "{\"v\": 1, \"turns\": 7, \"df\": {\"oldword\": 3}}\n";
+        let new = "{\"v\": 1, \"turns\": 8, \"df\": {\"newword\": 4}}\n";
+        assert_eq!(old.len(), new.len());
+        fs::write(&path, new).unwrap();
+        let stamp = prompt_census_stamp(&fs::symlink_metadata(&path).unwrap()).unwrap();
+        put_prompt_census_cache(path.clone(), stamp, old.as_bytes(), 7, BTreeMap::from([("oldword".to_owned(), 3)]));
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let (turns, df) = census_read_cached(&path);
+        assert_eq!(turns, 8, "a stamp cached inside the racy window answered held counts: {df:?}");
+        assert_eq!(df.get("newword"), Some(&4));
+        assert!(!df.contains_key("oldword"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_iso_utc_epoch_and_classify_arrival_do_not_panic_on_extreme_years() {
@@ -1899,5 +2207,114 @@ mod hardening_w4_tests {
         let new = r#"{"hookSpecificOutput":{"additionalContext":"see why: fixture-tool inspect debug --test module::name\n","hookEventName":"PostToolUse"}}"#;
         assert!(hint_delivered(new, "module::name"));
         assert!(hint_delivered(r#"..."debug --test module::name""#, "module::name"));
+    }
+
+    #[test]
+    fn record_agy_wake_clears_pending_reset_only_when_reset_seen_is_true_and_preserves_slow_writer_guard() {
+        let dir = std::env::temp_dir().join(format!("g5-prompt-agy-reset-orphan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let seen_dir = dir.join("seen");
+        fs::create_dir_all(&seen_dir).unwrap();
+
+        let mut settings = BTreeMap::new();
+        settings.insert("inject.seen_dir".into(), json!(seen_dir.to_string_lossy()));
+        let sid = "agy-reset-unit";
+        let slug = super::super::pk_slug(sid);
+        let seen_path = seen_dir.join(format!("{slug}.json"));
+        let reset_path = seen_path.with_extension("json.reset");
+
+        let wake: crate::chains::WakePinned = (
+            "PREMISE rule-01: verify ground truth".to_string(),
+            crate::pinned::PinnedAdmission {
+                plan: Vec::new(),
+                lines: vec!["PREMISE rule-01: verify ground truth".to_string()],
+                ids: vec!["rule-01".to_string()],
+                dropped: Vec::new(),
+                dropped_ids: Vec::new(),
+                used: 36,
+                budget: 8192,
+                footer: None,
+                who: Vec::new(),
+                who_bytes: 0,
+                who_fits: true,
+                who_cap: 0,
+                by_prompt: false,
+                extra: BTreeMap::new(),
+            },
+            1,
+            None,
+        );
+        let rec = AgyWakeRecord {
+            global_dir: &dir,
+            settings: &settings,
+            home: None,
+            session: sid,
+            wake: &wake,
+            began: Instant::now(),
+        };
+
+        // 1. reset_seen == true: clears pre-existing .json.reset under the seen lock and restores suppression.
+        let mut old = SeenState::fresh();
+        old.turn = 5;
+        old.pinned = Some("olddigest0000000".to_string());
+        old.pinned_turn = Some(5);
+        old.pinned_checkpoint = Some(10);
+        seen_save(&seen_dir, sid, &old, "2026-12-21T00:00:00Z");
+        fs::write(&reset_path, b"").unwrap();
+        assert!(crate::sessionstart::reset_pending(&seen_path));
+
+        let cp20 = Some(crate::adapters::AgyTranscriptCheckpoint::Read {
+            latest_checkpoint: Some(20),
+            latest_step: Some(25),
+            earliest_step: Some(1),
+            truncated: false,
+        });
+        record_agy_wake(&rec, "newdigest1234567", cp20, true);
+        assert!(
+            !crate::sessionstart::reset_pending(&seen_path),
+            "record_agy_wake(..., reset_seen=true) must remove pending .json.reset under lock"
+        );
+        let heard = heard_pinned(&seen_dir, sid)
+            .expect("heard_pinned must read freshly saved seen file")
+            .expect("heard_pinned must not be suppressed by an orphaned .json.reset");
+        assert!(heard.is_fresh("newdigest1234567", 0));
+        assert!(heard.pinned_checkpoint_covered(20));
+
+        // 2. Slow-writer race guard (reset_seen == false / seen_save): a pending .json.reset dropped after
+        //    seen_load must NOT be cleared by seen_save so the next post-compact wake still re-delivers.
+        fs::write(&reset_path, b"").unwrap();
+        let mut stale = SeenState::fresh();
+        stale.turn = 6;
+        stale.pinned = Some("staledigest00000".to_string());
+        stale.pinned_turn = Some(6);
+        seen_save(&seen_dir, sid, &stale, "2026-12-21T00:00:30Z");
+        assert!(
+            crate::sessionstart::reset_pending(&seen_path),
+            "seen_save (reset_seen=false write path) must preserve pending .json.reset for slow-writer race guard"
+        );
+        assert!(
+            heard_pinned(&seen_dir, sid).expect("heard_pinned ok").is_none(),
+            "pending .json.reset must keep heard_pinned fresh/absent after slow pre-compact write"
+        );
+
+        // 3. Symlink safety: a symlink at .json.reset is never treated as a regular pending reset or followed.
+        fs::remove_file(&reset_path).unwrap();
+        let sentinel = dir.join("outside-sentinel.txt");
+        fs::write(&sentinel, b"do-not-touch").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &reset_path).unwrap();
+        let cp21 = Some(crate::adapters::AgyTranscriptCheckpoint::Read {
+            latest_checkpoint: Some(21),
+            latest_step: Some(26),
+            earliest_step: Some(1),
+            truncated: false,
+        });
+        record_agy_wake(&rec, "newdigest1234567", cp21, true);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-touch");
+        let heard2 = heard_pinned(&seen_dir, sid)
+            .expect("heard_pinned ok")
+            .expect("seen file updated");
+        assert!(heard2.pinned_checkpoint_covered(21));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

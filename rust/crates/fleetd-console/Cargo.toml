@@ -6,12 +6,14 @@ license.workspace = true
 description = "Duty 12: console."
 autotests = false
 
+# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 fleetd-chat = { path = "../fleetd-chat" }
 fleetd-infra = { path = "../fleetd-infra" }
 # A seat's rest record is the seat domain's ONE record (lifecycle::rest_path, wake::rest::mark/end); the console reads
 # and writes it there, never a store of its own.
 fleetd-seats = { path = "../fleetd-seats" }
+fleetd-tasks = { path = "../fleetd-tasks" }
 # The one fleet settings writer (products_write `set_key`): an owner's press writes through it, never a file of the door's own.
 fleetd-store = { path = "../fleetd-store" }
 serde = { version = "1", features = ["derive"] }

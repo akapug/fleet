@@ -4,7 +4,7 @@
 //! `render::escape_into`, reports unreadable sources as `UNKNOWN`, and draws owner write controls
 //! only as links onto the owner door's origin (`door`), never as dead JS-less buttons.
 
-use crate::{backing::PageData, pages_b2::{door_link, qenc, row_window}, registry::Page, render::esc};
+use crate::{backing::PageData, decisions::free_text, pages_b2::{door_link, qenc, row_window}, registry::Page, render::esc};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -26,7 +26,7 @@ fn fv(v: &Value, k: &str) -> f64 { v.get(k).and_then(Value::as_f64).unwrap_or(0.
 fn av<'a>(v: &'a Value, k: &str) -> &'a [Value] { v.get(k).and_then(Value::as_array).map_or(&[], Vec::as_slice) }
 fn av_any<'a>(v: &'a Value, ks: &[&str]) -> &'a [Value] { ks.iter().find_map(|k| { let a = av(v, k); (!a.is_empty()).then_some(a) }).unwrap_or(&[]) }
 fn fa<'a>(d: &'a PageData, k: &str) -> &'a [Value] { d.facts.get(k).and_then(Value::as_array).map_or(&[], Vec::as_slice) }
-fn code(s: &str) -> String { format!("<code>{}</code>", esc(s)) }
+pub(crate) fn code(s: &str) -> String { format!("<code>{}</code>", esc(s)) }
 pub(crate) fn code_path(s: &str) -> String {
     let e = esc(s);
     let mut out = String::with_capacity(e.len() + 8);
@@ -180,11 +180,16 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             let stale = if bv(d, "stale") { format!(r#"<p class="notice warn">STALE: older than {}s.</p>"#, uv(d, "stale_after_s")) } else { String::new() };
             let unread = if uf.is_empty() { String::new() } else { format!(r#"<p class="notice warn">Named by fab nodes with no vitals row: {}.</p>"#, esc(&uf.join(", "))) };
             let cards: String = boxes.iter().map(|b| {
-                let disks = mktr("", &["Mount", "FS", "Used", "Note"], av(b, "disks").iter(), |dk| { let pct = uv(dk, "used_pct"); vec![code_path(sv(dk, "mount")), esc(sv(dk, "fs_type")), if bv(dk, "excluded") { pill("warn", "NOT MEASURED") } else { pill(if pct >= 90 { "bad" } else if pct >= 80 { "warn" } else { "ok" }, &format!("{pct}%")) }, esc(sv(dk, "note"))] });
+                let disks = mktr("", &["Mount", "FS", "Used", "Note"], av(b, "disks").iter(), |dk| {
+                    let pct = uv(dk, "used_pct");
+                    let note = sv(dk, "note");
+                    let note_html = if note.is_empty() { String::new() } else { format!(r#"<p class="sub">{}</p>"#, free_text(note)) };
+                    vec![code_path(sv(dk, "mount")), code(sv(dk, "fs_type")), if bv(dk, "excluded") { pill("warn", "NOT MEASURED") } else { pill(if pct >= 90 { "bad" } else if pct >= 80 { "warn" } else { "ok" }, &format!("{pct}%")) }, note_html]
+                });
                 let gpu_face = gpu_face(b);
                 let gpu_line = if gpu_face.is_empty() { String::new() } else { format!(r#"<p class="sub">{}</p>"#, esc(&gpu_face)) };
                 let card_rows = gpu_card_rows(b);
-                format!(r#"<div class="node"><h3>{}</h3>{disks}{gpu_line}{card_rows}</div>"#, esc(sv(b, "host")))
+                format!(r#"<div class="node"><h3><code>{}</code></h3>{disks}{gpu_line}{card_rows}</div>"#, esc(sv(b, "host")))
             }).collect();
             format!(r#"<h1>Drives <small>{} boxes, published {}</small></h1>{stale}{unread}<div class="nodes">{cards}</div>"#, boxes.len(), esc(sv(d, "generated")))
         }

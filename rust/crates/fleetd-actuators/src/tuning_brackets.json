@@ -164,7 +164,7 @@
           "value": 2,
           "at": "2026-10-15T18:15:51Z",
           "source": "fleet settings ledger, the integrator",
-          "evidence": "the default also capped codex/kimi (no catalog row) at 2 and refused fleet-codex's helper"
+          "evidence": "the default also capped codex/kimi (no catalog row) at 2 and refused demo-codex's helper"
         }
       ],
       "too_loose": [

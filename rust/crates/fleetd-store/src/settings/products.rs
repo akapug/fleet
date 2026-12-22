@@ -258,7 +258,7 @@ impl Product {
         self.lookup_with_layers(key, project, None, now)
     }
 
-    fn lookup_with_layers(&self, key: &str, project: Option<&str>, pre: Option<&PreloadedLayers<'_>>, now: f64) -> Option<(Value, String)> {
+    pub(super) fn lookup_with_layers(&self, key: &str, project: Option<&str>, pre: Option<&PreloadedLayers<'_>>, now: f64) -> Option<(Value, String)> {
         let canon = self.cat.resolve_key(key)?;
         let entry = self.cat.entry(canon)?;
         let root = Some(self.state_root.as_path());
@@ -420,13 +420,13 @@ impl Product {
         None
     }
 
-    fn preload_layers<'a>(&self, project: Option<&'a str>) -> PreloadedLayers<'a> {
+    pub(super) fn preload_layers<'a>(&self, project: Option<&'a str>) -> PreloadedLayers<'a> {
         let project = project.map(|p| (p, self.project_override_path(p).and_then(|pp| read_file_shared(&pp).0)));
         let own = read_file_shared(&self.own_path).0;
         let other = (!self.cat.cross_read.is_empty()).then(|| self.other_path.as_deref().and_then(|p| read_file_shared(p).0)).flatten();
         let culture = (self.name == "fleet").then(|| {
             let name = self.culture_name(own.as_deref());
-            (name.clone(), read_culture_settings_in(&self.state_root, &name, self.release_root.as_deref()))
+            (name.clone(), read_culture_settings_with_doc(&self.state_root, &name, self.release_root.as_deref(), own.as_deref()))
         });
         PreloadedLayers { project, own, other, culture }
     }
@@ -469,6 +469,13 @@ impl Product {
         }
         lines.push("  source readers: UNKNOWN; 0 production, 0 test, 0 uncertain".to_string());
         Some(lines)
+    }
+
+    /// The keys of the own override the catalog does not know (retired, or no key of this release): they change nothing.
+    pub fn unread_keys(&self) -> Vec<String> {
+        let (doc, _) = read_file(&self.own_path);
+        let Some(pairs) = doc.as_ref().and_then(val::as_map) else { return Vec::new() };
+        pairs.iter().map(|(k, _)| k.clone()).filter(|k| *k != timed::RECORDS && self.cat.resolve_key(k).is_none()).collect()
     }
 
     /// `settings diff`: list keys in own override that differ from default, plus retired/unknown/refused.
@@ -838,7 +845,7 @@ pub fn is_racy(sig: &StatSig) -> bool {
     wall - changed < crate::store_jit::RACY_S
 }
 
-struct PreloadedLayers<'a> {
+pub(super) struct PreloadedLayers<'a> {
     project: Option<(&'a str, Option<Arc<Value>>)>,
     own: Option<Arc<Value>>,
     other: Option<Arc<Value>>,

@@ -21,11 +21,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Map, Value};
-use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic_ino, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
 
 /// 30-minute buckets, 48-hour window: the board's chart shape.
@@ -49,7 +49,7 @@ const EXTRA_ROOM_SETTING: &str = "activity_extra_rooms";
 /// projects count as "other" is the owner's setting to choose, not a name in tracked source.
 const OTHER_PROJECT_SETTING: &str = "activity_other_project_prefixes";
 /// The cache version: bump when the classifier or bucket shape changes, so a stale cache is rebuilt.
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 /// Chars of a post scored: the topic is in its first lines, and the scan is the cold-pass cost.
 const TEXT_CAP: usize = 1200;
 /// Hits per pattern per post are capped, so a long post weighs more but not without bound.
@@ -159,19 +159,19 @@ fn room_bonus(room: &str, extra_rooms: &[String]) -> Vec<(&'static str, f64)> {
     }
 }
 
-/// The other-project seat-name prefixes, read from the settings root's [`OTHER_PROJECT_SETTING`] key. An absent,
+/// The other-project seat-name prefixes, read through `settings`'s [`OTHER_PROJECT_SETTING`] key. An absent,
 /// non-array, or empty value is an empty list: no seat is treated as another project's.
-fn other_project_prefixes(settings_root: &Path) -> Vec<String> {
-    crate::settings::Settings::new(settings_root).foreign(OTHER_PROJECT_SETTING)
+fn other_project_prefixes(settings: &crate::settings::Settings) -> Vec<String> {
+    settings.foreign(OTHER_PROJECT_SETTING)
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()))
         .unwrap_or_default()
 }
 
-/// A list-of-strings setting read from the settings root: the [`EXTRA_SEAT_SETTING`], [`EXTRA_HOST_SETTING`] and
+/// A list-of-strings setting read through `settings`: the [`EXTRA_SEAT_SETTING`], [`EXTRA_HOST_SETTING`] and
 /// [`EXTRA_ROOM_SETTING`] keys. An absent, non-array or empty value is an empty list. These name the owner's
 /// environment (which seats post off-roster, which hosts and rooms score hub); they are settings, not tracked names.
-fn string_setting(settings_root: &Path, key: &str) -> Vec<String> {
-    crate::settings::Settings::new(settings_root).foreign(key)
+fn string_setting(settings: &crate::settings::Settings, key: &str) -> Vec<String> {
+    settings.foreign(key)
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()))
         .unwrap_or_default()
 }
@@ -194,7 +194,10 @@ fn classify(seat: &str, room: &str, text: &str, other_prefixes: &[String], extra
         }
     }
     // The owner's host names: each present host adds one weight-1.0 hub hit, capped like a pattern's hits.
-    let host_hits = extra_hosts.iter().take(HIT_CAP).filter(|h| low.contains(h.as_str())).count();
+    let host_hits = extra_hosts.iter()
+        .filter(|h| !h.is_empty() && low.contains(&h.to_lowercase()))
+        .take(HIT_CAP)
+        .count();
     if host_hits > 0 {
         *sc.entry("hub").or_insert(0.0) += 1.0 * host_hits as f64;
     }
@@ -202,12 +205,14 @@ fn classify(seat: &str, room: &str, text: &str, other_prefixes: &[String], extra
         *sc.entry(cat).or_insert(0.0) += b;
     }
     // The generation-anchor correction: a land word in a post anchored to one generation is that generation's work.
-    if let Some(land) = sc.remove("land") {
+    if sc.contains_key("land") {
         let is_build = build_anchor().is_match(&low);
         let is_legacy = legacy_anchor().is_match(&low);
         if is_build != is_legacy {
-            let to = if is_build { "build" } else { "legacy" };
-            *sc.entry(to).or_insert(0.0) += land;
+            if let Some(land) = sc.remove("land") {
+                let to = if is_build { "build" } else { "legacy" };
+                *sc.entry(to).or_insert(0.0) += land;
+            }
         }
     }
     if sc.is_empty() {
@@ -218,22 +223,61 @@ fn classify(seat: &str, room: &str, text: &str, other_prefixes: &[String], extra
 
 /// The seat set: the chat roster's seats plus the [`EXTRA_SEAT_SETTING`] key's seats (agent seats that post but are
 /// not on the roster). A sender not in this set is a service.
-fn seat_set(chat_dir: &Path, extra_seats: &[String]) -> (BTreeSet<String>, Option<String>) {
-    let mut seats: BTreeSet<String> = extra_seats.iter().cloned().collect();
+/// The roster's seat names and why it did not read, as one held snapshot.
+#[derive(Clone)]
+struct RosterSeats {
+    names: BTreeSet<String>,
+    why: Option<String>,
+}
+
+fleetd_infra::heap_size!(RosterSeats; names, why);
+
+/// Entry cap on [`ROSTER_HOLD`]: one estate in production, up to 256 distinct roots in parallel test suites.
+const ROSTER_HOLD_CAP: usize = 256;
+
+static ROSTER_HOLD: OnceLock<crate::statkey::StatCache<Arc<RosterSeats>>> = OnceLock::new();
+
+fn roster_hold() -> &'static crate::statkey::StatCache<Arc<RosterSeats>> {
+    ROSTER_HOLD.get_or_init(|| crate::statkey::StatCache::with_cap(ROSTER_HOLD_CAP))
+}
+
+/// `<chat_dir>/.roster.json`'s seat names, stat-cached by the file's settled stamp (2 s racy-clean): a warm read costs
+/// one stat, not the roster's bytes (a 32-seat roster is ~80 KiB read on every /progress draw).
+fn roster_seats(chat_dir: &Path) -> (BTreeSet<String>, Option<String>) {
     let roster = chat_dir.join(".roster.json");
-    // fail-open-allow: a roster that will not open is availability unknown, said as a warning, never a clean empty set
-    let Ok(bytes) = std::fs::read(&roster) else {
-        return (seats, Some("roster unread".to_owned()));
-    };
-    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-        return (seats, Some("roster unread".to_owned()));
-    };
-    for (k, v) in map {
-        if v.is_object() {
-            seats.insert(k);
+    let pre = crate::statkey::settled(&roster);
+    if let Some(stamp) = pre {
+        if let Some(hit) = roster_hold().get(&roster, stamp, true) {
+            return (hit.names.clone(), hit.why.clone());
         }
     }
-    (seats, None)
+    // fail-open-allow: a roster that will not open is availability unknown, said as a warning, never a clean empty set;
+    // symlinks/non-regular files are refused via `read_regular`, and errors are never negative-cached.
+    let held = match read_regular(&roster) {
+        Err(_) => RosterSeats { names: BTreeSet::new(), why: Some("roster unread".to_owned()) },
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(map)) => RosterSeats {
+                names: map.into_iter().filter(|(_, v)| v.is_object()).map(|(k, _)| k).collect(),
+                why: None,
+            },
+            _ => RosterSeats { names: BTreeSet::new(), why: Some("roster unread".to_owned()) },
+        },
+    };
+    if held.why.is_none() {
+        if let (Some(one), Some(two)) = (pre, crate::statkey::settled(&roster)) {
+            if one == two {
+                roster_hold().put_settled(roster, two, Arc::new(held.clone()));
+            }
+        }
+    }
+    (held.names, held.why)
+}
+
+fn seat_set(chat_dir: &Path, extra_seats: &[String]) -> (BTreeSet<String>, Option<String>) {
+    let mut seats: BTreeSet<String> = extra_seats.iter().cloned().collect();
+    let (names, why) = roster_seats(chat_dir);
+    seats.extend(names);
+    (seats, why)
 }
 
 /// A census older than this is not a reading of now: its seats are not live.
@@ -305,24 +349,86 @@ pub struct ActivityCache {
     services: HashMap<String, HashMap<String, u64>>,
 }
 
+fleetd_infra::heap_opaque!(FileState);
+fleetd_infra::heap_size!(BucketCell; scores);
+fleetd_infra::heap_size!(ActivityCache; files, cells, ids, services);
+
+/// Bounded LRU entry cap on [`ACTIVITY_HOLD`]: one estate in production, generous for parallel test suites.
+const ACTIVITY_HOLD_CAP: usize = 128;
+
+static ACTIVITY_HOLD: OnceLock<crate::statkey::StatCache<Arc<ActivityCache>>> = OnceLock::new();
+
+fn activity_hold() -> &'static crate::statkey::StatCache<Arc<ActivityCache>> {
+    ACTIVITY_HOLD.get_or_init(|| crate::statkey::StatCache::with_cap(ACTIVITY_HOLD_CAP))
+}
+
+/// Bounded activity roster and parsed-cache stat holds for the front's heap census.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::HeapSize;
+    let mut out = Vec::new();
+    if let Some(held) = ROSTER_HOLD.get() {
+        out.push(held.census_reading(
+            "chat.activity.roster",
+            "activity.rs:ROSTER_HOLD",
+            "ROSTER_HOLD_CAP",
+            |v| v.heap_bytes(),
+        ));
+    }
+    if let Some(held) = ACTIVITY_HOLD.get() {
+        out.push(held.census_reading(
+            "chat.activity.cache",
+            "activity.rs:ACTIVITY_HOLD",
+            "ACTIVITY_HOLD_CAP",
+            |v| v.heap_bytes(),
+        ));
+    }
+    out
+}
+
 impl ActivityCache {
-    /// Load the cache, or a cold one when it is absent, unreadable, or from another version or bucket shape.
-    fn load(path: &Path) -> (Self, bool) {
-        // fail-open-allow: an absent or unreadable cache is a cold start, not a failure; the pass rebuilds it
-        if let Ok(bytes) = std::fs::read(path) {
+    /// Load the cache, or a cold one when it is absent, unreadable, or from another version or bucket shape. A settled
+    /// file's parsed cache is held by its `(dev, ino, size, mtime, ctime)` stamp (2 s racy-clean) and answered with
+    /// zero file reads while the stamp holds; [`Self::save_arc`] refreshes that held copy write-through.
+    fn load(path: &Path) -> (Arc<ActivityCache>, bool) {
+        // The stamp comes from the file's own stat, NOT only once settled: a write-through entry saved by `save_arc`
+        // serves the pass right after while the file is still inside the 2 s racy window (`*wt || settled`), so a
+        // refresh that rewrote the cache reads it back 0 bytes while the published inode+stamp holds.
+        let pre = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .and_then(|m| {
+                let stamp = crate::statkey::checked_stamp_of(&m)?;
+                Some((stamp, crate::statkey::is_settled(stamp)))
+            });
+        if let Some((stamp, settled)) = pre {
+            if let Some(hit) = activity_hold().get(path, stamp, settled) {
+                return (hit, false);
+            }
+        }
+        // fail-open-allow: an absent, symlinked, or unreadable cache is a cold start, not a failure; the pass rebuilds it
+        if let Ok(bytes) = read_regular(path) {
             if let Ok(c) = serde_json::from_slice::<ActivityCache>(&bytes) {
                 if c.version == VERSION && c.bucket_s == BUCKET_S {
+                    let c = Arc::new(c);
+                    if let Some((stamp, true)) = pre {
+                        if crate::statkey::settled(path) == Some(stamp) {
+                            activity_hold().put_settled(path.to_path_buf(), stamp, Arc::clone(&c));
+                        }
+                    }
                     return (c, false);
                 }
             }
         }
-        (Self { version: VERSION, bucket_s: BUCKET_S, ..Default::default() }, true)
+        (Arc::new(Self { version: VERSION, bucket_s: BUCKET_S, ..Default::default() }), true)
     }
 
-    fn save(&self, path: &Path) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 })
+    /// Write the snapshot atomically and hold it write-through: the next `load` on this process answers it with zero
+    /// file reads while the written inode and stamp hold (inside the racy window too, verified against `replace_atomic_ino`).
+    fn save_arc(path: &Path, snap: &Arc<ActivityCache>) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(&**snap).map_err(std::io::Error::other)?;
+        let ino = replace_atomic_ino(path, &bytes, ReplaceOptions { mode: 0o600 })
             .map_err(std::io::Error::other)?;
+        activity_hold().put_written(path, Arc::clone(snap), ino, bytes.len() as u64);
         Ok(())
     }
 }
@@ -338,18 +444,23 @@ pub struct SeatDay {
     pub top: usize,
 }
 
+pub fn cache_path(chat_dir: &Path) -> PathBuf {
+    chat_dir.join("activity-cache.json")
+}
+
 /// Read the chat store incrementally and refresh the cache, then return the whole board's activity document.
-pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
+pub fn refresh(chat_dir: &Path, settings: &crate::settings::Settings, cache_path: &Path) -> Result<Value, String> {
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or_else(|| 0.0);
     let start = ((now - WINDOW_S as f64 - LOOKBACK_S as f64) / BUCKET_S as f64).floor() as i64 * BUCKET_S;
     let shown = ((now - WINDOW_S as f64) / BUCKET_S as f64).floor() as i64 * BUCKET_S;
     let start_iso = iso_of(start);
-    let (mut cache, cold) = ActivityCache::load(cache_path);
-    let extra_seats = string_setting(chat_dir, EXTRA_SEAT_SETTING);
-    let extra_hosts = string_setting(chat_dir, EXTRA_HOST_SETTING);
-    let extra_rooms = string_setting(chat_dir, EXTRA_ROOM_SETTING);
+    let (mut cache_arc, cold) = ActivityCache::load(cache_path);
+    let mut dirty = cold;
+    let extra_seats = string_setting(settings, EXTRA_SEAT_SETTING);
+    let extra_hosts = string_setting(settings, EXTRA_HOST_SETTING);
+    let extra_rooms = string_setting(settings, EXTRA_ROOM_SETTING);
     let (seats, roster_why) = seat_set(chat_dir, &extra_seats);
-    let other_prefixes = other_project_prefixes(chat_dir);
+    let other_prefixes = other_project_prefixes(settings);
     let (mut stat_n, mut read_bytes, mut rows) = (0u64, 0u64, 0u64);
 
     // Every room file and every DM lane, stat-keyed, read only past the last offset.
@@ -365,7 +476,7 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
             let ino = st.ino();
             let size = st.len();
             let path_key = path.to_string_lossy();
-            let prev = cache.files.get(path_key.as_ref()).cloned();
+            let prev = cache_arc.files.get(path_key.as_ref()).cloned();
             // A file first seen whose mtime is before the window: skip it (its posts are out of the window).
             if prev.is_none() && st.mtime() < start { continue; }
             let mut off = 0u64;
@@ -373,7 +484,10 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
                 if p.ino == ino && p.off <= size { off = p.off; }
             }
             if off == size {
-                cache.files.insert(path.to_string_lossy().to_string(), FileState { ino, off });
+                if prev.as_ref().is_none_or(|p| p.ino != ino || p.off != off) {
+                    dirty = true;
+                    Arc::make_mut(&mut cache_arc).files.insert(path_key.into_owned(), FileState { ino, off });
+                }
                 continue;
             }
             let room = format!("{prefix}{}", &name[..name.len() - 6]);
@@ -384,7 +498,13 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
             };
             let end = blob.iter().rposition(|b| *b == b'\n').map(|p| p + 1).unwrap_or(0);
             read_bytes += end as u64;
-            cache.files.insert(path.to_string_lossy().to_string(), FileState { ino, off: off + end as u64 });
+            let new_off = off + end as u64;
+            if end == 0 && prev.as_ref().is_some_and(|p| p.ino == ino && p.off == new_off) {
+                continue;
+            }
+            dirty = true;
+            let cache = Arc::make_mut(&mut cache_arc);
+            cache.files.insert(path.to_string_lossy().to_string(), FileState { ino, off: new_off });
             for line in blob[..end].split(|b| *b == b'\n') {
                 if line.is_empty() { continue; }
                 // Skip a row older than the window without parsing it (the ts is at a fixed offset).
@@ -422,20 +542,34 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
         }
     }
 
-    // Prune to the window: gone files, ids and cells older than `start`.
-    cache.files.retain(|p, _| Path::new(p).exists());
-    cache.ids.retain(|_, b| *b >= start);
-    for seat_cells in cache.cells.values_mut() {
-        seat_cells.retain(|_, _| true);
-        seat_cells.retain(|b, _| b.parse::<i64>().map(|v| v >= start).unwrap_or(false));
+    // Prune to the window: gone files, ids and cells older than `start`. Only clone and rewrite when something changed.
+    let needs_prune = cache_arc.files.keys().any(|p| !Path::new(p).exists())
+        || cache_arc.ids.values().any(|b| *b < start)
+        || cache_arc.cells.values().any(|cells| {
+            cells.is_empty() || cells.keys().any(|b| !b.parse::<i64>().is_ok_and(|v| v >= start))
+        })
+        || cache_arc.services.values().any(|sv| {
+            sv.is_empty() || sv.keys().any(|b| !b.parse::<i64>().is_ok_and(|v| v >= start))
+        });
+    if needs_prune {
+        dirty = true;
+        let cache = Arc::make_mut(&mut cache_arc);
+        cache.files.retain(|p, _| Path::new(p).exists());
+        cache.ids.retain(|_, b| *b >= start);
+        for seat_cells in cache.cells.values_mut() {
+            seat_cells.retain(|b, _| b.parse::<i64>().map(|v| v >= start).unwrap_or(false));
+        }
+        cache.cells.retain(|_, cells| !cells.is_empty());
+        for sv in cache.services.values_mut() {
+            sv.retain(|b, _| b.parse::<i64>().map(|v| v >= start).unwrap_or(false));
+        }
+        cache.services.retain(|_, sv| !sv.is_empty());
     }
-    cache.cells.retain(|_, cells| !cells.is_empty());
-    for sv in cache.services.values_mut() {
-        sv.retain(|b, _| b.parse::<i64>().map(|v| v >= start).unwrap_or(false));
-    }
-    cache.services.retain(|_, sv| !sv.is_empty());
 
-    let _ = cache.save(cache_path);
+    if dirty {
+        let _ = ActivityCache::save_arc(cache_path, &cache_arc);
+    }
+    let cache: &ActivityCache = &cache_arc;
 
     // Assemble the board's document: the grid, the stack, the per-seat rows.
     let mut buckets = Vec::new();
@@ -458,11 +592,14 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
         let (Some(first), Some(last0)) = (bs.first().copied(), bs.last().copied()) else { continue };
         // A seat posted only in the lookback (before the window) is not drawn. A seat live now is drawn to the
         // current bucket even if its last post is older.
+        let is_live = live.contains(seat);
         let mut last = last0;
         if last < shown {
-            if live.contains(seat) { last = cur; } else { continue; }
+            continue;
         }
-        let is_live = live.contains(seat);
+        if is_live {
+            last = cur;
+        }
         let mut row = Vec::with_capacity(buckets.len());
         for &bk in &buckets {
             if bk < first || bk > last {
@@ -470,6 +607,7 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
                 continue;
             }
             let Some(cell) = cells.get(&bk.to_string()) else {
+                stack[QUIET][row.len()] += 1;
                 row.push(json!(QUIET));
                 continue;
             };
@@ -489,8 +627,11 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
         }
         grid.insert(seat.clone(), Value::Array(row.clone()));
         let present = row.iter().filter(|v| !v.is_null()).count();
-        // Posts counted over the whole window (the cells the cache holds), not just the drawn buckets.
-        let posts: u64 = cells.values().filter(|c| c.n > 0).map(|c| c.n).sum();
+        // Posts counted over the shown window only (the Python reader sums the cells whose bucket is at or after
+        // `shown`), so a seat's lookback posts do not inflate the count that sorts the seats table.
+        let posts: u64 = cells.iter()
+            .filter(|(b, _)| b.parse::<i64>().is_ok_and(|bk| bk >= shown))
+            .map(|(_, c)| c.n).sum();
         let mut share: HashMap<&str, u32> = HashMap::new();
         for v in row.iter().filter(|v| !v.is_null()) {
             if let Some(idx) = v.as_u64() {
@@ -499,11 +640,16 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
                 }
             }
         }
-        let share_val: Map<String, Value> = share.into_iter().map(|(k, v)| (k.to_owned(), json!(v as f64 / present.max(1) as f64))).collect();
+        // The Python reader's `round(v / len(present), 3)`: shares are three-decimal fractions.
+        let share_val: Map<String, Value> = share.into_iter()
+            .map(|(k, v)| (k.to_owned(), json!(((v as f64 / present.max(1) as f64) * 1000.0).round() / 1000.0)))
+            .collect();
         // The seat's newest post: exact when its bucket cell carries a post time, else the bucket's start.
-        let last_post = cells.values().filter(|c| c.n > 0).max_by_key(|c| c.t.unwrap_or(0));
+        let last_post = cells.iter()
+            .filter_map(|(b, c)| (c.n > 0).then(|| b.parse::<i64>().ok().map(|bk| (bk, c))).flatten())
+            .max_by_key(|(bk, c)| c.t.unwrap_or(*bk));
         let (last_post_epoch, last_post_exact) = match last_post {
-            Some(c) => (json!(c.t.unwrap_or(0)), json!(c.t.is_some())),
+            Some((bk, c)) => (json!(c.t.unwrap_or(bk)), json!(c.t.is_some())),
             None => (Value::Null, Value::Null),
         };
         seat_rows.push(json!({"seat": seat, "buckets_present": present, "posts": posts, "live": is_live, "last_post_epoch": last_post_epoch, "last_post_exact": last_post_exact, "share": share_val}));
@@ -511,6 +657,10 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
     seat_rows.sort_by(|a, b| b.get("posts").and_then(Value::as_u64).cmp(&a.get("posts").and_then(Value::as_u64)));
 
     let svc_posts: u64 = cache.services.values().flat_map(|sv| sv.values()).sum();
+    // The stack is an object keyed by category (the Python reader's `{k: [0] * len(buckets) for k in K}`), one
+    // count array per category in stack order; the console reads it at `/stack/{key}`.
+    let stack_doc: Map<String, Value> = stack.iter().zip(K.iter())
+        .map(|(col, k)| (k.to_string(), json!(col))).collect();
     Ok(json!({
         "schema": "activity/1",
         "at": iso_of(now as i64),
@@ -519,7 +669,7 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
         "window_s": WINDOW_S,
         "buckets": buckets,
         "categories": CATS.iter().map(|(k, l)| json!({"key": k, "label": l})).collect::<Vec<_>>(),
-        "stack": stack,
+        "stack": stack_doc,
         "grid": grid,
         "seats": seat_rows,
         "services": {"senders": cache.services.len(), "posts": svc_posts},
@@ -533,18 +683,15 @@ pub fn refresh(chat_dir: &Path, cache_path: &Path) -> Result<Value, String> {
 /// One seat's last 24 hours: the small reader a page draws for ONE seat. 48 values (a category index or [`QUIET`]),
 /// oldest bucket first. Reads the cache [`refresh`] wrote (or refreshes once when the cache is absent), so a page
 /// gets one seat's day without re-running the whole board pass.
-pub fn seat_last_24h(chat_dir: &Path, cache_path: &Path, seat: &str) -> Result<SeatDay, String> {
+pub fn seat_last_24h(chat_dir: &Path, settings: &crate::settings::Settings, cache_path: &Path, seat: &str) -> Result<SeatDay, String> {
     // A cold cache: refresh once so the seat's day is present.
     if !cache_path.exists() {
-        refresh(chat_dir, cache_path)?;
+        refresh(chat_dir, settings, cache_path)?;
     }
-    // fail-open-allow: a cache that will not open after a refresh is reported as an error, never a clean empty day
-    let Ok(bytes) = std::fs::read(cache_path) else {
+    let (cache, cold) = ActivityCache::load(cache_path);
+    if cold {
         return Err("the activity cache does not read".to_owned());
-    };
-    let Ok(cache) = serde_json::from_slice::<ActivityCache>(&bytes) else {
-        return Err("the activity cache does not read".to_owned());
-    };
+    }
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or_else(|| 0.0);
     let shown = ((now - WINDOW_S as f64) / BUCKET_S as f64).floor() as i64 * BUCKET_S;
     let mut buckets = Vec::new();
@@ -593,7 +740,7 @@ fn read_from(path: &Path, off: u64) -> std::io::Result<Vec<u8>> {
 /// The row's `ts` field, found by scanning for `"ts": "` (the fixed offset the Python reader uses), so a row older
 /// than the window is skipped without a full parse.
 fn ts_field(line: &[u8]) -> Option<String> {
-    let i = line.windows(7).position(|w| w == b"\"ts\": \"")? + 7;
+    let i = line.windows(7).rposition(|w| w == b"\"ts\": \"")? + 7;
     let rest = &line[i..];
     let end = rest.iter().position(|b| *b == b'"')?;
     Some(String::from_utf8_lossy(&rest[..end]).to_string())
@@ -692,6 +839,198 @@ mod tests {
         assert!(iso.starts_with("2026-12-16"), "the epoch formats back to its day: {iso}");
     }
 
+    /// A post with land keywords and no generation anchor must keep its "land" score instead of
+    /// dropping it; a single generation anchor shifts "land" into that generation; both anchors keep "land".
+    #[test]
+    fn land_posts_without_generation_anchor_score_land() {
+        let none: Vec<String> = Vec::new();
+        let sc = classify("seat-a", "ops", "the train landed on main", &none, &none, &none);
+        assert!(sc.iter().any(|(k, v)| *k == "land" && *v > 0.0),
+            "a land post with no generation anchor must score land: {sc:?}");
+        let sc_room = classify("seat-a", "lands", "pushed green", &none, &none, &none);
+        assert!(sc_room.iter().any(|(k, v)| *k == "land" && *v > 0.0),
+            "a post in room lands with no generation anchor must score land: {sc_room:?}");
+        let sc_build = classify("seat-a", "ops", "cargo test the train landed", &none, &none, &none);
+        assert!(!sc_build.iter().any(|(k, _)| *k == "land"),
+            "a build-anchored land post shifts land into build: {sc_build:?}");
+        assert!(sc_build.iter().any(|(k, v)| *k == "build" && *v >= 5.0),
+            "the build score must absorb the shifted land score: {sc_build:?}");
+        let sc_both = classify("seat-a", "ops", "cargo test fleetd/console.py the train landed", &none, &none, &none);
+        assert!(sc_both.iter().any(|(k, v)| *k == "land" && *v > 0.0),
+            "when both generation anchors appear, land stays land: {sc_both:?}");
+    }
+
+    /// refresh() must stack QUIET for present seats with no post in a bucket, extend live seats whose
+    /// last post is inside the shown window to the current bucket, and skip seats that posted only in lookback.
+    #[test]
+    fn refresh_stacks_quiet_buckets_and_extends_live_seats_to_current_bucket() {
+        let root = std::env::temp_dir().join(format!("fleet-activity-quiet-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat_dir = root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::write(
+            chat_dir.join(".roster.json"),
+            r#"{"seat-live": {"attendance": {}}, "seat-gap": {"attendance": {}}, "seat-lookback": {"attendance": {}}}"#,
+        ).unwrap();
+        let now = UtcTimestamp::now().unwrap().as_unix_f64();
+        let cur = (now as i64) / BUCKET_S * BUCKET_S;
+        std::fs::write(
+            chat_dir.join(".roster.json.census.json"),
+            serde_json::to_vec(&json!({
+                "at": now,
+                "seats": [
+                    {"seat": "seat-live", "live": true},
+                    {"seat": "seat-gap", "live": false},
+                    {"seat": "seat-lookback", "live": true}
+                ]
+            })).unwrap(),
+        ).unwrap();
+        let row = |from: &str, id: &str, text: &str, epoch: i64| {
+            format!("{}\n", json!({"from": from, "id": id, "text": text, "ts": iso_of(epoch)}))
+        };
+        let mut ops = String::new();
+        // seat-live posted 4 buckets (2h) ago with a pure land post and is live now -> must extend to cur as QUIET.
+        ops.push_str(&row("seat-live", "l1", "the train landed, keeper pushed", cur - 4 * BUCKET_S + 60));
+        // seat-gap posted 8 buckets ago and 2 buckets ago -> 5 quiet gap buckets in between.
+        ops.push_str(&row("seat-gap", "g1", "cargo test the rust port", cur - 8 * BUCKET_S + 60));
+        ops.push_str(&row("seat-gap", "g2", "cargo test the rust port", cur - 2 * BUCKET_S + 60));
+        // seat-lookback posted only in the 6h lookback (50h ago) -> must not be drawn even though live.
+        ops.push_str(&row("seat-lookback", "o1", "cargo test the rust port", cur - WINDOW_S - 2 * BUCKET_S + 60));
+        std::fs::write(chat_dir.join("ops.jsonl"), ops).unwrap();
+
+        let settings = crate::settings::Settings::new(&root);
+        let cache = cache_path(&chat_dir);
+        let doc = refresh(&chat_dir, &settings, &cache).expect("refresh succeeds");
+
+        let grid = doc.get("grid").and_then(Value::as_object).expect("grid object");
+        assert!(grid.contains_key("seat-live"), "seat-live is in grid");
+        assert!(grid.contains_key("seat-gap"), "seat-gap is in grid");
+        assert!(!grid.contains_key("seat-lookback"), "lookback-only seat must not be drawn: {grid:?}");
+
+        // seat-live must be present all the way to the rightmost (current) bucket as QUIET,
+        // and its post bucket must classify as "land" (index 3).
+        let live_row = grid["seat-live"].as_array().unwrap();
+        assert_eq!(live_row.last().and_then(Value::as_u64), Some(QUIET as u64),
+            "live seat must extend to current bucket as QUIET: {:?}", &live_row[live_row.len().saturating_sub(6)..]);
+        assert!(live_row.iter().any(|v| v.as_u64() == Some(3)),
+            "seat-live's land post must classify as land (index 3): {:?}", &live_row[live_row.len().saturating_sub(6)..]);
+
+        // Invariant: for every bucket and every category (including "quiet"), stack[cat][i] must equal
+        // the exact count of grid rows holding that category index at bucket i.
+        let buckets_n = doc.get("buckets").and_then(Value::as_array).unwrap().len();
+        let stack = doc.get("stack").and_then(Value::as_object).unwrap();
+        let mut quiet_total = 0u64;
+        for i in 0..buckets_n {
+            for (ci, k) in K.iter().enumerate() {
+                let expected = grid.values()
+                    .filter(|r| r.as_array().and_then(|a| a.get(i)).and_then(Value::as_u64) == Some(ci as u64))
+                    .count() as u64;
+                let got = stack[*k].as_array().unwrap()[i].as_u64().unwrap();
+                assert_eq!(got, expected, "stack[{k}][{i}] must match grid count");
+                if ci == QUIET { quiet_total += got; }
+            }
+        }
+        assert!(quiet_total >= 9, "quiet buckets from both seat-live tail and seat-gap interior must stack: {quiet_total}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// extra_hosts checks past HIT_CAP entries (case-insensitively), and ts_field scans from the right
+    /// so a quoted old `"ts": "..."` inside message text does not falsely drop a current post.
+    #[test]
+    fn extra_hosts_checks_past_hit_cap_and_ts_field_uses_last_timestamp() {
+        let none: Vec<String> = Vec::new();
+        let hosts: Vec<String> = ["h1", "h2", "h3", "H4-Host"].iter().map(|s| (*s).to_owned()).collect();
+        let sc = classify("seat-a", "ops", "h4-host is warm", &none, &hosts, &none);
+        assert!(sc.iter().any(|(k, v)| *k == "hub" && *v >= 1.0),
+            "4th extra_host must still score hub: {sc:?}");
+        let line = br#"{"from": "seat-a", "id": "x2", "text": "quoted \"ts\": \"2020-01-01T00:00:00Z\"", "ts": "2026-12-20T20:00:00Z"}"#;
+        assert_eq!(ts_field(line).as_deref(), Some("2026-12-20T20:00:00Z"));
+    }
+
+    #[test]
+    fn activity_caches_refuse_symlinks_skip_unchanged_rewrite_invalidate_and_register_census() {
+        let root = std::env::temp_dir().join(format!("fleet-activity-qc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat_dir = root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+
+        // 1. Symlinked .roster.json must be refused (never followed or cached).
+        let target_roster = root.join("real-roster.json");
+        std::fs::write(&target_roster, r#"{"seat-a": {"attendance": {}}}"#).unwrap();
+        let roster_path = chat_dir.join(".roster.json");
+        std::os::unix::fs::symlink(&target_roster, &roster_path).unwrap();
+        let (seats, why) = roster_seats(&chat_dir);
+        assert!(seats.is_empty() && why.is_some(), "symlinked roster must be refused: {seats:?} {why:?}");
+        std::fs::remove_file(&roster_path).unwrap();
+
+        // 2. Corrupt settled .roster.json must never be negative-cached.
+        std::fs::write(&roster_path, b"not-json").unwrap();
+        {
+            let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+            let (seats_bad, why_bad) = roster_seats(&chat_dir);
+            assert!(seats_bad.is_empty() && why_bad.is_some(), "corrupt roster must report unread");
+            let stamp_bad = crate::statkey::settled(&roster_path).expect("corrupt roster settled");
+            assert!(
+                roster_hold().get(&roster_path, stamp_bad, true).is_none(),
+                "unreadable/corrupt roster must never be negative-cached"
+            );
+        }
+        std::fs::write(&roster_path, r#"{"seat-a": {"attendance": {}}}"#).unwrap();
+        {
+            let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+            let (seats_ok, why_ok) = roster_seats(&chat_dir);
+            assert!(why_ok.is_none() && seats_ok.contains("seat-a"), "valid roster must load cleanly");
+        }
+
+        // 3. Warm unchanged refresh must not rewrite activity-cache.json on disk.
+        let now = UtcTimestamp::now().unwrap().as_unix_f64();
+        let cur = (now as i64) / BUCKET_S * BUCKET_S;
+        let row = format!(
+            "{}\n",
+            json!({"from": "seat-a", "id": "r1", "text": "cargo test rust port", "ts": iso_of(cur - 60)})
+        );
+        std::fs::write(chat_dir.join("ops.jsonl"), row).unwrap();
+        let settings = crate::settings::Settings::new(&root);
+        let cache = cache_path(&chat_dir);
+        let first = refresh(&chat_dir, &settings, &cache).expect("cold refresh");
+        let meta1 = std::fs::symlink_metadata(&cache).expect("cache written on cold refresh");
+        let second = refresh(&chat_dir, &settings, &cache).expect("warm unchanged refresh");
+        let meta2 = std::fs::symlink_metadata(&cache).expect("cache still present");
+        assert_eq!(
+            (meta1.ino(), meta1.mtime(), meta1.mtime_nsec()),
+            (meta2.ino(), meta2.mtime(), meta2.mtime_nsec()),
+            "warm unchanged refresh must not rewrite activity-cache.json"
+        );
+        assert_eq!(first["grid"], second["grid"]);
+
+        // 4. External atomic replacement inside the 2s racy window must invalidate write-through cache immediately.
+        let mut ext = ActivityCache { version: VERSION, bucket_s: BUCKET_S, ..Default::default() };
+        ext.ids.insert("external-marker".to_owned(), cur);
+        let ext_bytes = serde_json::to_vec(&ext).unwrap();
+        replace_atomic_ino(&cache, &ext_bytes, ReplaceOptions { mode: 0o600 }).unwrap();
+        let (loaded, cold) = ActivityCache::load(&cache);
+        assert!(!cold && loaded.ids.contains_key("external-marker"), "external atomic replace inside racy window must miss wt cache");
+
+        // 5. Symlinked activity-cache.json must be refused (treated as cold).
+        let ext_file = root.join("other-cache.json");
+        std::fs::write(&ext_file, &ext_bytes).unwrap();
+        std::fs::remove_file(&cache).unwrap();
+        std::os::unix::fs::symlink(&ext_file, &cache).unwrap();
+        let (sym_loaded, sym_cold) = ActivityCache::load(&cache);
+        assert!(sym_cold && !sym_loaded.ids.contains_key("external-marker"), "symlinked cache must fail closed to cold");
+
+        // 6. Both activity stat caches must appear in fleetd_chat::heap_census() with explicit bounds.
+        let readings = crate::heap_census();
+        for want in ["chat.activity.roster", "chat.activity.cache"] {
+            let r = readings
+                .iter()
+                .find(|r| r.owner == want)
+                .unwrap_or_else(|| panic!("missing {want} in heap_census: {readings:?}"));
+            assert!(r.bound.is_some(), "{want} must report an explicit bound: {r:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The port matches the Python reader it replaces: the same fixture chat store, run through `activity.py` and
     /// through [`refresh`], draws the same grid. This is the parity the whole port stands on.
     #[test]
@@ -744,9 +1083,10 @@ mod tests {
             .expect("python3 runs the reader");
         assert!(out.status.success(), "the Python reader ran: {}", String::from_utf8_lossy(&out.stderr));
 
-        // Run the Rust reader on the same fixture.
+        // Run the Rust reader on the same fixture (no settings.json beside it: every owner-named list is empty).
         let cache_path = root.join("rust-cache.json");
-        let doc = refresh(&root.join("chat"), &cache_path).expect("the Rust reader runs");
+        let settings = crate::settings::Settings::new(&root);
+        let doc = refresh(&root.join("chat"), &settings, &cache_path).expect("the Rust reader runs");
 
         // Compare the grid: the same seats, the same per-bucket category indices.
         let py_doc: Value = serde_json::from_slice(&std::fs::read(root.join("activity.json")).unwrap()).unwrap();

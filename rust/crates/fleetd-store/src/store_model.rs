@@ -379,6 +379,11 @@ impl StoreEntry {
         "*"
     }
 
+    /// The record's own `source` field (the owner's words it was stated from, or where it was adopted).
+    pub fn source(&self) -> &str {
+        &self.display.source
+    }
+
     /// Compact one-line summary for whisper/inject rendering.
     pub fn whisper_line(&self) -> String {
         let text = [self.gloss.as_str(), self.statement.as_str(), self.moves.as_str()]
@@ -1130,7 +1135,9 @@ pub fn scoped_files(roots: &[StoreRoot]) -> Vec<ScopedFile> {
 /// Parse flat YAML frontmatter (`key: value` lines between the first two `---` fences,
 /// allowing nested `metadata:` indentation) and return `(fields, body)`.
 pub fn parse_frontmatter(text: &str) -> (HashMap<String, String>, String) {
-    let mut fields = HashMap::new();
+    let mut fields: HashMap<String, String> = HashMap::new();
+    // Key order, so a wrapped scalar's continuation lines join the field they belong to.
+    let mut fields_order: Vec<String> = Vec::new();
     let mut lines = text.lines();
     let mut in_fm = false;
     let mut body_lines: Vec<&str> = Vec::new();
@@ -1153,19 +1160,24 @@ pub fn parse_frontmatter(text: &str) -> (HashMap<String, String>, String) {
         if rest.is_empty() || rest.starts_with('#') {
             continue;
         }
-        if !rest
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        {
-            continue;
-        }
         let key_end = rest
             .char_indices()
             .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
             .map(|(i, _)| i)
             .unwrap_or(rest.len());
-        if !rest[key_end..].starts_with(':') {
+        let is_key = rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && rest[key_end..].starts_with(':');
+        if !is_key {
+            // A continuation of the previous scalar (a wrapped quote inside `statement:` or `source:`), not a
+            // new key: keep it, joined, so the record's own text is not cut at its first line.
+            if let Some(last) = fields_order.last().cloned() {
+                if let Some(prev) = fields.remove(&last) {
+                    fields.insert(last, format!("{} {}", prev.trim_end(), rest.trim()));
+                }
+            }
             continue;
         }
         let key = rest[..key_end].to_ascii_lowercase();
@@ -1174,6 +1186,9 @@ pub fn parse_frontmatter(text: &str) -> (HashMap<String, String>, String) {
             continue;
         }
         let val = unquote_yaml_scalar(raw_val);
+        if !fields.contains_key(&key) {
+            fields_order.push(key.clone());
+        }
         fields.insert(key, val);
     }
     if saw_close {
@@ -2121,10 +2136,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_wrapped_frontmatter_scalar_keeps_its_continuation_lines() {
+        // The source quote is often wrapped over lines; a reader must get the whole quote, not its first line.
+        let (fm, body) = parse_frontmatter(
+            "---\nname: prior-wrap\nmetadata:\n  type: prior\n  id: wrap\n  statement: One line.\n  source: the policy: 'the quote starts here\n    and goes on across two lines'\n  gloss: Kept.\n---\n\nBody\n",
+        );
+        assert_eq!(fm.get("source").map(String::as_str), Some("the policy: 'the quote starts here and goes on across two lines'"));
+        // The continuation joined its own field and did not swallow the next key.
+        assert_eq!(fm.get("gloss").map(String::as_str), Some("Kept."));
+        assert_eq!(body, "Body");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn fail_open_write_entry_cas_refuses_symlink_target() {
-        use std::os::unix::fs::symlink;
+    fn fail_open_write_entry_cas_refuses_symlink_target() {        use std::os::unix::fs::symlink;
 
         let base = std::env::temp_dir().join(format!(
             "fleet-store-cas-sym-{}-{}",

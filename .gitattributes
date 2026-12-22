@@ -21,11 +21,12 @@ ledger/verdicts.json land-regen fleet-bulk=ok
 ledger/OWED.md land-regen fleet-bulk=ok
 # TestExportLedgerCopies projects these same-named ledger sources in row order. A keyed author merge can join
 # appends, but only the final projection follows the train's source order and applies the reviewed substitutions.
+# Every copy of a keyed ledger is keyed too.
 export/rows.jsonl land-regen=ledger-copy fleet-bulk=ok
 export/divergences.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
-export/duty5.jsonl land-regen=ledger-copy
-export/duty7.jsonl land-regen=ledger-copy
-export/duty10.jsonl land-regen=ledger-copy
+export/duty5.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
+export/duty7.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
+export/duty10.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
 # The porting ratchet has no committed baseline: checks/run's porting check classifies the base commit's own tree,
 # so ledger/port_state.json is neither committed nor regenerated (settings generated.never_tracked keeps it out).
 # Third-party source carried whole: rquickjs-sys 0.14.0's QuickJS engine, patched in place (rust/Cargo.toml

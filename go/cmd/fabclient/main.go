@@ -27,13 +27,15 @@ const (
 		"  --repo DIR, --ref REF, --tree SHA, --project P, --fabd-repo R, --kind KIND\n" +
 		"  --patch FILE|- (run REF, else HEAD, with a -p1 diff applied, as one commit made here)\n" +
 		"  --cores N[:M], --cores-max N, --memory-gb N, --scratch-gb N, --wall-min N\n" +
-		"  --host H, --role R, --strict WHY, --executor E, --fallback, --require K=V, --quiet-node\n" +
+		"  --host H, --strict WHY, --executor E, --fallback, --require K=V, --quiet-node\n" +
 		"  --hub-port PORT, --serves K=V, --input PATH, --artifact GLOB, --priority P, --p0, --research, --key K\n" +
 		"  --suite NAME, --exact WHY, --slots N, --independent-of-key\n" +
-		"  --isolated-home, --open-home, --isolated-network N, --isolated-toolchain T\n" +
+		"  --isolated-home, --open-home, --isolated-network N\n" +
+		"  --docker                      the node's docker socket for this job; needs the grant job.docker\n" +
 		"  --snapshot, --no-snapshot, --detach, --json, --quiet, --cancel-on-exit, --client-root DIR\n" +
-		"  --again JOB, --job-id ID, --steps FILE [--only NAME]..., --state NAME\n" +
-		"  --control main, --cache-results, --rerun-since REF"
+		"  --again JOB, --job-id ID\n" +
+		"  not served, and refused by name: --steps, --state, --control, --cache-results, --rerun-since, --focus, --plan,\n" +
+		"  --volume, --role, --isolated-toolchain"
 	jobUsage = "usage: fab job <get|list|log|cancel|wait|tail|top|artifacts|resize> [OPTIONS] [JOB_ID]"
 	resizeUsage = "usage: fab job resize JOB [--cores N] [--wall-min M]  (cores between 1 and the cores the job asked; " +
 		"the wall in minutes from its start, raised only)"
@@ -269,6 +271,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		toolchain      string
 		openHome       bool
 		isolatedHome   bool
+		docker         bool
 		snapshot       bool
 		noSnapshot     bool
 		detach         bool
@@ -519,6 +522,13 @@ func cmdTestRouted(args []string, onboard func() string) int {
 				return 1
 			}
 			openHome = true
+		case "--docker":
+			// The ask for the node's docker socket: the submit key "docker", which the fabd admits only for a
+			// principal holding the explicit grant job.docker (server.rs resolve_and_authorize_sandbox_caps).
+			if !needBool() {
+				return 1
+			}
+			docker = true
 		case "--snapshot":
 			if !needBool() {
 				return 1
@@ -599,6 +609,9 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		case "--plan":
 			fmt.Fprintln(os.Stderr, "fab: --plan needs a no-write preview, which this fab does not serve. Nothing was submitted")
 			return 1
+		case "--steps", "--only":
+			fmt.Fprintf(os.Stderr, "fab: %s: fabd runs no step plans; name the command after --. Nothing was submitted\n", flagName)
+			return 1
 		case "--volume":
 			fmt.Fprintln(os.Stderr, "fab: --volume cannot guarantee a node data mount on this fab. Nothing was submitted")
 			return 1
@@ -650,12 +663,12 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	if kindNamed == "CARGO_BUILD" {
 		kindNamed = ""
 	}
-	if msg := lane.argRefusal(optionWords, command, kindNamed); msg != "" {
+	if msg := lane.argRefusal(optionWords); msg != "" {
 		fmt.Fprintln(os.Stderr, msg)
 		return 1
 	}
 	if kind == "CARGO_BUILD" {
-		if len(command) == 0 && !lane.againNamed && !lane.stepsNamed {
+		if len(command) == 0 && !lane.againNamed {
 			command = append([]string{"cargo", "build"}, cargoWords...)
 		} else if len(cargoWords) > 0 {
 			fmt.Fprintf(os.Stderr, "fab: unknown flag %q\n", cargoWords[0])
@@ -756,7 +769,11 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		fmt.Fprintln(os.Stderr, "fab: --hub-port cannot be used with --detach: forwarding lives only while the client stays attached")
 		return 1
 	}
-	if len(command) == 0 && suite == "" && !lane.againNamed && !lane.stepsNamed {
+	if len(hubPorts) > 0 && fallback {
+		fmt.Fprintln(os.Stderr, "fab: --hub-port cannot be used with --fallback: the port is forwarded to one node, so the job cannot move to another")
+		return 1
+	}
+	if len(command) == 0 && suite == "" && !lane.againNamed {
 		fmt.Fprintln(os.Stderr, "fab: test requires a command after -- (or --suite NAME)")
 		return 1
 	}
@@ -954,14 +971,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		return 1
 	}
 
-	if lane.stepsNamed {
-		path, err := stepsPath(repoDir, lane.stepsFile)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		command, kind = stepsCommand(path, lane.only), "TEST"
-	}
 	fields := map[string]any{
 		"project": project,
 		"repo":    repoID,
@@ -995,6 +1004,9 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	}
 	if network != "" {
 		fields["isolated_network"] = network
+	}
+	if docker {
+		fields["docker"] = true
 	}
 	resources, err := fabclient.TestResources(cores, memory, scratch, wall)
 	if err != nil {

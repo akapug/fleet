@@ -10,6 +10,48 @@ pub struct CarriedCron {
     pub prompt: String,
 }
 
+/// The tail window an over-bound fold read instead of its whole source: a seat whose fold would need more child memory
+/// than `compaction.fold_child_memory_bytes` folds the last `compaction.fold_source_tail_bytes` of its transcript
+/// (foldprocess::fold_source). The fold names both the window and the whole source.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceWindow {
+    pub tail_bytes: u64,
+    pub source_bytes: u64,
+}
+
+/// A byte count as a person reads it: GB from 1 GiB, MB from 1 MiB, else bytes.
+pub fn size_words(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    if bytes >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.0} MB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// The one line a tail-window fold prints in its notice, its answer and its job record: the words of the source,
+/// its size, and where the owner words older than the window still stand (their own records, outside the transcript).
+pub fn window_line(w: &SourceWindow) -> String {
+    format!(
+        "folded from the last {} of a {} source, cut at a line boundary: records older than the window are not in this fold; \
+         owner words typed earlier stay in the owner-words record (quote_check.record_file, default {{fleet global}}/.state/owner-words.jsonl) \
+         and the power-compact carry ledger ({{fleet global}}/.state/powercompact/<session>.fallback.carry.full.txt).",
+        size_words(w.tail_bytes),
+        size_words(w.source_bytes)
+    )
+}
+
+/// The window a fold report names (`source_tail_bytes` and `source_bytes` at its top level), when it folded a tail.
+pub fn window_from_report(report: &serde_json::Value) -> Option<SourceWindow> {
+    Some(SourceWindow {
+        tail_bytes: report.get("source_tail_bytes")?.as_u64()?,
+        source_bytes: report.get("source_bytes")?.as_u64()?,
+    })
+}
+
 /// Everything `notice` reads. `fold_session` has each of these at the call site, so the function is pure and a test builds
 /// one without a session on disk. `Deserialize` so a child's job JSON carries one across the pipe (foldprocess::run).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -42,6 +84,9 @@ pub struct Inputs {
     pub beacon_wakes: i64,
     /// `fold.carried_crons`: one-shot crons carried into the session.
     pub carried_crons: Vec<CarriedCron>,
+    /// Set when the fold read a tail window of an over-bound source (foldprocess::fold_source); none folds the whole source.
+    #[serde(default)]
+    pub source_window: Option<SourceWindow>,
 }
 
 pub fn notice(input: &Inputs) -> String {
@@ -54,6 +99,11 @@ pub fn notice(input: &Inputs) -> String {
         format!("{NOTICE}{}, written mechanically at {}, not a human message]", input.new_id, input.made_at),
         String::new(),
     ];
+    // A tail-window fold names its window at the head, before the lineage: the reader knows at once what the fold is of.
+    if let Some(window) = &input.source_window {
+        body.push(window_line(window));
+        body.push(String::new());
+    }
     if let Some(carried) = input.carried.as_deref().filter(|c| !c.is_empty()) {
         body.push(carried.to_owned());
         body.push(String::new());
@@ -188,6 +238,7 @@ mod hardening_w2_tests {
             reports: Vec::new(),
             beacon_wakes: 0,
             carried_crons: Vec::new(),
+            source_window: None,
         };
         let rendered = notice(&inputs);
         assert!(rendered.contains("max_shrink"));

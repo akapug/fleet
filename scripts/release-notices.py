@@ -163,6 +163,9 @@ def generate():
     if ('libsqlite3-sys', '0.30.1') not in {(p['name'], p['version']) for p in locked}:
         raise ValueError('review the bundled SQLite version and its notice')
     parts.append(read(EXTRA / 'sqlite-3.46.0', ['author disclaims copyright']))
+    # Source ports from sig-v2 (sig-cv/sig-state) are compiled into fleet binaries;
+    # the ported sections carry the same attribution in their module headers.
+    parts.append(read(EXTRA / 'sig-v2-ports', ['Copyright', 'Permission is hereby granted']))
     # A compiler pin change must not silently keep the previous runtime terms.
     versions = read(ROOT / 'scripts/release-built-with').splitlines()
     for prefix, component in [('musl ', 'musl'), ('go version go', 'go'), ('rustc ', 'rust-std')]:

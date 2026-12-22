@@ -664,6 +664,13 @@ impl Land {
     }
 }
 
+/// The episodes that hold main red for the red cap (redread::holds_red: OPEN, CONFLICT, NO_CURE), oldest routed first.
+pub fn holding_episodes(land: &Land) -> Vec<&Map<String, Value>> {
+    let mut out: Vec<_> = land.episodes.values().filter(|e| crate::land::lander::redread::holds_red(e.get("state").and_then(Value::as_str))).collect();
+    out.sort_by(|a, b| num(a.get("routed_at")).total_cmp(&num(b.get("routed_at"))));
+    out
+}
+
 pub fn open_episodes(land: &Land) -> Vec<&Map<String, Value>> {
     let mut out: Vec<_> = land.episodes.values().filter(|e| e.get("state").and_then(Value::as_str) == Some(OPEN)).collect();
     out.sort_by(|a, b| num(a.get("routed_at")).total_cmp(&num(b.get("routed_at"))));

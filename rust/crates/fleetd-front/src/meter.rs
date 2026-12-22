@@ -59,16 +59,15 @@ impl Clock {
     }
 }
 
-/// Lifetime sums of completed duty bodies, not connections, joined attempts or worker threads.
 #[derive(Default, serde::Serialize)]
-struct BodyIo {
+struct IoTotals {
     measured: u64,
     unavailable: u64,
     rchar: u64,
     wchar: u64,
 }
 
-impl BodyIo {
+impl IoTotals {
     fn add(&mut self, other: &Self) {
         self.measured += other.measured;
         self.unavailable += other.unavailable;
@@ -79,7 +78,8 @@ impl BodyIo {
 
 #[derive(Default)]
 struct Row {
-    body_io: BodyIo,
+    body_io: IoTotals,
+    conn_io: IoTotals,
     calls: u64,
     answered: u64,
     /// Calls whose answer never reached the client (it hung up mid-flight): their own counted row,
@@ -99,6 +99,7 @@ struct Row {
 impl Row {
     fn add(&mut self, other: &Row) {
         self.body_io.add(&other.body_io);
+        self.conn_io.add(&other.conn_io);
         self.calls += other.calls;
         self.answered += other.answered;
         self.abandoned += other.abandoned;
@@ -108,7 +109,7 @@ impl Row {
 
     fn report(&self) -> Map<String, Value> {
         let refused = self.calls - self.answered - self.abandoned;
-        let mut row = json!({"calls": self.calls, "answered": self.answered, "refused": refused, "body_io": self.body_io});
+        let mut row = json!({"calls": self.calls, "answered": self.answered, "refused": refused, "body_io": self.body_io, "conn_io": self.conn_io});
         if self.abandoned > 0 {
             row["abandoned"] = json!(self.abandoned);
         }
@@ -211,9 +212,19 @@ impl Meter {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
         let row = rows.entry(op).or_default();
         if io.filled {
-            row.body_io.add(&BodyIo { measured: 1, unavailable: 0, rchar: io.rchar, wchar: io.wchar });
+            row.body_io.add(&IoTotals { measured: 1, unavailable: 0, rchar: io.rchar, wchar: io.wchar });
         } else {
             row.body_io.unavailable += 1;
+        }
+    }
+
+    pub(crate) fn record_conn_io(&self, op: &str, io: crate::recorder::CallIo) {
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let row = rows.entry(op.to_string()).or_default();
+        if io.filled {
+            row.conn_io.add(&IoTotals { measured: 1, unavailable: 0, rchar: io.rchar, wchar: io.wchar });
+        } else {
+            row.conn_io.unavailable += 1;
         }
     }
 
@@ -425,11 +436,16 @@ mod tests {
         m.record_body_io("a".into(), CallIo::delta(None, snapshot));
         m.record_body_io("b".into(), CallIo::delta(snapshot, None));
         m.record_body_io("b".into(), CallIo::delta(snapshot, snapshot));
+        m.record_conn_io("a", CallIo::delta(snapshot, snapshot));
+        m.record_conn_io("b", CallIo::delta(None, snapshot));
         let report = m.report();
         assert_eq!(report["ops"]["a"]["body_io"]["measured"], 0);
         assert_eq!(report["ops"]["b"]["body_io"]["measured"], 1);
+        assert_eq!(report["ops"]["a"]["conn_io"]["measured"], 1);
+        assert_eq!(report["ops"]["b"]["conn_io"]["unavailable"], 1);
         assert_eq!(report["totals"]["calls"], 0);
         assert_eq!(report["totals"]["body_io"], json!({"measured": 1, "unavailable": 2, "rchar": 0, "wchar": 0}));
+        assert_eq!(report["totals"]["conn_io"], json!({"measured": 1, "unavailable": 1, "rchar": 0, "wchar": 0}));
     }
 
     #[test]

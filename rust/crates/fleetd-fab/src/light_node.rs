@@ -52,6 +52,10 @@ pub const DEFAULT_SMALL_WALL_S: u64 = 900;
 pub const CLASS_PREFERS_KEY: &str = "placement.node_class_prefers";
 pub const CLASS_RUNS_MIN_KEY: &str = "placement.node_class_runs_min";
 pub const CLASS_MEMORY_KEY: &str = "placement.node_class_memory_guard";
+pub const CLASS_WIDTH_EDGES_KEY: &str = "placement.node_class_width_edges";
+/// Doubling widths (under 8, 8-15, 16-31, 32-63, 64 and over): within one, a run's wall scales to another node's cores
+/// by the parallelism it measured (JobEngine::wall_ratio); across them the hardware differs in more than core count.
+pub const DEFAULT_CLASS_WIDTH_EDGES: &[u32] = &[8, 16, 32, 64];
 /// A class's own runs before its measured duration ranks the nodes of that class: the runs a kind needs on that class
 /// (placement.finish_runs_min names the runs of a kind anywhere), never under 2.
 pub const DEFAULT_CLASS_RUNS_MIN: u64 = 2;
@@ -208,30 +212,57 @@ pub fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
         SMALL_CORES_KEY | SMALL_WALL_KEY => Some(ok(v.is_u64(), "a nonnegative whole number")),
         SMALL_MEMORY_KEY => Some(ok(v.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0), "a nonnegative number of GB")),
         CLASS_RUNS_MIN_KEY => Some(ok(v.as_u64().is_some_and(|n| n >= DEFAULT_CLASS_RUNS_MIN), "a whole number of runs (2 or more)")),
+        CLASS_WIDTH_EDGES_KEY => Some(ok(width_edges(v).is_some(), "a list of core counts, each 1 or more, in ascending order ([] for one width)")),
         _ => None,
     }
 }
 
-/// A node's class as the catalog says it: its declared core speed, whether it is light, and its disk class. Two nodes
-/// share a class when all three agree, so a kind's measured runs pool across the nodes of the class they ran in.
+/// placement.node_class_width_edges as a list of edges: None for a value it cannot take (not a list, an edge under 1, or
+/// edges out of ascending order).
+pub fn width_edges(v: &Value) -> Option<Vec<u32>> {
+    let edges = v.as_array()?.iter().map(|e| e.as_u64().filter(|n| *n >= 1).and_then(|n| u32::try_from(n).ok())).collect::<Option<Vec<u32>>>()?;
+    edges.windows(2).all(|w| w[0] < w[1]).then_some(edges)
+}
+
+/// A node's class as the catalog says it: its declared core speed, its width, whether it is light, and its disk class.
+/// Two nodes share a class when all four agree, so a kind's measured runs pool across the nodes of the class they ran in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeClass { pub speed_milli: u32, pub light: bool, pub disk_class: String }
+pub struct NodeClass {
+    pub speed_milli: u32,
+    /// The width the node's usable cores fall in: the largest width edge at or under them (0 under the first edge).
+    pub width_from: u32,
+    /// The next edge over them, the width's end (None: the widest width, or no edges).
+    pub width_to: Option<u32>,
+    pub light: bool,
+    pub disk_class: String,
+}
 
 impl NodeClass {
-    /// The class a node's catalog row names: its declared core speed (1000 when it declares none), its light profile
-    /// (none: a build node), and its `[node.disk]` class name ("" when its row names none).
-    pub fn of(node: &NodeRecord) -> Self {
+    /// The class a node's catalog row names: its declared core speed (1000 when it declares none), the width its usable
+    /// cores (its total less its declared reserve_threads, at least 1) fall in by `edges`
+    /// (placement.node_class_width_edges), its light profile (none: a build node), and its `[node.disk]` class name (""
+    /// when its row names none). The width reads the catalog's cores only, never what is free now, so a node's class holds.
+    pub fn of(node: &NodeRecord, edges: &[u32]) -> Self {
+        let usable = node.total_cores.saturating_sub(node.reserve().threads.unwrap_or(0)).max(1);
         Self {
             speed_milli: node.catalog_speed_milli.filter(|&c| c > 0).unwrap_or(1000),
+            width_from: edges.iter().copied().take_while(|&e| e <= usable).last().unwrap_or(0),
+            width_to: edges.iter().copied().find(|&e| e > usable),
             light: profile(node).is_some(),
             disk_class: node.extra.get("disk").and_then(|d| d.get("class")).and_then(Value::as_str)
                 .unwrap_or("").to_owned(),
         }
     }
 
-    /// The class's name for a placement note: its speed, whether it is light, and its disk class.
+    /// The class's name for a placement note: its speed, its width, whether it is light, and its disk class.
     pub fn words(&self) -> String {
         let mut w = format!("speed {}", f64::from(self.speed_milli) / 1000.0);
+        match (self.width_from, self.width_to) {
+            (0, Some(to)) => w.push_str(&format!(", under {to} cores")),
+            (from, Some(to)) => w.push_str(&format!(", {from}-{} cores", to - 1)),
+            (from, None) if from > 0 => w.push_str(&format!(", {from}+ cores")),
+            _ => {}
+        }
         if self.light { w.push_str(", light"); }
         if !self.disk_class.is_empty() { w.push_str(&format!(" disk {}", self.disk_class)); }
         w
@@ -313,5 +344,30 @@ mod tests {
         off.insert(FIT_TIER_KEY.to_owned(), json!(false));
         assert!(!FitTier::read(&off, &BTreeMap::new()).small(1, 0));
         assert!(validate(SMALL_CORES_KEY, &json!(-1)).unwrap().is_err() && validate("placement.other", &json!(1)).is_none());
+    }
+
+    #[test]
+    fn a_class_reads_the_width_of_its_usable_cores() {
+        let at = |cores: u32, reserve: Option<u32>| {
+            let mut n = node(json!({}), 8.0, None, 0);
+            n.total_cores = cores;
+            if let Some(r) = reserve { n.extra.insert("reserve_threads".into(), json!(r)); }
+            n
+        };
+        let edges = DEFAULT_CLASS_WIDTH_EDGES;
+        let class = |cores, reserve| NodeClass::of(&at(cores, reserve), edges);
+        assert_eq!(class(48, None), class(40, None), "one width: 32-63");
+        assert_ne!(class(8, None), class(48, None), "a few-core node and a many-core one of one speed differ");
+        assert_ne!(class(48, None), class(48, Some(20)), "a declared reserve takes its cores out of the width");
+        assert_eq!(class(4, None).words(), "speed 1, under 8 cores");
+        assert_eq!(class(12, None).words(), "speed 1, 8-15 cores");
+        assert_eq!(class(96, None).words(), "speed 1, 64+ cores");
+        assert_eq!(NodeClass::of(&at(8, None), &[]), NodeClass::of(&at(48, None), &[]), "no edges: one width, as before");
+        assert_eq!(NodeClass::of(&at(8, None), &[]).words(), "speed 1");
+        assert_eq!(width_edges(&json!([8, 16])), Some(vec![8, 16]));
+        assert_eq!(width_edges(&json!([])), Some(vec![]));
+        for bad in [json!([16, 8]), json!([0, 8]), json!([8, 8]), json!(8), json!(["8"])] {
+            assert!(validate(CLASS_WIDTH_EDGES_KEY, &bad).unwrap().is_err(), "{bad} refused");
+        }
     }
 }

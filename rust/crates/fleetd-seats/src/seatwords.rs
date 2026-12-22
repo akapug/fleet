@@ -45,9 +45,9 @@ pub fn moved(word: &str) -> Option<CliAnswer> {
     MOVED.iter().find(|(w, _)| *w == word).map(|(w, text)| CliAnswer::refuse(2, format!("fleet seat {w}: not in 0.1 as its own verb; {text}")))
 }
 
-pub const PRIOR_VERBS: [&str; 56] = [
+pub const PRIOR_VERBS: [&str; 57] = [
     "add", "archive", "autocompact", "availability", "board", "boot-brief", "catalog", "check", "composers", "doctor",
-    "down", "face", "faces", "fold", "freeze", "grant", "helper", "identity-status", "key", "launch", "learn",
+    "down", "face", "faces", "fold", "freeze", "grant", "helper", "identity-status", "key", "launch", "lead-handoff", "learn",
     "list", "model", "molt", "mood", "names", "park", "rebind", "recipe", "recut", "rehome", "relaunch", "rename", "rerender",
     "rest", "restore-launch", "resume", "resume-turn", "role", "scrub-env", "set", "silent-drop", "spawn", "state",
     "status", "stop", "succeed", "supervise", "thaw", "toggle", "type", "unpark", "up", "where", "who", "window",

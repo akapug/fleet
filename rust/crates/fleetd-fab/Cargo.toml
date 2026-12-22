@@ -14,16 +14,23 @@ path = "src/bin/fabd.rs"
 name = "fabd-scoreboard-follow"
 path = "src/bin/fabd-scoreboard-follow.rs"
 
+# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
 
 [dependencies]
-fleetd-gates = { path = "../fleetd-gates" }
 fleetd-infra = { path = "../fleetd-infra" }
+# The land RPCs' coordinator. Never fleetd-gates: that link made every change to the gates retest fab.
+fleetd-judge = { path = "../fleetd-judge" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
-rusqlite = { version = "0.32", features = ["bundled"] }
+# The workspace's unified rusqlite feature set (backup + limits + hooks): fleetd-gates
+# brought it before fleetd-judge replaced that link, and without it `-p fleetd-fab` splits the --workspace warm slot
+# (fleetd-infra tests/feature_unification.rs).
+rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
+# Transitive feature unification (rusqlite -> hashlink -> hashbrown -> ahash -> once_cell), as the workspace pins it.
+once_cell = { version = "=1.21.4", default-features = false, features = ["std"] }
 toml = "=0.8.23"
 
 [dev-dependencies]

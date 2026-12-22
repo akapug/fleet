@@ -192,7 +192,7 @@ on("submit",async ev=>{
   a.append(el("div","meta","sending…"),el("div","txt",words));fl.add(a);$(R).append(a);bottom();
   t.value="";sr(rp=null);drawAc();say("");
   const r=ds(rm())?.room,why=await(ds(f).seat?send("dm",{seat:ds(f).seat,text:words}):was?send("reply",{room:r,to:was.id,text:words}):send("chat",{room:r,text:words}));
-  if(!why){if(win)say("",told);a.done=1;return pull();}
+  if(!why){if(win||ans?.context)say("",told);a.done=1;return pull();}
   fl.delete(a);a.remove();t.value=words+(t.value&&"\n"+t.value);rp=was;
   say("Not sent: "+why+". Your words are back in the box.");pull();
 });

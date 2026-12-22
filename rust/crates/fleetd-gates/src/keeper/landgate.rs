@@ -376,9 +376,231 @@ fn confirm(seen: &mut JudgeSeen, top: &Path, sha: &str, wall: Duration, runner: 
     }
 }
 
+
+// --------------------------------------------------------------------------- the door: a keeper revert as a p0 ticket
+
+/// The tag the keeper's door jobs carry (argv[3]), so a runner tells them from a gate job.
+pub(crate) const DOOR_TAG: &str = "keeper-revert-door";
+
+/// The revert is the keeper's own commit-tree commit, on no ref of the destination, so the door publishes it under
+/// the ticket's own ref (LAND_PUBLISH_UNPUBLISHED=1, scripts/land's publish check). Without it the door refused
+/// every keeper revert at enqueue ("is not published on URL and LAND_PUBLISH_UNPUBLISHED=0", exit 2, no ticket),
+/// which the keeper read as an uncertain answer and re-proved and re-queued each pass: a red main never reverted.
+pub(crate) fn queue_argv(top: &Path, sha: &str, subject: &str, seat: &str) -> Vec<String> {
+    door_verb(
+        top,
+        &[sha, subject, seat],
+        r#"FLEET_CHAT_NAME="$4" LAND_PRIORITY=p0 LAND_PUBLISH_UNPUBLISHED=1 exec bash scripts/land --queue "$2" -m "$3""#,
+    )
+}
+
+/// `scripts/land --withdraw TICKET REASON`: the keeper takes its own revert ticket back once main no longer needs it.
+pub(crate) fn withdraw_argv(top: &Path, ticket: &str, reason: &str, seat: &str) -> Vec<String> {
+    door_verb(top, &[ticket, reason, seat], r#"FLEET_CHAT_NAME="$4" exec bash scripts/land --withdraw "$2" "$3""#)
+}
+
+fn door_verb(top: &Path, args: &[&str; 3], tail: &str) -> Vec<String> {
+    let mut argv = vec![
+        "bash".into(),
+        "-c".into(),
+        format!(r#"cd "$1" && {tail} 2> >(tail -c {STDERR_TAIL} >&2)"#),
+        DOOR_TAG.into(),
+        top.to_string_lossy().into_owned(),
+    ];
+    argv.extend(args.iter().map(|a| (*a).to_owned()));
+    argv
+}
+
+/// What the door said to a keeper revert's --queue.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Door {
+    /// Queued as `ticket`; `answer` is the file its RESULT line will be written to, when the door named one.
+    Queued { ticket: String, answer: Option<String> },
+    /// The waiter answered at enqueue (an early conflict, a preflight red, a refusal) or the tip is on main already.
+    Answered { word: String, line: String },
+    /// No ticket and no answer: its waiter may still run.
+    Unread(String),
+}
+
+/// One read of `scripts/land --queue SHA`: `QUEUED SHA TICKET` (with `its RESULT follows in PATH` on stderr), or a
+/// `RESULT WORD SHA ...` line, else unread.
+pub(crate) fn read_queue(text: &str, code: i32, sha: &str) -> Door {
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("QUEUED") || words.next() != Some(sha) {
+            continue;
+        }
+        let Some(ticket) = words.next().filter(|t| valid_ticket(t)) else { continue };
+        let answer = text
+            .lines()
+            .find_map(|l| l.split_once("its RESULT follows in ").map(|(_, p)| p.trim()))
+            .and_then(|p| results_path(p, ticket));
+        return Door::Queued { ticket: ticket.to_owned(), answer };
+    }
+    if let Some(line) = text.lines().find(|l| l.starts_with("RESULT ")) {
+        let word = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+        return Door::Answered { word, line: bounded(line) };
+    }
+    let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    Door::Unread(format!("scripts/land --queue {} gave no ticket (exit {code}): {}", short(sha), bounded(last)))
+}
+
+/// scripts/land valid_ticket_id.
+fn valid_ticket(t: &str) -> bool {
+    t.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// The file a ticket's RESULT lands in: the queue's results/TICKET, named as such or found beside the waiter's logs/.
+fn results_path(said: &str, ticket: &str) -> Option<String> {
+    let path = Path::new(said);
+    let parent = path.parent()?;
+    match parent.file_name()?.to_str()? {
+        "results" if path.file_name()?.to_str()? == ticket => Some(said.to_owned()),
+        "logs" => Some(parent.parent()?.join("results").join(ticket).to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// What the land door says of a revert ticket it queued.
+#[derive(Debug, PartialEq)]
+pub(crate) enum DoorSaid {
+    /// Its RESULT: the word (pushed, already, red, conflict, withdrawn, ...) and the line.
+    Answered { word: String, line: String },
+    /// Still queued: its ticket is in the queue's tickets/ and nothing answered it yet.
+    Waits,
+    /// No answer anywhere and no ticket queued: the answer is lost, never "waits".
+    Lost(String),
+}
+
+/// The door's answer to `ticket`, whose RESULT the door said lands in `answer` (the queue's results/TICKET).
+/// results/TICKET is the waiter's mailbox, removed once its waiter read it (scripts/land's turn loop, `rm -f
+/// "$q/results/$id"`), so a red or conflict is gone from there by the next keeper pass. The record that outlives
+/// the waiter is the queue's land_runs.jsonl row, which answer() appends after it links the RESULT and before it
+/// unlinks the ticket (record_land_run: `ticket`, `tip`, `outcome`, `detail`). So the ticket is looked at first:
+/// one gone at that look was answered (or withdrawn, or moved to the attic, each with its row) before it, and its
+/// row is there to read.
+pub(crate) fn door_answer(answer: Option<&Path>, ticket: &str) -> DoorSaid {
+    let Some(answer) = answer else {
+        return DoorSaid::Lost(format!("its revert ticket {ticket} names no RESULT file to read"));
+    };
+    let Some(q) = answer.parent().and_then(Path::parent) else {
+        return DoorSaid::Lost(format!("its revert ticket {ticket} names no queue: {}", answer.display()));
+    };
+    let tickets = q.join("tickets");
+    let live = [ticket.to_owned(), format!(".{ticket}")].iter().any(|t| tickets.join(t).symlink_metadata().is_ok());
+    if let Some((word, line)) = result_file(answer).or_else(|| land_run(&q.join("land_runs.jsonl"), ticket)) {
+        return DoorSaid::Answered { word, line };
+    }
+    if live {
+        return DoorSaid::Waits;
+    }
+    DoorSaid::Lost(format!(
+        "the land door lost the answer to its revert ticket {ticket}: no RESULT in {}, no row in {}, and no ticket queued",
+        answer.display(),
+        q.join("land_runs.jsonl").display()
+    ))
+}
+
+/// A RESULT file's word and line, while its waiter has not read it yet.
+fn result_file(path: &Path) -> Option<(String, String)> {
+    let text = fleetd_infra::fs::read_regular(path).ok()?;
+    let line = String::from_utf8_lossy(&text).lines().next()?.trim().to_owned();
+    let word = line.strip_prefix("RESULT ")?.split_whitespace().next()?.to_owned();
+    Some((word, bounded(&line)))
+}
+
+/// The last land_runs.jsonl row for `ticket`, as its RESULT line read: `RESULT OUTCOME TIP DETAIL`.
+fn land_run(path: &Path, ticket: &str) -> Option<(String, String)> {
+    let text = fleetd_infra::fs::read_regular(path).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    text.lines().rev().filter(|l| l.contains(ticket)).find_map(|l| {
+        let row: Value = serde_json::from_str(l).ok()?;
+        if row.get("ticket").and_then(Value::as_str) != Some(ticket) {
+            return None;
+        }
+        let word = row.get("outcome").and_then(Value::as_str).filter(|w| !w.is_empty())?.to_owned();
+        let field = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+        let line = format!("RESULT {word} {} {}", field("tip"), field("detail"));
+        Some((word, bounded(line.trim_end())))
+    })
+}
+
+// --------------------------------------------------------------------------- presence of a land-gate id in a tree
+
+/// Whether the red id `land-gate.NAME` still names something in the tree at `sha`.
+pub(crate) fn presence(top: &Path, sha: &str, name: &str, bound: Duration) -> Option<bool> {
+    if name.starts_with("clippy:") || name.starts_with("check:") {
+        return Some(true);
+    }
+    let (target, rest) = name.split_once(':')?;
+    let (file, path) = rest.split_once("::")?;
+    let leaf = path.rsplit("::").next()?;
+    let word = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let target_ok = !target.is_empty()
+        && !target.starts_with('-')
+        && target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let file_ok = !file.is_empty()
+        && !file.starts_with('/')
+        && file.ends_with(".rs")
+        && file.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.starts_with('-'));
+    if !target_ok || !word(leaf) || !file_ok || sha.starts_with('-') {
+        return None;
+    }
+    let ls = git::run(top, &["ls-tree", "-r", "--name-only", "--end-of-options", sha, "--", "rust/crates"], bound, &[]);
+    if !ls.ok() {
+        return None;
+    }
+    let suffix = format!("/{file}");
+    let crates: Vec<&str> = ls
+        .out
+        .lines()
+        .filter_map(|l| l.strip_prefix("rust/crates/")?.strip_suffix(suffix.as_str()))
+        .filter(|c| !c.is_empty() && !c.contains('/'))
+        .collect();
+    let target_norm = target.replace('-', "_");
+    let named: Vec<&str> = crates.iter().copied().filter(|c| c.replace('-', "_") == target_norm).collect();
+    let dirs: Vec<String> = if named.is_empty() { &crates } else { &named }.iter().map(|c| format!("rust/crates/{c}/")).collect();
+    if dirs.is_empty() {
+        return Some(false);
+    }
+    let needle = format!("fn {leaf}");
+    let mut args = vec!["grep", "-q", "-F", "-w", "-e", needle.as_str(), "--end-of-options", sha, "--"];
+    args.extend(dirs.iter().map(String::as_str));
+    let ran = git::run(top, &args, bound, &[]);
+    match ran.code {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The door argv, run as the keeper runs it (bash, no such variable inherited), must hand scripts/land that 1; and
+    /// scripts/land's own check must still be the one this argv answers.
+    #[test]
+    fn the_door_argv_publishes_the_keepers_unpublished_revert() {
+        let land = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/land")).expect("scripts/land");
+        assert!(land.contains(r#"publish="${LAND_PUBLISH_UNPUBLISHED:-0}""#), "scripts/land's publish setting moved");
+        assert!(land.contains(r#"if [ "$publish" != 1 ] && [ -z "${LAND_STACK_LANE:-}" ]; then"#), "scripts/land's publish check moved");
+        assert!(land.contains("is not published on $url and LAND_PUBLISH_UNPUBLISHED=$publish"), "scripts/land's refusal moved");
+
+        let top = std::env::temp_dir().join(format!("keeper-door-publish-{}", std::process::id()));
+        std::fs::create_dir_all(top.join("scripts")).unwrap();
+        std::fs::write(
+            top.join("scripts/land"),
+            "echo \"publish=${LAND_PUBLISH_UNPUBLISHED:-0} priority=${LAND_PRIORITY:-} seat=${FLEET_CHAT_NAME:-} argv=$*\"\n",
+        )
+        .unwrap();
+        let argv = queue_argv(&top, SHA, "revert: land", "trunk-keeper");
+        let out = std::process::Command::new(&argv[0]).args(&argv[1..]).env_remove("LAND_PUBLISH_UNPUBLISHED").output().unwrap();
+        let _ = std::fs::remove_dir_all(&top);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said} {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(said.trim(), format!("publish=1 priority=p0 seat=trunk-keeper argv=--queue {SHA} -m revert: land"));
+    }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -430,5 +652,35 @@ mod tests {
         assert!(is_suite(&[(vec![], vec![MODULE.into()])]));
         assert!(!is_suite(&[]));
         assert!(!is_suite(&[(vec![], vec![MODULE.into(), "tests.test_a".into()])]));
+    }
+
+    #[test]
+    fn presence_accepts_hyphenated_binary_targets() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("landgate-presence-hyphen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = Cleanup(dir.clone());
+        std::fs::create_dir_all(dir.join("rust/crates/fleetd-fab/src/bin")).unwrap();
+        std::fs::write(dir.join("rust/crates/fleetd-fab/src/bin/fabd-scoreboard-follow.rs"), "#[test]\nfn follows() {}\n").unwrap();
+        let env = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@example.invalid"),
+        ];
+        let bound = Duration::from_secs(30);
+        assert!(git::run(&dir, &["init", "-q", "-b", "main"], bound, &env).ok());
+        assert!(git::run(&dir, &["add", "-A"], bound, &env).ok());
+        assert!(git::run(&dir, &["commit", "-qm", "init"], bound, &env).ok());
+        let sha = git::run(&dir, &["rev-parse", "HEAD"], bound, &env).out.trim().to_owned();
+        assert_eq!(presence(&dir, &sha, "fabd-scoreboard-follow:src/bin/fabd-scoreboard-follow.rs::follows", bound), Some(true));
+        assert_eq!(presence(&dir, &sha, "fabd-scoreboard-follow:src/bin/fabd-scoreboard-follow.rs::missing", bound), Some(false));
+        assert_eq!(presence(&dir, &sha, "-bad:src/bin/fabd-scoreboard-follow.rs::follows", bound), None);
     }
 }

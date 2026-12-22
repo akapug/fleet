@@ -45,8 +45,10 @@ pub struct BirthsSettings {
     pub seat_stop: bool,
     /// `stack.hub.births_seat_stop_s` (180): how long a seat run must hold before the stop.
     pub seat_stop_s: f64,
+    /// `stack.hub.births_seat_lead_s` (600): how long an ask may go unanswered before the seat's project lead is told.
+    pub seat_lead_s: f64,
     /// `stack.hub.births_seat_spare`: globs a process is never stopped for (comm, argv[0], `-m` module, an
-    /// interpreter's script — never a later argument).
+    /// interpreter's script, the executable's program — never a later argument).
     pub seat_spare: Vec<String>,
     /// `stack.hub.births_seat_cure`: the cure line the ask carries.
     pub seat_cure: String,
@@ -64,7 +66,15 @@ pub type Mains = Arc<dyn Fn(&str) -> std::collections::BTreeSet<u64> + Send + Sy
 pub struct SeatBar {
     pub kill: Option<Kill>,
     pub mains: Option<Mains>,
+    pub leads: Option<Leads>,
 }
+
+/// The live seats a page about a seat goes to, best first (its project's lead, then the paging order's next names).
+/// The seat itself may be one of them: the caller passes it over.
+pub type Leads = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+/// A seat cgroup's births by what was started: child kind -> (count, one argv), over every spawner in it.
+pub type Kinds = BTreeMap<String, (u64, Option<String>)>;
 
 pub const SIGSTOP: i32 = 19;
 
@@ -99,6 +109,7 @@ impl BirthsSettings {
             seat_window_s: num("stack.hub.births_seat_window_s")?,
             seat_stop: value(values, "stack.hub.births_seat_stop")?.as_bool().unwrap_or(true),
             seat_stop_s: num("stack.hub.births_seat_stop_s")?,
+            seat_lead_s: num("stack.hub.births_seat_lead_s")?,
             seat_spare: words("stack.hub.births_seat_spare")?,
             seat_cure: value(values, "stack.hub.births_seat_cure")?
                 .as_str()
@@ -174,8 +185,25 @@ pub struct SeatRun {
     /// The seat the unit is, or None (UNKNOWN — the hub item names it and nobody is asked).
     pub seat: Option<String>,
     pub span_s: f64,
+    /// The first look of those in a row, this one included, whose top spawner was this same process with its own births
+    /// at or over the bar. None: it is under the bar itself, its start time did not read, or an earlier release wrote
+    /// the row. `since` is the cgroup's and says nothing of any one process.
+    #[serde(default)]
+    pub spawner_since: Option<f64>,
     #[serde(flatten)]
     pub read: SeatUnit,
+}
+
+impl SeatRun {
+    /// Seconds the spawner has held the bar itself, None when it does not.
+    pub fn spawner_held(&self) -> Option<f64> {
+        self.spawner_since.map(|since| self.seen - since)
+    }
+
+    /// The spawner's own births/s this look: its share of the cgroup's.
+    pub fn spawner_rate(&self) -> f64 {
+        self.rate * self.read.spawner_n as f64 / self.read.n.max(1) as f64
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +234,8 @@ pub struct SliceRead {
     pub top_kid: Option<TopKid>,
     pub cpu_ms: f64,
     pub units: BTreeMap<String, SeatUnit>,
+    /// Per seat cgroup, every child kind it started this slice (the lead's page sums them over the looks).
+    pub kinds: BTreeMap<String, Kinds>,
     pub spawners: Vec<Spawner>,
     /// The stream's top root spawners by their reaped children's CPU over the slice; empty from the sampler.
     pub reapers: Vec<Spawner>,
@@ -296,6 +326,12 @@ impl SliceClock for RealClock {
 fn read(path: &Path, max: u64) -> Option<String> {
     let (bytes, _) = fleetd_infra::fs::read_no_follow(path, max, false).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The first `max` bytes of a procfs file however long it is. An argv is read this way: `read` refuses a file over its
+/// bound, so a CLI launched with a 12 KB prompt in its argv read as "argv unread" and no spare glob saw its program.
+fn head(path: &Path, max: u64) -> Option<String> {
+    Some(String::from_utf8_lossy(&fleetd_infra::fs::read_head(path, max).ok()?).into_owned())
 }
 
 fn number(path: &Path) -> Option<u64> {
@@ -484,7 +520,7 @@ fn task_row(proc: &Path, pid: u64) -> Option<(u64, String, u64)> {
 
 /// A task's argv, its NULs read as spaces, empty when it reads none (a kernel thread, a task already gone).
 fn argv(proc: &Path, pid: u64) -> Option<String> {
-    let raw = read(&proc.join(pid.to_string()).join("cmdline"), TASK_MAX)?;
+    let raw = head(&proc.join(pid.to_string()).join("cmdline"), TASK_MAX)?;
     let text = raw.split('\0').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     (!text.is_empty()).then_some(text)
 }
@@ -519,7 +555,7 @@ fn status(proc: &Path, pid: u64) -> Option<(String, u64, u64)> {
 }
 
 fn seat_argv(proc: &Path, pid: u64) -> Option<String> {
-    let raw = read(&proc.join(pid.to_string()).join("cmdline"), ARGV_MAX as u64 + 1)?;
+    let raw = head(&proc.join(pid.to_string()).join("cmdline"), ARGV_MAX as u64 + 1)?;
     let line = raw
         .split('\0')
         .filter(|p| !p.is_empty())
@@ -708,26 +744,22 @@ pub fn seat_runs(b: &mut Births, before: Option<&Births>, s: &BirthsSettings, se
             if s.seat_bar_per_s <= 0.0 || rate < s.seat_bar_per_s {
                 continue;
             }
-            let run = prior.get(unit);
-            let continuing = run.is_some_and(|r| 0.0 < at - r.seen && at - r.seen <= s.gap_s);
-            let since = if continuing { run.unwrap().since } else { at };
-            let seat = if continuing {
-                run.unwrap().seat.clone()
-            } else {
-                seat_of.and_then(|f| f(unit))
+            let run = prior.get(unit).filter(|r| 0.0 < at - r.seen && at - r.seen <= s.gap_s);
+            let mut now = SeatRun {
+                unit: unit.clone(),
+                since: run.map_or(at, |r| r.since),
+                seen: at,
+                rate,
+                seat: run.map_or_else(|| seat_of.and_then(|f| f(unit)), |r| r.seat.clone()),
+                span_s: got.span_s,
+                spawner_since: None,
+                read: row.clone(),
             };
-            out.insert(
-                unit.clone(),
-                SeatRun {
-                    unit: unit.clone(),
-                    since,
-                    seen: at,
-                    rate,
-                    seat,
-                    span_s: got.span_s,
-                    read: row.clone(),
-                },
-            );
+            if row.spawner_start.is_some() && now.spawner_rate() >= s.seat_bar_per_s {
+                let same = |r: &&SeatRun| (r.read.spawner, r.read.spawner_start) == (row.spawner, row.spawner_start);
+                now.spawner_since = run.filter(same).and_then(|r| r.spawner_since).or(Some(at));
+            }
+            out.insert(unit.clone(), now);
         }
     }
     b.seats = out;
@@ -748,35 +780,48 @@ fn seat_line(s: &BirthsSettings, b: &Births) -> String {
 }
 
 pub fn ask_text(s: &BirthsSettings, run: &SeatRun, stop_on: bool) -> String {
-    let nxt = if stop_on {
-        format!(
-            "Past {}s over the bar the hub SIGSTOPs pid {} and its tree and tells you the SIGCONT.",
-            s.seat_stop_s as i64, run.read.spawner
-        )
-    } else {
-        "stack.hub.births_seat_stop is off: nothing will be stopped.".to_owned()
+    let stop_s = s.seat_stop_s as i64;
+    let held = run.spawner_held().filter(|held| *held >= s.seat_window_s);
+    let from = match held {
+        Some(held) => format!(
+            "Spawner pid {}: `{}`, {:.0}/s itself for {}s; its top child `{}` x{} of {} it spawned in a {:.1}s slice.",
+            run.read.spawner,
+            run.read.spawner_argv.as_deref().unwrap_or("argv unread"),
+            run.spawner_rate(),
+            held as i64,
+            run.read.kid_argv.as_deref().unwrap_or(&run.read.kid),
+            run.read.kid_n,
+            run.read.spawner_n,
+            run.span_s,
+        ),
+        None => format!(
+            "No one process held the bar itself for {}s, so none is named: count all your calls.",
+            s.seat_window_s as i64
+        ),
+    };
+    let nxt = match held {
+        _ if !stop_on => "stack.hub.births_seat_stop is off: nothing will be stopped.".to_owned(),
+        Some(_) => format!(
+            "Past {stop_s}s over the bar the hub SIGSTOPs pid {} and its tree and tells you the SIGCONT.",
+            run.read.spawner
+        ),
+        None => format!("Nothing is stopped unless one process holds the bar itself for {stop_s}s."),
     };
     format!(
-        "@{} births bar: your cgroup {} has spawned {:.0}/s (bar {}, a lower bound) for {}s. Spawner pid {}: `{}`; \
-         its top child `{}` x{} of {} it spawned in a {:.1}s slice. {} {}",
+        "@{} births bar: your cgroup {} has spawned {:.0}/s (bar {}, a lower bound) for {}s. {from} {} {nxt} Still over it in \
+         {} min, your project lead is told.",
         run.seat.as_deref().unwrap_or("UNKNOWN"),
         run.unit,
         run.rate,
         fmt_g(s.seat_bar_per_s),
         (run.seen - run.since) as i64,
-        run.read.spawner,
-        run.read.spawner_argv.as_deref().unwrap_or("argv unread"),
-        run.read.kid_argv.as_deref().unwrap_or(&run.read.kid),
-        run.read.kid_n,
-        run.read.spawner_n,
-        run.span_s,
         s.seat_cure,
-        nxt
+        (s.seat_lead_s / 60.0) as i64,
     )
 }
 
 /// The stack.hub.births_seat_spare glob a process matches by what it runs: its comm, its argv[0]'s base name, or the module of a `-m <module>` (`python3.14 -m fleetd`), or the base name of its first non-flag argument (an interpreter's script: `python3.14 -I.../bin/fabd`).
-pub fn spared(s: &BirthsSettings, comm: Option<&str>, line: Option<&str>) -> Option<String> {
+pub fn spared(s: &BirthsSettings, comm: Option<&str>, line: Option<&str>, exe: Option<&str>) -> Option<String> {
     let words: Vec<&str> = line.unwrap_or("").split_whitespace().collect();
     fn base(w: &str) -> &str {
         w.rsplit('/').next().unwrap_or(w)
@@ -784,7 +829,24 @@ pub fn spared(s: &BirthsSettings, comm: Option<&str>, line: Option<&str>) -> Opt
     let mut names: Vec<String> = vec![comm.unwrap_or("").to_owned(), words.first().map(|w| base(w).to_owned()).unwrap_or_default()];
     names.extend(words.windows(2).find(|w| w[0] == "-m").map(|w| w[1].to_owned()));
     names.extend(words.iter().skip(1).find(|w| !w.starts_with('-')).map(|w| base(w).to_owned()));
+    names.extend(exe.into_iter().flat_map(program).map(str::to_owned));
     s.seat_spare.iter().find(|glob| names.iter().any(|what| !what.is_empty() && fnmatch_case(glob, what))).cloned()
+}
+
+/// The names an executable's path gives its program: its base name, and the CLI whose release it is when it is
+/// installed as `<cli>/versions/<release>`.
+fn program(exe: &str) -> Vec<&str> {
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    let mut parts = exe.rsplit('/');
+    let base = parts.next().unwrap_or(exe);
+    let cli = parts.next().filter(|dir| *dir == "versions").and_then(|_| parts.next());
+    std::iter::once(base).chain(cli).collect()
+}
+
+/// The spare glob the live process `pid` matches (`spared`), its comm, argv and executable read now.
+fn spared_now(s: &BirthsSettings, proc: &Path, pid: u64) -> Option<String> {
+    let exe = std::fs::read_link(proc.join(pid.to_string()).join("exe")).ok();
+    spared(s, comm(proc, pid).as_deref(), seat_argv(proc, pid).as_deref(), exe.as_deref().and_then(Path::to_str))
 }
 
 fn comm(proc: &Path, pid: u64) -> Option<String> {
@@ -804,6 +866,45 @@ fn children(proc: &Path, pid: u64) -> Vec<u64> {
     out
 }
 
+/// Add one reading's child kinds to a sum of them.
+pub fn add_kinds(sum: &mut Kinds, read: &Kinds) {
+    for (kind, (n, argv)) in read {
+        let row = sum.entry(kind.clone()).or_default();
+        row.0 += n;
+        if row.1.is_none() {
+            row.1.clone_from(argv);
+        }
+    }
+}
+
+/// The kinds started most, as one argv of each (its kind when none was read) and its count.
+pub fn top_kinds(kinds: &Kinds, top: usize) -> Vec<(String, u64)> {
+    let mut rows: Vec<(&String, &(u64, Option<String>))> = kinds.iter().collect();
+    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
+    rows.into_iter()
+        .take(top)
+        .map(|(kind, (n, argv))| (argv.as_ref().unwrap_or(kind).chars().take(ARGV_MAX).collect(), *n))
+        .collect()
+}
+
+/// What the lead is told when a seat's ask went unanswered: the seat, its rate and what its cgroup started most since.
+pub fn lead_text(s: &BirthsSettings, run: &SeatRun, lead: &str, asked: f64, looks: u64, commands: &[(String, u64)]) -> String {
+    let named: Vec<String> = commands.iter().map(|(what, n)| format!("`{what}` x{n}")).collect();
+    format!(
+        "@{lead} births bar: {} ({}) was asked {} min ago to batch its process starts and still spawns {:.0}/s (bar {}, a \
+         lower bound). What it started most, over {looks} slice(s) of {:.1}s since the ask: {}. Take it up with that seat: \
+         {}. This ask is reported once.",
+        run.seat.as_deref().unwrap_or("UNKNOWN"),
+        run.unit,
+        ((run.seen - asked) / 60.0) as i64,
+        run.rate,
+        fmt_g(s.seat_bar_per_s),
+        run.span_s,
+        if named.is_empty() { "unread".to_owned() } else { named.join(", ") },
+        s.seat_cure,
+    )
+}
+
 /// SIGSTOP a seat's spawner and its descendants: (stopped pids, None), or ([], why not).
 pub fn stop_tree(
     s: &BirthsSettings,
@@ -820,6 +921,9 @@ pub fn stop_tree(
     if pid <= 1 || pid == me || pid > i32::MAX as u64 {
         return (Vec::new(), Some(format!("pid {pid} is init or this resident")));
     }
+    if !run.spawner_held().is_some_and(|held| held >= s.seat_stop_s) {
+        return (Vec::new(), Some(format!("pid {pid} did not hold the bar itself for {}s", s.seat_stop_s as i64)));
+    }
     let seat_mains: std::collections::BTreeSet<u64> =
         run.seat.as_deref().and_then(|seat| mains.map(|m| m(seat))).unwrap_or_default();
     if seat_mains.contains(&pid) {
@@ -831,7 +935,7 @@ pub fn stop_tree(
     if cgroup(proc, pid).as_deref() != Some(run.unit.as_str()) {
         return (Vec::new(), Some(format!("pid {pid} has left {}", run.unit)));
     }
-    if let Some(glob) = spared(s, comm(proc, pid).as_deref(), seat_argv(proc, pid).as_deref()) {
+    if let Some(glob) = spared_now(s, proc, pid) {
         return (Vec::new(), Some(format!("pid {pid} matches stack.hub.births_seat_spare '{glob}'")));
     }
     let mut order = vec![pid];
@@ -852,7 +956,7 @@ pub fn stop_tree(
                 || p == me
                 || p > i32::MAX as u64
                 || cgroup(proc, p).as_deref() != Some(run.unit.as_str())
-                || spared(s, comm(proc, p).as_deref(), seat_argv(proc, p).as_deref()).is_some()
+                || spared_now(s, proc, p).is_some()
                 || seat_mains.contains(&p))
         {
             continue;
@@ -871,11 +975,13 @@ pub fn stop_tree(
 
 pub fn stop_text(s: &BirthsSettings, run: &SeatRun, stopped: &[u64], why: Option<&str>) -> String {
     let head = format!(
-        "@{} births bar: {} ran {:.0}/s for {}s, past the {}s stop line.",
+        "@{} births bar: {} ran {:.0}/s for {}s, its spawner {:.0}/s itself for {}s, past the {}s stop line.",
         run.seat.as_deref().unwrap_or("UNKNOWN"),
         run.unit,
         run.rate,
         (run.seen - run.since) as i64,
+        run.spawner_rate(),
+        run.spawner_held().unwrap_or(0.0) as i64,
         s.seat_stop_s as i64
     );
     let argv = run.read.spawner_argv.as_deref().unwrap_or("argv unread");
@@ -1103,6 +1209,7 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
     let mut owned = 0u64;
     let mut roots: Vec<Spawner> = Vec::new();
     let mut seat_rows: BTreeMap<String, BTreeMap<u64, &SpawnRow>> = BTreeMap::new();
+    let mut kinds: BTreeMap<String, Kinds> = BTreeMap::new();
     let measure_cores = !cut && span > 0.0;
     let mut total_cores = measure_cores.then_some(0.0);
     for (pid, row) in &rolled {
@@ -1115,6 +1222,7 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
         *counts.entry(unit.clone()).or_default() += row.n;
         if seat_unit(unit) {
             seat_rows.entry(unit.clone()).or_default().insert(*pid, row);
+            add_kinds(kinds.entry(unit.clone()).or_default(), &row.kids);
         }
         let child_cores = if measure_cores {
             task_row(proc, *pid).and_then(|(start, _, after)| {
@@ -1209,6 +1317,7 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
         top_kid,
         cpu_ms: spent(clock, cpu0),
         units,
+        kinds,
         spawners: roots,
         reapers,
         short_lived_cores: total_cores,
@@ -1313,6 +1422,10 @@ fn sample_ids(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, fallb
             .max_by(|((_, ka), (ca, _)), ((_, kb), (cb, _))| ca.cmp(cb).then_with(|| kb.cmp(ka)))
             .map(|((_, kind), (count, sample_argv))| TopKid { kind: kind.clone(), count: *count, sample_argv: sample_argv.clone() })
     });
+    let mut kinds: BTreeMap<String, Kinds> = BTreeMap::new();
+    for ((unit, kind), row) in kids.into_iter().filter(|((unit, _), _)| seat_unit(unit)) {
+        kinds.entry(unit).or_default().insert(kind, row);
+    }
     Slice::Read(SliceRead {
         span_s: clock.wall() - t0,
         births,
@@ -1327,6 +1440,7 @@ fn sample_ids(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, fallb
         top_kid,
         cpu_ms: spent(clock, cpu0),
         units,
+        kinds,
         spawners: Vec::new(),
         reapers: Vec::new(),
         short_lived_cores: None,

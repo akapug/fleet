@@ -23,6 +23,7 @@ const PENDING: &str = "proxy-usage.pending.jsonl";
 const GATE_HEADER: &str = "X-Fleet-Keygate";
 const FILE_READ_MAX: u64 = 4 * 1024 * 1024;
 const SEAT_CACHE_MAX: usize = 512;
+pub(crate) const SEEN_CACHE_MAX: usize = SEAT_CACHE_MAX;
 const CONFIG_CACHE_MAX: usize = 128;
 const AUTH_CACHE_MAX: usize = 512;
 
@@ -334,6 +335,11 @@ fn curate(record: &Value, accounts: &HashMap<String, String>) -> Option<Map<Stri
         };
         if let Some(val) = chosen { kept.insert(key.to_owned(), val); }
     }
+    if let Some(block) = obj.get("allowance_details") {
+        if let Some(folded) = crate::goallowance::allowance_of(&json!({"allowance_details": block})) {
+            kept.insert("allowance".into(), folded);
+        }
+    }
     Some(kept)
 }
 
@@ -558,6 +564,7 @@ impl ProxyUsageMeter {
         let mut total_persisted = 0usize;
         let mut wrote_any = false;
         let mut skipped = 0usize;
+        let mut active_seats: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (family, seat, dir) in sidecars(&self.global, &self.state_root) {
             // An archived seat has no proxy to pop: skipping it is the whole answer.
             // A record that will not read is UNKNOWN, never "not archived": the seat is read as it always was,
@@ -566,6 +573,7 @@ impl ProxyUsageMeter {
                 skipped += 1;
                 continue;
             }
+            active_seats.insert(seat.clone());
             let cfg_path = dir.join("config.yaml");
             let cfg = read_config_snap(&cfg_path);
             let (accounts, faults) = pool_accounts(&cfg);
@@ -609,7 +617,23 @@ impl ProxyUsageMeter {
                 let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
                 match seen.get(&seat) {
                     Some(last) if *last == answer => false,
-                    _ => { seen.insert(seat.clone(), answer); true }
+                    _ => {
+                        if !seen.contains_key(&seat) {
+                            while seen.len() >= SEEN_CACHE_MAX {
+                                let Some(evict) = seen
+                                    .keys()
+                                    .find(|k| !active_seats.contains(*k))
+                                    .cloned()
+                                    .or_else(|| seen.keys().next().cloned())
+                                else {
+                                    break;
+                                };
+                                seen.remove(&evict);
+                            }
+                        }
+                        seen.insert(seat.clone(), answer);
+                        true
+                    }
                 }
             };
             // A later page can fail the same way on successive passes. Only the read marker
@@ -731,6 +755,11 @@ impl ProxyUsageMeter {
                 }
             }
         }
+        // Prune departed and archived seats from `seen` each pass so the map never accumulates dead seat history.
+        {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.retain(|seat, _| active_seats.contains(seat));
+        }
         if wrote_any {
             touch_daily_stamp(&self.global, now + t0.elapsed().as_secs_f64());
         }
@@ -818,6 +847,18 @@ mod tests {
         let got: Vec<String> = sidecars(&global, &state).into_iter().map(|(_, seat, _)| seat).collect();
         let _ = fs::remove_dir_all(&global);
         assert_eq!(got, vec![".hidden-ok".to_owned()]);
+    }
+
+    #[test]
+    fn a_ledger_row_carries_the_proxys_allowance_details_as_its_allowance() {
+        let accounts = HashMap::new();
+        let rec = json!({"timestamp": "2026-11-19T13:10:40Z", "model": "glm-5.3", "provider": "opencode-go",
+                         "allowance_details": {"allowance": 0.0123, "list_cost": 0.03, "billing_source": "go"}});
+        let row = request_event("subq", "s", Some(1), Some(2), &rec, 1_763_500_000.0, &accounts).expect("a row");
+        assert_eq!(row["allowance"], json!({"counted": 0.0123, "billing_source": "go"}));
+        assert!(row.get("allowance_details").is_none(), "the raw queue field is not copied; the reader's block is");
+        let plain = request_event("subq", "s", Some(1), Some(2), &json!({"timestamp": "2026-11-19T13:10:45Z", "model": "glm-5.3"}), 1_763_500_000.0, &accounts).unwrap();
+        assert!(plain.get("allowance").is_none(), "no field is no allowance, never a zero");
     }
 
     fn thread_rchar(comm_prefix: &str) -> Option<u64> {
@@ -1041,6 +1082,24 @@ mod tests {
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = srv.join();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_curated_record_keeps_the_proxys_allowance_details_as_its_allowance() {
+        let accounts = HashMap::new();
+        let rec = json!({"timestamp": "2026-11-19T13:10:40Z", "model": "glm-5.3", "source": "cred:12345678",
+                         "allowance_details": {"allowance": 0.0123, "list_cost": 0.03, "billing_source": "go"}});
+        let kept = curate(&rec, &accounts).expect("the record curates");
+        assert_eq!(kept.get("allowance"), Some(&json!({"counted": 0.0123, "billing_source": "go"})));
+        assert!(kept.get("allowance_details").is_none(), "the raw queue field is not copied; the reader's block is");
+        let row = request_event("subq", "s", Some(1), Some(2), &rec, 1_763_500_000.0, &accounts).expect("a row");
+        assert_eq!(row["allowance"], json!({"counted": 0.0123, "billing_source": "go"}));
+
+        let plain = curate(&json!({"timestamp": "2026-11-19T13:10:45Z", "model": "glm-5.3"}), &accounts).unwrap();
+        assert!(plain.get("allowance").is_none(), "no field is no allowance, never a zero");
+
+        let wordless = curate(&json!({"allowance_details": {"allowance": "0.5"}}), &accounts).unwrap();
+        assert!(wordless.get("allowance").is_none(), "a non-number is not an allowance: {wordless:?}");
     }
 
     #[test]
@@ -1502,5 +1561,76 @@ mod tests {
             let _ = handle.join();
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_usage_seen_prunes_departed_seats_and_enforces_cap() {
+        let root = std::env::temp_dir().join(format!(
+            "proxyusage-seen-bound-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("seats")).unwrap();
+        let register = fleetd_seats::record::Register::new(root.join("seats"), root.join("seats"));
+        let add_seat = |name: &str| {
+            let dir = root.join("seats").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            // Empty config.yaml -> immediate UNREADABLE ("config names no port") with zero network I/O.
+            fs::write(dir.join("config.yaml"), "").unwrap();
+            let mut rec = json!({
+                "seat": name,
+                "family": "codex",
+                "harness": "claude-proxy",
+                "directory": dir.to_str().unwrap(),
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            fleetd_seats::record::put_map(&register, name, &mut rec).unwrap();
+        };
+
+        add_seat("live-a");
+        add_seat("archived-b");
+        add_seat("departed-c");
+
+        let meter = ProxyUsageMeter::new(root.clone(), root.clone());
+        let _ = meter.run_pass(now_epoch_f64());
+        assert_eq!(meter.seen.lock().unwrap().len(), 3, "pass 1 should record all three live seats");
+
+        // Archive one seat and remove another; the next pass must prune both from `seen`.
+        fleetd_seats::record::archive_mark(
+            &root,
+            "archived-b",
+            "archived for seen-bound test",
+            "test",
+            "test",
+            now_epoch_f64(),
+        )
+        .unwrap();
+        fs::remove_file(root.join("seats").join("departed-c.json")).unwrap();
+        let _ = meter.run_pass(now_epoch_f64());
+        {
+            let held = meter.seen.lock().unwrap();
+            assert_eq!(
+                held.len(),
+                1,
+                "departed and archived seats must be pruned from seen: {:?}",
+                held.keys().collect::<Vec<_>>()
+            );
+            assert!(held.contains_key("live-a"));
+        }
+
+        // Exceed SEAT_CACHE_MAX with distinct live seats; `seen` must remain capped at SEAT_CACHE_MAX.
+        for idx in 0..(SEAT_CACHE_MAX + 8) {
+            add_seat(&format!("burst-{idx:04}"));
+        }
+        let _ = meter.run_pass(now_epoch_f64());
+        let final_len = meter.seen.lock().unwrap().len();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            final_len <= SEAT_CACHE_MAX,
+            "proxyusage.seen grew past cap ({SEAT_CACHE_MAX}): got {final_len}"
+        );
     }
 }

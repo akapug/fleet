@@ -378,30 +378,47 @@ impl Notary {
             Ok(line) => line,
             Err(e) => return status_read_error(seat, e),
         };
-        let genesis = if first.iter().all(u8::is_ascii_whitespace) {
-            None
-        } else {
-            Some(chain::row(&first).map_err(|e| unreadable(seat, &e))?)
-        };
-        let log_id = genesis.as_ref().filter(|g| chain::text(g, "k") == Some("g")).and_then(|g| chain::text(g, "log")).filter(|l| !l.is_empty());
-        let (Some(genesis), Some(log_id)) = (genesis.as_ref(), log_id) else {
-            return Err(answer(vec![format!("{seat}: the notary log does not open with its genesis row: ALTERED at entry 0")], 1));
-        };
+        let genesis = parse_genesis_identity(seat, &first)?;
         let budget = if audit { limits.witness_call } else { limits.witness_budget };
         let read = match setting {
-            Some(s) => self.witnesses.rows_with_lookup(&limits.witness_root, log_id, audit, limits.pages, budget, Some(s)),
-            None => self.witnesses.rows(&limits.witness_root, log_id, audit, limits.pages, budget),
+            Some(s) => self.witnesses.rows_with_lookup(&limits.witness_root, &genesis.log_id, audit, limits.pages, budget, Some(s)),
+            None => self.witnesses.rows(&limits.witness_root, &genesis.log_id, audit, limits.pages, budget),
         };
         let (witnessed, pk, witness_id, how) = match read {
             Ok(r) => (Some(witness::py(&r.rows)), r.pk, r.id, Some(r.read)),
             Err(why) => (None, None, why, None),
         };
+        // If an active seat appended to the log during the witness RPC, reopen the verification
+        // snapshot under the remaining byte budget and verify the genesis identity (`log`, `param`,
+        // `pk`) is unchanged; `refresh_target` still enforces `target.stable()` over the local read.
+        if let Err(err) = target.stable() {
+            if chain::unknown(&err).is_none() {
+                return status_read_error(seat, err);
+            }
+            let remaining = (!audit).then(|| target.remaining_budget());
+            drop(target);
+            target = match Snapshot::open(path, remaining) {
+                Ok(fresh) => fresh,
+                Err(e) => return status_read_error(seat, e),
+            };
+            let fresh_first = match target.first_line() {
+                Ok(line) => line,
+                Err(e) => return status_read_error(seat, e),
+            };
+            let fresh_genesis = parse_genesis_identity(seat, &fresh_first)?;
+            if fresh_genesis != genesis {
+                return status_read_error(seat, chain::moved_error());
+            }
+        }
         let bad_value = || answer(vec![format!("{seat}: the notary log could not be read: ValueError")], 3);
-        let param_name = chain::text(genesis, "param")
-            .filter(|p| !p.is_empty())
-            .unwrap_or(&limits.param);
+        let param_name = genesis.param.as_deref().unwrap_or(&limits.param);
         let param = fleetd_infra::slhdsa::param(param_name).ok_or_else(bad_value)?;
-        let box_hex = witnessed.iter().flatten().find_map(|w| chain::text(w, "box_pk").filter(|k| !k.is_empty())).or_else(|| chain::text(genesis, "pk")).unwrap_or("");
+        let box_hex = witnessed
+            .iter()
+            .flatten()
+            .find_map(|w| chain::text(w, "box_pk").filter(|k| !k.is_empty()))
+            .or(genesis.pk.as_deref())
+            .unwrap_or("");
         let (box_pk, witness_pk) = fleetd_infra::crypto::hex_decode_lower(box_hex).zip(pk.as_deref().map_or(Some(None), |p| fleetd_infra::crypto::hex_decode_lower(p).map(Some))).ok_or_else(bad_value)?;
         let (words, at, entries, cold) = if audit && witnessed.is_none() {
             match target.count_entries(limits.read_chunk) {
@@ -503,6 +520,37 @@ fn py_str(v: &PyJson) -> String {
         PyJson::Int(d) => d.clone(),
         other => pyjson::dumps_spaced(other),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GenesisIdentity {
+    log_id: String,
+    param: Option<String>,
+    pk: Option<String>,
+}
+
+fn parse_genesis_identity(seat: &str, first: &[u8]) -> Result<GenesisIdentity, CliAnswer> {
+    let genesis = if first.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        Some(chain::row(first).map_err(|e| unreadable(seat, &e))?)
+    };
+    let log_id = genesis
+        .as_ref()
+        .filter(|g| chain::text(g, "k") == Some("g"))
+        .and_then(|g| chain::text(g, "log"))
+        .filter(|l| !l.is_empty());
+    let (Some(genesis), Some(log_id)) = (genesis.as_ref(), log_id) else {
+        return Err(answer(
+            vec![format!("{seat}: the notary log does not open with its genesis row: ALTERED at entry 0")],
+            1,
+        ));
+    };
+    Ok(GenesisIdentity {
+        log_id: log_id.to_owned(),
+        param: chain::text(genesis, "param").filter(|p| !p.is_empty()).map(str::to_owned),
+        pk: chain::text(genesis, "pk").map(str::to_owned),
+    })
 }
 
 struct StatusCheck {

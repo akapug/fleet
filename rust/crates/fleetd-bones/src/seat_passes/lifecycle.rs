@@ -779,19 +779,99 @@ impl RowFields for Map<String, Value> {
     }
 }
 
-/// A proposal survives handoffs and project moves. Only the proposing seat's current
-/// request to this project's lead waits on confirmation, not its other claimants.
-pub fn awaiting_close_confirmation(row: &Map<String, Value>, project: &str, seat: &str) -> bool {
-    awaiting_close_fields(row, project, seat)
+fn canonical_seat<'a>(name: &'a str, seat_aliases: &'a BTreeMap<String, String>) -> &'a str {
+    if seat_aliases.is_empty() {
+        return name;
+    }
+    seat_aliases
+        .get(&name.to_lowercase())
+        .map(String::as_str)
+        .unwrap_or(name)
 }
 
-fn awaiting_close_fields(row: &impl RowFields, project: &str, seat: &str) -> bool {
-    row.field("ev").and_then(Value::as_str) == Some("close_proposal")
-        && row.field("close_proposal").is_some_and(|proposal| {
-            proposal["project"].as_str() == Some(project)
-                && proposal["by"].as_str().is_some_and(|by| by.eq_ignore_ascii_case(seat))
-        })
-        && row.field("by").and_then(Value::as_str).is_some_and(|by| by.eq_ignore_ascii_case(seat))
+fn same_seat(a: &str, b: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || canonical_seat(a, seat_aliases).eq_ignore_ascii_case(canonical_seat(b, seat_aliases))
+}
+
+/// A proposal survives handoffs, project moves, seat renames, and machine trunk proofs. Only the
+/// proposing seat's (or its rename-lineage alias's) current request to this project's lead waits on
+/// confirmation, not its other claimants.
+pub fn awaiting_close_confirmation(
+    row: &Map<String, Value>,
+    seat: &str,
+    seat_aliases: &BTreeMap<String, String>,
+    project_matches: impl FnMut(&str) -> bool,
+) -> bool {
+    awaiting_close_fields_with(row, seat, seat_aliases, project_matches)
+}
+
+fn awaiting_close_fields_with(
+    row: &impl RowFields,
+    seat: &str,
+    seat_aliases: &BTreeMap<String, String>,
+    mut project_matches: impl FnMut(&str) -> bool,
+) -> bool {
+    let Some(proposal) = row.field("close_proposal") else {
+        return false;
+    };
+    let proposal_matches = proposal["project"]
+        .as_str()
+        .is_some_and(&mut project_matches)
+        && proposal["by"]
+            .as_str()
+            .is_some_and(|by| same_seat(by, seat, seat_aliases));
+    if !proposal_matches {
+        return false;
+    }
+    match row.field("ev").and_then(Value::as_str) {
+        Some("close_proposal") => row
+            .field("by")
+            .and_then(Value::as_str)
+            .is_some_and(|by| same_seat(by, seat, seat_aliases)),
+        Some("observed") => {
+            // Machine trunk proof (`observed.rank == "measured"`) stamps top-level `ev` and `by`
+            // without retiring an open close proposal. CLI observations (`rank == "told"`), unranked
+            // observations, and any comment posted after `close_proposal.at` still supersede it.
+            let Some(observed) = row.field("observed").and_then(Value::as_object) else {
+                return false;
+            };
+            if observed.get("rank").and_then(Value::as_str) != Some("measured") {
+                return false;
+            }
+            if let (Some(row_by), Some(obs_by)) = (
+                row.field("by").and_then(Value::as_str),
+                observed.get("by").and_then(Value::as_str),
+            ) {
+                if !row_by.eq_ignore_ascii_case(obs_by) {
+                    return false;
+                }
+            }
+            let proposal_at = proposal.get("at").and_then(parse_ts_epoch);
+            if let (Some(prop_at), Some(obs_at)) = (
+                proposal_at,
+                observed.get("ts").and_then(parse_ts_epoch),
+            ) {
+                if obs_at < prop_at {
+                    return false;
+                }
+            }
+            let superseded_by_comment = proposal_at.is_some_and(|prop_at| {
+                row.field("comments")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .any(|c| {
+                        c.get("at")
+                            .or_else(|| c.get("ts"))
+                            .and_then(parse_ts_epoch)
+                            .is_some_and(|at| at > prop_at)
+                    })
+            });
+            !superseded_by_comment
+        }
+        _ => false,
+    }
 }
 
 fn filed_at_fields(row: &impl RowFields) -> f64 {
@@ -924,14 +1004,32 @@ pub struct IdleIndex {
 
 impl IdleIndex {
     pub fn build(rows: &BTreeMap<String, Value>, include_stale: bool) -> Self {
-        Self::build_from(rows.iter(), include_stale)
+        let empty = BTreeMap::new();
+        Self::build_from_with(rows.iter(), include_stale, &empty, |a, b| a == b)
     }
 
     pub fn build_maps<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, include_stale: bool) -> Self {
-        Self::build_from(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale)
+        let empty = BTreeMap::new();
+        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, &empty, |a, b| a == b)
     }
 
-    fn build_from<'a, R: RowFields + 'a>(rows: impl IntoIterator<Item = (&'a String, &'a R)>, include_stale: bool) -> Self {
+    /// [`Self::build_maps`] with rename-lineage seat aliases and project alias matching for
+    /// close-proposal confirmation checks.
+    pub fn build_maps_resolved<R: std::borrow::Borrow<Map<String, Value>>>(
+        rows: &BTreeMap<String, R>,
+        include_stale: bool,
+        seat_aliases: &BTreeMap<String, String>,
+        same_project: impl FnMut(&str, &str) -> bool,
+    ) -> Self {
+        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, seat_aliases, same_project)
+    }
+
+    fn build_from_with<'a, R: RowFields + 'a>(
+        rows: impl IntoIterator<Item = (&'a String, &'a R)>,
+        include_stale: bool,
+        seat_aliases: &BTreeMap<String, String>,
+        mut same_project: impl FnMut(&str, &str) -> bool,
+    ) -> Self {
         let mut idx = Self::default();
         for (rid, row) in rows {
             let st = row.field("status").and_then(Value::as_str).unwrap_or("");
@@ -957,8 +1055,12 @@ impl IdleIndex {
             }
             if st == "open" && !carried && !has_active_blocker(row) && !has_blocked_marker(row) {
                 let project = row.field("project").and_then(Value::as_str).filter(|p| !p.is_empty());
-                let actionable = |seat: &str| !project.is_some_and(|p| awaiting_close_fields(row, p, seat));
-                if !marks.is_empty() || owner.as_deref().is_some_and(actionable) {
+                let mut actionable = |seat: &str| {
+                    !project.is_some_and(|p| {
+                        awaiting_close_fields_with(row, seat, seat_aliases, |prop_proj| same_project(prop_proj, p))
+                    })
+                };
+                if !marks.is_empty() || owner.as_deref().is_some_and(&mut actionable) {
                     let entry = HeldRow {
                         filed_at: filed_at_fields(row),
                         rid: rid.clone(),
@@ -970,8 +1072,10 @@ impl IdleIndex {
                             idx.unstarted.entry(own.to_lowercase()).or_default().push(entry);
                         }
                     } else {
-                        for s in marks.iter().filter(|s| actionable(s)) {
-                            idx.unstarted.entry(s.clone()).or_default().push(entry.clone());
+                        for s in marks.iter() {
+                            if actionable(s) {
+                                idx.unstarted.entry(s.clone()).or_default().push(entry.clone());
+                            }
                         }
                     }
                 }

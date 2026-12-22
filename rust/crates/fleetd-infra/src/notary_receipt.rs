@@ -270,10 +270,12 @@ fn verify_pre_tree(common_dir: &Path, sha: &str, key: Option<&[u8]>) -> PreTree 
         return PreTree::Done(Read::is("usage", "SHA must be forty or sixty four hexadecimal characters"));
     }
     let path = common_dir.join(VERDICTS).join(format!("{sha}.json"));
-    let raw = match crate::fs::read_no_follow(&path, MAX_BYTES, false) {
-        Ok((bytes, false)) => bytes,
-        Ok((_, true)) => return PreTree::Done(Read::is("altered", "record too large")),
+    let raw = match crate::filecache::read_bounded(&path, MAX_BYTES) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PreTree::Done(Read::is("absent", "no receipt")),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return PreTree::Done(Read::is("altered", "record too large"));
+        }
         // A present but non-regular path or a symlink is ALTERED; genuine I/O failures stay UNREADABLE.
         Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::EISDIR)) => {
             return PreTree::Done(Read::is("altered", "OSError"));
@@ -283,10 +285,10 @@ fn verify_pre_tree(common_dir: &Path, sha: &str, key: Option<&[u8]>) -> PreTree 
         }
         Err(_) => return PreTree::Done(Read::is("unreadable", "OSError")),
     };
-    let Ok(text) = String::from_utf8(raw) else {
+    let Ok(text) = std::str::from_utf8(&raw) else {
         return PreTree::Done(Read::is("altered", "receipt is not UTF-8"));
     };
-    let Some(record) = pyjson::loads(&text) else {
+    let Some(record) = pyjson::loads(text) else {
         return PreTree::Done(Read::is("altered", "receipt does not read as JSON"));
     };
     if let Some(field) = duplicate(&record) {
@@ -317,7 +319,7 @@ fn verify_pre_tree(common_dir: &Path, sha: &str, key: Option<&[u8]>) -> PreTree 
     if record.get("head").and_then(PyJson::as_str) != Some(sha) {
         return PreTree::Done(Read::is("altered", "record names another SHA"));
     }
-    PreTree::NeedTree { record, raw: text }
+    PreTree::NeedTree { record, raw: text.to_owned() }
 }
 
 /// Complete verification after checking the checkout's commit tree SHA.

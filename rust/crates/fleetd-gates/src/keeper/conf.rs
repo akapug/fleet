@@ -66,6 +66,9 @@ pub struct Conf {
     pub auto_revert: bool,
     /// `tasks.trunk_keeper.overdue_retries` (1): other-node retries for overdue jobs.
     pub overdue_retries: i64,
+    /// `tasks.trunk_keeper.overdue_finish_s` (5400): seconds without a FINISHED keeper run (any verdict, or a quiet-main
+    /// heartbeat) past which the resident `trunk-keeper-overdue` incident pages: the keeper stopped, not main busy.
+    pub overdue_finish_s: i64,
     /// `tasks.trunk_keeper.cancelled_retries` (1): resubmits for cancelled jobs.
     pub cancelled_retries: i64,
     /// `tasks.trunk_keeper.reconcile_ambiguous` (true) and `reconcile_timeout_s` (30).
@@ -115,6 +118,23 @@ pub struct Conf {
     pub revert_demote_overrides: i64,
     pub revert_demote_rate: f64,
     pub revert_override_window_days: i64,
+    /// `tasks.trunk_keeper.capacity_timeout_s` (30): seconds one `fab capacity --json` probe may run while a verdict
+    /// pass sizes its parts; past it the pass sizes without the load map.
+    pub capacity_timeout_s: i64,
+    /// `tasks.trunk_keeper.min_job_s` (1): the least wall left before a job request is sent; under it the request is
+    /// skipped unread. 0 sends whatever wall remains.
+    pub min_job_s: i64,
+    /// `tasks.trunk_keeper.incremental_lock_s` (300): seconds an incremental rejudge may wait on the incremental
+    /// lock before it reports one in flight; the lock's poll stays INCREMENTAL_LOCK_POLL.
+    pub incremental_lock_s: i64,
+    /// `tasks.trunk_keeper.clock_ahead_days` (0): how many days ahead the one background suite run a day lives (keeper/ahead.rs);
+    /// 0 asks for none. It ships off until one whole run is proven by hand; 30 is the value meant.
+    pub clock_ahead_days: i64,
+    /// `tasks.trunk_keeper.clock_ahead_wall_min` (240): that job's wall, in minutes.
+    pub clock_ahead_wall_min: i64,
+    /// `tasks.trunk_keeper.wake_timeout_s` (1): seconds the `systemctl --user start` request that wakes attribution may
+    /// run before it is abandoned (wake.rs still floors the bound at 1 s).
+    pub wake_timeout_s: i64,
 }
 
 impl Default for Conf {
@@ -150,6 +170,7 @@ impl Default for Conf {
             logs_kept: 50,
             auto_revert: true,
             overdue_retries: 1,
+            overdue_finish_s: 5400,
             cancelled_retries: 1,
             reconcile_ambiguous: true,
             reconcile_timeout_s: 30,
@@ -180,6 +201,12 @@ impl Default for Conf {
             revert_demote_overrides: 2,
             revert_demote_rate: 0.34,
             revert_override_window_days: 7,
+            capacity_timeout_s: 30,
+            min_job_s: 1,
+            incremental_lock_s: 300,
+            clock_ahead_days: 0,
+            clock_ahead_wall_min: 240,
+            wake_timeout_s: 1,
         }
     }
 }
@@ -239,6 +266,7 @@ impl Conf {
             ("min_gap_s", 0, 86400, &mut c.min_gap_s),
             ("logs_kept", 1, 10000, &mut c.logs_kept),
             ("overdue_retries", 0, 5, &mut c.overdue_retries),
+            ("overdue_finish_s", 600, 86400, &mut c.overdue_finish_s),
             ("cancelled_retries", 0, 5, &mut c.cancelled_retries),
             ("reconcile_timeout_s", 1, 300, &mut c.reconcile_timeout_s),
             ("pass_bound_margin_s", 0, 86400, &mut c.pass_bound_margin_s),
@@ -261,6 +289,12 @@ impl Conf {
             ("throughput_max_age_s", 0, 2592000, &mut c.throughput_max_age_s),
             ("revert_demote_overrides", 1, 1000, &mut c.revert_demote_overrides),
             ("revert_override_window_days", 1, 365, &mut c.revert_override_window_days),
+            ("capacity_timeout_s", 1, 300, &mut c.capacity_timeout_s),
+            ("min_job_s", 0, 300, &mut c.min_job_s),
+            ("incremental_lock_s", 1, 3600, &mut c.incremental_lock_s),
+            ("clock_ahead_days", 0, 365, &mut c.clock_ahead_days),
+            ("clock_ahead_wall_min", 10, 1440, &mut c.clock_ahead_wall_min),
+            ("wake_timeout_s", 1, 60, &mut c.wake_timeout_s),
         ] {
             if let Some(n) = int(&k(key), min, max) {
                 *slot = n;

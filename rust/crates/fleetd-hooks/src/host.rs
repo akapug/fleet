@@ -252,13 +252,20 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
-    /// The two event spellings a rule may name: `Event`, or `Event:Tool`.
+    /// The two event spellings a rule may name: `Event`, or `Event:Tool` (an MCP server's tools fire a `Tool` ending
+    /// in `__`, the `mcp__<server>__` family prefix, exactly as the selection matches them).
     pub fn reads(&self, event: &str, tool: Option<&str>) -> bool {
         let whole = match tool {
             Some(tool) => format!("{event}:{tool}"),
             None => event.to_string(),
         };
-        self.events.iter().any(|on| on == event || *on == whole)
+        self.events.iter().any(|on| {
+            on == event
+                || *on == whole
+                || on.split_once(':').is_some_and(|(ev, named)| {
+                    ev == event && named.ends_with("__") && tool.is_some_and(|t| t.starts_with(named))
+                })
+        })
     }
 }
 

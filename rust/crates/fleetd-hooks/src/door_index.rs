@@ -465,7 +465,7 @@ fn file_stamp(path: &Path) -> (FileStamp, bool) {
                 .and_then(|ns| ns.checked_add(u64::try_from(meta.ctime_nsec()).unwrap_or(0)));
             let changed_s = (meta.mtime() as f64 + meta.mtime_nsec() as f64 * 1e-9)
                 .max(meta.ctime() as f64 + meta.ctime_nsec() as f64 * 1e-9);
-            let settled = wall_now_s() - changed_s >= 2.0;
+            let settled = wall_now_s() - changed_s >= fleetd_infra::filecache::RACY_S;
             ((true, mtime_ns, ctime_ns, Some(meta.len()), Some(meta.ino())), settled)
         }
         Err(_) => ((false, None, None, None, None), true),

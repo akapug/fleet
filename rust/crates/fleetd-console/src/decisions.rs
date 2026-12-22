@@ -647,7 +647,7 @@ impl DecisionStore {
                     else { json!({"text": w.passage.as_str(), "at": "", "found": false}) }
                 });
                 json!({
-                    "id": id, "title": str_field(row, "title"),
+                    "id": id, "title": format!("{}{}", intent_prefix_dec(row), str_field(row, "title")),
                     "words": words.unwrap_or(Value::Null),
                     "state": str_field(row, "state"), "owner": owner,
                     // `due` as the task record carries it: a NUMBER (`fab task list --json` writes 1797480000), and
@@ -1460,6 +1460,11 @@ impl ConsoleDoorBackend {
         Self { decisions, chat }
     }
 
+    pub fn with_tasks(mut self, tasks: Arc<fleetd_tasks::Tasks>) -> Self {
+        self.chat = self.chat.with_tasks(tasks);
+        self
+    }
+
     fn handle_post(&self, path: &str, fields: &Map<String, Value>) -> Option<(u16, Value)> {
         match path {
             "/api/owner/chat" => Some(self.chat.post(fields)),
@@ -1516,6 +1521,12 @@ impl DomainWrite for ConsoleDoorBackend {
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str { v.get(key).and_then(Value::as_str).unwrap_or("") }
+fn intent_prefix_dec(v: &Value) -> String {
+    match v.get("intent").and_then(Value::as_str) {
+        Some("work") | Some("scale") => format!("[{}] ", v.get("intent").and_then(Value::as_str).unwrap_or("")),
+        _ => String::new(),
+    }
+}
 /// A field read however the record carries it: a string as itself, a NUMBER as its own digits (the task record's `due`
 /// is one: 1797480000), and nothing when there is none. `str_field` gives "" for a number, which is how every row came
 /// to read "no date" while 15211 of the 17582 open/active rows carry a numeric due.

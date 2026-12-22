@@ -10,6 +10,7 @@ autotests = false
 name = "fleetd"
 path = "src/main.rs"
 
+# build.rs writes suite's module list from tests/*.rs minus the suite_* siblings' claims (tests/suite.rs's top says how).
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 fleetd-seats = { path = "../fleetd-seats" }
@@ -35,5 +36,6 @@ regex-lite = { version = "=0.1.9" }
 
 [dev-dependencies]
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
+fleetd-judge = { path = "../fleetd-judge" }
 # Client for the composed web-listener lifecycle test; use Console's already pinned rustls.
 rustls = { version = "=0.23.41", default-features = false, features = ["std", "ring"] }

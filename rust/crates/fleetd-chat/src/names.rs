@@ -167,4 +167,23 @@ mod tests {
         assert!(capped_custom.starts_with("HEAD-") && capped_custom.ends_with("-TAIL"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn seat_token_keeps_the_class_a_seat_name_may_use() {
+        assert!(is_seat_token("worker-a") && is_seat_token("0seat.1_b"));
+        assert!(is_seat_token("-notification") && is_seat_token(".hidden") && is_seat_token("_internal"));
+        assert_eq!(canonical("@-notification"), Some("-notification".into()));
+        assert_eq!(canonical("@worker-a"), Some("worker-a".into()));
+        assert!(!is_seat_token(""));
+    }
+
+    #[test]
+    fn seat_token_keeps_the_grammar_roster_names_are_held_to() {
+        // [A-Za-z0-9._-]{1,64}: a leading `-`, `.` or `_` is a seat name (fleetd-infra
+        // seat_name::valid_name), so the shared rule must not drop a roster name; the pending
+        // parser refuses prose by its own first-character check.
+        assert!(is_seat_token("_x") && is_seat_token("-notification") && is_seat_token(".hidden"));
+        assert_eq!(canonical("@_x"), Some("_x".into()));
+        assert!(!is_seat_token(""));
+    }
 }

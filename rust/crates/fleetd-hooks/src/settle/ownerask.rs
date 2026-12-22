@@ -1458,8 +1458,6 @@ pub(crate) fn build_ownerask_doc(
 }
 
 
-const PUBLISHED_CAP: usize = 1 << 20;
-
 fn empty_lines() -> Value { serde_json::json!({ "text": "" }) }
 
 /// `directives.age(seconds)`.
@@ -1582,15 +1580,18 @@ pub(crate) fn prompt_lines(ctx: &crate::facts::LiveFactContext) -> Result<Value,
 }
 
 fn current_publication(ctx: &crate::facts::LiveFactContext, seat: &str) -> Result<Value, &'static str> {
-    let raw = read_regular(&published_path(&ctx.global_dir, seat)).map_err(|_| "unpublished")?;
-    if raw.len() > PUBLISHED_CAP { return Err("unpublished"); }
-    let doc: Value = serde_json::from_slice(&raw).map_err(|_| "unpublished")?;
+    let path = published_path(&ctx.global_dir, seat);
+    // Reuse the stat-validated, symlink-refusing, 2s-settle-guarded cache (bounded at 1 MiB,
+    // matching PUBLISHED_CAP) so settled publications read 0 B on repeat UserPromptSubmit calls.
+    let doc = crate::facts::seat::read_json_cached(&path)
+        .map_err(|_| "unpublished")?
+        .ok_or("unpublished")?;
     if doc.get("v").and_then(Value::as_i64) != Some(1) || doc.get("seat").and_then(Value::as_str) != Some(seat) { return Err("unpublished"); }
     let at = doc.get("at").and_then(Value::as_f64).ok_or("unpublished")?;
     let max_age = oa_setting(&ctx.settings, "owner_asks.published_max_age_s").and_then(|v| v.as_f64()).unwrap_or(900.0);
     if !(0.0..=max_age).contains(&(ctx.now_epoch - at)) { return Err("publication_old"); }
     if doc.get("ledger").cloned().unwrap_or(Value::Null) != oa_ledger_stamp(&ctx.global_dir) { return Err("cards_moved"); }
-    Ok(doc)
+    Ok((*doc).clone())
 }
 
 /// Strict owner provenance (`punt.owner_hook_prompt`), tail-bounded by `punt.prompt_tail_bytes`: the one reader the

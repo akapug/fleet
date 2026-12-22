@@ -399,13 +399,19 @@ pub fn lane_of_source(source: &str, prefixes: &[String]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// The most refs one `git log` reads by default: past it the shell refuses the call with E2BIG ("Argument list too
+/// long"), which the look would read as the whole source unread. The look's cap is bones.threads.unfiled_git_max
+/// ([`refs_to_read`], which never names more), and it says on the sources line when it is over, so the cap is a counted
+/// line, never a silent error. Max commits and max refs are one setting: a log reads at most one commit per ref it names.
+///
 /// At least one ref is always read: a source that named none would see nothing and call every open lane landed.
 const AT_LEAST_ONE_REF: usize = 1;
 
 /// The refs one lane-log call names: each ref of `prefixes` (`git for-each-ref`'s names, any order), sorted, deduped
 /// and capped at `max` (bones.threads.unfiled_git_max). -> (the refs, how many were left out by the cap). The ones left
 /// out are not read this look, so their lanes are never judged closed on it (a lane the log never reached keeps its
-/// row); a source reading no lane ref at all would see nothing, so the cap always keeps at least one. The commit limit applies to the entire log, not to each ref.
+/// row); a source reading no lane ref at all would see nothing, so the cap always keeps at least one. The commit limit
+/// applies to the entire log, not to each ref.
 pub fn refs_to_read(prefixes: &[String], refs: impl IntoIterator<Item = String>, max: usize) -> (Vec<String>, usize) {
     let mut kept: Vec<String> = refs
         .into_iter()
@@ -633,6 +639,19 @@ struct Alone {
 /// The red-alone sightings in the keeper's flakes.events and the FLAKED rows of flakes.jsonl, in that order.
 fn alone_sightings(flakes: &Map<String, Value>, flaked: &[Value], now: f64) -> Result<Vec<Alone>, String> {
     let mut out = Vec::new();
+    let mut contended: BTreeSet<(String, String)> = BTreeSet::new();
+    if flakes.get("thread_commits").and_then(number).is_some() {
+        for e in py_iter(flakes.get("contention"))? {
+            let Some(m) = e.as_object() else { continue };
+            if !truthy_opt(m.get("sha")) {
+                continue;
+            }
+            let sha = sha_of(m.get("sha"))?;
+            for test in py_iter(m.get("tests"))? {
+                contended.insert((py_str(&test), sha.clone()));
+            }
+        }
+    }
     for e in py_iter(flakes.get("events"))? {
         let Some(m) = e.as_object() else { continue };
         if !truthy_opt(m.get("test")) || !truthy_opt(m.get("sha")) {
@@ -666,6 +685,9 @@ fn alone_sightings(flakes: &Map<String, Value>, flaked: &[Value], now: f64) -> R
         let at = iso(m.get("ts")).filter(|t| *t != 0.0).map_or(num(now), num);
         for test in py_iter(m.get("tests"))? {
             let test = py_str(&test);
+            if contended.contains(&(test.clone(), sha.clone())) {
+                continue;
+            }
             out.push(Alone {
                 evidence: format!(
                     "FLAKED at {} on {}, cause {} ({})",
@@ -1690,15 +1712,21 @@ impl Looker {
         let record = place().map_err(|e| format!("RuntimeError: {e}"))?.keeper_record;
         let keeper = read_json(&record)?;
         let mut flaked = Vec::new();
+        let mut read_end: Option<u64> = None;
         let fpath = record.parent().map_or_else(|| PathBuf::from("flakes.jsonl"), |d| d.join("flakes.jsonl"));
         if fpath.exists() {
             let offset = state.get("flakes_offset").and_then(number).map(|f| f.max(0.0) as u64);
             let (got, end) = tail_lines(&fpath, offset, self.int("bones.threads.tail_first_bytes")?.max(0) as u64)?;
-            state.insert("flakes_offset".into(), Value::from(end));
             flaked = got;
+            // The cursor moves only once the rows it read are judged: a read that failed after them (an unreadable
+            // event in the keeper record) leaves it where it was, or those rows, append-only, are never read again.
+            read_end = Some(end);
         }
         let index = flake_index(&keeper, &flaked, rows, now)?;
         let (seen, live) = flake_readings(&keeper, &flaked, now, index.as_ref())?;
+        if let Some(end) = read_end {
+            state.insert("flakes_offset".into(), Value::from(end));
+        }
         let mut closes = flake_closes(rows, commits);
         if let Some(ix) = index.as_ref() {
             fold(rows, ix, now);
@@ -1732,7 +1760,6 @@ impl Looker {
         Ok((got, shut, history.len()))
     }
 
-    /// One delivery per owned open thread past the age bar, recorded in mentioned_at; never a second.
     /// One delivery per owned open thread past the age bar, recorded in mentioned_at; never a second. An unfiled
     /// lane's note is its own stable words ([`unfiled_dm`]) under the same key, so a reopened row never re-words it.
     fn mention(&self, rows: &mut Rows, now: f64) -> Result<(), String> {
@@ -1810,8 +1837,9 @@ impl Looker {
         let since = format!("--since=@{}", (now - window).floor() as i64);
         // One sentinel distinguishes a complete log of exactly max commits from a partial history.
         let n = format!("-n{}", max.saturating_add(1));
-        // The trunk as `--not`: a positive ref after it is exclusive (`--not tip` drops the trunk's commits), and a
-        // bare trailing ref is not. So the trunk never floods the lanes.
+        // The trunk as `--not`: a positive ref after it is exclusive (`--not tip` drops the trunk's commits), and
+        // measured on the shared checkout a bare trailing ref is not (`... <lane refs> <tip>` still lists tip and its
+        // history, 1295 refs read 369 commits where `--not` read the lane's own). So the trunk never floods the lanes.
         let mut args: Vec<&str> = vec!["log", "--no-merges", "--source", &since, &n, "--format=%H%x1f%ct%x1f%S%x1f%B%x1e"];
         args.extend(refs.iter().map(String::as_str));
         args.extend(["--not", tip.as_str()]);

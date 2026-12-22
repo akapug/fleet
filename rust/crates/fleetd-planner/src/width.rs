@@ -148,6 +148,7 @@ impl Owned {
 struct Holds<'a> {
     root: &'a Path,
     project: &'a str,
+    seat_aliases: Arc<BTreeMap<String, String>>,
     settings: &'a Settings,
     states: Vec<String>,
     umbrellas: BTreeSet<String>,
@@ -159,8 +160,17 @@ impl Holds<'_> {
     fn reason(&self, id: &str, row: &Row, seat: &str) -> Option<(String, bool)> {
         reason(row, seat)
             .or_else(|| {
-                fleetd_bones::seat_passes::awaiting_close_confirmation(row, self.project, seat)
-                    .then(|| ("waiting for the project lead to confirm closure".to_owned(), false))
+                fleetd_bones::seat_passes::awaiting_close_confirmation(
+                    row,
+                    seat,
+                    &self.seat_aliases,
+                    |p| {
+                        p == self.project
+                            || fleetd_tasks::custodyserve::project_key(self.root, Some(p)).as_deref()
+                                == Some(self.project)
+                    },
+                )
+                .then(|| ("waiting for the project lead to confirm closure".to_owned(), false))
             })
             .or_else(|| {
                 let placed = row.get("placed").and_then(Value::as_object)?;
@@ -199,7 +209,7 @@ fn lead_file_stamp(path: &Path) -> (Option<LeadStamp>, bool) {
             let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
             let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
             let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-            (Some(stamp), now - changed >= 2.0)
+            (Some(stamp), now - changed >= fleetd_infra::filecache::RACY_S)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, true),
         _ => (None, false),
@@ -310,7 +320,8 @@ impl Reader {
         };
         let standdown = s.flag("capacity.width_hold_standdown")
             .then(|| s.number("tasks.standdown.principal_lift_max_h").unwrap_or_default() * 3600.0);
-        let holds = Holds { root: &self.root, project: &project, settings: s, states: s.words("capacity.width_hold_states"), umbrellas, standdown, now };
+        let seat_aliases = fleetd_seats::record::current_names(&self.root);
+        let holds = Holds { root: &self.root, project: &project, seat_aliases, settings: s, states: s.words("capacity.width_hold_states"), umbrellas, standdown, now };
         let rows: Vec<(&String, &Row)> = mine.iter().filter_map(|id| union.rows.get_key_value(id)).map(|(k, r)| (k, &**r)).collect();
         let mut resolver = ProjectResolver::new(&self.root, &union.routed.homes);
         let is_lead = lead.as_deref().is_some_and(|l| fold(l) == fold(seat));
@@ -326,7 +337,7 @@ impl Reader {
         let ready_statuses = s.words("capacity.width_ready_statuses");
         let skip: &[String] = if is_lead { &queue } else { &[] };
         let ready = rows.iter().filter(|(id, row)| {
-            let status = row.get("status").and_then(Value::as_str).unwrap_or_default();
+            let status = fleetd_tasks::record::work_status(row).unwrap_or_default();
             ready_statuses.iter().any(|w| w == status) && !skip.iter().any(|w| w == status)
                 && row.get("owner").is_some_and(|o| fold(&py(o)) == fold(seat))
                 && resolver.matches(row, id, &project)
@@ -606,7 +617,7 @@ fn owing(doc: &Reading, memo: &Value, held: &[(&String, &Row)], seat: &str, lead
     let ready = s.words("capacity.width_ready_statuses");
     let mut best: Option<(f64, String)> = None;
     for (id, row) in held {
-        let status = row.get("status").and_then(Value::as_str).unwrap_or_default();
+        let status = fleetd_tasks::record::work_status(row).unwrap_or_default();
         if !ready.iter().any(|w| w == status) || holds.reason(id, row, seat).is_some() {
             continue;
         }
@@ -679,6 +690,47 @@ impl Width {
     /// The open lane deficits at `now`, as the `width.owing` fact serves them.
     pub fn owing(&self, now: f64) -> Vec<Value> {
         hold(&self.state).owing_facts(now)
+    }
+
+    /// Whether a confirmed recipient receipt already covers `lane-owing/<seat>@<since>` for `owner`
+    /// and the obligation's owed task row within `capacity.owing_retell_s` at `now`.
+    ///
+    /// Returns `false` (preserving recovery oversight) on any non-`lane-owing/` obligation, missing
+    /// task id in `why`, unreadable settings, unknown receipt (e.g. post-restart), undelivered first
+    /// post (`owner` absent from confirmed `recipients`), changed task row, or expired retell window.
+    pub fn owing_receipt_covers(&self, owner: &str, oid: &str, why: &str, now: f64) -> bool {
+        if !now.is_finite() {
+            return false;
+        }
+        let Some(rest) = oid.strip_prefix(LANE_OWING_PREFIX) else {
+            return false;
+        };
+        let Some((seat, _since)) = rest.rsplit_once('@') else {
+            return false;
+        };
+        if seat.is_empty() {
+            return false;
+        }
+        let Some(task_id) = why
+            .rsplit_once("oldest not-running held row ")
+            .map(|(_, id)| id.trim())
+            .filter(|id| !id.is_empty() && *id != "None")
+        else {
+            return false;
+        };
+        let Ok(settings) = Settings::load(&self.root) else {
+            return false;
+        };
+        let retell = settings.number(RETELL).unwrap_or_default();
+        if !retell.is_finite() {
+            return false;
+        }
+        let owner_key = fold(owner);
+        hold(&self.told).get(&fold(seat)).is_some_and(|receipt| {
+            receipt.row == task_id
+                && receipt.recipients.contains(&owner_key)
+                && (retell <= 0.0 || (now >= receipt.at && now - receipt.at < retell))
+        })
     }
 
     pub fn notes(&self, seat: &str, now: f64) -> Vec<String> {
@@ -754,10 +806,10 @@ impl Width {
         if let Some(receipt) = previous {
             hold(&self.posted).extend(receipt.recipients.into_iter().map(|r| (key.clone(), r)));
         }
-        let (said, whole) = self.deliver_once(&key, seat, row.lead.as_deref(), now, &|r| lanes::owing_action_text(r, seat, row, oid));
-        if whole {
-            let recipients = hold(&self.posted).range((key.clone(), String::new())..)
-                .take_while(|(k, _)| k == &key).map(|(_, r)| r.clone()).collect();
+        let (said, _whole) = self.deliver_once(&key, seat, row.lead.as_deref(), now, &|r| lanes::owing_action_text(r, seat, row, oid));
+        let recipients: BTreeSet<String> = hold(&self.posted).range((key.clone(), String::new())..)
+            .take_while(|(k, _)| k == &key).map(|(_, r)| r.clone()).collect();
+        if !recipients.is_empty() {
             hold(&self.told).insert(fold(seat), OwingReceipt { row: owed.id.clone(), at, recipients });
         }
         said

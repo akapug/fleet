@@ -168,6 +168,53 @@ pub fn served_model_matching(home: &str, session: &str, tail_bytes: usize, mut a
     answer
 }
 
+/// The sample immediately before a carry's cut. A trailing partial record can extend the sample.
+pub const MANIFEST_CUT_BYTES: u64 = 4096;
+/// Capture refuses a longer sample even if the caller has a larger scan budget.
+pub const MAX_ANCHOR_BYTES: u64 = 1 << 20;
+
+/// Capture and both readers bind the same bytes, including the newline before a partial record.
+pub fn manifest_cut_start(cut: u64, offset: u64) -> u64 {
+    cut.saturating_sub(MANIFEST_CUT_BYTES).min(offset.saturating_sub(1))
+}
+
+/// A file may have been rewritten in place since capture, even at the same inode and length.
+pub fn manifest_cut_matches(start: u64, offset: u64, anchor: &[u8], expected: Option<&str>) -> bool {
+    let line_start = start + anchor.iter().rposition(|b| *b == b'\n').map_or(0, |p| p as u64 + 1);
+    offset == line_start && expected.is_some_and(|digest| crate::crypto::sha256_hex(anchor) == digest)
+}
+
+/// The bytes a transcript line must hold to be a compact boundary: a reader tests it before decoding the line.
+pub const BOUNDARY_NEEDLE: &str = "\"compact_boundary\"";
+
+/// A transcript record's own `timestamp` (ISO 8601 as Claude Code writes it, milliseconds included) as UTC epoch seconds.
+pub fn record_epoch(rec: &serde_json::Map<String, Value>) -> Option<f64> {
+    let ts = rec.get("timestamp").and_then(Value::as_str)?.trim();
+    crate::time::UtcTimestamp::parse_rfc3339(ts)
+        .or_else(|| crate::time::UtcTimestamp::parse_iso_utc(ts))
+        .map(crate::time::UtcTimestamp::as_unix_f64)
+}
+
+/// The compaction a record marks: `Some(at)` for a `system`/`compact_boundary` record (its own time, None when it
+/// states none that reads), None for any other record. Powercompact's carry (`fleetd-hooks` attach `since`) and the
+/// stack's memory layer (`fleetd-bones` needs `read_memory`) count a fold by this one test.
+pub fn compact_boundary(rec: &serde_json::Map<String, Value>) -> Option<Option<f64>> {
+    (rec.get("type").and_then(Value::as_str) == Some("system")
+        && rec.get("subtype").and_then(Value::as_str) == Some("compact_boundary"))
+    .then(|| record_epoch(rec))
+}
+
+/// Open a transcript, following final links to a regular file while refusing FIFOs, devices, directories and link loops
+/// without blocking.
+pub fn open(transcript: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
+    let target = crate::fs::shared_target(transcript.as_ref())?;
+    let file = crate::fs::open_no_follow(&target, std::fs::OpenOptions::new().read(true), true)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "transcript is not a regular file"));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,17 +5,18 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use fleetd_infra::install_kind::InstallKind;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 
-use crate::doctor::{Check, FAULT, OK, UNKNOWN};
+use crate::doctor::{Check, FAULT, NA, OK, UNKNOWN};
 use crate::doctor_store::load_store_entries;
 
 const MIB: u64 = 1 << 20;
 
 /// The user manager's unit census and the states a unit counts as running in: one reader in `fleetd_infra::unit_census`,
 /// which the seat-exemption review (`fleetd_seats::exemptions`) reads too.
-pub use fleetd_infra::unit_census::{user_units, Units, LIVE_UNIT};
+pub use fleetd_infra::unit_census::{user_units, Units, LIVE_UNIT, NO_USER_MANAGER};
 
 #[derive(Debug, Clone)]
 pub struct EstateContext {
@@ -61,6 +62,23 @@ impl EstateContext {
             relevance_tail_bytes: settings.int("seatdoctor.relevance_tail_bytes").max(0) as u64,
         }
     }
+
+    /// Which kind of install the estate checks judge. A release-door timer the user manager still knows, in any state, is
+    /// a deployed host's mark too: one whose pointers were lost keeps its faults.
+    pub fn install_kind(&self) -> InstallKind {
+        let known = |units: &BTreeMap<String, (String, String, String)>| {
+            rendered_timers(self.release_root.as_deref()).iter().any(|unit| units.contains_key(unit))
+        };
+        if self.units.as_ref().is_ok_and(known) { return InstallKind::Deployed; }
+        InstallKind::of(self.artifacts_dir.as_deref())
+    }
+}
+
+/// Every timer unit the release's routes.json has the release door render, in its order.
+fn rendered_timers(release: Option<&Path>) -> Vec<String> {
+    let routes = release_json(release, &["routes.json"]);
+    let rows = routes.get("timers").and_then(Value::as_object);
+    rows.into_iter().flatten().map(|(name, row)| format!("{}.timer", row.get("unit").and_then(Value::as_str).unwrap_or(name))).collect()
 }
 
 pub(crate) fn release_tree() -> Option<PathBuf> {
@@ -190,6 +208,7 @@ pub fn check_estate(ctx: &EstateContext, now_s: f64) -> Vec<Check> {
     out.push(check_front_release(
         ctx.release_root.as_deref(),
         ctx.artifacts_dir.as_deref(),
+        ctx.install_kind(),
     ));
     out.push(check_unanswered(
         &ctx.estate_dir,
@@ -208,6 +227,11 @@ pub fn check_estate(ctx: &EstateContext, now_s: f64) -> Vec<Check> {
     crate::doctor::guard_check_names(out)
 }
 
+/// A check over the unit census that has none: n/a where no user manager runs, UNKNOWN where one did not answer.
+fn units_unread(name: &str, why: &str) -> Check {
+    Check::say(name, if why == NO_USER_MANAGER { NA } else { UNKNOWN }, why)
+}
+
 fn check_launcher(release: Option<&Path>, bin: Option<&Path>) -> Check {
     const NAME: &str = "claude launcher";
     const REMEDY: &str = "`fab release door status` checks the installed release and launcher";
@@ -220,12 +244,11 @@ fn check_launcher(release: Option<&Path>, bin: Option<&Path>) -> Check {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let has_shim = release.is_some_and(|r| open_regular(&r.join("fleetd/seats/claude_shim.sh")).is_ok());
-            let detail = if has_shim {
-                format!("{shown} is not installed: the release door's host-file install puts it there (`fab release door status`)")
+            return if has_shim {
+                Check::unknown(NAME, format!("{shown} is not installed: the release door's host-file install puts it there (`fab release door status`)"))
             } else {
-                format!("{shown} is not installed (no managed claude shim is bundled in this release)")
+                Check::say(NAME, NA, format!("{shown} is not installed (no managed claude shim is bundled in this release)"))
             };
-            return Check::unknown(NAME, detail);
         }
         Err(e) => return Check::unknown(NAME, format!("{shown} does not read ({})", io_class(&e))),
     };
@@ -249,20 +272,18 @@ fn check_timers(ctx: &EstateContext, now_s: f64) -> Check {
     const NAME: &str = "rendered timers";
     let units = match &ctx.units {
         Ok(units) => units,
-        Err(why) => return Check::unknown(NAME, why.clone()),
+        Err(why) => return units_unread(NAME, why),
     };
-    let rows = release_json(ctx.release_root.as_deref(), &["routes.json"])
-        .get("timers")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let rows = rendered_timers(ctx.release_root.as_deref());
+    if ctx.install_kind() == InstallKind::Local {
+        return Check::say(NAME, OK, format!("none on a local install: a release door renders the {} on a host it deploys", rows.len()));
+    }
     let paused = paused(&ctx.pause_registry, now_s).unwrap_or_default();
     let mut off = Vec::new();
-    for (name, row) in &rows {
-        let unit = format!("{}.timer", row.get("unit").and_then(Value::as_str).unwrap_or(name));
-        let active = units.get(&unit).map_or("inactive", |u| u.1.as_str());
-        if !LIVE_UNIT.contains(&active) && !paused.contains(&pause_key(&unit)) {
-            off.push(format!("{unit} {}", units.get(&unit).map_or("not loaded", |u| u.1.as_str())));
+    for unit in &rows {
+        let active = units.get(unit).map_or("inactive", |u| u.1.as_str());
+        if !LIVE_UNIT.contains(&active) && !paused.contains(&pause_key(unit)) {
+            off.push(format!("{unit} {}", units.get(unit).map_or("not loaded", |u| u.1.as_str())));
         }
     }
     if off.is_empty() {
@@ -281,7 +302,7 @@ pub(crate) fn check_dropped_units(units: &Units, release_root: Option<&Path>) ->
     const NAME: &str = "dropped units";
     let units = match units {
         Ok(units) => units,
-        Err(why) => return Check::unknown(NAME, why.clone()),
+        Err(why) => return units_unread(NAME, why),
     };
     let rows = release_json(release_root, &["scripts", "unit_duties.json"])
         .get("units")
@@ -320,7 +341,7 @@ fn check_failed(ctx: &EstateContext, now_s: f64) -> Check {
     const NAME: &str = "failed units";
     let units = match &ctx.units {
         Ok(units) => units,
-        Err(why) => return Check::unknown(NAME, why.clone()),
+        Err(why) => return units_unread(NAME, why),
     };
     let paused = paused(&ctx.pause_registry, now_s);
     let bad: Vec<&String> = units
@@ -350,7 +371,7 @@ fn check_front_service(ctx: &EstateContext) -> Check {
     const NAME: &str = "front service";
     let units = match &ctx.units {
         Ok(units) => units,
-        Err(why) => return Check::unknown(NAME, why.clone()),
+        Err(why) => return units_unread(NAME, why),
     };
     let routes = release_json(ctx.release_root.as_deref(), &["routes.json"]);
     let Some(service) = routes
@@ -362,6 +383,9 @@ fn check_front_service(ctx: &EstateContext) -> Check {
     else {
         return Check::unknown(NAME, "routes.json names no fleetd service unit");
     };
+    if ctx.install_kind() == InstallKind::Local {
+        return Check::say(NAME, OK, format!("this fleetd answers; a local install does not run it as {service}.service"));
+    }
     let state = units.get(&format!("{service}.service")).map_or("not loaded", |u| u.1.as_str());
     Check::new(
         NAME,
@@ -389,12 +413,13 @@ pub fn ptrace_protected_units(fleet_global: &Path) -> Vec<String> {
 /// A protected unit name nothing runs under is stale: the guard's name half protects nothing there.
 ///
 /// Stale reads UNKNOWN only where NOTHING has been made yet: on a fresh install the release door has rendered none
-/// of this estate's units, so no name here RUNS and the list is not made rather than broken.
-pub fn check_ptrace_names(names: &[String], units: &Units) -> Check {
+/// of this estate's units, so no name here RUNS and the list is not made rather than broken. A local install runs
+/// at most two of the shipped names, so the rest are not stale there: nobody on it listed them.
+pub fn check_ptrace_names(names: &[String], units: &Units, kind: InstallKind) -> Check {
     const NAME: &str = "ptrace guard names";
     let units = match units {
         Ok(units) => units,
-        Err(why) => return Check::unknown(NAME, why.clone()),
+        Err(why) => return units_unread(NAME, why),
     };
     if names.is_empty() {
         return Check::say(NAME, OK, format!("{PTRACE_UNITS_KEY} is empty: the hub's ptrace guard is off"));
@@ -409,6 +434,9 @@ pub fn check_ptrace_names(names: &[String], units: &Units) -> Check {
         .collect();
     let running = names.len() - stale.len();
     if running == 0 {
+        if kind == InstallKind::Local {
+            return Check::say(NAME, NA, "a local install runs none of the units the guard names");
+        }
         // Nothing this guard names RUNS on this host: no unit of this estate has been rendered yet, so the list is
         // not made rather than broken. UNKNOWN naming what fills it, never FAULT. A name that IS loaded and does not
         // run stays stale here as it always was.
@@ -421,6 +449,9 @@ pub fn check_ptrace_names(names: &[String], units: &Units) -> Check {
     }
     if stale.is_empty() {
         return Check::say(NAME, OK, format!("all {} running", names.len()));
+    }
+    if kind == InstallKind::Local {
+        return Check::say(NAME, OK, format!("{running} running; a local install does not run {}", stale.join(", ")));
     }
     Check::new(
         NAME,
@@ -631,13 +662,14 @@ fn check_roster(
     let shown = durable.display();
     if !durable.exists() {
         // An ABSENT durable copy is not a lost one: on a fresh install no roster has been written yet, so nothing has
-        // had a chance to keep it (roster::publish writes both copies on every write). Its own remedy says so — the
-        // next roster write keeps it — which is why it reads UNKNOWN, never FAULT. A durable copy that IS there and
-        // is missing a row the RAM roster holds stays the fault it always was.
-        out.push(Check::unknown(
-            DURABLE,
-            format!("{shown} does not exist: no roster has been written here yet, so the next one keeps it"),
-        ));
+        // had a chance to keep it (roster::publish writes both copies on every write), and there is no row to lose: n/a.
+        // With rows in the RAM roster it reads UNKNOWN, never FAULT: the next roster write keeps them. A durable copy
+        // that IS there and is missing a row the RAM roster holds stays the fault it always was.
+        out.push(if ram_rows.is_empty() {
+            Check::say(DURABLE, NA, format!("{shown} does not exist: no roster has been written here yet, so the next one keeps it"))
+        } else {
+            Check::unknown(DURABLE, format!("{shown} does not exist, and the roster holds {} rows: the next write keeps them", ram_rows.len()))
+        });
         return;
     }
     let Some(kind) = mount_kind(&durable, mounts) else {
@@ -710,7 +742,38 @@ fn check_roster(
     }
 }
 
-fn check_front_release(release: Option<&Path>, artifacts: Option<&Path>) -> Check {
+/// A local install's own pointer is `live` beside its releases, which `fleet-upgrade` moves: a server started before the
+/// update goes on with the release it started from, and nothing else says so.
+fn check_local_release(name: &str, release: Option<&Path>) -> Check {
+    let of = |release: &Path| {
+        // fail-open-allow: a release that names no version is told by its commit
+        let doc = fs::read(release.join("artifact-manifest.json")).ok();
+        let doc = doc.and_then(|raw| fleetd_infra::json::decode::<serde_json::Value>(&raw).ok());
+        let version = doc.as_ref().and_then(|doc| doc.get("package_version")?.as_str()).filter(|v| !v.is_empty());
+        let commit = release.file_name().unwrap_or_default().to_string_lossy().chars().take(12).collect::<String>();
+        version.map_or_else(|| commit.clone(), |version| format!("Fleet {version} ({commit})"))
+    };
+    let releases = release.and_then(Path::parent).filter(|dir| dir.file_name().is_some_and(|n| n == "releases"));
+    let (Some(mine), Some(runtime)) = (release, releases.and_then(Path::parent)) else {
+        return Check::say(name, NA, "this fleetd does not run from an installed release");
+    };
+    let live = match fs::read_link(runtime.join("live")) {
+        Ok(to) => runtime.join(to),
+        Err(e) => return Check::unknown(name, format!("{} does not read ({})", runtime.join("live").display(), io_class(&e))),
+    };
+    if live.file_name() == mine.file_name() {
+        return Check::say(name, OK, format!("runs {}, the installed release", of(mine)));
+    }
+    Check::new(
+        name,
+        FAULT,
+        format!("this fleetd still runs {}; {} is installed", of(mine), of(&live)),
+        "stop fleetd (Ctrl-C in its terminal, or its service) and start it again",
+        None,
+    )
+}
+
+fn check_front_release(release: Option<&Path>, artifacts: Option<&Path>, kind: InstallKind) -> Check {
     const NAME: &str = "front release";
     let Some(artifacts) = artifacts else {
         return Check::unknown(
@@ -718,6 +781,9 @@ fn check_front_release(release: Option<&Path>, artifacts: Option<&Path>) -> Chec
             "seats.artifact_root is empty, so no release pointer is named",
         );
     };
+    if kind == InstallKind::Local {
+        return check_local_release(NAME, release);
+    }
     let live = match fs::read_link(artifacts.join("front")) {
         Ok(path) => path
             .file_name()
@@ -997,7 +1063,7 @@ fn check_sensors(fleet_global: &Path, now_s: f64) -> Check {
                 .strip_prefix("sensor.")
                 .and_then(|s| s.rsplit_once('.'))
                 .filter(|(sid, state)| {
-                    matches!(*state, "ok" | "broken" | "unmeasured")
+                    matches!(*state, "ok" | "amber" | "broken" | "unmeasured")
                         && sid.contains('.')
                         && sid.split('.').all(|p| !p.is_empty())
                 })
@@ -1161,7 +1227,7 @@ fn check_relevance(estate: &Path, now_s: f64, stale: f64, max: u64) -> Check {
         format!(
             "fires are recording and nothing scores them: {why}, so the fire census's off-topic share reads UNKNOWN"
         ),
-        "`fleet settings get relevance.observe_fires` (must be true) and `relevance.scorer_url` (must name the scorer); a fleetd restart reads the url; then run `fleet doctor` to check fresh scoring evidence",
+        "no code in this release scores a delivered note, so no setting clears this; it clears when a scorer writes fresh rows to .state/relevance-ledger.jsonl",
         None,
     )
 }
@@ -1169,6 +1235,7 @@ fn check_relevance(estate: &Path, now_s: f64, stale: f64, max: u64) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use InstallKind::{Deployed, Local};
 
     #[test]
     fn a_protected_unit_name_nothing_runs_under_is_reported_stale() {
@@ -1183,16 +1250,16 @@ mod tests {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-        let got = check_ptrace_names(&names, &units);
+        let got = check_ptrace_names(&names, &units, Deployed);
         assert_eq!(got.verdict, FAULT);
         assert_eq!(got.detail, "2 of 4 stale (not running): legacy-worker.service, legacy-resident.service");
-        assert_eq!(check_ptrace_names(&names[..2], &units).verdict, OK);
-        assert_eq!(check_ptrace_names(&[], &units).verdict, OK);
-        assert_eq!(check_ptrace_names(&names, &Err("no manager".into())).verdict, UNKNOWN);
+        assert_eq!(check_ptrace_names(&names[..2], &units, Deployed).verdict, OK);
+        assert_eq!(check_ptrace_names(&[], &units, Deployed).verdict, OK);
+        assert_eq!(check_ptrace_names(&names, &Err("no manager".into()), Deployed).verdict, UNKNOWN);
         // A fresh install: no unit of this estate is loaded at all, so the shipped names are not made rather than
         // broken. UNKNOWN naming what fills the list, never FAULT.
         let empty: Units = Ok(BTreeMap::new());
-        let fresh = check_ptrace_names(&names, &empty);
+        let fresh = check_ptrace_names(&names, &empty, Deployed);
         assert_eq!(fresh.verdict, UNKNOWN);
         assert!(fresh.detail.contains("no unit this host has loaded is named by"), "{}", fresh.detail);
         // One protected unit loaded and running, the rest not made: the estate HAS made units, so an absent name
@@ -1200,9 +1267,11 @@ mod tests {
         let mut one = BTreeMap::new();
         one.insert("fleet-front.service".to_string(), live("active", "running"));
         let one: Units = Ok(one);
-        let mixed = check_ptrace_names(&names, &one);
+        let mixed = check_ptrace_names(&names, &one, Deployed);
         assert_eq!(mixed.verdict, FAULT);
         assert_eq!(mixed.detail, "3 of 4 stale (not running): fleet-release-follow.service, legacy-worker.service, legacy-resident.service");
+        // The same units on a local install, which never lists them: the shipped names it does not run are no fault.
+        assert_eq!(check_ptrace_names(&names, &one, Local).verdict, OK);
     }
 
     #[test]

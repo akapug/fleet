@@ -36,6 +36,29 @@ pub trait Seams {
     fn seat_states(&self, _names: &[String]) -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::new()
     }
+    /// The review reroute's dispatch door (reach.rs `sweep`): carry the review dispatch row `row` (the id an [ACT] ask
+    /// names as "(row <id>)"), addressed to `stalled`, on to `reviewer` by a superseding send (`fab dispatch send
+    /// --supersedes`, fleetd-tasks `Tasks::reroute_review`), so the reroute's reviewer holds the verdict door. Ok: the
+    /// new row's id; Err: why not. The default binds no dispatch book, and the reroute is then advisory.
+    fn supersede_review(&self, _row: &str, _stalled: &str, _reviewer: &str, _why: &str) -> Result<String, String> {
+        Err("no dispatch book is bound on this front".into())
+    }
+    /// The seats the dispatch door reads as the authors of review dispatch row `row`: its asking seat (the row's
+    /// sender) and its tip's `Fleet-Seat` author (fleetd-tasks `Tasks::review_authors`). A reroute never hands a review
+    /// to one of them. `Err(why)`: the door cannot verify the tip's author, so the reroute is held and the named reader
+    /// keeps the ask. The default binds no dispatch book and reads none.
+    fn review_authors(&self, _row: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// The turn clock the reach sweep reads for `seat`: its hook counters' `(call, opened, ended)`, or None when its
+    /// session or counters do not read. `store` is the chat store the sweep runs on. The default takes the session from
+    /// the chat roster, which is all a seam that binds no seats register has (a test); `fleetd-front` overrides it with
+    /// the seats register, which is authoritative where a roster row goes stale.
+    fn seat_turn(&self, seat: &str, store: &crate::store::ChatStore, now: f64) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+        let rows = crate::roster::roster_checked_shared(store).0;
+        let session = crate::roster::seat_row(seat, &rows)?.get("session")?.as_str().filter(|s| !s.is_empty())?;
+        fleetd_seats::gather::hook_edges(&store.global_dir, session, now)
+    }
 }
 
 /// What the latch says of a wake line the door typed: a seat whose wake went in is not paged.
@@ -64,7 +87,7 @@ fn unread_of(row: &Value) -> usize {
 /// (fleetd-seats backlog.rs: one pair and one stamp per owed hit), so a pair takes the stamp at its index; a row named
 /// twice (a room listed under two names) keeps one entry. Evidence with no `seen`, or one out of step with its stamps,
 /// keys each stamp by its index, so nothing is dropped.
-fn owed_rows(row: &Value) -> std::collections::BTreeMap<String, (f64, Option<String>)> {
+fn owed_rows(row: &Value) -> std::collections::BTreeMap<String, (f64, Option<String>, bool)> {
     let ev = row.get("undrained_evidence");
     let stamps: Vec<f64> = ev.and_then(|e| e.get("owed_at")).and_then(Value::as_array).into_iter().flatten()
         .map(|v| v.as_f64().filter(|f| f.is_finite()).unwrap_or(0.0)).collect();
@@ -72,7 +95,12 @@ fn owed_rows(row: &Value) -> std::collections::BTreeMap<String, (f64, Option<Str
     let from: Vec<Option<String>> = ev.and_then(|e| e.get("owed_from")).and_then(Value::as_array).filter(|f| f.len() == stamps.len())
         .map(|f| f.iter().map(|v| v.as_str().filter(|s| !s.trim().is_empty() && *s != "?").map(str::to_owned)).collect())
         .unwrap_or_else(|| vec![None; stamps.len()]);
-    let rows = stamps.into_iter().zip(from);
+    // `owed_routed` likewise: whether the rest route carried each row to the lead as it was written. A census that does
+    // not say reads every row as not carried, so the lead still hears of it.
+    let routed: Vec<bool> = ev.and_then(|e| e.get("owed_routed")).and_then(Value::as_array).filter(|r| r.len() == stamps.len())
+        .map(|r| r.iter().map(|v| v.as_bool().unwrap_or(false)).collect())
+        .unwrap_or_else(|| vec![false; stamps.len()]);
+    let rows = stamps.into_iter().zip(from).zip(routed).map(|((at, from), routed)| (at, from, routed));
     let seen = ev.and_then(|e| e.get("seen")).and_then(Value::as_array).filter(|s| !s.is_empty() && s.len() == rows.len());
     match seen {
         Some(seen) => seen.iter().map(Value::to_string).zip(rows).collect(),
@@ -91,7 +119,14 @@ pub const HELD: &str = "held:";
 pub struct HeldDue {
     pub seat: String,
     pub since: f64,
+    /// The rest episode this page is about: the rest record's `at` (else `since`), latched so a new rest pages afresh.
+    pub rest: f64,
     pub unread: usize,
+    /// How many of the `unread` inflow rows the rest route could not carry to the lead: only a newer one pages again.
+    pub unrouted: usize,
+    /// The newest unroutable inflow row's stamp, latched apart from `newest` so a newer routed row never masks an
+    /// unroutable row behind it (bounded-room rotation) or in the same UTC second.
+    pub unrouted_newest: Option<f64>,
     pub why: String,
     /// The newest owed row's stamp this page names, latched so only a newer row pages again.
     pub newest: Option<f64>,
@@ -129,35 +164,66 @@ pub fn plan(rows: &[Value], latch: &Map<String, Value>, now: f64, after_s: f64) 
     (next, due)
 }
 
-/// The held-seat decision, pure: the `held:<seat>` latch entries over this census's RESTING rows and the leads owed a row now.
+/// The held-seat decision, pure: the `held:<seat>` latch entries over this census's RESTING rows and the leads owed
+/// a row now. A seat's rows split at its rest's start (`rest_since` on the row, the rest record's `at`; else the
+/// time this sweep first saw it resting): the rows since are its INFLOW, the rows before its BACKLOG. The lead is
+/// paged ONCE per rest episode, when its first inflow arrives, and again only for an inflow row the rest route
+/// could not carry (`owed_routed` false) newer than the last page. A row the route carried was handed to the lead
+/// as it was written, so a page that only recounts such rows carries no new fact. A count that grows with no inflow
+/// is the census reading further back into the backlog, and a row the census lists under two room names counts
+/// once. A new rest record `at` opens a new episode; a seat no longer RESTING drops its entry, so a later hold
+/// pages afresh.
 pub fn plan_held(rows: &[Value], latch: &Map<String, Value>, now: f64) -> (Map<String, Value>, Vec<HeldDue>) {
     let (mut next, mut due) = (Map::new(), Vec::new());
     for row in rows {
         let Some(seat) = seat_of(row).filter(|_| row.get("verdict").and_then(Value::as_str) == Some("RESTING")) else { continue };
         let key = format!("{HELD}{seat}");
-        let entry = latch.get(&key).and_then(Value::as_object).cloned()
-            .unwrap_or_else(|| json!({"since": now, "paged": 0}).as_object().cloned().unwrap_or_default());
+        let rest = num(row.get("rest_since"));
+        let mut entry = latch.get(&key).and_then(Value::as_object).cloned().unwrap_or_default();
+        // The episode is the rest record's `at`: a new one starts a fresh entry. An entry from before episodes were
+        // latched (no `rest`) is adopted into this one with what it already paged.
+        if matches!((num(entry.get("rest")), rest), (Some(was), Some(is)) if was != is) {
+            entry = Map::new();
+        }
+        if entry.is_empty() {
+            entry = json!({"since": now, "paged": 0}).as_object().cloned().unwrap_or_default();
+        }
+        if let Some(is) = rest {
+            entry.insert("rest".into(), json!(is));
+        }
         let since = num(entry.get("since")).unwrap_or(now);
         let told = num(entry.get("newest"));
+        let told_unrouted_newest = num(entry.get("unrouted_newest"));
+        let told_unrouted = entry.get("unrouted").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+        let legacy_told = told.is_some() && told_unrouted.is_none();
         next.insert(key, Value::Object(entry));
-        let rest_since = num(row.get("rest_since")).unwrap_or(since);
+        let rest_since = rest.unwrap_or(since);
         let owed = owed_rows(row);
-        let inflow: Vec<(f64, Option<String>)> = owed.values().filter(|(at, _)| *at >= rest_since).cloned().collect();
-        let newest = inflow.iter().map(|(at, _)| *at).reduce(f64::max);
+        let inflow: Vec<(f64, Option<String>, bool)> = owed.values().filter(|(at, _, _)| *at >= rest_since).cloned().collect();
+        let newest = inflow.iter().map(|(at, _, _)| *at).reduce(f64::max);
+        let unrouted = inflow.iter().filter(|(_, _, routed)| !routed).count();
+        let unrouted_newest = inflow.iter().filter(|(_, _, routed)| !routed).map(|(at, _, _)| *at).reduce(f64::max);
         let fresh = match (told, newest) {
             (_, None) => false, // no inflow: nothing to page, whatever the backlog reads
-            (Some(t), Some(n)) => n > t,
-            (None, Some(_)) => true,
+            (None, Some(_)) => true, // the episode's first inflow
+            // Only a row the route could not carry is news to the lead: a newer unrouted stamp or a higher unrouted
+            // count catches both a same-second unroutable row and one revealed by bounded-room rotation behind a newer
+            // routed row. A legacy latch entry (no `unrouted` count) falls back to `newest` so upgrade never re-pages.
+            (Some(t), Some(_)) if legacy_told => inflow.iter().any(|(at, _, routed)| !routed && *at > t),
+            (Some(_), Some(_)) => {
+                unrouted > told_unrouted.unwrap_or(0)
+                    || unrouted_newest.is_some_and(|u| told_unrouted_newest.is_none_or(|prev| u > prev))
+            }
         };
         if fresh {
             let why = row.get("why").and_then(Value::as_str).unwrap_or("resting").to_owned();
             let mut by: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-            for name in inflow.iter().filter_map(|(_, from)| from.clone()) {
+            for name in inflow.iter().filter_map(|(_, from, _)| from.clone()) {
                 *by.entry(name).or_default() += 1;
             }
             let mut senders: Vec<(String, usize)> = by.into_iter().collect();
             senders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            due.push(HeldDue { seat: seat.to_owned(), since, unread: inflow.len(), why, newest, backlog: owed.len() - inflow.len(), senders });
+            due.push(HeldDue { seat: seat.to_owned(), since, rest: rest_since, unread: inflow.len(), unrouted, unrouted_newest, why, newest, backlog: owed.len() - inflow.len(), senders });
         }
     }
     (next, due)
@@ -182,8 +248,9 @@ fn senders_clause(senders: &[(String, usize)]) -> String {
 /// it rests is routed to its lead as it is written (restroute.rs: a room row gains the lead, a DM is copied to the lead's
 /// lane), and it still owes them on its return; these are the rows it owes.
 pub fn held_text(due: &HeldDue, lead: Option<&str>) -> String {
-    format!("{}beacons: HELD SEAT {} has {} unread addressed {} since its rest began{}, and {} older in its backlog, while it rests ({}): nothing wakes it while it rests, and `fleet seat resume {}` ends the rest now. A row written to it now is routed to its lead as it is written; any of these from before the route, or that found no lead, waits for it, so take any that cannot wait.",
-            at_lead(lead), due.seat, due.unread, rows_word(due.unread), senders_clause(&due.senders), due.backlog, due.why, due.seat)
+    format!("{}beacons: HELD SEAT {} has {} unread addressed {} since its rest began{}, and {} older in its backlog, while it rests ({}): nothing wakes it while it rests, and `fleet seat resume {}` ends the rest now.{} A row written to it now is routed to its lead as it is written; any of these from before the route, or that found no lead, waits for it, so take any that cannot wait.",
+            at_lead(lead), due.seat, due.unread, rows_word(due.unread), senders_clause(&due.senders), due.backlog, due.why, due.seat,
+            if due.unrouted > 0 { format!(" {} of them found no route to a lead.", due.unrouted) } else { String::new() })
 }
 
 /// The wake line (the door adds `[from beacons]`).
@@ -241,12 +308,16 @@ pub fn sweep(global: &Path, rows: &[Value], now: f64, after_s: f64, held_to_lead
     let latch = read_latch(&path)?;
     let (mut next, due) = plan(rows, &latch, now, after_s);
     let held_due = if held_to_lead {
-        // Each RESTING row learns when its rest began (the rest record's `at`), so the plan splits inflow from backlog.
+        // Each RESTING row learns when its active rest began (the rest record's `at`), so the plan splits inflow from
+        // backlog. An ended or expired rest record is over — a seat resting by `desired_down` alone must not inherit a
+        // prior ended rest's start time.
         let rows: Vec<Value> = rows.iter().cloned().map(|mut r| {
             if r.get("verdict").and_then(Value::as_str) == Some("RESTING") && r.get("rest_since").is_none() {
                 if let (Some(seat), Some(obj)) = (seat_of(&r).map(str::to_owned), r.as_object_mut()) {
                     if let fleetd_seats::wake::Reader::Read(rec) = fleetd_seats::wake::read::rest_record(global, &seat) {
-                        obj.insert("rest_since".into(), json!(rec.at));
+                        if !fleetd_seats::wake::rest::over(&rec, now) {
+                            obj.insert("rest_since".into(), json!(rec.at));
+                        }
                     }
                 }
             }
@@ -286,9 +357,24 @@ pub fn sweep(global: &Path, rows: &[Value], now: f64, after_s: f64, held_to_lead
         }
     }
     for d in held_due {
-        let key = format!("held-rows:{}:{}:{}", d.seat, d.since as i64, d.newest.map_or(d.unread as i64, |n| n as i64));
+        let key = match d.unrouted_newest {
+            Some(u) if d.unrouted > 0 => format!("held-rows:{}:{}:u{}:{}", d.seat, d.rest as i64, u as i64, d.unrouted),
+            _ => format!("held-rows:{}:{}:{}", d.seat, d.rest as i64, d.newest.map_or(d.unread as i64, |n| n as i64)),
+        };
         if let Ok(true) = seams.post(&held_text(&d, seams.lead(&d.seat).as_deref()), &key) {
-            save_latch(&path, &mut next, format!("{HELD}{}", d.seat), json!({"since": d.since, "paged": d.unread, "newest": d.newest}))?;
+            save_latch(
+                &path,
+                &mut next,
+                format!("{HELD}{}", d.seat),
+                json!({
+                    "since": d.since,
+                    "rest": d.rest,
+                    "paged": d.unread,
+                    "newest": d.newest,
+                    "unrouted": d.unrouted,
+                    "unrouted_newest": d.unrouted_newest,
+                }),
+            )?;
             out.held_paged.push(d.seat);
         }
     }

@@ -384,7 +384,7 @@ pub fn check_fork_watch(estate_root: &Path, channel: door::Channel, forks_per_se
 
 const SERVING_CANARY_KEYS: &[&str] = &[
     "fleetd.rust_native_ops", "fleetd.rust_native_ops_pilots", "fleetd.rust_native_hook_events",
-    "fleetd.rust_core", "fleetd.hooks_alone", "fleetd.shadow_tap", "fleetd.shadow_tap_ops",
+    "fleetd.rust_core", "fleetd.shadow_tap", "fleetd.shadow_tap_ops",
     "fleetd.shadow_tap_queue", "fleetd.shadow_tap_queue_bytes", "console.write_routes",
 ];
 const SETTING_ROLLBACK_MARKER: &str = "[release-canary-rollback]";

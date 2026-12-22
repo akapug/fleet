@@ -119,6 +119,33 @@ pub fn family_of(argv: &[String]) -> Option<String> {
     None
 }
 
+/// Reserved words after which the shell reads a command, and those that start none of their own.
+const OPENS: [&str; 8] = ["if", "while", "until", "do", "then", "else", "elif", "!"];
+const NO_COMMAND: [&str; 10] = ["for", "case", "select", "function", "done", "fi", "esac", "{", "}", "[["];
+
+/// Scratch only: the program families of the commands a shell `-c` script runs, in order and each once, read as family_of reads its first one, except that the words are the shell's (compiler_use's split_shell_commands: quotes, comments, separators and `$(...)` as the shell reads them), a reserved word is no program, and a word that cannot name one (is_program) stands for none.
+pub fn script_families(argv: &[String]) -> Vec<String> {
+    if !(argv.len() > 2 && SHELLS.contains(&fleetd_infra::shell::basename(&argv[0])) && command_flag(&argv[1])) { return Vec::new(); }
+    let mut out: Vec<String> = Vec::new();
+    for tokens in crate::compiler_use::split_shell_commands(&argv[2]).unwrap_or_default() {
+        let lead = tokens.iter().take_while(|t| is_assign(t) || PREFIX.contains(&t.as_str()) || OPENS.contains(&t.as_str())).count();
+        let Some(first) = tokens.get(lead) else { continue };
+        if SETUP.contains(&first.as_str()) || NO_COMMAND.contains(&first.as_str()) || !is_program(first) { continue; }
+        let mut family = vec![first.as_str()];
+        family.extend(tokens.iter().skip(lead + 1).take(FAMILY_WORDS).map(String::as_str).take_while(|t| is_subword(t)));
+        let family = family.join(" ");
+        if !out.contains(&family) { out.push(family); }
+    }
+    out
+}
+
+/// Whether `word` can name a program: a command name or path, with no quote, mark, variable, redirect or comma, and
+/// not an option.
+pub fn is_program(word: &str) -> bool {
+    !word.is_empty() && !word.starts_with('-')
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '+' | '-' | '@'))
+}
+
 pub fn wrapped_compiler_family(argv: &[String]) -> Option<String> {
     use fleetd_infra::shell::{basename, read_local_routes, ShellReadConfig};
     let (program, args) = argv.split_first()?;

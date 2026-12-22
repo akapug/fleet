@@ -14,10 +14,32 @@ use super::{LiveFactContext, LiveReader};
 /// starts is the act's first read, and every later read sees what the budget has left.
 pub(crate) static READERS: &[(&str, LiveReader)] = &[("state.read", |c, a| read_state(c, &c.state_read_first, a))];
 
+/// `state_claim.read_budget_ms`'s shipped default (shipped_fleet.json), restated for the code fallback.
+const READ_BUDGET_MS_DEFAULT: f64 = 400.0;
+/// `state_claim.read_budget_ms`'s catalog ceiling (shipped_fleet.json `max`), restated for the code clamp.
+const READ_BUDGET_MS_MAX: f64 = 60_000.0;
+/// `state_claim.headroom_share`'s shipped default: the share of the call's remaining deadline reserved
+/// so a timed-out `state.read` child can be `killpg`+reaped and QuickJS can finish answering first.
+const HEADROOM_SHARE_DEFAULT: f64 = 0.25;
+/// `state_claim.headroom_min_ms`'s shipped default: below this much call time left no child is spawned.
+const HEADROOM_MIN_MS_DEFAULT: f64 = 40.0;
+/// `state_claim.headroom_max_ms`'s shipped default: the most headroom reserved, so the read budget governs.
+const HEADROOM_MAX_MS_DEFAULT: f64 = 300.0;
+/// The most `state_claim.headroom_share` may reserve: past the whole remaining call there is nothing left to read.
+const HEADROOM_SHARE_MAX: f64 = 1.0;
+
 /// Headroom reserved before `ctx.deadline` so a timed-out `state.read` child can be
 /// `killpg`+reaped and QuickJS can finish answering before `apart::call_cap` fires.
-fn call_deadline_headroom_ms(left_ms: f64) -> f64 {
-    (left_ms * 0.25).clamp(40.0, 300.0)
+/// `state_claim.headroom_share` of `left_ms`, clamped to [`HEADROOM_MIN_MS_DEFAULT`]..=[`HEADROOM_MAX_MS_DEFAULT`]
+/// (each its `state_claim.headroom_*` setting over the shipped default).
+fn call_deadline_headroom_ms(left_ms: f64, settings: &BTreeMap<String, Value>) -> f64 {
+    let num = |key: &str, default: f64| {
+        settings.get(key).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default)
+    };
+    let share = num("state_claim.headroom_share", HEADROOM_SHARE_DEFAULT).min(HEADROOM_SHARE_MAX);
+    let min_ms = num("state_claim.headroom_min_ms", HEADROOM_MIN_MS_DEFAULT);
+    let max_ms = num("state_claim.headroom_max_ms", HEADROOM_MAX_MS_DEFAULT).max(min_ms);
+    (left_ms * share).clamp(min_ms, max_ms)
 }
 
 fn read_state(
@@ -45,7 +67,7 @@ fn read_state(
         .settings
         .get("state_claim.read_budget_ms")
         .and_then(Value::as_f64)
-        .unwrap_or(400.0)
+        .unwrap_or(READ_BUDGET_MS_DEFAULT)
         .max(0.0);
     let began = {
         let mut slot = first_read.lock().unwrap_or_else(|e| e.into_inner());
@@ -55,7 +77,7 @@ fn read_state(
     // Never wait past the hook call's own deadline (leaving headroom for child reap and the rule/duty to finish answering).
     if let Some(call_deadline) = ctx.deadline {
         let left_ms = call_deadline.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
-        let headroom_ms = call_deadline_headroom_ms(left_ms);
+        let headroom_ms = call_deadline_headroom_ms(left_ms, &ctx.settings);
         remaining_ms = remaining_ms.min(left_ms - headroom_ms);
     }
     if remaining_ms <= 0.0 {
@@ -106,8 +128,8 @@ fn remaining_deadline(ctx: &LiveFactContext) -> Option<Instant> {
                 .get("state_claim.read_budget_ms")
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite())
-                .unwrap_or(400.0)
-                .clamp(0.0, 60_000.0);
+                .unwrap_or(READ_BUDGET_MS_DEFAULT)
+                .clamp(0.0, READ_BUDGET_MS_MAX);
             began + fleetd_infra::time::safe_duration_secs(budget_ms / 1000.0)
         });
     match (ctx.deadline, budget_deadline) {
@@ -1020,13 +1042,13 @@ mod tests {
     #[test]
     fn call_deadline_headroom_scales_above_50ms_and_stays_bounded() {
         // 1050 ms remaining scales headroom to 262.5 ms (well above the old 50 ms cap).
-        let mid = call_deadline_headroom_ms(1050.0);
+        let mid = call_deadline_headroom_ms(1050.0, &BTreeMap::new());
         assert!(mid > 50.0 && mid <= 300.0, "expected 50 < headroom <= 300 for 1050ms, got {mid}");
         assert!((mid - 262.5).abs() < 1e-6, "got {mid}");
 
         // Large production budgets (5-10 s) stay capped at 300 ms so read_budget_ms (400 ms) governs.
         for large in [1200.0, 5000.0, 10_000.0] {
-            let h = call_deadline_headroom_ms(large);
+            let h = call_deadline_headroom_ms(large, &BTreeMap::new());
             assert!(h <= 300.0, "expected headroom <= 300ms for {large}ms, got {h}");
             assert!((h - 300.0).abs() < 1e-6, "got {h}");
             assert!(((400.0_f64).min(large - h) - 400.0).abs() < 1e-6, "read_budget_ms must still govern at {large}ms");
@@ -1034,7 +1056,7 @@ mod tests {
 
         // Tight deadlines (<= 40 ms) floor headroom at 40 ms so read_state skips spawning a child.
         for tight in [0.0, 20.0, 40.0] {
-            let h = call_deadline_headroom_ms(tight);
+            let h = call_deadline_headroom_ms(tight, &BTreeMap::new());
             assert!((h - 40.0).abs() < 1e-6, "got {h}");
             assert!(tight - h <= 0.0, "left_ms <= 40 must leave no spawn budget");
         }

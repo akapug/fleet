@@ -1115,6 +1115,20 @@ fn script_spawns_one(
         }) else {
             return Ok(out);
         };
+        out = body_spawns(source, owner, base_env, max_bytes)?;
+    }
+    Ok(out)
+}
+
+/// The commands a Python body spawns, with `owner` the call whose cwd and origin they inherit.
+fn body_spawns(
+    source: &str,
+    owner: &Command,
+    base_env: &BTreeMap<String, String>,
+    max_bytes: usize,
+) -> Result<Vec<Command>, Defer> {
+    let mut out = Vec::new();
+    {
         // The ASCII word pre-filter only proves absence for pure-ASCII bodies: non-ASCII text can
         // NFKC-fold into `os`/`subprocess` (fullwidth `ｏｓ`), so those bodies always reach `tokenize`,
         // which defers exactly where Python's own `ast.parse` semantics could diverge.
@@ -1213,6 +1227,28 @@ pub fn script_spawns_scored(
     (out, deferred)
 }
 
+/// Every command a Python body spawns, decoded as [`script_spawns_scored`] decodes a call's script: the body's
+/// `os`/`subprocess` spawn calls, with `cwd` and `home` the base its relative paths resolve under. `None` when the
+/// body uses syntax this scanner cannot decode (the caller decides that body itself).
+pub fn spawned_commands(body: &str, cwd: &str, home: &str, max_bytes: usize) -> Option<Vec<Command>> {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string());
+    let owner = Command {
+        words: Vec::new(),
+        assigns: Assigns::default(),
+        redirects: Vec::new(),
+        cwd: Some(cwd.to_string()),
+        cwd_unsettled: false,
+        origin: "subst",
+        host: None,
+        wrapped: Vec::new(),
+        stdin_body: None,
+        piped_from: None,
+        cwds: None,
+    };
+    body_spawns(body, &owner, &env, max_bytes).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,6 +1262,18 @@ mod tests {
             return Err(Defer);
         }
         Ok(commands.into_iter().map(|(_, command)| command).collect())
+    }
+
+    #[test]
+    fn spawned_commands_reads_a_body_handed_over_without_a_call() {
+        let body = "import subprocess\nsubprocess.run(['cp', 'a', '/etc/x'])\n";
+        let commands = spawned_commands(body, "/work", "/home/u", 1 << 20).expect("a plain body decodes");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].program(), "cp");
+        assert_eq!(commands[0].cwd.as_deref(), Some("/work"));
+        // A body that imports nothing spawns nothing, and a body the tokenizer defers answers None.
+        assert!(spawned_commands("x = 1\n", "/work", "/home/u", 1 << 20).unwrap().is_empty());
+        assert!(spawned_commands("import os\nos.system(f'{x}'", "/work", "/home/u", 1 << 20).is_none());
     }
 
     #[test]

@@ -8,12 +8,15 @@
 //! readings stand.
 //!
 //! WATCHED FLAGS. Each reads "<kind> <subject>: <reading>"; the text before ": " is its key, and --post sends them
-//! only when the key set changes (each new one, and "cleared: <key>" for each gone): load (load5 over threads past
-//! node_load_pct), overrun (a running job past wall_factor times its kind's median wall over the newest
-//! wall_history finished attempts, with at least wall_min_n of them, once it has run wall_min_s), duplicate (two or
-//! more queued or running jobs with the same repo, ref, argv and env; each job named with the seat and lane its
-//! spec serves, "seat unknown" when it names none, its node and its age) and runaway (one cgroup outside fab_cgroup
-//! using runaway_cores more than the node's fab bookings hold; runaway_ignore is a regex of cgroups never judged).
+//! only when the key set changes (each new one, and "cleared: <key>" for each gone): cpu (the node's
+//! /proc/pressure/cpu some avg60 past node_cpu_pressure_pct) and io (its /proc/pressure/io full avg60 past
+//! node_io_pressure_pct), each with load5 over threads as context; load (load5 over threads past node_load_pct)
+//! only on a node whose kernel gives no cpu pressure, and the line says so; overrun (a running job past wall_factor
+//! times its kind's median wall over the newest wall_history finished attempts, with at least wall_min_n of them,
+//! once it has run wall_min_s), duplicate (two or more queued or running jobs with the same repo, ref, argv and
+//! env; each job named with the seat and lane its spec serves, "seat unknown" when it names none, its node and its
+//! age) and runaway (one cgroup outside fab_cgroup using runaway_cores more than the node's fab bookings hold;
+//! runaway_ignore is a regex of cgroups never judged).
 //!
 //! --post sends the queue flags, an unread node list and a change in the watched flags to the room
 //! (`fab_share.room`, or --room) waking the owner (`fab_share.owner`, or --owner); a post carrying a duplicate
@@ -43,7 +46,7 @@ pub const USAGE: &str = "usage: fleetd fab-share-check [--json] [--state PATH] [
   exit 0, or 2 when a post or the state write failed";
 
 /// Every setting the check reads, with the name the Python's state file gave it (its SETTINGS dict).
-const KEYS: [(&str, &str); 34] = [
+const KEYS: [(&str, &str); 36] = [
     ("fab_share.boot_pct", "BOOT_PCT"),
     ("fab_share.storage_pct", "STORAGE_PCT"),
     ("fab_share.share_pct", "SHARE_PCT"),
@@ -62,6 +65,8 @@ const KEYS: [(&str, &str); 34] = [
     ("fab_share.sample_file", "SAMPLE_FILE"),
     ("fab_share.sample_keep", "SAMPLE_KEEP"),
     ("fab_share.node_load_pct", "NODE_LOAD_PCT"),
+    ("fab_share.node_cpu_pressure_pct", "NODE_CPU_PRESSURE_PCT"),
+    ("fab_share.node_io_pressure_pct", "NODE_IO_PRESSURE_PCT"),
     ("fab_share.wall_factor", "WALL_FACTOR"),
     ("fab_share.wall_min_s", "WALL_MIN_S"),
     ("fab_share.wall_min_n", "WALL_MIN_N"),
@@ -87,7 +92,7 @@ const SETTINGS_READ_MAX: u64 = 4 * 1024 * 1024;
 const STATE_READ_MAX: u64 = 64 * 1024 * 1024;
 
 /// The watched flags' kinds, and the flags --post sends every run they stand.
-const WATCHED: [&str; 4] = ["load ", "overrun ", "duplicate ", "runaway "];
+const WATCHED: [&str; 6] = ["cpu ", "io ", "load ", "overrun ", "duplicate ", "runaway "];
 const QUEUE_FLAG: [&str; 2] = ["queue: ", "fab nodes: UNKNOWN"];
 
 /// The post's heading: a reader that greps "FAB SHARE CHECK" keeps reading it.
@@ -218,7 +223,7 @@ fn argv_text(v: &Value) -> String {
 // The node probes. They run on each node over ssh, read only.
 
 /// The short probe. Args: [USER...], the fab logins whose homes hold job logs beside this login's. Lines: DF <mount> <pct>
-/// <avail_gb>, then RUN, LOAD and PROC below.
+/// <avail_gb>, then RUN, LOAD, PSI and PROC below.
 const NODE_SH: &str = r#"
 df -P -BG -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1 && $6 !~ /^\/(boot|snap)/ && $1 !~ /^(gdrive|orca)/ {gsub("%","",$5); gsub("G","",$4); print "DF", $6, $5, $4}'
 # Running fab 0.1 jobs: log silence and CPU over a ~2 s sample of the job's cgroup (all jobs sampled together,
@@ -245,8 +250,13 @@ if [ "${#jobs[@]}" -gt 0 ]; then
     echo "RUN $(basename "$b") $((now - seen)) $(( (${u1[$i]:-${u0[$i]}} - ${u0[$i]}) * 1000 / el_us ))"
   done
 fi
-# Load over threads (12-10: a node at load 134 on 40 threads). Line: LOAD <load1> <load5> <threads>
+# Load over threads. Line: LOAD <load1> <load5> <threads>
 echo "LOAD $(cut -d' ' -f1,2 /proc/loadavg) $(nproc --all)"
+# Pressure beside it: the share of time some task waited on CPU, and all tasks on IO. Lines: PSI cpu <some avg60>,
+# PSI io <full avg60>; neither on a kernel without PSI, where the check judges load.
+for r in cpu:some io:full; do
+  awk -v r="${r%:*}" -v k="${r#*:}" '$1 == k { for (i = 2; i <= NF; i++) if (sub(/^avg60=/, "", $i)) print "PSI", r, $i }' "/proc/pressure/${r%:*}" 2>/dev/null
+done
 # CPU per cgroup over a 2 s sample of every process (utime+stime of /proc/<pid>/stat, before and after); fab's own jobs
 # sit under fab.slice (job services and docker scopes) and the check side tells them apart. Lines, for a cgroup at 1 core
 # or more: PROC <cores> <cgroup> <pid of its busiest process> <that process's comm>
@@ -340,6 +350,13 @@ struct Load {
     threads: i64,
 }
 
+/// /proc/pressure's avg60 percentages: cpu's "some" line, io's "full" line (None: the kernel gave none).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Psi {
+    cpu_some: Option<f64>,
+    io_full: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Proc {
     cores: f64,
@@ -357,6 +374,7 @@ struct Node {
     du_rc: Option<i64>,
     run: Vec<RunJob>,
     load: Option<Load>,
+    psi: Psi,
     procs: Vec<Proc>,
 }
 
@@ -373,6 +391,9 @@ impl Node {
         }
         if let Some(l) = &self.load {
             m.insert("load".into(), json!({"load1": l.load1, "load5": l.load5, "threads": l.threads}));
+        }
+        if self.psi != Psi::default() {
+            m.insert("psi".into(), json!({"cpu_some_avg60": self.psi.cpu_some, "io_full_avg60": self.psi.io_full}));
         }
         if !self.procs.is_empty() {
             let procs = self.procs.iter().map(|p| json!({"cores": p.cores, "cgroup": p.cgroup, "pid": p.pid, "comm": p.comm}));
@@ -405,6 +426,14 @@ fn parse_node(out: &str, rc: i64, dout: &str, drc: i64) -> Node {
             (Some("LOAD"), 4) if digits(w[3]) => {
                 if let (Ok(load1), Ok(load5), Ok(threads)) = (w[1].parse(), w[2].parse(), w[3].parse()) {
                     row.load = Some(Load { load1, load5, threads });
+                }
+            }
+            (Some("PSI"), 3) => {
+                let pct = w[2].parse::<f64>().ok().filter(|p| (0.0..=100.0).contains(p));
+                match w[1] {
+                    "cpu" => row.psi.cpu_some = pct,
+                    "io" => row.psi.io_full = pct,
+                    _ => {}
                 }
             }
             (Some("PROC"), 5) if digits(w[3]) => {
@@ -788,18 +817,18 @@ fn database_readable(server: &[Value]) -> bool {
     !server.iter().any(|r| r.get("fabd_unknown").is_some() || r.get("fabd_db_unknown").is_some())
 }
 
-/// Strip a leading `<snake_case>: ` rule key (e.g. `land_disk_reserve: `, `disk_blocked: `).
+/// A leading `<snake_case>: ` rule key (e.g. `land_disk_reserve: `, `disk_blocked: `): (the key, the text after it).
+pub(crate) fn rule_prefix(s: &str) -> Option<(&str, &str)> {
+    s.split_once(": ").filter(|(lead, _)| {
+        lead.contains('_')
+            && lead.starts_with(|c: char| c.is_ascii_lowercase())
+            && lead.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    })
+}
+
+/// Strip a leading `<snake_case>: ` rule key (`rule_prefix`).
 fn strip_rule_prefix(s: &str) -> &str {
-    match s.split_once(": ") {
-        Some((lead, rest))
-            if lead.contains('_')
-                && lead.starts_with(|c: char| c.is_ascii_lowercase())
-                && lead.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
-        {
-            rest
-        }
-        _ => s,
-    }
+    rule_prefix(s).map_or(s, |(_, rest)| rest)
 }
 
 /// The placer's own clause about the pinned node, from the queue row's last reason; UNKNOWN when it has none.
@@ -965,6 +994,33 @@ fn flags_of(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64) -> V
     flags
 }
 
+/// A node's cpu and io flags: each pressure over its bar names its resource, load5 over threads the context. Load
+/// alone pages only where the kernel gives no cpu pressure.
+fn pressure_flags(host: &str, row: &Node, c: &Conf, flags: &mut Vec<String>) {
+    let load = row.load.as_ref().filter(|l| l.threads > 0).map(|l| (l, l.load5 * 100.0 / l.threads as f64));
+    let context = load.map_or_else(|| "load UNKNOWN".to_owned(), |(l, pct)| format!("load5 {:.1} on {} threads is {pct:.0}%", l.load5, l.threads));
+    match row.psi.cpu_some {
+        Some(cpu) if cpu > c.f("fab_share.node_cpu_pressure_pct") => {
+            flags.push(format!("cpu {host}: pressure some avg60 {cpu:.1}% (bar {}%); {context}", g(c.f("fab_share.node_cpu_pressure_pct"))));
+        }
+        Some(_) => {}
+        None => {
+            if let Some((l, pct)) = load.filter(|(_, pct)| *pct > c.f("fab_share.node_load_pct")) {
+                flags.push(format!(
+                    "load {host}: load5 {:.1} (load1 {:.1}) on {} threads is {pct:.0}% (bar {}%); no PSI on this node, judged by load",
+                    l.load5,
+                    l.load1,
+                    l.threads,
+                    g(c.f("fab_share.node_load_pct"))
+                ));
+            }
+        }
+    }
+    if let Some(io) = row.psi.io_full.filter(|io| *io > c.f("fab_share.node_io_pressure_pct")) {
+        flags.push(format!("io {host}: pressure full avg60 {io:.1}% (bar {}%); {context}", g(c.f("fab_share.node_io_pressure_pct"))));
+    }
+}
+
 /// The hourly node-health flags. Each reads "<kind> <subject>: <reading>"; the text before ": " is its key.
 fn watched_flags(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64) -> Vec<String> {
     let mut flags = Vec::new();
@@ -972,13 +1028,7 @@ fn watched_flags(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64)
     let fab_cgroup = c.t("fab_share.fab_cgroup");
     let db_readable = database_readable(server);
     for (host, row) in nodes {
-        if let Some(ld) = row.load.as_ref().filter(|l| l.threads > 0) {
-            let pct = ld.load5 * 100.0 / ld.threads as f64;
-            if pct > c.f("fab_share.node_load_pct") {
-                let bar = g(c.f("fab_share.node_load_pct"));
-                flags.push(format!("load {host}: load5 {:.1} (load1 {:.1}) on {} threads is {pct:.0}% (bar {bar}%)", ld.load5, ld.load1, ld.threads));
-            }
-        }
+        pressure_flags(host, row, c, &mut flags);
         if !db_readable { continue; } // a missing booking read is not proof the node is unbooked
         let holds: Vec<&Value> = rows_with(server, "hold").filter(|r| r.get("hold").and_then(Value::as_str) == Some(host.as_str())).collect();
         let whole = holds.iter().any(|h| h.get("cores").is_none_or(Value::is_null));
@@ -1657,6 +1707,7 @@ mod tests {
                 load5: l["load5"].as_f64().unwrap_or(0.0),
                 threads: l["threads"].as_i64().unwrap_or(0),
             }),
+            psi: v.get("psi").map_or_else(Psi::default, |p| Psi { cpu_some: p["cpu_some_avg60"].as_f64(), io_full: p["io_full_avg60"].as_f64() }),
             procs: list("procs")
                 .iter()
                 .map(|p| Proc { cores: p["cores"].as_f64().unwrap_or(0.0), cgroup: s(p, "cgroup"), pid: p["pid"].as_i64().unwrap_or(0), comm: s(p, "comm") })
@@ -1967,7 +2018,7 @@ mod tests {
                 json!({"queued": "proj-b", "job": "job_q1", "wait_s": 1800, "pin": null, "why": null}),
                 json!({"loadavg": [50.0, 40.0, 30.0]}),
             ],
-            answers: vec![(0, "DF / 50 100\nLOAD 70 70 32\n".into()), (0, String::new())],
+            answers: vec![(0, "DF / 50 100\nLOAD 70.9 70.9 32\nPSI cpu 9.00\nPSI io 23.00\n".into()), (0, String::new())],
             post_ok,
             posts: Vec::new(),
             probes: Vec::new(),
@@ -1995,13 +2046,13 @@ mod tests {
         assert_eq!(out.code, 0, "{}", out.stderr);
         assert_eq!(w.probes[0], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "node-a", "bash -s", "fab"]);
         assert_eq!(w.probes[1], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "node-a", "bash -s", "90", "60", "fab"]);
-        let flags = ["queue: proj-b job job_q1 has waited 30m (bar 15m)", "load node-a: load5 70.0 (load1 70.0) on 32 threads is 219% (bar 100%)"];
+        let flags = ["queue: proj-b job job_q1 has waited 30m (bar 15m)", "io node-a: pressure full avg60 23.0% (bar 20%); load5 70.9 on 32 threads is 222%"];
         assert_eq!(w.posts, vec![("ops".to_owned(), format!("@lead {HEAD}\n- {}\n- {}", flags[0], flags[1]))]);
         assert!(out.stdout.contains("POSTED to #ops: 2 flag(s)\n"), "{}", out.stdout);
         assert!(out.stdout.contains("LOAD-SAMPLE hub load1 50.0: serve pid 7, 9 threads, top fabd-conn 12.5% cpu -> hub:~/.local/state/fabd-load-samples.jsonl\n"), "{}", out.stdout);
         assert!(out.stdout.ends_with("CHANGED\n"));
         let doc: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
-        assert_eq!(doc["watch_keys"], json!(["load node-a"]));
+        assert_eq!(doc["watch_keys"], json!(["io node-a"]));
         assert_eq!(doc["flags"], json!(flags));
         assert_eq!(doc["settings"]["BOOT_PCT"], json!(85));
 
@@ -2012,7 +2063,7 @@ mod tests {
         assert_eq!(w.posts.len(), 1);
         assert!(out.stdout.contains("POSTED to #ops: 0 flag(s); POST FAILED\n") && out.stdout.ends_with("UNCHANGED\n"), "{}", out.stdout);
         let doc: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
-        assert_eq!((doc["post_failed"].clone(), doc["watch_keys"].clone()), (json!(true), json!(["load node-a"])));
+        assert_eq!((doc["post_failed"].clone(), doc["watch_keys"].clone()), (json!(true), json!(["io node-a"])));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2072,6 +2123,9 @@ mod tests {
         assert_eq!(rc, 0, "{out}");
         let n = parse_node(&out, rc, "", 0);
         assert!(n.load.as_ref().is_some_and(|l| l.threads > 0), "{out}");
+        if std::fs::read_to_string("/proc/pressure/cpu").is_ok_and(|t| t.contains("avg60=")) {
+            assert!(n.psi.cpu_some.is_some() && n.psi.io_full.is_some(), "a kernel with PSI reads both: {out}");
+        }
         assert_eq!(out.lines().filter(|l| l.starts_with("PROC ")).count(), n.procs.len(), "{out}");
         assert!(!n.df.is_empty(), "{out}");
         let home = std::env::temp_dir().join(format!("fab-share-home-{}", std::process::id()));
@@ -2086,6 +2140,32 @@ mod tests {
         let gens: Vec<&str> = n.hot.iter().map(|h| h.gen.as_str()).collect();
         assert_eq!(gens, ["0.1", "early"], "{dout}");
         assert!(n.hot.iter().all(|h| digits(&h.gb)), "{dout}");
+    }
+
+    /// Load average counts runnable and D-state tasks, so alone it named the wrong resource: a starvation test pinning
+    /// 64 busy loops to one CPU read 952% on 8 threads while cpu pressure was not saturated, and a node bound on its
+    /// disk read 221% as "load". Pressure names the resource; load is the context, and the rule only where PSI is
+    /// absent.
+    #[test]
+    fn pressure_names_the_resource_and_load_alone_never_pages() {
+        let (c, _) = conf(&Map::new());
+        let judge = |probe: &str| watched_flags(&[("node-a".to_owned(), parse_node(probe, 0, "", 0))], &[], &c, 0.0);
+        assert_eq!(judge("LOAD 76 76 8\nPSI cpu 30.00\nPSI io 3.00\n"), Vec::<String>::new(), "pinned busy loops: no cpu, no io page");
+        assert_eq!(
+            judge("LOAD 70.9 70.9 32\nPSI cpu 9.00\nPSI io 23.00\n"),
+            ["io node-a: pressure full avg60 23.0% (bar 20%); load5 70.9 on 32 threads is 222%"],
+            "a disk-bound node pages io, not cpu"
+        );
+        assert_eq!(
+            judge("LOAD 40 40 32\nPSI cpu 60.00\nPSI io 1.00\n"),
+            ["cpu node-a: pressure some avg60 60.0% (bar 40%); load5 40.0 on 32 threads is 125%"],
+            "a saturated cpu pages cpu"
+        );
+        assert_eq!(
+            judge("LOAD 76 76 8\n"),
+            ["load node-a: load5 76.0 (load1 76.0) on 8 threads is 950% (bar 100%); no PSI on this node, judged by load"],
+            "a kernel without PSI keeps the load rule and says so"
+        );
     }
 
     #[test]

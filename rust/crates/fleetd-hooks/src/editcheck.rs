@@ -366,13 +366,16 @@ enum Msg {
     CacheVerdict { command: String, path: PathBuf, sha256: String, findings: Vec<Finding> },
     Done { command: String, path: PathBuf, mtime: SystemTime, len: u64, root: PathBuf, unchecked: bool },
     /// A checkout's Clippy run ended: its slot frees, and `files` (each at the state it was asked for) are cached as
-    /// judged unless the run was not checked.
+    /// judged unless the run was not checked. `snap` rides along so `clippy_ran` is bumped only after the cache writes
+    /// have landed on the worker actor (preventing callers observing `clippy_ran == 1` from mutating the file before
+    /// `file_matches_meta` and `clippy_content_checked` finish).
     ClippyDone {
         root: PathBuf,
         clippy_key: String,
         files: Vec<(PathBuf, SystemTime, u64)>,
         clean_hashes: Vec<(PathBuf, String)>,
         unchecked: bool,
+        snap: Box<Snap>,
     },
 }
 
@@ -516,7 +519,7 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
                     state.checked.insert((command, path), (mtime, len));
                 }
             }
-            Ok(Msg::ClippyDone { root, clippy_key, files, clean_hashes, unchecked }) => {
+            Ok(Msg::ClippyDone { root, clippy_key, files, clean_hashes, unchecked, snap }) => {
                 if !unchecked {
                     if state.clippy_checked.len() >= CHECKED_CACHE_CAP {
                         state.clippy_checked.clear();
@@ -533,6 +536,7 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
                 if let Some(slot) = state.clippy.get_mut(&root) {
                     slot.running = false;
                 }
+                bump(&snap, "clippy_ran");
                 clippy_start_next(&mut state, &root);
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -853,7 +857,7 @@ fn clippy_start_next(state: &mut WorkerState, root: &Path) {
             let files: Vec<(PathBuf, SystemTime, u64)> = job.files.iter().map(|(p, (m, l, _, _))| (p.clone(), *m, *l)).collect();
             let mut clean_hashes = Vec::new();
             let unchecked = run_clippy(&job, &mut clean_hashes);
-            let _ = tx.send(Msg::ClippyDone { root: root2, clippy_key, files, clean_hashes, unchecked });
+            let _ = tx.send(Msg::ClippyDone { root: root2, clippy_key, files, clean_hashes, unchecked, snap: Box::new(job.snap) });
         });
         if spawned.is_err() {
             if let Some(slot) = state.clippy.get_mut(root) {
@@ -902,7 +906,6 @@ fn run_clippy(job: &ClippyJob, clean_hashes: &mut Vec<(PathBuf, String)>) -> boo
         policy: job.snap.knobs.check_slice_policy,
     };
     let ran = fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts);
-    bump(&job.snap, "clippy_ran");
     let Ok(ran) = ran else {
         bump(&job.snap, "clippy_unchecked");
         return true;
@@ -1198,12 +1201,15 @@ pub fn deliver(global_dir: &Path, payload: &Map<String, Value>, notes: &mut Vec<
     if meta.len() > FINDINGS_MAX * 4 {
         return;
     }
-    let Ok(raw) = fleetd_infra::fs::read_regular(&path) else { return };
     let delivered = fleetd_infra::fs::read_regular(&sd.join(DELIVERED))
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|t| t.trim().parse::<u64>().ok())
         .unwrap_or(0) as usize;
+    if meta.len() <= delivered as u64 {
+        return;
+    }
+    let Ok(raw) = fleetd_infra::fs::read_regular(&path) else { return };
     if raw.len() <= delivered {
         return;
     }

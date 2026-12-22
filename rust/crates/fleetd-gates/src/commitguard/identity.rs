@@ -61,7 +61,7 @@ pub fn report(found: &[(String, String)], setting: &str, warned: &[String], err:
     if found.is_empty() {
         return 0;
     }
-    let _ = writeln!(err, "[fab identity] REFUSED: this commit's identity is not one of the allowed commit identities; name yours with git config user.name / user.email, or add it with fab settings set {setting}.");
+    let _ = writeln!(err, "[fab identity] REFUSED: this commit's identity is not one of the allowed commit identities; name yours with git config user.name / user.email, or add it to the fab setting {setting} (the command is below).");
     for (label, identity) in found {
         let _ = writeln!(err, "[fab identity]   {label}: {identity}");
     }

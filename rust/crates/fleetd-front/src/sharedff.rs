@@ -157,6 +157,12 @@ fn run_git_raw(root: &str, args: &[&str], timeout_s: u64) -> Result<GitRes, Stri
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
     for key in SCRUB { cmd.env_remove(key); }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS");
+    // Only the two network operations may need the user's configured transport helper.
+    if !matches!(args.first().copied(), Some("ls-remote" | "fetch")) {
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
     let got = capped(&mut cmd, None, Duration::from_secs(timeout_s.max(1)), GIT_OUTPUT_MAX).map_err(|e| e.to_string())?;
     let truncated = got.out.len() >= GIT_OUTPUT_MAX || got.err.len() >= GIT_OUTPUT_MAX;
     Ok(GitRes { rc: got.code().unwrap_or(-1), timed_out: !got.finished(), stdout: got.out, stderr: got.err, truncated })
@@ -446,21 +452,41 @@ fn declared(root: &str, remote: String, branch: String) -> (String, String) {
     (remote, branch)
 }
 
-fn shared_root(global: &Path, repo: &str, rail_profile: &str) -> Result<String, String> {
+fn registered_checkout(global: &Path, path: &str) -> bool {
+    let Ok((bytes, _)) = shared_target(&global.join("registry.json")).and_then(|p| read_no_follow(&p, FILE_READ_MAX, false)) else { return false };
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return false };
+    doc.get("projects").and_then(Value::as_object).is_some_and(|projects| {
+        projects.values().filter_map(|p| p.get("path").and_then(Value::as_str))
+            .any(|p| !p.is_empty() && realpath_checked(&expand_abs_path(p)).as_deref() == Some(path))
+    })
+}
+
+// Verify provenance before even reading repository-local Git configuration. Explicit
+// restore still requires registration, not just the default checkout setting.
+fn trusted_checkout(global: &Path, repo: &str, configured: Option<&str>) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
     let expanded = expand_abs_path(repo);
     let path = realpath_checked(&expanded)
         .ok_or_else(|| format!("{expanded} is not a shared checkout: path cannot be resolved"))?;
+    if configured.and_then(realpath_checked).as_deref() != Some(&path) && !registered_checkout(global, &path) {
+        return Err(format!("{path} is not a shared checkout the registry holds"));
+    }
+    let root = fs::metadata(&path).map_err(|e| format!("{path} is unreadable: {e}"))?;
+    let git = fs::symlink_metadata(Path::new(&path).join(".git")).map_err(|e| format!("{path}/.git is unreadable: {e}"))?;
+    let uid = fleetd_infra::peer::effective_uid();
+    if !root.is_dir() || !git.is_dir() || root.uid() != uid || git.uid() != uid {
+        return Err(format!("{path} and its .git must be directories owned by uid {uid}, not links"));
+    }
+    Ok(path)
+}
+
+fn shared_root(global: &Path, repo: &str, rail_profile: &str) -> Result<String, String> {
+    let path = trusted_checkout(global, repo, None)?;
     let gitdir = identity(&path).map_err(|why| format!("{path} is not a shared checkout: {why}"))?;
     let has_lane = fs::read_dir(Path::new(&gitdir).join("worktrees")).map(|mut rd| rd.next().is_some()).unwrap_or(false);
     let (rc, profile) = git(&path, &["config", "--local", "--get", "fab.guard.profile"], None);
     let allowed: HashSet<&str> = rail_profile.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    let in_reg = match shared_target(&global.join("registry.json")).and_then(|p| read_no_follow(&p, FILE_READ_MAX, false)) {
-        Ok((bytes, _)) => fleetd_infra::json::decode::<Value>(&bytes).ok()
-            .and_then(|v| v.get("projects").and_then(Value::as_object).cloned())
-            .is_some_and(|m| m.values().filter_map(|p| p.get("path").and_then(Value::as_str)).any(|p| realpath_checked(p).as_deref() == Some(path.as_str()))),
-        Err(_) => false,
-    };
-    if has_lane && rc == 0 && allowed.contains(profile.trim()) && in_reg {
+    if has_lane && rc == 0 && allowed.contains(profile.trim()) {
         Ok(path)
     } else {
         Err(format!("{path} is not a shared checkout the registry holds"))
@@ -559,10 +585,19 @@ impl SharedFfPass {
     pub(crate) fn run(&self, apply: bool, repo: Option<&str>, restore: Option<&dyn Fn() -> Option<String>>) -> (Verdict, String) {
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let s = load_settings(&self.global);
-        let root = repo.map(expand_abs_path).or_else(|| resolve_checkout(&s, self.release_root.as_deref()));
+        let configured = resolve_checkout(&s, self.release_root.as_deref());
+        let root = match repo.or(configured.as_deref()) {
+            Some(r) => match trusted_checkout(&self.global, r, configured.as_deref()) {
+                // Do not canonicalize away the physical-path check in do_restore.
+                Ok(path) if restore.is_some() && path != r => return (Verdict::Refused, format!("{r} is not the checkout's physical path ({path})")),
+                Ok(path) => Some(path),
+                Err(why) => return (Verdict::Refused, why),
+            },
+            None => None,
+        };
         let (remote, branch) = match root.as_deref() {
-            Some(r) if Path::new(r).is_dir() => declared(r, s.remote, s.branch),
-            _ => (s.remote, s.branch),
+            Some(r) => declared(r, s.remote, s.branch),
+            None => (s.remote, s.branch),
         };
         run_pass(root.as_deref(), &remote, &branch, s.fetch_timeout_s, apply, s.follow_detached, restore)
     }
@@ -684,6 +719,9 @@ mod security_audit7_tests {
         git_ok(&repo_opt, &["config", "--local", "fab.trunkRemote", &evil_remote]);
         git_ok(&repo_opt, &["config", "--local", "fab.trunkRef", "refs/heads/main"]);
 
+        // Reach the Git-specific checks, not just the earlier registration refusal.
+        let registry = serde_json::json!({"projects": {"option": {"path": repo_opt}, "monitor": {"path": repo_fsm}}});
+        fs::write(global.join("registry.json"), registry.to_string()).unwrap();
         let pass = SharedFfPass::new(global.clone(), None);
         let ans = pass.answer(
             &["--repo".to_string(), repo_opt.to_string_lossy().into_owned()],
@@ -694,6 +732,7 @@ mod security_audit7_tests {
             "git ls-remote option injection executed --upload-pack command!"
         );
         assert_ne!(ans.rc, 0, "malicious remote option must be refused: {ans:?}");
+        assert!(ans.lines[0].contains("invalid remote or branch name"), "{ans:?}");
 
         // Vector B: untrusted core.fsmonitor RCE via --repo pointing to attacker repo
         git_ok(&repo_fsm, &["init", "-b", "main"]);
@@ -738,6 +777,42 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn checkout_provenance_precedes_git_for_an_explicit_repo_and_restore() {
+        let global = temp_dir("provenance");
+        let repo = global.join("unregistered");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let path = repo.to_str().unwrap();
+        let pass = SharedFfPass::new(global.clone(), None);
+        let before = SHAREDFF_GIT_CALLS.with(std::cell::Cell::get);
+        let (verdict, _) = pass.run(false, Some(path), None);
+        assert_eq!(verdict, Verdict::Refused);
+        assert!(shared_root(&global, path, "shared").is_err());
+        assert_eq!(SHAREDFF_GIT_CALLS.with(std::cell::Cell::get), before);
+        fs::remove_dir_all(global).unwrap();
+    }
+
+    #[test]
+    fn checkout_provenance_rejects_a_linked_git_directory_before_git() {
+        let global = temp_dir("git-link");
+        let repo = global.join("registered");
+        fs::create_dir(&repo).unwrap();
+        let git = global.join("elsewhere");
+        fs::create_dir(&git).unwrap();
+        symlink(git, repo.join(".git")).unwrap();
+        let registry = serde_json::json!({"projects": {"example": {"path": repo}}});
+        fs::write(global.join("registry.json"), registry.to_string()).unwrap();
+        let path = repo.to_str().unwrap();
+        let pass = SharedFfPass::new(global.clone(), None);
+        let before = SHAREDFF_GIT_CALLS.with(std::cell::Cell::get);
+        let (verdict, reason) = pass.run(false, Some(path), None);
+        assert_eq!(verdict, Verdict::Refused);
+        assert!(reason.contains(".git"), "{reason}");
+        assert!(shared_root(&global, path, "shared").is_err());
+        assert_eq!(SHAREDFF_GIT_CALLS.with(std::cell::Cell::get), before);
+        fs::remove_dir_all(global).unwrap();
     }
 
     #[test]

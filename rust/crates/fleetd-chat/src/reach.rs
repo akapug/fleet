@@ -6,7 +6,11 @@
 //! cursor of the seat's stands past it: it never rang and was never read) within `chat.reach_s` is typed whole into the
 //! seat's pane through the `fleet seat type` door (one row a seat a pass, the oldest first), and when the door refuses, its lead is told how the seat stays
 //! reachable on its harness; a review ask past `chat.review_reroute_s` is rerouted once to a reviewer of another family
-//! than its author's with a free lane, or its author is told none is free. Each act is latched by row and seat in
+//! than its author's with a free lane, or its author is told none is free. A rerouted ask that names its dispatch row ("(row
+//! <id>)", `fab dispatch send`) carries that row on to the new reviewer through the front's dispatch door
+//! (`Seams::supersede_review`, a superseding send), so the new reviewer holds the verdict door `fab dispatch verdict`
+//! keeps for a row's recipient; an ask with no row, or a refused send, is rerouted as advisory and names whose door it
+//! stays. Each act is latched by row and seat in
 //! `<state root>/.state/reach.json` only once it went through, so a refused act is tried again on the next pass and an
 //! act that went through is never repeated, across passes and restarts. The first pass a front ever runs (no latch file)
 //! takes what is already overdue as its baseline and acts on none of it: a new front never floods the fleet with its
@@ -135,6 +139,9 @@ pub(crate) fn is_review_ask_parts(
     if from.is_some_and(|f| f.eq_ignore_ascii_case(SENDER)) {
         return false;
     }
+    if kind.is_some_and(|k| k.eq_ignore_ascii_case("build")) {
+        return false;
+    }
     if kind.is_some_and(|k| k.eq_ignore_ascii_case("review")) || tagged_review {
         return true;
     }
@@ -189,36 +196,86 @@ fn reach_eligible(settings: &Settings, row: &Map<String, Value>) -> bool {
 }
 
 /// Whether the row is the outcome a meld closed on: an outcome block, ended by the meld's own [DONE].
-fn closed_meld_outcome(text: &str) -> bool {
+pub(crate) fn closed_meld_outcome(text: &str) -> bool {
     text.trim_end().ends_with("[DONE]") && crate::meld::block::reported_outcome(text).is_some()
 }
 
 type SeenCache = HashMap<(String, String), Option<(u64, u64, u64)>>;
 type RoomMetaCache = HashMap<String, Option<(u64, u64)>>;
 
-/// Whether the row has reached `seat`: a wake or delivery cursor of the seat's stands at or past its end on the same file.
+/// The seams a sender's own view (chat.pending) has none of: it acts on nothing, so it reads no turn.
+struct NoSeams;
+impl crate::deafwake::Seams for NoSeams {
+    fn type_wake(&self, _seat: &str, _text: &str) -> TypeAs { TypeAs::Refused("a read types nothing".into()) }
+    fn lead(&self, _seat: &str) -> Option<String> { None }
+    fn post(&self, _text: &str, _key: &str) -> Result<bool, String> { Ok(false) }
+}
+
+/// Whether the row has reached its seat's TURN: a wake or delivery cursor of the seat stands at or past the row's end on
+/// the same file, unless the row is an owed [ACT] that arrived while the seat sat between turns and no turn has opened
+/// since (a background run's tool-boundary hook moves the cursor while the main thread takes no turn).
 /// A row in a generation of the room's file the live one replaced is old and counts as reached (nothing to escalate).
 /// Memoizes `seen_through` per `(room, seat)` and room metadata per `room` for the duration of one read pass.
-fn reached_cached(
-    store: &ChatStore,
-    owe: &Owe,
-    seat: &str,
-    seen_cache: &mut SeenCache,
-    room_meta_cache: &mut RoomMetaCache,
-) -> bool {
-    let seen = *seen_cache
+fn reached_cached(store: &ChatStore, owe: &Owe, seat: &str, caches: &mut ReachedCaches<'_>) -> bool {
+    let seen = *caches.seen
         .entry((owe.room.clone(), seat.to_owned()))
         .or_insert_with(|| crate::wait::seen_through(store, &owe.room, seat));
-    match seen {
+    let at_or_past = match seen {
         Some((dev, ino, off)) => (dev, ino) != (owe.dev, owe.ino) || off >= owe.end,
         None => {
             use std::os::unix::fs::MetadataExt;
-            let meta = *room_meta_cache
+            let meta = *caches.rooms
                 .entry(owe.room.clone())
                 .or_insert_with(|| std::fs::metadata(store.room_path(&owe.room)).ok().map(|st| (st.dev(), st.ino())));
             meta != Some((owe.dev, owe.ino))
         }
+    };
+    // A cursor at EOF is where a tool-boundary hook of a BACKGROUND run leaves it: a seat between turns reads the row with
+    // no turn to take it. Only an owed [ACT] is retyped then (never a plain note, a review ask, a [reach] note or a HOLD).
+    at_or_past && !owed_act_no_turn(store, owe, seat, caches)
+}
+
+/// The memo a reach pass keeps: the seat's furthest cursor per room, the room file's metadata, and the seat's hook turn
+/// edges (the [ACT] check reads the last one).
+struct ReachedCaches<'a> {
+    seen: SeenCache,
+    rooms: RoomMetaCache,
+    turns: TurnCache,
+    seams: Option<&'a dyn crate::deafwake::Seams>,
+    now: f64,
+}
+
+impl ReachedCaches<'_> {
+    fn new(seams: Option<&dyn crate::deafwake::Seams>, now: f64) -> ReachedCaches<'_> {
+        ReachedCaches { seen: HashMap::new(), rooms: HashMap::new(), turns: HashMap::new(), seams, now }
     }
+}
+
+/// A seat's hook turn edges `(call, opened, ended)`, memoized per seat for one read pass.
+type TurnCache = HashMap<String, Option<(Option<f64>, Option<f64>, Option<f64>)>>;
+
+/// Whether `owe` is an owed [ACT] to `seat` that arrived while the seat sat between turns and no turn has opened since: its counters show its last turn ended before the row was posted and its newest turn start is not after that end.
+fn owed_act_no_turn(store: &ChatStore, owe: &Owe, seat: &str, caches: &mut ReachedCaches<'_>) -> bool {
+    let Some(seams) = caches.seams else { return false };
+    if !crate::address::declared_act(owe.row.get("text").and_then(Value::as_str).unwrap_or("")) {
+        return false;
+    }
+    let Some(ts) = epoch(owe.row.get("ts")) else { return false };
+    let now = caches.now;
+    let Some((_, opened, ended)) = caches.turns.entry(fold(seat)).or_insert_with(|| {
+        // A record that dates no edge at all is UNKNOWN, never "no turn ever".
+        match seams.seat_turn(seat, store, now) {
+            Some((call, opened, ended)) if [call, opened, ended].iter().any(Option::is_some) => Some((call, opened, ended)),
+            _ => None,
+        }
+    }).as_ref() else {
+        return false;
+    };
+    // A turn was running at the row's arrival (its start after the last end), so its hook would have handed it over.
+    if opened.is_some_and(|o| ended.is_none_or(|e| o > e)) {
+        return false;
+    }
+    ended.is_some_and(|e| e < ts as f64) && opened.is_none_or(|o| ended.is_some_and(|e| o <= e))
 }
 
 fn seat_field<'a>(rows: &'a Map<String, Value>, seat: &str, keys: &[&str]) -> Option<&'a Value> {
@@ -264,40 +321,76 @@ fn dead_candidate(states: &BTreeMap<String, String>, name: &str) -> bool {
     states.get(&fold(name)).is_some_and(|st| DEAD_VERDICTS.contains(&st.trim().to_ascii_lowercase().as_str()))
 }
 
-/// Roster-only eligibility check for a reroute candidate (before checking live `fleet seat state` verdicts).
+/// Whether `reviewer` is at work on a review ask in `room`: a row of its own there after the ask (at `asked`) and inside the last `window_s`.
+fn reviewer_at_work(store: &ChatStore, room: &str, reviewer: &str, asked: f64, now: f64, window_s: f64) -> bool {
+    let Ok(rows) = crate::read::read_room_all(store, room) else { return false };
+    rows.iter().any(|r| {
+        recipient_matches(&r.from, reviewer)
+            && epoch(Some(&Value::String(r.ts.clone()))).is_some_and(|ts| ts as f64 > asked && ts as f64 > now - window_s)
+    })
+}
+
+/// The seats that authored a review ask, none of whom may read it: its poster, the seat an [ACT] dispatch ask names as asking ("[ACT] @READER ASKER asks a review of...", posted by the `dispatches` machine sender, which is no seat), and what the dispatch door reads of the row it names (its sender, its tip's `Fleet-Seat` author).
+fn authors_of(wait: &Value, seams: &dyn crate::deafwake::Seams) -> (Vec<String>, Option<String>) {
+    let text = wait["text"].as_str().unwrap_or("");
+    let mut out: Vec<String> = Vec::new();
+    let asker = text.split_once(" asks a ").and_then(|(head, _)| head.split_whitespace().last())
+        .filter(|s| !s.starts_with('@') && crate::names::is_seat_token(s));
+    let (door, unknown) = match dispatch_row(text).map(|row| seams.review_authors(row)) {
+        Some(Ok(seats)) => (seats, None),
+        Some(Err(why)) => (Vec::new(), Some(why)),
+        None => (Vec::new(), None),
+    };
+    for name in wait["from"].as_str().into_iter().chain(asker).map(str::to_owned).chain(door) {
+        if !name.is_empty() && !out.iter().any(|a| recipient_matches(a, &name)) {
+            out.push(name);
+        }
+    }
+    (out, unknown)
+}
+
+/// Roster-only eligibility check for a reroute candidate (before checking live `fleet seat state` verdicts): never an
+/// author or the stalled reader, and, where an author's family reads, never a seat of an author's family.
 fn roster_candidate_eligible(
     rows: &Map<String, Value>,
     name: &str,
     val: &Value,
-    author: &str,
+    authors: &[String],
     stalled: &str,
-    author_family: Option<&str>,
+    author_families: &[String],
 ) -> Option<i64> {
     let obj = val.as_object()?;
-    if recipient_matches(name, author) || recipient_matches(name, stalled) || obj.get("resting").and_then(Value::as_bool) == Some(true) {
+    if authors.iter().any(|a| recipient_matches(name, a)) || recipient_matches(name, stalled)
+        || obj.get("resting").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let down = obj.get("state").and_then(Value::as_str).is_some_and(|st| {
         matches!(st.to_ascii_lowercase().as_str(), "resting" | "down" | "crashed" | "gone" | "vacant")
     });
     let free = obj.get("free_lanes").and_then(Value::as_i64).unwrap_or(1);
-    let same_family = author_family.is_some_and(|af| family(rows, name).is_none_or(|cf| cf == af));
+    let same_family = !author_families.is_empty() && family(rows, name).is_none_or(|cf| author_families.contains(&cf));
     if down || free <= 0 || same_family {
         return None;
     }
     Some(free)
 }
 
-/// A reviewer of another family than `author`'s, not `stalled`, awake and with a free lane, never a seat its
-/// `fleet seat state` reads dead ([`DEAD_VERDICTS`]): the fewest open reviews first, then the most free lanes, then the name.
-fn reviewer(rows: &Map<String, Value>, author: &str, stalled: &str, active: &BTreeMap<String, usize>, states: &BTreeMap<String, String>) -> Option<String> {
-    let author_family = family(rows, author);
+/// The families of a review's authors that the roster reads.
+fn author_families(rows: &Map<String, Value>, authors: &[String]) -> Vec<String> {
+    authors.iter().filter_map(|a| family(rows, a)).collect()
+}
+
+/// A reviewer who is none of `authors`, of another family than theirs, not `stalled`, awake and with a free lane, never
+/// a seat its `fleet seat state` reads dead ([`DEAD_VERDICTS`]) nor one `held` (the one wall reader's rest, wall door or
+/// hold): the fewest open reviews first, then the most free lanes, then the name. None when no such reader is free: the ask then stays where it is, never with its author.
+fn reviewer(rows: &Map<String, Value>, authors: &[String], stalled: &str, active: &BTreeMap<String, usize>, states: &BTreeMap<String, String>, held: &dyn Fn(&str) -> bool) -> Option<String> {
+    let families = author_families(rows, authors);
     let mut best: Option<(usize, i64, String)> = None;
     for (name, val) in rows {
-        let Some(free) = roster_candidate_eligible(rows, name, val, author, stalled, author_family.as_deref()) else {
+        let Some(free) = roster_candidate_eligible(rows, name, val, authors, stalled, &families) else {
             continue;
         };
-        if dead_candidate(states, name) {
+        if dead_candidate(states, name) || held(name) {
             continue;
         }
         let key = (active.get(&fold(name)).copied().unwrap_or(0), -free, name.clone());
@@ -310,7 +403,7 @@ fn reviewer(rows: &Map<String, Value>, author: &str, stalled: &str, active: &BTr
 
 /// The clocks over every owed addressed row; `sender` keeps only the asks one seat sent (`chat.pending`'s view).
 pub(crate) fn read(store: &ChatStore, settings: &Settings, sender: Option<&str>, now: f64) -> Clocks {
-    read_with_roster(store, settings, sender, None, now).0
+    read_with_roster(store, settings, sender, None, now, Some(&NoSeams)).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,8 +423,7 @@ fn compute_clocks(
     let (reroute_s, reach_s) = (settings.int("chat.review_reroute_s").max(0), settings.int("chat.reach_s").max(0));
     let max_age_s = settings.int("chat.reach_max_age_s").max(0);
     let mut out = Clocks::default();
-    let mut seen_cache: SeenCache = HashMap::new();
-    let mut room_meta_cache: RoomMetaCache = HashMap::new();
+    let mut caches = ReachedCaches::new(None, now);
     for (ts_opt, owe) in &indexed {
         let from = owe.row.get("from").and_then(Value::as_str).unwrap_or("");
         let Some(ts) = *ts_opt else { continue };
@@ -382,7 +474,7 @@ fn compute_clocks(
                 let reach_latched = latched.is_some_and(|l| l.contains_key(&format!("{}:{}", owe.rid, fold(&shown))));
                 if !reach_latched {
                     let eligible = *reach.get_or_insert_with(|| reach_eligible(settings, &owe.row));
-                    if eligible && !reached_cached(store, owe, &shown, &mut seen_cache, &mut room_meta_cache) {
+                    if eligible && !reached_cached(store, owe, &shown, &mut caches) {
                         let hold = latched.is_some() && {
                             let names: Vec<String> = roster::aliases_for(store, &cf).into_iter().collect();
                             crate::deliverable::hold_row(settings, &owe.row, &names)
@@ -402,17 +494,101 @@ fn compute_clocks(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_clocks_swept(
+    store: &ChatStore,
+    settings: &Settings,
+    rows: &Map<String, Value>,
+    keys: &BTreeMap<String, String>,
+    swept: owedindex::ReachSweepData,
+    latch: &Map<String, Value>,
+    now: f64,
+    seams: &dyn crate::deafwake::Seams,
+) -> Clocks {
+    let (reroute_s, reach_s) = (settings.int("chat.review_reroute_s").max(0), settings.int("chat.reach_s").max(0));
+    let max_age_s = settings.int("chat.reach_max_age_s").max(0);
+    let mut out = Clocks {
+        review_waits: Vec::new(),
+        reach_overdue: Vec::new(),
+        owed_keys: swept.owed_keys,
+        active: swept.active,
+    };
+    let mut caches = ReachedCaches::new(Some(seams), now);
+    for owe in &swept.owes {
+        let from = owe.row.get("from").and_then(Value::as_str).unwrap_or("");
+        let Some(ts) = epoch(owe.row.get("ts")) else { continue };
+        let age_s = (now - ts as f64).max(0.0);
+        if max_age_s > 0 && age_s > max_age_s as f64 {
+            continue;
+        }
+        let review = is_review_ask(&owe.row);
+        let mut reach: Option<bool> = None;
+        let text = owe.row.get("text").and_then(Value::as_str).unwrap_or("");
+        let mut room: Option<String> = None;
+        for (cf, shown) in recipients(&owe.row, keys, false) {
+            if recipient_matches(&cf, from) || !owe.to.contains(&cf) {
+                continue;
+            }
+            if review {
+                let overdue = reroute_s > 0 && age_s >= reroute_s as f64;
+                if overdue && !latch.contains_key(&format!("review:{}:{}", owe.rid, fold(&shown))) {
+                    let place = swept
+                        .review_positions
+                        .get(&(owe.rid.clone(), cf.clone()))
+                        .copied()
+                        .unwrap_or(1);
+                    let room_slug = room.get_or_insert_with(|| slug(&owe.room));
+                    out.review_waits.push(json!({
+                        "id": owe.rid, "room": room_slug.as_str(), "from": from, "reviewer": shown,
+                        "state": "review-overdue", "overdue": true,
+                        "age_s": age_s, "reroute_after_s": reroute_s,
+                        "remaining_s": 0.0,
+                        "queue_position": place, "text": text,
+                    }));
+                }
+            }
+            if reach_s > 0 && age_s >= reach_s as f64 && !latch.contains_key(&format!("{}:{}", owe.rid, fold(&shown))) {
+                let eligible = *reach.get_or_insert_with(|| reach_eligible(settings, &owe.row));
+                if eligible && !reached_cached(store, owe, &shown, &mut caches) {
+                    let names: Vec<String> = roster::aliases_for(store, &cf).into_iter().collect();
+                    if !crate::deliverable::hold_row(settings, &owe.row, &names) {
+                        let room_slug = room.get_or_insert_with(|| slug(&owe.room));
+                        out.reach_overdue.push(json!({
+                            "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
+                            "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn read_with_roster(
     store: &ChatStore,
     settings: &Settings,
     sender: Option<&str>,
     latched: Option<&Map<String, Value>>,
     now: f64,
+    seams: Option<&dyn crate::deafwake::Seams>,
 ) -> (Clocks, std::sync::Arc<Map<String, Value>>) {
     let (rows, _) = roster::roster_checked_shared(store);
     let keys = roster_keys(&rows);
-    let names: BTreeSet<String> = keys.keys().cloned().collect();
     let mut faults: Vec<Fault> = Vec::new();
+    if sender.is_none() {
+        if let Some(latch) = latched {
+            let reroute_s = settings.int("chat.review_reroute_s").max(0);
+            let reach_s = settings.int("chat.reach_s").max(0);
+            let max_age_s = settings.int("chat.reach_max_age_s").max(0);
+            let swept = owedindex::query_reach_sweep(
+                store, &keys, latch, now, reach_s, reroute_s, max_age_s, &mut faults,
+            );
+            let out = compute_clocks_swept(store, settings, &rows, &keys, swept, latch, now, seams.unwrap_or(&NoSeams));
+            return (out, rows);
+        }
+    }
+    let names: BTreeSet<String> = keys.keys().cloned().collect();
     let owes = match (sender, latched) {
         (Some(s), None) => match canonical(s) {
             Some(sender_canon) => owedindex::query_reach_for_sender(store, &sender_canon, &names, &mut faults),
@@ -424,6 +600,15 @@ fn read_with_roster(
     };
     let out = compute_clocks(store, settings, &rows, &keys, owes, sender, latched, now);
     (out, rows)
+}
+
+/// The dispatch row an [ACT] review ask names (`fab dispatch send` writes "(row <id>)", its id cut to 12 hex digits).
+fn dispatch_row(text: &str) -> Option<&str> {
+    text.match_indices("(row ").find_map(|(at, open)| {
+        let rest = &text[at + open.len()..];
+        let id = &rest[..rest.find(')')?];
+        (id.len() >= 8 && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+    })
 }
 
 fn load_latch(path: &Path) -> Result<Option<Map<String, Value>>, String> {
@@ -451,10 +636,11 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
     let first = load_latch(&path)?;
     let baseline = first.is_none();
     let mut latch = first.unwrap_or_default();
-    let (clocks, rows) = read_with_roster(store, settings, None, Some(&latch), now);
+    let (clocks, rows) = read_with_roster(store, settings, None, Some(&latch), now, Some(seams));
     let mut done = Swept::default();
     // A latch row of a row no longer owed (acked, withdrawn, rotated away) is dropped: the latch stays as big as the owed set.
-    latch.retain(|k, _| clocks.owed_keys.contains(k.trim_start_matches("review:")));
+    // A supersede latch (`supersede:<row>:<seat>`) lives as long as its ask, as the review latch does.
+    latch.retain(|k, _| clocks.owed_keys.contains(k.strip_prefix("review:").or_else(|| k.strip_prefix("supersede:")).unwrap_or(k)));
     let mark = |latch: &mut Map<String, Value>, key: String, what: &str| -> Result<(), String> {
         latch.insert(key, json!({"at": now, "act": what}));
         save_latch(&path, latch)
@@ -499,8 +685,28 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
     let reroute_s = settings.int("chat.review_reroute_s").max(0);
     let mut active = clocks.active.clone();
     let mut states: Option<BTreeMap<String, String>> = None;
+    // The one wall reader (fleetd_seats::wallstate) is asked of each candidate too: a rested, walled or door-owed seat
+    // is never picked, nor one whose rest does not read. A lapsed rest the wall door did not date stays eligible, as
+    // it does for lanefill. Seats the operator keeps off review reroute (`chat.review_reroute_skip`, a words list of
+    // seat names, folded like the roster's): still a seat and still asked, just never picked as the reroute's
+    // reviewer.
+    let skip_reroute: BTreeSet<String> = settings.words("chat.review_reroute_skip").into_iter().map(|s| fold(s.trim())).filter(|s| !s.is_empty()).collect();
+    let held = |name: &str| {
+        if skip_reroute.contains(&fold(name)) {
+            return true;
+        }
+        use fleetd_seats::wallstate::{wall_state, Records, WallState};
+        !matches!(wall_state(&Records::global(&store.global_dir), name, now), Ok(WallState::Closed | WallState::Due { confirmed: false, .. }))
+    };
     let due_reviews: Vec<&Value> = clocks.review_waits.iter().filter(|w| w["overdue"].as_bool() == Some(true)).collect();
-    for wait in &due_reviews {
+    // Each unlatched due ask's authors, read once a pass (the baseline pass reroutes nothing and reads none).
+    let authored: Vec<(Vec<String>, Option<String>)> = due_reviews.iter().map(|w| {
+        let unlatched = w["id"].as_str().zip(w["reviewer"].as_str())
+            .is_some_and(|(wid, ws)| !latch.contains_key(&format!("review:{wid}:{}", fold(ws))));
+        if baseline || !unlatched { (Vec::new(), None) } else { authors_of(w, seams) }
+    }).collect();
+    for (at, wait) in due_reviews.iter().enumerate() {
+        let (authors, unknown) = (&authored[at].0, authored[at].1.as_deref());
         let (id, room, from, stalled) = (
             wait["id"].as_str().unwrap_or(""), wait["room"].as_str().unwrap_or(""), wait["from"].as_str().unwrap_or(""),
             wait["reviewer"].as_str().unwrap_or(""),
@@ -515,22 +721,43 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
             continue;
         }
         let (age, place) = (wait["age_s"].as_f64().unwrap_or(0.0) as i64, wait["queue_position"].as_u64().unwrap_or(1));
+        // A reviewer posting on the ask in its room is at work: no reroute this pass, nothing latched, so the clock runs
+        // again from its last post.
+        if reviewer_at_work(store, room, stalled, now - wait["age_s"].as_f64().unwrap_or(0.0), now, reroute_s as f64) {
+            continue;
+        }
+        // The asking seat hears what became of its ask: the poster when it is a seat, else the seat the ask names (a
+        // dispatch's poster is the machine sender, which nobody reads).
+        let asker = authors.iter().find(|a| roster::seat_row(a, &rows).is_some()).map_or(from, String::as_str);
+        // A superseding send this reroute already made (its post then failed) is reused, never made twice.
+        let skey = format!("supersede:{id}:{}", fold(stalled));
+        let carried = latch.get(&skey).and_then(|v| Some((v["to"].as_str()?.to_owned(), v["row"].as_str()?.to_owned())));
+        if let (None, Some(why)) = (&carried, unknown) {
+            let body = format!("@{asker} [REVIEW-HELD] review ask {id} in #{room} waited {age}s on {stalled} (past chat.review_reroute_s={reroute_s}s); {why}, so the reroute was held and it stays with {stalled}");
+            if seams.post(&body, &format!("review-reroute:{id}:{}", fold(stalled))).is_err() {
+                continue;
+            }
+            mark(&mut latch, key, "held-author-unknown")?;
+            done.rerouted += 1;
+            continue;
+        }
         let states = states.get_or_insert_with(|| {
-            let due_pairs: Vec<(&str, &str, Option<String>)> = due_reviews
+            let due_pairs: Vec<(&[String], &str, Vec<String>)> = due_reviews
                 .iter()
-                .filter_map(|w| {
-                    let (wid, wf, ws) = (w["id"].as_str()?, w["from"].as_str()?, w["reviewer"].as_str()?);
-                    if latch.contains_key(&format!("review:{wid}:{}", fold(ws))) {
+                .zip(&authored)
+                .filter_map(|(w, (wa, unknown))| {
+                    let (wid, ws) = (w["id"].as_str()?, w["reviewer"].as_str()?);
+                    if unknown.is_some() || latch.contains_key(&format!("review:{wid}:{}", fold(ws))) {
                         return None;
                     }
-                    Some((wf, ws, family(&rows, wf)))
+                    Some((wa.as_slice(), ws, author_families(&rows, wa)))
                 })
                 .collect();
             let names: Vec<String> = rows
                 .iter()
                 .filter(|(name, val)| {
-                    due_pairs.iter().any(|(wf, ws, af)| {
-                        roster_candidate_eligible(&rows, name, val, wf, ws, af.as_deref()).is_some()
+                    due_pairs.iter().any(|(wa, ws, af)| {
+                        roster_candidate_eligible(&rows, name, val, wa, ws, af).is_some()
                     })
                 })
                 .map(|(name, _)| name.clone())
@@ -540,13 +767,37 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
             }
             seams.seat_states(&names).into_iter().map(|(k, v)| (fold(&k), v)).collect()
         });
-        let target = reviewer(&rows, from, stalled, &active, states);
+        let target = match &carried {
+            Some((to, _)) => Some(to.clone()),
+            None => reviewer(&rows, authors, stalled, &active, states, &held),
+        };
         let live = target.as_deref().and_then(|t| {
             states.get(&fold(t)).map(|st| format!("; {t} reads {st}, the live reviewer this pick verified"))
         }).unwrap_or_default();
-        let body = match target.as_deref() {
-            Some(t) => format!("@{t} [ASK] {REVIEW_REROUTE} review ask {id} in #{room} from {from} waited {age}s on {stalled} (past chat.review_reroute_s={reroute_s}s, its queue #{place}); it is yours now{live}: commit the cure off the exact tip to review/<lane> and answer with its sha, or post AGREED"),
-            None => format!("@{from} [REVIEW-OVERDUE] review ask {id} in #{room} waited {age}s on {stalled} (past chat.review_reroute_s={reroute_s}s); no live reviewer of another family has a free lane"),
+        // The verdict door follows the reroute only through a superseding dispatch row (fab dispatch send --supersedes):
+        // `fab dispatch verdict` takes a read from its row's recipient alone, so an ask with no dispatch row, or one whose
+        // superseding send was refused, is advisory and says whose door it stays.
+        let door: Result<(String, String), String> = match (&carried, target.as_deref(), dispatch_row(wait["text"].as_str().unwrap_or(""))) {
+            (Some((_, new)), _, old) => Ok((old.unwrap_or("?").to_owned(), new.clone())),
+            (None, Some(t), Some(old)) => {
+                let why = format!("rerouted by {SENDER}: {stalled} did not answer review ask {id} in #{room} within chat.review_reroute_s={reroute_s}s; this row carries row {old} on to {t}");
+                match seams.supersede_review(old, stalled, t, &why) {
+                    Ok(new) => {
+                        latch.insert(skey, json!({"at": now, "to": t, "row": new}));
+                        save_latch(&path, &latch)?;
+                        Ok((old.to_owned(), new))
+                    }
+                    Err(e) => Err(format!(" (row {old} was not carried on: {e})")),
+                }
+            }
+            _ => Err(String::new()),
+        };
+        let body = match (target.as_deref(), door) {
+            (Some(t), Ok((old, new))) => format!("@{t} [ASK] {REVIEW_REROUTE} review ask {id} in #{room} from {from} waited {age}s on {stalled} (past chat.review_reroute_s={reroute_s}s, its queue #{place}); it is yours now{live}: dispatch row {new} supersedes row {old}, so record your read with `fab dispatch verdict {new} <tip> --concur|--fix`, commit the cure off the exact tip to review/<lane> and answer with its sha, or post AGREED"),
+            (Some(t), Err(why)) => format!("@{t} [ASK] {REVIEW_REROUTE} review ask {id} in #{room} from {from} waited {age}s on {stalled} (past chat.review_reroute_s={reroute_s}s, its queue #{place}){live}; advisory: record your read in chat; the verdict door stays with {stalled}{why}"),
+            (None, _) => {
+                format!("@{asker} [REVIEW-OVERDUE] review ask {id} in #{room} waited {age}s on {stalled} (past chat.review_reroute_s={reroute_s}s); no live reviewer of another family has a free lane, and none of its authors ({}) reads it, so it stays with {stalled}", authors.join(", "))
+            }
         };
         if seams.post(&body, &format!("review-reroute:{id}:{}", fold(stalled))).is_err() {
             continue;
@@ -733,6 +984,33 @@ mod tests {
         assert_eq!(ids(&read(&store, &settings, Some("dave"), now).review_waits), vec!["r-peer".to_owned()]);
     }
 
+    /// A dispatch row carries its kind.
+    #[test]
+    fn a_build_dispatch_row_is_never_clocked_or_rerouted_as_a_review_ask() {
+        let (_scratch, store, settings) = setup_store("build-dispatch");
+        let now = crate::readop::parse_ts_epoch("2026-12-10T00:30:00Z").unwrap() as f64;
+        let rows = [
+            json!({"id":"r-build","from":"dispatches","ts":"2026-12-10T00:01:00Z","kind":"build",
+                   "text":"[ACT] @bob alice asks a build of lane/x at abc (row r1): make the red test green; I read after and review it"}),
+            json!({"id":"r-review","from":"dispatches","ts":"2026-12-10T00:01:30Z","kind":"review",
+                   "text":"[ACT] @bob alice asks a review of lane/y at def (row r2): read the tree"}),
+        ];
+        let body = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+        std::fs::write(store.room_path("meld-0-standing-alice-bob"), body).unwrap();
+
+        let ids = |v: &[Value]| v.iter().filter_map(|w| w["id"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+        let all = read(&store, &settings, None, now);
+        assert_eq!(ids(&all.review_waits), vec!["r-review".to_owned()], "only the review dispatch clocks: {:?}", all.review_waits);
+        assert_eq!(all.review_waits[0]["overdue"], true, "the review dispatch is past chat.review_reroute_s");
+        assert!(ids(&all.reach_overdue).iter().any(|o| o == "r-build"), "the build dispatch stays a reach row: {:?}", all.reach_overdue);
+        assert_eq!(all.active.get("bob").copied(), Some(1), "a build dispatch takes no place in the reviewer's queue");
+        for caller in ["dispatches", "bob"] {
+            let full = reference_read_full(&store, &settings, caller, now);
+            let scoped = read(&store, &settings, Some(caller), now);
+            assert_eq!(scoped.review_waits, full.review_waits, "{caller}: scoped and full reads agree");
+        }
+    }
+
     #[test]
     fn scoped_reach_read_without_caller_review_asks_reads_only_caller_rows() {
         let (_scratch, store, settings) = setup_store("no-review");
@@ -843,5 +1121,109 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &peer_path).unwrap();
         let r6 = read(&store, &settings, Some("alice"), now);
         assert!(r6.review_waits.is_empty(), "symlinked rooms must fail closed and never yield asks");
+    }
+
+    fn reference_sweep_full(store: &ChatStore, settings: &Settings, latch: &Map<String, Value>, now: f64) -> Clocks {
+        let (rows, _) = roster::roster_checked_shared(store);
+        let keys = roster_keys(&rows);
+        let names: BTreeSet<String> = keys.keys().cloned().collect();
+        let mut faults = Vec::new();
+        let owes = owedindex::query_batch(store, &[Query::To { names, only_from_fold: None }], &mut faults)
+            .pop()
+            .unwrap_or_default();
+        compute_clocks(store, settings, &rows, &keys, owes, None, Some(latch), now)
+    }
+
+    #[test]
+    fn sweep_skips_ancient_and_latched_row_span_reads_with_full_parity() {
+        let (_scratch, store, _) = setup_store("sweep-bound");
+        let now = crate::readop::parse_ts_epoch("2026-12-10T12:00:00Z").unwrap() as f64;
+        // chat.reach_max_age_s defaults to 14400 (4h); set explicitly to 3600s for clarity.
+        std::fs::write(
+            _scratch.0.join("settings.json"),
+            json!({"chat.reach_s": 300, "chat.review_reroute_s": 600, "chat.reach_max_age_s": 3600}).to_string(),
+        )
+        .unwrap();
+        let settings = Settings::new(&_scratch.0);
+
+        let mut ops = String::new();
+        let mut latch = Map::new();
+        let pad = "x".repeat(512);
+        // 1. 200 ancient rows (> 3600s old), mix of plain asks and review asks (must contribute to owed_keys & active, 0 span reads)
+        for i in 0..200 {
+            let ts = format!("2026-12-10T08:{:02}:{:02}Z", i / 60, i % 60);
+            let body = if i % 4 == 0 {
+                format!("@bob [REVIEW] ancient review {i} {pad}")
+            } else {
+                format!("@carol [ACT] ancient ask {i} {pad}")
+            };
+            ops.push_str(&json!({"id": format!("anc-{i:04}"), "from": "alice", "ts": ts, "text": body}).to_string());
+            ops.push('\n');
+        }
+        // 2. 50 recent already-latched rows (15 min old, overdue for both reach and review, all latched)
+        for i in 0..50 {
+            let id = format!("lat-{i:04}");
+            let ts = format!("2026-12-10T11:45:{:02}Z", i % 60);
+            let is_rev = i % 2 == 0;
+            let body = if is_rev {
+                format!("@bob [REVIEW] latched review {i} {pad}")
+            } else {
+                format!("@dave [ACT] latched reach {i} {pad}")
+            };
+            ops.push_str(&json!({"id": &id, "from": "alice", "ts": ts, "text": body}).to_string());
+            ops.push('\n');
+            if is_rev {
+                latch.insert(format!("{id}:bob"), json!({"at": now - 60.0, "act": "reached"}));
+                latch.insert(format!("review:{id}:bob"), json!({"at": now - 60.0, "act": "rerouted"}));
+            } else {
+                latch.insert(format!("{id}:dave"), json!({"at": now - 60.0, "act": "reached"}));
+            }
+        }
+        // 3. 10 fresh rows (60s old, below both reach_s=300 and reroute_s=600)
+        for i in 0..10 {
+            let ts = format!("2026-12-10T11:59:{:02}Z", i % 60);
+            ops.push_str(&json!({"id": format!("new-{i:04}"), "from": "carol", "ts": ts, "text": format!("@eve [ACT] fresh {i} {pad}")}).to_string());
+            ops.push('\n');
+        }
+        // 4. 2 actionable unlatched overdue rows (15 min old): 1 reach ask + 1 review ask
+        ops.push_str(&json!({"id": "due-reach-1", "from": "carol", "ts": "2026-12-10T11:46:00Z", "text": "@eve [ACT] actionable reach"}).to_string());
+        ops.push('\n');
+        ops.push_str(&json!({"id": "due-rev-1", "from": "alice", "ts": "2026-12-10T11:46:10Z", "text": "@bob [REVIEW] actionable review"}).to_string());
+        ops.push('\n');
+        std::fs::write(store.room_path("ops"), &ops).unwrap();
+
+        // Warm the index once, then append 1 benign row (simulating live traffic that invalidates CacheKey::Line(stamp, ..)).
+        owedindex::warm_index(&store);
+        let mut f = std::fs::OpenOptions::new().append(true).open(store.room_path("ops")).unwrap();
+        writeln!(f, "{}", json!({"id": "tail-1", "from": "dave", "ts": "2026-12-10T11:59:55Z", "text": "benign chatter"})).unwrap();
+        drop(f);
+
+        let before_spans = span_reads();
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let (got, _) = read_with_roster(&store, &settings, None, Some(&latch), now, None);
+        let r1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let used_spans = span_reads() - before_spans;
+        let used_rchar = r1.saturating_sub(r0);
+
+        let want = reference_sweep_full(&store, &settings, &latch, now);
+        assert_eq!(got.owed_keys, want.owed_keys, "owed_keys parity");
+        assert_eq!(got.active, want.active, "active reviewer counts parity");
+        assert_eq!(got.review_waits, want.review_waits, "review_waits parity");
+        assert_eq!(got.reach_overdue, want.reach_overdue, "reach_overdue parity");
+        assert_eq!(got.review_waits.len(), 1);
+        assert_eq!(got.review_waits[0]["id"], "due-rev-1");
+        // 50 ancient reviews + 25 latched reviews precede due-rev-1 for bob -> queue_position == 76.
+        assert_eq!(got.review_waits[0]["queue_position"], 76);
+        assert_eq!(got.reach_overdue.len(), 2);
+
+        eprintln!("MEASURE reach_sweep: spans={used_spans} rchar={used_rchar} B");
+        assert!(
+            used_spans <= 4,
+            "reach sweep read {used_spans} row spans (expected <= 4 actionable rows, not 262 historical/latched rows)"
+        );
+        assert!(
+            used_rchar < 32 * 1024,
+            "reach sweep read {used_rchar} B rchar (expected < 32 KiB after warm index + 1 append)"
+        );
     }
 }

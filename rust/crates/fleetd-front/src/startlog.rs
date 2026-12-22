@@ -8,6 +8,9 @@ const USER_HZ: f64 = 100.0;
 /// statm counts 4 KiB pages on every Linux the fleet runs.
 const PAGE: f64 = 4096.0;
 
+/// Beneath the state root: where a start by hand sends what it says (`welcome`).
+pub const HAND_LOG: &str = "fleetd.log";
+
 struct Mark {
     begun: Instant,
     at: Instant,
@@ -98,6 +101,37 @@ pub fn stage(name: &str) {
     last.at = t;
     last.cpu = cpu;
     last.read = read;
+}
+
+/// The console's address, once it answers there: one line on standard error, in words the install guide and the release
+/// walks read, and held for [`welcome`].
+pub fn console(url: &str) {
+    eprintln!("fleetd: console {url}");
+    let _ = CONSOLE.set(url.to_owned());
+}
+
+static CONSOLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The console's address, once [`console`] said it.
+pub fn console_url() -> Option<&'static str> {
+    CONSOLE.get().map(String::as_str)
+}
+
+/// A start by hand that is ready says what the person needs on their terminal: it runs, where the console is, what to do
+/// next, and the file every other line went to (`fleetd_infra::hand_start`). Any other start says nothing here.
+/// `unread`: how many settings of theirs this release does not read (`settings::unread`).
+pub fn welcome(unread: usize) {
+    use fleetd_infra::hand_start::{log, show};
+    let Some(log) = log() else { return };
+    show("Fleet is running. Leave this terminal open; Ctrl-C stops it.");
+    if let Some(url) = console_url() {
+        show(&format!("fleetd: console {url}"));
+    }
+    if unread > 0 {
+        show(&format!("{unread} of your settings no longer change anything in this version: `fleet settings diff` names them"));
+    }
+    show("Next, in a second terminal: fleet chat post --room lobby 'hello'");
+    show(&format!("Everything else it says is in {}", log.display()));
 }
 
 /// The first mark: the start's clock begins here (the process's own CPU and reads before it count in the first stage).

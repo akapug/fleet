@@ -340,6 +340,20 @@ impl<'a> Rename<'a> {
             holder: self.who.clone(),
             held: if self.manage { Held::Yes } else { Held::NotAsked(format!("the caller is {} itself", self.who)) },
         }];
+        // A NAME EARNS CAPABILITIES: the seat-key check gives a key what its name earns (the integrator's verbs for
+        // `seats.integrator_seat`, an authored lead's `settings.scoped_set`), with the administrator's key, at its next pass.
+        // A rename onto a name that earns more is that grant, held to `fleet seat grant`'s rule whoever asks it.
+        let gain = crate::duty::name_gain(self.global_dir, old, new).map_err(|why| PlanStop::Refused(format!("what {new} earns does not read: {why}")))?;
+        if !gain.is_empty() {
+            let gives: Vec<&str> = gain.iter().map(String::as_str).collect();
+            let (by, held) = crate::duty::may_promote(self.global_dir, Some(&self.caller), &gives).map_err(PlanStop::Refused)?;
+            authority.push(Authority {
+                capability: by.to_owned(),
+                what: format!("rename onto {new}, a name whose key is given {} that {old}'s is not", gain.join(", ")),
+                holder: self.who.clone(),
+                held: if held { Held::Yes } else { Held::No(String::new()) },
+            });
+        }
         let record = match self.register.get_map(old) {
             Ok(Some(record)) => record,
             Ok(None) => {

@@ -27,6 +27,7 @@ pub mod duty;
 pub mod editcheck;
 pub mod effects;
 pub mod facts;
+pub(crate) mod fireobserve;
 pub mod friction;
 pub mod friction_record;
 mod ghosttip;
@@ -52,6 +53,7 @@ mod published;
 pub mod quickjs;
 pub mod sessionstart;
 pub mod settle;
+pub mod spawnreserve;
 pub mod strip;
 pub mod tailmeter;
 pub mod throughput;
@@ -89,11 +91,14 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(settle::ownerwords::census());
     out.extend(settle::saiddone::due::census());
     out.extend(transcript_tail::census());
+    out.push(adapters::checkpoint_census());
     out.extend(facts::seat::census());
     out.extend(facts::refocus_goal::census());
     out.extend(facts::ownerwords::census());
     out.extend(facts::capacity_hubcost::census());
     out.extend(published::census());
+    out.extend(friction::census());
+    out.extend(verbs::census());
     out
 }
 

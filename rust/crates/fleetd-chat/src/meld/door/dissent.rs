@@ -5,10 +5,10 @@
 
 use super::*;
 
-const DAYS: i64 = 30;
-
-/// A dissent old enough that "still open" means something (the census's second number).
-const WEEK_S: i64 = 7 * 86_400;
+const SETTING_DAYS: &str = "meld.dissent_days";
+const SETTING_STALE_S: &str = "meld.dissent_stale_s";
+const SETTING_TOPIC_CHARS: &str = "meld.dissent_topic_chars";
+const SETTING_WHY_CHARS: &str = "meld.dissent_why_chars";
 
 /// One judged meld epoch or rapid end, reduced to what the dissent scan compares.
 struct Entry {
@@ -39,17 +39,27 @@ struct Entry {
 }
 
 /// Whitespace-join and bound a topic's display text; the match key is the same text casefolded.
-fn topic_pair(text: &str) -> (String, String) {
-    let shown: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(800).collect();
+fn topic_pair(text: &str, topic_chars: usize) -> (String, String) {
+    let shown: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(topic_chars).collect();
     let key = shown.to_lowercase();
     (shown, key)
 }
 
 /// `topic_of`: the seed's named topic — its PROBLEM text up to ` | convener=`, read the way
 /// `contests`' topic_text reads it.
-fn topic_of(seed: &str, epoch: i64) -> (String, String) {
+fn topic_of(seed: &str, epoch: i64, topic_chars: usize) -> (String, String) {
     let head = seed.split(" | convener=").next().unwrap_or("");
-    topic_pair(&head.replace(&format!("[MELD e:{epoch}] PROBLEM: "), ""))
+    topic_pair(&head.replace(&format!("[MELD e:{epoch}] PROBLEM: "), ""), topic_chars)
+}
+
+/// The stale bound as the census line prints it: whole days when the bound is a whole number of
+/// days, else whole hours — a 36h bound must not read "1d" while the count uses 36h.
+fn stale_label(stale_s: i64) -> String {
+    if stale_s > 0 && stale_s % 86_400 == 0 {
+        format!("{}d", stale_s / 86_400)
+    } else {
+        format!("{}h", stale_s.div_euclid(3_600).max(1))
+    }
 }
 
 /// The epoch's own judgment when it is not already a closed-without-agreement dissent: SPLIT is a
@@ -68,6 +78,7 @@ fn split_judged(blocks: &[agreement::JudgeRow], parties: &[String], style: &str)
 /// once per room, only when an epoch's blocks carry a code tip — the one case `meeting::agreed`
 /// consults it; `record` None then means "could not be read", as the door reads it too.
 fn room_epochs(store: &ChatStore, team: &meeting::Norms, room: &str, cutoff: i64, now: i64, out: &mut Vec<Entry>, unreadable: &mut Vec<String>) {
+    let topic_chars = store.settings().usize(SETTING_TOPIC_CHARS);
     let got = read_checked(store, room);
     if got.fault.is_some() {
         unreadable.push(room.to_string());
@@ -124,7 +135,7 @@ fn room_epochs(store: &ChatStore, team: &meeting::Norms, room: &str, cutoff: i64
         let record: Option<&RoomRecord> = if needs_record {
             record_cache
                 .get_or_insert_with(|| {
-                    agreement::room_record_with(store, &store.global_dir, &agreement::TargetContext::default(), room, false).ok()
+                    agreement::room_record_with(store, &store.global_dir, &agreement::TargetContext::default(), room).ok()
                 })
                 .as_ref()
         } else {
@@ -148,7 +159,7 @@ fn room_epochs(store: &ChatStore, team: &meeting::Norms, room: &str, cutoff: i64
                 },
             }
         };
-        let (topic, key) = topic_of(&seed, epoch);
+        let (topic, key) = topic_of(&seed, epoch, topic_chars);
         out.push(Entry {
             key,
             topic,
@@ -180,6 +191,7 @@ fn rapid_kind(outcome: &str) -> Option<&'static str> {
 
 /// Each rapid meld's end record -> an entry.
 fn rapid_entries(store: &ChatStore, cutoff: i64, out: &mut Vec<Entry>) {
+    let topic_chars = store.settings().usize(SETTING_TOPIC_CHARS);
     for rec in super::rapid::records(store) {
         let get = |k: &str| rec.get(k);
         let outcome = get("outcome").and_then(Value::as_str).unwrap_or("");
@@ -192,7 +204,7 @@ fn rapid_entries(store: &ChatStore, cutoff: i64, out: &mut Vec<Entry>) {
         }
         let id = get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let room = get("room").and_then(Value::as_str).unwrap_or("").to_string();
-        let (topic, key) = topic_pair(get("question").and_then(Value::as_str).unwrap_or(""));
+        let (topic, key) = topic_pair(get("question").and_then(Value::as_str).unwrap_or(""), topic_chars);
         let parties: Vec<String> = get("parties")
             .and_then(Value::as_array)
             .into_iter()
@@ -222,7 +234,8 @@ fn rapid_entries(store: &ChatStore, cutoff: i64, out: &mut Vec<Entry>) {
 /// SPLIT inside the window, each marked OPEN until a later meld on the same named topic AGREES —
 /// re-raised without agreement does not resolve it. `--json` prints one object per dissent.
 pub fn lines(store: &ChatStore, args: &[String]) -> Vec<String> {
-    let mut days = DAYS;
+    let settings = store.settings();
+    let mut days = settings.int(SETTING_DAYS).max(0);
     let mut all = false;
     let mut want_json = false;
     let mut i = 0;
@@ -243,7 +256,8 @@ pub fn lines(store: &ChatStore, args: &[String]) -> Vec<String> {
     }
     let now = now_s();
     let cutoff = if all { i64::MIN } else { now.saturating_sub(days.saturating_mul(86_400)) };
-    let settings = store.settings();
+    let stale_s = settings.int(SETTING_STALE_S);
+    let why_chars = settings.usize(SETTING_WHY_CHARS);
     let team = meeting::Norms {
         style: Some(settings.text(meeting::STYLE)),
         stall_m: Some(settings.int(meeting::STALL)),
@@ -296,14 +310,15 @@ pub fn lines(store: &ChatStore, args: &[String]) -> Vec<String> {
 
     let open = dissents.iter().filter(|(_, _, a)| a.is_none()).count();
     let never = dissents.iter().filter(|(_, r, _)| r.is_none()).count();
-    // The census's second number: of the dissents at least a week old, the share still open.
+    // The census's second number: of the dissents at least `stale_s` old, the share still open.
     let (old, old_open) = dissents.iter().fold((0usize, 0usize), |(n, o), (i, _, a)| {
-        if now - entries[*i].at >= WEEK_S { (n + 1, o + usize::from(a.is_none())) } else { (n, o) }
+        if now - entries[*i].at >= stale_s { (n + 1, o + usize::from(a.is_none())) } else { (n, o) }
     });
+    let stale = stale_label(stale_s);
     let week = if old == 0 {
-        "none a week old".to_string()
+        format!("none older than {stale}")
     } else {
-        format!("{old_open}/{old} still open after 7d")
+        format!("{old_open}/{old} still open after {stale}")
     };
     let window = if all { "all time".to_string() } else { format!("the last {days}d") };
 
@@ -349,7 +364,7 @@ pub fn lines(store: &ChatStore, args: &[String]) -> Vec<String> {
         let age = (now - e.at).max(0).div_euclid(86_400);
         let status = if agreed.is_some() { "RESOLVED" } else { "OPEN" };
         let mut line = format!("  {status:<8} {age:>3}d  {}  \"{}\"  {}", e.what, e.topic, e.dissent.unwrap_or(""));
-        let why: String = e.why.chars().take(120).collect();
+        let why: String = e.why.chars().take(why_chars).collect();
         if !why.is_empty() {
             line += &format!("  — {why}");
         }
@@ -507,5 +522,81 @@ mod tests {
         assert_eq!(lines(&store, &["--days".to_string(), "0".to_string()]), vec!["no split or non-AGREED melds in the last 0d"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dissent_settings_drive_window_stale_and_display_bounds() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("dissent-settings-{}-{nanos}", std::process::id()));
+        let global = root.join("global");
+        let state = global.join("fleetd-front");
+        let chat = state.join("chat");
+        std::fs::create_dir_all(chat.join("rooms")).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let store = ChatStore::new(&chat, &state).with_settings_root(&global);
+        let now = now_s();
+        let d = 86_400i64;
+
+        // The overrides the catalog admits: a 5-day window, a 3-day stale bound, a 40-char topic
+        // bound (the catalog's floor) and a 20-char why bound.
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::to_string(&json!({
+                "meld.dissent_days": 5,
+                "meld.dissent_stale_s": 3 * d,
+                "meld.dissent_topic_chars": 40,
+                "meld.dissent_why_chars": 20,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // A meld dissent 8d old — outside the 5d window — and a rapid split 4d old: inside the
+        // window and past the 3d stale bound. The rapid question and `what` are long on purpose.
+        let room = "meld-7-old-news";
+        let rows = [
+            seed(1, "an old argument about caching layers", now - 8 * d),
+            row("a1", "seat-a", 1, &block("SPLIT"), now - 8 * d + 60, true),
+            row("b1", "seat-b", 1, &block("RESEARCH"), now - 8 * d + 120, true),
+        ];
+        std::fs::write(store.room_path(room), rows.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+        let rec = json!({"v": 1, "id": "4444dddd", "room": room, "opener": "seat-a",
+            "question": "which cache eviction policy should the fleet standardize on for every hot path",
+            "opened_at": (now - 4 * d) as f64, "until": (now - 4 * d + 600) as f64,
+            "parties": [{"party": "seat-a", "family": "claude", "lines": 1}, {"party": "seat-b", "family": "codex", "lines": 1}],
+            "lines": 2, "outcome": "split", "what": "y".repeat(100),
+            "first_line_at": (now - 4 * d + 5) as f64, "ended_at": (now - 4 * d + 120) as f64,
+            "seconds": 115.0, "longest_gap": null, "silent": []});
+        std::fs::write(global.join(".state/rapid-melds.jsonl"), format!("{rec}\n")).unwrap();
+
+        // The 5-day setting holds: only the rapid dissent shows, the 8d meld epoch is outside it.
+        let out = lines(&store, &[]);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[0].starts_with("dissents in the last 5d: 1 found (1 open, 0 resolved since; 1 never re-raised; 1/1 still open after 3d)"), "{}", out[0]);
+        // The 40-char topic bound: "which cache eviction policy should the f" (chars 0..=39).
+        assert!(out[1].contains("\"which cache eviction policy should the f\""), "{}", out[1]);
+        // The 20-char why bound: "split | " (8) + 12 y's; --json still prints the why whole.
+        assert!(out[1].contains("split | yyyyyyyyyyyy"), "{}", out[1]);
+        assert!(!out[1].contains(&"y".repeat(13)), "{}", out[1]);
+
+        let json_out = lines(&store, &["--json".to_string()]);
+        assert_eq!(json_out.len(), 1, "{json_out:?}");
+        let v: Value = serde_json::from_str(&json_out[0]).unwrap();
+        assert_eq!(v["topic"].as_str().unwrap(), "which cache eviction policy should the f");
+        assert_eq!(v["why"].as_str().unwrap().chars().count(), 8 + 100);
+
+        // --days still wins over the setting: 30d brings the meld dissent back.
+        let wide = lines(&store, &["--days".to_string(), "30".to_string()]);
+        assert!(wide[0].starts_with("dissents in the last 30d: 2 found (2 open, 0 resolved since; 2 never re-raised; 2/2 still open after 3d)"), "{}", wide[0]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_label_names_whole_days_only_when_the_bound_is_one() {
+        assert_eq!(stale_label(604_800), "7d");
+        assert_eq!(stale_label(36 * 3_600), "36h");
+        assert_eq!(stale_label(25 * 3_600), "25h");
+        assert_eq!(stale_label(3_600), "1h");
     }
 }

@@ -79,6 +79,9 @@ pub enum Input {
     Dir(PathBuf),
     /// An append-only record: the job is handed the whole lines appended since its last run (`Ctx::deltas`).
     Ledger(PathBuf),
+    /// An append-only record tailed from its current end at mount: pre-existing bytes written before mount are
+    /// skipped, and the job receives only lines appended later (resetting to 0 on rotation or truncation).
+    LedgerFromEnd(PathBuf),
     /// A process's exit.
     Process(u32),
     /// Tasks stalled on a resource (cpu, memory, io) for `stall` within a `window` (a PSI trigger).
@@ -99,7 +102,7 @@ impl Input {
         match self {
             Input::File(p) => format!("file:{}", p.display()),
             Input::Dir(p) => format!("dir:{}", p.display()),
-            Input::Ledger(p) => format!("ledger:{}", p.display()),
+            Input::Ledger(p) | Input::LedgerFromEnd(p) => format!("ledger:{}", p.display()),
             Input::Process(pid) => format!("process:{pid}"),
             Input::Pressure { resource, .. } => format!("pressure:{resource}"),
             Input::Event(kind) => format!("event:{kind}"),
@@ -762,7 +765,7 @@ impl Clock {
         inputs: Vec<Input>,
         due_in: Option<Duration>,
     ) -> Result<(), String> {
-        if self.looked.contains(id) && inputs.iter().any(|i| matches!(i, Input::Ledger(_))) {
+        if self.looked.contains(id) && inputs.iter().any(|i| matches!(i, Input::Ledger(_) | Input::LedgerFromEnd(_))) {
             return Err(format!(
                 "{id} runs on the look clock, which hands no ledger lines: declare the record as a File"
             ));
@@ -843,7 +846,7 @@ impl Clock {
     fn subscribe(&mut self, input: &Input, job: &str) -> Result<(), String> {
         let iid = input.id();
         match input {
-            Input::File(path) | Input::Ledger(path) => {
+            Input::File(path) | Input::Ledger(path) | Input::LedgerFromEnd(path) => {
                 let (dir, name) = split(path)?;
                 let at = self.files.entry((dir.clone(), name)).or_default();
                 if !at.contains(&iid) {
@@ -853,10 +856,18 @@ impl Clock {
                     self.keys.insert(iid.clone(), stat_key(path).ok().flatten());
                 }
                 self.paths.insert(iid.clone(), path.clone());
-                if let Input::Ledger(path) = input {
-                    self.tails
-                        .entry((job.to_string(), path.clone()))
-                        .or_insert_with(|| Tail::new(path));
+                match input {
+                    Input::Ledger(path) => {
+                        self.tails
+                            .entry((job.to_string(), path.clone()))
+                            .or_insert_with(|| Tail::new(path));
+                    }
+                    Input::LedgerFromEnd(path) => {
+                        self.tails
+                            .entry((job.to_string(), path.clone()))
+                            .or_insert_with(|| Tail::at_end(path));
+                    }
+                    _ => {}
                 }
                 self.watch(&dir, &iid)?;
             }
@@ -1219,6 +1230,7 @@ impl Clock {
             .collect();
         let max = self.shared.settings.ledger_read_max_bytes;
         let mut left = None;
+        let tail_read0 = (!ledgers.is_empty()).then(proc::thread_read_bytes).flatten();
         for path in ledgers {
             let tail = self
                 .tails
@@ -1244,11 +1256,15 @@ impl Clock {
                 Err(e) => failed = Some(format!("ledger {}: {e}", path.display())),
             }
         }
+        let tail_read = match (tail_read0, proc::thread_read_bytes()) {
+            (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+            _ => None,
+        };
         let began = Instant::now();
         let budget = self.shared.settings.job_budget;
         let budget_until = (budget > Duration::ZERO).then(|| began + budget);
         let said = trigger.clone();
-        let ran = run_body(&self.shared, job, trigger, deltas, heard, Before { failed, left, budget_until });
+        let ran = run_body(&self.shared, job, trigger, deltas, heard, Before { failed, left, budget_until, tail_read });
         if began.elapsed() >= crate::SLOW {
             eprintln!("fleetd-bones: {job} ran ({said}) for {:.2} s", began.elapsed().as_secs_f64());
         }
@@ -1311,14 +1327,14 @@ impl Clock {
                     book.inputs.remove(&iid);
                 }
             }
-            if let Input::Ledger(p) = &input {
+            if let Input::Ledger(p) | Input::LedgerFromEnd(p) = &input {
                 self.tails.remove(&(job.to_string(), p.clone()));
             }
             if !last_subscriber {
                 continue;
             }
             match &input {
-                Input::File(path) | Input::Ledger(path) => {
+                Input::File(path) | Input::Ledger(path) | Input::LedgerFromEnd(path) => {
                     self.keys.remove(&iid);
                     self.paths.remove(&iid);
                     if let Ok((dir, name)) = split(path) {
@@ -1390,6 +1406,8 @@ struct Before {
     failed: Option<String>,
     left: Option<String>,
     budget_until: Option<Instant>,
+    /// Bytes read while tailing this job's `Input::Ledger*` deltas before its body ran, included in `cost.read`.
+    tail_read: Option<u64>,
 }
 
 /// Run one job's body on the calling clock thread, under its job budget, and book the run: its trigger, outcome, cost
@@ -1452,9 +1470,14 @@ fn run_body(
         (Some(a), Some(b)) => b.saturating_sub(a),
         _ => Duration::ZERO,
     };
-    let read = match (read0, proc::thread_read_bytes()) {
+    let body_read = match (read0, proc::thread_read_bytes()) {
         (Some(a), Some(b)) => Some(b.saturating_sub(a)),
         _ => None,
+    };
+    let read = match (before.tail_read, body_read) {
+        (Some(t), Some(b)) => Some(t.saturating_add(b)),
+        (Some(t), None) => Some(t),
+        (None, b) => b,
     };
     let wall = wall0.elapsed();
     // The per-pass counter (batch 70): one record per pass of a timer or duty — its name, the bytes its thread read
@@ -1805,7 +1828,7 @@ impl LookClock {
             trigger,
             Vec::new(),
             heard,
-            Before { failed: None, left: None, budget_until: None },
+            Before { failed: None, left: None, budget_until: None, tail_read: None },
         );
         if let Some(after) = ran.wake {
             self.arm(job, after);

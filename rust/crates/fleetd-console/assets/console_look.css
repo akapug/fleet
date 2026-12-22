@@ -1,0 +1,46 @@
+
+:root{--bg:#0d0d0d;--card:#1a1a19;--elev:#1a1a19;--hover:#2c2c2a;--fg:#f0efec;--mut:#c3c2b7;--line:#2c2c2a;--line2:#4a4a46;--accent:#6fb0f5;--soft:rgba(57,135,229,.18);--code:#c3c2b7;--ok:#2fbf2f;--warn:#fab219;--bad:#f07070;
+--c-build:#338ced;--c-regress:#e0405c;--c-legacy:#d9822b;--c-land:#00a888;--c-hub:#d28e05;--c-review:#e24d8b;--c-coord:#0aac23;--c-other:#9887ef;--c-quiet:#3a3a37}
+@media (prefers-color-scheme:light){:root{--bg:#f9f9f7;--card:#fcfcfb;--elev:#fcfcfb;--hover:#ecebe6;--fg:#0b0b0b;--mut:#52514e;--line:#e1e0d9;--line2:#c3c2b7;--accent:#1f66bd;--soft:rgba(42,120,214,.12);--code:#52514e;--ok:#006300;--warn:#8a5a00;--bad:#c22f2f;
+--c-build:#257de0;--c-regress:#d6304a;--c-legacy:#f58442;--c-land:#00b894;--c-hub:#f2a600;--c-review:#ee7fac;--c-coord:#008a17;--c-other:#6a4ce2;--c-quiet:#d9d8d2}}
+/* The tab strip: the shell's chips, drawn as tabs. */
+.tabhead{display:flex;flex-wrap:wrap;align-items:flex-end;gap:2px 24px;margin:0 0 12px;border-bottom:1px solid var(--line2)}
+.tabhead h1{margin:0;padding:4px 0 8px}
+.tabs{gap:0 4px;margin:0}
+.tabs .pill{padding:8px 10px;border:0;border-bottom:3px solid transparent;border-radius:0;margin-bottom:-1px;font-size:var(--t-base);color:var(--mut)}
+.tabs .pill:hover{color:var(--fg);border-color:var(--line2)}
+.tabs .pill.ok{color:var(--fg);font-weight:650;border-color:var(--accent)}
+.tabs .pill:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+/* One screen's frame. The shell's line about the connection steps back, so the page starts higher. */
+body>.sub{margin:8px clamp(14px,2.2vw,40px) 0;font-size:var(--t-xs)}
+main{padding-top:10px}
+.sheet{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px 14px;min-width:0}
+.sheet h2:first-child,.sheet h2:first-of-type{margin-top:0}
+.sheet h2 small{margin-left:6px}
+.sheet p{max-width:none;margin:8px 0}
+.sheet p:first-child{margin-top:0}
+.sheet h3{margin-top:14px}
+.sheet table{font-size:var(--t-sm)}
+.sheet :is(td,th){padding:4px 8px 4px 0;overflow-wrap:break-word}
+.sheet code{white-space:nowrap;overflow-wrap:normal}
+.sheet>p.sub{font-size:var(--t-xs);margin:8px 0 0}
+/* The chart: a stretched drawing with HTML words over it. */
+.stack-chart{position:relative;padding:8px 0 40px 30px}
+.stack-chart svg{display:block;width:100%;height:clamp(220px,38vh,380px)}
+.stack-chart b{position:absolute;font-size:12px;line-height:1;font-weight:400;color:var(--mut);white-space:nowrap}
+.stack-chart path{fill:none}
+.stack-chart .grid{stroke:var(--line);vector-effect:non-scaling-stroke}
+.hit rect{width:var(--w);height:300px;fill:transparent}
+.hit rect:hover{fill:var(--fg);fill-opacity:.1}
+.scale{position:absolute;left:0;top:8px;bottom:40px;width:22px}
+.scale b{right:0;transform:translateY(-50%)}
+.hours,.dates{position:absolute;left:30px;right:0;height:14px;bottom:20px}
+.hours{border-top:1px solid var(--line2);height:20px}
+.hours b{top:6px;transform:translateX(-50%)}
+.hours b::before{content:"";position:absolute;left:50%;top:-6px;height:4px;border-left:1px solid var(--line2)}
+.dates{bottom:0}
+.dates b{color:var(--fg)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 20px;margin:12px 0 10px;font-size:var(--t-sm);color:var(--mut);white-space:nowrap}
+.legend i,th i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+.legend b{color:var(--fg);font-weight:600}
+@media (max-width:760px){.sheet{padding:10px 12px}.tabs .pill{padding:7px 8px;font-size:var(--t-sm)}.hours .six,.dates .wide{display:none}.legend{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;font-size:var(--t-xs)}}

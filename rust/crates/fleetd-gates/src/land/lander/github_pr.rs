@@ -744,6 +744,7 @@ impl Lander {
         row.insert("pr_head".into(), json!(head));
         row.insert("pushed_ts".into(), json!(super::now()));
         row.insert("outcome".into(), json!("landed"));
+        let landed = say.len();
         say.push(format!(
             "LANDED {} on {remote}/{branch} as pull request #{number}, a {} of {} (base {})",
             short(&merged),
@@ -753,9 +754,10 @@ impl Lander {
         ));
         refresh_push_tracking(where_, p.repo, remote, branch, p.url, &current, s.git_timeout);
         let t = Instant::now();
-        let (_, said) = shared_ff::fast_forward(&project_root(where_), branch, &merged, shared_ff::follow_detached(&self.fleet_home), s.git_timeout);
+        let (ff, said) = shared_ff::fast_forward(&project_root(where_), branch, &merged, shared_ff::follow_detached(&self.fleet_home), s.git_timeout);
         Self::phase(row, "shared_ff", t, ());
-        say.push(format!("shared-ff: {said}"));
+        let at = if ff == shared_ff::Verdict::Moved { landed } else { say.len() };
+        say.insert(at, format!("shared-ff: {said}"));
         Ok(None)
     }
 

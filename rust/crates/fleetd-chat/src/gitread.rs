@@ -7,6 +7,11 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
 
 pub fn git(root: &str, args: &[&str]) -> (Option<i32>, Vec<u8>) {
+    git_within(root, args, TIMEOUT)
+}
+
+/// The same read with the caller's own time to answer.
+pub fn git_within(root: &str, args: &[&str], timeout: Duration) -> (Option<i32>, Vec<u8>) {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(root).args(args);
     for (k, _) in std::env::vars_os() {
@@ -16,7 +21,7 @@ pub fn git(root: &str, args: &[&str]) -> (Option<i32>, Vec<u8>) {
         }
     }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_OPTIONAL_LOCKS", "0");
-    match fleetd_infra::child::bounded(&mut cmd, None, TIMEOUT) {
+    match fleetd_infra::child::bounded(&mut cmd, None, timeout) {
         Ok(got) if got.finished() => (got.code(), got.out),
         _ => (None, Vec::new()),
     }

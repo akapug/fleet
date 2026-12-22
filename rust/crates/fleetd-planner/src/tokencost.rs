@@ -1206,6 +1206,22 @@ pub fn read(root: &Path, now: f64, max_bytes: u64) -> Value {
     }
 }
 
+/// The model one account's row spends most tokens through, from the row's own `models` details (each with its
+/// `tokens` per kind): (model, uncached-equivalent tokens per hour). None when the row names no model, or every model
+/// reads zero: a share of nothing proves no model is the account's. The measure is the same one the row's own totals use
+/// (uncached input + both output kinds), so the account's busiest model is picked by the number it is judged on.
+pub fn main_model(account_row: &Value) -> Option<(String, f64)> {
+    let best = account_row["models"].as_array()?.iter().filter_map(|m| {
+        let model = m["model"].as_str().filter(|s| !s.is_empty())?;
+        let t = &m["tokens"];
+        let unc = t["uncached_input"].as_f64().unwrap_or_default()
+            + t["output_non_reasoning"].as_f64().unwrap_or_default()
+            + t["output_reasoning"].as_f64().unwrap_or_default();
+        (unc.is_finite() && unc > 0.0).then(|| (model.to_owned(), unc))
+    }).reduce(|a, b| if b.1 > a.1 { b } else { a })?;
+    Some(best)
+}
+
 /// One short clause for the capacity line, or None when there is no ratio to say.
 pub fn token_text(reading: &Value) -> Option<String> {
     let r = reading.get("ratio").filter(|r| truthy(Some(r)))?;

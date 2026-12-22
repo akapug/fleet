@@ -614,7 +614,7 @@ mod tests {
         assert!(!refused(&format!("HOLD off promoting {TIP} until trace lands")));
         assert!(!refused(&format!("box-booking: I'll hold card b70-1 for {TIP} until 14:30Z")));
         assert!(!refused(&format!(
-            "{}Earlier fleet-codex wrote HOLD {TIP}: findings; this row reports on it.",
+            "{}Earlier demo-codex wrote HOLD {TIP}: findings; this row reports on it.",
             "context. ".repeat(30)
         )));
         assert!(refusal(&format!("HOLD {TIP}: findings"), Some("owner")).is_none());

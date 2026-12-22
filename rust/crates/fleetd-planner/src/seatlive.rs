@@ -1256,11 +1256,48 @@ fn run<R: Readers>(
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct CountSync {
+        entered: usize,
+        exited: usize,
+    }
+
     struct FakeState {
         now: Mutex<f64>,
         dir: PathBuf,
         log: Mutex<Vec<&'static str>>,
         gate: Mutex<()>,
+        count_sync: (Mutex<CountSync>, std::sync::Condvar),
+    }
+
+    impl FakeState {
+        fn new(now: f64, dir: PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                now: Mutex::new(now),
+                dir,
+                log: Mutex::new(Vec::new()),
+                gate: Mutex::new(()),
+                count_sync: (Mutex::new(CountSync::default()), std::sync::Condvar::new()),
+            })
+        }
+
+        /// Wait up to 2 s for the worker thread to enter `FakeReaders::count()` and reach `state.gate`
+        /// (caller holds `state.gate`, so `entered > exited` holds iff the worker is paused inside `count()`).
+        fn wait_paused_in_count(&self, min_entered: usize) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let (lock, cv) = &self.count_sync;
+            let mut sync = lock.lock().unwrap();
+            while !(sync.entered >= min_entered && sync.entered > sync.exited) {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    panic!(
+                        "worker did not enter count() within 2 s (entered={}, exited={}, min_entered={min_entered})",
+                        sync.entered, sync.exited
+                    );
+                };
+                let (next, _) = cv.wait_timeout(sync, rem).unwrap();
+                sync = next;
+            }
+        }
     }
 
     struct FakeReaders(Arc<FakeState>);
@@ -1290,8 +1327,20 @@ mod tests {
             json!("claude")
         }
         fn count(&self, _payload: &Map<String, Value>, _now: f64) -> Option<i64> {
+            {
+                let (lock, cv) = &self.0.count_sync;
+                let mut sync = lock.lock().unwrap();
+                sync.entered += 1;
+                cv.notify_all();
+            }
             let _g = self.0.gate.lock().unwrap();
             self.0.log.lock().unwrap().push("count");
+            {
+                let (lock, cv) = &self.0.count_sync;
+                let mut sync = lock.lock().unwrap();
+                sync.exited += 1;
+                cv.notify_all();
+            }
             Some(1)
         }
         fn start_of(&self, _pid: i64) -> Option<String> {
@@ -1338,12 +1387,10 @@ mod tests {
 
     #[test]
     fn dropping_clock_stops_and_joins_worker_thread() {
-        let state = Arc::new(FakeState {
-            now: Mutex::new(1000.0),
-            dir: std::env::temp_dir().join(format!("g5-clock-drop-{}", std::process::id())),
-            log: Mutex::new(Vec::new()),
-            gate: Mutex::new(()),
-        });
+        let state = FakeState::new(
+            1000.0,
+            std::env::temp_dir().join(format!("g5-clock-drop-{}", std::process::id())),
+        );
         let clock = Clock::start_with(SeatLive::new(FakeReaders(Arc::clone(&state))), 4, |h, _| h.cloned());
         assert_eq!(Arc::strong_count(&state), 2, "worker thread holds its own Arc<FakeState>");
         drop(clock);
@@ -1354,17 +1401,13 @@ mod tests {
     fn due_tick_runs_before_draining_queued_notes_and_stop_succeeds_when_full() {
         let dir = std::env::temp_dir().join(format!("g5-clock-starve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let state = Arc::new(FakeState {
-            now: Mutex::new(1000.0),
-            dir: dir.clone(),
-            log: Mutex::new(Vec::new()),
-            gate: Mutex::new(()),
-        });
+        let state = FakeState::new(1000.0, dir.clone());
         let clock = Clock::start_with(SeatLive::new(FakeReaders(Arc::clone(&state))), 4, |h, _| h.cloned());
         // Hold the gate so the worker blocks inside `count()` on the first note while we fill the channel and advance `now`.
         let hold = state.gate.lock().unwrap();
         clock.note(fake_note("seat-a", "SessionStart"));
-        std::thread::sleep(Duration::from_millis(20));
+        // Wait until the worker has initialized `next_tick` at now=1000.0 and entered `count()` before advancing `now`.
+        state.wait_paused_in_count(1);
         for _ in 0..16 {
             clock.note(fake_note("seat-a", "SubagentStart"));
         }
@@ -1385,7 +1428,7 @@ mod tests {
         // Now pause inside `count()`, fill the bounded channel to capacity, and verify `stop()` exits promptly.
         let hold2 = state.gate.lock().unwrap();
         clock.note(fake_note("seat-a", "SubagentStart"));
-        std::thread::sleep(Duration::from_millis(10));
+        state.wait_paused_in_count(2);
         for _ in 0..16 {
             clock.note(fake_note("seat-a", "SubagentStart"));
         }
@@ -1425,12 +1468,7 @@ mod tests {
             fn members(&self) -> Result<BTreeMap<String, Value>, String> { self.inner.members() }
             fn rows(&self) -> BTreeMap<String, Vec<Value>> { self.inner.rows() }
         }
-        let state = Arc::new(FakeState {
-            now: Mutex::new(1000.0),
-            dir: dir.clone(),
-            log: Mutex::new(Vec::new()),
-            gate: Mutex::new(()),
-        });
+        let state = FakeState::new(1000.0, dir.clone());
         let readers = NotifyOnMemo {
             inner: FakeReaders(Arc::clone(&state)),
             memo: memo.clone(),

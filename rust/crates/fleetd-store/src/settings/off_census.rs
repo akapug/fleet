@@ -15,7 +15,7 @@ const OWED: &str = "OWED";
 const OWED_BY: &str = "2026-11-18";
 const SWEEP_BY: &str = "2026-12-03";
 
-const UNTIL_GRANDFATHERED: [(&str, &str); 50] = [
+const UNTIL_GRANDFATHERED: [(&str, &str); 40] = [
     ("alive.statusline", "2026-12-15"),
     ("away.ending_enforced", "2026-12-15"),
     ("away.ending_mode", "2026-12-15"),
@@ -26,31 +26,21 @@ const UNTIL_GRANDFATHERED: [(&str, &str); 50] = [
     ("experts.claude_bg_host", "2026-12-15"),
     ("fabd_node.witness_core", "2026-12-15"),
     ("fleetd.rust_core", "2026-12-31"),
-    ("fleetd.rust_land", "2026-12-31"),
-    ("fleetd.rust_landmeter", "2026-12-31"),
-    ("fleetd.rust_searchindex", "2026-12-31"),
-    ("fleetd.rust_wordindex", "2026-12-31"),
     ("fleetd.shadow_tap", "2026-12-31"),
     ("gcloop.worktree_auto_apply", "2026-12-15"),
-    ("gcloop.worktree_backup_remotes", "2026-12-15"),
     ("goals.refresh_roles", "2026-12-15"),
     ("incidents.effects_enabled", "2026-12-15"),
     ("incidents.enabled", "2026-12-15"),
     ("inject.context_preserving_sources", "2026-12-15"),
     ("inject.enabled", "2026-12-15"),
     ("inject.identity_fence_blocks", "2026-12-15"),
-    ("judge.native_claims", "2026-12-31"),
-    ("land.run.cure_claim_enforce", "2026-12-07"),
     ("launch.workspace_enabled", "2026-12-15"),
     ("notary.seats", "2026-12-15"),
-    ("plan.dispatch_self", "2026-12-15"),
     ("project:land.create_target", "2026-12-15"),
     ("proxy.config_debug", "2026-12-15"),
     ("proxy.config_remote_allow", "2026-12-15"),
     ("proxy.disable_cooling", "2026-12-15"),
-    ("push.tests_reuse_keeper_audits", "2026-12-15"),
     ("release.follow_enabled", "2026-12-15"),
-    ("relevance.observe_fires", "2026-12-15"),
     ("seatconfig.code_mode_consent", "2026-12-31"),
     ("seats.front_pilots", "2026-12-31"),
     ("seats.parked_relay_enabled", "2026-12-15"),
@@ -373,9 +363,15 @@ pub fn evaluate_shipped(duty: &SettingsDuty, now_s: f64) -> Result<CensusReading
     let fleet_cat = Catalog::cached_fleet();
     let fab_cat = Catalog::cached_fab();
     let fold = duty.fold();
+    let fleet = fold.get("fleet").map(|p| (p, p.preload_layers(None)));
+    let fab = fold.get("fab").map(|p| (p, p.preload_layers(None)));
     let live = |product: &str, key: &str| {
-        fold.get(product)
-            .and_then(|p| p.lookup_at(key, None, now_s))
+        let pair = match product {
+            "fleet" => fleet.as_ref(),
+            "fab" => fab.as_ref(),
+            _ => None,
+        };
+        pair.and_then(|(p, layers)| p.lookup_with_layers(key, None, Some(layers), now_s))
             .map(|(v, _)| v)
     };
     evaluate_catalogs(
@@ -566,5 +562,40 @@ mod tests {
             "flipping trash.reap_apply on live must clear it from overdue"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evaluate_shipped_preloads_settings_layers_once_under_racy_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-off-census-preload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        let pad = "a".repeat(32 * 1024);
+        let body = fleetd_infra::json::encode_compact_sorted(&serde_json::json!({
+            "trash.reap_apply": true,
+            "unused.pad": pad,
+        }))
+        .unwrap();
+        std::fs::write(global.join("settings.json"), &body).unwrap();
+        let duty = SettingsDuty::with_homes(&global, None);
+        let now_s = 1_797_163_200.0;
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let reading = evaluate_shipped(&duty, now_s).unwrap();
+        let delta = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!reading.overdue.iter().any(|r| r.key == "trash.reap_apply"));
+        assert!(
+            delta < 256 * 1024,
+            "evaluate_shipped over fresh 32 KiB settings.json must preload layers once (< 256 KiB, read {delta} B)"
+        );
     }
 }

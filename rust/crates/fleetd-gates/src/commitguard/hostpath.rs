@@ -10,6 +10,9 @@ pub const SKIP_ENV: &str = "FAB_HOSTPATH_SKIP";
 const TAG: &str = "[fab hostpath]";
 const HIT_CLIP: usize = 72;
 const NAMED_N: usize = 3;
+const SSH_CONFIG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// One `gh repo view` probe's bound, same hook-context law as [`SSH_CONFIG_TIMEOUT`].
+const GH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn hostpath_re() -> Regex {
     Regex::new(r"/(home|Users)/[a-zA-Z][a-zA-Z0-9._-]*/").expect("fixed pattern")
@@ -287,7 +290,7 @@ fn ssh_config_of_with(
         None => {
             let mut cmd = std::process::Command::new("git");
             cmd.env_remove("GIT_CONFIG").args(["config", "-z", "--get-regexp", r"^(core\.sshcommand|ssh\.variant|remote\..*\.(receivepack|vcs))$"]);
-            match fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(10)) {
+            match fleetd_infra::child::bounded(&mut cmd, None, SSH_CONFIG_TIMEOUT) {
                 Ok(b) => super::git::Out { rc: b.code(), out: b.out, err: b.err },
                 Err(_) => return None,
             }
@@ -303,7 +306,7 @@ fn ssh_config_of_with(
             cmd.env(k, v);
         }
     }
-    match fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(10)) {
+    match fleetd_infra::child::bounded(&mut cmd, None, SSH_CONFIG_TIMEOUT) {
         Ok(b) if b.ok() => String::from_utf8(b.out).ok(),
         _ => None,
     }
@@ -327,7 +330,7 @@ fn gh_private(repo: Option<&Repo>, slug: &str) -> Result<bool, String> {
             cmd.env(k, v);
         }
     }
-    match fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(30)) {
+    match fleetd_infra::child::bounded(&mut cmd, None, GH_TIMEOUT) {
         Ok(b) if b.ok() => serde_json::from_slice::<serde_json::Value>(&b.out)
             .ok()
             .and_then(|v| v.get("isPrivate").and_then(serde_json::Value::as_bool))

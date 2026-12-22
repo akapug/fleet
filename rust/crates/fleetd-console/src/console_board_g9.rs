@@ -11,9 +11,8 @@
 //! Zero network calls and zero subprocesses on page reads (`read_no_follow` with bounded `FILE_CAP`).
 
 use crate::console_board::ConsoleSources;
-use fleetd_infra::fs::read_no_follow;
+use crate::backing::read_cached_bounded_bytes;
 use serde_json::{json, Map, Value};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const FILE_CAP: u64 = 8 << 20;
@@ -67,9 +66,9 @@ enum JsonFile {
 }
 
 fn read_json_object(path: &Path) -> JsonFile {
-    let bytes = match read_no_follow(path, FILE_CAP, false) {
-        Ok((b, _)) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return JsonFile::Missing,
+    let bytes = match read_cached_bounded_bytes(path, FILE_CAP as usize) {
+        Ok(b) => b,
+        Err(crate::backing::ReadError::NotFound) => return JsonFile::Missing,
         Err(e) => return JsonFile::Err(format!("{} unreadable: {e}", path.display())),
     };
     match serde_json::from_slice::<Value>(&bytes) {
@@ -1056,7 +1055,7 @@ mod tests {
         assert_eq!(pub_r["value"], json!("owner's call"), "{pub_r}");
         assert!(pub_r["ok"].is_null(), "{pub_r}");
 
-        let (status_html, html) = http_get(&c, "/progress");
+        let (status_html, html) = http_get(&c, "/progress?tab=readings");
         assert_eq!(status_html, 200, "{html}");
         assert!(html.contains("export follow") && html.contains("naive review"), "{html}");
         assert!(html.contains("PASS"), "{html}");

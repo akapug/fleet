@@ -3,6 +3,7 @@ mod job;
 mod judge;
 pub mod piecefork;
 pub mod retry;
+pub mod tree_verdict;
 mod select;
 
 use super::git;
@@ -31,8 +32,8 @@ pub fn warm_push(root: &Path, base: &str, head: &str, s: &RungSettings) -> Resul
         (Some(fab_home), Some(fleet_home)) => checks_setting(root, fleet_home, fab_home).ok().flatten(),
         _ => None,
     };
-    let audit = audit_of(root, base, head, configured.as_deref(), Duration::from_secs(120));
-    let units = select(root, base, head, audit.path(), Duration::from_secs(120))?;
+    let audit = audit_of(root, base, head, configured.as_deref(), Duration::from_secs(s.tests_git_timeout_s));
+    let units = select(root, base, head, audit.path(), Duration::from_secs(s.tests_git_timeout_s))?;
     if units.is_empty() {
         return Err("the change reaches no unit".into());
     }
@@ -180,6 +181,24 @@ pub struct RungSettings {
     pub tests_keeper_red_recheck_max_commits: usize,
     /// push.tests_unplaced_s (0..=3600, default 60): seconds between unplaced `fab job get` probes before RUNNING (0 off).
     pub tests_unplaced_s: u64,
+    /// push.tests_git_timeout_s (1..=3600, default 120): seconds one git subprocess in push-tests selection
+    /// (warm_push's audit_of/select and push_tests' tree read) may run before the rung calls it unreadable.
+    pub tests_git_timeout_s: u64,
+    /// push.tests_submit_timeout_s (1..=600, default 60): seconds the `fab test --detach` submit in warm_detached
+    /// may run before the warm reads as refused (a warm is best effort and never changes the push's verdict).
+    pub tests_submit_timeout_s: u64,
+    /// push.tests_capacity_timeout_s (1..=300, default 15): seconds the `fab capacity --json` probe in
+    /// fab_free_slots may run before the rung sizes its parts without it.
+    pub tests_capacity_timeout_s: u64,
+    /// push.tests_poll_ms (1..=1000, default 5): milliseconds between two polls of a watched rung job's exit and
+    /// output stream before its wall ends it.
+    pub tests_poll_ms: u64,
+    /// push.tests_partials_lock_s (1..=60, default 1): seconds a push-partials snapshot read or write may wait for
+    /// its `.lock` before the snapshot is skipped (retry.rs `lock`).
+    pub tests_partials_lock_s: u64,
+    /// push.tests_reuse_lock_s (1..=60, default 1): seconds record_rung may wait for the reuse counter's latch
+    /// before the rung's measurements go unrecorded.
+    pub tests_reuse_lock_s: u64,
 }
 
 impl Default for RungSettings {
@@ -247,6 +266,12 @@ impl Default for RungSettings {
             tests_keeper_red_recheck_max_age_s: 3600,
             tests_keeper_red_recheck_max_commits: 25,
             tests_unplaced_s: 60,
+            tests_git_timeout_s: 120,
+            tests_submit_timeout_s: 60,
+            tests_capacity_timeout_s: 15,
+            tests_poll_ms: 5,
+            tests_partials_lock_s: 1,
+            tests_reuse_lock_s: 1,
         }
     }
 }
@@ -417,6 +442,24 @@ impl RungSettings {
         if let Some(n) = int("push.tests_unplaced_s", 0, 3600) {
             s.tests_unplaced_s = n as u64;
         }
+        if let Some(n) = int("push.tests_git_timeout_s", 1, 3600) {
+            s.tests_git_timeout_s = n as u64;
+        }
+        if let Some(n) = int("push.tests_submit_timeout_s", 1, 600) {
+            s.tests_submit_timeout_s = n as u64;
+        }
+        if let Some(n) = int("push.tests_capacity_timeout_s", 1, 300) {
+            s.tests_capacity_timeout_s = n as u64;
+        }
+        if let Some(n) = int("push.tests_poll_ms", 1, 1000) {
+            s.tests_poll_ms = n as u64;
+        }
+        if let Some(n) = int("push.tests_partials_lock_s", 1, 60) {
+            s.tests_partials_lock_s = n as u64;
+        }
+        if let Some(n) = int("push.tests_reuse_lock_s", 1, 60) {
+            s.tests_reuse_lock_s = n as u64;
+        }
         s.tickets = super::traintickets::TicketSettings::from_doc(fab_home, &doc, at);
         s.hold_end_ns = std::env::var(HOLD_END_ENV).ok().and_then(|v| v.trim().parse::<u64>().ok());
         s.fix_door = std::env::var("FAB_PUSH_FIX").ok().is_some_and(|v| v.trim() == "1");
@@ -580,7 +623,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     if !git::is_oid(&head) {
         return unchecked(said, push, s, &format!("the pushed trunk head is not a valid commit id: {head}"), None, &head);
     }
-    let bound = Duration::from_secs(120);
+    let bound = Duration::from_secs(s.tests_git_timeout_s);
     let tree = git::run(push.root, &["rev-parse", &format!("{head}^{{tree}}")], bound, &gate_reuse::PINNED_GIT);
     let tree_oid = git::py_strip(&tree.out).to_owned();
     if !tree.ok() || !git::is_oid(&tree_oid) {
@@ -684,6 +727,9 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         said.note(format!("BLOCKED WAIT {b}: ready tips waiting on this rung, declared to fab as serves.blocks (push.tests_declare_blocks)"));
     }
     let s = &RungSettings { run_priority: priority, run_serves_blocks: blocks, ..s.clone() };
+    if let Some(reused_said) = check_tree_verdict_reuse(push, s, &fleet_home, &base, &head, &tree, &names, now, bound, &mut said) {
+        return reused_said;
+    }
     let split_units = job::split_units_from_memo(&memo);
     let job_cores = super::rung::rung_cores_with_split(
         s.cores,
@@ -711,8 +757,8 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         s.parts_max,
         s.quiet_speed_share,
         now,
-        || job::fab_free_slots(&s.fab, push.root, job_cores),
-        || job::fab_free_slots(&s.fab, push.root, quiet_cores),
+        || job::fab_free_slots(&s.fab, push.root, job_cores, Duration::from_secs(s.tests_capacity_timeout_s)),
+        || job::fab_free_slots(&s.fab, push.root, quiet_cores, Duration::from_secs(s.tests_capacity_timeout_s)),
     );
     let quiet_count = planned_parts.iter().filter(|p| p.quiet).count();
     let packed_units: usize = planned_parts.iter().filter(|p| !p.quiet).map(|p| p.part.modules.len()).sum();
@@ -886,7 +932,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
                 obj.insert("keeper_red_recheck_skipped".into(), serde_json::json!(keeper_skipped_count));
             }
         }
-        if let Err(why) = super::lander::meter::record_rung(common, &counter) {
+        if let Err(why) = super::lander::meter::record_rung(common, &counter, Duration::from_secs(s.tests_reuse_lock_s)) {
             said.note(format!("reuse counter unavailable: {why}"));
         }
     }
@@ -1011,6 +1057,114 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     said.end(0)
 }
 
+/// Compute the deterministic 64-hex gate identity for a push-tests tree verdict entry.
+pub fn tree_verdict_gate_id(push: &Push<'_>, s: &RungSettings, policy: &str) -> String {
+    let payload = serde_json::json!([
+        "pushtests-tree-verdict-v1",
+        policy,
+        push.trunk_ref,
+        s.destination.as_deref().unwrap_or("origin"),
+        push.land,
+        push.train,
+        &s.runner,
+        s.reruns,
+        s.rust_test_threads,
+        &s.run_priority,
+        &s.run_serves_blocks,
+        s.tests_itemise,
+        s.fix_door,
+        s.widen_proof,
+    ]);
+    fleetd_infra::crypto::sha256_hex(payload.to_string().as_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_tree_verdict_reuse(
+    push: &Push<'_>,
+    s: &RungSettings,
+    fleet_home: &Path,
+    base: &str,
+    head: &str,
+    tree: &str,
+    names: &[String],
+    now: f64,
+    bound: Duration,
+    said: &mut Said,
+) -> Option<Said> {
+    if !push.land || !s.reuse || s.reuse_age_s == 0 || s.input.is_some() || names.is_empty() {
+        return None;
+    }
+    let fab_home = s.fab_home.as_deref()?;
+    let cone = tree_verdict::canonicalize_cone(&names.join(",")).ok()?;
+    let gate_id = tree_verdict_gate_id(push, s, "push-tests");
+    let query = |c: &str| {
+        let q = tree_verdict::TreeVerdictQuery {
+            tree,
+            base,
+            cone: c,
+            gate_id: &gate_id,
+            max_age_s: s.reuse_age_s,
+            now,
+            ancestor_base: false,
+        };
+        let res = tree_verdict::get_tree_verdict(push.root, fleet_home, fab_home, &q);
+        tree_verdict::log_tree_verdict_read(push.root, fleet_home, "pushtests", &q, &res);
+        res
+    };
+    let entry = match query(&cone) {
+        tree_verdict::TreeVerdictRead::Found(e) => e,
+        tree_verdict::TreeVerdictRead::Rejected(why) => {
+            said.note(format!("VERDICT STORE REFUSED: {why}; running tests"));
+            return None;
+        }
+        tree_verdict::TreeVerdictRead::Absent => match query("*") {
+            tree_verdict::TreeVerdictRead::Found(e) => e,
+            tree_verdict::TreeVerdictRead::Rejected(why) => {
+                said.note(format!("VERDICT STORE REFUSED: {why}; running tests"));
+                return None;
+            }
+            tree_verdict::TreeVerdictRead::Absent => return None,
+        },
+    };
+    if entry.verdict != tree_verdict::VerdictStatus::Pass
+        || !tree_verdict::cone_covers(&entry.cone, &cone)
+        || !entry.parts.values().all(|p| p.status == tree_verdict::VerdictStatus::Pass)
+    {
+        return None;
+    }
+    let covered = entry.cone == "*"
+        || names
+            .iter()
+            .all(|n| entry.parts.get(n).is_some_and(|p| p.status == tree_verdict::VerdictStatus::Pass));
+    if !covered {
+        return None;
+    }
+    let mut out = Said { rc: 0, lines: std::mem::take(&mut said.lines) };
+    out.note(format!(
+        "REUSED VERDICT STORE: tree {tree} already verified pass ({} part(s))",
+        entry.parts.len()
+    ));
+    out.note(format!("PASS: reused verified tree verdict ({} part(s)); tree {tree}", entry.parts.len()));
+    let modules: Vec<String> = entry.parts.keys().cloned().collect();
+    let ran = modules.clone();
+    record_green_verdict(
+        push,
+        s,
+        fleet_home,
+        base,
+        head,
+        tree,
+        "PASS",
+        Vec::new(),
+        modules,
+        ran,
+        "push-tests",
+        now,
+        bound,
+    );
+    Some(out.end(0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_green_verdict(
     push: &Push<'_>,
@@ -1044,6 +1198,48 @@ fn record_green_verdict(
         eprintln!("{TEST_RUNG} notary receipt skipped for {}: unreadable base tree for {base}", git::short(head));
         return;
     }
+    let mut tree_parts: BTreeMap<String, tree_verdict::PartVerdict> = BTreeMap::new();
+    if verdict_label == "PASS" && reds.is_empty() && !modules.is_empty() {
+        let ran_set: BTreeSet<&str> = ran.iter().map(String::as_str).collect();
+        for m in &modules {
+            let pv = if ran_set.contains(m.as_str()) {
+                tree_verdict::PartVerdict {
+                    status: tree_verdict::VerdictStatus::Pass,
+                    exit: Some(0),
+                    items: Vec::new(),
+                }
+            } else {
+                tree_verdict::PartVerdict {
+                    status: tree_verdict::VerdictStatus::NoAnswer,
+                    exit: None,
+                    items: Vec::new(),
+                }
+            };
+            tree_parts.insert(m.clone(), pv);
+        }
+        if let Ok(cone) = tree_verdict::canonicalize_cone(&modules.join(",")) {
+            let input = tree_verdict::PutTreeVerdict {
+                tree: tree.to_owned(),
+                base: base.to_owned(),
+                cone,
+                gate_id: tree_verdict_gate_id(push, s, policy),
+                head: head.to_owned(),
+                job_id: format!("pushtests-{}", git::short(head)),
+                kind: if push.train {
+                    tree_verdict::VerdictKind::Train
+                } else {
+                    tree_verdict::VerdictKind::Builder
+                },
+                at,
+                expected_parts: modules.clone(),
+                parts: tree_parts.clone(),
+                gate_done: true,
+            };
+            if let Err(why) = tree_verdict::put_tree_verdict(push.root, fleet_home, fab_root, &input) {
+                eprintln!("{TEST_RUNG} tree verdict write failed for {}: {why}", git::short(head));
+            }
+        }
+    }
     let stored = retry::StoredVerdict {
         base: base.to_owned(),
         head: head.to_owned(),
@@ -1060,7 +1256,8 @@ fn record_green_verdict(
         entry: if push.land { "land" } else { "push" }.to_owned(),
         policy: policy.to_owned(),
     };
-    if let Err(why) = retry::keep_verdict(push.root, fleet_home, fab_root, &stored) {
+    let parts_opt = (!tree_parts.is_empty()).then_some(&tree_parts);
+    if let Err(why) = retry::keep_verdict_with_parts(push.root, fleet_home, fab_root, &stored, parts_opt) {
         eprintln!("{TEST_RUNG} notary receipt write failed for {}: {why}", git::short(head));
     }
 }

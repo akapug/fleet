@@ -263,7 +263,7 @@ pub trait Checks {
     fn row(&self, reference: &str, room: Option<&str>) -> (Answer, String);
 }
 
-pub const NO_WORK_SOURCE: &str = "no work source is bound here";
+pub const NO_TASK_BOARD: &str = "the task board is not bound to this chat door";
 
 /// `kinds()`: {kind: row} from factkinds.json.
 fn kinds() -> &'static Vec<Value> {
@@ -395,7 +395,7 @@ mod tests {
     struct Fake;
     impl Checks for Fake {
         fn task(&self, r: &str) -> (Answer, String) {
-            (Answer::Unknown, format!("{NO_WORK_SOURCE} ({r})"))
+            (Answer::Unknown, format!("{NO_TASK_BOARD} ({r})"))
         }
         fn task_closed(&self, r: &str) -> (Answer, String) {
             self.task(r)
@@ -424,7 +424,7 @@ mod tests {
         let (_, note) = door("<say>hi</say> and more", "alice", None, &Fake);
         assert!(note.unwrap().contains("the words after the tag are outside any tag"));
         let (_, note) = door(r#"<claim about="task/12" state="taken"/>"#, "alice", None, &Fake);
-        assert!(note.unwrap().contains("UNKNOWN, the record did not read (no work source is bound here"));
+        assert!(note.unwrap().contains("UNKNOWN, the record did not read (the task board is not bound to this chat door"));
         assert_eq!(door("plain words <say>x</say>", "alice", None, &Fake), (None, None));
         let text = r#"<verdict re="0123456789ab" is="agree">ok</verdict>"#;
         let sealed = door(text, "alice", None, &Fake).0.unwrap();

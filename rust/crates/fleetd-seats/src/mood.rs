@@ -26,6 +26,7 @@ const NO_READING: (&str, &str) = ("no reading", "\u{2754}");
 const WORD_MAX: usize = 24;
 const LINE_MAX: usize = 200;
 const KUDOS_KIND: &str = "kudos";
+const LIMIT_KIND: &str = "limit";
 /// One seat file read whole, and one history file (the live one or its `.1` roll), as the hooks' reader bounds them.
 const SEAT_FILE_MAX: u64 = 1 << 20;
 const HISTORY_MAX: u64 = 32 << 20;
@@ -173,23 +174,25 @@ fn is_lane(lane: &str) -> bool {
 }
 
 /// No character of Unicode categories Cc, Cf, Zl or Zp (`mood._one_line`).
+fn one_line_char(c: char) -> bool {
+    let n = c as u32;
+    !(c.is_control()
+        || matches!(n, 0x2028 | 0x2029 | 0x00AD | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x180E | 0xFEFF | 0x110BD | 0x110CD | 0xE0001)
+        || (0x0600..=0x0605).contains(&n)
+        || (0x0890..=0x0891).contains(&n)
+        || (0x200B..=0x200F).contains(&n)
+        || (0x202A..=0x202E).contains(&n)
+        || (0x2060..=0x2064).contains(&n)
+        || (0x2066..=0x206F).contains(&n)
+        || (0xFFF9..=0xFFFB).contains(&n)
+        || (0x13430..=0x1343F).contains(&n)
+        || (0x1BCA0..=0x1BCA3).contains(&n)
+        || (0x1D173..=0x1D17A).contains(&n)
+        || (0xE0020..=0xE007F).contains(&n))
+}
+
 fn one_line(text: &str) -> bool {
-    !text.chars().any(|c| {
-        let n = c as u32;
-        c.is_control()
-            || matches!(n, 0x2028 | 0x2029 | 0x00AD | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x180E | 0xFEFF | 0x110BD | 0x110CD | 0xE0001)
-            || (0x0600..=0x0605).contains(&n)
-            || (0x0890..=0x0891).contains(&n)
-            || (0x200B..=0x200F).contains(&n)
-            || (0x202A..=0x202E).contains(&n)
-            || (0x2060..=0x2064).contains(&n)
-            || (0x2066..=0x206F).contains(&n)
-            || (0xFFF9..=0xFFFB).contains(&n)
-            || (0x13430..=0x1343F).contains(&n)
-            || (0x1BCA0..=0x1BCA3).contains(&n)
-            || (0x1D173..=0x1D17A).contains(&n)
-            || (0xE0020..=0xE007F).contains(&n)
-    })
+    text.chars().all(one_line_char)
 }
 
 /// `mood._line`: one printable line, its whitespace runs folded to one space.
@@ -209,6 +212,7 @@ struct Fields {
     blocker: Option<String>,
     win: Option<String>,
     lane: Option<String>,
+    kind: Option<String>,
     axes: BTreeMap<String, (i64, String)>,
 }
 
@@ -225,7 +229,7 @@ fn check(word: &str, rating: Option<&str>, why: Option<&str>, win: Option<&str>)
             _ => return Err("--rating is a whole number from 1 to 5 (5 is happy, 1 very unhappy)".into()),
         },
     };
-    Ok(Fields { word: w, why: line(why, "--why")?, rating, blocker: None, win: line(win, "--win")?, lane: None, axes: BTreeMap::new() })
+    Ok(Fields { word: w, why: line(why, "--why")?, rating, blocker: None, win: line(win, "--win")?, lane: None, kind: None, axes: BTreeMap::new() })
 }
 
 /// `mood._PAIR`: `name = value`, the name before the first `=` (non-empty), the value's leading space dropped.
@@ -322,7 +326,7 @@ fn set_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
         Ok(why) => why,
         Err(why) => return CliAnswer::refuse(1, format!("fleet seat mood: not recorded: {why}")),
     };
-    let report = Report { word: fields.word.clone(), at: json!(ctx.now), rating: fields.rating, why: None, blocker: None, win: None, lane: None };
+    let report = Report { word: fields.word.clone(), at: json!(ctx.now), rating: fields.rating, why: None, blocker: None, win: None, lane: None, kind: None };
     let (word, face) = face(level(Some(&report), &ctx.knobs));
     let lane = fields.lane.as_deref().map(|l| format!(" lane {l}")).unwrap_or_default();
     let said = if fields.word != word { format!(" ({})", fields.word) } else { String::new() };
@@ -376,6 +380,9 @@ fn record(state_dir: &Path, seat: &str, f: &Fields, knobs: &Knobs, now: f64) -> 
     if let Some(lane) = f.lane.as_deref().filter(|l| !l.is_empty()) {
         row.set("lane", PyJson::str(lane));
     }
+    if let Some(kind) = f.kind.as_deref().filter(|k| !k.is_empty()) {
+        row.set("kind", PyJson::str(kind));
+    }
     if !f.axes.is_empty() {
         let axes = f.axes.iter().map(|(slug, (n, ev))| (slug.clone(), PyJson::obj([("score", PyJson::int(*n)), ("evidence", PyJson::str(ev))]))).collect();
         row.set("axes", PyJson::Object(axes));
@@ -403,6 +410,27 @@ fn record(state_dir: &Path, seat: &str, f: &Fields, knobs: &Knobs, now: f64) -> 
         Err(why) if f.lane.as_deref().is_some_and(|l| !l.is_empty()) => Err(format!("the lane's check-in lives only in the history, and its row did not land: {why}")),
         Err(why) => Ok(Some(format!("recorded as the seat's latest, but the history row did not land: {why}"))),
     }
+}
+
+pub fn record_blocker(state_dir: &Path, seat: &str, blocker: &str, knobs: &Knobs, now: f64) -> Result<(), String> {
+    if !knobs.enabled {
+        return Ok(());
+    }
+    let clean: String = blocker.chars().map(|c| if one_line_char(c) && !c.is_whitespace() { c } else { ' ' }).collect();
+    let folded = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = folded.chars().take(LINE_MAX).collect();
+    let blocker = line(Some(clipped.trim_end()), "blocker")?.ok_or_else(|| "the blocker names no words".to_owned())?;
+    let fields = Fields {
+        word: "stuck".to_owned(),
+        why: None,
+        rating: None,
+        blocker: Some(blocker),
+        win: None,
+        lane: None,
+        kind: Some(LIMIT_KIND.to_owned()),
+        axes: BTreeMap::new(),
+    };
+    record(state_dir, seat, &fields, knobs, now).map(|_| ())
 }
 
 /// `mood._append`: under the ledger's lock, roll it (and its chain) to `.1` past `mood.ledger_roll_bytes`, then append the
@@ -435,6 +463,7 @@ struct Report {
     blocker: Option<String>,
     win: Option<String>,
     lane: Option<String>,
+    kind: Option<String>,
 }
 
 impl Report {
@@ -454,6 +483,7 @@ fn reading(got: &Map<String, Value>, at: &Value, lane: Option<String>) -> Option
         return None;
     }
     let text = |key: &str| got.get(key).and_then(Value::as_str).filter(|s| !s.is_empty() && one_line(s)).map(|s| s.chars().take(LINE_MAX).collect::<String>());
+    let kind = got.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     Some(Report {
         word: word.to_owned(),
         at: at.clone(),
@@ -462,6 +492,7 @@ fn reading(got: &Map<String, Value>, at: &Value, lane: Option<String>) -> Option
         blocker: text("blocker"),
         win: text("win"),
         lane,
+        kind,
     })
 }
 
@@ -665,9 +696,16 @@ pub fn ask_reads(state_dir: &Path, seats: &[String], since: f64, now: f64) -> (B
     let mut out = BTreeMap::new();
     for seat in seats {
         let Some(key) = seat_key(seat) else { continue };
-        let last = latest(state_dir, seat, &history).map(|r| r.at_f64());
+        let own_checkin = latest(state_dir, seat, &history)
+            .filter(|r| r.kind.is_none())
+            .map(|r| r.at_f64());
+        let hist_last = history.get(&key).and_then(|(_, at)| at.as_f64());
+        let last = match (own_checkin, hist_last) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let mut said: Vec<f64> = times.get(&key).cloned().unwrap_or_default();
-        said.extend(last);
+        said.extend(own_checkin);
         let mut asks: Vec<f64> = read_json(&mood_dir(state_dir).join(format!("{key}.asked")))
             .and_then(|d| d.get("asks").and_then(Value::as_array).cloned())
             .into_iter()
@@ -1010,6 +1048,7 @@ mod hardening_w2_tests {
             blocker: None,
             win: None,
             lane: None,
+            kind: None,
             axes: BTreeMap::new(),
         };
         let res = record(&dir, "alpha", &fields, &knobs, 1_700_000_000.0);
@@ -1031,6 +1070,7 @@ mod hardening_w2_tests {
             blocker: None,
             win: None,
             lane: None,
+            kind: None,
             axes: BTreeMap::new(),
         };
         for idx in 0..8 {
@@ -1085,6 +1125,7 @@ mod hardening_w2_tests {
             blocker: None,
             win: None,
             lane: None,
+            kind: None,
             axes: BTreeMap::new(),
         };
         record(&dir, "seat-0", &sad, &knobs, base_ts + 120.0).unwrap();

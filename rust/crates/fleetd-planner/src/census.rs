@@ -16,7 +16,9 @@ pub fn rest_reader(global: &Path) -> fleetd_seats::atrest::LiveSubagents {
         if !(0.0..=3600.0).contains(&budget) {
             return Err("the Rest census budget is out of range".into());
         }
-        let mut knobs = Knobs::of(&Settings::load(&global).map_err(|why| format!("settings unread ({why})"))?);
+        let mut knobs = Knobs::of(&Settings::load(&global).map_err(|why| format!("settings unread ({why})"))?)
+            // The spawn door's lane reservations are the door's, not the rest census's: a rest leaves a launch's take alone.
+            .reserve_off();
         knobs.count_budget_s = budget;
         let now = fleetd_infra::time::UtcTimestamp::now().ok_or("the clock did not read")?.as_unix_f64();
         let payload = json!({"session_id": session, "transcript_path": path});
@@ -48,7 +50,7 @@ pub fn background_censuses(global: &Path) -> fleetd_seats::foldswitch::Censuses 
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Knobs {
     pub live_max_age_s: f64,
     pub tail_bytes: u64,
@@ -63,8 +65,13 @@ pub struct Knobs {
     /// (`subagent_cap.shell_snapshot_s`): the pass reads every process's fd 1 and 2, and it was taken once a count, so
     /// a burst of turn ends walked /proc once each. 0 walks it at every count.
     pub shell_snapshot_s: f64,
-    /// The most rows the live-shell owner memo and the transcripts' start indexes each hold (`subagent_cap.shell_memo_max`).
+    /// The shell memo's bound, the most rows the live-shell owner memo and the transcripts' start indexes each hold
+    /// (`subagent_cap.shell_memo_max`).
     pub shell_memo_max: usize,
+    /// The spawn door's lane reservations (`fleetd_infra::spawnreserve`, read by `live`): their record's folder, and the
+    /// TTL past which a take stops holding a lane. Empty root: no reservations are counted (a caller that never made one).
+    pub reserve_root: std::path::PathBuf,
+    pub reserve_ttl_s: f64,
 }
 
 impl Knobs {
@@ -82,7 +89,25 @@ impl Knobs {
             shell_search_max: n("lane_ledger.shell_search_max").max(0.0) as usize,
             shell_snapshot_s: n("subagent_cap.shell_snapshot_s").max(0.0),
             shell_memo_max: n("subagent_cap.shell_memo_max").max(1.0) as usize,
+            reserve_root: std::path::PathBuf::new(),
+            reserve_ttl_s: n("subagent_cap.reservation_ttl_s").max(1.0),
         }
+    }
+
+    /// Count the spawn door's lane reservations in `live` too, from the hooks state root they are kept under
+    /// (`fleetd_infra::spawnreserve::path` is `<state root>/.state/rulehost/spawn-reservations.json`). A door that
+    /// counts with this also judges the cap on the takes themselves (fleetd-hooks `reserve_spawn_lane`), so the two
+    /// instruments read one number.
+    pub(crate) fn reserving(mut self, state_root: &std::path::Path) -> Knobs {
+        self.reserve_root = state_root.to_path_buf();
+        self
+    }
+
+    /// Keep the census of what is on disk alone: every reader but a spawn door, and the rollback of [`Self::reserving`]
+    /// ([`rest_reader`] sets it, since a rest leaves a launch's take alone).
+    pub fn reserve_off(mut self) -> Knobs {
+        self.reserve_root = std::path::PathBuf::new();
+        self
     }
 }
 
@@ -125,19 +150,73 @@ struct Follow<T> {
     seen: T,
 }
 
-/// Bring `held`'s index of `path` up to the file's last whole line, reading only what it gained since (`window` bytes back
-/// from the end, or the whole file, when it is read afresh), each new whole line handed to `index`. None when the file does
-/// not read (a FIFO, a link, gone). `held` keeps at most `max` transcripts.
-fn follow<'a, T: Default>(
-    held: &'a mut HashMap<PathBuf, Follow<T>>,
+/// Initial bytes probed at byte 0 to read a transcript's birth timestamp (`transcript_head_ts`).
+const FIRST_TS_PROBE_BYTES: u64 = 16 << 10;
+
+/// Scan complete JSONL lines in `bytes` for background shell starts (`START_MARKS`).
+fn scan_start_bytes(bytes: &[u8], starts: &mut HashMap<String, ()>) {
+    for line in bytes.split(|&b| b == b'\n') {
+        if !START_MARKS.iter().any(|m| line.windows(m.len()).any(|w| w == m.as_bytes())) {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else { continue };
+        for id in background_starts(&rec) {
+            keep(starts, id, ());
+        }
+    }
+}
+
+/// Upper-bound conversational wall-clock timestamp near the end of a scanned chunk (mirror of `chunk_head_ts`,
+/// scanning backward from the chunk's tail). Used to verify that a transcript's JSON timestamps are calibrated to
+/// filesystem `mtime` before pruning backward scans by timestamp.
+fn chunk_tail_ts(bytes: &[u8]) -> Option<f64> {
+    let mut max_ts: Option<f64> = None;
+    let mut found = 0usize;
+    for line in bytes.rsplit(|&b| b == b'\n').take(64) {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(probe) = serde_json::from_slice::<TsProbe<'_>>(line) else {
+            continue;
+        };
+        if matches!(
+            probe.kind.as_deref(),
+            Some("attachment" | "progress" | "file-history-snapshot" | "system")
+        ) {
+            continue;
+        }
+        let Some(ts_str) = probe.timestamp.as_deref() else {
+            continue;
+        };
+        if let Some(ep) = fleetd_infra::time::UtcTimestamp::parse_rfc3339(ts_str).map(|t| t.as_unix_f64()) {
+            max_ts = Some(max_ts.map_or(ep, |cur| cur.max(ep)));
+            found += 1;
+            if found >= TS_SAMPLE_MAX {
+                break;
+            }
+        }
+    }
+    max_ts
+}
+
+/// Incremental background-shell start index for a transcript. Advances forward from `cursor` on appends (0 B when
+/// unchanged) and on cold start with a known shell `started` epoch reads backward from EOF in 4x chunks
+/// (`STOP_COLD_CHUNK` -> `window`), stopping as soon as `shell` is found OR the chunk's head timestamps (when
+/// calibrated to filesystem `mtime` within `OWNER_SLACK_S`) are proven strictly older than `started - OWNER_SLACK_S`.
+/// When `started` is `None`, timestamps are absent, or JSON timestamps are not calibrated to `mtime`, scans the full
+/// `window` (fail-open). `held` keeps at most `max` transcripts.
+fn follow_starts<'a>(
+    held: &'a mut HashMap<PathBuf, Follow<HashMap<String, ()>>>,
     max: usize,
     path: &Path,
     window: u64,
-    mut index: impl FnMut(&mut T, &[u8]),
-) -> Option<&'a T> {
+    shell: &str,
+    started: Option<f64>,
+) -> Option<&'a HashMap<String, ()>> {
     let (mut f, st) = open_regular(path).ok()?;
     let end = st.len();
     let stamp = file_stamp(&st);
+    let window_floor = end.saturating_sub(window);
     let kept = held.remove(path).filter(|ix| {
         (ix.stamp.0, ix.stamp.1) == (stamp.0, stamp.1)
             && ix.cursor <= end
@@ -145,26 +224,97 @@ fn follow<'a, T: Default>(
                 || ((end > ix.stamp.2 || ix.stamp == stamp)
                     && read_at(&mut f, ix.cursor.saturating_sub(PROOF), ix.cursor).as_deref() == Some(ix.proof.as_slice())))
     });
-    let mut ix = kept.unwrap_or_else(|| Follow {
-        stamp,
-        floor: end.saturating_sub(window),
-        floor_ts: None,
-        cursor: end.saturating_sub(window),
-        proof: Vec::new(),
-        seen: T::default(),
-    });
-    if ix.cursor < end {
-        let region = Region::load(&mut f, ix.cursor, end)?;
-        let whole = region.rfind(b"\n", region.base, end).map_or(region.base, |at| at + 1);
-        for line in region.slice(region.base, whole).split(|b| *b == b'\n') {
-            index(&mut ix.seen, line);
+    let mut ix = match kept {
+        Some(mut ix) => {
+            if ix.cursor < end {
+                let region = Region::load(&mut f, ix.cursor, end)?;
+                let whole = region.rfind(b"\n", region.base, end).map_or(region.base, |at| at + 1);
+                scan_start_bytes(region.slice(region.base, whole), &mut ix.seen);
+                ix.cursor = whole;
+                ix.proof = read_at(&mut f, whole.saturating_sub(PROOF), whole)?;
+            }
+            ix
         }
-        ix.cursor = whole;
-        ix.proof = read_at(&mut f, whole.saturating_sub(PROOF), whole)?;
+        None => {
+            let mut seen = HashMap::new();
+            if end == 0 {
+                Follow { stamp, floor: 0, floor_ts: None, cursor: 0, proof: Vec::new(), seen }
+            } else {
+                let first_want = if started.is_some() {
+                    end.saturating_sub(STOP_COLD_CHUNK).max(window_floor)
+                } else {
+                    window_floor
+                };
+                let region = Region::load(&mut f, first_want, end)?;
+                let whole = region.rfind(b"\n", region.base, end).map_or(region.base, |at| at + 1);
+                let slice = region.slice(region.base, whole);
+                scan_start_bytes(slice, &mut seen);
+                let calibrated = chunk_tail_ts(slice).is_some_and(|tt| (mtime(&st) - tt).abs() <= OWNER_SLACK_S);
+                let floor_ts = calibrated.then(|| chunk_head_ts(slice)).flatten();
+                let proof = read_at(&mut f, whole.saturating_sub(PROOF), whole)?;
+                Follow { stamp, floor: region.base, floor_ts, cursor: whole, proof, seen }
+            }
+        }
+    };
+
+    let calibrated = ix.floor_ts.is_some();
+    let mut chunk_size = STOP_COLD_CHUNK.saturating_mul(4);
+    while ix.floor > window_floor {
+        if ix.seen.contains_key(shell) {
+            break;
+        }
+        if let (Some(se), Some(ft)) = (started, ix.floor_ts) {
+            if ft + OWNER_SLACK_S < se {
+                break;
+            }
+        }
+        let old_floor = ix.floor;
+        let want = old_floor.saturating_sub(chunk_size).max(window_floor);
+        let region = Region::load(&mut f, want, old_floor)?;
+        scan_start_bytes(&region.bytes, &mut ix.seen);
+        ix.floor = region.base;
+        ix.floor_ts = calibrated.then(|| chunk_head_ts(&region.bytes)).flatten();
+        if ix.floor >= old_floor {
+            break;
+        }
+        chunk_size = chunk_size.saturating_mul(4);
     }
+
     ix.stamp = stamp;
     keep_within(held, max, path.to_path_buf(), ix);
     held.get(path).map(|ix| &ix.seen)
+}
+
+/// Earliest parseable RFC3339 timestamp among up to 16 complete records at the start of a transcript.
+/// Returns `None` if no complete line in the head carries a valid RFC3339 `timestamp` (fail-open).
+fn first_head_ts(bytes: &[u8], truncated: bool) -> Option<f64> {
+    let slice = if truncated {
+        let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        &bytes[..whole]
+    } else {
+        bytes
+    };
+    let mut min_ts: Option<f64> = None;
+    let mut found = 0usize;
+    for line in slice.split(|&b| b == b'\n').take(64) {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(probe) = serde_json::from_slice::<TsProbe<'_>>(line) else {
+            continue;
+        };
+        let Some(ts_str) = probe.timestamp.as_deref() else {
+            continue;
+        };
+        if let Some(ep) = fleetd_infra::time::UtcTimestamp::parse_rfc3339(ts_str).map(|t| t.as_unix_f64()) {
+            min_ts = Some(min_ts.map_or(ep, |cur| cur.min(ep)));
+            found += 1;
+            if found >= TS_SAMPLE_MAX {
+                break;
+            }
+        }
+    }
+    min_ts
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -221,6 +371,11 @@ struct TsProbe<'a> {
     timestamp: Option<std::borrow::Cow<'a, str>>,
 }
 
+/// How many timestamped records the chunk-head and tail scans sample for their wall-clock estimate: enough to
+/// smooth one stray record, few enough that the scan never walks a chunk's worth of lines. A sampling bound inside
+/// the estimate, not an operator dial.
+const TS_SAMPLE_MAX: usize = 16;
+
 /// Upper-bound conversational wall-clock timestamp at the start of a scanned chunk: takes the maximum RFC3339
 /// timestamp across up to 16 non-attachment records near the chunk head, ignoring `attachment`/`progress`/
 /// `file-history-snapshot`/`system` records whose timestamps can lag wall clock by minutes.
@@ -246,7 +401,7 @@ fn chunk_head_ts(bytes: &[u8]) -> Option<f64> {
         if let Some(ep) = fleetd_infra::time::UtcTimestamp::parse_rfc3339(ts_str).map(|t| t.as_unix_f64()) {
             max_ts = Some(max_ts.map_or(ep, |cur| cur.max(ep)));
             found += 1;
-            if found >= 16 {
+            if found >= TS_SAMPLE_MAX {
                 break;
             }
         }
@@ -397,6 +552,8 @@ pub struct Census {
     owners: HashMap<(PathBuf, String), PathBuf>,
     /// Each transcript's background shell starts (`shell_started`).
     starts: HashMap<PathBuf, Follow<HashMap<String, ()>>>,
+    /// Per-transcript earliest head timestamp cache (`transcript_head_ts`), keyed by path + `Stamp`.
+    head_ts: HashMap<PathBuf, (Stamp, Option<f64>)>,
     settled: HashMap<PathBuf, (Stamp, bool)>,
     /// Unchanged running child transcripts' parsed `tail_walk` verdicts, keyed by path.
     tails: HashMap<PathBuf, TailMemo>,
@@ -450,6 +607,31 @@ impl Census {
         let mut why = Map::new();
         let mut parts = Map::new();
         let live = self.count(payload, enough, now, k, &mut why, &mut parts);
+        let mut live = live;
+        if !k.reserve_root.as_os_str().is_empty() {
+            let payload_session = payload.get("session_id").and_then(Value::as_str);
+            let payload_seat = payload.get("seat").and_then(Value::as_str);
+            match reserve_takes(&k.reserve_root, k.reserve_ttl_s, now) {
+                Ok(takes) => {
+                    let held = takes
+                        .iter()
+                        .filter(|t| t.belongs_to(payload_session, payload_seat))
+                        .count() as u64;
+                    if let Some(waiting) = parts.get("waiting").and_then(Value::as_u64) {
+                        parts.insert("waiting".into(), json!(waiting + held));
+                    }
+                    if held > 0 {
+                        parts.insert("reserved".into(), json!(held));
+                    }
+                    live = live.map(|n| n + held);
+                }
+                // An unread reservation is an unread part, never zero: the count is UNKNOWN with its reason.
+                Err(why_text) => {
+                    set(&mut why, "spawn-reservation", "the spawn door's lane reservations", &why_text);
+                    live = None;
+                }
+            }
+        }
         json!({"live": live, "why": why, "parts": parts})
     }
 
@@ -834,17 +1016,32 @@ impl Census {
 
     /// Did `path` start background shell `shell`, in its last `window` bytes when first read? None when it does not read.
     /// From the transcript's one start index (`Follow`): what it gained since it was last read is read, nothing else.
+    #[cfg(test)]
     fn shell_started(&mut self, path: &Path, window: u64, shell: &str, max: usize) -> Option<bool> {
-        let starts = follow(&mut self.starts, max, path, window, |starts, line| {
-            if !START_MARKS.iter().any(|m| line.windows(m.len()).any(|w| w == m.as_bytes())) {
-                return;
-            }
-            let Ok(rec) = serde_json::from_slice::<Value>(line) else { return };
-            for id in background_starts(&rec) {
-                keep(starts, id, ());
-            }
-        })?;
+        self.shell_started_since(path, window, shell, None, max)
+    }
+
+    fn shell_started_since(&mut self, path: &Path, window: u64, shell: &str, started: Option<f64>, max: usize) -> Option<bool> {
+        let starts = follow_starts(&mut self.starts, max, path, window, shell, started)?;
         Some(starts.contains_key(shell))
+    }
+
+    /// Cached earliest head timestamp of `path` (up to `FIRST_TS_PROBE_BYTES`), returning `None` on unreadable files or
+    /// missing timestamps (fail-open so callers never skip an unreadable or un-timestamped transcript).
+    fn transcript_head_ts(&mut self, path: &Path) -> Option<f64> {
+        let (mut f, st) = open_regular(path).ok()?;
+        let stamp = file_stamp(&st);
+        if let Some(&(kept, ts)) = self.head_ts.get(path) {
+            if kept == stamp {
+                return ts;
+            }
+        }
+        let end = st.len();
+        let probe_len = end.min(FIRST_TS_PROBE_BYTES);
+        let bytes = read_at(&mut f, 0, probe_len)?;
+        let ts = first_head_ts(&bytes, probe_len < end).filter(|&ht| ht <= mtime(&st) + OWNER_SLACK_S);
+        keep(&mut self.head_ts, path.to_path_buf(), (stamp, ts));
+        ts
     }
 
     /// The session's live background shells from one pass over the process table, the pass reused by every count within `Knobs::shell_snapshot_s` of it.
@@ -947,7 +1144,7 @@ impl Census {
         if live.is_empty() {
             return Ok(Some(BTreeMap::new()));
         }
-        let (owners, unproven) = self.shell_owners(sess, &live, now, deadline, k)?;
+        let (owners, unproven) = self.shell_owners_for(sess, &live, now, deadline, k, Some(running))?;
         if !unproven.is_empty() {
             set(why, "shell-owners", "the shell owner search", &format!("{} live shell(s) whose starting transcript did not read whole", unproven.len()));
             return Ok(None);
@@ -984,6 +1181,23 @@ impl Census {
         deadline: Option<Instant>,
         k: &Knobs,
     ) -> Result<(BTreeMap<String, Option<PathBuf>>, Vec<String>), Unread> {
+        self.shell_owners_for(sess, live, now, deadline, k, None)
+    }
+
+    /// Shell-owner resolution with optional `skip_running`: when `Some(running)` (used by `holders()`), transcripts
+    /// already counted in `running` are not scanned (and `owners` is not poisoned as parent-owned while a running
+    /// candidate was skipped, so a running subagent that finishes later while its shell stays live is attributed on
+    /// the next recount), and `parent_started` is skipped when the finished-agent search is complete.
+    #[allow(clippy::type_complexity)]
+    fn shell_owners_for(
+        &mut self,
+        sess: &Path,
+        live: &BTreeMap<String, Shell>,
+        now: f64,
+        deadline: Option<Instant>,
+        k: &Knobs,
+        skip_running: Option<&BTreeSet<PathBuf>>,
+    ) -> Result<(BTreeMap<String, Option<PathBuf>>, Vec<String>), Unread> {
         let (mut owners, mut unproven) = (BTreeMap::new(), Vec::new());
         let mut listing: Option<Option<Vec<(PathBuf, f64)>>> = None;
         for (shell, got) in live {
@@ -992,18 +1206,29 @@ impl Census {
             if owner.is_none() {
                 let list = listing.get_or_insert_with(|| every_transcript(sess)).clone();
                 let started = got.started;
-                let eligible: Vec<(PathBuf, f64)> = list
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|(_, m)| *m >= started.unwrap_or(0.0) - OWNER_SLACK_S)
-                    .collect();
+                let mut skipped_running = false;
+                let mut eligible: Vec<(PathBuf, f64)> = Vec::new();
+                for (path, m) in list.clone().unwrap_or_default() {
+                    if m < started.unwrap_or(0.0) - OWNER_SLACK_S {
+                        continue;
+                    }
+                    if skip_running.is_some_and(|r| r.contains(&path)) {
+                        skipped_running = true;
+                        continue;
+                    }
+                    eligible.push((path, m));
+                }
                 let mut complete = list.is_some() && eligible.len() <= k.shell_search_max;
                 for (path, _) in eligible.iter().take(k.shell_search_max) {
                     if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Err(Unread("budget".into()));
                     }
-                    match self.shell_started(path, u64::MAX, shell, k.shell_memo_max) {
+                    if let Some(se) = started {
+                        if self.transcript_head_ts(path).is_some_and(|ht| ht > se + OWNER_SLACK_S) {
+                            continue;
+                        }
+                    }
+                    match self.shell_started_since(path, u64::MAX, shell, started, k.shell_memo_max) {
                         None => complete = false,
                         Some(true) => {
                             owner = Some(path.clone());
@@ -1013,12 +1238,13 @@ impl Census {
                     }
                 }
                 let age_settled = complete && started.is_some_and(|s| now - s >= YOUNG_S);
-                if owner.is_none() && !age_settled && self.parent_started(sess, shell, k.shell_memo_max) {
+                let need_parent = owner.is_none() && (!complete || (skip_running.is_none() && !age_settled));
+                if need_parent && self.parent_started_since(sess, shell, started, k.shell_memo_max) {
                     owner = Some(PathBuf::new());
                 }
                 if let Some(o) = &owner {
                     keep_within(&mut self.owners, k.shell_memo_max, key, o.clone());
-                } else if complete && started.is_some_and(|s| now - s >= YOUNG_S) {
+                } else if !skipped_running && age_settled {
                     owner = Some(PathBuf::new());
                     keep_within(&mut self.owners, k.shell_memo_max, key, PathBuf::new());
                 } else if !complete {
@@ -1031,8 +1257,8 @@ impl Census {
     }
 
     /// Did the session's own transcript start this shell?
-    fn parent_started(&mut self, sess: &Path, shell: &str, max: usize) -> bool {
-        self.shell_started(&with_ext(sess, "jsonl"), PARENT_WINDOW, shell, max) == Some(true)
+    fn parent_started_since(&mut self, sess: &Path, shell: &str, started: Option<f64>, max: usize) -> bool {
+        self.shell_started_since(&with_ext(sess, "jsonl"), PARENT_WINDOW, shell, started, max) == Some(true)
     }
 }
 
@@ -1040,6 +1266,12 @@ fn set(why: &mut Map<String, Value>, reader: &str, what: &str, how: &str) {
     why.insert("reader".into(), json!(reader));
     why.insert("what".into(), json!(what));
     why.insert("how".into(), json!(how));
+}
+
+/// The spawn door's unexpired lane reservations: read and pruned under the record's one lock
+/// (`fleetd_infra::spawnreserve::takes`), so a count never reads a take a launch is writing. `Err` when it does not read.
+fn reserve_takes(state_root: &std::path::Path, ttl: f64, now: f64) -> Result<Vec<fleetd_infra::spawnreserve::Take>, String> {
+    fleetd_infra::spawnreserve::takes(state_root, ttl, now)
 }
 
 /// Python's `%g` of a budget in seconds.
@@ -1113,7 +1345,7 @@ fn open_regular(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
     st.file_type().is_file().then_some((f, st)).ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
 }
 
-const PLANNER_TAIL_CAP: usize = 128;
+const PLANNER_TAIL_CAP: usize = 1024;
 const PLANNER_TAIL_MAX_BYTES: usize = 16 << 20;
 const PLANNER_TAIL_MAX_ENTRY: usize = 1 << 20;
 const PLANNER_TAIL_PROBE: usize = 64;
@@ -1498,6 +1730,10 @@ fn stop_ids(rec: &Value, k: &Knobs) -> Vec<String> {
     task_ids(head)
 }
 
+/// The backward read step Region::load takes while aligning `from` to a line start: one page-sized read proves
+/// whether the byte before `from` is a newline; larger steps only re-read bytes the search would skip anyway.
+const LINE_ALIGN_CHUNK: u64 = 4096;
+
 /// A slice of a file from the start of the line holding `from` to `to`, addressed in file offsets.
 struct Region {
     base: u64,
@@ -1511,7 +1747,7 @@ impl Region {
         let mut base = from;
         let at_line = base == 0 || read_at(f, base - 1, base)?.as_slice() == b"\n";
         while !at_line && base > 0 {
-            let step = base.min(4096);
+            let step = base.min(LINE_ALIGN_CHUNK);
             let chunk = read_at(f, base - step, base)?;
             if let Some(at) = chunk.iter().rposition(|&b| b == b'\n') {
                 base = base - step + at as u64 + 1;
@@ -2143,6 +2379,11 @@ fn sender_of(content: &str) -> Option<String> {
 const AGY_CACHE_CAP: usize = 256;
 const AGY_PROOF_BYTES: usize = 64;
 const AGY_RACY_NS: i64 = 2_000_000_000;
+/// read_agy_head_candidates' scan bounds: at most this many non-empty head segments are examined for sender=
+/// records, and the head read itself stops at this many bytes — a bounded look at a transcript's head, whose
+/// candidates past either bound belong to the message cache's deeper read, not this one.
+const AGY_HEAD_SEGMENTS: usize = 6;
+const AGY_HEAD_BYTES: u64 = 65536;
 
 fn stamp_settled(st: &fs::Metadata) -> bool {
     let mtime_ns = st.mtime().saturating_mul(1_000_000_000).saturating_add(st.mtime_nsec());
@@ -2386,7 +2627,7 @@ pub fn agy_caches_census() -> Vec<fleetd_infra::heap::Reading> {
     let tails = Reading::new(
         "planner.census.claude_tails",
         "census.rs:PLANNER_TAIL_CACHE",
-        "PLANNER_TAIL_CAP (128) incremental sliding-window child transcript tails",
+        "PLANNER_TAIL_CAP (1024) incremental sliding-window child transcript tails",
     )
     .bound(PLANNER_TAIL_CAP)
     .bound_bytes(PLANNER_TAIL_MAX_BYTES as u64);
@@ -2520,13 +2761,13 @@ fn read_agy_head_candidates(path: &Path, cid: &str) -> (Vec<String>, u64, Vec<u8
     let Ok((f, _)) = open_regular(path) else {
         return (Vec::new(), 0, Vec::new(), false);
     };
-    let mut rdr = BufReader::with_capacity(4096, f.take(65536));
+    let mut rdr = BufReader::with_capacity(4096, f.take(AGY_HEAD_BYTES));
     let mut line_buf = Vec::new();
     let mut total_read = 0u64;
     let mut proof = Vec::with_capacity(AGY_PROOF_BYTES);
     let mut non_empty = 0usize;
     let mut candidates = Vec::new();
-    while non_empty < 6 {
+    while non_empty < AGY_HEAD_SEGMENTS {
         line_buf.clear();
         let Ok(n) = rdr.read_until(b'\n', &mut line_buf) else { break };
         if n == 0 {
@@ -2547,12 +2788,12 @@ fn read_agy_head_candidates(path: &Path, cid: &str) -> (Vec<String>, u64, Vec<u8
                     }
                 }
             }
-            if non_empty >= 6 {
+            if non_empty >= AGY_HEAD_SEGMENTS {
                 break;
             }
         }
     }
-    let complete = non_empty >= 6 || total_read >= 65536;
+    let complete = non_empty >= AGY_HEAD_SEGMENTS || total_read >= AGY_HEAD_BYTES;
     (candidates, total_read, proof, complete)
 }
 
@@ -2882,6 +3123,49 @@ mod tests {
         for bad in [-1.0, f64::NAN, f64::INFINITY, 1e308] {
             assert!(read(&session, path, bad).is_err());
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// RED ON THE OLD SOURCE: the takes are counted only when the knobs name their root (`reserving`). A census built
+    /// from the plain `Knobs::of` reads the disk alone (1, not 3), which is the snapshot a concurrent launch saw.
+    #[test]
+    fn the_spawn_door_takes_count_beside_the_census_and_an_unread_one_is_unknown() {
+        let root = std::env::temp_dir().join(format!("reserve-census-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let session = format!("reserve-fixture-{}", std::process::id());
+        let parent = root.join(format!("projects/p/{session}.jsonl"));
+        let subs = parent.with_extension("").join("subagents");
+        fs::create_dir_all(&subs).unwrap();
+        let child = subs.join("agent-a.jsonl");
+        let line = json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use"}]}});
+        fs::write(&child, format!("{line}\n")).unwrap();
+        let payload = json!({"session_id": session, "transcript_path": parent.to_string_lossy()});
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let k = knobs().reserving(&root);
+        let mut census = Census::default();
+        assert_eq!(census.live(&payload, None, now, &k)["live"], json!(1), "the disk count alone");
+        // Two launches have taken lanes and their subagent records are not on disk yet.
+        let path = fleetd_infra::spawnreserve::path(&root);
+        let take = |id: &str| fleetd_infra::spawnreserve::Take { id: id.into(), at: now, session: None, seat: None, root: Some(subs.to_string_lossy().into_owned()) };
+        fleetd_infra::spawnreserve::under_lock(&path, |takes| {
+            takes.insert("toolu_1".into(), take("toolu_1"));
+            takes.insert("toolu_2".into(), take("toolu_2"));
+        })
+        .unwrap();
+        let counted = census.live(&payload, None, now, &k);
+        assert_eq!(counted["live"], json!(3), "1 live + 2 reserved: {counted}");
+        assert_eq!(counted["parts"]["reserved"], json!(2));
+        // The same record under a census that names no root is the snapshot a launch used to judge on: the disk alone.
+        assert_eq!(census.live(&payload, None, now, &knobs())["live"], json!(1), "no root: the takes are invisible");
+        // Past the TTL a take holds no lane.
+        assert_eq!(census.live(&payload, None, now + 10_000.0, &k)["live"], json!(1));
+        // A corrupt record is UNKNOWN with its reason, never a confident zero.
+        fs::write(&path, "{not json").unwrap();
+        let unread = census.live(&payload, None, now, &k);
+        assert_eq!(unread["live"], Value::Null, "{unread}");
+        assert_eq!(unread["why"]["reader"], json!("spawn-reservation"));
+        // A census that does not reserve (the rest reader, every non-door reader) counts the disk alone.
+        assert_eq!(census.live(&payload, None, now, &knobs())["live"], json!(1));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -4387,6 +4671,242 @@ mod hardening_tests {
         assert!(
             clock_ticks().is_some_and(|hz| hz > 0.0),
             "clock_ticks must read /proc/self/auxv via read_regular"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_owners_and_holders_avoid_full_transcript_and_parent_reads() {
+        use std::io::Write;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("fleet-shell-read-cure-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sess = dir.join("sess-cure");
+        let subs = sess.join("subagents");
+        fs::create_dir_all(&subs).unwrap();
+        let pad = "p".repeat(3800);
+
+        // Anchor timestamps near current wall clock so file mtimes (>= started - OWNER_SLACK_S) are realistic.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let fmt_ts = |ep: f64| fleetd_infra::time::epoch_ts(ep as i64);
+
+        // 1. A 4 MiB finished subagent transcript spanning [now - 10800s .. now - 60s] with an early shell start
+        //    `b_early` at `now - 10500s` (near byte 0) and a recent finish line at EOF.
+        let big_fin = subs.join("agent-bigfin.jsonl");
+        {
+            let mut f = fs::File::create(&big_fin).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "user",
+                    "timestamp": fmt_ts(now - 10800.0),
+                    "message": {"content": "boot"}
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "user",
+                    "timestamp": fmt_ts(now - 10500.0),
+                    "toolUseResult": {"backgroundTaskId": "b_early"},
+                    "message": {"content": [{"type": "tool_result"}]}
+                })
+            )
+            .unwrap();
+            let total_lines = 1150usize;
+            for i in 0..total_lines {
+                let ts = fmt_ts(now - 10400.0 + (i as f64 / total_lines as f64) * 10300.0);
+                writeln!(f, "{}", json!({"type": "assistant", "timestamp": ts, "pad": pad})).unwrap();
+            }
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "assistant",
+                    "timestamp": fmt_ts(now - 60.0),
+                    "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+                })
+            )
+            .unwrap();
+        }
+        assert!(fs::metadata(&big_fin).unwrap().len() >= 4 << 20);
+
+        // Cold search for a recent shell (`now - 120s`, not in `big_fin`) must stop after tail chunks (< 1.5 MiB),
+        // NOT scan the full 4+ MiB file from byte 0.
+        let mut k = Knobs::of(&Settings::empty());
+        k.shell_search_max = 16;
+        let mut census = Census::default();
+        let live_recent = BTreeMap::from([(
+            "b_recent".to_owned(),
+            Shell { pids: vec![11], started: Some(now - 120.0) },
+        )]);
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (owners, unproven) = census
+            .shell_owners(&sess, &live_recent, now, None, &k)
+            .unwrap_or_else(|Unread(w)| panic!("recent shell unread: {w}"));
+        let read_recent = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(unproven.is_empty(), "recent shell must settle cleanly: {unproven:?}");
+        assert_eq!(owners["b_recent"], Some(PathBuf::new()));
+        assert!(
+            read_recent < 1_500_000,
+            "recent shell on 4+ MiB transcript must stop via backward timestamp cutoff (< 1.5 MiB), read {read_recent} B"
+        );
+
+        // Control: asking for `b_early` (`started = now - 10500s`) expands backward from `ix.floor` and finds it!
+        let live_early = BTreeMap::from([(
+            "b_early".to_owned(),
+            Shell { pids: vec![12], started: Some(now - 10500.0) },
+        )]);
+        let (owners_early, unproven_early) = census
+            .shell_owners(&sess, &live_early, now, None, &k)
+            .unwrap_or_else(|Unread(w)| panic!("early shell unread: {w}"));
+        assert!(unproven_early.is_empty());
+        assert_eq!(
+            owners_early["b_early"],
+            Some(big_fin.clone()),
+            "older shell near byte 0 must still be found via backward expansion"
+        );
+
+        // 2. Birth-time filter: a 4 MiB finished transcript born at `now - 60s` MUST NOT be scanned for an old shell
+        //    started at `now - 7200s` (2 hours earlier), while a transcript with NO head timestamps fails open.
+        let born_later = subs.join("agent-bornlater.jsonl");
+        {
+            let mut f = fs::File::create(&born_later).unwrap();
+            for _ in 0..1050 {
+                writeln!(f, "{}", json!({"type": "assistant", "timestamp": fmt_ts(now - 60.0), "pad": pad})).unwrap();
+            }
+        }
+        let no_ts = subs.join("agent-nots.jsonl");
+        fs::write(
+            &no_ts,
+            format!(
+                "{}\n",
+                json!({"type": "user", "toolUseResult": {"backgroundTaskId": "b_old_nots"}, "message": {"content": [{"type": "tool_result"}]}})
+            ),
+        )
+        .unwrap();
+
+        let mut census_bt = Census::default();
+        // Remove big_fin so this sub-check isolates born_later + no_ts.
+        fs::remove_file(&big_fin).unwrap();
+        let live_old_miss = BTreeMap::from([(
+            "b_old_miss".to_owned(),
+            Shell { pids: vec![13], started: Some(now - 7200.0) },
+        )]);
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (owners_bt, unproven_bt) = census_bt
+            .shell_owners(&sess, &live_old_miss, now, None, &k)
+            .unwrap_or_else(|Unread(w)| panic!("birth-time miss unread: {w}"));
+        let read_bt = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        assert!(unproven_bt.is_empty());
+        assert_eq!(owners_bt["b_old_miss"], Some(PathBuf::new()));
+        assert!(
+            read_bt < 256 << 10,
+            "4+ MiB transcript born 2h after shell started must be skipped via head timestamp (< 256 KiB), read {read_bt} B"
+        );
+
+        // Fail-open control: transcript without head timestamps still finds `b_old_nots`.
+        let live_old_nots = BTreeMap::from([(
+            "b_old_nots".to_owned(),
+            Shell { pids: vec![14], started: Some(now - 7200.0) },
+        )]);
+        let (owners_nots, unproven_nots) = census_bt
+            .shell_owners(&sess, &live_old_nots, now, None, &k)
+            .unwrap_or_else(|Unread(w)| panic!("no-ts unread: {w}"));
+        assert!(unproven_nots.is_empty());
+        assert_eq!(owners_nots["b_old_nots"], Some(no_ts.clone()));
+
+        // 3. `holders()` skips running subagents AND skips reading `parent.jsonl` on young shells (< YOUNG_S),
+        //    and seamlessly attributes the shell if that running subagent later finishes while the shell stays live!
+        fs::remove_file(&born_later).unwrap();
+        fs::remove_file(&no_ts).unwrap();
+        let parent = with_ext(&sess, "jsonl");
+        {
+            let mut f = fs::File::create(&parent).unwrap();
+            for _ in 0..1050 {
+                writeln!(f, "{}", json!({"type": "assistant", "timestamp": fmt_ts(now - 30.0), "pad": pad})).unwrap();
+            }
+        }
+        let running_sub = subs.join("agent-running.jsonl");
+        {
+            let mut f = fs::File::create(&running_sub).unwrap();
+            for _ in 0..1050 {
+                writeln!(f, "{}", json!({"type": "assistant", "timestamp": fmt_ts(now - 100.0), "pad": pad})).unwrap();
+            }
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "user",
+                    "timestamp": fmt_ts(now - 10.0),
+                    "toolUseResult": {"backgroundTaskId": "b_young_run"},
+                    "message": {"content": [{"type": "tool_result"}]}
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "assistant",
+                    "timestamp": fmt_ts(now - 5.0),
+                    "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+                })
+            )
+            .unwrap();
+        }
+        let mut census_h = Census {
+            procs: Some((
+                Instant::now(),
+                BTreeMap::from([(
+                    "sess-cure".to_owned(),
+                    BTreeMap::from([(
+                        "b_young_run".to_owned(),
+                        Shell { pids: vec![15], started: Some(now - 10.0) },
+                    )]),
+                )]),
+            )),
+            ..Census::default()
+        };
+        let running_set = BTreeSet::from([running_sub.clone()]);
+        let mut why = Map::new();
+        let r2 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let held_while_running = census_h
+            .holders(&sess, now, &running_set, None, &k, &mut why)
+            .unwrap_or_else(|Unread(w)| panic!("holders while running unread: {w}"))
+            .unwrap();
+        let read_holders = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r2);
+        assert!(why.is_empty(), "holders while running must not fail: {why:?}");
+        assert!(held_while_running.is_empty(), "running agent's own shell is not counted as a finished holder");
+        assert!(
+            read_holders < 256 << 10,
+            "holders() must skip running 4+ MiB subagent and 4+ MiB parent on young shell (< 256 KiB), read {read_holders} B"
+        );
+
+        // Transition: now `running_sub` finishes (harness writes `.meta.json` `finished: true`, `running_set` becomes
+        // empty) while `b_young_run` stays live! Because `owners` was NOT poisoned as parent-owned while `running_sub`
+        // was skipped, `holders()` must now discover `running_sub` as the finished owner (and read < 1.5 MiB via
+        // backward chunking!).
+        fs::write(subs.join("agent-running.meta.json"), r#"{"finished": true}"#).unwrap();
+        let r3 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let held_after_finish = census_h
+            .holders(&sess, now, &BTreeSet::new(), None, &k, &mut why)
+            .unwrap_or_else(|Unread(w)| panic!("holders after finish unread: {w}"))
+            .unwrap();
+        let read_after = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r3);
+        assert!(why.is_empty(), "holders after finish must not fail: {why:?}");
+        assert_eq!(
+            held_after_finish.get(&running_sub),
+            Some(&vec!["b_young_run".to_owned()]),
+            "once the running subagent finishes, its live shell must be attributed to it"
+        );
+        assert!(
+            read_after < 1_500_000,
+            "post-finish attribution of young shell must use backward tail scan (< 1.5 MiB), read {read_after} B"
         );
 
         let _ = fs::remove_dir_all(&dir);

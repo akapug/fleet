@@ -142,8 +142,16 @@ pub(super) fn close_rank(root: &std::path::Path, st: &Settings, row: &Row, by: &
 
 pub(super) fn decide<'a>(
     t: &Tasks, st: &Settings, row: &'a Row, caller: &Caller, by: &str, note: &str,
+    verdict: Option<&(String, String)>,
 ) -> Result<Decision<'a>, String> {
     let reason = normalized(note);
+    if row.get("intent").and_then(Value::as_str) == Some("work") && verdict.is_none() {
+        return Err(
+            "a work row closes on its verdict: cite what it learned (--learned) and the end date it \
+             promised (--ended), never product credit"
+                .into(),
+        );
+    }
     let criteria = row.get("criteria").and_then(Value::as_array);
     let complete = criteria.is_some_and(|items| !items.is_empty() && items.iter().all(|item| {
         item.as_str().is_some_and(|s| !s.trim().is_empty())

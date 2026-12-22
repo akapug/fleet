@@ -624,6 +624,8 @@ fn refuse_with_min_len(repo: &Repo, audience: &str, admit_file: Option<&str>, id
 
 /// The word that passes an UNKNOWN change rung: a word, so it can never be the name itself.
 pub const CHANGE_PASS_ENV: &str = "FAB_PRIVATE_NAME_CHANGE_PASS";
+/// A caller's own bound for the change rung, in seconds (the hook renders it as CHANGE_TIMEOUT_S unless it is set).
+pub const CHANGE_TIME_ENV: &str = "FAB_PRIVATE_NAME_CHANGE_TIME_S";
 /// The settings a change rung reads its policy from (checks/settings.json's leak section) and the allow rows beside it.
 pub const POLICY_FILE: &str = "checks/settings.json";
 
@@ -874,9 +876,13 @@ pub fn change_refuse(repo: &Repo, audience: &str, pass: Option<&str>, err: &mut 
 }
 
 /// How long the commit's change rung may run before it says CANNOT TELL: measured 0.02-0.10 s on a one-file change of
-/// this repository, so this is hundreds of times the work it does, and a stuck git (a lock, a cold disk) is cut, never
-/// waited on. The commit is not blocked forever and a timeout is never a pass.
-pub const CHANGE_TIMEOUT_S: u64 = 2;
+/// this repository, and up to ~15 s on the land's own commit (the whole fleet tree, all 2,724 tracked files, every name
+/// key and the needle file), so this is the cut for a stuck git (a lock, a cold disk), never a wait. A timeout is never a
+/// pass: the commit goes on and the land door still judges it. A run that sets `FAB_PRIVATE_NAME_CHANGE_TIME_S` (the land's
+/// own commit does) gets its bound, a whole number of seconds, capped at `CHANGE_TIMEOUT_MAX_S`.
+pub const CHANGE_TIMEOUT_S: u64 = 25;
+/// The cap on a caller's `FAB_PRIVATE_NAME_CHANGE_TIME_S`: minutes of a stuck git is the most a commit waits.
+pub const CHANGE_TIMEOUT_MAX_S: u64 = 300;
 
 #[cfg(test)]
 mod tests {

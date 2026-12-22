@@ -254,7 +254,7 @@ pub(crate) fn leg_flags(verb: &str) -> &'static [&'static str] {
     match verb {
         "show" => &["json", "project", "ledger"],
         "list" => &["json", "all", "owner", "mine", "project", "all_projects", "evidence"],
-        "add" => &["next", "due", "recheck", "priority", "title", "criteria", "owner", "project", "refs", "affects", "go_live_down"],
+        "add" => &["next", "due", "recheck", "priority", "title", "criteria", "owner", "project", "refs", "affects", "go_live_down", "intent"],
         "priorities" => &["json", "all", "owner", "mine", "project", "all_projects"],
         "history" => &["json"],
         _ => &[],
@@ -295,6 +295,15 @@ fn cmd_task(
 
 pub(crate) fn flag<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     fields.get(key).and_then(Value::as_str)
+}
+
+pub(crate) fn verdict_of(fields: &Map<String, Value>) -> Option<(String, String)> {
+    let learned = flag(fields, "learned").map(str::trim).filter(|s| !s.is_empty());
+    let ended = flag(fields, "ended").map(str::trim).filter(|s| !s.is_empty());
+    match (learned, ended) {
+        (Some(learned), Some(ended)) => Some((learned.to_owned(), ended.to_owned())),
+        _ => None,
+    }
 }
 
 pub(crate) fn switch(fields: &Map<String, Value>, key: &str) -> bool {
@@ -547,14 +556,17 @@ fn list(
                 format!("{what} {}", stamp.get(5..16).unwrap_or(&stamp))
             }).unwrap_or_else(|| "-".into())
         };
+        let title_cell = format!("{}{}", intent_prefix(rec, &record.settings.work_default), list_title(rec));
         say.out(&format!("{:<3} {:<12} {:<9} {:<16} {:<18} {:<36} {}",
-            nonempty(rec, "priority", "-"), s(rec, "id"), shown, text::cut(s(rec, "owner"), 16), d, next_cell(rec), list_title(rec)));
+            nonempty(rec, "priority", "-"), s(rec, "id"), shown, text::cut(s(rec, "owner"), 16), d, next_cell(rec),
+            title_cell));
     }
     for &rec in &listed {
         let field = |key: &str| rec.get(key).filter(|v| truthy(v)).map(plain).unwrap_or_default();
         let dash = |v: String| if v.is_empty() { "-".to_owned() } else { v };
-        say.out(&format!("{:<3} {:<12} {:<9} {:<16} {:<18} {:<36} {}",
-            dash(field("priority")), dash(field("id")), dash(field("status")), text::cut(&field("owner"), 16), "-", next_cell(rec), text::cut(&field("title"), 70)));
+        say.out(&format!("{:<3} {:<12} {:<9} {:<16} {:<18} {:<36} {}{}",
+            dash(field("priority")), dash(field("id")), dash(field("status")), text::cut(&field("owner"), 16), "-", next_cell(rec),
+            intent_prefix(rec, &record.settings.work_default), text::cut(&field("title"), 70)));
     }
     if verb == "list" {
         // --all changes which rows are shown, not which of them count as open.
@@ -582,6 +594,13 @@ pub(crate) fn next_cell(rec: &Row) -> String {
 pub(crate) fn list_title(rec: &Row) -> String {
     let title = s(rec, "title");
     if title.is_empty() || title == s(rec, "id") { String::new() } else { text::cut(title, LIST_TITLE_CHARS) }
+}
+
+pub(crate) fn intent_prefix(rec: &Row, _default: &str) -> String {
+    match rec.get("intent").and_then(Value::as_str) {
+        Some(w) if w == "work" || w == "scale" => format!("[{w}] "),
+        _ => String::new(),
+    }
 }
 
 pub(crate) fn label(rec: &Row) -> String {
@@ -701,8 +720,9 @@ pub(crate) fn show_lines(record: &Record, rec: &Row) -> Vec<String> {
     let shown = shown_state(record, rec, now);
     let state = shown.as_str();
     let priority = s(rec, "priority");
+    let head = format!("{} [{}] {}{}", s(rec, "id"), state, intent_prefix(rec, &record.settings.work_default), label(rec));
     let mut out = vec![
-        format!("{} [{}] {}", s(rec, "id"), state, label(rec)),
+        head,
         format!("  owner     {}{}", s(rec, "owner"), if priority.is_empty() { String::new() } else { format!("  priority {priority}") }),
         format!("  next      {}", nonempty(rec, "next", "not named")),
         format!("  due       {}", if state == STALE { "none".to_owned() } else { f(rec, "due").map_or("none".into(), |d| format!("{} ({})", iso(d), ago(now - d))) }),
@@ -957,6 +977,19 @@ fn admit_with_authority(
             return Err(format!("--priority is one of {}", record.settings.priorities.join(", ")));
         }
     }
+    let intent = match flag(fields, "intent") {
+        Some(word) => {
+            let w = crate::text::collapse(word).to_lowercase();
+            if w == "work" || w == "scale" {
+                Value::from(w)
+            } else {
+                return Err(format!("--intent is one of work, scale, got {word}"));
+            }
+        }
+        // A row filed without --intent carries no intent: the cycle classifies a row only when its
+        // author states one, so an old producer's row and a test's row are never retroactively blocked.
+        None => Value::Null,
+    };
     let affects = if let Some(raw) = fields.get("affects") {
         let words = raw.as_array().ok_or_else(|| "--affects must be a list of seat names".to_owned())?;
         let seats = parse_affects(words)?;
@@ -987,6 +1020,9 @@ fn admit_with_authority(
         "touched": now, "round": null, "rounds": 0, "slowed": null, "told": null, "paged": null, "closed": null,
         "priority": fields.get("priority").cloned().unwrap_or(Value::Null),
     });
+    if intent != Value::Null {
+        row["intent"] = intent;
+    }
     if let Some(seats) = affects {
         row["affects"] = Value::Array(seats.into_iter().map(Value::from).collect());
         row["go_live_down"] = Value::from(field(flag(fields, "go_live_down").unwrap_or("")));
@@ -1043,7 +1079,8 @@ pub(crate) fn fenced_opts(verb: &str) -> (&'static [Opt], bool) {
             Opt("--reason", "reason", true, false), Opt("--apply", "apply", false, false)], false),
         "comment" => (&[], true),
         "close" => (&[Opt("--open-children-stay", "open_children_stay", false, false), Opt("--repo", "repo", true, false),
-            Opt("--cause", "cause", true, false)], true),
+            Opt("--cause", "cause", true, false),
+            Opt("--learned", "learned", true, false), Opt("--ended", "ended", true, false)], true),
         _ => (&[Opt("--evidence", "evidence", true, true), Opt("--close", "close", false, false),
             Opt("--open-children-stay", "open_children_stay", false, false), Opt("--repo", "repo", true, false),
             Opt("--cause", "cause", true, false)], false),
@@ -1124,6 +1161,13 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     };
     let closing = verb == "close" || (verb == "observed" && switch(&got.opts, "close"));
     let open = if home == Home::Legacy { legacy::open(row) } else { !closed(row) };
+    if closing && open && row.get("intent").and_then(Value::as_str) == Some("work") && verdict_of(&got.opts).is_none() {
+        return Ok(say.fail(
+            2,
+            "fab task close: a work row closes on its verdict: cite what it learned (--learned) and the \
+             end date it promised (--ended), never product credit",
+        ));
+    }
     let decision = if !st.strict_close || !closing {
         None
     } else if !open {
@@ -1137,7 +1181,8 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         let zero_commit = saved && (reason == "measured" || reason.starts_with("measured ") || reason.starts_with("duplicate-of ") || reason.starts_with("owner-withdrawn \""));
         Some(close::Decision { row, proposal: None, way_out: String::new(), lead_word: None, zero_commit })
     } else {
-        match close::decide(t, &st, row, caller, by, &note) {
+        let verdict = verdict_of(&got.opts);
+        match close::decide(t, &st, row, caller, by, &note, verdict.as_ref()) {
             Ok(d) => Some(d),
             Err(why) => return Ok(say.fail(2, &format!("fab task {verb}: {why}"))),
         }
@@ -1616,6 +1661,14 @@ fn amend(
                     close::settle(&mut row, decision);
                     row.insert("state".into(), Value::from("done"));
                     row.insert("closed".into(), json!({"why": note, "by": by, "at": now, "rank": closed_rank}));
+                    if let Some((learned, ended)) = verdict_of(&got.opts) {
+                        row.insert("verdict".into(), json!({"learned": learned, "ended": ended, "by": by, "at": now}));
+                    }
+                    if row.get("scale_task").is_none() && crate::verdict_due::closes_scale(&row) {
+                        if let Some(child) = crate::verdict_due::open_scale_task(r, id, &row, by, now)? {
+                            row.insert("scale_task".into(), Value::from(child));
+                        }
+                    }
                     if let Some(truth) = crate::duetruth::of(&row, now, cause) {
                         row.insert("due_truth".into(), truth);
                     }
@@ -1645,8 +1698,18 @@ fn amend(
         row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
         row.insert("touched".into(), Value::from(now));
         r.publish(row, Expect::Row(&current))?;
+        if !closing && is_use_event(event) {
+            crate::verdict_due::stamp_verdict_due(r, id, by, now)?;
+        }
         Ok(Done::Wrote(message))
     })
+}
+
+/// Whether a ledger event kind reads as one distinct successful use of a work artifact (the same set
+/// `verdict_due::USE_KINDS` counts): observed, claim, handoff, update, place. Lifecycle writes (add,
+/// comment) and the close itself are not uses, so they never make a verdict due.
+fn is_use_event(ev: &str) -> bool {
+    crate::verdict_due::is_use(ev)
 }
 
 pub(crate) fn qa_remedy(id: &str) -> (String, &'static str) {

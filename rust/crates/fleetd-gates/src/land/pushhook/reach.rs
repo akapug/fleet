@@ -45,7 +45,7 @@ pub struct CensusResult {
 }
 
 /// Snapshot `<path> -> <blob_sha>` of `rev` via one `git ls-tree -r -z` call.
-pub fn git_tree_snapshot(repo: &Path, rev: &str) -> Result<TreeSnapshot, String> {
+pub fn git_tree_snapshot(repo: &Path, rev: &str, bound: Duration) -> Result<TreeSnapshot, String> {
     if rev.trim().is_empty()
         || rev.starts_with('-')
         || rev.bytes().any(|b| b <= 0x20 || b == 0x7f)
@@ -55,7 +55,7 @@ pub fn git_tree_snapshot(repo: &Path, rev: &str) -> Result<TreeSnapshot, String>
     let ran = git::run(
         repo,
         &["ls-tree", "-r", "-z", "--end-of-options", rev],
-        Duration::from_secs(60),
+        bound,
         &[],
     );
     if !ran.ok() {
@@ -198,7 +198,7 @@ mod hardening_w4_tests {
     #[test]
     fn git_tree_snapshot_refuses_leading_dash_and_control_revs() {
         for rev in ["--full-tree", "-r", "", "HEAD\n--all", "HEAD\0"] {
-            let err = git_tree_snapshot(Path::new("."), rev)
+            let err = git_tree_snapshot(Path::new("."), rev, Duration::from_secs(60))
                 .expect_err("invalid revision must be refused");
             assert!(
                 err.contains("invalid revision"),

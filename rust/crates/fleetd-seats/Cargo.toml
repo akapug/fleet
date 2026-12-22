@@ -14,6 +14,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 # Unified rusqlite feature set across the workspace (backup + limits + hooks) so `-p` builds reuse the `--workspace` warm slot.
 rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
+# Transitive feature unification (rusqlite -> hashlink -> hashbrown -> ahash -> once_cell): rustls enables once_cell/std,
+# so unifying std here keeps every rusqlite-reaching `-p <crate>` build on the same metadata hash as `--workspace`.
+once_cell = { version = "=1.21.4", default-features = false, features = ["std"] }
 toml = "=0.8.23"
 # NFKC and NFKD for the kaomoji id rule (src/kaomoji_id.rs, RULE.md steps 4 and the name pass); vendored with tinyvec.
 unicode-normalization = "=0.1.25"

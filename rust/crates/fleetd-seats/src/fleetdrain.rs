@@ -476,16 +476,21 @@ pub fn acquire_transition(global: &Path, verb: &str) -> Result<fleetd_infra::fs:
     })
 }
 
+/// Byte bound of one drain manifest read through the stat cache: past it the receipt is UNKNOWN, never cached.
+const MANIFEST_READ_MAX: u64 = 8 << 20;
+
 fn read_one_manifest(path: &Path) -> Reader<Manifest> {
-    let bytes = match crate::wake::read::read_regular(path) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
+    // Stat-keyed read (fleetd_infra::filecache): the /progress board reads the drain receipt on every draw, and an
+    // unchanged receipt answers with zero read bytes while its settled stamp holds; a bound past any real manifest.
+    let bytes = match fleetd_infra::filecache::read_bounded(path, MANIFEST_READ_MAX) {
+        Ok(b) => b.to_vec(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if std::fs::symlink_metadata(path).is_ok() {
                 return Reader::Unknown(format!("{} is a dangling link", path.display()));
             }
             return Reader::Absent;
         }
-        Err(why) => return Reader::Unknown(why),
+        Err(e) => return Reader::Unknown(format!("{} unreadable ({e})", path.display())),
     };
     let val = match fleetd_infra::json::decode_strict(&bytes) {
         Ok(v) => v,

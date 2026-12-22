@@ -17,10 +17,7 @@ use crate::settle::owner_provenance::{opens_a_machine_envelope, poster_mark, OWN
 const OWNERS_V: i64 = 1;
 /// The bytes at the head and before the resume point whose digest proves the transcript was only appended to since.
 const OWNERS_PROBE: u64 = 256;
-/// A bounded sample immediately before the witness cut, not proof of the whole prefix.
-pub(super) const MANIFEST_CUT_BYTES: u64 = 4096;
-/// Upper bound on the anchor allocation when a trailing partial line extends past `MANIFEST_CUT_BYTES`.
-const MAX_ANCHOR_BYTES: u64 = 1 << 20;
+use fleetd_infra::transcript::{manifest_cut_start, MANIFEST_CUT_BYTES, MAX_ANCHOR_BYTES};
 /// One owner word as a carry holds it (`_owner_item`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnerWord {
@@ -744,7 +741,7 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
         offset += used;
         (new, used)
     };
-    let start = cut.saturating_sub(MANIFEST_CUT_BYTES).min(offset.saturating_sub(1));
+    let start = manifest_cut_start(cut, offset);
     let anchor_len = cut.saturating_sub(start);
     if anchor_len > MAX_ANCHOR_BYTES {
         return empty(cut);

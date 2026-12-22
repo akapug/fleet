@@ -46,14 +46,15 @@ pub struct Listing {
 }
 
 /// Which homes ask no account question: those proven on a switch-pool account, the owner's accounts that seats share. A
-/// project's own account, one off the pool plan, and a home a seat fleet may never answer for lives on keep the question.
+/// project's own account, one off the pool plan, and a home a seat fleet may never answer for lives on keep the question;
+/// the fleet home (the pool's link) and a switch's target are judged by their account alone, never kept by a guest seat.
 #[derive(Debug, Clone, Default)]
 pub struct AccountQuestion {
     /// `switchrule.pool_plan`, lowercased: a plan that does not start with it is not in the pool; empty names no pool.
     pub pool_plan: String,
     /// The accounts of `switchrule.excluded_homes` and `capacity.homed_pools`, lowercased.
     pub own: BTreeSet<String>,
-    /// Homes, by real path, with the seat that keeps its question and why.
+    /// Homes, by real path, with the seat that keeps its question and why; never the fleet home (duty::lifecycle).
     pub kept: BTreeMap<PathBuf, String>,
 }
 

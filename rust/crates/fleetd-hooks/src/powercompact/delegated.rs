@@ -15,7 +15,7 @@ use fleetd_chat::roster::roster_checked;
 use fleetd_chat::store::ChatStore;
 use fleetd_chat::tags::{paged_ask, FIELD as TAGS_FIELD};
 use fleetd_infra::fs::{open_no_follow, read_regular};
-use fleetd_infra::heap::HeapSize;
+use fleetd_infra::heap::{HeapSize, Reading};
 use fleetd_infra::lines::read_span;
 use fleetd_infra::settings_until::parse_until_value;
 use serde_json::{Map, Value};
@@ -309,23 +309,82 @@ impl Entry {
     }
 }
 
+/// Non-blocking heap census readings for delegated compaction tail and fab-state caches.
+pub(crate) fn census() -> Vec<Reading> {
+    let base = Reading::new(
+        "hooks.powercompact.delegated_tails",
+        "powercompact/delegated.rs:TAILS",
+        "compaction.delegated_tail_cache_bytes LRU tail window cache",
+    )
+    .bound_bytes(DEFAULT_TAIL_CACHE_BYTES as u64);
+    let tails = match TAILS.get() {
+        Some(m) => base.read(m, |r, c| r.entries(c.map.len()).bytes(c.bytes as u64)),
+        None => base.entries(0).bytes(0),
+    };
+    let fab_base = Reading::new(
+        "hooks.powercompact.delegated_fab_state",
+        "powercompact/delegated.rs:FAB_STATE_CACHE",
+        "FAB_STATE_CACHE_MAX (8) stat-keyed projected fab state.json job rows",
+    )
+    .bound(FAB_STATE_CACHE_MAX);
+    let fab = match FAB_STATE_CACHE.get() {
+        Some(m) => fab_base.read(m, |r, c| {
+            let bytes: u64 = c
+                .entries
+                .values()
+                .map(|e| e.cost as u64)
+                .fold(0u64, u64::saturating_add);
+            r.entries(c.entries.len()).bytes(bytes)
+        }),
+        None => fab_base.entries(0).bytes(0),
+    };
+    vec![tails, fab]
+}
+
+/// Collected `DELEGATED RESULTS` entries and land verifier for one compaction carry.
+/// Rendering at a tighter budget via [`Projection::render`] re-slices in memory with zero repeat
+/// disk reads, directory scans, or git ancestry checks.
+pub(crate) struct Projection {
+    seat: String,
+    entries: Vec<Entry>,
+    verifier: LandVerifier,
+}
+
+impl Projection {
+    pub(crate) fn render(&mut self, budget: usize) -> Option<String> {
+        render_bounded(&self.seat, &self.entries, budget, &mut self.verifier)
+    }
+}
+
+/// Collect `DELEGATED RESULTS` entries for `seat` once so callers trimming to remaining inline
+/// space never re-scan chat rooms, ack sidecars, `follow.jsonl`, or Fab job ledgers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_for_seat(
+    global_dir: &Path, chat_dir: &Path, fab_home: &Path, settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str,
+) -> Option<Projection> {
+    let tails = Tails { cache: TAILS.get_or_init(Default::default), cap: tail_cache_cap(settings) };
+    collect_with(&tails, global_dir, chat_dir, fab_home, settings, environ, payload, seat)
+}
+
 /// Project and render `DELEGATED RESULTS` for `seat` strictly read-only within `budget` UTF-8 bytes.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_for_seat(
     global_dir: &Path, chat_dir: &Path, fab_home: &Path, settings: &BTreeMap<String, Value>,
     environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str, budget: usize,
 ) -> Option<String> {
-    let tails = Tails { cache: TAILS.get_or_init(Default::default), cap: tail_cache_cap(settings) };
-    render_with(&tails, global_dir, chat_dir, fab_home, settings, environ, payload, seat, budget)
+    if budget == 0 { return None; }
+    collect_for_seat(global_dir, chat_dir, fab_home, settings, environ, payload, seat)?.render(budget)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_with(
+fn collect_with(
     tails: &Tails<'_>, global_dir: &Path, chat_dir: &Path, fab_home: &Path, settings: &BTreeMap<String, Value>,
-    environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str, budget: usize,
-) -> Option<String> {
+    environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str,
+) -> Option<Projection> {
     let seat = seat.trim();
-    if budget == 0 || seat.is_empty() { return None; }
+    if seat.is_empty() { return None; }
     let seat_cf = canonical(seat).unwrap_or_else(|| seat.to_ascii_lowercase());
     let mut entries = Vec::new();
     let ask_ids = collect_chat(tails, global_dir, chat_dir, seat, &seat_cf, &mut entries);
@@ -333,8 +392,18 @@ fn render_with(
     collect_fab_jobs(tails, global_dir, fab_home, environ, seat, &seat_cf, &mut entries);
     if entries.is_empty() { return None; }
     entries.sort_by(|a, b| b.ts.total_cmp(&a.ts).then_with(|| a.kind.cmp(b.kind)).then_with(|| a.source_id.cmp(&b.source_id)).then_with(|| a.actor.cmp(&b.actor)));
-    let mut verifier = LandVerifier::new(payload.get("cwd").and_then(Value::as_str));
-    render_bounded(seat, &entries, budget, &mut verifier)
+    let verifier = LandVerifier::new(payload.get("cwd").and_then(Value::as_str));
+    Some(Projection { seat: seat.to_string(), entries, verifier })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn render_with(
+    tails: &Tails<'_>, global_dir: &Path, chat_dir: &Path, fab_home: &Path, settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str, budget: usize,
+) -> Option<String> {
+    if budget == 0 { return None; }
+    collect_with(tails, global_dir, chat_dir, fab_home, settings, environ, payload, seat)?.render(budget)
 }
 
 fn clean(s: &str) -> String {
@@ -494,8 +563,8 @@ fn collect_chat(
     let (mut asks, mut machine_closes, mut acks, mut withdrawn) = (BTreeMap::<String, AskRow>::new(), BTreeMap::<(String, String), ChatClose>::new(), BTreeMap::<(String, String), ChatClose>::new(), BTreeSet::<String>::new());
     for room in &lanes {
         let rows = tails.rows(&store.room_path(room), MAX_FILE_TAIL_BYTES, Keep::Chat);
-        let (sidecar_acts, _) = ack_acts_shared(&store, room);
         let mut inline_acts: Vec<Arc<Row>> = Vec::new();
+        let mut room_has_seat_work = false;
         for row in rows.iter() {
             if chat_truthy(row.get("ack")) { inline_acts.push(Arc::clone(row)); continue; }
             let from = row.get("from").and_then(Value::as_str).unwrap_or("");
@@ -504,6 +573,7 @@ fn collect_chat(
                     let target_ok = row.get("rfrom").or_else(|| row.get("dm")).and_then(Value::as_str).is_some_and(|t| matches_seat(t, seat_cf));
                     let aid = c.get("ask").map(chat_str).unwrap_or_default();
                     if target_ok && !aid.is_empty() {
+                        room_has_seat_work = true;
                         let by = c.get("by").map(chat_str).unwrap_or_else(|| "?".into());
                         let by_cf = canonical(&by).unwrap_or_else(|| by.to_ascii_lowercase());
                         machine_closes.entry((aid, by_cf)).or_insert_with(|| ChatClose {
@@ -518,10 +588,20 @@ fn collect_chat(
             let Some(rid) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
             let targets: Vec<(String, String)> = recipients(row, &roster_keys, true).into_iter().filter(|(cf, _)| !cf.is_empty() && !matches_seat(cf, seat_cf) && is_ask(row, std::slice::from_ref(cf))).collect();
             if targets.is_empty() { continue; }
+            room_has_seat_work = true;
             ask_ids.insert(rid.to_string());
             asks.entry(rid.to_string()).or_insert(AskRow { ts: chat_epoch(row.get("ts")).map_or(0.0, |e| e as f64), text: row.get("text").and_then(Value::as_str).unwrap_or("").to_string(), targets });
         }
-        for act in sidecar_acts.iter().chain(inline_acts.iter().map(Arc::as_ref)) {
+        // A room's ack sidecar (`state/ack/<room>.jsonl`) records acks only for rows in that room
+        // (fleetd-chat ackop.rs:456 / owedasks.rs:956); skip reading sidecars of rooms with no asks
+        // or machine closes for `seat`.
+        let sidecar_acts = if room_has_seat_work {
+            Some(ack_acts_shared(&store, room).0)
+        } else {
+            None
+        };
+        let sidecar_iter = sidecar_acts.as_deref().into_iter().flat_map(|v| v.iter());
+        for act in sidecar_iter.chain(inline_acts.iter().map(Arc::as_ref)) {
             let actor = act.get("from").and_then(Value::as_str).unwrap_or("").trim();
             if actor.is_empty() { continue; }
             let actor_cf = canonical(actor).unwrap_or_else(|| actor.to_ascii_lowercase());
@@ -640,6 +720,101 @@ fn collect_tasks(
     }
 }
 
+const FAB_STATE_CACHE_MAX: usize = 8;
+
+type FabStateStamp = (u64, u64, u64, i128, i128);
+
+struct FabStateEntry {
+    tick: u64,
+    stamp: FabStateStamp,
+    cost: usize,
+    rows: TailRows,
+}
+
+#[derive(Default)]
+struct FabStateCache {
+    tick: u64,
+    entries: HashMap<PathBuf, FabStateEntry>,
+}
+
+static FAB_STATE_CACHE: OnceLock<Mutex<FabStateCache>> = OnceLock::new();
+
+fn fab_state_cache() -> &'static Mutex<FabStateCache> {
+    FAB_STATE_CACHE.get_or_init(Default::default)
+}
+
+fn fab_state_rows(path: &Path) -> TailRows {
+    let smeta = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            if let Some(c) = FAB_STATE_CACHE.get() {
+                c.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(path);
+            }
+            return Arc::new(Vec::new());
+        }
+    };
+    let (mtime_ns, ctime_ns) = meta_ns(&smeta);
+    let stamp: FabStateStamp = (smeta.dev(), smeta.ino(), smeta.len(), mtime_ns, ctime_ns);
+    let now_wall = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+    let settled = stat_settled(mtime_ns, ctime_ns, now_wall);
+    if settled {
+        let mut guard = fab_state_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let hit = guard
+            .entries
+            .get(path)
+            .filter(|e| e.stamp == stamp)
+            .map(|e| Arc::clone(&e.rows));
+        if let Some(rows) = hit {
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            if let Some(e) = guard.entries.get_mut(path) {
+                e.tick = tick;
+            }
+            return rows;
+        }
+    }
+    let Ok(bytes) = read_regular(path) else {
+        if let Some(c) = FAB_STATE_CACHE.get() {
+            c.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(path);
+        }
+        return Arc::new(Vec::new());
+    };
+    let mut projected = Vec::new();
+    if let Ok(Value::Object(mut doc)) = fleetd_infra::json::decode::<Value>(&bytes) {
+        if let Some(Value::Object(map)) = doc.remove("jobs") {
+            for val in map.into_values() {
+                if let Value::Object(obj) = val {
+                    if let Some(row) = project(Keep::Jobs, obj) {
+                        projected.push(Arc::new(row));
+                    }
+                }
+            }
+        }
+    }
+    let rows: TailRows = Arc::new(projected);
+    if settled
+        && std::fs::symlink_metadata(path).is_ok_and(|m| {
+            let (mt, ct) = meta_ns(&m);
+            m.file_type().is_file() && (m.dev(), m.ino(), m.len(), mt, ct) == stamp
+        })
+    {
+        let cost = std::mem::size_of::<FabStateEntry>() + path.heap_bytes() + rows.heap_bytes();
+        let mut guard = fab_state_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.entries.contains_key(path) && guard.entries.len() >= FAB_STATE_CACHE_MAX {
+            if let Some(oldest) = guard.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+                guard.entries.remove(&oldest);
+            }
+        }
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        guard.entries.insert(
+            path.to_path_buf(),
+            FabStateEntry { tick, stamp, cost, rows: Arc::clone(&rows) },
+        );
+    }
+    rows
+}
+
 fn collect_fab_jobs(
     tails: &Tails<'_>, global_dir: &Path, fab_home: &Path, environ: &BTreeMap<String, String>, seat: &str, seat_cf: &str, out: &mut Vec<Entry>,
 ) {
@@ -655,13 +830,7 @@ fn collect_fab_jobs(
         if jobs.get(&jid).is_none_or(|(prev, _)| *prev <= stamp) { jobs.insert(jid, (stamp, obj)); }
     };
     for base in bases {
-        if let Ok(bytes) = read_regular(&base.join("state.json")) {
-            if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&bytes) {
-                if let Some(Value::Object(map)) = doc.get("jobs") {
-                    for val in map.values() { if let Value::Object(obj) = val { take(Arc::new(obj.clone())); } }
-                }
-            }
-        }
+        for row in fab_state_rows(&base.join("state.json")).iter() { take(Arc::clone(row)); }
         for row in tails.rows(&base.join("jobs.jsonl"), MAX_FILE_TAIL_BYTES, Keep::Jobs).iter() { take(Arc::clone(row)); }
     }
     for (jid, (ts, obj)) in jobs {

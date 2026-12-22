@@ -34,6 +34,7 @@ pub mod doorbell;
 pub mod duty;
 mod emoji;
 mod gitread;
+mod landing;
 mod duty_ops;
 pub mod error;
 pub mod holdclass;
@@ -93,9 +94,11 @@ pub mod wordre;
 /// parsed and the row-id index parses are the chat duty's (`ChatDuty::census`), which reads their budgets.
 pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     let mut out = ackop_cache::census();
+    out.extend(activity::census());
     out.extend(boundary::census());
     out.extend(cursor::census());
     out.extend(delivery::census());
+    out.extend(machinekey::census());
     out.extend(meld::census());
     // The compiled urgency lists (their patterns are not walked: a list's text is its key).
     out.extend(needs_act::COMPILED.get().map(|map| {
@@ -103,7 +106,9 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
             .bound(65)
             .read(map, |r, held| r.entries(held.len()).bytes(held.keys().map(String::capacity).sum::<usize>() as u64))
     }));
+    out.extend(owedasks::census());
     out.extend(owedindex::census());
+    out.extend(owner_cards::census());
     out.extend(pending::census());
     out.extend(roster::census());
     out.extend(rotate::census());

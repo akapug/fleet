@@ -1,6 +1,6 @@
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::transcript::{compact_boundary, open as open_transcript, record_epoch};
 use serde_json::{json, Map, Value};
 
 use super::condense;
 use super::owners::{self, py_str, OwnerReader, OwnerWord};
 use super::render::{self, Carry};
+use super::practices;
 use super::score;
 use super::*;
 use crate::effects::ValidatedEffect;
@@ -28,7 +30,7 @@ pub const RULES_FILE: &str = "powercompact_rules";
 /// `resumeturn.PRECOMPACT_WAIT_S`: the bounded wait on the resume state's lock.
 const PRECOMPACT_WAIT: Duration = Duration::from_secs(2);
 /// `_SINCE_NEEDLES`: the bytes a Claude line must hold to be a compact boundary, owner word, or post-PreCompact tail turn.
-const SINCE_NEEDLES: [&str; 4] = ["\"compact_boundary\"", "\"queued_command\"", "\"user\"", "\"assistant\""];
+const SINCE_NEEDLES: [&str; 4] = [fleetd_infra::transcript::BOUNDARY_NEEDLE, "\"queued_command\"", "\"user\"", "\"assistant\""];
 
 fn now() -> f64 { UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64) }
 fn random_hex16() -> String { fleetd_infra::crypto::random_bytes::<16>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default() }
@@ -78,11 +80,6 @@ fn cached_resumeturn(global_dir: &Path) -> Option<Arc<Value>> {
     Some(doc)
 }
 
-/// A transcript record's own `timestamp` (ISO 8601 as Claude Code writes it) as UTC epoch seconds.
-fn record_epoch(rec: &Map<String, Value>) -> Option<f64> {
-    parse_epoch_str(rec.get("timestamp").and_then(Value::as_str)?.trim())
-}
-
 // --- PreCompact ------------------------------------------------------------------------------------------------------
 
 /// `compaction_key`: the resume-state key one session's compaction is accounted under.
@@ -96,16 +93,6 @@ fn transcript_position(transcript: &str) -> Option<(u64, u64, u64)> {
     Some((meta.len(), meta.ino(), meta.dev()))
 }
 
-/// Open a transcript file following final symlinks to regular files while refusing FIFOs, devices,
-/// directories, and symlink loops without blocking.
-pub(super) fn open_transcript(transcript: &str) -> std::io::Result<File> {
-    let target = fleetd_infra::fs::shared_target(Path::new(transcript))?;
-    let file = fleetd_infra::fs::open_no_follow(&target, std::fs::OpenOptions::new().read(true), true)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "transcript is not a regular file"));
-    }
-    Ok(file)
-}
 
 /// `collect_open_obligations` with no resident kernel: `compaction.recovery_receipt` over the transcript's tail (the typed
 /// obligation snapshots, folded by id and revision; a partial or conflicting revision is UNKNOWN, never open; an
@@ -221,13 +208,30 @@ pub fn precompact(
     seat: Option<&str>,
     post_compact: bool,
 ) -> (Option<String>, Option<ValidatedEffect>) {
+    precompact_in(None, global_dir, settings, environ, payload, seat, post_compact)
+}
+
+/// [`precompact`] with the front's bound `state_root` so a Claude-harness seat record under a custom `state_root`
+/// carries by default without an `optin-seats.json` entry (matching [`fold_carry`] and [`fallback::seed`]).
+pub fn precompact_in(
+    state_root: Option<&Path>,
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    payload: &Map<String, Value>,
+    seat: Option<&str>,
+    post_compact: bool,
+) -> (Option<String>, Option<ValidatedEffect>) {
     let text = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("");
     let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty());
     let (session, transcript) = (text("session_id"), text("transcript_path"));
     if session.is_empty() || (post_compact && (payload.get("compact_summary") != Some(&json!("")) || agent.is_some())) {
         return (None, None);
     }
-    let knobs = Knobs::new(global_dir, settings);
+    let mut knobs = Knobs::new(global_dir, settings);
+    if let Some(root) = state_root {
+        knobs = knobs.with_state_root(root);
+    }
     let (at, attempt, position) = (now(), random_hex16(), transcript_position(transcript));
     let power = agent.is_none() && knobs.enabled(environ, seat);
     let (obligations, workers, cuts) = if power {
@@ -303,7 +307,7 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
         };
         (Vec::new(), BTreeMap::new(), fault)
     };
-    condense::sync_transcript_withdrawals(global_dir, session, transcript);
+    condense::sync_transcript_withdrawals(global_dir, settings, session, transcript);
     let withdrawn = condense::active_withdrawals(global_dir, settings, session, Some(transcript));
     let words = condense::substitute_withdrawn_owner_words(&snap.words, &withdrawn);
     let tail = condense::substitute_withdrawn_tail(&raw_tail, &withdrawn);
@@ -333,6 +337,7 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
 }
 
 pub fn hook_compact(
+    state_root: Option<&Path>,
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
     environ: &BTreeMap<String, String>,
@@ -340,7 +345,7 @@ pub fn hook_compact(
     seat: Option<&str>,
     post_compact: bool,
 ) -> Option<fleetd_seats::duty::CompactEnd> {
-    let (hint, effect) = precompact(global_dir, settings, environ, payload, seat, post_compact);
+    let (hint, effect) = precompact_in(state_root, global_dir, settings, environ, payload, seat, post_compact);
     let effect = effect?;
     let power = effect.args.get("capture").and_then(|c| c.get("power")).and_then(Value::as_bool).unwrap_or(false);
     let recorded = settle_precompact(global_dir, settings, &effect);
@@ -671,7 +676,7 @@ fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now
     let cursor = manifest.get("transcript_cursor")?.as_object()?;
     let (offset, dev, ino) = (map_u64(cursor, "offset")?, map_u64(cursor, "dev")?, map_u64(cursor, "ino")?);
     if offset > msize { return None; }
-    let start = msize.saturating_sub(owners::MANIFEST_CUT_BYTES).min(offset.saturating_sub(1));
+    let start = fleetd_infra::transcript::manifest_cut_start(msize, offset);
     let max_scan = knobs.scan_bytes(STALE_SCAN_SETTING, DEFAULT_STALE_SCAN_BYTES);
 
     // Prefer the warm bounded transcript_tail cache (0 B settled / small overlap probe / delta)
@@ -721,8 +726,9 @@ fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now
     };
     let aged = file_len > msize && map_f64(manifest, "captured_at").is_some_and(|at| now - at > knobs.stale_manifest_s());
     let anchor = &observed[..(msize - start) as usize];
-    let line_start = start + anchor.iter().rposition(|b| *b == b'\n').map_or(0, |p| p as u64 + 1);
-    if offset != line_start || Some(sha256_hex(anchor).as_str()) != cursor.get("anchor").and_then(Value::as_str) { return None; }
+    if !fleetd_infra::transcript::manifest_cut_matches(start, offset, anchor, cursor.get("anchor").and_then(Value::as_str)) {
+        return None;
+    }
     let mut out = Since { aged, boundaries: 0, boundary_at: Vec::new(), newer: Vec::new(), newer_tail: Vec::new() };
     if file_len == msize {
         out.aged = false;
@@ -748,9 +754,9 @@ fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now
             continue;
         }
         let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.trim().as_bytes()) else { continue };
-        if rec.get("type").and_then(Value::as_str) == Some("system") && rec.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+        if let Some(at) = compact_boundary(&rec) {
             out.boundaries += 1;
-            out.boundary_at.push(record_epoch(&rec));
+            out.boundary_at.push(at);
             continue;
         }
         if session.is_empty() || rec.get("sessionId").and_then(Value::as_str) != Some(session) {
@@ -807,7 +813,12 @@ fn fab_home_from_env(environ: &BTreeMap<String, String>, global_dir: &Path) -> P
 /// stays inside the seat's inline cap, because Claude Code files any hook context over 10,000 characters away and
 /// shows a 2 KB preview. The owner words take the room first, then the recovery pointer, then the pinned rules (or
 /// the "[fleet rules]" stub), then DELEGATED RESULTS trimmed to what is left, its own omitted line naming the rest
-/// and the recheck route.
+/// and the recheck route. The PRACTICES, and the rules when they did not fit, are staged for the seat's first
+/// prompt answer, in addition (crate::powercompact::practices). Cap for the open P0/P1 rows block inside a
+/// power-compact fold carry when `inline_max_bytes` is bounded: keeps top urgent rows verbatim with an overflow
+/// pointer without starving owner words, rules, or delegated results.
+const ROWS_CARRY_MAX_BYTES: usize = 2048;
+
 #[allow(clippy::too_many_arguments)]
 pub fn fold_carry(
     global_dir: &Path,
@@ -822,10 +833,14 @@ pub fn fold_carry(
     state_root: Option<&Path>,
     beside: usize,
     asked_at: Option<f64>,
+    open_rows: &[Value],
 ) -> Result<Option<FoldCarry>, String> {
     let text = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("");
     let (session, transcript) = (text("session_id"), text("transcript_path"));
-    let knobs = Knobs::new(global_dir, settings);
+    let mut knobs = Knobs::new(global_dir, settings);
+    if let Some(root) = state_root {
+        knobs = knobs.with_state_root(root);
+    }
     let seat = match caller {
         super::CallerSeat::Seat(seat) => seat.as_deref(),
         super::CallerSeat::Mismatch { seat } => Some(seat.as_str()),
@@ -838,22 +853,38 @@ pub fn fold_carry(
         Some(lane) => lane.rules_restore(payload)?,
         None => String::new(),
     };
-    let rules_file = state_root.and_then(|_| {
-        ValidatedEffect::from_value(&json!({
-            "op": RULES_FILE,
-            "args": {"session": session, "rules": rules.as_str(), "generation": rules_generation},
-        }))
-        .ok()
-    });
+    let whole_at = state_root.map(|root| fallback::folder(root).join(format!("{session}.txt")));
+    let practices = match caller {
+        super::CallerSeat::Seat(Some(s)) if !s.trim().is_empty() => {
+            let log = crate::settle::firelog::log_path(global_dir, settings, None, Some(s.as_str()));
+            practices::restore(settings, &log, lane, payload, now(), whole_at.as_deref())
+        }
+        _ => practices::Practices::default(),
+    };
+    let rules_file = |first_turn: &str| {
+        state_root.and_then(|_| {
+            ValidatedEffect::from_value(&json!({
+                "op": RULES_FILE,
+                "args": {
+                    "session": session,
+                    "rules": join_blocks([rules.as_str(), practices.whole.as_str()]),
+                    "generation": rules_generation,
+                    "first_turn": first_turn,
+                },
+            }))
+            .ok()
+        })
+    };
     let resolved_chat = chat_dir.map(Path::to_path_buf).unwrap_or_else(|| crate::facts::call_chat_dir(environ, None, settings, global_dir));
     let resolved_fab = fab_home.map(Path::to_path_buf).unwrap_or_else(|| fab_home_from_env(environ, global_dir));
     let delegated_budget = knobs.delegated_results_bytes();
-    let project_delegated_at = |resolved_seat: Option<&str>, budget: usize| -> Option<String> {
-        if matches!(caller, super::CallerSeat::Mismatch { .. }) || delegated_budget == 0 { return None; }
-        let s = resolved_seat.filter(|s| !s.trim().is_empty())?;
-        super::delegated::render_for_seat(global_dir, &resolved_chat, &resolved_fab, settings, environ, payload, s, budget.min(delegated_budget))
+    let mut delegated_proj = if matches!(caller, super::CallerSeat::Mismatch { .. }) || delegated_budget == 0 {
+        None
+    } else {
+        seat.filter(|s| !s.trim().is_empty()).and_then(|s| {
+            super::delegated::collect_for_seat(global_dir, &resolved_chat, &resolved_fab, settings, environ, payload, s)
+        })
     };
-    let project_delegated = |resolved_seat: Option<&str>| project_delegated_at(resolved_seat, delegated_budget);
     let family = environ
         .get("FLEET_AGENT_HARNESS")
         .map(|f| f.trim().to_ascii_lowercase())
@@ -870,45 +901,86 @@ pub fn fold_carry(
         0 => 0,
         cap => cap.saturating_sub(beside).max(1),
     };
-    // DELEGATED RESULTS under their own budget, rendered once: they yield first, so the owner words' room keeps back
-    // only the room the one line naming them needs.
-    let delegated = project_delegated(seat);
-    let rules_at = match state_root.map(fallback::folder) {
-        Some(dir) if !rules.is_empty() => format!(
-            "[fleet rules] The pinned rules did not fit beside the owner's words in this answer; they are verbatim at {}.",
-            dir.join(format!("{session}.txt")).display()
+    // DELEGATED RESULTS under their own budget, collected once and rendered in memory: they yield first,
+    // so the owner words' room keeps back only the room the one line naming them needs.
+    let delegated = delegated_proj.as_mut().and_then(|p| p.render(delegated_budget));
+    let rules_at = match &whole_at {
+        Some(file) if !rules.is_empty() => format!(
+            "[fleet rules] The pinned rules did not fit beside the owner's words in this answer; your first prompt's answer carries them whole, and they are verbatim at {}.",
+            file.display()
         ),
         _ => String::new(),
     };
     let part = |p: &str| if p.is_empty() { 0usize } else { p.len() + 2 };
-    let reserve = part(&recovery) + part(&rules_at) + if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 };
+    let rows_seat = match caller {
+        super::CallerSeat::Seat(Some(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let has_rows = rows_seat.is_some_and(|s| fleetd_seats::openrows::has_p0_p1(open_rows, s));
+    let render_rows = |cap: usize| -> String {
+        match rows_seat {
+            Some(s) if has_rows => fleetd_seats::openrows::p0_p1_block_within(open_rows, s, cap),
+            _ => String::new(),
+        }
+    };
+    let rows_reserve = if room == 0 || !has_rows {
+        0
+    } else {
+        let sample_len = render_rows(ROWS_CARRY_MAX_BYTES).len();
+        if sample_len == 0 { 0 } else { (sample_len + 2).min((room / 4).min(1024)) }
+    };
+    let reserve = part(&recovery) + part(&rules_at) + rows_reserve + if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 };
     let room_left = |used: usize| (room != 0).then(|| room as i64 - used as i64);
-    let delegated_in = |used: usize| delegated_within(delegated.clone(), room_left(used), |budget| project_delegated_at(seat, budget));
-    let banner = |reason: &str, epoch: &str, witness: &str| {
+    let delegated_in = |proj: &mut Option<super::delegated::Projection>, used: usize| {
+        delegated_within(delegated.clone(), room_left(used), |budget| {
+            proj.as_mut().and_then(|p| p.render(budget.min(delegated_budget)))
+        })
+    };
+    let fit_rows_tail = |body: &mut String, reserve_tail: usize| {
+        if !has_rows {
+            return;
+        }
+        let block = if room == 0 {
+            render_rows(0)
+        } else {
+            let left = (room as i64 - body.len() as i64 - 2 - reserve_tail as i64).max(0) as usize;
+            if left == 0 { String::new() } else { render_rows(left.min(ROWS_CARRY_MAX_BYTES)) }
+        };
+        if !block.is_empty() {
+            if body.is_empty() {
+                *body = block;
+            } else {
+                body.push_str("\n\n");
+                body.push_str(&block);
+            }
+        }
+    };
+    let banner = |proj: &mut Option<super::delegated::Projection>, reason: &str, epoch: &str, witness: &str| {
         let b = match reason {
             "missing-precompact-witness" | "missing-transcript-position" => format!("[fleet power-compact INCOMPLETE: {reason}]"),
             _ => render::incomplete_banner(reason, session),
         };
         let score = fold(epoch, witness, None, &b, None, "incomplete", reason);
         let mut body = join_blocks([b.as_str(), plain, rules.as_str(), recovery.as_str()]);
-        if let Some(del) = delegated_in(body.len()) { body = format!("{body}\n\n{del}"); }
-        Some(FoldCarry { text: body, consume: None, score, incident: None, rules_file: rules_file.clone() })
+        fit_rows_tail(&mut body, if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 });
+        if let Some(del) = delegated_in(proj, body.len()) { body = format!("{body}\n\n{del}"); }
+        Some(FoldCarry { text: body, consume: None, score, incident: None, rules_file: rules_file(&practices.inline) })
     };
     // A signed caller whose key is enrolled under another session carries nothing, and scores no fold of a seat it is
     // not: its proved binding disagrees.
     if matches!(caller, super::CallerSeat::Mismatch { .. }) {
-        return Ok(banner("caller-session-mismatch", "", "").map(|f| FoldCarry { score: None, ..f }));
+        return Ok(banner(&mut delegated_proj, "caller-session-mismatch", "", "").map(|f| FoldCarry { score: None, ..f }));
     }
     let store = cached_resumeturn(global_dir);
     let pre = store.as_deref().and_then(|s| s.get(compaction_key(seat, session))).and_then(|e| e.get("precompact")).and_then(Value::as_object);
     let Some(pre) = pre.filter(|p| {
         p.get("session").and_then(Value::as_str) == Some(session) && p.get("carry_attempt").is_some_and(truthy)
     }) else {
-        return Ok(banner("missing-precompact-witness", "", ""));
+        return Ok(banner(&mut delegated_proj, "missing-precompact-witness", "", ""));
     };
     let (epoch, attempt) = (py_str(pre.get("at"), ""), py_str(pre.get("carry_attempt"), ""));
     let Some(len) = map_u64(pre, "transcript_len").filter(|_| map_u64(pre, "transcript_ino").is_some() && map_u64(pre, "transcript_dev").is_some()) else {
-        return Ok(banner("missing-transcript-position", &epoch, ""));
+        return Ok(banner(&mut delegated_proj, "missing-transcript-position", &epoch, ""));
     };
     let carry_cap = if reserve < room { room - reserve } else { room };
     let witness = witness_sha(session, &epoch, &attempt, len);
@@ -931,13 +1003,32 @@ pub fn fold_carry(
             };
             let pointer = fit(&recovery, &mut available);
             let stub = fit(&rules_at, &mut available);
+            let del_reserve = if delegated.is_some() { DELEGATED_POINTER_RESERVE as i64 } else { 0 };
+            let rows_block = if !has_rows {
+                String::new()
+            } else if room == 0 {
+                render_rows(0)
+            } else {
+                let left = (available - del_reserve - 2).max(0) as usize;
+                let capped = left.min(ROWS_CARRY_MAX_BYTES);
+                if capped == 0 {
+                    String::new()
+                } else {
+                    let b = render_rows(capped);
+                    if !b.is_empty() {
+                        available -= part(&b) as i64;
+                    }
+                    b
+                }
+            };
             available += part(&stub) as i64;
             let restored = match fit(&rules, &mut available) {
                 r if r.is_empty() => { available -= part(&stub) as i64; stub }
                 r => r,
             };
-            let del = delegated_in((room as i64 - available).max(0) as usize).unwrap_or_default();
-            let text = join_blocks([text.as_str(), del.as_str(), restored.as_str(), pointer.as_str()]);
+            let first_turn = if restored == rules { practices.inline.clone() } else { join_blocks([rules.as_str(), practices.inline.as_str()]) };
+            let del = delegated_in(&mut delegated_proj, (room as i64 - available).max(0) as usize).unwrap_or_default();
+            let text = join_blocks([text.as_str(), rows_block.as_str(), del.as_str(), restored.as_str(), pointer.as_str()]);
             let incident = (reason != "wrong-generation")
                 .then(|| {
                     super::incident::effect(&super::incident::ExpectedCustody {
@@ -954,17 +1045,21 @@ pub fn fold_carry(
                 consume: ValidatedEffect::from_value(&json!({"op": CONSUME, "args": consume})).ok(),
                 score,
                 incident,
-                rules_file: rules_file.clone(),
+                rules_file: rules_file(&first_turn),
             })
         }
-        Attach::Deduped => Some(FoldCarry {
-            text: join_blocks([plain, rules.as_str(), recovery.as_str()]),
-            consume: None,
-            score: None,
-            incident: None,
-            rules_file: rules_file.clone(),
-        }),
-        Attach::Incomplete(reason) => banner(&reason, &epoch, &witness),
+        Attach::Deduped => {
+            let mut body = join_blocks([plain, rules.as_str(), recovery.as_str()]);
+            fit_rows_tail(&mut body, 0);
+            Some(FoldCarry {
+                text: body,
+                consume: None,
+                score: None,
+                incident: None,
+                rules_file: rules_file(&practices.inline),
+            })
+        }
+        Attach::Incomplete(reason) => banner(&mut delegated_proj, &reason, &epoch, &witness),
     })
 }
 
@@ -975,7 +1070,7 @@ const DELEGATED_POINTER_RESERVE: usize = 128;
 /// DELEGATED RESULTS inside the `left` bytes an answer has (its "\n\n" counted; None: uncapped): `full` under its own
 /// budget when it fits, else `again` rendered to the room left, whose omitted line names the rest and its recheck route,
 /// else nothing.
-pub(crate) fn delegated_within(full: Option<String>, left: Option<i64>, again: impl Fn(usize) -> Option<String>) -> Option<String> {
+pub(crate) fn delegated_within(full: Option<String>, left: Option<i64>, mut again: impl FnMut(usize) -> Option<String>) -> Option<String> {
     let full = full?;
     let Some(left) = left else { return Some(full) };
     if full.len() as i64 + 2 <= left {
@@ -1337,11 +1432,12 @@ fn render_agy_carry(
 /// Triggered on AGY's first wake after a readable `CHECKPOINT` step (never before a `CHECKPOINT` exists or on
 /// `Unread`), honoring `knobs.enabled(environ, seat)` (including `powercompact.enabled = false`). Deduplicates under
 /// `<session>.consumed.json` with key `agy:{step_index}`, reads owner words incrementally via [`owners::capture`],
-/// caps inline output by `knobs.inline_max_bytes(seat)` (accounting for `beside` bytes), persists a custody-verified
-/// manifest, and records one compaction incident row in `<global>/.state/powercompact/incidents.jsonl`.
+/// caps inline output by `knobs.inline_max_bytes(seat)` (owner words take the full budget first with `beside = 0`
+/// so pinned advice yields behind them, matching Claude's `fold_carry`), persists a custody-verified manifest, and records one compaction incident row in `<global>/.state/powercompact/incidents.jsonl`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn agy_checkpoint_carry(
     global_dir: &Path,
+    state_root: Option<&Path>,
     settings: &BTreeMap<String, Value>,
     environ: &BTreeMap<String, String>,
     payload: &Map<String, Value>,
@@ -1372,7 +1468,10 @@ pub(crate) fn agy_checkpoint_carry(
         .or_else(|| payload.get("transcript_path"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())?;
-    let knobs = Knobs::new(global_dir, settings);
+    let mut knobs = Knobs::new(global_dir, settings);
+    if let Some(root) = state_root {
+        knobs = knobs.with_state_root(root);
+    }
     if !knobs.enabled(environ, seat) {
         return None;
     }
@@ -1391,7 +1490,7 @@ pub(crate) fn agy_checkpoint_carry(
     let reader = OwnerReader::new(global_dir);
     let snap = owners::capture(global_dir, &transcript, Some(position), session, &reader);
     snap.cursor.as_ref()?;
-    condense::sync_transcript_withdrawals(global_dir, session, &transcript);
+    condense::sync_transcript_withdrawals(global_dir, settings, session, &transcript);
     let withdrawn = condense::active_withdrawals(global_dir, settings, session, Some(&transcript));
     let words = condense::substitute_withdrawn_owner_words(&snap.words, &withdrawn);
     let captured_at = now();

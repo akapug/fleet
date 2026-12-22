@@ -1083,33 +1083,12 @@ impl IncidentEngine {
         configured.max(crate::incidents_probes::DEFAULT_HTTP_JSON_MAX_BYTES)
     }
 
-    /// `land-flow-speed`: read the JSON `scripts/land-flow` writes (bounded, no-follow) and grade it
-    /// with [`probe_land_flow`]; the file's own `now` epoch is the freshness clock, its mtime the
-    /// fallback when the document carries none.
+    /// `land-flow-speed`: read the JSON `scripts/land-flow` writes (bounded, no-follow, stat-cached)
+    /// and grade it with [`probe_land_flow`]; the file's own `now` epoch is the freshness clock, its
+    /// mtime the fallback when the document carries none. Age is always recomputed against live `now`.
     fn probe_land_flow_file(path: &Path, bars: &LandFlowBars, settings: &Settings, now: f64) -> ProbeReading {
         let cap = u64::try_from(settings.int("incidents.document_max_bytes")).unwrap_or(0).max(1024);
-        let (bytes, _cut, meta) = match fleetd_infra::fs::read_no_follow_meta(path, cap, false) {
-            Ok(t) => t,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return ProbeReading::unknown(format!("not read: {} absent", path.display()));
-            }
-            Err(e) => {
-                return ProbeReading::unknown(format!("not read: {}: {e}", path.display()));
-            }
-        };
-        let file_age_s = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| now - d.as_secs_f64());
-        let doc: Value = match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            Err(_) => return ProbeReading::unknown(format!("not read: {} is not JSON", path.display())),
-        };
-        if !doc.is_object() {
-            return ProbeReading::unknown(format!("not read: {} is not a JSON object", path.display()));
-        }
-        probe_land_flow(&doc, file_age_s, bars, now)
+        crate::incidents_probes::probe_land_flow_file_cached(path, cap, bars, now)
     }
 
     fn probe_health_endpoint(addr: &str, timeout: std::time::Duration, settings: &Settings) -> ProbeReading {

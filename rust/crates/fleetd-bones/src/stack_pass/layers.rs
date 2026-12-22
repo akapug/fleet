@@ -47,6 +47,12 @@ pub struct Sources {
     pub live: Option<Read<LiveLag>>,
     pub seat_releases: Option<Read<SeatReleases>>,
     pub routes: Option<Read<Unanswered>>,
+    pub tokens: Option<Read<super::TokensReading>>,
+    pub comms: Option<Read<Vec<super::CommsSeat>>>,
+    pub memory: Option<Read<super::Read<Vec<super::Read<super::CarryRecord>>>>>,
+    /// The memory layer's fold-window leg: every live seat's newest session transcript bytes.
+    pub session_sizes: Option<Read<super::Read<Vec<super::SessionSize>>>>,
+    pub esteem: Option<Read<super::Read<super::EsteemReading>>>,
     pub lanes: Option<Read<Lanes>>,
     pub census: Option<Read<Census>>,
     pub settings_owed: Option<Read<u64>>,
@@ -209,12 +215,19 @@ enum Scan { Answered, Upto { hour_start: f64, offset: u64 } }
 /// line per call the front answered, with the caller's principal and seat ids), read for one question: was the caller
 /// of a socket-timeout row answered later for that verb? Each pending row keeps where its read reached, so a look reads only what
 /// was appended since; an answer once found stays found. A row leaving the ledger's hour leaves this too.
-#[derive(Debug, Default)]
-pub struct RetryRecord { folder: PathBuf, scans: HashMap<(u64, String, String), Scan> }
+#[derive(Debug)]
+pub struct RetryRecord { folder: PathBuf, scans: HashMap<(u64, String, String), Scan>, read_max: u64 }
 
 impl RetryRecord {
     /// Over the recorder's folder.
-    pub fn new(folder: impl Into<PathBuf>) -> Self { RetryRecord { folder: folder.into(), scans: HashMap::new() } }
+    pub fn new(folder: impl Into<PathBuf>) -> Self { RetryRecord { folder: folder.into(), scans: HashMap::new(), read_max: RETRY_READ_MAX } }
+
+    /// Bound each pending row's read per look to `read_max` bytes (`stack.routes.retry_read_bytes`). A smaller bound
+    /// spreads a long hour file over more looks; each row's cursor advances to the last whole line read.
+    pub fn with_read_max(mut self, read_max: u64) -> Self {
+        self.read_max = read_max.clamp(1, RETRY_READ_MAX);
+        self
+    }
 
     /// Whether the recorder holds the same verb answered ok (`answer_ok` true) after `after` (epoch s) whose principal or seat
     /// id is one of `ids`. `key` names the row (its ts in ms, seat and ledger verb). No ids (a seat the identities do not name)
@@ -230,7 +243,7 @@ impl RetryRecord {
         };
         loop {
             let path = self.folder.join(format!("{}.jsonl", super::deadlines::hour_of(hour_start)));
-            let (hit, reached) = answered_in(&path, offset, ids, &key.2, after);
+            let (hit, reached) = answered_in(&path, offset, ids, &key.2, after, self.read_max);
             if hit {
                 self.scans.insert(key, Scan::Answered);
                 return true;
@@ -268,7 +281,7 @@ fn same_route_verb(r: &Value, event: &str) -> bool {
 
 /// (an answered call from `ids` after `after` in this hour file from `offset` on, the offset its complete lines reach).
 /// A missing file holds no call; a file shorter than `offset` was replaced and is read from its start.
-fn answered_in(path: &Path, offset: u64, ids: &[String], verb: &str, after: f64) -> (bool, u64) {
+fn answered_in(path: &Path, offset: u64, ids: &[String], verb: &str, after: f64, read_max: u64) -> (bool, u64) {
     // An unreadable hour file excuses nothing: the timeout row stays counted, which is the safe answer for an alert.
     let mut f = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
         Ok(f) => f,
@@ -277,7 +290,7 @@ fn answered_in(path: &Path, offset: u64, ids: &[String], verb: &str, after: f64)
     let len = f.metadata().map_or(0, |m| m.len());
     let start = if len < offset { 0 } else { offset };
     let mut buf = Vec::new();
-    if f.seek(SeekFrom::Start(start)).is_err() || f.take(RETRY_READ_MAX).read_to_end(&mut buf).is_err() {
+    if f.seek(SeekFrom::Start(start)).is_err() || f.take(read_max).read_to_end(&mut buf).is_err() {
         return (false, start);
     }
     let whole = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
@@ -367,6 +380,8 @@ pub struct LayerSettings {
     pub fab_shell_probe: bool,
     /// `stack.fab.shell_seen_s`: seconds back the fab binding sensor compares seats' own fab calls.
     pub fab_shell_seen_s: f64,
+    /// Bars and owners of record for Maslow layers `tokens`, `comms`, `memory`, and `esteem`.
+    pub needs: super::NeedsSettings,
 }
 
 impl LayerSettings {
@@ -396,6 +411,7 @@ impl LayerSettings {
             fab_probe_cwd: value(values, "stack.fab.probe_cwd")?.as_str().unwrap_or_default().trim().to_owned(),
             fab_shell_probe: value(values, "stack.fab.shell_probe")?.as_bool().unwrap_or(true),
             fab_shell_seen_s: num("stack.fab.shell_seen_s")?,
+            needs: super::NeedsSettings::from_values(values),
         })
     }
 
@@ -432,6 +448,11 @@ pub struct LayerReads {
     pub live: Option<Taken<LiveLag>>,
     pub seat_releases: Option<Taken<SeatReleases>>,
     pub routes: Option<Taken<Unanswered>>,
+    pub tokens: Option<Taken<super::TokensReading>>,
+    pub comms: Option<Taken<Vec<super::CommsSeat>>>,
+    pub memory: Option<Taken<super::Read<Vec<super::Read<super::CarryRecord>>>>>,
+    pub session_sizes: Option<Taken<super::Read<Vec<super::SessionSize>>>>,
+    pub esteem: Option<Taken<super::Read<super::EsteemReading>>>,
     pub lanes: Option<Taken<Lanes>>,
     pub census: Option<Taken<Census>>,
     pub settings_owed: Option<Taken<u64>>,
@@ -450,6 +471,11 @@ pub struct Bound {
     pub live: bool,
     pub seat_releases: bool,
     pub routes: bool,
+    pub tokens: bool,
+    pub comms: bool,
+    pub memory: bool,
+    pub session_sizes: bool,
+    pub esteem: bool,
     pub lanes: bool,
     pub census: bool,
     pub settings_owed: bool,
@@ -733,7 +759,7 @@ pub fn fab_layer(fab: &FabSettings, s: &LayerSettings, reads: &LayerReads, now: 
         if let Some((pat, (ok, line))) = reads.fab_bind.as_ref().and_then(|t| t.good.as_ref()) {
             let got = crate::ops_passes::fabbind::FabProbeResult { at: *pat, ok: *ok, line: line.clone() };
             if let Some(it) = crate::ops_passes::fabbind::item(Some(&got), now, fab.max_age_s) {
-                let state = match it.state.as_str() { "ok" => LayerState::Ok, "broken" => LayerState::Broken, _ => LayerState::Unmeasured };
+                let state = match it.state.as_str() { "ok" => LayerState::Ok, "amber" => LayerState::Amber, "broken" => LayerState::Broken, _ => LayerState::Unmeasured };
                 items.push(StackItem::new(it.item, state, it.reading, it.bar));
             }
         }
@@ -1121,6 +1147,56 @@ impl LayerReads {
     }
 }
 
+/// Layer 6 (`tokens`): live seat pools and account-switch pass cadence.
+pub fn tokens_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
+    let stale_after = 2.0 * s.needs.switch_every_s;
+    let bar = format!(
+        "no seat walled with no reset stated, none with work on a wall past {}s, switch pass inside {}s",
+        fmt_g(s.needs.wall_route_grace_s),
+        fmt_g(stale_after)
+    );
+    match fresh(reads.bound.tokens, &reads.tokens, "seat pools", s.max_age_s(), now) {
+        Err(why) => vec![unread("seat pools", why, bar)],
+        Ok((_, reading)) => super::tokens_row(reading, &s.needs, now).items,
+    }
+}
+
+/// Layer 7 (`comms`): live seat wake paths and oldest unanswered addressed rows.
+pub fn comms_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
+    let bar = format!("no live seat DEAF, none owing an addressed row past {}s", fmt_g(s.needs.unanswered_max_s));
+    match fresh(reads.bound.comms, &reads.comms, "seat comms", s.max_age_s(), now) {
+        Err(why) => vec![unread("seat wake and answers", why, bar)],
+        Ok((_, seats)) => super::comms_row(seats, &s.needs, now).items,
+    }
+}
+
+/// Layer 8 (`memory`): recent compaction carry manifests and consumption.
+pub fn memory_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
+    let bar = super::memory_bar(&s.needs);
+    let mut items = match fresh(reads.bound.memory, &reads.memory, "memory carry", s.max_age_s(), now) {
+        Err(why) => vec![unread("compaction carry", why, bar)],
+        Ok((_, carries)) => super::memory_row(carries, &s.needs, now).items,
+    };
+    // The fold-window leg rides beside the carry item: a seat whose whole fold would exceed the child memory bound
+    // shows AMBER (folds from its tail window) or BROKEN (tail fold off or too large) before it needs the fold.
+    let fold_bar = "every live seat's session folds whole or from its tail window";
+    items.extend(match fresh(reads.bound.session_sizes, &reads.session_sizes, "seat session sizes", s.max_age_s(), now) {
+        Err(why) => vec![unread("session fold window", why, fold_bar)],
+        Ok((_, super::Read::Known(sizes))) => super::fold_window_items(sizes, &s.needs, now),
+        Ok((_, super::Read::Unread(why))) => vec![unread("session fold window", why.clone(), fold_bar)],
+    });
+    items
+}
+
+/// Layer 9 (`esteem`): trusted claims over `<global>/.state/sensor-trust.json`.
+pub fn esteem_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
+    let bar = format!("<= {} disagreeing sensors", s.needs.esteem_disagree_max);
+    match fresh(reads.bound.esteem, &reads.esteem, "sensor trust", s.max_age_s(), now) {
+        Err(why) => vec![unread("trusted sensors", why, bar)],
+        Ok((_, reading)) => super::esteem_row(reading, &s.needs, now).items,
+    }
+}
+
 /// The work layer: the work itself, abandoned lanes, the owed census and the two settings counts.
 pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     let lanes_bar = format!("<= {}", s.abandoned_max);
@@ -1185,7 +1261,7 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
         }
     };
     vec![
-        unread("the work", "not probed here: it rests on layers 1-5", "-"),
+        unread("the work", "not probed here: it rests on layers 1-9", "-"),
         lanes,
         census,
         settings_owed,
@@ -1201,6 +1277,10 @@ pub fn read_at(layer: &str, reads: &LayerReads) -> Option<f64> {
         "land" => vec![at(&reads.land), at(&reads.main)],
         "live" => vec![at(&reads.live), at(&reads.seat_releases)],
         "routes" => vec![at(&reads.routes)],
+        "tokens" => vec![at(&reads.tokens)],
+        "comms" => vec![at(&reads.comms)],
+        "memory" => vec![at(&reads.memory), at(&reads.session_sizes)],
+        "esteem" => vec![at(&reads.esteem)],
         "work" => vec![at(&reads.lanes), at(&reads.census), at(&reads.settings_owed), at(&reads.default_off)],
         _ => vec![],
     };
@@ -1232,6 +1312,11 @@ impl Body for Look {
         let live = self.sources.live.as_ref().map(|f| f(&s, at));
         let seat_releases = self.sources.seat_releases.as_ref().map(|f| f(&s, at));
         let routes = self.sources.routes.as_ref().map(|f| f(&s, at));
+        let tokens = self.sources.tokens.as_ref().map(|f| f(&s, at));
+        let comms = self.sources.comms.as_ref().map(|f| f(&s, at));
+        let memory = self.sources.memory.as_ref().map(|f| f(&s, at));
+        let session_sizes = self.sources.session_sizes.as_ref().map(|f| f(&s, at));
+        let esteem = self.sources.esteem.as_ref().map(|f| f(&s, at));
         let lanes = self.sources.lanes.as_ref().map(|f| f(&s, at));
         let census = self.sources.census.as_ref().map(|f| f(&s, at));
         let settings_owed = self.sources.settings_owed.as_ref().map(|f| f(&s, at));
@@ -1246,6 +1331,11 @@ impl Body for Look {
         if let Some(got) = live { l.live = Some(Taken::absorb(l.live.take(), at, got)); }
         if let Some(got) = seat_releases { l.seat_releases = Some(Taken::absorb(l.seat_releases.take(), at, got)); }
         if let Some(got) = routes { l.routes = Some(Taken::absorb(l.routes.take(), at, got)); }
+        if let Some(got) = tokens { l.tokens = Some(Taken::absorb(l.tokens.take(), at, got)); }
+        if let Some(got) = comms { l.comms = Some(Taken::absorb(l.comms.take(), at, got)); }
+        if let Some(got) = memory { l.memory = Some(Taken::absorb(l.memory.take(), at, got)); }
+        if let Some(got) = session_sizes { l.session_sizes = Some(Taken::absorb(l.session_sizes.take(), at, got)); }
+        if let Some(got) = esteem { l.esteem = Some(Taken::absorb(l.esteem.take(), at, got)); }
         if let Some(got) = lanes { l.lanes = Some(Taken::absorb(l.lanes.take(), at, got)); }
         if let Some(got) = census { l.census = Some(Taken::absorb(l.census.take(), at, got)); }
         if let Some(got) = settings_owed { l.settings_owed = Some(Taken::absorb(l.settings_owed.take(), at, got)); }
@@ -1256,7 +1346,10 @@ impl Body for Look {
         let same = |a: &LayerReads, b: &LayerReads| {
             fn v<T: Clone>(t: &Option<Taken<T>>) -> Option<(Option<T>, Option<String>)> { t.as_ref().map(|t| (t.good.as_ref().map(|g| g.1.clone()), t.why.clone())) }
             v(&a.fab) == v(&b.fab) && v(&a.fab_bind) == v(&b.fab_bind) && v(&a.land) == v(&b.land) && v(&a.main) == v(&b.main) && v(&a.live) == v(&b.live)
-                && v(&a.seat_releases) == v(&b.seat_releases) && v(&a.routes) == v(&b.routes) && v(&a.lanes) == v(&b.lanes)
+                && v(&a.seat_releases) == v(&b.seat_releases) && v(&a.routes) == v(&b.routes)
+                && v(&a.tokens) == v(&b.tokens) && v(&a.comms) == v(&b.comms)
+                && v(&a.memory) == v(&b.memory) && v(&a.session_sizes) == v(&b.session_sizes) && v(&a.esteem) == v(&b.esteem)
+                && v(&a.lanes) == v(&b.lanes)
                 && v(&a.census) == v(&b.census) && v(&a.settings_owed) == v(&b.settings_owed)
                 && v(&a.default_off) == v(&b.default_off) && a.settings == b.settings
         };
@@ -1274,6 +1367,11 @@ pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result
         live: sources.live.is_some(),
         seat_releases: sources.seat_releases.is_some(),
         routes: sources.routes.is_some(),
+        tokens: sources.tokens.is_some(),
+        comms: sources.comms.is_some(),
+        memory: sources.memory.is_some(),
+        session_sizes: sources.session_sizes.is_some(),
+        esteem: sources.esteem.is_some(),
         lanes: sources.lanes.is_some(),
         census: sources.census.is_some(),
         settings_owed: sources.settings_owed.is_some(),

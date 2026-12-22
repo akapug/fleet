@@ -24,6 +24,8 @@ const ORCA_CACHE_MAX_ENTRIES: usize = 8;
 /// Maximum seconds a live `/proc` Orca snapshot is reused while runtime/tag stamps and live PIDs hold.
 const ORCA_CACHE_TTL_S: f64 = 300.0;
 
+pub const ASSISTANT_BIN_DIRS_KEY: &str = "assistant.bin_dirs";
+
 #[derive(Clone, Debug, Default)]
 pub struct WalkResult {
     pub states: Vec<(String, String)>,
@@ -42,7 +44,8 @@ pub struct WalkResult {
 pub struct Culture {
     pub vendor_words: Vec<String>,
     pub user_home: Option<PathBuf>,
-    /// Whether the configured assistant binary (`assistant.command`) is on PATH, and its name, for the mcps badge.
+    /// Whether the configured assistant binary (`assistant.command`) is on PATH or in `assistant.bin_dirs`, and its
+    /// name, for the mcps badge.
     pub assistant_on_path: bool,
     pub assistant_name: String,
     /// What a start's guide render reads (fleetd_seats::guide), for the rules badge; None leaves the guide unjudged.
@@ -180,8 +183,19 @@ impl SeatWalk for LiveWalk {
             .ok()
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
             .unwrap_or_default();
+        let bin_dirs: Vec<String> = self
+            .settings
+            .get(ASSISTANT_BIN_DIRS_KEY)
+            .ok()
+            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
+            .unwrap_or_default();
+        let home = global_dir.parent().and_then(Path::parent);
         let assistant_on_path = assistant.first().is_some_and(|name| {
             std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| is_executable_file(&d.join(name))))
+                || bin_dirs.iter().any(|dir| {
+                    let dir = fleetd_infra::fs::configwrite::expand_path(dir.trim(), home);
+                    is_executable_file(&dir.join(name))
+                })
         });
         let culture = Culture {
             vendor_words,
@@ -256,12 +270,14 @@ fn read_orca_cached(look: &fleetd_seats::versionlag::OrcaLook<'_>, now: f64) -> 
     if let Some((part_pids, reading)) = cached {
         let alive = part_pids
             .iter()
-            .all(|(pid, ticks)| proc_start_ticks(look.proc_root, *pid).as_deref() == Some(ticks.as_str()));
+            .all(|(pid, ticks)| fleetd_seats::versionlag::proc_start_ticks(look.proc_root, *pid).as_deref() == Some(ticks.as_str()));
         if alive {
             return reading;
         }
     }
-    let reading = fleetd_seats::versionlag::read_orca(look);
+    let mut reading = fleetd_seats::versionlag::read_orca(look);
+    // Keep the observation time through cache hits; client freshness still uses the request clock.
+    reading["read_at"] = serde_json::json!(now);
     let part_pids: Vec<(u32, String)> = reading
         .get("parts")
         .and_then(Value::as_array)
@@ -269,7 +285,7 @@ fn read_orca_cached(look: &fleetd_seats::versionlag::OrcaLook<'_>, now: f64) -> 
         .flatten()
         .filter_map(|p| {
             let pid = u32::try_from(p.get("pid")?.as_u64()?).ok()?;
-            let ticks = proc_start_ticks(look.proc_root, pid)?;
+            let ticks = fleetd_seats::versionlag::proc_start_ticks(look.proc_root, pid)?;
             Some((pid, ticks))
         })
         .collect();
@@ -295,7 +311,8 @@ fn read_orca_cached(look: &fleetd_seats::versionlag::OrcaLook<'_>, now: f64) -> 
 /// one lag bound (`seats.version_lag_releases`, `seats.version_lag_days`). It only reads. A bound that does not
 /// resolve leaves the reading UNKNOWN (`why`), never a guessed bar.
 pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path, now: f64) -> Value {
-    use fleetd_seats::versionlag::{judge_orca, LagBound, OrcaLook, LAG_DAYS_KEY, LAG_RELEASES_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
+    use fleetd_seats::versionlag::{judge_clients, judge_orca, read_clients, ClientRule, ClientSkew, LagBound, OrcaLook, CLIENT_DIR_KEY, CLIENT_SKEW_KEY,
+                                   CLIENT_STALE_KEY, LAG_DAYS_KEY, LAG_RELEASES_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
     use std::os::unix::fs::MetadataExt as _;
     let num = |key: &str| settings.get(key).ok().and_then(|v| v.as_u64());
     let harness: Map<String, Value> = fleetd_seats::harnessver::readings(global_dir).into_iter().collect();
@@ -319,43 +336,22 @@ pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path
             release_tag_file: tag.as_deref(),
         };
         out["orca"] = judge_orca(&read_orca_cached(&look, now), now, bound);
+        // Each remote Orca client against the hub's window. The rule is two settings; one that does not resolve leaves
+        // every client UNKNOWN, never a guessed rule.
+        let skew = settings.get(CLIENT_SKEW_KEY).ok().and_then(|v| v.as_str().and_then(ClientSkew::parse));
+        let rule = match (skew, num(CLIENT_STALE_KEY)) {
+            (Some(skew), Some(stale_s)) => Ok(ClientRule { skew, stale_s }),
+            _ => Err(format!("{CLIENT_SKEW_KEY} or {CLIENT_STALE_KEY} did not resolve")),
+        };
+        if let (Some(dir), false) = (path(CLIENT_DIR_KEY), rule.as_ref().is_ok_and(|r| r.skew == ClientSkew::Off)) {
+            judge_clients(&mut out["orca"], &read_clients(&dir), now, rule);
+        }
     }
     out
 }
 
-fn json_start_ticks(map: &Map<String, Value>) -> Option<String> {
-    match map.get("start") {
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        Some(Value::Number(n)) => n.as_u64().map(|v| v.to_string()),
-        _ => None,
-    }
-}
-
-fn proc_start_ticks(proc_root: &Path, pid: u32) -> Option<String> {
-    let stat_path = proc_root.join(pid.to_string()).join("stat");
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(&stat_path, 4096, false).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let after = text.rsplit_once(')')?.1;
-    let ticks = after.split_whitespace().nth(19)?.trim();
-    (!ticks.is_empty()).then(|| ticks.to_owned())
-}
-
-fn harness_session_pid_alive(proc_root: &Path, pid: u32, expected_start: Option<&str>) -> bool {
-    if !proc_root.join(pid.to_string()).is_dir() {
-        return false;
-    }
-    if let Some(expected) = expected_start.map(str::trim).filter(|s| !s.is_empty()) {
-        if proc_start_ticks(proc_root, pid).is_some_and(|actual| actual != expected) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Read which seats still run on an older Orca daemon or `orca-terminal-host` binary, and since when.
+/// Read which seats still run on an older Orca daemon or `orca-terminal-host` binary, and since when: the one report
+/// [`fleetd_seats::versionlag::old_daemon_report`] (the seat roll, crate fleetd-seats orcaroll.rs, reads the same).
 /// Returns `None` on non-Orca pane hosts (e.g. `tmux`).
 fn old_orca_daemon_seats_with_sessions(
     settings: &dyn SeatSettings,
@@ -364,82 +360,7 @@ fn old_orca_daemon_seats_with_sessions(
     harness_sessions_dir: Option<&Path>,
     now: f64,
 ) -> Option<Value> {
-    use fleetd_seats::versionlag::{read_old_daemon_seats, OrcaLook, LAG_DAYS_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
-    use std::os::unix::fs::MetadataExt as _;
-    let pane_host = settings.get("seats.pane_host").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-    if !pane_host.is_empty() && pane_host.split('@').next() != Some("orca") {
-        return None;
-    }
-    let overdue_days = settings.get(LAG_DAYS_KEY).ok().and_then(|v| v.as_u64()).unwrap_or(1);
-    let path = |key: &str| settings.get(key).ok().and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.trim().is_empty())
-        .map(|s| fleetd_infra::fs::configwrite::expand_path(s.trim(), None));
-    let (runtime, tag) = (path(RUNTIME_KEY), path(RELEASE_TAG_KEY));
-    let mut by_seat: BTreeMap<String, u32> = BTreeMap::new();
-    for (seat, rec) in records {
-        let pid = rec
-            .get("session_pid")
-            .and_then(Value::as_u64)
-            .or_else(|| rec.get("pid").and_then(Value::as_u64))
-            .and_then(|p| u32::try_from(p).ok())
-            .filter(|p| *p > 0 && proc_root.join(p.to_string()).is_dir());
-        if let Some(pid) = pid {
-            by_seat.entry(seat.clone()).or_insert(pid);
-        }
-    }
-    let mut hs_best: BTreeMap<String, (f64, u32)> = BTreeMap::new();
-    if let Some(entries) = harness_sessions_dir.and_then(|d| std::fs::read_dir(d).ok()) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&p, 64 * 1024, false) else { continue };
-            let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else { continue };
-            let Some(seat) = map.get("seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Some(pid) = map
-                .get("pid")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .or_else(|| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()))
-                .filter(|v| *v > 0)
-            else {
-                continue;
-            };
-            let start = json_start_ticks(&map);
-            if !harness_session_pid_alive(proc_root, pid, start.as_deref()) {
-                continue;
-            }
-            let at = map
-                .get("at")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite())
-                .unwrap_or(f64::NEG_INFINITY);
-            let replace = match hs_best.get(seat) {
-                None => true,
-                Some(&(best_at, best_pid)) => match at.total_cmp(&best_at) {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => pid > best_pid,
-                    std::cmp::Ordering::Less => false,
-                },
-            };
-            if replace {
-                hs_best.insert(seat.to_owned(), (at, pid));
-            }
-        }
-    }
-    for (seat, (_, pid)) in hs_best {
-        by_seat.entry(seat).or_insert(pid);
-    }
-    let seat_pids: Vec<(String, u32)> = by_seat.into_iter().collect();
-    let look = OrcaLook {
-        proc_root,
-        uid: std::fs::metadata(proc_root.join("self")).ok().map(|m| m.uid()),
-        runtime_file: runtime.as_deref(),
-        release_tag_file: tag.as_deref(),
-    };
-    Some(read_old_daemon_seats(&look, &seat_pids, now, overdue_days))
+    fleetd_seats::versionlag::old_daemon_report(&|key| settings.get(key).ok(), proc_root, records, harness_sessions_dir, now)
 }
 
 /// Whether `path` names an executable file, following links: a versioned install puts the real binary under a
@@ -783,5 +704,81 @@ mod assistant_on_path_tests {
         assert_eq!(live.cache_ttl(), WALK_CACHE_TTL);
         let synthetic = LiveWalk { proc_root: dir.0.join("proc"), ..live };
         assert_eq!(synthetic.cache_ttl(), Duration::ZERO);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod assistant_bin_dirs_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("fleet-assistant-bin-dirs-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    struct MapSettings(BTreeMap<String, Value>);
+    impl SeatSettings for MapSettings {
+        fn get(&self, key: &str) -> Result<Value, String> {
+            self.0.get(key).cloned().ok_or_else(|| format!("{key} not set"))
+        }
+    }
+
+    /// A front launched with a bare system PATH (a unit's `Environment=PATH=/usr/local/bin:/usr/bin:/bin`, the live
+    /// wallfront) still finds the assistant when `assistant.bin_dirs` names its install dir: the badge must read it
+    /// present, or say neither named nor on PATH of a real install.
+    #[test]
+    fn a_configured_bin_dir_reads_present_off_path() {
+        let scratch = Scratch::new("offpath");
+        let home = scratch.0.join("home");
+        let global = home.join(".fleet/_global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(scratch.0.join("proc")).unwrap();
+        let install = home.join(".local/bin");
+        std::fs::create_dir_all(&install).unwrap();
+        let tool = install.join("astool");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Control: the dir is really off this process's PATH, so only the setting can find it.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        assert!(!std::env::split_paths(&path).any(|d| d == install), "control: {install:?} must not be on PATH");
+
+        let walk = |bin_dirs: Option<Value>| {
+            let mut map = BTreeMap::new();
+            map.insert("assistant.command".to_owned(), json!(["astool", "pa"]));
+            if let Some(dirs) = bin_dirs {
+                map.insert(ASSISTANT_BIN_DIRS_KEY.to_owned(), dirs);
+            }
+            let walk = LiveWalk {
+                global_dir: global.clone(),
+                state_root: global.join("fleetd-front"),
+                settings: Arc::new(MapSettings(map)),
+                chat_dir: global.join("chat"),
+                proc_root: scratch.0.join("proc"),
+            };
+            walk.walk(&[]).culture.expect("the walk reads its culture keys")
+        };
+
+        let culture = walk(Some(json!(["~/.local/bin"])));
+        assert!(culture.assistant_on_path, "assistant.bin_dirs names {install:?}, so astool reads present");
+        assert_eq!(culture.assistant_name, "astool", "the configured first word is the assistant's name");
+
+        let culture = walk(None);
+        assert!(!culture.assistant_on_path, "control: with no bin dirs and PATH bare, astool reads absent: the badge says neither named nor on PATH");
     }
 }

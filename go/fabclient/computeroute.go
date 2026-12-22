@@ -1117,7 +1117,6 @@ func RoleForm(line []string, root string) []string {
 	return append(out, tail...)
 }
 
-// ModuleRunner swaps a gen-1 landfast module job's engine step for fabd.module_runner when configured for project.
 func (s *RouteState) ModuleRunner(line []string, project string) ([]string, string, error) {
 	cut := slices.Index(line, "--")
 	if cut < 0 {

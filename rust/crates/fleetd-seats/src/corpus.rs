@@ -12,7 +12,8 @@
 //! * MOVED IS ARCHIVED. A daily a site mover recorded in "<archive>/.fleet-corpus/moved.jsonl" (copied no later than
 //!   the row's ts) is archived where it went and is never copied again.
 //! * RETENTION FIRST: every Claude config dir the census finds has its cleanupPeriodDays raised to
-//!   corpus.claude_cleanup_days, so Claude Code's own cleanup never deletes a transcript before it is copied.
+//!   corpus.claude_cleanup_days, so Claude Code's own cleanup never deletes a transcript before it is copied. A settings
+//!   file outside the fleet home is the user's: it is raised only when their settings name that key, else said and left.
 
 use fleetd_infra::fs::{open_no_follow, read_no_follow, statvfs, LockGuard};
 use fleetd_infra::text::repr as py_repr;
@@ -36,6 +37,8 @@ const CURSOR_SCHEMA: i64 = 1;
 /// is not trusted next run (git's racy-index rule).
 const RACY_NS: i128 = 2_000_000_000;
 const RETENTION_KEY: &str = "cleanupPeriodDays";
+/// The retention state of a settings file of the user's that the pass read and did not raise.
+const LEFT: &str = "left";
 const LEGACY_ENV_PREFIX: &str = "MELD_";
 const VERB: &str = "fleet corpus backup";
 pub const USAGE: &str = "usage: fleet corpus backup [--dry] [--dest DIR] [--state-root DIR]";
@@ -48,6 +51,8 @@ pub struct Settings {
     pub dedup_prefix: bool,
     /// corpus.claude_cleanup_days: the cleanupPeriodDays every census dir is raised to.
     pub claude_cleanup_days: i64,
+    /// Whether the user's own settings name corpus.claude_cleanup_days: their word to raise it outside the fleet home too.
+    pub claude_cleanup_named: bool,
     /// corpus.claude_config_globs: extra Claude config dir globs ({global} the fleet global dir, ~ the user's home).
     pub claude_config_globs: Vec<String>,
     /// ram.work_tmp: the disk TMPDIR default (None when the catalog has no such key).
@@ -906,8 +911,9 @@ fn swap_in(path: &Path, text: &str, st: Option<&fs::Metadata>) -> io::Result<boo
 }
 
 /// Raise one config dir's settings.json cleanupPeriodDays to at least want; never lowers a larger value, keeps every
-/// other key and the mode, writes through a symlinked settings.json -> (state, detail).
-fn ensure_claude_retention(config_dir: &str, want: i64) -> (&'static str, String) {
+/// other key and the mode, writes through a symlinked settings.json -> (state, detail). `copy` first leaves the one copy
+/// fleet keeps beside a file of the user's (crate::seathooks::BACKUP_SUFFIX).
+fn ensure_claude_retention(config_dir: &str, want: i64, copy: bool) -> (&'static str, String) {
     use fleetd_infra::pyjson::PyJson;
     if !is_dir(config_dir) {
         return ("fail", format!("{config_dir} is not a directory"));
@@ -939,6 +945,18 @@ fn ensure_claude_retention(config_dir: &str, want: i64) -> (&'static str, String
                 return Ok(Some(("ok", format!("{shown} {RETENTION_KEY}={}", py_str(held.as_ref())))));
             }
         }
+        if let (true, Some(raw), Some(st)) = (copy, &raw, &st) {
+            let beside = PathBuf::from(format!("{shown}{}", crate::seathooks::BACKUP_SUFFIX));
+            match open_no_follow(&beside, OpenOptions::new().write(true).create_new(true).mode(st.mode() & 0o777), false) {
+                Ok(mut kept) => {
+                    kept.set_permissions(fs::Permissions::from_mode(st.mode() & 0o777))?;
+                    kept.write_all(raw)?;
+                    kept.sync_all()?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
         body.set(RETENTION_KEY, PyJson::int(want));
         let mut text = String::new();
         text.push_str(&fleetd_infra::pyjson::dumps_indented_utf8(&body, 2));
@@ -963,15 +981,21 @@ fn ensure_claude_retention(config_dir: &str, want: i64) -> (&'static str, String
     ("fail", format!("{shown} kept changing under the write; tried 3 times"))
 }
 
-/// ensure_claude_retention over the census; apply=false plans read only.
-fn retention_heal(dirs: &[(String, String)], want: i64, apply: bool) -> Vec<(String, String, String, String)> {
+/// ensure_claude_retention over the census; apply=false plans read only. A settings file whose real path is outside
+/// `fleet_home` is the user's and is only read, unless their settings name the key (0.1.2 raised every one).
+fn retention_heal(dirs: &[(String, String)], fleet_home: &str, st: &Settings, apply: bool) -> Vec<(String, String, String, String)> {
+    let (want, own) = (st.claude_cleanup_days, realpath(fleet_home));
     dirs.iter()
         .map(|(label, path)| {
-            if apply {
-                let (state, detail) = ensure_claude_retention(path, want);
+            let users = !Path::new(&realpath(&join(path, "settings.json"))).starts_with(&own);
+            let (reading, held) = retention_reading(path, want);
+            if users && !st.claude_cleanup_named && reading != "ok" {
+                let detail = format!("{path}/settings.json is yours, left as it is ({RETENTION_KEY}={held})");
+                (label.clone(), path.clone(), LEFT.to_string(), detail)
+            } else if apply {
+                let (state, detail) = ensure_claude_retention(path, want, users);
                 (label.clone(), path.clone(), state.to_string(), detail)
             } else {
-                let (reading, held) = retention_reading(path, want);
                 let state = if reading == "ok" { "ok" } else { "would-raise" };
                 (label.clone(), path.clone(), state.to_string(), format!("{path} {RETENTION_KEY}={held}"))
             }
@@ -1000,9 +1024,9 @@ struct Report {
 
 /// The verb's engine; copies only when not dry. Per-file fail-open; the manifest is saved even on a partial run, and
 /// errored files stay out of it so they retry.
-fn backup(dest: &str, specs: &[Spec], dirs: &[(String, String)], st: &Settings, dry: bool, now: f64) -> Result<Report, Refused> {
+fn backup(dest: &str, specs: &[Spec], dirs: &[(String, String)], fleet_home: &str, st: &Settings, dry: bool, now: f64) -> Result<Report, Refused> {
     state_path(dest, "manifest.json")?; // refuse an older-only state before any write
-    let heal = retention_heal(dirs, st.claude_cleanup_days, !dry);
+    let heal = retention_heal(dirs, fleet_home, st, !dry);
     let started = Instant::now();
     let mut cost = Cost::default();
     if !dry {
@@ -1105,6 +1129,12 @@ fn retention_lines(heal: &[(String, String, String, String)], want: i64) -> Vec<
             out.push(format!("    {:<11} {label}: {detail}", state.to_uppercase()));
         }
     }
+    if by.contains_key(LEFT) {
+        out.push(format!(
+            "    Claude Code deletes a transcript after that many days, 30 when it says none. To let fleet raise it in your own \
+             Claude folders: fleet settings set corpus.claude_cleanup_days {want} --because WHY"
+        ));
+    }
     out
 }
 
@@ -1171,7 +1201,7 @@ pub fn main(args: &[String], environ: Environ, fleet_home: Option<PathBuf>, sett
     let dest = absolute(&expanduser(&dest_raw, environ));
     let dirs = claude_config_dirs(&user_home, &state_root, &st);
     let specs = source_specs(&user_home, &state_root, environ, &st, tmp_roots);
-    let rep = match backup(&dest, &specs, &dirs, &st, dry, now) {
+    let rep = match backup(&dest, &specs, &dirs, &fleet_home, &st, dry, now) {
         Ok(rep) => rep,
         Err(Refused(why)) => {
             let _ = writeln!(err, "fleet corpus backup: REFUSED: {why}");

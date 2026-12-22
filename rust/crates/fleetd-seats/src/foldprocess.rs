@@ -44,7 +44,97 @@ pub fn snapshot(path: &Path) -> Result<(Vec<Record>, Stamp), String> {
             }
         }
     }
-    Ok((out, Stamp { dev: meta.dev(), ino: meta.ino(), size: read, sha256: digest.hexdigest() }))
+    Ok((out, Stamp { dev: meta.dev(), ino: meta.ino(), start: 0, size: read, sha256: digest.hexdigest() }))
+}
+
+/// The last `tail_bytes` of `path` read as a fold source when the file is longer than that; a file no longer than the
+/// window reads whole, as [`snapshot`] does. The window starts at a line boundary (a partial leading line is dropped,
+/// never parsed; a cut that lands exactly on a line start keeps that line) and then at the first record that opens a
+/// turn ([`opens_turn`]): a window that began on a tool_result whose tool_use lies before it folds an orphan result, and
+/// the fold's own shape proof refuses it. With no turn opener in the window it keeps the line boundary. Only the bytes
+/// the file had when it opened are read; what the seat appends meanwhile is the placement's sealed handoff tail.
+/// Returns the records (numbered from 1 within the window), their seal (the digest covers exactly the window's bytes
+/// `[start, size)`) and, for a windowed read, the [`SourceWindow`] it read.
+/// A source over `compaction.fold_child_memory_bytes`'s fold bound folds this tail instead of being refused: its records
+/// are all inside the window, earlier owner words stay in their own records (named in the notice).
+pub fn snapshot_tail(path: &Path, tail_bytes: Option<u64>) -> Result<(Vec<Record>, Stamp, Option<crate::foldnotice::SourceWindow>), String> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let Some(tail) = tail_bytes.filter(|n| *n > 0) else {
+        let (recs, stamp) = snapshot(path)?;
+        return Ok((recs, stamp, None));
+    };
+    let named = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(named)?;
+    let meta = file.metadata().map_err(named)?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file; a fold binds a file, not a link or a device", path.display()));
+    }
+    let total = meta.len();
+    if total <= tail {
+        drop(file);
+        let (recs, stamp) = snapshot(path)?;
+        return Ok((recs, stamp, None));
+    }
+    // The cut: read from the byte BEFORE the window (total > tail >= 1, so it exists) through its newline, so a window
+    // whose first byte starts a line keeps that line and a partial leading line is dropped.
+    let before = total - tail - 1;
+    file.seek(SeekFrom::Start(before)).map_err(named)?;
+    let mut reader = std::io::BufReader::with_capacity(READ_CHUNK, (&mut file).take(total - before));
+    let mut line = Vec::new();
+    let got = reader.read_until(b'\n', &mut line).map_err(named)?;
+    let boundary = before + got as u64;
+    let mut start = total;
+    if got > 0 && line.last() == Some(&b'\n') {
+        // The first turn opener at or after the line boundary; none keeps the boundary.
+        start = boundary;
+        let mut at = boundary;
+        loop {
+            line.clear();
+            let got = reader.read_until(b'\n', &mut line).map_err(named)?;
+            if got == 0 || line.last() != Some(&b'\n') {
+                break;
+            }
+            if serde_json::from_slice::<Value>(&line).is_ok_and(|d| opens_turn(&d)) {
+                start = at;
+                break;
+            }
+            at += got as u64;
+        }
+    }
+    drop(reader);
+    file.seek(SeekFrom::Start(start)).map_err(named)?;
+    let mut reader = std::io::BufReader::with_capacity(READ_CHUNK, file.take(total - start));
+    let mut digest = fleetd_infra::crypto::Sha256Running::new();
+    let (mut out, mut read, mut number) = (Vec::new(), 0u64, 0i64);
+    loop {
+        line.clear();
+        let got = reader.read_until(b'\n', &mut line).map_err(named)?;
+        if got == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        read += got as u64;
+        number += 1;
+        digest.update(&line);
+        if let Ok(d) = serde_json::from_slice::<Value>(&line) {
+            if d.is_object() {
+                out.push((number, d));
+            }
+        }
+    }
+    let stamp = Stamp { dev: meta.dev(), ino: meta.ino(), start, size: start + read, sha256: digest.hexdigest() };
+    Ok((out, stamp, Some(crate::foldnotice::SourceWindow { tail_bytes: tail, source_bytes: total })))
+}
+
+/// A record a tail window may start at: a user message that answers no tool call (a prompt, not a tool_result) and is
+/// neither meta nor a compaction summary. Every tool_result after it answers a tool_use inside the window.
+fn opens_turn(d: &Value) -> bool {
+    let flag = |k: &str| d.get(k).and_then(Value::as_bool).unwrap_or(false);
+    d.get("type").and_then(Value::as_str) == Some("user")
+        && crate::fold::results(d).is_empty()
+        && d.pointer("/message/content").is_some_and(|c| c.is_string() || c.is_array())
+        && !flag("isMeta")
+        && !flag("isCompactSummary")
 }
 
 /// [`load`] over bytes already in hand: the child may have the file's tail, not its path.
@@ -64,6 +154,9 @@ pub fn parse(raw: &[u8]) -> Vec<Record> {
 pub struct Stamp {
     pub dev: u64,
     pub ino: u64,
+    /// The first sealed byte: 0 for a whole read, or where a tail window's first complete line starts.
+    pub start: u64,
+    /// The end of the sealed bytes (the source's length read, for a whole read; the window's last sealed byte for a tail).
     pub size: u64,
     pub sha256: String,
 }
@@ -90,11 +183,11 @@ impl Stamp {
         if read != size || std::fs::symlink_metadata(path).map(|m| m.len()).ok() != Some(size) {
             return Err(format!("{} moved while its seal was read; nothing is bound", path.display()));
         }
-        Ok(Stamp { dev, ino, size, sha256 })
+        Ok(Stamp { dev, ino, start: 0, size, sha256 })
     }
 
     pub fn still_holds(&self, now: &Stamp) -> bool {
-        self.dev == now.dev && self.ino == now.ino && now.size >= self.size && self.sha256 == now.sha256
+        self.start == 0 && now.start == 0 && self.dev == now.dev && self.ino == now.ino && now.size >= self.size && self.sha256 == now.sha256
     }
 }
 
@@ -105,11 +198,35 @@ pub fn prefix_still_holds(path: &Path, seal: &Stamp) -> Result<bool, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular file; a fold binds a file, not a link or a device", path.display()));
     }
-    let (sha256, read) = digest_prefix(file, seal.size).map_err(|e| format!("{}: {e}", path.display()))?;
-    if read != seal.size {
+    let mut file = file;
+    let (sha256, read) = digest_range(&mut file, seal.start, seal.size).map_err(|e| format!("{}: {e}", path.display()))?;
+    if read != seal.size.saturating_sub(seal.start) {
         return Err("the fold source was truncated during handoff".to_owned());
     }
     Ok(sha256 == seal.sha256)
+}
+
+/// Whether the sealed bytes `[seal.start, seal.size)` of `path` still hash to `seal.sha256` at the same file identity
+/// and a length at least `seal.size` (a tail window's post-fold proof: an append leaves the window intact).
+pub fn window_digest_holds(path: &Path, seal: &Stamp) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file; a fold binds a file, not a link or a device", path.display()));
+    }
+    if meta.dev() != seal.dev || meta.ino() != seal.ino || meta.len() < seal.size {
+        return Ok(false);
+    }
+    let (sha256, read) = digest_range(&mut file, seal.start, seal.size).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(read == seal.size.saturating_sub(seal.start) && sha256 == seal.sha256)
+}
+
+/// SHA-256 of the bytes `[start, end)` of `file` (fewer when it is shorter) and how many it read, a buffer at a time.
+pub(crate) fn digest_range(file: &mut (impl Read + std::io::Seek), start: u64, end: u64) -> std::io::Result<(String, u64)> {
+    file.seek(std::io::SeekFrom::Start(start))?;
+    digest_prefix(file, end.saturating_sub(start))
 }
 
 /// SHA-256 of the first `size` bytes of `file` (fewer when it is shorter) and how many it read, a buffer at a time.
@@ -161,6 +278,8 @@ pub struct Made {
     pub tip: Option<String>,
     pub per_char: f64,
     pub per_sig: f64,
+    /// Set when the fold read a tail window of an over-bound source instead of the whole file.
+    pub window: Option<crate::foldnotice::SourceWindow>,
 }
 
 pub fn fold_source(
@@ -179,8 +298,13 @@ pub fn fold_source(
             "only the legacy recipe's notice is ported; a lean/expert fold is refused".to_owned(),
         ));
     }
-    // ONE read of the source: the records and the seal of exactly the bytes they came from.
-    let (recs, stamp) = snapshot(path).map_err(Refused::Why)?;
+    // ONE read of the source: the records and the seal of exactly the bytes they came from. An over-bound source names
+    // a tail window (`knobs.source_tail_bytes`, the front's compaction.fold_source_tail_bytes): the last that many
+    // bytes, cut at a line boundary, fold instead of the whole file, and the notice names where earlier owner words stay.
+    let (recs, stamp, window) = snapshot_tail(path, knobs.source_tail_bytes).map_err(Refused::Why)?;
+    if let Some(w) = &window {
+        inputs.source_window = Some(w.clone());
+    }
     if recs.is_empty() {
         return Err(Refused::Why("the session is empty".to_owned()));
     }
@@ -338,8 +462,9 @@ pub fn fold_source(
         summaries_dropped: fold.drop_summaries,
         draft,
     };
-    let (verbatim, bad) = crate::foldverify::verify_with_condensed(
+    let (verbatim, bad) = crate::foldverify::verify_windowed(
         path,
+        stamp.start,
         stamp.size,
         &out,
         &walked,
@@ -361,23 +486,36 @@ pub fn fold_source(
             .to_string(),
         ));
     }
-    let after = Stamp::of(path).map_err(Refused::Why)?;
-    if after.size == stamp.size {
-        if !stamp.still_holds(&after) {
+    if stamp.start > 0 {
+        let after = std::fs::symlink_metadata(path).map_err(|e| Refused::Why(format!("{}: {e}", path.display())))?;
+        use std::os::unix::fs::MetadataExt;
+        if !after.is_file() || stamp.dev != after.dev() || stamp.ino != after.ino() || after.len() < stamp.size {
+            return Err(Refused::Why("the source was replaced or truncated after the fold snapshot".to_owned()));
+        }
+        if !window_digest_holds(path, &stamp).map_err(Refused::Why)? {
             return Err(Refused::Why("the source prefix changed after the fold snapshot".to_owned()));
         }
     } else {
-        if stamp.dev != after.dev || stamp.ino != after.ino || after.size < stamp.size {
-            return Err(Refused::Why("the source was replaced or truncated after the fold snapshot".to_owned()));
-        }
-        if !prefix_still_holds(path, &stamp).map_err(Refused::Why)? {
-            return Err(Refused::Why("the source prefix changed after the fold snapshot".to_owned()));
+        // A whole read: the SAME file at the same length holds its whole digest (`still_holds`); one that GREW holds its
+        // sealed prefix (an append is fine, a rewrite in place is not).
+        let after = Stamp::of(path).map_err(Refused::Why)?;
+        if after.size == stamp.size {
+            if !stamp.still_holds(&after) {
+                return Err(Refused::Why("the source prefix changed after the fold snapshot".to_owned()));
+            }
+        } else {
+            if stamp.dev != after.dev || stamp.ino != after.ino || after.size < stamp.size {
+                return Err(Refused::Why("the source was replaced or truncated after the fold snapshot".to_owned()));
+            }
+            if !prefix_still_holds(path, &stamp).map_err(Refused::Why)? {
+                return Err(Refused::Why("the source prefix changed after the fold snapshot".to_owned()));
+            }
         }
     }
     Ok(Made {
         records: out,
         source: source_id,
-        read_bytes: stamp.size,
+        read_bytes: stamp.size.saturating_sub(stamp.start),
         read_lines,
         size,
         estimate: est_total,
@@ -388,6 +526,7 @@ pub fn fold_source(
         tip,
         per_char,
         per_sig: est.cal.per_sig,
+        window,
     })
 }
 

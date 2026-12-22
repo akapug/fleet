@@ -8,7 +8,7 @@ exclude = ["patched"]
 rquickjs-sys = { path = "patched/rquickjs-sys" }
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -19,6 +19,19 @@ license = "AGPL-3.0-only"
 # check that reads this table, as the edit-time check does, judges an edited.rs file with those same lints.
 [workspace.metadata.check]
 clippy = "-D warnings"
+
+# What a package's tests need of the node they run on, as KIND=VALUE requirements its probe must measure (a Python test
+# module's FAB_NEEDS, for a Cargo package). fabd adds them to a job that may run the package's tests: a cargo test that
+# selects it, or a test job whose steps are scripts of this tree, as the land gate's are (fleetd-fab requirements.rs
+# selected_test_needs; placement.require_test_needs false turns it off). The host facts the probe measures are listed at
+# requirements.rs HOST_FACT: user_slice_cpu (fleetd-fab's node_probe_sensor real-host test reads the cpu controller
+# /sys/fs/cgroup/user.slice delegates, which a node without systemd has no user.slice to give) and unix_sock_diag (the
+# live sock_diag dumps of fleetd-infra's sockdiag tests and fleetd-bones' hotfix_6b1d8bf74fa0, which a kernel without
+# unix_diag refuses with ENOENT).
+[workspace.metadata.fab.test_needs]
+fleetd-bones = ["host_fact=unix_sock_diag"]
+fleetd-fab = ["host_fact=user_slice_cpu"]
+fleetd-infra = ["host_fact=unix_sock_diag"]
 
 [profile.dev]
 debug = "line-tables-only"

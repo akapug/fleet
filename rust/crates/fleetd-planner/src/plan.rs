@@ -15,7 +15,6 @@ const HOLD_SHIPPED_S: f64 = 15.0;
 /// The declared divergence that owns the sections this duty has no reader for (ledger/divergences.jsonl).
 const DIVERGENCE: &str = "ledger/divergences.jsonl fleet-plan-sections-unbound";
 const GOAL_UNREAD: &str = "the goal loop's gates and big asks have no reader in fleet 0.1 yet";
-const SEATS_UNREAD: &str = "no free-slots reader is joined to the plan's pools in fleet 0.1 yet";
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
@@ -101,7 +100,6 @@ impl Plan {
             doc.insert("items".into(), Value::Array(kept));
         }
         doc.insert("planner".into(), json!({"state": "UNKNOWN", "why": format!("no planner is bound to this fleetd ({DIVERGENCE})")}));
-        doc.insert("picks".into(), json!({"state": "UNKNOWN", "why": format!("custody is not bound ({DIVERGENCE})"), "items": null, "trust": null}));
         doc
     }
 
@@ -129,11 +127,18 @@ impl Plan {
 
 pub fn read(root: &Path, sources: &Sources, s: &Settings, project: Option<&str>, now: f64) -> Map<String, Value> {
     let mut doc = pull(sources, project);
+    // One read of the free lanes and one of the register serve the pool section and the picks, so both say one instant.
+    let seats = crate::reading::fresh_headroom(root, now);
+    let mut register = crate::capacity::read_register_with_front(root, s);
+    if let Ok(ref mut reg) = register {
+        crate::capacity::check_recorded_families(reg, s);
+    }
     let custody = json!({"state": "UNKNOWN", "why": "custody is not bound", "active": null});
     let digest = sources.digest.as_ref()
         .map_or_else(|| json!({"state": "UNKNOWN", "why": "actuator receipts are not bound", "items": null}), |d| d());
     for (key, value) in [
-        ("headroom", headroom(root, s, now)),
+        ("headroom", headroom(root, s, &seats, &register, now)),
+        ("picks", picks(sources, s, &seats, &register, project, now)),
         ("big_asks", json!({"state": "UNKNOWN", "why": GOAL_UNREAD, "records": null})),
         ("gates", json!({"state": "UNKNOWN", "why": GOAL_UNREAD, "items": [], "source": null})),
         ("custody", custody),
@@ -178,16 +183,173 @@ fn reliability(s: &Settings) -> Value {
     json!({"state": "UNKNOWN", "why": "no reliability reader is bound", "window_s": window, "low": low, "seats": {}})
 }
 
-fn headroom(root: &Path, s: &Settings, now: f64) -> Value {
+/// What [`crate::reading::fresh_headroom`] answers: the fresh memos and each seat's headroom, or why none read.
+type Seats = Result<(Vec<crate::reading::Memo>, std::collections::BTreeMap<String, crate::reading::SeatHeadroom>), String>;
+/// The seat register as crate::capacity reads it (each seat's record: its explicit pool, its role).
+type Register = Result<std::collections::BTreeMap<String, crate::capacity::Seat>, String>;
+
+/// A seat's register record, when the register read and holds one.
+fn record<'a>(register: &'a Register, seat: &str) -> Option<&'a Map<String, Value>> {
+    register.as_ref().ok()?.get(seat)?.record.as_ref()?.as_object()
+}
+
+fn headroom(root: &Path, s: &Settings, seats: &Seats, register: &Register, now: f64) -> Value {
     let says = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, now));
     let pools = crate::pools::read_pools(&s.path(root, "planner.pace_record"), now,
                                          s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64,
                                          s.number("vendorread.max_age_s").unwrap_or(2400.0), Some(&says));
-    match pools {
-        Err(why) => json!({"state": "UNKNOWN", "rooms": null, "unpooled": null, "why": why, "projected_at": now}),
-        Ok(pools) => json!({"state": "OK", "rooms": crate::offboard::drop_pools(pools, s).0.iter().map(|p| pool_headroom(&p.room)).collect::<Vec<_>>(),
-                            "unpooled": [], "why": null, "projected_at": now, "seats_why": SEATS_UNREAD}),
+    let pools = match pools {
+        Err(why) => return json!({"state": "UNKNOWN", "rooms": null, "unpooled": null, "why": why, "projected_at": now}),
+        Ok(pools) => crate::offboard::drop_pools(pools, s).0,
+    };
+    let rooms: Vec<&Map<String, Value>> = pools.iter().map(|p| &p.room).collect();
+    let mut by_pool: Vec<Vec<Value>> = vec![Vec::new(); rooms.len()];
+    let mut unpooled = Vec::new();
+    if let Ok((memos, head)) = seats {
+        for memo in memos {
+            let reg_seat = register.as_ref().ok().and_then(|r| r.get(&memo.name));
+            let pool = record(register, &memo.name).and_then(|r| r.get("pool")).and_then(Value::as_str).filter(|p| !p.is_empty());
+            let family = memo.family.as_deref().or_else(|| reg_seat.and_then(|x| x.family.as_deref().ok()));
+            let project = memo.project.as_deref().or_else(|| reg_seat.and_then(|x| x.project.as_deref()));
+            let lane = seat_lane(&memo.name, head.get(&memo.name));
+            match window_pool(&memo.name, family, project, pool, &rooms, s) {
+                Some(i) => by_pool[i].push(lane),
+                None => unpooled.push(lane),
+            }
+        }
     }
+    let rooms: Vec<Value> = rooms.iter().zip(by_pool).map(|(room, lanes)| pool_headroom(room, lanes)).collect();
+    json!({"state": "OK", "rooms": rooms, "unpooled": unpooled, "why": null, "projected_at": now,
+           "seats_why": seats.as_ref().err()})
+}
+
+fn window_pool(name: &str, family: Option<&str>, project: Option<&str>, pool: Option<&str>, rooms: &[&Map<String, Value>],
+               s: &Settings) -> Option<usize> {
+    let family = family.filter(|f| !f.is_empty())?;
+    let canon = crate::modes::family_word(family, s);
+    let text = |r: &Map<String, Value>, k: &str| r.get(k).and_then(Value::as_str).map(str::to_owned);
+    let claims = |r: &Map<String, Value>, who: &str| r.get("seats").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v == who));
+    let same_family = |r: &Map<String, Value>| {
+        let theirs = text(r, "family");
+        theirs.as_deref() == Some(family)
+            || theirs.as_deref().is_some_and(|f| crate::modes::family_word(f, s) == canon)
+            || claims(r, family)
+            || claims(r, &canon)
+            || claims(r, name)
+    };
+    let candidates: Vec<usize> = (0..rooms.len())
+        .filter(|&i| rooms[i].get("pool_id").is_some_and(truthy) && !rooms[i].get("quota_group").is_some_and(truthy))
+        .collect();
+    let homed: Vec<usize> = candidates.iter().copied().filter(|&i| {
+        rooms[i].get("homed") == Some(&Value::Bool(true)) && project.is_some_and(|p| text(rooms[i], "project").as_deref() == Some(p))
+            && same_family(rooms[i])
+    }).collect();
+    let mut matches: Vec<usize> = candidates.iter().copied().filter(|&i| match pool {
+        Some(p) => text(rooms[i], "pool_id").as_deref() == Some(p) || text(rooms[i], "name").as_deref() == Some(p),
+        None => text(rooms[i], "scope").as_deref() == Some("shared") && same_family(rooms[i]),
+    }).collect();
+    if pool.is_none() && !homed.is_empty() {
+        matches = homed;
+    }
+    if matches.len() > 1 {
+        let named: Vec<usize> = matches.iter().copied().filter(|&i| claims(rooms[i], name)).collect();
+        let fam: Vec<usize> = matches.iter().copied().filter(|&i| claims(rooms[i], family) || claims(rooms[i], &canon)).collect();
+        matches = if !named.is_empty() { named } else if !fam.is_empty() { fam } else { matches };
+    }
+    match matches.as_slice() {
+        [one] if same_family(rooms[*one]) => Some(*one),
+        _ => None,
+    }
+}
+
+fn seat_lane(seat: &str, head: Option<&crate::reading::SeatHeadroom>) -> Value {
+    let free = head.and_then(|h| h.free_lanes);
+    json!({"seat": seat, "free": free, "running": head.and_then(|h| h.running), "cap": head.and_then(|h| h.cap),
+           "why": free.is_none().then_some("no free-lane reading (the resident's slots memo did not read)")})
+}
+
+fn picks(sources: &Sources, s: &Settings, seats: &Seats, register: &Register, project: Option<&str>, now: f64) -> Value {
+    let unknown = |why: String| json!({"state": "UNKNOWN", "why": why, "items": null, "unpicked": null, "unswitched": null});
+    let (memos, head) = match seats {
+        Ok((memos, head)) => (memos, head),
+        Err(why) => return unknown(format!("no seat's free lanes read ({why})")),
+    };
+    let Some(read) = sources.tasks.as_ref() else { return unknown("no task fold is bound".into()) };
+    let rows = match crate::familyboard::rank_rows(read) {
+        Ok(rows) => rows,
+        Err(why) => return unknown(format!("the task fold did not read ({why})")),
+    };
+    let rank = fleetd_tasks::placer::FoldRank::new(&rows, now);
+    let (on, _) = fleetd_tasks::placer::switched_on(&s.words("places.projects"));
+    let title = |id: &str| rows.iter().find(|r| r["id"].as_str() == Some(id)).map_or(Value::Null, |r| r["title"].clone());
+    let seat_project = |seat: &str| {
+        memos.iter().find(|m| m.name == seat).and_then(|m| m.project.as_deref())
+            .or_else(|| register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.project.as_deref()))
+    };
+    let (mut taken, mut items, mut unpicked, mut unswitched) = (std::collections::BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
+    struct PickSeat<'a> {
+        seat: &'a str,
+        free: i64,
+        pos: (usize, usize),
+        projects: Vec<String>,
+    }
+    let mut candidates: Vec<PickSeat<'_>> = Vec::new();
+    for (seat, h) in head {
+        let Some(free) = h.free_lanes.filter(|f| *f > 0) else { continue };
+        let matched: Vec<(usize, usize, String)> = on.iter().enumerate()
+            .filter_map(|(pi, (p, names))| names.iter().position(|n| n == seat).map(|si| (pi, si, p.clone())))
+            .collect();
+        if matched.is_empty() {
+            if project.is_none_or(|want| seat_project(seat).is_none_or(|p| p == want)) {
+                unswitched.push(json!({"seat": seat, "free": free}));
+            }
+            continue;
+        }
+        let scoped: Vec<(usize, usize, String)> = matched.into_iter()
+            .filter(|(_, _, p)| project.is_none_or(|want| want == p.as_str()))
+            .collect();
+        let Some(&(pi, si, _)) = scoped.first() else { continue };
+        let projects: Vec<String> = scoped.into_iter().map(|(_, _, p)| p).collect();
+        candidates.push(PickSeat { seat: seat.as_str(), free, pos: (pi, si), projects });
+    }
+    // Match Placer::order: seats with the most free lanes first, ties broken by `places.projects` word order.
+    candidates.sort_by(|a, b| b.free.cmp(&a.free).then(a.pos.cmp(&b.pos)).then(a.seat.cmp(b.seat)));
+    for PickSeat { seat, free, projects, .. } in candidates {
+        // The placer's role test (placer.rs `role_eligible`): an unread register record or role, or a non-worker role,
+        // fails closed and is never a build slot.
+        let role = match register {
+            Err(why) => Err(format!("its role did not read (the register: {why})")),
+            Ok(reg) => match reg.get(seat) {
+                None => Err("its role did not read (no register record)".to_owned()),
+                Some(entry) => match entry.record.as_ref().and_then(Value::as_object) {
+                    None => Err("its role did not read (the register record did not read)".to_owned()),
+                    Some(rec) => match rec.get("role") {
+                        None | Some(Value::Null) => Ok(String::new()),
+                        Some(Value::String(r)) => Ok(r.trim().to_owned()),
+                        Some(other) => Err(format!("its role did not read (role is not text: {other})")),
+                    },
+                },
+            },
+        };
+        let why = match role {
+            Err(why) => Some(why),
+            Ok(role) if !(role.is_empty() || role.eq_ignore_ascii_case("worker")) => Some(format!("its role is {role}, not a worker's (not a build slot)")),
+            Ok(_) => None,
+        };
+        if let Some(why) = why {
+            unpicked.push(json!({"seat": seat, "free": free, "why": why}));
+            continue;
+        }
+        match rank.next_up(seat, &projects).into_iter().find(|id| !taken.contains(id)) {
+            Some(id) => {
+                items.push(json!({"row": id, "seat": seat, "title": title(&id), "free": free}));
+                taken.insert(id);
+            }
+            None => unpicked.push(json!({"seat": seat, "free": free,
+                "why": format!("no listed row: no open place:listed row of {} is feasible for it and untaken", projects.join(", "))})),
+        }
+    }
+    json!({"state": "OK", "why": null, "items": items, "unpicked": unpicked, "unswitched": unswitched})
 }
 
 fn num(v: Option<&Value>) -> Option<f64> {
@@ -199,7 +361,7 @@ fn text_or<'a>(room: &'a Map<String, Value>, key: &str, default: &'a str) -> &'a
     room.get(key).and_then(Value::as_str).filter(|t| !t.is_empty()).unwrap_or(default)
 }
 
-fn pool_headroom(room: &Map<String, Value>) -> Value {
+fn pool_headroom(room: &Map<String, Value>, seats: Vec<Value>) -> Value {
     let quota = room.get("quota_known") == Some(&Value::Bool(true));
     let left = num(room.get("left_pct")).filter(|_| quota);
     let room_why = left.is_none().then(|| text_or(room, "says", "no pool reading").to_owned());
@@ -224,7 +386,7 @@ fn pool_headroom(room: &Map<String, Value>) -> Value {
            "room_pct": left, "room_why": room_why,
            "takeability": if room.contains_key("takeability_known") { json!(takeable) } else { Value::Null },
            "takeability_why": takeability_why, "burn_pct_h": burn, "pace_why": pace_why, "reset_h": reset_h,
-           "seats": [], "why": if why.is_empty() { Value::Null } else { json!(why.join("; ")) },
+           "seats": seats, "why": if why.is_empty() { Value::Null } else { json!(why.join("; ")) },
            "says": field("says"), "source": field("source"), "accounts": field("accounts_said")})
 }
 
@@ -278,9 +440,47 @@ fn pool_lines(headroom: &Value) -> Vec<String> {
         if truthy(&room["accounts"]) {
             out.push(format!("    accounts: {}", say(room.get("accounts"))));
         }
-        if seats_why.is_none() {
+        let lanes = room["seats"].as_array().cloned().unwrap_or_default();
+        out.extend(lanes.iter().map(|lane| format!("    {}: {}", say(lane.get("seat")), lane_text(lane))));
+        if lanes.is_empty() && seats_why.is_none() {
             out.push("    no seat draws this pool (a shared family pool)".into());
         }
+    }
+    for lane in headroom["unpooled"].as_array().into_iter().flatten() {
+        out.push(format!("  {} (no single pool is proven its own): {}", say(lane.get("seat")), lane_text(lane)));
+    }
+    out
+}
+
+fn lane_text(lane: &Value) -> String {
+    let Some(free) = lane["free"].as_i64() else {
+        return format!("UNKNOWN free lanes ({})", say(lane.get("why")));
+    };
+    let of = |k: &str| lane[k].as_i64().map_or("UNKNOWN".to_owned(), |n| n.to_string());
+    format!("{free} free lane{} (running {} of cap {})", if free == 1 { "" } else { "s" }, of("running"), of("cap"))
+}
+
+fn pick_lines(picks: &Value) -> Vec<String> {
+    if picks["state"] != "OK" {
+        return vec![format!("Picks (the placer's claim): UNKNOWN: {}", say(picks.get("why")))];
+    }
+    let mut out = vec!["Picks (the placer's claim: one listed row per seat with free lanes, in its rank; it places each at its next \
+                        pass where places.projects switches the seat on):".to_owned()];
+    let items = picks["items"].as_array().cloned().unwrap_or_default();
+    for p in &items {
+        let title = p["title"].as_str().map_or(String::new(), |t| cut(t, 70));
+        out.push(format!("  {} -> {} [{} free] {title}", say(p.get("row")), say(p.get("seat")), say(p.get("free"))));
+    }
+    if items.is_empty() {
+        out.push("  No seat with free width has an eligible queued row.".into());
+    }
+    for u in picks["unpicked"].as_array().into_iter().flatten() {
+        out.push(format!("  {}: {} free, no pick: {}", say(u.get("seat")), say(u.get("free")), say(u.get("why"))));
+    }
+    let off: Vec<String> = picks["unswitched"].as_array().into_iter().flatten()
+        .map(|u| format!("{} ({})", say(u.get("seat")), say(u.get("free")))).collect();
+    if !off.is_empty() {
+        out.push(format!("  free lanes on seats places.projects does not switch on: {}", off.join(", ")));
     }
     out
 }
@@ -288,11 +488,8 @@ fn pool_lines(headroom: &Value) -> Vec<String> {
 pub fn lines(doc: &Map<String, Value>) -> Vec<String> {
     let section = |k: &str| doc.get(k).cloned().unwrap_or_else(|| json!({"state": "UNKNOWN", "why": "not read"}));
     let planner = section("planner");
-    let picks = section("picks");
-    let mut out = vec![
-        format!("Planner (main's read-out): {}: {}", say(planner.get("state")), say(planner.get("why"))),
-        format!("Picks (custody's claim): UNKNOWN: {}", say(picks.get("why"))),
-    ];
+    let mut out = vec![format!("Planner (main's read-out): {}: {}", say(planner.get("state")), say(planner.get("why")))];
+    out.extend(pick_lines(&section("picks")));
     out.extend(pool_lines(&section("headroom")));
     let asks = section("big_asks");
     let asks_why = asks.get("why").filter(|w| truthy(w)).map_or(String::new(), |w| format!(": {}", cut(&say(Some(w)), 240)));

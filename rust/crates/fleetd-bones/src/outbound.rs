@@ -28,7 +28,7 @@ const TICK_SEAT_HEALTH: &str = "timer:kernel:tick:seat-health";
 const TICK_IDLE_SEAT: &str = "timer:kernel:tick:idle-seat";
 const TYPES: [&str; 5] = [KIND, ANSWERED, "seat.health", "seat.idle", "seat.width"];
 
-pub type Owed = Arc<dyn Fn(&str) -> (BTreeMap<(String, String), String>, Option<String>) + Send + Sync>;
+pub type Owed = Arc<dyn Fn(&str, &str, &str) -> (Option<String>, Option<String>) + Send + Sync>;
 /// `read()` -> {folded seat: (row time, room)} off the chat-asks source; Err is "the chat rooms did not read".
 pub type LastRows = Arc<dyn Fn() -> Result<BTreeMap<String, (f64, Option<String>)>, String> + Send + Sync>;
 /// `pending.bind_send_state`'s reader shape (fleetd_chat::pending::SendStateFn is the same type).
@@ -203,8 +203,7 @@ fn still_owed(
     let Some(owed) = owed else {
         return (None, Some("no pending reader is bound".into()));
     };
-    let (pairs, why) = owed(sender);
-    let st = pairs.get(&(aid.to_string(), target.to_string())).cloned();
+    let (st, why) = owed(sender, aid, target);
     if st.is_some() || why.is_none() {
         (st, None)
     } else {

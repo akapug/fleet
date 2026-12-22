@@ -29,6 +29,13 @@ const REFUSED_PREFIX: &str = "fab: REFUSED ";
 const JOB_OUTPUT_CAP: usize = 16 * 1024 * 1024;
 const UNSUBMITTED_RETRIES: usize = 2;
 const FLAKE_BASE_PATIENCE: &str = "tasks.trunk_keeper.flake_base_patience_s";
+/// The incremental lock's poll interval: far under the shortest wait bound (tasks.trunk_keeper.incremental_lock_s,
+/// catalog floor 1 s), so a waiter notices the holder's release promptly without spinning.
+const INCREMENTAL_LOCK_POLL: Duration = Duration::from_millis(25);
+/// The watchdog-confirm threshold on tasks.trunk_keeper.watchdog_confirms: only the strictest catalog value (3)
+/// makes a confirm read count watchdog kills; 1-2 confirms are too few sightings to attribute a kill.
+const CONFIRM_WATCHDOG_MIN: i64 = 3;
+const CODE_BREAK_MIN_HOSTS: i64 = 2;
 
 struct BaseBoundedRunner<'a> {
     inner: &'a dyn JobRunner,
@@ -236,7 +243,7 @@ fn all_modules(groups: &[(Vec<String>, Vec<String>)]) -> Vec<String> {
 fn filter_groups(groups: &[(Vec<String>, Vec<String>)], wanted: &BTreeSet<String>) -> NeedGroups {
     groups.iter().map(|(n, ms)| (n.clone(), ms.iter().filter(|m| wanted.contains(*m)).cloned().collect::<Vec<_>>())).filter(|(_, ms)| !ms.is_empty()).collect()
 }
-fn try_pass_lock(state_dir: &Path, name: &str) -> Result<Option<LockGuard>, String> {
+pub(crate) fn try_pass_lock(state_dir: &Path, name: &str) -> Result<Option<LockGuard>, String> {
     let lock_path = state_dir.join(name);
     std::fs::create_dir_all(state_dir.join(".state")).map_err(|e| format!("creating .state: {e}"))?;
     match LockGuard::try_exclusive(&lock_path) {
@@ -676,7 +683,7 @@ fn execute_requests(
     for req in reqs {
         let send = |argv: &[String]| {
             let left = deadline.map_or(job_wall, |end| job_wall.min(end.saturating_duration_since(Instant::now())));
-            if left < Duration::from_secs(1) { return None; }
+            if left < Duration::from_secs(conf.min_job_s.max(0) as u64) { return None; }
             Some(runner.run_job(argv, left))
         };
         let Some(mut ans) = send(&req.argv) else {
@@ -1003,7 +1010,7 @@ pub(crate) fn judge_with(
                 top: &top_s, sha, tag: if opts.again { "judge-reread-independent" } else { "confirm" },
                 exists: opts.exists, alone: true, exclude: excl,
                 tests: (!selection.is_empty()).then_some(&selection),
-                confirm_watchdog: conf.watchdog_confirms > 2, caller_exclusions: Some(&[]), ..PassAsk::default()
+                confirm_watchdog: conf.watchdog_confirms >= CONFIRM_WATCHDOG_MIN, caller_exclusions: Some(&[]), ..PassAsk::default()
             };
             let confirm_reqs = plan_with_custody(&confirm_groups, &confirm_ask)?;
             let mut conf_seen = JudgeSeen::default();
@@ -1345,7 +1352,7 @@ fn flake_base_failures(
 
 fn code_breaks(seen: &JudgeSeen, again: &JudgeSeen, candidates: &BTreeSet<String>, hosts_min: i64) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    if hosts_min < 2 {
+    if hosts_min < CODE_BREAK_MIN_HOSTS {
         return out;
     }
     let mut reached: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -1376,6 +1383,30 @@ fn code_breaks(seen: &JudgeSeen, again: &JudgeSeen, candidates: &BTreeSet<String
     out
 }
 
+fn record_flaked(state_dir: &Path, flaky: &BTreeSet<String>, tip: &str, now: f64) -> Result<(), String> {
+    if flaky.is_empty() {
+        return Ok(());
+    }
+    let tests: Vec<&str> = flaky.iter().map(String::as_str).collect();
+    let row = json!({
+        "v": 1, "event": "FLAKED", "sha": tip, "tests": tests,
+        "node": Value::Null, "cause": "UNEXPLAINED", "by": BY,
+        "ts": fleetd_infra::time::epoch_ts_f64(now),
+    });
+    super::state::append_flaked(state_dir, &row)
+}
+
+/// A judging pass's end (`finished_at` Some: the wall clock it ended at): `running` goes and the record's
+/// [`FINISHED_AT`] names the end, whatever the verdict, so a reader tells a keeper that keeps finishing runs on a
+/// busy main from one that has stopped (the resident `trunk-keeper-overdue` incident). None: a publication that ends no
+/// pass (an incremental rejudge's provisional reading) leaves both.
+fn end_pass(state: &mut Map<String, Value>, finished_at: Option<f64>) {
+    if let Some(at) = finished_at {
+        state.remove("running");
+        state.insert(FINISHED_AT.into(), json!(at));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish(
     state_dir: &Path,
@@ -1388,7 +1419,7 @@ fn publish(
     log_rel: &str,
     suite_count: usize,
     conf: &Conf,
-    ends_pass: bool,
+    finished_at: Option<f64>,
     incremental: Option<Value>,
 ) -> Result<(bool, Map<String, Value>), String> {
     let bound = git_bound(conf);
@@ -1402,14 +1433,14 @@ fn publish(
         let red_vec: Vec<String> = seen.red.iter().cloned().collect();
         let unread_vec: Vec<String> = seen.unread.iter().cloned().collect();
         let nodes_vec: Vec<String> = seen.nodes.iter().cloned().collect();
-        let coverage = if ends_pass { suite_count } else { seen.module_nodes.len().max(1) };
+        let coverage = if finished_at.is_some() { suite_count } else { seen.module_nodes.len().max(1) };
 
         if stale {
             is_current = false;
             if let Some(j) = obj_map_mut(&mut state, "judged") {
                 j.insert("keeper_published_at".into(), json!(published_at));
             }
-            if ends_pass { state.remove("running"); }
+            end_pass(&mut state, finished_at);
             save_state(state_dir, &mut state)?;
             let sup = obj_map(&state, "judged").and_then(|j| obj_str(j, "sha"));
             let row = json!({
@@ -1521,9 +1552,10 @@ fn publish(
             "by": BY, "current": true,
         });
         state.insert("judged".into(), Value::Object(judged));
-        if ends_pass { state.remove("running"); }
+        end_pass(&mut state, finished_at);
         save_state(state_dir, &mut state)?;
         append_verdict(state_dir, &row)?;
+        record_flaked(state_dir, &seen.flaky, tip, now)?;
         Ok(state)
     })?;
     Ok((is_current, final_state))
@@ -1581,6 +1613,7 @@ fn verdict_inner(
     unit_timeout_s: i64,
     runner: &dyn JobRunner,
 ) -> Result<(Vec<String>, Map<String, Value>), String> {
+    let began = Instant::now();
     let (reference, tip) = fetch_and_tip(top, conf)?;
     let mut state = load(state_dir)?;
     let judged = obj_map(&state, "judged").cloned().unwrap_or_default();
@@ -1615,7 +1648,7 @@ fn verdict_inner(
         return Err(format!("the selected suite at {} contains no test modules", short(&tip)));
     }
     let (walls, cores, speeds) = (read_walls(state_dir)?, read_cores(state_dir)?, keeper_speeds(state_dir, conf, now)?);
-    let load_map = runner.capacity(Duration::from_secs(30)).unwrap_or_default();
+    let load_map = runner.capacity(Duration::from_secs(conf.capacity_timeout_s.max(1) as u64)).unwrap_or_default();
     let fabric = part_slots(conf, &load_map, &speeds);
 
     let prior_plans: BTreeMap<String, Vec<String>> = obj_map(&state, "running")
@@ -1702,7 +1735,8 @@ fn verdict_inner(
     };
     let (log_rel, unwritten) = rec.keep(state_dir, &log_rel);
     let first_n = seen.red.iter().filter(|t| seen.first_sight.contains(*t)).count();
-    let (current, published) = publish(state_dir, top, &seen, &tip, &tree_oid, now, now, &log_rel, suite_count, conf, true, None)?;
+    let ended = now + began.elapsed().as_secs_f64();
+    let (current, published) = publish(state_dir, top, &seen, &tip, &tree_oid, now, now, &log_rel, suite_count, conf, Some(ended), None)?;
     let all_mods: BTreeSet<String> = all_modules(&groups).into_iter().collect();
     let _ = write_walls(state_dir, &walls, &seen.walls, &all_mods);
 
@@ -1757,7 +1791,7 @@ pub(crate) fn chase(
     let _guard = if wait {
         let lock_path = state_dir.join(INCREMENTAL_LOCK);
         std::fs::create_dir_all(state_dir.join(".state")).map_err(|e| format!("creating .state: {e}"))?;
-        LockGuard::exclusive_until(&lock_path, Instant::now() + Duration::from_secs(300), Duration::from_millis(25))
+        LockGuard::exclusive_until(&lock_path, Instant::now() + Duration::from_secs(conf.incremental_lock_s.max(1) as u64), INCREMENTAL_LOCK_POLL)
             .map_err(|e| format!("acquiring {}: {e}", lock_path.display()))?
     } else {
         let Some(g) = try_pass_lock(state_dir, INCREMENTAL_LOCK)? else {
@@ -1832,7 +1866,7 @@ pub(crate) fn chase(
             "recovered": {"modules": [], "lands": []},
             "lands": [{"sha": tip, "said": "PASS", "selection": "own"}],
         }));
-        let (_current, published) = publish(state_dir, top, &seen, &tip, &tree_oid, now, now, &log_rel, suite_count, conf, false, proof)?;
+        let (_current, published) = publish(state_dir, top, &seen, &tip, &tree_oid, now, now, &log_rel, suite_count, conf, None, proof)?;
         lines.push(format!(
             "keeper: incremental rejudge on main {}: {} module(s), {} red, {} unread",
             short(&tip), wanted_vec.len(), seen.red.len(), seen.unread.len()

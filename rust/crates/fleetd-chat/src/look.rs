@@ -82,14 +82,19 @@ pub fn rest_of(store: &ChatStore, seat: &str, now: f64) -> (bool, Option<f64>) {
 }
 
 pub fn rest_refusal(store: &ChatStore, seat: &str, now: f64, hold_s: f64) -> Option<String> {
-    use fleetd_seats::wake::{rest, Reader};
-    let held = match rest_record(store, &store.settings(), seat) {
-        Reader::Absent => return None,
-        Reader::Read(rec) if rest::over(&rec, now) || rec.until.is_some_and(|until| until <= now + hold_s) => return None,
-        Reader::Read(rec) => rest::phrase(&rec),
-        Reader::Unknown(why) => format!("held by a rest record that will not read ({why})"),
-    };
+    let held = rest_holds_waits(store, seat, now, hold_s)?;
     Some(format!("fleet chat wait for {seat}: {seat} is {held}, so its waiter does not re-arm and nothing was armed. Finish the step in hand, checkpoint, and end your turn; the rest's end (`fleet seat rest {seat} --end`) brings the seat back."))
+}
+
+/// The one rest test both of a resting seat's doors ask: `Some(the rest's phrase)` when `seat` rests past a wait of `hold_s` (an open-ended rest, an `until` beyond the hold, or a record that will not read), else None.
+pub fn rest_holds_waits(store: &ChatStore, seat: &str, now: f64, hold_s: f64) -> Option<String> {
+    use fleetd_seats::wake::{rest, Reader};
+    match rest_record(store, &store.settings(), seat) {
+        Reader::Absent => None,
+        Reader::Read(rec) if rest::over(&rec, now) || rec.until.is_some_and(|until| until <= now + hold_s) => None,
+        Reader::Read(rec) => Some(rest::phrase(&rec)),
+        Reader::Unknown(why) => Some(format!("held by a rest record that will not read ({why})")),
+    }
 }
 
 fn rest_aside(store: &ChatStore, seat: &str, st: &mut doorbell::DoorbellState, now: f64) -> (Aside, Option<f64>) {
@@ -199,5 +204,5 @@ fn keep(store: &ChatStore, seat: &str, st: &doorbell::DoorbellState) {
 
 /// Epoch seconds now, as the doorbell keeps time.
 pub fn epoch_now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 / 1e9)
 }

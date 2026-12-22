@@ -14,8 +14,10 @@ func TestSeatNamesLocalUsageDescribesProjectFamilyCanon(t *testing.T) {
 		"<project>-<family>",
 		"seats.name_families",
 		"morph-kimik31 is <project>-kimi",
-		"<current> -> <canonical> (rename at next relaunch)",
+		"<current>: differs from pattern <canonical> (kept)",
+		"owner-chosen names set with fleet seat rename as KEPT (not drift)",
 		"<current> -> UNKNOWN (<why>)",
+		"nothing renames an existing seat",
 		"fleet seat add, a seat's first fleet seat spawn and fleet chat seat rename refuse a new name off the canon",
 	} {
 		if !strings.Contains(usage, want) {
@@ -26,6 +28,8 @@ func TestSeatNamesLocalUsageDescribesProjectFamilyCanon(t *testing.T) {
 		"<provider>-<account short>-<model>",
 		"account table proposes",
 		"unbound seat is UNKNOWN",
+		"rename at next relaunch",
+		"relaunch",
 	} {
 		if strings.Contains(usage, retired) {
 			t.Errorf("localUsage(\"fleet seat names\") still mentions retired text %q:\n%s", retired, usage)
@@ -55,5 +59,8 @@ func TestSeatNamesLocalUsageDescribesProjectFamilyCanon(t *testing.T) {
 	}
 	if strings.Contains(rendered, "<provider>-<account short>-<model>") {
 		t.Errorf("rendered --help output still contains retired account-short canon:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "relaunch") {
+		t.Errorf("rendered --help output still promises a relaunch rename:\n%s", rendered)
 	}
 }

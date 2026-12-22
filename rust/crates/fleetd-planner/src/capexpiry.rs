@@ -4,11 +4,18 @@
 //! carrying a `valid_until` is told to its owners twice, once when its day ends within `capacity.expiry_notice_lead_s`
 //! (PRE) and once when it has ended (EXPIRED). A word first seen already ended is told EXPIRED alone. Owners: a word naming
 //! a register seat goes to that seat and to the lead its record names; a family budget goes to its split seats and their
-//! leads; any other word (a family, a provider, the pool) goes to the escalation lead, else to the owner's phone.
+//! leads; each goes to the seat that set it, and to every seat running helpers whose cap falls with it. A word none of
+//! these own goes to the escalation lead, else to the owner's phone. It names what each seat's cap falls to, and the
+//! helpers that seat runs now when they are more than that.
+//!
+//! Every other setting that ends by itself (settingends.rs: a timed write, a word with its own end) in the fleet and the
+//! fab settings is told PRE the same way, to the seat that set it and the seats the change names. A write shorter than
+//! twice the lead is told at half its span, so a one-hour dose is not told as it is written; one shorter than the lead
+//! that names nobody is a machine's own window and is told to nobody.
 //!
 //! Each (kind, name, valid_until, phase) is told once: `capacity.expiry_notice_state_file` records it once a tell took
-//! it, and each tell carries that same key, so a retry after a lost record writes no second row (its words are fixed for
-//! the key). A record whose word left the settings is dropped.
+//! it, and each tell carries that same key, so a retry after a lost record writes no second row (the state file keeps
+//! its first words until every recipient took them, since the counts move and a keyed row refuses other words). A record whose word left the settings is dropped.
 //!
 //! FAIL CLOSED: settings that do not read, an owner zone that did not load (a UTC day would end hours early), an unreadable
 //! seat register, an invalid state bound, or a state file that does not read tell nothing and say UNKNOWN; a word is never
@@ -19,7 +26,8 @@
 //! ("word expired <day> (<word>)") beside the cap it fell to.
 
 use crate::burnreset::Doors;
-use crate::capacity::Inputs;
+use crate::capacity::{Cap, Inputs, Limit};
+use crate::settingends::{ends, Ends};
 use crate::words::State;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -133,6 +141,9 @@ pub fn expired_word(inputs: &Inputs, seat: &str, family: Option<&str>) -> Option
 struct Told {
     #[serde(default)]
     told: BTreeMap<String, f64>,
+    /// The words and the recipients of each notice some recipient has not taken yet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    words: BTreeMap<String, (String, Vec<String>)>,
 }
 
 fn load(path: &Path, max: u64) -> Result<Told, String> {
@@ -157,8 +168,9 @@ fn record_lead(inputs: &Inputs, seat: &str) -> Option<String> {
     (!lead.is_empty() && lead != seat).then(|| lead.to_owned())
 }
 
-/// The seats a notice goes to (in order, once each); empty when no seat owns it.
-fn owners(inputs: &Inputs, d: &Due, escalation: Option<String>) -> Vec<String> {
+/// The seats a notice goes to (in order, once each): the word's seats and their leads, then `more` (who set it, who it
+/// hits); empty when no seat owns it.
+fn owners(inputs: &Inputs, d: &Due, more: &[String], escalation: Option<String>) -> Vec<String> {
     let reg = inputs.register.as_ref().ok();
     let seats: Vec<String> = match d.kind {
         Kind::Word => vec![d.name.clone()],
@@ -169,9 +181,14 @@ fn owners(inputs: &Inputs, d: &Due, escalation: Option<String>) -> Vec<String> {
         out.push(seat.clone());
         out.extend(record_lead(inputs, seat));
     }
+    out.extend(more.iter().cloned());
     if out.is_empty() {
         out.extend(escalation.filter(|l| !l.trim().is_empty()));
     }
+    once_each(out)
+}
+
+fn once_each(mut out: Vec<String>) -> Vec<String> {
     let mut seen = Vec::new();
     out.retain(|s| {
         let fresh = !seen.contains(s);
@@ -179,6 +196,11 @@ fn owners(inputs: &Inputs, d: &Due, escalation: Option<String>) -> Vec<String> {
         fresh
     });
     out
+}
+
+/// A register seat that has not retired: one a tell can reach.
+fn live(inputs: &Inputs, seat: &str) -> bool {
+    inputs.register.as_ref().is_ok_and(|r| r.get(seat).is_some_and(|s| s.gone.is_none()))
 }
 
 /// Owned register seats whose `<seat>.json` did not read (so their record lead is UNKNOWN).
@@ -191,7 +213,152 @@ fn unread_seats(inputs: &Inputs, d: &Due) -> Vec<String> {
     seats.iter().filter(|s| reg.get(*s).is_some_and(|seat| seat.record.is_none())).cloned().collect()
 }
 
-/// The notice's words: fixed for its once-key, so a retry carries the same words (a keyed row refuses other words).
+/// One notice ready to tell.
+struct Notice {
+    key: String,
+    text: String,
+    to: Vec<String>,
+    /// Seats whose record did not read, so a recipient may be missing.
+    unread: Vec<String>,
+    /// Nobody to tell is the answer here, never the owner's phone.
+    quiet: bool,
+}
+
+/// What a word's end does to one seat.
+struct Hit {
+    seat: String,
+    from: Limit,
+    to: Cap,
+    /// Its running helpers, when its own count is fresh.
+    running: Option<u64>,
+}
+
+impl Hit {
+    fn over(&self) -> u64 {
+        match (self.running, &self.to.limit) {
+            (Some(n), Limit::Lanes(cap)) => n.saturating_sub(*cap),
+            _ => 0,
+        }
+    }
+
+    fn falls(&self) -> bool {
+        match (&self.from, &self.to.limit) {
+            (Limit::Lanes(a), Limit::Lanes(b)) => b < a,
+            (Limit::Uncapped, Limit::Lanes(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn said(&self) -> String {
+        let run = match (self.running, self.over()) {
+            (None, _) => "running unread".into(),
+            (Some(n), 0) => format!("running {n}"),
+            (Some(n), over) => format!("RUNNING {n}, {over} OVER"),
+        };
+        format!("{} {} to {} ({}), {run}", self.seat, lanes(&self.from), lanes(&self.to.limit), self.to.source.chars().take(80).collect::<String>())
+    }
+}
+
+fn lanes(l: &Limit) -> String {
+    match l {
+        Limit::Lanes(n) => n.to_string(),
+        Limit::Uncapped => "uncapped".into(),
+        Limit::Unknown => "UNKNOWN".into(),
+    }
+}
+
+/// Each seat whose cap moves as `d`'s day ends, the farthest over its new cap first: the door's own answer one second
+/// before that instant against the one at it. A word that names no seat and no family (a provider, the pool) is every
+/// seat's that moves.
+fn hits(root: &Path, inputs: &Inputs, d: &Due) -> Vec<Hit> {
+    let (Ok(reg), Ok(s)) = (&inputs.register, &inputs.settings) else { return Vec::new() };
+    let named = |seat: &str, family: Option<&str>| seat == d.name || family == Some(d.name.as_str()) || d.split.iter().any(|x| x == seat);
+    let known = reg.iter().any(|(n, x)| named(n, x.family.as_deref().ok()));
+    let (before, after) = (inputs.at(d.end - 1.0), inputs.at(d.end));
+    let mut out: Vec<Hit> = reg.iter()
+        .filter(|(n, x)| x.gone.is_none() && (!known || named(n, x.family.as_deref().ok())))
+        .filter_map(|(n, _)| {
+            let cap = |i: &Inputs| i.limit(n).unwrap_or_else(|why| Cap { limit: Limit::Unknown, source: why.text });
+            let (from, to) = (cap(&before).limit, cap(&after));
+            (from != to.limit).then(|| Hit { seat: n.clone(), from, to, running: crate::burnreset::running(root, s, n, inputs.clock.now) })
+        })
+        .collect();
+    out.sort_by_key(|h| (std::cmp::Reverse(h.over()), std::cmp::Reverse(h.running), h.seat.clone()));
+    out
+}
+
+/// The hits as the notice says them: each seat with a fresh count (12 at most) and the word's own seat, the rest counted.
+fn said_hits(d: &Due, hits: &[Hit]) -> String {
+    if hits.is_empty() {
+        return "No seat's cap moves with it.".into();
+    }
+    let (told, rest): (Vec<&Hit>, Vec<&Hit>) = hits.iter().partition(|h| h.running.is_some() || h.seat == d.name);
+    let mut parts: Vec<String> = told.iter().take(12).map(|h| h.said()).collect();
+    if told.len() > 12 {
+        parts.push(format!("{} more", told.len() - 12));
+    }
+    if !rest.is_empty() {
+        parts.push(format!("{} with no fresh running count", rest.len()));
+    }
+    format!("Caps {}: {}.", if d.phase == Phase::Pre { "will move" } else { "moved" }, parts.join("; "))
+}
+
+/// The last write `by` recognises in `key`'s ledger rows under `root`: who, and when.
+fn setter(root: &Path, key: &str, by: impl Fn(&Value) -> bool) -> Result<Option<(String, Option<f64>)>, String> {
+    let rows = crate::settings::ledger_rows(root, key)?;
+    Ok(rows.iter().rev().find(|r| by(r)).and_then(|r| {
+        Some((r["who"].as_str()?.to_owned(), r["ts"].as_str().and_then(fleetd_infra::time::parse_ts_epoch)))
+    }))
+}
+
+/// Who set it, as the notice's last sentence.
+fn said_setter(who: &Result<Option<(String, Option<f64>)>, String>) -> String {
+    match who {
+        Ok(Some((who, _))) => format!(" Set by {who}."),
+        Ok(None) => " No ledger row names who set it.".into(),
+        Err(why) => format!(" Who set it is UNKNOWN ({why})."),
+    }
+}
+
+fn cap_notice(root: &Path, inputs: &Inputs, d: &Due, doors: &Doors) -> Notice {
+    let setting = match d.kind {
+        Kind::Word => crate::capacity::WORDS_KEY,
+        Kind::Budget => crate::capacity::LANES_KEY,
+    };
+    let holds = |v: &Value| v.as_array().is_some_and(|a| a.iter().any(|w| w == d.word.as_str()));
+    let who = setter(root, setting, |r| holds(&r["change"][1]) && !holds(&r["change"][0]));
+    let hits = hits(root, inputs, d);
+    let mut more: Vec<String> = who.as_ref().ok().and_then(Option::as_ref).map(|(w, _)| w.clone()).into_iter().collect();
+    more.extend(hits.iter().filter(|h| h.falls() && h.running.is_some_and(|n| n > 0)).map(|h| h.seat.clone()));
+    more.retain(|s| live(inputs, s));
+    Notice {
+        key: d.key(),
+        text: format!("{} {}{}", text(d), said_hits(d, &hits), said_setter(&who)),
+        to: owners(inputs, d, &more, doors.lead.as_ref().and_then(|l| l())),
+        unread: unread_seats(inputs, d),
+        quiet: false,
+    }
+}
+
+/// The notice of a setting's end, or None while it is not owed yet (a write shorter than twice the lead waits for its half).
+fn timed_notice(home: &Path, inputs: &Inputs, e: &Ends, lead_s: f64, doors: &Doors) -> Option<Notice> {
+    let who = setter(home, &e.setting, |r| e.written_by(r));
+    let set = who.as_ref().ok().and_then(Option::as_ref);
+    let span = set.and_then(|(_, at)| Some(e.at - (*at)?));
+    if span.is_some_and(|s| e.at - inputs.clock.now > s / 2.0) {
+        return None;
+    }
+    let mut to: Vec<String> = set.map(|(w, _)| w.clone()).into_iter().collect();
+    to.extend(e.names(|n| live(inputs, n)));
+    to.retain(|s| live(inputs, s));
+    let quiet = span.is_some_and(|s| s < lead_s);
+    if to.is_empty() && !quiet {
+        to.extend(doors.lead.as_ref().and_then(|l| l()).filter(|l| !l.trim().is_empty()));
+    }
+    Some(Notice { key: e.key(), text: format!("{}{}", e.text(), said_setter(&who)), to: once_each(to), unread: Vec::new(), quiet })
+}
+
+/// The word's own part of the notice.
 fn text(d: &Due) -> String {
     let what = match d.kind {
         Kind::Word => format!("cap word {} (subagent_cap.by_family)", d.word),
@@ -231,22 +398,50 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
         .ok_or_else(|| format!("cap expiry notice UNKNOWN: {STATE_MAX_KEY} does not read as bytes; nothing told"))? as u64;
     let path = s.path(root, STATE_KEY);
     let mut told = load(&path, max).map_err(|why| format!("cap expiry notice UNKNOWN: its record {why}; nothing told"))?;
-    let (owed, standing) = due(inputs, lead_s);
-    let before = told.told.len();
-    told.told.retain(|k, _| standing.iter().any(|p| k.starts_with(p.as_str())));
     let mut rec = json!({"told": [], "owed": [], "errors": []});
+    let (owed, mut standing) = due(inputs, lead_s);
+    let mut pending: Vec<Notice> = owed.iter().filter(|d| !told.told.contains_key(&d.key())).map(|d| cap_notice(root, inputs, d, doors)).collect();
+    let fab = doors.fab.as_ref().map(|f| f.join("_global"));
+    for (name, home) in [("fleet", Some(root)), ("fab", fab.as_deref())] {
+        let Some(home) = home else { continue };
+        match crate::settings::read_doc_raw(home) {
+            Ok(doc) => {
+                for e in ends(name, &doc, &inputs.clock) {
+                    standing.push(e.standing());
+                    if e.at - now <= lead_s && !told.told.contains_key(&e.key()) {
+                        pending.extend(timed_notice(home, inputs, &e, lead_s, doors));
+                    }
+                }
+            }
+            Err(why) => {
+                standing.push(format!("timed:{name}:"));
+                rec["errors"] = json!([format!("the {name} settings' timed values UNKNOWN: {why}; none of them told")]);
+            }
+        }
+    }
+    let before = (told.told.len(), told.words.len());
+    told.told.retain(|k, _| standing.iter().any(|p| k.starts_with(p.as_str())));
+    told.words.retain(|k, _| standing.iter().any(|p| k.starts_with(p.as_str())));
     let push = |rec: &mut Value, k: &str, v: Value| {
         if let Some(list) = rec[k].as_array_mut() {
             list.push(v);
         }
     };
-    let mut moved = told.told.len() != before;
-    let pending: Vec<&Due> = owed.iter().filter(|d| !told.told.contains_key(&d.key())).collect();
-    for d in pending {
-        let key = d.key();
-        let words = text(d);
-        let to = owners(inputs, d, doors.lead.as_ref().and_then(|l| l()));
-        let unread = unread_seats(inputs, d);
+    let mut moved = (told.told.len(), told.words.len()) != before;
+    if doors.tell.is_some() {
+        let had = told.words.len();
+        for n in pending.iter_mut() {
+            if n.to.is_empty() && !told.words.contains_key(&n.key) {
+                continue;
+            }
+            let (text, to) = told.words.entry(n.key.clone()).or_insert_with(|| (n.text.clone(), n.to.clone())).clone();
+            (n.text, n.to) = (text, once_each(to.into_iter().chain(std::mem::take(&mut n.to)).collect()));
+        }
+        if told.words.len() != had {
+            save(&path, &told).map_err(|why| format!("cap expiry notice: its record {why}; nothing told"))?;
+        }
+    }
+    for Notice { key, text: words, to, unread, quiet } in pending {
         for seat in &unread {
             push(&mut rec, "errors", json!(format!("cap expiry notice {key}: seat {seat} record unread; lead unknown")));
         }
@@ -277,7 +472,7 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
             }
             None => {}
         }
-        if to.is_empty() {
+        if to.is_empty() && !quiet {
             match &doors.push {
                 Some(p) if p(&words, "notice", "fleetd capacity probe", "cap word expiry") => took.push("owner".into()),
                 Some(_) => {
@@ -296,6 +491,7 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
         if !incomplete {
             let prefix = format!("{key}:");
             told.told.retain(|k, _| !k.starts_with(&prefix));
+            told.words.remove(&key);
             told.told.insert(key, now);
             moved = true;
         }
@@ -347,9 +543,9 @@ mod tests {
         let i = inputs(END, &["seat-a=6:valid_until=2026-12-07", "codex=6:valid_until=2026-12-05"]);
         let (d, _) = due(&i, 86_400.0);
         let by = |n: &str| d.iter().find(|x| x.name == n).cloned().unwrap();
-        assert_eq!(owners(&i, &by("seat-a"), Some("esc".into())), ["seat-a", "lead-1"]);
-        assert_eq!(owners(&i, &by("codex"), Some("esc".into())), ["esc"]);
-        assert!(owners(&i, &by("codex"), None).is_empty());
+        assert_eq!(owners(&i, &by("seat-a"), &["seat-s".into(), "lead-1".into()], Some("esc".into())), ["seat-a", "lead-1", "seat-s"]);
+        assert_eq!(owners(&i, &by("codex"), &[], Some("esc".into())), ["esc"]);
+        assert!(owners(&i, &by("codex"), &[], None).is_empty());
     }
 
     #[test]
@@ -369,7 +565,7 @@ mod tests {
             log.lock().unwrap().push((to.into(), text.into(), key.into()));
             Ok(())
         });
-        Doors { tell: Some(tell), push: None, lead: None }
+        Doors { tell: Some(tell), ..Doors::default() }
     }
 
     fn root(words: &[&str]) -> std::path::PathBuf {
@@ -437,8 +633,7 @@ mod tests {
                 log_c.lock().unwrap().push((to.into(), text.into(), key.into()));
                 Ok(())
             })),
-            push: None,
-            lead: None,
+            ..Doors::default()
         };
         let first = pass(&dir, NOON, &d).expect("pass 1 returns record with partial error");
         assert_eq!(first["errors"].as_array().unwrap().len(), 1, "{first}");
@@ -528,6 +723,81 @@ mod tests {
             assert!(log.lock().unwrap().is_empty(), "nothing told on bad {bad}: {:?}", log.lock().unwrap());
             assert!(!dir.join(".state/cap-expiry-notice.json").exists(), "no state file written on bad {bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn at(t: f64) -> String {
+        crate::clock::utc_stamp(t)
+    }
+
+    fn ledger(home: &Path, key: &str, set: f64, who: &str, before: Value, after: Value) {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(home.join(crate::settings::LEDGER)).unwrap();
+        writeln!(f, "{}", json!({"ts": at(set), "key": key, "change": [before, after], "who": who, "why": "a test"})).unwrap();
+    }
+
+    #[test]
+    fn a_retry_carries_the_first_words_though_the_counts_moved() {
+        let dir = root(&["codex=20:valid_until=2026-12-07"]);
+        let memo = |t: f64, n: u64| {
+            std::fs::create_dir_all(dir.join(".state")).unwrap();
+            std::fs::write(crate::seatlive::memo_path(&dir.join(".state"), "seat-a"), json!({"v": 1, "seat": "seat-a", "at": t, "running": n}).to_string()).unwrap();
+        };
+        memo(NOON, 14);
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard = Arc::clone(&said);
+        let d = Doors {
+            tell: Some(Arc::new(move |_: &str, text: &str, _: &str| {
+                let mut said = heard.lock().unwrap();
+                said.push(text.to_owned());
+                if said.len() < 3 { Err("room lock busy".into()) } else { Ok(()) }
+            })),
+            ..Doors::default()
+        };
+        pass(&dir, NOON, &d).unwrap();
+        memo(NOON + 300.0, 2);
+        pass(&dir, NOON + 300.0, &d).unwrap();
+        pass(&dir, NOON + 600.0, &d).unwrap();
+        pass(&dir, NOON + 900.0, &d).unwrap();
+        let said = said.lock().unwrap().clone();
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(said[0].contains("RUNNING 14") && said.iter().all(|t| *t == said[0]), "{said:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_write_is_told_at_its_half_a_machines_own_window_to_nobody_and_an_unread_home_says_so() {
+        let dir = root(&["seat-a=6:valid_until=2026-12-07"]);
+        let fab = dir.join("fab");
+        std::fs::create_dir_all(fab.join("_global")).unwrap();
+        let timed = |v: Value, until: f64| json!({"value": v, "until": until, "prior": 3, "prior_present": true});
+        // An 8 h write by a seat, an 8 h one by a machine, a mode word with its own end, one written over, one that ended.
+        let (end, word) = (NOON + 28_800.0, "codex=burn:until=20261207T2000Z:because=x");
+        std::fs::write(dir.join("settings.json"), json!({
+            "clock.zone": "UTC", "x.dose": 5, "x.machine": 6, "x.over": 7, "x.ended": 8, "capacity.mode_words": [word, "claude=hold"],
+            "_settings_until": {"x.dose": timed(json!(5), end), "x.machine": timed(json!(6), end), "x.over": timed(json!(1), end),
+                                "x.ended": timed(json!(8), NOON - 1.0)},
+        }).to_string()).unwrap();
+        ledger(&dir, "x.dose", NOON, "seat-a", json!(3), json!(5));
+        ledger(&dir, "x.machine", NOON, "a daemon", json!(3), json!(6));
+        ledger(&dir, "capacity.mode_words", NOON - 86_400.0, "seat-far", json!(["claude=hold"]), json!([word, "claude=hold"]));
+        std::fs::write(dir.join("seats/seat-far.json"), json!({"seat": "seat-far", "family": "codex"}).to_string()).unwrap();
+        std::fs::write(fab.join("_global/settings.json"), b"{not json").unwrap();
+        let log: Log = Arc::default();
+        let d = Doors { fab: Some(fab.clone()), lead: Some(Arc::new(|| Some("esc".into()))), ..doors(&log) };
+        let first = pass(&dir, NOON + 60.0, &d).unwrap();
+        assert!(first["errors"].to_string().contains("the fab settings' timed values UNKNOWN"), "{first}");
+        let got = |log: &Log| log.lock().unwrap().iter().map(|(to, text, _)| (to.clone(), text.clone())).collect::<Vec<_>>();
+        assert_eq!(got(&log), [("seat-far".to_owned(), "[settings] capacity.mode_words (fleet) ends by itself at 2026-12-07T20:00:00Z; then its word \
+            codex=burn:until=20261207T2000Z:because=x counts no longer. To keep it, `fleet settings set capacity.mode_words VALUE --because TEXT \
+            [--until TIME]`. Set by seat-far.".to_owned())], "a day-old word now, an 8 h write not in its first minute");
+        std::fs::write(fab.join("_global/settings.json"), b"{}").unwrap();
+        for t in [end - 14_400.0, end - 60.0] {
+            assert!(pass(&dir, t, &d).unwrap()["errors"].as_array().unwrap().is_empty());
+        }
+        let all = got(&log);
+        assert_eq!(all.len(), 2, "the seat's write once, at its half: {all:?}");
+        assert!(all[1].0 == "seat-a" && all[1].1.contains("x.dose (fleet) ends by itself at 2026-12-07T20:00:00Z; then 5 falls back to 3."), "{all:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

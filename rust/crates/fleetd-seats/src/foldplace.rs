@@ -229,7 +229,7 @@ impl Place {
             return Err(format!("the source moved after placing the busy fold; remove it: {rollback}"));
         }
         let s = &caught.size;
-        Ok(json!({
+        let mut report = json!({
             "source": made.source, "new_session": new_id, "out": out.to_string_lossy(), "records": caught.records.len(),
             "estimate": caught.estimate, "source_real": made.source_real, "harness_size": s.harness_size,
             "threshold": s.threshold, "bound": s.bound, "anchor": s.anchor, "protected_tokens": s.protected_tokens,
@@ -237,7 +237,12 @@ impl Place {
             "read_lines": made.read_lines, "read_bytes": final_stamp.size, "handoff_records": caught.tail,
             "placed": placed, "rollback": rollback, "destination_stamp": stamp_list(&destination),
             "source_stamp": stamp_list(&final_stamp),
-        }))
+        });
+        if let Some(w) = &made.window {
+            report["source_tail_bytes"] = json!(w.tail_bytes);
+            report["source_bytes"] = json!(w.source_bytes);
+        }
+        Ok(report)
     }
 }
 
@@ -254,8 +259,9 @@ fn sealed_tail(path: &Path, seal: &crate::foldprocess::Stamp, cap: u64) -> Resul
     if size > cap {
         return Err("the appended transcript exceeds the fold handoff bound".to_owned());
     }
-    let (digest, read) = crate::foldprocess::digest_prefix(&file, seal.size).map_err(|e| format!("{}: {e}", path.display()))?;
-    if read != seal.size {
+    let mut file = file;
+    let (digest, read) = crate::foldprocess::digest_range(&mut file, seal.start, seal.size).map_err(|e| format!("{}: {e}", path.display()))?;
+    if read != seal.size.saturating_sub(seal.start) {
         return Err("the fold source was truncated during handoff".to_owned());
     }
     if digest != seal.sha256 {
@@ -387,14 +393,8 @@ fn finish_snapshot(made: &Made, tail: Vec<Value>) -> Result<Caught, String> {
         if let Some(uid) = uid {
             // Parallel tools can write results pointing at their call rather than at a sibling result.
             let tool_parent = !got.is_empty() && got.iter().all(|t| call_of.get(t).cloned().flatten().as_deref() == linked);
-            let field_matches = |key: &str| match d.get(key) {
-                None | Some(Value::Null) => true,
-                Some(Value::String(s)) => s == source,
-                Some(_) => false,
-            };
-            let same_session = field_matches("sessionId") && field_matches("session_id");
             if uid.is_empty() || seen.contains(uid) || !(linked == parent.as_deref() || tool_parent)
-                || crate::pytext::py_truthy(d.get("isSidechain")) || !same_session
+                || crate::pytext::py_truthy(d.get("isSidechain")) || crate::fold::foreign_session(d, source)
             {
                 return Err("the appended transcript is not a continuation of the snapshot".to_owned());
             }
@@ -615,10 +615,11 @@ mod hardening_w2_tests {
             source_real: 100,
             verbatim: crate::foldverify::Counts { human: 0, midturn: 0, assistant_text: 0, notes: 1 },
             walk: json!({}),
-            seal: crate::foldprocess::Stamp { dev: 1, ino: 1, size: 10, sha256: "00".into() },
+            seal: crate::foldprocess::Stamp { dev: 1, ino: 1, start: 0, size: 10, sha256: "00".into() },
             tip: None,
             per_char: 1.0,
             per_sig: 0.0,
+            window: None,
         };
         let tail = vec![json!({
             "type": "user",

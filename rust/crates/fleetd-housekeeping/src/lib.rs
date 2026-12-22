@@ -396,6 +396,7 @@ impl HousekeepingDuty {
                     }),
                     seat_health::seat_api_check(&self.global, seat, &record, now_s),
                     doctor::effort_check(&record, settings, &self.global),
+                    doctor::harness_keys_check(&record, &self.global, &self.state_root),
                 ];
                 // Shown only for a record that holds an episode: one with none keeps the card it had.
                 if record.contains_key(fleetd_seats::lifecycle::PARK_FIELD) {
@@ -551,7 +552,7 @@ impl HousekeepingDuty {
                 let mut ctx = doctor_estate::EstateContext::new(&self.global, &self.state_root, &self.chat_dir, &settings);
                 ctx.sources_lines = self.sources.as_ref().map(|read| read());
                 let mut checks = doctor_estate::check_estate(&ctx, now_f);
-                checks.push(doctor_estate::check_ptrace_names(&doctor_estate::ptrace_protected_units(&self.global), &ctx.units));
+                checks.push(doctor_estate::check_ptrace_names(&doctor_estate::ptrace_protected_units(&self.global), &ctx.units, ctx.install_kind()));
                 let seats = fleetd_seats::SeatsDuty::new(&self.global, &self.state_root, Some(self.chat_dir.clone()));
                 checks.push(doctor::orca_projects_check(&seats.host_projects(false)));
                 let shared_checkout = settings.text("shared_ff.checkout");

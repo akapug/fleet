@@ -561,7 +561,7 @@ fn room_tails() -> &'static RoomTails {
     TAILS.get_or_init(Default::default)
 }
 
-fn evict_room_tail(path: &std::path::Path) {
+pub(crate) fn evict_room_tail(path: &std::path::Path) {
     if let Ok(mut held) = room_tails().lock() {
         held.remove(path);
     }
@@ -607,6 +607,271 @@ fn probe_tail_matches(fh: &fs::File, snap: &RoomTail) -> bool {
     }
     fh.read_exact_at(&mut scratch[..tail_n], tail_at).is_ok()
         && scratch[..tail_n] == snap.bytes[snap.bytes.len() - tail_n..]
+}
+
+fn merge_tail_window(
+    snap: &RoomTail,
+    range: (u64, u64),
+    head_delta: &[u8],
+    tail_delta: &[u8],
+    assembled: &[u8],
+    open_stamp: crate::statkey::Stamp,
+) -> Option<RoomTail> {
+    let (off, want_end) = range;
+    let (dev, ino) = (snap.dev, snap.ino);
+    let fsize = open_stamp.2;
+    let settled_stamp = crate::statkey::is_settled(open_stamp).then_some(open_stamp);
+    if head_delta.is_empty() && tail_delta.is_empty() {
+        return Some(RoomTail {
+            dev,
+            ino,
+            size: fsize,
+            mtime_ns: open_stamp.3,
+            ctime_ns: open_stamp.4,
+            settled_stamp,
+            base: snap.base,
+            bytes: Arc::clone(&snap.bytes),
+            file_head: Arc::clone(&snap.file_head),
+        });
+    }
+    let total_len = head_delta.len() + snap.bytes.len() + tail_delta.len();
+    let comb_base = off.min(snap.base);
+    if total_len <= TAIL_CACHE_MAX_ENTRY_BYTES {
+        let mut merged = Vec::with_capacity(total_len);
+        merged.extend_from_slice(head_delta);
+        merged.extend_from_slice(&snap.bytes);
+        merged.extend_from_slice(tail_delta);
+        return Some(RoomTail {
+            dev,
+            ino,
+            size: fsize,
+            mtime_ns: open_stamp.3,
+            ctime_ns: open_stamp.4,
+            settled_stamp,
+            base: comb_base,
+            bytes: Arc::new(merged),
+            file_head: Arc::clone(&snap.file_head),
+        });
+    }
+    // Slide the tail window forward on append-at-tail rather than collapsing the cache down to a
+    // tiny newly-appended slice (which would force lagging seats to re-read their full lag).
+    if want_end >= snap.end() {
+        let drop_n = total_len - TAIL_CACHE_MAX_ENTRY_BYTES;
+        let mut kept = Vec::with_capacity(TAIL_CACHE_MAX_ENTRY_BYTES);
+        let mut skip = drop_n;
+        for part in [head_delta, snap.bytes.as_slice(), tail_delta] {
+            if skip >= part.len() {
+                skip -= part.len();
+            } else {
+                kept.extend_from_slice(&part[skip..]);
+                skip = 0;
+            }
+        }
+        return Some(RoomTail {
+            dev,
+            ino,
+            size: fsize,
+            mtime_ns: open_stamp.3,
+            ctime_ns: open_stamp.4,
+            settled_stamp,
+            base: comb_base + drop_n as u64,
+            bytes: Arc::new(kept),
+            file_head: Arc::clone(&snap.file_head),
+        });
+    }
+    if assembled.len() <= TAIL_CACHE_MAX_ENTRY_BYTES {
+        return Some(RoomTail {
+            dev,
+            ino,
+            size: fsize,
+            mtime_ns: open_stamp.3,
+            ctime_ns: open_stamp.4,
+            settled_stamp,
+            base: off,
+            bytes: Arc::new(assembled.to_vec()),
+            file_head: Arc::clone(&snap.file_head),
+        });
+    }
+    None
+}
+
+/// Shared probe-verified incremental reader over `room_tails()` for a regular file slice `[off..want_end)`.
+/// Returns `Ok(Some(bytes))` when `bounds_for_size(file_size)` yields `Some((off, want_end))` and
+/// `expected_ident` (when given) matches `(dev, ino)`, `Ok(None)` when absent/empty/out-of-bounds.
+fn read_cached_slice(
+    path: &std::path::Path,
+    expected_ident: Option<(u64, u64)>,
+    bounds_for_size: impl Fn(u64) -> Option<(u64, u64)>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::MetadataExt;
+    let st = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "room log is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            evict_room_tail(path);
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if expected_ident.is_some_and(|id| id != (st.dev(), st.ino())) {
+        return Ok(None);
+    }
+    let Some((off, want_end)) = bounds_for_size(st.size()) else {
+        return Ok(None);
+    };
+    if want_end <= off {
+        return Ok(Some(Vec::new()));
+    }
+    let file_stamp = crate::statkey::stamp_of(&st);
+    if crate::statkey::is_settled(file_stamp) {
+        if let Some(hit) = room_tails()
+            .lock()
+            .ok()
+            .and_then(|mut held| held.slice_if_settled(path, file_stamp, off, want_end))
+        {
+            return Ok(Some(hit));
+        }
+    }
+    let prior = room_tails().lock().ok().and_then(|mut held| held.snapshot(path));
+    let mut fh = match fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            evict_room_tail(path);
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = fh.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "room log is not a regular file"));
+    }
+    let (dev, ino, fsize) = (meta.dev(), meta.ino(), meta.size());
+    if expected_ident.is_some_and(|id| id != (dev, ino)) {
+        return Ok(None);
+    }
+    let Some((off, want_end)) = bounds_for_size(fsize) else {
+        return Ok(None);
+    };
+    if want_end <= off {
+        return Ok(Some(Vec::new()));
+    }
+    let open_stamp = crate::statkey::stamp_of(&meta);
+    if let Some(snap) = prior.filter(|s| {
+        (s.dev, s.ino) == (dev, ino)
+            && !s.bytes.is_empty()
+            && s.end() <= fsize
+            && s.size <= fsize
+            && (s.size < fsize || (s.mtime_ns, s.ctime_ns) == (open_stamp.3, open_stamp.4))
+            && off <= s.end()
+            && want_end >= s.base
+    }) {
+        if probe_tail_matches(&fh, &snap) {
+            let head_len = snap.base.saturating_sub(off) as usize;
+            let tail_len = want_end.saturating_sub(snap.end()) as usize;
+            // fail-open-allow: cache delta read failure falls through to the direct read below
+            if let (Ok(head_delta), Ok(tail_delta)) = (
+                read_exact_at_vec(&fh, off, head_len),
+                read_exact_at_vec(&fh, snap.end(), tail_len),
+            ) {
+                let after_meta = fh.metadata().ok();
+                let after_stamp = after_meta.as_ref().map(crate::statkey::stamp_of);
+                let shrunk = after_meta.as_ref().is_some_and(|am| am.size() < snap.end());
+                if !shrunk {
+                    let mid_start = (off.max(snap.base) - snap.base) as usize;
+                    let mid_end = (want_end.min(snap.end()) - snap.base) as usize;
+                    let mut assembled =
+                        Vec::with_capacity(head_delta.len() + (mid_end - mid_start) + tail_delta.len());
+                    assembled.extend_from_slice(&head_delta);
+                    assembled.extend_from_slice(&snap.bytes[mid_start..mid_end]);
+                    assembled.extend_from_slice(&tail_delta);
+                    if after_stamp == Some(open_stamp) {
+                        if let Some(entry) = merge_tail_window(
+                            &snap,
+                            (off, want_end),
+                            &head_delta,
+                            &tail_delta,
+                            &assembled,
+                            open_stamp,
+                        ) {
+                            if let Ok(mut held) = room_tails().lock() {
+                                held.insert(path.to_path_buf(), entry);
+                            }
+                        }
+                    }
+                    return Ok(Some(assembled));
+                }
+            }
+        }
+    }
+    let want = (want_end - off) as usize;
+    fh.seek(std::io::SeekFrom::Start(off))?;
+    let mut buf = Vec::with_capacity(want);
+    fh.by_ref().take(want as u64).read_to_end(&mut buf)?;
+    if !buf.is_empty()
+        && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES
+        && fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp)
+    {
+        let head_len = fsize.min(TAIL_PROBE_BYTES as u64) as usize;
+        // fail-open-allow: cache head probe failure only skips populating the cache; the read succeeded
+        let file_head = if off == 0 && buf.len() >= head_len {
+            Some(buf[..head_len].to_vec())
+        } else {
+            read_exact_at_vec(&fh, 0, head_len).ok()
+        };
+        if let Some(file_head) = file_head {
+            let entry = RoomTail {
+                dev,
+                ino,
+                size: fsize,
+                mtime_ns: open_stamp.3,
+                ctime_ns: open_stamp.4,
+                settled_stamp: crate::statkey::is_settled(open_stamp).then_some(open_stamp),
+                base: off,
+                bytes: Arc::new(buf.clone()),
+                file_head: Arc::from(file_head),
+            };
+            if let Ok(mut held) = room_tails().lock() {
+                held.insert(path.to_path_buf(), entry);
+            }
+        }
+    } else if let Ok(mut held) = room_tails().lock() {
+        held.remove(path);
+    }
+    Ok(Some(buf))
+}
+
+/// Read the last `max_bytes` of a regular room log through `RoomTailCache` (used by `postop::rows_from`).
+pub(crate) fn read_last_bytes_cached(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    if max_bytes == 0 {
+        return Some(Vec::new());
+    }
+    // fail-open-allow: callers (`rows_from`) treat unreadable/missing files as empty tail
+    read_cached_slice(path, None, |size| {
+        if size == 0 {
+            None
+        } else {
+            Some((size.saturating_sub(max_bytes), size))
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+/// Read `[from..eof)` of a regular room log pinned to `(dev, ino)` when `eof - from <= max_bytes`,
+/// through `RoomTailCache` (used by `doorbell::ack_ids_since` and cold `ackop` legacy-ack checks).
+pub(crate) fn read_range_from_cached(
+    path: &std::path::Path,
+    dev: u64,
+    ino: u64,
+    from: u64,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    // fail-open-allow: callers fall back to `span_index` when the room moved or exceeded `max_bytes`
+    read_cached_slice(path, Some((dev, ino)), |size| {
+        (from <= size && size.saturating_sub(from) <= max_bytes).then_some((from, size))
+    })
+    .ok()
+    .flatten()
 }
 
 pub fn window(
@@ -725,8 +990,8 @@ pub fn window(
                 && s.end() <= fsize
                 && s.size <= fsize
                 && (s.size < fsize || (s.mtime_ns, s.ctime_ns) == (open_stamp.3, open_stamp.4))
-                && off < s.end()
-                && want_end > s.base
+                && off <= s.end()
+                && want_end >= s.base
         }) {
             if probe_tail_matches(&fh, &snap) {
                 let head_len = snap.base.saturating_sub(off) as usize;
@@ -748,55 +1013,14 @@ pub fn window(
                         assembled.extend_from_slice(&snap.bytes[mid_start..mid_end]);
                         assembled.extend_from_slice(&tail_delta);
                         if after_stamp == Some(open_stamp) {
-                            let settled_stamp = crate::statkey::is_settled(open_stamp).then_some(open_stamp);
-                            let next_entry = if head_delta.is_empty() && tail_delta.is_empty() {
-                                Some(RoomTail {
-                                    dev,
-                                    ino,
-                                    size: fsize,
-                                    mtime_ns: open_stamp.3,
-                                    ctime_ns: open_stamp.4,
-                                    settled_stamp,
-                                    base: snap.base,
-                                    bytes: Arc::clone(&snap.bytes),
-                                    file_head: Arc::clone(&snap.file_head),
-                                })
-                            } else if head_delta.len() + snap.bytes.len() + tail_delta.len()
-                                <= TAIL_CACHE_MAX_ENTRY_BYTES
-                            {
-                                let mut merged = Vec::with_capacity(
-                                    head_delta.len() + snap.bytes.len() + tail_delta.len(),
-                                );
-                                merged.extend_from_slice(&head_delta);
-                                merged.extend_from_slice(&snap.bytes);
-                                merged.extend_from_slice(&tail_delta);
-                                Some(RoomTail {
-                                    dev,
-                                    ino,
-                                    size: fsize,
-                                    mtime_ns: open_stamp.3,
-                                    ctime_ns: open_stamp.4,
-                                    settled_stamp,
-                                    base: off.min(snap.base),
-                                    bytes: Arc::new(merged),
-                                    file_head: Arc::clone(&snap.file_head),
-                                })
-                            } else if assembled.len() <= TAIL_CACHE_MAX_ENTRY_BYTES {
-                                Some(RoomTail {
-                                    dev,
-                                    ino,
-                                    size: fsize,
-                                    mtime_ns: open_stamp.3,
-                                    ctime_ns: open_stamp.4,
-                                    settled_stamp,
-                                    base: off,
-                                    bytes: Arc::new(assembled.clone()),
-                                    file_head: Arc::clone(&snap.file_head),
-                                })
-                            } else {
-                                None
-                            };
-                            if let Some(entry) = next_entry {
+                            if let Some(entry) = merge_tail_window(
+                                &snap,
+                                (off, want_end),
+                                &head_delta,
+                                &tail_delta,
+                                &assembled,
+                                open_stamp,
+                            ) {
                                 if let Ok(mut held) = room_tails().lock() {
                                     held.insert(path.clone(), entry);
                                 }

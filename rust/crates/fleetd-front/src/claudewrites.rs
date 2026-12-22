@@ -22,7 +22,8 @@ const USAGE: &str = concat!(
     "Every change fleet makes in a Claude Code home on this machine: the file and key, the value held now, whether ",
     "fleet renders it, why, and the fleet setting that turns it off. Read-only; changes no default. `--page` prints ",
     "the copy of docs/what-fleet-changes-in-claude-code.md embedded in the binary at build time. It does not ",
-    "regenerate the page from current settings.",
+    "regenerate the page from current settings. The last part names what fleet writes outside Claude Code's folders and its ",
+    "own, and how to remove it.",
 );
 
 /// claudewrites.py `PAGE` (docs/what-fleet-changes-in-claude-code.md), shipped in this binary.
@@ -871,7 +872,7 @@ const WRITERS: &[WriterDef] = &[
         file: "settings.json",
         homes: Some("seatconfig.claude_homes"),
         setting: Some("seatconfig.auto_compact_enabled"),
-        why: "Claude Code's own auto-compaction is off; fleet's autofold folds a seat instead, keeping your words.",
+        why: "Claude Code's own auto-compaction stays on as a backstop for when Fleet's earlier fold does not run in time.",
         reader: ReaderKind::PerHome(read_compaction),
     },
     WriterDef {
@@ -943,7 +944,7 @@ const WRITERS: &[WriterDef] = &[
         file: "settings.json",
         homes: Some("corpus.claude_config_globs"),
         setting: Some("corpus.claude_cleanup_days"),
-        why: "Transcripts are kept ~100 years instead of Claude's 30-day default, which deleted them on each launch.",
+        why: "Transcripts are kept ~100 years instead of Claude's 30-day default, which deleted them on each launch. A home of yours is raised only when your settings name the key.",
         reader: ReaderKind::PerHome(read_retention),
     },
     WriterDef {
@@ -997,7 +998,7 @@ const WRITERS: &[WriterDef] = &[
         file: "skills (symlink)",
         homes: Some("seatconfig.claude_homes"),
         setting: Some("fleet.culture"),
-        why: "A home's skills/ is linked to fleet's one skills hub, so a flip of the front moves every seat's copy.",
+        why: "A home's skills/ is linked to fleet's one skills hub, so a flip of the front moves every seat's copy. A link or folder of yours is left.",
         reader: ReaderKind::PerHome(read_skills_link),
     },
     WriterDef {
@@ -1073,6 +1074,114 @@ const WRITERS: &[WriterDef] = &[
         reader: ReaderKind::Machine(read_shim),
     },
 ];
+
+/// Where a row of [`OUTSIDE`] lies: a fixed place, or the file each `<cli>=<file>` word of a setting names.
+enum Place {
+    At(&'static str),
+    Setting(&'static str),
+    Words(&'static str),
+    /// The same, for words that name a folder: this name in each folder, once.
+    In(&'static str, &'static str),
+}
+
+/// What Fleet and its installer write outside their own folders (~/.fleet, ~/.fab, ~/.local/share/fabd) and outside a Claude
+/// folder's files, which [`WRITERS`] names. docs/install.md "Remove it" gives the same rows, bound by a test below.
+struct OutsideDef {
+    place: Place,
+    when: &'static str,
+    /// How to take it out; `{path}` is the place.
+    undo: &'static str,
+    off: Option<&'static str>,
+}
+
+const OUTSIDE: &[OutsideDef] = &[
+    OutsideDef {
+        place: Place::Words("seats.vendor_cli_hooks_file"),
+        when: "an agent of that program is added or starts",
+        undo: "delete the entry named `fleet`",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::Words("seats.vendor_cli_guide_file"),
+        when: "an agent of that program starts, and at each upgrade",
+        undo: "`rm {path}`",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::Words("seats.vendor_cli_trust_file"),
+        when: "an agent of that program is added or starts: its project folder is marked as trusted",
+        undo: "delete your agents' folders from the list",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::In("seats.vendor_cli_skills_home", "skills"),
+        when: "an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills",
+        undo: "`rm {path}` if it is a link into `~/.fleet`",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::At("<project>/.git/config"),
+        when: "`fleet projects add --apply`",
+        undo: "`git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::At("~/.config/orca/claude-profiles/*"),
+        when: "every few minutes, in each Claude account Orca keeps, also one that no agent of yours uses: one flag in its `.claude.json`",
+        undo: "nothing: it is Claude Code's own cache, and Claude Code fetches it again",
+        off: Some("precompute.force_all_homes"),
+    },
+    OutsideDef {
+        place: Place::Setting("gcloop.trash_dir"),
+        when: "cleanup moves old logs and finished work here and deletes nothing",
+        undo: "look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them",
+        off: Some("gcloop.enabled"),
+    },
+];
+
+struct OutsideRow {
+    path: String,
+    when: &'static str,
+    undo: String,
+    off: Option<&'static str>,
+}
+
+/// The rows of [`OUTSIDE`] with the places the settings name now. A word that lies in the seat's own folder is Fleet's, and
+/// a row whose switch reads off is no write of this machine.
+fn outside_rows(text: impl Fn(&str) -> Option<String>, words: impl Fn(&str) -> Option<Vec<String>>, on: impl Fn(&str) -> bool) -> Vec<OutsideRow> {
+    OUTSIDE
+        .iter()
+        .filter(|def| def.off.is_none_or(&on))
+        .flat_map(|def| {
+            let mut paths: Vec<String> = match def.place {
+                Place::At(path) => vec![path.to_owned()],
+                Place::Setting(key) => vec![text(key).unwrap_or_else(|| format!("UNKNOWN ({key} does not read)"))],
+                Place::Words(key) | Place::In(key, _) => match words(key) {
+                    Some(words) => words.iter().filter_map(|w| w.split_once('=')).map(|(_, p)| match def.place {
+                        Place::In(_, leaf) => format!("{}/{leaf}", p.trim_end_matches('/')),
+                        _ => p.to_owned(),
+                    }).filter(|p| !p.starts_with("{seatdir}")).collect(),
+                    None => vec![format!("UNKNOWN ({key} does not read)")],
+                },
+            };
+            let mut seen = HashSet::new();
+            paths.retain(|p| seen.insert(p.clone()));
+            paths.into_iter().map(|path| OutsideRow { undo: def.undo.replace("{path}", &path), when: def.when, off: def.off, path }).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Whether a row's place is there now; a place with a `*` or a `<project>` is not one path and is not looked for.
+fn held(row: &OutsideRow, user_home: &str) -> &'static str {
+    if row.path.contains(['*', '<']) || row.path.starts_with("UNKNOWN") {
+        return "not looked for";
+    }
+    match fs::symlink_metadata(expand_tilde(&row.path, user_home)) {
+        Ok(_) => "there now",
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "not there",
+        Err(_) => "UNKNOWN",
+    }
+}
 
 struct ChangeRow {
     file: &'static str,
@@ -1330,7 +1439,19 @@ fn scan_fleetd(root: &Path) -> (Vec<String>, Vec<(String, String)>) {
     (found, skipped)
 }
 
-fn render_text(rows: &[ChangeRow], undeclared: &[String], skipped: &[(String, String)]) -> Vec<String> {
+fn render_outside(rows: &[OutsideRow], user_home: &str) -> Vec<String> {
+    let mut lines = vec![String::new(), "  OUTSIDE Claude Code's folders and Fleet's own, Fleet writes here too:".to_owned()];
+    for row in rows {
+        lines.push(String::new());
+        lines.push(format!("  {}  ({})", row.path, held(row, user_home)));
+        lines.push(format!("    when:   {}", row.when));
+        lines.push(format!("    remove: {}", row.undo));
+        lines.extend(row.off.map(|s| format!("    off:    fleet settings set {s} ...")));
+    }
+    lines
+}
+
+fn render_text(rows: &[ChangeRow], outside: &[String], undeclared: &[String], skipped: &[(String, String)]) -> Vec<String> {
     let mut lines = vec![
         "fleet claude-changes: what fleet changes in a Claude Code home on this machine (read-only; no default is changed)".to_string(),
     ];
@@ -1384,6 +1505,7 @@ fn render_text(rows: &[ChangeRow], undeclared: &[String], skipped: &[(String, St
         group_order.len(),
         unique_homes.len()
     ));
+    lines.extend_from_slice(outside);
     lines.push(String::new());
     lines.push(format!(
         "  COVERAGE: the writer census reads {} only. It does NOT read {}, which also write Claude homes; a writer there is not counted here.",
@@ -1403,7 +1525,7 @@ fn render_text(rows: &[ChangeRow], undeclared: &[String], skipped: &[(String, St
     lines
 }
 
-fn render_json(rows: &[ChangeRow], undeclared: &[String], skipped: &[(String, String)]) -> Vec<String> {
+fn render_json(rows: &[ChangeRow], outside: &[OutsideRow], user_home: &str, undeclared: &[String], skipped: &[(String, String)]) -> Vec<String> {
     let changes: Vec<Py> = rows
         .iter()
         .map(|r| {
@@ -1435,6 +1557,23 @@ fn render_json(rows: &[ChangeRow], undeclared: &[String], skipped: &[(String, St
     ]);
     let doc = dict_py(vec![
         ("changes", Py::Array(changes)),
+        (
+            "outside",
+            Py::Array(
+                outside
+                    .iter()
+                    .map(|r| {
+                        dict_py(vec![
+                            ("path", s_py(&r.path)),
+                            ("held", s_py(held(r, user_home))),
+                            ("when", s_py(r.when)),
+                            ("remove", s_py(&r.undo)),
+                            ("off", r.off.map(s_py).unwrap_or(Py::Null)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         ("undeclared", Py::Array(undeclared.iter().map(|m| s_py(m)).collect())),
         ("coverage", cov),
     ]);
@@ -1464,14 +1603,15 @@ pub fn serve(global: &Path, state_root: &Path, release_root: Option<&Path>, args
         user_home,
     };
     let rows = build_rows(&ctx);
+    let outside = outside_rows(|key| ctx.setting_str(key), |key| ctx.setting_str_list(key), |key| ctx.setting_bool(key) != Some(false));
     let (undeclared, skipped) = match release_root {
         Some(root) => scan_fleetd(root),
         None => (Vec::new(), vec![("fleetd".to_string(), "no release root is known to this front, so no writer module was read".to_string())]),
     };
     let lines = if args.iter().any(|a| a == "--json") {
-        render_json(&rows, &undeclared, &skipped)
+        render_json(&rows, &outside, &ctx.user_home, &undeclared, &skipped)
     } else {
-        render_text(&rows, &undeclared, &skipped)
+        render_text(&rows, &render_outside(&outside, &ctx.user_home), &undeclared, &skipped)
     };
     Answer::out(0, lines)
 }
@@ -1511,6 +1651,29 @@ mod tests {
         assert_eq!(got.rc, 0);
         assert_eq!(got.lines[0], "# What Fleet changes in Claude Code");
         assert!(got.lines.iter().any(|l| l == "## Turn one off"), "the page's own off-switch section");
+    }
+
+    /// "Remove it" is this list, row for row, as the shipped settings name the places.
+    #[test]
+    fn remove_it_in_the_install_guide_names_every_place_outside() {
+        let guide = include_str!("../../../../docs/install.md");
+        let (_, section) = guide.split_once("## Remove it").expect("the guide's Remove it");
+        let shipped: SettingValue = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let default = |key: &str| shipped["keys"][key]["default"].clone();
+        let rows = outside_rows(
+            |key| default(key).as_str().map(str::to_owned),
+            |key| default(key).as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()),
+            |key| default(key) != SettingValue::Bool(false),
+        );
+        let none_on = outside_rows(|_| None, |_| None, |_| false);
+        assert!(none_on.iter().all(|r| r.off.is_none()), "a row whose switch is off is not listed");
+        assert!(rows.iter().any(|r| r.path.starts_with("~/.gemini/")) && rows.iter().any(|r| r.path.starts_with("~/.grok/")));
+        let want: Vec<String> = rows
+            .iter()
+            .map(|r| format!("| `{}` | {} | {}{} |", r.path, r.when, r.undo, r.off.map(|s| format!(" (to stop it: `{s}`)")).unwrap_or_default()))
+            .collect();
+        let got: Vec<&str> = section.lines().filter(|l| l.starts_with("| `")).collect();
+        assert_eq!(got, want, "docs/install.md Remove it must hold these rows:\n{}", want.join("\n"));
     }
 
     #[test]

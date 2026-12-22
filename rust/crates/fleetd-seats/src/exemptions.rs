@@ -23,7 +23,68 @@ use serde_json::{json, Map, Value};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Racy-clean guard window (same 2 s threshold as `mood.rs`) so sub-second writes never cache stale bytes.
+const SETTERS_RACY_NS: i128 = 2_000_000_000;
+/// Maximum distinct settings-ledger paths held in `SETTERS_CACHE`.
+const SETTERS_CACHE_MAX: usize = 16;
+
+type FileStamp = (u64, u64, u64, i128, i128);
+type SetByMap = BTreeMap<(String, String), SetBy>;
+
+struct CachedSetters {
+    path: PathBuf,
+    stamp: FileStamp,
+    rows: Arc<SetByMap>,
+}
+
+static SETTERS_CACHE: OnceLock<Mutex<Vec<CachedSetters>>> = OnceLock::new();
+
+fn setters_cache() -> &'static Mutex<Vec<CachedSetters>> {
+    SETTERS_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn meta_stamp(meta: &std::fs::Metadata) -> (FileStamp, bool) {
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    let settled = fleetd_infra::time::unix_now_ns()
+        .is_some_and(|now| now - mtime_ns.max(ctime_ns) > SETTERS_RACY_NS);
+    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
+}
+
+/// Heap census for the exemption settings-ledger cache.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    vec![fleetd_infra::heap::Reading::new(
+        "seats.exemptions.setters_cache",
+        "SETTERS_CACHE",
+        "capped",
+    )
+    .bound(SETTERS_CACHE_MAX)
+    .read(setters_cache(), |r, held| {
+        let bytes: u64 = held
+            .iter()
+            .map(|e| {
+                (e.path.as_os_str().len()
+                    + e.rows
+                        .iter()
+                        .map(|((k, w), s)| {
+                            k.len()
+                                + w.len()
+                                + s.ts.len()
+                                + s.who.len()
+                                + s.why.len()
+                                + s.until.as_ref().map_or(0, String::len)
+                                + 96
+                        })
+                        .sum::<usize>()) as u64
+            })
+            .sum();
+        r.entries(held.len()).bytes(bytes)
+    })]
+}
 
 /// The settings ledger every settings write appends to, beside the override (fleetd-store's `settings-changes.jsonl`).
 const LEDGER: &str = "settings-changes.jsonl";
@@ -336,6 +397,33 @@ fn words_of(v: &Value) -> BTreeSet<String> {
 
 /// The ledger row that introduced each (key, word) still standing, read a line at a time: a row's `change` [old, new] introduces every word of new not in old and retires every word of old not in new; a refused row changes nothing.
 fn setters(ledger: &Path, keys: &BTreeSet<String>) -> Result<BTreeMap<(String, String), SetBy>, String> {
+    let filter = |all: &SetByMap| -> SetByMap {
+        all.iter()
+            .filter(|((k, _), _)| keys.contains(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let (pre_stamp, pre_settled) = match std::fs::symlink_metadata(ledger) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let (stamp, settled) = meta_stamp(&meta);
+            (Some(stamp), settled)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        _ => (None, false),
+    };
+    if let (Some(stamp), true) = (pre_stamp, pre_settled) {
+        if let Ok(mut held) = setters_cache().lock() {
+            if let Some(pos) = held.iter().position(|e| e.path == ledger && e.stamp == stamp) {
+                let rows = Arc::clone(&held[pos].rows);
+                if pos + 1 < held.len() {
+                    let hit = held.remove(pos);
+                    held.push(hit);
+                }
+                return Ok(filter(&rows));
+            }
+        }
+    }
+
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     let file = match fleetd_infra::fs::open_no_follow(ledger, &mut opts, true) {
@@ -343,14 +431,18 @@ fn setters(ledger: &Path, keys: &BTreeSet<String>) -> Result<BTreeMap<(String, S
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("the settings ledger {} did not read ({e})", ledger.display())),
     };
-    let mut out = BTreeMap::new();
-    for line in fleetd_infra::lines::Lines::new(file, 0).text() {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("the settings ledger {} did not read ({e})", ledger.display()))?;
+    if !meta.is_file() {
+        return Err(format!("the settings ledger {} did not read (not a regular file)", ledger.display()));
+    }
+    let (post_stamp, _) = meta_stamp(&meta);
+    let mut all = BTreeMap::new();
+    for line in fleetd_infra::lines::Lines::new(&file, 0).text() {
         let line = line.map_err(|e| format!("the settings ledger {} did not read to its end ({e})", ledger.display()))?;
-        if !keys.iter().any(|k| line.contains(k.as_str())) {
-            continue;
-        }
         let Ok(row) = serde_json::from_str::<Value>(line.trim()) else { continue };
-        let Some(key) = row.get("key").and_then(Value::as_str).filter(|k| keys.contains(*k)) else { continue };
+        let Some(key) = row.get("key").and_then(Value::as_str) else { continue };
         if row.get("phase").and_then(Value::as_str) == Some("refused") {
             continue;
         }
@@ -365,10 +457,27 @@ fn setters(ledger: &Path, keys: &BTreeSet<String>) -> Result<BTreeMap<(String, S
         };
         let set = SetBy { at: parse_until_str(&ts), ts, who: text("who", "by"), why: text("why", "because"), until };
         for gone in old.difference(&new) {
-            out.remove(&(key.to_owned(), gone.clone()));
+            all.remove(&(key.to_owned(), gone.clone()));
         }
         for word in new.difference(&old) {
-            out.insert((key.to_owned(), word.clone()), set.clone());
+            all.insert((key.to_owned(), word.clone()), set.clone());
+        }
+    }
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&file);
+    }
+    let out = filter(&all);
+    if pre_settled && pre_stamp == Some(post_stamp) {
+        if let Ok(mut held) = setters_cache().lock() {
+            held.retain(|e| e.path != ledger);
+            while held.len() >= SETTERS_CACHE_MAX {
+                held.remove(0);
+            }
+            held.push(CachedSetters {
+                path: ledger.to_path_buf(),
+                stamp: post_stamp,
+                rows: Arc::new(all),
+            });
         }
     }
     Ok(out)
@@ -507,4 +616,107 @@ pub fn read_estate(
     }
     let set_by = setters(&global.join(LEDGER), &keys)?;
     Ok(Reading { exemptions: review(&overrides, &set_by, &estate, units, rules, now), timed: timed(ended, &set_by, now) })
+}
+
+#[cfg(test)]
+mod rchar_cache_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    #[test]
+    fn exemptions_read_estate_steady_state_rchar_bounded_and_invalidates() {
+        let root = std::env::temp_dir().join(format!("t14093-exemptions-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let overrides = json!({
+            "stop_guard.beacon_seats": ["alpha=off"]
+        });
+        std::fs::write(root.join(OVERRIDES), serde_json::to_vec(&overrides).unwrap()).unwrap();
+
+        let ledger = root.join(LEDGER);
+        let write_row = |f: &mut std::fs::File, row: &Value| {
+            serde_json::to_writer(&mut *f, row).unwrap();
+            writeln!(f).unwrap();
+        };
+        {
+            let mut f = std::fs::File::create(&ledger).unwrap();
+            let pad = "x".repeat(200);
+            for i in 0..8_000 {
+                write_row(&mut f, &json!({
+                    "ts": "2026-12-01T00:00:00Z",
+                    "key": "other.key",
+                    "who": "admin",
+                    "why": format!("pad {i} {pad}"),
+                    "change": [[], [format!("v{i}")]],
+                }));
+            }
+            write_row(&mut f, &json!({
+                "ts": "2026-12-01T12:00:00Z",
+                "key": "stop_guard.beacon_seats",
+                "who": "owner",
+                "why": "for alpha",
+                "change": [[], ["alpha=off"]],
+            }));
+        }
+
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let rules = Review::read(&|_| Value::Null);
+        let units = || Ok(BTreeMap::new());
+        let recorded = vec!["alpha".to_owned()];
+        let now = 1_796_504_400.0;
+
+        let cold = read_estate(&root, recorded.clone(), &rules, &units, now).unwrap();
+        assert_eq!(cold.exemptions.len(), 1);
+        assert_eq!(cold.exemptions[0].set.as_ref().unwrap().who, "owner");
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..5 {
+            let warm = read_estate(&root, recorded.clone(), &rules, &units, now).unwrap();
+            assert_eq!(warm.exemptions.len(), 1);
+            let set = warm.exemptions[0].set.as_ref().unwrap();
+            assert_eq!(set.who, "owner");
+            assert_eq!(set.why, "for alpha");
+        }
+        if let Some(warm_rchar) = fleetd_infra::proc::thread_read_delta(mark) {
+            assert!(
+                warm_rchar < 65_536,
+                "5 warm exemptions::read_estate calls must stay < 64 KiB rchar, read {warm_rchar} B"
+            );
+        }
+
+        // Appending a new setter row immediately invalidates the cache.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&ledger).unwrap();
+            write_row(&mut f, &json!({
+                "ts": "2026-12-02T12:00:00Z",
+                "key": "stop_guard.beacon_seats",
+                "who": "lead",
+                "why": "re-set alpha",
+                "change": [["alpha=off"], []],
+            }));
+            write_row(&mut f, &json!({
+                "ts": "2026-12-02T12:01:00Z",
+                "key": "stop_guard.beacon_seats",
+                "who": "lead",
+                "why": "re-set alpha",
+                "change": [[], ["alpha=off"]],
+            }));
+        }
+        let updated = read_estate(&root, recorded.clone(), &rules, &units, now).unwrap();
+        let set = updated.exemptions[0].set.as_ref().unwrap();
+        assert_eq!(set.who, "lead");
+        assert_eq!(set.why, "re-set alpha");
+
+        // Replacing the ledger with a symlink must fail closed (Err), never returning stale cached setters.
+        let decoy = root.join("decoy.jsonl");
+        std::fs::write(&decoy, "").unwrap();
+        std::fs::remove_file(&ledger).unwrap();
+        symlink(&decoy, &ledger).unwrap();
+        assert!(read_estate(&root, recorded, &rules, &units, now).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

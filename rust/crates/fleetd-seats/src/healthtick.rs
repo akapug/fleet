@@ -47,6 +47,13 @@ pub type CensusFn = Arc<dyn Fn() -> crate::census::Census + Send + Sync>;
 pub type DialogDebtFn = Arc<dyn Fn() -> Result<BTreeMap<String, Value>, String> + Send + Sync>;
 pub type WakeFn = Arc<dyn Fn(&str, &str, &str, f64) -> Result<Option<(String, String)>, String> + Send + Sync>;
 
+/// The wall clock seat-health reads, in epoch seconds: the Tick's and the page subscription's `now`, the projection's, the
+/// pane tail's and the continue remedy's fresh read. Unbound, each reads the time it always did (the bones clock's
+/// `ctx.now`, else the system time). A test binds one frozen clock, so a wall its fixture states (a turn that ended 1 s
+/// ago, a continue eligible 2.5 s after it) is not raced by the node's load between the fixture's write and the remedy's
+/// read (land gate job_5519f258baaa8dd75a31ee9f: a loaded node passed the wall before the first breach, so no retry came).
+pub type WallFn = Arc<dyn Fn() -> f64 + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct Bindings {
     pub pane: Option<PaneFn>,
@@ -60,6 +67,8 @@ pub struct Bindings {
     /// The dialog-debt rows (`fleet q seat-health`'s "stuck on limit-dialog debt" section); unbound, none is read.
     pub dialog: Option<DialogDebtFn>,
     pub waker: Option<WakeFn>,
+    /// The wall clock every seat-health read takes its `now` from; unbound, the clock it always read ([`WallFn`]).
+    pub wall: Option<WallFn>,
 }
 
 /// The settings this pass reads, at the front's start (duty 5's clock reads its settings once); each default is the
@@ -181,6 +190,11 @@ impl Settings {
     fn fresh_s(&self) -> f64 {
         self.look_s * 3.0
     }
+}
+
+/// `at` in epoch seconds, or the bound wall clock's reading when one is bound ([`Bindings::wall`]).
+fn wall_at(wall: Option<&WallFn>, at: SystemTime) -> f64 {
+    wall.map_or_else(|| epoch(at), |read| read())
 }
 
 fn epoch(at: SystemTime) -> f64 {
@@ -781,7 +795,18 @@ impl Tick {
         };
         let duty = Arc::clone(&self.duty);
         let mut answer = |seat: &str, prompt: &crate::cliprompt::Prompt| crate::duty::seat_prompt_answer(&duty, seat, prompt);
-        let r = pane_reading(pane_watch, seat, now, pane_settings, &mut look, &mut owed, Some(&mut answer));
+        // The seat's own turn sensor, read only for a pane that holds still with nothing known on it: a hook record whose
+        // call or turn start is newer than its turn end and inside seats.hook_recent_s (BUSY), or a turn end with its work
+        // still in flight (WORKING), is a turn running whatever the pane draws.
+        let mut live = || {
+            let session = record.get("session").and_then(Value::as_str).filter(|s| !s.trim().is_empty())?;
+            match duty.session_turn(session, now, record) {
+                (Some("BUSY"), why) => Some(why),
+                (Some(word), why) if word == crate::working::WORKING => Some(why),
+                _ => None,
+            }
+        };
+        let r = pane_reading(pane_watch, seat, now, pane_settings, &mut look, &mut owed, Some(&mut answer), Some(&mut live));
         let firing = r.firing?;
         Some(event(seat, "pane", firing, r.reading.as_deref(), r.why.as_deref(), r.since, fresh_s))
     }
@@ -971,7 +996,7 @@ impl Body for Tick {
         if !self.settings.enabled {
             return Outcome::Unchanged;
         }
-        let now = epoch(ctx.now);
+        let now = wall_at(self.bind.wall.as_ref(), ctx.now);
         let register = self.duty.register();
         let names = match register.names() {
             Ok(names) => names,
@@ -1118,6 +1143,7 @@ impl Body for Tick {
 struct Projection {
     state: Arc<Mutex<SeatHealthState>>,
     crash: Arc<Mutex<CrashWatch>>,
+    wall: Option<WallFn>,
 }
 
 impl Body for Projection {
@@ -1130,7 +1156,7 @@ impl Body for Projection {
             let crash = hold(&self.crash);
             (crash.lines(), crash.named())
         };
-        let mut read = hold(&self.state).query(epoch(SystemTime::now()));
+        let mut read = hold(&self.state).query(wall_at(self.wall.as_ref(), SystemTime::now()));
         if !named.is_empty() { read.retain(|line| line != NONE_BROKEN); }
         lines.extend(named);
         lines.extend(read);
@@ -1154,11 +1180,12 @@ struct Page {
     state: Arc<Mutex<SeatHealthState>>,
     opener: Opener,
     fresh_s: f64,
+    wall: Option<WallFn>,
 }
 
 impl Body for Page {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let (now, fresh_s) = (epoch(ctx.now), self.fresh_s);
+        let (now, fresh_s) = (wall_at(self.wall.as_ref(), ctx.now), self.fresh_s);
         let due: Vec<Due> = {
             let st = hold(&self.state);
             st.seats.iter().flat_map(|(seat, held)| SENSORS.iter().filter_map(move |sensor| {
@@ -1178,7 +1205,7 @@ impl Body for Page {
         let mut failed = Vec::new();
         for d in due {
             let (seat, sensor, since) = (d.seat, d.sensor, d.since);
-            let (state, fresh, s2, n2) = (Arc::clone(&self.state), self.fresh_s, seat.clone(), sensor.clone());
+            let (state, fresh, s2, n2, wall) = (Arc::clone(&self.state), self.fresh_s, seat.clone(), sensor.clone(), self.wall.clone());
             let ob = Obligation {
                 id: format!("{PREFIX}{seat}/{sensor}@{since}"),
                 owner: seat.clone(),
@@ -1198,7 +1225,7 @@ impl Body for Page {
                     Ok(match st.seats.get(&s2).and_then(|m| m.get(&n2)) {
                         None => Some(format!("{s2}'s {n2} sensor stopped firing")),
                         Some(h) if (h.since * 1e6).round() as i64 != since => Some(format!("{s2}'s {n2} episode ended and a new one began")),
-                        Some(h) if epoch(at) - h.at >= fresh => Some(format!("{s2}'s {n2} reading went stale")),
+                        Some(h) if wall_at(wall.as_ref(), at) - h.at >= fresh => Some(format!("{s2}'s {n2} reading went stale")),
                         Some(_) => None,
                     })
                 }),
@@ -1296,7 +1323,7 @@ impl Pager {
     }
 
     fn continue_once(&mut self, seat: &str, since: i64, held: &FiringSensor, a: &Value) -> Continued {
-        let now = epoch(SystemTime::now());
+        let now = wall_at(self.bind.wall.as_ref(), SystemTime::now());
         if now - held.at >= self.settings.fresh_s() {
             return Continued::Answer(Answer::Done(format!("not continued: {seat}'s api reading is stale")));
         }
@@ -1447,9 +1474,9 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
     let pane_cache = bind.pane.is_none().then(|| HealthPaneCache::new(Arc::clone(&duty), settings.pane_tail_lines));
     let crash = Arc::new(Mutex::new(CrashWatch::default()));
     let fold = Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)));
-    let (hosts, lines) = (Arc::clone(&duty), settings.pane_tail_lines);
+    let (hosts, lines, wall) = (Arc::clone(&duty), settings.pane_tail_lines, bind.wall.clone());
     bind.pane.get_or_insert_with(|| Arc::new(move |_seat: &str, record: &Map<String, Value>, fresh: bool| {
-        hosts.pane_tail(record, lines, epoch(SystemTime::now()), fresh)
+        hosts.pane_tail(record, lines, wall_at(wall.as_ref(), SystemTime::now()), fresh)
     }));
     let programs = Arc::clone(&duty);
     bind.blocked.get_or_insert_with(|| Arc::new(move |name: &str| match programs.programs(&[name.to_owned()]).remove(name) {
@@ -1464,7 +1491,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         due_in: None,
         at_start: false,
         doc: DOC.to_owned(),
-        body: Box::new(Projection { state: Arc::clone(&state), crash: Arc::clone(&crash) }),
+        body: Box::new(Projection { state: Arc::clone(&state), crash: Arc::clone(&crash), wall: bind.wall.clone() }),
     })?;
     let pager = Mutex::new(Pager {
         state: Arc::clone(&state),
@@ -1481,7 +1508,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         due_in: None,
         at_start: false,
         doc: "each firing seat-health episode opens seat-health/<seat>/<sensor>@<since> on the seat".to_owned(),
-        body: Box::new(Page { state: Arc::clone(&state), opener: bones.opener(), fresh_s: settings.fresh_s() }),
+        body: Box::new(Page { state: Arc::clone(&state), opener: bones.opener(), fresh_s: settings.fresh_s(), wall: bind.wall.clone() }),
     })?;
     bones.mount(TICK, Mount {
         inputs: Vec::new(),
@@ -1757,13 +1784,105 @@ mod account_question_page_tests {
         let mut watch = crate::health::PaneWatch::default();
         let mut look = || (Some(screen.to_owned()), None);
         let mut owed = || (Some(true), None);
-        let first = crate::health::pane_reading(&mut watch, "seat-x", 1000.0, &pane, &mut look, &mut owed, None);
+        let first = crate::health::pane_reading(&mut watch, "seat-x", 1000.0, &pane, &mut look, &mut owed, None, None);
         assert_eq!(first.firing, Some(false), "the question's first look starts the stretch: {first:?}");
         assert!(first.reading.as_deref().is_some_and(|r| r.contains("This session belongs to another account")),
             "the shipped table names the account question: {first:?}");
-        let past = crate::health::pane_reading(&mut watch, "seat-x", 1061.0, &pane, &mut look, &mut owed, None);
+        let past = crate::health::pane_reading(&mut watch, "seat-x", 1061.0, &pane, &mut look, &mut owed, None, None);
         assert_eq!(past.firing, Some(true), "a pane on the account question past a minute fires (seats.prompt_stall_s): {past:?}");
         assert_eq!(past.since, Some(1000.0), "the episode opened at the first look: {past:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// THE WORKING PANE READ AS NO PROMPT. A narrow Devin pane draws no composer, no spinner and no grammar row the
+/// pane reader knows, and a seat waiting on its subagent writes nothing to it for more than
+/// `bones.seathealth.pane_min`, so "byte-identical and no prompt" read stuck. The seat's own hooks say whether a
+/// turn is running; a pane that only fails to show its prompt is never paged while they do.
+#[cfg(test)]
+mod working_pane_tests {
+    use super::*;
+
+    const DEVIN_NARROW_SCREEN: &str = "[... 28\n(3\nrunning)\n↓\n";
+    /// The same pane's output stream at that minute: its tool lines wrapped to 8-column fragments, no composer row.
+    const DEVIN_NARROW_STREAM: &str = concat!(
+        " ✓ bash…\n", " ✓ Hook…\n", " ✗ cd /…\n", " ✗ bash…\n", " ✓ Read…\n", " ✓ bash…\n", " ✓ Suba…\n", " ✓ Ran …\n", " ✓ Ran8…\n",
+    );
+
+    /// A Tick over `root` whose pane is `tail` and whose seat owes one claimed row.
+    fn tick_over(root: &Path, tail: &'static str) -> (Bones, Tick) {
+        let bones = Bones::start(root).unwrap();
+        let duty = Arc::new(SeatsDuty::new(root, root, None));
+        let settings = Settings::read(&bones, &duty);
+        let Value::Object(row) = json!({"id": "task/open-00", "status": "open", "refs": ["claimed:devin-seat"]}) else { unreachable!() };
+        let rows: Arc<BTreeMap<String, Arc<Map<String, Value>>>> = Arc::new([("task/open-00".to_owned(), Arc::new(row))].into_iter().collect());
+        let bind = Bindings {
+            pane: Some(Arc::new(move |_seat, _r, _fresh| (Some(tail.to_owned()), None))),
+            tasks: Some(Arc::new(move || Ok(Arc::clone(&rows)))),
+            ..Bindings::default()
+        };
+        let fold = Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)));
+        let tick = Tick {
+            duty, fold, state: Arc::new(Mutex::new(SeatHealthState::default())), settings, bind,
+            pane: PaneWatch::default(), hang: HangWatch::default(), write: WriteWatch::default(), rested_look: BTreeMap::new(),
+            read_cache: HealthReadCache::default(), pane_cache: None, crash: Arc::new(Mutex::new(CrashWatch::default())),
+        };
+        (bones, tick)
+    }
+
+    /// Every pane event a look each minute for half an hour gives, the seat's hook record written before each look by
+    /// `hooks(now)` (None: no record).
+    fn looks(name: &str, tail: &'static str, hooks: &dyn Fn(f64) -> Option<Value>) -> Vec<Map<String, Value>> {
+        let root = std::env::temp_dir().join(format!("g5-healthtick-working-pane-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        let (bones, mut tick) = tick_over(&root, tail);
+        let Value::Object(record) = json!({"seat": "devin-seat", "harness": "vendor-cli", "cli": "devin", "session": "made-up-session"}) else { unreachable!() };
+        let counters = crate::gather::counters_path(&root, "made-up-session");
+        let mut out = Vec::new();
+        for i in 0..=30 {
+            let now = 1000.0 + 60.0 * f64::from(i);
+            if let Some(c) = hooks(now) {
+                std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
+                std::fs::write(&counters, c.to_string()).unwrap();
+            }
+            out.extend(tick.pane("devin-seat", &record, now, &mut Pass::default()));
+        }
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        out
+    }
+
+    fn fired(events: &[Map<String, Value>]) -> Vec<String> {
+        events.iter().filter(|e| e.get("firing") == Some(&json!(true)))
+            .map(|e| e.get("reading").and_then(Value::as_str).unwrap_or("").to_owned()).collect()
+    }
+
+    /// TOOTH: a working Devin pane, mid-turn with a subagent running, whose own hooks date a call seconds ago, is never
+    /// paged "its pane shows no prompt", read from its screen or from its stream; the same pane with no hook record, or a
+    /// record quiet past `seats.hook_recent_s`, still pages as it does today, and a pane at its idle composer reads as before.
+    #[test]
+    fn a_working_pane_whose_hooks_are_live_is_never_paged_as_showing_no_prompt() {
+        let live = |now: f64| Some(json!({"turn-open": 1, "turn-opened-at": 500.0, "turn-ended-at": 400.0, "call-at": now - 2.0}));
+        for (name, tail) in [("screen", DEVIN_NARROW_SCREEN), ("stream", DEVIN_NARROW_STREAM)] {
+            let events = looks(&format!("live-{name}"), tail, &live);
+            assert!(!events.is_empty(), "the pane sensor read the {name} pane: {events:?}");
+            assert_eq!(fired(&events), Vec::<String>::new(), "a {name} pane whose seat's hooks are live is never paged");
+            let none = looks(&format!("none-{name}"), tail, &|_| None);
+            assert!(fired(&none).iter().any(|r| r.contains("its pane shows no prompt")), "no hook record: the still {name} pane still pages: {none:?}");
+            let quiet = looks(&format!("quiet-{name}"), tail, &|_| Some(json!({"turn-open": 1, "turn-opened-at": 500.0, "turn-ended-at": 400.0, "call-at": 600.0})));
+            assert!(fired(&quiet).iter().any(|r| r.contains("its pane shows no prompt")), "hooks quiet past seats.hook_recent_s: the {name} pane still pages: {quiet:?}");
+        }
+        let subagents = |now: f64| Some(json!({"turn-open": 0, "turn-opened-at": now - 900.0, "call-at": now - 310.0, "turn-ended-at": now - 300.0, "helper-call-at": now - 28.0}));
+        assert_eq!(fired(&looks("subagents", DEVIN_NARROW_STREAM, &subagents)), Vec::<String>::new(), "subagent calls after the turn end are a turn running: never paged");
+        let ended = |now: f64| Some(json!({"turn-open": 0, "turn-opened-at": now - 900.0, "call-at": now - 310.0, "turn-ended-at": now - 300.0, "helper-call-at": now - 600.0}));
+        assert!(fired(&looks("ended", DEVIN_NARROW_STREAM, &ended)).iter().any(|r| r.contains("its pane shows no prompt")), "a turn end with no work after it: the still pane still pages");
+        // A spinner whose counter stands still is the same inference from a still pane: working while the hooks are live.
+        let spinner = "doing work\n✻ Pondering… (4m 32s · ↓ 114.0k tokens)\n";
+        assert_eq!(fired(&looks("live-spinner", spinner, &live)), Vec::<String>::new(), "a still spinner over live hooks is never paged");
+        assert!(fired(&looks("none-spinner", spinner, &|_| None)).iter().any(|r| r.contains("its spinner has not moved")), "a still spinner with no hook record still pages");
+        let idle = "────────────────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n────────────────────\nSWE-2 Flash High · bypass\n";
+        let at_prompt = looks("idle", idle, &|_| None);
+        assert!(!at_prompt.is_empty() && fired(&at_prompt).is_empty(), "a pane at its idle composer reads as before: {at_prompt:?}");
     }
 }

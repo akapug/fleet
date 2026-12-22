@@ -58,6 +58,10 @@ pub struct TrainTicket {
     pub is_p0: bool,
     pub enqueued_ns: u128,
     pub dest: Option<String>,
+    pub task_row: Option<String>,
+    /// The paths the ticket declared at intake, read from the ticket's own record — what the never-ship
+    /// check measures, never re-derived from a tip or a title.
+    pub touched_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -676,6 +680,8 @@ fn load_queue_tickets(
             .map_err(|e| format!("ticket {} is not valid UTF-8: {e}", path.display()))?;
 
         let (mut tip, mut is_p0, mut dest, mut enqueued_ns) = (String::new(), false, None, mtime_ns);
+        let mut task_row: Option<String> = None;
+        let mut touched_paths: Vec<String> = Vec::new();
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let Some((k, v)) = split_kv(line) else {
                 continue;
@@ -684,6 +690,10 @@ fn load_queue_tickets(
                 "tip" => tip = v.to_owned(),
                 "priority" => is_p0 = v.eq_ignore_ascii_case("p0"),
                 "dest" if !v.is_empty() => dest = Some(v.to_owned()),
+                "task_row" if !v.is_empty() => task_row = Some(v.to_owned()),
+                "touched_paths" if !v.is_empty() => {
+                    touched_paths = v.split(',').map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect()
+                }
                 "enqueued_ns" => {
                     if let Ok(n) = v.parse::<u128>() {
                         enqueued_ns = n;
@@ -703,6 +713,8 @@ fn load_queue_tickets(
             is_p0,
             enqueued_ns,
             dest,
+            task_row,
+            touched_paths,
         });
     }
     Ok((tickets, invalid))
@@ -740,22 +752,22 @@ struct TrainRunner<'a, F> {
     deferred: Vec<TrainTicket>,
 }
 
-enum MergeProbe {
+enum MergeWork {
     Clean,
     Conflict,
 }
 
 /// Merge `tip` onto `base` alone with `git merge-tree --write-tree`: exit 0 is clean, exit 1 is
 /// git's own conflict answer, anything else is no answer (an error, never a conflict).
-fn merge_probe(repo: &Path, base: &str, tip: &str) -> Result<MergeProbe, String> {
+fn merge_work(repo: &Path, base: &str, tip: &str) -> Result<MergeWork, String> {
     let out = run_git(
         repo,
         &["merge-tree", "--write-tree", "--no-messages", base, tip],
         false,
     )?;
     match out.code {
-        0 => Ok(MergeProbe::Clean),
-        1 => Ok(MergeProbe::Conflict),
+        0 => Ok(MergeWork::Clean),
+        1 => Ok(MergeWork::Conflict),
         code => Err(format!("git merge-tree {base} {tip} exited {code}: {}", out.stderr)),
     }
 }
@@ -784,29 +796,29 @@ where
                     cur = step.commit;
                 }
                 Err(reason) => {
-                    match merge_probe(&self.cfg.work_repo, &self.live_base, &t.tip) {
-                        Ok(MergeProbe::Clean) if !accepted.is_empty() => {
+                    match merge_work(&self.cfg.work_repo, &self.live_base, &t.tip) {
+                        Ok(MergeWork::Clean) if !accepted.is_empty() => {
                             self.deferred.push(t.clone());
                         }
-                        Ok(MergeProbe::Conflict) => {
+                        Ok(MergeWork::Conflict) => {
                             self.outcomes.push(TicketOutcome::Conflict {
                                 ticket_id: t.ticket_id.clone(),
                                 tip: t.tip.clone(),
                                 reason: reason.clone(),
                             });
                         }
-                        Ok(MergeProbe::Clean) => {
+                        Ok(MergeWork::Clean) => {
                             self.outcomes.push(TicketOutcome::Unjudged {
                                 ticket_id: t.ticket_id.clone(),
                                 tip: t.tip.clone(),
                                 reason: format!("compose_failed_without_conflict: {reason}"),
                             });
                         }
-                        Err(probe_err) => {
+                        Err(work_row_err) => {
                             self.outcomes.push(TicketOutcome::Unjudged {
                                 ticket_id: t.ticket_id.clone(),
                                 tip: t.tip.clone(),
-                                reason: format!("conflict_unclassified: {probe_err}; compose: {reason}"),
+                                reason: format!("conflict_unclassified: {work_row_err}; compose: {reason}"),
                             });
                         }
                     }
@@ -1096,6 +1108,81 @@ where
         }
         raw_tickets.push(t.clone());
     }
+
+    // The measurement is scoped to what the codex names: a ticket BOUND to a row that reads as a work row, whose
+    // intent is read from the task record. A ticket bound to no row is not this check's subject (it is an
+    // ordinary tip the door's own rules measure), and a work tree holding no manifest is not one either —
+    // this is the shadow-only M2 surface, whose rehearsal tree is a scratch clone with no export manifest.
+    // Refusing on those would break contracts this criterion does not touch.
+    let manifest_text = match super::never_ship::manifest_in(&cfg.work_repo) {
+        Ok(Some(text)) => Some(text),
+        Ok(None) => None,
+        Err(e) => {
+            for t in raw_tickets.iter().filter(|t| t.task_row.is_some()) {
+                outcomes.push(TicketOutcome::Invalid {
+                    ticket_id: t.ticket_id.clone(),
+                    tip: t.tip.clone(),
+                    reason: format!("never_ship: cannot read the export manifest: {e}"),
+                });
+            }
+            raw_tickets.retain(|t| t.task_row.is_none());
+            None
+        }
+    };
+    if let Some(manifest_text) = manifest_text {
+        for t in raw_tickets.iter().filter(|t| t.task_row.is_some()) {
+            // The ticket's row's own intent, read from the task record. A record that cannot be read is
+            // UNKNOWN and refuses this ticket: the error is carried into its answer, never swallowed into
+            // a clearance, and never turned into a failure of the whole train.
+            let row_intent = match super::never_ship::row_intent_result(t.task_row.as_deref()) {
+                Ok(i) => i,
+                Err(e) => {
+                    outcomes.push(TicketOutcome::Invalid {
+                        ticket_id: t.ticket_id.clone(),
+                        tip: t.tip.clone(),
+                        reason: format!("never_ship: {e}"),
+                    });
+                    continue;
+                }
+            };
+            let event = DoorEvent::TicketSubmitted {
+                ticket_id: t.ticket_id.clone(),
+                tip: t.tip.clone(),
+                priority: if t.is_p0 { "p0".to_owned() } else { "normal".to_owned() },
+                queued_at: 0,
+                touched_paths: t.touched_paths.clone(),
+                touches_manifest_pin: false,
+                caller_declared_irreversible: false,
+                agreement: None,
+                builder_gate: None,
+            };
+            if let Err(refusals) = super::never_ship::check(
+                Some(manifest_text.as_str()),
+                t.task_row.as_deref(),
+                row_intent.as_deref(),
+                &event,
+            ) {
+                outcomes.push(TicketOutcome::Invalid {
+                    ticket_id: t.ticket_id.clone(),
+                    tip: t.tip.clone(),
+                    reason: format!("never_ship: {}", super::never_ship::words(&refusals)),
+                });
+            }
+        }
+    }
+    // The refused-ID exclusion runs ONCE, outside both manifest branches: a ticket answered Invalid must not
+    // be admitted under another of its copies (a rowless duplicate with the same id), whichever branch refused
+    // it. The ID is excluded, not the ticket object, so every copy of it leaves together.
+    let refused: BTreeSet<String> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            TicketOutcome::Invalid { ticket_id, reason, .. } if reason.starts_with("never_ship:") => {
+                Some(ticket_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    raw_tickets.retain(|t| !refused.contains(&t.ticket_id));
 
     raw_tickets.sort_by(|a, b| {
         (!a.is_p0)
@@ -1391,6 +1478,8 @@ fn parse_explicit_ticket(spec: &str, idx: usize) -> Result<TrainTicket, (i32, St
         is_p0,
         enqueued_ns: idx as u128,
         dest: None,
+        task_row: None,
+        touched_paths: Vec::new(),
     })
 }
 

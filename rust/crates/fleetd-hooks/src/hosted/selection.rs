@@ -95,7 +95,9 @@ impl<'a> ServerSelection<'a> {
             };
             let matches_call = descriptor.on.iter().any(|on| match *on {
                 On::Event(ev) => ev == event,
-                On::Tool(ev, tool) => ev == event && context.tool == Some(tool),
+                On::Tool(ev, tool) => {
+                    ev == event && (context.tool == Some(tool) || (tool.ends_with("__") && context.tool.is_some_and(|t| t.starts_with(tool))))
+                }
             });
             if (context.mode == SelectionMode::Cheap && costly) || !matches_call { continue; }
             if !available { return Err(Unsettled(DescriptorUnavailable(id.into()))); }

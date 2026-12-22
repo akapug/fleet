@@ -174,6 +174,17 @@ pub fn read(root: &Path, s: &Settings, now: f64) -> (Option<Value>, Option<Strin
     (Some(rec), None)
 }
 
+/// Each model's published monthly limit for `plan` from the held record (`goallowance.read_board` reads the `go` plan),
+/// skipping models whose row carries none.
+pub fn monthly_limits(rec: Option<&Value>, plan: &str) -> std::collections::BTreeMap<String, f64> {
+    rec.and_then(|r| r.get("models")).and_then(Value::as_object).into_iter().flatten()
+        .filter_map(|(model, got)| {
+            let limit = got.get("monthly")?.get(plan)?.as_f64().filter(|n| n.is_finite());
+            Some((model.clone(), limit?))
+        })
+        .collect()
+}
+
 /// Slow-clock tick: skips fetching while the held record's age is under `golimits.poll_s`.
 /// A fetch failure preserves the held record untouched and returns the reason.
 pub fn tick(

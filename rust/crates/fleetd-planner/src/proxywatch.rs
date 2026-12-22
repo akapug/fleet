@@ -1591,7 +1591,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Gate 1/2 RED-first: live hub `glm53` family is dark `TURN-STARVED` (`fleet-glm53` latched) alongside a
+    /// Gate 1/2 RED-first: live hub `glm53` family is dark `TURN-STARVED` (`demo-glm53` latched) alongside a
     /// `desired_down` seat (`glm53`). Every 60 s `dark_only` tick re-read all ~252 seat JSONs, invoked `program`
     /// (`SeatsDuty::programs` -> full `/proc` walk ~2.7 MB + 50 ms CPU!) for the `desired_down` seat that ignores
     /// `awake`, and atomically rewrote `proxywatch.json` + `.last-good` with zero change.
@@ -1619,14 +1619,14 @@ mod tests {
         )
         .unwrap();
 
-        // Dark family `glm53`: one live TURN-STARVED seat (`fleet-glm53`) + one desired_down seat (`glm53`).
-        let d_glm = root.join("seats/glm53/instances/fleet-glm53");
+        // Dark family `glm53`: one live TURN-STARVED seat (`demo-glm53`) + one desired_down seat (`glm53`).
+        let d_glm = root.join("seats/glm53/instances/demo-glm53");
         let d_glm_down = root.join("seats/glm53");
         std::fs::create_dir_all(&d_glm).unwrap();
         std::fs::write(d_glm.join("config.yaml"), "port: 19012\napi-keys:\n  - \"k2\"\n").unwrap();
         std::fs::write(d_glm_down.join("config.yaml"), "port: 19013\napi-keys:\n  - \"k3\"\n").unwrap();
         std::fs::write(
-            root.join("fleetd-front/seats/fleet-glm53.json"),
+            root.join("fleetd-front/seats/demo-glm53.json"),
             serde_json::to_vec(&json!({"harness": "claude-proxy", "family": "glm53", "model": "glm-5.3", "proxy_dir": d_glm})).unwrap(),
         )
         .unwrap();
@@ -1655,7 +1655,7 @@ mod tests {
                         "dark": true,
                         "since": "2026-11-18T06:20:12Z",
                         "seats": {
-                            "fleet-glm53": {"state": "TURN-STARVED", "dark": true, "since": "2026-10-30T01:35:32Z"}
+                            "demo-glm53": {"state": "TURN-STARVED", "dark": true, "since": "2026-10-30T01:35:32Z"}
                         }
                     }
                 }
@@ -1680,7 +1680,7 @@ mod tests {
             Arc::new(|_, _, _, _, _| (HEALTHY.into(), "HTTP 200 ok".into(), 2)),
         );
 
-        // Full pass: s1 is healthy, fleet-glm53 is latched, glm53 is desired_down.
+        // Full pass: s1 is healthy, demo-glm53 is latched, glm53 is desired_down.
         // Because NO live seat returned probe=down or missing port, `program` (walk_census) must NOT be called!
         let full = pass.run_pass(false, now).unwrap();
         assert!(full.written && full.canaries == 1);

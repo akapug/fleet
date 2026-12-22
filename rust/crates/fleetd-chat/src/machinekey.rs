@@ -12,7 +12,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// `machinekey.KEY_FILE`: the private half; `<KEY_FILE>.pub` is its public line.
@@ -143,15 +143,44 @@ fn lock(root: &Path) -> Result<LockGuard> {
         .map_err(ChatError::Io)
 }
 
+type LedgerKeys = Arc<Vec<Map<String, Value>>>;
+
+const LEDGER_HOLD_CAP: usize = 256;
+
+static LEDGER_HOLD: OnceLock<crate::statkey::StatCache<LedgerKeys>> = OnceLock::new();
+
+fn ledger_hold() -> &'static crate::statkey::StatCache<LedgerKeys> {
+    LEDGER_HOLD.get_or_init(|| crate::statkey::StatCache::with_cap(LEDGER_HOLD_CAP))
+}
+
+/// Bounded machine-key ledger stat cache for the front's heap census.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::HeapSize;
+    let Some(held) = LEDGER_HOLD.get() else { return Vec::new() };
+    vec![held.census_reading(
+        "chat.machinekey.ledger",
+        "machinekey.rs:LEDGER_HOLD",
+        "LEDGER_HOLD_CAP",
+        |v| v.heap_bytes(),
+    )]
+}
+
 pub fn ledger(root: &Path) -> Result<Vec<Map<String, Value>>> {
-    let bytes = match read_regular(&root.join(LEDGER_FILE)) {
+    let path = root.join(LEDGER_FILE);
+    let pre = crate::statkey::settled(&path);
+    if let Some(stamp) = pre {
+        if let Some(hit) = ledger_hold().get(&path, stamp, true) {
+            return Ok((*hit).clone());
+        }
+    }
+    let bytes = match read_regular(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(bad(format!("{LEDGER_FILE} is unreadable: {e}"))),
     };
     let doc: Value = serde_json::from_slice(&bytes).map_err(|_| bad(format!("{LEDGER_FILE} is unreadable: JSONDecodeError")))?;
     let keys = doc.get("keys").and_then(Value::as_array).ok_or_else(|| bad(format!("{LEDGER_FILE} is not a key ledger")))?;
-    keys.iter()
+    let keys: Vec<Map<String, Value>> = keys.iter()
         .map(|entry| {
             let entry = entry.as_object().filter(|e| {
                 e.get("pk_hex").is_some_and(Value::is_string)
@@ -159,7 +188,13 @@ pub fn ledger(root: &Path) -> Result<Vec<Map<String, Value>>> {
             });
             entry.cloned().ok_or_else(|| bad(format!("{LEDGER_FILE} is not a key ledger")))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    if let (Some(one), Some(two)) = (pre, crate::statkey::settled(&path)) {
+        if one == two {
+            ledger_hold().put_settled(path, two, Arc::new(keys.clone()));
+        }
+    }
+    Ok(keys)
 }
 
 pub fn states(root: &Path) -> Result<BTreeMap<String, String>> {

@@ -20,6 +20,7 @@ import (
 )
 
 const nodeUsage = `usage: fab node drain NODE [--reason R] [--within S] [--no-wait]
+       fab node drain NODE --red-hold --reason 'node-red: ...'  (land and gate work only, no wait)
        fab node maintain NODE [--reason R] [--within S] [--no-wait]
        fab node return NODE [--gen G]
        fab node status NODE
@@ -111,6 +112,7 @@ func cmdNode(argv []string) int {
 		return die(err.Error())
 	}
 	noWait, argv := flag(argv, "--no-wait")
+	redHold, argv := flag(argv, "--red-hold")
 	binding, err := nodeBinding(&argv)
 	if err != nil {
 		return die(err.Error())
@@ -119,6 +121,13 @@ func cmdNode(argv []string) int {
 		return die(nodeUsage)
 	}
 	action, node := argv[0], argv[1]
+	if redHold {
+		if action != "drain" || !strings.HasPrefix(reason, "node-red:") || withinFound {
+			return die(nodeUsage)
+		}
+		// Old servers reject the action. Never fall back to a maintenance drain.
+		return nodeDrain(binding, "red-hold", node, reason, 0, true)
+	}
 	waitS := int64(-1)
 	if withinFound {
 		n, err := strconv.ParseInt(within, 10, 64)
@@ -171,11 +180,32 @@ func holdLine(node string, reply map[string]any) string {
 	return fmt.Sprintf("NODE %s held by %s (%s), %s, generation %s, reason: %s", node, fabd.Str(hold["holder"]), fabd.Str(hold["kind"]), until, gen, fabd.Str(hold["reason"]))
 }
 
-func runningRows(reply map[string]any) []string {
+func runningRows(reply map[string]any) []string { return runningRowsWhere(reply, nil) }
+
+// returnWaitsOn is what a return waits out: every running job, save under a RED hold. A RED hold fences land and gate work
+// only, so ordinary work places and runs under it by design, and a return that waited on it kept the hold its whole
+// node.red_hold_ttl_s; it waits on the rows fabd marks land (node_drain::running_on, the fence's own test). A row with no
+// land field, from a fabd that names none, counts, so that fabd's return refuses as before.
+func returnWaitsOn(status map[string]any) (rows []string, what string) {
+	hold, _ := status["hold"].(map[string]any)
+	if fabd.Str(hold["kind"]) != "red" {
+		return runningRows(status), "job(s)"
+	}
+	return runningRowsWhere(status, func(row map[string]any) bool {
+		land, named := row["land"].(bool)
+		return land || !named
+	}), "land or gate job(s)"
+}
+
+// runningRowsWhere is runningRows of the rows keep takes (nil: every row).
+func runningRowsWhere(reply map[string]any, keep func(map[string]any) bool) []string {
 	rows, _ := reply["running"].([]any)
 	lines := make([]string, 0, len(rows))
 	for _, one := range rows {
 		row, _ := one.(map[string]any)
+		if keep != nil && !keep(row) {
+			continue
+		}
 		lines = append(lines, fmt.Sprintf("%s %s %s/%s %s cores", fabd.Str(row["job"]), fabd.Str(row["state"]), fabd.Str(row["project"]), fabd.Str(row["by"]), fabd.PyStr(row["cores"])))
 	}
 	return lines
@@ -210,6 +240,9 @@ func nodeDrain(binding *fabd.Binding, action, node, reason string, waitS int64, 
 	}
 	gen := fabd.Str(reply["gen"])
 	fmt.Println(holdLine(node, reply))
+	if action == "red-hold" {
+		return 0 // Ordinary work may still run, so do not wait or report DRAINED.
+	}
 	if old := fabd.Str(reply["replaced_gen"]); old != "" {
 		fmt.Printf("  replaced generation %s: its return is refused from now on\n", old)
 	}
@@ -282,8 +315,12 @@ func nodeReturn(binding *fabd.Binding, node, gen string) int {
 		errf("node return: %s; %s stays held (generation %s)", why, node, gen)
 		return 1
 	}
-	if running := runningRows(status); len(running) > 0 {
-		return held(fmt.Sprintf("%d job(s) still run there (fab node status %s)", len(running), node))
+	if running, what := returnWaitsOn(status); len(running) > 0 {
+		code := held(fmt.Sprintf("%d %s still run there (fab node status %s)", len(running), what, node))
+		for _, line := range running {
+			errf("  running %s", line)
+		}
+		return code
 	}
 	probe := settingWords(status, "node.return_probe", node)
 	if len(probe) == 0 {

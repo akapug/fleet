@@ -34,9 +34,11 @@ impl Body for Tail {
 }
 
 /// Mount the follow tail on `ledger`, the ledger file `follow.ledger_file` names under the front's global dir.
+/// Starts at the current end of `ledger` so the first append after a restart reads only newly appended rows rather
+/// than replaying hundreds of megabytes of historical ledger entries on `bones-clock`.
 pub fn mount(bones: &Bones, ledger: PathBuf) -> Result<(), String> {
     let doc = "the follow ledger, one follow.record per row: the promises a seat made";
-    bones.mount(TAIL, Mount { inputs: vec![Input::Ledger(ledger)], due_in: None, at_start: false, doc: doc.into(), body: Box::new(Tail) })
+    bones.mount(TAIL, Mount { inputs: vec![Input::LedgerFromEnd(ledger)], due_in: None, at_start: false, doc: doc.into(), body: Box::new(Tail) })
 }
 
 #[cfg(test)]

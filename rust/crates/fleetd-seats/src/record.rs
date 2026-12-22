@@ -289,10 +289,27 @@ fn release_of(resolved: &Path, releases: &[PathBuf]) -> Option<String> {
     })
 }
 
+/// Canonical and as-written `<root>/releases/` prefixes for matching outright release paths in launch texts.
+pub(crate) fn release_prefixes(estate_root: &Path, artifact_root: Option<&Path>) -> Vec<String> {
+    let roots: Vec<PathBuf> = std::iter::once(estate_root)
+        .chain(artifact_root)
+        .map(|r| r.join("releases"))
+        .collect();
+    let canon: Vec<PathBuf> = roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
+    let mut prefixes: Vec<String> = roots
+        .iter()
+        .chain(&canon)
+        .map(|r| format!("{}/", r.display()))
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
 /// Each release a launch text (an environ or cmdline blob, a hook config file) names outright under one of `prefixes`
 /// (`<root>/releases/`, as written and canonical): a path into a release directory pins that release, a path through a
 /// link (`<estate>/live/...`) names none.
-fn releases_named(text: &[u8], prefixes: &[String]) -> BTreeSet<String> {
+pub(crate) fn releases_named(text: &[u8], prefixes: &[String]) -> BTreeSet<String> {
     let text = String::from_utf8_lossy(text);
     let mut out = BTreeSet::new();
     for prefix in prefixes {
@@ -517,7 +534,8 @@ const OLD_RECORD: &str = "spawn.json";
 const OLD_DOWN: &str = "desired-down.json";
 const INSTANCES: &str = "instances";
 /// A seat folder whose seat was renamed: the file holds the new name. The renamed seat keeps running from the
-/// folder, so it stays, but no read lists or imports it under its old name.
+/// folder, so it stays, but no read lists or imports it under its old name, nor answers a stub a read blind to the
+/// mark imported from it.
 pub const RENAMED_MARK: &str = ".renamed-to";
 const OLD_NATIVE_BACKEND: &str = "native";
 const CLAUDE_NATIVE: &str = "claude-native";
@@ -607,6 +625,41 @@ impl Register {
         self.records.join(format!("{seat}.json"))
     }
 
+    /// `<records>/<seat>.json` as every read answers it: none for a stub a read imported from a folder a rename has since
+    /// marked for another seat ([`Self::renamed_stub`]). An own record that will not read is `Err`, never none.
+    fn own_record(&self, seat: &str) -> Result<Option<Map>, Error> {
+        Ok(read_json_file(&self.own_path(seat))?.filter(|own| !self.renamed_stub(seat, own)))
+    }
+
+    /// A record a read imported from a renamed seat's old folder under that folder's own former name: the folder's
+    /// facts, no seat of its own. All four must hold, each tied to the folder's own identity: - the record is the
+    /// folder's own: `seat` is its `directory`'s name (a seat renamed on from it carries that folder and its import
+    /// facts under another name, and is the live seat); - no start has touched the record since its import; - the
+    /// folder's mark names another seat; - the rename lineage reads `seat` as a former name of another seat
+    /// ([`current_names`]).
+    ///
+    /// A mark or lineage that will not read is no evidence of a rename.
+    pub fn renamed_stub(&self, seat: &str, own: &Map) -> bool {
+        let Some(dir) = own.get("directory").and_then(serde_json::Value::as_str).map(Path::new) else { return false };
+        if !own.contains_key("imported_from") || !dir.file_name().is_some_and(|name| name.to_string_lossy() == seat) {
+            return false;
+        }
+        let mut since = own.clone();
+        since.remove("imported_from");
+        if !never_started(&since) {
+            return false;
+        }
+        let marked = match fleetd_infra::fs::read_no_follow(&dir.join(RENAMED_MARK), 4096, false) {
+            Ok((raw, _)) => {
+                let to = String::from_utf8_lossy(&raw);
+                let to = to.trim();
+                !to.is_empty() && !to.eq_ignore_ascii_case(seat)
+            }
+            Err(_) => false,
+        };
+        marked && current_names(&self.global_dir()).get(&seat.to_lowercase()).is_some_and(|now| !now.eq_ignore_ascii_case(seat))
+    }
+
     /// A seat with no own record and an old directory is imported first (once). An own record that
     /// will not read is `Err(Unreadable)`, never `Ok(None)`.
     pub fn get(&self, seat: &str) -> Result<Option<SeatRecord>, Error> {
@@ -620,7 +673,7 @@ impl Register {
         if !valid_name(seat) {
             return Ok(None);
         }
-        match read_json_file(&self.own_path(seat))? {
+        match self.own_record(seat)? {
             Some(map) => Ok(Some(shaped(seat, map))),
             None => match self.index().get(seat).cloned() {
                 Some((family, directory)) => {
@@ -643,7 +696,7 @@ impl Register {
         if !valid_name(seat) {
             return Ok(None);
         }
-        if let Some(own) = read_json_file(&self.own_path(seat))? {
+        if let Some(own) = self.own_record(seat)? {
             return Ok(Some(shaped(seat, own)));
         }
         let Some((family, directory)) = self.index().remove(seat) else { return Ok(None) };
@@ -673,7 +726,7 @@ impl Register {
         if !valid_name(seat) {
             return Ok(false);
         }
-        if read_json_file(&self.own_path(seat))?.is_some() {
+        if self.own_record(seat)?.is_some() {
             return Ok(true);
         }
         let Some((_, directory)) = self.index().remove(seat) else { return Ok(false) };
@@ -688,7 +741,15 @@ impl Register {
 
     pub fn names(&self) -> Result<BTreeSet<String>, Error> {
         let mut out: BTreeSet<String> = self.index().keys().cloned().collect();
-        out.extend(self.own_names()?);
+        // Only a former name in the rename lineage can be such a stub, so no other record is read here, and a name this
+        // skips is exactly one every record read loses ([`Self::own_record`]). A record that will not read stays listed.
+        let former = current_names(&self.global_dir());
+        for seat in self.own_names()? {
+            if former.contains_key(&seat.to_lowercase()) && matches!(self.own_record(&seat), Ok(None)) {
+                continue;
+            }
+            out.insert(seat);
+        }
         Ok(out)
     }
 
@@ -700,6 +761,9 @@ impl Register {
             }
             let map = read_json_file(&self.own_path(&seat))?
                 .ok_or_else(|| Error::unreadable(format!("seat membership vanished: {seat}")))?;
+            if self.renamed_stub(&seat, &map) {
+                continue;
+            }
             out.insert(seat.clone(), shaped(&seat, map));
         }
         Ok(out)
@@ -1508,6 +1572,9 @@ fn error_text(err: &Error) -> String {
 
 pub const CANONICAL: &str = "CANONICAL";
 pub const DRIFT: &str = "DRIFT";
+/// A name off the generated pattern that `fleet seat rename` set (the rename lineage holds its former names): an
+/// owner-chosen name is canonical, so it is kept and never counted as drift. Nothing renames a seat at relaunch.
+pub const KEPT: &str = "KEPT";
 pub const UNKNOWN: &str = "UNKNOWN";
 pub const NAME_FAMILIES_KEY: &str = "seats.name_families";
 const STARTED: [&str; 7] = ["session", "session_seen", "pty_id", "session_pid", "boot_id", "onboarding", "imported_from"];
@@ -1547,6 +1614,8 @@ impl NameFacts {
 pub struct NameRow {
     pub seat: String, pub family: Option<String>, pub proposed: Option<String>,
     pub detail: Option<String>, pub class: &'static str, pub why: String,
+    /// Former names the rename lineage gives this seat (newest first); non-empty makes an off-pattern name [`KEPT`].
+    pub former: Vec<String>,
 }
 
 fn parse_family_pairs<'a>(words: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, String> {
@@ -1723,11 +1792,14 @@ pub fn name_rows(global_dir: &Path, register: &Register) -> Result<Vec<NameRow>,
     }
     let facts: Vec<(String, NameFacts)> = records.iter().map(|(s, _, f, _)| (s.clone(), f.clone())).collect();
     let assigned = assign_names(&facts, &name_families_table(global_dir), None);
+    let lineage = read_lineage_opt(global_dir);
     let mut out: Vec<NameRow> = records.into_iter().map(|(seat, family, _, read_err)| {
         let canon = read_err.map_or_else(|| assigned.get(&seat).cloned().unwrap_or_else(|| Err("UNKNOWN".into())), Err);
         let (proposed, detail, why) = match canon { Ok((n, d)) => (Some(n), Some(d), None), Err(w) => (None, None, Some(w)) };
-        let class = if why.is_some() { UNKNOWN } else if proposed.as_deref() == Some(seat.as_str()) { CANONICAL } else { DRIFT };
-        NameRow { seat, family, proposed, detail, class, why: why.unwrap_or_default() }
+        let former = former_names_with_lineage(&seat, &RosterView::default(), lineage.as_ref());
+        let class = if why.is_some() { UNKNOWN } else if proposed.as_deref() == Some(seat.as_str()) { CANONICAL }
+            else if !former.is_empty() { KEPT } else { DRIFT };
+        NameRow { seat, family, proposed, detail, class, why: why.unwrap_or_default(), former }
     }).collect();
     out.sort_by(|a, b| a.seat.cmp(&b.seat));
     Ok(out)
@@ -1751,7 +1823,7 @@ pub fn name_refusal(words: &BTreeMap<String, String>, records: &[(String, NameFa
     let Ok((canonical, _)) = assign_names(&others, words, Some((name, facts))).remove(name)? else { return None };
     (canonical != name).then(|| format!(
         "{name} is off the seat naming canon <project>-<family>: its canonical name is {canonical} \
-         (an existing seat moves to its canonical name at its next relaunch)"
+         (an existing seat keeps the name it has: nothing renames it)"
     ))
 }
 

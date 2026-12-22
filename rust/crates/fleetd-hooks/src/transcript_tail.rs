@@ -398,6 +398,32 @@ pub fn read_tail_if_warm(
     read_tail(path, limit, settings).ok()
 }
 
+/// Like [`read_tail_if_warm`], returning whatever warm suffix `path` already holds in the tail
+/// cache without demanding a minimum length or performing a cold full-window read. Wide-window
+/// streaming callers (such as a 16 MiB PreCompact withdrawal scan when an 8 MiB tail is already
+/// warm) can stream only the uncovered prefix `[window_start .. tail.file_start)` and scan the
+/// warm suffix from memory.
+pub fn read_warm_suffix(
+    path: &Path,
+    settings: &BTreeMap<String, Value>,
+) -> Option<TailRead> {
+    let budget = hold_bytes(settings);
+    if budget == 0 {
+        return None;
+    }
+    let held_len = CACHE.get().and_then(|c| {
+        c.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(path)
+            .map(|(_, e)| e.bytes.len() as u64)
+    })?;
+    if held_len == 0 {
+        return None;
+    }
+    read_tail(path, held_len, settings).ok()
+}
+
 /// Read the last `limit` bytes of `path` with explicit `hold_budget`, `verify_len` and `idle` TTL
 /// (`None`: no idle eviction).
 pub fn read_tail_with(
@@ -524,6 +550,101 @@ pub fn read_tail_with(
                         ino,
                         size,
                     });
+                }
+            }
+
+            // Case 1c: same size and identical (mtime, ctime), requesting a wider window than
+            // currently held (e.g. 2 MiB prompt tail or 8 MiB warm tail widened to 8 MiB + 1 for
+            // PreCompact) — read only the missing prefix `[new_file_start .. entry.file_start)`
+            // plus an overlap probe, verify the held suffix, and prepend without re-reading it.
+            if size == entry.size
+                && !entry.bytes.is_empty()
+                && entry.bytes.len() < want_len
+                && entry.file_start == size.saturating_sub(entry.bytes.len() as u64)
+                && mtime_opt == Some(entry.mtime_ns)
+                && ctime_opt == Some(entry.ctime_ns)
+                && (entry.settled_proof || (verify_len > 0 && entry.bytes.len() > 128))
+            {
+                let new_file_start = size - want_len_u64;
+                if entry.file_start > new_file_start {
+                    let prefix_len = want_len - entry.bytes.len();
+                    let vlen = verify_len.min(256).min(entry.bytes.len());
+                    if let Some(read_len) = prefix_len.checked_add(vlen) {
+                        let prefix_ok = if fh.seek(SeekFrom::Start(new_file_start)).is_ok() {
+                            read_exact_len(&mut fh, read_len)
+                                .ok()
+                                .flatten()
+                                .filter(|buf| buf[prefix_len..] == entry.bytes[..vlen])
+                                .and_then(|buf| {
+                                    let tail_ok = entry.settled_proof
+                                        || (fh.seek(SeekFrom::Start(size - vlen as u64)).is_ok()
+                                            && read_exact_len(&mut fh, vlen)
+                                                .ok()
+                                                .flatten()
+                                                .is_some_and(|t| {
+                                                    t.as_slice()
+                                                        == &entry.bytes[entry.bytes.len() - vlen..]
+                                                }));
+                                    let still_same = tail_ok
+                                        && fh.metadata().is_ok_and(|m| {
+                                            m.len() == size
+                                                && m.dev() == dev
+                                                && m.ino() == ino
+                                                && stat_ns(m.mtime(), m.mtime_nsec()) == mtime_opt
+                                                && stat_ns(m.ctime(), m.ctime_nsec()) == ctime_opt
+                                        });
+                                    still_same.then_some(buf)
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(prefix_and_overlap) = prefix_ok {
+                            let mut merged = Vec::with_capacity(want_len);
+                            merged.extend_from_slice(&prefix_and_overlap[..prefix_len]);
+                            merged.extend_from_slice(&entry.bytes);
+                            if merged.capacity() > merged.len() {
+                                merged.shrink_to_fit();
+                            }
+                            let merged = Arc::new(merged);
+                            let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+                            if merged.capacity() <= max_entry(hold_budget) {
+                                if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
+                                    guard.put(
+                                        path.to_path_buf(),
+                                        Entry {
+                                            dev,
+                                            ino,
+                                            size,
+                                            file_start: new_file_start,
+                                            mtime_ns: m,
+                                            ctime_ns: c,
+                                            settled_proof: entry.settled_proof || settled,
+                                            last_access: now,
+                                            bytes: Arc::clone(&merged),
+                                        },
+                                        hold_budget,
+                                        idle,
+                                        now,
+                                    );
+                                } else {
+                                    guard.remove(path);
+                                    guard.evict_to(hold_budget);
+                                }
+                            } else {
+                                guard.remove(path);
+                                guard.evict_to(hold_budget);
+                            }
+                            return Ok(TailRead {
+                                bytes: merged,
+                                slice_start: 0,
+                                file_start: new_file_start,
+                                truncated: new_file_start > 0,
+                                dev,
+                                ino,
+                                size,
+                            });
+                        }
+                    }
                 }
             }
 
@@ -785,8 +906,11 @@ pub enum PromptLookup {
         dev: u64,
         ino: u64,
         size: u64,
+        mtime_ns: Option<i64>,
+        ctime_ns: Option<i64>,
         line_start: u64,
         line_end: u64,
+        line_bytes: Vec<u8>,
         scanned_end: u64,
     },
     /// Proved absent from every complete line in `[size.saturating_sub(limit), size)` with no
@@ -795,7 +919,10 @@ pub enum PromptLookup {
         dev: u64,
         ino: u64,
         size: u64,
+        mtime_ns: Option<i64>,
+        ctime_ns: Option<i64>,
         scanned_end: u64,
+        tail_overlap: Vec<u8>,
     },
     /// Caller must run its full `read_tail` fallback (`punt.tail_hold_bytes == 0`, corrupt line
     /// present in window, unreadable/non-regular file, or verification mismatch).
@@ -1231,7 +1358,10 @@ pub fn find_prompt_in_tail(
             dev: entry.dev,
             ino: entry.ino,
             size: entry.size,
+            mtime_ns: mtime_opt,
+            ctime_ns: ctime_opt,
             scanned_end: entry.scanned_end,
+            tail_overlap: entry.tail_overlap,
         };
     };
 
@@ -1250,8 +1380,11 @@ pub fn find_prompt_in_tail(
                 dev: entry.dev,
                 ino: entry.ino,
                 size: entry.size,
+                mtime_ns: mtime_opt,
+                ctime_ns: ctime_opt,
                 line_start: lo,
                 line_end: hi.saturating_add(1),
+                line_bytes,
                 scanned_end: entry.scanned_end,
             }
         }

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::driver::{
     compute_selection_digest, inspect_tree_entries, kick_release_follow, publish_fast_forward_cas,
     publish_fast_forward_cas_chain, publish_via_door_url, reconcile_post_crash_with_work,
-    write_land_receipt, DoorPublishResult, LandReceipt, PublishResult, ReconcileOutcome,
+    write_land_receipt_with_parts, DoorPublishResult, LandReceipt, PublishResult, ReconcileOutcome,
 };
 use super::journal::{
     encode_events, parse_jsonl, AgreementRef, DoorEvent, PublishIntent, PublishOutcome,
@@ -38,7 +38,7 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 const LAND_DOOR_USAGE: &str = "\
-usage: fleetd land-door <reconcile|enqueue|compose-start|merge-file|plan-delta|record-verdict|andon-check|publish-cas|record-ejection|shadow-train|train|status> [args...]
+usage: fleetd land-door <reconcile|enqueue|compose-start|merge-file|plan-delta|record-verdict|andon-check|publish-cas|record-ejection|shadow-train|train|verdict|status> [args...]
   train: manual scratch-only rehearsal (NOT an isolated live shadow; no live --apply, no resident wiring, no proof from caller JSON).
          Run only against a disposable clone + copied queue/journal with a trusted --gate-cmd running without live write authority;
          --gate-cmd executes via `sh -c` with the caller's inherited authority before receipt-shape checking.";
@@ -71,6 +71,8 @@ pub fn run_with_io(
             .map_err(|(code, msg)| CliErr { code, msg }),
         "train" => super::train::cli_run(rest, stdout)
             .map_err(|(code, msg)| CliErr { code, msg }),
+        "verdict" => super::super::pushtests::tree_verdict::cli_run(rest, stdout)
+            .map_err(|(code, msg)| CliErr { code, msg }),
         "status" => cmd_status(rest, stdout),
         "report-fab-home" => cmd_report_fab_home(rest, stdout),
         "rung" => super::super::rung::cli_run(rest, stdin, stdout).map_err(CliErr::usage),
@@ -95,6 +97,15 @@ impl CliErr {
     fn usage(msg: impl Into<String>) -> Self {
         Self {
             code: 2,
+            msg: msg.into(),
+        }
+    }
+
+    /// The door refused this ticket on its own rule (never-ship): exit 3, distinct from a usage error (2) or a
+    /// runtime fault (1), so the land script answers the ticket and drives the rest.
+    fn refused(msg: impl Into<String>) -> Self {
+        Self {
+            code: 3,
             msg: msg.into(),
         }
     }
@@ -320,6 +331,14 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
     let mut agreement_digest: Option<String> = None;
     let mut builder_gate: Option<String> = None;
     let mut settings_path: Option<PathBuf> = None;
+    let mut task_row: Option<String> = None;
+    let mut checkout: Option<PathBuf> = None;
+    // The lane the ticket was queued from and the repository it lives in: the row is resolved from the lane's own
+    // binding (land::lanetask, the resolver the after-land attach reads), so the land script passes what the ticket
+    // records and never a row of its own. The manifest is trusted main's, read at --manifest-rev in that repository.
+    let mut lane: Option<String> = None;
+    let mut repo: Option<PathBuf> = None;
+    let mut manifest_rev: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -351,6 +370,11 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
             "--settings" => {
                 settings_path = Some(PathBuf::from(next_val(args, &mut i, "--settings")?))
             }
+            "--task-row" => task_row = Some(next_val(args, &mut i, "--task-row")?.to_owned()),
+            "--checkout" => checkout = Some(PathBuf::from(next_val(args, &mut i, "--checkout")?)),
+            "--lane" => lane = Some(next_val(args, &mut i, "--lane")?.to_owned()),
+            "--repo" => repo = Some(PathBuf::from(next_val(args, &mut i, "--repo")?)),
+            "--manifest-rev" => manifest_rev = Some(next_val(args, &mut i, "--manifest-rev")?.to_owned()),
             other => return Err(CliErr::usage(format!("enqueue: unknown arg {other:?}"))),
         }
         i += 1;
@@ -407,6 +431,61 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
             return Err(CliErr::usage(format!(
                 "enqueue: --builder-gate-job must be a fab job id (job_ and letters or digits), not {j:?}"
             )));
+        }
+    }
+
+    let work_row_event = DoorEvent::TicketSubmitted {
+        ticket_id: ticket_id.clone(),
+        tip: tip.clone(),
+        priority: priority.clone(),
+        queued_at,
+        touched_paths: touched_paths.clone(),
+        touches_manifest_pin,
+        caller_declared_irreversible,
+        agreement: agreement.clone(),
+        builder_gate: builder_gate.clone(),
+    };
+    // The waiter and the driver can run in different clones. Neither clone's binding
+    // may mask the other, or the row the lane name cites.
+    let mut rows = match lane.as_deref().map(str::trim) {
+        Some(l) if !l.is_empty() => {
+            crate::land::lanetask::lane_task(repo.as_deref().unwrap_or(Path::new(".")), l).rows()
+        }
+        _ => Vec::new(),
+    };
+    if let Some(r) = task_row.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        if !rows.iter().any(|row| row == r) {
+            rows.push(r.to_owned());
+        }
+    }
+    // A refusal is this ticket's (exit 3), never a usage error: the land script answers the ticket refused with these
+    // words and drives the rest of its train.
+    let refuse = |e: String| CliErr::refused(format!("enqueue: never-ship: {e}"));
+    // Read once, and only for a row that reads as a work row: a manifest that cannot be read is UNKNOWN for a work row
+    // (refused), and has no subject for any other tip.
+    let mut manifest: Option<Option<String>> = None;
+    for row in &rows {
+        // The row's own intent, read from the task record. A record that cannot be read is UNKNOWN, and UNKNOWN
+        // refuses: the error is carried into the refusal rather than swallowed into a clearance.
+        let row_intent = super::never_ship::row_intent_result(Some(row)).map_err(refuse)?;
+        if row_intent.as_deref() != Some("work") {
+            continue;
+        }
+        if manifest.is_none() {
+            // A manifest that exists but cannot be read is UNKNOWN and refuses; one that is absent states no selectors,
+            // which `check` refuses on by name.
+            let read = match (checkout.as_deref(), manifest_rev.as_deref()) {
+                (Some(c), _) => super::never_ship::manifest_in(c),
+                (None, Some(rev)) => super::never_ship::manifest_at(repo.as_deref().unwrap_or(Path::new(".")), rev),
+                (None, None) => Ok(None),
+            };
+            manifest = Some(read.map_err(refuse)?);
+        }
+        let manifest_text = manifest.as_ref().and_then(|m| m.as_deref());
+        if let Err(refusals) =
+            super::never_ship::check(manifest_text, Some(row), row_intent.as_deref(), &work_row_event)
+        {
+            return Err(refuse(super::never_ship::words(&refusals)));
         }
     }
 
@@ -634,6 +713,80 @@ fn parse_mode_octal(octal: &str) -> Result<u32, CliErr> {
         .map_err(|e| CliErr::runtime(format!("invalid octal mode {octal:?}: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verdict_store_reuse_job(
+    repo: &Path,
+    fleet_home: &Path,
+    fab_home: &Path,
+    tree: &str,
+    base: &str,
+    gate_id: &str,
+    req_cone: &str,
+    required_parts: &[String],
+    max_age_s: u64,
+    now: f64,
+    ancestor_base: bool,
+) -> Option<String> {
+    use super::super::pushtests::tree_verdict::{
+        canonicalize_cone, cone_covers, get_tree_verdict, log_tree_verdict_read, TreeVerdictQuery,
+        TreeVerdictRead, VerdictStatus,
+    };
+
+    let canonical_req = canonicalize_cone(req_cone).ok()?;
+    let query_cone = |cone: &str| {
+        let query = TreeVerdictQuery {
+            tree,
+            base,
+            cone,
+            gate_id,
+            max_age_s,
+            now,
+            ancestor_base,
+        };
+        let res = get_tree_verdict(repo, fleet_home, fab_home, &query);
+        log_tree_verdict_read(repo, fleet_home, "plan-delta", &query, &res);
+        res
+    };
+
+    let entry = match query_cone(&canonical_req) {
+        TreeVerdictRead::Found(e) => e,
+        TreeVerdictRead::Rejected(_) => return None,
+        TreeVerdictRead::Absent if canonical_req != "*" => match query_cone("*") {
+            TreeVerdictRead::Found(e) => e,
+            TreeVerdictRead::Absent | TreeVerdictRead::Rejected(_) => return None,
+        },
+        TreeVerdictRead::Absent => return None,
+    };
+
+    if entry.verdict != VerdictStatus::Pass {
+        return None;
+    }
+    if entry.job_id.trim().is_empty()
+        || entry.expected_parts.is_empty()
+        || entry.parts.is_empty()
+        || !cone_covers(&entry.cone, &canonical_req)
+    {
+        return None;
+    }
+    if !entry.parts.values().all(|p| p.status == VerdictStatus::Pass) {
+        return None;
+    }
+    if !entry
+        .expected_parts
+        .iter()
+        .all(|name| entry.parts.get(name).is_some_and(|p| p.status == VerdictStatus::Pass))
+    {
+        return None;
+    }
+    if !required_parts
+        .iter()
+        .all(|name| entry.parts.get(name).is_some_and(|p| p.status == VerdictStatus::Pass))
+    {
+        return None;
+    }
+    Some(entry.job_id)
+}
+
 fn cmd_plan_delta(
     args: &[String],
     stdin: &mut dyn Read,
@@ -643,6 +796,15 @@ fn cmd_plan_delta(
     let mut input_json: Option<String> = None;
     let mut repo: Option<PathBuf> = None;
     let mut tree: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut gate_id: Option<String> = None;
+    let mut cone = "*".to_owned();
+    let mut required_parts: Vec<String> = Vec::new();
+    let mut fleet_home: Option<PathBuf> = None;
+    let mut fab_home: Option<PathBuf> = None;
+    let mut max_age_s = super::super::pushtests::tree_verdict::DEFAULT_MAX_AGE_S;
+    let mut now = now_unix_s();
+    let mut ancestor_base = false;
     let mut gate_env_digest: Option<String> = None;
     let mut manifest_commit_pin: Option<String> = None;
     let mut raw_selections: Vec<(String, Vec<String>)> = Vec::new();
@@ -658,6 +820,29 @@ fn cmd_plan_delta(
             "--input-json" => input_json = Some(next_val(args, &mut i, "--input-json")?.to_owned()),
             "--repo" => repo = Some(PathBuf::from(next_val(args, &mut i, "--repo")?)),
             "--tree" => tree = Some(next_val(args, &mut i, "--tree")?.to_owned()),
+            "--base" => base = Some(next_val(args, &mut i, "--base")?.to_owned()),
+            "--gate-id" => gate_id = Some(next_val(args, &mut i, "--gate-id")?.to_owned()),
+            "--cone" => cone = next_val(args, &mut i, "--cone")?.to_owned(),
+            "--expected-part" => {
+                required_parts.push(next_val(args, &mut i, "--expected-part")?.to_owned())
+            }
+            "--expected-parts" => {
+                for piece in next_val(args, &mut i, "--expected-parts")?.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        required_parts.push(trimmed.to_owned());
+                    }
+                }
+            }
+            "--fleet-home" => {
+                fleet_home = Some(PathBuf::from(next_val(args, &mut i, "--fleet-home")?))
+            }
+            "--fab-home" => fab_home = Some(PathBuf::from(next_val(args, &mut i, "--fab-home")?)),
+            "--max-age-s" => {
+                max_age_s = parse_u64_flag(next_val(args, &mut i, "--max-age-s")?, "--max-age-s")?
+            }
+            "--now" => now = parse_u64_flag(next_val(args, &mut i, "--now")?, "--now")?,
+            "--ancestor-base" => ancestor_base = true,
             "--gate-env-digest" => {
                 gate_env_digest = Some(next_val(args, &mut i, "--gate-env-digest")?.to_owned())
             }
@@ -717,6 +902,37 @@ fn cmd_plan_delta(
         }
         if let Some(t) = doc.get("tree").and_then(Value::as_str) {
             tree = Some(t.to_owned());
+        }
+        if let Some(b) = doc.get("base").and_then(Value::as_str) {
+            base = Some(b.to_owned());
+        }
+        if let Some(gid) = doc.get("gate_id").and_then(Value::as_str) {
+            gate_id = Some(gid.to_owned());
+        }
+        if let Some(c) = doc.get("cone").and_then(Value::as_str) {
+            cone = c.to_owned();
+        }
+        if let Some(arr) = doc.get("expected_parts").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    required_parts.push(s.to_owned());
+                }
+            }
+        }
+        if let Some(fh) = doc.get("fleet_home").and_then(Value::as_str) {
+            fleet_home = Some(PathBuf::from(fh));
+        }
+        if let Some(fb) = doc.get("fab_home").and_then(Value::as_str) {
+            fab_home = Some(PathBuf::from(fb));
+        }
+        if let Some(ma) = doc.get("max_age_s").and_then(Value::as_u64) {
+            max_age_s = ma;
+        }
+        if let Some(n) = doc.get("now").and_then(Value::as_u64) {
+            now = n;
+        }
+        if let Some(ab) = doc.get("ancestor_base").and_then(Value::as_bool) {
+            ancestor_base = ab;
         }
         if let Some(g) = doc.get("gate_env_digest").and_then(Value::as_str) {
             gate_env_digest = Some(g.to_owned());
@@ -798,7 +1014,7 @@ fn cmd_plan_delta(
         ));
     }
 
-    let settings = load_settings(settings_path.as_deref(), now_unix_s())?;
+    let settings = load_settings(settings_path.as_deref(), now)?;
     let (state, _) = load_journal(&journal, settings)?;
 
     let mut closures = Vec::with_capacity(specs.len());
@@ -854,6 +1070,42 @@ fn cmd_plan_delta(
     let delta = plan_delta(&closures, &changed_paths, &modeled_paths, &state.kept_verdicts)
         .map_err(|e| CliErr::runtime(format!("plan_delta: {e}")))?;
 
+    let vs_job = if delta.widened_by_unmodelled.is_empty() {
+        match (base.as_deref(), gate_id.as_deref()) {
+            (Some(b), Some(gid)) => {
+                let resolved_fleet = fleet_home
+                    .unwrap_or_else(|| super::super::pushtests::env_home("FLEET_HOME", ".fleet"));
+                let resolved_fab = fab_home
+                    .or_else(|| {
+                        settings_path
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("_global"))
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf)
+                    })
+                    .or_else(fleetd_infra::fabhome::fab_home)
+                    .unwrap_or_else(|| super::super::pushtests::env_home("FAB_HOME", ".fab"));
+                verdict_store_reuse_job(
+                    &repo,
+                    &resolved_fleet,
+                    &resolved_fab,
+                    &tree,
+                    b,
+                    gid,
+                    &cone,
+                    &required_parts,
+                    max_age_s,
+                    now as f64,
+                    ancestor_base,
+                )
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let mut reused = Vec::new();
     let mut needed = Vec::new();
     for sel in delta.selections {
@@ -872,12 +1124,22 @@ fn cmd_plan_delta(
                 }));
             }
             PlannedSelectionStatus::Needed => {
-                needed.push(json!({
-                    "selection_id": sel.selection_id,
-                    "input_digest": sel.input_digest,
-                    "driver_digest": drv,
-                    "gate_env_digest": sel.gate_env_digest,
-                }));
+                if let Some(ref original_job_id) = vs_job {
+                    reused.push(json!({
+                        "selection_id": sel.selection_id,
+                        "input_digest": sel.input_digest,
+                        "driver_digest": drv,
+                        "gate_env_digest": sel.gate_env_digest,
+                        "original_job_id": original_job_id,
+                    }));
+                } else {
+                    needed.push(json!({
+                        "selection_id": sel.selection_id,
+                        "input_digest": sel.input_digest,
+                        "driver_digest": drv,
+                        "gate_env_digest": sel.gate_env_digest,
+                    }));
+                }
             }
         }
     }
@@ -1521,7 +1783,7 @@ fn write_publish_notary_receipt(
         eprintln!("land-door: notary receipt write failed for {commit}: {msg}");
         return format!("failed: {msg}");
     };
-    let (modules, ran) = match compose {
+    let (mut modules, mut ran) = match compose {
         Some(c) => {
             let modules = c.required_selections.clone();
             let ran = c
@@ -1533,6 +1795,25 @@ fn write_publish_notary_receipt(
         }
         None => (Vec::new(), Vec::new()),
     };
+    let tree_pass = super::super::pushtests::tree_verdict::latest_verified_pass_for_tree(
+        work_repo,
+        &fleet_home,
+        &fab_home,
+        tree,
+        base,
+    );
+    let enriched_parts = tree_pass.as_ref().map(|entry| {
+        if modules.is_empty() || (modules.len() == 1 && modules[0] == "train-gate") {
+            modules = entry.parts.keys().cloned().collect();
+            ran = entry
+                .parts
+                .iter()
+                .filter(|(_, p)| p.status == super::super::pushtests::tree_verdict::VerdictStatus::Pass)
+                .map(|(k, _)| k.clone())
+                .collect();
+        }
+        &entry.parts
+    });
     let receipt = LandReceipt {
         base,
         head: commit,
@@ -1546,7 +1827,7 @@ fn write_publish_notary_receipt(
         ran,
         at,
     };
-    match write_land_receipt(work_repo, &fleet_home, &fab_home, &receipt) {
+    match write_land_receipt_with_parts(work_repo, &fleet_home, &fab_home, &receipt, enriched_parts) {
         Ok(_) => "written".to_owned(),
         Err(why) => {
             eprintln!("land-door: notary receipt write failed for {commit}: {why}");

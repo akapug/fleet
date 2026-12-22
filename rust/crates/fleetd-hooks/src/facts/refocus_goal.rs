@@ -17,9 +17,146 @@ const CLEAR_NEEDLE: &[u8] = b"Goal cleared after an unrecoverable error";
 const GOAL_CHUNK: usize = 1 << 22;
 const GOAL_BACK_INIT: u64 = 256 * 1024;
 const GOAL_BACK_MAX: u64 = GOAL_CHUNK as u64;
+const GOAL_CURSOR_CACHE_MAX: usize = 64;
+const GOAL_PROBE_BYTES: u64 = 64;
+const GOAL_RACY_NS: i128 = 2_000_000_000;
 
 type GoalState = Option<(String, Option<String>)>;
 type MetState = Option<(Option<String>, String)>;
+
+struct WarmGoalState {
+    offset: u64,
+    goal: GoalState,
+    ended: Option<String>,
+    cleared: Option<Value>,
+    met: MetState,
+}
+
+#[derive(Clone)]
+struct GoalCursorEntry {
+    tick: u64,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    offset: u64,
+    tail_probe: Vec<u8>,
+    goal: GoalState,
+    ended: Option<String>,
+    cleared: Option<Value>,
+    met: MetState,
+}
+
+#[derive(Default)]
+struct GoalCursorCache {
+    tick: u64,
+    entries: HashMap<(String, PathBuf), GoalCursorEntry>,
+}
+
+static GOAL_CURSOR_CACHE: OnceLock<Mutex<GoalCursorCache>> = OnceLock::new();
+
+fn goal_cursor_cache() -> &'static Mutex<GoalCursorCache> {
+    GOAL_CURSOR_CACHE.get_or_init(Default::default)
+}
+
+fn goal_meta_ns(meta: &fs::Metadata) -> (i128, i128) {
+    let mtime = i128::from(meta.mtime()).saturating_mul(1_000_000_000).saturating_add(i128::from(meta.mtime_nsec()));
+    let ctime = i128::from(meta.ctime()).saturating_mul(1_000_000_000).saturating_add(i128::from(meta.ctime_nsec()));
+    (mtime, ctime)
+}
+
+fn goal_settled(mtime_ns: i128, ctime_ns: i128) -> bool {
+    fleetd_infra::time::unix_now_ns()
+        .is_some_and(|now_ns| now_ns.saturating_sub(mtime_ns.max(ctime_ns)) >= GOAL_RACY_NS)
+}
+
+fn goal_tail_probe(file: &fs::File, offset: u64) -> Option<Vec<u8>> {
+    if offset == 0 {
+        return Some(Vec::new());
+    }
+    let len = offset.min(GOAL_PROBE_BYTES);
+    let got = fleetd_infra::lines::read_span(file, offset - len, len).ok()?;
+    (got.len() as u64 == len).then_some(got)
+}
+
+fn goal_tail_probe_from_slice(slice: &[u8], offset: u64, slice_file_start: u64) -> Option<Vec<u8>> {
+    if offset == 0 {
+        return Some(Vec::new());
+    }
+    let len = offset.min(GOAL_PROBE_BYTES);
+    let probe_start = offset - len;
+    let rel_start = usize::try_from(probe_start.checked_sub(slice_file_start)?).ok()?;
+    let rel_end = usize::try_from(offset.checked_sub(slice_file_start)?).ok()?;
+    (rel_end <= slice.len() && rel_start <= rel_end).then(|| slice[rel_start..rel_end].to_vec())
+}
+
+fn scan_goal_slice_forward(
+    whole: &[u8],
+    mut goal: GoalState,
+    mut ended: Option<String>,
+    mut cleared: Option<Value>,
+    mut met: MetState,
+) -> (GoalState, Option<String>, Option<Value>, MetState) {
+    for (is_goal, line) in collect_goal_hits(whole) {
+        if is_goal {
+            goal_record(&line, &mut goal, &mut ended, &mut cleared, &mut met);
+        } else {
+            clear_record(&line, &mut cleared, &mut met);
+        }
+    }
+    (goal, ended, cleared, met)
+}
+
+fn goal_cursor_store(key: (String, PathBuf), mut entry: GoalCursorEntry) {
+    let mut guard = goal_cursor_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.entries.contains_key(&key) && guard.entries.len() >= GOAL_CURSOR_CACHE_MAX {
+        if let Some(oldest) = guard.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+            guard.entries.remove(&oldest);
+        }
+    }
+    guard.tick = guard.tick.wrapping_add(1);
+    entry.tick = guard.tick;
+    guard.entries.insert(key, entry);
+}
+
+fn build_goal_cursor_json(
+    dev: i64,
+    ino: i64,
+    offset: u64,
+    goal: &GoalState,
+    ended: &Option<String>,
+    cleared: &Option<Value>,
+    met: &MetState,
+) -> Value {
+    let mut cur = Map::new();
+    cur.insert("dev".into(), Value::from(dev));
+    cur.insert("ino".into(), Value::from(ino));
+    cur.insert("offset".into(), Value::from(offset as i64));
+    cur.insert(
+        "goal".into(),
+        match goal {
+            Some((cond, ts)) => Value::Array(vec![
+                Value::from(cond.as_str()),
+                ts.as_deref().map(Value::from).unwrap_or(Value::Null),
+            ]),
+            None => Value::Null,
+        },
+    );
+    cur.insert("ended".into(), ended.as_deref().map(Value::from).unwrap_or(Value::Null));
+    cur.insert("cleared".into(), cleared.clone().unwrap_or(Value::Null));
+    cur.insert(
+        "met".into(),
+        match met {
+            Some((ts, cond)) => Value::Array(vec![
+                ts.as_deref().map(Value::from).unwrap_or(Value::Null),
+                Value::from(cond.as_str()),
+            ]),
+            None => Value::Null,
+        },
+    );
+    Value::Object(cur)
+}
 
 /// `compaction.py`'s `_one_line`: whitespace-folded.
 fn py_one_line(text: &str) -> String {
@@ -343,90 +480,266 @@ pub(super) fn harness_goal(
     scan_bytes: u64,
 ) -> (GoalState, Option<String>, Option<Value>, Option<Value>) {
     let cursor_path = crate::settle::session_dir(&ctx.global_dir, session).join("refocus_goal.json");
-    let state: Map<String, Value> = fleetd_infra::fs::read_no_follow(&cursor_path, 1 << 20, false)
+    let state: Map<String, Value> = super::seat::read_json_cached(&cursor_path)
         .ok()
-        .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
+        .flatten()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    let tpath = PathBuf::from(transcript);
+    let cache_key = (session.to_string(), tpath.clone());
+
+    // Fast path 1: settled unchanged regular transcript matching in-memory cursor when disk cursor is not ahead.
+    if let Ok(smeta) = fs::symlink_metadata(&tpath) {
+        if smeta.file_type().is_file() {
+            let (sdev, sino, ssize) = (smeta.dev(), smeta.ino(), smeta.len());
+            let (smtime_ns, sctime_ns) = goal_meta_ns(&smeta);
+            let disk_offset = (state.get("dev").and_then(Value::as_i64) == Some(sdev as i64)
+                && state.get("ino").and_then(Value::as_i64) == Some(sino as i64))
+            .then(|| state.get("offset").and_then(Value::as_u64).filter(|&o| o <= ssize))
+            .flatten();
+            if goal_settled(smtime_ns, sctime_ns) {
+                let mut guard = goal_cursor_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let hit = guard
+                    .entries
+                    .get(&cache_key)
+                    .filter(|e| {
+                        (e.dev, e.ino, e.size, e.mtime_ns, e.ctime_ns)
+                            == (sdev, sino, ssize, smtime_ns, sctime_ns)
+                            && disk_offset.is_none_or(|d| d <= e.offset)
+                    })
+                    .cloned();
+                if let Some(entry) = hit {
+                    guard.tick = guard.tick.wrapping_add(1);
+                    let tick = guard.tick;
+                    if let Some(e) = guard.entries.get_mut(&cache_key) {
+                        e.tick = tick;
+                    }
+                    let cur = build_goal_cursor_json(
+                        sdev as i64,
+                        sino as i64,
+                        entry.offset,
+                        &entry.goal,
+                        &entry.ended,
+                        &entry.cleared,
+                        &entry.met,
+                    );
+                    return (entry.goal, entry.ended, entry.cleared, Some(cur));
+                }
+            }
+        }
+    }
+
     let mut opts = OpenOptions::new();
     opts.read(true);
     // fail-open-allow: an unread transcript has no harness /goal to say; the ledger fallback still answers.
-    let Ok(mut f) = fleetd_infra::fs::open_no_follow(std::path::Path::new(transcript), &mut opts, true) else {
+    let Ok(mut f) = fleetd_infra::fs::open_no_follow(&tpath, &mut opts, true) else {
+        goal_cursor_cache().lock().unwrap_or_else(|e| e.into_inner()).entries.remove(&cache_key);
         return (None, None, None, None);
     };
     let Ok(meta) = f.metadata() else { return (None, None, None, None) };
     if !meta.is_file() {
+        goal_cursor_cache().lock().unwrap_or_else(|e| e.into_inner()).entries.remove(&cache_key);
         return (None, None, None, None);
     }
-    let (dev, ino, size) = (meta.dev() as i64, meta.ino() as i64, meta.len());
-    let offset_val = match state.get("offset") {
+    let (dev_u, ino_u, size) = (meta.dev(), meta.ino(), meta.len());
+    let (dev, ino) = (dev_u as i64, ino_u as i64);
+    let (mtime_ns, ctime_ns) = goal_meta_ns(&meta);
+    let disk_offset = match state.get("offset") {
         Some(Value::Number(n)) if n.as_i64().is_some_and(|o| o >= 0 && (o as u64) <= size) => n.as_u64(),
         _ => None,
     };
-    let warm = state.get("dev").and_then(Value::as_i64) == Some(dev)
+    let disk_warm = state.get("dev").and_then(Value::as_i64) == Some(dev)
         && state.get("ino").and_then(Value::as_i64) == Some(ino)
-        && offset_val.is_some();
-    let (goal, ended, cleared, met, offset) = if warm {
-        let g = match state.get("goal") {
-            Some(Value::Array(arr)) if arr.len() == 2 => {
-                let cond = json_str_or_empty(arr.first());
-                let ts = arr.get(1).and_then(Value::as_str).map(str::to_string);
-                Some((cond, ts))
-            }
-            _ => None,
-        };
-        let e = state.get("ended").and_then(Value::as_str).map(str::to_string);
-        let c = state.get("cleared").filter(|v| v.is_object()).cloned();
-        let m = match state.get("met") {
-            Some(Value::Array(arr)) if arr.len() == 2 => {
-                let ts = arr.first().and_then(Value::as_str).map(str::to_string);
-                let cond = json_str_or_empty(arr.get(1));
-                Some((ts, cond))
-            }
-            _ => None,
-        };
-        let start = offset_val.unwrap();
-        let (goal, ended, cleared, met, offset) = scan_goal_range(&mut f, start, size, g, e, c, m);
-        if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && offset > start {
-            fleetd_infra::fs::fadvise_dontneed_range(&f, start, offset - start);
+        && disk_offset.is_some();
+
+    let mem_entry = goal_cursor_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .get(&cache_key)
+        .cloned()
+        .filter(|e| {
+            (e.dev, e.ino) == (dev_u, ino_u)
+                && e.offset <= size
+                && goal_tail_probe(&f, e.offset).as_deref() == Some(e.tail_probe.as_slice())
+        });
+
+    let warm_source: Option<WarmGoalState> = match (disk_warm, mem_entry) {
+        (true, Some(mem)) if disk_offset.unwrap_or(0) <= mem.offset => Some(WarmGoalState {
+            offset: mem.offset,
+            goal: mem.goal,
+            ended: mem.ended,
+            cleared: mem.cleared,
+            met: mem.met,
+        }),
+        (false, Some(mem)) => Some(WarmGoalState {
+            offset: mem.offset,
+            goal: mem.goal,
+            ended: mem.ended,
+            cleared: mem.cleared,
+            met: mem.met,
+        }),
+        (true, _) => {
+            let g = match state.get("goal") {
+                Some(Value::Array(arr)) if arr.len() == 2 => {
+                    let cond = json_str_or_empty(arr.first());
+                    let ts = arr.get(1).and_then(Value::as_str).map(str::to_string);
+                    Some((cond, ts))
+                }
+                _ => None,
+            };
+            let e = state.get("ended").and_then(Value::as_str).map(str::to_string);
+            let c = state.get("cleared").filter(|v| v.is_object()).cloned();
+            let m = match state.get("met") {
+                Some(Value::Array(arr)) if arr.len() == 2 => {
+                    let ts = arr.first().and_then(Value::as_str).map(str::to_string);
+                    let cond = json_str_or_empty(arr.get(1));
+                    Some((ts, cond))
+                }
+                _ => None,
+            };
+            Some(WarmGoalState {
+                offset: disk_offset.unwrap_or(0),
+                goal: g,
+                ended: e,
+                cleared: c,
+                met: m,
+            })
         }
-        (goal, ended, cleared, met, offset)
+        (false, None) => None,
+    };
+
+    // Check already-warm `transcript_tail` once so forward deltas and tail-hit cold scans avoid disk reads.
+    let warm_tail = (crate::transcript_tail::hold_bytes(&ctx.settings) > 0)
+        .then(|| crate::transcript_tail::read_warm_suffix(&tpath, &ctx.settings))
+        .flatten()
+        .filter(|t| (t.dev, t.ino) == (dev_u, ino_u) && t.size == size);
+
+    let (goal, ended, cleared, met, offset, probe_opt) = if let Some(WarmGoalState { offset: start, goal: g, ended: e, cleared: c, met: m }) = warm_source {
+        if start == size {
+            let p = goal_tail_probe(&f, start);
+            (g, e, c, m, start, p)
+        } else if let Some(tail) = warm_tail.as_ref().filter(|t| t.file_start <= start) {
+            let slice = tail.as_slice();
+            let rel_start = (start - tail.file_start) as usize;
+            let drop_first = start > 0
+                && rel_start > 0
+                && slice.get(rel_start - 1).copied() != Some(b'\n');
+            let mut region = &slice[rel_start..];
+            if let Some(last_nl) = region.iter().rposition(|&b| b == b'\n') {
+                let consumed_end = start + last_nl as u64 + 1;
+                region = &region[..=last_nl];
+                if drop_first {
+                    if let Some(first_nl) = region.iter().position(|&b| b == b'\n') {
+                        region = &region[first_nl + 1..];
+                    } else {
+                        region = &[];
+                    }
+                }
+                let (goal, ended, cleared, met) = scan_goal_slice_forward(region, g, e, c, m);
+                let p = goal_tail_probe_from_slice(slice, consumed_end, tail.file_start);
+                (goal, ended, cleared, met, consumed_end, p)
+            } else {
+                let p = goal_tail_probe_from_slice(slice, start, tail.file_start);
+                (g, e, c, m, start, p)
+            }
+        } else {
+            let (goal, ended, cleared, met, offset) = scan_goal_range(&mut f, start, size, g, e, c, m);
+            if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && offset > start {
+                fleetd_infra::fs::fadvise_dontneed_range(&f, start, offset - start);
+            }
+            let p = goal_tail_probe(&f, offset);
+            (goal, ended, cleared, met, offset, p)
+        }
     } else {
         let floor = size.saturating_sub(scan_bytes);
-        let (goal, ended, cleared, met, offset, lowest_read) = scan_goal_backward(&mut f, floor, size);
-        if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && size > lowest_read {
-            fleetd_infra::fs::fadvise_dontneed_range(&f, lowest_read, size - lowest_read);
+        // If warm `transcript_tail` covers the suffix and either covers `[floor..size)` or holds a
+        // resetting `goal_status` line, compute directly from RAM with 0 disk reads.
+        let mut solved_from_tail = None;
+        if let Some(tail) = warm_tail.as_ref() {
+            let slice = tail.as_slice();
+            if let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') {
+                let final_off = tail.file_start + last_nl as u64 + 1;
+                let covers_floor = tail.file_start <= floor;
+                let window_start = floor.max(tail.file_start);
+                let rel_lo = (window_start - tail.file_start) as usize;
+                let mut whole = &slice[rel_lo..=last_nl];
+                if window_start > 0 {
+                    let prev_is_nl = rel_lo > 0 && slice[rel_lo - 1] == b'\n';
+                    if !prev_is_nl {
+                        whole = match whole.iter().position(|&b| b == b'\n') {
+                            Some(first_nl) => &whole[first_nl + 1..],
+                            None => &[],
+                        };
+                    }
+                }
+                let hits = collect_goal_hits(whole);
+                let reset_idx = hits.iter().enumerate().rev().find_map(|(i, (is_goal, line))| {
+                    if *is_goal {
+                        let (mut g, mut e, mut c, mut m) = (None, None, None, None);
+                        goal_record(line, &mut g, &mut e, &mut c, &mut m).then_some(i)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(idx) = reset_idx {
+                    let (mut goal, mut ended, mut cleared, mut met) = (None, None, None, None);
+                    for (is_goal, line) in &hits[idx..] {
+                        if *is_goal {
+                            goal_record(line, &mut goal, &mut ended, &mut cleared, &mut met);
+                        } else {
+                            clear_record(line, &mut cleared, &mut met);
+                        }
+                    }
+                    let p = goal_tail_probe_from_slice(slice, final_off, tail.file_start);
+                    solved_from_tail = Some((goal, ended, cleared, met, final_off, p));
+                } else if covers_floor {
+                    let (mut goal, mut ended, mut cleared, mut met) = (None, None, None, None);
+                    for (is_goal, line) in &hits {
+                        if *is_goal {
+                            goal_record(line, &mut goal, &mut ended, &mut cleared, &mut met);
+                        } else {
+                            clear_record(line, &mut cleared, &mut met);
+                        }
+                    }
+                    let p = goal_tail_probe_from_slice(slice, final_off, tail.file_start);
+                    solved_from_tail = Some((goal, ended, cleared, met, final_off, p));
+                }
+            }
         }
-        (goal, ended, cleared, met, offset)
+        if let Some(got) = solved_from_tail {
+            got
+        } else {
+            let (goal, ended, cleared, met, offset, lowest_read) = scan_goal_backward(&mut f, floor, size);
+            if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && size > lowest_read {
+                fleetd_infra::fs::fadvise_dontneed_range(&f, lowest_read, size - lowest_read);
+            }
+            let p = goal_tail_probe(&f, offset);
+            (goal, ended, cleared, met, offset, p)
+        }
     };
     drop(f);
-    let mut cur = Map::new();
-    cur.insert("dev".into(), Value::from(dev));
-    cur.insert("ino".into(), Value::from(ino));
-    cur.insert("offset".into(), Value::from(offset as i64));
-    cur.insert(
-        "goal".into(),
-        match &goal {
-            Some((cond, ts)) => Value::Array(vec![
-                Value::from(cond.as_str()),
-                ts.as_deref().map(Value::from).unwrap_or(Value::Null),
-            ]),
-            None => Value::Null,
-        },
-    );
-    cur.insert("ended".into(), ended.as_deref().map(Value::from).unwrap_or(Value::Null));
-    cur.insert("cleared".into(), cleared.clone().unwrap_or(Value::Null));
-    cur.insert(
-        "met".into(),
-        match &met {
-            Some((ts, cond)) => Value::Array(vec![
-                ts.as_deref().map(Value::from).unwrap_or(Value::Null),
-                Value::from(cond.as_str()),
-            ]),
-            None => Value::Null,
-        },
-    );
-    (goal, ended, cleared, Some(Value::Object(cur)))
+    if let Some(tail_probe) = probe_opt {
+        goal_cursor_store(
+            cache_key,
+            GoalCursorEntry {
+                tick: 0,
+                dev: dev_u,
+                ino: ino_u,
+                size,
+                mtime_ns,
+                ctime_ns,
+                offset,
+                tail_probe,
+                goal: goal.clone(),
+                ended: ended.clone(),
+                cleared: cleared.clone(),
+                met: met.clone(),
+            },
+        );
+    }
+    let cur = build_goal_cursor_json(dev, ino, offset, &goal, &ended, &cleared, &met);
+    (goal, ended, cleared, Some(cur))
 }
 
 // ---------------------------------------------------------------------------
@@ -485,40 +798,64 @@ fn record_cache() -> &'static Mutex<HashMap<(PathBuf, String), fleetd_tasks::rec
     RECORD_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Non-blocking heap census reading of the held `refocus_goal` task-record folds.
+/// Non-blocking heap census readings of the held `refocus_goal` task-record folds and goal cursor cache.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::{sampled, shallow_hash, take_sampled, HeapSize, Reading};
+    let mut out = Vec::with_capacity(2);
     let base = Reading::new(
         "hooks.refocus_goal.records",
         "facts/refocus_goal.rs:RECORD_CACHE",
         "follow_goal_cache bound",
     )
     .bound(RECORD_CACHE_MAX);
-    let Some(cache) = RECORD_CACHE.get() else {
-        return vec![base.entries(0).bytes(0)];
-    };
-    vec![base.read(cache, |r, held| {
-        take_sampled();
-        let mut est = false;
-        let mut bytes: usize = shallow_hash(held);
-        let node_slot = 11 * std::mem::size_of::<(String, Map<String, Value>)>()
-            + 12 * std::mem::size_of::<usize>()
-            + 16;
-        for rec in held.values() {
-            let count = rec.ids().count();
-            let id_bytes = sampled(count, rec.ids(), String::heap_bytes);
-            est |= take_sampled();
-            let row_bytes = sampled(count, rec.records(), HeapSize::heap_bytes);
-            est |= take_sampled();
-            let tree_overhead = count.div_ceil(7).saturating_mul(node_slot);
-            bytes = bytes
-                .saturating_add(id_bytes)
-                .saturating_add(row_bytes)
-                .saturating_add(tree_overhead);
-        }
-        let out = r.entries(held.len()).bytes(bytes as u64);
-        if est { out.estimate() } else { out }
-    })]
+    out.push(match RECORD_CACHE.get() {
+        None => base.entries(0).bytes(0),
+        Some(cache) => base.read(cache, |r, held| {
+            take_sampled();
+            let mut est = false;
+            let mut bytes: usize = shallow_hash(held);
+            let node_slot = 11 * std::mem::size_of::<(String, Map<String, Value>)>()
+                + 12 * std::mem::size_of::<usize>()
+                + 16;
+            for rec in held.values() {
+                let count = rec.ids().count();
+                let id_bytes = sampled(count, rec.ids(), String::heap_bytes);
+                est |= take_sampled();
+                let row_bytes = sampled(count, rec.records(), HeapSize::heap_bytes);
+                est |= take_sampled();
+                let tree_overhead = count.div_ceil(7).saturating_mul(node_slot);
+                bytes = bytes
+                    .saturating_add(id_bytes)
+                    .saturating_add(row_bytes)
+                    .saturating_add(tree_overhead);
+            }
+            let reading = r.entries(held.len()).bytes(bytes as u64);
+            if est { reading.estimate() } else { reading }
+        }),
+    });
+    let cur_base = Reading::new(
+        "hooks.refocus_goal.cursors",
+        "facts/refocus_goal.rs:GOAL_CURSOR_CACHE",
+        "GOAL_CURSOR_CACHE_MAX (64) incremental transcript goal cursors",
+    )
+    .bound(GOAL_CURSOR_CACHE_MAX);
+    out.push(match GOAL_CURSOR_CACHE.get() {
+        None => cur_base.entries(0).bytes(0),
+        Some(cache) => cur_base.read(cache, |r, held| {
+            let bytes: u64 = held
+                .entries
+                .iter()
+                .map(|((s, p), e)| {
+                    (s.capacity()
+                        + p.as_os_str().len()
+                        + e.tail_probe.capacity()
+                        + std::mem::size_of::<GoalCursorEntry>()) as u64
+                })
+                .fold(0u64, u64::saturating_add);
+            r.entries(held.entries.len()).bytes(bytes)
+        }),
+    });
+    out
 }
 
 /// Warm cached lookup of one task record's owner word for standalone/unbound contexts where duty 8's resident

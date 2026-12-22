@@ -183,6 +183,58 @@ pub fn saved_hold(path: &Path) -> Result<Option<HoldRecord>, String> {
     Ok(Some(HoldRecord { until, frozen, seat, freeze_token, since }))
 }
 
+/// Persisted owed-turn file alongside `route` (`<route>.owed.json`): a wall's continue turn still pending once its gate opened.
+pub fn owed_path_for(route: &Path) -> PathBuf { PathBuf::from(format!("{}.owed.json", route.display())) }
+
+/// `<route>.owed.json`: the seat, the stated reset its turn is owed at (its key), its next look and its misses so far.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwedRecord {
+    pub seat: String,
+    pub reset_at: f64,
+    pub next_at: f64,
+    pub misses: i64,
+}
+
+/// The most bytes an owed record may hold: four short fields, so anything larger is not one.
+const OWED_MAX_BYTES: u64 = 4096;
+
+#[derive(Deserialize)]
+struct OwedOnDisk {
+    seat: String,
+    reset_at: f64,
+    #[serde(default)]
+    next_at: Option<f64>,
+    #[serde(default)]
+    misses: Option<i64>,
+}
+
+/// The owed turn `path` keeps, or None when there is none, it is larger than [`OWED_MAX_BYTES`], or it does not read: an
+/// unreadable one types nothing. A two-field record is a turn with no look yet (its next look at reset + `skew_s`, no
+/// misses); a record with half its retry state (next_at without misses, or the reverse) is refused, never completed.
+pub fn saved_owed(path: &Path, skew_s: i64) -> Option<OwedRecord> {
+    let disk = match fleetd_infra::fs::read_no_follow(path, OWED_MAX_BYTES, false) {
+        Ok((bytes, false)) => decode::<OwedOnDisk>(&bytes).ok()?,
+        Ok((_, true)) | Err(_) => return None,
+    };
+    let (next_at, misses) = match (disk.next_at, disk.misses) {
+        (Some(next_at), Some(misses)) => (next_at, misses),
+        (None, None) => (disk.reset_at + skew_s as f64, 0),
+        _ => return None,
+    };
+    Some(OwedRecord { seat: disk.seat, reset_at: disk.reset_at, next_at, misses })
+}
+
+fn save_owed(path: &Path, owed: &OwedRecord) -> Result<(), String> {
+    let mut bytes = encode(owed).map_err(|e| format!("owed encode: {e}"))?;
+    bytes.push(b'\n');
+    replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("owed write: {e}"))
+}
+
+fn forget_owed(path: &Path) { let _ = fs::remove_file(path); }
+
+/// Whether a record saved for a route names the seat its spec now serves, so its wall's turn is this seat's to owe.
+fn names_route_seat(named: &str, spec: &FrontSpec) -> bool { named.is_empty() || named == spec.seat }
+
 /// Atomically persist `<route>.hold.json` with mode `0600` and trailing newline.
 pub fn save_hold(path: &Path, hold: &HoldRecord) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -715,6 +767,7 @@ fn round4(v: f64) -> f64 { (v * 10_000.0).round() / 10_000.0 }
 struct Front {
     spec: FrontSpec,
     hold_path: PathBuf,
+    owed_path: PathBuf,
     clock: SharedClock,
     freezer: Arc<dyn Freezer>,
     headroom: Arc<dyn HeadroomProbe>,
@@ -731,7 +784,7 @@ impl Front {
         spec: FrontSpec, clock: SharedClock, freezer: Arc<dyn Freezer>, headroom: Arc<dyn HeadroomProbe>,
         waker: Option<Arc<dyn ContinueWaker>>, pager: Option<Arc<dyn LeadPager>>, stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let hold_path = hold_path_for(&spec.route);
+        let (hold_path, owed_path) = (hold_path_for(&spec.route), owed_path_for(&spec.route));
         let held = saved_hold(&hold_path)?;
         let now = clock.now();
         let mut state = GateState {
@@ -739,21 +792,34 @@ impl Front {
             next_probe: None, probing: false, orphan: None, metrics: GateMetrics::default(),
         };
         let mut owing = crate::wallturn::Owing::default();
+        let knobs = crate::wallturn::Knobs::read(&FrontSettings(&spec));
         if let Some(h) = held {
             state.until = Some(h.until);
             state.frozen = h.frozen;
+            // The thaw follows the seat the hold froze; the turn follows the seat the spec serves (names_route_seat).
+            let ours = names_route_seat(&h.seat, &spec);
             state.freeze_seat = if h.seat.is_empty() { spec.seat.clone() } else { h.seat };
             state.freeze_token = h.freeze_token;
             state.hold_since = h.since
                 .or_else(|| h.frozen.then(|| freezer.read(&spec.global_dir(), &spec.freeze_record_dir(), &state.freeze_seat).ok().flatten().and_then(|r| r.frozen_at)).flatten())
                 .or(Some(now));
             state.schedule_probe(now, spec.reprobe_s());
-            if h.until.is_finite() && now.is_finite() && h.until > now {
-                let knobs = crate::wallturn::Knobs::read(&FrontSettings(&spec));
-                owing.owe(&spec.seat, &format!("wallfront|{}", h.until.trunc() as i64), h.until, knobs.tolerance_s, now, &knobs);
+            let key = format!("wallfront|{}", h.until.trunc() as i64);
+            if !ours {
+                // Another seat's wall: the gate keeps its until and opens at it, and no turn is owed here.
+            } else if h.until.is_finite() && now.is_finite() && h.until > now {
+                owing.owe(&spec.seat, &key, h.until, knobs.tolerance_s, now, &knobs);
+            } else {
+                // A front down across its wall's reset: the turn the closed wall owed is still pending, within its schedule.
+                owing.restore(&spec.seat, &key, h.until, h.until + knobs.skew_s as f64, 0, now, &knobs);
+            }
+            forget_owed(&owed_path);
+        } else if let Some(o) = saved_owed(&owed_path, knobs.skew_s).filter(|o| names_route_seat(&o.seat, &spec)) {
+            if !owing.restore(&spec.seat, &format!("wallfront|{}", o.reset_at.trunc() as i64), o.reset_at, o.next_at, o.misses, now, &knobs) {
+                forget_owed(&owed_path);
             }
         }
-        Ok(Self { spec, hold_path, clock, freezer, headroom, waker, pager, gate: (Mutex::new(state), Condvar::new()), custody: Mutex::new(()), owing: Mutex::new(owing), stop })
+        Ok(Self { spec, hold_path, owed_path, clock, freezer, headroom, waker, pager, gate: (Mutex::new(state), Condvar::new()), custody: Mutex::new(()), owing: Mutex::new(owing), stop })
     }
 
     fn owe_wall(&self, reset_at: f64, now: f64) {
@@ -767,7 +833,7 @@ impl Front {
         let now = self.clock.now();
         if !now.is_finite() { return; }
         let mut owing = lock_unpoison(&self.owing);
-        if !owing.owed.get(&self.spec.seat).is_some_and(|o| !o.done && now >= o.next_at) { return; }
+        if !owing.owed.get(&self.spec.seat).is_some_and(|o| o.due(now)) { return; }
         let knobs = crate::wallturn::Knobs::read(&FrontSettings(&self.spec));
         let record = self.spec.seat_record().unwrap_or_else(|| {
             let mut m = Map::new();
@@ -785,6 +851,16 @@ impl Front {
         let deliver_fn = |to: &str, text: &str, key: &str| self.pager.as_deref().ok_or_else(|| "no pager bound".to_owned()).and_then(|p| p.deliver(&self.spec, to, text, key));
         let pager_box = self.pager.as_ref().map(|_| crate::wallturn::Pager { lead: &lead_fn, deliver: &deliver_fn });
         let _ = owing.continue_owed(&self.spec.seat, &record, now, &knobs, waker_ref, pager_box.as_ref());
+        match self.pending(&owing) {
+            Some(rec) => { let _ = save_owed(&self.owed_path, &rec); }
+            None => forget_owed(&self.owed_path),
+        }
+    }
+
+    /// This front's seat's turn while it is still pending, as [`OwedRecord`] keeps it.
+    fn pending(&self, owing: &crate::wallturn::Owing) -> Option<OwedRecord> {
+        owing.owed.get(&self.spec.seat).filter(|o| !o.done)
+            .map(|o| OwedRecord { seat: self.spec.seat.clone(), reset_at: o.reset_at, next_at: o.next_at, misses: o.misses })
     }
 
     fn is_closed(&self) -> bool { lock_unpoison(&self.gate.0).until.is_some() }
@@ -824,30 +900,28 @@ impl Front {
     }
 
     fn release_with_custody(&self) -> Result<(), String> {
-        let early_lift = {
-            let _custody = lock_unpoison(&self.custody);
-            let (until, frozen, freeze_seat, freeze_token) = {
-                let s = lock_unpoison(&self.gate.0);
-                (s.until, s.frozen, s.freeze_seat.clone(), s.freeze_token.clone())
-            };
-            if until.is_none() { return Ok(()); }
-            if frozen { self.thaw_under_custody(&freeze_seat, &freeze_token)?; }
-            match fs::remove_file(&self.hold_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("wall-hold file would not unlink: {e}")),
-            }
-            let mut s = lock_unpoison(&self.gate.0);
-            (s.until, s.hold_since, s.frozen, s.freeze_token, s.next_probe, s.orphan) = (None, None, false, None, None, None);
-            self.gate.1.notify_all();
-            until.is_some_and(|u| self.clock.now() < u)
+        // An early lift (the meter's probe) opens the gate only: the owed turn still waits for its stated reset
+        // ([`crate::wallturn::Owed::due`]), since the seat's own rest holds it until that instant. Any pending turn is
+        // written to `<route>.owed.json` before the hold file goes, so a restart or a replaced listener still owes it.
+        let _custody = lock_unpoison(&self.custody);
+        let (until, frozen, freeze_seat, freeze_token) = {
+            let s = lock_unpoison(&self.gate.0);
+            (s.until, s.frozen, s.freeze_seat.clone(), s.freeze_token.clone())
         };
-        if early_lift {
-            let now = self.clock.now();
-            if let Some(o) = lock_unpoison(&self.owing).owed.get_mut(&self.spec.seat) {
-                if !o.done && now.is_finite() { o.next_at = o.next_at.min(now); }
-            }
+        if until.is_none() { return Ok(()); }
+        if frozen { self.thaw_under_custody(&freeze_seat, &freeze_token)?; }
+        let pending = self.pending(&lock_unpoison(&self.owing));
+        if let Some(rec) = pending {
+            save_owed(&self.owed_path, &rec)?;
         }
+        match fs::remove_file(&self.hold_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("wall-hold file would not unlink: {e}")),
+        }
+        let mut s = lock_unpoison(&self.gate.0);
+        (s.until, s.hold_since, s.frozen, s.freeze_token, s.next_probe, s.orphan) = (None, None, false, None, None, None);
+        self.gate.1.notify_all();
         Ok(())
     }
 
@@ -864,12 +938,16 @@ impl Front {
             let (until, already_frozen, freeze_seat, freeze_token) = {
                 let mut s = lock_unpoison(&self.gate.0);
                 if s.until.is_none() { s.schedule_probe(now, self.spec.reprobe_s()); }
+                // Nothing frozen means no thaw is owed to any other seat: this wall is the route's own seat's, and the
+                // saved hold names it (a seat kept from a released foreign hold would owe its turn to nobody).
+                if !s.frozen { s.freeze_seat = self.spec.seat.clone(); }
                 s.hold_since = Some(now);
                 let next_until = s.until.map_or(wall_at, |cur| cur.max(wall_at));
                 s.until = Some(next_until);
                 (next_until, s.frozen, s.freeze_seat.clone(), s.freeze_token.clone())
             };
             let _ = save_hold(&self.hold_path, &HoldRecord { until, frozen: already_frozen, seat: freeze_seat, freeze_token, since: Some(now) });
+            forget_owed(&self.owed_path);
             if !already_frozen {
                 if let Ok(_fence) = enter_custody(&self.spec.chat_dir, &self.spec.seat) {
                     if matches!(self.freezer.read(&self.spec.global_dir(), &self.spec.freeze_record_dir(), &self.spec.seat), Ok(None)) {

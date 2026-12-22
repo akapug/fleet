@@ -240,19 +240,7 @@ impl PinnedSource {
         // Lock-free parse outside the mutex, reusing settled Arc<StoreEntry> across lenses and 1-file edits.
         let racy = fleetd_store::store_jit::racy_s(store_dir);
         let read = rows_of_read_shared(store_dir, &roots, &files, racy, now);
-        let superseded = fleetd_store::store_resolve::superseded_row_indices(&read.rows, project, now);
-        let eligible: Vec<&StoreEntry> = read
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(i, e)| {
-                !superseded.contains(i)
-                    && matches!(e.status.as_str(), "live" | "provisional")
-                    && !expired(e, now)
-                    && project.is_none_or(|p| e.injects_into(Some(p), true))
-            })
-            .map(|(_, e)| Arc::as_ref(e))
-            .collect();
+        let eligible = eligible_rows(&read.rows, project, now);
         let until = eligible
             .iter()
             .map(|e| e.valid_until.trim())
@@ -341,6 +329,54 @@ impl PinnedSource {
         }
         Ok(out.join("\n"))
     }
+
+    /// The store rows behind the typed ids a seat's fire log names (`wanted`), keyed by the id the log used: a JIT
+    /// delivery's `type:id` or a pinned one's slug-capped [`crate::pinned::typed_id`]. The always-on rows are left out:
+    /// they are the rules restore's, delivered or named in its cut line. One read of the project's lens, uncached: it
+    /// runs once per compaction start (crate::powercompact::practices).
+    pub(crate) fn practice_entries(&self, payload: &Object, wanted: &std::collections::HashSet<String>) -> BTreeMap<String, PinnedEntry> {
+        let mut out = BTreeMap::new();
+        let (Some(store_dir), Some(now)) = (self.store_dir.as_deref(), UtcTimestamp::now().map(UtcTimestamp::as_unix_f64)) else {
+            return out;
+        };
+        if wanted.is_empty() {
+            return out;
+        }
+        let project = self.project_of(payload);
+        let mut environ: BTreeMap<String, String> = BTreeMap::new();
+        if let Ok(v) = std::env::var("FLEET_ADOPTED_DIR") {
+            environ.insert("FLEET_ADOPTED_DIR".to_string(), v);
+        }
+        let roots = scoped_roots_in_release(store_dir, &environ, project.as_deref(), self.release_root.as_deref());
+        let files = scoped_files(&roots);
+        let racy = fleetd_store::store_jit::racy_s(store_dir);
+        let read = rows_of_read_shared(store_dir, &roots, &files, racy, now);
+        for e in eligible_rows(&read.rows, project.as_deref(), now).into_iter().filter(|e| e.load_class != "always") {
+            let full = format!("{}:{}", e.entry_type, e.id);
+            let capped = crate::pinned::typed_id_of(&e.entry_type, &e.id, self.pinned.slug_cap);
+            for key in [full, capped] {
+                if wanted.contains(&key) && !out.contains_key(&key) {
+                    out.insert(key, pinned_entry(e));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The rows a lens injects: live or provisional, unexpired, not superseded, and scoped into `project`.
+fn eligible_rows<'r>(rows: &'r [Arc<StoreEntry>], project: Option<&str>, now: f64) -> Vec<&'r StoreEntry> {
+    let superseded = fleetd_store::store_resolve::superseded_row_indices(rows, project, now);
+    rows.iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            !superseded.contains(i)
+                && matches!(e.status.as_str(), "live" | "provisional")
+                && !expired(e, now)
+                && project.is_none_or(|p| e.injects_into(Some(p), true))
+        })
+        .map(|(_, e)| Arc::as_ref(e))
+        .collect()
 }
 
 fn pinned_entry(e: &StoreEntry) -> PinnedEntry {
@@ -349,6 +385,7 @@ fn pinned_entry(e: &StoreEntry) -> PinnedEntry {
         etype: e.entry_type.clone(),
         statement: e.statement.clone(),
         gloss: e.gloss.clone(),
+        source: e.source().to_string(),
         confidence: e.confidence,
         status: e.status.clone(),
         load_class: e.load_class.clone(),

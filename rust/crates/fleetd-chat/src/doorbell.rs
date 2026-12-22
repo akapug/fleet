@@ -339,7 +339,6 @@ fn acked_keys(store: &ChatStore, entries: &[&Map<String, Value>], seat: &str) ->
 }
 
 fn ack_ids_since(store: &ChatStore, room: &str, group: &[&Map<String, Value>], seat: &str) -> BTreeSet<String> {
-    use std::io::{Read, Seek, SeekFrom};
     const SMALL_TAIL_BYTES: u64 = 64 * 1024;
     let path = store.room_path(room);
     let meta = fs::metadata(&path).ok();
@@ -354,16 +353,9 @@ fn ack_ids_since(store: &ChatStore, room: &str, group: &[&Map<String, Value>], s
     });
     if let (Some(meta), Some(from)) = (meta.as_ref(), matched_from) {
         if meta.size().saturating_sub(from) <= SMALL_TAIL_BYTES {
-            let mut data = Vec::new();
-            // fail-open-allow: a tail read that fails or sees rotation falls through to the indexed path below.
-            let read = fleetd_infra::fs::open_no_follow(&path, fs::OpenOptions::new().read(true), false).and_then(|mut fh| {
-                if fh.metadata().map(|m| (m.dev(), m.ino())).ok() != Some((meta.dev(), meta.ino())) {
-                    return Err(std::io::Error::other("the room moved under the read"));
-                }
-                fh.seek(SeekFrom::Start(from))?;
-                fh.take(SMALL_TAIL_BYTES.saturating_add(1)).read_to_end(&mut data)
-            });
-            if read.is_ok() && (data.len() as u64) <= SMALL_TAIL_BYTES {
+            if let Some(data) =
+                delivery::read_range_from_cached(&path, meta.dev(), meta.ino(), from, SMALL_TAIL_BYTES)
+            {
                 let mut out = BTreeSet::new();
                 for row in &crate::rows::parse(&data).rows {
                     out.extend(delivery::acks_of(row, seat, &delivery::SessionKey::Every));

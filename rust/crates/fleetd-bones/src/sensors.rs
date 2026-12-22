@@ -1,7 +1,7 @@
 
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{secs, Answer, Breach, Obligation};
-use crate::stack_pass::{LayerRow, LayerState, StackItem, LAYERS};
+use crate::stack_pass::{layer_state, stack_read, LayerRow, LayerState, StackItem, LAYERS};
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -526,21 +526,30 @@ impl Sensors {
             json!({"lowest": lowest(rows)})
         });
         let current = raw.map(|rows| {
-            let rows = rows.iter().map(|r| {
-                let items = r.items.iter().map(|i| {
+            let adjusted: Vec<LayerRow> = rows.iter().map(|r| {
+                let items: Vec<StackItem> = r.items.iter().map(|i| {
                     let distrusted = board.distrusted.contains(&sensor_id(&r.layer, &i.item)) && i.state != LayerState::Unmeasured;
                     let state = if distrusted { LayerState::Unmeasured } else { i.state };
-                    let reading = if distrusted { board.readings.get(&sensor_id(&r.layer, &i.item)).and_then(|x| x["reading"].as_str()).unwrap_or("UNKNOWN (sensor comparison is being published)").to_string() } else { i.reading.clone() };
-                    let mut m = Map::new();
-                    m.insert("item".into(), json!(i.item));
-                    m.insert("state".into(), json!(state.as_str()));
-                    m.insert("reading".into(), json!(reading));
-                    m.insert("bar".into(), json!(i.bar));
-                    m
+                    let reading = if distrusted {
+                        board.readings.get(&sensor_id(&r.layer, &i.item))
+                            .and_then(|x| x["reading"].as_str())
+                            .unwrap_or("UNKNOWN (sensor comparison is being published)")
+                            .to_string()
+                    } else {
+                        i.reading.clone()
+                    };
+                    StackItem { item: i.item.clone(), state, reading, bar: i.bar.clone(), source: i.source.clone() }
                 }).collect();
-                (r.layer.clone(), r.title.clone(), items)
+                LayerRow {
+                    layer: r.layer.clone(),
+                    title: r.title.clone(),
+                    state: layer_state(&items),
+                    items,
+                    read_at: r.read_at.or_else(|| board.at.map(|a| a as i64)),
+                    owner: r.owner.clone(),
+                }
             }).collect();
-            json!({"lowest": lowest(rows)})
+            stack_read(&adjusted, board.at.unwrap_or(0.0), board.max_age_s)
         });
         let readings: Map<String, Value> = board.readings.iter().map(|(sid, r)| (sid.clone(), json!({"state": r["state"], "trust": r["trust"], "reading": r["reading"], "bar": r["bar"]}))).collect();
         let doc = json!({"v": 1, "at": board.at, "max_age_s": board.max_age_s, "board": from_board, "current": current, "readings": readings});

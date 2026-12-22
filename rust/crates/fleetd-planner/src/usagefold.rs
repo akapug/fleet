@@ -348,6 +348,7 @@ pub(crate) struct FactsPass {
     root: PathBuf,
     sources: crate::board::Sources,
     fold: FoldSlot,
+    go_fold: Arc<crate::goallowance::FoldSlot>,
     resident: Arc<crate::resident::Resident>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -359,8 +360,8 @@ impl FactsPass {
         fleetd_infra::time::safe_duration_secs(Settings::load(root).ok().and_then(|s| s.number("seats.facts_publish_s")).unwrap_or(300.0).clamp(10.0, 900.0))
     }
 
-    pub(crate) fn new(root: &Path, sources: crate::board::Sources, fold: FoldSlot, resident: Arc<crate::resident::Resident>) -> Self {
-        Self { root: root.to_path_buf(), sources, fold, resident, worker: None }
+    pub(crate) fn new(root: &Path, sources: crate::board::Sources, fold: FoldSlot, go_fold: Arc<crate::goallowance::FoldSlot>, resident: Arc<crate::resident::Resident>) -> Self {
+        Self { root: root.to_path_buf(), sources, fold, go_fold, resident, worker: None }
     }
 }
 
@@ -373,12 +374,12 @@ impl Body for FactsPass {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
-        let (root, sources, fold, resident) = (self.root.clone(), self.sources.clone(), Arc::clone(&self.fold), Arc::clone(&self.resident));
+        let (root, sources, fold, go_fold, resident) = (self.root.clone(), self.sources.clone(), Arc::clone(&self.fold), Arc::clone(&self.go_fold), Arc::clone(&self.resident));
         let spawned = std::thread::Builder::new().name("seat-facts".into()).spawn(move || {
             let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
             let verb = crate::Verb { state_root: &root, caller: crate::Caller::default(), stdin: None, now, sources: &sources, deadline: None };
             let held = resident.held();
-            let _ = crate::board::serve_in(&verb, &["--json".to_owned()], Some(&*fold), Some(&held.pace.held));
+            let _ = crate::board::serve_held(&verb, &["--json".to_owned()], Some(Arc::clone(&fold)), Some(held.pace.held.clone()), Some(Arc::clone(&go_fold)), None);
         });
         match spawned {
             Ok(w) => {

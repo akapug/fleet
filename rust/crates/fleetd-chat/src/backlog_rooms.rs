@@ -1,6 +1,7 @@
 //! The chat side of duty 2's beacon consumption census: [`fleetd_seats::backlog::Rooms`] over this duty's store.
 
 use std::collections::{BTreeSet, HashMap};
+use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -22,32 +23,76 @@ thread_local! {
     pub(crate) static PASS_WINDOW_DISK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Cap on bytes held in a single `census_parted` pass's room-window cache (dropped immediately when the pass ends).
-const PASS_WINDOW_CACHE_MAX_BYTES: usize = 64 << 20;
+/// Cap on bytes held in `ChatRooms`' persistent bounded LRU room-window cache (registered in `Beacons::heap_census`).
+const ROOM_WINDOW_CACHE_MAX_BYTES: usize = 16 << 20;
+/// Cap on distinct room entries held in `ChatRooms`' persistent bounded LRU room-window cache.
+const ROOM_WINDOW_CACHE_MAX_ROOMS: usize = 256;
+/// Like delivery::probe_tail_matches, sample the head and span base as well as
+/// the tail. Room writers append or replace; probes do not prove arbitrary interior edits.
+const TAIL_VERIFY_BYTES: u64 = 4096;
+type Entry = (Option<Row>, u64, u64);
 
 struct CachedSpan {
     base: u64,
     end: u64,
-    entries: Vec<(Option<Row>, u64, u64)>,
-    bytes: usize,
+    probe: [u8; 32],
+    entries: Vec<Entry>,
+    row_heap: usize,
 }
 
-struct PassRoomEntry {
+fn row_heap(entries: &[Entry]) -> usize {
+    entries.iter().filter_map(|e| e.0.as_ref())
+        .map(|row| fleetd_infra::heap::json_object_bytes_unsampled(row) as usize)
+        .fold(0, usize::saturating_add)
+}
+
+impl CachedSpan {
+    fn bytes(&self) -> usize {
+        self.row_heap.saturating_add(self.entries.capacity().saturating_mul(std::mem::size_of::<Entry>()))
+    }
+
+    fn resume_at(&self) -> u64 {
+        self.entries.last().map_or(self.base, |e| e.2)
+    }
+}
+
+struct RoomWindowEntry {
+    tick: u64,
     stat: RoomStat,
     spans: Vec<CachedSpan>,
 }
 
 #[derive(Default)]
-struct PassWindowCache {
-    rooms: HashMap<PathBuf, PassRoomEntry>,
+struct RoomWindowCache {
+    tick: u64,
+    rooms: HashMap<PathBuf, RoomWindowEntry>,
     total_bytes: usize,
 }
 
-enum PassWindowPlan {
+enum WindowPlan {
     Hit(Window),
-    ExtendPrefix { span_idx: usize, span_base: u64 },
-    ExtendSuffix { span_idx: usize, resume_at: u64 },
+    Extend { index: usize, prior: RoomStat, base: u64, end: u64, probe: [u8; 32], resume: u64 },
     Miss,
+}
+
+fn read_probe(path: &Path, at: &RoomStat, base: u64, end: u64) -> Option<[u8; 32]> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    // fail-open-allow: a failed probe means no cache hit, never an empty window.
+    let file = fleetd_infra::fs::open_no_follow(path, &mut opts, true).ok()?;
+    let m = file.metadata().ok()?;
+    if !m.is_file() || m.dev() != at.dev || m.ino() != at.ino || m.len() != at.size
+        || m.ctime() * 1_000_000_000 + m.ctime_nsec() != at.ctime_ns || end > at.size {
+        return None;
+    }
+    let mut head = [0; 64];
+    let mut first = [0; 64];
+    let mut tail = [0; TAIL_VERIFY_BYTES as usize];
+    let start = end.saturating_sub(TAIL_VERIFY_BYTES);
+    if start > 0 { file.read_exact_at(&mut head, 0).ok()?; }
+    if base > 0 && base < start { file.read_exact_at(&mut first, base).ok()?; }
+    file.read_exact_at(&mut tail[..(end - start) as usize], start).ok()?;
+    Some(fleetd_infra::crypto::sha256(&[&head, &first, &tail]))
 }
 
 fn boundary_index(span: &CachedSpan, pos: u64) -> Option<usize> {
@@ -79,60 +124,98 @@ fn slice_span(span: &CachedSpan, at: &RoomStat, pos: u64, want_end: u64) -> Opti
     })
 }
 
-impl PassWindowCache {
-    fn plan(&self, path: &Path, at: &RoomStat, pos: u64, want_end: u64) -> PassWindowPlan {
-        let Some(entry) = self.rooms.get(path).filter(|e| e.stat == *at) else {
-            return PassWindowPlan::Miss;
+impl RoomWindowCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn remove_room(&mut self, path: &Path) {
+        if let Some(old) = self.rooms.remove(path) {
+            let removed: usize = old.spans.iter().map(CachedSpan::bytes).sum();
+            self.total_bytes = self.total_bytes.saturating_sub(removed);
+        }
+    }
+
+    fn plan(&mut self, path: &Path, at: &RoomStat, pos: u64, want_end: u64) -> WindowPlan {
+        let same_inode = self
+            .rooms
+            .get(path)
+            .is_some_and(|e| e.stat.dev == at.dev && e.stat.ino == at.ino);
+        if !same_inode {
+            self.remove_room(path);
+            return WindowPlan::Miss;
+        }
+        let is_exact = self.rooms.get(path).is_some_and(|e| e.stat == *at);
+        let is_grown = self.rooms.get(path).is_some_and(|e| at.size > e.stat.size);
+        if !is_exact && !is_grown {
+            self.remove_room(path);
+            return WindowPlan::Miss;
+        }
+        let tick = self.next_tick();
+        let Some(entry) = self.rooms.get_mut(path) else {
+            return WindowPlan::Miss;
         };
-        for span in &entry.spans {
-            if span.base <= pos && want_end <= span.end {
-                if let Some(win) = slice_span(span, at, pos, want_end) {
-                    return PassWindowPlan::Hit(win);
+        entry.tick = tick;
+        if is_exact {
+            for span in &entry.spans {
+                if span.base <= pos && want_end <= span.end {
+                    if let Some(win) = slice_span(span, at, pos, want_end) {
+                        return WindowPlan::Hit(win);
+                    }
                 }
             }
         }
-        for (span_idx, span) in entry.spans.iter().enumerate() {
-            if pos < span.base && want_end >= span.base && want_end <= span.end {
-                return PassWindowPlan::ExtendPrefix { span_idx, span_base: span.base };
-            }
-            if pos >= span.base && pos <= span.end && want_end > span.end && boundary_index(span, pos).is_some() {
-                let resume_at = span.entries.last().map(|e| e.2).unwrap_or(span.base);
-                return PassWindowPlan::ExtendSuffix { span_idx, resume_at };
+        for (index, span) in entry.spans.iter().enumerate() {
+            let prefix = is_exact && pos < span.base && want_end >= span.base && want_end <= span.end;
+            if prefix || (boundary_index(span, pos).is_some() && (is_grown || want_end > span.end)) {
+                return WindowPlan::Extend {
+                    index, prior: entry.stat, base: span.base, end: span.end, probe: span.probe, resume: span.resume_at(),
+                };
             }
         }
-        PassWindowPlan::Miss
+        WindowPlan::Miss
     }
 
-    fn evict_for(&mut self, add_bytes: usize) {
-        while self.total_bytes.saturating_add(add_bytes) > PASS_WINDOW_CACHE_MAX_BYTES {
-            let Some(victim_key) = self.rooms.keys().next().cloned() else { break };
-            if let Some(victim) = self.rooms.remove(&victim_key) {
-                let removed: usize = victim.spans.iter().map(|s| s.bytes).sum();
-                self.total_bytes = self.total_bytes.saturating_sub(removed);
-            }
+    fn evict_for(&mut self, add_bytes: usize, keep: &Path) {
+        while self.total_bytes.saturating_add(add_bytes) > ROOM_WINDOW_CACHE_MAX_BYTES
+            || self.rooms.len() > ROOM_WINDOW_CACHE_MAX_ROOMS
+        {
+            let victim_key = self
+                .rooms
+                .iter()
+                .filter(|(k, _)| k.as_path() != keep)
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+                .or_else(|| self.rooms.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()));
+            let Some(victim_key) = victim_key else { break };
+            self.remove_room(&victim_key);
         }
     }
 
     fn insert_span(&mut self, path: PathBuf, at: RoomStat, span: CachedSpan) {
-        if span.bytes > PASS_WINDOW_CACHE_MAX_BYTES {
+        let bytes = span.bytes();
+        if bytes > ROOM_WINDOW_CACHE_MAX_BYTES {
             return;
         }
         if self.rooms.get(&path).is_some_and(|e| e.stat != at) {
-            if let Some(old) = self.rooms.remove(&path) {
-                let removed: usize = old.spans.iter().map(|s| s.bytes).sum();
-                self.total_bytes = self.total_bytes.saturating_sub(removed);
-            }
+            self.remove_room(&path);
         }
-        self.evict_for(span.bytes);
-        if self.total_bytes.saturating_add(span.bytes) > PASS_WINDOW_CACHE_MAX_BYTES {
+        self.evict_for(bytes, &path);
+        if self.total_bytes.saturating_add(bytes) > ROOM_WINDOW_CACHE_MAX_BYTES {
             return;
         }
-        self.total_bytes = self.total_bytes.saturating_add(span.bytes);
-        self.rooms
-            .entry(path)
-            .or_insert_with(|| PassRoomEntry { stat: at, spans: Vec::new() })
-            .spans
-            .push(span);
+        let tick = self.next_tick();
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        let entry = self
+            .rooms
+            .entry(path.clone())
+            .or_insert_with(|| RoomWindowEntry { tick, stat: at, spans: Vec::new() });
+        entry.tick = tick;
+        entry.spans.push(span);
+        if self.rooms.len() > ROOM_WINDOW_CACHE_MAX_ROOMS {
+            self.evict_for(0, &path);
+        }
     }
 }
 
@@ -143,13 +226,13 @@ pub struct ChatRooms {
     /// Pass-scoped caught-up owed index snapshot held only for the duration of one `census_parted` loop
     /// (`PassRoomsGuard` clears it on drop -> zero resident memory between passes).
     pass_rooms: std::sync::Mutex<Option<std::sync::Arc<crate::owedindex::RoomsSnapshot>>>,
-    /// Pass-scoped parsed room-window cache held only for the duration of one `census_parted` loop so a
-    /// modified shared room is read and JSON-parsed once across all seats, never N times (`PassRoomsGuard` clears on drop).
-    pass_windows: std::sync::Mutex<Option<PassWindowCache>>,
+    /// Persistent bounded LRU room-window cache with 4 KiB tail SHA-256 verification and incremental
+    /// append extension across beacon passes (registered in `Beacons::heap_census`).
+    room_windows: std::sync::Mutex<RoomWindowCache>,
 }
 
-/// RAII guard that binds pass-scoped owed-index and room-window caches across one multi-seat census pass
-/// and clears them immediately when the pass ends.
+/// RAII guard that binds the pass-scoped owed-index snapshot across one multi-seat census pass
+/// and clears it immediately when the pass ends (persistent `room_windows` stays warm across passes).
 pub(crate) struct PassRoomsGuard<'a> {
     rooms: &'a ChatRooms,
 }
@@ -157,7 +240,6 @@ pub(crate) struct PassRoomsGuard<'a> {
 impl Drop for PassRoomsGuard<'_> {
     fn drop(&mut self) {
         *self.rooms.pass_rooms.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.rooms.pass_windows.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -167,18 +249,30 @@ impl ChatRooms {
             store,
             settings,
             pass_rooms: std::sync::Mutex::new(None),
-            pass_windows: std::sync::Mutex::new(None),
+            room_windows: std::sync::Mutex::new(RoomWindowCache::default()),
         }
     }
 
-    /// Bind pass-scoped caches (the caught-up owed index snapshot when enabled, and the per-pass room-window
-    /// read/parse cache) for the duration of one multi-seat census pass; dropped automatically at pass end.
+    /// Heap census reading for `ChatRooms`' persistent bounded LRU room-window cache.
+    pub(crate) fn heap_census(&self) -> fleetd_infra::heap::Reading {
+        fleetd_infra::heap::Reading::new(
+            "chat.beacons.backlog.windows",
+            "backlog_rooms.rs:ChatRooms::room_windows",
+            "ROOM_WINDOW_CACHE_MAX_ROOMS / ROOM_WINDOW_CACHE_MAX_BYTES",
+        )
+        .bound(ROOM_WINDOW_CACHE_MAX_ROOMS)
+        .bound_bytes(ROOM_WINDOW_CACHE_MAX_BYTES as u64)
+        .read(&self.room_windows, |r, cache| {
+            r.entries(cache.rooms.len()).bytes(cache.total_bytes as u64)
+        })
+    }
+
+    /// Bind pass-scoped owed-index snapshot for the duration of one multi-seat census pass; dropped automatically at pass end.
     pub(crate) fn begin_pass(&self) -> Option<PassRoomsGuard<'_>> {
         if self.settings.int("beacons.census_rooms_from_index") != 0 {
             let snap = std::sync::Arc::new(crate::owedindex::rooms_snapshot(&self.store));
             *self.pass_rooms.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
         }
-        *self.pass_windows.lock().unwrap_or_else(|e| e.into_inner()) = Some(PassWindowCache::default());
         Some(PassRoomsGuard { rooms: self })
     }
 
@@ -298,82 +392,80 @@ impl Rooms for ChatRooms {
     fn window(&self, room: &str, at: &RoomStat, pos: u64, cap: u64) -> Option<Window> {
         let want_end = at.size.min(pos.saturating_add(cap));
         let path = self.store.room_path(room);
-        let pass_plan = if pos < at.size && cap > 0 {
-            let guard = self.pass_windows.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|cache| cache.plan(&path, at, pos, want_end))
-        } else {
-            None
-        };
-        if let Some(plan) = pass_plan {
+        if pos < at.size && cap > 0 {
+            let plan = {
+                let mut cache = self.room_windows.lock().unwrap_or_else(|e| e.into_inner());
+                cache.plan(&path, at, pos, want_end)
+            };
             match plan {
-                PassWindowPlan::Hit(win) => return Some(win),
-                PassWindowPlan::ExtendPrefix { span_idx, span_base } => {
-                    let prefix_cap = span_base.saturating_sub(pos);
-                    if let Some(got) = self.read_window_raw(room, at, pos, prefix_cap) {
-                        if matches_room_stat(&got, at, pos) && got.entries.last().map(|e| e.2) == Some(span_base) {
-                            let mut guard = self.pass_windows.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(cache) = guard.as_mut() {
-                                let add = prefix_cap as usize;
-                                if cache.total_bytes.saturating_add(add) <= PASS_WINDOW_CACHE_MAX_BYTES {
-                                    if let Some(entry) = cache.rooms.get_mut(&path).filter(|e| e.stat == *at) {
-                                        if let Some(span) = entry.spans.get_mut(span_idx).filter(|s| s.base == span_base) {
-                                            let mut merged = got.entries;
-                                            merged.append(&mut span.entries);
-                                            span.entries = merged;
-                                            span.base = pos;
-                                            span.bytes = span.bytes.saturating_add(add);
-                                            cache.total_bytes = cache.total_bytes.saturating_add(add);
-                                            if let Some(win) = slice_span(span, at, pos, want_end) {
-                                                return Some(win);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                WindowPlan::Hit(win) => return Some(win),
+                WindowPlan::Extend { index, prior, base, end, probe, resume } => {
+                    // Take only the planned generation. No I/O under the mutex and no
+                    // promotion of unrelated spans when the room grows.
+                    let taken = {
+                        let mut cache = self.room_windows.lock().unwrap_or_else(|e| e.into_inner());
+                        let span = cache.rooms.get_mut(&path).filter(|room| room.stat == prior).and_then(|room| {
+                            let s = room.spans.get(index)?;
+                            if (s.base, s.end, s.probe, s.resume_at()) != (base, end, probe, resume) { return None; }
+                            Some(room.spans.swap_remove(index))
+                        });
+                        if let Some(s) = &span {
+                            cache.total_bytes = cache.total_bytes.saturating_sub(s.bytes());
+                            if prior != *at || cache.rooms[&path].spans.is_empty() { cache.remove_room(&path); }
                         }
-                    }
-                }
-                PassWindowPlan::ExtendSuffix { span_idx, resume_at } => {
-                    let suffix_cap = want_end.saturating_sub(resume_at);
-                    if let Some(got) = self.read_window_raw(room, at, resume_at, suffix_cap) {
-                        if matches_room_stat(&got, at, resume_at) {
-                            let mut guard = self.pass_windows.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(cache) = guard.as_mut() {
-                                if let Some(entry) = cache.rooms.get_mut(&path).filter(|e| e.stat == *at) {
-                                    if let Some(span) = entry
-                                        .spans
-                                        .get_mut(span_idx)
-                                        .filter(|s| s.entries.last().map(|e| e.2).unwrap_or(s.base) == resume_at)
-                                    {
-                                        let new_bytes = want_end.saturating_sub(span.base) as usize;
-                                        let delta = new_bytes.saturating_sub(span.bytes);
-                                        if cache.total_bytes.saturating_add(delta) <= PASS_WINDOW_CACHE_MAX_BYTES {
+                        span
+                    };
+                    if let Some(mut span) = taken {
+                        if prior != *at && read_probe(&path, at, base, end) != Some(probe) {
+                            // The raw delivery cache has a shorter tail probe. A known
+                            // mismatch here must not fall through to its stale bytes.
+                            delivery::evict_room_tail(&path);
+                        } else {
+                            let prefix = pos < base;
+                            let delta = if prefix { Some((pos, base - pos)) }
+                                else if want_end > end { Some((resume, want_end - resume)) }
+                                else { None };
+                            let complete = match delta {
+                                None => true,
+                                Some((start, len)) => self.read_window_raw(room, at, start, len)
+                                    .filter(|got| matches_room_stat(got, at, start))
+                                    .filter(|got| !prefix || got.entries.last().map(|e| e.2) == Some(base))
+                                    .is_some_and(|mut got| {
+                                        span.row_heap = span.row_heap.saturating_add(row_heap(&got.entries));
+                                        if prefix {
+                                            got.entries.append(&mut span.entries);
+                                            span.entries = got.entries;
+                                            span.base = pos;
+                                        } else {
                                             span.entries.extend(got.entries);
                                             span.end = want_end;
-                                            span.bytes = new_bytes;
-                                            cache.total_bytes = cache.total_bytes.saturating_add(delta);
-                                            if let Some(win) = slice_span(span, at, pos, want_end) {
-                                                return Some(win);
-                                            }
                                         }
+                                        true
+                                    }),
+                            };
+                            if complete {
+                                if let Some(win) = slice_span(&span, at, pos, want_end) {
+                                    if let Some(next) = read_probe(&path, at, span.base, span.end) {
+                                        span.probe = next;
+                                        self.room_windows.lock().unwrap_or_else(|e| e.into_inner()).insert_span(path, *at, span);
                                     }
+                                    return Some(win);
                                 }
                             }
                         }
                     }
                 }
-                PassWindowPlan::Miss => {}
+                WindowPlan::Miss => {}
             }
             let got = self.read_window_raw(room, at, pos, cap)?;
             if matches_room_stat(&got, at, pos) {
-                let span = CachedSpan {
-                    base: pos,
-                    end: want_end,
-                    entries: got.entries.clone(),
-                    bytes: want_end.saturating_sub(pos) as usize,
-                };
-                if let Some(cache) = self.pass_windows.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    cache.insert_span(path, *at, span);
+                if let Some(probe) = read_probe(&path, at, pos, want_end) {
+                    let entries = got.entries.clone();
+                    let span = CachedSpan { base: pos, end: want_end, probe, row_heap: row_heap(&entries), entries };
+                    self.room_windows
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert_span(path, *at, span);
                 }
             }
             return Some(Window { dev: got.dev?, ino: got.ino?, base: got.base, entries: got.entries, truncated: got.truncated });
@@ -453,6 +545,42 @@ mod tests {
         store.ensure_dirs().unwrap();
         std::fs::write(store.room_path("main"), b"{\"id\":\"a\"}\n{\"id\":\"b\"}\n").unwrap();
         (dir.clone(), ChatRooms::new(store, Settings::new(&dir)))
+    }
+
+    #[test]
+    fn wave7_growth_checks_the_head_even_when_the_tail_matches() {
+        let (dir, rooms) = temp("grow-rewrite");
+        let path = rooms.store.room_path("main");
+        let body = json!({"id":"old"}).to_string() + "\n" + &"{\"id\":\"pad\"}\n".repeat(600);
+        std::fs::write(&path, &body).unwrap();
+        let first = rooms.stat("main").unwrap().unwrap();
+        rooms.window("main", &first, 0, first.size).unwrap();
+        std::fs::write(&path, body.replacen("old", "new", 1) + "{\"id\":\"last\"}\n").unwrap();
+        let after = rooms.stat("main").unwrap().unwrap();
+        assert_eq!(first.ino, after.ino);
+        let win = rooms.window("main", &after, 0, after.size).unwrap();
+        assert_eq!(win.entries[0].0.as_ref().unwrap()["id"], "new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave7_room_heap_counts_parsed_rows_across_extensions() {
+        let (dir, rooms) = temp("heap");
+        let path = rooms.store.room_path("main");
+        let line = "{\"id\":\"small\",\"nested\":[{\"a\":1}]}\n";
+        let n = line.len() as u64;
+        std::fs::write(&path, line.repeat(100)).unwrap();
+        for (start, end) in [(10, 30), (0, 30), (0, 100), (0, 120)] {
+            if end == 120 { std::fs::write(&path, line.repeat(120)).unwrap(); }
+            let at = rooms.stat("main").unwrap().unwrap();
+            let win = rooms.window("main", &at, start * n, (end - start) * n).unwrap();
+            assert_eq!(win.entries.len() as u64, end - start);
+            let floor = std::mem::size_of_val(win.entries.as_slice()) as u64 + win.entries.iter()
+                .map(|e| fleetd_infra::heap::json_object_bytes_unsampled(e.0.as_ref().unwrap())).sum::<u64>();
+            let bytes = rooms.heap_census().bytes.expect("local room cache is unlocked");
+            assert!(bytes >= floor && bytes <= ROOM_WINDOW_CACHE_MAX_BYTES as u64, "{bytes} charged, {floor} retained");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //! - `away.ending_mode`, `away.ending_enforced`, `away.ending_max_chars`, `away.turn_marker`, `away.headless_entrypoints`
 //! - `away.ending_tz`, `away.ending_custom`, `away.ending_time_pattern`, `away.ending_journal_pattern`
 //! - `away.ending_journal_clock`, `away.ending_headline_format`, `away.ending_headline_legend`
-//! - `away.ending_clock_skew_minutes`, `away.midturn_owner_present`
+//! - `away.ending_clock_skew_minutes`, `away.midturn_owner_present`, `away.ending_refuses_idle_act`
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -13,7 +14,7 @@ use fleetd_infra::time::Zone;
 use fleetd_seats::identity::{self, SettingRead, Settings as IdentitySettings};
 use serde_json::Value;
 
-use crate::settle::owner_provenance::{stop_turn_provenance, StopTurnProvenance};
+use crate::settle::owner_provenance::{StopTurn, StopTurnProvenance};
 use crate::Object;
 
 type Settings = BTreeMap<String, Value>;
@@ -529,6 +530,89 @@ pub(crate) fn clock_refusal(settings: &Settings, text: &str, now_epoch_s: i64) -
     ))
 }
 
+fn strip_from_mark(s: &str) -> &str {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix("[from ") {
+        if let Some(close) = rest.find(']').filter(|&c| c > 0) {
+            return rest[close + 1..].trim_start();
+        }
+    }
+    t
+}
+
+fn strip_lead_mention_cut(s: &str) -> &str {
+    let t = s.trim_start();
+    if let Some(after_at) = t.strip_prefix('@') {
+        if let Some((token, rest)) = after_at.split_once(", named past the cut: ") {
+            if !token.is_empty() && !token.chars().any(char::is_whitespace) {
+                return rest.trim_start();
+            }
+        }
+    }
+    t
+}
+
+/// Extract the row body from one chat delivery line (`[fleet chat... → ...] sender: [header]<body>`).
+fn chat_delivery_body(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if !(t.starts_with("[fleet chat") || t.starts_with("[fab chat")) {
+        return None;
+    }
+    let close = t.find(']')?;
+    if !t[..close].contains('\u{2192}') {
+        return None;
+    }
+    let after_bracket = t[close + 1..].trim_start();
+    let (_, after_sender) = after_bracket.split_once(": ")?;
+    let body = after_sender
+        .strip_prefix(fleetd_chat::names::PEER_HEADER)
+        .or_else(|| after_sender.strip_prefix(fleetd_chat::names::SERVICE_HEADER))
+        .unwrap_or(after_sender);
+    Some(strip_lead_mention_cut(body))
+}
+
+fn chat_lines_ask_act(block: &str) -> bool {
+    block
+        .lines()
+        .filter_map(chat_delivery_body)
+        .any(|body| fleetd_chat::address::declared_act(body.trim_start()))
+}
+
+fn extract_tag_inner<'a>(mut rest: &'a str, open: &str, close: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    while let Some(start) = rest.find(open) {
+        let after = &rest[start + open.len()..];
+        if let Some(end) = after.find(close) {
+            out.push(&after[..end]);
+            rest = &after[end + close.len()..];
+        } else {
+            out.push(after);
+            break;
+        }
+    }
+    out
+}
+
+/// The act markers a turn's opening prompt carries when it owes an act this turn: a declared `[ACT]` row in a
+/// doorbell/beacon chat delivery (`fleetd_chat::address::declared_act`, never quoted prose in `[FYI]`/`[READY]` rows or
+/// non-chat notifications), or the seat-events assignment line (`idleassigned::LINE_LEAD`) at the prompt's start.
+pub(crate) fn asks_an_act(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    if trimmed.starts_with("<task-notification>") {
+        return extract_tag_inner(trimmed, "<event>", "</event>")
+            .into_iter()
+            .chain(extract_tag_inner(trimmed, "<result>", "</result>"))
+            .any(chat_lines_ask_act);
+    }
+    let lead = strip_from_mark(trimmed);
+    if lead.starts_with(fleetd_tasks::resident::idleassigned::LINE_LEAD)
+        || fleetd_chat::address::declared_act(lead)
+    {
+        return true;
+    }
+    chat_lines_ask_act(lead)
+}
+
 pub(crate) fn stop_ending(
     global_dir: &Path,
     settings: &Settings,
@@ -537,17 +621,46 @@ pub(crate) fn stop_ending(
     seat: Option<&str>,
     now_epoch_s: i64,
 ) -> Option<String> {
-    if ending_mode(settings) == "off" || !setting_bool(settings, "away.ending_enforced", false) {
+    let mode = ending_mode(settings);
+    if mode == "off" || payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    if payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+    let enforced = setting_bool(settings, "away.ending_enforced", false);
+    let idle_act = setting_bool(settings, "away.ending_refuses_idle_act", true);
+    if !enforced && !idle_act {
         return None;
     }
     let text = payload.get("last_assistant_message").and_then(Value::as_str)?;
-    if harmless_marker(settings, text) || !owner_door(settings, environ) {
+    if !owner_door(settings, environ) {
         return None;
     }
-    let mode = ending_mode(settings);
+    let admit_midturn = setting_bool(settings, "away.midturn_owner_present", true);
+    let turn = OnceCell::new();
+    let read_turn = || turn.get_or_init(|| StopTurn::read(payload, settings));
+    let machine = OnceCell::new();
+    let machine_opened = || {
+        *machine.get_or_init(|| {
+            read_turn()
+                .as_ref()
+                .is_some_and(|t| t.provenance(global_dir, settings, admit_midturn) == StopTurnProvenance::Machine)
+        })
+    };
+    // A passive line taught as the turn's ending is read by some models as the whole task: the turn that was handed an
+    // act answers it with the headline alone. The re-stop passes (stop_hook_active), so this refuses once per turn.
+    if idle_act {
+        let idle = read_turn()
+            .as_ref()
+            .is_some_and(|t| t.tool_calls() == 0 && t.prompt().is_some_and(|p| asks_an_act(&p)));
+        if idle && machine_opened() {
+            let ending = if mode == "headline" { "the headline".to_string() } else { format!("the {mode} ending") };
+            return Some(format!(
+                "[fleet stop-guard] AWAY(idleact): this turn's prompt asks an act ([ACT] or an open assignment) and the turn ran no tool: do the act first, then end with {ending} (away.ending_refuses_idle_act)"
+            ));
+        }
+    }
+    if !enforced || harmless_marker(settings, text) {
+        return None;
+    }
     let face = if is_face_mode(&mode) {
         seat.filter(|_| identity::shown(&MapRef(settings), "away")).and_then(|name| {
             let path = identity::path_for(&identity::state_dir_of(global_dir));
@@ -562,8 +675,7 @@ pub(crate) fn stop_ending(
     if shaped && clock_why.is_none() {
         return None;
     }
-    let admit_midturn = setting_bool(settings, "away.midturn_owner_present", true);
-    if stop_turn_provenance(payload, global_dir, settings, admit_midturn) != StopTurnProvenance::Machine {
+    if !machine_opened() {
         return None;
     }
     if let Some(why) = clock_why {
@@ -572,4 +684,199 @@ pub(crate) fn stop_ending(
     let miss = ending_miss(settings, text, want)
         .unwrap_or_else(|| format!("end with {}", ending_short(settings, want)));
     Some(format!("[fleet stop-guard] AWAY(ownerwords): {miss}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const NOW: i64 = 1_797_530_400;
+    const SESSION: &str = "sess-idle-act";
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("away-ending-idle-act-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn payload(dir: &Path, prompt: &str, tools: usize) -> Object {
+        let transcript = dir.join(format!("{SESSION}.jsonl"));
+        let mut lines = vec![json!({
+            "type": "user", "sessionId": SESSION, "isSidechain": false, "promptId": "p-wake",
+            "origin": {"kind": "task-notification", "producer": "session-task"},
+            "timestamp": "2026-12-21T11:26:06Z",
+            "message": {"role": "user", "content": prompt}
+        })];
+        for i in 0..tools {
+            lines.push(json!({
+                "type": "assistant", "sessionId": SESSION, "isSidechain": false,
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": format!("toolu_{i}"), "name": "Bash", "input": {"command": "fleet chat read"}}]}
+            }));
+            lines.push(json!({
+                "type": "user", "sessionId": SESSION, "isSidechain": false, "toolUseResult": {"stdout": "ok"},
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("toolu_{i}"), "content": "ok"}]}
+            }));
+        }
+        // A subagent's sidechain tool call is not the turn's own.
+        lines.push(json!({
+            "type": "assistant", "sessionId": SESSION, "isSidechain": true,
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_side", "name": "Read", "input": {}}]}
+        }));
+        lines.push(json!({
+            "type": "assistant", "sessionId": SESSION, "isSidechain": false,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "ACL82 // dispatches 363ff90cc2fc land-queue review"}]}
+        }));
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&transcript, body).unwrap();
+        let mut p = Object::new();
+        p.insert("session_id".into(), json!(SESSION));
+        p.insert("transcript_path".into(), json!(transcript.to_string_lossy()));
+        p.insert("last_assistant_message".into(), json!("ACL82 // dispatches 363ff90cc2fc land-queue review"));
+        p
+    }
+
+    fn headline(extra: &[(&str, Value)]) -> Settings {
+        let mut s = BTreeMap::from([("away.ending_mode".to_string(), json!("headline"))]);
+        for (k, v) in extra {
+            s.insert((*k).to_string(), v.clone());
+        }
+        s
+    }
+
+    const ACT: &str = "<task-notification>\n<task-id>bhig2y42z</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #meld-0-standing-demo-qwen-2-demo-expert → demo-qwen-2 @2026-12-21T11:26:06Z] dispatches: (a fleet service, not the owner) [ACT] @demo-qwen-2 demo-expert asks a review of land-queue/1797852360128824295-2877718-5447 at 363ff90cc2fc</event>\n</task-notification>";
+    const ASSIGNMENT: &str = "[from seat-events] start your open assignment 4c8d0c912d9c: [fleet chat] OWED ASK: @dispatches's [ACT] 4c8d0c912d9c has no answer from you";
+    const PLAIN: &str = "<task-notification>\n<task-id>brw313c6d</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:51:16Z] demo-codex: (a peer seat, not the owner) [READY] @demo-qwen-2 1996f589ac6b green</event>\n</task-notification>";
+
+    #[test]
+    fn away_ending_refuses_idle_act_with_zero_tools() {
+        let dir = scratch("refuse");
+        let settings = headline(&[]);
+        for prompt in [ACT, ASSIGNMENT] {
+            let p = payload(&dir, prompt, 0);
+            let got = stop_ending(&dir, &settings, &BTreeMap::new(), &p, None, NOW);
+            assert!(
+                got.as_deref().is_some_and(|r| r.starts_with("[fleet stop-guard] AWAY(idleact)")
+                    && r.contains("do the act first, then end with the headline")),
+                "{got:?}"
+            );
+            // The re-stop passes: one refusal per turn.
+            let mut again = p.clone();
+            again.insert("stop_hook_active".into(), json!(true));
+            assert!(stop_ending(&dir, &settings, &BTreeMap::new(), &again, None, NOW).is_none());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn away_ending_admits_act_turn_that_ran_a_tool() {
+        let dir = scratch("tool");
+        let p = payload(&dir, ACT, 1);
+        assert_eq!(stop_ending(&dir, &headline(&[]), &BTreeMap::new(), &p, None, NOW), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn away_ending_admits_plain_wake_with_zero_tools() {
+        let dir = scratch("plain");
+        let p = payload(&dir, PLAIN, 0);
+        assert_eq!(stop_ending(&dir, &headline(&[]), &BTreeMap::new(), &p, None, NOW), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn away_ending_refuses_idle_act_off_admits() {
+        let dir = scratch("off");
+        let p = payload(&dir, ACT, 0);
+        let off = headline(&[("away.ending_refuses_idle_act", json!(false))]);
+        assert_eq!(stop_ending(&dir, &off, &BTreeMap::new(), &p, None, NOW), None);
+        // Mode off teaches no passive line, so nothing is refused either.
+        let mode_off = BTreeMap::from([("away.ending_mode".to_string(), json!("off"))]);
+        assert_eq!(stop_ending(&dir, &mode_off, &BTreeMap::new(), &p, None, NOW), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn away_ending_idle_act_spares_headless_and_owner_turns() {
+        let dir = scratch("spared");
+        let p = payload(&dir, ACT, 0);
+        let headless = BTreeMap::from([("CLAUDE_CODE_ENTRYPOINT".to_string(), "sdk-cli".to_string())]);
+        assert_eq!(stop_ending(&dir, &headline(&[]), &headless, &p, None, NOW), None);
+        // An owner's mid-turn words make the turn present.
+        let transcript = dir.join(format!("{SESSION}.jsonl"));
+        let mid = json!({
+            "type": "attachment", "sessionId": SESSION, "isSidechain": false, "uuid": "u-mid-1",
+            "timestamp": "2026-12-21T11:26:07Z",
+            "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true,
+                           "origin": {"kind": "human"}, "delivery_id": "deliv-1",
+                           "timestamp": "2026-12-21T11:26:07Z", "prompt": "owner typed this mid-turn"}
+        });
+        let mut body = fs::read_to_string(&transcript).unwrap();
+        body.push_str(&format!("{mid}\n"));
+        fs::write(&transcript, body).unwrap();
+        assert_eq!(stop_ending(&dir, &headline(&[]), &BTreeMap::new(), &p, None, NOW), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_turn_reads_only_the_last_turn() {
+        let dir = scratch("lastturn");
+        // An earlier turn that ran a tool does not lend its call to the idle one after it.
+        let p = payload(&dir, ACT, 2);
+        let transcript = dir.join(format!("{SESSION}.jsonl"));
+        let next = json!({
+            "type": "user", "sessionId": SESSION, "isSidechain": false, "promptId": "p-wake-2",
+            "origin": {"kind": "task-notification"}, "timestamp": "2026-12-21T11:27:53Z",
+            "message": {"role": "user", "content": ASSIGNMENT}
+        });
+        let mut body = fs::read_to_string(&transcript).unwrap();
+        body.push_str(&format!("{next}\n"));
+        fs::write(&transcript, body).unwrap();
+        let turn = StopTurn::read(&p, &headline(&[])).expect("turn");
+        assert_eq!(turn.tool_calls(), 0);
+        assert!(turn.prompt().is_some_and(|w| asks_an_act(&w)));
+        assert!(stop_ending(&dir, &headline(&[]), &BTreeMap::new(), &p, None, NOW).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn away_ending_idle_act_ignores_quoted_or_prose_act_and_matches_declared_act_variants() {
+        let dir = scratch("markers");
+        let settings = headline(&[]);
+        // Non-ACT wakes mentioning `[ACT]` in prose/reply quotes, mentioning the assignment lead, or non-chat
+        // background command outputs must NOT be refused as idle ACTs.
+        let false_positives = [
+            "<task-notification>\n<task-id>b1</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:51:16Z] demo-codex: (a peer seat, not the owner) [FYI] @demo-qwen-2 closed your [ACT] row 4c8d0c912d9c</event>\n</task-notification>",
+            "<task-notification>\n<task-id>b2</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:51:16Z] demo-codex: (a peer seat, not the owner) [READY] @demo-qwen-2 re ↳dispatches: \"[ACT] review abc\" — green</event>\n</task-notification>",
+            "<task-notification>\n<task-id>b3</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:51:16Z] demo-codex: (a peer seat, not the owner) [FYI] @demo-qwen-2 away_ending checks \"start your open assignment\"</event>\n</task-notification>",
+            "<task-notification>\n<task-id>b4</task-id>\n<status>completed</status>\n<summary>Background command \"fab test\" completed (exit code 0)</summary>\n<result>ok: checked [ACT] and start your open assignment</result>\n</task-notification>",
+        ];
+        for prompt in false_positives {
+            assert!(!asks_an_act(prompt), "false positive on non-ACT prompt: {prompt}");
+            let p = payload(&dir, prompt, 0);
+            assert_eq!(stop_ending(&dir, &settings, &BTreeMap::new(), &p, None, NOW), None, "must admit: {prompt}");
+        }
+
+        // Declared ACT variants that fleetd-chat treats as ACT (lowercase, parameterized, lead_mention-prefixed,
+        // and multi-row one-shot wait results) MUST be refused when zero tools ran.
+        let true_positives = [
+            "<task-notification>\n<task-id>b5</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat dm → demo-qwen-2 @2026-12-21T11:26:06Z] demo-codex: (a peer seat, not the owner) @demo-qwen-2 [act] please check 363ff90cc2fc</event>\n</task-notification>",
+            "<task-notification>\n<task-id>b6</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat dm → demo-qwen-2 @2026-12-21T11:26:06Z] demo-codex: (a peer seat, not the owner) [ACT; P0] @demo-qwen-2 fix now</event>\n</task-notification>",
+            "<task-notification>\n<task-id>b7</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:26:06Z] demo-codex: (a peer seat, not the owner) @demo-qwen-2, named past the cut: [ACT] review 363ff90cc2fc</event>\n</task-notification>",
+            "<task-notification>\n<task-id>b8</task-id>\n<status>completed</status>\n<summary>Background command \"fleet chat wait\" completed (exit code 0)</summary>\n<result>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:26:05Z] demo-codex: (a peer seat, not the owner) [FYI] green\n[fleet chat dm → demo-qwen-2 @2026-12-21T11:26:06Z] dispatches: (a fleet service, not the owner) [ACT] @demo-qwen-2 review 363ff90cc2fc</result>\n</task-notification>",
+        ];
+        for prompt in true_positives {
+            assert!(asks_an_act(prompt), "missed declared ACT prompt: {prompt}");
+            let p = payload(&dir, prompt, 0);
+            let got = stop_ending(&dir, &settings, &BTreeMap::new(), &p, None, NOW);
+            assert!(
+                got.as_deref().is_some_and(|r| r.starts_with("[fleet stop-guard] AWAY(idleact)")),
+                "must refuse {prompt}: got {got:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

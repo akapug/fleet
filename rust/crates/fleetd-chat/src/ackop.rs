@@ -4,7 +4,7 @@ use crate::address;
 use crate::deliverable;
 use crate::delivery;
 use crate::names::{canonical, clip, recipient_matches, seat_label};
-use crate::pending::{ack_acts, is_ask, recipients, record, Act, ASK_CLOSE};
+use crate::pending::{ack_acts_shared, is_ask, recipients, record, Act, ASK_CLOSE};
 use crate::post;
 use crate::render::{ack_ids, launder, py_repr, truthy, Row};
 use crate::roster;
@@ -388,7 +388,7 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str,
         sign_row(&mut row, &seed)?;
         let _lock = store.room_lock(&resolved)?;
         let missing = match row.id.as_deref() {
-            Some(id) => !crate::span_index::has_row_id_path(&store.room_path(&resolved), id)?,
+            Some(id) => !crate::span_index::has_row_id_fast(store, &resolved, id)?,
             None => true,
         };
         if missing {
@@ -422,16 +422,16 @@ pub fn row_answers(store: &ChatStore, ids: &[String], seat: &str, room: Option<&
     }
     let (mut out, mut faults) = (Vec::new(), Vec::new());
     for lane in lanes {
-        let (acts, fault) = ack_acts(store, &lane);
+        let (acts, fault) = ack_acts_shared(store, &lane);
         if let Some(f) = fault { faults.push(format!("{lane}: {f}")); }
-        for a in acts.into_iter().filter(|a| {
+        for a in acts.iter().filter(|a| {
             let from = rstr_or(a, "from", "");
             aliases.iter().any(|n| recipient_matches(n, from))
         }) {
             let task = a.get("evidence").and_then(Value::as_object).and_then(|e| rstr(e, "task"))
                 .filter(|t| !t.is_empty()).map(|t| format!("task/{}", t.rsplit('/').next().unwrap_or(t)));
-            let (state, ts) = (rstr(&a, "ackstate").map(str::to_string), rstr(&a, "ts").map(str::to_string));
-            for rid in ack_ids(&a).into_iter().filter(|rid| want.contains(rid.as_str())) {
+            let (state, ts) = (rstr(a, "ackstate").map(str::to_string), rstr(a, "ts").map(str::to_string));
+            for rid in ack_ids(a).into_iter().filter(|rid| want.contains(rid.as_str())) {
                 out.push(RowAnswer { row: rid, state: state.clone(), task: task.clone(), ts: ts.clone() });
             }
         }
@@ -493,7 +493,7 @@ impl Acker<'_> {
     }
 
     fn row_of(&self, rid: &str, room: &str) -> Option<Row> {
-        crate::span_index::find_first_obj_by_id_path(&self.store.room_path(room), rid)
+        crate::span_index::find_first_obj_by_id_fast(self.store, room, rid)
             .ok()
             .flatten()
     }
@@ -687,8 +687,8 @@ impl Acker<'_> {
             let lock = self.store.room_lock(&room).map_err(|e| format!("the ack in #{room} was not recorded (the room stayed locked: {e}); nothing in that room was acked, retry"))?;
             let ids: Vec<String> = targets.iter().map(row_id).collect();
             let ((acts, _), legacy_acks) = (
-                ack_acts(self.store, &room),
-                crate::span_index::legacy_ack_rows_for_ids_path(&self.store.room_path(&room), &ids)
+                ack_acts_shared(self.store, &room),
+                crate::span_index::legacy_ack_rows_for_ids_fast(self.store, &room, &ids)
                     .unwrap_or_default(),
             );
             let mut latest: BTreeMap<String, Row> = BTreeMap::new();
@@ -811,8 +811,8 @@ impl Acker<'_> {
         let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
         let lock = self.store.room_lock(room).map_err(|e| format!("the ack in #{room} was not recorded (room lock: {e})"))?;
         let ((acts, _), legacy_acks) = (
-            ack_acts(self.store, room),
-            crate::span_index::legacy_ack_rows_for_ids_path(&self.store.room_path(room), std::slice::from_ref(&aid))
+            ack_acts_shared(self.store, room),
+            crate::span_index::legacy_ack_rows_for_ids_fast(self.store, room, std::slice::from_ref(&aid))
                 .unwrap_or_default(),
         );
         let mut latest: Option<Row> = None;

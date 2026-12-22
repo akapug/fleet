@@ -28,6 +28,15 @@ impl Setting {
             .map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
     }
 
+    /// The value from the fab settings product (`shipped_fab.json` + fab overrides), or None when unknown or unbound.
+    pub fn found_fab(&self, key: &str) -> Option<Value> {
+        self.0
+            .fold()
+            .get("fab")
+            .and_then(|p| p.lookup(key, None))
+            .map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
+    }
+
     pub fn value(&self, key: &str) -> Value {
         self.found(key).unwrap_or(Value::Null)
     }
@@ -38,6 +47,20 @@ impl Setting {
 
     pub fn text(&self, key: &str) -> Option<String> {
         self.value(key).as_str().map(str::to_owned)
+    }
+
+    /// All resolved fleet settings as a map (shipped defaults, culture, and host overrides).
+    pub fn fleet_map(&self) -> std::collections::BTreeMap<String, Value> {
+        self.0
+            .fold()
+            .get("fleet")
+            .map(|p| {
+                p.entries(None)
+                    .into_iter()
+                    .map(|(k, v, _)| (k, fleetd_store::settings::val::to_serde(&v)))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -96,6 +119,23 @@ impl Body for SessionsProjection {
 /// One owner push `(body, title, reference)`; true when a transport (or the digest) took it.
 pub type PushFn = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
 
+/// The review reroute's dispatch door (fleetd-chat `Seams::supersede_review`): `(row, stalled, reviewer, why)` -> the
+/// superseding row's id, bound over duty 8 by `landtasks::review_reroute`.
+pub type RerouteFn = Arc<dyn Fn(&str, &str, &str, &str) -> Result<String, String> + Send + Sync>;
+
+/// Duty 8's two doors the review reroute reads and writes through (fleetd-chat `Seams::review_authors` and
+/// `Seams::supersede_review`), bound by `landtasks::review_reroute`.
+/// A review dispatch row's authors, by row id.
+pub type AuthorsFn = Arc<dyn Fn(&str) -> Result<Vec<String>, String> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ReviewDoor {
+    /// A review dispatch row's authors (its sender, its tip's Fleet-Seat author); Err: its tip's author is unknown.
+    pub authors: AuthorsFn,
+    /// The superseding send.
+    pub supersede: RerouteFn,
+}
+
 /// The roots a seat pass reads: duty 2 over this front's roots, the chat store it posts into, the owner's channel.
 #[derive(Clone)]
 pub struct Roots {
@@ -136,20 +176,7 @@ struct SeatEventsSeams {
 
 impl SeatEventsSeams {
     fn snapshot(roots: &Roots, setting: &Setting) -> Result<SeatEventsSeams, String> {
-        use fleetd_seats::Fact;
-        let mut reads = Vec::new();
-        for r in roots.seats.seat_reads()? {
-            let Ok((record, verdict, facts)) = r.read else { continue };
-            let read = fleetd_seats::seatevents::SeatRead {
-                state: verdict.state.to_owned(),
-                reason: verdict.reason,
-                saved_false: facts.saved == Fact::Bool(false),
-                no_listener: facts.listener.as_word() == Some(fleetd_seats::state::LISTENER_NONE),
-                hookless: facts.hookless == Fact::Bool(true),
-                at_once: roots.seats.relaunch_at_once(&r.seat, Some(&record)),
-            };
-            reads.push((r.seat, record, read));
-        }
+        let reads = roots.seats.seat_event_reads()?;
         Ok(SeatEventsSeams {
             progress: read_json(&roots.global.join(".state").join("pane-progress.json")).unwrap_or(Value::Null),
             roots: roots.clone(),
@@ -234,6 +261,8 @@ fn seat_events_outcome(got: Result<fleetd_seats::seatevents::Report, String>) ->
 struct DeafWakeSeams<'a> {
     roots: &'a Roots,
     setting: &'a Setting,
+    /// Duty 8's dispatch door for the review reroute; None leaves every reroute advisory.
+    reroute: Option<&'a ReviewDoor>,
 }
 
 impl fleetd_chat::deafwake::Seams for DeafWakeSeams<'_> {
@@ -257,6 +286,26 @@ impl fleetd_chat::deafwake::Seams for DeafWakeSeams<'_> {
     /// The rerouter's candidate evidence: each named seat's `fleet seat state` word over duty 2's ONE census walk (`SeatsDuty::verdicts_now`, read only when a reroute is due), so a pass pays one walk however many seats the roster holds; a seat whose verdict does not read is simply absent.
     fn seat_states(&self, names: &[String]) -> std::collections::BTreeMap<String, String> {
         self.roots.seats.verdicts_now(names).into_iter().filter_map(|(seat, word)| word.ok().map(|w| (seat, w))).collect()
+    }
+    /// The reach sweep's turn clock from the seats REGISTER, not the chat roster (whose `session` can lag it): the
+    /// record's `session`, else its `session_prev`, through `fleetd_seats::gather::hook_edges` (duty 2's reader).
+    fn seat_turn(&self, seat: &str, _store: &fleetd_chat::store::ChatStore, now: f64) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+        let record = self.roots.seats.records().ok().and_then(|mut all| all.remove(seat))?;
+        let session = ["session", "session_prev"]
+            .iter()
+            .find_map(|k| record.get(*k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()))?;
+        fleetd_seats::gather::hook_edges(&self.roots.global, session, now)
+    }
+    /// The review reroute's superseding send through duty 8 (`Tasks::reroute_review`), never a shelled `fab`.
+    fn supersede_review(&self, row: &str, stalled: &str, reviewer: &str, why: &str) -> Result<String, String> {
+        match self.reroute {
+            Some(door) => (door.supersede)(row, stalled, reviewer, why),
+            None => Err("no dispatch book is bound on this front".into()),
+        }
+    }
+    /// A review dispatch row's authors through duty 8 (`Tasks::review_authors`).
+    fn review_authors(&self, row: &str) -> Result<Vec<String>, String> {
+        self.reroute.map_or(Ok(Vec::new()), |door| (door.authors)(row))
     }
 }
 
@@ -380,7 +429,7 @@ fn run_beacon_pass_once(
     if after_s > 0.0 || held_to_lead {
         let now = fleetd_bones::clock::now_utc().as_unix_f64();
         let rows = posted.rep.get("seats").and_then(Value::as_array).cloned().unwrap_or_default();
-        let seams = DeafWakeSeams { roots, setting };
+        let seams = DeafWakeSeams { roots, setting, reroute: None };
         match parts.time("deafwake", || fleetd_chat::deafwake::sweep(&roots.global, &rows, now, after_s, held_to_lead, &seams)) {
             Ok(s) => moved |= !s.woke.is_empty() || !s.paged.is_empty() || !s.held_paged.is_empty(),
             Err(why) => failed = failed.or(Some(why)),
@@ -413,6 +462,8 @@ pub struct BeaconPass {
     worker: BeaconWorker,
     /// Optional reach seams override (always `None` in production; tests inject a slow `type_wake` seam).
     reach_seams: Option<Arc<dyn fleetd_chat::deafwake::Seams + Send + Sync>>,
+    /// Duty 8's dispatch door the review reroute supersedes a stalled row through.
+    reroute: Option<ReviewDoor>,
 }
 
 impl Body for BeaconPass {
@@ -438,6 +489,7 @@ impl Body for BeaconPass {
             let chat = Arc::clone(&self.chat);
             let poster = self.poster.clone();
             let override_seams = self.reach_seams.clone();
+            let reroute = self.reroute.clone();
             match std::thread::Builder::new().name("fleetd-beacon-pass".into()).spawn(move || loop {
                 {
                     let mut st = hold(&shared.0);
@@ -451,7 +503,7 @@ impl Body for BeaconPass {
                     st.running = true;
                 }
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let default_seams = DeafWakeSeams { roots: &roots, setting: &setting };
+                    let default_seams = DeafWakeSeams { roots: &roots, setting: &setting, reroute: reroute.as_ref() };
                     let seams: &dyn fleetd_chat::deafwake::Seams = override_seams.as_deref().map_or(&default_seams, |s| s);
                     run_beacon_pass_once(&roots, &setting, &chat, &poster, seams)
                 }));
@@ -737,6 +789,100 @@ pub fn front_handing_over(state_root: &Path) -> bool {
             .is_some_and(|doc| doc.get("phase").and_then(Value::as_str) == Some("stopping"))
 }
 
+/// When the trunk keeper last finished a run, as its record (`.state/trunk-keeper.json`) proves it at `now`: the newest of
+/// `finished_at` (fleetd-gates keeper/state.rs FINISHED_AT, stamped as a judging pass ends, whatever its verdict), the
+/// judged row's quiet-main heartbeat `checked_at` (a run that found main unmoved and ended), and the judged row's
+/// publication (`published_at`, else `at`: the START of the pass that published it, so a floor of that pass's end). A
+/// stamp in the future proves nothing. None: the record proves no finished run. Liveness, not the verdict's freshness: a
+/// busy main ages a verdict while the keeper finishes run after run.
+fn keeper_last_finish(record: &Map<String, Value>, now: f64) -> Option<f64> {
+    use fleetd_gates::keeper::mainstate::timestamp;
+    let judged = record.get("judged").filter(|j| j.is_object());
+    let published = judged.and_then(|j| j.get("published_at").filter(|v| timestamp(Some(v))).or_else(|| j.get("at")));
+    [record.get("finished_at"), judged.and_then(|j| j.get("checked_at")), published]
+        .into_iter()
+        .filter(|v| timestamp(*v))
+        .filter_map(|v| v.and_then(Value::as_f64))
+        .filter(|&t| t <= now)
+        .reduce(f64::max)
+}
+
+/// The `trunk-keeper-overdue` reading over the keeper watch's fold (`k`) at `now`, the settings read from
+/// `fab_home`. It pages what would really be broken: a pass past its own recorded bound, a keeper that has FINISHED
+/// no run (any verdict, or a quiet-main heartbeat; [`keeper_last_finish`]) within
+/// `tasks.trunk_keeper.overdue_finish_s`, or main read red. A green verdict aged by a busy main is the keeper at
+/// work, not overdue: it reads GREEN with that age in its evidence. A record that does not read, or proves no
+/// finished run, is UNKNOWN, never GREEN.
+pub fn keeper_overdue_reading(
+    k: &fleetd_gates::watch::Held,
+    fab_home: &Path,
+    now: f64,
+) -> fleetd_housekeeping::incidents::ProbeReading {
+    use fleetd_bones::stack_pass::layers::MainStatus;
+    use fleetd_bones::work_passes::clock_day_hm;
+    use fleetd_gates::keeper::conf::Conf as KeeperConf;
+    use fleetd_housekeeping::incidents::ProbeReading;
+    let mins = |s: f64| (s.max(0.0) / 60.0).round();
+    let finish_bound_s = KeeperConf::read(fab_home).overdue_finish_s as f64;
+    let (last_finish, in_flight) = {
+        let state = fleetd_bones::clock::hold(k);
+        let Some(snap) = &state.snapshot else {
+            let why = state.why.clone().unwrap_or_else(|| "the keeper's record is not read yet".into());
+            return ProbeReading::unknown(format!("not read: {why}"));
+        };
+        let in_flight = snap.get("running").and_then(Value::as_object).map(|r| {
+            let sha = r.get("sha").and_then(Value::as_str).unwrap_or("?").to_owned();
+            (sha, r.get("at").and_then(Value::as_f64), r.get("bound_s").and_then(Value::as_f64))
+        });
+        (keeper_last_finish(snap, now), in_flight)
+    };
+    if let Some((sha, Some(at), Some(bound))) = &in_flight {
+        if now - at > *bound {
+            return ProbeReading::red(format!(
+                "OVERDUE: trunk keeper judging {} for {:.0}m (bound {:.0}m)",
+                &sha[..sha.len().min(12)],
+                ((now - at) / 60.0).floor(),
+                (bound / 60.0).floor()
+            ));
+        }
+    }
+    let flight = match &in_flight {
+        Some((sha, at, _)) => format!(
+            "judging {} since {} ({:.0}m)",
+            &sha[..sha.len().min(12)],
+            clock_day_hm(*at),
+            at.map_or(0.0, |a| mins(now - a))
+        ),
+        None => "none in flight".into(),
+    };
+    let Some(finished) = last_finish else {
+        return ProbeReading::unknown(format!("not read: the keeper's record names no finished run; {flight}"));
+    };
+    if now - finished > finish_bound_s {
+        return ProbeReading::red(format!(
+            "OVERDUE: trunk keeper has finished no run for {:.0}m (last finish {}, tasks.trunk_keeper.overdue_finish_s {:.0}m); {flight}",
+            mins(now - finished),
+            clock_day_hm(Some(finished)),
+            mins(finish_bound_s)
+        ));
+    }
+    let alive = format!("trunk keeper finished a run {:.0}m ago ({}); {flight}", mins(now - finished), clock_day_hm(Some(finished)));
+    match fleetd_gates::watch::views::stack_main_reading(k, fab_home, now) {
+        Ok(v) => match v.status {
+            MainStatus::Green => ProbeReading::green(format!("{alive}; main green ({})", v.source)),
+            MainStatus::StaleGreen { detail, .. } => ProbeReading::green(format!("{alive}; main green, verdict {detail}")),
+            MainStatus::Red { verdict_age, .. } => ProbeReading::red(format!("trunk main red ({verdict_age}); {alive}")),
+            MainStatus::GreenFreshnessUnread { why } => ProbeReading::unknown(format!(
+                "not read: freshness unread ({}); {alive}",
+                why.unwrap_or_else(|| "unknown".into())
+            )),
+            MainStatus::Incremental => ProbeReading::unknown(format!("not read: only incremental verdict present; {alive}")),
+            MainStatus::Unread { why } => ProbeReading::unknown(format!("not read: {why}; {alive}")),
+        },
+        Err(why) => ProbeReading::unknown(format!("not read: {why}; {alive}")),
+    }
+}
+
 /// Mount Duty 13's resident incident watch (`timer:pass:incidents`) on `bones`, sharing live state
 /// with `HousekeepingDuty` and returning the `incident-resume` callback for `fleetd_bones::flips`.
 #[allow(clippy::too_many_arguments)]
@@ -852,55 +998,7 @@ pub(crate) fn mount_incidents_pass(
     // Point 1 & 2: wire real trunk keeper overdue + main verdict check (ZERO silent GREEN!).
     let keeper_overdue = keeper.map(|k| {
         let fab = fab_home.clone();
-        Arc::new(move |now: f64| {
-            {
-                let state = fleetd_bones::clock::hold(&k);
-                if let Some(snap) = &state.snapshot {
-                    if let Some(running) = snap.get("running").and_then(Value::as_object) {
-                        if let (Some(at), Some(bound)) = (
-                            running.get("at").and_then(Value::as_f64),
-                            running.get("bound_s").and_then(Value::as_f64),
-                        ) {
-                            if now - at > bound {
-                                let sha = running.get("sha").and_then(Value::as_str).unwrap_or("?");
-                                return ProbeReading::red(format!(
-                                    "OVERDUE: trunk keeper judging {} for {:.0}m (bound {:.0}m)",
-                                    &sha[..sha.len().min(12)],
-                                    ((now - at) / 60.0).floor(),
-                                    (bound / 60.0).floor()
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            match fleetd_gates::watch::views::stack_main_reading(&k, &fab, now) {
-                Ok(v) => match v.status {
-                    fleetd_bones::stack_pass::layers::MainStatus::Green => {
-                        ProbeReading::green(format!("trunk keeper fresh ({})", v.source))
-                    }
-                    fleetd_bones::stack_pass::layers::MainStatus::StaleGreen { detail, .. } => {
-                        ProbeReading::red(format!("trunk keeper stale: {detail}"))
-                    }
-                    fleetd_bones::stack_pass::layers::MainStatus::Red { verdict_age, .. } => {
-                        ProbeReading::red(format!("trunk main red ({verdict_age})"))
-                    }
-                    fleetd_bones::stack_pass::layers::MainStatus::GreenFreshnessUnread { why } => {
-                        ProbeReading::unknown(format!(
-                            "not read: freshness unread ({})",
-                            why.unwrap_or_else(|| "unknown".into())
-                        ))
-                    }
-                    fleetd_bones::stack_pass::layers::MainStatus::Incremental => {
-                        ProbeReading::unknown("not read: only incremental verdict present")
-                    }
-                    fleetd_bones::stack_pass::layers::MainStatus::Unread { why } => {
-                        ProbeReading::unknown(format!("not read: {why}"))
-                    }
-                },
-                Err(why) => ProbeReading::unknown(format!("not read: {why}")),
-            }
-        }) as Arc<dyn Fn(f64) -> ProbeReading + Send + Sync>
+        Arc::new(move |now: f64| keeper_overdue_reading(&k, &fab, now)) as Arc<dyn Fn(f64) -> ProbeReading + Send + Sync>
     });
 
     // Point 1 & 2: wire real `stack_pass` Hub vitals reader (UNKNOWN until first hub look runs).
@@ -919,6 +1017,7 @@ pub(crate) fn mount_incidents_pass(
                         broken.push(format!("{}: {}", item.item, item.reading));
                     }
                     fleetd_bones::stack_pass::LayerState::Ok => ok_count += 1,
+                    fleetd_bones::stack_pass::LayerState::Amber => {}
                     fleetd_bones::stack_pass::LayerState::Unmeasured => {}
                 }
             }
@@ -963,8 +1062,8 @@ pub(crate) fn mount_incidents_pass(
         let configured_lead = lead_setting.text("incidents.lead_seat").unwrap_or_default();
         let configured_lead = configured_lead.trim();
         let mut project_leads: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
-        let mut lead_records: std::collections::BTreeMap<String, Map<String, Value>> = std::collections::BTreeMap::new();
-        for (seat, record) in all_records {
+        let mut lead_seats: Vec<String> = Vec::new();
+        for (seat, record) in &all_records {
             let is_role_lead = record
                 .get("role")
                 .and_then(Value::as_str)
@@ -982,17 +1081,22 @@ pub(crate) fn mount_incidents_pass(
                     })
                     == Some(seat.as_str());
             if is_role_lead {
-                lead_records.insert(seat, record);
+                lead_seats.push(seat.clone());
             }
         }
-        if lead_records.is_empty() {
+        if lead_seats.is_empty() {
             return Ok(Vec::new());
         }
-        let census = lead_roots.seats.walk_census_cached_with_records(&lead_records);
+        // Pass `all_records` (not the lead-only subset) so `WalkOptions.vendored` matches the shared
+        // `/proc` census cache key used by the rest of the front instead of triggering a cold full walk.
+        let census = lead_roots.seats.walk_census_cached_with_records(&all_records);
         let proc_root = Path::new("/proc");
         let mut facts_pass = lead_roots.seats.beacon_facts_pass();
-        let mut out = Vec::with_capacity(lead_records.len());
-        for (seat, record) in lead_records {
+        let mut out = Vec::with_capacity(lead_seats.len());
+        for seat in lead_seats {
+            let Some(record) = all_records.get(&seat) else {
+                continue;
+            };
             let Ok(facts) = lead_roots.seats.beacon_facts_with(&seat, &census, proc_root, &mut facts_pass) else {
                 continue;
             };
@@ -1225,7 +1329,7 @@ pub fn mount_chat_flush(bones: &fleetd_bones::Bones, global: &Path, chat: Arc<fl
 }
 
 /// Mount the attended beacon pass over duty 9's own census (`chat`, built after the duty 2 passes).
-pub fn mount_beacon_pass(bones: &fleetd_bones::Bones, roots: &Roots, chat: Arc<fleetd_chat::ChatDuty>, setting: &Setting) -> Result<(), String> {
+pub fn mount_beacon_pass(bones: &fleetd_bones::Bones, roots: &Roots, chat: Arc<fleetd_chat::ChatDuty>, setting: &Setting, reroute: Option<ReviewDoor>) -> Result<(), String> {
     let every = setting.num("beacons.pass_every_s").unwrap_or(300.0).max(60.0);
     bones
         .mount("timer:pass:beacon-pass", Mount {
@@ -1240,6 +1344,7 @@ pub fn mount_beacon_pass(bones: &fleetd_bones::Bones, roots: &Roots, chat: Arc<f
                 poster: bones.poster(),
                 worker: BeaconWorker::default(),
                 reach_seams: None,
+                reroute,
             }),
         })
         .map_err(|e| format!("duty 9 beacon-pass: {e}"))
@@ -1748,7 +1853,7 @@ mod tests {
         };
         let chat = Arc::new(fleetd_chat::ChatDuty::new(&chat_dir, &state_root).with_census(Arc::new(OneSeat), &global.join("no-proc")));
         let bones = fleetd_bones::Bones::start(&global).unwrap();
-        mount_beacon_pass(&bones, &roots, chat, &Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global)))).unwrap();
+        mount_beacon_pass(&bones, &roots, chat, &Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global))), None).unwrap();
         let id = "timer:pass:beacon-pass";
         let ran = |n: u64| {
             bones.ask(id).unwrap();
@@ -2367,6 +2472,7 @@ mod tests {
                         poster: bones.poster(),
                         worker: BeaconWorker::default(),
                         reach_seams: Some(slow_seams),
+                        reroute: None,
                     }),
                 },
             )

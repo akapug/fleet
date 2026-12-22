@@ -212,6 +212,7 @@ impl Written {
 /// changes to these keys alone never rewrite `jobs` or multi-KB `job_specs.spec` blobs.
 const EPHEMERAL_JOB_EXTRA_KEYS: &[&str] = &[
     "placement_disk",
+    crate::engine::PLACEMENT_MEMORY_KEY,
     "disk_reading",
     "disk_hw",
     "disk_family_p50_bytes",
@@ -270,7 +271,7 @@ fn job_write_plan(old: &JobRecord, new: &JobRecord) -> JobWritePlan {
         && extra_eq_ignoring(
             &old.extra,
             &new.extra,
-            &["last_reason", "placement_disk", "disk_reading", "disk_hw", "disk_family_p50_bytes"],
+            &["last_reason", "placement_disk", crate::engine::PLACEMENT_MEMORY_KEY, "disk_reading", "disk_hw", "disk_family_p50_bytes"],
         )
     {
         return JobWritePlan::QueueReasonOnly;
@@ -1168,9 +1169,6 @@ fn prior_job(r: &rusqlite::Row<'_>, root: &Path, spec: &Value, attempt_count: u3
     }
     if let Some(cu) = spec.get("compiler_use").and_then(Value::as_str).and_then(|s| crate::compiler_use::CompilerUse::parse(s).ok()) {
         extra.insert("compiler_use".to_owned(), json!(cu.as_str()));
-    }
-    if spec.get("secrets").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
-        extra.insert("has_secrets".to_owned(), json!(true));
     }
     if let Some(gb) = spec.get("target_slot_max_gb").and_then(Value::as_u64) {
         extra.insert("target_slot_max_gb".to_owned(), json!(gb));
@@ -2346,6 +2344,9 @@ mod perf_cure_tests {
         store.snapshot_mut().jobs.get_mut("job_1").unwrap().extra.insert("placement_disk".to_owned(), json!([{"host": "box-a", "free_bytes": 100}]));
         store.commit().unwrap();
         assert_eq!(data_version(&reader), v0, "placement_disk-only commit wrote to SQLite");
+        store.snapshot_mut().jobs.get_mut("job_1").unwrap().extra.insert(crate::engine::PLACEMENT_MEMORY_KEY.to_owned(), json!([{"host": "box-a", "free_bytes": 100, "required_bytes": 200}]));
+        store.commit().unwrap();
+        assert_eq!(data_version(&reader), v0, "placement_memory-only commit wrote to SQLite");
 
         // Transition to Running persists state and drops job_queue row.
         {

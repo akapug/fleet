@@ -1,8 +1,8 @@
 
-use crate::backing::read_cached_tail_bytes;
+use crate::backing::read_cached_append_tail_bytes;
 use crate::seat_card::{badge, read_file_bounded, read_json_doc, regular_file_present, str_opt};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -27,16 +27,11 @@ struct CarryScore {
 pub(crate) struct CarrySnapshot {
     pub(crate) pc_dir: PathBuf,
     pub(crate) store_present: bool,
-    pub(crate) optin: Option<Result<HashSet<String>, String>>,
+    /// The opt-in file's entries by current name, false/null kept (the one rule reads them); absent file: None.
+    pub(crate) optin: Option<Result<BTreeMap<String, Value>, String>>,
     scores_by_seat: HashMap<String, CarryScore>,
     scores_by_session: HashMap<String, CarryScore>,
     pub(crate) now: f64,
-}
-
-/// The seats the opt-in file opts in, read by current name through the rename lineage exactly as the compaction hook
-/// reads it ([`fleetd_seats::record::by_current_name`]): the current name's own entry wins, an explicit `false` included.
-fn opted_in(global_dir: &Path, entries: Vec<(String, Value)>) -> HashSet<String> {
-    fleetd_seats::record::by_current_name(global_dir, entries, |v| !matches!(v, Value::Bool(false) | Value::Null)).into_keys().collect()
 }
 
 impl CarrySnapshot {
@@ -46,8 +41,8 @@ impl CarrySnapshot {
         let optin_path = pc_dir.join("optin-seats.json");
         let optin = match read_file_bounded(&optin_path, max_bytes) {
             Ok(Some(bytes)) => Some(match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(map)) => Ok(opted_in(global_dir, map.into_iter().collect())),
-                Ok(Value::Array(arr)) => Ok(opted_in(global_dir, arr.into_iter().filter_map(|v| v.as_str().map(|s| (s.to_owned(), Value::Bool(true)))).collect())),
+                Ok(Value::Object(_) | Value::Array(_)) => fleetd_seats::carryoptin::optin_entries(global_dir, &bytes)
+                    .map_err(|e| format!("{}: {e}", optin_path.display())),
                 Ok(_) => Err(format!("{} is not a JSON object or array", optin_path.display())),
                 Err(e) => Err(format!("{} invalid JSON: {e}", optin_path.display())),
             }),
@@ -64,7 +59,7 @@ impl CarrySnapshot {
             pc_dir.join("scores.jsonl"),
         ];
         for path in candidates {
-            let Ok((raw, start)) = read_cached_tail_bytes(&path, CARRY_SCORES_TAIL_BYTES) else { continue };
+            let Ok((raw, start)) = read_cached_append_tail_bytes(&path, CARRY_SCORES_TAIL_BYTES) else { continue };
             let slice: &[u8] = if start > 0 {
                 match raw.iter().position(|&b| b == b'\n') {
                     Some(nl) => &raw[nl + 1..],
@@ -132,20 +127,8 @@ fn file_age_s(path: &Path, now: f64) -> Option<u64> {
     (now.is_finite() && at.is_finite()).then(|| (now - at).max(0.0) as u64)
 }
 
-fn harness_expects_powercompact(rec: &Map<String, Value>) -> bool {
-    let harness = str_opt(rec, "harness").or_else(|| str_opt(rec, "program")).unwrap_or("");
-    matches!(harness, "claude-native" | "claude-proxy")
-        || (harness.is_empty() && str_opt(rec, "cli") == Some("claude"))
-}
-
 fn state_is_down_intent(state: &str) -> bool {
     ["asleep", "paused", "unattended", "parked", "saved only", "retired", "archived", "gone"]
-        .iter()
-        .any(|s| state.trim().eq_ignore_ascii_case(s))
-}
-
-fn state_is_left_out(state: &str) -> bool {
-    ["retired", "archived", "gone"]
         .iter()
         .any(|s| state.trim().eq_ignore_ascii_case(s))
 }
@@ -166,14 +149,14 @@ pub(crate) fn eval_carry(
 ) -> Value {
     let sid = str_opt(rec, "session").filter(|s| carry_safe_session(s));
     let optin_state = match &snap.optin {
-        Some(Ok(set)) => Ok(Some(set.contains(seat))),
+        Some(Ok(map)) => Ok(Some(map)),
         Some(Err(why)) => Err(why.clone()),
         None => Ok(None),
     };
     if let Err(why) = optin_state {
         return badge("red", format!("memory carry opt-in unreadable: {why}"));
     }
-    let optin = optin_state.unwrap_or(None);
+    let optin_map = optin_state.unwrap_or(None);
 
     let mut plugin_miss: Option<(String, Option<u64>)> = None;
     let mut carry_file_age: Option<u64> = None;
@@ -269,8 +252,15 @@ pub(crate) fn eval_carry(
         return badge_aged("yellow", format!("carry plugin missed ({miss})"), age);
     }
 
-    if let Some(is_opted_in) = optin {
-        if is_opted_in {
+    // THE ONE RULE (fleetd_seats::carryoptin::power_compact): a Claude-harness seat carries by default; the opt-in
+    // file's entry only overrides (false/null opts out; any other entry opts in; a non-Claude harness by entry only).
+    let optin = optin_map.map(|map| (fleetd_seats::carryoptin::entry_for(map, seat), fleetd_seats::carryoptin::harness_of(rec)));
+    if let Some((entry, harness)) = optin {
+        // An explicit opt-out reads "opted out" (yellow), never red, whatever the seat's state.
+        if fleetd_seats::carryoptin::entry_override(entry) == Some(false) {
+            return badge("yellow", "opted out of memory carry (optin-seats.json)");
+        }
+        if fleetd_seats::carryoptin::power_compact(entry, harness.as_deref()) {
             if let Some(age) = carry_file_age {
                 return badge_aged("green", "opted in; carry file ready for this session", Some(age));
             }
@@ -281,12 +271,6 @@ pub(crate) fn eval_carry(
                 return badge("unknown", "opted in; no active session carry file");
             }
             return badge("yellow", "opted in; no carry file written for this session yet");
-        }
-        if harness_expects_powercompact(rec) && !state_is_left_out(state) {
-            if state_is_down_intent(state) {
-                return badge("yellow", "asleep; not opted in to memory carry (missing from optin-seats.json)");
-            }
-            return badge("red", "not opted in to memory carry (missing from optin-seats.json)");
         }
         return badge("unknown", "harness has no memory carry mechanism");
     }
@@ -315,19 +299,81 @@ pub(crate) fn eval_carry(
         _ => {}
     }
 
+    let default_carries = fleetd_seats::carryoptin::power_compact(None, fleetd_seats::carryoptin::harness_of(rec).as_deref());
     if snap.store_present {
-        if harness_expects_powercompact(rec) && !state_is_left_out(state) {
+        // No opt-in file written: the one rule still applies (a Claude-harness seat carries by default).
+        if default_carries {
             if state_is_down_intent(state) {
-                badge("yellow", "asleep; not opted in to memory carry (optin-seats.json absent)")
+                badge("unknown", "opted in; no active session carry file")
             } else {
-                badge("red", "not opted in to memory carry (optin-seats.json absent)")
+                badge("yellow", "opted in; no carry file written for this session yet")
             }
         } else {
             badge("unknown", "harness has no memory carry mechanism")
         }
-    } else if !harness_expects_powercompact(rec) && str_opt(rec, "harness").is_some() {
+    } else if !default_carries && str_opt(rec, "harness").is_some() {
         badge("unknown", "harness has no memory carry mechanism")
     } else {
         badge("unknown", "not read: power-compact store absent")
+    }
+}
+
+#[cfg(test)]
+mod carry_default_teeth {
+    use super::*;
+
+    #[test]
+    fn claude_seat_is_power_compact_by_default_console_badge() {
+        let root = std::env::temp_dir().join(format!("g5-console-carry-default-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let state_root = global.join("fleetd-front");
+        fs::create_dir_all(global.join(".state/powercompact")).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        let optin = global.join(".state/powercompact/optin-seats.json");
+        let rec = |harness: &str| json!({"harness": harness}).as_object().cloned().unwrap();
+        let mut wrong = Vec::new();
+        for (label, written) in [("file names others", true), ("file absent", false)] {
+            if written { fs::write(&optin, json!({"quill-out": false, "someone-else": true}).to_string()).unwrap(); }
+            else { let _ = fs::remove_file(&optin); }
+            let snap = CarrySnapshot::load(&state_root, &global, 1 << 20, 1.8e9);
+            let read = |seat: &str, harness: &str| {
+                let b = eval_carry(seat, &rec(harness), "Working", &snap, 1 << 20);
+                (b["color"].as_str().unwrap_or("").to_owned(), b["detail"].as_str().unwrap_or("").to_owned())
+            };
+            for (seat, harness) in [("quill-native", "claude-native"), ("quill-proxy", "claude-proxy")] {
+                let (color, detail) = read(seat, harness);
+                if color == "red" || detail.contains("not opted in") || detail.contains("opted out") {
+                    wrong.push(format!("{label}: {seat} ({harness}) reads {color} {detail:?}, want power-compact by default"));
+                }
+            }
+            if written {
+                let (color, detail) = read("quill-out", "claude-native");
+                if color != "yellow" || !detail.contains("opted out") {
+                    wrong.push(format!("{label}: quill-out (false) reads {color} {detail:?}, want yellow \"opted out\""));
+                }
+            }
+            let (color, detail) = read("quill-vendor", "vendor-cli");
+            if color != "unknown" { wrong.push(format!("{label}: quill-vendor (vendor-cli) reads {color} {detail:?}, want unknown")); }
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(wrong.is_empty(), "a Claude seat needs no opt-in; only false opts out: {wrong:#?}");
+    }
+
+    #[test]
+    fn case_insensitive_opt_out_applies_to_claude_seat_console_badge() {
+        let root = std::env::temp_dir().join(format!("g5-console-carry-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let state_root = global.join("fleetd-front");
+        fs::create_dir_all(global.join(".state/powercompact")).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        fs::write(global.join(".state/powercompact/optin-seats.json"), json!({"QUILL-CASE-OUT": false}).to_string()).unwrap();
+        let snap = CarrySnapshot::load(&state_root, &global, 1 << 20, 1.8e9);
+        let rec = json!({"harness": "claude-native"}).as_object().cloned().unwrap();
+        let b = eval_carry("quill-case-out", &rec, "Working", &snap, 1 << 20);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(b["color"], "yellow", "case-insensitive false must opt out: {b}");
+        assert!(b["detail"].as_str().unwrap_or("").contains("opted out"), "case-insensitive false must read opted out: {b}");
     }
 }

@@ -160,6 +160,17 @@ pub fn expired_note(doc: &Value, key: &str, now: f64) -> Option<String> {
     view(doc, key, now).ended.map(|u| format!(" (until {u} expired)"))
 }
 
+/// The standing baseline `prior` that [`record`] keeps for `key` from `doc` alone
+/// (when no `readback` credit lineage overrides it): if `key`'s raw override matches its
+/// existing `_settings_until` record's `value`, unwrap to that record's prior; otherwise
+/// keep the raw override.
+pub fn standing_prior(previous_raw: Option<&Value>, previous_record: Option<&Value>) -> Option<Value> {
+    previous_raw.and_then(|raw| match previous_record {
+        Some(rec) if rec.get("value").is_some_and(|v| val::py_eq(v, raw)) => restore_prior_pyjson(rec),
+        _ => Some(raw.clone()),
+    })
+}
+
 pub fn record(
     doc: &mut Vec<(String, Value)>,
     key: &str,
@@ -167,26 +178,69 @@ pub fn record(
     previous_raw: Option<&Value>,
     until_iso: Option<&str>,
 ) {
+    record_with_prior(doc, key, value, previous_raw, until_iso, None);
+}
+
+/// Like [`record`], stamping a `"source"` marker on the `_settings_until[key]` entry when `until_iso`
+/// is `Some` so a group verb such as `fleet seat lead-handoff --end` can distinguish its own doses
+/// from independent `fleet settings set --until` doses.
+pub fn record_sourced(
+    doc: &mut Vec<(String, Value)>,
+    key: &str,
+    value: &Value,
+    previous_raw: Option<&Value>,
+    until_iso: Option<&str>,
+    source: Option<&str>,
+) {
+    record_inner(doc, key, value, previous_raw, until_iso, None, source);
+}
+
+/// Like [`record`], with an optional resolved `credited_prior` (`Some(prior)`) overriding the raw
+/// carry-forward baseline when `--until` is written for a readback-tracked dial.
+pub fn record_with_prior(
+    doc: &mut Vec<(String, Value)>,
+    key: &str,
+    value: &Value,
+    previous_raw: Option<&Value>,
+    until_iso: Option<&str>,
+    credited_prior: Option<Option<Value>>,
+) {
+    record_inner(doc, key, value, previous_raw, until_iso, credited_prior, None);
+}
+
+fn record_inner(
+    doc: &mut Vec<(String, Value)>,
+    key: &str,
+    value: &Value,
+    previous_raw: Option<&Value>,
+    until_iso: Option<&str>,
+    credited_prior: Option<Option<Value>>,
+    source: Option<&str>,
+) {
     let mut table: Vec<(String, Value)> = match val::map_remove(doc, RECORDS) {
         Some(Value::Object(pairs)) => pairs,
         _ => Vec::new(),
     };
     let previous_record = val::map_remove(&mut table, key);
     if let Some(iso) = until_iso {
-        let prior = previous_raw.and_then(|raw| match &previous_record {
-            Some(rec) if rec.get("value").is_some_and(|v| val::py_eq(v, raw)) => restore_prior_pyjson(rec),
-            _ => Some(raw.clone()),
-        });
+        let prior = match credited_prior {
+            Some(resolved) => resolved,
+            None => standing_prior(previous_raw, previous_record.as_ref()),
+        };
         let prior_present = prior.is_some();
         let until_val = parse_until_str(iso)
             .map(Value::Float)
             .unwrap_or_else(|| Value::Str(iso.to_string()));
-        let entry = val::map(vec![
+        let mut fields = vec![
             ("value", value.clone()),
             ("until", until_val),
             ("prior", prior.unwrap_or(Value::Null)),
             ("prior_present", Value::Bool(prior_present)),
-        ]);
+        ];
+        if let Some(src) = source {
+            fields.push(("source", Value::Str(src.to_owned())));
+        }
+        let entry = val::map(fields);
         table.push((key.to_string(), entry));
     }
     if !table.is_empty() {

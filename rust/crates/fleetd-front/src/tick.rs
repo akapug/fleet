@@ -1,6 +1,7 @@
 //! Each body lives in the crate of the duty that produces it (ledger/duty5.jsonl `producer_duty`); this table names
 //! every ported pass directly (`body: Body`).
 
+use fleetd_infra::breakglass::Proof;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -265,7 +266,18 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     settings.harm1_launch = Some(fleetd_release::export::follow::Harm1Launch::systemd());
     let mut words = vec!["release".to_string()];
     words.extend(args.iter().cloned());
-    let reply = fleetd_release::duty::serve_release_argv(&settings, &words, now);
+    use fleetd_release::argv::ParsedReleaseCommand as Cmd;
+    let parsed = fleetd_release::argv::parse_release_argv(args);
+    let (glass, back) = (matches!(parsed, Ok(Cmd::FollowBreakGlass(_))), matches!(parsed, Ok(Cmd::FollowHandRollback { .. } | Cmd::DoorHandRollback { .. })));
+    let proof = (glass || back).then(|| proved_offline(&global.join("fleetd-front"), key_file().as_deref())
+        .map(|caller| Proof { caller, by: "offline: read from the identity store, no front asked".to_owned() }));
+    match &proof {
+        Some(Err(why)) if glass => { let _ = writeln!(err, "{}", unproved_break_glass(&global, args, why)); return 1; }
+        Some(Err(why)) => { let _ = writeln!(err, "fab release: the rollback's name is recorded as given, not proved: {why}"); }
+        _ => {}
+    }
+    let proof = proof.and_then(Result::ok);
+    let reply = fleetd_release::duty::serve_release_argv_as(&settings, &words, now, proof.as_ref());
     if worker {
         // The child exit witnesses complete delivery, not a green scan. Preserve the exact
         // CLI answer (including nonzero status and multiline notes) for the signed caller.
@@ -488,8 +500,13 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
             timeout_s: num("release.follow.land_repin_timeout_s", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_TIMEOUT_S),
             retries: u32::try_from(num("release.follow.land_repin_retries", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_RETRIES)).unwrap_or(u32::MAX),
             readback_s: num("release.follow.land_repin_readback_s", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_READBACK_S),
+            gate_wait_max_s: num("release.follow.land_repin_gate_wait_max_s", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_GATE_WAIT_MAX_S),
             page_seat: Some(text("land.red_cap.lead", "")).filter(|lead| !lead.trim().is_empty())
                 .unwrap_or_else(|| release_follower::lag_page(fab_home().as_deref(), global).seat),
+        },
+        revert_rehearsal: fleetd_release::release_follow_rehearse::RevertRehearsalSettings {
+            enabled: setting(global, "release.follow.revert_rehearsal").as_bool().unwrap_or(false), // off as shipped: a pass row may outlive a failed job
+            ..fleetd_release::release_follow_rehearse::RevertRehearsalSettings::on()
         },
         fab_home: fab_home(),
     };
@@ -565,13 +582,28 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
                 let words: Vec<String> = args.iter().enumerate()
                     .filter(|(i, a)| !(*a == "--channel" || (*i > 0 && args[i - 1] == "--channel")))
                     .map(|(_, a)| a.clone()).collect();
-                let req = match fleetd_release::argv::parse_release_argv(&words) {
+                let mut req = match fleetd_release::argv::parse_release_argv(&words) {
                     Ok(fleetd_release::argv::ParsedReleaseCommand::FollowBreakGlass(req)) => req,
                     Ok(_) => { let _ = writeln!(err, "fab release follow --channel current: --break-glass SHA --actor NAME --reason TEXT [--ttl SECS]"); return 2; }
                     Err(e) => { let _ = writeln!(err, "fab release follow --channel current: {e}"); return 2; }
                 };
+                // The front is asked first; break glass is made for the hour it does not answer, so past a few seconds of
+                // silence the store it reads on disk proves the same key, and the row says so.
+                let wait = setting(global, "release.follow.breakglass_front_s").as_u64().unwrap_or(5);
+                let proof = proved_by_front(&s, &mut host(wait)).or_else(|front| match proved_offline(&s.front_state_root, key_file().as_deref()) {
+                    Ok(caller) => Ok(Proof { caller, by: format!("offline: {front}") }),
+                    Err(why) => Err(format!("{front}; {why}")),
+                });
+                if let Err(why) = &proof {
+                    let _ = writeln!(err, "{}", unproved_break_glass(global, args, why));
+                    return 1;
+                }
+                if let Err(denied) = fleetd_release::follow::admit_break_glass(global, &mut req, proof.as_ref().ok()) {
+                    let _ = writeln!(err, "fab release follow --break-glass: refused - {denied}; nothing was recorded");
+                    return 1;
+                }
                 match release_follower::record_break_glass(&s, &req, now) {
-                    Ok(i) => breakglass = Some(format!("break-glass intent for {} recorded by {} (owed until {}); ", &i.sha[..12], i.actor, i.expires_at)),
+                    Ok(i) => breakglass = Some(format!("break-glass intent for {} recorded by {} (proved: {}; owed until {}); ", &i.sha[..12], i.actor, req.proof.as_deref().unwrap_or(""), i.expires_at)),
                     Err(e) => { let _ = writeln!(err, "fab release follow --break-glass: {e}"); return 1; }
                 }
             }
@@ -592,6 +624,52 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
             }
         }
     }
+}
+
+/// Who runs this verb, as the front proves it: the live release's client asks `session.whoami` with the key this process
+/// was given (FLEETD_KEY_FILE). Err: the front answered nobody, and what was said.
+fn proved_by_front(s: &fleetd_release::release_follower::ReleaseFollowerSettings, host: &mut dyn fleetd_release::release_follower::Host) -> Result<Proof, String> {
+    use fleetd_release::release_follower::{CLIENT_REL, LIVE_LINK};
+    let client = s.estate_root.join(LIVE_LINK).join(CLIENT_REL);
+    let argv = [client.display().to_string(), "session-whoami".to_owned(), "--sock".to_owned(), s.hook_sock.display().to_string()];
+    let (rc, said) = host.run(&argv, &s.estate_root);
+    said.lines().filter(|_| rc == 0)
+        .find_map(|l| Proof::of_call(serde_json::from_str::<serde_json::Value>(l).ok().as_ref()).filter(|p| p.caller.principal_id.is_some()))
+        .ok_or_else(|| {
+            let line: String = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no answer").chars().take(200).collect();
+            format!("the front proved nobody ({line})")
+        })
+}
+
+/// The key this process was given, as every client of the front reads it.
+fn key_file() -> Option<PathBuf> { std::env::var_os("FLEETD_KEY_FILE").filter(|v| !v.is_empty()).map(PathBuf::from) }
+
+fn proved_offline(state_root: &Path, key_file: Option<&Path>) -> Result<fleetd_infra::breakglass::CallerContext, String> {
+    use fleetd_seats::identity::{check_private, proof_message, store::shared::live_key_ro, SeatKey};
+    let path = key_file.ok_or("no key to prove offline: FLEETD_KEY_FILE names none")?;
+    check_private(path, "the key file").map_err(|e| e.to_string())?;
+    let key = SeatKey::load(path).map_err(|e| e.to_string())?;
+    let nonce = fleetd_infra::crypto::random_bytes::<16>().map_err(|e| format!("no challenge: {e}"))?;
+    let asked = proof_message("offline", &fleetd_infra::crypto::hex_encode(&nonce), key.public_hex());
+    if !SeatKey::verify(key.public_hex(), &key.sign(&asked), &asked) {
+        return Err("the key file's two halves are not one key".to_owned());
+    }
+    let row = live_key_ro(state_root, key.public_hex()).map_err(|e| format!("the identity store did not read: {}", e.text()))?
+        .ok_or("the key is enrolled to nobody, or was revoked")?;
+    Ok(fleetd_infra::breakglass::CallerContext { name: row.label.unwrap_or_default(), principal_id: row.principal_id })
+}
+
+/// The refusal of a break glass nobody is proved for, with the command the owner runs by hand. It leaves the key for him to
+/// fill in: every seat runs as his user, so a line that named his key file would admit whoever pasted it, as him.
+fn unproved_break_glass(global: &Path, args: &[String], why: &str) -> String {
+    use fleetd_seats::recipe::{join, quote};
+    let owner = setting(global, "chat.owner_names").as_array().and_then(|a| a.first()?.as_str().map(str::to_owned)).unwrap_or_else(|| "OWNER".to_owned());
+    let words: Vec<String> = args.iter().enumerate()
+        .map(|(i, a)| if i > 0 && args[i - 1] == "--actor" { owner.clone() } else { a.clone() }).collect();
+    let path = |p: PathBuf| quote(&p.display().to_string());
+    format!("fab release follow --break-glass: refused - no proved identity: {why}; nothing was recorded. Only the integrator's seat or the owner may; a seat that is neither asks one of them and stops here. The owner runs it by hand, with his own key:\n  FLEETD_KEY_FILE=OWNER_KEY_FILE FLEET_HOME={} {} tick release {}",
+        path(global.parent().unwrap_or(global).to_path_buf()),
+        path(fleetd_release::release_follower::estate_root(global).join("live/bin/fleetd")), join(&words))
 }
 
 /// Every leg of the seat-config pass, in one line that names what it refused, from the release this binary is installed in.
@@ -665,6 +743,7 @@ fn corpus(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         compare_buffer_bytes: setting(global, "corpus.compare_buffer_bytes").as_u64().unwrap_or(1 << 20) as usize,
         dedup_prefix: setting(global, "corpus.dedup_prefix").as_bool().unwrap_or(true),
         claude_cleanup_days: setting(global, "corpus.claude_cleanup_days").as_i64().unwrap_or(36500),
+        claude_cleanup_named: setting_override(global, "corpus.claude_cleanup_days").is_some(),
         claude_config_globs: texts(setting(global, "corpus.claude_config_globs")),
         work_tmp: setting(global, "ram.work_tmp").as_str().filter(|t| !t.is_empty()).map(str::to_string),
     };
@@ -958,6 +1037,7 @@ fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKey
     let [run, sock] = crate::listen::SOCKET_REL;
     let max = setting(global, "fleetd.max_frame_bytes").as_u64().unwrap_or(16 << 20) as usize;
     let node = |seat: &str| fleetd_seats::keycheck::recorded_node(global, &state, &read, Path::new("/proc"), seat);
+    let role = |seat: &str| fleetd_seats::keycheck::recorded_role(global, &state, seat);
     let mut front = FrontSocket(state.join(run).join(sock), max);
     let mut check = fleetd_seats::keycheck::Check {
         front: &mut front,
@@ -966,6 +1046,7 @@ fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKey
         fab_global: fab_global.to_path_buf(),
         setting: &read,
         node: &node,
+        role: &role,
         ready_bounds,
         sock: Some(state.join(run).join(sock)),
         release,
@@ -1773,6 +1854,7 @@ mod tests {
             (0, String::new())
         }
         fn sleep(&mut self, _secs: u64) {}
+        fleetd_release::front_process!(none);
     }
 
     /// The table names each pass at most once: `run_with_io` resolves a name with `.find()` (first match wins), so a duplicate row silently shadows its twin.
@@ -2001,6 +2083,7 @@ mod tests {
             lag: fleetd_release::release_follower::LagPage::default(),
             hook_homes: None,
             land_repin: fleetd_release::release_follow_repin::LandRepinSettings::off(),
+            revert_rehearsal: fleetd_release::release_follow_rehearse::RevertRehearsalSettings::off(),
             fab_home: None,
         };
 
@@ -2041,7 +2124,8 @@ mod tests {
             .iter()
             .filter(|c| c.first().map(String::as_str) == Some("systemctl"))
             .collect();
-        assert_eq!(sysctl.len(), 2, "expected daemon-reload and enable --now: {:?}", host.calls);
+        assert_eq!(sysctl.len(), 3, "expected daemon-reload, enable --now of the timers and enable of their services: {:?}", host.calls);
+        assert!(!sysctl[2].iter().any(|word| word == "--now"), "the services gain their alias names and start nothing: {:?}", sysctl[2]);
         assert!(units.join("fleet-release-follow.service").exists());
         assert!(units.join("fleet-release-follow.timer").exists());
         assert_eq!(fs::read_link(current.join("live")).expect("live link"), PathBuf::from(format!("releases/{sha}")));

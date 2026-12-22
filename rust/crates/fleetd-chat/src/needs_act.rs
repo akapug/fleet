@@ -289,18 +289,6 @@ fn owner_of(body: &str) -> Option<String> {
 
 pub fn sender_is_machine(row: &Row) -> bool { is_machine(&sender_key(row)) }
 
-/// `service_fyi`: routine service FYI under `wake.service_fyi_quiet`, readable but never a wake.
-pub fn service_fyi(settings: &Settings, row: &Row) -> bool {
-    if !settings.flag("wake.service_fyi_quiet") || owner_message(row, settings) || declared_act(text_of(row).unwrap_or_default()) {
-        return false;
-    }
-    let who = sender_key(row);
-    if who.is_empty() || who == SEAT_EVENTS || !is_machine(&who) || !(own_fyi_declaration(row) || machine_typed_fyi(row)) {
-        return false;
-    }
-    text_of(row).is_some_and(|text| !asks(settings, text) && !urgent_over_fyi(settings, row))
-}
-
 /// `seat_event_recovery`: a `#seats` recovery notice from seat-events.
 pub fn seat_event_recovery(row: &Row) -> bool {
     sender_key(row) == SEAT_EVENTS && text_of(row).is_some_and(|t| body_after_lead(t).starts_with(FYI_LEAD))
@@ -394,12 +382,9 @@ pub fn needs_act(settings: &Settings, row: &Row, names: &[String]) -> bool {
     if from.trim().is_empty() || !stamp_resolved(row) || owner_message(row, settings) { return true; }
     if let Some(sealed) = sealed_form(settings, row, names) { return sealed == RING; }
     if declared_act(text_of(row).unwrap_or_default()) { return true; }
-    let Some(text) = text_of(row).filter(|t| !t.trim().is_empty()) else { return true };
+    if text_of(row).is_none_or(|t| t.trim().is_empty()) { return true; }
     if stalebot_sweep(row) || machine_typed_fyi(row) { return false; }
-    if settings.flag("wake.service_fyi_quiet") && sender_is_machine(row) && addresses(settings, row, names) && asks(settings, text) {
-        return true;
-    }
-    if service_fyi(settings, row) || (settings.flag("chat.lean") && friction_report(row, names).is_some()) { return false; }
+    if settings.flag("chat.lean") && friction_report(row, names).is_some() { return false; }
     if own_fyi_declaration(row) && !is_machine(&from.trim().to_lowercase()) { return urgent_over_fyi(settings, row); }
     if urgent(settings, row) { return true; }
     if let Some(owned) = friction_report(row, names) { return owned; }

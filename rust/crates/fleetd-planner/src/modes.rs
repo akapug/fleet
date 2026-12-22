@@ -72,8 +72,17 @@ pub fn family_word(word: &str, s: &Settings) -> String {
 }
 
 pub fn hard_reserve(family: &str, s: &Settings) -> Option<f64> {
+    family_pct("capacity.hard_reserve", family, s)
+}
+
+pub fn land_margin(family: &str, s: &Settings) -> Option<f64> {
+    family_pct("capacity.mode.land_margin_pct", family, s)
+}
+
+/// The first `family=PCT` word of `key` naming `family` (through `capacity.provider_families`) whose percent reads in 0..=100.
+fn family_pct(key: &str, family: &str, s: &Settings) -> Option<f64> {
     let want = family_word(family, s);
-    s.words("capacity.hard_reserve").iter().find_map(|w| {
+    s.words(key).iter().find_map(|w| {
         let (head, v) = w.split_once('=')?;
         (family_word(head.trim(), s) == want).then(|| v.trim().parse::<f64>().ok()).flatten().filter(|p| (0.0..=100.0).contains(p))
     })
@@ -792,6 +801,310 @@ fn sibling_accounts(p: &Pool, rooms: &[&Pool], now: f64, drawn: f64, short_wall_
     Siblings { immediate, refill: refill_total, notes, forecast }
 }
 
+/// Measured linear burn model `burn(L) = base_pct_h + slope_pct_h * L` from paired
+/// `(window_avg_lanes, window_burn_pct_h)` observations across the pool's history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MarginalBurn {
+    base_pct_h: f64,
+    slope_pct_h: f64,
+    windows: usize,
+    min_lanes: f64,
+    max_lanes: f64,
+}
+
+const MARGINAL_MIN_WINDOWS: usize = 4;
+const MARGINAL_MIN_LANE_SPREAD: f64 = 1.0;
+const MARGINAL_MIN_CORR: f64 = 0.15;
+
+/// Fit `burn(L) = base + slope * L` from paired `(avg_lanes, burn_pct_h)` windows.
+/// Returns `None` unless at least 4 windows span >= 1 lane with positive correlation (`r >= 0.15`)
+/// and positive marginal slope, so flat or noisy series never fabricate a slope.
+fn fit_marginal_burn(points: &[(f64, f64)]) -> Option<MarginalBurn> {
+    if points.len() < MARGINAL_MIN_WINDOWS {
+        return None;
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut sx, mut sy) = (0.0, 0.0);
+    for &(x, y) in points {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        sx += x;
+        sy += y;
+    }
+    if max_x - min_x < MARGINAL_MIN_LANE_SPREAD {
+        return None;
+    }
+    let n = points.len() as f64;
+    let (mx, my) = (sx / n, sy / n);
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for &(x, y) in points {
+        let (dx, dy) = (x - mx, y - my);
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    if sxx <= 0.0 || syy <= 0.0 || sxy <= 0.0 {
+        return None;
+    }
+    let corr = sxy / (sxx * syy).sqrt();
+    if !corr.is_finite() || corr < MARGINAL_MIN_CORR {
+        return None;
+    }
+    let mut slope = sxy / sxx;
+    let mut base = my - slope * mx;
+    if base < 0.0 {
+        base = 0.0;
+        let sxx0: f64 = points.iter().map(|(x, _)| x * x).sum();
+        if sxx0 <= 0.0 {
+            return None;
+        }
+        slope = points.iter().map(|(x, y)| x * y).sum::<f64>() / sxx0;
+    }
+    if !(slope > 0.0 && slope.is_finite() && base.is_finite()) {
+        return None;
+    }
+    Some(MarginalBurn { base_pct_h: base, slope_pct_h: slope, windows: points.len(), min_lanes: min_x, max_lanes: max_x })
+}
+
+/// Pair sliding `pace.main_window_s` windows of each login's weekly meter history with
+/// `lane-capacity.jsonl` subagent counts to separate fixed main-session baseline from marginal per-lane burn.
+fn weekly_marginal_burn(rooms: &[&Pool], lane_samples: &[(f64, f64)], s: &Settings, now: f64) -> Option<MarginalBurn> {
+    if lane_samples.len() < 2 {
+        return None;
+    }
+    let win_s = s.number("pace.main_window_s").unwrap_or(7200.0).max(1800.0);
+    let step_s = (win_s / 2.0).max(1800.0);
+    let jump = s.number("capacity.runway_min_refill_pct").unwrap_or(5.0) / 100.0;
+    let mut histories: Vec<Vec<(f64, f64)>> = Vec::with_capacity(rooms.len());
+    let mut earliest = f64::NEG_INFINITY;
+    for p in rooms {
+        let arr = p.room.get("weekly_meter")?.get("history")?.as_array()?;
+        let mut pts: Vec<(f64, f64)> = arr
+            .iter()
+            .filter_map(|v| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)))
+            .filter(|(t, rem)| t.is_finite() && *t <= now && (0.0..=1.0).contains(rem))
+            .collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if pts.len() < 2 {
+            return None;
+        }
+        earliest = earliest.max(pts[0].0);
+        histories.push(pts);
+    }
+    let mut lanes: Vec<(f64, f64)> = lane_samples
+        .iter()
+        .copied()
+        .filter(|(t, l)| t.is_finite() && *t <= now && l.is_finite() && *l >= 0.0)
+        .collect();
+    lanes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if lanes.len() < 2 {
+        return None;
+    }
+    earliest = earliest.max(lanes[0].0);
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    let mut t = earliest + win_s;
+    while t <= now + 1e-6 {
+        let start = t - win_s;
+        let mut total_burn = 0.0;
+        let mut ok = true;
+        for pts in &histories {
+            let inside: Vec<&(f64, f64)> = pts.iter().filter(|(ts, _)| *ts >= start && *ts <= t).collect();
+            let span = match (inside.first(), inside.last()) {
+                (Some(a), Some(b)) if inside.len() >= 2 => b.0 - a.0,
+                _ => { ok = false; break; }
+            };
+            if span < win_s / 2.0 {
+                ok = false;
+                break;
+            }
+            if inside.windows(2).any(|w| w[1].1 > w[0].1 && w[1].1 >= w[0].1 + jump) {
+                ok = false;
+                break;
+            }
+            let drop = (inside[0].1 - inside[inside.len() - 1].1) * 100.0;
+            if drop < -(jump * 100.0) {
+                ok = false;
+                break;
+            }
+            total_burn += drop.max(0.0) / (span / HOUR);
+        }
+        if ok {
+            let lwin: Vec<&(f64, f64)> = lanes.iter().filter(|(ts, _)| *ts >= start && *ts <= t).collect();
+            let lspan = match (lwin.first(), lwin.last()) {
+                (Some(a), Some(b)) if lwin.len() >= 2 => b.0 - a.0,
+                _ => 0.0,
+            };
+            if lspan >= win_s / 2.0 {
+                let avg_lanes = lwin.iter().map(|(_, l)| *l).sum::<f64>() / lwin.len() as f64;
+                pairs.push((avg_lanes, total_burn));
+            }
+        }
+        t += step_s;
+    }
+    fit_marginal_burn(&pairs)
+}
+
+fn marginal_burn(p: &Pool) -> Option<MarginalBurn> {
+    let m = p.room.get("marginal_burn")?;
+    Some(MarginalBurn {
+        base_pct_h: num(&m["base_pct_h"])?,
+        slope_pct_h: num(&m["slope_pct_h"])?,
+        windows: m["windows"].as_u64()? as usize,
+        min_lanes: num(&m["min_lanes"])?,
+        max_lanes: num(&m["max_lanes"])?,
+    })
+}
+
+/// Time-weighted mean running child lanes measured over a pool's burn window from `.state/lane-capacity.jsonl`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowLanes {
+    avg: f64,
+    samples: usize,
+}
+
+/// Merge per-`(base_family, project)` lane samples matching a mode family's scope (`project` when homed,
+/// else excluding `not_projects`) into one time-sorted `(ts, child_subagents)` series.
+fn family_lane_series(
+    lane_samples: Option<&crate::reading::FamilyLaneSamples>,
+    base: &str,
+    project: Option<&str>,
+    not_projects: &[String],
+) -> Vec<(f64, f64)> {
+    let Some(map) = lane_samples else { return Vec::new() };
+    if let Some(proj) = project {
+        return map.get(&(base.to_owned(), proj.to_owned())).cloned().unwrap_or_default();
+    }
+    let matching: Vec<&Vec<(f64, f64)>> = map
+        .iter()
+        .filter(|((fam, proj), _)| fam == base && !not_projects.iter().any(|n| n == proj))
+        .map(|(_, pts)| pts)
+        .collect();
+    match matching.as_slice() {
+        [] => Vec::new(),
+        [one] => (*one).clone(),
+        many => {
+            let mut all: Vec<(f64, f64)> = many
+                .iter()
+                .flat_map(|pts| pts.iter().copied())
+                .filter(|(t, l)| t.is_finite() && l.is_finite() && *l >= 0.0)
+                .collect();
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut merged: Vec<(f64, f64)> = Vec::with_capacity(all.len());
+            for (t, l) in all {
+                if let Some(last) = merged.last_mut().filter(|(lt, _)| (*lt - t).abs() <= 1e-6) {
+                    last.1 += l;
+                } else {
+                    merged.push((t, l));
+                }
+            }
+            merged
+        }
+    }
+}
+
+fn parse_window_s(word: &str) -> Option<f64> {
+    let w = word.trim();
+    let (num_part, mult) = w
+        .strip_suffix('h')
+        .map(|v| (v, HOUR))
+        .or_else(|| w.strip_suffix('m').map(|v| (v, 60.0)))
+        .or_else(|| w.strip_suffix('d').map(|v| (v, 24.0 * HOUR)))
+        .or_else(|| w.strip_suffix('s').map(|v| (v, 1.0)))?;
+    let n: f64 = num_part.parse().ok()?;
+    (n.is_finite() && n > 0.0).then_some(n * mult)
+}
+
+/// Duration and label of `p`'s burn window (`p.burn_window` matched in `fold.pace`, parsed, or `pace.main_window_s`).
+fn burn_window_spec(p: &Pool, s: &Settings) -> (f64, String) {
+    if let Some(w) = p.burn_window.as_deref().filter(|w| !w.trim().is_empty()) {
+        let fold_sec = p.room
+            .get("fold")
+            .and_then(|f| f.get("pace"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["window"].as_str() == Some(w))
+            .and_then(|entry| num(&entry["seconds"]))
+            .filter(|sec| *sec > 0.0 && sec.is_finite());
+        if let Some(sec) = fold_sec.or_else(|| parse_window_s(w)) {
+            return (sec, w.to_owned());
+        }
+    }
+    let sec = s.number("pace.main_window_s").unwrap_or(7200.0).max(60.0);
+    let label = if (sec % HOUR).abs() < 1e-6 {
+        format!("{}h", (sec / HOUR).round() as i64)
+    } else {
+        format!("{}m", (sec / 60.0).round() as i64)
+    };
+    (sec, label)
+}
+
+/// Time-weighted mean running child lanes over `[end - win_s, end]`, requiring >= 2 samples spanning half the window.
+fn window_avg_lanes(samples: &[(f64, f64)], end: f64, win_s: f64) -> Option<WindowLanes> {
+    if !(win_s > 0.0 && win_s.is_finite() && end.is_finite()) || samples.len() < 2 {
+        return None;
+    }
+    let start = end - win_s;
+    let mut inside: Vec<(f64, f64)> = samples
+        .iter()
+        .copied()
+        .filter(|(t, l)| t.is_finite() && l.is_finite() && *l >= 0.0 && *t >= start && *t <= end)
+        .collect();
+    if inside.len() < 2 {
+        return None;
+    }
+    inside.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let span = inside.last()?.0 - inside.first()?.0;
+    if span < win_s / 2.0 || span <= 0.0 {
+        return None;
+    }
+    let mut area = 0.0;
+    for w in inside.windows(2) {
+        let dt = w[1].0 - w[0].0;
+        if dt > 0.0 {
+            area += 0.5 * (w[0].1 + w[1].1) * dt;
+        }
+    }
+    let avg = area / span;
+    (avg.is_finite() && avg >= 0.0).then_some(WindowLanes { avg, samples: inside.len() })
+}
+
+/// Whether `p`'s pane-host `fold` is a fresh reading of the SAME account/weekly meter as `weekly_meter`:
+/// - `fold.readings_at >= read` (not older than the agy meter's sample),
+/// - its reset time (when present on `fold.next_reset.at` or `p.reset_h`) agrees with `weekly_meter.reset`
+///   within `evenpace.reset_tolerance_s` plus elapsed rolling time `(readings_at - read)`, and
+/// - its remaining level (`fold.room.pct`, else `p.remaining_pct`) agrees with `weekly_meter.left`
+///   (never jumping up to another account's room or diverging past plausible ongoing burn).
+fn fold_matches_weekly_meter(p: &Pool, remaining: f64, reset: f64, read: f64, s: &Settings, now: f64) -> bool {
+    let Some(fold) = p.room.get("fold") else { return false };
+    let Some(readings_at) = num(&fold["readings_at"]) else { return false };
+    if readings_at < read {
+        return false;
+    }
+    let dt_s = (readings_at - read).max(0.0);
+    let reset_tol = s.number("evenpace.reset_tolerance_s").unwrap_or(300.0).max(60.0) + dt_s;
+    let fold_reset = fold
+        .get("next_reset")
+        .and_then(|r| num(&r["at"]))
+        .or_else(|| p.reset_h.map(|h| now + h * HOUR));
+    if let Some(fr) = fold_reset {
+        if (fr - reset).abs() > reset_tol {
+            return false;
+        }
+    }
+    let fold_left = fold
+        .get("room")
+        .and_then(|r| num(&r["pct"]))
+        .or(p.remaining_pct);
+    let Some(fl) = fold_left else { return false };
+    let step_pct = (s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02) * 100.0).clamp(2.0, 5.0);
+    let max_drop_pct = step_pct + 15.0 * (dt_s / HOUR);
+    fl <= remaining + step_pct && fl >= remaining - max_drop_pct
+}
+
 /// The account meters remain separate for ownership and walls. For planning, replace a complete
 /// set of distinct logins in one weekly bucket with ONE input, before ranking or seat attribution.
 /// Never mix a pane's old burn with a meter window, or add a missing reading as zero.
@@ -823,9 +1136,10 @@ pub(crate) fn weekly_budget(rooms: &[&Pool], s: &Settings, now: f64) -> Option<P
         let reset = num(&meter["reset"]).filter(|t| *t > now)?;
         let read = num(&meter["at"])?;
         // The login's own quota meter (its pool's fold, the pace the board prints) when it read no earlier than the agy
-        // meter's sample: both meter the one weekly, and the agy meter's net over the window steps by 1%, so a draw under
-        // about 1%/h reads 0 there. An older pane reading is never this pace; the agy meter's own window is.
-        let fresh = p.room.get("fold").and_then(|f| num(&f["readings_at"])).is_some_and(|t| t >= read);
+        // meter's sample AND agrees with this account's weekly meter (reset & level): both meter the one weekly, and the
+        // agy meter's net over the window steps by 1%, so a draw under about 1%/h reads 0 there. An older or
+        // foreign-account pane reading is never this pace; the agy meter's own window is.
+        let fresh = fold_matches_weekly_meter(p, remaining, reset, read, s, now);
         let pace = match pace_window(p, window).filter(|f| fresh && measured(f)) {
             Some(own) => own,
             None => meter["pace"].as_array()?.iter().find(|v| num(&v["seconds"]).is_some_and(|t| t >= window))?,
@@ -1078,12 +1392,15 @@ pub struct MainPace {
     pub refill: Option<(f64, String)>,
     /// Why the burn or the refill did not read.
     pub why: Option<String>,
-    /// The child lanes the one working seat runs now (its slots memo), None when the pool has no single proven seat or the
-    /// count did not read. The pace reads a seat's authorized lanes, not this; it stands in only for a seat with no cap.
-    pub lanes: Option<i64>,
+    /// The child lanes each proven seat runs now (its slots memo), where the count read. The pace cuts from a seat's
+    /// authorized lanes; this stands in for a seat with no cap, and proves when a cut would lower nothing (`verdict`).
+    pub running: BTreeMap<String, i64>,
     /// Whether the pool's own forecast read (a future horizon): a pool whose forecast is unread has no SIP to read, so the
     /// measured pace decides alone (a meter-read account's pool, crate::agymeter).
     pub forecast_known: bool,
+    /// Each working seat's share of the pool's draw, as the switch pass read it from its family's per-seat record
+    /// (crate::autoswitch::pace `draw_shares`); empty, or naming not every seat of `seats`, splits the burn evenly (`split`).
+    pub shares: BTreeMap<String, f64>,
 }
 
 /// What `MainPace::verdict` says of one seat.
@@ -1122,6 +1439,60 @@ impl MainPace {
         (*at > now).then(|| room.max(0.0) / ((at - now) / HOUR))
     }
 
+    /// Each working seat's draw of the pool's burn `b`: `b` times its share (`shares`, scaled to sum to one) when every
+    /// seat's share reads and they sum above zero, else `b` split evenly; and how it was split.
+    fn draws(&self, b: f64) -> (Vec<(&str, f64)>, &'static str) {
+        let read: Option<Vec<f64>> = self.seats.iter().map(|x| self.shares.get(x).copied().filter(|v| v.is_finite() && *v >= 0.0)).collect();
+        let total: f64 = read.iter().flatten().sum();
+        let n = self.seats.len().max(1) as f64;
+        let (weights, how) = match read {
+            Some(w) if total > 0.0 => (w.into_iter().map(|v| v / total).collect(), "by each seat's own measured draw"),
+            _ => (vec![1.0 / n; self.seats.len()], "evenly, no per-seat draw read for every seat"),
+        };
+        (self.seats.iter().map(String::as_str).zip(weights.into_iter().map(|w| w * b)).collect(), how)
+    }
+
+    /// The seat's part of the pool's burn `b` and of the `target` pace, and the words saying how. A seat alone on the pool
+    /// (or one no longer among its seats) has the whole of both. Several seats share the target max-min fair: in rising order
+    /// of draw (`draws`), each is offered the target left over the seats left; a seat drawing less than its offer keeps only
+    /// what it draws and leaves the rest to the heavier seats. So a light seat is never braked for a heavy one's burn, and
+    /// what it leaves unspent goes to the seats that would spend it, never stranded at the refill.
+    fn split(&self, seat: &str, b: f64, target: f64) -> (f64, f64, String) {
+        if self.seats.len() < 2 || !self.seats.iter().any(|x| x == seat) {
+            return (b, target, String::new());
+        }
+        let (mut draws, how) = self.draws(b);
+        draws.sort_by(|x, y| x.1.total_cmp(&y.1).then(x.0.cmp(y.0)));
+        let (n, mut left) = (draws.len(), target);
+        for (i, (name, d)) in draws.into_iter().enumerate() {
+            let fair = left / (n - i) as f64;
+            if name == seat {
+                return (d, fair, format!(" share (of the pool's {target:.2}%/h, split max-min fair over {n} seats drawing {b:.2}%/h, \
+split {how}; pace.main_multi_seat)"));
+            }
+            left -= d.min(fair);
+        }
+        (b, target, String::new())
+    }
+
+    /// The seat's part of the pool's burn as `split` reads it now, None when the burn did not read.
+    pub fn seat_burn(&self, seat: &str) -> Option<f64> {
+        let (_, b, _) = self.burn.as_ref()?;
+        Some(self.draws(*b).0.into_iter().find(|(x, _)| *x == seat).filter(|_| self.seats.len() > 1).map_or(*b, |(_, d)| d))
+    }
+
+    /// The seat's part of the target pace now (`split`): with the burn unread, an even part; a seat no longer among the pool's
+    /// working seats (a resting one) is offered an even part as one seat more.
+    fn seat_target(&self, seat: &str, now: f64) -> Option<f64> {
+        let target = self.target(now)?;
+        let n = self.seats.len();
+        Some(match &self.burn {
+            _ if !self.seats.iter().any(|x| x == seat) => target / (n + 1) as f64,
+            Some((_, b, _)) => self.split(seat, *b, target).1,
+            None => target / n as f64,
+        })
+    }
+
     /// The rest the burn `b` over `window_s` is owed against `target`: the hours it takes the overspend at the target pace
     /// to pay back, within `pace.main_min_rest_s`..`pace.main_max_rest_s`, never past the refill.
     fn rest_s(&self, b: f64, window_s: f64, target: f64, s: &Settings, now: f64) -> f64 {
@@ -1131,17 +1502,19 @@ impl MainPace {
         owed.clamp(low.min(high), high).min(to_refill.max(0.0))
     }
 
-    /// The verdict for `seat` at `now`: see the type's doc. `authorized` is the seat's lanes as authorized with no pace cut
-    /// applied (its own word or its share, read unbound by the caller), or None when they did not read. Past
-    /// `pace.main_over_ratio` times the target, the first answer is a lane cut, not a rest: the burn `b` was drawn at about
-    /// the authorized width `W`, so the lanes that draw the `target` rate are `floor(W * target / b)`. A cut of at least the
-    /// floor `F` (`lane_plan.seat_floor_lanes`) is the answer (`Trim`); only when even the floor walls before the refill,
-    /// the cut being under `F`, is the seat rested (`rest_s`). Judged from `W` and never from the cut in force, so the same
-    /// burn judged twice cuts to the same count. The assumption: the seat ran about `W` lanes in the window (a seat running
-    /// fewer is cut less than its burn asks, and judged again after the window). Lanes that did not read prove nothing:
-    /// UNKNOWN, never a rest.
-    /// A switch that is off, an owner burst word, another mode, a seat
-    /// not alone on the pool, or a reading that does not prove the burn or the refill never rests it.
+    /// The verdict for `seat` at `now`: see the type's doc. `authorized` is the seat's lanes as authorized with no pace
+    /// cut applied (its own word or its share, read unbound by the caller), or None when they did not read. Past
+    /// `pace.main_over_ratio` times the target, the first answer is a lane cut, not a rest: the burn `b` was drawn at
+    /// about the authorized width `W`, so the lanes that draw the `target` rate are `floor(W * target / b)`. A cut of
+    /// at least the floor `F` (`lane_plan.seat_floor_lanes`) is the answer (`Trim`); the seat is rested (`rest_s`) when
+    /// even the floor walls before the refill, the cut being under `F`, or when the child lanes it runs (`running`) are
+    /// already at or under the cut, so the cut lowers nothing: its burn is its main session's. Judged from `W` and
+    /// never from the cut in force, so the same burn judged twice cuts to the same count. The assumption: the seat ran
+    /// about `W` lanes in the window (a seat running fewer is cut less than its burn asks, and judged again after the
+    /// window). Lanes that did not read prove nothing: UNKNOWN, never a rest. A seat that shares its pool with other
+    /// working seats is judged the same way on its part of the burn and of the target (`split`), unless
+    /// `pace.main_multi_seat` is off. A switch that is off, an owner burst word, another mode, or a reading that does
+    /// not prove the burn or the refill never rests it.
     pub fn verdict(&self, seat: &str, s: &Settings, now: f64, authorized: Option<i64>) -> Verdict {
         if !s.flag("pace.main_rest_enabled") {
             return Verdict::Within("main-seat pacing is off (pace.main_rest_enabled)".into());
@@ -1160,7 +1533,10 @@ impl MainPace {
             [one] if one == seat => {}
             [] => return Verdict::Unknown(format!("no working seat is proven to draw {}", self.pool)),
             many if many.iter().any(|x| x == seat) => {
-                return Verdict::Within(format!("{} working seats draw {} ({}): its burn is no one main seat's", many.len(), self.pool, many.join(", ")));
+                if !s.flag("pace.main_multi_seat") {
+                    return Verdict::Within(format!("{} working seats draw {} ({}): its burn is no one main seat's (pace.main_multi_seat off)",
+                                                   many.len(), self.pool, many.join(", ")));
+                }
             }
             _ => return Verdict::Unknown(format!("{seat} is not proven to draw {}", self.pool)),
         }
@@ -1178,9 +1554,10 @@ impl MainPace {
         let (Some(target), Some((at, who))) = (self.target(now), self.refill.as_ref()) else {
             return Verdict::Unknown(format!("the next refill or the room did not read ({why})"));
         };
+        let (b, target, split) = self.split(seat, b, target);
         let ratio = s.number("pace.main_over_ratio").unwrap_or(1.25);
         let room = self.room_pct.unwrap_or_default();
-        let reach = format!("{target:.2}%/h reaches {who}'s refill at {} (in {}) from {}% left", stamp(*at), hours((at - now) / HOUR), pct0(room));
+        let reach = format!("{target:.2}%/h{split} reaches {who}'s refill at {} (in {}) from {}% left", stamp(*at), hours((at - now) / HOUR), pct0(room));
         if b <= target * ratio {
             return Verdict::Within(format!("{seat} burns {b:.2}%/h over {window} on {}: within {ratio}x the {reach}", self.pool));
         }
@@ -1189,7 +1566,8 @@ impl MainPace {
         };
         let floor = crate::ceilings::seat_floor_lanes(s);
         let cut = (lanes as f64 * target / b).floor() as i64;
-        if cut >= floor {
+        let idle = self.running.get(seat).copied().filter(|r| cut >= floor && *r <= cut.min(lanes));
+        if cut >= floor && idle.is_none() {
             let cut = cut.min(lanes);
             return Verdict::Trim { lanes: cut, why: format!(
                 "main seat {seat} burns {b:.2}%/h over {window} on {} at {lanes} authorized lanes, past {ratio}x the {reach}: its lanes are cut to {cut} \
@@ -1197,7 +1575,9 @@ impl MainPace {
         }
         let until = now + self.rest_s(b, window_s, target, s, now);
         let mode = if self.mode == "SIP" { "in SIP".to_owned() } else { format!("(its forecast unread, mode {})", self.mode) };
-        Verdict::Rest { until, why: format!("main seat {seat} burns {b:.2}%/h over {window} on {} {mode}, past {ratio}x the {reach}: \
+        let main = idle.map_or_else(String::new, |r| format!(", and the {r} child lane{} it runs {} at or under a cut to {}, so a cut lowers \
+nothing: the burn is its main session's", if r == 1 { "" } else { "s" }, if r == 1 { "is" } else { "are" }, cut.min(lanes)));
+        Verdict::Rest { until, why: format!("main seat {seat} burns {b:.2}%/h over {window} on {} {mode}, past {ratio}x the {reach}{main}: \
 it rests until {} (pace.main_window_s, pace.main_over_ratio; the owner lifts it per seat with pace.main_burst)", self.pool, stamp(until)) }
     }
 
@@ -1225,7 +1605,7 @@ it rests until {} (pace.main_window_s, pace.main_over_ratio; the owner lifts it 
         if let Some(why) = self.released(seat, s, now) {
             return Some(why);
         }
-        let target = self.target(now)?;
+        let target = self.seat_target(seat, now)?;
         let ratio = s.number("pace.main_over_ratio").unwrap_or(1.25);
         let owed = if b <= target * ratio { 0.0 } else { self.rest_s(b, window_s, target, s, now) };
         (at + owed <= now).then(|| format!("{target:.2}%/h now reaches {}'s refill: the {b:.2}%/h it burned is paid back",
@@ -1235,7 +1615,7 @@ it rests until {} (pace.main_window_s, pace.main_over_ratio; the owner lifts it 
     fn to_json(&self) -> Value {
         json!({"pool": self.pool, "account": self.account, "members": self.members, "mode": self.mode, "seats": self.seats, "unknown": self.unknown,
                "burn": self.burn.as_ref().map(|(w, b, sec)| json!({"window": w, "pct_per_h": b, "seconds": sec})),
-               "lanes": self.lanes, "room_pct": self.room_pct, "used_pct": self.used_pct, "even_used_pct": self.even_used_pct,
+               "running": self.running, "room_pct": self.room_pct, "used_pct": self.used_pct, "even_used_pct": self.even_used_pct,
                "refill": self.refill.as_ref().map(|(at, who)| json!({"at": at, "who": who})),
                "why": self.why})
     }
@@ -1648,8 +2028,13 @@ impl Ctx<'_> {
                     _ => false,
                 });
             pool.forecast = own_fold.map_or_else(
-                || crate::pools::Forecast { adjustment_unread: true, why: Some("dated refill inputs for quota adjustments unread".into()),
-                                            ..crate::pools::Forecast::default() },
+                || {
+                    crate::pools::single_meter_credit(p, &Value::Null, self.now, promised)
+                        .filter(|_| drawn == 0.0)
+                        .unwrap_or_else(|| crate::pools::Forecast {
+                            adjustment_unread: true, why: Some("dated refill inputs for quota adjustments unread".into()),
+                            ..crate::pools::Forecast::default() })
+                },
                 |fig| crate::publisher::fold::adjusted_forecast(fig, self.now, p.burn_pct_h, promised, drawn));
         } else if (sib.immediate != 0.0 || sib.refill != 0.0) && p.remaining_pct.is_some() {
             pool.remaining_pct = p.remaining_pct.map(|l| l + sib.immediate);
@@ -1819,7 +2204,10 @@ impl Ctx<'_> {
             return (None, "no whole-pool forecast with a future horizon".into());
         };
         let horizon = ((through - self.now) / HOUR).max(self.num("lane_plan.min_window_h"));
-        let mut reserve = row.reserve.unwrap_or_else(|| self.num("evenpace.reserve_pct"));
+        // A family that names a landing margin lands every row paced at or under break-even on that margin at the reset
+        // (`land_margin`); a row past break-even (run-ahead's share 1.5) still spends past it, on its own reserve.
+        let land = land_margin(&p.family, self.s).filter(|_| row.share <= 1.0);
+        let mut reserve = land.or(row.reserve).unwrap_or_else(|| self.num("evenpace.reserve_pct"));
         if let Some(hard) = self.hard_reserve(&p.family) {
             let hard = hard + self.num("capacity.hard_reserve_margin_pct");
             reserve = reserve.max(hard);
@@ -1829,26 +2217,47 @@ impl Ctx<'_> {
         if let Some(hours) = p.reset_h.filter(|_| p.room.contains_key("refills_first")) {
             rate = rate.min((left + credit).max(0.0) / hours);
         }
+        if land.is_some() {
+            return (Some(rate), format!("whole-pool forecast: lane-policy break-even {even:.2}%/h, landing {}% left at the reset \
+                                         over {}h (capacity.mode.land_margin_pct)", pct0(reserve), pct0(horizon)));
+        }
         let pace = rate * row.share;
         let share = if row.share == 1.0 { String::new() } else { format!("{}% of the ", pct0(100.0 * row.share)) };
         (Some(pace), format!("{share}whole-pool forecast: lane-policy break-even {even:.2}%/h less the {}% reserve over {}h",
                              pct0(reserve), pct0(horizon)))
     }
 
-    fn per_lane(&self, p: &Pool, running: Option<i64>, spenders: i64) -> (f64, String) {
-        match (p.burn_pct_h.filter(|b| *b > 0.0), running) {
-            (Some(b), Some(r)) if r > 0 => return (b / r as f64, format!("measured over {r} running")),
-            (Some(b), None | Some(0)) if spenders > 0 => {
-                let child = if running == Some(0) { "no child lane running" } else { "child lanes uncounted" };
-                return (b / spenders as f64, format!("measured over {spenders} working main session{} ({child}; the count is \
-                                                      now's fresh memos, the burn its window's)", if spenders == 1 { "" } else { "s" }));
+    fn per_lane(&self, p: &Pool, running: Option<i64>, spenders: i64, window_avg: Option<(WindowLanes, &str)>) -> (f64, String) {
+        if let Some(mb) = marginal_burn(p) {
+            return (
+                mb.slope_pct_h,
+                format!(
+                    "measured over {} windows (marginal {:.3}%/h/lane, base {:.2}%/h, lanes {:.1}..{:.1})",
+                    mb.windows, mb.slope_pct_h, mb.base_pct_h, mb.min_lanes, mb.max_lanes
+                ),
+            );
+        }
+        if let Some(b) = p.burn_pct_h.filter(|b| *b > 0.0) {
+            if let Some((wl, win)) = window_avg.filter(|(wl, _)| wl.avg >= 1.0) {
+                return (
+                    b / wl.avg,
+                    format!("measured over {:.1} avg running over {win} ({} samples)", wl.avg, wl.samples),
+                );
             }
-            (Some(b), None | Some(0)) => {
-                let over = p.burn_window.as_ref().map_or("over its window".into(), |w| format!("over the last {w}"));
-                let child = if running == Some(0) { "no child lane running" } else { "child lanes uncounted" };
-                return (b, format!("{WHOLE_BURN} ({over}, {child}): one lane held to all of it"));
+            match running {
+                Some(r) if r > 0 => return (b / r as f64, format!("measured over {r} running")),
+                None | Some(0) if spenders > 0 => {
+                    let child = if running == Some(0) { "no child lane running" } else { "child lanes uncounted" };
+                    return (b / spenders as f64, format!("measured over {spenders} working main session{} ({child}; the count is \
+                                                          now's fresh memos, the burn its window's)", if spenders == 1 { "" } else { "s" }));
+                }
+                None | Some(0) => {
+                    let over = p.burn_window.as_ref().map_or("over its window".into(), |w| format!("over the last {w}"));
+                    let child = if running == Some(0) { "no child lane running" } else { "child lanes uncounted" };
+                    return (b, format!("{WHOLE_BURN} ({over}, {child}): one lane held to all of it"));
+                }
+                _ => {}
             }
-            _ => {}
         }
         for word in self.s.words("lane_plan.burn_per_lane") {
             let Some((name, rest)) = word.split_once('=') else { continue };
@@ -1862,9 +2271,10 @@ impl Ctx<'_> {
         (self.num("lane_plan.default_burn_pct_per_lane_h"), "default (no lane burn measured)".into())
     }
 
-    fn window_lanes(&self, p: &Pool, mode: &str, until: Option<f64>, running: Option<i64>, spenders: i64)
+    fn window_lanes(&self, p: &Pool, mode: &str, until: Option<f64>, running: Option<i64>, spenders: i64,
+                    window_avg: Option<(WindowLanes, &str)>)
                     -> (Option<i64>, String, String, Option<String>) {
-        let (rate, basis) = self.per_lane(p, running, spenders);
+        let (rate, basis) = self.per_lane(p, running, spenders, window_avg);
         let hard = self.hard_reserve(&p.family).is_some();
         match mode {
             "RESERVED" => return (Some(0), basis, "at its hard reserve (capacity.hard_reserve): no lane, and its seats park".into(), None),
@@ -1890,7 +2300,11 @@ impl Ctx<'_> {
         }
         let mut lanes = (pace / rate).floor().max(0.0) as i64;
         let mut why = why;
-        if basis.contains("working main session") {
+        if let Some(mb) = marginal_burn(p) {
+            let headroom = (pace - mb.base_pct_h).max(0.0);
+            lanes = (headroom / mb.slope_pct_h).floor().max(0.0) as i64;
+            why = format!("{why}; {headroom:.2}%/h past {:.2}%/h base at {:.3}%/h marginal per lane", mb.base_pct_h, mb.slope_pct_h);
+        } else if basis.contains("working main session") {
             let spent = lanes;
             lanes = (lanes - spenders).max(0);
             why = format!("{why}; {spent} spenders at {rate:.2}%/h each, less the {spenders} working main session{}",
@@ -1940,7 +2354,7 @@ impl Ctx<'_> {
             let over = self.overspend(seen);
             let (mode, why, _auto, until) = self.mode_of(p, seen, family, over.as_deref(), &refused, mine.len());
             let (window, basis, lwhy, missing) = if mode == "UNKNOWN" { (None, String::new(), why.clone(), None) } else {
-                self.window_lanes(seen, &mode, until, used, mine.len() as i64)
+                self.window_lanes(seen, &mode, until, used, mine.len() as i64, None)
             };
             let age = p.measured_at.map(|t| self.now - t);
             let (lanes, lanes_why) = self.stated(family, members, &mode, (window, &basis, &lwhy, missing.as_deref()), budgets, age);
@@ -1994,10 +2408,10 @@ impl Ctx<'_> {
             };
             let room = seen.remaining_pct.filter(|_| p.quota_known && p.floor().is_none()).map(|l| l + seen.credit_pct.unwrap_or_default());
             let (used_pct, even_used_pct) = cumulative_even_pace(p, rooms);
-            let lanes = match seats.as_slice() { [one] => mine.iter().find(|x| x.name == one).and_then(|x| x.running), _ => None };
+            let running = seats.iter().filter_map(|n| Some((n.clone(), mine.iter().find(|x| x.name == n)?.running?))).collect();
             MainPace { pool: p.name.clone(), account: pool_account(p, &accounts).map(str::to_owned), members: p.members.clone(),
-                       mode: (*mode).to_owned(), seats, unknown, burn, lanes, room_pct: room, used_pct, even_used_pct,
-                       refill: next_refill(p, rooms, self.now), why,
+                       mode: (*mode).to_owned(), seats, unknown, burn, running, room_pct: room, used_pct, even_used_pct,
+                       refill: next_refill(p, rooms, self.now), why, shares: BTreeMap::new(),
                        forecast_known: seen.forecast.known && seen.forecast.through.is_some_and(|t| t > self.now) }
         }).collect()
     }
@@ -2022,7 +2436,8 @@ impl Ctx<'_> {
         let (step, dwell) = (self.num("capacity.lane_step_max"), self.num("capacity.mode_min_dwell_s").max(0.0));
         let had = last["lanes"].as_i64();
         let since = last["lanes_since"].as_f64().or_else(|| last["since"].as_f64());
-        let exempt = step < 1.0 || LOUD.contains(&row.mode.as_str()) || row.mode == "UNKNOWN" || row.lanes_why.starts_with("family budget");
+        let exempt = step < 1.0 || LOUD.contains(&row.mode.as_str()) || row.mode == "UNKNOWN"
+            || row.lanes_why.starts_with("family budget") || !row.auto;
         if let (false, Some(had)) = (exempt, had) {
             match row.lanes {
                 None => {
@@ -2128,7 +2543,7 @@ impl Ctx<'_> {
     }
 }
 
-fn minute_epoch(u: &str) -> Option<f64> {
+pub(crate) fn minute_epoch(u: &str) -> Option<f64> {
     let b = u.as_bytes();
     if b.len() != 14 || b[8] != b'T' || b[13] != b'Z' {
         return None;
@@ -2274,10 +2689,18 @@ pub fn modes(pools: &[Pool], seats: &[Spender], prev: Result<&BTreeMap<String, V
 pub fn modes_with_roster(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
                          prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
                          s: &Settings, now: f64) -> BTreeMap<String, Mode> {
+    modes_with_lanes(pools, seats, roster, prev, budgets, None, s, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn modes_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
+                               prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
+                               lane_samples: Option<&crate::reading::FamilyLaneSamples>,
+                               s: &Settings, now: f64) -> BTreeMap<String, Mode> {
     EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let next = thread_evaluations() + 1;
     THREAD_EVALUATIONS.with(|n| n.set(next));
-    judge(pools, seats, roster, prev, budgets, s, now, None)
+    judge_with_lanes(pools, seats, roster, prev, budgets, lane_samples, s, now, None)
 }
 
 /// The measured room baseline held at the last mode edge (`hold_room`), or `None` when absent or synthetic.
@@ -2290,10 +2713,19 @@ pub(crate) fn edge_hold_room(row: &Value) -> Option<f64> {
     row["hold_room"].as_f64()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn judge(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
-                    prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
-                    s: &Settings, now: f64, mut unread: Option<&mut BTreeMap<String, f64>>) -> BTreeMap<String, Mode> {
+fn judge(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
+         prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
+         s: &Settings, now: f64, unread: Option<&mut BTreeMap<String, f64>>) -> BTreeMap<String, Mode> {
+    judge_with_lanes(pools, seats, roster, prev, budgets, None, s, now, unread)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
+                               prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
+                               lane_samples: Option<&crate::reading::FamilyLaneSamples>,
+                               s: &Settings, now: f64, mut unread: Option<&mut BTreeMap<String, f64>>) -> BTreeMap<String, Mode> {
     let cx = Ctx { s, rows: table(s), now };
     let mut by_family: BTreeMap<String, Vec<&Pool>> = BTreeMap::new();
     let mut homed: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2314,7 +2746,22 @@ pub(crate) fn judge(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSe
     for (family, rooms) in &by_family {
         let project = rooms[0].homed.then(|| rooms[0].project.clone()).flatten();
         let base = family.split('@').next().unwrap_or(family);
-        let weekly = if base == "antigravity" { weekly_budget(rooms, s, now) } else { None };
+        let mut not_projects = if project.is_some() { vec![] } else { homed.get(base).cloned().unwrap_or_default() };
+        not_projects.sort();
+        not_projects.dedup();
+        let fam_samples = family_lane_series(lane_samples, base, project.as_deref(), &not_projects);
+        let mut weekly = if base == "antigravity" { weekly_budget(rooms, s, now) } else { None };
+        if let Some(pool) = weekly.as_mut().filter(|_| !fam_samples.is_empty()) {
+            if let Some(mb) = weekly_marginal_burn(rooms, &fam_samples, s, now) {
+                pool.room.insert("marginal_burn".into(), json!({
+                    "base_pct_h": mb.base_pct_h,
+                    "slope_pct_h": mb.slope_pct_h,
+                    "windows": mb.windows,
+                    "min_lanes": mb.min_lanes,
+                    "max_lanes": mb.max_lanes,
+                }));
+            }
+        }
         let weekly_group = rooms[0].room.get("quota_group").and_then(Value::as_str).filter(|group| {
             base == "antigravity" && rooms.len() > 1 && !group.is_empty() && rooms.iter().all(|p| {
                 !p.homed && p.room.contains_key("account") && p.room.get("quota_group").and_then(Value::as_str)
@@ -2324,9 +2771,6 @@ pub(crate) fn judge(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSe
         let incomplete_week = weekly_group.is_some() && weekly.is_none();
         let shared = weekly.as_ref().map(|pool| [pool]);
         let rooms = shared.as_ref().map_or(rooms.as_slice(), |p| p.as_slice());
-        let mut not_projects = if project.is_some() { vec![] } else { homed.get(base).cloned().unwrap_or_default() };
-        not_projects.sort();
-        not_projects.dedup();
         let mut members: Vec<String> = rooms.iter().flat_map(|r| r.members.clone()).collect();
         members.sort();
         members.dedup();
@@ -2354,12 +2798,16 @@ pub(crate) fn judge(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSe
                 let over = if incomplete_week { None } else { cx.overspend(&seen.pool) };
                 events.extend(over.clone().map(|w| ("overspend".to_owned(), w)));
                 let (mode, why, auto, until) = cx.mode_of(p, &seen.pool, family, over.as_deref(), &refused, mine.len());
+                let (win_s, win_label) = burn_window_spec(&seen.pool, s);
+                let end = seen.pool.measured_at.or_else(|| seen.pool.age_s.map(|a| now - a)).unwrap_or(now).min(now);
+                let wavg = window_avg_lanes(&fam_samples, end, win_s);
+                let wavg_ref = wavg.map(|wl| (wl, win_label.as_str()));
                 let lanes = if mode == "UNKNOWN" { (None, String::new(), why.clone(), None) } else {
-                    cx.window_lanes(&seen.pool, &mode, until, used, spenders)
+                    cx.window_lanes(&seen.pool, &mode, until, used, spenders, wavg_ref)
                 };
                 let pace = if mode == "UNKNOWN" { None } else { cx.allowed(&seen.pool, &mode, until).0 };
                 let rank = match mode.as_str() { "WALLED" => (0, 0.0), "UNKNOWN" => (9, 0.0), _ => (1, pace.unwrap_or(f64::INFINITY)) };
-                let per_lane = (mode != "UNKNOWN").then(|| cx.per_lane(&seen.pool, used, spenders).0).filter(|r| *r > 0.0);
+                let per_lane = (mode != "UNKNOWN").then(|| cx.per_lane(&seen.pool, used, spenders, wavg_ref).0).filter(|r| *r > 0.0);
                 (rank, p, mode, why, auto, lanes, seen, events, until, pace, per_lane)
             })
             .collect();
@@ -2526,8 +2974,10 @@ pub(crate) fn judge(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSe
             // a reserve never wait the dwell, nor does leaving one, nor a move to or from UNKNOWN (its own holds,
             // capacity.mode.unknown_hold_s, floor_hold_s and the hard-reserve hold, already time it — never
             // capacity.mode.min_hold_s or a fictional drain to 0%); a room that jumped (a refill, a reset) waits neither
-            // clock, said.
-            if m != mode && escaped.is_none() {
+            // clock, said. An explicit override word (`capacity.mode_words`, `auto == false`) is an operator decision, not a
+            // reading swing, so entering or leaving one skips both hold clocks; pure automatic transitions keep both.
+            let word_edge = !auto || last["auto"].as_bool() == Some(false);
+            if m != mode && escaped.is_none() && !word_edge {
                 let from = last["pending_since"].as_f64().filter(|_| last["pending_mode"].as_str() == Some(mode.as_str())).unwrap_or(now);
                 let hold_until = if mode == "RESERVED" || involves_unknown { f64::NEG_INFINITY } else { since + min_hold };
                 let dwells = [m, mode.as_str()].iter().all(|x| !LOUD.contains(x) && *x != "UNKNOWN");
@@ -2542,7 +2992,7 @@ pub(crate) fn judge(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSe
                     continue;
                 }
             }
-            if let Some(why) = escaped.as_deref().filter(|_| m != mode) {
+            if let Some(why) = escaped.as_deref().filter(|_| m != mode && !word_edge) {
                 row.events.push(("escape".to_owned(), format!("{m} -> {mode} without the dwell: {why}")));
             }
         }
@@ -2737,6 +3187,10 @@ mod floor_holds {
 #[path = "modes_reserve_at_walk_end_tests.rs"]
 mod reserve_at_walk_end;
 
+#[cfg(test)]
+#[path = "modes_land_at_reset_tests.rs"]
+mod land_at_reset;
+
 /// The pace answers a burn past its ratio with a lane cut first, and rests only when the wall lands before the refill even
 /// at the floor lanes (`MainPace::verdict`).
 #[cfg(test)]
@@ -2785,5 +3239,84 @@ mod pace_trim {
         assert!(matches!(pace(94.0, 67.0, 2.26).verdict("main", &s, NOW, None), Verdict::Unknown(_)));
         // Within the ratio it never needed them.
         assert!(matches!(pace(94.0, 67.0, 1.5).verdict("main", &s, NOW, None), Verdict::Within(_)));
+    }
+
+    /// The measured codex case: four always-on main seats draw the codex pool, 43.0% used against an even 22.7%,
+    /// 0.92%/h over 2h against the 0.57%/h that reaches the refill 132h away from 74.6% left. SIP trims only child
+    /// lanes, and the pace judged no seat on a shared pool: it walled ~71h early.
+    fn codex(used: f64, even: f64, room: f64, hours: f64, b: f64) -> MainPace {
+        MainPace { pool: "codex pool".into(), members: vec!["a".into(), "b".into()], mode: "SIP".into(),
+                   seats: ["codex-a", "codex-b", "codex-c", "codex-d"].map(String::from).to_vec(),
+                   burn: Some(("2h".into(), b, 7200.0)), room_pct: Some(room), used_pct: Some(used), even_used_pct: Some(even),
+                   refill: Some((NOW + hours * HOUR, "codex pool".into())), forecast_known: true, ..MainPace::default() }
+    }
+
+    #[test]
+    fn several_main_seats_burning_their_shared_pool_past_its_pace_are_braked() {
+        let s = Settings::empty();
+        let p = codex(42.97, 22.67, 74.62, 132.0, 0.918);
+        for seat in &p.seats {
+            match p.verdict(seat, &s, NOW, Some(2)) {
+                Verdict::Trim { .. } | Verdict::Rest { .. } => {}
+                other => panic!("{seat} draws a pool burning 1.6x its pace with 3 others and is not braked: {other:?}"),
+            }
+        }
+        // The controls: at its even-pace line, and near the refill (10% left in 6h is 1.67%/h), it spends on.
+        let even = codex(22.67, 22.67, 74.62, 132.0, 0.918);
+        assert!(matches!(even.verdict("codex-a", &s, NOW, Some(2)), Verdict::Within(_)));
+        let near = codex(42.97, 22.67, 10.0, 6.0, 0.918);
+        assert!(matches!(near.verdict("codex-a", &s, NOW, Some(2)), Verdict::Within(_)));
+        // The arm's switch off: a shared pool's seats are never paced, as before.
+        let off = Settings::from_doc([("pace.main_multi_seat".to_owned(), json!(false))].into_iter().collect());
+        assert!(matches!(p.verdict("codex-a", &off, NOW, Some(2)), Verdict::Within(w) if w.contains("pace.main_multi_seat off")));
+    }
+
+    #[test]
+    fn a_shared_pool_brakes_its_heavy_seats_and_leaves_its_light_ones_their_unspent_share() {
+        // Max-min fair: b (0.11) and d (0.14) draw under their even part and work on; a and c split what is left, 0.16%/h
+        // each, and draw about twice that.
+        let s = Settings::empty();
+        let mut p = codex(42.97, 22.67, 74.62, 132.0, 0.918);
+        p.shares = [("codex-a", 18.7), ("codex-b", 6.5), ("codex-c", 20.0), ("codex-d", 8.0)].map(|(k, v)| (k.to_owned(), v)).into();
+        for light in ["codex-b", "codex-d"] {
+            assert!(matches!(p.verdict(light, &s, NOW, Some(2)), Verdict::Within(_)), "{light}: {:?}", p.verdict(light, &s, NOW, Some(2)));
+        }
+        match p.verdict("codex-c", &s, NOW, Some(4)) {
+            Verdict::Trim { lanes, why } => {
+                assert_eq!(lanes, 1, "{why}");
+                assert!(why.contains("split max-min fair over 4 seats") && why.contains("own measured draw"), "{why}");
+            }
+            other => panic!("expected a trim, got {other:?}"),
+        }
+        // At the floor lane there is nothing to cut: it rests, for its own overspend against its own part.
+        assert!(matches!(p.verdict("codex-a", &s, NOW, Some(1)), Verdict::Rest { .. }));
+        // The parts never exceed the pool's pace.
+        let target = p.target(NOW).unwrap();
+        let parts: f64 = p.seats.iter().map(|x| p.split(x, 0.918, target)).map(|(d, t, _)| d.min(t)).sum();
+        assert!(parts <= target + 1e-9, "{parts} vs {target}");
+    }
+
+    /// A cut that leaves the seat every lane it runs lowers nothing: the seat rests.
+    #[test]
+    fn a_cut_that_leaves_every_lane_the_seat_runs_rests_it() {
+        let s = Settings::empty();
+        let mut p = codex(42.97, 22.67, 74.62, 132.0, 0.918);
+        p.shares = [("codex-a", 18.7), ("codex-b", 6.5), ("codex-c", 20.0), ("codex-d", 8.0)].map(|(k, v)| (k.to_owned(), v)).into();
+        // Unread, as before: the cut from the authorized four.
+        assert!(matches!(p.verdict("codex-c", &s, NOW, Some(4)), Verdict::Trim { lanes: 1, .. }));
+        // Three running: a cut to 1 is real.
+        p.running = [("codex-c".to_owned(), 3)].into();
+        assert!(matches!(p.verdict("codex-c", &s, NOW, Some(4)), Verdict::Trim { lanes: 1, .. }));
+        // None running, or only the one the cut leaves: the burn is the main session's, and it rests.
+        for run in [0, 1] {
+            p.running.insert("codex-c".to_owned(), run);
+            match p.verdict("codex-c", &s, NOW, Some(4)) {
+                Verdict::Rest { why, .. } => assert!(why.contains("a cut lowers nothing") && why.contains(&format!("the {run} child lane")), "{why}"),
+                other => panic!("running {run} of a cut to 1, expected a rest, got {other:?}"),
+            }
+        }
+        // A light seat within its part works on whatever it runs.
+        p.running.insert("codex-b".to_owned(), 0);
+        assert!(matches!(p.verdict("codex-b", &s, NOW, Some(2)), Verdict::Within(_)));
     }
 }

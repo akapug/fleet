@@ -8,6 +8,7 @@ pub mod review;
 pub mod standing;
 
 pub use door::{dissent_lines, owed_melds, OwedMeld};
+pub(crate) use door::is_closed_room;
 pub use door::{answer, block_of, finished, invite_converge_blind, seed_epoch, standing_pair, heard_first, heard_first_in, rapid_commit_check, rapid_melds_lines, rapid_wait, unheard, usage, ConvergeInvite, Request, Watch, EXIT_ABORT, EXIT_NOTHING, MARKERS};
 
 /// The meld door's process-wide memos, for the front's heap census.

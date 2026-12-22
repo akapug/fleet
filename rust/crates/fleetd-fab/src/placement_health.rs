@@ -58,6 +58,10 @@ pub struct PlacementHealthConfig {
     pub ci_backlog_new: String,
     /// `booking.ci_backlog_keep`: booking ids the owner keeps whole through a backlog (config.set is an admin's).
     pub ci_backlog_keep: Vec<String>,
+    /// `booking.cards_hold_cpu` (default false): a booking whose purpose names its cards and asks no cores or memory
+    /// holds its cards only, and its node's CPU is fab's from its start. True restores the refusal that made a cards
+    /// booking name cores it did not use.
+    pub cards_hold_cpu: bool,
 }
 
 impl Default for PlacementHealthConfig {
@@ -70,7 +74,7 @@ impl Default for PlacementHealthConfig {
             hold_without_work_enabled: true, hold_without_work_grace_s: 300,
             hold_without_work_warn_s: DEFAULT_HOLD_WITHOUT_WORK_WARN_S,
             ci_backlog_yield_enabled: true, ci_backlog_yield_s: DEFAULT_CI_BACKLOG_YIELD_S, ci_backlog_check_s: DEFAULT_CI_BACKLOG_CHECK_S,
-            ci_backlog_new: CI_BACKLOG_NEW_YIELD.to_owned(), ci_backlog_keep: Vec::new(),
+            ci_backlog_new: CI_BACKLOG_NEW_YIELD.to_owned(), ci_backlog_keep: Vec::new(), cards_hold_cpu: false,
         }
     }
 }
@@ -111,6 +115,7 @@ pub fn apply_policy_entry(cfg: &mut PlacementHealthConfig, k: &str, v: &Value) -
         "booking.ci_backlog_yield_enabled" => cfg.ci_backlog_yield_enabled = parse_bool(k, v)?,
         "booking.ci_backlog_yield_s" => cfg.ci_backlog_yield_s = parse_u64_bound(k, v, 0, 86_400)?,
         "booking.ci_backlog_check_s" => cfg.ci_backlog_check_s = parse_u64_bound(k, v, 1, 86_400)?,
+        "booking.cards_hold_cpu" => cfg.cards_hold_cpu = parse_bool(k, v)?,
         "booking.ci_backlog_new" => cfg.ci_backlog_new = v.as_str().filter(|s| [CI_BACKLOG_NEW_YIELD, CI_BACKLOG_NEW_ASK].contains(s))
             .ok_or_else(|| format!("policy.{k} must be {CI_BACKLOG_NEW_YIELD} or {CI_BACKLOG_NEW_ASK}"))?.to_owned(),
         "booking.ci_backlog_keep" => cfg.ci_backlog_keep = v.as_array().and_then(|a| a.iter().map(|id| id.as_str().filter(|s| !s.is_empty()).map(str::to_owned)).collect())
@@ -127,7 +132,7 @@ pub(crate) fn effective_config(base: &PlacementHealthConfig, runtime: &BTreeMap<
 }
 
 /// Whether a key is one `apply_policy_entry` reads, so a live `config.set` of it reaches the sweep (and is judged there).
-pub fn live_key(k: &str) -> bool { k.starts_with("placement_health.") || k.starts_with("booking.ci_backlog_") }
+pub fn live_key(k: &str) -> bool { k.starts_with("placement_health.") || k.starts_with("booking.ci_backlog_") || k == "booking.cards_hold_cpu" }
 
 #[derive(Debug, Clone)]
 pub struct PlacementHealthState {
@@ -264,20 +269,12 @@ fn is_game_mode_hold(hold: &NodeHold) -> bool {
         .iter().any(|s| s.to_ascii_lowercase().contains("game"))
 }
 
-fn has_live_job_on_or_pinned(snap: &StoreSnapshot, host: &str, owner: &str) -> bool {
-    snap.jobs.values().any(|j| {
-        matches!(j.state, JobState::Accepted | JobState::Dispatched | JobState::Running)
-            && j.submitted_by == owner
-            && (j.assigned_host.as_deref() == Some(host) || j.pin_host.as_deref() == Some(host))
-    })
-}
-
 fn extra_backing_alive(extra: &BTreeMap<String, Value>) -> bool {
     extra.get("work_active").or_else(|| extra.get("game_active")).and_then(Value::as_bool) == Some(true)
         || extra_u32(extra, "pid").is_some_and(pid_alive)
 }
 
-fn purpose_names_cards(purpose: &str) -> bool {
+pub(crate) fn purpose_names_cards(purpose: &str) -> bool {
     purpose.split(|c: char| c.is_whitespace() || c == ';').any(|tok| {
         tok.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("cards") && v.split(',').any(|card| !card.is_empty()))
     })
@@ -299,14 +296,28 @@ fn load_pct_outside_fab(snap: &StoreSnapshot, node: &NodeRecord) -> Option<f64> 
 
 fn hold_has_backing(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, host: &str, owner: &str, purpose: Option<&str>, extra: &BTreeMap<String, Value>) -> bool {
     let busy = snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= cfg.idle_fast_max_load_pct);
-    purpose.is_some_and(purpose_names_cards) || has_live_job_on_or_pinned(snap, host, owner) || extra_backing_alive(extra) || busy
+    purpose.is_some_and(purpose_names_cards) || has_attributed_job_on_or_pinned(snap, host, owner, booking_key_of(extra)) || extra_backing_alive(extra) || busy
+}
+
+/// A booking's id, as its record keeps it.
+fn booking_key_of(extra: &BTreeMap<String, Value>) -> Option<&str> {
+    extra.get("id").and_then(Value::as_str)
+}
+
+fn has_attributed_job_on_or_pinned(snap: &StoreSnapshot, host: &str, owner: &str, book_id: Option<&str>) -> bool {
+    snap.jobs.values().any(|j| {
+        matches!(j.state, JobState::Accepted | JobState::Dispatched | JobState::Running)
+            && j.submitted_by == owner
+            && book_id.is_none_or(|id| j.extra.get(crate::engine::BOOKING_KEY).and_then(Value::as_str) == Some(id))
+            && (j.assigned_host.as_deref() == Some(host) || j.pin_host.as_deref() == Some(host))
+    })
 }
 
 fn is_whole_node_booked(snap: &StoreSnapshot, host: &str, now_ms: u64) -> bool {
-    snap.bookings.get(host).is_some_and(|b| b.is_live_at(now_ms) && b.extra.get("cores").and_then(Value::as_u64).is_none_or(|c| c == 0))
+    snap.bookings.get(host).is_some_and(|b| b.is_live_at(now_ms) && !b.holds_cards_only() && b.extra.get("cores").and_then(Value::as_u64).is_none_or(|c| c == 0))
 }
 fn is_node_held(snap: &StoreSnapshot, host: &str, now_ms: u64) -> bool {
-    snap.node_holds.get(host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now_ms))
+    snap.node_holds.get(host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now_ms) && !crate::node_drain::is_red(h))
 }
 
 fn check_idle_fast(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &JobEngine, state: &mut PlacementHealthState, now_ms: u64, out: &mut Vec<Candidate>) {
@@ -493,16 +504,11 @@ fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, no
     }
 }
 
-/// Fab work queued past `booking.ci_backlog_yield_s` that a live booking stands in front of: the booking yields its cores and
-/// memory (node.book yield), its holder and maker are told which queue took them, and the row names that queue. A job the
-/// booking's holder submitted, one pinned elsewhere or one that excludes the node does not count.
-/// The fab work queued for `host` that a booking of `owner` active since `since_ms` stands in front of: each job a placement
-/// pass refused there for cores or memory (`refused`, from `JobEngine::refused_for_booking`), another's, not pinned elsewhere
-/// and not excluding the node, that has waited `window_ms` behind the booking, so a booking asked at its start gets the
-/// window to answer. A job no yield would place (stale, unplaceable, refused for load or disk) does not count. Longest-waiting first, as (waited ms, job id).
-pub(crate) fn ci_backlog_queue<'a>(snap: &'a StoreSnapshot, refused: &BTreeSet<String>, host: &str, owner: &str, now_ms: u64, since_ms: u64, window_ms: u64) -> Vec<(u64, &'a str)> {
+/// Fab work queued past `booking.ci_backlog_yield_s` that a live booking stands in front of: the booking yields its cores and memory (node.book yield), its holder and maker are told which queue took them, and the row names that queue.
+pub(crate) fn ci_backlog_queue<'a>(snap: &'a StoreSnapshot, refused: &BTreeSet<String>, host: &str, book_id: Option<&str>, now_ms: u64, since_ms: u64, window_ms: u64) -> Vec<(u64, &'a str)> {
     let mut queued: Vec<(u64, &str)> = snap.jobs.values().filter(|j| {
-        refused.contains(&j.job_id) && j.state == JobState::Accepted && j.assigned_host.is_none() && j.displaced_by.is_none() && j.submitted_by != owner
+        refused.contains(&j.job_id) && j.state == JobState::Accepted && j.assigned_host.is_none() && j.displaced_by.is_none()
+            && !(book_id.is_some() && j.extra.get(crate::engine::BOOKING_KEY).and_then(Value::as_str) == book_id)
             && j.pin_host.as_deref().is_none_or(|p| p == host) && !j.exclude_hosts.iter().any(|h| h == host)
     }).filter_map(|j| {
         let queued_at = if j.queued_ms > 0 { j.queued_ms } else { j.created_ms };
@@ -524,13 +530,14 @@ fn check_ci_backlog(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &
     if !cfg.ci_backlog_yield_enabled { return; }
     let window_ms = cfg.ci_backlog_yield_s.saturating_mul(1000);
     for (host, b) in &snap.bookings {
-        if b.state != BookingState::Active || !b.is_live_at(now_ms) || b.is_yielded() { continue; }
+        // A cards-only booking holds no cores or memory: nothing to yield.
+        if b.state != BookingState::Active || !b.is_live_at(now_ms) || b.is_yielded() || b.holds_cards_only() { continue; }
         let book_id = booking_key(b);
         if cfg.ci_backlog_keep.contains(&book_id) { continue; }
         let since_ms = b.active_since_ms.unwrap_or(b.created_ms);
         // Refused while this booking stood, so the booking is in front of it.
         let refused = engine.refused_for_booking(host, since_ms);
-        let queued = ci_backlog_queue(snap, &refused, host, &b.owner, now_ms, since_ms, window_ms);
+        let queued = ci_backlog_queue(snap, &refused, host, b.book_id(), now_ms, since_ms, window_ms);
         let Some(&(oldest_ms, _)) = queued.first() else { continue; };
         let oldest_s = oldest_ms / 1000;
         let ids: Vec<&str> = queued.iter().map(|(_, id)| *id).collect();

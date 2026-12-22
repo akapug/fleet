@@ -22,9 +22,10 @@ pub type RecoveryReader = Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sy
 
 pub type Tell = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
 
-/// Optional predicate to suppress recovery overdue DMs for obligations already answered elsewhere:
-/// `(owner, obligation_id) -> Result<bool, String>` (`Ok(true)` skips sending the DM).
-pub type ObligationFilter = Arc<dyn Fn(&str, &str) -> Result<bool, String> + Send + Sync>;
+/// Optional predicate to suppress recovery overdue DMs for obligations already answered or covered
+/// elsewhere, given the full obligation JSON row (`id`, `owner`, `why`, `deadline`, `state`) and the
+/// tick's clock `now` (`Ok(true)` skips sending the DM).
+pub type ObligationFilter = Arc<dyn Fn(&Value, SystemTime) -> Result<bool, String> + Send + Sync>;
 
 fn state_word(state: State) -> &'static str {
     match state {
@@ -174,7 +175,7 @@ pub fn tick_with_filter(
             continue;
         }
         if let Some(skip_fn) = skip {
-            if matches!(skip_fn(owner, id), Ok(true)) {
+            if matches!(skip_fn(ob, now), Ok(true)) {
                 continue;
             }
         }
@@ -267,7 +268,7 @@ pub fn mount(
 }
 
 /// As [`mount`], with an optional `skip` predicate to suppress overdue recovery DMs for obligations
-/// already answered elsewhere (for example, `idle-seat-cap/...` wakes acked `done` or `blocked`).
+/// already answered or covered elsewhere (`idle-seat-cap/...` acks or confirmed `lane-owing/...` receipts).
 pub fn mount_with_filter(
     bones: &Bones,
     reader: RecoveryReader,

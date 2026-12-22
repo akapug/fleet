@@ -649,11 +649,15 @@ pub fn read_checkin(ctx: &LiveFactContext, args: &Value) -> Result<Value, String
     let dir = ctx.global_dir.join(".state");
     let (mut own, mut last) = (Value::Null, Value::Null);
     if let Some(key) = seat_key(seat) {
-        match seat_file(&mood_dir(&dir).join(format!("{key}.json"))) {
-            Ok(Some(Value::Object(map))) => own = json!({ "word": field(&map, "word"), "at": field(&map, "at") }),
-            Ok(_) => {}
+        let own_is_system = match seat_file(&mood_dir(&dir).join(format!("{key}.json"))) {
+            Ok(Some(Value::Object(map))) if map.get("kind").is_some_and(truthy) => true,
+            Ok(Some(Value::Object(map))) => {
+                own = json!({ "word": field(&map, "word"), "at": field(&map, "at") });
+                false
+            }
+            Ok(_) => false,
             Err(()) => return Ok(defer("checkin")),
-        }
+        };
         let mut found = None;
         for path in [dir.join("seat-mood.jsonl.1"), dir.join("seat-mood.jsonl")] {
             if let Err(why) = last_rows(&path, &key, &mut found) {
@@ -662,6 +666,9 @@ pub fn read_checkin(ctx: &LiveFactContext, args: &Value) -> Result<Value, String
         }
         if let Some((row, at)) = found {
             let map = row.as_object().cloned().unwrap_or_default();
+            if own_is_system && !map.get("lane").is_some_and(truthy) {
+                own = json!({ "word": field(&map, "word"), "at": at });
+            }
             last = json!({ "word": field(&map, "word"), "lane": field(&map, "lane"), "at": at });
         }
     }

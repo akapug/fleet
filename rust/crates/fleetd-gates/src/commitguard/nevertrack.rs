@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use fleetd_infra::regex::Regex;
 
-use super::git::{self, Repo};
+use super::git::{self, Repo, GIT_TIMEOUT};
 
 pub const SKIP_ENV: &str = "FAB_NEVER_TRACK_SKIP";
 pub const BULK_ATTR: &str = "fleet-bulk";
@@ -740,7 +740,7 @@ fn bulk_declaration(repo: &Repo, rel: &str, notes: &mut Vec<String>) -> Option<&
         }
         cmd.env("GIT_DIR", &sandbox).env("GIT_WORK_TREE", &repo.root).env("GIT_INDEX_FILE", &index)
             .env("GIT_OBJECT_DIRECTORY", common.join("objects")).env("GIT_ATTR_NOSYSTEM", "1");
-        fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(60)).ok()
+        fleetd_infra::child::bounded(&mut cmd, None, GIT_TIMEOUT).ok()
     });
     let _ = std::fs::remove_dir_all(&sandbox);
     let done = answer.flatten();

@@ -3,6 +3,7 @@ use super::{export_tree_with_runtime, git_cmd, scrub, ExportMode, ExportOptions,
 use super::scrub::{ScrubClass, ScrubFinding};
 use crate::door::{Channel, DoorSettings};
 use crate::follow::write_last_decision;
+use crate::release_follow_watch::{self, WatchEnd};
 use fleetd_bones::land_passes::receipts::read_store_envelope_full;
 use fleetd_infra::child;
 use fleetd_infra::duty::CliAnswer;
@@ -269,6 +270,13 @@ fn canary_hold_check(
             FlipHold::Whole(why) => return Err(why),
             FlipHold::Releases { why, held, .. } => if target.is_none_or(|t| held.contains(t)) { return Err(why) },
         }
+        if let Some(t) = target {
+            match watch_record_hold(g5, t) {
+                Ok(None) => {}
+                Ok(Some(why)) => return Err(why),
+                Err(why) => return Err(format!("release follow state unreadable ({why})")),
+            }
+        }
     }
     Ok(rows)
 }
@@ -369,9 +377,10 @@ enum FlipHold {
     /// The records cannot be read whole, so no release can be ruled out of a flip or a watch.
     Whole(String),
     /// A flip is in flight or a post-flip watch is open. `held` waits: the release being flipped to or watched, a breached
-    /// one, and every release the follower marked tried (failed or rolled back). `settled` is the newest release the
-    /// follower left with its own watch closed (it flips only with no watch open), which an export may take meanwhile.
-    Releases { why: String, held: BTreeSet<String>, settled: Option<String> },
+    /// one, and every release the follower marked tried (failed or rolled back). `settled` is the newest release whose own
+    /// post-flip watch the follower recorded passed (`watch_ends`) and that nothing here holds, which an export may take
+    /// meanwhile; or why there is none.
+    Releases { why: String, held: BTreeSet<String>, settled: Result<WatchEnd, String> },
 }
 
 fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u64) -> FlipHold {
@@ -387,17 +396,15 @@ fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u6
     };
     let mut why = None;
     let mut held = BTreeSet::new();
-    let mut settled = None;
+    let mut ends: Result<Vec<WatchEnd>, String> = Ok(Vec::new());
     if let Some(a) = &activation {
-        why = Some("a release activation is in progress".to_owned());
         let Some(to) = hex(a.get("to")) else {
             return FlipHold::Whole("a release activation is in progress and names no release it flips to".to_owned());
         };
+        why = Some(format!("a release activation to {} is in progress", &to[..12]));
         held.insert(to);
-        // The release a flip leaves had its watch closed, unless the flip reverts it for a breach.
-        match hex(a.get("from")) {
-            Some(from) if a.get("reverts_breached_release").and_then(Value::as_bool).unwrap_or(false) => { held.insert(from); }
-            from => settled = from,
+        if a.get("reverts_breached_release").and_then(Value::as_bool).unwrap_or(false) {
+            held.extend(hex(a.get("from")));
         }
     }
     let raw = match read_regular(&follower_estate.join(FOLLOWER_STATE_FILE)) {
@@ -414,6 +421,7 @@ fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u6
             return FlipHold::Whole("release follow state is not a JSON object".to_owned());
         };
         held.extend(obj.get("tried").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+        ends = recorded_watch_ends(obj);
         match obj.get("watch") {
             None | Some(Value::Null) => {}
             Some(Value::Object(w)) => {
@@ -424,28 +432,19 @@ fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u6
                     let Some(armed_at) = parse_ts_u64(w.get("armed_at").filter(|v| v.is_number())) else {
                         return FlipHold::Whole("post-flip watch armed_at unreadable".to_owned());
                     };
+                    let Some(sha) = hex(w.get("sha")) else {
+                        return FlipHold::Whole("post-flip watch names no release".to_owned());
+                    };
                     let deadline = armed_at.saturating_add(watch_s);
-                    if deadline > now_secs {
-                        let Some(sha) = hex(w.get("sha")) else {
-                            return FlipHold::Whole("post-flip watch names no release".to_owned());
-                        };
-                        why.get_or_insert_with(|| format!("the post-flip watch on {} is open until epoch {deadline}", &sha[..12]));
-                        // An ordinary follow flips only with no watch open, so its `previous` had its watch closed; a cure (a
-                        // break-glass intent or a now-priority land) flips inside an open watch and proves nothing of it. The
-                        // follower's `last_follow_decision` names the flip that armed this watch and its trigger.
-                        let decision = obj.get("last_follow_decision");
-                        let ordinary = decision.is_some_and(|d| {
-                            hex(d.get("candidate")).as_deref() == Some(sha.as_str())
-                                && hex(d.get("live")) == hex(w.get("previous"))
-                                && d.pointer("/trigger/kind").and_then(Value::as_str) == Some("ordinary")
-                        });
-                        settled = match settled {
-                            None if ordinary => hex(w.get("previous")),
-                            Some(s) if ordinary && s == sha => hex(w.get("previous")),
-                            _ => None,
-                        };
-                        held.insert(sha);
-                    }
+                    // An armed watch is open until the follower clears it (`keep_open` can extend it past armed_at +
+                    // watch_s, a yield on breach leaves it armed, or the closing tick has not run yet).
+                    let msg = if deadline > now_secs {
+                        format!("the post-flip watch on {} is open until epoch {deadline}", &sha[..12])
+                    } else {
+                        format!("the post-flip watch on {} is still open past epoch {deadline} (waiting for the follower's verdict)", &sha[..12])
+                    };
+                    why.get_or_insert(msg);
+                    held.insert(sha);
                 }
             }
             Some(_) => return FlipHold::Whole("post-flip watch arm unreadable".to_owned()),
@@ -454,10 +453,34 @@ fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u6
     match why {
         None => FlipHold::Clear,
         Some(why) => {
-            let settled = settled.filter(|s| !held.contains(s));
+            // Only the follower's own verdict counts: a watch can stay open past armed_at + watch_s (a busy front), and a
+            // breach with the revert arm off marks nothing tried.
+            let settled = ends.and_then(|ends| {
+                let newest = release_follow_watch::passed_newest_first(&ends).find(|e| !held.contains(&e.sha)).cloned();
+                newest.ok_or_else(|| match release_follow_watch::passed_newest_first(&ends).next() {
+                    None => "the follower has recorded no release whose post-flip watch passed".to_owned(),
+                    Some(e) => format!("every release whose post-flip watch passed is held (the newest, {}, was marked tried or is being flipped)", &e.sha[..e.sha.len().min(12)]),
+                })
+            });
             FlipHold::Releases { why, held, settled }
         }
     }
+}
+
+/// The follower's record of ended watches in `follow-state.json`, read with the follower's own types (and its
+/// earlier one-slot record folded in), so a record the follower writes in another shape refuses rather than reads empty.
+fn recorded_watch_ends(obj: &serde_json::Map<String, Value>) -> Result<Vec<WatchEnd>, String> {
+    let unread = |e: serde_json::Error| format!("the follower's watch record is unreadable ({e})");
+    let mut ends: Vec<WatchEnd> = match obj.get("watch_ends") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(unread)?,
+    };
+    let legacy: Option<(String, u64)> = match obj.get("passed_watch") {
+        None | Some(Value::Null) => None,
+        Some(v) => serde_json::from_value(v.clone()).map_err(unread)?,
+    };
+    release_follow_watch::fold_legacy_pass(&mut ends, legacy, parse_ts_u64(obj.get("last_flip_at")));
+    Ok(ends)
 }
 
 fn follower_confirmed_deploy(follower_estate: &Path, live: &str) -> Result<Option<String>, String> {
@@ -502,6 +525,31 @@ fn follower_confirmed_deploy(follower_estate: &Path, live: &str) -> Result<Optio
         }
         _ => Ok(hex_field("live")),
     }
+}
+
+/// Why `sha` may not be exported by its own watch record: Some when the follower recorded its latest watch breached or
+/// cut short without passing. A missing state file or no record of it is no hold (a release with no watch, or one before
+/// the record).
+fn watch_record_hold(follower_estate: &Path, sha: &str) -> Result<Option<String>, String> {
+    let path = follower_estate.join(FOLLOWER_STATE_FILE);
+    let raw = match read_regular(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let doc: Value = serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    let obj = doc.as_object().ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
+    let ends = recorded_watch_ends(obj)?;
+    let short = &sha[..sha.len().min(12)];
+    Ok(ends.iter().rev().find(|e| e.sha == sha).and_then(|e| match e.outcome {
+        release_follow_watch::WatchOutcome::Passed => None,
+        release_follow_watch::WatchOutcome::Breached => {
+            Some(format!("the post-flip watch on the live release {short} ended red at epoch {}", e.ended_at))
+        }
+        release_follow_watch::WatchOutcome::Cut => {
+            Some(format!("the post-flip watch on the live release {short} was cut at epoch {} without passing", e.ended_at))
+        }
+    }))
 }
 
 fn newest_confirmed_deploy(rows: &[Value]) -> Option<String> {
@@ -782,6 +830,47 @@ fn sync_cursor_from_existing_export(
     cursor.last_refused_at = None;
     cursor.last_refusals.clear();
     let _ = save_cursor(state_dir, &cursor);
+}
+
+/// The release an export takes while a flip or watch holds the live one ([`FlipHold::Releases`] `settled`), with its
+/// release directory and the journal rows its own canary check read; or why none may be taken. `follower_owns`: the
+/// follower serves live and no candidate is pinned (a pinned candidate keeps the whole hold).
+#[allow(clippy::too_many_arguments)]
+fn settled_release(
+    estate: &Path,
+    follower_estate: Option<&Path>,
+    cfg: &BTreeMap<String, Value>,
+    door_cfg: &DoorSettings,
+    now_secs: u64,
+    repo_path: &Path,
+    repo_str: &str,
+    state_dir: &Path,
+    follower_owns: bool,
+) -> Result<(String, PathBuf, Vec<Value>), String> {
+    let Some(g5) = follower_estate.filter(|_| follower_owns) else {
+        return Err("no release but the live or pinned one is followed".to_owned());
+    };
+    let end = match flip_hold(g5, cfg, now_secs) {
+        FlipHold::Releases { settled, .. } => settled?,
+        FlipHold::Whole(why) => return Err(why),
+        FlipHold::Clear => return Err("no flip or watch of the release follower holds it".to_owned()),
+    };
+    let short = &end.sha[..end.sha.len().min(12)];
+    if export_source_sha(repo_path).is_some_and(|have| sha_matches(&have, &end.sha)) {
+        return Err(format!("{short}, the newest release whose post-flip watch passed, is already the export"));
+    }
+    // The export never goes back: a release whose pass came before the last export (a hand mint, or a live release with
+    // no watch, exported meanwhile) is older than what the export holds.
+    if let Some(at) = load_cursor(state_dir).ok().filter(|c| c.last_target.as_deref() == Some(repo_str)).and_then(|c| c.last_exported_at) {
+        if end.ended_at < at {
+            return Err(format!("{short}'s post-flip watch passed at epoch {} before the last export at epoch {at}", end.ended_at));
+        }
+    }
+    let Some(dir) = resolve_release_dir(estate, Some(g5), door_cfg, &end.sha, true) else {
+        return Err(format!("{short}, the newest release whose post-flip watch passed, is no release on {}", g5.display()));
+    };
+    let rows = canary_hold_check(estate, follower_estate, cfg, door_cfg, now_secs, Some(&end.sha))?;
+    Ok((end.sha, dir, rows))
 }
 
 pub(super) struct ReviewOutcome {
@@ -1230,24 +1319,20 @@ where
     let mut settled: Option<(String, PathBuf)> = None;
     let journal_rows = match canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, None) {
         Ok(rows) => rows,
-        Err(hold) => {
-            let take = follower_estate.as_deref()
-                .filter(|_| pinned.is_none() && live.follower_live)
-                .and_then(|g5| match flip_hold(g5, &cfg, now_secs) { FlipHold::Releases { settled, .. } => settled.map(|s| (g5, s)), _ => None })
-                .filter(|(_, s)| !export_source_sha(&repo_path).is_some_and(|have| sha_matches(&have, s)))
-                .and_then(|(g5, s)| resolve_release_dir(estate, Some(g5), door_cfg, &s, true).map(|dir| (s, dir)))
-                .and_then(|(s, dir)| canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, Some(&s)).ok().map(|rows| (s, dir, rows)));
-            let Some((s, dir, rows)) = take else {
+        Err(hold) => match settled_release(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, &repo_path, &repo_str, &state_dir, pinned.is_none() && live.follower_live) {
+            Ok((s, dir, rows)) => {
+                settled = Some((s, dir));
+                rows
+            }
+            Err(none) => {
                 let hold_source = pinned.as_deref().unwrap_or(&live.sha);
-                return record_and_answer("deferred", &format!("{hold}; the export waits for the canary window to close"), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(hold_source), "deferred"), (0, Vec::new()), opts);
-            };
-            settled = Some((s, dir));
-            rows
-        }
+                return record_and_answer("deferred", &format!("{hold}; {none}, so the export waits for the canary window to close"), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(hold_source), "deferred"), (0, Vec::new()), opts);
+            }
+        },
     };
 
     let (target_sha, release_dir, noun) = if let Some((sha, dir)) = settled {
-        (sha, dir, "the newest settled release")
+        (sha, dir, "the newest release whose watch passed")
     } else if let Some(cand) = pinned.clone() {
         let Some(dir) = resolve_release_dir(estate, follower_estate.as_deref(), door_cfg, &cand, live.follower_live) else {
             return record_and_answer("none", &format!("the pinned candidate {} (bones.goal.candidate) is no release on {}", &cand[..12], estate.display()), now_secs, json!({ "source": cand }), ExportFollowResult::unchecked(Some(&repo_str), Some(&cand), "none"), (0, Vec::new()), opts);
@@ -1260,12 +1345,17 @@ where
         let Some(dir) = resolve_release_dir(estate, Some(g5), door_cfg, &live.sha, true) else {
             return record_and_answer("none", &format!("the live release {} is no release on {}", &live.sha[..12], g5.display()), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
         };
-        match follower_confirmed_deploy(g5, &live.sha) {
-            Ok(Some(newest)) if newest == live.sha => (live.sha, dir, "the live release"),
-            Ok(Some(newest)) => {
+        match follower_confirmed_deploy(g5, &live.sha).and_then(|c| watch_record_hold(g5, &live.sha).map(|bad| (c, bad))) {
+            // A breach the revert arm did not revert, or a cut watch the follower reverted back onto, leaves the release
+            // live with no open watch and nothing marked tried.
+            Ok((Some(_), Some(why))) => {
+                return record_and_answer("deferred", &format!("{why}; the export never takes a release whose watch did not close green"), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "deferred"), (0, Vec::new()), opts);
+            }
+            Ok((Some(newest), None)) if newest == live.sha => (live.sha, dir, "the live release"),
+            Ok((Some(newest), None)) => {
                 return record_and_answer("none", &format!("the newest confirmed deploy {} is not the live release {}; an export waits for a confirmed deploy", &newest[..12], &live.sha[..12]), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
             }
-            Ok(None) => {
+            Ok((None, _)) => {
                 return record_and_answer("none", "no confirmed deploy in follow-state.json; an export waits for a confirmed deploy", now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
             }
             Err(why) => {

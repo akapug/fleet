@@ -623,11 +623,12 @@ pub(super) fn check_export(top: &Path, base: &str, head: &str, fleet_home: &Path
         _ => None,
     };
     let lists = ExportLists::load(&fleet_home.join("_global"), patterns.as_deref());
-    let mut problems = match export::scan_lines(top, Some(base), head, &lists) {
+    let bounds = super::super::pushhook::GitBounds::load(fab_home);
+    let mut problems = match export::scan_lines(top, Some(base), head, &lists, bounds) {
         Ok(found) => found,
         Err(e) => return Ok(Some(format!("it did not run here ({e})"))),
     };
-    match export::run_graph_half(top, head, &mut FactsCache::new()) {
+    match export::run_graph_half(top, head, &mut FactsCache::new(), bounds.call) {
         Ok((0, _)) => {}
         Ok((rc, out)) => {
             let lines: Vec<String> = out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("excluded ")).map(str::to_owned).collect();

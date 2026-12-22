@@ -7,7 +7,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use fleetd_infra::crypto;
@@ -16,7 +16,10 @@ use fleetd_infra::shell::{self, normpath};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 
-use super::{locked, py_int, py_str, py_truthy, read, session_dir, stamp_of, truthy, write, write_checked};
+use super::{
+    locked, py_int, py_str, py_truthy, read, read_counters, session_dir, stamp_of, truthy, write,
+    write_counters, write_counters_checked,
+};
 
 /// `record.LOG_MAX`: an edit log past this rotates to `.1`.
 const LOG_MAX: u64 = 1024 * 1024;
@@ -325,34 +328,36 @@ fn rearm_only(env: &Env<'_>, cmd: &str, cache: &mut Option<Vec<shell::Command>>)
 }
 
 /// `record._probe_due`, claimed: a commit asks again at once; else once per `record.dirty_probe_s` per session.
+fn probe_due(c: Option<&PyJson>, is_commit: bool, window: f64) -> bool {
+    is_commit
+        || c.and_then(|doc| match doc.get("last-dirty-probe-at") {
+            Some(PyJson::Float(f)) => Some(*f),
+            Some(PyJson::Int(d)) => d.parse().ok(),
+            _ => None,
+        })
+        .is_none_or(|last| now() - last >= window)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn claim_probe(env: &Env<'_>, sd: &Path, is_commit: bool) -> bool {
     let window = env.seconds("record.dirty_probe_s", 30.0);
-    let due = |c: Option<&PyJson>| {
-        is_commit
-            || c.and_then(|doc| match doc.get("last-dirty-probe-at") {
-                Some(PyJson::Float(f)) => Some(*f),
-                Some(PyJson::Int(d)) => d.parse().ok(),
-                _ => None,
-            })
-            .is_none_or(|last| now() - last >= window)
-    };
     let path = sd.join("counters.json");
-    if !due(read(&path).as_ref()) {
+    if !probe_due(read_counters(&path).as_ref(), is_commit, window) {
         return false;
     }
     // A session whose lock cannot be taken keeps no counters this call (record below), so it probes for nothing.
     let Some(_held) = locked(sd) else {
         return false;
     };
-    let mut c = match read(&path) {
+    let mut c = match read_counters(&path) {
         Some(doc @ PyJson::Object(_)) => doc,
         _ => PyJson::Object(Vec::new()),
     };
-    if !due(Some(&c)) {
+    if !probe_due(Some(&c), is_commit, window) {
         return false;
     }
     c.set("last-dirty-probe-at", PyJson::Float(now()));
-    write(&path, &c);
+    write_counters(&path, &c);
     true
 }
 
@@ -372,12 +377,13 @@ const READONLY_PROGRAMS: &[&str] = &[
     "printf", "true", "false", "test", "[", "grep", "egrep", "fgrep", "rg", "ag", "ack", "which", "type",
     "basename", "dirname", "cut", "tr", "uniq", "diff", "cmp", "comm", "jq", "ps", "pgrep", "df", "du", "free",
     "uptime", "uname", "id", "whoami", "date", "printenv", "ss", "journalctl", "lsblk", "lscpu", "nproc",
+    "sha256sum", "sha1sum", "md5sum", "nl", "tac", "rev", "seq", "strings", "nm", "readelf", "ldd", "sleep",
 ];
 const READONLY_GIT_SUBS: &[&str] = &[
     "status", "log", "diff", "show", "rev-parse", "rev-list", "grep", "ls-files", "ls-tree", "cat-file",
     "for-each-ref", "show-ref", "merge-base", "merge-tree", "symbolic-ref", "describe", "shortlog", "blame",
     "reflog", "check-ignore", "check-attr", "diff-tree", "diff-index", "diff-files", "count-objects", "name-rev",
-    "version",
+    "version", "ls-remote",
 ];
 const READONLY_FLEET_SUBS: &[&str] = &[
     "q", "chat", "task", "hooks", "status", "now", "capacity", "settings", "store", "decide", "meld", "health",
@@ -413,11 +419,156 @@ struct WorktreeDirtyEntry {
     possibly_mutated: bool,
 }
 
+struct WorktreeDirtyFlight {
+    stat_key: GitStatKey,
+    /// The worktree's own mutation mark when the probe began ([`worktree_root_gen`]): a caller whose root was marked
+    /// since never joins it.
+    gen_before: u64,
+    outcome: Mutex<Option<Option<bool>>>,
+    done: Condvar,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+fn worktree_dirty_waiters_cv() -> &'static (Mutex<()>, Condvar) {
+    static WAITER_CV: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+    WAITER_CV.get_or_init(|| (Mutex::new(()), Condvar::new()))
+}
+
+#[cfg(test)]
+fn wait_for_dirty_flight_waiters(cache_root: &str, git_bin: &Path, want: usize) {
+    let key: WorktreeCacheKey = (cache_root.to_string(), Some(git_bin.to_path_buf()));
+    let (mu, cv) = worktree_dirty_waiters_cv();
+    let mut guard = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let cur = worktree_dirty_inflight()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map_or(0, |f| f.waiters.load(Ordering::Acquire));
+        if cur >= want {
+            return;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            panic!("timed out waiting for {want} dirty-probe waiters (saw {cur})");
+        };
+        if rem.is_zero() {
+            panic!("timed out waiting for {want} dirty-probe waiters (saw {cur})");
+        }
+        let (g, _) = cv.wait_timeout(guard, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = g;
+    }
+}
+
 static WORKTREE_MUTATION_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Each worktree root's latest mutation mark: the value of [`WORKTREE_MUTATION_GEN`] its last `mark_worktree_mutated`
+/// took, so marks are unique and only ever grow. A dirty probe's flight is joined only at the same mark of the same root
+/// (the scope `mark_worktree_mutated` invalidates cache entries in), so a mutation in another worktree never splits one
+/// worktree's coalesced probe. Bounded at [`WORKTREE_DIRTY_CACHE_MAX`] roots, the oldest mark dropped first. A dropped
+/// root reads 0 again, so dropping its mark also unlinks its in-flight probes (under this lock, before any caller can read
+/// the 0): a flight begun before the dropped root's last mutation is never joined, and one begun after it recorded that
+/// mark, which 0 never matches. A drop touches only the dropped root's flights and can only make a caller probe on its own.
+fn worktree_root_gens() -> &'static Mutex<BTreeMap<String, u64>> {
+    static GENS: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::new();
+    GENS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn worktree_root_gen(cache_root: &str) -> u64 {
+    worktree_root_gens().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(cache_root).copied().unwrap_or(0)
+}
 
 fn worktree_dirty_cache() -> &'static Mutex<BTreeMap<WorktreeCacheKey, WorktreeDirtyEntry>> {
     static CACHE: OnceLock<Mutex<BTreeMap<WorktreeCacheKey, WorktreeDirtyEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "hooks.settle.worktree_dirty_cache",
+                "settle/record.rs:WORKTREE_DIRTY_CACHE",
+                "bounded per-worktree git_dirty cache",
+            )
+            .bound(WORKTREE_DIRTY_CACHE_MAX);
+            let Some(cache) = CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(cache, |r, map| {
+                let bytes: u64 = map
+                    .iter()
+                    .map(|((root, bin), e)| {
+                        160 + root.capacity() as u64
+                            + bin.as_ref().map_or(0, |b| b.as_os_str().len() as u64)
+                            + e.stat_key.head_bytes.capacity() as u64
+                    })
+                    .sum();
+                r.entries(map.len()).bytes(bytes).estimate()
+            })])
+        });
+        Mutex::new(BTreeMap::new())
+    })
+}
+
+fn worktree_dirty_inflight() -> &'static Mutex<BTreeMap<WorktreeCacheKey, Arc<WorktreeDirtyFlight>>> {
+    static INFLIGHT: OnceLock<Mutex<BTreeMap<WorktreeCacheKey, Arc<WorktreeDirtyFlight>>>> = OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+struct FlightLeader {
+    key: WorktreeCacheKey,
+    flight: Arc<WorktreeDirtyFlight>,
+    published: bool,
+}
+
+impl FlightLeader {
+    fn finish(mut self, dirty: Option<bool>) {
+        {
+            let mut inflight = worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inflight.get(&self.key).is_some_and(|cur| Arc::ptr_eq(cur, &self.flight)) {
+                inflight.remove(&self.key);
+            }
+        }
+        *self.flight.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dirty);
+        self.flight.done.notify_all();
+        self.published = true;
+    }
+}
+
+impl Drop for FlightLeader {
+    fn drop(&mut self) {
+        if !self.published {
+            {
+                let mut inflight = worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if inflight.get(&self.key).is_some_and(|cur| Arc::ptr_eq(cur, &self.flight)) {
+                    inflight.remove(&self.key);
+                }
+            }
+            *self.flight.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(None);
+            self.flight.done.notify_all();
+        }
+    }
+}
+
+fn lookup_worktree_dirty_cache(
+    cache_key: &WorktreeCacheKey,
+    current_stat: &GitStatKey,
+    window: f64,
+    readonly: bool,
+    edit_tool: bool,
+) -> Option<bool> {
+    let guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = guard.get(cache_key).filter(|e| &e.stat_key == current_stat)?;
+    let age = entry.probed_at.elapsed().as_secs_f64();
+    // Read-only commands reuse an unmutated worktree's git status up to 10x the dirty probe window, capped at READONLY_DIRTY_CACHE_MAX_S.
+    const READONLY_DIRTY_WINDOW_SCALE: f64 = 10.0;
+    let readonly_ttl = window.max((window * READONLY_DIRTY_WINDOW_SCALE).min(READONLY_DIRTY_CACHE_MAX_S));
+    if readonly && !entry.possibly_mutated && age < readonly_ttl {
+        return Some(entry.dirty);
+    }
+    if age < window && !(edit_tool && !entry.dirty) {
+        return Some(entry.dirty);
+    }
+    None
 }
 
 fn current_git_bin_key() -> Option<PathBuf> {
@@ -537,7 +688,7 @@ fn readonly_redirect(op: &str, target: &shell::Word) -> bool {
     op.contains(">&") && matches!(target.text.as_str(), "1" | "2" | "-")
 }
 
-fn git_sub_static(args: &[shell::Word]) -> Option<&str> {
+fn git_sub_static_at(args: &[shell::Word]) -> Option<(&str, usize)> {
     let mut i = 0;
     while i < args.len() {
         let w = &args[i];
@@ -553,10 +704,51 @@ fn git_sub_static(args: &[shell::Word]) -> Option<&str> {
         } else if t.starts_with('-') {
             i += 1;
         } else {
-            return Some(t);
+            return Some((t, i));
         }
     }
     None
+}
+
+fn readonly_git_command(args: &[shell::Word]) -> bool {
+    let Some((sub, idx)) = git_sub_static_at(args) else {
+        return false;
+    };
+    if READONLY_GIT_SUBS.contains(&sub) {
+        return true;
+    }
+    let rest = &args[idx + 1..];
+    if rest.iter().any(|w| w.dynamic) {
+        return false;
+    }
+    match sub {
+        "branch" => {
+            // Read-only only for explicit query flags with no write/delete/rename/copy/upstream flags or positional creation args.
+            !rest.is_empty()
+                && rest.iter().all(|w| {
+                    matches!(
+                        w.text.as_str(),
+                        "--show-current" | "--list" | "-l" | "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose" | "--merged" | "--no-merged"
+                    )
+                })
+        }
+        "remote" => {
+            rest.is_empty()
+                || matches!(rest[0].text.as_str(), "-v" | "--verbose" | "get-url" | "show")
+        }
+        "worktree" => rest.first().is_some_and(|w| w.text == "list"),
+        _ => false,
+    }
+}
+
+fn readonly_sort(args: &[shell::Word]) -> bool {
+    args.iter().all(|w| {
+        !w.dynamic
+            && w.text != "-o"
+            && !w.text.starts_with("-o")
+            && w.text != "--output"
+            && !w.text.starts_with("--output=")
+    })
 }
 
 fn readonly_command(c: &shell::Command, assistant_prog: Option<&str>, assistant_sub: Option<&str>) -> bool {
@@ -587,7 +779,9 @@ fn readonly_command(c: &shell::Command, assistant_prog: Option<&str>, assistant_
         return args.get(sub_idx).is_some_and(|w| !w.dynamic && READONLY_ASSISTANT_SUBS.contains(&w.text.as_str()));
     }
     match prog {
-        "git" => git_sub_static(args).is_some_and(|sub| READONLY_GIT_SUBS.contains(&sub)),
+        "git" => readonly_git_command(args),
+        "sort" => readonly_sort(args),
+        "cv" => args.first().is_some_and(|w| !w.dynamic && matches!(w.text.as_str(), "search" | "show" | "cat" | "--help" | "-h")),
         "fleet" => args.first().is_some_and(|w| !w.dynamic && READONLY_FLEET_SUBS.contains(&w.text.as_str())),
         "fab" => args.first().is_some_and(|w| !w.dynamic && READONLY_FAB_SUBS.contains(&w.text.as_str())),
         _ => false,
@@ -612,7 +806,22 @@ fn readonly_bash(env: &Env<'_>, cmd: &str, cache: &mut Option<Vec<shell::Command
 }
 
 fn mark_worktree_mutated(cache_root: &str) {
-    WORKTREE_MUTATION_GEN.fetch_add(1, Ordering::Release);
+    let mark = WORKTREE_MUTATION_GEN.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+    {
+        let mut gens = worktree_root_gens().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        gens.insert(cache_root.to_string(), mark);
+        let mut dropped = Vec::new();
+        while gens.len() > WORKTREE_DIRTY_CACHE_MAX {
+            let Some(oldest) = gens.iter().min_by_key(|(_, g)| **g).map(|(k, _)| k.clone()) else { break };
+            gens.remove(&oldest);
+            dropped.push(oldest);
+        }
+        if !dropped.is_empty() {
+            // Still under the marks lock: no caller reads a dropped root's 0 while its pre-mutation flight is linked.
+            let mut inflight = worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            inflight.retain(|(root, _), _| !dropped.contains(root));
+        }
+    }
     let mut guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for ((root, _), entry) in guard.iter_mut() {
         if root == cache_root {
@@ -622,8 +831,9 @@ fn mark_worktree_mutated(cache_root: &str) {
 }
 
 /// Process-wide per-worktree cached wrapper around [`git_dirty`]:
-/// - Deduplicates concurrent/sibling sessions sharing one worktree inside `record.dirty_probe_s` when `.git`
-///   metadata and worktree root dir are unchanged (except an explicit `Edit`/`Write` flipping `clean -> dirty`).
+/// - Deduplicates concurrent/sibling sessions sharing one worktree both via the completed cache inside
+///   `record.dirty_probe_s` and via in-flight single-flight coalescing so N cold sessions spawn 1 `git status`
+///   child instead of N concurrent subprocesses.
 /// - Extends reuse for provably read-only Bash calls on an unmutated worktree up to a bounded ceiling
 ///   (10x `record.dirty_probe_s`, capped at 300 s), invalidated at once by any edit/mutating Bash/index/HEAD change.
 /// - Always probes on `is_commit`, `record.dirty_probe_s == 0`, or any unreadable/symlinked `.git` (fail-closed).
@@ -641,44 +851,90 @@ fn git_dirty_cached(
     let stat_before = git_stat_key(Path::new(cache_root));
 
     if let (true, Some(current_stat)) = (cache_allowed, stat_before.as_ref()) {
-        let guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.get(&cache_key).filter(|e| &e.stat_key == current_stat) {
-            let age = entry.probed_at.elapsed().as_secs_f64();
-            // Read-only commands reuse an unmutated worktree's git status up to 10x the dirty probe window, capped at READONLY_DIRTY_CACHE_MAX_S.
-            const READONLY_DIRTY_WINDOW_SCALE: f64 = 10.0;
-            let readonly_ttl = window.max((window * READONLY_DIRTY_WINDOW_SCALE).min(READONLY_DIRTY_CACHE_MAX_S));
-            if readonly && !entry.possibly_mutated && age < readonly_ttl {
-                return Some(entry.dirty);
-            }
-            if age < window && !(edit_tool && !entry.dirty) {
-                return Some(entry.dirty);
-            }
+        if let Some(hit) = lookup_worktree_dirty_cache(&cache_key, current_stat, window, readonly, edit_tool) {
+            return Some(hit);
         }
     }
 
-    let gen_before = WORKTREE_MUTATION_GEN.load(Ordering::Acquire);
-    let dirty = git_dirty(env, wd)?;
-    let gen_after = WORKTREE_MUTATION_GEN.load(Ordering::Acquire);
-
-    if let Some(after) = stat_before.and_then(|before| git_stat_key(Path::new(cache_root)).filter(|a| *a == before)) {
-        let mut guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let evict = (guard.len() >= WORKTREE_DIRTY_CACHE_MAX && !guard.contains_key(&cache_key))
-            .then(|| guard.iter().min_by_key(|(_, e)| e.probed_at).map(|(k, _)| k.clone()))
-            .flatten();
-        if let Some(oldest) = evict {
-            guard.remove(&oldest);
+    let root_gen_before = worktree_root_gen(cache_root);
+    let mut leader: Option<FlightLeader> = None;
+    if let (true, Some(current_stat)) = (cache_allowed, stat_before.as_ref()) {
+        let joined = {
+            let mut inflight = worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match inflight.get(&cache_key) {
+                // An Edit/Write caller never joins: its own policy refuses a clean cached reading (it just wrote), and a
+                // leader's cache re-check below publishes a hit under the leader's policy, which may be a clean one.
+                Some(existing) if !edit_tool && existing.stat_key == *current_stat && existing.gen_before == root_gen_before => {
+                    Some(Arc::clone(existing))
+                }
+                None => {
+                    let flight = Arc::new(WorktreeDirtyFlight {
+                        stat_key: current_stat.clone(),
+                        gen_before: root_gen_before,
+                        outcome: Mutex::new(None),
+                        done: Condvar::new(),
+                        #[cfg(test)]
+                        waiters: std::sync::atomic::AtomicUsize::new(0),
+                    });
+                    inflight.insert(cache_key.clone(), Arc::clone(&flight));
+                    leader = Some(FlightLeader { key: cache_key.clone(), flight, published: false });
+                    None
+                }
+                // A pre-mutation or stale-stat probe is already in flight, or the caller is an edit: bypass single-flight
+                // and run directly.
+                Some(_) => None,
+            }
+        };
+        if let Some(flight) = joined {
+            let mut outcome = flight.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(test)]
+            {
+                flight.waiters.fetch_add(1, Ordering::Release);
+                let (mu, cv) = worktree_dirty_waiters_cv();
+                let _g = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                cv.notify_all();
+            }
+            while outcome.is_none() {
+                outcome = flight.done.wait(outcome).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            return outcome.flatten();
         }
-        guard.insert(
-            cache_key,
-            WorktreeDirtyEntry {
-                stat_key: after,
-                dirty,
-                probed_at: Instant::now(),
-                possibly_mutated: gen_before != gen_after,
-            },
-        );
+        // Re-check cache after claiming leadership in case a just-finished leader populated it.
+        if let Some(hit) = lookup_worktree_dirty_cache(&cache_key, current_stat, window, readonly, edit_tool) {
+            if let Some(l) = leader.take() {
+                l.finish(Some(hit));
+            }
+            return Some(hit);
+        }
     }
-    Some(dirty)
+
+    let dirty = git_dirty(env, wd);
+    let root_gen_after = worktree_root_gen(cache_root);
+
+    if let Some(dirty_val) = dirty {
+        if let Some(after) = stat_before.and_then(|before| git_stat_key(Path::new(cache_root)).filter(|a| *a == before)) {
+            let mut guard = worktree_dirty_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let evict = (guard.len() >= WORKTREE_DIRTY_CACHE_MAX && !guard.contains_key(&cache_key))
+                .then(|| guard.iter().min_by_key(|(_, e)| e.probed_at).map(|(k, _)| k.clone()))
+                .flatten();
+            if let Some(oldest) = evict {
+                guard.remove(&oldest);
+            }
+            guard.insert(
+                cache_key,
+                WorktreeDirtyEntry {
+                    stat_key: after,
+                    dirty: dirty_val,
+                    probed_at: Instant::now(),
+                    possibly_mutated: root_gen_before != root_gen_after,
+                },
+            );
+        }
+    }
+    if let Some(l) = leader {
+        l.finish(dirty);
+    }
+    dirty
 }
 
 #[cfg(test)]
@@ -994,37 +1250,26 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
     let sd = session_dir(env.global_dir, &sid);
     let tool = tool.as_str();
     let mark = key.map(applied_mark);
-    if let Some(mark) = &mark {
-        if applied_marks(&read(&sd.join("counters.json")).unwrap_or(PyJson::Null)).contains(mark) {
-            return Ok(None);
-        }
-    }
     let mut cmd_cache: Option<Vec<shell::Command>> = None;
     let is_commit = tool == "Bash" && !failed && git_commit(env, &cmd, &mut cmd_cache);
     let forward = (FORWARD.contains(&tool) && !failed)
         || is_commit
         || (tool == "Bash" && !failed && coordination_write(env, &cmd, &mut cmd_cache));
     let sidechain = payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.is_empty());
-    let (mut probed, mut root) = (None, String::new());
-    if DIRTYING.contains(&tool) && !sidechain && !event_wd.is_empty() {
+    let dirty_plan = if DIRTYING.contains(&tool) && !sidechain && !event_wd.is_empty() {
         let resolved_root = git_root(&event_wd);
         let outside_git = Path::new(&event_wd).is_absolute() && resolved_root.is_empty();
-        if !outside_git {
-            let cache_root = if resolved_root.is_empty() { event_wd.as_str() } else { resolved_root.as_str() };
+        if outside_git {
+            None
+        } else {
             let readonly = tool == "Bash" && !is_commit && readonly_bash(env, &cmd, &mut cmd_cache);
             let edit_tool = EDITS.contains(&tool) && !failed;
             let may_mutate = is_commit || edit_tool || (tool == "Bash" && !readonly);
-            if may_mutate {
-                mark_worktree_mutated(cache_root);
-            }
-            if claim_probe(env, &sd, is_commit) {
-                probed = git_dirty_cached(env, &event_wd, cache_root, is_commit, readonly, edit_tool);
-                if probed.is_some() {
-                    root = if resolved_root.is_empty() { git_root(&event_wd) } else { resolved_root };
-                }
-            }
+            Some((resolved_root, readonly, edit_tool, may_mutate))
         }
-    }
+    } else {
+        None
+    };
     let rc = event_exit(payload, resp, failed);
     let mut rtext_cache: Option<String> = None;
     let stuck = !PASSIVE.contains(&tool) && rc != 0 && {
@@ -1033,21 +1278,48 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
     };
     let rearm = tool == "Bash" && rearm_only(env, &cmd, &mut cmd_cache);
     // THE COMMIT POINT is the counters.json rewrite under the session's lock: a failed lock or write is an `Err`, so
-    // the settlement's record fails rather than being dropped with its call edge lost.
-    let Some(_held) = locked(&sd) else {
-        return Err("settle.record.counters_lock".to_string());
+    // the settlement's record fails rather than being dropped with its call edge lost. Reading once under the lock
+    // checks both `fx-applied` replay dedup and `last-dirty-probe-at` without redundant unlocked pre-reads; only when
+    // a dirty probe is actually due does the lock release around `git status` and re-acquire for commit.
+    let path = sd.join("counters.json");
+    let mut held = locked(&sd).ok_or_else(|| "settle.record.counters_lock".to_string())?;
+    let mut c = match read_counters(&path) {
+        Some(doc @ PyJson::Object(_)) => doc,
+        _ => PyJson::Object(Vec::new()),
     };
-    {
-        let path = sd.join("counters.json");
-        let mut c = match read(&path) {
-            Some(doc @ PyJson::Object(_)) => doc,
-            _ => PyJson::Object(Vec::new()),
-        };
-        if let Some(mark) = &mark {
-            if applied_marks(&c).contains(mark) {
-                return Ok(None);
+    if let Some(mark) = &mark {
+        if applied_marks(&c).contains(mark) {
+            return Ok(None);
+        }
+    }
+    let (mut probed, mut root) = (None, String::new());
+    if let Some((resolved_root, readonly, edit_tool, may_mutate)) = dirty_plan {
+        let cache_root = if resolved_root.is_empty() { event_wd.as_str() } else { resolved_root.as_str() };
+        if may_mutate {
+            mark_worktree_mutated(cache_root);
+        }
+        let window = env.seconds("record.dirty_probe_s", 30.0);
+        if probe_due(Some(&c), is_commit, window) {
+            c.set("last-dirty-probe-at", PyJson::Float(now()));
+            write_counters(&path, &c);
+            drop(held);
+            probed = git_dirty_cached(env, &event_wd, cache_root, is_commit, readonly, edit_tool);
+            if probed.is_some() {
+                root = if resolved_root.is_empty() { git_root(&event_wd) } else { resolved_root };
+            }
+            held = locked(&sd).ok_or_else(|| "settle.record.counters_lock".to_string())?;
+            c = match read_counters(&path) {
+                Some(doc @ PyJson::Object(_)) => doc,
+                _ => PyJson::Object(Vec::new()),
+            };
+            if let Some(mark) = &mark {
+                if applied_marks(&c).contains(mark) {
+                    return Ok(None);
+                }
             }
         }
+    }
+    {
         let int = |c: &PyJson, key: &str| py_int(c.get(key).filter(|v| py_truthy(Some(v))));
         c.set("passive-streak", PyJson::int(if forward { 0 } else { int(&c, "passive-streak") + 1 }));
         if !sidechain {
@@ -1119,9 +1391,9 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
             let start = marks.len().saturating_sub(window);
             c.set(APPLIED, PyJson::Array(marks[start..].iter().map(|s| PyJson::str(s)).collect()));
         }
-        write_checked(&path, &c)?;
+        write_counters_checked(&path, &c)?;
     }
-    drop(_held);
+    drop(held);
     if EDITS.contains(&tool) && !failed {
         let fp = ["file_path", "path", "notebook_path"].iter().map(|k| field(tin, k)).find(|v| !v.is_empty());
         if let Some(fp) = fp {
@@ -1470,6 +1742,11 @@ mod dirty_cache_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// A test that drops marks (one per root past [`WORKTREE_DIRTY_CACHE_MAX`]) unlinks the dropped roots' in-flight
+    /// probes, which can only send a caller around a flight. It takes this lock for writing and every other test here for
+    /// reading, so a drop never splits another test's coalescing mid-test.
+    static ROOT_GENS_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     fn fresh_dir(tag: &str) -> std::path::PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1570,6 +1847,7 @@ mod dirty_cache_tests {
 
     #[test]
     fn dirty_probe_dedups_across_sessions_and_readonly_bash_and_invalidates_on_change() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = fresh_dir("dedup-inval");
         let repo = dir.join("repo");
         init_clean_repo(&repo);
@@ -1624,6 +1902,7 @@ mod dirty_cache_tests {
 
     #[test]
     fn dirty_probe_skips_outside_git_and_honors_zero_window_and_symlink_fail_closed() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = fresh_dir("guards");
         let (shim, log) = make_counting_git_shim(&dir);
         let settings = BTreeMap::new();
@@ -1666,6 +1945,7 @@ mod dirty_cache_tests {
 
     #[test]
     fn mutating_bash_inside_window_invalidates_readonly_fast_path_for_subdir_edit() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = fresh_dir("subdir-mut");
         let repo = dir.join("repo");
         init_clean_repo(&repo);
@@ -1711,6 +1991,7 @@ mod dirty_cache_tests {
 
     #[test]
     fn linked_worktree_caches_and_invalidates_on_head_ref_move() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = fresh_dir("linked-wt");
         let main_repo = dir.join("main");
         init_clean_repo(&main_repo);
@@ -1749,6 +2030,7 @@ mod dirty_cache_tests {
 
     #[test]
     fn readonly_bash_classifier_fails_closed_on_mutations_and_redirects() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = fresh_dir("ro-cls");
         let mut settings = BTreeMap::new();
         settings.insert("assistant.command".to_string(), serde_json::json!(["codeassist", "pa"]));
@@ -1791,6 +2073,350 @@ mod dirty_cache_tests {
             assert!(!check(unsafe_cmd), "expected mutating/unsafe Bash: {unsafe_cmd}");
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_sessions_on_cold_worktree_coalesce_single_git_dirty_probe() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = fresh_dir("singleflight");
+        let repo = dir.join("repo");
+        init_clean_repo(&repo);
+
+        // Counting git shim gated by deterministic FIFOs so all 15 followers overlap the leader
+        // in flight without any wall-clock sleep.
+        let log = dir.join("git-spawns.log");
+        let once_dir = dir.join("sf-leader-once");
+        let entered_fifo = dir.join("sf-entered.fifo");
+        let release_fifo = dir.join("sf-release.fifo");
+        assert!(Command::new("mkfifo").arg(&entered_fifo).status().unwrap().success());
+        assert!(Command::new("mkfifo").arg(&release_fifo).status().unwrap().success());
+        let shim = dir.join("git-sf-shim.sh");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif mkdir '{}' 2>/dev/null; then\n  printf '1\\n' > '{}'\n  IFS= read -r _ < '{}'\nfi\nexec git \"$@\"\n",
+            log.display(),
+            once_dir.display(),
+            entered_fifo.display(),
+            release_fifo.display(),
+        );
+        fs::write(&shim, body).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let workers = 16usize;
+        let mut handles = Vec::with_capacity(workers);
+        // Launch leader first and wait on FIFO until it is inside `git_dirty`.
+        {
+            let dir = dir.clone();
+            let repo = repo.clone();
+            let shim = shim.clone();
+            handles.push(std::thread::spawn(move || {
+                let settings = BTreeMap::new();
+                let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+                let payload = bash_payload("s-sf-0", &repo, "git status --short");
+                with_git_bin(Some(&shim), || {
+                    record(&env, &payload, 1_700_000_001.0, None).unwrap()
+                });
+            }));
+        }
+        let sig = fs::read_to_string(&entered_fifo).expect("leader signals FIFO entry");
+        assert_eq!(sig.trim(), "1");
+
+        // Launch 15 cold sibling sessions on the same worktree while leader is in flight.
+        for i in 1..workers {
+            let dir = dir.clone();
+            let repo = repo.clone();
+            let shim = shim.clone();
+            handles.push(std::thread::spawn(move || {
+                let settings = BTreeMap::new();
+                let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+                let payload = bash_payload(&format!("s-sf-{i}"), &repo, "git status --short");
+                with_git_bin(Some(&shim), || {
+                    record(&env, &payload, 1_700_000_001.0 + i as f64, None).unwrap()
+                });
+            }));
+        }
+
+        let repo_root = repo.to_string_lossy().into_owned();
+        wait_for_dirty_flight_waiters(&repo_root, &shim, workers - 1);
+        fs::write(&release_fifo, "go\n").expect("release leader FIFO");
+        for h in handles {
+            h.join().expect("single-flight worker");
+        }
+
+        assert_eq!(
+            spawn_count(&log),
+            1,
+            "16 cold sessions sharing one worktree must coalesce onto 1 in-flight git status probe"
+        );
+        for i in 0..workers {
+            assert_eq!(
+                read_last_dirty(&dir, &format!("s-sf-{i}")),
+                Some(0),
+                "coalesced session s-sf-{i} must receive the leader's dirty=0 reading"
+            );
+        }
+
+        // A mutating Write arriving while an earlier probe is in flight must NOT coalesce onto
+        // the pre-mutation probe: it bumps WORKTREE_MUTATION_GEN and runs its own probe.
+        let repo2 = dir.join("repo-mut");
+        init_clean_repo(&repo2);
+        let log2 = dir.join("git-spawns-mut.log");
+        let once_dir = dir.join("leader-once");
+        let entered_fifo = dir.join("entered.fifo");
+        let release_fifo = dir.join("release.fifo");
+        assert!(Command::new("mkfifo").arg(&entered_fifo).status().unwrap().success());
+        assert!(Command::new("mkfifo").arg(&release_fifo).status().unwrap().success());
+        let shim2 = dir.join("git-mut-shim.sh");
+        let body2 = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif mkdir '{}' 2>/dev/null; then\n  printf '1\\n' > '{}'\n  IFS= read -r _ < '{}'\nfi\nexec git \"$@\"\n",
+            log2.display(),
+            once_dir.display(),
+            entered_fifo.display(),
+            release_fifo.display(),
+        );
+        fs::write(&shim2, body2).unwrap();
+        fs::set_permissions(&shim2, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir_l = dir.clone();
+        let repo_l = repo2.clone();
+        let shim_l = shim2.clone();
+        let leader = std::thread::spawn(move || {
+            let settings = BTreeMap::new();
+            let env = Env { global_dir: &dir_l, state_root: &dir_l, settings: &settings, home: None };
+            let payload = bash_payload("s-mut-leader", &repo_l, "git status --short");
+            with_git_bin(Some(&shim_l), || {
+                record(&env, &payload, 1_700_000_100.0, None).unwrap()
+            });
+        });
+
+        // Deterministic FIFO handshake: blocks until the leader is inside `git_dirty`.
+        let signal = fs::read_to_string(&entered_fifo).expect("leader signals entry on FIFO");
+        assert_eq!(signal.trim(), "1");
+
+        // Mutate the worktree and invoke a Write tool from another session while leader is in flight.
+        fs::write(repo2.join("a.txt"), "mutated\n").unwrap();
+        let settings = BTreeMap::new();
+        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+        with_git_bin(Some(&shim2), || {
+            record(
+                &env,
+                &write_payload("s-mut-writer", &repo2, &repo2.join("a.txt")),
+                1_700_000_101.0,
+                None,
+            )
+            .unwrap();
+        });
+        // Release the leader probe via FIFO.
+        fs::write(&release_fifo, "go\n").expect("release leader FIFO");
+        leader.join().expect("leader probe");
+
+        assert_eq!(
+            spawn_count(&log2),
+            2,
+            "a mutating Write arriving during an in-flight probe must not coalesce onto the pre-mutation probe"
+        );
+        assert_eq!(
+            read_last_dirty(&dir, "s-mut-writer"),
+            Some(1),
+            "mutating Write must observe dirty=1"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An Edit/Write caller never joins a dirty probe already in flight: it refuses a clean cached reading because it
+    /// just wrote, and a flight's leader can publish one from its cache re-check (an entry a probe begun before the
+    /// write put there). Here a flight planted at the current mutation generation never finishes, so an edit caller
+    /// that joined it waits on it; one that does not runs its own probe of the clean repo.
+    #[test]
+    fn an_edit_caller_never_joins_an_in_flight_dirty_probe() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = fresh_dir("edit-nojoin");
+        let repo = dir.join("repo");
+        init_clean_repo(&repo);
+        let root = repo.to_string_lossy().into_owned();
+        let key: WorktreeCacheKey = (root.clone(), None);
+        let flight = Arc::new(WorktreeDirtyFlight {
+            stat_key: git_stat_key(&repo).expect("a stat key for the clean repo"),
+            gen_before: worktree_root_gen(&root),
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        });
+        worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), Arc::clone(&flight));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, r) = (dir.clone(), root.clone());
+        std::thread::spawn(move || {
+            let settings = BTreeMap::new();
+            let env = Env { global_dir: &d, state_root: &d, settings: &settings, home: None };
+            let _ = tx.send(git_dirty_cached(&env, &r, &r, false, false, true));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        // Release the planted flight either way, so a caller that joined it ends.
+        worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+        *flight.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Some(true));
+        flight.done.notify_all();
+        assert_eq!(got.ok(), Some(Some(false)), "an edit caller must probe the clean repo itself, never wait on a flight");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A mutation in another worktree never splits this one's coalesced probe: the flight is joined at its own root's
+    /// mutation mark, the scope `mark_worktree_mutated` invalidates cache entries in. Under one process-wide
+    /// generation every mark anywhere sent this worktree's callers around its flight (the coalescing test above saw 0
+    /// of 15 waiters on a busy node). A read-only caller joins the planted flight and takes its answer (`true`, though
+    /// the repo is clean), so it never ran a probe of its own.
+    #[test]
+    fn a_mutation_in_another_worktree_does_not_split_a_coalesced_probe() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = fresh_dir("other-root-mark");
+        let repo = dir.join("repo");
+        init_clean_repo(&repo);
+        let root = repo.to_string_lossy().into_owned();
+        let key: WorktreeCacheKey = (root.clone(), None);
+        let flight = Arc::new(WorktreeDirtyFlight {
+            stat_key: git_stat_key(&repo).expect("a stat key for the clean repo"),
+            gen_before: worktree_root_gen(&root),
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        });
+        worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), Arc::clone(&flight));
+        mark_worktree_mutated(&format!("{root}-another-worktree"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, r) = (dir.clone(), root.clone());
+        std::thread::spawn(move || {
+            let settings = BTreeMap::new();
+            let env = Env { global_dir: &d, state_root: &d, settings: &settings, home: None };
+            let _ = tx.send(git_dirty_cached(&env, &r, &r, false, true, false));
+        });
+        // The join announces itself on the waiters condvar; a caller that went around the flight answers on rx instead.
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let mut early = None;
+        {
+            let (mu, cv) = worktree_dirty_waiters_cv();
+            let mut guard = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while flight.waiters.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                if let Ok(got) = rx.try_recv() {
+                    early = Some(got);
+                    break;
+                }
+                guard = cv.wait_timeout(guard, std::time::Duration::from_millis(50)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+        }
+        worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+        *flight.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Some(true));
+        flight.done.notify_all();
+        let got = early.or_else(|| rx.recv_timeout(std::time::Duration::from_secs(20)).ok());
+        assert_eq!(got, Some(Some(true)), "a read-only caller must join its worktree's flight past another worktree's mark");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave9_other_worktree_mutation_during_probe_does_not_poison_readonly_cache() {
+        let _gens = ROOT_GENS_TEST_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = fresh_dir("w9-cross-wt");
+        let repo = dir.join("repo-a");
+        init_clean_repo(&repo);
+        let log = dir.join("git-spawns.log");
+        let once_dir = dir.join("once");
+        let entered_fifo = dir.join("entered.fifo");
+        let release_fifo = dir.join("release.fifo");
+        assert!(Command::new("mkfifo").arg(&entered_fifo).status().unwrap().success());
+        assert!(Command::new("mkfifo").arg(&release_fifo).status().unwrap().success());
+        let shim = dir.join("git-shim.sh");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif mkdir '{}' 2>/dev/null; then\n  printf '1\\n' > '{}'\n  IFS= read -r _ < '{}'\nfi\nexec git \"$@\"\n",
+            log.display(),
+            once_dir.display(),
+            entered_fifo.display(),
+            release_fifo.display(),
+        );
+        fs::write(&shim, body).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir_l = dir.clone();
+        let repo_l = repo.clone();
+        let shim_l = shim.clone();
+        let leader = std::thread::spawn(move || {
+            let settings = BTreeMap::new();
+            let env = Env { global_dir: &dir_l, state_root: &dir_l, settings: &settings, home: None };
+            with_git_bin(Some(&shim_l), || {
+                record(&env, &bash_payload("s-a", &repo_l, "git status --short"), 1_700_000_001.0, None).unwrap()
+            });
+        });
+
+        assert_eq!(fs::read_to_string(&entered_fifo).unwrap().trim(), "1");
+        // Another seat mutates a completely different worktree while repo-a's probe is in flight.
+        mark_worktree_mutated(&dir.join("repo-b").to_string_lossy());
+        fs::write(&release_fifo, "go\n").unwrap();
+        leader.join().unwrap();
+        assert_eq!(spawn_count(&log), 1);
+
+        // Past the 30s probe window (45s < 300s readonly TTL): repo-a was never mutated, so readonly Bash must hit cache.
+        let repo_root = repo.to_string_lossy().into_owned();
+        backdate_probe_stamp(&dir, "s-a", 60.0);
+        test_age_worktree_cache(&repo_root, std::time::Duration::from_secs(45));
+        let settings = BTreeMap::new();
+        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+        with_git_bin(Some(&shim), || {
+            record(&env, &bash_payload("s-a", &repo, "git branch --show-current"), 1_700_000_065.0, None).unwrap();
+            backdate_probe_stamp(&dir, "s-a", 60.0);
+            record(&env, &bash_payload("s-a", &repo, "sort a.txt | uniq -c"), 1_700_000_070.0, None).unwrap();
+        });
+        assert_eq!(
+            spawn_count(&log),
+            1,
+            "mutation in repo-b during repo-a's probe must not poison repo-a's readonly cache"
+        );
+
+        let registered = fleetd_infra::heap::registered();
+        assert!(
+            registered.iter().any(|r| r.owner == "hooks.settle.worktree_dirty_cache" && r.bound.is_some()),
+            "hooks.settle.worktree_dirty_cache must be registered with finite bound"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A root whose mark was dropped from the bounded map never reads back 0: a flight begun before that root's last
+    /// mutation must not be joined after the drop. Here the flight is planted at the root's unmarked value, the root is
+    /// marked, then enough other roots are marked to drop it; a read-only caller must probe the clean repo itself
+    /// rather than wait on (and take the stale answer of) the pre-mutation flight.
+    #[test]
+    fn a_dropped_root_mark_never_rejoins_a_pre_mutation_flight() {
+        let _gens = ROOT_GENS_TEST_LOCK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = fresh_dir("dropped-root-mark");
+        let repo = dir.join("repo");
+        init_clean_repo(&repo);
+        let root = repo.to_string_lossy().into_owned();
+        let key: WorktreeCacheKey = (root.clone(), None);
+        let flight = Arc::new(WorktreeDirtyFlight {
+            stat_key: git_stat_key(&repo).expect("a stat key for the clean repo"),
+            gen_before: worktree_root_gen(&root),
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        });
+        worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), Arc::clone(&flight));
+        mark_worktree_mutated(&root);
+        for i in 0..=WORKTREE_DIRTY_CACHE_MAX {
+            mark_worktree_mutated(&format!("{root}-other-{i}"));
+        }
+        assert!(
+            !worktree_root_gens().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&root),
+            "the root's mark was dropped"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, r) = (dir.clone(), root.clone());
+        std::thread::spawn(move || {
+            let settings = BTreeMap::new();
+            let env = Env { global_dir: &d, state_root: &d, settings: &settings, home: None };
+            let _ = tx.send(git_dirty_cached(&env, &r, &r, false, true, false));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        worktree_dirty_inflight().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+        *flight.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Some(true));
+        flight.done.notify_all();
+        assert_eq!(got.ok(), Some(Some(false)), "a caller must not join a flight begun before its root's dropped mark");
         let _ = fs::remove_dir_all(&dir);
     }
 }

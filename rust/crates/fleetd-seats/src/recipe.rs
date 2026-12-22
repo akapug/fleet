@@ -2068,8 +2068,18 @@ pub fn wall_regex(record: &serde_json::Map<String, serde_json::Value>, settings:
 }
 
 pub fn wall_zone(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn Settings) -> Result<Option<String>, Error> {
-    let Some(cli) = program_row(record).filter(|f| f.harness == VENDOR_CLI).and_then(|f| f.cli) else { return Ok(None); };
-    Ok(crate::health::vendor_zone(cli, &word_list(settings, "seats.vendor_reset_zone")?))
+    if program_row(record).filter(|f| f.harness == VENDOR_CLI).and_then(|f| f.cli).is_none() { return Ok(None); }
+    Ok(zone_of(record, &word_list(settings, ZONE_KEY)?))
+}
+
+/// `seats.vendor_reset_zone`: the `<provider>=<IANA zone>` words a vendor CLI's bare reset clock is read in.
+pub const ZONE_KEY: &str = "seats.vendor_reset_zone";
+
+/// [`wall_zone`] over words a caller already read (the gather's own settings reader): the one zone every wall reader of
+/// a seat reads its reset in.
+pub fn zone_of(record: &serde_json::Map<String, serde_json::Value>, zones: &[String]) -> Option<String> {
+    let cli = program_row(record).filter(|f| f.harness == VENDOR_CLI).and_then(|f| f.cli)?;
+    crate::health::vendor_zone(cli, zones)
 }
 
 pub fn dismiss_key(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn Settings) -> Result<Option<String>, Error> {
@@ -2703,6 +2713,11 @@ pub fn with_model(
 
 /// The record fields that make a vendor seat's launch line run `model`, the ONE aimer every writer and every start
 /// shares (`fleet seat set --model`, `fleet seat model`, and the start a relaunch, resume or wake builds).
+pub fn same_model(a: &str, b: &str) -> bool {
+    let under = |bare: &str, full: &str| !bare.contains('/') && full.rsplit_once('/').is_some_and(|(_, tail)| tail == bare);
+    a == b || under(a, b) || under(b, a)
+}
+
 pub fn aim_at_model(
     record: &serde_json::Map<String, serde_json::Value>,
     model: &str,
@@ -2711,12 +2726,11 @@ pub fn aim_at_model(
     let command = record.get("agent_cmd").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty());
     let model_file = record.get("cli").and_then(|v| v.as_str()).is_some_and(|cli| MODEL_FILE_CLIS.contains(&cli));
     if command.is_none() && !model_file { return Ok(only_model()); }
-    // THE LINE KEEPS ITS OWN SPELLING: a record id is the line's model under a provider prefix, so a line naming the
-    // record's last segment already runs it and is left as written, and a line that spells no prefix is aimed at the
-    // last segment.
+    // THE LINE KEEPS ITS OWN SPELLING: a line already running the record's model ([`same_model`]) is left as written, and a
+    // line that spells no prefix is aimed at the record's last segment.
     let bare = model.rsplit('/').next().unwrap_or(model);
     let spelled = match command.and_then(|c| launch_model(&split_words(c).ok()?)) {
-        Some(old) if old == model || old == bare => return Ok(only_model()),
+        Some(old) if same_model(&old, model) => return Ok(only_model()),
         Some(old) if !old.contains('/') => bare,
         _ => model,
     };

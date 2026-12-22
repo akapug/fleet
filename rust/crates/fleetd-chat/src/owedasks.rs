@@ -11,12 +11,12 @@ use crate::render::{launder, py_str, truthy};
 use crate::store::{slug, ChatStore, DM_PREFIX};
 use fleetd_infra::fs::LockGuard;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const FAMILY: &str = "owedask";
@@ -27,21 +27,23 @@ const OWED_CACHE_MAX: usize = 256;
 
 type Acks = AckMap;
 
-struct OwedEntry {
-    tick: u64,
-    stamp: crate::statkey::Stamp,
-    doc: Arc<Map<String, Value>>,
+static OWED_CACHE: OnceLock<crate::statkey::StatCache<Arc<Map<String, Value>>>> = OnceLock::new();
+
+fn owed_cache() -> &'static crate::statkey::StatCache<Arc<Map<String, Value>>> {
+    OWED_CACHE.get_or_init(|| crate::statkey::StatCache::with_cap(OWED_CACHE_MAX))
 }
 
-#[derive(Default)]
-struct OwedCache {
-    tick: u64,
-    entries: HashMap<PathBuf, OwedEntry>,
-}
-
-fn owed_cache() -> &'static Mutex<OwedCache> {
-    static CACHE: OnceLock<Mutex<OwedCache>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+/// Heap census reading for the bounded write-through + settled `owed.<slug>` ledger cache.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    let Some(cache) = OWED_CACHE.get() else {
+        return Vec::new();
+    };
+    vec![cache.census_reading(
+        "chat.owedasks.cache",
+        "owedasks.rs:OWED_CACHE",
+        "OWED_CACHE_MAX",
+        |doc| fleetd_infra::heap::HeapSize::heap_bytes(&**doc),
+    )]
 }
 
 fn empty_owed_doc() -> Arc<Map<String, Value>> {
@@ -50,9 +52,7 @@ fn empty_owed_doc() -> Arc<Map<String, Value>> {
 }
 
 fn evict_owed_cache(path: &Path) {
-    if let Ok(mut guard) = owed_cache().lock() {
-        guard.entries.remove(path);
-    }
+    owed_cache().remove(path);
 }
 
 /// The settings the ledger reads (`chat.owed_ask_after_s`, `chat.owed_ask_horizon_s`, `chat.owed_ask_scan_every_s`,
@@ -115,13 +115,8 @@ fn load(path: &Path) -> Result<Map<String, Value>, String> {
     Ok(read_ledger(path)?.map_or_else(Map::new, |(m, _)| m))
 }
 
-fn next_tick(guard: &mut OwedCache) -> u64 {
-    guard.tick = guard.tick.wrapping_add(1);
-    guard.tick
-}
-
-/// Settled `statkey`-validated shared view of `owed.<slug>` for hot-path `due()` reads.
-/// Never caches absence, errors, or racy writes; opens `O_NOFOLLOW` and never holds the cache lock across I/O.
+/// Settled `statkey`-validated + inode-verified write-through shared view of `owed.<slug>` for hot-path `due()` reads.
+/// Never caches absence, errors, symlinks, or external racy writes; opens `O_NOFOLLOW` and never holds the cache lock across I/O.
 fn load_shared(path: &Path) -> Result<Arc<Map<String, Value>>, String> {
     let pre_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -131,16 +126,15 @@ fn load_shared(path: &Path) -> Result<Arc<Map<String, Value>>, String> {
         }
         Err(e) => return Err(format!("OSError: {e}")),
     };
-    if let Some(stamp) = crate::pending::settled_regular_stamp(&pre_meta) {
-        if let Ok(mut guard) = owed_cache().lock() {
-            if let Some(doc) = guard.entries.get(path).filter(|e| e.stamp == stamp).map(|e| Arc::clone(&e.doc)) {
-                let tick = next_tick(&mut guard);
-                if let Some(entry) = guard.entries.get_mut(path) {
-                    entry.tick = tick;
-                }
+    if pre_meta.file_type().is_file() {
+        if let Some(stamp) = crate::statkey::checked_stamp_of(&pre_meta) {
+            let settled = crate::statkey::is_settled(stamp);
+            if let Some(doc) = owed_cache().get(path, stamp, settled) {
                 return Ok(doc);
             }
         }
+    } else {
+        evict_owed_cache(path);
     }
     let Some((m, meta)) = read_ledger(path)? else {
         evict_owed_cache(path);
@@ -148,27 +142,28 @@ fn load_shared(path: &Path) -> Result<Arc<Map<String, Value>>, String> {
     };
     let doc = Arc::new(m);
     if let Some(stamp) = crate::pending::settled_regular_stamp(&meta) {
-        if let Ok(mut guard) = owed_cache().lock() {
-            if !guard.entries.contains_key(path) && guard.entries.len() >= OWED_CACHE_MAX {
-                if let Some(oldest) = guard.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
-                    guard.entries.remove(&oldest);
-                }
-            }
-            let tick = next_tick(&mut guard);
-            guard.entries.insert(path.to_path_buf(), OwedEntry { tick, stamp, doc: Arc::clone(&doc) });
-        }
+        owed_cache().put_settled(path.to_path_buf(), stamp, Arc::clone(&doc));
     }
     Ok(doc)
 }
 
 /// `_save`: `json.dumps(data, sort_keys=True)`, written whole and renamed over (folder 0700).
+/// Populates the inode-verified write-through cache so immediate `PostToolUse` `due()` reads within the 2 s
+/// racy window serve from memory. Writers publish by atomic replacement under the seat lock.
 fn save(path: &Path, data: &Map<String, Value>) -> Result<(), String> {
+    let (ino, len) = write_ledger(path, data)?;
+    owed_cache().put_written(path, Arc::new(data.clone()), ino, len);
+    Ok(())
+}
+
+// Floor and cursor mirrors have no shared reader. Do not evict hot owed ledgers for them.
+fn write_ledger(path: &Path, data: &Map<String, Value>) -> Result<(u64, u64), String> {
     let dir = path.parent().ok_or("owedasks.save: no directory")?;
     make_dir(dir).map_err(|e| format!("owedasks.save.mkdir: {e}"))?;
     let text = fleetd_infra::pyjson::dumps_spaced(&fleetd_infra::pyjson::PyJson::from(&Value::Object(data.clone())));
-    crate::store::atomic_write(path, text.as_bytes()).map_err(|e| format!("owedasks.save: {e}"))?;
-    evict_owed_cache(path);
-    Ok(())
+    let bytes = text.as_bytes();
+    let ino = crate::store::atomic_write_ino(path, bytes).map_err(|e| format!("owedasks.save: {e}"))?;
+    Ok((ino, bytes.len() as u64))
 }
 
 fn make_dir(dir: &Path) -> std::io::Result<()> {
@@ -552,7 +547,7 @@ pub struct Scanned {
 fn commit(store: &ChatStore, seat: &str, state: &Map<String, Value>, scanned: Option<&Scanned>) -> Result<(), String> {
     save(&ledger_path(store, seat, "owed"), state)?;
     let Some(scanned) = scanned else { return Ok(()) };
-    save(&ledger_path(store, seat, "floor"), &scanned.floor)?;
+    write_ledger(&ledger_path(store, seat, "floor"), &scanned.floor)?;
     if let Some(Value::Object(cursor)) = state.get("cursor") {
         let mut mirror = cursor.clone();
         if let Some(Value::Object(rooms)) = mirror.get_mut("rooms") {
@@ -568,7 +563,7 @@ fn commit(store: &ChatStore, seat: &str, state: &Map<String, Value>, scanned: Op
                 }
             }
         }
-        let _ = save(&ledger_path(store, seat, "cur"), &mirror);
+        let _ = write_ledger(&ledger_path(store, seat, "cur"), &mirror);
     }
     Ok(())
 }
@@ -856,13 +851,13 @@ fn ack_map(store: &ChatStore, room: &str) -> Arc<Acks> {
 }
 
 /// `_acked(aid, room, names, sender)`: the seat (under any of its names) acked the ask, or its sender withdrew it.
-fn acked(by: Option<&BTreeSet<Option<String>>>, sender: Option<&Value>, names: &[String]) -> bool {
+fn acked(by: Option<crate::pending::AckTokens<'_>>, sender: Option<&Value>, names: &[String]) -> bool {
     let Some(by) = by.filter(|by| !by.is_empty()) else { return false };
     let withdrawn = match sender {
-        None | Some(Value::Null) => by.iter().any(|t| t.as_deref().is_some_and(|t| t.starts_with("withdrawn:"))),
-        Some(sender) => str_of(Some(sender)).and_then(canonical).is_some_and(|c| by.contains(&Some(format!("withdrawn:{c}")))),
+        None | Some(Value::Null) => by.iter().any(|t| t.is_some_and(|t| t.starts_with("withdrawn:"))),
+        Some(sender) => str_of(Some(sender)).and_then(canonical).is_some_and(|c| by.contains_str(&format!("withdrawn:{c}"))),
     };
-    withdrawn || names.iter().filter_map(|n| canonical(n)).any(|c| by.contains(&Some(c)))
+    withdrawn || names.iter().filter_map(|n| canonical(n)).any(|c| by.contains_str(&c))
 }
 
 /// `read._ROW_ID.fullmatch(aid)`: 8 to 64 lowercase hex digits.
@@ -983,6 +978,18 @@ mod tests {
 
     fn asks(store: &ChatStore) -> Map<String, Value> {
         load(&ledger_path(store, "bob", "owed")).unwrap().get("asks").and_then(Value::as_object).cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn wave7_only_the_due_ledger_uses_a_cache_slot() {
+        let (root, store) = chat("cache-slots");
+        assert!(work(&store, "bob", &["bob".into()], &[], true, NOW, &limits(0)).unwrap());
+        for kind in ["owed", "floor", "cur"] {
+            let path = ledger_path(&store, "bob", kind);
+            let stamp = crate::statkey::stamp_of(&fs::symlink_metadata(&path).unwrap());
+            assert_eq!(owed_cache().get(&path, stamp, false).is_some(), kind == "owed", "{kind}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn ts(at: f64) -> String {
@@ -1485,9 +1492,14 @@ mod tests {
         assert!(work(&store, "bob", &names, &[], true, NOW + 20.0, &cap_lim).unwrap());
         assert!(asks(&store).is_empty());
 
+        // Keep the checkpoint inode allocated through both cuts. If the filesystem
+        // immediately reuses it, the ledger sees a shrink of the same file and
+        // correctly rescans from zero rather than following a distinct generation.
+        let _checkpoint = fs::File::open(root.join("main.jsonl")).unwrap();
         rotate_room(&root, &store, cut2, true);
         let first_line_len = fs::read(root.join("main.jsonl")).unwrap().iter().position(|&b| b == b'\n').unwrap() + 1;
         let (hop_dev, hop_ino) = rotate_room(&root, &store, first_line_len, true);
+        assert_ne!((hop_dev, hop_ino), (new_dev, new_ino), "two distinct cut generations");
         let hop_size = fs::metadata(root.join("main.jsonl")).unwrap().len();
         assert!(work(&store, "bob", &names, &[], true, NOW + 30.0, &cap_lim).unwrap());
         let owed2 = load(&ledger_path(&store, "bob", "owed")).unwrap();

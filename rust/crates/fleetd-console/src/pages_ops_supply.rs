@@ -1,6 +1,6 @@
 
 use crate::backing::PageData;
-use crate::pages_b1::code_path;
+use crate::pages_b1::{code, code_path};
 use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qopt, queue_count_words, row_window, same_cli, sopt, sv_any, unknown_panel, uopt, val_str};
 use crate::render::{ago_words, esc, utc_ymdhm};
 use serde_json::{Map, Value};
@@ -269,7 +269,7 @@ fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>) -> String {
         None => esc(sopt(r, "summary").or_else(|| sopt(r, "description")).or_else(|| sopt(r, "why")).unwrap_or("")),
     };
     let lnk = |p: String, t: &str| format!(r#"<a href="{}">{}</a>"#, esc(&p), esc(t));
-    format!(r#"<div class="node"><h3><span class="pill {tone}">{}{}</span> {}{ret}{also}</h3><p class="sub">{}</p><dl><dt>Team</dt><dd>{}</dd><dt>Work</dt><dd>{}</dd><dt>Burn-down</dt><dd>{}</dd><dt>Lanes</dt><dd>{}</dd><dt>Last land</dt><dd>{}</dd><dt>Ship</dt><dd>{}</dd><dt>Activity</dt><dd>{}</dd></dl><p class="sub">{}</p>{change}</div>"#, esc(col), if authored { " SET" } else { "" }, esc(name), esc(&said), lnk(format!("/team?project={own_q}"), &team_line), lnk(format!("/work?project={own_q}"), &work_line), esc(&burndown_line(r.get("burndown"))), lnk(format!("/lanes?project={home_q}"), &lane_line), lnk(format!("/landed?project={home_q}"), &land_line), esc(&ship_line), esc(&seen), foot_html)
+    format!(r#"<div class="node"><h3><span class="pill {tone}">{}{}</span> {}{ret}{also}</h3><p class="sub">{}</p><dl><dt>Team</dt><dd>{}</dd><dt>Work</dt><dd>{}</dd><dt>Burn-down</dt><dd>{}</dd><dt>Lanes</dt><dd>{}</dd><dt>Last land</dt><dd>{}</dd><dt>Ship</dt><dd>{}</dd><dt>Activity</dt><dd>{}</dd></dl><p class="sub">{}</p>{change}</div>"#, esc(col), if authored { " SET" } else { "" }, esc(name), esc(&said), lnk(format!("/seats?group=project&project={own_q}"), &team_line), lnk(format!("/work?project={own_q}"), &work_line), esc(&burndown_line(r.get("burndown"))), lnk(format!("/lanes?project={home_q}"), &lane_line), lnk(format!("/landed?project={home_q}"), &land_line), esc(&ship_line), esc(&seen), foot_html)
 }
 
 fn fab_now_html(card: &Value) -> String {
@@ -332,7 +332,7 @@ fn draw_pulse(data: &PageData) -> String {
     // Per-seat mood rows moved to /roster and are intentionally ignored here.
     let snap = pulse_snapshot(data);
     let age = age_phrase(snap.unwrap_or(&Value::Null), data);
-    let mut tiles = tile("/roster", "Agent roster", "every seat", "harness, model, project, cred home, a dot per capability, its last turn and its automatic fold, with each seat's own word and face", false);
+    let mut tiles = tile("/seats", "Agent roster", "every seat", "harness, model, project, cred home, a dot per capability, its last turn and its automatic fold, with each seat's own word and face", false);
     let cap = snap.and_then(|s| s.get("capacity").or_else(|| (s.get("hub").is_some() && s.get("pools").is_some()).then_some(s)));
     let (pace, pace_warn) = if let Some((c, hub, pools)) = cap.and_then(|c| Some((c, c.get("hub").filter(|v| v.is_object())?, c.get("pools").filter(|v| v.is_object())?))) {
         let idle = fopt(hub, "idle_pct");
@@ -386,7 +386,7 @@ fn draw_pulse(data: &PageData) -> String {
         tiles.push_str(&tile("/capacity", "Free lanes", l.and_then(|x| sopt(x, "state")).unwrap_or("UNKNOWN"), l.and_then(|x| sopt(x, "why")).unwrap_or("capacity is reported per seat"), true));
     }
     let pb = if pace_warn { format!(r#"<p class="notice warn">{}</p>"#, crate::decisions::free_text(&pace)) } else { format!(r#"<p class="sub">{}</p>"#, crate::decisions::free_text(&pace)) };
-    format!(r#"<h1>Pulse <small>how the fleet is running, beside what the machines read, {age}; each seat's own word and dots are on the <a href="/roster">Agent roster</a></small></h1><div class="tiles">{tiles}</div><h2 id="pace">Capacity and pace</h2>{pb}{}"#, same_cli(&["fleet capacity; fleet burn; this page with ?format=json"]))
+    format!(r#"<h1>Pulse <small>how the fleet is running, beside what the machines read, {age}; each seat's own word and dots are on the <a href="/seats">Agent roster</a></small></h1><div class="tiles">{tiles}</div><h2 id="pace">Capacity and pace</h2>{pb}{}"#, same_cli(&["fleet capacity; fleet burn; this page with ?format=json"]))
 }
 
 pub(crate) fn is_pulse_snapshot(v: &Value) -> bool {
@@ -571,11 +571,11 @@ fn quota_pool_card(p: &Value, reset_inv: Option<&Value>, door: Option<&str>) -> 
             let pn = fopt(a, "pool_pct").map_or_else(String::new, |v| format!("; counts {} in the pool", pct_str(Some(v))));
             let ag = aged_text(a);
             let an = if ag.is_empty() { String::new() } else { format!("; last reading {ag}") };
-            format!(r#"<tr><td data-l="Account">{}</td><td colspan="4" class="sub">not drawn: {}{}{}</td>{}</tr>"#, esc(lbl), esc(why), esc(&pn), esc(&an), banked_td)
+            format!(r#"<tr><td data-l="Account">{}</td><td colspan="4" class="sub">not drawn: {}{}{}</td>{}</tr>"#, break_identities(lbl), esc(why), esc(&pn), esc(&an), banked_td)
         } else {
             let rate = fopt(a, "use_pct_per_h").map_or_else(|| "--".into(), |v| format!("{v:.1}%"));
             let rst = a.get("reset_h").and_then(Value::as_str).map_or_else(|| fopt(a, "reset_h").map_or_else(|| "--".into(), fleetd_infra::time::span_hours), String::from);
-            format!(r#"<tr><td data-l="Account">{}</td><td class="num" data-l="Its own left">{}</td><td class="num" data-l="Counts in the pool">{}</td><td class="num" data-l="Resets in">{}</td><td class="num" data-l="Use an hour">{}</td>{}</tr>"#, esc(lbl), pct_str(fopt(a, "left_pct")), share_str(a), esc(&rst), esc(&rate), banked_td)
+            format!(r#"<tr><td data-l="Account">{}</td><td class="num" data-l="Its own left">{}</td><td class="num" data-l="Counts in the pool">{}</td><td class="num" data-l="Resets in">{}</td><td class="num" data-l="Use an hour">{}</td>{}</tr>"#, break_identities(lbl), pct_str(fopt(a, "left_pct")), share_str(a), esc(&rst), esc(&rate), banked_td)
         }
     }).collect();
     let tbl = if rows.is_empty() { String::new() } else { format!(r#"<div class="scroll"><table class="cols cols-quota labelled"><thead><tr><th>Account</th><th>Its own left</th><th>Counts in the pool</th><th>Resets in</th><th>Use an hour</th>{}</tr></thead><tbody>{rows}</tbody></table></div>"#, banked_th) };
@@ -592,7 +592,7 @@ fn flat_family_card(fam: &str, accts: &[&Value], door: Option<&str>) -> String {
             let rc = redeem_cell(uopt(a, "banked_resets").unwrap_or(0), &pick(a, &["member_key", "id", "member", "account", "name"]), door);
             format!(r#"<td class="nowrap" data-l="Banked resets">{}</td>"#, if rc.is_empty() { r#"<span class="sub">none</span>"#.to_owned() } else { rc })
         } else { String::new() };
-        format!(r#"<tr><td data-l="Account">{}</td><td class="num" data-l="Its own left">{}</td><td class="num" data-l="Counts in the pool">{}</td><td class="num" data-l="Resets in">{}</td><td class="num" data-l="Use an hour">{}</td>{}</tr>"#, esc(&pick(a, &["account", "label", "name", "id"])), esc(&pick(a, &["left", "remaining"])), esc(&pick(a, &["pool"])), esc(&pick(a, &["resets_in", "resets"])), esc(&pick(a, &["use_per_hour", "rate"])), banked_td)
+        format!(r#"<tr><td data-l="Account">{}</td><td class="num" data-l="Its own left">{}</td><td class="num" data-l="Counts in the pool">{}</td><td class="num" data-l="Resets in">{}</td><td class="num" data-l="Use an hour">{}</td>{}</tr>"#, break_identities(&pick(a, &["account", "label", "name", "id"])), esc(&pick(a, &["left", "remaining"])), esc(&pick(a, &["pool"])), esc(&pick(a, &["resets_in", "resets"])), esc(&pick(a, &["use_per_hour", "rate"])), banked_td)
     }).collect();
     format!(r#"<div class="node"><h3>{} <span class="pill ok">pool</span></h3><p class="sub">{} account{}</p><div class="scroll"><table class="cols cols-quota labelled"><thead><tr><th>Account</th><th>Its own left</th><th>Counts in the pool</th><th>Resets in</th><th>Use an hour</th>{}</tr></thead><tbody>{rows}</tbody></table></div></div>"#, esc(fam), accts.len(), if accts.len() == 1 { "" } else { "s" }, banked_th)
 }
@@ -656,7 +656,7 @@ fn draw_supply(doc: &Value, door: Option<&str>, query: &Map<String, Value>) -> S
                 let plan_s = match uopt(r, "count") { Some(c) if c != 1 => format!("{} x{c}", sopt(r, "plan").unwrap_or("")), _ => sopt(r, "plan").unwrap_or("").to_owned() };
                 let price = r.get("price_month").and_then(val_num_or_str).map_or_else(|| "not set".into(), |p| format!("${p}"));
                 let nf = sopt(r, "not_for").map_or_else(String::new, |s| format!("Not for: {s}"));
-                format!(r#"<tr><td data-l="Account">{}{edit}<p class="sub">{}</p></td><td data-l="Plan">{}</td><td data-l="A month">{}</td><td data-l="What it is for">{}<p class="sub">{}</p></td></tr>"#, esc(id), esc(sopt(r, "vendor").unwrap_or("")), esc(&plan_s), esc(&price), esc(sopt(r, "good_for").unwrap_or("")), esc(&nf))
+                format!(r#"<tr><td data-l="Account">{}{edit}<p class="sub">{}</p></td><td data-l="Plan">{}</td><td data-l="A month">{}</td><td data-l="What it is for">{}<p class="sub">{}</p></td></tr>"#, code(id), esc(sopt(r, "vendor").unwrap_or("")), esc(&plan_s), esc(&price), esc(sopt(r, "good_for").unwrap_or("")), esc(&nf))
             }).collect();
             let add = door.map_or_else(String::new, |d| format!(r#"<p><a class="button" href="{}">Add an account</a></p>"#, esc(&format!("{d}forms?account="))));
             out.push_str(&format!(r#"<details{}><summary>Accounts we pay for <small>{} rows, about ${} a month</small></summary>{nav}<div class="scroll"><table class="labelled cols"><thead><tr><th>Account</th><th>Plan</th><th>A month</th><th>What it is for</th></tr></thead><tbody>{rows}</tbody></table></div>{add}</details>"#, if query.contains_key("accounts_page") { " open" } else { "" }, all.len(), fmt_g(fopt(acc, "monthly").unwrap_or(0.0))));

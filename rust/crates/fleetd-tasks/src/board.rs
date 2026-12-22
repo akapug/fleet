@@ -158,15 +158,41 @@ impl Env {
     }
 }
 
-/// What one call reads beside the repositories: the state root, the settings, the custody book's grants, the caller.
+/// What one call reads beside the repositories: the state root, the gate, the settings, the custody book's grants, the caller.
 struct Ctx<'a> {
     env: &'a Env,
+    gate: &'a crate::boardgate::Gate,
+    what: &'a str,
     st: &'a Settings,
     actor: Option<&'a str>,
     grants: Grants,
     git: Git,
     walk: Git,
     err: Vec<String>,
+}
+
+impl Ctx<'_> {
+    /// Briefly acquire the shared resident lock for one bounded repository step, then release it back between worktrees.
+    fn with_repo<T>(&self, root: &Path, common: &Path, f: impl FnOnce(&mut Repo) -> T) -> T {
+        let caps = Caps {
+            sequence: self.st.board.sequence_cap,
+            twin_window: self.st.board.twin_window,
+            cherry: self.st.board.cherry_cap,
+        };
+        let (git, walk) = (Git { timeout: self.git.timeout }, Git { timeout: self.walk.timeout });
+        self.gate.with_resident(self.what, self.st, |resident| {
+            let mut repo = Repo::new(
+                resident.kept(self.st),
+                &git,
+                &walk,
+                root.to_path_buf(),
+                common.to_path_buf(),
+                caps,
+                self.st.board.watch_max,
+            );
+            f(&mut repo)
+        })
+    }
 }
 
 /// The answer when the words stop before any walk (help, or a refusal of the words), which needs no board.
@@ -180,17 +206,35 @@ pub(crate) fn stops(args: &[String]) -> Option<Say> {
     Some(say.fail(code, &line))
 }
 
-/// `fab work list ARGS` in `cwd` for `actor`: one walk, on the thread crate::boardgate gives it.
-pub(crate) fn list(env: &Env, resident: &mut Resident, st: &Settings, args: &[String], cwd: &str, actor: Option<&str>) -> Say {
-    crate::git::with_scoped_bin(env.root(), st.git_bin.as_deref(), || list_inner(env, resident, st, args, cwd, actor))
+/// `fab work list ARGS` in `cwd` for `actor`: one walk, yielding the resident lock between worktrees (and during
+/// per-worktree git subprocesses) so no concurrent reader is stalled behind a multi-worktree refill.
+pub(crate) fn list_gated(
+    env: &Env,
+    gate: &crate::boardgate::Gate,
+    what: &str,
+    st: &Settings,
+    args: &[String],
+    cwd: &str,
+    actor: Option<&str>,
+) -> Say {
+    crate::git::with_scoped_bin(env.root(), st.git_bin.as_deref(), || {
+        list_inner(env, gate, what, st, args, cwd, actor)
+    })
 }
 
-fn list_inner(env: &Env, resident: &mut Resident, st: &Settings, args: &[String], cwd: &str, actor: Option<&str>) -> Say {
+fn list_inner(
+    env: &Env,
+    gate: &crate::boardgate::Gate,
+    what: &str,
+    st: &Settings,
+    args: &[String],
+    cwd: &str,
+    actor: Option<&str>,
+) -> Say {
     if let Some(say) = stops(args) {
         return say;
     }
     let mut say = Say::default();
-    resident.kept.set_bounds(bounds(st));
     let repo = flag(args, "--repo");
     let everywhere = args.iter().any(|a| a == "--all");
     let start = Path::new(cwd).join(repo.unwrap_or(cwd));
@@ -202,6 +246,8 @@ fn list_inner(env: &Env, resident: &mut Resident, st: &Settings, args: &[String]
     let unread = read.as_ref().err().cloned();
     let mut ctx = Ctx {
         env,
+        gate,
+        what,
         st,
         actor: actor.filter(|n| !n.is_empty()),
         grants: read.unwrap_or(Grants { rows: Map::new(), now: crate::clock::now() }),
@@ -211,9 +257,9 @@ fn list_inner(env: &Env, resident: &mut Resident, st: &Settings, args: &[String]
     };
     let json = args.iter().any(|a| a == "--json");
     let (code, out) = if everywhere {
-        all(&mut ctx, &mut resident.kept, json, unread.as_deref())
+        all(&mut ctx, json, unread.as_deref())
     } else {
-        one(&mut ctx, &mut resident.kept, &root.expect("checked above"), json, unread.as_deref())
+        one(&mut ctx, &root.expect("checked above"), json, unread.as_deref())
     };
     if !out.is_empty() {
         say.out(out.strip_suffix('\n').unwrap_or(&out));
@@ -258,7 +304,7 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.get(at + 1).map(String::as_str).filter(|v| !v.starts_with('-'))
 }
 
-fn all(ctx: &mut Ctx, kept: &mut Kept, json: bool, unread: Option<&str>) -> (i32, String) {
+fn all(ctx: &mut Ctx, json: bool, unread: Option<&str>) -> (i32, String) {
     let path = ctx.env.root().join("registry.json");
     let projects = match fleetd_infra::fs::shared_target(&path)
         .and_then(|p| fleetd_infra::fs::read_regular(&p))
@@ -283,7 +329,7 @@ fn all(ctx: &mut Ctx, kept: &mut Kept, json: bool, unread: Option<&str>) -> (i32
             continue;
         }
         let mark = ctx.err.len();
-        let (code, board, doc) = render(ctx, kept, Path::new(path), json, unread);
+        let (code, board, doc) = render(ctx, Path::new(path), json, unread);
         if json {
             match doc {
                 Some(doc) => {
@@ -322,8 +368,8 @@ fn all(ctx: &mut Ctx, kept: &mut Kept, json: bool, unread: Option<&str>) -> (i32
     (0, out)
 }
 
-fn one(ctx: &mut Ctx, kept: &mut Kept, root: &Path, json: bool, unread: Option<&str>) -> (i32, String) {
-    let (code, out, _) = render(ctx, kept, root, json, unread);
+fn one(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32, String) {
+    let (code, out, _) = render(ctx, root, json, unread);
     (code, out)
 }
 
@@ -399,16 +445,13 @@ fn int(n: impl ToString) -> PyJson {
     PyJson::Int(n.to_string())
 }
 
-fn render(ctx: &mut Ctx, kept: &mut Kept, root: &Path, json: bool, unread: Option<&str>) -> (i32, String, Option<Payload>) {
+fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32, String, Option<Payload>) {
     let root_text = root.display().to_string();
     let Some((_, common)) = vcs::common_of(root) else {
         ctx.err.push(format!("fab work: lane board UNKNOWN — {} is no readable checkout", root_text));
         return (1, String::new(), None);
     };
-    let caps = Caps { sequence: ctx.st.board.sequence_cap, twin_window: ctx.st.board.twin_window, cherry: ctx.st.board.cherry_cap };
-    let (git, walk) = (Git { timeout: ctx.git.timeout }, Git { timeout: ctx.walk.timeout });
-    let mut repo = Repo::new(kept, &git, &walk, root.to_path_buf(), common.clone(), caps, ctx.st.board.watch_max);
-    let listed = repo.text_raw(&["worktree", "list", "--porcelain", "-z"]);
+    let listed = ctx.with_repo(root, &common, |repo| repo.text_raw(&["worktree", "list", "--porcelain", "-z"]));
     let (registered, registry_error) = match worktrees(&listed) {
         Ok(rows) => (rows, None),
         Err(why) => (Vec::new(), Some(why)),
@@ -417,10 +460,10 @@ fn render(ctx: &mut Ctx, kept: &mut Kept, root: &Path, json: bool, unread: Optio
         ctx.err.push("fab work: lane board UNKNOWN — claims ledger unreadable".into());
         return (1, String::new(), None);
     }
-    let rows = rows(ctx, &mut repo, root, &common, &registered);
+    let rows = rows(ctx, root, &common, &registered);
     let area = format!("{root_text}-wt/peeks");
     let peeks: Vec<&Worktree> = registered.iter().filter(|w| parent(&w.path) == area).collect();
-    let (loose, errors) = unguarded(ctx, &mut repo, root, &common, &registered, registry_error);
+    let (loose, errors) = unguarded(ctx, root, &common, &registered, registry_error);
     if json {
         let doc = payload(ctx.actor, Some(root_text), &rows, &peeks, &loose, errors);
         return (0, format!("{}\n", doc.dump()), Some(doc));
@@ -469,7 +512,7 @@ fn render(ctx: &mut Ctx, kept: &mut Kept, root: &Path, json: bool, unread: Optio
             if behind < behind_n {
                 continue;
             }
-            if let Some(age) = commit_age(&mut repo, &common, r, ctx.grants.now) {
+            if let Some(age) = commit_age(ctx, &common, r, ctx.grants.now) {
                 if age >= days * 86_400.0 {
                     staled.push((r, behind, age));
                 }
@@ -485,12 +528,18 @@ fn render(ctx: &mut Ctx, kept: &mut Kept, root: &Path, json: bool, unread: Optio
         if !holderless.is_empty() {
             put("HOLDERLESS WITH DELTA — nobody holds these and their branches carry commits; check for your subject here BEFORE claiming a new lane:".into());
             let mut custody = Custody::new(root, &common);
+            let (gate, what, st) = (ctx.gate, ctx.what, ctx.st);
+            let (git, walk) = (Git { timeout: ctx.git.timeout }, Git { timeout: ctx.walk.timeout });
+            let caps = Caps { sequence: st.board.sequence_cap, twin_window: st.board.twin_window, cherry: st.board.cherry_cap };
             for r in holderless {
-                let words = resume_words(ctx, &mut repo, &mut custody, root, r, &registered);
+                let words = gate.with_resident(what, st, |resident| {
+                    let mut repo = Repo::new(resident.kept(st), &git, &walk, root.to_path_buf(), common.clone(), caps, st.board.watch_max);
+                    resume_words(ctx, &mut repo, &mut custody, root, r, &registered)
+                });
                 put(format!("  {:<w$}  +{}/-{}  {words}", r.lane, r.ahead, r.behind));
             }
         }
-        let overlaps = overlaps(ctx, &mut repo, root, &registered);
+        let overlaps = overlaps(ctx, root, &common, &registered);
         if !overlaps.is_empty() {
             put("OVERLAPPING LANES — a lease guards a ROOM, not a DEFECT; these touch the same files:".into());
             for (a, b, shared) in overlaps {
@@ -598,7 +647,7 @@ fn seat_home(template: &str, root: &str, w: &Worktree) -> bool {
     branch == configured || branch == shipped
 }
 
-fn rows(ctx: &mut Ctx, repo: &mut Repo, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<Row> {
+fn rows(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<Row> {
     let root_text = root.display().to_string();
     let lanes_dir = format!("{root_text}-wt");
     let token = base(&root_text).to_owned();
@@ -619,15 +668,26 @@ fn rows(ctx: &mut Ctx, repo: &mut Repo, root: &Path, common: &Path, registered: 
         })
         .collect();
     let resource = |lane: &str| format!("worktree:{token}:{lane}");
-    let base_ref = repo.trunk_read(false).map(|t| t.0).unwrap_or_default();
+    let base_ref = ctx.with_repo(root, common, |repo| repo.trunk_read(false).map(|t| t.0).unwrap_or_default());
     let asked: BTreeSet<String> = rooms
         .iter()
         .filter(|w| live.contains_key(&resource(base(&w.path))) && w.branch.as_deref() == Some(&format!("refs/heads/lane/{}", base(&w.path))))
         .map(|w| base(&w.path).to_owned())
         .collect();
-    let mut landed = repo.lanes_landed(&asked, &NoLandRows);
+    let mut landed = HashMap::new();
+    // The refs are one read for every lane, not one a lane: any ref that moves ends that answer.
+    let mut at = (!asked.is_empty()).then(|| ctx.with_repo(root, common, |repo| repo.landing(&asked, &NoLandRows)));
+    for lane in &asked {
+        if let Some(at) = at.as_mut() {
+            landed.insert(lane.clone(), ctx.with_repo(root, common, |repo| repo.lane_landed(at, lane)));
+        }
+    }
     let tips: BTreeSet<String> = rooms.iter().filter_map(|w| short_branch(w.branch.as_deref())).map(str::to_owned).collect();
-    let batch = if base_ref.is_empty() { HashMap::new() } else { repo.ahead_behind_batch(&base_ref, &tips) };
+    let batch = if base_ref.is_empty() {
+        HashMap::new()
+    } else {
+        ctx.with_repo(root, common, |repo| repo.ahead_behind_batch(&base_ref, &tips))
+    };
     let mut out = Vec::new();
     for w in rooms {
         let lane = base(&w.path).to_owned();
@@ -636,12 +696,15 @@ fn rows(ctx: &mut Ctx, repo: &mut Repo, root: &Path, common: &Path, registered: 
         let counts = if base_ref.is_empty() {
             None
         } else if !branch.is_empty() {
-            batch.get(&branch).cloned().or_else(|| repo.ahead_behind(&base_ref, &branch, None))
+            batch
+                .get(&branch)
+                .cloned()
+                .or_else(|| ctx.with_repo(root, common, |repo| repo.ahead_behind(&base_ref, &branch, None)))
         } else {
-            repo.ahead_behind(&base_ref, "HEAD", Some(Path::new(&w.path)))
+            ctx.with_repo(root, common, |repo| repo.ahead_behind(&base_ref, "HEAD", Some(Path::new(&w.path))))
         };
         let (behind, ahead) = counts.unwrap_or(("?".into(), "?".into()));
-        let status = room_status(repo, common, Path::new(&w.path), ctx.grants.now);
+        let status = room_status(ctx, common, Path::new(&w.path), ctx.grants.now);
         out.push(Row {
             landed: landed.remove(&lane),
             lane,
@@ -660,12 +723,14 @@ fn rows(ctx: &mut Ctx, repo: &mut Repo, root: &Path, common: &Path, registered: 
     out
 }
 
-fn room_status(repo: &mut Repo, common: &Path, room: &Path, now: f64) -> Status {
+fn room_status(ctx: &Ctx, common: &Path, room: &Path, now: f64) -> Status {
     let gitdir = vcs::gitdir_of(room);
-    let (git, limit) = (repo.git, repo.watch_max);
+    let limit = ctx.st.board.watch_max;
     let deps = || gitdir.as_deref().and_then(|g| kept::room_deps(common, g, room, limit)).unwrap_or_default();
-    let ran = repo.kept.run(
-        git,
+    let ran = ctx.gate.kept_run(
+        ctx.what,
+        ctx.st,
+        &ctx.git,
         room,
         &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"],
         deps,
@@ -758,11 +823,11 @@ fn status_entries(raw: &str) -> Result<Vec<(String, String, char)>, &'static str
     Ok(out)
 }
 
-fn commit_age(repo: &mut Repo, common: &Path, r: &Row, now: f64) -> Option<f64> {
+fn commit_age(ctx: &Ctx, common: &Path, r: &Row, now: f64) -> Option<f64> {
     let room = Path::new(&r.path);
     // The commit's time rests on the room's HEAD, never on its files (`kept::head_deps`).
     let deps = || vcs::gitdir_of(room).map(|g| kept::head_deps(common, &g)).unwrap_or_default();
-    let ran = repo.kept.run(repo.git, room, &["log", "-1", "--format=%ct"], deps, How { read: true, ..How::default() });
+    let ran = ctx.gate.kept_run(ctx.what, ctx.st, &ctx.git, room, &["log", "-1", "--format=%ct"], deps, How { read: true, ..How::default() });
     if !ran.ok() || ran.out.is_empty() {
         return None;
     }
@@ -1024,22 +1089,24 @@ fn recovery_route(repo: &mut Repo, custody: &mut Custody, root: &str, lane: &str
     )
 }
 
-fn overlaps(ctx: &Ctx, repo: &mut Repo, root: &Path, registered: &[Worktree]) -> Vec<(String, String, Vec<String>)> {
+fn overlaps(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<(String, String, Vec<String>)> {
     let root_text = root.display().to_string();
     let lanes_dir = format!("{root_text}-wt");
     let token = base(&root_text);
-    let trunk = repo.trunk_read(false).map(|t| t.0).unwrap_or_default();
-    let trunk_sha = if trunk.is_empty() {
-        String::new()
-    } else {
-        let resolved = repo.text(&["rev-parse", "--verify", "-q", "--end-of-options", &format!("{trunk}^{{commit}}")]);
-        let s = resolved.out.trim();
-        if resolved.ok() && s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            s.to_owned()
+    let trunk_sha = ctx.with_repo(root, common, |repo| {
+        let trunk = repo.trunk_read(false).map(|t| t.0).unwrap_or_default();
+        if trunk.is_empty() {
+            String::new()
         } else {
-            trunk.clone()
+            let resolved = repo.text(&["rev-parse", "--verify", "-q", "--end-of-options", &format!("{trunk}^{{commit}}")]);
+            let s = resolved.out.trim();
+            if resolved.ok() && s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                s.to_owned()
+            } else {
+                trunk
+            }
         }
-    };
+    });
     let order: Vec<(String, String, String)> = registered
         .iter()
         .filter(|w| parent(&w.path) == lanes_dir && !seat_home(&ctx.st.board.home_branch_template, &root_text, w))
@@ -1058,12 +1125,15 @@ fn overlaps(ctx: &Ctx, repo: &mut Repo, root: &Path, registered: &[Worktree]) ->
     }
     let mut files: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
     let mut own: HashMap<String, Option<BTreeSet<String>>> = HashMap::new();
+    // One walk names every lane's base, so a land beside the lanes costs the section one call and not one per lane.
+    let revs: BTreeSet<String> = order.iter().map(|(_, _, rev)| rev.clone()).filter(|r| crate::vcs::full_sha(r)).collect();
+    let bases = if crate::vcs::full_sha(&trunk_sha) { ctx.with_repo(root, common, |repo| repo.bases(&revs, &trunk_sha)) } else { HashMap::new() };
     // Compute each branch's own trunk-diff files once (O(N)) before the pair loop: any pair where either side
     // is known empty or the two sets are disjoint cannot overlap, avoiding O(N^2) merge-base spawns on cold boards.
-    // Pass resolved 40-char commit SHAs so `merge-base` and `diff` hit `kept::object_deps` across unrelated commits.
+    // Pass resolved 40-char commit SHAs so `merge-base` and `diff` stand as fixed answers (`Kept::run_fixed`) across unrelated commits.
     for (_, br, rev) in &order {
         if !own.contains_key(br) {
-            let authored = authored_files(repo, &trunk_sha, br, rev, &mut files);
+            let authored = ctx.with_repo(root, common, |repo| authored_files(repo, &trunk_sha, bases.get(rev), br, rev, &mut files));
             own.insert(br.clone(), authored);
         }
     }
@@ -1078,13 +1148,15 @@ fn overlaps(ctx: &Ctx, repo: &mut Repo, root: &Path, registered: &[Worktree]) ->
                 (Some(a), Some(b)) if a.is_disjoint(b) => continue,
                 _ => {}
             }
-            let mb = repo.text(&["merge-base", "--end-of-options", rev_a, rev_b]);
+            let mb = ctx.with_repo(root, common, |repo| repo.text(&["merge-base", "--end-of-options", rev_a, rev_b]));
             if !mb.ok() || mb.out.is_empty() {
                 continue;
             }
             for (br, rev) in [(br_a, rev_a), (br_b, rev_b)] {
                 if let std::collections::hash_map::Entry::Vacant(slot) = files.entry((br.clone(), mb.out.clone())) {
-                    let diff = repo.text(&["diff", "--name-only", "--end-of-options", &format!("{}..{rev}", mb.out), "--"]);
+                    let diff = ctx.with_repo(root, common, |repo| {
+                        repo.text(&["diff", "--name-only", "--end-of-options", &format!("{}..{rev}", mb.out), "--"])
+                    });
                     slot.insert(if diff.ok() { diff.out.split('\n').filter(|l| !l.is_empty()).map(str::to_owned).collect() } else { BTreeSet::new() });
                 }
             }
@@ -1099,21 +1171,33 @@ fn overlaps(ctx: &Ctx, repo: &mut Repo, root: &Path, registered: &[Worktree]) ->
     out
 }
 
-fn authored_files(repo: &mut Repo, trunk_rev: &str, branch: &str, branch_rev: &str, files: &mut HashMap<(String, String), BTreeSet<String>>) -> Option<BTreeSet<String>> {
+fn authored_files(
+    repo: &mut Repo,
+    trunk_rev: &str,
+    base: Option<&String>,
+    branch: &str,
+    branch_rev: &str,
+    files: &mut HashMap<(String, String), BTreeSet<String>>,
+) -> Option<BTreeSet<String>> {
     if trunk_rev.is_empty() {
         return None;
     }
-    let mb = repo.text(&["merge-base", "--end-of-options", branch_rev, trunk_rev]);
-    let base = mb.out.trim();
-    if !mb.ok() || base.is_empty() {
-        return None;
-    }
+    let base = match base {
+        Some(base) => base.clone(),
+        None => {
+            let mb = repo.text(&["merge-base", "--end-of-options", branch_rev, trunk_rev]);
+            if !mb.ok() || mb.out.trim().is_empty() {
+                return None;
+            }
+            mb.out.trim().to_owned()
+        }
+    };
     let diff = repo.text(&["diff", "--name-only", "--end-of-options", &format!("{base}..{branch_rev}"), "--"]);
     if !diff.ok() {
         return None;
     }
     let found: BTreeSet<String> = diff.out.split('\n').filter(|l| !l.is_empty()).map(str::to_owned).collect();
-    files.insert((branch.to_owned(), base.to_owned()), found.clone());
+    files.insert((branch.to_owned(), base), found.clone());
     if !found.is_empty() || branch_authored(repo, branch) == Some(false) {
         Some(found)
     } else {
@@ -1211,7 +1295,7 @@ fn harness_room(room: &str) -> (bool, Option<&str>) {
     (agent, workflow)
 }
 
-fn unguarded(ctx: &Ctx, repo: &mut Repo, root: &Path, common: &Path, registered: &[Worktree], registry_error: Option<String>) -> (Vec<Loose>, Vec<String>) {
+fn unguarded(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree], registry_error: Option<String>) -> (Vec<Loose>, Vec<String>) {
     let mut errors: Vec<String> = registry_error.into_iter().collect();
     let root_text = root.display().to_string();
     let expected = format!("{root_text}/.claude/worktrees");
@@ -1248,7 +1332,7 @@ fn unguarded(ctx: &Ctx, repo: &mut Repo, root: &Path, common: &Path, registered:
         let (status, harness, note, occ) = match &issue {
             Some(i) => (Status::unsafe_room(i), "unknown", "unsafe checkout not inspected".to_owned(), Some(Vec::new())),
             None => {
-                let status = room_status(repo, common, Path::new(&w.path), ctx.grants.now);
+                let status = room_status(ctx, common, Path::new(&w.path), ctx.grants.now);
                 let (h, n) = harness_state(&root_text, &w.path, &homes, &mut sessions);
                 (status, h, n, if census_ok { occupants.get(w.path.as_str()).cloned() } else { None })
             }

@@ -121,7 +121,6 @@ func TestLaneCFieldsNeverReachAFabdThatWouldDropThem(t *testing.T) {
 		{"--cache-results", "--", "true"},
 		{"--rerun-since", "HEAD", "--", "true"},
 		{"--state", "receipts", "--", "true"},
-		{"--steps", "plan.json"},
 	} {
 		code, stderr, req := s.run(t, repo, words...)
 		if code != fabclient.ExitRefused || req != nil || !strings.Contains(stderr, "UNSERVED") ||
@@ -164,28 +163,11 @@ func TestLaneCStepsAndOnlyValidation(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repo, tree := initGitBranchRepo(t, "main")
 	s := startLaneC(t, closedFabd, tree, nil)
-	for _, c := range []struct {
-		words []string
-		said  string
-	}{
-		{[]string{"--only", "unit", "--", "true"}, "fab: --only names steps of a --steps plan; name the plan with --steps FILE"},
-		{[]string{"--steps", "plan.json", "--", "true"}, "fab: --steps runs its plan's own commands; drop the command after `--`"},
-		{[]string{"--steps", "plan.json", "--open-home"}, "fab: --steps conflicts with --open-home: a step plan runs only its declared reads in its own sandbox; drop one"},
-		{[]string{"--steps", "plan.json", "--again", "job_x"}, "fab: --steps conflicts with --again"},
-		{[]string{"--steps", "plan.json", "--kind", "BUILD"}, "fab: --steps is a TEST job; drop --kind"},
-		{[]string{"--steps", "../plan.json"}, "inside the repository"},
-	} {
-		code, stderr, req := s.run(t, repo, c.words...)
-		if code != 1 || req != nil || !strings.Contains(stderr, c.said) {
-			t.Fatalf("%v: exit %d submitted %v stderr %q, want %q", c.words, code, req != nil, stderr, c.said)
+	for _, words := range [][]string{{"--steps", "plan.json"}, {"--steps=plan.json"}, {"--only", "unit", "--", "true"}} {
+		code, stderr, req := s.run(t, repo, words...)
+		if code != 1 || req != nil || !strings.Contains(stderr, "fabd runs no step plans") {
+			t.Fatalf("%v: exit %d submitted %v stderr %q", words, code, req != nil, stderr)
 		}
-	}
-	code, stderr, req := s.run(t, repo, "--steps", filepath.Join(repo, "ci", "plan.json"), "--only", "unit", "--only", "lint")
-	if code != 0 || req == nil {
-		t.Fatalf("--steps: exit %d stderr %q", code, stderr)
-	}
-	if got := req["argv"]; !reflect.DeepEqual(got, []any{"fab-step-plan", "--only", "unit", "--only", "lint", "ci/plan.json"}) || req["kind"] != "TEST" {
-		t.Fatalf("--steps argv %v kind %v", got, req["kind"])
 	}
 }
 
@@ -205,12 +187,21 @@ func TestLaneCAgainRerunsTheRecordedJobWhereItRan(t *testing.T) {
 		req["resources"].(map[string]any)["cpu_millicores"] != float64(64000) || req["resources"].(map[string]any)["cpu_min_millicores"] != float64(1000) {
 		t.Fatalf("elastic rerun %v stderr %q", req, stderr)
 	}
+	// A source whose submit named no core count (the server's own most stands in the record) is rerun naming none, so the
+	// rerun's placement is not told as a cut of cores nobody asked for.
+	job["cores_unasked"] = true
+	_, stderr, req := s.runVerb(t, "run", repo, "--again", "job_src")
+	if resources, _ := req["resources"].(map[string]any); req == nil || resources["cpu_millicores"] != nil || resources["cpu_min_millicores"] != nil {
+		t.Fatalf("rerun of a job that named no cores %v stderr %q", req, stderr)
+	}
+	delete(job, "cores_unasked")
 	if _, _, req := s.runVerb(t, "run", repo, "--again", "job_src", "--cores", "8"); req == nil ||
 		req["resources"].(map[string]any)["cpu_millicores"] != float64(8000) || req["resources"].(map[string]any)["cpu_min_millicores"] != nil {
 		t.Fatalf("rerun with --cores %v", req)
 	}
 	job["resources"] = map[string]any{"cpu_millicores_asked": 1001, "cpu_millicores": 2000, "memory_bytes": 1 << 30, "wall_ms": 60000, "scratch_bytes": 5}
-	code, stderr, req := s.runVerb(t, "run", repo, "--slots", "4", "--again", "job_src")
+	var code int
+	code, stderr, req = s.runVerb(t, "run", repo, "--slots", "4", "--again", "job_src")
 	if code != 0 || req == nil {
 		t.Fatalf("--again: exit %d stderr %q", code, stderr)
 	}

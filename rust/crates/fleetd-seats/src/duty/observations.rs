@@ -418,6 +418,7 @@ pub(super) struct FactPass<'a> {
     fresh_panes: bool,
     roster_quiet_s: Option<f64>,
     rearm_bound_s: Option<f64>,
+    trust_dialog_pattern: Option<Option<String>>,
     beacons: Option<crate::gather::BeaconIndex>,
     rearm_gaps: std::collections::HashMap<String, Result<Option<(f64, f64)>, String>>,
 }
@@ -435,6 +436,7 @@ impl<'a> FactPass<'a> {
             fresh_panes: false,
             roster_quiet_s: None,
             rearm_bound_s: None,
+            trust_dialog_pattern: None,
             beacons: None,
             rearm_gaps: std::collections::HashMap::new(),
         }
@@ -498,6 +500,23 @@ impl<'a> FactPass<'a> {
             .unwrap_or(super::lifecycle::REARM_LISTENING_DEFAULT_S);
         self.rearm_bound_s = Some(v);
         v
+    }
+
+    fn trust_dialog_pattern(&mut self) -> Option<String> {
+        if let Some(pat) = &self.trust_dialog_pattern {
+            return pat.clone();
+        }
+        let pat = match self
+            .settings_map()
+            .ok()
+            .and_then(|map| map.get(crate::trustdialog::TRUST_DIALOG_KEY).cloned())
+        {
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => Some(s),
+            _ => Some(crate::trustdialog::TRUST_DIALOG_DEFAULT.to_owned()),
+        };
+        self.trust_dialog_pattern = Some(pat.clone());
+        pat
     }
 
     fn rearm_gap(&mut self, seat: &str, now: f64) -> Result<Option<(f64, f64)>, String> {
@@ -572,6 +591,34 @@ fn unread_box(duty: &SeatsDuty, record: &Map<String, Value>, pane: &crate::host:
         Some(Ok((_, state))) if !state.is_string() => Some("its input box is unknown"),
         Some(_) => None,
     }
+}
+
+/// Whether the seat's single live main harness process has proved its own current-generation hook filing
+/// (`harness-sessions/<pid>.json` matching `pid`, `/proc` `starttime`, `session`, and numeric `at`, reusing
+/// [`super::pane_typing::generation_of`]). After a PID turnover that reuses the previous process's session,
+/// or whenever generation is unknown, this returns `false` so `at_dialog` still checks the pane.
+fn has_current_generation_hook_session(
+    state_root: &Path,
+    census: &crate::census::Census,
+    bound: &str,
+    hook_session: Option<&str>,
+) -> bool {
+    let Some(session) = hook_session.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut mains = census.rows.iter().filter(|r| r.seat.as_deref() == Some(bound) && !r.child);
+    let (Some(row), None) = (mains.next(), mains.next()) else {
+        return false;
+    };
+    if row.session.as_deref().is_some_and(|s| s != session) {
+        return false;
+    }
+    if row.session.is_some() {
+        return super::pane_typing::generation_of(state_root, row).is_ok();
+    }
+    let mut check_row = row.clone();
+    check_row.session = Some(session.to_owned());
+    super::pane_typing::generation_of(state_root, &check_row).is_ok()
 }
 
 pub(super) fn facts_of_with_proc(seat: &str, bound: &str, record: &Map<String, Value>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>) -> crate::state::Facts {
@@ -690,15 +737,6 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
         .then(|| record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()))
         .flatten()
         .and_then(|h| pass.host("headless")?.tail(h, 80).ok());
-    let at_dialog = running && !remote && crate::trustdialog::pattern(&DutyRecipeSettings { global: global_dir }).is_some_and(|pattern| {
-        let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
-        if host == "headless" {
-            return fresh_tail.as_deref().is_some_and(|t| crate::trustdialog::shows_dialog(t, &pattern));
-        }
-        record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty())
-            .and_then(|h| crate::gather::Panes::tail(&quiet, Some(host), h, DIALOG_TAIL_LINES, false).ok())
-            .is_some_and(|t| crate::trustdialog::shows_dialog(&t, &pattern))
-    });
     let file_settings = FileSettings { map: &settings_map, state_root };
     let settings: &dyn crate::host::Settings = match fact_settings { Some(s) => s, None => &file_settings };
     let hook_session = live_sess.or(session);
@@ -710,6 +748,20 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
         value
     };
     facts.answered = put(&mut facts, "answered", reads.answered(hook_session));
+    let current_gen_answered = facts.answered == crate::Fact::Bool(true)
+        && has_current_generation_hook_session(state_root, census, bound, hook_session);
+    let at_dialog = running
+        && !remote
+        && !current_gen_answered
+        && pass.trust_dialog_pattern().is_some_and(|pattern| {
+            let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
+            if host == "headless" {
+                return fresh_tail.as_deref().is_some_and(|t| crate::trustdialog::shows_dialog(t, &pattern));
+            }
+            record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty())
+                .and_then(|h| crate::gather::Panes::tail(&quiet, Some(host), h, DIALOG_TAIL_LINES, false).ok())
+                .is_some_and(|t| crate::trustdialog::shows_dialog(&t, &pattern))
+        });
     // The seat's pane through the walk's one binder ([`fact_pane`]). A node seat's pane is its node's, never read here.
     let pane = if remote || !running { None } else {
         let host = record.get("pane_host").and_then(Value::as_str);
@@ -765,6 +817,21 @@ fn verdict_only_with_proc(
     src: Sources<'_>,
     pass: &mut FactPass<'_>,
 ) -> &'static str {
+    verdict_facts_with_proc(seat, bound, record, census, src, pass, false).0.state
+}
+
+/// Shared lazy classifier behind [`verdict_only_with_proc`] and [`SeatsDuty::seat_event_reads`].
+/// When `skip_unreported_saved` is true, non-running seats that cannot classify as `Crashed`
+/// (`expected == false` or `stopped == true`) return before running `saved_settings` directory walks.
+fn verdict_facts_with_proc(
+    seat: &str,
+    bound: &str,
+    record: &Map<String, Value>,
+    census: &crate::census::Census,
+    src: Sources<'_>,
+    pass: &mut FactPass<'_>,
+    skip_unreported_saved: bool,
+) -> (crate::state::Verdict, crate::state::Facts) {
     let Sources { global_dir, chat_dir, state_root, proc_root, fact_settings, live, .. } = src;
     use crate::state::{Facts, LISTENER_ARMED, LISTENER_NONE, NOT_RUNNING, RUNNING};
     let mut facts = Facts::default();
@@ -780,7 +847,7 @@ fn verdict_only_with_proc(
     // 1. retired
     facts.retired = read_flag(&mut facts, "retired");
     if !matches!(facts.retired, crate::Fact::Bool(false)) {
-        return facts.classify().state;
+        return (facts.classify(), facts);
     }
     // 2. archived
     match record::archive_live(global_dir, seat) {
@@ -797,12 +864,12 @@ fn verdict_only_with_proc(
         }
     }
     if !matches!(facts.archived, crate::Fact::Bool(false)) {
-        return facts.classify().state;
+        return (facts.classify(), facts);
     }
     // 3. park
     facts.park = read_flag(&mut facts, "park");
     if !matches!(facts.park, crate::Fact::Bool(false)) {
-        return facts.classify().state;
+        return (facts.classify(), facts);
     }
     // 4. program
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
@@ -816,7 +883,7 @@ fn verdict_only_with_proc(
     let quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
     hookless_pane_program(&quiet, cache, record, bound, census, proc_root, &mut facts);
     if facts.program == crate::Fact::Unknown {
-        return facts.classify().state;
+        return (facts.classify(), facts);
     }
     let live_sess = census
         .rows
@@ -834,7 +901,7 @@ fn verdict_only_with_proc(
             }
         }
         if facts.expected == crate::Fact::Unknown {
-            return facts.classify().state;
+            return (facts.classify(), facts);
         }
         if facts.expected.truthy() {
             if let Some(down) = crate::wake::rest::down_of(record) {
@@ -852,8 +919,11 @@ fn verdict_only_with_proc(
                 }
             }
             if facts.stopped == crate::Fact::Unknown || !facts.stopped.truthy() {
-                return facts.classify().state;
+                return (facts.classify(), facts);
             }
+        }
+        if skip_unreported_saved {
+            return (facts.classify(), facts);
         }
         match crate::SeatRecord::from_bytes(&serde_json::to_vec(record).unwrap_or_default()) {
             Ok(typed) => {
@@ -877,7 +947,7 @@ fn verdict_only_with_proc(
                 facts.details.insert("settings".into(), format!("its seat record does not decode ({e})"));
             }
         }
-        return facts.classify().state;
+        return (facts.classify(), facts);
     }
 
     // 5. RUNNING: paused and frozen decide before any hook/pane/transcript reads.
@@ -889,11 +959,11 @@ fn verdict_only_with_proc(
         facts.details.insert("paused".into(), w);
     }
     if !matches!(facts.paused, crate::Fact::Bool(false)) {
-        return facts.classify().state;
+        return (facts.classify(), facts);
     }
     facts.frozen = read_flag(&mut facts, "frozen");
     if facts.frozen.truthy() {
-        return facts.classify().state;
+        return (facts.classify(), facts);
     }
 
     // 6. Remaining running facts: listener, hookless, line, answered, turn, interrupted.
@@ -947,15 +1017,6 @@ fn verdict_only_with_proc(
         .then(|| record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()))
         .flatten()
         .and_then(|h| pass.host("headless")?.tail(h, 80).ok());
-    let at_dialog = running && !remote && crate::trustdialog::pattern(&DutyRecipeSettings { global: global_dir }).is_some_and(|pattern| {
-        let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
-        if host == "headless" {
-            return fresh_tail.as_deref().is_some_and(|t| crate::trustdialog::shows_dialog(t, &pattern));
-        }
-        record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty())
-            .and_then(|h| crate::gather::Panes::tail(&quiet, Some(host), h, DIALOG_TAIL_LINES, false).ok())
-            .is_some_and(|t| crate::trustdialog::shows_dialog(&t, &pattern))
-    });
     let settings_map = pass.settings_map();
     let file_settings = FileSettings { map: &settings_map, state_root };
     let settings: &dyn crate::host::Settings = match fact_settings { Some(s) => s, None => &file_settings };
@@ -969,6 +1030,20 @@ fn verdict_only_with_proc(
         value
     };
     facts.answered = put(&mut facts, "answered", reads.answered(hook_session));
+    let current_gen_answered = facts.answered == crate::Fact::Bool(true)
+        && has_current_generation_hook_session(state_root, census, bound, hook_session);
+    let at_dialog = running
+        && !remote
+        && !current_gen_answered
+        && pass.trust_dialog_pattern().is_some_and(|pattern| {
+            let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
+            if host == "headless" {
+                return fresh_tail.as_deref().is_some_and(|t| crate::trustdialog::shows_dialog(t, &pattern));
+            }
+            record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty())
+                .and_then(|h| crate::gather::Panes::tail(&quiet, Some(host), h, DIALOG_TAIL_LINES, false).ok())
+                .is_some_and(|t| crate::trustdialog::shows_dialog(&t, &pattern))
+        });
     let pane = if remote || !running { None } else {
         let host = record.get("pane_host").and_then(Value::as_str);
         fact_pane(seat, bound, record, cache.pane_list(host, || crate::gather::Panes::panes(&quiet, host)), census, settings)
@@ -992,11 +1067,14 @@ fn verdict_only_with_proc(
         facts.details.insert("line".into(), "its program is not running, so its line is not read".into());
     }
     apply_interrupted_tail(global_dir, record, &mut facts, fresh_tail.as_deref());
-    facts.classify().state
+    (facts.classify(), facts)
 }
 
 /// One registered seat's record paired with its state verdict (`SeatsDuty::records_and_verdicts`).
 pub type SeatRecordVerdict = (Map<String, Value>, Result<String, String>);
+
+/// One registered seat's record paired with its `seatevents` read (`SeatsDuty::seat_event_reads`).
+pub type SeatEventReading = (String, Map<String, Value>, crate::seatevents::SeatRead);
 
 impl SeatsDuty {
     pub(crate) fn pane_of(&self, seat: &str, record: Option<&Map<String, Value>>, census: &crate::census::Census) -> (Option<crate::host::Pane>, Option<String>) {
@@ -1060,6 +1138,32 @@ impl SeatsDuty {
         self.verdicts_over(seats, || self.walk_census())
     }
 
+    /// Evaluate state verdicts for `seats` against a caller-supplied `census` and `proc_root` over ONE
+    /// register read, ONE `LiveCache`, and ONE `FactPass`, using the lazy classifier.
+    pub fn verdicts_with_census(
+        &self,
+        seats: &[String],
+        census: &crate::census::Census,
+        proc_root: &Path,
+    ) -> std::collections::BTreeMap<String, Result<String, String>> {
+        if seats.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let (register, live) = (self.register(), crate::gather::LiveCache::default());
+        let roster: std::cell::OnceCell<record::RosterView> = std::cell::OnceCell::new();
+        let lineage: std::cell::OnceCell<Option<Map<String, Value>>> = std::cell::OnceCell::new();
+        let mut pass = FactPass::new(&self.global_dir, &self.state_root);
+        let src = Sources { proc_root, live: Some(&live), ..self.sources() };
+        seats.iter().map(|seat| {
+            let word = match self.resolve_record_with_lineage(&register, seat, &roster, &lineage) {
+                Ok(Some((bound, record))) => Ok(verdict_only_with_proc(seat, &bound, &record, census, src, &mut pass).to_owned()),
+                Ok(None) => Err("no seat record".to_owned()),
+                Err(err) => Err(format!("the register did not read: {err}")),
+            };
+            (seat.clone(), word)
+        }).collect()
+    }
+
     fn verdicts_over(&self, seats: &[String], walk: impl FnOnce() -> crate::census::Census) -> std::collections::BTreeMap<String, Result<String, String>> {
         if seats.is_empty() {
             return std::collections::BTreeMap::new();
@@ -1106,6 +1210,93 @@ impl SeatsDuty {
             .map(|(seat, record)| {
                 let state = verdict_only_with_proc(&seat, &seat, &record, &census, src, &mut pass).to_owned();
                 (seat, (record, Ok(state)))
+            })
+            .collect())
+    }
+
+    /// Lazy seat-events snapshot over ONE register read, ONE census walk, and ONE `FactPass`:
+    /// short-circuits archived/retired/parked/paused/frozen/non-crashed-stopped seats without running
+    /// `saved_settings` or `relaunch_at_once` for them, computing `saved_false` only for `Crashed` or
+    /// deaf `Working` seats and `at_once` only for `Stuck` seats (exact parity with `seatevents::Owner::scan`).
+    pub fn seat_event_reads(&self) -> Result<Vec<SeatEventReading>, String> {
+        let register = self.register();
+        let names = register.names().map_err(|e| format!("the register did not read: {e}"))?;
+        if let Ok(mut cache) = self.seat_records.lock() {
+            cache.retain_names(&register, &names);
+        }
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let roster: std::cell::OnceCell<record::RosterView> = std::cell::OnceCell::new();
+        let lineage: std::cell::OnceCell<Option<Map<String, Value>>> = std::cell::OnceCell::new();
+        let resolved: Vec<(String, BoundRecord)> = names
+            .into_iter()
+            .filter_map(|seat| {
+                self.resolve_record_with_lineage(&register, &seat, &roster, &lineage)
+                    .ok()
+                    .flatten()
+                    .map(|bound| (seat, bound))
+            })
+            .collect();
+        if resolved.is_empty() {
+            return Ok(Vec::new());
+        }
+        let opts = self.walk_options_from_records(resolved.iter().map(|(_, (_, rec))| rec));
+        let census = self.walk_census_cached_with_options(&opts);
+        let live = crate::gather::LiveCache::default();
+        let mut pass = FactPass::new(&self.global_dir, &self.state_root);
+        let src = Sources { live: Some(&live), ..self.sources() };
+        Ok(resolved
+            .into_iter()
+            .map(|(seat, (bound, record))| {
+                let (mut verdict, mut facts) = verdict_facts_with_proc(&seat, &bound, &record, &census, src, &mut pass, true);
+                let no_listener = facts.listener.as_word() == Some(crate::state::LISTENER_NONE);
+                let hookless = facts.hookless == crate::Fact::Bool(true);
+                let needs_saved = verdict.state == crate::state::CRASHED
+                    || (verdict.state == crate::state::WORKING && no_listener && !hookless);
+                let saved_false = if !needs_saved {
+                    false
+                } else {
+                    let live_sess = census
+                        .rows
+                        .iter()
+                        .find(|r| r.seat.as_deref() == Some(bound.as_str()) && !r.child)
+                        .and_then(|r| r.session.as_deref());
+                    if let Ok(typed) = crate::SeatRecord::from_bytes(&serde_json::to_vec(&record).unwrap_or_default()) {
+                        let inputs = crate::facts::Inputs {
+                            seat: &bound,
+                            record: crate::facts::RecordInput::Read(&typed),
+                            row_session: live_sess,
+                        };
+                        let ((saved, saved_why), (kept, kept_why)) =
+                            crate::facts::saved_settings(&crate::facts::Loadout::new(&self.global_dir), &inputs);
+                        for (key, why) in [("saved", saved_why), ("settings", kept_why)] {
+                            match why {
+                                Some(why) => { facts.details.insert(key.into(), why); }
+                                None => { facts.details.remove(key); }
+                            }
+                        }
+                        (facts.saved, facts.settings) = (saved, kept);
+                        if verdict.state == crate::state::CRASHED {
+                            verdict = facts.classify();
+                        }
+                    }
+                    facts.saved == crate::Fact::Bool(false)
+                };
+                let at_once = if verdict.state == crate::state::STUCK {
+                    self.relaunch_at_once(&seat, Some(&record))
+                } else {
+                    String::new()
+                };
+                let read = crate::seatevents::SeatRead {
+                    state: verdict.state.to_owned(),
+                    reason: verdict.reason,
+                    saved_false,
+                    no_listener,
+                    hookless,
+                    at_once,
+                };
+                (seat, record, read)
             })
             .collect())
     }

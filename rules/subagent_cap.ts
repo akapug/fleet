@@ -12,7 +12,8 @@ import type { Facts, Host, Json, LiveCensus, RungDescriptor, Verdict } from "../
 
 export const descriptor: RungDescriptor = {
   id: "subagent-cap",
-  events: ["PreToolUse:Agent", "PreToolUse:Task", "PreToolUse:SendMessage"],
+  // A Workflow fans out agents of its own (the hooks crate's DELEGATION_TOOLS), so its start is judged like a spawn.
+  events: ["PreToolUse:Agent", "PreToolUse:Task", "PreToolUse:Workflow", "PreToolUse:SendMessage"],
   phase: "judge",
   cost: "cheap",
   facts: [
@@ -20,7 +21,7 @@ export const descriptor: RungDescriptor = {
     "familylanes.share", "subagents.live", "setting:subagent_cap.waiting_holds_lane", "setting:subagent_cap.waiting_ceiling_x",
     "friction.bypass_prefix", "payload:session_id", "clock.owner_tomorrow",
   ],
-  effects: ["friction_record"],
+  effects: ["friction_record", "mood_blocker_write"],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
@@ -159,6 +160,15 @@ function unreadCount(host: Host, seat: string, cap: number | null, act: string, 
   };
 }
 
+function capZeroRefusal(seat: string, reason: string): Verdict {
+  return {
+    kind: "refuse",
+    reason,
+    name: "subagent-cap",
+    effects: [{ op: "mood_blocker_write", args: { seat, blocker: reason } }],
+  };
+}
+
 function judgeCount(host: Host, seat: string, act: string, cap: number, source: string, q: Map | null,
   held: string | null = null): Verdict {
   const census: LiveCensus = host.fact("subagents.live", { enough: cap });
@@ -226,12 +236,9 @@ function unmeasured(host: Host, seat: string, act: string, q: Map, evidence: Map
   }
   const held = heldBy(evidence, binds);
   if (limit === 0) {
-    return {
-      kind: "refuse",
-      reason: "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + unmeasuredSource(said, q) +
-        "]. Drain existing children through land; kill none. " + raiseText(host, seat, 0, 0, {}, null, held),
-      name: "subagent-cap",
-    };
+    return capZeroRefusal(seat,
+      "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + unmeasuredSource(said, q) +
+      "]. Drain existing children through land; kill none. " + raiseText(host, seat, 0, 0, {}, null, held));
   }
   return judgeCount(host, seat, act, limit, unmeasuredSource(said, q), null, held);
 }
@@ -242,7 +249,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   if ("not_moved" in of) return { kind: "cannot_decide", why: "not_moved:" + of.not_moved };
   const seat = of.seat;
   if (!seat) return ABSTAIN;
-  const act = facts.tool === "SendMessage" ? "resume a finished subagent" : "spawn";
+  const act = facts.tool === "SendMessage" ? "resume a finished subagent" : facts.tool === "Workflow" ? "start a workflow" : "spawn";
   const got = host.fact("subagent_cap.qualification", seat);
   if ("raised" in got) {
     if (got.raised === "FamilyUnknown") {
@@ -267,12 +274,9 @@ export function judge(facts: Facts, host: Host): Verdict {
   const held = heldBy(evidence, binds);
   const cap = got.cap;
   if (cap === 0) {
-    return {
-      kind: "refuse",
-      reason: "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + source + "]. Drain existing " +
-        "children through land; kill none. " + raiseText(host, seat, 0, 0, {}, q, held),
-      name: "subagent-cap",
-    };
+    return capZeroRefusal(seat,
+      "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + source + "]. Drain existing " +
+      "children through land; kill none. " + raiseText(host, seat, 0, 0, {}, q, held));
   }
   return judgeCount(host, seat, act, num(cap, "cap"), source, q, held);
 }

@@ -9,6 +9,7 @@ const useBrowser=cfg.browser_speech===true&&!mockForce;
 const autoSend=cfg.auto_send!==false;
 const useTts=cfg.tts==="kokoro";
 const useStt=cfg.stt==="parakeet";
+const useEot=cfg.eot===true;
 let sttDead=false;
 const engine=()=>mockForce?"mock":useStt&&!sttDead?"stt":useBrowser&&browserOK()?"browser":"mock";
 const browserOK=()=>!!(window.SpeechRecognition||window.webkitSpeechRecognition)&&!!window.speechSynthesis;
@@ -121,33 +122,206 @@ function browserRecog(){const SR=window.SpeechRecognition||window.webkitSpeechRe
   api.live=false;api.running=false;api.onerror?.("voice error: "+e.error,true)};
  return api}
 let sttChain=Promise.resolve(),sttPending=0,sttPtt=false,sttAbort=null,sttGen=0;
-const STT_SEG_MAX_MS=30000,STT_MIN_SEG_MS=250,STT_MIN_BLOB=64;
+const STT_MIN_BLOB=64;
+const STT_REDEEM_MS=cfg.stt_redemption_ms??1000,STT_MIN_SPEECH_MS=cfg.stt_min_speech_ms??250;
+const STT_MAX_REDEEM_MS=Math.max(STT_REDEEM_MS,cfg.stt_max_redemption_ms??2500);
+// Pre-roll: milliseconds of audio kept before detected onset at the head of every turn
+// WAV (console.voice_stt_preroll_ms, default 500). The ring is sized preroll + slack so a
+// confirmed onset always finds its head inside it.
+const STT_PREROLL_MS=cfg.stt_preroll_ms??500;
+const STT_TURN_MAX_MS=30000,STT_TAIL_MS=400,STT_HOP=400,STT_ONSET_HOPS=3;
+const STT_PCM_RATE=16000;
+const STT_EOT_MIN_SPEECH_S=650*16,STT_EOT_PROBE1_S=450*16,STT_EOT_PROBE2_S=1400*16,STT_EOT_TAIL_S=50*16,STT_EOT_MAX_PCM_S=8*STT_PCM_RATE;
+const sttPhantomMs=cfg.stt_phantom_ms>0?cfg.stt_phantom_ms:1500;
+const STT_NOISE_RE=/^[\s,.!?'’…\-—]*$/;
+const STT_FILLER=new Set(["yeah","yep","yup","ya","ok","okay","kk","um","uh","er","ah","oh","eh","hm","hmm","mm","mmm","mhm","mhmm","huh","wow","whoa"]);
+const sttPhantom=(t,ms)=>{const s=(t||"").trim();if(!s)return false;
+ if(STT_NOISE_RE.test(s))return true;
+ if(ms>sttPhantomMs)return false;
+ const words=s.toLowerCase().replace(/[^a-z0-9\s-]+/g," ").split(/[\s-]+/).filter(Boolean);
+ return words.length>0&&words.every(w=>STT_FILLER.has(w))};
 function sttRecog(){
  const gen=++sttGen;
  const api={onresult:null,onspeechstart:null,onend:null,onerror:null,live:false,running:false};
- const pendDurs=[];
- const ensure=()=>{if(!pipe?.stream)return;pipe.onSegment=onSeg;if(!pipe.rec||pipe.rec.state!=="recording")pipeStartCapture()};
- const cut=()=>{pendDurs.push(api.live&&heard?Date.now()-segStart:0);heard=false;clearTimeout(segTimer);pipeStopCapture()};
- let heard=false,segStart=0,segTimer=0;
- const onSeg=b=>{const d=pendDurs.shift()||0;if(!api.live||d&&d<STT_MIN_SEG_MS||b.size<STT_MIN_BLOB)return;sttSend(b,api,gen)};
- const rotate=()=>{if(!api.live)return;pendDurs.push(STT_SEG_MAX_MS);segStart=Date.now();clearTimeout(segTimer);segTimer=setTimeout(rotate,STT_SEG_MAX_MS);pipeStopCapture();ensure()};
- api.voice=act=>{if(!api.live)return;
-  if(act){api.onspeechstart?.();if(!heard){heard=true;segStart=Date.now();segTimer=setTimeout(rotate,STT_SEG_MAX_MS)}ensure()}
-  else if(heard)cut()};
+ // The previous final may arrive AFTER speech resumes. Keep its send intent, but
+ // wait for the current turn and all queued transcripts (including cancel).
+ let autoT=0,sendTurn=null,eotDone=false;
+ api.deferSend=flush=>{sendTurn=flush};
+ api.cancelSend=()=>{clearTimeout(autoT);autoT=0;sendTurn=null;eotDone=false};
+ api.markEot=on=>{eotDone=!!on};
+ api.settle=()=>{
+  if(!api.live||!sendTurn||turn||cand||sttPending)return;
+  if(!st.draft){sendTurn=null;eotDone=false;return}
+  clearTimeout(autoT);
+  if(eotDone){eotDone=false;const flush=sendTurn;sendTurn=null;flush();return}
+  autoT=setTimeout(()=>{const flush=sendTurn;sendTurn=null;flush()},STT_REDEEM_MS)};
+ const prerollS=Math.max(0,Math.round(STT_PREROLL_MS*16));
+ const ringN=prerollS+24576; // preroll + ~1.5 s slack for onset depth and chunk tails
+ const ring=new Int16Array(ringN);let ringW=0,ringN2=0;
+ const rs={acc:0,fill:0,rate:0,pos:0,last:0}; // resampler state carried across chunks
+ let totalIn=0,prevEndS=0,turn=null,cand=null,hopBuf=new Int16Array(STT_HOP),hopLen=0,hopStart=0,floor=0.004,pttHeld=false,eotAbort=null,turnSeq=0;
+ const abortEot=()=>{eotAbort?.abort();eotAbort=null};
+ const barge=()=>{clearTimeout(autoT);autoT=0;eotDone=false;if(speakingNow||st.state==="speaking")interrupt();api.onspeechstart?.()};
+ function ringWrite(pcm){const n=pcm.length;
+  if(n>=ringN){const w=totalIn%ringN,tail=pcm.subarray(n-ringN);
+   ring.set(tail.subarray(0,ringN-w),w);if(w)ring.set(tail.subarray(ringN-w),0);ringW=w;ringN2=ringN;return}
+  const first=Math.min(n,ringN-ringW);ring.set(pcm.subarray(0,first),ringW);if(first<n)ring.set(pcm.subarray(first),0);ringW=(ringW+n)%ringN;ringN2=Math.min(ringN,ringN2+n)}
+ // Sample at absolute pos q sits at ring[q % ringN]; ringSlice returns the `cnt` retained
+ // samples ending at `end` (caller keeps cnt <= ringN2 and end <= totalIn).
+ function ringSlice(end,cnt){const out=new Int16Array(cnt);for(let i=0;i<cnt;i++)out[i]=ring[(end-cnt+i)%ringN];return out}
+ // Float32 ctx-rate chunk -> Int16 16 kHz. Downsampling (>16 kHz, e.g. 44.1/48 kHz on Chrome/
+ // iOS Safari) uses area/boxcar averaging carried across chunk boundaries so high-frequency
+ // energy does not alias into speech; upsampling (<16 kHz) linearly interpolates across chunks.
+ function feedF32(f32){
+  if(!f32||!f32.length)return;
+  const rate=pipe?.ctx?.sampleRate;
+  let pcm;
+  if(rate>0&&rate!==STT_PCM_RATE){
+   const step=rate/STT_PCM_RATE,out=[];
+   if(rs.rate!==rate){rs.acc=0;rs.fill=0;rs.pos=0;rs.last=0;rs.rate=rate}
+   if(step>1){
+    for(let i=0;i<f32.length;i++){
+     const x=Number.isFinite(f32[i])?f32[i]:0;
+     let rem=1;
+     while(rem>1e-9){
+      const take=Math.min(rem,step-rs.fill);
+      rs.acc+=x*take;rs.fill+=take;rem-=take;
+      if(rs.fill>=step-1e-9){out.push(rs.acc/rs.fill);rs.acc=0;rs.fill=0}
+     }
+    }
+   }else{
+    for(let i=0;i<f32.length;i++){
+     const x=Number.isFinite(f32[i])?f32[i]:0;
+     while(rs.pos<1){out.push(rs.last+(x-rs.last)*rs.pos);rs.pos+=step}
+     rs.pos-=1;rs.last=x;
+    }
+   }
+   pcm=out;
+  }else{rs.acc=0;rs.fill=0;rs.pos=0;rs.last=0;rs.rate=STT_PCM_RATE;pcm=f32}
+  const n=pcm.length,i16=new Int16Array(n);
+  for(let i=0;i<n;i++){const v=Number.isFinite(pcm[i])?pcm[i]:0;i16[i]=v<=-1?-32768:v>=1?32767:Math.round(v*32767)}
+  if(n)feed16(i16)}
+ function feed16(pcm){
+  const cs=totalIn;
+  // A held PTT opens its turn BEFORE ringWrite so a large chunk cannot overwrite its pre-roll.
+  if(pttHeld&&!turn)openTurn(cs,cs,0,cs);
+  totalIn+=pcm.length;ringWrite(pcm);
+  if(turn&&turn.appendFrom<totalIn){const from=Math.max(turn.appendFrom,cs);
+   if(totalIn>from){turn.chunks.push(pcm.subarray(from-cs));turn.appendFrom=totalIn}}
+  let off=0;
+  while(off<pcm.length){
+   const take=Math.min(STT_HOP-hopLen,pcm.length-off);
+   hopBuf.set(pcm.subarray(off,off+take),hopLen);hopLen+=take;off+=take;
+   if(hopLen===STT_HOP){const s=hopStart;hopStart+=STT_HOP;vadHop(hopBuf,s);hopLen=0}
+  }
+ }
+ // One turn's WAV spans [headS, keep): head reaches prerollS before firstS (bounded by
+ // what the ring still holds, [totalIn - ringN2, totalIn), and never overlapping prevEndS),
+ // then every feed16 chunk appends in order.
+ function openTurn(firstS,endS,carrySpeech,activeEnd){
+  const oldest=totalIn-ringN2,headS=Math.max(0,oldest,prevEndS,firstS-prerollS),cnt=Math.max(0,endS-headS);
+  const head=cnt>0?ringSlice(endS,cnt):new Int16Array(0);
+  turn={seq:++turnSeq,pauseGen:0,eotProbes:0,eotInFlight:false,eotExtended:false,eotFailed:false,
+   chunks:[head],headS:endS-cnt,appendFrom:endS,speech:carrySpeech,lastActiveEnd:activeEnd??endS,silence:0,firstS}}
+ function turnPcm(t,keepEnd){
+  const keep=Math.max(0,Math.min(keepEnd??totalIn,totalIn)-t.headS);
+  let n=0;for(const c of t.chunks)n+=c.length;
+  const all=new Int16Array(n);let o=0;for(const c of t.chunks){all.set(c,o);o+=c.length}
+  return all.length>keep?all.slice(0,keep):all}
+ function finalize(reason,keepEnd){
+  const t=turn;if(!t)return;turn=null;abortEot();
+  const actualEnd=Math.min(keepEnd??totalIn,totalIn);
+  prevEndS=Math.max(prevEndS,actualEnd);
+  const pcm=turnPcm(t,actualEnd);
+  const meta={preroll_ms:Math.max(0,Math.round((t.firstS-t.headS)/16)),speech_ms:Math.round(t.speech/16),
+   silence_ms:(reason==="hangover"||reason==="eot")?Math.round(t.silence/16):0,end_reason:reason};
+  onTurn(new Blob([wavBlob(pcm)],{type:"audio/wav"}),meta)}
+ function eotProbe(t){
+  abortEot();
+  const ac=new AbortController();eotAbort=ac;
+  const mySeq=t.seq,myPause=t.pauseGen;
+  t.eotProbes++;t.eotInFlight=true;
+  let pcm=turnPcm(t,t.lastActiveEnd+STT_EOT_TAIL_S);
+  if(pcm.length>STT_EOT_MAX_PCM_S)pcm=pcm.subarray(pcm.length-STT_EOT_MAX_PCM_S);
+  const blob=new Blob([wavBlob(pcm)],{type:"audio/wav"});
+  fetch("/api/owner/voice/eot",{method:"POST",signal:ac.signal,headers:{"Content-Type":"audio/wav","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:blob})
+   .then(r=>r.ok?r.json():{complete:false,fallback:true},()=>({complete:false,fallback:true}))
+   .then(a=>{
+    if(eotAbort===ac)eotAbort=null;
+    if(!api.live||gen!==sttGen||!turn||turn.seq!==mySeq||turn.pauseGen!==myPause||pttHeld||turn.silence<=0)return;
+    turn.eotInFlight=false;
+    if(!a||a.fallback===true||typeof a.complete!=="boolean"){
+     turn.eotFailed=true;
+     const lim=(turn.eotExtended?STT_MAX_REDEEM_MS:STT_REDEEM_MS)*16;
+     if(turn.silence>lim)finalize("hangover",Math.min(totalIn,turn.lastActiveEnd+STT_TAIL_MS*16));
+     return}
+    if(a.complete===true){finalize("eot",Math.min(totalIn,turn.lastActiveEnd+STT_TAIL_MS*16));return}
+    turn.eotExtended=true;
+    if(turn.silence>STT_MAX_REDEEM_MS*16)finalize("hangover",Math.min(totalIn,turn.lastActiveEnd+STT_TAIL_MS*16));
+   })}
+ function vadHop(hop,startS){
+  let s=0;for(let i=0;i<hop.length;i++){const v=hop[i]/32768;s+=v*v}
+  const rms=Math.sqrt(s/hop.length),endS=startS+STT_HOP;
+  // Adaptive floor: drops to the quietest recent hop at once, rises ~0.1%/hop toward
+  // sustained loudness — speech bursts never lift it, a loud room adapts within ~30 s.
+  floor=Math.min(0.015,Math.max(0.0008,Math.min(Math.max(rms,0.0008),floor*1.0008+0.000004)));
+  const thrOn=Math.max(floor*4,0.008),thrOff=Math.max(floor*2.5,0.005);
+  if(!turn){
+   if(cand){
+    if(rms>thrOn){cand.hot++;cand.speech+=STT_HOP;
+     if(cand.hot>=STT_ONSET_HOPS){barge();openTurn(cand.firstS,totalIn,cand.speech,endS);cand=null}}
+    else{cand=null;api.settle()}
+   }else if(rms>thrOn){cand={firstS:startS,hot:1,speech:STT_HOP}}
+  }else{
+   if(rms>thrOff){
+    if(turn.silence>0||turn.eotInFlight||turn.eotExtended||turn.eotProbes>0){
+     abortEot();turn.pauseGen++;turn.eotProbes=0;turn.eotInFlight=false;turn.eotExtended=false;turn.eotFailed=false}
+    turn.speech+=STT_HOP;turn.lastActiveEnd=endS;turn.silence=0;
+    if(endS-turn.headS>STT_TURN_MAX_MS*16){finalize("rotate",startS);openTurn(startS,totalIn,0,endS)}}
+   else{turn.silence+=STT_HOP;
+    if(!pttHeld){
+     const lim=(turn.eotExtended?STT_MAX_REDEEM_MS:STT_REDEEM_MS)*16;
+     if(turn.silence>lim){finalize("hangover",Math.min(totalIn,turn.lastActiveEnd+STT_TAIL_MS*16))}
+     else if(useEot&&!turn.eotFailed&&!turn.eotInFlight&&turn.speech>=STT_EOT_MIN_SPEECH_S){
+      if(turn.eotProbes===0&&turn.silence>=STT_EOT_PROBE1_S)eotProbe(turn);
+      else if(turn.eotProbes===1&&turn.eotExtended&&turn.silence>=STT_EOT_PROBE2_S&&turn.silence<STT_MAX_REDEEM_MS*16)eotProbe(turn);
+     }}}
+  }
+ }
+ const onTurn=(blob,meta)=>{
+  const ms=meta.speech_ms;
+  if(!api.live||(meta.end_reason!=="ptt"&&ms<STT_MIN_SPEECH_MS)||blob.size<STT_MIN_BLOB){api.settle();return}
+  sttSend(blob,api,gen,ms,meta)};
+ const detach=()=>{if(pipe&&pipe.onPcm===feedF32)pipe.onPcm=null};
+ const dropTurn=()=>{abortEot();turn=null;cand=null};
+ api.pttHold=on=>{pttHeld=!!on;if(on){if(turn){abortEot();turn.pauseGen++;turn.eotInFlight=false}barge()}else if(turn)finalize("ptt",totalIn)};
  api.start=()=>{api.live=true;api.running=true;
-  pipeInit().then(()=>{if(pipe)pipe.onSegment=onSeg;if(api.live&&!pipe?.stream)sttFail(api,gen,"no microphone")}).catch(()=>sttFail(api,gen,"no microphone"))};
- api.stop=()=>{api.live=false;api.running=false;heard=false;clearTimeout(segTimer);cut()};
- api.abort=()=>{api.live=false;api.running=false;heard=false;clearTimeout(segTimer);cut();if(pipe&&pipe.onSegment===onSeg)pipe.onSegment=null;sttAbort?.abort();sttAbort=null};
+  pipeInit().then(()=>{if(!pipe||!api.live)return;pipe.onPcm=feedF32;if(!pipe.stream)sttFail(api,gen,"no microphone")}).catch(()=>sttFail(api,gen,"no microphone"))};
+ api.stop=()=>{api.live=false;api.running=false;dropTurn();detach()};
+ api.abort=()=>{clearTimeout(autoT);api.live=false;api.running=false;dropTurn();detach();sttAbort?.abort();sttAbort=null};
  return api}
-function sttSend(blob,api,gen){
+// One turn's WAV: 16 kHz mono 16-bit PCM in a canonical 44-byte RIFF header.
+function wavBlob(pcm){
+ const n=pcm.length,data=n*2,buf=new ArrayBuffer(44+data),v=new DataView(buf);
+ const tag=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
+ tag(0,"RIFF");v.setUint32(4,36+data,true);tag(8,"WAVE");tag(12,"fmt ");v.setUint32(16,16,true);
+ v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,STT_PCM_RATE,true);
+ v.setUint32(28,STT_PCM_RATE*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
+ tag(36,"data");v.setUint32(40,data,true);
+ new Int16Array(buf,44).set(pcm);
+ return buf}
+function sttSend(blob,api,gen,ms,meta){
  sttPending++;
- const work=()=>sttPost(blob).then(t=>{
-  try{if(t&&api.live&&gen===sttGen)api.onresult?.(t,true)}finally{sttPending--;sttMaybeFlush()}},
+ const work=()=>sttPost(blob,meta).then(t=>{
+  try{if(t&&api.live&&gen===sttGen&&!sttPhantom(t,ms)){api.markEot?.(meta?.end_reason==="eot");api.onresult?.(t,true)}}finally{sttPending--;sttMaybeFlush();api.settle()}},
   ()=>{sttPending--;sttMaybeFlush();sttFail(api,gen,"transcription offline")});
  sttChain=sttChain.then(work,work)}
-function sttPost(blob){
+function sttPost(blob,meta){
  const ac=new AbortController();sttAbort=ac;
- return fetch("/api/owner/voice/stt",{method:"POST",signal:ac.signal,headers:{"Content-Type":blob.type||"audio/mp4","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:blob})
+ const m=meta||{};
+ return fetch("/api/owner/voice/stt",{method:"POST",signal:ac.signal,headers:{"Content-Type":blob.type||"audio/wav","X-Fleet-Page":D.body.dataset.key||"",...win?.headers(),
+  "X-Fleet-Voice-Preroll-Ms":String(m.preroll_ms??0),"X-Fleet-Voice-Speech-Ms":String(m.speech_ms??0),
+  "X-Fleet-Voice-Silence-Ms":String(m.silence_ms??0),"X-Fleet-Voice-End-Reason":m.end_reason||"turn"},body:blob})
   .then(r=>{if(sttAbort===ac)sttAbort=null;return r.ok?r.json():Promise.reject(0)},e=>{if(sttAbort===ac)sttAbort=null;return Promise.reject(e)})
   .then(a=>typeof a?.transcript==="string"?a.transcript.trim():"",()=>{throw 0})}
 // A dead proxy hands the call to the local engine once: say so, drop the STT recognizer, and
@@ -162,20 +336,29 @@ function sttFail(api,gen,why){
  killRecog();
  if(st.open)startRecog();
  if(E.demo)E.demo.hidden=engine()!=="mock"}
-// A PTT release is the send: once the recorder's last segment has settled (sttPending back
-// to zero) the accumulated draft+transcript goes to the DM write — the same flush the
-// browser path's pttFinish does synchronously.
+// A PTT release is the send: once the released turn's transcription has settled
+// (sttPending back to zero) the accumulated draft+transcript goes to the DM write —
+// the same flush the browser path's pttFinish does synchronously.
 function sttMaybeFlush(){if(!sttPtt||sttPending!==0||!st.open)return;sttPtt=false;
- const m=((st.draft?st.draft+" ":"")+st.transcript).trim();if(!m)return;st.draft="";st.transcript="";paint();sendDM(m)}
-function onFinal(text){const seg=text.toLowerCase().trim();const base=seg.replace(/[.!?…,;\s]+$/,"");st.draft=st.draft?st.draft+" "+text:text;
- if(CANCEL.some(c=>base===c)){st.draft="";st.transcript="";paint();return}
+ const m=((st.draft?st.draft+" ":"")+st.transcript).trim();if(!m)return;rec?.cancelSend?.();st.draft="";st.transcript="";paint();sendDM(m)}
+function onFinal(text){const seg=text.toLowerCase().trim();const base=seg.replace(/[.!?…,;\s]+$/,"");st.transcript="";st.draft=st.draft?st.draft+" "+text:text;
+ if(CANCEL.some(c=>base===c)){rec?.cancelSend?.();st.draft="";st.transcript="";paint();return}
  if(SEND_RE.test(seg)){
+  rec?.cancelSend?.();
   const msg=st.draft.replace(SEND_STRIP,"").replace(/[\s,;:]+$/,"").trim();
   st.draft="";st.transcript="";paint();if(msg)sendDM(msg);return}
- if(STOP.some(c=>base===c)){interrupt();st.draft="";st.transcript="";paint();return}
- if(REPEAT.some(c=>base===c)){const last=lastReply();if(last)unshift(last);st.draft="";st.transcript="";paint();return}
- if(autoSend&&(/[.!?]$/.test(seg)||seg.length>50||st.draft.length>50)){const msg=st.draft.trim();st.draft="";st.transcript="";paint();if(msg)sendDM(msg);return}
- st.transcript="";paint()}
+ if(STOP.some(c=>base===c)){rec?.cancelSend?.();interrupt();st.draft="";st.transcript="";paint();return}
+ if(REPEAT.some(c=>base===c)){rec?.cancelSend?.();const last=lastReply();if(last)unshift(last);st.draft="";st.transcript="";paint();return}
+ if(autoSend&&(/[.!?]$/.test(seg)||seg.length>50||st.draft.length>50)){
+  // End-of-turn redemption on the VAD engine: the auto-send holds until speech stays
+  // inactive for stt_redemption_ms, and a voice resume (api.voice) cancels it — a
+  // mid-sentence pause while walking keeps one turn so its sentences land as ONE DM.
+  // The other engines' finals already mark a finished utterance, so they send at once.
+  const flush=()=>{const msg=st.draft.trim();st.draft="";st.transcript="";paint();if(msg)sendDM(msg)};
+  if(rec?.deferSend){rec.deferSend(flush);paint()}
+  else flush();
+  return}
+ paint()}
 // --- Send path: the room's own write, same headers console_chat.js uses (POST /api/owner/dm).
 async function sendDM(text){const seat=seatName();if(!seat)return;if(!speakingNow)setState("processing");
  // A failed send must not eat the dictated draft: hand it back (ahead of anything
@@ -211,41 +394,48 @@ function scan(open){const arts=seatArts();if(!arts.length)return;
  const fresh=arts.filter(a=>!st.seen.has(keyOf(a)));fresh.forEach(a=>st.seen.add(keyOf(a)));
  const said=fresh.filter(a=>speakable(replyText(a)));if(!said.length)return;st.awaiting=false;
  said.forEach(a=>{const t=replyText(a);if(t)enqueue(t)})}
-// --- Audio: the ported energy VAD + AnalyserNode meter (audio-pipeline.ts): fftSize 256 meter,
-// RMS threshold .01 with 300ms debounce, AudioWorklet preferred / ScriptProcessor fallback,
-// getUserMedia echoCancellation+noiseSuppression+AGC 16kHz mono. No mic -> CSS state-pulse.
+// --- Audio: the PCM capture node + AnalyserNode meter (audio-pipeline.ts): fftSize 256
+// meter, getUserMedia echoCancellation+noiseSuppression+AGC 16kHz mono. The node forwards
+// every input block to pipe.onPcm (the STT engine's turn capture); AudioWorklet preferred
+// / ScriptProcessor fallback, outputs zeroed so nothing echoes. No mic -> CSS state-pulse.
 function meterTick(){if(!meterOn||!pipe?.analyser)return;const d=new Uint8Array(pipe.analyser.frequencyBinCount);pipe.analyser.getByteFrequencyData(d);st.level=d.reduce((a,b)=>a+b,0)/d.length/255;paint();requestAnimationFrame(meterTick)}
-async function pipeInit(){pipe??={};if(pipe.stream)return;
- try{pipe.stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,sampleRate:16000,channelCount:1}})}catch{ov?.classList.add("nometer");return}
- const AC=window.AudioContext||window.webkitAudioContext;if(!AC){pipe.stream.getTracks().forEach(t=>t.stop());pipe.stream=null;ov?.classList.add("nometer");return}
- pipe.ctx=new AC();if(pipe.ctx.state==="suspended")await pipe.ctx.resume().catch(()=>{});
- pipe.analyser=pipe.ctx.createAnalyser();pipe.analyser.fftSize=256;pipe.analyser.smoothingTimeConstant=0.8;
- pipe.src=pipe.ctx.createMediaStreamSource(pipe.stream);pipe.src.connect(pipe.analyser);ov?.classList.remove("nometer");
- pipe.onVoice=act=>{if(act&&(speakingNow||st.state==="speaking"))interrupt();rec?.voice?.(act)};
- if(window.AudioWorkletNode){try{await workletVAD();return}catch{}}
- scriptVAD()}
-async function workletVAD(){const code='class V extends AudioWorkletProcessor{constructor(o){super();this.v=false;this.t=0;this.th=o.processorOptions&&o.processorOptions.threshold||.01;this.db=o.processorOptions&&o.processorOptions.debounceMs||300}process(i,o){const c=i[0]&&i[0][0];if(c&&c.length){let s=0;for(let j=0;j<c.length;j++)s+=c[j]*c[j];const a=Math.sqrt(s/c.length)>this.th;const n=Date.now();if(a!==this.v&&n-this.t>this.db){this.v=a;this.t=n;this.port.postMessage({type:"vad",active:a})}}const out=o[0]&&o[0][0];if(out)out.fill(0);return true}}registerProcessor("vad-processor",V)';
+// One getUserMedia in flight serves every asker (open, the STT engine's start, PTT):
+// concurrent pipeInit() calls each opened the mic and leaked all but the last stream's
+// tracks. A stream resolving after close()/pagehide belongs to nobody — stopped on the spot.
+let pipeInitP=null;
+function pipeInit(){pipe??={};if(pipe.stream)return Promise.resolve(pipe.stream);if(pipeInitP)return pipeInitP;
+ const p=pipe,pr=pipeInitGo(p);pipeInitP=pr;
+ pr.then(()=>{if(pipeInitP===pr)pipeInitP=null},()=>{if(pipeInitP===pr)pipeInitP=null});
+ return pr}
+async function pipeInitGo(p){
+ const stale=()=>pipe!==p||!st.open;
+ const orphan=()=>{p.stream?.getTracks().forEach(t=>t.stop());try{p.ctx?.close()}catch{}};
+ let stream;
+ try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,sampleRate:16000,channelCount:1}})}catch{if(!stale())ov?.classList.add("nometer");return}
+ if(stale()){stream.getTracks().forEach(t=>t.stop());return}
+ p.stream=stream;
+ const AC=window.AudioContext||window.webkitAudioContext;if(!AC){stream.getTracks().forEach(t=>t.stop());p.stream=null;if(!stale())ov?.classList.add("nometer");return}
+ p.ctx=new AC();if(p.ctx.state==="suspended")await p.ctx.resume().catch(()=>{});
+ if(stale()){orphan();if(pipe===p)p.stream=null;return}
+ p.analyser=p.ctx.createAnalyser();p.analyser.fftSize=256;p.analyser.smoothingTimeConstant=0.8;
+ p.src=p.ctx.createMediaStreamSource(stream);p.src.connect(p.analyser);if(!stale())ov?.classList.remove("nometer");
+ if(window.AudioWorkletNode){try{await pcmWorklet(p);if(!stale())return}catch{}}
+ if(stale()){orphan();return}
+ pcmScript(p)}
+// The capture node forwards raw input blocks to pipe.onPcm — the STT engine's turn VAD
+// does its own gating, so the node carries no threshold or debounce of its own. The
+// worklet accumulates ~2048-sample frames before posting to keep the message rate sane;
+// the ScriptProcessor fallback posts each 4096-sample block. Both zero their output.
+async function pcmWorklet(p){const code='class P extends AudioWorkletProcessor{constructor(){super();this.b=[];this.n=0}process(i,o){const c=i[0]&&i[0][0];if(c&&c.length){this.b.push(c.slice(0));this.n+=c.length;if(this.n>=2048){const m=new Float32Array(this.n);let w=0;for(const x of this.b){m.set(x,w);w+=x.length}this.port.postMessage(m,[m.buffer]);this.b=[];this.n=0}}const d=o[0]&&o[0][0];if(d)d.fill(0);return true}}registerProcessor("pcm-processor",P)';
  const url=URL.createObjectURL(new Blob([code],{type:"application/javascript"}));
- try{await pipe.ctx.audioWorklet.addModule(url)}finally{URL.revokeObjectURL(url)}
- pipe.proc=new AudioWorkletNode(pipe.ctx,"vad-processor",{numberOfInputs:1,numberOfOutputs:1,processorOptions:{threshold:.01,debounceMs:300}});
- pipe.proc.port.onmessage=e=>{if(e.data.type==="vad")pipe.onVoice?.(e.data.active)};pipe.analyser.connect(pipe.proc);pipe.proc.connect(pipe.ctx.destination)}
-function scriptVAD(){pipe.proc=pipe.ctx.createScriptProcessor(4096,1,1);pipe.vad=false;pipe.last=0;
- pipe.proc.onaudioprocess=e=>{const inp=e.inputBuffer.getChannelData(0);let s=0;for(let i=0;i<inp.length;i++)s+=inp[i]*inp[i];const act=Math.sqrt(s/inp.length)>.01;const now=Date.now();if(act!==pipe.vad&&now-pipe.last>300){pipe.vad=act;pipe.last=now;pipe.onVoice?.(act)}e.outputBuffer.getChannelData(0).fill(0)};
- pipe.analyser.connect(pipe.proc);pipe.proc.connect(pipe.ctx.destination)}
-function pipeStartCapture(){try{if(pipe?.rec?.state==="recording")pipe.rec.stop()}catch{}
- const rec=(()=>{try{return new MediaRecorder(pipe.stream,{mimeType:"audio/mp4"})}catch{try{return new MediaRecorder(pipe.stream)}catch{return null}}})();
- pipe.rec=rec;
- if(rec){const chunks=[];const mime=rec.mimeType||"audio/mp4";
-  rec.ondataavailable=e=>e.data.size&&chunks.push(e.data);
-  rec.onstop=()=>{const b=new Blob(chunks,{type:mime});st.lastBlob=b;if(pipe.rec===rec)pipe.rec=null;pipe.onSegment?.(b);const f=pipe.stopBlob;pipe.stopBlob=null;f?.(b)};
-  try{rec.start()}catch{pipe.rec=null}}}
-// Resolves with the finished segment's blob (null when nothing was recording), after its
-// onstop has run — so a caller that flushes on release sees the segment already queued.
-// A second stop before the first's onstop lands resolves the first waiter with null rather
-// than leaving it hanging; its segment still reaches pipe.onSegment either way.
-function pipeStopCapture(){const r=pipe?.rec;if(!r||r.state!=="recording"){if(pipe)pipe.rec=null;return Promise.resolve(null)}
- return new Promise(res=>{const old=pipe.stopBlob;pipe.stopBlob=null;old?.(null);pipe.stopBlob=res;try{r.stop()}catch{pipe.stopBlob=null;res(null)}})}
-function pipeDestroy(){meterOn=false;pipeStopCapture();pipe?.stream?.getTracks().forEach(t=>t.stop());try{pipe?.proc?.disconnect()}catch{}try{pipe?.analyser?.disconnect()}catch{}try{pipe?.src?.disconnect()}catch{}pipe?.ctx?.close().catch(()=>{});pipe=null;st.level=0;ov?.classList.add("nometer")}
+ try{await p.ctx.audioWorklet.addModule(url)}finally{URL.revokeObjectURL(url)}
+ if(pipe!==p||!st.open)return;
+ p.proc=new AudioWorkletNode(p.ctx,"pcm-processor",{numberOfInputs:1,numberOfOutputs:1});
+ p.proc.port.onmessage=e=>{if(pipe===p)pipe.onPcm?.(e.data)};p.analyser.connect(p.proc);p.proc.connect(p.ctx.destination)}
+function pcmScript(p){p.proc=p.ctx.createScriptProcessor(4096,1,1);
+ p.proc.onaudioprocess=e=>{const inp=e.inputBuffer.getChannelData(0);if(pipe===p)pipe.onPcm?.(inp.slice(0));e.outputBuffer.getChannelData(0).fill(0)};
+ p.analyser.connect(p.proc);p.proc.connect(p.ctx.destination)}
+function pipeDestroy(){meterOn=false;pipeInitP=null;pipe?.stream?.getTracks().forEach(t=>t.stop());if(pipe?.proc?.port)pipe.proc.port.onmessage=null;try{pipe?.proc?.disconnect()}catch{}try{pipe?.analyser?.disconnect()}catch{}try{pipe?.src?.disconnect()}catch{}pipe?.ctx?.close().catch(()=>{});pipe=null;st.level=0;ov?.classList.add("nometer")}
 // --- Overlay DOM.
 const DEMO=["what are you working on","status update","read that again","say that once more","stop","send"];
 function build(){ov=el("div","voverlay");ov.hidden=true;
@@ -275,30 +465,34 @@ function build(){ov=el("div","voverlay");ov.hidden=true;
  E.bar.append(E.mute,E.main,E.end);
  ov.append(E.close,E.status,E.stage,E.err,E.demo,E.bar);D.body.append(ov);
  ov.addEventListener("click",e=>{if(e.target===ov)close()})}
-function pttBegin(){if(speakingNow||st.state==="speaking")interrupt();startRecog();pipeInit().then(()=>{if(pipe?.stream)pipeStartCapture()}).catch(()=>{});setState("listening")}
-// Releasing a hold-to-talk talk button sends what was captured: the browser path hands
-// the accumulated draft+transcript to the DM write directly (PTT release IS the send);
-// the mock path replays the demo input through the scripted recognizer as before.
+function pttBegin(){if(speakingNow||st.state==="speaking")interrupt();startRecog();rec?.pttHold?.(true);pipeInit().catch(()=>{});setState("listening")}
+// Releasing a hold-to-talk talk button sends what was captured: the parakeet path cuts
+// its open PCM turn on release (pttHold(false) -> finalize "ptt" -> one WAV post), arms
+// the flush, and sends the accumulated draft once the transcription settles
+// (sttMaybeFlush waits on sttPending). The mock path replays the demo input through the
+// scripted recognizer as before.
 function pttFinish(){const e=engine();
- // The parakeet path: release arms the flush, stops the recorder, and sends the accumulated
- // draft once the last segment's transcription has settled (sttMaybeFlush waits on
- // sttPending). A PTT tail with no VAD edge still posts — pipe.onSegment was armed at start.
- if(e==="stt"){sttPtt=true;pipeStopCapture().then(()=>sttMaybeFlush());return}
- pipeStopCapture();
+ if(e==="stt"){sttPtt=true;rec?.pttHold?.(false);sttMaybeFlush();return}
  // The mock path replays the demo input through the scripted recognizer; the browser path
  // hands the accumulated draft+transcript to the DM write directly (PTT release IS the send).
  if(e==="mock"){const inp=E.din?.querySelector("input");const t=inp?.value.trim();if(t){inp.value="";rec?.say(t)}return}
  const t=((st.draft?st.draft+" ":"")+st.transcript).trim();if(t){st.draft="";st.transcript="";paint();sendDM(t)}}
 // A tap while the seat speaks is a barge-in (empty draft); with a draft it sends, as before.
-function mainAction(){const t=((st.draft?st.draft+" ":"")+st.transcript).trim();if(t){st.draft="";st.transcript="";paint();sendDM(t);return}if(speakingNow||st.state==="speaking"){interrupt();startRecog();return}if(st.state==="listening")killRecog();else startRecog()}
+function mainAction(){const t=((st.draft?st.draft+" ":"")+st.transcript).trim();if(t){rec?.cancelSend?.();st.draft="";st.transcript="";paint();sendDM(t);return}if(speakingNow||st.state==="speaking"){interrupt();startRecog();return}if(st.state==="listening")killRecog();else startRecog()}
 function open(){if(!ov)build();E.bar.hidden=false;sttDead=false;if(useBrowser&&!browserOK()&&engine()!=="stt"){fallback();return}if(useTts)try{ttsCtxGet()}catch{}ov.hidden=false;st.open=true;E.demo.hidden=engine()!=="mock";startRecog();scan(true);pipeInit().then(()=>{if(pipe?.analyser){meterOn=true;meterTick()}}).catch(()=>ov.classList.add("nometer"));if(!speakingNow)setState(st.awaiting?"thinking":"listening")}
 function fallback(){if(!ov)build();ov.hidden=false;st.open=true;
  E.stage.replaceChildren();const f=el("div","vfb");f.append(el("h2","","This browser can't do voice chat"),el("p","","It has no speech recognition or synthesis, and fleet never falls back to a cloud voice for a private DM. The demo path is synthetic: reload with ?voice_mock=1, or turn console.voice_browser_speech off. With console.voice_stt=parakeet the mic still records segments for the console's transcription proxy — nothing leaves the page except through it."));
  const acts=el("div","vfbacts");const go=el("button","go","Use demo mode");go.type="button";go.onclick=()=>{const u=new URL(location.href);u.searchParams.set("voice_mock","1");location.href=u.toString()};const end=el("button","end","End");end.type="button";end.onclick=close;acts.append(go,end);f.append(acts);E.stage.append(f);E.demo.hidden=true;E.bar.hidden=true;setState("idle")}
-function close(){st.open=false;clearTimeout(pttT);pttHold=false;pttActive=false;suppressClick=false;sttPtt=false;haltSpeak();killRecog();pipeDestroy();if(E.reply)E.reply.hidden=true;if(ov)ov.hidden=true;st.state="idle";st.transcript="";st.draft="";paint()}
+function micRelease(){clearTimeout(pttT);pttHold=false;pttActive=false;suppressClick=false;sttPtt=false;killRecog();pipeDestroy()}
+function close(){st.open=false;haltSpeak();micRelease();if(E.reply)E.reply.hidden=true;if(ov)ov.hidden=true;st.state="idle";st.transcript="";st.draft="";paint()}
 // --- Mount: the mic button in the composer, only where the page carries a writable DM lane.
 function mount(){const f=$("form.post[data-write='dm'][data-seat]");const r=rm();if(!f||!r||!r.dataset.room?.startsWith("dm-")||!r.dataset.voice)return;if(f.querySelector(".vmic"))return;
  const b=el("button","vmic");b.type="button";b.title="Voice call";b.setAttribute("aria-label","Voice call");b.innerHTML=ICON.mic;b.onclick=()=>open();f.prepend(b)}
-function boot(){if(!D.querySelector("link[href='/console_voice.css']")){const l=el("link");l.rel="stylesheet";l.href="/console_voice.css";D.head.append(l)}mount();on("swapped",()=>{mount();if(st.open)scan()});on("fleet:chat-drawn",()=>{if(st.open)scan()});on("keydown",e=>{if(e.key==="Escape"&&st.open)close()})}
+function boot(){if(!D.querySelector("link[href='/console_voice.css']")){const l=el("link");l.rel="stylesheet";l.href="/console_voice.css";D.head.append(l)}mount();on("swapped",()=>{mount();if(st.open)scan()});on("fleet:chat-drawn",()=>{if(st.open)scan()});on("keydown",e=>{if(e.key==="Escape"&&st.open)close()});
+ // The mic is a shared OS resource: hiding the page or navigating away releases every
+ // track and AudioContext at once so dictation and other apps get it immediately; a page
+ // that comes back with the call still open re-acquires the pipe.
+ on("visibilitychange",()=>{if(document.hidden)micRelease();else if(st.open){startRecog();if(!speakingNow)setState(st.awaiting?"thinking":"listening");pipeInit().then(()=>{if(pipe?.analyser){meterOn=true;meterTick()}}).catch(()=>{})}});
+ window.addEventListener("pagehide",micRelease)}
 if(rm()?.dataset.room?.startsWith("dm-")&&seatName())boot();
 })();

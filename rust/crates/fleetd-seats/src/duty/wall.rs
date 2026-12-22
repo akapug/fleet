@@ -101,6 +101,35 @@ fn quiet_observe_cache() -> &'static std::sync::Mutex<BTreeMap<(PathBuf, String)
     CACHE.get_or_init(Default::default)
 }
 
+/// The config home `record` starts on and the account that home's login names (`.claude.json`), for the wall door's
+/// entry: the wall is that account's, and a home moved off it (autoswitch's switch) ends the rest ([`crate::walldoor::Wall`]).
+/// None for a non-native-Claude seat (claude-proxy and vendor-cli spend another login), a remote seat (its home lives on
+/// another host), a record with no home, a home whose login names no email account, an excluded home
+/// (`switchrule.excluded_homes`), or unreadable settings.
+fn wall_login(record: &Map<String, Value>, settings: &dyn crate::recipe::Settings) -> Option<(String, String)> {
+    if crate::census::remote_node(&Value::Object(record.clone())).is_some() {
+        return None;
+    }
+    let harness = record.get("harness").and_then(Value::as_str).unwrap_or(crate::recipe::CLAUDE_NATIVE);
+    if !matches!(harness, "claude" | crate::recipe::CLAUDE_NATIVE) {
+        return None;
+    }
+    let home = record.get("config_home").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty())?;
+    let account = crate::rehome::account_of(std::path::Path::new(home))?;
+    if !account.contains('@') {
+        return None;
+    }
+    let excluded = match settings.setting("switchrule.excluded_homes") {
+        crate::recipe::Lookup::Value(v @ Value::Array(_)) => crate::rehome::words(Some(&v)),
+        crate::recipe::Lookup::Absent => Vec::new(),
+        crate::recipe::Lookup::Value(_) | crate::recipe::Lookup::Unreadable(_) => return None,
+    };
+    if excluded.iter().any(|e| e.eq_ignore_ascii_case(&account)) {
+        return None;
+    }
+    Some((home.to_owned(), account))
+}
+
 fn quiet_observe_key(
     record: &Map<String, Value>,
     settings: &dyn crate::recipe::Settings,
@@ -153,43 +182,46 @@ fn quiet_observe_evict(state_root: &Path, seat: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn observe_and_owe(
-    watcher: &mut crate::health::WallWatcher,
-    owing: &mut crate::wallturn::Owing,
-    seat: &str,
-    record: &Map<String, Value>,
-    settings: &dyn crate::recipe::Settings,
-    screen: &str,
-    now: f64,
-    knobs: &crate::wallturn::Knobs,
-    meter: crate::health::Meter<'_>,
-) -> Option<f64> {
-    watcher.observe(seat, record, settings, screen, now, Some(meter)).and_then(|reset| {
-        let (at, banner) = (reset.at?, reset.banner?);
-        let digest = &fleetd_infra::crypto::sha256_hex(banner.as_bytes())[..16];
-        owing.owe(seat, &format!("wall|{}|{digest}", at as i64), at, knobs.tolerance_s, now, knobs);
-        Some(at)
-    })
+struct DoorPolicy {
+    enabled: bool,
+    min_s: f64,
+    grace_s: f64,
 }
 
-fn door_needs_waker(door: &crate::walldoor::Door, now: f64) -> bool {
-    let Some(held) = door.held() else { return false };
-    held.values().any(|entry| {
-        entry.as_object().is_some_and(|e| {
-            e.get("resumed").is_none_or(Value::is_null)
-                && e.get("released").is_none_or(Value::is_null)
-                && e.get("stopped").and_then(Value::as_bool) != Some(true)
-                && e.get("resume_at").and_then(Value::as_f64).is_some_and(|at| now >= at)
-        })
-    })
+impl DoorPolicy {
+    fn read(settings: &dyn crate::recipe::Settings) -> Self {
+        use crate::recipe::Lookup;
+        let number = |key, default| match settings.setting(key) {
+            Lookup::Value(Value::Number(n)) => n.as_f64().unwrap_or(default),
+            _ => default,
+        };
+        Self {
+            enabled: matches!(settings.setting(crate::walldoor::ENABLED_KEY), Lookup::Absent | Lookup::Value(Value::Bool(true))),
+            min_s: number(crate::walldoor::MIN_KEY, 1800.0),
+            grace_s: number("bones.seathealth.dated_wait_grace_s", crate::health::ApiSettings::default().dated_wait_grace_s),
+        }
+    }
+}
+
+struct QuotaReset {
+    at: f64,
+    spent: bool,
+}
+
+/// The words that make a hand's dated rest a WALL rest the wall door may resume at its date ([`SeatsDuty::lapsed_walls`]),
+/// matched in its reason, lowercased; a rest whose `kind` is `wall` is one whatever its words. Any other dated rest (an
+/// owner's pause) lapses on its own, as it always did.
+const WALL_REST_WORDS: [&str; 6] = ["wall", "quota", "rate limit", "usage limit", "429", "limit reached"];
+
+fn wall_rest(rested: &crate::wake::rest::RestRecord) -> bool {
+    let words = rested.because.to_lowercase();
+    rested.kind.as_deref() == Some("wall") || WALL_REST_WORDS.iter().any(|w| words.contains(w))
 }
 
 /// The wall memory keeps only the seats the register still names. A seat the register no longer names has no turn
-/// the pass could take.
-pub(super) fn forget_gone_seats(walls: &mut (crate::health::WallWatcher, crate::wallturn::Owing), names: &BTreeSet<String>) {
-    walls.0.notified.retain(|seat, _| names.contains(seat));
-    walls.1.owed.retain(|seat, _| names.contains(seat));
+/// the pass could take; its owed turn, kept in the wall door's record since step 2b, is dropped by the pass itself.
+pub(super) fn forget_gone_seats(walls: &mut crate::health::WallWatcher, names: &BTreeSet<String>) {
+    walls.notified.retain(|seat, _| names.contains(seat));
 }
 
 impl<'a> ParkSeams<'a> {
@@ -386,6 +418,12 @@ impl DutyWaker<'_> {
 }
 
 impl crate::wallturn::Waker for DutyWaker<'_> {
+    fn restore_told(&self, seat: &str, told: &str) {
+        if let Ok(mut walls) = self.duty.walls.lock() {
+            walls.notified.entry(seat.to_owned()).or_insert_with(|| told.to_owned());
+        }
+    }
+
     fn typed_rows(&self, seat: &str) -> BTreeMap<String, Value> {
         self.ledger_path(seat).map(|p| crate::wake::panewake::Ledger::lenient(crate::wake::read::read_regular(&p)).rows).unwrap_or_default()
     }
@@ -469,6 +507,11 @@ impl crate::wallturn::Waker for DutyWaker<'_> {
 }
 
 impl SeatsDuty {
+    /// Share the mounted door's task notices and ticket census. Only its tick resumes seats.
+    pub fn bind_pane_door(&self, door: crate::walldoor::Door, landfast: PathBuf) -> Result<(), String> {
+        self.pane_door.set((door, landfast)).map_err(|_| "wall door already bound".to_owned())
+    }
+
     pub fn pane_wall(&self, seat: &str, now: f64) -> Result<Option<String>, String> {
         let record = self.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or("no seat record")?;
         let (tail, why) = self.pane_tail(&record, PANE_WALL_LINES, now, true);
@@ -481,32 +524,59 @@ impl SeatsDuty {
     }
 
     pub(crate) fn meter_reset(&self, seat: &str, record: &Map<String, Value>, window: &str, now: f64) -> Option<f64> {
+        self.quota_reset(seat, record, window, now, &DutyRecipeSettings { global: &self.global_dir }).map(|r| r.at)
+    }
+
+    fn quota_reset(&self, seat: &str, record: &Map<String, Value>, window: &str, now: f64, settings: &dyn crate::recipe::Settings) -> Option<QuotaReset> {
+        use crate::recipe::Lookup;
         let label = match window { "daily" => "1d", "weekly" => "7d", _ => return None };
-        if crate::recipe::program_row(record).map(|f| f.name) != Some("devin") { return None; }
+        if crate::recipe::program_row(record)?.name != "devin" || crate::census::remote_node(&Value::Object(record.clone())).is_some() { return None; }
         let seats_root = self.global_dir.join("seats");
         let data_home = record.get("agent_cmd").and_then(Value::as_str)
-            .and_then(|cmd| crate::recipe::launch_env(cmd).into_iter().rev().find(|(name, _)| name == "XDG_DATA_HOME").map(|(_, v)| v))
-            .filter(|home| home.starts_with('/')).map(PathBuf::from)
+            .and_then(|cmd| crate::recipe::launch_env(cmd).into_iter().rev().find(|(name, _)| name == "XDG_DATA_HOME").map(|(_, v)| PathBuf::from(v)))
             .unwrap_or_else(|| seats_root.join(seat).join("devin-cli"));
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let entry = canon(&data_home).strip_prefix(canon(&seats_root)).ok()?.components().next()?.as_os_str().to_str()?.to_owned();
-        let family = self.register().get_map(&entry).ok().flatten()
-            .and_then(|r| r.get("family").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_owned))
-            .unwrap_or(entry);
-        use crate::recipe::Settings;
-        let snapshot = match (DutyRecipeSettings { global: &self.global_dir }).setting("planner.money_record") {
-            crate::recipe::Lookup::Value(Value::String(rel)) if !rel.trim().is_empty() => rel,
-            _ => ".state/money-readers.json".to_owned(),
+        if !data_home.is_absolute() { return None; }
+        let home = std::fs::canonicalize(data_home).ok()?;
+        let relative = home.strip_prefix(std::fs::canonicalize(seats_root).ok()?).ok()?;
+        let entry = relative.components().next()?.as_os_str().to_str()?;
+        if relative != Path::new(entry).join("devin-cli") { return None; }
+        let owner = self.register().get_map(entry).ok()?;
+        let family = owner.as_ref().and_then(|r| r.get("family")).and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or(entry);
+        let snapshot = match settings.setting("planner.money_record") {
+            Lookup::Value(Value::String(rel)) if !rel.trim().is_empty() => rel,
+            Lookup::Absent => ".state/money-readers.json".to_owned(),
+            _ => return None,
         };
         let snap: Value = serde_json::from_slice(&fleetd_infra::fs::read_regular(&self.global_dir.join(snapshot)).ok()?).ok()?;
-        snap.get("readings")?.as_array()?.iter()
-            .filter(|r| r["reader"] == "devin-user-status" && r["status"] == "ok")
-            .filter(|r| r["families"].as_array().is_some_and(|f| f.iter().any(|name| name.as_str() == Some(family.as_str()))))
-            .flat_map(|r| r["windows"].as_array().into_iter().flatten())
-            .filter(|w| w["label"] == label)
-            .filter_map(|w| w["reset_at"].as_f64())
-            .filter(|at| at.is_finite() && *at > now)
-            .reduce(f64::max)
+        let names = |list: &Value, name: &str| list.as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)));
+        let mut candidates = snap.get("readings")?.as_array()?.iter().filter(|r| {
+            r["reader"] == "devin-user-status" && names(&r["families"], family)
+                && r.get("seats").is_none_or(|seats| names(seats, entry))
+        });
+        let row = candidates.next()?;
+        if candidates.next().is_some() || row["status"] != "ok" { return None; }
+        let mut windows = row["windows"].as_array()?.iter().filter(|w| w["label"] == label);
+        let w = windows.next()?;
+        let at = w["reset_at"].as_f64()?;
+        if windows.next().is_some() || !at.is_finite() || at <= now { return None; }
+        // Planner meters::bounds("money"): two missed probes. Older snapshots with
+        // no measurement time can still date a watch park, never a REST.
+        let period = match settings.setting("moneyread.interval_s") {
+            Lookup::Value(n) => n.as_f64()?,
+            Lookup::Absent => 1800.0,
+            _ => return None,
+        };
+        if row["account"].as_str()?.trim().is_empty() || w["source"] != "measured" || w["used_percent"].as_f64()? != 100.0 {
+            return None;
+        }
+        // Only the legacy family-only format can date a watch park without a
+        // timestamp. A partial modern row must not consume the banner at all.
+        if row.get("measured_at").is_none() && row.get("seats").is_none() {
+            return Some(QuotaReset { at, spent: false });
+        }
+        let ts = row["measured_at"].as_f64()?;
+        (names(&row["seats"], entry) && period > 0.0 && (2.0 * period).is_finite()
+            && ts > 0.0 && (0.0..=2.0 * period).contains(&(now - ts))).then_some(QuotaReset { at, spent: true })
     }
 
     pub(crate) fn wall_turn_typed_rows(&self, seat: &str) -> BTreeMap<String, Value> {
@@ -588,6 +658,8 @@ impl SeatsDuty {
 
     pub fn wall_turns(&self, now: f64, pager: Option<&crate::wallturn::Pager<'_>>, fleet_held: Option<&dyn Fn() -> Option<bool>>) -> Vec<String> {
         use crate::wallturn::{Knobs, Owing, Waker};
+        // Never create a REST without a mounted tick to end it.
+        let mounted = self.pane_door.get();
         if self.walls.is_poisoned() { return vec!["wall turns: the wall memory is poisoned".into()]; }
         let rsettings = CachedRecipeSettings::new(&self.global_dir);
         let knobs = Knobs::read(&rsettings);
@@ -600,6 +672,31 @@ impl SeatsDuty {
             Ok(mut walls) => forget_gone_seats(&mut walls, &names),
             Err(_) => return vec!["wall turns: the wall memory is poisoned".into()],
         }
+        let mut lines = Vec::new();
+        // THE OWED TURNS ARE KEPT, NOT REMEMBERED (wall tooth fault d): each stated wall's owed turn is read from the wall
+        // door's record (`owed_turn` on the seat's entry, [`crate::walldoor::Door::owed`]) at every pass and written back
+        // at each change, so a fleetd restart between the owe and the reset still types it. A record that does not read
+        // owes nothing new this pass and drops nothing it holds.
+        let door_record = crate::walldoor::Door::new(&self.global_dir);
+        let mut owing = match door_record.owed() {
+            Some(owed) => Some(Owing { owed }),
+            None => {
+                lines.push("wall turns: wall-door.json does not read, so no owed wall turn was read or kept this pass".to_owned());
+                None
+            }
+        };
+        let keep = |seat: &str, owed: Option<&crate::wallturn::Owed>, lines: &mut Vec<String>| {
+            if let Err(why) = door_record.keep_owed(seat, owed) {
+                lines.push(format!("{seat}: its owed wall turn was not kept: {why}"));
+            }
+        };
+        if let Some(owing) = owing.as_mut() {
+            let gone: Vec<String> = owing.owed.keys().filter(|seat| !names.contains(*seat)).cloned().collect();
+            for seat in gone {
+                owing.owed.remove(&seat);
+                keep(&seat, None, &mut lines);
+            }
+        }
         if let Ok(mut cache) = self.seat_records.lock() {
             cache.retain_names(&register, &names);
         }
@@ -611,13 +708,9 @@ impl SeatsDuty {
         let mut host_slot: Option<Option<crate::host::DetectedHost>> = None;
         let mut alive_slot: Option<BTreeSet<String>> = None;
         let mut max_age_slot: Option<f64> = None;
-        let mut lines = Vec::new();
         for seat in names {
             let Ok(Some(record)) = self.cached_seat_record_at(&register, &seat, fs_now) else { continue };
-            let due_owed = match self.walls.lock() {
-                Ok(mut w) => w.1.owed.get(&seat).is_some_and(|o| !o.done && now >= o.next_at).then(|| w.1.owed.remove(&seat)).flatten(),
-                Err(_) => return vec!["wall turns: the wall memory is poisoned".into()],
-            };
+            let due_owed = owing.as_ref().and_then(|o| o.owed.get(&seat)).filter(|o| o.due(now)).cloned();
             if let Some(entry) = due_owed {
                 let host = host_slot.get_or_insert_with(|| {
                     crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten()
@@ -628,7 +721,14 @@ impl SeatsDuty {
                 if let Some((status, detail, lead)) = one.continue_owed(&seat, &record, now, &knobs, waker, pager) {
                     lines.push(format!("{seat}: wall-continue {status} - {detail}{}", lead.map(|l| format!(" (paged {l})")).unwrap_or_default()));
                 }
-                if let (Some(updated), Ok(mut w)) = (one.owed.remove(&seat), self.walls.lock()) { w.1.owed.entry(seat.clone()).or_insert(updated); }
+                let updated = one.owed.remove(&seat).filter(|o| !o.done);
+                keep(&seat, updated.as_ref(), &mut lines);
+                if let Some(owing) = owing.as_mut() {
+                    match updated {
+                        Some(updated) => { owing.owed.insert(seat.clone(), updated); }
+                        None => { owing.owed.remove(&seat); }
+                    }
+                }
             }
             let record = if record.contains_key(crate::lifecycle::PARK_FIELD) {
                 let record = self.heal_renamed_park(&register, &seat, record, &mut lines);
@@ -696,31 +796,85 @@ impl SeatsDuty {
                 (None, Err(_)) => continue,
             };
             let Ok(screen) = screen else { continue };
-            let observed = match self.walls.lock() {
-                Ok(mut w) => {
-                    let (watcher, owing) = &mut *w;
-                    let meter = |window: &str| self.meter_reset(&seat, &record, window, now);
-                    if watcher.notified.contains_key(&seat) {
-                        quiet_observe_evict(&self.state_root, &seat);
-                        observe_and_owe(watcher, owing, &seat, &record, &rsettings, &screen, now, &knobs, &meter)
-                    } else if let Some(k) = quiet_observe_key(&record, &rsettings, &screen) {
-                        if quiet_observe_hit(&self.state_root, &seat, &k) {
-                            None
-                        } else if crate::health::current_wall(&record, &rsettings, &screen, now, Some(&meter)).banner.is_none() {
+            // current_wall consults this only for a timeless quota banner. Keep its
+            // provenance through observation, before creating either kind of wake.
+            let measured = std::cell::Cell::new(None);
+            let meter = |window: &str| {
+                let reset = self.quota_reset(&seat, &record, window, now, &rsettings)?;
+                measured.set(Some(reset.spent));
+                Some(reset.at)
+            };
+            let before = owing.as_ref().and_then(|o| o.owed.get(&seat).cloned());
+            let (at, banner, resume) = {
+                let Ok(mut w) = self.walls.lock() else { return vec!["wall turns: the wall memory is poisoned".into()] };
+                let watcher = &mut *w;
+                let mut unowed = Owing::default();
+                let owing = owing.as_mut().unwrap_or(&mut unowed);
+                if !watcher.notified.contains_key(&seat) {
+                    if let Some(k) = quiet_observe_key(&record, &rsettings, &screen) {
+                        if quiet_observe_hit(&self.state_root, &seat, &k) { continue; }
+                        if crate::health::current_wall(&record, &rsettings, &screen, now, None).banner.is_none() {
                             quiet_observe_store(&self.state_root, &seat, k);
-                            None
-                        } else {
-                            quiet_observe_evict(&self.state_root, &seat);
-                            observe_and_owe(watcher, owing, &seat, &record, &rsettings, &screen, now, &knobs, &meter)
+                            continue;
                         }
-                    } else {
-                        quiet_observe_evict(&self.state_root, &seat);
-                        observe_and_owe(watcher, owing, &seat, &record, &rsettings, &screen, now, &knobs, &meter)
                     }
                 }
-                Err(_) => return vec!["wall turns: the wall memory is poisoned".into()],
+                quiet_observe_evict(&self.state_root, &seat);
+                let Some(reset) = watcher.observe(&seat, &record, &rsettings, &screen, now, Some(&meter)) else { continue };
+                let (Some(at), Some(banner)) = (reset.at, reset.banner) else { continue };
+                // A restarted watcher can see a now-stale snapshot of a wall the
+                // persistent door already owns. Never add a second wake for it.
+                if let Some((door, _)) = mounted.filter(|_| measured.get().is_some()) {
+                    match door.walled_until(&seat, now) {
+                        Ok(true) => {
+                            if owing.owed.remove(&seat).is_some() { keep(&seat, None, &mut lines); }
+                            continue;
+                        }
+                        Err(why) => {
+                            watcher.notified.remove(&seat);
+                            lines.push(format!("{seat}: {why}"));
+                            continue;
+                        }
+                        Ok(false) => {}
+                    }
+                }
+                let resume = if measured.get() == Some(true) && crate::health::named_window(&banner).is_some()
+                    && episode_for_record(&record).is_ok_and(|e| e.is_none_or(|p| crate::lifecycle::PARK_TERMINAL.contains(&p.phase.as_str()))) {
+                    let policy = DoorPolicy::read(&rsettings);
+                    crate::walldoor::eligible(policy.enabled, policy.min_s, at + policy.grace_s, now).filter(|t| *t >= at).zip(mounted)
+                } else { None };
+                if resume.is_some() {
+                    owing.owed.remove(&seat);
+                } else {
+                    let digest = &fleetd_infra::crypto::sha256_hex(banner.as_bytes())[..16];
+                    owing.owe(&seat, &format!("wall|{}|{digest}", at as i64), at, knobs.tolerance_s, now, &knobs);
+                }
+                (at, banner, resume.zip(watcher.notified.get(&seat).cloned()))
             };
-            if let Some(at) = observed {
+            let after = owing.as_ref().and_then(|o| o.owed.get(&seat).cloned());
+            if after != before {
+                keep(&seat, after.as_ref(), &mut lines);
+            }
+            if let Some(((until, (door, landfast)), observed)) = resume {
+                let tickets = crate::walldoor::tickets_of(landfast.clone());
+                let tell = |_: &str, text: &str, key: &str| {
+                    if let Some(pager) = pager {
+                        if let Some(lead) = (pager.lead)(&record) { let _ = (pager.deliver)(&lead, text, key); }
+                    }
+                };
+                let seams = crate::walldoor::Seams { lanes: &|_| (vec![], Some("no lane ledger is bound here".into())), tickets: &tickets,
+                    stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+                let wall = crate::walldoor::Wall { until, reading: &banner, since: now, meter: &|| Ok(until), login: None };
+                let said = door.enter_pane(&seams, &seat, &wall, now, Some(&observed));
+                // Do not consume the notification on a failed entry. An explicitly
+                // released episode is recorded too and must not be entered again.
+                if !door.held().is_some_and(|h| h.get(&seat).and_then(|r| r["until"].as_f64()) == Some(until)) {
+                    if let Ok(mut w) = self.walls.lock() {
+                        if w.notified.get(&seat) == Some(&observed) { w.notified.remove(&seat); }
+                    }
+                }
+                lines.push(format!("{seat}: {said}"));
+            } else {
                 lines.push(format!("{seat}: a stated wall owes its turn at {}", crate::health::clock_hm(at)));
                 if let Ok(mut cache) = self.seat_records.lock() {
                     cache.invalidate(&register.own_path(&seat));
@@ -785,27 +939,42 @@ impl SeatsDuty {
             Lookup::Value(Value::Number(n)) => n.as_f64().unwrap_or(fallback),
             _ => fallback,
         };
-        let enabled = !matches!(rsettings.setting(crate::walldoor::ENABLED_KEY), Lookup::Value(Value::Bool(false)));
+        let DoorPolicy { enabled, min_s, grace_s } = DoorPolicy::read(&rsettings);
         let mut api = ApiSettings::default();
         api.errored_min = num("bones.seathealth.errored_min", api.errored_min);
         api.transient_resume_after_s = num("seat.transient_error_resume_after_s", api.transient_resume_after_s);
-        api.dated_wait_grace_s = num("bones.seathealth.dated_wait_grace_s", api.dated_wait_grace_s);
+        api.dated_wait_grace_s = grace_s;
         if let Lookup::Value(Value::Array(words)) = rsettings.setting("seats.vendor_reset_zone") {
             api.vendor_reset_zone = words.iter().filter_map(Value::as_str).map(str::to_owned).collect();
         }
-        let min_s = num(crate::walldoor::MIN_KEY, 1800.0);
         let register = self.register();
-        let host = if seams.waker.is_none() && door_needs_waker(door, now) {
+        let hands_on = matches!(rsettings.setting(crate::walldoor::HAND_KEY), Lookup::Absent | Lookup::Value(Value::Bool(true)));
+        // A wall rest its seat already ran past is closed first, so nothing below adopts or resumes it.
+        let mut lines = self.walls_run_past(door, &register, now);
+        // A hand's lapsed rest may be the first due entry. Bind the waker for the same set tick will see.
+        if hands_on {
+            lines.extend(self.lapsed_walls(door, &register, &rsettings, grace_s, num(crate::walldoor::LOOK_KEY, 60.0), now));
+        }
+        let seat_home = |seat: &str| {
+            register.get_map(seat).ok().flatten()
+                .and_then(|r| r.get("config_home").and_then(Value::as_str).map(|s| s.trim().to_owned()))
+                .filter(|h| !h.is_empty())
+        };
+        let host = if seams.waker.is_none() && door.needs_waker(now, hands_on, Some(&seat_home)) {
             crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten()
         } else {
             None
         };
         let waker = host.as_ref().map(|(name, host)| DutyWaker { duty: self, register: &register, host_name: name, host: host.as_ref(), settings: &rsettings.inner, now, waking: None });
+        let hand_look = |seat: &str, at: f64| self.hand_look(&register, seat, meter, &rsettings, grace_s, at);
+        let own_resume = |seat: &str, line: &str| self.wall_resume_as_kernel(seat, line);
         let seams = crate::walldoor::Seams {
             waker: waker.as_ref().map(|w| w as &dyn crate::wallturn::Waker).or(seams.waker),
+            resume: seams.resume.or(Some(&own_resume)),
+            hands: if hands_on { seams.hands.or(Some(&hand_look)) } else { None },
             ..*seams
         };
-        let mut lines = door.tick(&seams, now);
+        lines.extend(door.tick_for(&seams, now, Some(&seat_home)));
         if !enabled {
             return lines;
         }
@@ -830,32 +999,145 @@ impl SeatsDuty {
             let provider = record.get("provider").and_then(Value::as_str).map(str::to_owned);
             let input = LedgerInput { state: &state, why: None, main: MainBinding::Unbound, settings: &api, provider_from_record: provider, posted_epoch: None };
             let got = ledger_reading(&seat, now, input);
-            // A reach can provoke a fresh refusal just before each quiet period ends. Only the wall door,
-            // and only for a rate limit whose stated wait already qualifies, need not wait for silence.
-            // Keep the normal health and undated retry clocks, including for the next seat in this pass.
+            // A reach can provoke another refusal before the quiet period ends. Let turn_reading
+            // date fresh rate limits too, without treating the undated retry delay as a wall.
+            // Keep the normal health clocks for all other readings, including the next seat.
             let immediate;
             let settings = if ending.get("at").and_then(Value::as_f64).is_some_and(|at| {
                 at <= now && now - at < api.errored_min * 60.0
                     && crate::health::ending_remedy(&ending).0 == "rate limit"
-                    && ending.get("text").and_then(Value::as_str).and_then(|text| crate::health::stated_end(text, at))
-                        .is_some_and(|until| until > now && until - now >= min_s)
             }) {
-                immediate = ApiSettings { errored_min: 0.0, ..api.clone() };
+                immediate = ApiSettings { errored_min: 0.0, transient_resume_after_s: 0.0, ..api.clone() };
                 &immediate
             } else {
                 &api
             };
             let reading = turn_reading(now, got, Some(&ending), resting.as_deref(), None, None, settings, None);
-            if let Some(until) = crate::walldoor::opens(enabled, min_s, &reading, now) {
+            if let Some(until) = crate::walldoor::opens(enabled, min_s, &reading, now).filter(|until| *until > now) {
                 let by_meter = || {
                     let cli = self.host_login(&seat, &record)?;
                     let window = crate::health::named_window(ending.get("text").and_then(Value::as_str).unwrap_or(""))
                         .ok_or("its page names no one window")?;
                     meter(cli, window, now).map(|reset| reset + api.dated_wait_grace_s)
                 };
-                let wall = crate::walldoor::Wall { until, reading: &reading.text, since: reading.since.unwrap_or(now), meter: &by_meter };
+                let login = wall_login(&record, &rsettings);
+                let wall = crate::walldoor::Wall { until, reading: &reading.text, since: reading.since.unwrap_or(now), meter: &by_meter, login: login.as_ref().map(|(h, a)| (h.as_str(), a.as_str())) };
                 let said = door.enter(&seams, &seat, &wall, now);
                 lines.push(format!("{seat}: {said}"));
+            } else if let Some(at) = ending.get("at").and_then(Value::as_f64).filter(|_| resting.is_none() && reading.remedy.as_deref() == Some("continue")) {
+                // A page that states no date at all (Devin's "Your daily usage quota has been exhausted."): only its pool's
+                // meter dates the wall. The ending is this wall's identity, so a later look with the meter seconds apart, or
+                // a rest a hand ended early, enters nothing again.
+                let text = ending.get("text").and_then(Value::as_str).unwrap_or("");
+                let undated = crate::health::ending_remedy(&ending).0 == "rate limit"
+                    && crate::health::dated_wait(text, at, None) == (None, None)
+                    && crate::health::stated_end(text, at).is_none();
+                let entered = door.held().and_then(|held| held.get(&seat).and_then(|e| e.get("since")).and_then(Value::as_f64)) == Some(at);
+                if !undated || entered { continue; }
+                let (Ok(cli), Some(window)) = (self.host_login(&seat, &record), crate::health::named_window(text)) else { continue };
+                let Ok(reset) = meter(cli, window, now).map(|reset| reset + api.dated_wait_grace_s) else { continue };
+                if !(reset.is_finite() && reset - now >= min_s) { continue; }
+                let login = wall_login(&record, &rsettings);
+                let wall = crate::walldoor::Wall { until: reset, reading: &reading.text, since: at, meter: &|| Ok(reset), login: login.as_ref().map(|(h, a)| (h.as_str(), a.as_str())) };
+                let said = door.enter(&seams, &seat, &wall, now);
+                lines.push(format!("{seat}: {said}"));
+            }
+        }
+        lines
+    }
+
+    /// A hand's wall rest's seat at its date: the end (grace included) of the latest window its own pool reads spent, from the
+    /// host's meter for the login its CLI draws ([`Self::host_login`]) and a Devin credential's money reader
+    /// ([`Self::quota_reset`]), None when none reads spent or none reads; and whether its process is proven stopped.
+    fn hand_look(&self, register: &Register, seat: &str, meter: &crate::walldoor::MeterFn<'_>, settings: &dyn crate::recipe::Settings, grace_s: f64, now: f64) -> crate::walldoor::HandLook {
+        let record = register.get_map(seat).ok().flatten();
+        let spent = record.as_ref().and_then(|record| {
+            let cli = self.host_login(seat, record).ok();
+            ["5h", "daily", "weekly", "monthly"].into_iter().flat_map(|window| {
+                let host = cli.and_then(|cli| meter(cli, window, now).ok());
+                let money = self.quota_reset(seat, record, window, now, settings).filter(|q| q.spent).map(|q| q.at);
+                host.into_iter().chain(money)
+            }).filter(|reset| reset.is_finite() && *reset > now).reduce(f64::max)
+        });
+        let stopped = self.verdict_with(seat, &self.walk_census(), &self.proc_root).is_ok_and(|(v, _)| crate::state::proven_stopped(v.state));
+        crate::walldoor::HandLook { spent_until: spent.map(|reset| reset + grace_s), stopped }
+    }
+
+    fn walls_run_past(&self, door: &crate::walldoor::Door, register: &Register, now: f64) -> Vec<String> {
+        use crate::wake::rest;
+        use crate::wallstate::{wall_state, Records, WallState};
+        let Ok(names) = register.names() else { return Vec::new() };
+        let mut lines = Vec::new();
+        for seat in names {
+            // The rest record alone first: only a lapsed derived wall rest reads the seat's record and hooks.
+            let Ok(WallState::Due { confirmed: false, rest: lapsed }) = wall_state(&Records::global(&self.global_dir), &seat, now) else { continue };
+            let derived_wall = lapsed.role.as_deref() == Some(crate::walldoor::ROLE)
+                && (lapsed.by == crate::walldoor::BY || wall_rest(&lapsed))
+                && !lapsed.rest.contains_key(crate::nodedrain::MAINTENANCE);
+            let Some(until) = lapsed.until.filter(|_| derived_wall) else { continue };
+            let Ok(Some(record)) = register.get_map(&seat) else { continue };
+            let records = Records { record: Some(&record), ..Records::global(&self.global_dir) };
+            let Ok(WallState::Due { confirmed: false, rest: lapsed }) = wall_state(&records, &seat, now) else { continue };
+            let Some(session) = record.get("session").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else { continue };
+            let Some(ran) = crate::gather::last_edge(&self.global_dir, session, now).0.filter(|at| *at > until) else { continue };
+            let evidence = format!("its own hooks saw it run at {} after its wall's end at {}", rest::epoch_ts(ran), rest::epoch_ts(until));
+            lines.push(match door.close_run_past(&seat, &lapsed, &evidence, now) {
+                Ok(why) => format!("{seat}: wall door ended its wall rest: {why}"),
+                Err(why) => format!("{seat}: wall door did not end the wall rest it ran past: {why}"),
+            });
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lapsed_walls(&self, door: &crate::walldoor::Door, register: &Register, settings: &dyn crate::recipe::Settings, grace_s: f64, look_s: f64, now: f64) -> Vec<String> {
+        use crate::health::{current_wall, reset_of, Reset};
+        use crate::wake::rest;
+        use crate::wallstate::{wall_state, Records, WallState};
+        let Ok(names) = register.names() else { return Vec::new() };
+        let (mut lines, mut census) = (Vec::new(), None);
+        for seat in names {
+            // The rest record alone first: only a seat whose lapsed rest the door did not date reads its record and pane.
+            let Ok(WallState::Due { confirmed: false, .. }) = wall_state(&Records::global(&self.global_dir), &seat, now) else { continue };
+            let Ok(Some(record)) = register.get_map(&seat) else { continue };
+            let records = Records { record: Some(&record), ..Records::global(&self.global_dir) };
+            let Ok(WallState::Due { confirmed: false, rest: lapsed }) = wall_state(&records, &seat, now) else { continue };
+            let read = if record.get("handle").and_then(Value::as_str).is_some_and(|h| !h.is_empty()) {
+                let Some(tail) = self.pane_tail(&record, self.pane_tail_lines(), now, false).0 else { continue };
+                let meter = |window: &str| self.meter_reset(&seat, &record, window, now);
+                Some(current_wall(&record, settings, &tail, now, Some(&meter)))
+            } else {
+                None
+            };
+            let until = match read.as_ref().map(reset_of) {
+                Some(Reset::Dated(at)) if at > now => Some(at + grace_s),
+                Some(Reset::Undated { .. }) => Some(now + look_s),
+                _ => None,
+            };
+            if until.is_none() && !wall_rest(&lapsed) {
+                continue;
+            }
+            let census = census.get_or_insert_with(|| self.walk_census());
+            if self.verdict_with(&seat, census, &self.proc_root).is_ok_and(|(v, _)| [crate::state::WORKING, crate::state::LISTENING].contains(&v.state)) {
+                continue;
+            }
+            let Some(until) = until else {
+                let seen = if read.is_some() { "its pane shows no wall" } else { "it sleeps with no pane to show one" };
+                match door.adopt(&seat, &lapsed) {
+                    Ok(()) => lines.push(format!("{seat}: wall door took its lapsed wall rest ({} by {}) to resume it: {seen}", lapsed.until.map(rest::epoch_ts).unwrap_or_default(), lapsed.by)),
+                    Err(why) => lines.push(format!("{seat}: wall door could not take its lapsed wall rest to resume it: {why}")),
+                }
+                continue;
+            };
+            let banner = crate::pytext::clip(read.as_ref().and_then(|r| r.banner.as_deref()).unwrap_or(""), 200);
+            let because = format!(
+                "walled: its pane still shows its wall past the date {} gave its rest ({}), a date no page or meter read: {banner}; rested until {} and read again then",
+                lapsed.by, lapsed.until.map(rest::epoch_ts).unwrap_or_default(), rest::epoch_ts(until)
+            );
+            match rest::mark_over(&self.global_dir, &seat, &lapsed, &because, crate::walldoor::BY, crate::walldoor::ROLE, Some(until), now) {
+                Ok(_) => lines.push(format!("{seat}: wall door kept it rested until {}: its pane still shows its wall ({banner})", rest::epoch_ts(until))),
+                Err(rest::Unwritten::Replaced(_)) => {}
+                Err(rest::Unwritten::Failed(why)) => lines.push(format!("{seat}: wall door could not keep it rested over its still-walled pane: {why}")),
             }
         }
         lines

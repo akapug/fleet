@@ -203,7 +203,7 @@ fn tokenize_shell(script: &str) -> Option<Vec<(String, bool)>> {
     Some(tokens)
 }
 
-fn split_shell_commands(script: &str) -> Option<Vec<Vec<String>>> {
+pub(crate) fn split_shell_commands(script: &str) -> Option<Vec<Vec<String>>> {
     let (mut commands, mut cmd, mut skip) = (Vec::new(), Vec::new(), false);
     for (tok, operator) in tokenize_shell(script)? {
         if skip { skip = false; }
@@ -273,14 +273,24 @@ pub(crate) fn visit_rust_targets(argv: &[&str], cfg: &CompilerUseCatalog, build_
 }
 
 pub(crate) fn visit_script_rust_targets(script: &str, cfg: &CompilerUseCatalog, mut visit: impl FnMut(&str)) {
-    // The compiler classifier's words are not a shell interpreter. Avoid constructs that make
-    // data look like commands to a lexer (heredocs and substitutions), rather than guessing.
-    if script.contains(['`', '\0']) || ["<<", "$(", "<(", ">("].iter().any(|p| script.contains(p)) { return; }
-    let Some(cmds) = split_shell_commands(script) else { return; };
+    let Some(cmds) = script_commands(script) else { return; };
     for cmd in cmds {
         let argv: Vec<_> = cmd.iter().map(String::as_str).skip_while(|w| is_shell_prefix(w, true)).collect();
         visit_rust_targets(&argv, cfg, false, &mut visit);
     }
+}
+
+/// A literal shell script's commands as words, or None when it does not read as words. The compiler classifier's words
+/// are not a shell interpreter: a script with constructs that make data look like commands to a lexer (heredocs and
+/// substitutions) is not read, rather than guessed.
+pub(crate) fn script_commands(script: &str) -> Option<Vec<Vec<String>>> {
+    if script.contains(['`', '\0']) || ["<<", "$(", "<(", ">("].iter().any(|p| script.contains(p)) { return None; }
+    split_shell_commands(script)
+}
+
+/// One command's words from its program on: the shell keywords and VAR=value assignments before it dropped.
+pub(crate) fn command_words(cmd: &[String]) -> Vec<&str> {
+    cmd.iter().map(String::as_str).skip_while(|w| is_shell_prefix(w, true) || is_assignment(w)).collect()
 }
 
 fn read_shell(argv: &[&str], cfg: &CompilerUseCatalog, notes: &mut Vec<String>, depth: usize) -> CompilerUse {
@@ -355,7 +365,12 @@ pub enum Metric { MemoryBytes, ScratchBytes }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sample {
-    pub job_id: String, pub memory_bytes: Option<u64>, pub scratch_bytes: Option<u64>,
+    pub job_id: String, pub memory_bytes: Option<u64>,
+    /// `memory_bytes` is a sampled reading (a node run's sampler, `.resources` memory, or a lookup's live `memused-v1`),
+    /// which a spike between two reads never shows: a lower bound on the run's memory, never its peak
+    /// (`ScratchBook::admission_memory`). False: the whole peak was reported (`job.resources` `memory_bytes`).
+    pub memory_sampled: bool,
+    pub scratch_bytes: Option<u64>,
     /// `Some(None)` is a recorded none request, never a classifier's default.
     pub compiler_use: Option<CompilerUse>, pub scratch_target: Option<ScratchTarget>,
     pub unmetered: bool,
@@ -383,6 +398,11 @@ impl Sample {
 /// the bytes it needs past that slot, the slot's index, and what it held as its latest run released it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmNeed { pub need: u64, pub slot: u64, pub held: u64 }
+
+/// A repo's unleased warm slots on one node as its probe read them beside the free space (`probe::SlotNow::idle`): each
+/// slot's bytes by index as its last exit left them, and when that probe read them (`ScratchBook::scratch_need_on`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleSlots { pub at_ms: u64, pub bytes: BTreeMap<u64, u64> }
 
 /// A kind's warm-slot figures on one node (`ScratchBook::slot_terms`): its room's end occupancy (the largest of its
 /// leased runs anywhere), its slot growth there (the most one run grew its slot over the bytes as leased) and its own
@@ -414,17 +434,33 @@ pub struct BookPolicy {
     pub meter_max_rows: usize,
     pub scratch_bash_cold_scoped_prior: bool,
     pub scratch_bash_cold_prior_kinds: usize,
+    pub memory_own_sampled_runs: usize,
+    /// placement.memory_own_headroom_pct: what a kind measured by its sampled runs is charged over its highest reading,
+    /// for the spike a once-a-second sampler can miss between two reads.
+    pub memory_own_headroom_pct: u64,
 }
 
 impl Default for BookPolicy {
     fn default() -> Self {
         Self { learned_memory: true, learned_scratch: true, memory_family_prior: true, scratch_family_prior: true,
-            meter_runs: 3, learned_claim_runs: 3, meter_max_rows: 512, scratch_bash_cold_scoped_prior: true, scratch_bash_cold_prior_kinds: 3 }
+            meter_runs: 3, learned_claim_runs: 3, meter_max_rows: 512, scratch_bash_cold_scoped_prior: true, scratch_bash_cold_prior_kinds: 3,
+            memory_own_sampled_runs: DEFAULT_MEMORY_OWN_SAMPLED_RUNS, memory_own_headroom_pct: DEFAULT_MEMORY_OWN_HEADROOM_PCT }
     }
 }
 
 pub(crate) const BASH_COLD_SCOPE: &str = "placement.scratch_bash_cold_scoped_prior";
 pub(crate) const BASH_COLD_KINDS: &str = "placement.scratch_bash_cold_prior_kinds";
+
+pub(crate) const MEMORY_OWN_RUNS: &str = "placement.memory_own_sampled_runs";
+pub(crate) const MEMORY_OWN_HEADROOM: &str = "placement.memory_own_headroom_pct";
+pub const DEFAULT_MEMORY_OWN_SAMPLED_RUNS: usize = 3;
+pub const DEFAULT_MEMORY_OWN_HEADROOM_PCT: u64 = 25;
+
+/// placement.memory_own_sampled_runs (an integer >= 0) or placement.memory_own_headroom_pct (an integer 0..=1000).
+pub(crate) fn parse_memory_own(key: &str, value: &Value) -> Result<u64, String> {
+    let max = if key == MEMORY_OWN_HEADROOM { 1000 } else { u64::from(u32::MAX) };
+    value.as_u64().filter(|&n| n <= max).ok_or_else(|| format!("policy.{key} must be an integer from 0 to {max}"))
+}
 
 pub(crate) fn parse_bash_cold_kinds(value: &Value) -> Result<usize, String> {
     value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n >= 1)
@@ -491,8 +527,16 @@ impl ScratchBook {
         row.seen = seen;
         if !sample.job_id.is_empty() {
             if let Some(old) = row.samples.iter_mut().find(|s| s.job_id == sample.job_id) {
+                // Keep the highest sample until a whole peak arrives. Only a terminal peak can revise a whole peak.
+                if let Some(bytes) = sample.memory_bytes {
+                    let replace = match old.memory_bytes {
+                        None => true,
+                        Some(prev) if old.memory_sampled => !sample.memory_sampled || bytes > prev,
+                        Some(_) => terminal && !sample.memory_sampled,
+                    };
+                    if replace { old.memory_bytes = Some(bytes); old.memory_sampled = sample.memory_sampled; }
+                }
                 if terminal {
-                    if sample.memory_bytes.is_some() { old.memory_bytes = sample.memory_bytes; }
                     if sample.scratch_bytes.is_some() {
                         old.scratch_bytes = sample.scratch_bytes; old.scratch_target = sample.scratch_target;
                         old.compiler_use = sample.compiler_use; old.unmetered = sample.unmetered;
@@ -527,10 +571,6 @@ impl ScratchBook {
         (peak, witnessed)
     }
 
-    pub fn peak(&self, project: &str, repo: &str, kind: &str, metric: Metric, target: ScratchTarget) -> Option<u64> {
-        self.kind_peak(project, repo, kind, metric, target).0
-    }
-
     /// A kind's measured memory peak on the nodes of one node class (`hosts`): the most memory its measured runs there held and how many runs those were.
     pub fn memory_peak_on(&self, key: &KindKey, hosts: &[&str]) -> Option<(usize, u64)> {
         let mut runs = 0;
@@ -543,6 +583,18 @@ impl ScratchBook {
             }
         }
         peak.filter(|_| runs > 0).map(|p| (runs, p))
+    }
+
+    /// A kind's measured scratch end use at the percentile its family prior uses (FAMILY_QUANTILE), over its own metered
+    /// runs tagged with `target`'s custody mode on any node: the basis a live job of the kind is charged by (engine unpaid_disk,
+    /// placement.disk_claim_credits_written). None with no such run, or with placement.learned_scratch off.
+    pub fn kind_p90(&self, key: &KindKey, target: ScratchTarget) -> Option<u64> {
+        if !self.learned_on(Metric::ScratchBytes) { return None; }
+        // Tagged runs only: an untagged legacy reading (same_mode reads it as cold) says nothing of its custody mode.
+        let runs: Vec<u64> = self.kind_rows(&key.project, &key.repo, &key.kind)
+            .flat_map(|r| mode_samples(&r.samples, Metric::ScratchBytes, target))
+            .filter(|(s, used)| s.scratch_target == Some(target) && !s.unmetered && *used > 0).map(|(_, used)| used).collect();
+        quantile_u64(&runs, FAMILY_QUANTILE)
     }
 
     /// A running non-slot attempt may use only a measured median. Missing/legacy custody,
@@ -561,13 +613,17 @@ impl ScratchBook {
 
     fn family_peak_in_scope(&self, family: &str, metric: Metric, target: ScratchTarget, scope: Option<(&str, &str)>) -> Option<(u64, String)> {
         if !self.learned_on(metric) || !self.prior_on(metric) { return None; }
-        let (mut witnessed, mut legacy, mut scoped_peak, mut scoped_kinds) = (Vec::new(), Vec::new(), 0u64, BTreeSet::new());
+        let (mut witnessed, mut secondary, mut scoped_peak, mut scoped_kinds) = (Vec::new(), Vec::new(), 0u64, BTreeSet::new());
         for ((project, repo, kind, _host), row) in self.rows.iter().filter(|(_, r)| r.family.as_deref() == Some(family)) {
             let (local, mut local_witness) = (scope == Some((project.as_str(), repo.as_str())), false);
             for (s, used) in mode_samples(&row.samples, metric, target) {
-                // Only positive custody can promote a different kind's run. Untagged none remains legacy here.
+                // Legacy scratch and sampled memory get their own p90 so neither can dilute witnessed runs.
                 let tagged = s.scratch_target.is_some();
-                if metric == Metric::ScratchBytes && !tagged { legacy.push(used); } else { witnessed.push(used); }
+                match metric {
+                    Metric::ScratchBytes if !tagged => secondary.push(used),
+                    Metric::MemoryBytes if s.memory_sampled => secondary.push(used),
+                    _ => witnessed.push(used),
+                }
                 if local { scoped_peak = scoped_peak.max(used); local_witness |= tagged && used > 0 && !s.unmetered; }
             }
             // A kind counts once however many nodes it ran on.
@@ -575,7 +631,7 @@ impl ScratchBook {
         }
         let mut prior = quantile_u64(&witnessed, FAMILY_QUANTILE);
         if scoped_kinds.len() >= self.policy.scratch_bash_cold_prior_kinds { prior = prior.map(|p| p.min(scoped_peak)); }
-        Some((prior.into_iter().chain(quantile_u64(&legacy, FAMILY_QUANTILE)).max()?, family.to_string()))
+        Some((prior.into_iter().chain(quantile_u64(&secondary, FAMILY_QUANTILE)).max()?, family.to_string()))
     }
 
     pub fn scratch_estimate(&self, project: &str, repo: &str, kind: &str, family: Option<&str>, target: ScratchTarget) -> ScratchEstimate {
@@ -594,9 +650,9 @@ impl ScratchBook {
     /// p90 where its kind has no witnessed run in any custody mode its job may build in. `family_prior` false reads its
     /// kind's runs alone: an ask the submitter stated stands over its family's prior (engine SCRATCH_ASK_STANDS), never
     /// over what its own kind measured.
-    pub fn admission_scratch(&self, key: &KindKey, ask_bytes: u64, compiler_use: CompilerUse, has_secrets: bool, family_prior: bool) -> ScratchAdmission {
+    pub fn admission_scratch(&self, key: &KindKey, ask_bytes: u64, compiler_use: CompilerUse, family_prior: bool) -> ScratchAdmission {
         let (mut scratch, mut out) = (ask_bytes, ScratchAdmission { need: None, family: None });
-        let targets = scratch_targets_for(compiler_use, has_secrets);
+        let targets = scratch_targets_for(compiler_use);
         let witnessed = targets.iter().any(|&t| self.kind_peak(&key.project, &key.repo, &key.kind, Metric::ScratchBytes, t).1);
         let family = key.family.as_deref().filter(|_| family_prior && !witnessed);
         for target in targets {
@@ -606,18 +662,32 @@ impl ScratchBook {
         out
     }
 
+    /// A slot reads warm by what the node itself holds, when its probe read its idle slots (`idle`, the probe's
+    /// `slot_idle` lines beside the free space it read): the bytes its last exit left, which the node drops before a
+    /// lease or any gc removal touches the slot. A later exit supersedes even a positive probe, including when it
+    /// discarded the slot. Without a probe or with a later exit, the book's latest exit must have kept the slot whole,
+    /// no more than `fresh_ms` ago and after `not_before_ms` (the node's last gc pass, or this fabd's start +
+    /// node.gc_timeout_s).
     #[allow(clippy::too_many_arguments)]
-    pub fn scratch_need_on(&self, key: &KindKey, host: &str, slots: &[u64], ask: u64, cold: u64, now_ms: u64, fresh_ms: u64, not_before_ms: u64) -> Option<WarmNeed> {
+    pub fn scratch_need_on(&self, key: &KindKey, host: &str, slots: &[u64], ask: u64, cold: u64, now_ms: u64, fresh_ms: u64, not_before_ms: u64, idle: Option<&IdleSlots>) -> Option<WarmNeed> {
         let terms = self.slot_terms(key, host)?;
         let mut worst: Option<WarmNeed> = None;
         for &slot in slots {
-            let last = self.slots.get(&(key.project.clone(), key.repo.clone(), host.to_owned(), slot))?;
-            if !last.kept || last.at_ms <= not_before_ms || now_ms.saturating_sub(last.at_ms) > fresh_ms { return None; }
-            let held = last.exit_bytes?;
+            let last = self.slots.get(&(key.project.clone(), key.repo.clone(), host.to_owned(), slot));
+            let held = match idle {
+                Some(probe) if last.is_none_or(|l| l.at_ms <= probe.at_ms) => *probe.bytes.get(&slot)?,
+                _ => last.filter(|l| l.kept && l.at_ms > not_before_ms && now_ms.saturating_sub(l.at_ms) <= fresh_ms)?.exit_bytes?,
+            };
             let need = terms.need(ask, cold, held, held);
             if worst.is_none_or(|w| need > w.need) { worst = Some(WarmNeed { need, slot, held }); }
         }
         worst.filter(|w| w.need < cold)
+    }
+
+    /// The bytes warm slot `slot` of `project`/`repo` on `host` kept at its last exit, as the book last learned it; None when
+    /// the book has no exit of it or the slot was emptied.
+    pub fn kept_slot_bytes(&self, project: &str, repo: &str, host: &str, slot: u64) -> Option<u64> {
+        self.slots.get(&(project.to_owned(), repo.to_owned(), host.to_owned(), slot)).filter(|u| u.kept)?.exit_bytes
     }
 
     pub fn slot_terms(&self, key: &KindKey, host: &str) -> Option<SlotTerms> {
@@ -652,12 +722,43 @@ impl ScratchBook {
         Some(SlotTerms { room: at(|r| r.0)?, growth: at(|r| r.1)?, full: at(|r| r.2)? })
     }
 
-    pub fn admission_memory(&self, key: &KindKey, ask_bytes: u64) -> ScratchAdmission {
-        if let Some(own) = self.peak(&key.project, &key.repo, &key.kind, Metric::MemoryBytes, ScratchTarget::ColdRoom) {
-            return ScratchAdmission { need: (own > ask_bytes).then_some(own), family: None };
+    /// A job's memory need past its ask from the book.
+    ///
+    /// `family_prior` false reads its kind's runs alone: an ask the submitter stated stands over its family's prior
+    /// (engine MEMORY_ASK_STANDS), never over what its own kind measured, as admission_scratch reads a stated scratch ask.
+    pub fn admission_memory(&self, key: &KindKey, ask_bytes: u64, family_prior: bool) -> ScratchAdmission {
+        let (peak, floor, sampled_runs) = self.kind_memory(key);
+        let prior = || key.family.as_deref().filter(|_| family_prior).and_then(|f| self.family_peak(f, Metric::MemoryBytes, ScratchTarget::ColdRoom));
+        let own = self.policy.memory_own_sampled_runs;
+        let measured = floor.filter(|_| peak.is_none() && own > 0 && sampled_runs >= own).map(|f| {
+            let room = f.saturating_mul(100 + self.policy.memory_own_headroom_pct) / 100;
+            prior().map_or(f, |(p, _)| room.min(p).max(f))
+        });
+        let (known, family) = match peak.or(measured) {
+            Some(p) => (Some(p), None),
+            None => prior().map_or((None, None), |(p, fam)| (Some(p), Some(fam))),
+        };
+        let (need, family) = match (known, floor) {
+            (Some(k), Some(f)) if f >= k => (f, None),
+            (Some(k), _) => (k, family),
+            (None, Some(f)) => (f, None),
+            (None, None) => return ScratchAdmission { need: None, family: None },
+        };
+        if need > ask_bytes { ScratchAdmission { need: Some(need), family } } else { ScratchAdmission { need: None, family: None } }
+    }
+
+    /// A kind's memory readings in the book (placement.learned_memory): the largest whole peak its runs reported, the
+    /// largest sampled reading (`Sample::memory_sampled`), apart, and how many metered runs read a sampled figure over 0.
+    fn kind_memory(&self, key: &KindKey) -> (Option<u64>, Option<u64>, usize) {
+        if !self.learned_on(Metric::MemoryBytes) { return (None, None, 0); }
+        let (mut peak, mut floor, mut sampled_runs) = (None, None, 0);
+        for s in self.kind_rows(&key.project, &key.repo, &key.kind).flat_map(|r| r.samples.iter()) {
+            let Some(used) = s.memory_bytes else { continue };
+            if s.memory_sampled && used > 0 && !s.unmetered { sampled_runs += 1; }
+            let most = if s.memory_sampled { &mut floor } else { &mut peak };
+            if most.is_none_or(|m| used > m) { *most = Some(used); }
         }
-        key.family.as_deref().and_then(|f| self.family_peak(f, Metric::MemoryBytes, ScratchTarget::ColdRoom))
-            .filter(|(p, _)| *p > ask_bytes).map_or(ScratchAdmission { need: None, family: None }, |(p, fam)| ScratchAdmission { need: Some(p), family: Some(fam) })
+        (peak, floor, sampled_runs)
     }
 
     /// The largest scratch end use the book holds of a run that took the land reserve, on any node and in any custody mode,
@@ -674,9 +775,9 @@ impl ScratchBook {
         self.kind_rows(project, repo, kind).flat_map(|r| r.samples.iter().cloned()).collect()
     }
 
-    pub fn knows_scratch(&self, key: &KindKey, compiler_use: CompilerUse, has_secrets: bool) -> bool {
+    pub fn knows_scratch(&self, key: &KindKey, compiler_use: CompilerUse) -> bool {
         self.kind_rows(&key.project, &key.repo, &key.kind).any(|r| r.samples.iter().any(|s| s.scratch_bytes.is_some()))
-            || scratch_targets_for(compiler_use, has_secrets).into_iter()
+            || scratch_targets_for(compiler_use).into_iter()
                 .any(|t| self.scratch_estimate(&key.project, &key.repo, &key.kind, key.family.as_deref(), t).bytes.is_some())
     }
 }
@@ -692,7 +793,7 @@ pub fn prior_samples(doc: &Value) -> Vec<(u64, KindKey, Sample)> {
             let unmetered = s.get("unmetered").and_then(Value::as_array).is_some_and(|a| a.iter().any(Value::is_string));
             seeds.push((s.get("at").and_then(Value::as_f64).unwrap_or(0.0),
                 KindKey { project: project.to_owned(), repo: repo.to_owned(), kind: kind.to_owned(), family: family.clone() },
-                Sample { job_id: jstr(s, "job").unwrap_or_default().to_owned(), memory_bytes: None,
+                Sample { job_id: jstr(s, "job").unwrap_or_default().to_owned(), memory_bytes: None, memory_sampled: false,
                     scratch_bytes: Some(scratch as u64), compiler_use: jstr(s, "compiler_use").and_then(|c| CompilerUse::parse(c).ok()),
                     scratch_target: jstr(s, "scratch_target").and_then(ScratchTarget::parse),
                     unmetered, slot_use: None, host: jstr(row, "node").unwrap_or_default().to_owned(), land: false }));
@@ -702,8 +803,8 @@ pub fn prior_samples(doc: &Value) -> Vec<(u64, KindKey, Sample)> {
     seeds.into_iter().map(|(at, key, sample)| ((at.max(0.0) * 1000.0) as u64, key, sample)).collect()
 }
 
-pub fn scratch_targets_for(compiler_use: CompilerUse, has_secrets: bool) -> Vec<ScratchTarget> {
-    if compiler_use == CompilerUse::Rust && !has_secrets { vec![ScratchTarget::ColdRoom, ScratchTarget::LeasedSlot] }
+pub fn scratch_targets_for(compiler_use: CompilerUse) -> Vec<ScratchTarget> {
+    if compiler_use == CompilerUse::Rust { vec![ScratchTarget::ColdRoom, ScratchTarget::LeasedSlot] }
     else { vec![ScratchTarget::ColdRoom] }
 }
 
@@ -714,7 +815,8 @@ pub fn need_words(metric: Metric, ask: u64, need: u64, family: Option<&str>) -> 
     };
     if need <= ask { return format!("{name} ask"); }
     if let Some(fam) = family {
-        let why = if metric == Metric::ScratchBytes { "its kind has no witnessed run in any custody mode it may build in" } else { "its kind has no run of its own" };
+        let why = if metric == Metric::ScratchBytes { "its kind has no witnessed run in any custody mode it may build in" }
+            else { "its kind's own runs do not yet measure it, placement.memory_own_sampled_runs" };
         return format!("{name} need (its program family `{fam}`'s p90 {use_label}: {why}, placement.{switch}_family_prior)");
     }
     format!("{name} need (its kind's learned {use_label}, placement.learned_{switch})")
@@ -723,7 +825,7 @@ pub fn need_words(metric: Metric, ask: u64, need: u64, family: Option<&str>) -> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetCustodyInput {
     pub target_record_exists: bool, pub target_record_value: Option<String>, pub leased_slot_path: Option<String>,
-    pub room_target_path: String, pub compiler_use: Option<CompilerUse>, pub has_secrets: bool, pub hops_lines: Vec<String>,
+    pub room_target_path: String, pub compiler_use: Option<CompilerUse>, pub hops_lines: Vec<String>,
 }
 
 pub fn resolve_scratch_target(input: &TargetCustodyInput) -> Option<ScratchTarget> {
@@ -732,7 +834,7 @@ pub fn resolve_scratch_target(input: &TargetCustodyInput) -> Option<ScratchTarge
         return (input.target_record_value.as_deref() == Some(input.room_target_path.as_str())).then_some(ScratchTarget::ColdRoom);
     }
     let cu = input.compiler_use?;
-    ((cu != CompilerUse::Rust || input.has_secrets) && input.hops_lines.iter().any(|l| l.starts_with("payload_end "))).then_some(ScratchTarget::ColdRoom)
+    (cu != CompilerUse::Rust && input.hops_lines.iter().any(|l| l.starts_with("payload_end "))).then_some(ScratchTarget::ColdRoom)
 }
 
 pub fn parse_scratch_target_hops(hops_lines: &[&str], exited: bool) -> Option<ScratchTarget> {
@@ -829,7 +931,7 @@ pub fn slot_cap(target_slots_max: u64, bound: SlotMaxBound, hot_disk_bytes: Opti
     SlotCapDecision { slots: cap.min(fits), note }
 }
 
-pub fn trim_slot_decision(slot_index: u64, compiler_use: CompilerUse, has_secrets: bool, bound: SlotMaxBound, measure_bound_s: u64, slot_bytes: u64) -> TrimDecision {
-    if bound.gb == 0 || measure_bound_s == 0 || compiler_use != CompilerUse::Rust || has_secrets || slot_bytes < bound.gb.saturating_mul(GIB) { return TrimDecision::Keep; }
+pub fn trim_slot_decision(slot_index: u64, compiler_use: CompilerUse, bound: SlotMaxBound, measure_bound_s: u64, slot_bytes: u64) -> TrimDecision {
+    if bound.gb == 0 || measure_bound_s == 0 || compiler_use != CompilerUse::Rust || slot_bytes < bound.gb.saturating_mul(GIB) { return TrimDecision::Keep; }
     TrimDecision::Empty { setting: bound.setting, limit_gb: bound.gb, log_line: format!("fabd-node: warm target slot {slot_index} emptied at exit: {slot_bytes} bytes removed (at or past {} {})", bound.setting, bound.gb) }
 }

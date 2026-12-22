@@ -23,12 +23,7 @@ pub(super) const RETURN_USAGE: &str = "usage: fleet seat return --node N [--gen 
 fn config(duty: &SeatsDuty) -> nd::Config {
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let words = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
-    let mut endpoint_families: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for word in hs.get(nd::KEY_ENDPOINT_FAMILIES).map(|v| words(&v)).unwrap_or_default() {
-        if let Some((node, family)) = word.split_once(':').filter(|(n, f)| !n.is_empty() && !f.is_empty()) {
-            endpoint_families.entry(node.to_owned()).or_default().push(family.to_owned());
-        }
-    }
+    let endpoint_families = nd::endpoint_families(&hs.get(nd::KEY_ENDPOINT_FAMILIES).map(|v| words(&v)).unwrap_or_default());
     let mut here: Vec<String> = vec!["hub".into(), "local".into()];
     here.extend(hs.text("fabd_node.host").ok().filter(|h| !h.is_empty()));
     if let Ok(Some(name)) = crate::wake::read::read_regular(&duty.proc_root.join("sys/kernel/hostname")) {

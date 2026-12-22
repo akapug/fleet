@@ -9,6 +9,7 @@
 //! An answer that never reached the seat scores nothing: the client's no-answer row, or the retry that does reach it, is
 //! that fold's outcome.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -94,13 +95,31 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
 pub const FOLD_WAIT: Duration = Duration::from_secs(3);
 const FOLD_POLL: Duration = Duration::from_millis(50);
 
-/// The fold's marks once its own boundary is written, or as they stand at `fold_wait` (production: [`FOLD_WAIT`]).
-/// A row staged with no `asked_at` (journaled by an earlier build) names the boundary it follows only.
-fn settled_marks(transcript: &str, asked_at: Option<f64>, fold_wait: Duration) -> fleetd_seats::carry::FoldMarks {
-    settled_marks_with(transcript, asked_at, fold_wait, std::thread::sleep)
+/// `carry.fold_scan_bytes`: the transcript tail a cold fold-boundary scan may read, tighten-only under
+/// [`fleetd_seats::carry::FOLD_SCAN_BYTES`]. The settings layer's value, else the shipped catalog's, else 16 MiB.
+pub fn fold_scan_bound(settings: &BTreeMap<String, Value>) -> u64 {
+    let key = fleetd_seats::carry::FOLD_SCAN_BOUND_SETTING;
+    settings
+        .get(key)
+        .or_else(|| crate::facts::catalog_default(key))
+        .and_then(Value::as_u64)
+        .filter(|bound| *bound > 0)
+        .unwrap_or(fleetd_seats::carry::FOLD_SCAN_BYTES)
+        .min(fleetd_seats::carry::FOLD_SCAN_BYTES)
 }
 
-fn settled_marks_with(transcript: &str, asked_at: Option<f64>, fold_wait: Duration, mut wait: impl FnMut(Duration)) -> fleetd_seats::carry::FoldMarks {
+/// The fold's marks once its own boundary is written, or as they stand at `fold_wait` (production: [`FOLD_WAIT`]).
+/// A row staged with no `asked_at` (journaled by an earlier build) names the boundary it follows only.
+fn settled_marks(transcript: &str, asked_at: Option<f64>, fold_wait: Duration, bound: u64) -> fleetd_seats::carry::FoldMarks {
+    settled_marks_bounded(transcript, asked_at, fold_wait, bound, std::thread::sleep)
+}
+
+#[cfg(test)]
+fn settled_marks_with(transcript: &str, asked_at: Option<f64>, fold_wait: Duration, wait: impl FnMut(Duration)) -> fleetd_seats::carry::FoldMarks {
+    settled_marks_bounded(transcript, asked_at, fold_wait, fleetd_seats::carry::FOLD_SCAN_BYTES, wait)
+}
+
+fn settled_marks_bounded(transcript: &str, asked_at: Option<f64>, fold_wait: Duration, bound: u64, mut wait: impl FnMut(Duration)) -> fleetd_seats::carry::FoldMarks {
     if transcript.is_empty() {
         return fleetd_seats::carry::FoldMarks::default();
     }
@@ -111,7 +130,11 @@ fn settled_marks_with(transcript: &str, asked_at: Option<f64>, fold_wait: Durati
     // so SessionStart(compact) never re-reads 16 MiB per fold when only newly appended bytes changed.
     let mut scan = fleetd_seats::carry::cached_fold_scan(path);
     let marks = loop {
-        scan.read_for(path, asked_at);
+        if bound >= fleetd_seats::carry::FOLD_SCAN_BYTES {
+            scan.read_for(path, asked_at);
+        } else {
+            scan.read_for_bounded(path, asked_at, bound);
+        }
         let marks = scan.marks(asked_at);
         if marks.fold.is_some() || !asked_at.is_finite() || Instant::now() >= deadline {
             break marks;
@@ -124,11 +147,12 @@ fn settled_marks_with(transcript: &str, asked_at: Option<f64>, fold_wait: Durati
 
 /// Once the fold's answer has reached the seat: its row, named by the fold it scores and stamped when scored, is the
 /// fold's one terminal row under the front's state root, unless the kept client (or an earlier answer) scored it first.
-pub fn settle_score(state_root: &Path, effect: &ValidatedEffect, fold_wait: Duration) {
+pub fn settle_score(state_root: &Path, effect: &ValidatedEffect, fold_wait: Duration, settings: &BTreeMap<String, Value>) {
     let Some(Value::Object(row)) = effect.args.get("row") else { return };
     let mut row = row.clone();
     let transcript = effect.args.get("transcript").and_then(Value::as_str).unwrap_or("");
-    let marks = settled_marks(transcript, row.get("asked_at").and_then(Value::as_f64).filter(|at| *at > 0.0), fold_wait);
+    let bound = fold_scan_bound(settings);
+    let marks = settled_marks(transcript, row.get("asked_at").and_then(Value::as_f64).filter(|at| *at > 0.0), fold_wait, bound);
     row.insert("fold_id".into(), Value::String(marks.fold.unwrap_or_default()));
     row.insert("after_fold".into(), Value::String(marks.after.unwrap_or_default()));
     row.insert("scored_at".into(), json!(fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64)));
@@ -251,5 +275,18 @@ mod tests {
         assert_eq!(waited.after.as_deref(), Some(fleetd_seats::carry::FIRST_FOLD));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fold_scan_bound_reads_the_setting_and_clamps_to_the_hard_bound() {
+        use super::fold_scan_bound;
+        use std::collections::BTreeMap;
+        let hard = fleetd_seats::carry::FOLD_SCAN_BYTES;
+        let key = fleetd_seats::carry::FOLD_SCAN_BOUND_SETTING;
+        assert_eq!(fold_scan_bound(&BTreeMap::new()), hard, "unset reads the shipped 16 MiB default");
+        assert_eq!(fold_scan_bound(&BTreeMap::from([(key.to_string(), json!(2 << 20))])), 2 << 20, "a tighter setting is honored");
+        assert_eq!(fold_scan_bound(&BTreeMap::from([(key.to_string(), json!(hard * 4))])), hard, "a value over the hard bound is clamped");
+        assert_eq!(fold_scan_bound(&BTreeMap::from([(key.to_string(), json!(0))])), hard, "zero falls back to the default");
+        assert_eq!(fold_scan_bound(&BTreeMap::from([(key.to_string(), json!("nope"))])), hard, "a non-number falls back to the default");
     }
 }

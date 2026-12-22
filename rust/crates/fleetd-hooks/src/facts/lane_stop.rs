@@ -316,7 +316,9 @@ fn tail_last_said_and_cwd(text: &str) -> (Option<String>, Option<String>, Option
 }
 
 fn read_lane_dirty(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    read_lane_dirty_with_git(ctx, args, Path::new("git"))
+    // Honor the context's git_bin seam (state_claim does the same): an in-process caller that pins a test shim
+    // never depends on the process PATH.
+    read_lane_dirty_with_git(ctx, args, ctx.git_bin.as_deref().unwrap_or_else(|| Path::new("git")))
 }
 
 fn read_lane_dirty_with_git(ctx: &LiveFactContext, args: &Value, git_bin: &Path) -> Result<Value, String> {
@@ -541,7 +543,7 @@ fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
         "has_last_assistant_message": last.is_some(), "last_assistant_message": last, "last_assistant_message_truncated": false,
         "away_ending_applicable": false, "away_ending_mode": "off", "away_ending_enforced": false,
         "away_turn_marker": "", "away_owner_door": true,
-        "sensor_stop_block_enabled": sb("stop.sensor_block_enabled", false), "paused_guard_enabled": paused_enabled,
+        "sensor_stop_block_enabled": sb("sensors.stop_block", false), "paused_guard_enabled": paused_enabled,
     }))
 }
 
@@ -993,6 +995,19 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
     let arm = PathBuf::from(format!("{}.arm", latch.display()));
     let word = |p: &Path| read_regular(p).ok().map(|b| String::from_utf8_lossy(&b).trim().to_string());
     let (last, last_epoch) = (word(&latch), word(&arm));
+    let hold_s = store.settings().int("chat.wait_hold_ms").max(0) as f64 / 1000.0;
+    if let Some(held) = fleetd_chat::look::rest_holds_waits(&store, &seat, ctx.now_epoch, hold_s) {
+        if let Some(rec) = rec { rec.word("beacon.rest", Some(&held)); }
+        let epoch = last_epoch.clone().unwrap_or_else(|| "0".into());
+        if last.as_deref() == Some("resting") {
+            return Ok(stop_ok());
+        }
+        return Ok(json!({
+            "status": "ok", "hold": null, "reason": null,
+            "rest": format!("{seat} is {held}: its waiter does not re-arm while it rests, so this Stop owes no beacon; the rest's end owes it again."),
+            "latch": { "path": latch.display().to_string(), "state": "resting", "epoch": epoch },
+        }));
+    }
     let Ok(waiter) = live_waiter(ctx, proc, &stamped, &register) else {
         return Ok(stop_not_moved("stop.beacon_proc_unreadable"));
     };
@@ -2096,19 +2111,114 @@ fn read_pane_target(_: &LiveFactContext, args: &Value) -> Result<Value, String> 
        else { json!({ "handle": null, "why": "its target flag names no pane (the host refuses the send)" }) })
 }
 
+/// How long a row the producer wrote answers before [`read_pane_meta`] asks the host again.
+const PANE_STATE_TTL_S: f64 = 2.0;
+
+fn pane_state_ttl(settings: &BTreeMap<String, Value>) -> f64 {
+    settings.get("seats.pane_list_ttl_s").and_then(Value::as_f64)
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(PANE_STATE_TTL_S)
+}
+
+fn pane_state_now_s() -> f64 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Whether a row still answers. Only a row THIS producer wrote carries `pane_state_at`: past its hold
+/// the host is asked again, so neither a hit nor a miss stays true forever. A row another writer left
+/// (a test's bed, an earlier read) names no timestamp and never expires — the reader's "a row that
+/// reads is the answer" property stands for it.
+fn pane_row_held(row: &Value, ttl_s: f64) -> bool {
+    let Some(at) = row.get("pane_state_at").and_then(Value::as_f64) else { return true };
+    let age = pane_state_now_s() - at;
+    age >= 0.0 && age <= ttl_s
+}
+
+fn pane_handle(args: &Value) -> Option<&str> {
+    args.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
 fn read_pane_meta(ctx: &LiveFactContext, args: &Value) -> Option<Value> {
-    let h = args.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let h = pane_handle(args)?;
     let safe = sanitize_segment(h);
-    read_json_opt(&ctx.global_dir.join(".state/panes").join(format!("{safe}.json"))).ok().flatten()
+    let path = ctx.global_dir.join(".state/panes").join(format!("{safe}.json"));
+    match read_json_opt(&path) {
+        // A row that reads and is still held is the answer, whatever wrote it: a test's bed, a
+        // producer's write, an earlier host read. Nothing changes the reader.
+        Ok(Some(row)) if pane_row_held(&row, pane_state_ttl(&ctx.settings)) => Some(row),
+        _ => produce_pane_state(ctx, h, &path),
+    }
+}
+
+/// The shipped catalog's own hold on the presence settle (`seats.presence_settle_s`, default 1.5:
+/// "The gap between two reads of a Claude Code pane's box; text that changed between them is a person
+/// typing"), the gap [`fleetd_seats::host::attended`] waits between its two box reads. The shipped
+/// default when the settings name no number; 0 is the catalog's own "turns this reading off".
+fn pane_presence_settle_s(settings: &BTreeMap<String, Value>) -> f64 {
+    settings.get("seats.presence_settle_s").and_then(Value::as_f64)
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(1.5)
+}
+
+/// Why the host's list names no such pane — the miss row's `composer_why`, which
+/// [`read_pane_composer`] answers without spending a draft read on a pane that does not exist.
+const PANE_MISS: &str = "the pane host names no such pane";
+
+/// Write `<global>/.state/panes/<handle>.json` from the pane host the settings name, so the row
+/// [`read_pane_meta`] reads is the host's own read put on disk.
+///
+/// `agent` and `shell` describe the host's pane. `present` stays null on disk: the live
+/// [`read_pane_present`] verdict is specific to one send, not pane metadata.
+///
+/// A person's unsent composer text is never written: [`read_pane_composer`] re-reads the host's
+/// draft live on every call, as `read_draft` does by design. The miss tombstone keeps
+/// `composer: null` and `composer_why` naming the miss so a reader keeps the answer it had.
+///
+/// Every failure is `None` — the answer [`read_pane_meta`] gave before this existed. A write is best
+/// effort: the answer stands on the host read this call made, whether or not the row lands. The row
+/// is written owner-only (0o600): even without the draft it names panes and agents.
+///
+/// A pane the host HELD a list of and names none of is not a failure but a reading, and it is written:
+/// the miss answers from the file for a whole hold ([`PANE_STATE_TTL_S`]) rather than spending
+/// `host.list` again on every call.
+fn produce_pane_state(ctx: &LiveFactContext, handle: &str, path: &Path) -> Option<Value> {
+    let Ok(Some(host)) = fleetd_seats::host::shared_for(&ctx.settings) else { return None };
+    let Ok(rows) = host.list(None) else { return None };
+    let record = match rows.iter().find(|p| p.handle == handle) {
+        Some(row) => json!({
+            "present": Value::Null,
+            "agent": row.agent,
+            "shell": row.shell,
+            "pane_state_at": pane_state_now_s(),
+        }),
+        // The host answered and names no such pane. Every field a reader reads is absent or null, so a
+        // reader that asks for this handle keeps the answer it had (no agent, no composer, no presence
+        // claim) — and the row says why it is empty, never an empty pane a reader could take for a
+        // measured one.
+        None => json!({
+            "present": Value::Null,
+            "composer": Value::Null,
+            "composer_why": PANE_MISS,
+            "pane_state_at": pane_state_now_s(),
+        }),
+    };
+    let parent = path.parent()?;
+    let _ = fs::create_dir_all(parent);
+    let _ = replace_atomic(path, record.to_string().as_bytes(), ReplaceOptions { mode: 0o600 });
+    Some(record)
 }
 
 fn read_pane_agent(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let Some(handle) = pane_handle(args) else { return Ok(Value::Null) };
     let meta = read_pane_meta(ctx, args);
-    let named = meta.as_ref().and_then(|m| m.get("agent")).filter(|a| a.as_str().is_some_and(|s| !s.trim().is_empty()));
-    if let Some(agent) = named { return Ok(agent.clone()); }
-    if meta.as_ref().and_then(|m| m.get("shell")).and_then(Value::as_bool) == Some(true) { return Ok(Value::Null); }
-    let Some(handle) = args.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Ok(Value::Null) };
-    Ok(recorded_harness(&ctx.front_state_root().join("seats"), handle).map_or(Value::Null, Value::String))
+    Ok(pane_agent(ctx, handle, meta.as_ref()).map_or(Value::Null, Value::String))
+}
+
+fn pane_agent(ctx: &LiveFactContext, handle: &str, meta: Option<&Value>) -> Option<String> {
+    let named = meta.and_then(|m| m.get("agent")).and_then(Value::as_str).filter(|a| !a.trim().is_empty());
+    if let Some(agent) = named { return Some(agent.to_owned()); }
+    if meta.and_then(|m| m.get("shell")).and_then(Value::as_bool) == Some(true) { return None; }
+    recorded_harness(&ctx.front_state_root().join("seats"), handle)
 }
 
 /// The one harness every seat record in `dir` that names pane `handle` agrees on, else `None`.
@@ -2129,10 +2239,36 @@ fn recorded_harness(dir: &std::path::Path, handle: &str) -> Option<String> {
 }
 
 fn read_pane_composer(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    Ok(match read_pane_meta(ctx, args) {
-        Some(m) => json!({ "text": m.get("composer").and_then(Value::as_str).unwrap_or(""), "why": m.get("composer_why").cloned().unwrap_or(Value::Null) }),
-        None => json!({ "text": "", "why": "pane state unavailable" }),
-    })
+    use fleetd_seats::host::DraftState;
+
+    let Some(meta) = read_pane_meta(ctx, args) else {
+        return Ok(json!({ "text": "", "why": "pane state unavailable" }));
+    };
+    // A row another writer left — a test's bed, an earlier read — names no `pane_state_at` and
+    // supplies its own composer, exactly as the reader always answered it. A producer MISS names no
+    // pane to read, so it answers its own word without spending a draft read.
+    if meta.get("pane_state_at").and_then(Value::as_f64).is_none() {
+        return Ok(json!({ "text": meta.get("composer").and_then(Value::as_str).unwrap_or(""), "why": meta.get("composer_why").cloned().unwrap_or(Value::Null) }));
+    }
+    if meta.get("composer_why").and_then(Value::as_str) == Some(PANE_MISS) {
+        return Ok(json!({ "text": "", "why": PANE_MISS }));
+    }
+    // Every producer HIT re-reads the host's draft NOW: a person's unsent text is never persisted
+    // (the row holds no composer), so even a draft an older producer cached is ignored, and the
+    // answer is as fresh as `read_draft`'s own every-time read (fleetd-seats host.rs).
+    let draft = fleetd_seats::host::shared_for(&ctx.settings).ok().flatten()
+        .and_then(|host| host.draft(pane_handle(args)?));
+    let Some(Ok((text, state))) = draft else {
+        return Ok(json!({ "text": "", "why": "no draft read" }));
+    };
+    let why = match state {
+        DraftState::String => None,
+        DraftState::Missing => Some("missing"),
+        DraftState::Null => Some("null"),
+        DraftState::NonString => Some("non_string"),
+        DraftState::Unknown => Some("unknown"),
+    };
+    Ok(json!({ "text": text, "why": why }))
 }
 
 /// `pane.present`: why a person is in the pane the send targets, or null when the send may go.
@@ -2140,10 +2276,17 @@ fn read_pane_composer(ctx: &LiveFactContext, args: &Value) -> Result<Value, Stri
 /// Every failure keeps the presence answer this fact read: the setting off or unread, a caller the host
 /// named no pane for, a target mounted, absent or named twice, a host with no strict parked query, or a
 /// host that did not build — the host the SETTINGS name (`seats.pane_host`, `seats.orca_exe`, …), never
-/// a default host or one this process merely runs under. The file's `present` field is the presence answer and never the waiver — a
-/// precomputed file names no host and no caller, so it cannot enforce the precondition.
+/// a default host or one this process merely runs under. A precomputed file cannot enforce the
+/// parked precondition or stand in for a fresh typing sample on a producer hit.
 fn read_pane_present(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let answer = read_pane_meta(ctx, args).and_then(|m| m.get("present").cloned()).unwrap_or(Value::Null);
+    let answer = read_pane_meta(ctx, args)
+        .map(|meta| match meta.get("pane_state_at").and_then(Value::as_f64) {
+            // Preserve the reader contract for rows supplied by another writer.
+            None => meta.get("present").cloned().unwrap_or(Value::Null),
+            Some(_) if meta.get("composer_why").and_then(Value::as_str) == Some(PANE_MISS) => Value::Null,
+            Some(_) => pane_handle(args).map_or(Value::Null, |handle| sample_pane_presence(ctx, handle, &meta)),
+        })
+        .unwrap_or(Value::Null);
     let Some(handle) = args.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()) else {
         return Ok(answer);
     };
@@ -2164,6 +2307,21 @@ fn read_pane_present(ctx: &LiveFactContext, args: &Value) -> Result<Value, Strin
     let Ok(Some(host)) = fleetd_seats::host::shared_for(&ctx.settings) else { return Ok(answer) };
     let waives = fleetd_seats::host::parked_relay_waives(true, relay.as_ref(), Some(&caller), handle, host.parked(handle));
     Ok(if waives { Value::Null } else { answer })
+}
+
+fn sample_pane_presence(ctx: &LiveFactContext, handle: &str, meta: &Value) -> Value {
+    // A non-Claude draft is checked by pane.composer; only Claude's changing box needs the
+    // attended sample. Use the same agent resolution as pane.agent.
+    if fleetd_seats::host::draft_counts(pane_agent(ctx, handle, Some(meta)).as_deref()) {
+        return Value::Null;
+    }
+    let settle_s = pane_presence_settle_s(&ctx.settings);
+    let Ok(settle) = std::time::Duration::try_from_secs_f64(settle_s) else { return Value::Null; };
+    if settle.is_zero() { return Value::Null; }
+    let Ok(Some(host)) = fleetd_seats::host::shared_for(&ctx.settings) else { return Value::Null; };
+    let mut read = || host.draft(handle)
+        .unwrap_or_else(|| Err(fleetd_seats::host::HostError::unreadable("no draft slot")));
+    json!(fleetd_seats::host::attended(&mut read, settle_s, &mut |_| std::thread::sleep(settle)))
 }
 
 fn read_pane_custody(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {

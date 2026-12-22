@@ -101,8 +101,8 @@ mod tests {
     fn off_words_and_not() {
         let w = off_word("cred-steward-seat-next=off").unwrap();
         assert_eq!((w.seat.as_str(), w.value.as_str(), w.until), ("cred-steward-seat-next", "off", None));
-        let w = off_word("pxpipe-pilot=0:valid_until=2026-11-25").unwrap();
-        assert_eq!((w.seat.as_str(), w.until.as_deref()), ("pxpipe-pilot", Some("2026-11-25")));
+        let w = off_word("demo-pilot=0:valid_until=2026-11-25").unwrap();
+        assert_eq!((w.seat.as_str(), w.until.as_deref()), ("demo-pilot", Some("2026-11-25")));
         let w = off_word("lead:auto=off").unwrap();
         assert_eq!((w.seat.as_str(), w.value.as_str()), ("lead", "auto=off"));
         assert_eq!(word_end("seat-x=6:valid_until=2026-12-10"), Some(("seat-x".into(), "2026-12-10".into())));

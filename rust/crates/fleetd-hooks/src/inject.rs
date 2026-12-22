@@ -39,6 +39,17 @@ pub const DEFAULT_READ_ONLY_AGENT_TYPES: &[&str] =
 pub const DEFAULT_OWN_PROJECTS: &[&str] = &["dev"];
 /// Default re-delivery cadence in turns when `inject.pinned_once_per_context` is on.
 const DEFAULT_PINNED_REDELIVER_EVERY_TURNS: usize = 8;
+/// The dotted-quad shape match_ipv4 accepts: four octets of at most three digits each — the IPv4 address format's
+/// own bounds (0-255 needs at most three digits), not a tuning dial.
+const IPV4_OCTETS: usize = 4;
+const IPV4_OCTET_DIGITS_MAX: usize = 3;
+/// The shortest `key=value` tail match_kv_secret counts as a secret: under 8 chars a value reads as a placeholder,
+/// not a credential.
+const KV_SECRET_MIN_CHARS: usize = 8;
+
+fn default_pinned_once_per_context() -> bool {
+    true
+}
 
 fn default_pinned_redeliver_every_turns() -> usize {
     DEFAULT_PINNED_REDELIVER_EVERY_TURNS
@@ -64,7 +75,7 @@ pub fn subagent_guidance() -> String {
          - BOUNDED READS: read line ranges, write big evidence to a file; report the path.\n\
          - NOT YOUR SEAT: {}; delegates: native subagent channel (Agent spawn, final report, SendMessage resume), never herdr/pane text (seat-wake only).\n\
          - SIBLING SWEEP: every other place asking the same question (callers); named in your report.\n\
-         - REVIEW FIX MODE: a reviewer of ANY family hands back a PATCH, never a findings list: the tested cure committed as a child of the exact reviewed tip (`fab work clone --scratch`; push it to review/<lane> or your own lane, never the author's) and posted as `MELD AGREE <cure-sha>`, or the exact tested diff in the pair meld (`--diff-handoff`). A HOLD, SPLIT or REFUTE without its cure blocks nothing, and chat refuses it unless it names design-fork|owner|large|in-progress. reviewer-implements-own-findings.\n\
+         - REVIEW FIX MODE: a reviewer of ANY family hands back a PATCH, never a findings list: the tested cure committed as a child of the exact reviewed tip (`fab work clone`; push it to review/<lane> or your own lane, never the author's) and posted as `MELD AGREE <cure-sha>`, or the exact tested diff in the pair meld, its message id in the evidence. A HOLD, SPLIT or REFUTE without its cure blocks nothing, and chat refuses it unless it names design-fork|owner|large|in-progress. reviewer-implements-own-findings.\n\
          - CLAIMS: a line per claim: '- <claim> - check: <suite|compiles>' or '- <claim> - job: <fab job id>'. Bare: UNBOUND.\n\
          - NO LANE STASH: refs/stash shared: `fab work stash push <msg>`, `apply|pop <msg> --lane`.\n",
         crate::sessionstart::SIDECHAIN_RULE
@@ -103,7 +114,7 @@ pub struct InjectConfig {
     pub read_only_agent_types: Vec<String>,
     pub own_projects: Vec<String>,
     pub pinned: PinnedConfig,
-    #[serde(default)]
+    #[serde(default = "default_pinned_once_per_context")]
     pub pinned_once_per_context: bool,
     #[serde(default = "default_pinned_redeliver_every_turns")]
     pub pinned_redeliver_every_turns: usize,
@@ -142,7 +153,7 @@ impl Default for InjectConfig {
                 .map(|s| (*s).to_string())
                 .collect(),
             pinned: PinnedConfig::default(),
-            pinned_once_per_context: false,
+            pinned_once_per_context: true,
             pinned_redeliver_every_turns: DEFAULT_PINNED_REDELIVER_EVERY_TURNS,
             pinned_once_per_context_seats: Vec::new(),
             extra: BTreeMap::new(),
@@ -1025,18 +1036,18 @@ fn match_ipv4(s: &str) -> bool {
             let mut j = i;
             let mut octets = 0;
             let mut ok = true;
-            while octets < 4 {
+            while octets < IPV4_OCTETS {
                 let dstart = j;
                 while j < b.len() && b[j].is_ascii_digit() {
                     j += 1;
                 }
                 let dlen = j - dstart;
-                if dlen == 0 || dlen > 3 {
+                if dlen == 0 || dlen > IPV4_OCTET_DIGITS_MAX {
                     ok = false;
                     break;
                 }
                 octets += 1;
-                if octets < 4 {
+                if octets < IPV4_OCTETS {
                     if j < b.len() && b[j] == b'.' {
                         j += 1;
                     } else {
@@ -1045,7 +1056,7 @@ fn match_ipv4(s: &str) -> bool {
                     }
                 }
             }
-            if ok && octets == 4 && at_word_boundary_after(s, j) {
+            if ok && octets == IPV4_OCTETS && at_word_boundary_after(s, j) {
                 return true;
             }
         }
@@ -1077,9 +1088,9 @@ fn match_kv_secret(s: &str) -> bool {
                 if low[j..]
                     .chars()
                     .take_while(|c| !py_space(*c))
-                    .take(8)
+                    .take(KV_SECRET_MIN_CHARS)
                     .count()
-                    >= 8
+                    >= KV_SECRET_MIN_CHARS
                 {
                     return true;
                 }
@@ -1096,18 +1107,22 @@ mod tests {
 
     #[test]
     fn pinned_once_for_seat_honors_global_flag_and_case_insensitive_canary_list() {
+        let default_cfg = InjectConfig::default();
+        assert!(default_cfg.pinned_once_per_context);
+        assert!(default_cfg.pinned_once_for_seat(Some("seat-other")));
+
         let lookup = |k: &str| match k {
             "inject.pinned_once_per_context" => Some(json!(false)),
-            "inject.pinned_once_per_context_seats" => Some(json!(["  Seat-Canary ", "", "   ", "fleet-neon"])),
+            "inject.pinned_once_per_context_seats" => Some(json!(["  Seat-Canary ", "", "   ", "demo-gemini"])),
             "inject.pinned_redeliver_every_turns" => Some(json!(5)),
             _ => None,
         };
         let cfg = InjectConfig::default().with_settings(&lookup);
         assert!(!cfg.pinned_once_per_context);
         assert_eq!(cfg.pinned_redeliver_every_turns, 5);
-        assert_eq!(cfg.pinned_once_per_context_seats, vec!["Seat-Canary", "fleet-neon"]);
+        assert_eq!(cfg.pinned_once_per_context_seats, vec!["Seat-Canary", "demo-gemini"]);
         assert!(cfg.pinned_once_for_seat(Some("seat-canary")));
-        assert!(cfg.pinned_once_for_seat(Some("FLEET-NEON")));
+        assert!(cfg.pinned_once_for_seat(Some("DEMO-GEMINI")));
         assert!(!cfg.pinned_once_for_seat(Some("seat-other")));
         assert!(!cfg.pinned_once_for_seat(None));
         assert!(!cfg.pinned_once_for_seat(Some("   ")));

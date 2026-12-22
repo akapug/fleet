@@ -20,6 +20,8 @@ pub const MASS_CRASH_EVENT: &str = "seat.mass_crash";
 pub const MASS_CRASH_BY: &str = "mass-crash";
 const DUTY: u8 = 2;
 const DOC: &str = "the seat waker: live set, post-reboot resume and the headless supervisor";
+/// The floor under `seats.panewake.watch_poll_s`: a watch that polls faster than this spins the pane read.
+const PANEWAKE_WATCH_POLL_FLOOR_S: f64 = 0.1;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -42,6 +44,10 @@ pub struct Settings {
     pub mass_crash_auto_resume: bool,
     /// `seats.mass_crash_window_s`: the waker's mass-crash pass runs at most once inside it; a crash heard inside it runs at its end.
     pub mass_crash_window_s: f64,
+    /// `seats.panewake.watch_timeout_s` (30): seconds a panewake boot/nag watch waits for its pane line.
+    pub panewake_watch_timeout_s: f64,
+    /// `seats.panewake.watch_poll_s` (1): seconds between a panewake watch's pane reads.
+    pub panewake_watch_poll_s: f64,
 }
 
 impl Settings {
@@ -62,6 +68,8 @@ impl Settings {
             rerender_follow: s.raw("proxy.rerender_follow").and_then(Value::as_bool).unwrap_or(false),
             mass_crash_auto_resume: s.raw("seats.mass_crash_auto_resume").and_then(Value::as_bool).unwrap_or(true),
             mass_crash_window_s: num("seats.mass_crash_window_s", 300.0),
+            panewake_watch_timeout_s: num("seats.panewake.watch_timeout_s", 30.0),
+            panewake_watch_poll_s: num("seats.panewake.watch_poll_s", 1.0).max(PANEWAKE_WATCH_POLL_FLOOR_S),
         }
     }
 }
@@ -624,8 +632,8 @@ impl Tick {
                     Arc::clone(&self.watches),
                     &row.seat,
                     &gen_id,
-                    Duration::from_secs(30),
-                    Duration::from_secs(1),
+                    fleetd_infra::time::safe_duration_secs(self.settings.panewake_watch_timeout_s),
+                    fleetd_infra::time::safe_duration_secs(self.settings.panewake_watch_poll_s),
                     || true,
                     move || boot_ready(&ready_duty, &ready_seat),
                     move |line, _rid| match seat_type_as(&duty, &seat, "panewake", line) {
@@ -646,8 +654,8 @@ impl Tick {
                     None,
                     false,
                     &arm,
-                    Duration::from_secs(30),
-                    Duration::from_secs(1),
+                    fleetd_infra::time::safe_duration_secs(self.settings.panewake_watch_timeout_s),
+                    fleetd_infra::time::safe_duration_secs(self.settings.panewake_watch_poll_s),
                     || Ok(()),
                     || true,
                     move |line, _rid| match seat_type_as(&duty, &seat, "panewake", line) {

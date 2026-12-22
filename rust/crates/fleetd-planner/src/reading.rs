@@ -32,6 +32,9 @@ pub struct Memo {
     pub at: f64,
 }
 
+/// Per `(base_family, project)` `(at, running_child_subagents)` series loaded from `.state/lane-capacity.jsonl`.
+pub(crate) type FamilyLaneSamples = BTreeMap<(String, String), Vec<(f64, f64)>>;
+
 /// One round's capacity inputs: the record's pools, the memos (or the state and why they did not read), the ledger's last
 /// row per family (an absent ledger has none; one that does not read is UNKNOWN, its holds unread).
 pub struct Room {
@@ -46,6 +49,11 @@ pub struct Room {
     pub unused_accounts: Vec<String>,
     /// Live active ambient account name from a fresh Orca `agy-usage.json`, when present.
     pub agy_ambient_account: Option<String>,
+    /// Seats with a fresh stated wall, before the family fold. True if every wall names a reset.
+    pub stated_seat_walls: BTreeMap<String, bool>,
+    /// Recent `(at, running_child_lanes)` samples per `(base_family, project)` from `.state/lane-capacity.jsonl`,
+    /// used for both window-average lane counts and marginal `Δburn / Δlanes` without re-reading the ledger.
+    pub(crate) lane_samples: Arc<FamilyLaneSamples>,
 }
 
 impl Room {
@@ -66,7 +74,7 @@ impl Room {
             Err(why) => {
                 let why = format!("settings unread ({why})");
                 return Room { pools: Err(why.clone()), memos: Err(("UNKNOWN", why.clone())), prev: Err(why.clone()), gone: BTreeSet::new(), unread: vec![why],
-                              offboarded: Vec::new(), unused_accounts: Vec::new(), agy_ambient_account: None };
+                              offboarded: Vec::new(), unused_accounts: Vec::new(), agy_ambient_account: None, stated_seat_walls: BTreeMap::new(), lane_samples: Arc::new(BTreeMap::new()) };
             }
         };
         let bound = |k: &str| s.number(k).unwrap_or_default() as u64;
@@ -82,11 +90,30 @@ impl Room {
             Err(why) => (Vec::new(), Some(why)),
         };
         let (rows, stated_why) = stated::load_at(&stated::path(root));
+        let most = s.number("usagestated.stand_in_max_age_s").unwrap_or(43_200.0);
+        // A family pool reports the best account and the newest sample across *all*
+        // accounts. Neither identifies which seat is blocked. Resolve that before merging.
+        let ttl = stated::ttl_s(s).min(most);
+        let wall_pct = s.number("usagestated.wall_pct").unwrap_or(100.0);
+        let mut stated_seat_walls = BTreeMap::new();
+        let members = stated::account_seats(&rows);
+        for ((family, account, _), row) in stated::pool_rows(&rows) {
+            let reset = row.resets_at.is_some();
+            let active = if reset {
+                stated::standing(row, now, wall_pct, ttl) == Some(stated::Standing::Wall)
+            } else {
+                row.used_pct >= wall_pct && now - row.read_at <= ttl
+            };
+            if active {
+                for seat in members.get(&(family, account)).into_iter().flatten() {
+                    *stated_seat_walls.entry(seat.clone()).or_insert(true) &= reset;
+                }
+            }
+        }
         let stated = match rows.is_empty() {
             true => Vec::new(),
             false => {
                 let prog: Vec<String> = published.as_ref().map(|v| v.iter().map(|p| family_word(&p.family, s)).collect()).unwrap_or_default();
-                let most = s.number("usagestated.stand_in_max_age_s").unwrap_or(43_200.0);
                 stated::pools(&rows, now, &|fam| stated::covered_by(fam, &prog, s))
                     .into_iter()
                     .map(|mut sp| {
@@ -146,7 +173,14 @@ impl Room {
         };
         unread.extend(stated_why.into_iter().filter(|w| !w.is_empty()));
         let prev = modes_ledger(root, s);
-        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account }
+        let lane_samples = match lane_capacity_samples(root, s, now) {
+            Ok(samples) => samples,
+            Err(why) => {
+                unread.push(why);
+                Arc::new(BTreeMap::new())
+            }
+        };
+        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account, stated_seat_walls, lane_samples }
     }
 
     /// The memos that are fresh at `now` (`stopguard.slots_memo_s`), sorted by seat, or the state and why none is.
@@ -300,6 +334,121 @@ pub(crate) fn modes_ledger(root: &Path, s: &Settings) -> Result<BTreeMap<String,
     ledger(&s.path(root, "planner.modes_ledger"), s.number("planner.modes_tail_bytes").unwrap_or_default() as u64, s)
 }
 
+const LANE_CAPACITY_TAIL_BYTES: u64 = 4 << 20;
+const LANE_CAPACITY_KEEP_S: f64 = 2.0 * crate::agymeter::PACE_DAY_S;
+const LANE_CAPACITY_CACHE_CAP: usize = 16;
+
+struct LaneCursor {
+    path: PathBuf,
+    key: String,
+    file: (u64, u64),
+    offset: u64,
+    samples: Arc<FamilyLaneSamples>,
+}
+
+/// Parse child subagent count from a `lane-capacity.jsonl` seat tuple
+/// `[seat, project, family, running_total, available, "turn T + S subagent(s)"]`.
+fn parse_seat_subagents(entry: &Value) -> Option<i64> {
+    let arr = entry.as_array()?;
+    if let Some(src) = arr.get(5).and_then(Value::as_str) {
+        if let Some((_, after)) = src.split_once('+') {
+            if let Some(word) = after.split_whitespace().next() {
+                if let Ok(subs) = word.parse::<i64>() {
+                    return Some(subs.max(0));
+                }
+            }
+        }
+    }
+    arr.get(3).and_then(Value::as_i64).map(|r| r.max(0))
+}
+
+/// Recent `(at, total_child_subagents)` samples per `(base_family, project)` from `<root>/.state/lane-capacity.jsonl`.
+/// Cold start reads at most `LANE_CAPACITY_TAIL_BYTES` (4 MiB) from the tail; warm calls fold only appended
+/// bytes via an inode/offset cursor. Absent files return `Ok(empty)`; symlinks or I/O errors return `Err`.
+fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<Arc<FamilyLaneSamples>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    static CACHE: OnceLock<Mutex<Vec<LaneCursor>>> = OnceLock::new();
+    let path = root.join(".state").join("lane-capacity.jsonl");
+    // fail-open-allow: NotFound is an absent optional ledger (Ok(empty)); any other I/O error or non-file returns Err to Room::unread
+    let opened = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true)
+        .and_then(|f| f.metadata().map(|m| (f, m)));
+    let (mut f, meta) = match opened {
+        Ok(got) if got.1.is_file() => got,
+        Ok(_) => return Err(format!("{} did not read (not a regular file)", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::new(BTreeMap::new())),
+        Err(e) => return Err(format!("{} did not read ({e})", path.display())),
+    };
+    #[cfg(unix)]
+    let file = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
+    #[cfg(not(unix))]
+    let file = (0, 0);
+    let len = meta.len();
+    let key = s.words("capacity.provider_families").join("\n");
+    let mut held = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.iter().position(|c| c.path == path);
+    let mut cur = match at.map(|i| held.remove(i)) {
+        Some(c) if c.file == file && c.key == key && c.offset <= len => c,
+        _ => {
+            let start = len.saturating_sub(LANE_CAPACITY_TAIL_BYTES);
+            LaneCursor { path: path.clone(), key, file, offset: start, samples: Arc::new(BTreeMap::new()) }
+        }
+    };
+    if len > cur.offset {
+        let seek_start = cur.offset;
+        f.seek(SeekFrom::Start(seek_start)).map_err(|e| format!("{} did not read ({e})", path.display()))?;
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut left = len - seek_start;
+        let mut pos = seek_start;
+        let map = Arc::make_mut(&mut cur.samples);
+        let mut skip_partial = seek_start > 0 && map.is_empty();
+        while left > 0 {
+            let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = f.read(&mut chunk[..want]).map_err(|e| format!("{} did not read ({e})", path.display()))?;
+            if n == 0 { break; }
+            left -= n as u64;
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { continue };
+            for line in buf[..end].split(|b| *b == b'\n') {
+                if skip_partial {
+                    skip_partial = false;
+                    continue;
+                }
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let Ok(row) = fleetd_infra::json::decode::<Value>(line) else { continue };
+                let Some(ts) = row["at"].as_f64().filter(|t| t.is_finite()) else { continue };
+                let mut totals: BTreeMap<(String, String), i64> = BTreeMap::new();
+                for seat in row["seats"].as_array().into_iter().flatten() {
+                    let Some(arr) = seat.as_array() else { continue };
+                    let Some(raw_fam) = arr.get(2).and_then(Value::as_str).filter(|f| !f.is_empty() && *f != "-") else { continue };
+                    let Some(subs) = parse_seat_subagents(seat) else { continue };
+                    let proj = arr.get(1).and_then(Value::as_str).unwrap_or_default().to_owned();
+                    let fam = family_word(raw_fam, s);
+                    *totals.entry((fam, proj)).or_insert(0) += subs;
+                }
+                for (key, subs) in totals {
+                    map.entry(key).or_default().push((ts, subs as f64));
+                }
+            }
+            pos += end as u64 + 1;
+            buf.drain(..=end);
+        }
+        cur.offset = pos;
+        let cutoff = now - LANE_CAPACITY_KEEP_S;
+        for pts in map.values_mut() {
+            pts.retain(|(t, _)| *t >= cutoff);
+        }
+    }
+    let out = Arc::clone(&cur.samples);
+    held.push(cur);
+    if held.len() > LANE_CAPACITY_CACHE_CAP {
+        held.remove(0);
+    }
+    Ok(out)
+}
+
 /// The modes ledger's last row per family, read WHOLE (`fold_appended`), so a family whose last row is old keeps
 /// it. A row that does not read could be a family's last: inside the trailing `planner.modes_tail_bytes` the holds
 /// are then UNKNOWN, never the row before it; an older one was outlived by the rows after it. An absent ledger has
@@ -393,7 +542,8 @@ fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> 
         let stem = &name[MEMO_PREFIX.len()..name.len() - ".json".len()];
         let memo = Memo {
             name: text(&doc["seat"]).unwrap_or_else(|| stem.to_owned()),
-            family: text(&doc["family"]),
+            // The stop-guard writes the literal UNKNOWN when it read no family: that is no family, and the register's stands.
+            family: text(&doc["family"]).filter(|f| f != "UNKNOWN"),
             project: text(&doc["project"]),
             free: int(&doc["free"]),
             running: int(&doc["running"]),
@@ -444,7 +594,7 @@ type Cards = Mutex<BTreeMap<String, Result<Option<crate::pace::Families>, String
 /// The reading when the settings do not read: every figure UNKNOWN naming why, none computed under the defaults.
 fn unread(seat: &str, now: f64, why: &str, record: Value) -> Value {
     json!({"at": now, "seat": seat, "running": {"count": null, "why": why, "working": null, "waiting": null},
-           "limit": null, "limit_why": why, "pools": {"rooms": null, "why": why}, "own": null,
+           "limit": null, "limit_why": why, "limit_bound": null, "pools": {"rooms": null, "why": why}, "own": null,
            "seats_room": {"count": null, "why": why, "state": "UNKNOWN"}, "family_lanes": null, "modes": null,
            "modes_why": why, "mode": null, "mode_why": why, "seat_record": record})
 }
@@ -452,6 +602,36 @@ fn unread(seat: &str, now: f64, why: &str, record: Value) -> Value {
 /// `capacity.read(seat)` at `now`: `running` is the census's `{live, why, parts}` for the calling session.
 pub fn read(inputs: &Inputs, room: &Room, root: &Path, seat: &str, census: &Value, now: f64) -> Value {
     read_with(inputs, room, root, seat, census, now, None)
+}
+
+/// Hosted `capacity.read(seat)` for `rules/capacity_note.ts`: identical to [`read`] on every field
+/// retained by [`crate::facts::capacity_note_read`], omitting the unused `tokens_of` file read.
+pub(crate) fn read_for_capacity_note(
+    inputs: &Inputs,
+    room: &Room,
+    root: &Path,
+    seat: &str,
+    census: &Value,
+    now: f64,
+) -> Value {
+    let record = inputs.register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.record.clone()).unwrap_or(Value::Null);
+    let s = match &inputs.settings {
+        Ok(s) => s,
+        Err(why) => return unread(seat, now, &format!("settings unread ({why})"), record),
+    };
+    let look = Look::new(inputs, room, root, s, now, None);
+    let mut out = look.seat(seat, census, now);
+    let shared = look.shared_without_tokens(now);
+    for key in ["pools", "seats_room"] {
+        out.insert(key.into(), shared[key].clone());
+    }
+    Value::Object(out)
+}
+
+/// The held room's pool rows as JSON (`reading["pools"]["rooms"]`), without running census,
+/// seat verdicts, or token-cost file reads.
+pub(crate) fn pool_rooms(room: &Room) -> Vec<Value> {
+    room.pools.as_deref().unwrap_or_default().iter().map(room_json).collect()
 }
 
 /// `read`, over the burn modes this look already read (`look_modes`), or reading them here when `look` is None.
@@ -480,7 +660,7 @@ pub fn look_modes(inputs: &Inputs, room: &Room, now: f64) -> Option<BTreeMap<Str
     let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(inputs, &m.name)).collect());
     let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused));
     let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
-    Some(modes::modes_with_roster(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, s, now))
+    Some(modes::modes_with_lanes(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, Some(room.lane_samples.as_ref()), s, now))
 }
 
 type ModeMap = BTreeMap<String, modes::Mode>;
@@ -504,6 +684,17 @@ pub fn modes_sample_at(root: &Path, now: f64) -> Result<(BTreeMap<String, modes:
     read_modes(root, now, false)
 }
 
+/// The same sample as [`modes_sample_at`] over an already-held resident reading (`Resident::held`),
+/// avoiding disk reads on periodic ticks such as `timer:kernel:tick:lane-capacity`.
+pub fn modes_sample_from_held(
+    inputs: &Inputs,
+    room: &Room,
+    publication_fresh_until: Option<f64>,
+    now: f64,
+) -> Result<(BTreeMap<String, modes::Mode>, Option<f64>), String> {
+    modes_sample_from_parts(inputs, room, publication_fresh_until, now, false)
+}
+
 /// A planning estimate is not evidence for resting or lifting a seat.
 pub(crate) fn switch_modes_at(root: &Path, now: f64) -> Result<BTreeMap<String, modes::Mode>, String> {
     read_modes(root, now, true).map(|(modes, _)| modes)
@@ -513,22 +704,30 @@ fn read_modes(root: &Path, now: f64, switching: bool) -> ModesRead {
     read_modes_room(root, now, switching).0
 }
 
+fn modes_sample_from_parts(
+    inputs: &Inputs,
+    room: &Room,
+    until: Option<f64>,
+    now: f64,
+    switching: bool,
+) -> ModesRead {
+    let pools = room.pools.as_deref().unwrap_or_default();
+    let history = pools.iter().find_map(|p| p.room.get("last_good_note").and_then(Value::as_str));
+    match (switching, history) {
+        (true, Some(note)) => Err(format!("planning only: {note}")),
+        _ => look_modes(inputs, room, now)
+            .ok_or_else(|| format!("settings unread ({})", inputs.settings.as_ref().err().cloned().unwrap_or_default()))
+            .map(|modes| (modes, until.filter(|_| !pools.is_empty() && history.is_none()))),
+    }
+}
+
 fn read_modes_room(root: &Path, now: f64, switching: bool) -> (ModesRead, Room) {
     let (inputs, shared) = Inputs::load_with_shared(root, now);
     // A surviving external meter can still supply modes when the published
     // record failed. It cannot vouch for the missing families or their promises.
     let until = shared.as_ref().filter(|r| r.agy_doc.is_ok()).and_then(|r| r.publication_fresh_until.as_ref().ok().copied());
     let room = Room::load_with_shared(root, &inputs.settings, now, shared);
-    let read = {
-        let pools = room.pools.as_deref().unwrap_or_default();
-        let history = pools.iter().find_map(|p| p.room.get("last_good_note").and_then(Value::as_str));
-        match (switching, history) {
-            (true, Some(note)) => Err(format!("planning only: {note}")),
-            _ => look_modes(&inputs, &room, now)
-                .ok_or_else(|| format!("settings unread ({})", inputs.settings.as_ref().err().cloned().unwrap_or_default()))
-                .map(|modes| (modes, until.filter(|_| !pools.is_empty() && history.is_none()))),
-        }
-    };
+    let read = modes_sample_from_parts(&inputs, &room, until, now, switching);
     (read, room)
 }
 
@@ -552,7 +751,12 @@ impl<'a> Look<'a> {
 
     /// The seat-independent half over this look's fresh memos (`shared_half`).
     fn shared(&self, now: f64) -> Value {
-        shared_half(&self.fresh, self.inputs, self.room, self.root, self.s, now)
+        shared_half_opt(&self.fresh, self.inputs, self.room, self.root, self.s, now, true)
+    }
+
+    /// The seat-independent half without reading `tokencost-usage.json` (for callers that discard `tokens`).
+    fn shared_without_tokens(&self, now: f64) -> Value {
+        shared_half_opt(&self.fresh, self.inputs, self.room, self.root, self.s, now, false)
     }
 
     /// One seat's own half over this look: `seat`, `running`, `limit`, `limit_why`, `own`, `family_lanes`, `mode`,
@@ -560,9 +764,9 @@ impl<'a> Look<'a> {
     fn seat(&self, seat: &str, census: &Value, now: f64) -> Map<String, Value> {
         let (inputs, room, root, s) = (self.inputs, self.room, self.root, self.s);
         let record = inputs.register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.record.clone()).unwrap_or(Value::Null);
-        let (limit, limit_why) = match inputs.limit(seat) {
-            Ok(cap) => (cap.limit.json(), Value::Null),
-            Err(raised) => (Value::Null, json!(raised.text)),
+        let (limit, limit_why, limit_bound) = match inputs.spawn_limit_bound(seat) {
+            Ok((cap, bound)) => (cap.limit.json(), Value::Null, if bound { json!(cap.source) } else { Value::Null }),
+            Err(raised) => (Value::Null, json!(raised.text), Value::Null),
         };
         let count = census["live"].clone();
         let running = json!({"count": count, "why": if count.is_null() { json!("count did not read") } else { Value::Null },
@@ -587,7 +791,7 @@ impl<'a> Look<'a> {
         });
         Map::from_iter([
             ("at".into(), json!(now)), ("seat".into(), json!(seat)), ("running".into(), running), ("limit".into(), limit),
-            ("limit_why".into(), limit_why), ("own".into(), own_pools(inputs, room, seat, s)), ("family_lanes".into(), family_lanes.unwrap_or(Value::Null)), ("mode".into(), mode),
+            ("limit_why".into(), limit_why), ("limit_bound".into(), limit_bound), ("own".into(), own_pools(inputs, room, seat, s)), ("family_lanes".into(), family_lanes.unwrap_or(Value::Null)), ("mode".into(), mode),
             ("mode_why".into(), mode_why), ("meter".into(), Value::Null), ("seat_record".into(), record),
         ])
     }
@@ -600,7 +804,7 @@ pub(crate) fn judge(inputs: &Inputs, room: &Room, prev: Result<&BTreeMap<String,
     let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(inputs, &m.name)).collect());
     let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused));
     let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
-    modes::judge(pools, &spenders, roster.as_deref(), prev, &inputs.budgets, s, now, Some(unread))
+    modes::judge_with_lanes(pools, &spenders, roster.as_deref(), prev, &inputs.budgets, Some(room.lane_samples.as_ref()), s, now, Some(unread))
 }
 
 fn tokens_of(root: &Path, s: &Settings, now: f64) -> Value {
@@ -796,6 +1000,246 @@ fn own_pools(inputs: &Inputs, room: &Room, seat: &str, s: &Settings) -> Value {
     json!({"kind": "pools", "family": want, "rooms": mine})
 }
 
+/// Canonical pool resolution for Maslow Layer 6 (`tokens`), reusing `spend_evidence`, `modes::family_word`,
+/// `modes::agy_seat_bound_pool`, `modes::draws`, `modes::pool_accounts`, and `own_pools`'s homed/primary selection.
+#[derive(Debug)]
+pub enum TokenPoolMatch<'a> {
+    Matched {
+        pool: &'a Pool,
+        /// Account/binding label resolved from planner metadata when the process home does not identify it.
+        account_label: Option<String>,
+    },
+    Unmatched(&'static str),
+}
+
+fn pool_matches_account(p: &Pool, account: &str, digest: &str, measured: &str) -> bool {
+    p.members.iter().any(|m| m == account)
+        || p.room.get("member_logins").and_then(Value::as_object).is_some_and(|m| {
+            m.get(digest)
+                .or_else(|| m.get(account))
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.is_empty())
+        })
+        || p.room
+            .get("login_digests")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(digest)))
+        || p.room
+            .get("fold")
+            .and_then(|f| f.get("accounts"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|r| r.get("key").and_then(Value::as_str) == Some(measured)))
+        || p.room
+            .get("unit_basis")
+            .and_then(|u| u.get("sizes"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|pair| pair.get(0).and_then(Value::as_str) == Some(measured)))
+}
+
+/// Resolve the single pool a live seat spends for Layer 6 (`tokens`), failing closed (`Unmatched`) when
+/// zero or multiple pools match.
+///
+/// - When `process_account` is `Some(account)` (native Claude login email or native Codex home name),
+///   matches strictly by account membership (`members`, `member_logins`, `login_digests`, or `m-<digest>`
+///   in `fold.accounts`/`unit_basis.sizes`), narrowed by `family_word` when `family_hint` is given.
+/// - For `antigravity` seats, reuses `spend_evidence` + `modes::agy_seat_bound_pool`.
+/// - For meter-split/vendor (e.g. Devin) and proxy families with a known spending family, reuses
+///   `modes::draws` (meter/drawn_by) and `own_pools`'s homed -> primary shared -> project-compatible selection.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_token_pool<'a>(
+    seat: &str,
+    record: Option<&Value>,
+    process_account: Option<&str>,
+    family_hint: Option<&str>,
+    agy_ambient_account: Option<&str>,
+    pools: &'a [Pool],
+    s: &Settings,
+) -> TokenPoolMatch<'a> {
+    let want = family_hint.filter(|f| !f.trim().is_empty()).map(|f| family_word(f, s));
+    if let Some(account) = process_account {
+        let digest = crate::credhomes::login_digest(account);
+        let measured = format!("m-{digest}");
+        let mut matched = pools.iter().filter(|p| {
+            want.as_deref().is_none_or(|wf| family_word(&p.family, s) == wf)
+                && pool_matches_account(p, account, &digest, &measured)
+        });
+        let Some(p) = matched.next() else {
+            return TokenPoolMatch::Unmatched("no pool matches this seat's account");
+        };
+        if matched.next().is_some() {
+            return TokenPoolMatch::Unmatched("multiple pools match this seat's account");
+        }
+        return TokenPoolMatch::Matched { pool: p, account_label: None };
+    }
+
+    let Some(want) = want else {
+        return TokenPoolMatch::Unmatched("process account unread");
+    };
+    let seat_project = record.and_then(|r| r["project"].as_str()).filter(|p| !p.is_empty());
+    let seat_pool = record.and_then(|r| r["pool"].as_str()).filter(|p| !p.is_empty());
+    let model = record
+        .and_then(|r| r["model"].as_str().or_else(|| r["upstream_model"].as_str()))
+        .map(str::to_owned);
+
+    if want == "antigravity" {
+        let (parked, down, antigravity_group, account) =
+            spend_evidence(record, family_hint, agy_ambient_account, s);
+        let rs = RosterSeat {
+            name: seat.to_owned(),
+            family: family_hint.map(str::to_owned),
+            project: seat_project.map(str::to_owned),
+            parked,
+            down,
+            gone: false,
+            antigravity_group,
+            account,
+            model,
+        };
+        return match modes::agy_seat_bound_pool(&rs, seat_pool, pools, s) {
+            Ok(bound) => {
+                let label = rs
+                    .account
+                    .or_else(|| bound.room.get("account").and_then(Value::as_str).map(str::to_owned))
+                    .or_else(|| Some(bound.name.clone()));
+                TokenPoolMatch::Matched { pool: bound, account_label: label }
+            }
+            Err(_) => TokenPoolMatch::Unmatched("no pool matches this seat's account"),
+        };
+    }
+
+    // Layer 6 checks Room::stated_seat_walls before resolving shared pools.
+    // Live vendor-meter pools (`vendor-usage.json`) bind proxy seats whose proxy configs point at that vendor
+    // (explicit `drawn_by`, matching `record["provider"]`, or covered `families` when `record["provider"]` is unset),
+    // taking precedence over an empty pane-host stub of the model family name (e.g., `opencodeGo` over `deepseek` stub).
+    let rec_provider = record
+        .and_then(|r| r.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let vendor_pools: Vec<&Pool> = pools
+        .iter()
+        .filter(|p| p.room.get("source").and_then(Value::as_str) == Some("vendor meter"))
+        .collect();
+    if !vendor_pools.is_empty() {
+        let vendor_drawn: Vec<&Pool> = vendor_pools
+            .iter()
+            .copied()
+            .filter(|p| {
+                p.room
+                    .get("drawn_by")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(seat)))
+            })
+            .collect();
+        let vendor_matched = if !vendor_drawn.is_empty() {
+            vendor_drawn
+        } else {
+            vendor_pools
+                .into_iter()
+                .filter(|p| match rec_provider {
+                    Some(rp) => {
+                        p.room.get("vendor_provider").and_then(Value::as_str) == Some(rp)
+                            || family_word(&p.family, s) == family_word(rp, s)
+                    }
+                    None => p
+                        .room
+                        .get("families")
+                        .and_then(Value::as_array)
+                        .is_some_and(|fams| {
+                            fams.iter()
+                                .filter_map(Value::as_str)
+                                .any(|f| family_word(f, s) == want)
+                        }),
+                })
+                .collect()
+        };
+        if vendor_matched.len() == 1 {
+            let p = vendor_matched[0];
+            return TokenPoolMatch::Matched {
+                pool: p,
+                account_label: Some(format!("pool:{}", p.family)),
+            };
+        }
+        if vendor_matched.len() > 1 {
+            return TokenPoolMatch::Unmatched("multiple pools match this seat's account");
+        }
+    }
+
+    let family_pools: Vec<&Pool> = pools.iter().filter(|p| family_word(&p.family, s) == want).collect();
+    if family_pools.is_empty() {
+        return TokenPoolMatch::Unmatched("no pool matches this seat's account");
+    }
+    let rs = RosterSeat {
+        name: seat.to_owned(),
+        family: family_hint.map(str::to_owned),
+        project: seat_project.map(str::to_owned),
+        parked: false,
+        down: false,
+        gone: false,
+        antigravity_group: None,
+        account: None,
+        model,
+    };
+    let accounts = modes::pool_accounts(s);
+    let drawn: Vec<&Pool> = family_pools
+        .iter()
+        .copied()
+        .filter(|p| modes::draws(&rs, p, &accounts) == Some(true))
+        .collect();
+    if drawn.len() == 1 {
+        let p = drawn[0];
+        let label = p.members.first().cloned().or_else(|| Some(p.name.clone()));
+        return TokenPoolMatch::Matched { pool: p, account_label: label };
+    }
+    if drawn.len() > 1 {
+        return TokenPoolMatch::Unmatched("multiple pools match this seat's account");
+    }
+
+    let eligible: Vec<&Pool> = family_pools
+        .into_iter()
+        .filter(|p| p.room.get("meter").is_none() && modes::draws(&rs, p, &accounts) != Some(false))
+        .collect();
+    // A configured pool is a hint among eligible rooms, not evidence against the live meter.
+    if let Some(sp) = seat_pool {
+        let mut explicit = eligible.iter().copied()
+            .filter(|p| p.room.get("pool_id").and_then(Value::as_str) == Some(sp) || p.name == sp);
+        if let Some(p) = explicit.next() {
+            if explicit.next().is_some() {
+                return TokenPoolMatch::Unmatched("multiple pools match this seat's account");
+            }
+            let label = p.members.first().cloned().or_else(|| Some(p.name.clone()));
+            return TokenPoolMatch::Matched { pool: p, account_label: label };
+        }
+    }
+    let homed_mine: Vec<&Pool> = eligible
+        .iter()
+        .copied()
+        .filter(|p| p.homed && seat_project.is_some() && p.project.as_deref() == seat_project)
+        .collect();
+    let selected: Vec<&Pool> = if !homed_mine.is_empty() {
+        homed_mine
+    } else {
+        let primary: Vec<&Pool> = eligible
+            .iter()
+            .copied()
+            .filter(|p| !p.homed && matches!(p.scope.as_deref(), None | Some("shared")))
+            .collect();
+        if !primary.is_empty() {
+            primary
+        } else {
+            eligible
+                .into_iter()
+                .filter(|p| !p.homed && (p.project.is_none() || p.project.as_deref() == seat_project))
+                .collect()
+        }
+    };
+    match selected.as_slice() {
+        [p] => TokenPoolMatch::Matched { pool: p, account_label: Some(format!("pool:{want}")) },
+        [] => TokenPoolMatch::Unmatched("no pool matches this seat's account"),
+        _ => TokenPoolMatch::Unmatched("multiple pools match this seat's account"),
+    }
+}
+
 pub(crate) fn wall(reading: &Value) -> Option<String> {
     let rooms = reading["own"]["rooms"].as_array()?;
     let has_primary = rooms.iter().any(|r| r["scope"].as_str() != Some("detail"));
@@ -866,7 +1310,10 @@ pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>) -> String {
     let limit = match (&reading["limit_why"], reading["limit"].as_i64()) {
         (Value::String(why), _) => format!(", limit UNKNOWN ({why})"),
         (_, None) => ", no limit".to_owned(),
-        (_, Some(n)) => format!(", limit {n}"),
+        (_, Some(n)) => match reading["limit_bound"].as_str() {
+            Some(bound) => format!(", limit {n} ({bound})"),
+            None => format!(", limit {n}"),
+        },
     };
     let head = match r["count"].as_i64() {
         None => format!("fleet capacity: running UNKNOWN ({}){limit}", r["why"].as_str().unwrap_or("None")),
@@ -889,7 +1336,7 @@ pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>) -> String {
 pub const NATIVE_SHARED_FILE: &str = "native-capacity-shared.json";
 const NATIVE_CAPACITY_MAX: u64 = 4 << 20;
 const SHARED_KEYS: [&str; 4] = ["pools", "seats_room", "hub", "tokens"];
-const SEAT_KEYS: [&str; 8] = ["seat", "running", "limit", "limit_why", "own", "family_lanes", "meter", "mode"];
+const SEAT_KEYS: [&str; 9] = ["seat", "running", "limit", "limit_why", "limit_bound", "own", "family_lanes", "meter", "mode"];
 
 pub fn native_shared_path(out_dir: &Path) -> PathBuf { out_dir.join(NATIVE_SHARED_FILE) }
 
@@ -958,6 +1405,18 @@ pub fn shared_read(inputs: &Inputs, room: &Room, root: &Path, now: f64) -> Value
 /// The seat-independent half (`pools`, `seats_room`, `hub`, `tokens`) over `fresh` memos: the token-cost record is read here,
 /// once a look.
 fn shared_half(fresh: &Result<Vec<&Memo>, (&'static str, String)>, inputs: &Inputs, room: &Room, root: &Path, s: &Settings, now: f64) -> Value {
+    shared_half_opt(fresh, inputs, room, root, s, now, true)
+}
+
+fn shared_half_opt(
+    fresh: &Result<Vec<&Memo>, (&'static str, String)>,
+    inputs: &Inputs,
+    room: &Room,
+    root: &Path,
+    s: &Settings,
+    now: f64,
+    include_tokens: bool,
+) -> Value {
     let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
     // Each seat's liveness is duty 2's verdict word, asked once per look over every fresh memo's seat (the rows, and the
     // spawn guard that reads them). A look with no bound verdicts reader says why in each row, never "dead".
@@ -979,7 +1438,8 @@ fn shared_half(fresh: &Result<Vec<&Memo>, (&'static str, String)>, inputs: &Inpu
         Ok(p) => json!({"rooms": p.iter().map(room_json).collect::<Vec<_>>(), "why": null}),
         Err(why) => json!({"rooms": null, "why": why}),
     };
-    json!({"pools": pools, "seats_room": seats_room, "hub": {}, "tokens": tokens_of(root, s, now)})
+    let tokens = if include_tokens { tokens_of(root, s, now) } else { Value::Null };
+    json!({"pools": pools, "seats_room": seats_room, "hub": {}, "tokens": tokens})
 }
 
 /// What this process last wrote (or last read back unchanged) at each native capacity path: the file's identity then (device, inode, size, mtime, ctime), its `at` and `seq`, and a digest of the rest.
@@ -1246,6 +1706,11 @@ fn credit_headroom(out: &mut BTreeMap<String, SeatHeadroom>, credit: &crate::api
 /// `Inputs::load` for credit gating and end-of-cycle drain detection — skipping pool, register, vendor, orca, agy,
 /// modes-ledger, and token-cost reads when no API-credit budget is configured.
 pub fn headroom_at(root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, SeatHeadroom>, String> {
+    fresh_headroom(root, now).map(|(_, out)| out)
+}
+
+/// THE FREE-LANES READER: the fresh slots memos (each seat's running helpers by the spawn door's own count, written by crate::seatlive) and each seat's headroom over them, API-credit gated, as [`headroom_at`] answers it.
+pub fn fresh_headroom(root: &Path, now: f64) -> Result<(Vec<Memo>, std::collections::BTreeMap<String, SeatHeadroom>), String> {
     let Ok(s) = Settings::load(root) else {
         return Err("the seats' room did not read".to_owned());
     };
@@ -1270,7 +1735,7 @@ pub fn headroom_at(root: &Path, now: f64) -> Result<std::collections::BTreeMap<S
         }
         credit_headroom(&mut out, &credit, &register);
     }
-    Ok(out)
+    Ok((fresh.into_iter().cloned().collect(), out))
 }
 
 /// The api-credit gate of each of `seats` that a `fallback_of=` key names (`apicredit::Credit::fallback_gate`), each seat's
@@ -1386,6 +1851,29 @@ mod v1_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A memo's family is a word its writer read, and the stop-guard writes the literal UNKNOWN when it read none.
+    /// UNKNOWN is no family: it must never become the family a seat is counted in, or the board opens an "UNKNOWN pool"
+    /// for the seat.
+    #[test]
+    fn a_memo_whose_family_reads_unknown_names_no_family() {
+        let dir = std::env::temp_dir().join(format!("g5readingfam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = serde_json::Map::new();
+        doc.insert("capacity.slots_memo_max".into(), json!(10));
+        doc.insert("planner.slots_memo_max_bytes".into(), json!(65536));
+        let s = Settings::from_doc(doc);
+        for (seat, family) in [("s1", "UNKNOWN"), ("s2", "claude")] {
+            std::fs::write(dir.join(format!("{MEMO_PREFIX}{seat}.json")), json!({"v": 1, "seat": seat, "at": 5.0, "family": family}).to_string())
+                .unwrap();
+        }
+        let read = memos(&dir, &s).expect("both memos read");
+        let family = |seat: &str| read.iter().find(|m| m.name == seat).and_then(|m| m.family.clone());
+        assert_eq!(family("s1"), None, "a memo's UNKNOWN family is no family");
+        assert_eq!(family("s2").as_deref(), Some("claude"), "a named family is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn headroom_at_matches_full_headroom_without_reading_unrelated_pool_or_register_files() {
         let dir = std::env::temp_dir().join(format!("g5headroom-at-{}", std::process::id()));
@@ -1470,9 +1958,9 @@ mod v1_tests {
 
     #[test]
     fn wall_ignores_spent_detail_sibling_when_primary_pool_has_headroom() {
-        // Exact live native-capacity-*.json shape for fleet-neon (acct2 active at 98%, stale detail acct1 at 0%).
+        // Exact live native-capacity-*.json shape for demo-gemini (acct2 active at 98%, stale detail acct1 at 0%).
         let live_neon = json!({
-            "seat": "fleet-neon",
+            "seat": "demo-gemini",
             "running": {"count": 2, "waiting": 0, "working": 2, "why": null},
             "limit": 10,
             "limit_why": null,
@@ -1492,7 +1980,7 @@ mod v1_tests {
                 ]
             }
         });
-        assert_eq!(wall(&live_neon), None, "stale detail acct1 must not falsely wall fleet-neon");
+        assert_eq!(wall(&live_neon), None, "stale detail acct1 must not falsely wall demo-gemini");
         assert!(!line(&live_neon).contains("at its wall"), "{}", line(&live_neon));
 
         // Exact live codex shape: unselected detail free account at 0% beside shared codex pool at 108.67%.
@@ -1651,10 +2139,10 @@ mod v1_tests {
         .unwrap();
 
         for (seat, rec) in [
-            ("fleet-neon", json!({"seat": "fleet-neon", "family": "gemini-agy", "project": "proj-main",
+            ("demo-gemini", json!({"seat": "demo-gemini", "family": "gemini-agy", "project": "proj-main",
                                   "agent_cmd": "/usr/local/bin/agy --model gemini-4-neon-high"})),
-            ("fleet-neon-unbound", json!({"seat": "fleet-neon-unbound", "family": "gemini-agy", "project": "proj-main"})),
-            ("fleet-codex", json!({"seat": "fleet-codex", "family": "codex", "project": "proj-main"})),
+            ("demo-gemini-unbound", json!({"seat": "demo-gemini-unbound", "family": "gemini-agy", "project": "proj-main"})),
+            ("demo-codex", json!({"seat": "demo-codex", "family": "codex", "project": "proj-main"})),
             ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
             ("fleet-claude", json!({"seat": "fleet-claude", "family": "anthropic", "project": "proj-main"})),
         ] {
@@ -1665,22 +2153,32 @@ mod v1_tests {
         let room = Room::load(&dir, &inputs.settings, now);
         let census = json!({"live": 1, "why": null, "parts": {"working": 1, "waiting": 0}});
 
-        // 1. Live fleet-neon on ambient Orca acct2 (98% left): no false wall, bound to acct2!
-        let r_neon = read(&inputs, &room, &dir, "fleet-neon", &census, now);
-        assert_eq!(wall(&r_neon), None, "fleet-neon on acct2 must not be walled: {r_neon}");
-        let neon_rooms = r_neon["own"]["rooms"].as_array().unwrap();
-        assert_eq!(neon_rooms.len(), 1, "fleet-neon should bind its live acct2 pool: {neon_rooms:?}");
-        assert_eq!(neon_rooms[0]["name"], "gemini models pool acct2");
+        // 0. Live Orca ambient acct2 claims the pane-host pool (`gemini models pool`) even under stale
+        // `capacity.pool_accounts: ["gemini models pool=acct1"]`, while non-ambient acct1 replaces its
+        // detail sibling in place — exactly 2 `gemini models` rooms total, never 3.
+        let gm_pools: Vec<&Pool> = room.pools.as_deref().unwrap_or_default().iter()
+            .filter(|p| p.room.get("quota_group").and_then(Value::as_str) == Some("gemini models"))
+            .collect();
+        assert_eq!(gm_pools.len(), 2, "must emit exactly 2 gemini models pools, never 3: {gm_pools:?}");
 
-        // 2. Unbound antigravity seat (no agent_cmd): excludes detail acct1, no false wall!
-        let r_unbound = read(&inputs, &room, &dir, "fleet-neon-unbound", &census, now);
-        assert_eq!(wall(&r_unbound), None, "unbound agy seat must not be walled by detail acct1: {r_unbound}");
-        let unbound_names: Vec<&str> = r_unbound["own"]["rooms"].as_array().unwrap()
-            .iter().filter_map(|r| r["name"].as_str()).collect();
-        assert!(!unbound_names.contains(&"gemini models pool acct1"), "detail acct1 leaked: {unbound_names:?}");
+        // 1. Live demo-gemini on ambient Orca acct2 (98% left): no false wall, bound to acct2 on the pane-host pool!
+        let r_neon = read(&inputs, &room, &dir, "demo-gemini", &census, now);
+        assert_eq!(wall(&r_neon), None, "demo-gemini on acct2 must not be walled: {r_neon}");
+        let neon_rooms = r_neon["own"]["rooms"].as_array().unwrap();
+        assert_eq!(neon_rooms.len(), 1, "demo-gemini should bind its live acct2 pool: {neon_rooms:?}");
+        assert_eq!(neon_rooms[0]["name"], "gemini models pool");
+        assert_eq!(neon_rooms[0]["left_pct"], 98.0);
+
+        // 2. Unbound antigravity seat (no agent_cmd): excludes detail rooms, no false wall beside healthy acct2!
+        let r_unbound = read(&inputs, &room, &dir, "demo-gemini-unbound", &census, now);
+        assert_eq!(wall(&r_unbound), None, "unbound agy seat must not be walled while acct2 holds 98%: {r_unbound}");
+        let unbound_rooms = r_unbound["own"]["rooms"].as_array().unwrap();
+        let unbound_names: Vec<&str> = unbound_rooms.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert!(!unbound_rooms.iter().any(|r| r["scope"] == "detail"), "detail room leaked: {unbound_rooms:?}");
+        assert!(!unbound_names.contains(&"claude and gpt models pool"), "detail group leaked: {unbound_names:?}");
 
         // 3. Codex seat: excludes detail free account, no false wall!
-        let r_codex = read(&inputs, &room, &dir, "fleet-codex", &census, now);
+        let r_codex = read(&inputs, &room, &dir, "demo-codex", &census, now);
         assert_eq!(wall(&r_codex), None, "codex seat must not be walled by detail free acct: {r_codex}");
         let codex_names: Vec<&str> = r_codex["own"]["rooms"].as_array().unwrap()
             .iter().filter_map(|r| r["name"].as_str()).collect();
@@ -1785,7 +2283,7 @@ mod v1_tests {
         let p_cg_acct2 = mk("claude and gpt models pool acct2", "shared", "claude and gpt models", "acct2", 100.0);
 
         let seat_acct2 = RosterSeat {
-            name: "fleet-neon".into(),
+            name: "demo-gemini".into(),
             family: Some("gemini-agy".into()),
             project: Some("proj-main".into()),
             antigravity_group: None,

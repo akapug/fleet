@@ -929,6 +929,9 @@ pub fn named_processes(proc: &dyn ProcFs, names: &BTreeSet<String>, options: &Wa
     Ok(out)
 }
 
+/// Resolver mapping `(pid, session)` to a pane handle when a process environ carries no `ORCA_TERMINAL_HANDLE`.
+pub type PaneResolver = std::sync::Arc<dyn Fn(i32, Option<i32>) -> Option<String> + Send + Sync>;
+
 /// The bounds and bindings one walk uses. Every bound is a value, so a runaway `/proc` is a named skip,
 /// never a silent truncation and never a slow call.
 #[derive(Clone)]
@@ -939,7 +942,11 @@ pub struct WalkOptions {
     /// The most pids one pass reads. Past it, the rest are a named skip.
     pub max_pids: usize,
     /// The pane name a pid sits in, read from the pane host itself rather than only from its environ (`ORCA_TERMINAL_HANDLE`).
-    pub pane_of: Option<std::sync::Arc<dyn Fn(i32) -> Option<String> + Send + Sync>>,
+    ///
+    /// It is handed `(pid, session)`, the process and the leader of the session it sits in (the walk's own
+    /// `/proc/<pid>/stat` read): a tmux pane's shell LEADS its session and the seat's claude is a descendant
+    /// of it, so a resolver matching only the pane's leader pid names no pane for the seat's own process.
+    pub pane_of: Option<PaneResolver>,
 }
 
 impl Default for WalkOptions {
@@ -1206,7 +1213,7 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
                 .get(PANE_ENV)
                 .filter(|pane| !pane.is_empty())
                 .cloned()
-                .or_else(|| options.pane_of.as_ref().and_then(|pane_of| pane_of(pid))),
+                .or_else(|| options.pane_of.as_ref().and_then(|pane_of| pane_of(pid, (stat.session > 0).then_some(stat.session)))),
             leader: (stat.session > 0).then_some(stat.session),
             parent_pid: None,
             headless: headless(&cmdline_words, stdin.as_deref()),

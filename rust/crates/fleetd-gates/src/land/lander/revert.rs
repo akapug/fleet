@@ -161,7 +161,7 @@ impl Lander {
             subject(where_, &full, s.git_timeout)
         );
         let identity = super::commit_identity(where_, req.seat, s.git_timeout);
-        let new = revert_commit(where_, &parent, &full, &tip, &message, &identity, s.git_timeout)?;
+        let new = revert_commit(where_, &parent, &full, &tip, &message, "", &identity, s.git_timeout)?;
         row.insert("revert".into(), json!(new));
         if !req.apply {
             row.insert("outcome".into(), json!("dry-run"));
@@ -308,12 +308,14 @@ fn subject(where_: &Path, sha: &str, bound: Duration) -> String {
     if got.is_empty() { short(sha).to_owned() } else { got.to_owned() }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn revert_commit(
     where_: &Path,
     before: &str,
     culprit: &str,
     onto: &str,
     message: &str,
+    trailers: &str,
     identity: &[(&'static str, String)],
     bound: Duration,
 ) -> Result<String, Stop> {
@@ -346,6 +348,10 @@ fn revert_commit(
             books.admitted.join(", ")
         ));
     }
+    // Trailers stay the message's last paragraph, after any bookkeeping, so git (and scripts/land) still reads them.
+    if !trailers.trim().is_empty() {
+        message.push_str(&format!("\n{}\n", trailers.trim()));
+    }
     let tree = books.tree;
     let env: Vec<(&str, &str)> = identity.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let made = git::run_input(where_, &["commit-tree", &tree, "-p", onto, "-F", "-"], bound, &env, Some(message.as_bytes()));
@@ -363,17 +369,19 @@ pub(crate) enum MakeRevert {
     Error(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn make_revert_checked(
     where_: &Path,
     before: &str,
     culprit: &str,
     onto: &str,
     message: &str,
+    trailers: &str,
     seat: Option<&str>,
     bound: Duration,
 ) -> MakeRevert {
     let identity = super::commit_identity(where_, seat, bound);
-    match revert_commit(where_, before, culprit, onto, message, &identity, bound) {
+    match revert_commit(where_, before, culprit, onto, message, trailers, &identity, bound) {
         Ok(sha) => MakeRevert::Commit(sha),
         Err(stop) if stop.stage == "revert" => MakeRevert::Conflict(stop.why),
         Err(stop) => MakeRevert::Error(stop.why),
@@ -613,7 +621,7 @@ mod tests {
         let onto = git(&work, &["rev-parse", "HEAD"]);
 
         let bound = Duration::from_secs(30);
-        let MakeRevert::Commit(sha) = make_revert_checked(&work, &parent, &culprit, &onto, "revert: culprit\n", Some("trunk-keeper"), bound) else {
+        let MakeRevert::Commit(sha) = make_revert_checked(&work, &parent, &culprit, &onto, "revert: culprit\n", "", Some("trunk-keeper"), bound) else {
             panic!("the revert was not made");
         };
         assert_eq!(
@@ -650,7 +658,7 @@ mod tests {
         git(&work, &["add", "note.txt"]);
         git(&work, &["commit", "-qm", "note"]);
         let note = git(&work, &["rev-parse", "HEAD"]);
-        let MakeRevert::Commit(plain) = make_revert_checked(&work, &plain_parent, &note, &note, "revert: note\n", None, bound) else {
+        let MakeRevert::Commit(plain) = make_revert_checked(&work, &plain_parent, &note, &note, "revert: note\n", "", None, bound) else {
             panic!("the plain revert was not made");
         };
         assert_eq!(git(&work, &["rev-parse", &format!("{plain}^{{tree}}")]), git(&work, &["rev-parse", &format!("{onto}^{{tree}}")]));

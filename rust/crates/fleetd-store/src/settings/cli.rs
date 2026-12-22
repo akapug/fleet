@@ -282,7 +282,6 @@ fn run_search(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Stri
             ranked.push((held, by_name, key, entry, doc));
         }
     }
-    // Prefer more matched words, then more in the key itself. Only render rows that survive selection.
     ranked.sort_unstable_by_key(|(held, named, key, _, _)| {
         (std::cmp::Reverse((held.len(), *named)), *key)
     });

@@ -192,6 +192,8 @@ export interface FactTable {
   /** A text the rule hands over (a shell script it read) read as `shellread.read(text, cwd=cwd)` reads it: no
    *  environment, depth 4. Pure parsing; the rule reads the file itself (`path.read`). */
   "shell.read": { args: [{ readonly text: string; readonly cwd: string | null; readonly home?: string }]; answer: ShellRead };
+  /** The commands a Python body spawns (`py_spawns.rs::spawned_commands`), or null when the body defers. */
+  "shell.python": { args: [{ readonly code: string; readonly cwd: string; readonly home: string }]; answer: readonly ShellCommand[] | null };
   /** A value from the call's environment, resolved by the host rather than read by the rule. */
   "env": { args: [name: string]; answer: string | null };
   /** One git command of the call, as `git.calls` answers it (`_git.git_call`, `wants_help`, `push_words`): its physical
@@ -1003,6 +1005,9 @@ export interface StopCheck<L = never> {
   readonly hold: string | null;
   readonly reason: string | null;
   readonly latch?: L | null;
+  /** `chat.beacon` only: the seat rests past a wait's hold, so no beacon is owed; the line naming the rest and its end,
+   *  given once per rest (the latch's `resting` state). */
+  readonly rest?: string | null;
 }
 
 export interface StopReplyEntry {
@@ -1291,6 +1296,7 @@ export interface EffectTable {
   hooktext_teach: { readonly session: string; readonly kind: string; readonly home: string | null };
   refocus_turns: { readonly session: string; readonly turns: number };
   mood_ask_mark: { readonly state_dir: string; readonly seat: string; readonly now: Json };
+  mood_blocker_write: { readonly seat: string; readonly blocker: string };
   stoppaused_latch: { readonly path: string; readonly mark: string };
   beacon_latch: { readonly path: string; readonly state: string; readonly epoch: string };
   mood_latch: { readonly path: string; readonly epoch: string };

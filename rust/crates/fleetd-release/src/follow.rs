@@ -144,7 +144,33 @@ pub fn evaluate_digest_handover_polls(probes: &[DigestHandoverProbe], old_main_p
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BreakGlassRequest { pub sha: String, pub actor: String, pub reason: String, pub ttl_secs: Option<u64> }
+pub struct BreakGlassRequest {
+    pub sha: String, pub actor: String, pub reason: String, pub ttl_secs: Option<u64>,
+    /// What proved `actor` ([`admit_break_glass`]); each of its rows carries it.
+    #[serde(default)] pub proof: Option<String>,
+}
+
+impl BreakGlassRequest {
+    pub(crate) fn proof_extra(&self) -> BTreeMap<String, serde_json::Value> {
+        self.proof.iter().map(|p| ("proof".to_owned(), serde_json::json!(p))).collect()
+    }
+}
+
+/// Take the caller `proof` names as `req`'s actor, when the fleet's settings (`global`) name them the integrator
+/// (`seats.integrator_seat`) or an owner (`chat.owner_names`). Err: why not. The one admission of both release doors.
+pub fn admit_break_glass(global: &Path, req: &mut BreakGlassRequest, proof: Option<&fleetd_infra::breakglass::Proof>) -> Result<(), String> {
+    let proof = proof.ok_or("the caller carries no proved identity, and break glass takes no name on trust")?;
+    let setting = |key: &str| crate::release_follower::fleet_setting(global, key).unwrap_or_default();
+    let owners: Vec<String> = setting("chat.owner_names").as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    let integrator = setting("seats.integrator_seat");
+    if let Some(denied) = fleetd_infra::breakglass::admit(&proof.caller, integrator.as_str().unwrap_or(""), &owners, "break glass deploys a commit past the follower's waits") {
+        return Err(denied);
+    }
+    req.actor = proof.name_for(&req.actor)?;
+    req.proof = Some(proof.by.clone());
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -171,31 +197,32 @@ pub fn execute_break_glass(estate_root: &Path, req: &BreakGlassRequest, settings
         ts: now_secs, phase, sha: req.sha.clone(), actor: req.actor.clone(), reason: req.reason.clone(),
         ttl_secs: ttl, expires_at, succeeded, detail: Some(detail), extra,
     };
-    append_jsonl_line(&ledger_path, &mk_entry(BreakGlassPhase::Intent, None, "admitted".to_owned(), BTreeMap::new()))?;
+    append_jsonl_line(&ledger_path, &mk_entry(BreakGlassPhase::Intent, None, "admitted".to_owned(), req.proof_extra()))?;
     let gates = crate::probes::run_pre_flip_gates(estate_root, door::Channel::Prod, &req.sha, settings);
     match door::atomic_flip(estate_root, door::Channel::Prod, &req.sha, &gates, true, settings, now_secs) {
         Ok(outcome) => {
-            let done = mk_entry(BreakGlassPhase::Outcome, Some(true), format!("flipped via {}", outcome.op_id), gate_extra(&gates));
+            let done = mk_entry(BreakGlassPhase::Outcome, Some(true), format!("flipped via {}", outcome.op_id), gate_extra(req, &gates));
             append_jsonl_line(&ledger_path, &done)?;
             Ok(done)
         }
         Err(err) => {
-            let _ = append_jsonl_line(&ledger_path, &mk_entry(BreakGlassPhase::Outcome, Some(false), err.to_string(), gate_extra(&gates)));
+            let _ = append_jsonl_line(&ledger_path, &mk_entry(BreakGlassPhase::Outcome, Some(false), err.to_string(), gate_extra(req, &gates)));
             Err(err)
         }
     }
 }
 
-fn gate_extra(gates: &door::PreFlipGateReport) -> BTreeMap<String, serde_json::Value> {
-    BTreeMap::from([("gates".to_owned(), serde_json::to_value(gates).unwrap_or(serde_json::Value::Null))])
+fn gate_extra(req: &BreakGlassRequest, gates: &door::PreFlipGateReport) -> BTreeMap<String, serde_json::Value> {
+    let mut extra = req.proof_extra();
+    extra.insert("gates".to_owned(), serde_json::to_value(gates).unwrap_or(serde_json::Value::Null));
+    extra
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReleaseGateVerdict { Pass, Red, Unknown }
 
-pub fn parse_core_speed(raw: Option<&str>) -> f64 {
-    raw.and_then(|t| t.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0)
-}
+/// A declared core speed as fab writes FAB_CORE_SPEED, else 1.0: the one reader of it (fleetd_infra::time::core_speed).
+pub use fleetd_infra::time::core_speed as parse_core_speed;
 
 const GATE_CALL_FAILURES: [&str; 5] = ["denied_without_rule", "let_through", "unanswered", "transport_failed", "unjudged"];
 fn gate_int(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<i64> { map.get(key)?.as_i64() }
@@ -356,7 +383,7 @@ pub enum FollowAction {
     Run { timer: bool, front_down: Option<String>, preconditions: Option<HandoverPreconditions>, probes: Vec<HandoverProbe> },
     BreakGlass(BreakGlassRequest),
     JudgeGate { report: serde_json::Value, job_passed: bool },
-    HandRollback { target_sha: String, actor: String, reason: String },
+    HandRollback { target_sha: String, actor: String, reason: String, proof: String },
     SelectCandidate { steps: Vec<FollowWalkStep>, tried: BTreeSet<String> },
     CanaryCheck {
         channel: door::Channel, current_sha: String, rollback_target_sha: String,
@@ -505,12 +532,12 @@ pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &Re
         }
         FollowAction::JudgeGate { report, job_passed } => {
             let verdict = judge_release_gate_report(&report, job_passed, &settings.follow);
-            let node_core_speed = parse_core_speed(std::env::var("FAB_CORE_SPEED").ok().as_deref());
+            let node_core_speed = fleetd_infra::time::node_core_speed();
             let exit = match verdict { ReleaseGateVerdict::Pass => ExitCode::Ok, ReleaseGateVerdict::Red => ExitCode::Blocked, ReleaseGateVerdict::Unknown => ExitCode::Err };
             Ok(CommandOutput::with_exit(exit, format!("release gate verdict={verdict:?} node_core_speed={node_core_speed}"), "", Some(serde_json::json!({ "verdict": verdict, "node_core_speed": node_core_speed }))))
         }
-        FollowAction::HandRollback { target_sha, actor, reason } => {
-            let outcome = door::hand_rollback(estate_root, door::Channel::Prod, &target_sha, &actor, &reason, settings, now_secs)?;
+        FollowAction::HandRollback { target_sha, actor, reason, proof } => {
+            let outcome = door::hand_rollback(estate_root, door::Channel::Prod, &target_sha, &actor, &reason, &proof, settings, now_secs)?;
             Ok(CommandOutput::ok(format!("hand-rolled back production -> {} (actor={actor})", outcome.to_sha), Some(serde_json::to_value(&outcome)?)))
         }
         FollowAction::CanaryCheck { channel, current_sha, rollback_target_sha, incarnation, flip_ts, readings } => {

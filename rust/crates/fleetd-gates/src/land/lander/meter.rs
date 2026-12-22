@@ -44,6 +44,7 @@ impl Lander {
         where_: &Path,
         state: &mut Map<String, Value>,
         resolved_head: Option<(&str, &str, &str)>,
+        conf: &MeterSettings,
     ) -> Map<String, Value> {
         let mut said = Map::new();
         let Some(door) = self.tasks() else {
@@ -61,7 +62,7 @@ impl Lander {
                     }
                 };
                 let trunk = format!("refs/remotes/{remote}/{branch}");
-                let r = git::run(where_, &["rev-parse", "--verify", "-q", &trunk], Duration::from_secs(10), &[]);
+                let r = git::run(where_, &["rev-parse", "--verify", "-q", &trunk], Duration::from_secs(conf.git_probe_s), &[]);
                 let head = git::py_strip(&r.out).to_owned();
                 if !r.ok() || !is_oid(&head) {
                     said.insert("why".into(), json!(format!("{trunk} does not read in {}", where_.display())));
@@ -81,13 +82,13 @@ impl Lander {
         if cursor == head {
             return said;
         }
-        if !git::run(where_, &["merge-base", "--is-ancestor", &cursor, &head], Duration::from_secs(10), &[]).ok() {
+        if !git::run(where_, &["merge-base", "--is-ancestor", &cursor, &head], Duration::from_secs(conf.git_probe_s), &[]).ok() {
             said.insert("why".into(), json!(format!("the cursor {} is not under {trunk}; restarted at its head", &cursor[..12])));
             return said;
         }
         let range = format!("{cursor}..{head}");
         let max = format!("--max-count={}", CITES_MAX_COMMITS + 1);
-        let log = git::run(where_, &["log", &max, "--format=%H%x1f%B%x1e", &range], Duration::from_secs(30), &[]);
+        let log = git::run(where_, &["log", &max, "--format=%H%x1f%B%x1e", &range], Duration::from_secs(conf.git_read_s), &[]);
         if !log.ok() {
             said.insert("why".into(), json!(format!("git log {range} does not read: {}", git::py_strip(&log.err))));
             return said;
@@ -247,6 +248,8 @@ pub(crate) struct MeterSettings {
     pub heal_recheck_s: f64,
     pub band_rows_kept: usize,
     pub trunk_graphs_kept: usize,
+    pub git_probe_s: u64,
+    pub git_read_s: u64,
     pub slack_x: f64,
     pub target_p50_min: i64,
     pub red_min_per_day: i64,
@@ -269,6 +272,8 @@ impl Default for MeterSettings {
             heal_recheck_s: 600.0,
             band_rows_kept: 8,
             trunk_graphs_kept: TRUNK_GRAPHS_KEPT,
+            git_probe_s: 10,
+            git_read_s: 30,
             slack_x: 1.5,
             target_p50_min: 5,
             red_min_per_day: 30,
@@ -277,14 +282,19 @@ impl Default for MeterSettings {
 }
 
 impl MeterSettings {
-    /// The fab home's host override (`<fab home>/_global/settings.json`) at `at`, each key within its law, else its default
-    /// (the land settings' own read, lander.rs Settings::load).
-    pub(crate) fn read(fab_home: &Path, at: f64) -> MeterSettings {
+    /// The host overrides at `at`, each key within its law, else its default (the land settings' own read,
+    /// lander.rs Settings::load). Every `land.meter.*`/`land.late.*`/`land.target.*`/`land.red_minutes_cap_per_day`
+    /// key is fleet-cataloged, so its override lives in the fleet home's settings.json and is read first; the fab
+    /// home's doc answers what the fleet doc does not name (readycost::read_config's own pick order). Only
+    /// `land.read.deadline_s` is fab-cataloged and reads the fab doc alone.
+    pub(crate) fn read(fleet_home: &Path, fab_home: &Path, at: f64) -> MeterSettings {
         let mut s = MeterSettings::default();
-        let doc = super::cached_override_doc(fab_home).unwrap_or_default();
-        let int = |key: &str, min: i64, max: i64| over(&doc, key, at).and_then(Value::as_i64).filter(|n| (min..=max).contains(n));
-        let text = |key: &str| over(&doc, key, at).and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_owned);
-        if let Some(n) = int("land.read.deadline_s", 60, 604800) {
+        let fleet_doc = super::cached_override_doc(fleet_home).unwrap_or_default();
+        let fab_doc = super::cached_override_doc(fab_home).unwrap_or_default();
+        let pick = |key: &str| over(&fleet_doc, key, at).or_else(|| over(&fab_doc, key, at));
+        let int = |key: &str, min: i64, max: i64| pick(key).and_then(Value::as_i64).filter(|n| (min..=max).contains(n));
+        let text = |key: &str| pick(key).and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_owned);
+        if let Some(n) = over(&fab_doc, "land.read.deadline_s", at).and_then(Value::as_i64).filter(|n| (60..=604800).contains(n)) {
             s.read_deadline_s = n;
         }
         if let Some(n) = int("land.meter.retain_days", 1, 90) {
@@ -293,7 +303,7 @@ impl MeterSettings {
         if let Some(n) = int("land.meter.history_days", 1, 90) {
             s.history_days = n;
         }
-        if let Some(x) = over(&doc, "land.meter.history_rise_pct", at).and_then(Value::as_f64).filter(|x| (1.0..=10000.0).contains(x)) {
+        if let Some(x) = pick("land.meter.history_rise_pct").and_then(Value::as_f64).filter(|x| (1.0..=10000.0).contains(x)) {
             s.history_rise_pct = x;
         }
         if let Some(n) = int("land.meter.history_min_days", 1, 90) {
@@ -302,7 +312,7 @@ impl MeterSettings {
         if let Some(n) = int("land.meter.history_min_samples", 1, 10000) {
             s.history_min_samples = n as usize;
         }
-        if let Some(keys) = over(&doc, "land.meter.auto_revert_keys", at).and_then(Value::as_array) {
+        if let Some(keys) = pick("land.meter.auto_revert_keys").and_then(Value::as_array) {
             if keys.iter().all(Value::is_string) {
                 s.auto_revert_keys = keys.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
@@ -328,7 +338,13 @@ impl MeterSettings {
         if let Some(n) = int("land.meter.trunk_graphs_kept", 1, 64) {
             s.trunk_graphs_kept = n as usize;
         }
-        if let Some(x) = over(&doc, "land.target.slack_x", at).and_then(Value::as_f64).filter(|x| (1.0..=100.0).contains(x)) {
+        if let Some(n) = int("land.meter.git_probe_s", 1, 600) {
+            s.git_probe_s = n as u64;
+        }
+        if let Some(n) = int("land.meter.git_read_s", 1, 3600) {
+            s.git_read_s = n as u64;
+        }
+        if let Some(x) = pick("land.target.slack_x").and_then(Value::as_f64).filter(|x| (1.0..=100.0).contains(x)) {
             s.slack_x = x;
         }
         if let Some(n) = int("land.target.p50_min", 1, 10080) {
@@ -815,7 +831,7 @@ impl Lander {
     fn meter_pass_inner(&self, where_: &Path, at: f64, days: Option<i64>, clock_pass: bool, jobs: Option<&[ProofJob]>) -> Map<String, Value> {
         let _one = self.meter_turn.lock().unwrap_or_else(|p| p.into_inner());
         let root = project_root(where_);
-        let conf = MeterSettings::read(&self.fab_home, at);
+        let conf = MeterSettings::read(&self.fleet_home, &self.fab_home, at);
         let days = days.unwrap_or(conf.retain_days);
         let today = day_of(at);
         let oldest = (today - conf.history_days).min(day_of(at - days as f64 * DAY)) as f64 * DAY;
@@ -834,7 +850,7 @@ impl Lander {
         let resolved_ref = trunk_resolved.as_ref().map(|(r, b, h)| (r.as_str(), b.as_str(), h.as_str()));
         let mut records = self.meter_records(where_, &dir.join(LEDGER), oldest);
         let lag_keep = (today - conf.history_days).min(day_of(at - conf.retain_days as f64 * DAY)) as f64 * DAY;
-        self.follower_records(&mut records, &mut state, where_, &dir, (oldest, lag_keep, conf.trunk_graphs_kept), (resolved_ref, jobs));
+        self.follower_records(&mut records, &mut state, where_, &dir, (oldest, lag_keep, conf.trunk_graphs_kept), (resolved_ref, jobs), Duration::from_secs(conf.git_probe_s));
         let band = band(&records, &conf, at);
         let mut steps = Vec::new();
         for (stage, got) in &band {
@@ -842,7 +858,7 @@ impl Lander {
                 steps.push(said);
             }
         }
-        let cites = self.trunk_cites(where_, &mut state, resolved_ref);
+        let cites = self.trunk_cites(where_, &mut state, resolved_ref, &conf);
         // ledger follow-on (2): the daily dead-seat sweep, run through the task door after the cites (it reads the
         // record; the cites read git).
         let sweep = self.dead_seat_sweep(at, clock_pass);
@@ -926,7 +942,7 @@ impl Lander {
             for spec in &extra_specs {
                 extra.extend(readycost::extra_refs(
                     |p, a| {
-                        let r = git::run(Path::new(p), a, Duration::from_secs(30), &[]);
+                        let r = git::run(Path::new(p), a, Duration::from_secs(conf.git_read_s), &[]);
                         if r.ok() { Ok(r.out) } else { Err(r.err) }
                     },
                     spec,
@@ -936,12 +952,12 @@ impl Lander {
             let mut on_main = |tip: &str| -> bool {
                 let head = trunk_head.get_or_insert_with(|| {
                     let (remote, branch) = trunk_of(where_).unwrap_or_else(|_| ("origin".into(), "main".into()));
-                    let r = git::run(where_, &["rev-parse", "--verify", "-q", &format!("refs/remotes/{remote}/{branch}")], Duration::from_secs(10), &[]);
+                    let r = git::run(where_, &["rev-parse", "--verify", "-q", &format!("refs/remotes/{remote}/{branch}")], Duration::from_secs(conf.git_probe_s), &[]);
                     let sha = git::py_strip(&r.out);
                     (r.ok() && !sha.is_empty()).then(|| sha.to_owned())
                 });
                 let Some(head) = head.as_deref() else { return false };
-                git::run(where_, &["merge-base", "--is-ancestor", tip, head], Duration::from_secs(10), &[]).ok()
+                git::run(where_, &["merge-base", "--is-ancestor", tip, head], Duration::from_secs(conf.git_probe_s), &[]).ok()
             };
             let cost = readycost::ready_cost(rows.as_deref(), at, &[], &[], &extra, stale_s, truncated, Some(&mut on_main));
             let mut cost_val = cost.to_value();
@@ -979,7 +995,7 @@ impl Lander {
         if show_ready {
             return Vec::new();
         }
-        let conf = MeterSettings::read(&self.fab_home, at);
+        let conf = MeterSettings::read(&self.fleet_home, &self.fab_home, at);
         flying
             .iter()
             .filter(|f| f.expected_s > 0.0 && f.age_s > conf.slack_x * f.expected_s)
@@ -1029,6 +1045,7 @@ impl Lander {
         dir: &Path,
         (oldest, lag_keep, trunk_graphs_kept): (f64, f64, usize),
         (resolved_head, jobs): (TrunkHead<'_>, Option<&[ProofJob]>),
+        git_probe: Duration,
     ) {
         let (runs, follow, followed) = self.current_follow_paths();
         let ledger = dir.join(LEDGER);
@@ -1071,7 +1088,7 @@ impl Lander {
         }
         records.reviews = Some(with_driver(&runs, |driver, _| driver.attempts(oldest))
             .map(|attempts| reviews::Evidence::join(attempts, &root, self.tasks.as_deref())));
-        match commit_to_main(where_, &runs, oldest, resolved_head, trunk_graphs_kept) {
+        match commit_to_main(where_, &runs, oldest, resolved_head, trunk_graphs_kept, git_probe) {
             Ok((samples, unread)) => {
                 if samples.is_empty() && unread > 0 {
                     records.commit_fault = Some(format!("{trunk} holds the commits of none of {unread} pushed row(s) of {}", runs.display()));
@@ -1897,6 +1914,7 @@ fn commit_to_main(
     oldest: f64,
     resolved_head: Option<(&str, &str, &str)>,
     trunk_graphs_kept: usize,
+    git_probe: Duration,
 ) -> Result<(Vec<(f64, f64)>, usize), String> {
     let (rows, runs_key) = driver_pushed_rows(runs, oldest)?;
     let Some(first) = rows.iter().min_by(|a, b| a.at.total_cmp(&b.at)) else { return Ok((Vec::new(), 0)) };
@@ -1906,7 +1924,7 @@ fn commit_to_main(
         _ => {
             let (remote, branch) = trunk_of(where_)?;
             let reference = format!("refs/remotes/{remote}/{branch}");
-            let head_ran = git::run(&dir, &["rev-parse", "--verify", "-q", &reference], Duration::from_secs(10), &[]);
+            let head_ran = git::run(&dir, &["rev-parse", "--verify", "-q", &reference], git_probe, &[]);
             let head_oid = git::py_strip(&head_ran.out).to_owned();
             let ok = head_ran.ok() && is_oid(&head_oid);
             (reference, head_oid, ok)
@@ -2502,9 +2520,9 @@ fn top_modules(logs: &[(f64, String)], start: f64, end: f64) -> Vec<Value> {
 const REUSE_COUNTER: &str = "fleet-push-reuse.jsonl";
 
 /// Append one rung's measurements, not a custody claim (`prior` belongs to lost pushes).
-pub(crate) fn record_rung(common: &Path, row: &Value) -> Result<(), String> {
+pub(crate) fn record_rung(common: &Path, row: &Value, wait: Duration) -> Result<(), String> {
     let path = common.join(REUSE_COUNTER);
-    let _guard = super::conflict::latch_lock(&path, Duration::from_secs(1))?;
+    let _guard = super::conflict::latch_lock(&path, wait)?;
     super::conflict::append_locked(&path, row)
 }
 
@@ -3047,7 +3065,7 @@ mod tests {
         let stuck = {
             let done = Arc::clone(&stuck_done);
             std::thread::spawn(move || {
-                let got = git::with_env(&env, || commit_to_main(&stuck_dir, &stuck_runs, 0.0, Some(("origin", "main", &stuck_head)), 4));
+                let got = git::with_env(&env, || commit_to_main(&stuck_dir, &stuck_runs, 0.0, Some(("origin", "main", &stuck_head)), 4, Duration::from_secs(10)));
                 done.store(true, Ordering::SeqCst);
                 got
             })
@@ -3061,7 +3079,7 @@ mod tests {
         assert_eq!(heard.recv_timeout(Duration::from_secs(20)).ok().and_then(Result::ok).as_deref(), Some("started\n"), "the stuck git started");
         let (tx, rx) = mpsc::channel();
         let free = std::thread::spawn(move || {
-            let _ = tx.send(commit_to_main(&free_dir, &free_runs, 0.0, Some(("origin", "main", &free_head)), 4));
+            let _ = tx.send(commit_to_main(&free_dir, &free_runs, 0.0, Some(("origin", "main", &free_head)), 4, Duration::from_secs(10)));
         });
         let free_got = rx.recv_timeout(Duration::from_secs(20));
         let stuck_was_running = !stuck_done.load(Ordering::SeqCst);
@@ -3418,7 +3436,7 @@ mod tests {
 
         // Pass 1 (cold): populates TRUNK_GRAPHS with floor = mains[0], head = mains[30].
         let (cold1, unread1) = git::with_env(&env, || {
-            commit_to_main(&repo, &runs, 0.0, Some(("origin", "main", &head30)), 4)
+            commit_to_main(&repo, &runs, 0.0, Some(("origin", "main", &head30)), 4, Duration::from_secs(10))
         })
         .unwrap();
         assert_eq!(cold1.len(), HISTORY_MOVES);
@@ -3474,7 +3492,7 @@ mod tests {
 
         let slid_oldest = (START_AT + ((SLIDE_DROP + 1) as i64) * STEP_S) as f64;
         let (warm2, unread2) = git::with_env(&env, || {
-            commit_to_main(&repo, &runs, slid_oldest, Some(("origin", "main", &head31)), 4)
+            commit_to_main(&repo, &runs, slid_oldest, Some(("origin", "main", &head31)), 4, Duration::from_secs(10))
         })
         .unwrap();
         let logs_after_2 = topo_logs();
@@ -3579,7 +3597,7 @@ mod tests {
         .unwrap();
         drop(f);
         let (after_rewind, _) = git::with_env(&env, || {
-            commit_to_main(&repo, &runs, slid_oldest, Some(("origin", "main", &rewound_head)), 4)
+            commit_to_main(&repo, &runs, slid_oldest, Some(("origin", "main", &rewound_head)), 4, Duration::from_secs(10))
         })
         .unwrap();
         let rewound_cold = TrunkGraph::read(&repo, &mains[SLIDE_DROP], "refs/remotes/origin/main", &rewound_head).unwrap();

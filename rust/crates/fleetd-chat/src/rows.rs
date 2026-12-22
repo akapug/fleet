@@ -37,6 +37,21 @@ impl Checked {
             .collect()
     }
 
+    /// The indexes of the rows whose id starts with `prefix`, the continuation a read prints
+    /// (`ID_SHOWN` characters). Empty for a prefix under 4 characters, the same floor
+    /// `locate::resolve` and the span index keep.
+    pub fn matching_prefix(&self, prefix: &str) -> Vec<usize> {
+        if prefix.chars().count() < 4 {
+            return Vec::new();
+        }
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with(prefix)))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     /// Borrowed rows, for the renderers.
     pub fn refs(&self) -> Vec<&Row> {
         self.rows.iter().collect()

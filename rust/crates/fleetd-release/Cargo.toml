@@ -6,6 +6,7 @@ license.workspace = true
 autotests = false
 description = "Current Fleet release door, systemd units, follow/handover, canary, export, and pieces."
 
+# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 fleetd-store = { path = "../fleetd-store" }

@@ -204,6 +204,26 @@ fn enter_is_not_typed_while_where_it_would_land_is_unknown() {
     assert_eq!((rc, world.pressed()), (0, vec!["\x1b[B".to_owned(), "\r".to_owned()]), "{said}");
 }
 
+/// RED: `fleet seat key --help` lists esc, and the verb refused it on the one page where it is the way back: Claude
+/// Code's exit dialog, a seats.blocking_prompts question, where no turn runs. One esc goes in there (the
+/// turn-ending rule, crate::host::keys::refused_here); off a question, and esc-esc anywhere, the rule refuses it
+/// and says which, with nothing typed.
+#[test]
+fn esc_dismisses_a_clis_own_question_and_the_turn_ending_rule_refuses_it_elsewhere() {
+    let dialog = Menu { text: "Background work is running\n\n The following will stop when you exit:\n   \u{b7} 1 shell".into(), options: vec!["Exit and stop tasks", "Move to background and exit"], ..Menu::default() };
+    let world = World::new(Screen { menu: dialog, ..Screen::default() });
+    let (rc, said) = world.key("esc-esc");
+    assert_eq!((rc, world.pressed()), (1, Vec::<String>::new()), "{said}");
+    assert!(said.contains("interrupt note door") && said.contains("Background work is running"), "{said}");
+    let (rc, said) = world.key("ESC");
+    assert_eq!((rc, world.pressed()), (0, vec!["\x1b".to_owned()]), "{said}");
+    assert!(said.contains("typed ESC (1 byte) into term_1"), "{said}");
+    let world = World::new(Screen { page: Some(|_| CLAUDE_BOX.into()), ..Screen::default() });
+    let (rc, said) = world.key("esc");
+    assert_eq!((rc, world.pressed()), (1, Vec::<String>::new()), "{said}");
+    assert!(said.contains("interrupt note door") && said.contains("no such question shows"), "{said}");
+}
+
 /// One table: the verb's usage names every key it holds, and the seat help every key the verb types.
 #[test]
 fn the_help_texts_name_every_key_of_the_table() {

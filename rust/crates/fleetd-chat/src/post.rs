@@ -20,6 +20,8 @@ pub struct PostOptions {
     pub next: Option<String>,
     pub tagged: Option<serde_json::Value>,
     pub ambient: bool,
+    /// What a dispatch row asks (`build` or `review`), carried as the row's top-level `kind` field: reach clocks only a review.
+    pub kind: Option<String>,
 }
 
 /// Extract `@mentions` from message text (lowercased, deduplicated, preserving order).
@@ -191,6 +193,9 @@ pub fn post(
     if opts.ambient {
         row.extra.insert("ambient".into(), serde_json::Value::Bool(true));
     }
+    if let Some(kind) = &opts.kind {
+        row.extra.insert("kind".into(), serde_json::Value::String(kind.clone()));
+    }
 
     commit_row(store, &resolved, row, opts)
 }
@@ -232,6 +237,9 @@ fn post_with_meld_marker(
     }
     if opts.ambient {
         row.extra.insert("ambient".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(kind) = &opts.kind {
+        row.extra.insert("kind".into(), serde_json::Value::String(kind.clone()));
     }
     if let Some(marker) = meld_marker {
         row.extra
@@ -435,7 +443,7 @@ pub fn machine_page(store: &ChatStore, subsystem: &str, recipient: &str, text: &
     Ok(stored)
 }
 
-fn machine_options(subsystem: &str, machine_seed: Option<&[u8; 32]>, key: Option<&str>, next: Option<&str>) -> Result<PostOptions> {
+pub(crate) fn machine_options(subsystem: &str, machine_seed: Option<&[u8; 32]>, key: Option<&str>, next: Option<&str>) -> Result<PostOptions> {
     if !is_machine(subsystem) {
         return Err(ChatError::InvalidInput(format!(
             "{subsystem:?} is not a registered machine subsystem"

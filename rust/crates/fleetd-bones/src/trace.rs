@@ -15,7 +15,26 @@ const LEAD: &str = "";
 const SYNTHETIC: &str = "<synthetic>";
 const SPAWN_TOOLS: [&str; 2] = ["Agent", "Task"];
 const GRAIN: u64 = 1 << 20;
+/// Minimum seek size and bisection stop span for transcript seeks (64 KiB caps cold overshoot without excessive probes).
+const SEEK_STOP_SPAN: u64 = 64 << 10;
+/// Initial backward step for chat/delivery tail scans, doubling up to `GRAIN` (1 MiB) so short recent tails avoid reading 1 MiB.
+const TAIL_STEP_START: u64 = 64 << 10;
 const TRACE_TAIL_HASH_BYTES: usize = 4096;
+/// Fixed chunk size for bounded transcript seek probes so giant snapshot lines never pull tens of MiB per midpoint.
+const SEEK_PROBE_CHUNK: usize = 16 * 1024;
+/// Exponentially spaced offsets within a probe when a midpoint lands inside a multi-MiB snapshot/flow line.
+const SEEK_PROBE_STRIDES: [u64; 10] = [
+    0,
+    16 << 10,
+    64 << 10,
+    256 << 10,
+    1 << 20,
+    2 << 20,
+    4 << 20,
+    8 << 20,
+    16 << 20,
+    32 << 20,
+];
 /// Shrink a cached shape vec after pruning once allocated capacity exceeds this multiple of live length
 /// (with at least `TRACE_CACHE_SHRINK_MIN_CAP` slots), reclaiming heap without thrashing small vecs.
 const TRACE_CACHE_SHRINK_FACTOR: usize = 4;
@@ -146,7 +165,12 @@ struct TraceShapeEntry {
     tick: u64,
     dev: u64,
     ino: u64,
+    len: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
     covered_from: f64,
+    /// Exact line-boundary byte offset where retained shapes begin (`None` if pruned or out-of-order skipped).
+    prefix_end: Option<u64>,
     offset: u64,
     tail_sha256: [u8; 32],
     shapes: Vec<Shape>,
@@ -283,13 +307,13 @@ fn trace_shape_cache_census() -> fleetd_infra::heap::Reading {
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn file_dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt as _;
     (meta.dev(), meta.ino())
 }
 
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 fn file_dev_ino(_meta: &std::fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
@@ -346,6 +370,7 @@ fn prune_entry(path: &Path, entry: &mut TraceShapeEntry, prune_before: f64) -> b
     }
     entry.shapes.retain(|s| s.at >= prune_before);
     entry.covered_from = entry.covered_from.max(prune_before);
+    entry.prefix_end = None;
     if entry.shapes.capacity() > entry.shapes.len().saturating_mul(TRACE_CACHE_SHRINK_FACTOR).max(TRACE_CACHE_SHRINK_MIN_CAP) {
         entry.shapes.shrink_to_fit();
     }
@@ -388,67 +413,263 @@ fn shape_of(rec: &Value) -> Option<Shape> {
     Some(out)
 }
 
-fn stamp_of(raw: &[u8]) -> Option<f64> {
-    let head = String::from_utf8_lossy(&raw[..raw.len().min(4096)]).into_owned();
-    let rest = &head[head.find("\"timestamp\":")? + 12..];
-    let rest = rest.trim_start().strip_prefix('"')?;
-    let stamp = &rest[..rest.find('"')?];
-    (10..=40).contains(&stamp.len()).then(|| epoch(stamp)).flatten()
-}
-
-fn first_ts_after(fh: &mut BufReader<File>, offset: u64) -> Option<f64> {
-    fh.seek(SeekFrom::Start(offset)).ok()?;
-    let mut raw = Vec::new();
-    if offset > 0 {
-        fh.read_until(b'\n', &mut raw).ok()?;
-    }
-    for _ in 0..64 {
-        raw.clear();
-        let n = fh.read_until(b'\n', &mut raw).ok()?;
-        if n == 0 || !raw.ends_with(b"\n") {
-            return None;
+/// Find the first unescaped `"timestamp": "<ISO-8601>"` inside `buf` without allocating or parsing JSON.
+fn find_unescaped_ts(buf: &[u8]) -> Option<f64> {
+    const NEEDLE: &[u8] = b"\"timestamp\":";
+    let mut pos = 0usize;
+    while pos + NEEDLE.len() <= buf.len() {
+        let rel = buf[pos..].windows(NEEDLE.len()).position(|w| w == NEEDLE)?;
+        let idx = pos + rel;
+        pos = idx + NEEDLE.len();
+        if idx > 0 && buf[idx - 1] == b'\\' {
+            continue;
         }
-        if let Some(at) = stamp_of(&raw) {
-            return Some(at);
+        let mut i = pos;
+        while i < buf.len() && matches!(buf[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= buf.len() || buf[i] != b'"' {
+            continue;
+        }
+        let start = i + 1;
+        let Some(end_rel) = buf[start..].iter().position(|&b| b == b'"') else {
+            continue;
+        };
+        if (10..=40).contains(&end_rel) {
+            if let Ok(stamp) = std::str::from_utf8(&buf[start..start + end_rel]) {
+                if let Some(at) = epoch(stamp) {
+                    return Some(at);
+                }
+            }
         }
     }
     None
 }
 
-fn seek(fh: &mut BufReader<File>, size: u64, since: f64) -> u64 {
-    if size <= GRAIN {
+fn stamp_of(raw: &[u8]) -> Option<f64> {
+    if let Some(at) = find_unescaped_ts(&raw[..raw.len().min(4096)]) {
+        return Some(at);
+    }
+    if raw.len() > 4096 {
+        return find_unescaped_ts(&raw[raw.len() - 4096..]);
+    }
+    None
+}
+
+/// Fast byte pre-filter for high-volume non-trace Claude transcript telemetry types that carry no trace events
+/// (`shape_of` / `draw_line` only consume `assistant`, `user`, `attachment`, `system`, and `queue-operation`).
+fn is_ignored_record_type(raw: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"type\":";
+    let head = &raw[..raw.len().min(256)];
+    let Some(idx) = head.windows(NEEDLE.len()).position(|w| w == NEEDLE) else {
+        return false;
+    };
+    let mut i = idx + NEEDLE.len();
+    while i < head.len() && matches!(head[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= head.len() || head[i] != b'"' {
+        return false;
+    }
+    let start = i + 1;
+    let Some(end_rel) = head[start..].iter().position(|&b| b == b'"') else {
+        return false;
+    };
+    matches!(
+        &head[start..start + end_rel],
+        b"file-history-snapshot"
+            | b"data-flow-records"
+            | b"api-request-blob"
+            | b"api-request"
+            | b"api-request-route"
+            | b"progress"
+            | b"last-prompt"
+            | b"call-started"
+    )
+}
+
+/// Read up to `buf.len()` bytes starting at `offset`, capped at `limit`.
+fn read_bounded_at(file: &mut File, offset: u64, limit: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    if offset >= limit {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let want = usize::try_from(limit - offset).unwrap_or(buf.len()).min(buf.len());
+    let mut got = 0usize;
+    while got < want {
+        match file.read(&mut buf[got..want]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// Probe a bounded 16 KiB window at `offset` (stepping forward by exponentially growing strides if `offset` lands
+/// inside a multi-MiB snapshot/flow line) and return `(timestamp, probe_offset)` of the first stamped record found.
+/// Only when sparse strides run past `limit` inside a small trailing span (`<= 4 * GRAIN`) does it scan forward
+/// to the next newline checking its tail 4 KiB so a giant snapshot right before a short recent tail is never missed.
+fn probe_ts_bounded(file: &mut File, offset: u64, limit: u64) -> Option<(f64, u64)> {
+    let mut buf = [0u8; SEEK_PROBE_CHUNK];
+    for &stride in &SEEK_PROBE_STRIDES {
+        let pos = offset.saturating_add(stride);
+        if pos >= limit {
+            break;
+        }
+        let Ok(n) = read_bounded_at(file, pos, limit, &mut buf) else {
+            return None;
+        };
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n];
+        let ts = if pos > 0 {
+            slice
+                .iter()
+                .position(|&b| b == b'\n')
+                .and_then(|nl| find_unescaped_ts(&slice[nl + 1..]))
+                .or_else(|| find_unescaped_ts(slice))
+        } else {
+            find_unescaped_ts(slice)
+        };
+        if let Some(at) = ts {
+            return Some((at, pos));
+        }
+    }
+    if limit.saturating_sub(offset) <= 4 * GRAIN {
+        let mut scan_buf = [0u8; 64 * 1024];
+        let mut tail = Vec::with_capacity(8192);
+        let mut pos = offset;
+        while pos < limit {
+            let Ok(n) = read_bounded_at(file, pos, limit, &mut scan_buf) else {
+                return None;
+            };
+            if n == 0 {
+                break;
+            }
+            let chunk = &scan_buf[..n];
+            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                let part = &chunk[..=nl];
+                pos += part.len() as u64;
+                tail.extend_from_slice(part);
+                if tail.len() > 4096 {
+                    let drop_n = tail.len() - 4096;
+                    tail.drain(..drop_n);
+                }
+                let ts = find_unescaped_ts(&tail).or_else(|| {
+                    let rest = &chunk[nl + 1..];
+                    find_unescaped_ts(&rest[..rest.len().min(4096)])
+                });
+                if let Some(at) = ts {
+                    return Some((at, pos));
+                }
+                tail.clear();
+            } else {
+                pos += n as u64;
+                tail.extend_from_slice(chunk);
+                if tail.len() > 4096 {
+                    let drop_n = tail.len() - 4096;
+                    tail.drain(..drop_n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A line boundary at or before the first line stamped at or after `since` within `[0, limit]`: gallops backwards
+/// from `limit` in powers of `SEEK_STOP_SPAN` and bisects down to `<= SEEK_STOP_SPAN` with bounded 16 KiB probes so
+/// multi-GiB transcripts with multi-MiB snapshot lines never read hundreds of MiB during seek and mid-size files
+/// skip stale prefixes cleanly. Returns 0 for small files or when timestamps are absent.
+fn seek(fh: &mut BufReader<File>, limit: u64, since: f64) -> u64 {
+    if limit <= SEEK_STOP_SPAN {
         return 0;
     }
-    let (mut lo, mut hi) = (0, size);
-    while hi - lo > GRAIN {
-        let mid = (lo + hi) / 2;
-        match first_ts_after(fh, mid) {
-            Some(at) if at < since => lo = mid,
+    let mut step = SEEK_STOP_SPAN;
+    let mut hi = limit;
+    let mut lo;
+    loop {
+        let cand = limit.saturating_sub(step);
+        if let Some((ts, found_at)) = probe_ts_bounded(fh.get_mut(), cand, limit) {
+            if ts < since {
+                lo = found_at.min(hi);
+                break;
+            }
+            if found_at < hi {
+                hi = found_at;
+            }
+        }
+        if cand == 0 {
+            return 0;
+        }
+        step = step.saturating_mul(2);
+    }
+    while hi.saturating_sub(lo) > SEEK_STOP_SPAN {
+        let mid = lo + (hi - lo) / 2;
+        match probe_ts_bounded(fh.get_mut(), mid, limit) {
+            Some((ts, found_at)) if ts < since => {
+                lo = if found_at < hi { mid.max(found_at) } else { mid };
+            }
             _ => hi = mid,
         }
     }
-    if lo == 0 || fh.seek(SeekFrom::Start(lo)).is_err() {
+    if lo == 0 {
+        return 0;
+    }
+    // If `lo` already sits right after a newline (e.g. from tail-newline fallback), start there without skipping a line.
+    let mut prev = [0u8; 1];
+    if read_bounded_at(fh.get_mut(), lo - 1, lo, &mut prev).ok() == Some(1) && prev[0] == b'\n' {
+        return lo.min(limit);
+    }
+    if fh.seek(SeekFrom::Start(lo)).is_err() {
         return 0;
     }
     let mut skip = Vec::new();
-    lo + fh.read_until(b'\n', &mut skip).map_or(0, |n| n as u64)
+    let next = lo + fh.read_until(b'\n', &mut skip).map_or(0, |n| n as u64);
+    next.min(limit)
 }
 
 struct ScanResult {
     shapes: Vec<Shape>,
     end_pos: u64,
     reached_eof: bool,
+    first_kept_offset: Option<u64>,
+    skipped_earlier: bool,
+    out_of_order_skip: bool,
 }
 
-fn scan_shapes_from(fh: &mut BufReader<File>, start_off: u64, keep_from: f64, hi: f64) -> ScanResult {
+fn scan_shapes_range(
+    fh: &mut BufReader<File>,
+    start_off: u64,
+    end_limit: Option<u64>,
+    keep_from: f64,
+    hi: f64,
+) -> ScanResult {
     let mut shapes = Vec::new();
     if fh.seek(SeekFrom::Start(start_off)).is_err() {
-        return ScanResult { shapes, end_pos: start_off, reached_eof: false };
+        return ScanResult {
+            shapes,
+            end_pos: start_off,
+            reached_eof: false,
+            first_kept_offset: None,
+            skipped_earlier: false,
+            out_of_order_skip: false,
+        };
     }
     let mut pos = start_off;
     let mut raw = Vec::new();
     let mut reached_eof = false;
+    let mut first_kept_offset = None;
+    let mut skipped_earlier = false;
+    let mut out_of_order_skip = false;
     loop {
+        if end_limit.is_some_and(|stop| pos >= stop) {
+            reached_eof = true;
+            break;
+        }
+        let line_start = pos;
         raw.clear();
         match fh.read_until(b'\n', &mut raw) {
             Ok(0) => {
@@ -469,15 +690,41 @@ fn scan_shapes_from(fh: &mut BufReader<File>, start_off: u64, keep_from: f64, hi
         }
         match stamp_of(&raw) {
             Some(at) if at > hi => break,
-            Some(at) if at < keep_from => continue,
+            Some(at) if at < keep_from => {
+                skipped_earlier = true;
+                if first_kept_offset.is_some() {
+                    out_of_order_skip = true;
+                }
+                continue;
+            }
             _ => {}
         }
+        first_kept_offset.get_or_insert(line_start);
+        if is_ignored_record_type(&raw) {
+            continue;
+        }
         let Ok(rec) = serde_json::from_slice::<Value>(&raw) else { continue };
-        if let Some(shape) = shape_of(&rec).filter(|s| s.at >= keep_from) {
-            shapes.push(shape);
+        if let Some(shape) = shape_of(&rec) {
+            if shape.at >= keep_from {
+                shapes.push(shape);
+            } else {
+                skipped_earlier = true;
+                out_of_order_skip = true;
+            }
         }
     }
-    ScanResult { shapes, end_pos: pos, reached_eof }
+    ScanResult {
+        shapes,
+        end_pos: pos,
+        reached_eof,
+        first_kept_offset,
+        skipped_earlier,
+        out_of_order_skip,
+    }
+}
+
+fn scan_shapes_from(fh: &mut BufReader<File>, start_off: u64, keep_from: f64, hi: f64) -> ScanResult {
+    scan_shapes_range(fh, start_off, None, keep_from, hi)
 }
 
 fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mut Vec<String>) -> Vec<Shape> {
@@ -505,6 +752,52 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
         return collect_window(&scan.shapes, lo, hi);
     }
 
+    // Settled stat fast-path: unchanged transcripts past the 2 s racy window hit cache with 0 bytes read
+    // and no open() syscall; symlinks/non-regular/empty files evict immediately (fail-closed).
+    match std::fs::symlink_metadata(path) {
+        Ok(smeta) if smeta.file_type().is_file() => {
+            let (sdev, sino, slen, smtime_ns, sctime_ns, settled) = chat_meta_stamp(&smeta);
+            if slen == 0 {
+                trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+                return Vec::new();
+            }
+            if settled {
+                let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+                let st = &mut *cache;
+                st.limits = limits;
+                let hit_ok = st.entries.get(path).is_some_and(|e| {
+                    e.dev == sdev
+                        && e.ino == sino
+                        && e.len == slen
+                        && e.mtime_ns == smtime_ns
+                        && e.ctime_ns == sctime_ns
+                        && e.offset == slen
+                        && e.covered_from <= lo
+                });
+                if hit_ok {
+                    let next_tick = st.next_tick();
+                    let mut hit = None;
+                    if let Some(entry) = st.entries.get_mut(path) {
+                        entry.tick = next_tick;
+                        let old_bytes = entry.bytes;
+                        if prune_entry(path, entry, prune_before) {
+                            let new_bytes = entry.bytes;
+                            st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+                        }
+                        hit = Some(collect_window(&entry.shapes, lo, hi));
+                    }
+                    st.evict_to_limits(limits.max_files, limits.max_bytes);
+                    if let Some(out) = hit {
+                        return out;
+                    }
+                }
+            }
+        }
+        _ => {
+            trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+        }
+    }
+
     let mut file = match open(path) {
         Ok(f) => f,
         Err(e) => {
@@ -514,106 +807,257 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
         }
     };
     let meta = file.metadata().ok();
-    let file_len = meta.as_ref().map_or(0, |m| m.len());
-    let dev_ino = meta.as_ref().map(file_dev_ino);
+    let fstamp = meta.as_ref().map(chat_meta_stamp);
+    let file_len = fstamp.map_or(0, |s| s.2);
+    let dev_ino = fstamp.map(|s| (s.0, s.1));
+    let (fmtime_ns, fctime_ns) = fstamp.map_or((0, 0), |s| (s.3, s.4));
+    let is_still_same = |dev: u64, ino: u64, len: u64, mtime_ns: i128, ctime_ns: i128| {
+        std::fs::symlink_metadata(path).ok().is_some_and(|m| {
+            m.file_type().is_file() && {
+                let (d2, i2, l2, m2, c2, _) = chat_meta_stamp(&m);
+                (d2, i2, l2, m2, c2) == (dev, ino, len, mtime_ns, ctime_ns)
+            }
+        })
+    };
 
     // Check warm cache candidate under a brief lock; perform all disk I/O unlocked.
+    enum WarmPlan {
+        Covered,
+        ExtendPrefix(u64),
+    }
     let candidate = dev_ino.and_then(|(dev, ino)| {
         let cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
         cache.entries.get(path).and_then(|e| {
-            (e.dev == dev && e.ino == ino && file_len >= e.offset && e.covered_from <= lo)
-                .then_some((dev, ino, e.offset, e.tail_sha256, e.covered_from))
+            if e.dev != dev || e.ino != ino || file_len < e.offset {
+                return None;
+            }
+            let plan = if e.covered_from <= lo {
+                Some(WarmPlan::Covered)
+            } else {
+                e.prefix_end.filter(|&p| p > 0 && p <= e.offset).map(WarmPlan::ExtendPrefix)
+            };
+            plan.map(|p| (p, dev, ino, e.offset, e.tail_sha256, e.covered_from))
         })
     });
 
-    if let Some((dev, ino, cached_offset, cached_tail, cached_covered_from)) = candidate {
+    if let Some((plan, dev, ino, cached_offset, cached_tail, cached_covered_from)) = candidate {
         if read_tail_sha256(&mut file, cached_offset).ok() == Some(cached_tail) {
-            if file_len == cached_offset {
-                let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
-                let st = &mut *cache;
-                st.limits = limits;
-                let next_tick = st.next_tick();
-                let mut hit = None;
-                if let Some(entry) = st.entries.get_mut(path) {
-                    if entry.dev == dev
-                        && entry.ino == ino
-                        && entry.offset == cached_offset
-                        && entry.tail_sha256 == cached_tail
-                        && entry.covered_from <= lo
-                    {
-                        entry.tick = next_tick;
-                        let old_bytes = entry.bytes;
-                        if prune_entry(path, entry, prune_before) {
-                            let new_bytes = entry.bytes;
-                            st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-                        }
-                        hit = Some(collect_window(&entry.shapes, lo, hi));
-                    }
-                }
-                st.evict_to_limits(limits.max_files, limits.max_bytes);
-                if let Some(out) = hit {
-                    return out;
-                }
-            } else {
-                let mut fh = BufReader::new(file);
-                let delta = scan_shapes_from(&mut fh, cached_offset, cached_covered_from, hi);
-                let new_tail = if delta.reached_eof {
-                    if delta.end_pos == cached_offset {
-                        Ok(cached_tail)
-                    } else {
-                        read_tail_sha256(fh.get_mut(), delta.end_pos)
-                    }
-                } else {
-                    Err(std::io::Error::other("partial scan"))
-                };
-                if file_len >= fleetd_infra::fs::COLD_FADVISE_BYTES && delta.end_pos > cached_offset {
-                    fleetd_infra::fs::fadvise_dontneed_range(fh.get_ref(), cached_offset, delta.end_pos - cached_offset);
-                }
-                file = fh.into_inner();
-                let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
-                let st = &mut *cache;
-                st.limits = limits;
-                let next_tick = st.next_tick();
-                let mut hit = None;
-                let mut evict_oversize = false;
-                if let Some(entry) = st.entries.get_mut(path) {
-                    if entry.dev == dev
-                        && entry.ino == ino
-                        && entry.offset == cached_offset
-                        && entry.tail_sha256 == cached_tail
-                        && entry.covered_from <= lo
-                    {
-                        entry.tick = next_tick;
-                        if delta.reached_eof {
-                            if let Ok(tail_sha256) = new_tail {
-                                let old_bytes = entry.bytes;
-                                entry.shapes.extend(delta.shapes);
-                                prune_entry(path, entry, prune_before);
-                                entry.offset = delta.end_pos;
-                                entry.tail_sha256 = tail_sha256;
-                                entry.bytes = entry_heap_bytes(path, &entry.shapes, entry.shapes.capacity());
+            match plan {
+                WarmPlan::Covered if file_len == cached_offset => {
+                    let still_same = is_still_same(dev, ino, file_len, fmtime_ns, fctime_ns);
+                    let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+                    let st = &mut *cache;
+                    st.limits = limits;
+                    let next_tick = st.next_tick();
+                    let mut hit = None;
+                    if let Some(entry) = st.entries.get_mut(path) {
+                        if entry.dev == dev
+                            && entry.ino == ino
+                            && entry.offset == cached_offset
+                            && entry.tail_sha256 == cached_tail
+                            && entry.covered_from <= lo
+                        {
+                            entry.tick = next_tick;
+                            if still_same {
+                                entry.len = file_len;
+                                entry.mtime_ns = fmtime_ns;
+                                entry.ctime_ns = fctime_ns;
+                            }
+                            let old_bytes = entry.bytes;
+                            if prune_entry(path, entry, prune_before) {
                                 let new_bytes = entry.bytes;
                                 st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-                                hit = Some(collect_window(&entry.shapes, lo, hi));
-                                if new_bytes > limits.max_bytes {
+                            }
+                            hit = Some(collect_window(&entry.shapes, lo, hi));
+                        }
+                    }
+                    st.evict_to_limits(limits.max_files, limits.max_bytes);
+                    if let Some(out) = hit {
+                        return out;
+                    }
+                }
+                WarmPlan::Covered => {
+                    let mut fh = BufReader::new(file);
+                    let delta = scan_shapes_from(&mut fh, cached_offset, cached_covered_from, hi);
+                    let new_tail = if delta.reached_eof {
+                        if delta.end_pos == cached_offset {
+                            Ok(cached_tail)
+                        } else {
+                            read_tail_sha256(fh.get_mut(), delta.end_pos)
+                        }
+                    } else {
+                        Err(std::io::Error::other("partial scan"))
+                    };
+                    if file_len >= fleetd_infra::fs::COLD_FADVISE_BYTES && delta.end_pos > cached_offset {
+                        fleetd_infra::fs::fadvise_dontneed_range(fh.get_ref(), cached_offset, delta.end_pos - cached_offset);
+                    }
+                    file = fh.into_inner();
+                    let still_same = is_still_same(dev, ino, file_len, fmtime_ns, fctime_ns);
+                    let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+                    let st = &mut *cache;
+                    st.limits = limits;
+                    let next_tick = st.next_tick();
+                    let mut hit = None;
+                    let mut evict_oversize = false;
+                    if let Some(entry) = st.entries.get_mut(path) {
+                        if entry.dev == dev
+                            && entry.ino == ino
+                            && entry.offset == cached_offset
+                            && entry.tail_sha256 == cached_tail
+                            && entry.covered_from <= lo
+                        {
+                            entry.tick = next_tick;
+                            if delta.reached_eof {
+                                if let Ok(tail_sha256) = new_tail {
+                                    let old_bytes = entry.bytes;
+                                    if delta.skipped_earlier || delta.out_of_order_skip {
+                                        entry.prefix_end = None;
+                                    }
+                                    entry.shapes.extend(delta.shapes);
+                                    prune_entry(path, entry, prune_before);
+                                    entry.offset = delta.end_pos;
+                                    entry.tail_sha256 = tail_sha256;
+                                    if still_same {
+                                        entry.len = file_len;
+                                        entry.mtime_ns = fmtime_ns;
+                                        entry.ctime_ns = fctime_ns;
+                                    } else {
+                                        entry.len = 0;
+                                        entry.mtime_ns = 0;
+                                        entry.ctime_ns = 0;
+                                    }
+                                    entry.bytes = entry_heap_bytes(path, &entry.shapes, entry.shapes.capacity());
+                                    let new_bytes = entry.bytes;
+                                    st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+                                    hit = Some(collect_window(&entry.shapes, lo, hi));
+                                    if new_bytes > limits.max_bytes {
+                                        evict_oversize = true;
+                                    }
+                                } else {
                                     evict_oversize = true;
                                 }
                             } else {
-                                evict_oversize = true;
+                                let mut out = collect_window(&entry.shapes, lo, hi);
+                                out.extend(delta.shapes.into_iter().filter(|s| (lo..=hi).contains(&s.at)));
+                                hit = Some(out);
                             }
-                        } else {
-                            let mut out = collect_window(&entry.shapes, lo, hi);
-                            out.extend(delta.shapes.into_iter().filter(|s| (lo..=hi).contains(&s.at)));
-                            hit = Some(out);
                         }
                     }
+                    if evict_oversize {
+                        st.remove(path);
+                    }
+                    st.evict_to_limits(limits.max_files, limits.max_bytes);
+                    if let Some(out) = hit {
+                        return out;
+                    }
                 }
-                if evict_oversize {
-                    st.remove(path);
-                }
-                st.evict_to_limits(limits.max_files, limits.max_bytes);
-                if let Some(out) = hit {
-                    return out;
+                WarmPlan::ExtendPrefix(old_prefix_end) => {
+                    let mut fh = BufReader::new(file);
+                    let new_start = seek(&mut fh, old_prefix_end, lo);
+                    let prefix = scan_shapes_range(&mut fh, new_start, Some(old_prefix_end), lo, hi);
+                    if file_len >= fleetd_infra::fs::COLD_FADVISE_BYTES && prefix.end_pos > new_start {
+                        fleetd_infra::fs::fadvise_dontneed_range(fh.get_ref(), new_start, prefix.end_pos - new_start);
+                    }
+                    let prefix_complete = prefix.reached_eof && prefix.end_pos == old_prefix_end;
+                    let delta = (prefix_complete && file_len > cached_offset).then(|| {
+                        let d = scan_shapes_from(&mut fh, cached_offset, lo, hi);
+                        if file_len >= fleetd_infra::fs::COLD_FADVISE_BYTES && d.end_pos > cached_offset {
+                            fleetd_infra::fs::fadvise_dontneed_range(fh.get_ref(), cached_offset, d.end_pos - cached_offset);
+                        }
+                        d
+                    });
+                    let new_tail = match &delta {
+                        None if prefix_complete => Ok(cached_tail),
+                        Some(d) if d.reached_eof => {
+                            if d.end_pos == cached_offset {
+                                Ok(cached_tail)
+                            } else {
+                                read_tail_sha256(fh.get_mut(), d.end_pos)
+                            }
+                        }
+                        _ => Err(std::io::Error::other("partial extend")),
+                    };
+                    file = fh.into_inner();
+                    if prefix_complete {
+                        let still_same = is_still_same(dev, ino, file_len, fmtime_ns, fctime_ns);
+                        let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+                        let st = &mut *cache;
+                        st.limits = limits;
+                        let next_tick = st.next_tick();
+                        let mut hit = None;
+                        let mut evict_oversize = false;
+                        if let Some(entry) = st.entries.get_mut(path) {
+                            if entry.dev == dev
+                                && entry.ino == ino
+                                && entry.offset == cached_offset
+                                && entry.tail_sha256 == cached_tail
+                                && entry.prefix_end == Some(old_prefix_end)
+                            {
+                                entry.tick = next_tick;
+                                match (delta, new_tail) {
+                                    (delta_opt, Ok(tail_sha256)) => {
+                                        let old_bytes = entry.bytes;
+                                        let mut merged = prefix.shapes;
+                                        merged.append(&mut entry.shapes);
+                                        let mut delta_bad_order = false;
+                                        let new_offset = if let Some(d) = delta_opt {
+                                            delta_bad_order = d.skipped_earlier || d.out_of_order_skip;
+                                            merged.extend(d.shapes);
+                                            d.end_pos
+                                        } else {
+                                            cached_offset
+                                        };
+                                        entry.shapes = merged;
+                                        entry.covered_from = if new_start == 0 && !prefix.skipped_earlier && !delta_bad_order {
+                                            f64::NEG_INFINITY
+                                        } else {
+                                            lo
+                                        };
+                                        entry.prefix_end = if prefix.out_of_order_skip || delta_bad_order {
+                                            None
+                                        } else {
+                                            Some(prefix.first_kept_offset.unwrap_or(old_prefix_end))
+                                        };
+                                        entry.offset = new_offset;
+                                        entry.tail_sha256 = tail_sha256;
+                                        if still_same {
+                                            entry.len = file_len;
+                                            entry.mtime_ns = fmtime_ns;
+                                            entry.ctime_ns = fctime_ns;
+                                        } else {
+                                            entry.len = 0;
+                                            entry.mtime_ns = 0;
+                                            entry.ctime_ns = 0;
+                                        }
+                                        prune_entry(path, entry, prune_before);
+                                        entry.bytes = entry_heap_bytes(path, &entry.shapes, entry.shapes.capacity());
+                                        let new_bytes = entry.bytes;
+                                        st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+                                        hit = Some(collect_window(&entry.shapes, lo, hi));
+                                        if new_bytes > limits.max_bytes {
+                                            evict_oversize = true;
+                                        }
+                                    }
+                                    (Some(d), Err(_)) => {
+                                        let mut out = collect_window(&prefix.shapes, lo, hi);
+                                        out.extend(collect_window(&entry.shapes, lo, hi));
+                                        out.extend(collect_window(&d.shapes, lo, hi));
+                                        hit = Some(out);
+                                    }
+                                    (None, Err(_)) => {
+                                        evict_oversize = true;
+                                    }
+                                }
+                            }
+                        }
+                        if evict_oversize {
+                            st.remove(path);
+                        }
+                        st.evict_to_limits(limits.max_files, limits.max_bytes);
+                        if let Some(out) = hit {
+                            return out;
+                        }
+                    }
                 }
             }
         }
@@ -639,9 +1083,25 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
     drop(fh);
     let out = collect_window(&scan.shapes, lo, hi);
     if let (Some((dev, ino)), Some(tail_sha256)) = (dev_ino, tail_sha256) {
+        let still_same = is_still_same(dev, ino, file_len, fmtime_ns, fctime_ns);
+        let (cached_len, cached_mtime_ns, cached_ctime_ns) = if still_same {
+            (file_len, fmtime_ns, fctime_ns)
+        } else {
+            (0, 0, 0)
+        };
         let mut cached_shapes = scan.shapes;
         cached_shapes.shrink_to_fit();
         let bytes = entry_heap_bytes(path, &cached_shapes, cached_shapes.capacity());
+        let covered_from = if start_off == 0 && !scan.skipped_earlier {
+            f64::NEG_INFINITY
+        } else {
+            lo
+        };
+        let prefix_end = if scan.out_of_order_skip {
+            None
+        } else {
+            Some(scan.first_kept_offset.unwrap_or(scan.end_pos))
+        };
         trace_shape_cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -651,7 +1111,11 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                     tick: 0,
                     dev,
                     ino,
-                    covered_from: lo,
+                    len: cached_len,
+                    mtime_ns: cached_mtime_ns,
+                    ctime_ns: cached_ctime_ns,
+                    covered_from,
+                    prefix_end,
                     offset: scan.end_pos,
                     tail_sha256,
                     shapes: cached_shapes,
@@ -691,8 +1155,8 @@ fn session_files(homes: &[PathBuf], want: &BTreeSet<&str>, fresh_after: f64) -> 
                     for (file, sub, _) in dirs(&path.join("subagents")) {
                         let Some(agent) = file.strip_prefix("agent-").and_then(|a| a.strip_suffix(".jsonl")) else { continue };
                         if !fresh(&sub) { continue; }
-                        let meta = fleetd_infra::fs::read_no_follow(&sub.with_extension("meta.json"), 65536, false).ok()
-                            .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok())
+                        let meta = fleetd_infra::filecache::read_bounded(&sub.with_extension("meta.json"), 65536).ok()
+                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                             .and_then(|d| d["agentType"].as_str().map(str::to_owned));
                         out.push((sub, name.clone(), agent.to_owned(), meta));
                     }
@@ -1157,6 +1621,7 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                 (matches!(e.data, ChatTailData::Rooms(_))
                     && e.dev == dev
                     && e.ino == ino
+                    && (len > e.len || (len == e.len && mtime_ns == e.mtime_ns && ctime_ns == e.ctime_ns))
                     && len >= e.offset
                     && e.covered_from <= t0)
                     .then_some((e.offset, e.tail_sha256))
@@ -1191,6 +1656,7 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                             && e.dev == dev
                             && e.ino == ino
                             && e.offset == cached_offset
+                            && e.covered_from <= t0
                             && e.tail_sha256 == cached_tail
                     });
                     if same {
@@ -1233,10 +1699,10 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
         }
     }
 
-    let (mut end, mut data) = (len, Vec::new());
+    let (mut end, mut data, mut step) = (len, Vec::new(), TAIL_STEP_START);
     let mut reached_bof = false;
     while end > 0 {
-        let start = end.saturating_sub(GRAIN);
+        let start = end.saturating_sub(step);
         let mut chunk = vec![0; (end - start) as usize];
         if fh.seek(SeekFrom::Start(start)).is_err() || fh.read_exact(&mut chunk).is_err() {
             return vec![];
@@ -1244,6 +1710,7 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
         chunk.extend_from_slice(&data);
         data = chunk;
         end = start;
+        step = step.saturating_mul(2).min(GRAIN);
         let head = if start > 0 { data.iter().position(|b| *b == b'\n').map_or(&data[..], |i| &data[i + 1..]) } else { &data[..] };
         let first = head.split(|b| *b == b'\n').next().unwrap_or_default();
         let older = serde_json::from_slice::<Value>(first).ok().and_then(|r| commit_key(&r)).is_some_and(|k| k < t0 * 1e9);
@@ -1473,6 +1940,7 @@ fn tail_deliveries(chat_dir: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) 
                 (matches!(e.data, ChatTailData::Deliveries(_))
                     && e.dev == dev
                     && e.ino == ino
+                    && (len > e.len || (len == e.len && mtime_ns == e.mtime_ns && ctime_ns == e.ctime_ns))
                     && len >= e.offset
                     && e.covered_from <= cutoff)
                     .then_some((e.offset, e.tail_sha256))
@@ -1507,6 +1975,7 @@ fn tail_deliveries(chat_dir: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) 
                             && e.dev == dev
                             && e.ino == ino
                             && e.offset == cached_offset
+                            && e.covered_from <= cutoff
                             && e.tail_sha256 == cached_tail
                     });
                     if same {
@@ -1549,10 +2018,10 @@ fn tail_deliveries(chat_dir: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) 
         }
     }
 
-    let (mut end, mut data) = (len, Vec::new());
+    let (mut end, mut data, mut step) = (len, Vec::new(), TAIL_STEP_START);
     let mut reached_bof = false;
     while end > 0 {
-        let start = end.saturating_sub(GRAIN);
+        let start = end.saturating_sub(step);
         let mut chunk = vec![0; (end - start) as usize];
         if fh.seek(SeekFrom::Start(start)).is_err() || fh.read_exact(&mut chunk).is_err() {
             return Ok(vec![]);
@@ -1560,6 +2029,7 @@ fn tail_deliveries(chat_dir: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) 
         chunk.extend_from_slice(&data);
         data = chunk;
         end = start;
+        step = step.saturating_mul(2).min(GRAIN);
         let head = if start > 0 { data.iter().position(|b| *b == b'\n').map_or(&data[..], |i| &data[i + 1..]) } else { &data[..] };
         let first = head.split(|b| *b == b'\n').next().unwrap_or_default();
         let older = parse_delivery_rec(first).is_some_and(|r| r.at < cutoff);
@@ -2231,7 +2701,11 @@ mod tests {
             tick: 0,
             dev: 1,
             ino: 1,
+            len: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
             covered_from: 0.0,
+            prefix_end: None,
             offset: 0,
             tail_sha256: [0; 32],
             shapes: Vec::new(),
@@ -2463,5 +2937,189 @@ mod tests {
         let read = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
         assert_eq!(wide_again, wide);
         assert!(read < 64 * 1024, "the 6h re-view after a 1h refresh read {read} bytes, expected < 64 KiB (a warm hit)");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_seek_skips_giant_snapshot_lines_with_bounded_rchar_and_exact_parity() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let limits = TraceCacheLimits::default();
+        {
+            let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+            cache.apply_limits(TraceCacheLimits { max_files: 0, max_bytes: 0 });
+            cache.apply_limits(limits);
+        }
+        let scratch = ScratchDir::new("seek-giant");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let t0 = now_ts - 3600.0;
+        let t1 = now_ts;
+        let seat = "trace-seat";
+        let session = "5e551000-1111-4222-8333-944455557777";
+        let home = scratch.path().join("home");
+        let path = home.join("projects/-work").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Build an ~18 MiB transcript with multi-MiB old `file-history-snapshot` lines whose `"timestamp"` sits at
+        // the very END of each line (after byte 4096, matching live Claude transcripts), plus a small ~200 KiB recent
+        // window in [now - 30m, now - 1m].
+        let mut f = std::fs::File::create(&path).unwrap();
+        let blob_3m = "b".repeat(3 * 1024 * 1024);
+        for i in 0..5 {
+            let old_ts = now_ts - 28_800.0 + (i as f64) * 3000.0;
+            // Alphabetical keys place "blob" (3 MiB) before "timestamp", pushing "timestamp" past byte 4096.
+            let snap = json!({
+                "blob": &blob_3m,
+                "timestamp": iso(old_ts),
+                "type": "file-history-snapshot",
+            })
+            .to_string();
+            f.write_all(snap.as_bytes()).unwrap();
+            f.write_all(b"\n").unwrap();
+            f.write_all(
+                padded_assistant_line(old_ts + 10.0, &format!("msg_old_{i}"), "claude-opus-5-5", 1024).as_bytes(),
+            )
+            .unwrap();
+        }
+        // Boundary lines ~3h ago (outside [t0 - 1h, t1 + 1h])
+        for i in 0..8 {
+            let boundary_ts = now_ts - 10_800.0 + (i as f64) * 60.0;
+            f.write_all(
+                padded_assistant_line(boundary_ts, &format!("msg_bound_{i}"), "claude-opus-5-5", 16 * 1024).as_bytes(),
+            )
+            .unwrap();
+        }
+        // Recent window [now - 30m, now - 1m] (~250 KiB)
+        for i in 0..10 {
+            let rec_ts = now_ts - 1800.0 + (i as f64) * 120.0;
+            f.write_all(padded_user_line(rec_ts, 4096).as_bytes()).unwrap();
+            f.write_all(
+                padded_assistant_line(rec_ts + 5.0, &format!("msg_recent_{i}"), "claude-opus-5-5", 8192).as_bytes(),
+            )
+            .unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+
+        let file_size = std::fs::metadata(&path).unwrap().len();
+        assert!(file_size >= 15 * 1024 * 1024, "fixture must be >= 15 MiB, got {file_size}");
+
+        let seats = BTreeMap::from([(seat.to_owned(), vec![session.to_owned()])]);
+        let unfiltered = BTreeSet::new();
+
+        // Cold build: galloping-from-EOF + bounded-chunk probe must skip the 15 MiB old prefix without reading it.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("thread_read_bytes");
+        let cold_doc = build(t0, t1, (&seats, &unfiltered), std::slice::from_ref(&home), None, &[], limits);
+        let cold_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        eprintln!(
+            "cold seek over {:.2} MiB giant-snapshot transcript read {:.2} MiB ({cold_rchar} bytes)",
+            file_size as f64 / 1_048_576.0,
+            cold_rchar as f64 / 1_048_576.0
+        );
+        assert_eq!(cold_doc["otherData"]["events"]["request"], 10, "{}", cold_doc["otherData"]);
+
+        // Parity oracle: linear full scan from byte 0 (with cache disabled) must match byte-for-byte.
+        let mut oracle_file = BufReader::new(File::open(&path).unwrap());
+        let oracle_scan = scan_shapes_from(&mut oracle_file, 0, t0 - HOUR, t1 + HOUR);
+        let oracle_shapes = collect_window(&oracle_scan.shapes, t0 - HOUR, t1 + HOUR);
+        let cached_shapes = shapes(&path, t0, t1, limits, &mut Vec::new());
+        let mids = |v: &[Shape]| -> Vec<String> {
+            v.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.clone())).collect()
+        };
+        assert_eq!(mids(&cached_shapes), mids(&oracle_shapes), "seek must match linear byte-0 scan");
+
+        assert!(
+            cold_rchar < 4 * 1024 * 1024,
+            "cold /trace seek+scan over 15+ MiB giant-snapshot transcript read {} bytes ({:.2} MiB), expected < 4 MiB",
+            cold_rchar,
+            cold_rchar as f64 / 1_048_576.0
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_shape_cache_wider_window_reuses_cached_tail_without_rereading_eof() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let limits = TraceCacheLimits::default();
+        {
+            let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+            cache.apply_limits(TraceCacheLimits { max_files: 0, max_bytes: 0 });
+            cache.apply_limits(limits);
+        }
+        let scratch = ScratchDir::new("wider-reuse");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let seat = "trace-seat";
+        let session = "5e552000-1111-4222-8333-944455558888";
+        let home = scratch.path().join("home");
+        let path = home.join("projects/-work").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // ~1.2 MiB of earlier lines at [now - 3.5h, now - 2.5h] + ~5 MiB of recent lines at [now - 40m, now - 1m].
+        let mut f = std::fs::File::create(&path).unwrap();
+        for i in 0..80 {
+            let ts = now_ts - 12_600.0 + (i as f64) * 40.0;
+            f.write_all(
+                padded_assistant_line(ts, &format!("msg_early_{i:03}"), "claude-opus-5-5", 15 * 1024).as_bytes(),
+            )
+            .unwrap();
+        }
+        for i in 0..320 {
+            let ts = now_ts - 2400.0 + (i as f64) * 7.0;
+            f.write_all(
+                padded_assistant_line(ts, &format!("msg_tail_{i:03}"), "claude-opus-5-5", 16 * 1024).as_bytes(),
+            )
+            .unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+
+        let seats = BTreeMap::from([(seat.to_owned(), vec![session.to_owned()])]);
+        let unfiltered = BTreeSet::new();
+
+        // 1. Warm the cache with 1h window (caches the ~5 MiB recent tail).
+        let narrow = build(now_ts - 3600.0, now_ts, (&seats, &unfiltered), std::slice::from_ref(&home), None, &[], limits);
+        assert_eq!(narrow["otherData"]["events"]["request"], 320);
+
+        // 2. Widen to 4h window: must scan ONLY the ~1.2 MiB earlier prefix, never re-reading the ~5 MiB cached tail.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("thread_read_bytes");
+        let wide = build(now_ts - 14_400.0, now_ts, (&seats, &unfiltered), std::slice::from_ref(&home), None, &[], limits);
+        let widen_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        eprintln!(
+            "wider 1h->4h window reuse read {:.2} MiB ({widen_rchar} bytes)",
+            widen_rchar as f64 / 1_048_576.0
+        );
+        assert_eq!(wide["otherData"]["events"]["request"], 400);
+
+        // 3. BOF full-file hit: a second widening to 8h after already reaching byte 0 must read < 32 KiB.
+        //    Run BEFORE the `max_files: 0` cold oracle below, which intentionally clears the global cache.
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("thread_read_bytes");
+        let wider = build(now_ts - 28_800.0, now_ts, (&seats, &unfiltered), std::slice::from_ref(&home), None, &[], limits);
+        let bof_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r1);
+        assert_eq!(wider["otherData"]["events"]["request"], 400);
+        assert!(
+            bof_rchar < 32 * 1024,
+            "widening 4h->8h on BOF-covered file read {bof_rchar} bytes, expected < 32 KiB"
+        );
+
+        // Cold oracle on separate uncached copy must match byte-for-byte.
+        let oracle_home = scratch.path().join("oracle-home");
+        let oracle_path = oracle_home.join("projects/-work").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(oracle_path.parent().unwrap()).unwrap();
+        std::fs::copy(&path, &oracle_path).unwrap();
+        let cold_wide = build(
+            now_ts - 14_400.0,
+            now_ts,
+            (&seats, &unfiltered),
+            std::slice::from_ref(&oracle_home),
+            None,
+            &[],
+            TraceCacheLimits { max_files: 0, max_bytes: 0 },
+        );
+        assert_eq!(wide, cold_wide, "prefix-extended wider trace must match cold build byte-for-byte");
+        assert!(
+            widen_rchar < 3 * 1024 * 1024,
+            "widening 1h->4h re-read {} bytes ({:.2} MiB), expected < 3 MiB (only the ~1.2 MiB prefix)",
+            widen_rchar,
+            widen_rchar as f64 / 1_048_576.0
+        );
     }
 }

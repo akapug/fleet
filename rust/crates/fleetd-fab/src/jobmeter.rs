@@ -96,9 +96,9 @@ impl Pool {
                 g.refused = g.refused.saturating_add(1);
                 return Err(SubmitError::PoolBusy { waiting, oldest_age_s, note: BOUND_NOTE });
             }
-            // An idle worker already woken for a queued item still counts idle until it takes this lock: only the idle workers
-            // past the queued items are free for this one.
-            if g.idle_workers <= g.queue.len() && g.workers < self.config.max_workers.max(1) {
+            // Queued items and pending submits both claim capacity. A nascent worker can already
+            // count as idle before its submit returns from spawn and enqueues the job it started for.
+            if g.idle_workers <= waiting && g.workers < self.config.max_workers.max(1) {
                 let idx = g.workers;
                 g.workers += 1;
                 g.pending_spawns += 1;
@@ -144,3 +144,53 @@ impl Pool {
 }
 
 impl Drop for Pool { fn drop(&mut self) { self.shutdown(false); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_pending_submit_keeps_capacity_when_its_new_worker_already_looks_idle() {
+        let patience = Duration::from_secs(10);
+        let (spawned_tx, spawned_rx) = mpsc::channel();
+        let (finish_spawn_tx, finish_spawn_rx) = mpsc::channel();
+        let finish_spawn_rx = Mutex::new(finish_spawn_rx);
+        let pool = Arc::new(Pool::with_spawner(
+            PoolConfig { max_workers: usize::MAX, thread_name_prefix: "pending".into(), queue: None, queue_age_s: None },
+            Arc::new(move |name, task| {
+                let worker = std::thread::Builder::new().name(name.to_owned()).spawn(task)?;
+                if name == "pending-0" {
+                    let _ = spawned_tx.send(());
+                    let _ = finish_spawn_rx.lock().unwrap().recv();
+                }
+                Ok(worker)
+            }),
+        ));
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let first = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || pool.submit(move || { let _ = first_started_tx.send(()); }))
+        };
+        spawned_rx.recv_timeout(patience).expect("first spawn reached the pause before enqueue");
+        // The first worker parks (idle_workers 1) without signalling anyone; yield until the pool's own count says so.
+        while pool.inner.0.lock().unwrap().idle_workers != 1 { std::thread::yield_now(); }
+        let (second_started_tx, second_started_rx) = mpsc::channel();
+        let (release_second_tx, release_second_rx) = mpsc::channel();
+        pool.submit(move || {
+            let _ = second_started_tx.send(());
+            let _ = release_second_rx.recv();
+        }).expect("submit second job while the first spawn is pending");
+        second_started_rx.recv_timeout(patience).expect("second job started");
+        finish_spawn_tx.send(()).unwrap();
+        first.join().unwrap().expect("first submit enqueued");
+        // With the second job holding its worker, a second worker must exist for the first job.
+        // Count under the pool lock: failure does not rely on the first job missing a timing window.
+        let has_worker = pool.inner.0.lock().unwrap().workers == 2;
+        let first_started = has_worker && first_started_rx.recv_timeout(patience).is_ok();
+        release_second_tx.send(()).unwrap();
+        pool.shutdown(true);
+        assert!(first_started, "the first job queued behind the second job on its own worker");
+    }
+}

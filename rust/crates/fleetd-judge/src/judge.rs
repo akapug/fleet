@@ -1884,8 +1884,8 @@ mod tests {
     const TEST_CONE_SHA256: &str =
         "25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f";
     const TEST_PAYLOAD_SHA256: &str =
-        "3cdb9195fe86d16106307e2fec33bd0a81a56b0b3c6e219274099174abab1eea";
-    const TEST_ENVELOPE_JSON: &str = r#"{"alg":"ed25519","key_id":"judge-ed25519-v1","kind":"JudgeReceiptEnvelope","payload":{"checks_passed":["gate-behavioral","static-budget"],"cone_sha256":"25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f","head_oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo_tree_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","runner_attestation":{"cone_blobs":{"rust/crates/fleetd-gates/src/gate.rs":"456d57a4e9d13a6de48ff44f5ad6e9bd5b1f0e8b6670b18b92cd09e3eb2e2966","rust/crates/fleetd-gates/src/lib.rs":"00b9663f777ba95488c13fc4032323f086c198ba9af241be86e7fccb6cb967f1"},"repo_id":"akapug/fleet","runner_id":"fleet-judge"},"timestamp":1764760000000},"payload_sha256":"3cdb9195fe86d16106307e2fec33bd0a81a56b0b3c6e219274099174abab1eea","signature":"90aafc51121f4143997abce4cc2c284735064c11117f971e6ef3b6e360c2ee686d2e8770dac9e1b08b5f6887fbc01e2ca0f236397e0588465207a8830f30cf04","version":1}"#;
+        "ec9e553ddfa348a9bf66a55a77a4f981b964c7518dca65a377e6ce72157620d8";
+    const TEST_ENVELOPE_JSON: &str = r#"{"alg":"ed25519","key_id":"judge-ed25519-v1","kind":"JudgeReceiptEnvelope","payload":{"checks_passed":["gate-behavioral","static-budget"],"cone_sha256":"25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f","head_oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo_tree_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","runner_attestation":{"cone_blobs":{"rust/crates/fleetd-gates/src/gate.rs":"456d57a4e9d13a6de48ff44f5ad6e9bd5b1f0e8b6670b18b92cd09e3eb2e2966","rust/crates/fleetd-gates/src/lib.rs":"00b9663f777ba95488c13fc4032323f086c198ba9af241be86e7fccb6cb967f1"},"repo_id":"akapug/fleet","runner_id":"fleet-judge"},"timestamp":1764760000000},"payload_sha256":"ec9e553ddfa348a9bf66a55a77a4f981b964c7518dca65a377e6ce72157620d8","signature":"78be29b676278526b59ad4a269720e73f34e6edc4db61dc3b5267bf283fae3d4ae81ee3364d94c5ba4966151036620427aa97dd3b4ddde9085d62435fd7d5c02","version":1}"#;
 
     struct StubRunner {
         positive: ExecutionOutput,
@@ -2136,7 +2136,7 @@ mod tests {
         let mut bad_sig = valid_request();
         let fake_sig = hex_encode(&ed25519_sign(&other_seed, b"wrong"));
         let s = String::from_utf8(bad_sig.receipt.envelope_bytes).unwrap();
-        let old_sig = "90aafc51121f4143997abce4cc2c284735064c11117f971e6ef3b6e360c2ee686d2e8770dac9e1b08b5f6887fbc01e2ca0f236397e0588465207a8830f30cf04";
+        let old_sig = "78be29b676278526b59ad4a269720e73f34e6edc4db61dc3b5267bf283fae3d4ae81ee3364d94c5ba4966151036620427aa97dd3b4ddde9085d62435fd7d5c02";
         bad_sig.receipt.envelope_bytes = s.replace(old_sig, &fake_sig).into_bytes();
         assert_eq!(
             evaluator.evaluate(&bad_sig, &StubRunner::green_with_failing_tooth()),

@@ -112,7 +112,7 @@ const WRITES: &[&[&str]] = &[
     &["seat", "supervise"], &["seat", "rebind"], &["seat", "succeed"], &["seat", "stop"], &["seat", "spawn"],
     &["seat", "resume"], &["seat", "relaunch"], &["seat", "recut"], &["seat", "molt"],
     &["seat", "helper"], &["seat", "role"], &["seat", "rename"], &["seat", "grant"], &["seat", "park"],
-    &["seat", "unpark"], &["seat", "silent-drop"], &["seat", "model"], &["seat", "face"], &["harness", "stop"],
+    &["seat", "unpark"], &["seat", "silent-drop"], &["seat", "model"], &["seat", "face"], &["seat", "lead-handoff"], &["harness", "stop"],
     &["handoff", "write"], &["handoff", "recover"], &["now", "capture"], &["now", "carry"],
     &["session", "ask"], &["note", "set"], &["note", "retire"], &["note", "restore"], &["note", "rm"],
     &["store", "backup"], &["projects", "move"], &["projects", "state"], &["projects", "residency"],

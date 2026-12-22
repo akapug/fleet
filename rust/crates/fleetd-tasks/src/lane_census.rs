@@ -1051,6 +1051,32 @@ struct Kept {
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
+/// Heap census reading for the bounded lane-census transcript cache (`lane_ledger.read_cache_bytes`).
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::{peek, Reading};
+    let base = Reading::new(
+        "tasks.lane_census.kept",
+        "lane_census.rs:KEPT",
+        "lane_ledger.read_cache_bytes",
+    )
+    .bound_bytes(READ_CACHE_BYTES);
+    match peek(&KEPT) {
+        Ok(held) => match held.as_ref() {
+            Some(c) => vec![base
+                .entries(
+                    c.entries.len()
+                        + c.agents.len()
+                        + c.memos.len()
+                        + c.agy.len()
+                        + c.agy_flags.len(),
+                )
+                .bytes(c.bytes as u64)],
+            None => vec![base.entries(0).bytes(0)],
+        },
+        Err(why) => vec![base.skipped(why)],
+    }
+}
+
 /// `f` over the kept reads, trimmed to `cap` bytes first, so a lowered `lane_ledger.read_cache_bytes` holds at the next
 /// read, never only at the next keep. A cap of 0 never comes here: it reads around the cache (`forget_kept`).
 fn kept<T>(cap: u64, f: impl FnOnce(&mut Kept) -> T) -> T {
@@ -2374,6 +2400,7 @@ mod tests {
             shell_search_max: 400,
             shell_snapshot_s: 2.0,
             shell_memo_max: 4096,
+            ..Default::default()
         };
         move |payload: &Value, now: f64| census.lock().unwrap_or_else(|p| p.into_inner()).running(payload, now, &k)
     }

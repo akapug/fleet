@@ -258,7 +258,9 @@ const RUNG_WRITES: &[&str] = &["record", "firelog.followed", "fabbind.observe"];
 /// rendered sample ([`prompt::WHISPER_AFTER`]), which its ledgers carry once the answer has left ([`prompt::record`]),
 /// and a Stop's said-done record and a breadcrumb, written once it has left ([`after`]).
 pub fn owns(effect: &ValidatedEffect) -> bool {
-    friction::owns(effect)
+    // A spawn's lane reservation is released by its settlement's own answer (crate::settle::answered), never by the
+    // journaled after-work: the TTL covers a process that died before it settled.
+    effect.op == "spawn_reservation" || friction::owns(effect)
         || intent::owns(effect)
         || owed::owns(effect)
         || effect.op == crate::powercompact::PRECOMPACT
@@ -283,6 +285,18 @@ pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wai
     if delivered && matches!(s.event, Event::PostToolUse | Event::PostToolUseFailure) && s.action.contains("see why: ") {
         prompt::record_test_hint(env, s);
     }
+    // The spawn door's lane reservation (crate::spawnreserve): an answer that was refused, or never delivered, drops
+    // it now (the launch failed). A delivered allow keeps it: the reply's settlement is not the launch's, and the
+    // subagent's own record has not appeared yet, so dropping it would let the next launch in. The census's take read
+    // settles it once a live record correlates with it, and the TTL covers a launch that never records.
+    let kept = delivered && !s.denied && s.exit == 0 && !blocks(&s.action, s.exit);
+    for effect in s.after.iter().filter(|e| e.op == "spawn_reservation") {
+        let Some(id) = effect.args.get("id").and_then(serde_json::Value::as_str) else { continue };
+        if kept {
+            continue;
+        }
+        let _ = crate::spawnreserve::release(env.state_root, id);
+    }
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::CONSUME) {
         if delivered {
             crate::powercompact::settle_consume(env.global_dir, effect);
@@ -291,7 +305,7 @@ pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wai
         }
     }
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::SCORE && delivered) {
-        crate::powercompact::settle_score(env.state_root, effect, fold_wait);
+        crate::powercompact::settle_score(env.state_root, effect, fold_wait, env.settings);
     }
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::INCIDENT && delivered) {
         crate::powercompact::settle_incident(env.global_dir, effect);
@@ -312,15 +326,7 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
         return Ok(());
     }
     if s.event == Event::UserPromptSubmit {
-        prompt::record(env, s);
-        if !blocks(&s.action, s.exit) && !s.denied {
-            ownerwords::record(env, s);
-            ownerask::publish(env, s, s.chat_name.as_deref());
-            directives::bind_prompt(env, s);
-            if fallback_bound(env) {
-                crate::powercompact::fallback::after_prompt(env.state_root, env.global_dir, env.settings, &s.payload, s.chat_name.as_deref());
-            }
-        }
+        let _ = rung_writes_prompt_observed(env, env.settings, s, None);
         return Ok(());
     }
     if s.event == Event::PreCompact {
@@ -339,11 +345,13 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::RULES_FILE) {
         if fallback_bound(env) {
             let text = |k: &str| effect.args.get(k).and_then(Value::as_str).unwrap_or("");
+            let generation = effect.args.get("generation").and_then(Value::as_i64).unwrap_or_default().max(0) as u64;
+            crate::powercompact::stage_first_turn(env.state_root, text("session"), text("first_turn"), generation);
             crate::powercompact::fallback::publish_pointer(
                 &crate::powercompact::fallback::folder(env.state_root),
                 text("session"),
                 text("rules"),
-                effect.args.get("generation").and_then(Value::as_i64).unwrap_or_default().max(0) as u64,
+                generation,
             );
         }
     }
@@ -384,6 +392,31 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
         }
     }
     Ok(())
+}
+
+/// Prompt-event arm of [`rung_writes`], returning an optional slow-lane relevance observation ticket.
+pub(crate) fn rung_writes_prompt_observed(
+    env: &record::Env<'_>,
+    live_settings: &BTreeMap<String, Value>,
+    s: &Settlement,
+    observer: Option<&std::sync::Arc<crate::fireobserve::FireObserver>>,
+) -> Option<crate::fireobserve::Ticket> {
+    let ticket = match observer {
+        Some(obs) => prompt::record_observed(env, live_settings, s, Some(obs)),
+        None => {
+            prompt::record(env, s);
+            None
+        }
+    };
+    if !blocks(&s.action, s.exit) && !s.denied {
+        ownerwords::record(env, s);
+        ownerask::publish(env, s, s.chat_name.as_deref());
+        directives::bind_prompt(env, s);
+        if fallback_bound(env) {
+            crate::powercompact::fallback::after_prompt(env.state_root, env.global_dir, env.settings, &s.payload, s.chat_name.as_deref());
+        }
+    }
+    ticket
 }
 
 fn autofold_turn_ended(env: &record::Env<'_>, s: &Settlement) {
@@ -455,6 +488,174 @@ pub(super) fn read(path: &Path) -> Option<PyJson> {
     pyjson::loads(&String::from_utf8(read_regular(path).ok()?).ok()?)
 }
 
+const COUNTERS_CACHE_CAP: usize = 256;
+const COUNTERS_RACY_NS: i128 = 2_000_000_000;
+type CountersStamp = (u64, u64, u64, i128, i128);
+
+struct CountersCacheEntry {
+    stamp: CountersStamp,
+    doc: PyJson,
+    approx_bytes: usize,
+}
+
+static COUNTERS_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(PathBuf, CountersCacheEntry)>>> =
+    std::sync::OnceLock::new();
+
+fn counters_cache() -> &'static std::sync::Mutex<Vec<(PathBuf, CountersCacheEntry)>> {
+    COUNTERS_CACHE.get_or_init(Default::default)
+}
+
+fn counters_stamp(meta: &std::fs::Metadata) -> Option<CountersStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_ns = i128::from(meta.mtime())
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(meta.mtime_nsec()))?;
+    let ctime_ns = i128::from(meta.ctime())
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(meta.ctime_nsec()))?;
+    Some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
+}
+
+fn counters_settled(stamp: CountersStamp) -> bool {
+    let Some(now) = fleetd_infra::time::unix_now_ns() else {
+        return false;
+    };
+    let latest = stamp.3.max(stamp.4);
+    latest <= now && now.saturating_sub(latest) >= COUNTERS_RACY_NS
+}
+
+fn counters_cache_put(path: PathBuf, stamp: CountersStamp, doc: PyJson, serialized_len: usize) {
+    let approx_bytes = path
+        .as_os_str()
+        .len()
+        .saturating_add(serialized_len.saturating_mul(2))
+        .saturating_add(128);
+    let mut held = counters_cache().lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(p, _)| p != &path);
+    while held.len() >= COUNTERS_CACHE_CAP {
+        held.remove(0);
+    }
+    held.push((path, CountersCacheEntry { stamp, doc, approx_bytes }));
+}
+
+fn cache_written_counters(path: &Path, doc: &PyJson, serialized_len: usize) {
+    match std::fs::symlink_metadata(path).ok().and_then(|m| counters_stamp(&m)) {
+        Some(stamp) => counters_cache_put(path.to_path_buf(), stamp, doc.clone(), serialized_len),
+        None => invalidate_counters_cache(path),
+    }
+}
+
+/// Drop `path` from the bounded `counters.json` cache (used after external/alternate atomic writes).
+pub(crate) fn invalidate_counters_cache(path: &Path) {
+    if let Some(cache) = COUNTERS_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+    }
+}
+
+/// Process-wide heap census reading for the bounded stat-keyed `counters.json` cache.
+pub(crate) fn counters_census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::Reading;
+    let base = Reading::new(
+        "hooks.settle.counters",
+        "settle/mod.rs:COUNTERS_CACHE",
+        "COUNTERS_CACHE_CAP (256) settled stat-keyed session counters.json cache",
+    )
+    .bound(COUNTERS_CACHE_CAP);
+    match COUNTERS_CACHE.get() {
+        Some(m) => vec![base.read(m, |r, held| {
+            let bytes: usize = held
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(PathBuf, CountersCacheEntry)>())
+                .saturating_add(held.iter().map(|(_, e)| e.approx_bytes).sum::<usize>());
+            r.entries(held.len()).bytes(bytes as u64)
+        })],
+        None => vec![base.entries(0).bytes(0)],
+    }
+}
+
+/// Read `<session>/counters.json` through the bounded stat-keyed cache.
+/// Returns a cached copy with zero file reads only when `symlink_metadata` proves a regular file
+/// with matching `(dev, ino, size, mtime_ns, ctime_ns)` outside the 2 s racy-clean window; symlinks,
+/// non-regular files, and errors evict the entry and fail closed (`None`).
+pub(crate) fn read_counters(path: &Path) -> Option<PyJson> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            invalidate_counters_cache(path);
+            return None;
+        }
+    };
+    let Some(stamp) = counters_stamp(&meta) else {
+        invalidate_counters_cache(path);
+        return None;
+    };
+    if counters_settled(stamp) {
+        let mut held = counters_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, _)| p == path) {
+            if held[pos].1.stamp == stamp {
+                let doc = held[pos].1.doc.clone();
+                if pos + 1 < held.len() {
+                    let hit = held.remove(pos);
+                    held.push(hit);
+                }
+                return Some(doc);
+            }
+            held.remove(pos);
+        }
+    }
+    let bytes = match read_regular(path) {
+        Ok(b) => b,
+        Err(_) => {
+            invalidate_counters_cache(path);
+            return None;
+        }
+    };
+    let serialized_len = bytes.len();
+    let Some(doc) = String::from_utf8(bytes).ok().and_then(|s| pyjson::loads(&s)) else {
+        invalidate_counters_cache(path);
+        return None;
+    };
+    if std::fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| counters_stamp(&m))
+        == Some(stamp)
+    {
+        counters_cache_put(path.to_path_buf(), stamp, doc.clone(), serialized_len);
+    } else {
+        invalidate_counters_cache(path);
+    }
+    Some(doc)
+}
+
+/// Atomically replace `<session>/counters.json` (unsynced) and refresh its cached stamp on success.
+pub(super) fn write_counters(path: &Path, doc: &PyJson) {
+    let text = format!("{}\n", pyjson::dumps_indented(doc, 2));
+    if replace_unsynced(path, text.as_bytes(), ReplaceOptions { mode: 0o644 }).is_ok() {
+        cache_written_counters(path, doc, text.len());
+    } else {
+        invalidate_counters_cache(path);
+    }
+}
+
+/// Checked atomic replace of `<session>/counters.json` (unsynced), refreshing the cache on success
+/// or evicting it on error.
+pub(super) fn write_counters_checked(path: &Path, doc: &PyJson) -> Result<(), String> {
+    let text = format!("{}\n", pyjson::dumps_indented(doc, 2));
+    match replace_unsynced(path, text.as_bytes(), ReplaceOptions { mode: 0o644 }) {
+        Ok(()) => {
+            cache_written_counters(path, doc, text.len());
+            Ok(())
+        }
+        Err(e) => {
+            invalidate_counters_cache(path);
+            Err(format!("settle.write {}: {e:?}", path.display()))
+        }
+    }
+}
+
 /// A state log opened to append (created as `options` says), through fleetd-infra's no-follow open: a symlinked log is
 /// none.
 pub(super) fn append_to(path: &Path, options: &mut std::fs::OpenOptions) -> Option<std::fs::File> {
@@ -471,12 +672,6 @@ pub(crate) fn atomic_write_no_sync(path: &Path, data: &[u8], mode: u32) -> std::
 pub(super) fn write(path: &Path, doc: &PyJson) {
     let text = format!("{}\n", pyjson::dumps_indented(doc, 2));
     let _ = replace_unsynced(path, text.as_bytes(), ReplaceOptions { mode: 0o644 });
-}
-
-pub(super) fn write_checked(path: &Path, doc: &PyJson) -> Result<(), String> {
-    let text = format!("{}\n", pyjson::dumps_indented(doc, 2));
-    replace_unsynced(path, text.as_bytes(), ReplaceOptions { mode: 0o644 })
-        .map_err(|e| format!("settle.write {}: {e:?}", path.display()))
 }
 
 /// `record._stamp`: a number, or a text that parses as one; anything else is 0.
@@ -547,7 +742,7 @@ pub fn turn_close(global_dir: &Path, session: &str, failure: Option<&Failure<'_>
     let Some(_held) = locked(&sd) else {
         return;
     };
-    let Some(mut doc @ PyJson::Object(_)) = read(&path) else {
+    let Some(mut doc @ PyJson::Object(_)) = read_counters(&path) else {
         return;
     };
     if stamp_of(doc.get("turn-ended-at")) >= at {
@@ -580,7 +775,7 @@ pub fn turn_close(global_dir: &Path, session: &str, failure: Option<&Failure<'_>
             }
         }
     }
-    write(&path, &doc);
+    write_counters(&path, &doc);
 }
 
 static TURN_ENDED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -630,7 +825,7 @@ pub fn turn_open(global_dir: &Path, payload: &Map<String, Value>, at: f64) {
     };
     let path = sd.join("counters.json");
     let mut doc = if path.exists() {
-        match read(&path) {
+        match read_counters(&path) {
             Some(doc @ PyJson::Object(_)) => doc,
             _ => return,
         }
@@ -655,7 +850,7 @@ pub fn turn_open(global_dir: &Path, payload: &Map<String, Value>, at: f64) {
     doc.set("turn-forward", PyJson::int(0));
     doc.set("turn-notice", PyJson::int(notice));
     doc.set("turn-opened-at", PyJson::Float(at));
-    write(&path, &doc);
+    write_counters(&path, &doc);
 }
 
 pub fn tool_open(global_dir: &Path, session: &str, tool: &str, tool_id: &str, at: f64, check_closed: bool) {

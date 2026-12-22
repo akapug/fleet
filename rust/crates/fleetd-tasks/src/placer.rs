@@ -391,11 +391,25 @@ impl Placer {
         if !self.role_eligible(door, seat) {
             return format!("{seat}: role is not worker (not a build slot)");
         }
+        // The rows this event already placed on the seat: their claims are live, and a tell that did not reach
+        // the seat is retried by its key below, whatever the headroom says (no new allocation is asked).
+        let prior: Vec<String> = door
+            .claims_of(seat)
+            .into_iter()
+            .filter(|rid| mine(door.row(rid).as_ref(), &ctx.tag).is_some())
+            .collect();
         let head = self.capacity(door, seat);
         if head.state != "OK" {
+            let mut retried = Vec::new();
+            for rid in &prior {
+                if let Some(word) = retell(door, rid, ctx) {
+                    retried.push(format!("{word} {rid}"));
+                }
+            }
             let state = if head.state.is_empty() { "UNKNOWN" } else { head.state.as_str() };
             let why = if head.why.is_empty() { "no headroom" } else { head.why.as_str() };
-            return format!("{seat}: capacity {state} ({why})");
+            let word = format!("{seat}: capacity {state} ({why})");
+            return if retried.is_empty() { word } else { format!("{}; {word}", retried.join(", ")) };
         }
         let room = door.room(seat);
         if !room.ok {
@@ -407,11 +421,6 @@ impl Placer {
             let word = if got.ok { got.outcome } else { format!("refused {}", got.refusal) };
             return format!("{seat}: {word} {}", rows[0]);
         }
-        let prior: Vec<String> = door
-            .claims_of(seat)
-            .into_iter()
-            .filter(|rid| mine(door.row(rid).as_ref(), &ctx.tag).is_some())
-            .collect();
         let mut placed = 0_i64;
         let mut notes = Vec::new();
         for rid in &prior {
@@ -538,11 +547,22 @@ impl<'a> FoldRank<'a> {
 }
 
 fn shape_refusal(seat: &str, id: &str, refs: &[String]) -> Option<String> {
+    shape_refusal_of(seat, id, refs, &[])
+}
+
+pub(crate) fn shape_refusal_of(seat: &str, id: &str, refs: &[String], strong_families: &[String]) -> Option<String> {
     use crate::places::{NEEDS_STRONG, READER};
     if refs.iter().any(|r| r.strip_prefix(READER) == Some(seat)) {
         return Some(format!("{seat} is {id}'s reader, so not its builder"));
     }
-    refs.iter().any(|r| r == NEEDS_STRONG).then(|| format!("{id} needs a strong seat; {seat}'s family is UNKNOWN"))
+    if !refs.iter().any(|r| r == NEEDS_STRONG) {
+        return None;
+    }
+    let mut strong: Vec<&str> = strong_families.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).collect();
+    strong.sort();
+    strong.dedup();
+    let named = if strong.is_empty() { "none".to_owned() } else { strong.join(", ") };
+    Some(format!("{id} needs a strong seat (places.strong_families: {named}); {seat}'s family is UNKNOWN"))
 }
 
 fn feasible<'r>(
@@ -665,6 +685,18 @@ fn act(door: &mut impl Door, name: &str, rid: &str, ctx: &mut Ctx, seat: Option<
     got
 }
 
+/// One placement's tell: its key (stable per placement) and its words.
+fn tell_words(rid: &str, placed: &Placed) -> (String, String) {
+    let text = format!(
+        "[ACT] @{seat} {rid} is placed on you by the placer ({key}, role {role}). Pick it up with `fab task claim {rid}` before {until}, or it lapses and holds nothing; give it back with `fab task place {rid} --release WHY`. `fleet q places --seat {seat}` is the book.",
+        seat = placed.seat,
+        key = placed.key,
+        role = placed.role,
+        until = day_hm(placed.until),
+    );
+    (format!("places/{}@{}", placed.key, placed.at as i64), text)
+}
+
 fn tell(door: &mut impl Door, got: &ActOut, ctx: &mut Ctx) {
     if !got.ok {
         return;
@@ -674,23 +706,53 @@ fn tell(door: &mut impl Door, got: &ActOut, ctx: &mut Ctx) {
     if placed.seat.is_empty() {
         return;
     }
-    let text = format!(
-        "[ACT] @{seat} {rid} is placed on you by the placer ({key}, role {role}). Pick it up with `fab task claim {rid}` before {until}, or it lapses and holds nothing; give it back with `fab task place {rid} --release WHY`. `fleet q places --seat {seat}` is the book.",
-        seat = placed.seat,
-        rid = got.row,
-        key = placed.key,
-        role = placed.role,
-        until = day_hm(placed.until),
-    );
-    let key = format!("places/{}@{}", placed.key, placed.at as i64);
+    let (key, text) = tell_words(&got.row, &placed);
     if let Some(Deliver::Undelivered(why)) = door.deliver(&placed.seat, &text, &key) {
         ctx.undelivered.push(format!("{} to {}: {why}", got.row, placed.seat));
     }
 }
 
+/// Deliver again one already placed row's tell, by its key, with no act and no claim. `Some` when it reached the
+/// seat (a keyed row already sent answers `reused`, which is a delivery); `None` when it did not, said in `undelivered`.
+fn retell(door: &mut impl Door, rid: &str, ctx: &mut Ctx) -> Option<String> {
+    // The claim may have changed while capacity was being read.
+    let placed = mine(door.row(rid).as_ref(), &ctx.tag)?;
+    let (key, text) = tell_words(rid, &placed);
+    match door.deliver(&placed.seat, &text, &key) {
+        None | Some(Deliver::Reused) => Some(format!("delivered to {} on retry", placed.seat)),
+        Some(Deliver::Undelivered(why)) => {
+            ctx.undelivered.push(format!("{rid} to {}: {why}", placed.seat));
+            None
+        }
+    }
+}
+
 fn mine(rec: Option<&RowView>, tag: &str) -> Option<Placed> {
-    let placed = rec?.placed.clone()?;
-    (placed.why == tag && !placed.seat.is_empty()).then_some(placed)
+    // As in places::door_claim: a forced claim can replace the holder without
+    // rewriting placement history. Its old event must not tell the former seat.
+    let rec = rec?;
+    let placed = rec.placed.as_ref()?;
+    (placed.why == tag && !placed.seat.is_empty()
+        && matches!(placed.state.as_str(), "placed" | "picked")
+        && held_by(&rec.refs).as_deref() == Some(placed.seat.as_str()))
+        .then(|| placed.clone())
+}
+
+#[test]
+fn a_forced_claim_retires_the_old_events_tell() {
+    let tag = "placer sweep/project@1";
+    let mut row = RowView {
+        id: "r1".into(), refs: vec!["claimed:a".into()],
+        placed: Some(Placed {
+            seat: "a".into(), key: "k".into(), role: "worker".into(), state: "placed".into(),
+            why: tag.into(), until: 200.0, at: 100.0,
+        }),
+    };
+    assert!(mine(Some(&row), tag).is_some());
+    row.refs = vec!["claimed:b".into()];
+    assert!(mine(Some(&row), tag).is_none());
+    row.refs.clear();
+    assert!(mine(Some(&row), tag).is_none());
 }
 
 fn lapsed(rec: Option<&RowView>, now: f64) -> bool {
@@ -745,7 +807,8 @@ fn day_hm(epoch: f64) -> String {
     format!("{} {}Z", &stamp[5..10], &stamp[11..16])
 }
 
-/// The book has no live run count until a resident shares this placer.
-pub fn book_header(projects: &[String], role: &str, briefs: &[String]) -> Vec<String> {
-    Placer::new().header(&Knobs { projects, role, briefs, window_s: 0.0, rows: 0 })
+/// The book's header from the settings alone (`fleet q places`): the switch, the role and its brief, and no run count yet
+/// (the live count is the mounted placer's own, in the kernel's `places` projection).
+pub fn book_header(projects: &[String], role: &str, briefs: &[String], window_s: f64, rows: i64) -> Vec<String> {
+    Placer::new().header(&Knobs { projects, role, briefs, window_s, rows })
 }

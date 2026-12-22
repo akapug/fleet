@@ -25,9 +25,8 @@ use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::LockGuard;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// Machine sender for auto-opened meld rooms (`SenderClass::Verify` in `fleetd-chat`).
@@ -42,7 +41,7 @@ const PRIOR_KEY: &str = "prior-asks-v1";
 const PRIORITIES: [&str; 2] = ["P0", "P1"];
 /// The trigger whose acting seat is handing the row away, so its meld does not invite that seat.
 const HANDOFF: &str = "handoff";
-const CV_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const CV_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CV_MAX_SESSIONS: usize = 50;
 const CV_QUOTES: usize = 3;
 
@@ -337,64 +336,24 @@ fn cv_slice(deadline: Instant, per_call: Duration) -> Option<Duration> {
     Some(left.min(per_call))
 }
 
-/// Bounded `cv` child execution: stdin closed, stderr dropped, stdout capped at [`CV_MAX_BYTES`],
-/// killed when `timeout` expires.
-fn run_cv_cmd(argv: &[String], timeout: Duration) -> Result<(i32, String), String> {
+/// Bounded `cv` child execution: `input` written to stdin and closed (stdin closed when none), stderr dropped,
+/// stdout capped at [`CV_MAX_BYTES`], killed when `timeout` expires.
+fn run_cv_cmd(argv: &[String], input: Option<&str>, timeout: Duration) -> Result<(i32, String), String> {
     let Some((prog, rest)) = argv.split_first() else {
         return Err("cv argv is empty".into());
     };
-    let mut child = Command::new(prog)
-        .args(rest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{prog} spawn failed: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "cv stdout pipe unavailable".to_owned())?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let ok = (&mut stdout).take(CV_MAX_BYTES + 1).read_to_end(&mut buf).is_ok()
-            && (buf.len() as u64) <= CV_MAX_BYTES;
-        (ok, buf)
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(reader);
-                    return Err(format!("cv timed out after {:.1}s", timeout.as_secs_f64()));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(reader);
-                return Err(format!("cv wait failed: {e}"));
-            }
-        }
-    };
-    let out = loop {
-        if reader.is_finished() {
-            break reader.join().map_err(|_| "cv reader failed".to_owned())?;
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("cv output still open after {:.1}s", timeout.as_secs_f64()));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let (whole, bytes) = out;
-    if !whole {
+    let result = fleetd_infra::child::capped(
+        Command::new(prog).args(rest),
+        input.map(str::as_bytes),
+        timeout,
+        CV_MAX_BYTES + 1,
+    )
+    .map_err(|e| format!("{prog} execution failed: {e}"))?;
+    let status = result.status.ok_or_else(|| format!("cv timed out after {:.1}s", timeout.as_secs_f64()))?;
+    if result.out.len() > CV_MAX_BYTES {
         return Err(format!("cv answer unreadable or over {CV_MAX_BYTES} bytes"));
     }
-    let text = String::from_utf8(bytes).map_err(|_| "cv answer is not UTF-8".to_owned())?;
+    let text = String::from_utf8(result.out).map_err(|_| "cv answer is not UTF-8".to_owned())?;
     Ok((status.code().unwrap_or(1), text))
 }
 
@@ -408,7 +367,7 @@ pub fn collect_prior_asks_with<F>(
     quotes: usize,
 ) -> Result<String, String>
 where
-    F: FnMut(&[String], Duration) -> Result<(i32, String), String>,
+    F: FnMut(&[String], Option<&str>, Duration) -> Result<(i32, String), String>,
 {
     let deadline = Instant::now() + budget;
     let phrase_list = phrases(row);
@@ -424,21 +383,48 @@ where
             t => t.to_owned(),
         }
     };
+    // `--batch` answers from one pinned index snapshot with no discovery: measured on the hub, the same query's 533
+    // matches came back in 0.06 s this way and in 15.5 s as a one-shot `--frozen search`, which re-plans every session
+    // first (setup 15.3 s of it) and so ran past meld.auto_open_prior_asks_timeout_s.
     let search_argv = vec![
         cv_exe.to_owned(),
         "--frozen".into(),
         "search".into(),
-        query.clone(),
+        "--batch".into(),
         "--json".into(),
         "--limit".into(),
         max_sessions.to_string(),
     ];
+    let request = format!("{}\n", Value::String(query.clone()));
     let slice = cv_slice(deadline, timeout).ok_or_else(|| "cv budget spent before search".to_owned())?;
-    let (rc, out) = run(&search_argv, slice)?;
-    if rc != 0 {
+    let (rc, out) = run(&search_argv, Some(&request), slice)?;
+    let found: Value = if rc == 0 {
+        let line: Value = serde_json::from_str(out.lines().next().unwrap_or(""))
+            .map_err(|_| "cv search returned no JSON hits".to_owned())?;
+        if let Some(error) = line.get("error") {
+            return Err(format!("cv search answered an error: {error}"));
+        }
+        line.get("answer").cloned().unwrap_or(Value::Null)
+    } else if rc == 2 {
+        // A cv without `search --batch` (the 0.19.3 release) refuses the flag: ask it the one-shot way.
+        let once = vec![
+            cv_exe.to_owned(),
+            "--frozen".into(),
+            "search".into(),
+            query.clone(),
+            "--json".into(),
+            "--limit".into(),
+            max_sessions.to_string(),
+        ];
+        let slice = cv_slice(deadline, timeout).ok_or_else(|| "cv budget spent before search".to_owned())?;
+        let (rc, out) = run(&once, None, slice)?;
+        if rc != 0 {
+            return Err(format!("cv search exited {rc}"));
+        }
+        serde_json::from_str(&out).map_err(|_| "cv search returned no JSON hits".to_owned())?
+    } else {
         return Err(format!("cv search exited {rc}"));
-    }
-    let found: Value = serde_json::from_str(&out).map_err(|_| "cv search returned no JSON hits".to_owned())?;
+    };
     let Some(found_obj) = found.as_object() else {
         return Err("cv search returned no JSON hits".to_owned());
     };
@@ -472,7 +458,7 @@ where
             "prompt".into(),
             "--json".into(),
         ];
-        let Ok((show_rc, show_out)) = run(&show_argv, slice) else {
+        let Ok((show_rc, show_out)) = run(&show_argv, None, slice) else {
             continue;
         };
         if show_rc != 0 {
@@ -956,11 +942,15 @@ mod tests {
             "title": "Use a converge meld by default",
             "refs": ["ask:f7aa99b609dd"]
         }));
-        let mut runner = |argv: &[String], _timeout: Duration| -> Result<(i32, String), String> {
+        let mut runner = |argv: &[String], input: Option<&str>, _timeout: Duration| -> Result<(i32, String), String> {
             if argv.iter().any(|a| a == "search") {
+                assert!(argv.iter().any(|a| a == "--batch"), "{argv:?}");
+                let line = input.expect("a batch search reads its query from stdin");
+                let query: Value = serde_json::from_str(line.trim_end()).expect("one JSON string per line");
+                assert!(line.ends_with('\n') && query.as_str().is_some_and(|q| q.contains("converge meld")), "{line:?}");
                 return Ok((
                     0,
-                    r#"{"total":2,"hits":[{"id":"one"},{"id":"copy"},{"id":"child","parent_id":"one"}]}"#
+                    r#"{"answer":{"total":2,"hits":[{"id":"one"},{"id":"copy"},{"id":"child","parent_id":"one"}]}}"#
                         .to_owned(),
                 ));
             }
@@ -1000,5 +990,48 @@ mod tests {
         assert!(out.contains("ROW REFS ask:f7aa99b609dd"), "{out}");
         assert!(!out.contains("{ember}"), "{out}");
         assert!(!out.contains("Owner, verbatim"), "{out}");
+    }
+
+    #[test]
+    fn cv_deadline_includes_blocked_batch_stdin() {
+        let argv = ["sleep".into(), "3".into()];
+        let input = "x".repeat(2 * 1024 * 1024);
+        // A blocking write sees a broken pipe when sleep exits instead of the deadline.
+        let err = run_cv_cmd(&argv, Some(&input), Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err, "cv timed out after 0.1s");
+    }
+
+    #[test]
+    fn cv_busy_does_not_retry_one_shot() {
+        let row = row_of(json!({"id": "task/22881", "title": "Use a converge meld by default"}));
+        let mut calls = 0;
+        let mut runner = |_: &[String], _: Option<&str>, _: Duration| {
+            calls += 1;
+            Ok((75, String::new()))
+        };
+        let err = collect_prior_asks_with(&row, "cv", &mut runner, Duration::from_secs(2), Duration::from_secs(20), 50, 3)
+            .unwrap_err();
+        assert_eq!(err, "cv search exited 75");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn collect_prior_asks_falls_back_to_a_one_shot_search_on_a_cv_without_batch() {
+        let row = row_of(json!({"id": "task/22881", "title": "Use a converge meld by default"}));
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut runner = |argv: &[String], _input: Option<&str>, _timeout: Duration| -> Result<(i32, String), String> {
+            calls.push(argv.to_vec());
+            if argv.iter().any(|a| a == "--batch") {
+                return Ok((2, String::new()));
+            }
+            if argv.iter().any(|a| a == "search") {
+                return Ok((0, r#"{"total":1,"hits":[{"id":"one"}]}"#.to_owned()));
+            }
+            Ok((0, r#"[{"index":4,"text":"use a converge meld by default for this"}]"#.to_owned()))
+        };
+        let out = collect_prior_asks_with(&row, "cv", &mut runner, Duration::from_secs(2), Duration::from_secs(20), 50, 3)
+            .unwrap();
+        assert!(out.starts_with("PRIOR ASKS 1 distinct matching owner prompt in 1 searched cv session"), "{out}");
+        assert_eq!(calls.iter().filter(|c| c.iter().any(|a| a == "search")).count(), 2, "{calls:?}");
     }
 }

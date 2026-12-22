@@ -6,12 +6,17 @@ use std::{collections::{BTreeMap, BTreeSet}, path::Path, process::Command, time:
 
 pub(crate) const RUST_TARGET: &str = "rust_target";
 pub(crate) const RUST_TOOLCHAIN_TARGET: &str = "rust_toolchain_target";
+/// `rust_toolchain=CHANNEL`: the node's Rustup holds CHANNEL. No probe line of its own: the evidence is the channel half of
+/// the node's measured rust_toolchain_target list (node_runner.rs RUST_TARGET_SH), so a node with no reading is unknown.
+pub(crate) const RUST_TOOLCHAIN: &str = "rust_toolchain";
 pub(crate) const BROWSER: &str = "browser";
 pub(crate) const INSTALLED_TARGETS_LIMIT: usize = 16 * 1024;
 pub(crate) const USER_MANAGER_ASK: &str = "user_manager=bus";
 const UNSANDBOXED_ASKS: &[&str] = &["sandbox=bwrap", "root=uid0", "userns=1"];
 const SCRIPT_LIMIT: usize = 64 * 1024;
 const MAX_REQUIREMENTS: usize = 64;
+
+pub(crate) fn known_literal(s: &str) -> bool { !s.eq_ignore_ascii_case("unknown") && literal(s) }
 
 fn literal(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -110,9 +115,22 @@ fn add_target(out: &mut BTreeSet<String>, target: &str) {
     if literal(target) && target.contains('-') { out.insert(format!("{RUST_TARGET}={target}")); }
 }
 
-pub(crate) fn requested(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCatalog, timeout: Duration) -> Result<Vec<String>, FabError> {
+/// `repo_toolchain` (engine.rs REQUIRE_REPO_TOOLCHAIN, on for a Rust job): the toolchains its source pins join the requirements.
+/// `test_needs` (engine.rs REQUIRE_TEST_NEEDS): so do the needs its source declares for the packages whose tests it may run.
+pub(crate) fn requested(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCatalog, timeout: Duration, repo_toolchain: bool, test_needs: bool) -> Result<Vec<String>, FabError> {
     reject_unreserved_pair(req)?;
     let mut out = declared(req)?;
+    if repo_toolchain {
+        out.extend(repo_toolchains(req, timeout));
+    }
+    if test_needs {
+        let needs = selected_test_needs(req, cfg, timeout);
+        // The submit door judged the sender's asks against their grants, and `requires` also says whether a job is sandboxed.
+        if let Some(ask) = needs.iter().find(|&n| UNSANDBOXED_ASKS.contains(&n.as_str()) || n == USER_MANAGER_ASK) {
+            return Err(FabError::bad_request(format!("the source's Cargo.toml asks for {ask} in [workspace.metadata.fab.test_needs]: a source says what a node must have, never what its job may do. Take it out there; the sender asks for it with --require {ask}, under its own grant")));
+        }
+        out.extend(needs);
+    }
     if let Some(target) = req.env.get("CARGO_BUILD_TARGET") { add_target(&mut out, target); }
     let argv: Vec<_> = req.command.iter().map(String::as_str).collect();
     compiler_use::visit_rust_targets(&argv, cfg, req.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("BUILD")), |t| add_target(&mut out, t));
@@ -142,23 +160,175 @@ pub(crate) fn requested(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCata
 /// A checkout's source-root Rustup pin overrides the node default. An explicit submit-env
 /// override takes precedence over the source pin. Never inspect a mutable workdir.
 fn toolchain_for_targets(req: &SubmitRequest, timeout: Duration) -> Result<Option<String>, FabError> {
-    let validate = |channel: &str| -> Result<Option<String>, FabError> {
+    Ok(source_toolchain(req, timeout)?.map(|(channel, _)| channel))
+}
+
+/// The channel Rustup selects for this job, with the targets the source's toolchain file lists for it (none under an
+/// env override, which names no targets): rustup adds a listed target on the job's first cargo call.
+fn source_toolchain(req: &SubmitRequest, timeout: Duration) -> Result<Option<(String, Vec<String>)>, FabError> {
+    let validate = |channel: &str, targets: Vec<String>| -> Result<Option<(String, Vec<String>)>, FabError> {
         if !valid_channel(channel) {
             return Err(FabError::new(ErrorCode::PlacementUnknown, "Rust toolchain pin is not a literal channel"));
         }
-        Ok(Some(channel.to_owned()))
+        Ok(Some((channel.to_owned(), targets)))
     };
-    if let Some(channel) = req.env.get("RUSTUP_TOOLCHAIN").filter(|s| !s.is_empty()) { return validate(channel); }
+    if let Some(channel) = req.env.get("RUSTUP_TOOLCHAIN").filter(|s| !s.is_empty()) { return validate(channel, Vec::new()); }
     let (None, Some(bare), Some(tree)) = (&req.workdir, &req.source_bare_dir, req.verified_tree.as_deref()) else { return Ok(None); };
     // Rustup prefers the legacy spelling when both files exist. Both can contain TOML.
     for (path, legacy) in [("rust-toolchain", true), ("rust-toolchain.toml", false)] {
         let Some(text) = source_blob_with_mode(bare, tree, path, timeout, true)? else { continue; };
-        if legacy && valid_channel(text.trim()) { return validate(text.trim()); }
+        if legacy && valid_channel(text.trim()) { return validate(text.trim(), Vec::new()); }
         let doc = text.parse::<toml::Table>().ok();
-        let channel = doc.as_ref().and_then(|d| d.get("toolchain")).and_then(|v| v.get("channel")).and_then(toml::Value::as_str);
-        return validate(channel.unwrap_or_default());
+        let toolchain = doc.as_ref().and_then(|d| d.get("toolchain"));
+        let channel = toolchain.and_then(|v| v.get("channel")).and_then(toml::Value::as_str);
+        let targets = toolchain.and_then(|v| v.get("targets")).and_then(toml::Value::as_array).into_iter().flatten()
+            .filter_map(toml::Value::as_str).filter(|t| literal(t) && t.contains('-')).map(str::to_owned).collect();
+        return validate(channel.unwrap_or_default(), targets);
     }
     Ok(None)
+}
+
+/// The toolchains, and pinned targets, a Rust job of this source needs installed on its node, as
+/// `rust_toolchain=CHANNEL` and `rust_toolchain_target=CHANNEL+TARGET` requirements, since a job sees the node's
+/// Rustup home read-only and so cannot install one. The channel Rustup selects (RUSTUP_TOOLCHAIN, else the source's
+/// rust-toolchain or rust-toolchain.toml) with the targets that file lists, and the rust-version the root
+/// Cargo.toml states for its workspace or package: the floor an MSRV leg builds with. The node provisioning census
+/// (fab-suite registered_rust_pins, cargo_msrv) installs each node's toolchains by the same rule; the components a
+/// toolchain file lists have no probe yet, so they are not required. A pin that cannot be read adds nothing, so the
+/// job places as it did before.
+fn repo_toolchains(req: &SubmitRequest, timeout: Duration) -> Vec<String> {
+    let mut pins = Vec::new();
+    if let Ok(Some((channel, targets))) = source_toolchain(req, timeout) {
+        pins.extend(targets.iter().map(|t| format!("{channel}+{t}")).filter(|pair| literal(pair)).map(|pair| format!("{RUST_TOOLCHAIN_TARGET}={pair}")));
+        pins.push(format!("{RUST_TOOLCHAIN}={channel}"));
+    }
+    if let (None, Some(bare), Some(tree)) = (&req.workdir, &req.source_bare_dir, req.verified_tree.as_deref()) {
+        if let Some(msrv) = source_blob(bare, tree, "Cargo.toml", timeout).ok().flatten().as_deref().and_then(cargo_msrv) {
+            pins.push(format!("{RUST_TOOLCHAIN}={msrv}"));
+        }
+    }
+    pins
+}
+
+/// The needs a job's source declares for the tests it may run on its node, from the workspace manifest's
+/// `[workspace.metadata.fab.test_needs]` (PACKAGE = ["KIND=VALUE",...]): the Rust analogue of a Python module's
+/// FAB_NEEDS (test_options.rs), declared where the package's tests live, so fabd holds no test or package names. A
+/// package's needs join when the job may run its tests (TestSelection). A workdir job, an unverified tree, a
+/// manifest that does not read or declares none adds nothing, so the job places as it did before.
+fn selected_test_needs(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCatalog, timeout: Duration) -> BTreeSet<String> {
+    let argv: Vec<_> = req.command.iter().map(String::as_str).collect();
+    let test_kind = req.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("TEST"));
+    let selections = test_selections(&argv, test_kind, cfg);
+    let (false, None, Some(bare), Some(tree)) = (selections.is_empty(), &req.workdir, &req.source_bare_dir, req.verified_tree.as_deref()) else {
+        return BTreeSet::new();
+    };
+    let Some(manifest) = compiler_use::WORKSPACE_MANIFESTS.into_iter()
+        .filter_map(|path| source_blob(bare, tree, path, timeout).ok().flatten())
+        .find(|text| compiler_use::manifest_declares_workspace(text)) else { return BTreeSet::new() };
+    manifest_test_needs(&manifest).into_iter()
+        .filter(|(package, _)| selections.iter().any(|s| s.selects(package)))
+        .flat_map(|(_, needs)| needs).collect()
+}
+
+/// `[workspace.metadata.fab.test_needs]`: each package's literal KIND=VALUE needs; anything else in the table states none.
+/// `requested` refuses one that would widen what the job may do.
+fn manifest_test_needs(text: &str) -> BTreeMap<String, Vec<String>> {
+    let Ok(doc) = text.parse::<toml::Table>() else { return BTreeMap::new() };
+    let table = doc.get("workspace").and_then(|w| w.get("metadata")).and_then(|m| m.get("fab")).and_then(|f| f.get("test_needs"));
+    table.and_then(toml::Value::as_table).into_iter().flatten().filter_map(|(package, needs)| {
+        let needs: Vec<String> = needs.as_array()?.iter().filter_map(toml::Value::as_str)
+            .filter(|s| s.split_once('=').is_some_and(|(k, v)| literal(k) && literal(v))).map(str::to_owned).collect();
+        (!needs.is_empty()).then(|| (package.clone(), needs))
+    }).collect()
+}
+
+/// The packages whose tests one command of a job may run.
+#[derive(Debug, PartialEq, Eq)]
+enum TestSelection {
+    /// `cargo test -p A -p B`: those packages only.
+    Packages(BTreeSet<String>),
+    /// `cargo test` with no -p (its working directory is not read), `--workspace` or `--all`, less each `--exclude`; and a
+    /// test job's opaque step: a script of the tree, or a shell script that does not read as words.
+    Workspace { exclude: BTreeSet<String> },
+}
+
+impl TestSelection {
+    fn selects(&self, package: &str) -> bool {
+        match self {
+            Self::Packages(packages) => packages.contains(package),
+            Self::Workspace { exclude } => !exclude.contains(package),
+        }
+    }
+}
+
+/// What the job's commands may test: each `cargo test`, `cargo t` or `cargo nextest` in the argv or its literal shell
+/// script (a wrapper before cargo, such as timeout or env, is read through), and, for a TEST job, the whole workspace when
+/// a step is opaque: a script of the tree (a relative program path, or a shell given one, as the land gate's
+/// `bash scripts/land-gate` is), or a shell script the classifier's words cannot read. A job that runs no test of the tree
+/// (a plain shell read, a build) selects nothing.
+fn test_selections(argv: &[&str], test_kind: bool, cfg: &compiler_use::CompilerUseCatalog) -> Vec<TestSelection> {
+    let (mut out, mut opaque) = (Vec::new(), false);
+    let mut visit = |cmd: &[&str]| {
+        if let Some(selection) = cargo_test_selection(cmd, cfg) { out.push(selection); }
+        else if runs_tree_script(cmd, cfg) { opaque = true; }
+    };
+    match compiler_use::literal_inline_script(argv, cfg) {
+        Some(script) => match compiler_use::script_commands(script) {
+            Some(commands) => for cmd in &commands { visit(&compiler_use::command_words(cmd)); },
+            None => opaque = true,
+        },
+        None => visit(argv),
+    }
+    if opaque && test_kind { out.push(TestSelection::Workspace { exclude: BTreeSet::new() }); }
+    out
+}
+
+fn runs_tree_script(cmd: &[&str], cfg: &compiler_use::CompilerUseCatalog) -> bool {
+    let relative = |p: &str| p.contains('/') && !p.starts_with('/');
+    cmd.first().is_some_and(|&prog| relative(prog)) || compiler_use::literal_script_path(cmd, cfg).is_some_and(|p| !p.starts_with('/'))
+}
+
+/// The selection of a cargo test command: the first `cargo` word, its leading options and `+toolchain`, then a test
+/// subcommand, then its -p/--package, --workspace/--all and --exclude up to `--`. A package spec's `@version` is dropped; a
+/// glob or unexpanded shell variable may match any package, so it selects the workspace.
+fn cargo_test_selection(cmd: &[&str], cfg: &compiler_use::CompilerUseCatalog) -> Option<TestSelection> {
+    let at = cmd.iter().position(|w| w.rsplit('/').next() == Some("cargo"))?;
+    let args = &cmd[at + 1..];
+    let values = cfg.value_options.get("cargo").map_or(&[][..], Vec::as_slice);
+    let mut i = usize::from(args.first().is_some_and(|a| a.starts_with('+')));
+    while let Some(&a) = args.get(i) {
+        if values.iter().any(|v| v == a) { i += 2; } else if a.starts_with('-') { i += 1; } else { break; }
+    }
+    if !matches!(args.get(i).copied(), Some("test" | "t" | "nextest")) { return None; }
+    let (mut packages, mut exclude, mut workspace) = (BTreeSet::new(), BTreeSet::new(), false);
+    let spec = |s: &str| s.split('@').next().unwrap_or(s).to_owned();
+    let mut words = args[i + 1..].iter().copied().take_while(|&w| w != "--");
+    while let Some(w) = words.next() {
+        match w {
+            "-p" | "--package" => packages.extend(words.next().map(spec)),
+            "--exclude" => exclude.extend(words.next().map(spec)),
+            "--workspace" | "--all" => workspace = true,
+            _ => if let Some(p) = w.strip_prefix("--package=").or_else(|| w.strip_prefix("-p=")).or_else(|| w.strip_prefix("-p")) {
+                packages.insert(spec(p));
+            } else if let Some(p) = w.strip_prefix("--exclude=") {
+                exclude.insert(spec(p));
+            },
+        }
+    }
+    if workspace || packages.is_empty() || packages.iter().any(|p| p.contains(['*', '?', '[', '$', '{'])) {
+        return Some(TestSelection::Workspace { exclude });
+    }
+    Some(TestSelection::Packages(packages))
+}
+
+/// fab-suite cargo_msrv: the first of [workspace.package] and [package] whose rust-version is a literal N.N or N.N.N. An
+/// inherited one (rust-version.workspace = true) or a manifest that does not parse states none.
+fn cargo_msrv(text: &str) -> Option<String> {
+    let doc = text.parse::<toml::Table>().ok()?;
+    let literal = |v: &&str| { let parts: Vec<_> = v.split('.').collect(); (2..=3).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) };
+    let msrv = [doc.get("workspace").and_then(|w| w.get("package")), doc.get("package")].into_iter().flatten()
+        .find_map(|table| table.get("rust-version")?.as_str().filter(literal).map(str::to_owned));
+    msrv
 }
 
 /// The first of `compiler_use::WORKSPACE_MANIFESTS` the job's verified source tree holds as a regular blob that
@@ -227,7 +397,7 @@ fn module_read_error() -> FabError {
 /// (test IDs name classes/methods too); truncation or a failed listing is not an empty selection.
 fn module_entries(bare: &Path, tree: &str, paths: &[String], timeout: Duration) -> Result<BTreeMap<String, (String, usize)>, FabError> {
     const LIMIT: usize = 2 * 1024 * 1024;
-    if fleetd_gates::GitOid::from_hex(tree).is_none() { return Err(module_read_error()); }
+    if fleetd_judge::GitOid::from_hex(tree).is_none() { return Err(module_read_error()); }
     let listing = capped(source_git(bare).args(["--literal-pathspecs", "ls-tree", "-zl", tree, "--"]).args(paths), None, timeout, LIMIT + 1)
         .map_err(|_| module_read_error())?;
     if !listing.ok() || !listing.err.is_empty() || listing.out.len() > LIMIT { return Err(module_read_error()); }
@@ -238,7 +408,7 @@ fn module_entries(bare: &Path, tree: &str, paths: &[String], timeout: Duration) 
         let (head, path) = row.split_once('\t').ok_or_else(module_read_error)?;
         let fields: Vec<_> = head.split_ascii_whitespace().collect();
         match fields.as_slice() {
-            ["100644" | "100755", "blob", oid, size] if fleetd_gates::GitOid::from_hex(oid).is_some() => {
+            ["100644" | "100755", "blob", oid, size] if fleetd_judge::GitOid::from_hex(oid).is_some() => {
                 let size = size.parse::<usize>().map_err(|_| module_read_error())?;
                 entries.insert(path.to_owned(), ((*oid).to_owned(), size));
             }
@@ -284,7 +454,7 @@ fn module_sources(bare: &Path, entries: &BTreeMap<String, (String, usize)>, modu
 
 fn source_blob_with_mode(bare: &Path, tree: &str, path: &str, timeout: Duration, strict: bool) -> Result<Option<String>, FabError> {
     let path = path.strip_prefix("./").unwrap_or(path);
-    if fleetd_gates::GitOid::from_hex(tree).is_none() || path.len() > 512
+    if fleetd_judge::GitOid::from_hex(tree).is_none() || path.len() > 512
         || path.split('/').any(|part| part.is_empty() || part == "." || part == ".." || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
         return Ok(None);
     }
@@ -297,7 +467,7 @@ fn source_blob_with_mode(bare: &Path, tree: &str, path: &str, timeout: Duration,
     if row.out.is_empty() { return Ok(None); }
     let Some((head, _)) = std::str::from_utf8(&row.out).ok().and_then(|s| s.split_once('\t')) else { return unreadable(); };
     let Some(oid) = head.strip_prefix("100644 blob ").or_else(|| head.strip_prefix("100755 blob ")) else { return unreadable(); };
-    if fleetd_gates::GitOid::from_hex(oid).is_none() { return unreadable(); }
+    if fleetd_judge::GitOid::from_hex(oid).is_none() { return unreadable(); }
     let blob = capped(git().args(["cat-file", "blob", oid]), None, timeout, SCRIPT_LIMIT + 1).map_err(|_| fail("failed"))?;
     if !blob.finished() { return Err(fail("timed out")); }
     if blob.code() != Some(0) || blob.out.len() > SCRIPT_LIMIT { return unreadable(); }
@@ -305,6 +475,95 @@ fn source_blob_with_mode(bare: &Path, tree: &str, path: &str, timeout: Duration,
         Ok(text) => Ok(Some(text)),
         Err(_) => unreadable(),
     }
+}
+
+/// `--require probe=NAME`: a node holds NAME while its periodic probe, run as the job login, finds every path and program
+/// `node.capability_probes` lists for NAME. The probe measures it each pass; no inventory word stands in for it.
+pub(crate) const PROBE: &str = "probe";
+/// The setting: `{ NAME: { rw: [PATH], present: [PATH], programs: [PROGRAM] } }`. `rw`: the job login can read and write
+/// PATH (a device such as /dev/kvm, a socket); `present`: PATH exists (/run/systemd/system: systemd is PID 1);
+/// `programs`: on the job PATH (`~/.cargo/bin:~/.elan/bin:~/.local/bin` ahead of the login's).
+pub(crate) const CAPABILITY_PROBES_SETTING: &str = "node.capability_probes";
+/// `host_fact=FACT`: a fact of the node's host that a test reading the real host needs, measured by the probe's
+/// `host_fact FACT...` line (`-` for none), printed beside the `probe` line whatever the setting names, so it is the only
+/// evidence and a node with no reading is unknown. The facts (HOST_FACTS_SH):
+/// - `user_slice_cpu`: user.slice delegates cpu and at least one user-*.slice has a readable numeric cpu.weight
+///   (fleetd-fab's node_probe_sensor real-host test reads it).
+/// - `unix_sock_diag`: unix_diag is loaded, built in or installed for possible autoload. Presence does not guarantee
+///   that the live NETLINK_SOCK_DIAG dump read by fleetd-infra and fleetd-bones will succeed.
+pub(crate) const HOST_FACT: &str = "host_fact";
+/// FAB_PROBE_ROOT (unset on a node) roots the host paths for a test.
+const HOST_FACTS_SH: &str = r#"  P="${FAB_PROBE_ROOT:-}"; F=
+  U="$P/sys/fs/cgroup/user.slice"
+  if grep -qsE '(^|[[:space:]])cpu([[:space:]]|$)' "$U/cgroup.subtree_control"; then
+    for W in "$U"/user-*.slice/cpu.weight; do
+      [[ -f $W && -r $W ]] || continue
+      weight=$(<"$W") 2>/dev/null || continue
+      if [[ $weight =~ ^0*([0-9]{1,10})$ ]] && (( 10#${BASH_REMATCH[1]} <= 4294967295 )); then
+        F="$F user_slice_cpu"; break
+      fi
+    done
+  fi
+  M="$P/lib/modules/$(uname -r 2>/dev/null)"
+  if [[ -d $P/sys/module/unix_diag ]] || grep -qsE '(^|/)unix_diag[.]ko$' "$M/modules.builtin"; then
+    F="$F unix_sock_diag"
+  elif ! grep -qsE '^[1-9][0-9]*$' "$P/proc/sys/kernel/modules_disabled"; then
+    while IFS=: read -r path deps; do
+      [[ $path != /* && /$path/ != */../* && -f $M/$path ]] || continue
+      F="$F unix_sock_diag"; break
+    done < <(grep -sE '^([^:]+/)?unix_diag[.]ko([.](gz|xz|zst))?:' "$M/modules.dep")
+  fi
+  printf 'host_fact%s\n' "${F:- -}"
+"#;
+const MAX_CAPABILITY_PROBES: usize = 64;
+// The tag and newline plus one space and at most 128 literal bytes per name.
+pub(crate) const PROBE_LINE_LIMIT: usize = PROBE.len() + 1 + MAX_CAPABILITY_PROBES * 129;
+
+fn probe_path(s: &str) -> bool {
+    s.starts_with('/') && s.len() <= 256 && crate::node_runner::valid_browsers_dir(s)
+}
+
+/// The probe's shell for `node.capability_probes`: one line, `probe NAME...` (the names that hold) or `probe -` (none,
+/// or no setting), so a name no node is set to probe reads absent on every answered node and refuses at submit.
+pub(crate) fn capability_probes_sh(setting: Option<&Value>) -> Result<String, String> {
+    let bad = |why: &str| format!("policy.{CAPABILITY_PROBES_SETTING} {why}");
+    let mut sh = String::from("(\n  H=\"${FABD_LOGIN_HOME:-$HOME}\"; PATH=\"$H/.cargo/bin:$H/.elan/bin:$H/.local/bin:$PATH\"; L=\n");
+    let probes = match setting {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_object().ok_or_else(|| bad("must be an object of NAME: {rw, present, programs}"))?),
+    };
+    if probes.is_some_and(|p| p.len() > MAX_CAPABILITY_PROBES) { return Err(bad("names at most 64 probes")); }
+    for (name, spec) in probes.into_iter().flatten() {
+        if !known_literal(name) { return Err(bad(&format!("name '{name}' must be a literal other than the reserved word unknown"))); }
+        let spec = spec.as_object().ok_or_else(|| bad(&format!("{name} must be an object of rw, present and programs lists")))?;
+        let mut tests = Vec::new();
+        for (key, items) in spec {
+            if !matches!(key.as_str(), "rw" | "present" | "programs") {
+                return Err(bad(&format!("{name} has unknown key '{key}' (rw, present, programs)")));
+            }
+            let items = items.as_array().filter(|a| a.len() <= 16).ok_or_else(|| bad(&format!("{name}.{key} must be a list of at most 16 strings")))?;
+            for item in items {
+                let s = item.as_str().ok_or_else(|| bad(&format!("{name}.{key} must hold strings")))?;
+                let q = format!("'{s}'");
+                tests.push(match key.as_str() {
+                    "rw" if probe_path(s) => format!("[ -r {q} ] && [ -w {q} ]"),
+                    "present" if probe_path(s) => format!("[ -e {q} ]"),
+                    "programs" if literal(s) => format!("command -v {q} >/dev/null 2>&1"),
+                    "rw" | "present" => return Err(bad(&format!("{name}.{key} '{s}' must be an absolute plain path"))),
+                    "programs" => return Err(bad(&format!("{name}.programs '{s}' must be a program name, not a path"))),
+                    _ => return Err(bad(&format!("{name} has unknown key '{key}' (rw, present, programs)"))),
+                });
+            }
+        }
+        if tests.is_empty() { return Err(bad(&format!("{name} lists nothing to probe"))); }
+        sh.push_str(&format!("  if {}; then L=\"$L {name}\"; fi\n", tests.join(" && ")));
+    }
+    sh.push_str("  printf 'probe%s\\n' \"${L:- -}\"\n");
+    sh.push_str(HOST_FACTS_SH);
+    sh.push(')');
+    // This is passed alongside the regular inventory script in a single bash -c argument.
+    if sh.len() > SCRIPT_LIMIT { return Err(bad("rendered probes exceed the 64 KiB script limit")); }
+    Ok(sh)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -317,12 +576,20 @@ pub(crate) fn evidence(node: &NodeRecord, requirement: &str) -> Evidence {
     if kind == "mount_propagation" {
         return if value == "private" { Evidence::Unknown } else { Evidence::Unsupported };
     }
+    if kind == RUST_TOOLCHAIN {
+        return match node.extra.get("capabilities").and_then(|doc| doc.get(RUST_TOOLCHAIN_TARGET)) {
+            Some(Value::Array(pairs)) if pairs.iter().all(|v| v.as_str().is_some_and(known_literal)) => {
+                if toolchains(pairs.iter().filter_map(Value::as_str)).any(|c| c == value) { Evidence::Supported } else { Evidence::Unsupported }
+            }
+            _ => Evidence::Unknown,
+        };
+    }
     let cap = node.extra.get("capabilities").and_then(|doc| doc.get(kind));
     match cap {
-        Some(Value::String(s)) if !s.eq_ignore_ascii_case("unknown") && literal(s) => {
+        Some(Value::String(s)) if known_literal(s) => {
             if s == value { Evidence::Supported } else { Evidence::Unsupported }
         }
-        Some(Value::Array(values)) if values.iter().all(|v| v.as_str().is_some_and(|s| !s.eq_ignore_ascii_case("unknown") && literal(s))) => {
+        Some(Value::Array(values)) if values.iter().all(|v| v.as_str().is_some_and(known_literal)) => {
             if values.iter().any(|v| v.as_str() == Some(value)) { Evidence::Supported } else { Evidence::Unsupported }
         }
         _ => Evidence::Unknown,
@@ -331,11 +598,19 @@ pub(crate) fn evidence(node: &NodeRecord, requirement: &str) -> Evidence {
 
 /// What the node's inventory names of `kind`, for the words of a refusal.
 pub(crate) fn held<'a>(node: &'a NodeRecord, kind: &str) -> Vec<&'a str> {
+    if kind == RUST_TOOLCHAIN {
+        return toolchains(held(node, RUST_TOOLCHAIN_TARGET).into_iter()).collect::<BTreeSet<_>>().into_iter().collect();
+    }
     match node.extra.get("capabilities").and_then(|doc| doc.get(kind)) {
         Some(Value::String(s)) => vec![s.as_str()],
         Some(Value::Array(values)) => values.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
     }
+}
+
+/// The channel half of each CHANNEL+TARGET pair.
+fn toolchains<'a>(pairs: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    pairs.filter_map(|pair| pair.split_once('+').map(|(channel, _)| channel))
 }
 
 pub(crate) fn supports(node: &NodeRecord, requires: &[String]) -> bool {
@@ -363,6 +638,73 @@ mod hardening_tests {
         placement_extra.insert("requires".to_owned(), serde_json::json!(["root=uid0"]));
         placement_extra.insert("placement".to_owned(), serde_json::json!({"requires": ["not-kv"]}));
         assert!(effective_unsandboxed(&placement_extra));
+    }
+
+    #[test]
+    fn cargo_msrv_reads_the_workspace_then_the_package_as_fab_suite_does() {
+        for (text, want) in [
+            ("[workspace.package]\nrust-version = \"1.94.0\"\n[package]\nrust-version = \"1.80\"\n", Some("1.94.0")),
+            ("[workspace.package]\nrust-version = \"1.94-beta\"\n[package]\nrust-version = \"1.80\"\n", Some("1.80")),
+            ("[package]\nrust-version.workspace = true\n", None),
+            ("[package]\nrust-version = \"1\"\n", None),
+            ("not toml [", None),
+        ] {
+            assert_eq!(cargo_msrv(text).as_deref(), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_toolchain_is_held_only_by_a_measured_toolchain_list() {
+        let node = |caps: Value| {
+            let mut n: NodeRecord = serde_json::from_value(serde_json::json!({
+                "host": "box", "total_cores": 8, "status": "online", "labels": {}, "last_seen_ms": 0,
+                "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0,
+            })).unwrap();
+            n.extra.insert("capabilities".into(), caps);
+            n
+        };
+        let measured = node(serde_json::json!({"rust_toolchain_target": ["1.98.1+x86_64-unknown-linux-gnu", "1.98.1-x86_64-unknown-linux-gnu+x86_64-unknown-linux-gnu"]}));
+        assert_eq!(evidence(&measured, "rust_toolchain=1.98.1"), Evidence::Supported);
+        assert_eq!(evidence(&measured, "rust_toolchain=1.94.0"), Evidence::Unsupported);
+        assert_eq!(held(&measured, RUST_TOOLCHAIN), vec!["1.98.1", "1.98.1-x86_64-unknown-linux-gnu"]);
+        assert_eq!(evidence(&node(serde_json::json!({"rust_toolchain_target": []})), "rust_toolchain=1.94.0"), Evidence::Unsupported);
+        for unread in [serde_json::json!({}), serde_json::json!({"rust_toolchain_target": null}), serde_json::json!({"rust_target": ["x86_64-unknown-linux-gnu"]})] {
+            assert_eq!(evidence(&node(unread.clone()), "rust_toolchain=1.94.0"), Evidence::Unknown, "{unread}");
+        }
+    }
+
+    #[test]
+    fn test_needs_follow_what_a_jobs_commands_may_test() {
+        let cfg = compiler_use::CompilerUseCatalog::default();
+        let sel = |argv: &[&str], test_kind: bool| test_selections(argv, test_kind, &cfg);
+        let ws = |exclude: &[&str]| TestSelection::Workspace { exclude: exclude.iter().map(|s| (*s).to_owned()).collect() };
+        let pkgs = |p: &[&str]| TestSelection::Packages(p.iter().map(|s| (*s).to_owned()).collect());
+        // job_502491b0f45b148f45ae00f1, the whole-crate run that went red on a node with no user.slice.
+        assert_eq!(sel(&["bash", "-c", "cd rust && set -o pipefail; cargo test -p fleetd-fab -p fleetd-front 2>&1 | grep -E \"^test result|FAILED\" | tail -500"], true),
+            vec![pkgs(&["fleetd-fab", "fleetd-front"])]);
+        // The land gate (job_16b1492208d35bdab07ff7a4): its tests run inside scripts of the tree, read as the whole workspace.
+        let gate = "if [ -f scripts/land-gate ]; then LAND_GATE_KNOWN_RED=$2 exec bash scripts/land-gate --base \"$1\"; fi; scripts/test-workspace && cd rust && cargo clippy --workspace --all-targets --offline --locked -- -D warnings && cd .. && bash checks/run --base \"$1\" || exit 17";
+        assert_eq!(sel(&["bash", "-c", gate, "land-gate", "0"], true), vec![ws(&[])]);
+        assert_eq!(sel(&["bash", "-c", gate, "land-gate", "0"], false), vec![], "only a test job's opaque steps are read as tests");
+        assert_eq!(sel(&["bash", "scripts/gate.sh"], true), vec![ws(&[])]);
+        assert_eq!(sel(&["bash", "-c", "cat <<EOF\nx\nEOF"], true), vec![ws(&[])], "a script that does not read as words is opaque");
+        // job_25e2aebce00ab1aeb199046d's plain read of the cgroup files, and a build, test nothing.
+        assert_eq!(sel(&["bash", "-c", "set -eu; for d in /sys/fs/cgroup /sys/fs/cgroup/user.slice; do printf '%s\\n' \"$d\"; done; grep -w cpu /sys/fs/cgroup/user.slice/cgroup.subtree_control"], true), vec![]);
+        assert_eq!(sel(&["cargo", "build", "-p", "fleetd-fab"], true), vec![]);
+        assert_eq!(sel(&["/usr/bin/env", "true"], true), vec![]);
+        // cargo's own spellings: options before the subcommand, +toolchain, a wrapper, attached and versioned specs.
+        assert_eq!(sel(&["timeout", "600", "cargo", "+1.94.0", "--locked", "--config", "x=1", "test", "-pfleetd-gates", "--package=fleetd-store@0.1.2"], true),
+            vec![pkgs(&["fleetd-gates", "fleetd-store"])]);
+        assert_eq!(sel(&["cargo", "nextest", "run", "--workspace", "--exclude", "fleetd-fab", "--exclude=fleetd-front"], true), vec![ws(&["fleetd-fab", "fleetd-front"])]);
+        assert_eq!(sel(&["cargo", "t"], false), vec![ws(&[])], "no -p: its working directory is not read, so any package");
+        assert_eq!(sel(&["cargo", "test", "-p", "fleetd-*"], false), vec![ws(&[])]);
+        assert_eq!(sel(&["cargo", "test", "-p", "fleetd-hooks", "--", "-p", "fleetd-fab"], false), vec![pkgs(&["fleetd-hooks"])], "past -- is libtest's");
+        assert!(ws(&["fleetd-fab"]).selects("fleetd-hooks") && !ws(&["fleetd-fab"]).selects("fleetd-fab"));
+
+        let manifest = "[workspace]\nmembers = []\n[workspace.metadata.fab.test_needs]\nfleetd-fab = [\"host_fact=user_slice_cpu\", \"bad need!\", 3]\nempty = []\nwrong = \"x=y\"\n";
+        assert_eq!(manifest_test_needs(manifest), BTreeMap::from([("fleetd-fab".to_owned(), vec!["host_fact=user_slice_cpu".to_owned()])]));
+        assert!(manifest_test_needs("[workspace]\nmembers = []\n").is_empty());
+        assert!(manifest_test_needs("not toml [").is_empty());
     }
 
     #[test]

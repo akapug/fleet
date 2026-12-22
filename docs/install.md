@@ -6,13 +6,36 @@ For a [source build](#what-you-need), skip the release installer.
 
 - **Read it first.** Download `install` from the [release page](https://github.com/akapug/fleet/releases/latest), inspect it and run `sh install` in the download folder. It checks the archive against the SHA-256 in the script. That checks the pair, not the publisher. For offline use, get both files from the same release. The release has prebuilt archives for two platforms: `fleet-linux-x86_64.tar.gz` for Linux x86-64 and `fleet-darwin-arm64.tar.gz` for Apple silicon Macs (the server, console and local Fab jobs run there; see [macOS notes](#macos-notes) for what does not). `uname -sm` names yours. On Linux ARM64 (`aarch64`) or an Intel Mac (`x86_64`), `sh install` stops with `no prebuilt archive` and changes nothing: use the [source build](#what-you-need).
 - **Without a network, or from a private page.** Put `install` and your platform's archive (`fleet-linux-x86_64.tar.gz` or `fleet-darwin-arm64.tar.gz`) in one folder and run `sh install` there.
-- **Start at login (Linux only).** `sh install --service` writes two systemd user units. It doesn't start them. For the quickstart, save the printed `systemctl` command for later: step 5 needs you to restart the server in the practice checkout. After the demo, with the foreground server stopped, run the saved command to enable the services.
+- **Start at login (Linux only).** `sh install --service` writes two systemd user units. It doesn't start them. For the quickstart, save the printed `systemctl` command for later: step 5 needs you to restart the server in the practice checkout. If you already started the Fleet service, stop it with `systemctl --user stop` and the unit name the installer printed before section 4. After the demo, with the foreground server stopped, run the saved command to enable the services.
+
+  The service doesn't know your project, so `fleet land` is refused. Run `systemctl --user edit fleet-fleetd-current.service`, add the lines below with your checkout's full path, then run `systemctl --user restart fleet-fleetd-current.service`.
+
+  ```ini
+  [Service]
+  ExecStart=
+  ExecStart=%h/.fleet/_global/artifacts/fleet/runtime/live/bin/fleetd --registry-binding-home /full/path/to/checkout
+  ```
+
+  Keep the empty `ExecStart=` line: without it systemd refuses the service. We tested this command line and had systemd check the file, but we have not run the finished service.
 
 Paste the three printed `export` lines into **both terminals**. Start at [section 4](#4-start-the-server).
 
 ### Upgrade or go back
 
-Run `fleet-upgrade` for the newest release or `fleet-upgrade TAG` with a specific release tag. Restart `fleetd` and `fabd` afterwards. Fleet reuses releases already in `~/.fleet/_global/artifacts/fleet/runtime/releases`. If you go back to a version without `fleet-upgrade`, download the later release's `install` and run `sh install` in its folder to return.
+Fleet doesn't look for new releases by itself. `fleet --version` says which one you have and [the release page](https://github.com/akapug/fleet/releases) lists them all.
+
+1. Run `fleet-upgrade` for the newest release. You can leave `fleetd` and Fab running. If the shell can't find it, paste the three `export` lines from [section 3](#3-set-up-your-shell) first.
+2. Restart the server. Press Ctrl-C in its terminal and start it again with the same command as before. If you use the login service, run `systemctl --user restart fleet-fleetd-current.service`.
+3. Restart Fab once its jobs have ended. Stop its process as [Remove it](#remove-it) shows, then run `fab init-local` in your project.
+4. Run `fleet-upgrade` once more. It changes nothing now, and it names the server or Fab if one still runs the old release.
+
+Your chat, tasks, settings, seats and projects stay. The installer of 0.1.3 and later prints the process numbers for steps 2 and 3. If a setting of yours no longer exists in the new version, `fleetd` says so when it starts and `fleet settings diff` names it.
+
+**If the update stops,** you keep the release you had, and you can run `fleet-upgrade` again. Nothing is changed when there is no network or the disk is full. A download needs about 100 MB in `/tmp` (`TMPDIR=FOLDER fleet-upgrade` uses another folder) and an installed release about 220 MB in `~/.fleet`, plus the download while it unpacks.
+
+**To go back,** run `fleet-upgrade TAG`, for example `fleet-upgrade v0.1.2`, then restart as in steps 2 and 3. We tested going back from 0.1.3 to 0.1.2 and forward again: chat, settings and projects stayed. If you go back to a version without `fleet-upgrade`, download the later release's `install` and run `sh install` in its folder to return.
+
+Old releases stay in `~/.fleet/_global/artifacts/fleet/runtime/releases`, so going back to one downloads only its small files. To free the space, delete a folder there that `live` does not point to and that nothing runs from.
 
 `fleet-upgrade` checks the signature with the keys in your installed release before running anything from the next one. A signature says who made a release, not that it is good. If your release names no key yet, `fleet-upgrade` warns that it cannot verify the publisher. The first install has no trusted key.
 
@@ -25,18 +48,29 @@ For a source build you need:
 - Current stable Rust and Go 1.23 or later. The [release build](../scripts/release-built-with) uses Rust 1.100.0 and Go 1.27.1.
 - About 1 GB of disk for the first build.
 
+### Recommended: cv, the session search
+
+Agents in Fleet look up what earlier sessions said and decided with [cv](https://github.com/emberian/cv) (`cv search WORDS`, `cv show <id>`). Fleet runs without it, but the agent guides, the session commands and the meld's prior-asks row reach for it first. Install it for the user that runs the agents:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/emberian/cv/releases/latest/download/clustervision-installer.sh | sh
+cv --version && cv index
+```
+
+Run `cv index` again every 15 to 30 minutes (a systemd user timer or cron entry): a search answers from that index. `cv search --batch`, which the meld's prior-asks row asks first because it answers in well under a second, arrives with cv 0.20; until a 0.20 release is out, build it from a clone of the repository with `cargo build --release && make install`. An older cv is asked the slower way. On a machine many agents share, Fleet runs each search from the index alone.
+
 ### macOS notes
 
-On Apple silicon (`arm64`) and Intel (`x86_64`) Macs, the server, console, chat, tasks, lanes, hook rules, melds, landing, live seat census (via Darwin `libproc`/`sysctl`) and local Fab jobs work. To start an agent, install Orca, tmux or herdr first: macOS comes with none of them, and the only agent setup tested on a Mac so far is OpenCode in tmux. Everything else works without one. The installer uses macOS's built-in `shasum -a 256` when `sha256sum` is absent.
+On Apple silicon (`arm64`) and Intel (`x86_64`) Macs, the server, console, chat, tasks, lanes, hook rules, melds, landing, the list of running agents and local Fab jobs work. To start an agent, install Orca, tmux or herdr first: macOS comes with none of them, and the only agent setup tested on a Mac so far is OpenCode in tmux. Everything else works without one. The installer uses macOS's built-in `shasum -a 256` when `sha256sum` is absent.
 
 These limitations apply on macOS:
 
-- `--service` and managed `claude-proxy` systemd units require Linux. For the quickstart, leave `fleetd` running in terminal 1. `fab init-local` starts `fabd` in the background, so you don't need a third terminal. Run any proxies manually.
-- Linux-only kernel isolation (`cgroups` v2 memory/CPU quotas and seat freezing, CPU affinity `sched_setaffinity`, `netlink`/`sock_diag` socket diagnostics, and `bwrap` bubblewrap sandboxing) is unavailable and returns `Unsupported` by name; local `fab` jobs run using process groups without CPU pinning.
-- Linux `/proc/pressure` (PSI) stall readings and Linux `/proc` host vitals are unavailable (live process census for `fleet seat list`/`status`/`where`, `fleet seat relaunch`, and the `headless` pane host uses macOS `libproc`/`sysctl`).
+- The login service (`--service`) and Fleet's own proxy service are systemd user units, so they need Linux. For the quickstart, leave `fleetd` running in terminal 1. `fab init-local` starts `fabd` in the background, so you don't need a third terminal. Run any proxies manually.
+- Fab jobs on a Mac run without memory or CPU limits and without a sandbox. A command that needs one of these Linux features answers `Unsupported` and names it.
+- Fleet can't read how loaded a Mac is. `fleet seat list`, `status`, `where` and `relaunch` still work there.
 - `tmux` is not preinstalled on stock macOS (`brew install tmux` if you are not using Orca or herdr).
-- Unix socket paths are capped at 103 bytes (no `/proc/self/fd` bypass), and `FLEET_HOME` / `--config-home` must use real paths without symlinks (for example `/private/tmp`, not `/tmp`).
-- Non-Claude vendor CLI login probes (`agy`, `devin`, `grok`, `opencode`) invoke `timeout` (install GNU `coreutils` via Homebrew if you use those harnesses).
+- Keep Fleet's folders in a short path: the full path of its socket file can have at most 103 bytes. Use real paths without links for `FLEET_HOME` and `--config-home`, for example `/private/tmp`, not `/tmp`.
+- To check the sign-in of `agy`, `devin`, `grok` or `opencode`, Fleet needs the `timeout` program. Install it with `brew install coreutils`.
 
 ## 1. Build the programs
 
@@ -103,7 +137,9 @@ Start the server in **terminal 1** and leave it running:
 fleetd
 ```
 
-The first start creates the administrator key. Open the console address `fleetd` prints when it starts: `http://fleet-HOST.localhost:7433/`, with your computer's name for HOST. If the port is busy, the server still runs without the console. In terminal 2, choose a free port, for example `fleet settings set console.port 7434 --because "7433 is busy"`. Restart `fleetd` and use the new port.
+**Wait for this line in terminal 1** before you type in terminal 2: `fleetd: console http://fleet-HOST.localhost:7433/`, with your computer's name for HOST. The first start creates the administrator key. It can take a minute on a slow machine. If you type too early, commands stop with `Fleet has not run here yet: start fleetd first`. Your install is fine: wait for the line and run the command again. The screen stays short: everything else `fleetd` says is in `~/.fleet/_global/fleetd-front/fleetd.log`, and the run before it is kept beside it.
+
+Open the address in that line to see the console. If the port is busy, the line says `fleetd: console not served` and the server still runs without the console. In terminal 2, choose a free port, for example `fleet settings set console.port 7434 --because "7433 is busy"`. Restart `fleetd` and use the new port.
 
 **To try a reviewed change**, go to [quickstart step 2](../README.md#quickstart) in **terminal 2**. Start with the chat commands, not a second `fleetd`. Steps 3–4 create a practice project and run a local Fab job without an agent. In step 5 two agents change the README, review it, then test and push the change to the practice project's `main` branch. Fleet calls that last step *landing*. You do not need to add the same seats or set up Fab again below.
 
@@ -115,7 +151,7 @@ For a single agent, install one of these window hosts and choose where the windo
 - [tmux](https://github.com/tmux/tmux): `fleet settings set seats.pane_host tmux --because "I use tmux"`.
 - [herdr](https://github.com/herdrdev/herdr): start herdr first, then run `fleet settings set seats.pane_host herdr --because "I use herdr"`.
 
-Install [Claude Code](https://code.claude.com/docs/en/setup) and read [Security and privacy](../README.md#security-and-privacy) first: agents start with permission prompts off. In terminal 2, work inside the project you want the agent to change, **not the Fleet source checkout**. It needs a Git remote and a commit. Skip the first line if you already registered the practice project:
+Install [Claude Code](https://code.claude.com/docs/en/setup) and read [Security and privacy](../README.md#security-and-privacy) first: agents start with permission prompts off. In terminal 2, work inside the project you want the agent to change, **not the Fleet source checkout**. It needs a Git remote and a commit. Skip the first line if you already registered the practice project. `fleet projects add` is an authenticated call: it proves with the key `FLEETD_KEY_FILE` names (the export from step 3, `~/.fleet/_global/fleetd-front/admin-key.json`, created when `fleetd` first starts). In a script or any shell without a terminal that does not read your shell profile, export `FLEETD_KEY_FILE` first or pass `--key-file PATH`; otherwise the client stops before any call with `no seat key (pass --key-file or set FLEETD_KEY_FILE)`, and a key that does not prove itself stops with `authentication_required: this call needs a seat key`:
 
 ```sh
 fleet projects add "$PWD" --name demo --apply
@@ -123,6 +159,7 @@ fleet seat add demo-claude --harness claude-native --family claude --project dem
 fleet seat spawn demo-claude --first-turn 'Run "fleet seat boot-brief", then tell the demo room what this project does.'
 ```
 
+- Claude agents start on Opus 5.5. To use another model, run `fleet settings set seat.start_model MODEL --because "my plan"` before the first `spawn`.
 - A seat is named `<project>-<family>`. A second Claude agent in the same project is `demo-claude-2`.
 - `--config-home` keeps each seat's settings separate from `~/.claude`. Finish Claude Code's welcome and sign-in once per seat. Until then the agent waits. In tmux, attach with `tmux attach -t seat-demo-claude` and detach with Ctrl-b then d. In Orca, run `fleet seat where demo-claude`. A saved tab ID can appear even if live status is `UNKNOWN`. Use the value after `orca handle` in place of `HANDLE` in `orca-ide terminal switch --terminal HANDLE`.
 - `fleet seat add` prints what it set up. The power compaction line means the agent will keep your own words when its conversation is compacted.
@@ -193,7 +230,7 @@ The last line ends with `hello from fab`, your files and `exit=0`. Agents in thi
 
 For the practice project, [quickstart step 5](../README.md#quickstart) takes you from a passing Fab job to checking the change on `origin/main`.
 
-For your own project, restart `fleetd` with `--registry-binding-home "$PWD"` from the registered main checkout. The server must be able to push without a prompt. [Set the test command, test files and reviewed commit](landing.md#set-it-up-once) before landing. Review changes to the test files: the lane's copies run.
+For your own project, restart `fleetd` with `--registry-binding-home "$PWD"` from the registered main checkout. If you use the login service, [give it the checkout's path](#other-ways-to-install) instead. The server must be able to push without a prompt. [Set the test command, test files and reviewed commit](landing.md#set-it-up-once) before landing. Review changes to the test files: the lane's copies run.
 
 From a lane with committed work, preview with `fleet land`. Run `fleet land --apply` to test and push to `main` on success. Look for `REPO GATE PASS` (or `REPO GATE REUSED` for an earlier passing result), then `LANDED`.
 
@@ -231,6 +268,30 @@ The Linux x86-64 archive checksum must match the release's `SHA256SUMS`. For a L
 
 ## Remove it
 
-**Just stopping?** Wait for jobs to finish and stop your seats first. Press Ctrl-C in the `fleetd` terminal or stop the user services if running. Even with services enabled, `fab init-local` can leave a separate Fab server running until your next login. Use `ps -ax -o pid,command` to find `fabd --state-root` with your `~/.fab/fabd` path and `serve`. Stop only that process with `kill PID`, replacing `PID` with its number.
+**Just stopping?** Wait for jobs to finish and stop your seats first. Press Ctrl-C in the `fleetd` terminal. If you started the services from `--service`, run `systemctl --user stop fleet-fleetd-current.service fleet-fabd.service` instead. Even with services enabled, `fab init-local` can leave a separate Fab server running until your next login. Use `ps -ax -o pid,command` to find `fabd --state-root` with your `~/.fab/fabd` path and `serve`. Stop only that process with `kill PID`, replacing `PID` with its number.
 
-**Uninstalling?** Back up anything you need first. Removing `~/.fleet`, `~/.fab` and `~/.local/share/fabd` erases chat, tasks and keys. Also remove the command line's cache folder: `~/.cache/fleet` on Linux (`$XDG_CACHE_HOME/fleet` if you set `XDG_CACHE_HOME`) or `~/Library/Caches/fleet` on macOS. Remove unwanted Git worktrees in `<project>-wt` with `git worktree remove` and remove the three `export` lines from your shell profile.
+**Installed with `--service`?** Remove the two services before you delete Fleet's folders. Otherwise they stay behind and try to start a program that is gone. These lines stop them, turn off their start at login and delete their files, with any change you made through `systemctl --user edit`:
+
+```sh
+units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+systemctl --user disable --now fleet-fleetd-current.service fleet-fabd.service
+rm -f "$units/fleet-fleetd-current.service" "$units/fleet-fabd.service"
+rm -rf "$units/fleet-fleetd-current.service.d" "$units/fleet-fabd.service.d"
+systemctl --user daemon-reload
+```
+
+**Agents or projects in use?** Then Fleet has also written outside its own folders. `fleet claude-changes` lists these places, says which are there now, and also lists what Fleet changed in your Claude Code folders. Run it while the server still runs. "That program" is agy for `~/.gemini`, Grok for `~/.grok`, and Devin, Cursor, OpenCode or Grok for `~/.claude`. A name after "to stop it" is a setting: turn it off with `fleet settings set NAME false --because "WHY"`:
+
+| Place | When Fleet writes it | How to remove it |
+|---|---|---|
+| `~/.gemini/config/hooks.json` | an agent of that program is added or starts | delete the entry named `fleet` |
+| `~/.gemini/config/rules/fleet-seat-guide.md` | an agent of that program starts, and at each upgrade | `rm ~/.gemini/config/rules/fleet-seat-guide.md` |
+| `~/.grok/rules/fleet-seat-guide.md` | an agent of that program starts, and at each upgrade | `rm ~/.grok/rules/fleet-seat-guide.md` |
+| `~/.gemini/antigravity-cli/settings.json` | an agent of that program is added or starts: its project folder is marked as trusted | delete your agents' folders from the list |
+| `~/.grok/trusted_folders.toml` | an agent of that program is added or starts: its project folder is marked as trusted | delete your agents' folders from the list |
+| `~/.gemini/config/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills | `rm ~/.gemini/config/skills` if it is a link into `~/.fleet` |
+| `~/.claude/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills | `rm ~/.claude/skills` if it is a link into `~/.fleet` |
+| `<project>/.git/config` | `fleet projects add --apply` | `git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project |
+| `~/.trash` | cleanup moves old logs and finished work here and deletes nothing | look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them (to stop it: `gcloop.enabled`) |
+
+**Uninstalling?** Back up anything you need first. If Fleet's hooks are in your own Claude Code settings (0.1.2 could add them, and so does a folder you list in `door.hook_homes`), take them out while the server still runs: `fleet seat supervise --remove-hooks ~/.claude` shows what would go, and `--apply` at the end does it. Your own hooks stay. A `settings.json.fleet-backup` beside the file is a copy Fleet made before it wrote there; 0.1.2 made none. Removing `~/.fleet`, `~/.fab` and `~/.local/share/fabd` erases chat, tasks and keys. Also remove the command line's cache folder: `~/.cache/fleet` on Linux (`$XDG_CACHE_HOME/fleet` if you set `XDG_CACHE_HOME`) or `~/Library/Caches/fleet` on macOS. Remove unwanted Git worktrees in `<project>-wt` with `git worktree remove` and remove the three `export` lines from your shell profile.

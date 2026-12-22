@@ -98,6 +98,25 @@ fn opted_out(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn
 /// `model_source` of a model named at enrolment (`fleet seat add --model M`): the operator's choice for this seat.
 pub const ENROLLED_MODEL: &str = "add";
 
+/// `model_chosen_by` of a launch record an interactive `/model` in the seat's own pane wrote (model.rs
+/// `record_live_selection`): an echo of a switch, never a choice a start reads.
+pub const CHOSEN_INTERACTIVELY: &str = "interactive";
+
+/// The model `fleet seat model <seat> <model>` chose for this seat, else None: a launch record (`model_source:
+/// launch`) the verb stamped `model_chosen_at`, whose chooser is not [`CHOSEN_INTERACTIVELY`]. The verb's answer
+/// says "relaunch, rehome and wake resume on it", and it is refused to any caller but the seat, its lead or a
+/// `seats.manage` holder, so it is a choice like an enrolment's. A record with no `model_chosen_at` is no such
+/// choice.
+pub(super) fn verb_chosen(record: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    let text = |key: &str| record.get(key).and_then(serde_json::Value::as_str);
+    let stamped = record.get("model_chosen_at").is_some_and(|v| !v.is_null());
+    (text("model_source") == Some("launch") && stamped && text("model_chosen_by") != Some(CHOSEN_INTERACTIVELY))
+        .then(|| text("model"))
+        .flatten()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+}
+
 pub fn start_model(
     record: &serde_json::Map<String, serde_json::Value>,
     settings: &dyn Settings,
@@ -114,6 +133,9 @@ pub fn start_model(
     }
     if let Some(opted) = opted_out(record, settings) {
         return Some(opted);
+    }
+    if let Some(chosen) = verb_chosen(record) {
+        return Some(chosen.to_owned());
     }
     if text("model_source") == Some(ENROLLED_MODEL) {
         if let Some(enrolled) = text("model").map(str::trim).filter(|m| !m.is_empty()) {

@@ -28,10 +28,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 const PROBE_BYTES: u64 = 64;
 
 /// Maximum number of room span indexes held simultaneously in memory.
-pub(crate) const MAX_HELD_ROOMS: usize = 256;
+pub(crate) const MAX_HELD_ROOMS: usize = 2048;
 
-/// Maximum total heap bytes across all held room span indexes (16 MiB).
-pub(crate) const MAX_HELD_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum total heap bytes across all held room span indexes (32 MiB).
+pub(crate) const MAX_HELD_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Byte range `[at, at + len)` of one JSONL line inside a room file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +110,7 @@ struct HeldIndex {
     len: u64,
     mtime_sec: i64,
     mtime_nsec: i64,
+    stamp: Option<crate::statkey::Stamp>,
     probe: Vec<u8>,
     spans: Vec<RowSpan>,
     by_id: HashMap<Box<str>, IdPos>,
@@ -140,6 +141,7 @@ impl HeldIndex {
             len: 0,
             mtime_sec,
             mtime_nsec,
+            stamp: None,
             probe: Vec::new(),
             spans: Vec::new(),
             by_id: HashMap::new(),
@@ -619,6 +621,11 @@ fn with_synced<T>(
     let tail = sync_from_offset(&file, &mut h, size)?;
     h.mtime_sec = mtime_sec;
     h.mtime_nsec = mtime_nsec;
+    h.stamp = if h.len == size && tail.chat_row.is_none() && !tail.non_empty_line {
+        crate::statkey::checked_stamp_of(&meta)
+    } else {
+        None
+    };
 
     let out = f(&file, &h, &tail)?;
 
@@ -778,6 +785,48 @@ pub(crate) fn find_reply_target_path(path: &Path, reply_to_id: &str) -> Result<O
     Ok(res)
 }
 
+/// Whether `path` already has a warm span index held in memory (so querying `span_index` is O(delta)).
+pub(crate) fn is_warm_path(path: &Path) -> bool {
+    hold()
+        .lock()
+        .ok()
+        .is_some_and(|all| all.rooms.contains_key(path))
+}
+
+/// Return true if any valid `ChatRow` in `room` carries `id`, consulting `rowindex` before
+/// cold-indexing a large uncached room into `span_index`.
+pub(crate) fn has_row_id_fast(store: &ChatStore, room: &str, id: &str) -> Result<bool> {
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let path = store.room_path(room);
+    if !is_warm_path(&path) {
+        if let Some((file, meta)) = open_room_regular(&path)? {
+            if let Some(spans) = crate::rowindex::lookup_id_spans_if_clean(
+                store,
+                room,
+                &file,
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                id,
+            ) {
+                for (off, end) in spans {
+                    if let Ok(row) = read_chat_row_at(&file, RowSpan { at: off, len: end - off }) {
+                        if row.id.as_deref() == Some(id) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+    has_row_id_path(&path, id)
+}
+
 /// Return true if any valid `ChatRow` in `path` carries `id`.
 pub(crate) fn has_row_id_path(path: &Path, id: &str) -> Result<bool> {
     let Some(found) = with_synced(path, |_file, h, tail| {
@@ -893,7 +942,34 @@ pub(crate) struct SpanSummary {
 }
 
 /// Compute `(rows, last_ts, last_from)` incrementally without re-reading the room file.
+/// Uses a settled 2 s `symlink_metadata` fast-path so unchanged rooms return in 0 read bytes
+/// without opening the file or running the 128-byte probe.
 pub(crate) fn room_summary_path(path: &Path) -> Result<SpanSummary> {
+    if let Some(settled_stamp) = crate::statkey::settled(path) {
+        let slot = {
+            let mut all = hold().lock().unwrap_or_else(|e| e.into_inner());
+            all.tick = all.tick.wrapping_add(1);
+            let tick = all.tick;
+            all.rooms.get_mut(path).map(|e| {
+                e.2 = tick;
+                Arc::clone(&e.0)
+            })
+        };
+        if let Some(slot) = slot {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = guard.as_ref().filter(|h| h.stamp == Some(settled_stamp)) {
+                let (last_ts, last_from) = match &h.last_meta {
+                    Some((ts, from)) => (Some(ts.to_string()), Some(from.to_string())),
+                    None => (None, None),
+                };
+                return Ok(SpanSummary {
+                    rows: h.spans.len(),
+                    last_ts,
+                    last_from,
+                });
+            }
+        }
+    }
     let Some(sum) = with_synced(path, |_file, h, tail| {
         let rows = h.spans.len() + usize::from(tail.chat_row.is_some());
         let (last_ts, last_from) = if let Some(t) = &tail.chat_row {
@@ -909,6 +985,44 @@ pub(crate) fn room_summary_path(path: &Path) -> Result<SpanSummary> {
         return Ok(SpanSummary { rows: 0, last_ts: None, last_from: None });
     };
     Ok(sum)
+}
+
+/// Find the FIRST JSON-object row with string `"id" == id` in `room`, consulting `rowindex`
+/// before cold-indexing a large uncached room into `span_index` (`postop::commit`, `ackop::row_of`).
+pub(crate) fn find_first_obj_by_id_fast(
+    store: &ChatStore,
+    room: &str,
+    id: &str,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let path = store.room_path(room);
+    if !is_warm_path(&path) {
+        if let Some((file, meta)) = open_room_regular(&path)? {
+            if let Some(spans) = crate::rowindex::lookup_id_spans_if_clean(
+                store,
+                room,
+                &file,
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                id,
+            ) {
+                for (off, end) in spans {
+                    if let Some(obj) = read_json_obj_at(&file, RowSpan { at: off, len: end - off })? {
+                        if obj.get("id").and_then(serde_json::Value::as_str) == Some(id) {
+                            return Ok(Some(obj));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+    }
+    find_first_obj_by_id_path(&path, id)
 }
 
 /// Find the FIRST JSON-object row with string `"id" == id` (matching `rows::Checked::matching`),
@@ -1183,6 +1297,57 @@ pub(crate) fn pull_start_for_ids_path(
     Ok(ans)
 }
 
+/// Read legacy in-room ack JSON objects whose `ack_ids` intersect `ids` (`ackop.rs`).
+/// On a cold room whose `rowindex` places every target row within `COLD_TAIL_CAP` of EOF, scans
+/// only from the earliest target row's end offset to EOF via `delivery::RoomTailCache` (an in-room
+/// ack can only arrive after its target row exists) instead of cold-indexing the entire room.
+pub(crate) fn legacy_ack_rows_for_ids_fast(
+    store: &ChatStore,
+    room: &str,
+    ids: &[String],
+) -> Result<Vec<crate::render::Row>> {
+    const COLD_TAIL_CAP: u64 = 256 * 1024;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = store.room_path(room);
+    if !is_warm_path(&path) {
+        if let Some((file, meta)) = open_room_regular(&path)? {
+            let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+            let mut min_end: Option<u64> = None;
+            let mut all_found = true;
+            for id in ids {
+                match crate::rowindex::lookup_id_spans_if_clean(store, room, &file, dev, ino, size, id) {
+                    Some(spans) if !spans.is_empty() => {
+                        let first_end = spans[0].1;
+                        min_end = Some(min_end.map_or(first_end, |cur| cur.min(first_end)));
+                    }
+                    _ => {
+                        all_found = false;
+                        break;
+                    }
+                }
+            }
+            if all_found {
+                if let Some(from) = min_end.filter(|&e| size.saturating_sub(e) <= COLD_TAIL_CAP) {
+                    if let Some(tail) = crate::delivery::read_range_from_cached(&path, dev, ino, from, COLD_TAIL_CAP) {
+                        let mut out = Vec::new();
+                        for row in crate::rows::parse(&tail).rows {
+                            if crate::render::ack_ids(&row).iter().any(|a| ids.contains(a)) {
+                                out.push(row);
+                            }
+                        }
+                        return Ok(out);
+                    }
+                }
+            }
+        } else {
+            return Ok(Vec::new());
+        }
+    }
+    legacy_ack_rows_for_ids_path(&path, ids)
+}
+
 /// Read only legacy in-room ack JSON objects whose `ack_ids` intersect `ids` (`ackop.rs`).
 pub(crate) fn legacy_ack_rows_for_ids_path(
     path: &Path,
@@ -1286,6 +1451,51 @@ fn find_id_ord(h: &HeldIndex, tail: &TailOverlay, id: &str) -> Option<usize> {
         .as_ref()
         .filter(|t| t.id.as_deref() == Some(id))
         .map(|_| h.spans.len())
+}
+
+/// The one row ord an anchor names, by the same rule every id-taking read uses (`locate::resolve`):
+/// an exact id wins; else an unambiguous prefix of at least 4 characters; a shared prefix is
+/// Ambiguous and no match is Absent, never a guess. A room read prints each id cut at `ID_SHOWN`
+/// (8 chars), so a continuation copied from a read is a prefix, not the whole id.
+enum Anchor {
+    One(usize),
+    Absent,
+    Ambiguous,
+}
+
+fn find_anchor(h: &HeldIndex, tail: &TailOverlay, anchor: &str) -> Anchor {
+    if let Some(pos) = h.by_id.get(anchor) {
+        return Anchor::One(pos.first as usize);
+    }
+    let tail_ord = h.spans.len();
+    if tail.chat_row.as_ref().is_some_and(|t| t.id.as_deref() == Some(anchor)) {
+        return Anchor::One(tail_ord);
+    }
+    let mut hit: Option<usize> = None;
+    if anchor.chars().count() >= 4 {
+        for (id, pos) in &h.by_id {
+            if id.starts_with(anchor) {
+                match hit {
+                    Some(had) if had != pos.first as usize => return Anchor::Ambiguous,
+                    Some(_) => {}
+                    None => hit = Some(pos.first as usize),
+                }
+            }
+        }
+        if let Some(t) = &tail.chat_row {
+            if t.id.as_deref().is_some_and(|id| id.starts_with(anchor)) {
+                match hit {
+                    Some(had) if had != tail_ord => return Anchor::Ambiguous,
+                    Some(_) => {}
+                    None => hit = Some(tail_ord),
+                }
+            }
+        }
+    }
+    match hit {
+        Some(ord) => Anchor::One(ord),
+        None => Anchor::Absent,
+    }
 }
 
 fn reply_count_for(h: &HeldIndex, tail: &TailOverlay, id: &str) -> usize {
@@ -1503,12 +1713,13 @@ pub(crate) fn read_window_for_display_path(
             let reason = if let Some(f) = &fault {
                 Some(f.clone())
             } else {
-                match find_id_ord(h, tail, anchor) {
-                    Some(idx) => {
+                match find_anchor(h, tail, anchor) {
+                    Anchor::One(idx) => {
                         since = idx + 1;
                         None
                     }
-                    None => Some("anchor absent".into()),
+                    Anchor::Ambiguous => Some("anchor ambiguous".into()),
+                    Anchor::Absent => Some("anchor absent".into()),
                 }
             };
             if let Some(reason) = reason {

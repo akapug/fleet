@@ -215,6 +215,28 @@ func TestHubPortCarrierForwardsToThePlacedNodeAndEndsWithTheJob(t *testing.T) {
 	}
 }
 
+// The forward holds the job to one node, so a pin that may move is refused where the flags are read. The preview took it,
+// a carrier started, and only the submit refused the pair.
+func TestHubPortWithFallbackIsRefusedBeforeAnythingIsAsked(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fabd := &hubPortFabd{}
+	fabd.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(rig.ports[0]), "--fallback", "--quiet", "--", "true"})
+	if code != 1 || !strings.Contains(stderr, "--hub-port cannot be used with --fallback") {
+		t.Fatalf("exit=%d stderr=%q, want 1 naming both flags", code, stderr)
+	}
+	fabd.mu.Lock()
+	defer fabd.mu.Unlock()
+	if len(fabd.previews) != 0 || len(fabd.submits) != 0 {
+		t.Fatalf("previews=%d submits=%d, want none asked", len(fabd.previews), len(fabd.submits))
+	}
+}
+
 func TestHubPortCarrierRefusesANonLoopbackNodeListener(t *testing.T) {
 	hubPortEnv(t)
 	repoDir, tree := initGitBranchRepo(t, "main")

@@ -158,8 +158,8 @@ impl Pending<'_> {
         }
     }
 
-    fn owed_items(&self, seat: &str, lane_shown: &BTreeMap<String, Line>) -> (Vec<Item>, Vec<crate::pending::Fault>, i64) {
-        let (rows, failed) = roster::roster_checked(self.store);
+    fn owed_items(&self, seat: &str, lane_shown: &BTreeMap<String, Line>, v: &Verifier) -> (Vec<Item>, Vec<crate::pending::Fault>, i64) {
+        let (rows, failed) = roster::roster_checked_shared(self.store);
         let now = crate::readop::now_epoch();
         let mut names = vec![seat.to_string()];
         for a in roster::aliases_for(self.store, seat).into_iter().chain(roster::alias_names(seat, &rows, now)) {
@@ -196,7 +196,6 @@ impl Pending<'_> {
         let mut memo = ConsumeMemo::new(&rows);
         let seats: Option<BTreeSet<String>> = (!failed).then(|| keys.keys().cloned().collect());
         let owners = self.owner_names();
-        let v = Verifier::new(self.store);
         let mut items: Vec<Item> = Vec::new();
         let mut acks_by_room: BTreeMap<String, BTreeMap<(String, String), String>> = BTreeMap::new();
         for owe in &owes {
@@ -208,12 +207,12 @@ impl Pending<'_> {
             }
             let Some(rc) = recipient_for(m, is_dm, &me, &names, &keys) else { continue };
             let acks = acks_by_room.entry(room.clone()).or_insert_with(|| {
-                let (acts, _f) = crate::pending::ack_acts(self.store, &room);
+                let (acts, _f) = crate::pending::ack_acts_shared(self.store, &room);
                 let mut map = BTreeMap::new();
-                for x in acts {
-                    let sender = canonical(get(&x, "from")).unwrap_or_default();
+                for x in acts.iter() {
+                    let sender = canonical(get(x, "from")).unwrap_or_default();
                     let state = x.get("ackstate").and_then(Value::as_str).unwrap_or("done").to_string();
-                    for a in crate::render::ack_ids(&x) {
+                    for a in crate::render::ack_ids(x) {
                         map.insert((a, sender.clone()), state.clone());
                     }
                 }
@@ -223,7 +222,7 @@ impl Pending<'_> {
             let st = self.consume_state(m, owe, &rc, acks, &mut memo, failed, &mut row_faults);
             faults.extend(row_faults);
             let text = get(m, "text");
-            if st == "acted" || (st == "seen" && address::declared_fyi(text) && !address::declared_act(text)) {
+            if st == "acted" || st == "baselined" || (st == "seen" && address::declared_fyi(text) && !address::declared_act(text)) {
                 continue;
             }
             let id = get(m, "id").to_string();
@@ -261,9 +260,9 @@ impl Pending<'_> {
                 state,
                 ts: m.get("ts").cloned(),
                 text: body,
-                next: self.next_step(m, &room, &own, &names, &v),
+                next: self.next_step(m, &room, &own, &names, v),
                 room,
-                cls: self.class_of(m, &names, seats.as_ref(), &owners, &v),
+                cls: self.class_of(m, &names, seats.as_ref(), &owners, v),
                 row: m.clone(),
                 folded: None,
             });
@@ -271,16 +270,28 @@ impl Pending<'_> {
         (items, faults, now)
     }
 
-    /// Count owed inbox rows per seat in one batch pass over `owedindex::query_batch`, matching
-    /// [`Self::owed_items`]'s recipient, DM-privacy, ack, and seen-FYI rules. Returns `None` for any
-    /// seat whose roster, owed index, ack file, or cursor read hit a fault (fail-closed: never `Some(0)`).
-    pub fn owed_counts(&self, seats: &[String]) -> BTreeMap<String, Option<i64>> {
+    /// Whether `frm` is a machine/service sender (never an owner, and either a known machine/service sender
+    /// or absent from the seat roster — matching [`Self::class_of`]).
+    fn is_service_sender(&self, frm: &str, keys: &BTreeMap<String, String>, owners: &[String]) -> bool {
+        let frm = frm.trim();
+        if frm.is_empty() {
+            return true;
+        }
+        if owners.contains(&frm.to_lowercase()) {
+            return false;
+        }
+        crate::store::is_service_name(self.settings, frm)
+            || !keys.contains_key(&canonical(frm).unwrap_or_default())
+    }
+
+    /// Batch pass over `owedindex::query_batch` returning `(count, oldest_epoch)` per seat, or `Err(why)` on any fault.
+    fn owed_batch(&self, seats: &[String], require_age: bool, comms_liveness: bool) -> BTreeMap<String, Result<(i64, Option<f64>), String>> {
         if seats.is_empty() {
             return BTreeMap::new();
         }
         let (rows, failed) = roster::roster_checked_shared(self.store);
         if failed {
-            return seats.iter().map(|s| (s.clone(), None)).collect();
+            return seats.iter().map(|s| (s.clone(), Err("chat roster did not read".into()))).collect();
         }
         let now = crate::readop::now_epoch();
         let mut seat_meta: Vec<(String, Vec<String>, BTreeSet<String>)> = Vec::with_capacity(seats.len());
@@ -303,63 +314,139 @@ impl Pending<'_> {
             seat_meta.push((seat.clone(), names, my_lanes));
         }
         let mut batch_faults = Vec::new();
-        let owed_batches = crate::owedindex::query_batch(self.store, &queries, &mut batch_faults);
+        let owed_batches = crate::owedindex::query_batch_meta_with(self.store, &queries, comms_liveness, &mut batch_faults);
         let keys = roster_keys(&rows);
+        let owners = comms_liveness.then(|| self.owner_names());
         let mut memo = ConsumeMemo::new(&rows);
-        type AckStates = BTreeMap<(String, String), String>;
-        let mut acks_by_room: BTreeMap<String, (AckStates, Option<String>)> = BTreeMap::new();
+        let mut acks_by_room: std::collections::HashMap<String, (std::sync::Arc<crate::pending::AckMap>, Option<String>)> =
+            std::collections::HashMap::new();
         let mut out = BTreeMap::new();
         for ((seat, names, my_lanes), raw_owes) in seat_meta.into_iter().zip(owed_batches) {
+            let mut dm_allowed_memo: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
             let owes: Vec<_> = raw_owes
                 .into_iter()
-                .filter(|o| crate::readop::dm_row_party_allowed(self.store, &my_lanes, None, &o.room, &o.row, false))
+                .filter(|o| {
+                    let s = crate::store::slug(&o.room);
+                    if !s.starts_with(crate::store::DM_PREFIX) {
+                        return true;
+                    }
+                    *dm_allowed_memo
+                        .entry(s.clone())
+                        .or_insert_with(|| crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &s))
+                })
                 .collect();
             let touched_rooms: BTreeSet<String> = owes.iter().map(|o| crate::store::slug(&o.room)).collect();
             let mut seat_faults = batch_faults.clone();
             crate::readop::filter_dm_faults(self.store, &mut seat_faults, &my_lanes, &touched_rooms, false);
             let me = canonical(&seat).unwrap_or_else(|| seat.clone());
             let mut count = 0i64;
+            let mut oldest: Option<f64> = None;
             for owe in &owes {
-                let m = &owe.row;
                 let room = &owe.room;
                 let is_dm = crate::store::slug(room).starts_with(crate::store::DM_PREFIX);
-                if names_match(get(m, "from"), &names) {
+                if names_match(&owe.frm, &names) {
                     continue;
                 }
-                let Some(rc) = recipient_for(m, is_dm, &me, &names, &keys) else { continue };
-                let (acks, ack_fault) = acks_by_room.entry(room.clone()).or_insert_with(|| {
-                    let (acts, fault) = crate::pending::ack_acts_shared(self.store, room);
-                    let mut map = BTreeMap::new();
-                    for x in acts.iter() {
-                        let sender = canonical(get(x, "from")).unwrap_or_default();
-                        let state = x.get("ackstate").and_then(Value::as_str).unwrap_or("done").to_string();
-                        for a in crate::render::ack_ids(x) {
-                            map.insert((a, sender.clone()), state.clone());
-                        }
+                if comms_liveness {
+                    if owe.closed_meld_outcome || owe.room_meld_closed {
+                        continue;
                     }
-                    (map, fault)
-                });
+                    if self.is_service_sender(&owe.frm, &keys, owners.as_deref().unwrap_or(&[])) {
+                        continue;
+                    }
+                }
+                let rc = if let Some(m) = &owe.row {
+                    recipient_for(m, is_dm, &me, &names, &keys)
+                } else if is_dm {
+                    if owe.has_dm {
+                        owe.to.iter().find(|c| names_match(c, &names)).cloned()
+                    } else {
+                        Some(me.clone())
+                    }
+                } else {
+                    owe.to
+                        .iter()
+                        .find_map(|c| names_match(c, &names).then(|| keys.get(c)).flatten().cloned())
+                };
+                let Some(rc) = rc else { continue };
+                let (acks, ack_fault) = acks_by_room
+                    .entry(room.clone())
+                    .or_insert_with(|| crate::pending::ack_map_shared(self.store, room));
                 if let Some(why) = ack_fault {
                     seat_faults.push(crate::pending::Fault { kind: "acks".into(), r#where: room.clone(), reason: why.clone() });
                 }
                 let mut row_faults = Vec::new();
-                let st = self.consume_state(m, owe, &rc, acks, &mut memo, false, &mut row_faults);
+                let st = self.consume_state_meta(
+                    room,
+                    owe.dev,
+                    owe.ino,
+                    owe.end,
+                    &owe.rid,
+                    &owe.frm,
+                    owe.ts_epoch,
+                    &rc,
+                    acks,
+                    &mut memo,
+                    false,
+                    &mut row_faults,
+                );
                 seat_faults.extend(row_faults);
-                let text = get(m, "text");
-                if st == "acted" || (st == "seen" && address::declared_fyi(text) && !address::declared_act(text)) {
+                if st == "acted" || st == "baselined" || (st == "seen" && owe.declared_fyi_only) {
                     continue;
                 }
+                if comms_liveness && st == "seen" {
+                    if !owe.explicit_ask {
+                        continue;
+                    }
+                    if let Some(m) = &owe.row {
+                        let is_dm_act = is_dm && !owe.has_dm && address::declared_act(get(m, "text"));
+                        if !(is_ask(m, &names) || crate::pending::is_invite(m, &names) || is_dm_act) {
+                            continue;
+                        }
+                    }
+                }
                 count += 1;
+                if let Some(at) = owe.ts_epoch.map(|s| s as f64) {
+                    oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
+                } else if require_age {
+                    seat_faults.push(crate::pending::Fault { kind: "timestamp".into(), r#where: room.clone(), reason: "owed row has no readable timestamp".into() });
+                }
             }
-            out.insert(seat, seat_faults.is_empty().then_some(count));
+            let res = if seat_faults.is_empty() {
+                Ok((count, oldest))
+            } else {
+                Err(seat_faults.iter().map(|f| format!("{}: {}", f.r#where, f.reason)).collect::<Vec<_>>().join("; "))
+            };
+            out.insert(seat, res);
         }
         out
+    }
+
+    /// Count owed inbox rows per seat in one batch pass over `owedindex::query_batch`, matching
+    /// [`Self::owed_items`]'s recipient, DM-privacy, ack, and seen-FYI rules. Returns `None` for any
+    /// seat whose roster, owed index, ack file, or cursor read hit a fault (fail-closed: never `Some(0)`).
+    pub fn owed_counts(&self, seats: &[String]) -> BTreeMap<String, Option<i64>> {
+        self.owed_batch(seats, false, false).into_iter().map(|(s, r)| (s, r.ok().map(|(c, _)| c))).collect()
+    }
+
+    /// Oldest unanswered owed inbox row timestamp (epoch seconds) per seat in one batch pass, or `Err(why)` on fault.
+    #[cfg(test)]
+    pub(crate) fn oldest_owed_at(&self, seats: &[String]) -> BTreeMap<String, Result<Option<f64>, String>> {
+        self.owed_batch(seats, true, false).into_iter().map(|(s, r)| (s, r.map(|(_, oldest)| oldest))).collect()
+    }
+
+    /// Oldest unanswered Layer-7 A2A comms row timestamp (epoch seconds) per seat in one batch pass, or `Err(why)` on fault.
+    /// Excludes baselined rows, machine/service broadcasts, closed melds, and already-seen non-ask mentions, while keeping
+    /// unread (`sent`) peer/owner addressed rows and unanswered peer/owner `[ACT]`/`[MELD-INVITE]` rows.
+    pub fn oldest_comms_owed_at(&self, seats: &[String]) -> BTreeMap<String, Result<Option<f64>, String>> {
+        self.owed_batch(seats, true, true).into_iter().map(|(s, r)| (s, r.map(|(_, oldest)| oldest))).collect()
     }
 
     /// The newest row the inbox lists UNREAD for `seat`, with its room (None for its DM lane) and its stamp: what the beacon
     /// pass types a pane seat's read for (beaconpass `rearm_pass`), so the pane wake and `fleet chat read --dm` name one set.
     pub(crate) fn newest_unread(&self, seat: &str) -> Option<(Row, Option<String>, f64)> {
-        let (items, _faults, _now) = self.owed_items(seat, &BTreeMap::new());
+        let v = Verifier::new(self.store);
+        let (items, _faults, _now) = self.owed_items(seat, &BTreeMap::new(), &v);
         let it = items.into_iter().filter(|it| it.state == "unread").max_by_key(|it| commit_key(&it.row).unwrap_or(0))?;
         let room = it.r#where.strip_prefix('#').map(str::to_owned);
         let at = epoch(it.ts.as_ref()).map_or(0.0, |s| s as f64);
@@ -372,8 +459,8 @@ impl Pending<'_> {
         -> (Vec<String>, BTreeMap<String, Vec<String>>) {
         let mut whole = BTreeMap::<String, Vec<String>>::new();
         let mut listed: Vec<(String, String, usize)> = Vec::new();
-        let (mut items, faults, now) = self.owed_items(seat, lane_shown);
         let v = Verifier::new(self.store);
+        let (mut items, faults, now) = self.owed_items(seat, lane_shown, &v);
         let named: Vec<String> = self.settings.words("chat.inbox_order").into_iter().filter(|c| CLASSES.contains(&c.as_str())).collect();
         let mut order: Vec<String> = Vec::new();
         for c in named.into_iter().chain(CLASSES.iter().map(|c| c.to_string())) {
@@ -508,5 +595,321 @@ impl Pending<'_> {
             out.push(format!("  FOLDED   {frm:<24} {} ({rooms}): {why}{span}", who.n));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use crate::store::ChatStore;
+    use serde_json::json;
+
+    #[test]
+    fn oldest_owed_at_and_owed_counts_avoid_disk_span_reads_with_exact_parity() {
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-chat-owed-batch-span-{}",
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat = root.join("chat");
+        let global = root.join("global");
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let settings = Settings::new(&global);
+
+        let seat_names: Vec<String> = (0..8).map(|i| format!("seat-{i}")).collect();
+        let mut roster = serde_json::Map::new();
+        for s in &seat_names {
+            roster.insert(s.clone(), json!({"last_seen": 1_797_100_000.0}));
+        }
+        roster.insert("sender-a".into(), json!({"last_seen": 1_797_100_000.0}));
+        std::fs::write(chat.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
+
+        // Populate 2 rooms + DM lanes with 160 owed rows across all 8 seats, including:
+        // - standard @mentions (with older & newer timestamps)
+        // - [FYI]-only rows already seen by last_seen (must be excluded!)
+        // - [FYI] + [ACT] rows already seen by last_seen (must stay owed!)
+        // - DM rows (with and without explicit `dm` field, and 1 custom `dm_display`)
+        // - withdrawn and done acks
+        // - 1 missing-ts row for seat-7 (must fail closed on require_age=true, count on require_age=false)
+        let mut main_lines = String::new();
+        for i in 0..80u64 {
+            let target = &seat_names[(i % 7) as usize];
+            let ts = format!("2026-12-10T00:{:02}:{:02}Z", (i / 60) % 60, i % 60);
+            let row = json!({
+                "id": format!("main-{i:04}"),
+                "from": "sender-a",
+                "ts": ts,
+                "text": format!("@{target} please check item {i} {}", "x".repeat(256)),
+            });
+            main_lines.push_str(&row.to_string());
+            main_lines.push('\n');
+        }
+        // FYI-only seen row for seat-0
+        main_lines.push_str(&json!({
+            "id": "fyi-only-0",
+            "from": "sender-a",
+            "ts": "2026-12-01T00:00:00Z",
+            "text": "@seat-0 [FYI] informational update only",
+        }).to_string());
+        main_lines.push('\n');
+        // FYI + ACT seen row for seat-1
+        main_lines.push_str(&json!({
+            "id": "fyi-act-1",
+            "from": "sender-a",
+            "ts": "2026-12-02T00:00:00Z",
+            "text": "@seat-1 [FYI] [ACT] action needed despite fyi",
+        }).to_string());
+        main_lines.push('\n');
+        // Self-sent row for seat-2 (older timestamp, must be ignored!)
+        main_lines.push_str(&json!({
+            "id": "self-2",
+            "from": "seat-2",
+            "ts": "2026-12-01T00:00:00Z",
+            "text": "@seat-2 self note",
+        }).to_string());
+        main_lines.push('\n');
+        // Row with missing ts for seat-7 (must fail closed on oldest_owed_at, count=1 on owed_counts)
+        main_lines.push_str(&json!({
+            "id": "no-ts-7",
+            "from": "sender-a",
+            "text": "@seat-7 missing timestamp row",
+        }).to_string());
+        main_lines.push('\n');
+        // Done ack clearing main-0000 for seat-0
+        main_lines.push_str(&json!({
+            "id": "ack-0000",
+            "from": "seat-0",
+            "ts": "2026-12-10T01:00:00Z",
+            "ack": "main-0000",
+            "ackstate": "done",
+            "text": "done",
+        }).to_string());
+        main_lines.push('\n');
+        std::fs::write(chat.join("main.jsonl"), &main_lines).unwrap();
+
+        // DM lane for seat-3 with an older DM row
+        let dm3 = dm_room("seat-3");
+        let dm3_path = store.room_path(&dm3);
+        if let Some(p) = dm3_path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(
+            &dm3_path,
+            format!(
+                "{}\n",
+                json!({
+                    "id": "dm-3-old",
+                    "from": "sender-a",
+                    "dm": "seat-3",
+                    "ts": "2026-12-05T00:00:00Z",
+                    "text": "direct message to seat-3",
+                })
+            ),
+        )
+        .unwrap();
+
+        // Warm the owed index once (matching resident steady state).
+        crate::owedindex::warm_index(&store);
+
+        let pending = Pending { store: &store, settings: &settings };
+        let spans_before = crate::owedindex::ROW_SPAN_READS.with(std::cell::Cell::get);
+        let oldest = pending.oldest_owed_at(&seat_names);
+        let counts = pending.owed_counts(&seat_names);
+        let spans_after = crate::owedindex::ROW_SPAN_READS.with(std::cell::Cell::get);
+        let span_delta = spans_after - spans_before;
+
+        // Exact semantic assertions:
+        let ts_2026_12_02 = fleetd_infra::time::strict_ts_epoch("2026-12-02T00:00:00Z").unwrap();
+        let ts_2026_12_05 = fleetd_infra::time::strict_ts_epoch("2026-12-05T00:00:00Z").unwrap();
+        let ts_main_7 = fleetd_infra::time::strict_ts_epoch("2026-12-10T00:00:07Z").unwrap();
+        // seat-0: main-0000 was acked, fyi-only-0 was seen+FYI-only -> oldest is main-0007 (i=7)
+        assert_eq!(oldest.get("seat-0"), Some(&Ok(Some(ts_main_7))), "seat-0 oldest: {oldest:?}");
+        assert_eq!(counts.get("seat-0"), Some(&Some(11)), "seat-0 count (12 - 1 acked, fyi-only excluded)");
+        // seat-1: fyi-act-1 has declared_act so it stays owed
+        assert_eq!(oldest.get("seat-1"), Some(&Ok(Some(ts_2026_12_02))), "seat-1 oldest: {oldest:?}");
+        assert_eq!(counts.get("seat-1"), Some(&Some(13)), "seat-1 count (12 + fyi-act-1)");
+        assert_eq!(oldest.get("seat-3"), Some(&Ok(Some(ts_2026_12_05))), "seat-3 oldest: {oldest:?}");
+        // seat-7: missing timestamp fails closed on oldest_owed_at, counts 1 on owed_counts
+        assert!(matches!(oldest.get("seat-7"), Some(Err(_))), "seat-7 missing ts must fail closed: {oldest:?}");
+        assert_eq!(counts.get("seat-7"), Some(&Some(1)), "seat-7 count");
+
+        // Zero-span-read perf bound: standard owed_batch calls must read 0 row spans from disk!
+        assert_eq!(
+            span_delta, 0,
+            "steady-state oldest_owed_at + owed_counts over 80+ owed rows must read 0 row spans from disk (read {span_delta})"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn baselined_rows_are_excluded_from_owed_inbox() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-chat-baselined-owed-{}",
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat = root.join("chat");
+        let global = root.join("global");
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let settings = Settings::new(&global);
+
+        let mut roster = serde_json::Map::new();
+        roster.insert("seat-a".into(), json!({"last_seen": 1_797_100_000.0}));
+        roster.insert("peer-b".into(), json!({"last_seen": 1_797_100_000.0}));
+        std::fs::write(chat.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
+
+        let dm = dm_room("seat-a");
+        let dm_path = store.room_path(&dm);
+        if let Some(p) = dm_path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let line = format!(
+            "{}\n",
+            json!({
+                "id": "dm-old-base",
+                "from": "peer-b",
+                "dm": "seat-a",
+                "ts": "2026-12-01T00:00:00Z",
+                "text": "[ACT] pre-join dm row",
+            })
+        );
+        std::fs::write(&dm_path, &line).unwrap();
+        let meta = std::fs::metadata(&dm_path).unwrap();
+        let cur_path = store.cursor_path(&dm, "seat-a");
+        if let Some(p) = cur_path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(
+            &cur_path,
+            json!({
+                "dev": meta.dev(),
+                "ino": meta.ino(),
+                "off": meta.len(),
+                "base": meta.len(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let pending = Pending { store: &store, settings: &settings };
+        let seats = vec!["seat-a".to_string()];
+        let oldest = pending.oldest_owed_at(&seats);
+        let counts = pending.owed_counts(&seats);
+        let v = Verifier::new(&store);
+        let (items, faults, _) = pending.owed_items("seat-a", &BTreeMap::new(), &v);
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        assert_eq!(oldest.get("seat-a"), Some(&Ok(None)), "baselined row must not be owed in oldest_owed_at: {oldest:?}");
+        assert_eq!(counts.get("seat-a"), Some(&Some(0)), "baselined row must not count in owed_counts: {counts:?}");
+        assert!(items.is_empty(), "baselined row must not appear in owed_items: {}", items.len());
+    }
+
+    #[test]
+    fn oldest_comms_owed_at_filters_noise_and_catches_real_a2a_breaks() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-chat-comms-owed-{}",
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat = root.join("chat");
+        let global = root.join("global");
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let settings = Settings::new(&global);
+
+        let mut roster = serde_json::Map::new();
+        for s in ["clean-seat", "unread-peer", "seen-act", "seen-invite", "cc-only", "peer-a"] {
+            roster.insert(s.into(), json!({"last_seen": 1_797_150_000.0}));
+        }
+        roster.insert("unread-peer".into(), json!({"last_seen": 1_796_000_000.0}));
+        std::fs::write(chat.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
+
+        // Noise for clean-seat:
+        // - machine/service senders (`bones`, `beacons`, `fab-queue-alarm-native`)
+        // - seen plain @mention from peer-a
+        // - closed meld outcome row (`MELD OUTCOME: ... [DONE]`)
+        // - seen [ACT] addressed to someone else (cc @cc-only)
+        // Real breaks:
+        // - unread ("sent") plain @mention to unread-peer
+        // - seen [ACT] to seen-act
+        // - seen [MELD-INVITE e:1] to seen-invite in an OPEN room
+        std::fs::write(
+            store.room_path("main"),
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                json!({"id": "m1", "from": "bones", "ts": "2026-12-10T00:00:00Z", "text": "@clean-seat [ACT] bones alert"}),
+                json!({"id": "m2", "from": "beacons", "ts": "2026-12-10T00:01:00Z", "text": "@clean-seat beacon wake"}),
+                json!({"id": "m3", "from": "fab-queue-alarm-native", "ts": "2026-12-10T00:02:00Z", "text": "@clean-seat queue alarm"}),
+                json!({"id": "m4", "from": "peer-a", "ts": "2026-12-10T00:03:00Z", "text": "@clean-seat plain seen mention"}),
+                json!({"id": "m5", "from": "peer-a", "ts": "2026-12-10T00:04:00Z", "text": "@clean-seat MELD OUTCOME: AGREED | BAR: green | FINDINGS: none | TIP: design | NEXT: none [DONE]"}),
+                json!({"id": "m6", "from": "peer-a", "ts": "2026-12-11T00:00:00Z", "text": "@seen-act [ACT] please fix this (cc @cc-only)"}),
+                json!({"id": "m7", "from": "peer-a", "ts": "2026-12-12T00:00:00Z", "text": "@unread-peer please look"}),
+                json!({"id": "m8", "from": "peer-a", "ts": "2026-12-11T01:00:00Z", "text": "@seen-invite [MELD-INVITE e:1] join open meld"}),
+            ),
+        )
+        .unwrap();
+
+        // Closed minted meld room with an unread [MELD-INVITE] to clean-seat (must be excluded!).
+        std::fs::write(
+            store.room_path("meld-1797000001-closed"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"id": "cm1", "from": "peer-a", "ts": "2026-12-10T00:00:00Z", "text": "@clean-seat [MELD-INVITE e:1] [MELD-SEED e:1] topic: closed [HOLD]"}),
+                json!({"id": "cm2", "from": "peer-a", "ts": "2026-12-10T00:05:00Z", "meld_marker": "DONE", "text": "[MELD e:1] MELD OUTCOME: AGREED | BAR: green | FINDINGS: none | TIP: design | NEXT: none [DONE]"}),
+                json!({"id": "cm3", "from": "clean-seat", "ts": "2026-12-10T00:06:00Z", "meld_marker": "DONE", "text": "[MELD e:1] MELD OUTCOME: AGREED | BAR: green | FINDINGS: none | TIP: design | NEXT: none [DONE]"}),
+            ),
+        )
+        .unwrap();
+
+        // Baselined DM row to clean-seat (must be excluded!).
+        let dm = dm_room("clean-seat");
+        let dm_path = store.room_path(&dm);
+        if let Some(p) = dm_path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(
+            &dm_path,
+            format!(
+                "{}\n",
+                json!({"id": "dm-b", "from": "peer-a", "dm": "clean-seat", "ts": "2026-12-09T00:00:00Z", "text": "[ACT] pre-join dm"})
+            ),
+        )
+        .unwrap();
+        let meta = std::fs::metadata(&dm_path).unwrap();
+        let cur_path = store.cursor_path(&dm, "clean-seat");
+        if let Some(p) = cur_path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(
+            &cur_path,
+            json!({"dev": meta.dev(), "ino": meta.ino(), "off": meta.len(), "base": meta.len()}).to_string(),
+        )
+        .unwrap();
+
+        let pending = Pending { store: &store, settings: &settings };
+        let seats: Vec<String> = ["clean-seat", "unread-peer", "seen-act", "seen-invite", "cc-only"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let got = pending.oldest_comms_owed_at(&seats);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let ts_act = fleetd_infra::time::strict_ts_epoch("2026-12-11T00:00:00Z").unwrap();
+        let ts_invite = fleetd_infra::time::strict_ts_epoch("2026-12-11T01:00:00Z").unwrap();
+        let ts_unread = fleetd_infra::time::strict_ts_epoch("2026-12-12T00:00:00Z").unwrap();
+
+        assert_eq!(got.get("clean-seat"), Some(&Ok(None)), "clean-seat must have no comms debt: {got:?}");
+        assert_eq!(got.get("cc-only"), Some(&Ok(None)), "seen CC bystander on another seat's [ACT] must not owe: {got:?}");
+        assert_eq!(got.get("unread-peer"), Some(&Ok(Some(ts_unread))), "unread peer row must break Layer 7: {got:?}");
+        assert_eq!(got.get("seen-act"), Some(&Ok(Some(ts_act))), "seen peer [ACT] must break Layer 7: {got:?}");
+        assert_eq!(got.get("seen-invite"), Some(&Ok(Some(ts_invite))), "seen peer [MELD-INVITE] in open room must break Layer 7: {got:?}");
     }
 }

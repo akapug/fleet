@@ -241,11 +241,12 @@ pub(crate) fn cmd_get(
         e.scope_label(),
         e.statement
     );
-    let fields: [(&str, &str); 11] = [
+    let fields: [(&str, &str); 12] = [
         ("gloss", &e.gloss),
         ("keywords", &e.keywords),
         ("gates", &e.gates),
         ("gate_probes", &e.gate_probes),
+        ("source", e.source()),
         ("domain", &e.display.domain),
         ("url", &e.display.reference_url),
         ("supersedes", &e.display.supersedes),

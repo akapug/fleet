@@ -130,6 +130,10 @@ if [ -n "$missing" ]; then
     printf 'install: install them, then run this command again; nothing was changed\n' >&2
     exit 1
 fi
+# Recommended, never required: cv, the session search agents reach for first (docs/install.md, "Recommended: cv").
+# Said at the first install only: an update is no time for it.
+have cv || [ -L "$runtime/live" ] || printf 'install: recommended, not found: cv, the session search agents use. Install it: %s\n' \
+    "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/emberian/cv/releases/latest/download/clustervision-installer.sh | sh" >&2
 
 if [ "$is_prebuilt" = 1 ]; then
     commit=$prebuilt_commit
@@ -190,8 +194,8 @@ elif [ "$already" = 0 ] && [ "$is_prebuilt" = 1 ]; then
         from="${FLEET_INSTALL_URL:-$prebuilt_url}/$prebuilt_file"
         printf 'install: downloading %s\n' "$from"
         curl -fL --retry 3 --progress-bar -o "$fetched/$prebuilt_file" "$from" || {
-            printf 'install: the download failed; nothing was changed\n' >&2
-            exit 1
+            [ "$?" != 23 ] || die "no room for the download in $fetched (is the disk full?)"
+            die 'the download failed, for the reason curl gives above'
         }
     fi
     actual_sha256=$(sha256_file "$fetched/$prebuilt_file" 2>/dev/null) || actual_sha256=''
@@ -220,6 +224,8 @@ elif [ "$already" = 0 ]; then
         sh "$root/scripts/stage-fleetd" --client "$built_fleetd" "$rel" "$built_fabd" >&2 || { rm -rf -- "$rel"; printf 'install: stage-fleetd failed; nothing is live from this run\n' >&2; exit 1; }
     fi
 fi
+was=$(readlink "$live" 2>/dev/null) || was=''
+was=${was##*/}
 if [ "$already" = 0 ]; then
     tmp_link="$runtime/.live.tmp.$$"
     rm -f -- "$tmp_link"
@@ -247,6 +253,7 @@ chmod 700 "$home/.fleet/_global/fleetd-front" "$home/.fleet/_global/seats" 2>/de
 # 4. Optional: two systemd user units when asked for.
 units="${XDG_CONFIG_HOME:-$home/.config}/systemd/user"
 for unit in fleet-fleetd-current.service fleet-fabd.service; do
+    case "$unit" in fleet-fabd.service) ;; *) server_unit=$unit ;; esac
     # Never replace a service someone already runs; a second run leaves the first run's units as they are.
     if [ "$service" = 1 ] && { [ -e "$units/$unit" ] || [ -L "$units/$unit" ]; }; then
         printf 'install: %s/%s exists already; no service file was written\n' "$units" "$unit" >&2
@@ -299,18 +306,92 @@ EOF
     printf 'install: `fab init-local` starts Fab the first time; its service takes over at your next login (or at boot, after `loginctl enable-linger`)\n'
 fi
 
+# The version a release folder names, as scripts/stage-fleetd stamps it on one line; nothing when it names none.
+version_of() {
+    _doc=''
+    [ ! -r "$1/artifact-manifest.json" ] || read -r _doc <"$1/artifact-manifest.json" || :
+    case "$_doc" in *'"package_version":"'*) _doc=${_doc#*'"package_version":"'}; printf '%s\n' "${_doc%%'"'*}" ;; esac
+}
+# Whether process $1, whose command is $2, still runs a release other than the one that is live now.
+runs_older() {
+    _exe=$(readlink "/proc/$1/exe" 2>/dev/null) || _exe=''
+    case "$_exe $2" in
+        */releases/"$commit"/*) return 1 ;;
+        */releases/*/bin/*) return 0 ;;
+        *) [ "$already" = 0 ] && [ -n "$was" ] ;;   # it does not say: older when this run changed the release
+    esac
+}
+# Whether the login service $1 runs process $2.
+service_of() {
+    [ "$os" = Linux ] && have systemctl && [ "$(systemctl --user show -p MainPID --value "$1" 2>/dev/null)" = "$2" ]
+}
+now=$(version_of "$rel")
 if [ "$already" = 1 ]; then
     printf 'install: nothing changed: %s is already staged and live\n' "$commit"
 else
-    printf 'install: release %s is live at %s\n' "$commit" "$live"
+    printf 'install: %srelease %s is live at %s\n' "${now:+Fleet $now: }" "$commit" "$live"
 fi
-if [ "$os" = 'Darwin' ]; then
+
+# 5. What still runs the release from before: a program keeps the files it started from until it is started again.
+restart=''
+if have ps; then
+    doc=''
+    [ ! -r "$home/.fleet/_global/fleetd-front/serve-phase.json" ] || read -r doc <"$home/.fleet/_global/fleetd-front/serve-phase.json" || :
+    pid=${doc#*'"pid":'}
+    [ "$pid" != "$doc" ] || pid=''
+    pid=${pid# }
+    pid=${pid%%[!0-9]*}
+    line=''
+    [ -z "$pid" ] || line=$(ps -p "$pid" -o args= 2>/dev/null) || line=''
+    case "$line" in
+        *fleetd*) if runs_older "$pid" "$line"; then
+            args=${line#*bin/fleetd}
+            [ "$args" != "$line" ] || args=${line#fleetd}
+            if service_of "$server_unit" "$pid"; then
+                restart="install:   the server: systemctl --user restart $server_unit
+"
+            else
+                restart="install:   the server (process $pid): press Ctrl-C in its terminal, then start it again there: fleetd$args
+"
+            fi
+        fi ;;
+    esac
+    line=$(ps -ax -o pid= -o args= 2>/dev/null | while read -r pid args; do
+        case "$args" in *"/bin/fabd --state-root $home/.fab/fabd serve"*) printf '%s %s\n' "$pid" "$args"; break ;; esac
+    done) || line=''
+    pid=${line%% *}
+    if [ -n "$pid" ] && runs_older "$pid" "${line#* }"; then
+        if service_of fleet-fabd.service "$pid"; then
+            restart="${restart}install:   Fab, once its jobs have ended: systemctl --user restart fleet-fabd.service
+"
+        else
+            restart="${restart}install:   Fab, once its jobs have ended: kill $pid (your next \`fab\` command starts it again)
+"
+        fi
+    fi
+fi
+if [ -n "$was" ] && [ "$already" = 0 ]; then
+    before=$(version_of "$runtime/releases/$was")
+    printf 'install: this home had %s; your chat, tasks, settings, seats and projects stay as they are\n' "${before:+Fleet }${before:-release $was}"
+    if [ -n "$before" ] && [ "$before" != "$now" ] && [ -x "$rel/bin/fleet-upgrade" ]; then
+        printf 'install: to go back to it: fleet-upgrade v%s\n' "$before"
+    fi
+fi
+if [ -n "$restart" ]; then
+    printf 'install: these still run the release from before, until you start them again:\n%s' "$restart"
+elif [ -n "$was" ] && [ "$already" = 0 ]; then
+    printf 'install: next: start the server with `fleetd`\n'
+fi
+if [ "${FLEET_ARTIFACT_ROOT:-}" = "$runtime" ] && [ -n "${FLEETD_KEY_FILE:-}" ]; then
+    printf 'install: this terminal has the three export lines already\n'
+    exit 0
+elif [ "$os" = 'Darwin' ]; then
     printf 'install: add these lines to your shell profile (~/.zshrc or ~/.zprofile), then open a new terminal:\n'
 else
     printf 'install: add these lines to your shell profile (~/.profile or ~/.bashrc), then open a new terminal:\n'
 fi
 printf '%s\n' "$profile_root_line" "$profile_path_line" "$profile_key_line"
-printf 'install: next: start the server in its own terminal with `fleetd`, then run `fab init-local` from your repository to set up Fab\n'
+[ -n "$was" ] || printf 'install: next: start the server in its own terminal with `fleetd`, then run `fab init-local` from your repository to set up Fab\n'
 # No daemon is required at install time. The client reads this home's settings without printing a sign-in token.
 console_url=$("$live/bin/fleetc" install-console-url)
 case "$console_url" in

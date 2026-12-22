@@ -7,6 +7,7 @@
 //!   finished_at   the job record's `finished_ms`
 //!   wait_s        started_at - submitted_at (admitted_at where it has not started): what the client's
 //!   "node admission acquired" line waited for
+//!   launch_wait   what that attempt then waited for before its command started (a source ship's turn), when it did
 
 use crate::store::{AttemptRecord, JobRecord, StoreSnapshot};
 use serde_json::{json, Map, Value};
@@ -55,6 +56,7 @@ pub fn rows(snap: &StoreSnapshot, readable: impl Fn(&JobRecord) -> bool, since_s
             "wait_s": begun.map(|b| round_ms((b - submitted).max(0.0))),
         });
         if let Some(why) = job.extra.get(crate::pass_overs::WAITED_ON_KEY) { row[crate::pass_overs::WAITED_ON_KEY] = why.clone(); }
+        if let Some(wait) = att.and_then(|a| a.extra.get(crate::engine::LAUNCH_WAIT_KEY)) { row[crate::engine::LAUNCH_WAIT_KEY] = wait.clone(); }
         row
     }).collect()
 }

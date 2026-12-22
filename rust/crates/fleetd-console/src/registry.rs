@@ -79,6 +79,8 @@ macro_rules! page {
     };
 }
 
+/// The 34 console pages with one menu row per page (legacy `/team` and `/roster` aliases
+/// redirect HTML requests to `/seats` via [`alias_page_by_key`]).
 pub const PAGES: &[Page] = &[
     page!("home", "Home", "", "stable", "see each page", "home_read", SourceKind::Aggregate),
     page!("on-you", "On you", "", "stable", "fleet decide list; fleet asks list --open", "onyou_read", SourceKind::DecisionQueue),
@@ -88,8 +90,6 @@ pub const PAGES: &[Page] = &[
     page!("morning-trend", "Morning trend", "Work", "stable", "this page with ?format=json", "console_morning_trend.morning_trend_read", SourceKind::MorningLog),
     page!("projects", "Projects", "Work", "stable", "fleet projects list; fleet team KEY; fleet ship mode --project P --json; fab task health --all-projects", "console_fabric.projects_read", SourceKind::ProjectRegistry),
     page!("lanes", "Lanes", "Work", "stable", "fab work list --json; fab work map --json (in the project)", "console_fabric.lanes_read", SourceKind::LaneRegistry),
-    page!("team", "Team", "Fleet", "stable", "fleet seat list --json; fleet capacity board", "console_team.team_read", SourceKind::SeatRecords),
-    page!("roster", "Agent roster", "Fleet", "stable", "fleet seat list --json; fleet beacons --json; fleet q seat-health; fleet seat fold status SEAT", "console_roster.roster_read", SourceKind::RosterRecords),
     page!("pulse", "Pulse", "Experimental", "experimental", "fleet seat mood set <word> --rating 1-5; this page with ?format=json", "pulse_read", SourceKind::Pulse),
     page!("nodes", "Nodes", "Fleet", "stable", "fab capacity --json", "nodes_read", SourceKind::Nodes),
     page!("drives", "Drives", "Fleet", "stable", "fleet vitals collect --dry", "drives_read", SourceKind::Vitals),
@@ -109,17 +109,28 @@ pub const PAGES: &[Page] = &[
     page!("fire", "Fire", "Experimental", "experimental", "fleet fire list; fleet fire why ID; fleet fire stop ID", "console_fire.fire_read", SourceKind::Fire),
     page!("features", "Features", "Config", "stable", "fleet pieces list; fleet tools", "features_read", SourceKind::Features),
     page!("configs", "Configs", "Config", "stable", "fleet skills; fleet skills dupes; fleet store counts; fleet pieces list", "console_configs.configs_read", SourceKind::Configs),
-    page!("map", "Map", "Signals", "stable", "fleet map --regions --json; fleet map WORDS --json; fleet map --trailhead PROJECT", "console_map.map_read", SourceKind::AgentMap),
+    page!("map", "Map", "Experimental", "experimental", "fleet map --regions --json; fleet map WORDS --json; fleet map --trailhead PROJECT", "console_map.map_read", SourceKind::AgentMap),
     page!("sensors", "Seat sensors", "Experimental", "experimental", "fleet q NAME; the seat's transcript; this page with ?format=json", "console_sensors.read", SourceKind::Sensors, stream: true, parts: &[]),
     page!("loop", "Loop", "Experimental", "experimental", "fleet loop SEAT --json", "console_loop.loop_read", SourceKind::Loop),
-    page!("trace", "Trace", "Signals", "stable", "fleet q trace --since 1h [--until T] [--seat S] [--json]", "console_trace.trace_read", SourceKind::Trace),
+    page!("trace", "Trace", "Experimental", "experimental", "fleet q trace --since 1h [--until T] [--seat S] [--json]", "console_trace.trace_read", SourceKind::Trace),
     page!("models", "Models", "Config", "stable", "fleet settings get models.roles; fleet settings get models.assign; lab eval status --campaign NAME", "console_models.models_read", SourceKind::Models),
     page!("landed", "Landed", "History", "stable", "fab ci --json (in the repo); fab ci trunk; fab gate canary status --json", "console_fabric.landed_read", SourceKind::Landed),
     page!("signing", "Signing", "History", "stable", "fleet notary SHA; fleet notary status|digest SEAT; fleet chat transport status; fleet chat verify; fleet premise-check ID; fab records list", "console_signing.signing_read", SourceKind::Signing, stream: false, parts: &["receipts"]),
 ];
 
+/// Legacy redirect-only URL aliases not listed in [`PAGES`] or the nav menu:
+/// HTML GETs redirect (302) to `/seats` while `?format=json` continues to serve the unified seats payload.
+pub const ALIAS_PAGES: &[Page] = &[
+    page!("team", "Team", "Fleet", "stable", "fleet seat list --json; fleet capacity board", "console_team.team_read", SourceKind::SeatRecords),
+    page!("roster", "Agent roster", "Fleet", "stable", "fleet seat list --json; fleet beacons --json; fleet q seat-health; fleet seat fold status SEAT", "console_roster.roster_read", SourceKind::RosterRecords),
+];
+
 pub fn page_by_key(key: &str) -> Option<&'static Page> {
     PAGES.iter().find(|page| page.key == key)
+}
+
+pub fn alias_page_by_key(key: &str) -> Option<&'static Page> {
+    ALIAS_PAGES.iter().find(|page| page.key == key)
 }
 
 impl Page {

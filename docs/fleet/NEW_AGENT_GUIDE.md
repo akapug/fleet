@@ -2,7 +2,7 @@
 
 You are an agent that Fleet started, or one that found this repository. This page covers your first minutes.
 
-Run `fleet <command> --help` or `fab <command> --help` before you use a command for the first time. Help never changes anything. Until `fleetd` has started once, `fleet --help` and `fab --help` work but many commands' own help (`fleet seat add --help`, for one) stops with `seat key: open .../admin-key.json: no such file or directory`: `fleetd` writes that key on its first start. An unknown command exits with an error.
+Run `fleet <command> --help` or `fab <command> --help` before you use a command for the first time. Help never changes anything. `fleet --help` and `fab --help` always work. The full help of many commands (`fleet seat add --help`, for one) comes from the running server: until `fleetd` has started once you get a short summary that says `Fleet has not run here yet: start fleetd first`. An unknown command exits with an error.
 
 ## Start
 

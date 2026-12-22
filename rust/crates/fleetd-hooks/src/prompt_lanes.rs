@@ -83,22 +83,31 @@ fn cap_line_bytes(line: &str, max_bytes: usize) -> String {
 
 /// Join whole lines so the UTF-8 byte length is at most `budget`.
 pub(crate) fn join_within_budget(lines: &[String], budget: usize) -> Option<String> {
+    join_within_budget_kept(lines, budget).map(|(block, _)| block)
+}
+
+/// [`join_within_budget`], also answering each kept line's index into `lines` and the exact text it
+/// contributed (trimmed, or byte-capped when the first line alone overflows), so a caller can say
+/// which items were delivered without re-implementing (and drifting from) the budget fit.
+pub(crate) fn join_within_budget_kept(lines: &[String], budget: usize) -> Option<(String, Vec<(usize, String)>)> {
     if budget == 0 || lines.is_empty() { return None; }
-    let (mut kept, mut used) = (Vec::new(), 0usize);
-    for line in lines {
+    let (mut kept, mut used): (Vec<(usize, String)>, usize) = (Vec::new(), 0usize);
+    for (at, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }
         let sep = usize::from(!kept.is_empty());
         if used + sep + trimmed.len() <= budget {
             used += sep + trimmed.len();
-            kept.push(trimmed.to_string());
+            kept.push((at, trimmed.to_string()));
         } else if kept.is_empty() {
             let cut = cap_line_bytes(trimmed, budget);
-            if !cut.is_empty() { kept.push(cut); }
+            if !cut.is_empty() { kept.push((at, cut)); }
             break;
         }
     }
-    (!kept.is_empty()).then(|| kept.join("\n"))
+    if kept.is_empty() { return None; }
+    let block = kept.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n");
+    Some((block, kept))
 }
 
 const REFLEX_DIR_CACHE_CAP: usize = 16;
@@ -244,14 +253,15 @@ pub(crate) fn classify_prompt_arrival(payload: &serde_json::Map<String, Value>, 
 }
 
 /// Render live reflexes matching `prompt` and `arrival` under `<global>/reflexes/reflex-*.md`
-/// (and `<fleet>/<project>/reflexes/`), scope-fenced and capped to `budget` UTF-8 bytes.
-pub(crate) fn reflex_lane_for_arrival(
+/// (and `<fleet>/<project>/reflexes/`), returning the budget-fitted block plus the delivered
+/// `(id, line)` pairs in delivery order.
+pub(crate) fn reflex_lane_items_for_arrival(
     global_dir: &Path,
     project: Option<&str>,
     prompt: &str,
     arrival: Option<&str>,
     budget: usize,
-) -> Option<String> {
+) -> Option<(String, Vec<(String, String)>)> {
     if budget == 0 || prompt.trim().is_empty() { return None; }
     let mut dirs: Vec<PathBuf> = vec![global_dir.join("reflexes")];
     if let (Some(proj), Some(fleet_home)) = (project.filter(|p| !p.is_empty()), global_dir.parent()) {
@@ -271,8 +281,27 @@ pub(crate) fn reflex_lane_for_arrival(
     }
     matched.sort_by(|a, b| a.0.cmp(&b.0));
     let mut seen = BTreeSet::new();
-    let lines: Vec<String> = matched.into_iter().filter(|(id, _)| seen.insert(id.clone())).map(|(_, l)| l).collect();
-    join_within_budget(&lines, budget)
+    let (ids, lines): (Vec<String>, Vec<String>) =
+        matched.into_iter().filter(|(id, _)| seen.insert(id.clone())).unzip();
+    // The block is exactly what `join_within_budget` delivered before the fire observer (trim, skip a line
+    // that does not fit and keep trying shorter ones, cap a lone over-budget first line); only the kept
+    // indices are new, so the observer never changes the injected text.
+    let (block, kept) = join_within_budget_kept(&lines, budget)?;
+    let items = kept.into_iter().map(|(at, text)| (ids[at].clone(), text)).collect();
+    Some((block, items))
+}
+
+/// Render live reflexes matching `prompt` and `arrival` under `<global>/reflexes/reflex-*.md`
+/// (and `<fleet>/<project>/reflexes/`), scope-fenced and capped to `budget` UTF-8 bytes.
+#[cfg(test)]
+pub(crate) fn reflex_lane_for_arrival(
+    global_dir: &Path,
+    project: Option<&str>,
+    prompt: &str,
+    arrival: Option<&str>,
+    budget: usize,
+) -> Option<String> {
+    reflex_lane_items_for_arrival(global_dir, project, prompt, arrival, budget).map(|(block, _)| block)
 }
 
 /// Render live reflexes matching `prompt` (unfiltered by arrival, for direct callers and tests).
@@ -461,6 +490,29 @@ pub(crate) fn fill_clause(
     ))
 }
 
+/// Keep the directives among `notes` within `budget` bytes, whole notes only, in their order: the owner's posture
+/// and the state lane (the capacity board's start line). Every other note waits for a prompt the seat types. A
+/// directive that does not fit is counted in one closing line naming `key`, so a budget at its limit reads as a
+/// finding (bloat), never a silent drop.
+pub(crate) fn keep_directives_within(notes: &mut Vec<String>, budget: usize, key: &str) {
+    let mut ordered = std::mem::take(notes);
+    ordered.retain(|n| n.starts_with(POSTURE_TAG) || n.starts_with(STATE_TAG));
+    let mut used = 0usize;
+    let mut held = 0usize;
+    for note in ordered {
+        let cost = note.len() + usize::from(used > 0);
+        if used + cost <= budget {
+            used += cost;
+            notes.push(note);
+        } else {
+            held += 1;
+        }
+    }
+    if held > 0 {
+        notes.push(format!("[fleet] {held} note(s) held by {key} ({budget}B): at the limit is bloat"));
+    }
+}
+
 /// Render the bones pulse state lane (`[fleet state]...`), never collapsing an unreadable pulse. `owed` is what the
 /// prompting seat started or sent that waits on it (facts/owed_by.rs), counted into the line's obligations so it
 /// never reads 0 while any of them stand: the bones pulse counts only the kernel's own held obligations, for no
@@ -527,7 +579,9 @@ fn fold_owed(line: &str, owed: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ending_lane, posture_lane, state_lane, Arrival, Ending};
+    use super::{
+        ending_lane, join_within_budget, posture_lane, reflex_lane_items_for_arrival, state_lane, Arrival, Ending,
+    };
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -572,10 +626,40 @@ mod tests {
     }
 
     #[test]
+    fn reflex_lane_items_deliver_the_join_within_budget_block() {
+        let dir = scratch("reflex-items");
+        let write = |id: &str, steer: &str| {
+            let body = format!("---\nid: {id}\nstatus: live\nsignal: prompt\nproject: \"*\"\npattern: needle\nsteer: {steer}\n---\n");
+            fs::create_dir_all(dir.join("reflexes")).unwrap();
+            fs::write(dir.join(format!("reflexes/reflex-{id}.md")), body).unwrap();
+        };
+        write("a-short", "Short one.");
+        write("b-long", &format!("Long {}", "x".repeat(200)));
+        write("c-short", "Short two.");
+        let (block, items) = reflex_lane_items_for_arrival(&dir, None, "please check needle", None, 80)
+            .expect("two short reflexes fit");
+        let lines: Vec<String> = block.lines().map(str::to_owned).collect();
+        assert_eq!(lines.len(), 2, "a shorter reflex after one that does not fit is still delivered: {block:?}");
+        assert!(block.contains("Short one.") && block.contains("Short two.") && !block.contains("Long"), "{block:?}");
+        let ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["a-short", "c-short"]);
+        assert!(items.iter().all(|(_, text)| lines.contains(text)), "each item is a delivered line: {items:?}");
+
+        // A lone reflex over the budget is delivered capped, as join_within_budget always did.
+        let (cut, cut_items) = reflex_lane_items_for_arrival(&dir, None, "please check needle", None, 12)
+            .expect("the first line is capped, never dropped");
+        let whole = items[0].1.clone();
+        assert_eq!(Some(cut.clone()), join_within_budget(&[whole], 12));
+        assert!(!cut.is_empty() && cut.len() <= 12, "{cut:?}");
+        assert_eq!(cut_items, [("a-short".to_owned(), cut.clone())]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_live_away_flag_says_nothing_per_turn() {
         let dir = scratch("flag");
         let flag = dir.join("owner-away");
-        fs::write(&flag, b"declared by bob (owner-prompt:fleet-front-expert)\n").unwrap();
+        fs::write(&flag, b"declared by bob (owner-prompt:demo-front)\n").unwrap();
         fs::set_permissions(&flag, fs::Permissions::from_mode(0o600)).unwrap();
         let lane = posture_lane(&dir, Some(&dir), 640);
         let _ = fs::remove_dir_all(&dir);

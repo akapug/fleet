@@ -363,75 +363,98 @@ fn is_turn_opening_record(d: &Object, session: &str) -> bool {
     true
 }
 
-/// Determine whether the turn closing at `Stop` is owner-present or machine-opened.
-/// When `admit_midturn` is true (`away.midturn_owner_present`), a proven owner `queued_command`
-/// attachment delivered inside the turn upgrades a machine-opened turn to `Owner`.
-pub(crate) fn stop_turn_provenance(
-    hook: &Object,
-    global: &Path,
-    settings: &Settings,
-    admit_midturn: bool,
-) -> StopTurnProvenance {
-    let field = |k: &str| hook.get(k).and_then(Value::as_str);
-    let Some(session) = field("session_id").filter(|s| !s.is_empty()) else {
-        return StopTurnProvenance::Unknown;
-    };
-    let Some(path) = field("transcript_path").filter(|p| !p.is_empty()) else {
-        return StopTurnProvenance::Unknown;
-    };
-    let limit = settings
-        .get("punt.prompt_tail_bytes")
-        .or_else(|| crate::facts::catalog_default("punt.prompt_tail_bytes"))
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)))
-        .unwrap_or(8 << 20);
-    if limit <= 0 {
-        return StopTurnProvenance::Unknown;
-    }
-    let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), limit as u64, settings) else {
-        return StopTurnProvenance::Unknown;
-    };
-    let (raw, truncated) = (tail.as_slice(), tail.truncated);
-    let begin = if truncated {
-        raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1)
-    } else {
-        0
-    };
-    let end = if raw.ends_with(b"\n") {
-        raw.len()
-    } else {
-        raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin)
-    };
-    let Ok(lines_str) = std::str::from_utf8(&raw[begin..end]) else {
-        return StopTurnProvenance::Unknown;
-    };
-    let mut records: Vec<Object> = Vec::new();
-    for line in lines_str.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+/// The turn closing at `Stop`, read once from the hook's own transcript tail (bounded by `punt.prompt_tail_bytes`, through
+/// the shared tail cache): the session's last turn-opening prompt record and the session's records after it. The tail is
+/// parsed from its end back to that opening record, so a Stop pays for its own turn's records, never the whole window.
+pub(crate) struct StopTurn {
+    session: String,
+    open: Object,
+    after: Vec<Object>,
+}
+
+impl StopTurn {
+    /// None when the hook names no session or transcript, the tail does not read, or no opening record is in the window:
+    /// every reader takes that as UNKNOWN.
+    pub(crate) fn read(hook: &Object, settings: &Settings) -> Option<StopTurn> {
+        let field = |k: &str| hook.get(k).and_then(Value::as_str);
+        let session = field("session_id").filter(|s| !s.is_empty())?;
+        let path = field("transcript_path").filter(|p| !p.is_empty())?;
+        let limit = settings
+            .get("punt.prompt_tail_bytes")
+            .or_else(|| crate::facts::catalog_default("punt.prompt_tail_bytes"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)))
+            .unwrap_or(8 << 20);
+        if limit <= 0 {
+            return None;
         }
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
-            records.push(obj);
-        }
-    }
-    let Some(open_idx) = records.iter().rposition(|d| is_turn_opening_record(d, session)) else {
-        return StopTurnProvenance::Unknown;
-    };
-    let ledgers = Ledgers::new(global, settings);
-    match ledgers.provenance(Some(&records[open_idx])) {
-        Provenance::Owner => StopTurnProvenance::Owner,
-        Provenance::Unknown => StopTurnProvenance::Unknown,
-        Provenance::Machine => {
-            if admit_midturn {
-                for rec in &records[open_idx + 1..] {
-                    if rec.get("sessionId").and_then(Value::as_str) == Some(session)
-                        && ledgers.delivered_owner(rec).is_some()
-                    {
-                        return StopTurnProvenance::Owner;
-                    }
-                }
+        let tail = crate::transcript_tail::read_tail(Path::new(path), limit as u64, settings).ok()?;
+        let (raw, truncated) = (tail.as_slice(), tail.truncated);
+        let begin = if truncated {
+            raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1)
+        } else {
+            0
+        };
+        let end = if raw.ends_with(b"\n") {
+            raw.len()
+        } else {
+            raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin)
+        };
+        let lines_str = std::str::from_utf8(&raw[begin..end]).ok()?;
+        let mut after: Vec<Object> = Vec::new();
+        for line in lines_str.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            StopTurnProvenance::Machine
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                if is_turn_opening_record(&obj, session) {
+                    after.reverse();
+                    return Some(StopTurn { session: session.to_owned(), open: obj, after });
+                }
+                after.push(obj);
+            }
+        }
+        None
+    }
+
+    /// The opening record's prompt words (`prompt_words`), None when it carries none.
+    pub(crate) fn prompt(&self) -> Option<String> {
+        prompt_words(self.open.get("message").and_then(Value::as_object).and_then(|m| m.get("content")))
+    }
+
+    /// The tool calls the turn's own assistant records made (`tool_use` blocks; a subagent's sidechain is not counted).
+    pub(crate) fn tool_calls(&self) -> usize {
+        self.after
+            .iter()
+            .filter(|d| {
+                d.get("type").and_then(Value::as_str) == Some("assistant")
+                    && d.get("sessionId").and_then(Value::as_str) == Some(self.session.as_str())
+                    && !d.get("isSidechain").is_some_and(truthy)
+            })
+            .filter_map(|d| d.get("message").and_then(|m| m.get("content")).and_then(Value::as_array))
+            .flatten()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+            .count()
+    }
+
+    /// Whether the turn is owner-present or machine-opened. When `admit_midturn` is true (`away.midturn_owner_present`),
+    /// a proven owner `queued_command` attachment delivered inside the turn upgrades a machine-opened turn to `Owner`.
+    pub(crate) fn provenance(&self, global: &Path, settings: &Settings, admit_midturn: bool) -> StopTurnProvenance {
+        let ledgers = Ledgers::new(global, settings);
+        match ledgers.provenance(Some(&self.open)) {
+            Provenance::Owner => StopTurnProvenance::Owner,
+            Provenance::Unknown => StopTurnProvenance::Unknown,
+            Provenance::Machine => {
+                let session = Some(self.session.as_str());
+                if admit_midturn
+                    && self.after.iter().any(|rec| {
+                        rec.get("sessionId").and_then(Value::as_str) == session && ledgers.delivered_owner(rec).is_some()
+                    })
+                {
+                    return StopTurnProvenance::Owner;
+                }
+                StopTurnProvenance::Machine
+            }
         }
     }
 }
@@ -1384,7 +1407,7 @@ mod first_turn_tests {
     fn a_start_first_turn_is_fleets_from_its_template_and_nothing_else_is() {
         let none = Settings::new();
         for (_, template) in fleetd_seats::duty::FIRST_TURN_LINES {
-            let line = composed(template, "fleet-seats-expert");
+            let line = composed(template, "demo-expert");
             assert!(upkeep_prompt(&line, &none), "{line}");
             assert!(upkeep_prompt(&format!("{line}\n\nSTANDING GRANTS: x"), &none), "a card after it");
             assert!(upkeep_prompt(&format!("[from fleet] {line}"), &none), "a poster label before it");

@@ -47,7 +47,11 @@ struct RosterSnapshot {
 #[derive(Default)]
 struct RosterCache {
     tick: u64,
-    entries: HashMap<PathBuf, (u64, crate::statkey::Stamp, Arc<RosterSnapshot>)>,
+    /// `(lru_tick, stamp, snapshot, write_through)`: a `write_through` entry was placed by this
+    /// process's own atomic `publish`, so it is served inside the 2s racy window while the file's
+    /// exact `(dev, ino, size, mtime_ns, ctime_ns)` stamp still matches; external writes invalidate
+    /// immediately.
+    entries: HashMap<PathBuf, (u64, crate::statkey::Stamp, Arc<RosterSnapshot>, bool)>,
 }
 
 static ROSTER_CACHE: OnceLock<Mutex<RosterCache>> = OnceLock::new();
@@ -85,7 +89,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
                         + held
                             .entries
                             .iter()
-                            .map(|(k, (_, _, snap))| {
+                            .map(|(k, (_, _, snap, _))| {
                                 bytes_of(k) as usize
                                     + bytes_of(&*snap.rows) as usize
                                     + bytes_of(&snap.sessions) as usize
@@ -157,8 +161,25 @@ fn actors_dual_stamp(path: &Path) -> Option<DualStamp> {
     None
 }
 
+fn roster_trustable_stamp(path: &Path) -> Option<crate::statkey::Stamp> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(crate::statkey::ABSENT),
+        _ => return None,
+    };
+    let stamp = crate::statkey::stamp_of(&m);
+    if crate::statkey::is_settled(stamp) {
+        return Some(stamp);
+    }
+    let wt_hit = roster_cache()
+        .lock()
+        .ok()
+        .is_some_and(|g| g.entries.get(path).is_some_and(|(_, st, _, wt)| *wt && *st == stamp));
+    wt_hit.then_some(stamp)
+}
+
 fn alias_stamp(store: &ChatStore) -> Option<AliasStamp> {
-    let roster = crate::statkey::settled_or_absent(&store.chat_dir.join(".roster.json"))?;
+    let roster = roster_trustable_stamp(&store.chat_dir.join(".roster.json"))?;
     let renames = crate::statkey::settled_or_absent(&renames_file(store))?;
     let actors = actors_dual_stamp(&store.global_dir.join(".state").join("actors.json"))?;
     Some((roster, renames, actors))
@@ -189,29 +210,66 @@ fn build_session_index(rows: &Rows) -> HashMap<String, String> {
     historical
 }
 
+fn roster_rows_valid(rows: &Rows) -> bool {
+    rows.values().all(|row| {
+        let Some(row) = row.as_object() else { return false };
+        let primary = row.get("session").is_none_or(|v| v.is_null() || v.is_string());
+        let history = row.get("sessions").is_none_or(|v| {
+            v.is_null() || v.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string))
+        });
+        primary && history
+    })
+}
+
+fn roster_cache_insert(path: PathBuf, stamp: crate::statkey::Stamp, snap: Arc<RosterSnapshot>, wt: bool) {
+    if let Ok(mut guard) = roster_cache().lock() {
+        if !guard.entries.contains_key(&path) && guard.entries.len() >= ROSTER_CACHE_MAX {
+            if let Some(oldest) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _, _, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest);
+            }
+        }
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        guard.entries.insert(path, (tick, stamp, snap, wt));
+    }
+}
+
 /// Load and validate `<chat_dir>/.roster.json` through a strictly bounded `statkey`-validated cache.
 /// Returns `Ok(Some(snap))` when valid, `Ok(None)` when absent, and `Err(())` when unreadable/malformed.
 /// Never holds the cache mutex across disk I/O or JSON parsing; opens the leaf `O_NOFOLLOW`.
 fn load_snapshot(chat_dir: &Path) -> std::result::Result<Option<Arc<RosterSnapshot>>, ()> {
     let path = chat_dir.join(".roster.json");
-    let pre_stamp = match fs::symlink_metadata(&path) {
-        Ok(m) => settled_regular_stamp(&m),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let pre_meta = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return Err(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut guard) = roster_cache().lock() {
+                guard.entries.remove(&path);
+            }
+            return Ok(None);
+        }
         Err(_) => return Err(()),
     };
-    if let Some(stamp) = pre_stamp {
-        if let Ok(mut guard) = roster_cache().lock() {
-            if let Some(entry) = guard.entries.get_mut(&path) {
-                if entry.1 == stamp {
-                    let snap = Arc::clone(&entry.2);
-                    let next = guard.tick.wrapping_add(1);
-                    guard.tick = next;
-                    if let Some(e) = guard.entries.get_mut(&path) {
-                        e.0 = next;
-                    }
-                    return Ok(Some(snap));
-                }
+    let pre_stamp = crate::statkey::stamp_of(&pre_meta);
+    let pre_settled = crate::statkey::is_settled(pre_stamp);
+    if let Ok(mut guard) = roster_cache().lock() {
+        let hit = guard
+            .entries
+            .get(&path)
+            .filter(|(_, st, _, wt)| *st == pre_stamp && (*wt || pre_settled))
+            .map(|(_, _, snap, _)| Arc::clone(snap));
+        if let Some(snap) = hit {
+            let next = guard.tick.wrapping_add(1);
+            guard.tick = next;
+            if let Some(e) = guard.entries.get_mut(&path) {
+                e.0 = next;
             }
+            return Ok(Some(snap));
         }
     }
     let mut opts = OpenOptions::new();
@@ -230,35 +288,13 @@ fn load_snapshot(chat_dir: &Path) -> std::result::Result<Option<Arc<RosterSnapsh
     let Ok(serde_json::Value::Object(rows)) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Err(());
     };
-    let valid = rows.values().all(|row| {
-        let Some(row) = row.as_object() else { return false };
-        let primary = row.get("session").is_none_or(|v| v.is_null() || v.is_string());
-        let history = row.get("sessions").is_none_or(|v| {
-            v.is_null() || v.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string))
-        });
-        primary && history
-    });
-    if !valid {
+    if !roster_rows_valid(&rows) {
         return Err(());
     }
     let sessions = build_session_index(&rows);
     let snap = Arc::new(RosterSnapshot { rows: Arc::new(rows), sessions });
     if let Some(stamp) = settled_regular_stamp(&meta) {
-        if let Ok(mut guard) = roster_cache().lock() {
-            if !guard.entries.contains_key(&path) && guard.entries.len() >= ROSTER_CACHE_MAX {
-                if let Some(oldest) = guard
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (t, _, _))| *t)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.entries.remove(&oldest);
-                }
-            }
-            guard.tick = guard.tick.wrapping_add(1);
-            let tick = guard.tick;
-            guard.entries.insert(path, (tick, stamp, Arc::clone(&snap)));
-        }
+        roster_cache_insert(path, stamp, Arc::clone(&snap), false);
     }
     Ok(Some(snap))
 }
@@ -651,8 +687,27 @@ fn publish_rename(store: &ChatStore, rows: &mut Rows, old_key: String, old_seat:
 }
 
 pub fn publish(store: &ChatStore, rows: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let body = serde_json::to_vec_pretty(rows)?;
-    atomic_write(&store.chat_dir.join(".roster.json"), &body)?;
+    let path = store.chat_dir.join(".roster.json");
+    let ino = crate::store::atomic_write_ino(&path, &body)?;
+    if roster_rows_valid(rows) {
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_file() && m.ino() == ino && m.size() == body.len() as u64 => {
+                let stamp = crate::statkey::stamp_of(&m);
+                let sessions = build_session_index(rows);
+                let snap = Arc::new(RosterSnapshot { rows: Arc::new(rows.clone()), sessions });
+                roster_cache_insert(path, stamp, snap, true);
+            }
+            _ => {
+                if let Ok(mut guard) = roster_cache().lock() {
+                    guard.entries.remove(&path);
+                }
+            }
+        }
+    } else if let Ok(mut guard) = roster_cache().lock() {
+        guard.entries.remove(&path);
+    }
     let durable = store.settings().text("chat.durable_dir");
     if !durable.is_empty() {
         let dir = store.global_dir.join(durable);

@@ -160,6 +160,54 @@ pub struct Watch {
     pub answer_streak: u32,
 }
 
+/// How a release's post-flip watch ended: `Passed` is the watch's own verdict at the end of its window; `Breached`
+/// reverted it or said its breach; `Cut` is a watch that closed without a verdict (a later flip inside it, a hand mint, a
+/// zero window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchOutcome {
+    Passed,
+    Breached,
+    Cut,
+}
+
+/// One ended watch (`<estate>/follow-state.json` `watch_ends`, oldest first): the release, when its watch was armed and
+/// ended, and how. A later flip keeps it, so the export follow reads which releases were live for a whole green window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchEnd {
+    pub sha: String,
+    pub armed_at: u64,
+    pub ended_at: u64,
+    pub outcome: WatchOutcome,
+}
+
+/// Ended watches the record keeps: the newest of them is all the export reads, and older ones only cover a newest
+/// release that was later marked tried.
+pub const WATCH_ENDS_KEPT: usize = 32;
+
+/// Append how `w` ended to `ends`, keeping the newest [`WATCH_ENDS_KEPT`].
+pub fn record_end(ends: &mut Vec<WatchEnd>, w: &Watch, ended_at: u64, outcome: WatchOutcome) {
+    ends.push(WatchEnd { sha: w.sha.clone(), armed_at: w.armed_at, ended_at, outcome });
+    let over = ends.len().saturating_sub(WATCH_ENDS_KEPT);
+    ends.drain(..over);
+}
+
+/// The record before `watch_ends` was one `passed_watch` (sha, armed_at), the live release's passed watch, cleared at
+/// every flip: read it as a pass that ended no earlier than that flip.
+pub fn fold_legacy_pass(ends: &mut Vec<WatchEnd>, legacy: Option<(String, u64)>, last_flip_at: Option<u64>) {
+    let Some((sha, armed_at)) = legacy else { return };
+    if ends.iter().any(|e| e.sha == sha && e.armed_at == armed_at) { return; }
+    let ended_at = armed_at.max(last_flip_at.unwrap_or(0));
+    ends.push(WatchEnd { sha, armed_at, ended_at, outcome: WatchOutcome::Passed });
+}
+
+/// The releases whose latest ended watch passed, newest first: a release whose later watch breached or was cut is not
+/// among them.
+pub fn passed_newest_first(ends: &[WatchEnd]) -> impl Iterator<Item = &WatchEnd> + '_ {
+    let mut seen = std::collections::BTreeSet::new();
+    ends.iter().rev().filter(move |e| seen.insert(e.sha.as_str()) && e.outcome == WatchOutcome::Passed)
+}
+
 /// One reading of a release unit: its cgroup CPU seconds since it last started and how long ago that start was (seconds).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct UnitReading {

@@ -2127,10 +2127,10 @@ fn policy_fence(
 }
 
 fn row_ready(row: &Value, seat: &str, moving: bool) -> Result<(), Refused> {
-    if row.get("status").is_none_or(Value::is_null) {
+    let Some(status) = row.as_object().and_then(crate::record::work_status) else {
         return Err(refused(UNKNOWN, "row state unread"));
-    }
-    if row["status"].as_str() != Some("open") {
+    };
+    if status != "open" {
         return Err(refused("FAIL", "row is not open"));
     }
     let mut owned = row.clone();
@@ -2177,7 +2177,8 @@ fn row_hold(row: &Value, seat: Option<&str>) -> Result<Option<(String, bool)>, &
     if dispatched {
         return Ok(Some(("dispatch already carries it".into(), false)));
     }
-    if row["status"].as_str() == Some("in_progress") {
+    // A seat's own word that it started (a ledger row's status), never a native record's clock (record::work_status).
+    if row.as_object().and_then(crate::record::work_status) == Some("in_progress") {
         return Ok(Some(("in progress".into(), false)));
     }
     for &r in &refs {
@@ -2369,7 +2370,8 @@ fn advise(
             continue;
         }
         let other_topic = topic_of(other);
-        let busy = other["status"].as_str() == Some("in_progress")
+        // A seat's own started word, never a native record's clock (record::work_status).
+        let busy = other.as_object().and_then(crate::record::work_status) == Some("in_progress")
             || truthy(&other["lane"])
             || other["refs"].as_array().into_iter().flatten().any(|x| x.as_str().is_some_and(|s| s.starts_with("lane:")));
         if busy && !topic.is_empty() && other_topic == topic {
@@ -2509,4 +2511,27 @@ fn antigravity_rooms<'a>(seat: &Value, rooms: &'a [Value], fam_map: &BTreeMap<St
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod work_status_tests {
+    use super::*;
+
+    /// A native record's clock (`active`, revised after it ran late; `late`) is folded to `in_progress` by
+    /// union::task_row, but it is no seat at work: the placement door reads record::work_status, as the board and
+    /// row_hold do. A seat's own ledger word `in_progress` and a met native record still refuse.
+    #[test]
+    fn a_native_rows_clock_is_not_a_seat_at_work_at_the_placement_door() {
+        let folded = |state: &str, status: &str| json!({"id": "task/1", "project": "proj", "owner": "seat-zed",
+                                                         "state": state, "status": status, "refs": []});
+        for state in ["active", "late"] {
+            assert!(row_ready(&folded(state, "in_progress"), "seat-zed", false).is_ok(), "{state}");
+        }
+        assert!(row_ready(&folded("open", "open"), "seat-zed", false).is_ok());
+        let refused_why = |row: &Value| row_ready(row, "seat-zed", false).err().map(|r| r.why);
+        assert_eq!(refused_why(&folded("met", "in_progress")).as_deref(), Some("row is not open"));
+        let ledger = json!({"id": "task/2", "project": "proj", "owner": "seat-zed", "status": "in_progress", "refs": []});
+        assert_eq!(refused_why(&ledger).as_deref(), Some("row is not open"));
+        assert_eq!(refused_why(&json!({"id": "task/3", "owner": "seat-zed"})).as_deref(), Some("row state unread"));
+    }
 }

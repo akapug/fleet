@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 )
 
@@ -26,11 +27,41 @@ type Key struct {
 	signer ed25519.PrivateKey
 }
 
+// firstKey is the administrator's key, which fleetd's first start writes in its state root beside its store.
+const (
+	firstKey   = "admin-key.json"
+	firstStore = "state.sqlite3"
+)
+
+// neverStarted reports whether the missing key at path is the one a first start writes, in a home with no store yet.
+func neverStarted(path string) bool {
+	if filepath.Base(path) != firstKey {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(filepath.Dir(path), firstStore))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// notStarted is a key that is missing because no fleetd has started in its home. It still reads as the missing file.
+type notStarted struct {
+	path string
+	err  error
+}
+
+func (e notStarted) Error() string {
+	return "Fleet has not run here yet: start `fleetd` first, in another terminal, and leave it running (its first start writes " + e.path + ")"
+}
+
+func (e notStarted) Unwrap() error { return e.err }
+
 // Load reads a <seat>.json and refuses one whose derived key differs from the
 // public half it records, as fleet's own signer does.
 func Load(path string) (*Key, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && neverStarted(path) {
+			return nil, notStarted{path, err}
+		}
 		return nil, fmt.Errorf("seat key: %w", err)
 	}
 	var doc struct {

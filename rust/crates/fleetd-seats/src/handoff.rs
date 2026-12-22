@@ -478,16 +478,20 @@ fn compaction_hint(settings: &Map<String, Value>, transcript: &str) -> String {
     clip_chars(&base, settings.get("compaction.block_chars").and_then(Value::as_u64).unwrap_or(14_000) as usize)
 }
 
-fn powercompact_opted_in(global: &Path, settings: &Map<String, Value>, call_env: Option<&Map<String, Value>>, seat: Option<&str>) -> bool {
+fn powercompact_opted_in_in(state_root: Option<&Path>, global: &Path, settings: &Map<String, Value>, call_env: Option<&Map<String, Value>>, seat: Option<&str>) -> bool {
     if settings.get("powercompact.enabled").and_then(Value::as_bool) == Some(false) { return false; }
     if call_env.and_then(|e| e.get("FLEET_POWER_COMPACT")).and_then(Value::as_str) == Some("1") { return true; }
     let Some(seat) = seat.map(str::trim).filter(|s| !s.is_empty()) else { return false; };
-    let Ok(bytes) = fleetd_infra::fs::read_regular(&global.join(".state/powercompact/optin-seats.json")) else { return false; };
-    match fleetd_infra::json::decode::<Value>(&bytes) {
-        Ok(Value::Array(items)) => items.iter().filter_map(Value::as_str).any(|s| s == seat),
-        Ok(Value::Object(map)) => map.get(seat).is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null)),
-        _ => false,
-    }
+    // The ONE rule (crate::carryoptin::power_compact): a Claude-harness seat carries by default; the opt-in file's
+    // entry only overrides. An unreadable file is no entry (the rule uses the record's harness).
+    let optin = crate::carryoptin::read_optin(global).unwrap_or_default();
+    let harness = crate::carryoptin::record_harness(state_root, global, seat);
+    crate::carryoptin::power_compact(crate::carryoptin::entry_for(&optin, seat), harness.as_deref())
+}
+
+#[cfg(test)]
+fn powercompact_opted_in(global: &Path, settings: &Map<String, Value>, call_env: Option<&Map<String, Value>>, seat: Option<&str>) -> bool {
+    powercompact_opted_in_in(None, global, settings, call_env, seat)
 }
 
 fn transcript_position(transcript: &str) -> Option<(u64, u64, u64)> {
@@ -565,7 +569,7 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
             }
             None => {
                 let carry_attempt = note_precompact(&duty.global_dir, sid, seat, &payload, agent);
-                let power = agent.is_none() && powercompact_opted_in(&duty.global_dir, &settings, call_env, seat);
+                let power = agent.is_none() && powercompact_opted_in_in(Some(&duty.state_root), &duty.global_dir, &settings, call_env, seat);
                 if power && carry_attempt.is_some() {
                     if event == "PreCompact" {
                         let instructions = settings.get("compaction.summary_instructions_text").and_then(Value::as_str)
@@ -789,6 +793,46 @@ pub(super) fn write(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_seat_is_power_compact_by_default_handoff_check() {
+        let global = std::env::temp_dir().join(format!("g5handoff-pc-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let front = global.join("fleetd-front");
+        std::fs::create_dir_all(front.join("seats")).unwrap();
+        std::fs::create_dir_all(global.join(".state/powercompact")).unwrap();
+        let seats = [("quill-native", "claude-native"), ("quill-proxy", "claude-proxy"), ("quill-out", "claude-native"), ("quill-vendor", "vendor-cli")];
+        for (seat, harness) in seats {
+            crate::record::put_map(&crate::record::Register::new(front.join("seats"), front.join("seats")), seat, &mut json!({"seat": seat, "harness": harness}).as_object().cloned().unwrap()).unwrap();
+        }
+        let optin = global.join(".state/powercompact/optin-seats.json");
+        let mut wrong = Vec::new();
+        for (label, written) in [("file names others", true), ("file absent", false)] {
+            if written { std::fs::write(&optin, json!({"quill-out": false, "someone-else": true}).to_string()).unwrap(); }
+            else { let _ = std::fs::remove_file(&optin); }
+            for (seat, harness) in seats {
+                let want = harness != "vendor-cli" && !(written && seat == "quill-out");
+                let got = powercompact_opted_in(&global, &Map::new(), None, Some(seat));
+                if got != want { wrong.push(format!("{label}: {seat} ({harness}) power-compact {got}, want {want}")); }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&global);
+        assert!(wrong.is_empty(), "a Claude seat is power-compact by default, the file only opts out: {wrong:#?}");
+    }
+
+    #[test]
+    fn case_insensitive_opt_out_applies_to_claude_seat_handoff_check() {
+        let global = std::env::temp_dir().join(format!("g5handoff-pc-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let front = global.join("fleetd-front");
+        std::fs::create_dir_all(front.join("seats")).unwrap();
+        std::fs::create_dir_all(global.join(".state/powercompact")).unwrap();
+        crate::record::put_map(&crate::record::Register::new(front.join("seats"), front.join("seats")), "quill-case-out", &mut json!({"seat": "quill-case-out", "harness": "claude-native"}).as_object().cloned().unwrap()).unwrap();
+        std::fs::write(global.join(".state/powercompact/optin-seats.json"), json!({"QUILL-CASE-OUT": false}).to_string()).unwrap();
+        let got = powercompact_opted_in(&global, &Map::new(), None, Some("quill-case-out"));
+        let _ = std::fs::remove_dir_all(&global);
+        assert!(!got, "case-insensitive false must opt out a Claude seat in handoff check");
+    }
 
     #[test]
     fn summaries_read_every_accepted_spelling() {

@@ -80,6 +80,18 @@ struct PhaseRecord<'a> {
     since: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warm_by: Option<f64>,
+    /// Where this front's console answers, for a second start to name (`serving`). None while it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    console: Option<&'a str>,
+}
+
+/// The front that serves `state_root`, as its own record names it: its process, and its console's address when it has one.
+/// None when there is no record, or the process it names is gone.
+pub fn serving(state_root: &Path) -> Option<(u32, Option<String>)> {
+    // fail-open-allow: the caller has its refusal already; this only names who holds the store
+    let record: Value = fleetd_infra::json::decode(&read_regular(&state_root.join(PHASE_FILE)).ok()?).ok()?;
+    let pid = u32::try_from(record.get("pid")?.as_u64()?).ok().filter(|pid| fleetd_infra::proc::pid_alive(*pid))?;
+    Some((pid, record.get("console").and_then(Value::as_str).map(str::to_owned)))
 }
 
 /// Publishes this process's phase beside the socket. One writer at a time, so a stop's `stopping` and the warm mark
@@ -153,6 +165,7 @@ impl Publisher {
             pid: std::process::id(), boot_id: &self.boot_id, start_ticks: self.start_ticks,
             instance_id: &self.instance_id, epoch: self.epoch, phase, since,
             warm_by: warm_within.map(|w| since + w.as_secs_f64()),
+            console: crate::startlog::console_url(),
         };
         replace(&self.path, &fleetd_infra::json::encode(&record).map_err(io::Error::other)?)
     }

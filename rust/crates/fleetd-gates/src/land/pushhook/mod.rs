@@ -3,10 +3,55 @@ pub mod export;
 pub mod reach;
 pub mod selection;
 
+use serde_json::Value;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const RANGE_MERGES_MAX: usize = 64;
+
+/// `land.pushhook.git_timeout_s` (1..=600, default 60): seconds one ordinary git read in the push
+/// hook's checks (rev-parse, merge-base, cat-file, ls-tree, show) may run before it reads as failed.
+pub const GIT_TIMEOUT_KEY: &str = "land.pushhook.git_timeout_s";
+/// `land.pushhook.lines_timeout_s` (1..=3600, default 120): seconds one of the private-lines scan's
+/// heavier git reads (the empty-tree hash, the base..head diff) may run before it reads as failed.
+pub const LINES_TIMEOUT_KEY: &str = "land.pushhook.lines_timeout_s";
+const GIT_TIMEOUT_DEFAULT: Duration = Duration::from_secs(60);
+const LINES_TIMEOUT_DEFAULT: Duration = Duration::from_secs(120);
+
+/// The push hook's git subprocess bounds: the fab home's host override over the shipped defaults,
+/// read by the same document and `over` law the lander reads its own settings by.
+#[derive(Clone, Copy, Debug)]
+pub struct GitBounds {
+    /// One ordinary git read.
+    pub call: Duration,
+    /// The private-lines scan's heavier reads.
+    pub scan: Duration,
+}
+
+impl Default for GitBounds {
+    fn default() -> Self {
+        Self { call: GIT_TIMEOUT_DEFAULT, scan: LINES_TIMEOUT_DEFAULT }
+    }
+}
+
+impl GitBounds {
+    /// The bounds `fab_home`'s host override names, each within its law, else the shipped default.
+    pub fn load(fab_home: &Path) -> Self {
+        let mut b = Self::default();
+        let doc = super::lander::override_doc(fab_home);
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let int = |key: &str, lo: i64, hi: i64| {
+            super::lander::over(&doc, key, at).and_then(Value::as_i64).filter(|n| (lo..=hi).contains(n))
+        };
+        if let Some(n) = int(GIT_TIMEOUT_KEY, 1, 600) {
+            b.call = Duration::from_secs(n as u64);
+        }
+        if let Some(n) = int(LINES_TIMEOUT_KEY, 1, 3600) {
+            b.scan = Duration::from_secs(n as u64);
+        }
+        b
+    }
+}
 
 /// Verdict of listing first-parent merges in `tip ^old`.
 #[derive(Clone, Debug, PartialEq, Eq)]

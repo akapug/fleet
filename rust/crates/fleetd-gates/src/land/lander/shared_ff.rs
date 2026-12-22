@@ -544,6 +544,7 @@ mod tests {
         assert_eq!(ans.rc, super::super::RC_OK, "notes={:#?}", ans.notes);
         let want_ff = format!("shared-ff: fast-forwarded {} to {}", work.display(), &head[..12]);
         assert!(ans.notes.iter().any(|n| n == &want_ff), "missing {want_ff:?} in {:#?}", ans.notes);
+        assert!(ans.notes.last().is_some_and(|n| n.starts_with("LANDED ")), "a good land ends in its landed line: {:#?}", ans.notes);
         assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
         assert_eq!(fs::read_to_string(work.join("landed.txt")).unwrap(), "new-work\n");
         let _ = fs::remove_dir_all(&root);

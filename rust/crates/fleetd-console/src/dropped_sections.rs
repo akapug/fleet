@@ -28,6 +28,10 @@ const DROPPED: &[Dropped] = &[
         heading: "Assignments — this session",
         why: "the session's drag state (which seat was dragged onto what this session) lives in the retired page's script; the console holds no session assign state. Not wired.",
     },
+    Dropped {
+        heading: "Instrument — archive parity",
+        why: "the archive-parity block (the carry pin, the vendor pin and the tail sweep against the old estate's archive repository) existed only to prove the carry across the move; that repository is dead now and the console reads no parity. Not wired.",
+    },
 ];
 
 /// The page's HTML: the list, one row per dropped section, each with its reason. Named so the board can link it and a

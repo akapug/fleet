@@ -25,6 +25,8 @@ pub struct Held {
     pub pace: pace::Reading,
     /// The capacity reading's records: the pools, the seats' free-slots memos, the modes ledger's last rows.
     pub room: Room,
+    /// When the held pool publication can still witness live branch execution (same predicate as `modes_sample_at`).
+    pub publication_fresh_until: Option<f64>,
 }
 
 impl Held {
@@ -32,6 +34,10 @@ impl Held {
     /// `program` (duty 2's process census) which seats with no fresh memo are gone.
     fn read(root: &Path, at: f64, state: &mut Pace, program: Option<&LiveReader>, verdicts: Option<&LiveReader>) -> Held {
         let (mut inputs, shared) = Inputs::load_with_shared(root, at);
+        let publication_fresh_until = shared
+            .as_ref()
+            .filter(|r| r.agy_doc.is_ok())
+            .and_then(|r| r.publication_fresh_until.as_ref().ok().copied());
         if let Some(verdicts) = verdicts {
             inputs = inputs.with_verdicts(Arc::clone(verdicts));
         }
@@ -85,16 +91,31 @@ impl Held {
                 }),
             ));
         }
-        Held { at, inputs, knobs, pace, room }
+        Held { at, inputs, knobs, pace, room, publication_fresh_until }
     }
 
     /// The next instant this reading moves with no input moving: a standing word's or budget's end, a plan-pace row
-    /// leaving its window or turning stale.
+    /// leaving its window or turning stale, or the pool publication crossing `fresh_until`.
     fn next_expiry(&self) -> Option<f64> {
         let s = self.inputs.settings.as_ref().ok();
         let memo = s.and_then(|s| self.room.next_expiry(s, self.at));
-        [self.inputs.next_expiry(), self.pace.next_expiry, memo].into_iter().flatten().reduce(f64::min)
+        let pub_expiry = self.publication_fresh_until.filter(|t| *t > self.at);
+        [self.inputs.next_expiry(), self.pace.next_expiry, memo, pub_expiry].into_iter().flatten().reduce(f64::min)
     }
+}
+
+/// Serve a periodic tick's modes sample from `held` when its pool publication is still within its proven
+/// `publication_fresh_until` window (`now <= until`), and fall back to a fresh disk read (`modes_sample_at`)
+/// outside that window so expired publications clear quota identically to `pools::read_publication`.
+pub fn modes_sample_for_tick(
+    held: Option<&Held>,
+    root: &Path,
+    now: f64,
+) -> Result<(std::collections::BTreeMap<String, crate::modes::Mode>, Option<f64>), String> {
+    if let Some(held) = held.filter(|h| h.publication_fresh_until.is_some_and(|until| now <= until)) {
+        return reading::modes_sample_from_held(&held.inputs, &held.room, held.publication_fresh_until, now);
+    }
+    reading::modes_sample_at(root, now)
 }
 
 /// What the resident's thread and its readers share.
@@ -244,6 +265,32 @@ impl Resident {
         self.shared.rounds.load(Ordering::SeqCst)
     }
 
+    /// Hosted `capacity.read` for `rules/capacity_note.ts`: skips the unused `tokencost-usage.json` read
+    /// that `facts::capacity_note_read` immediately discards, while preserving exact field parity.
+    pub(crate) fn fact_for_capacity_note(&self, args: &Value, payload: &Value) -> Result<Value, String> {
+        let held = self.held();
+        if let (Some(s), Some(dir)) = (
+            args.get("seat").and_then(Value::as_str),
+            args.get("from_native").and_then(Value::as_str),
+        ) {
+            return reading::read_native_capacity(Path::new(dir), s, now()).map(facts::capacity_note_read);
+        }
+        let census = match held.inputs.settings.as_ref() {
+            Ok(s) => self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).live(payload, None, now(), &Knobs::of(s)),
+            Err(why) => serde_json::json!({"live": null, "why": {"what": "the settings", "how": format!("did not read ({why})"),
+                                                                 "reader": "settings"}, "parts": {}}),
+        };
+        let seat = args.as_str().unwrap_or_default();
+        Ok(facts::capacity_note_read(reading::read_for_capacity_note(
+            &held.inputs,
+            &held.room,
+            &self.shared.root,
+            seat,
+            &census,
+            now(),
+        )))
+    }
+
     /// One door fact by name, from the held reading, with its age; the live census is counted at the call, for the
     /// session the call's `payload` names, with the held settings. None for a name this duty does not serve.
     pub fn fact(&self, name: &str, args: &Value, payload: &Value) -> Option<Result<Value, String>> {
@@ -278,12 +325,11 @@ impl Resident {
             facts::ERROR_PRESSURE => Value::from(pace::error_pressure(&args["own"], &args["tokens"], k)),
             facts::CAPACITY_LINE => Value::from(reading::line(args)),
             facts::HOMED_WASTE => {
-                // The seat's own project's homed pool, from the reading the spawn door already computes (its pools carry
-                // the walk, room_json) and the settings the rule reads off the args.
+                // The seat's own project's homed pool, directly from the held room's pool rows (no census,
+                // seat verdicts, or tokencost file reads) and the settings the rule reads off the args.
                 let entry = held.inputs.register.as_ref().ok().and_then(|r| r.get(seat).cloned());
                 let Some(entry) = entry else { return Some(Ok(Value::Null)) };
-                let reading = reading::read(&held.inputs, &held.room, &self.shared.root, seat, &census(None), now());
-                let rows: Vec<Value> = reading["pools"]["rooms"].as_array().cloned().unwrap_or_default();
+                let rows = reading::pool_rooms(&held.room);
                 let mut args = args.clone();
                 if let Value::Object(m) = &mut args {
                     m.insert("reading".into(), json!({"pools": {"rooms": rows}}));
@@ -302,7 +348,12 @@ impl Resident {
     pub fn live_count(&self, payload: &Value) -> Option<i64> {
         let held = self.held();
         let s = held.inputs.settings.as_ref().ok()?;
-        let got = self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).live(payload, None, now(), &Knobs::of(s));
+        let got = self
+            .shared
+            .census
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .live(payload, None, now(), &Knobs::of(s).reserving(&self.shared.root));
         got["live"].as_i64()
     }
 
@@ -368,7 +419,12 @@ fn watched_with(root: &Path, s: &Settings) -> WatchList {
     };
     name_in(root.to_path_buf(), Some(std::ffi::OsStr::new(OVERRIDES)));
     // Expiry wakes a held cut, but a fresh cut or early lift changes only the autoswitch record.
-    for file in [s.path(root, "planner.pace_record"), s.path(root, "planner.modes_ledger"), crate::autoswitch::state_path(root, s)] {
+    for file in [
+        s.path(root, "planner.pace_record"),
+        s.path(root, "planner.modes_ledger"),
+        crate::autoswitch::state_path(root, s),
+        crate::agymeter::record_path(root, s),
+    ] {
         if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
             name_in(dir.to_path_buf(), Some(name));
         }
@@ -713,5 +769,145 @@ mod tests {
             uncached_room.pools.as_ref().map(|v| v.iter().map(|p| &p.name).collect::<Vec<_>>()),
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_spawn_doors_census_counts_its_lane_takes() {
+        let root = root();
+        let session = format!("reserve-resident-{}", std::process::id());
+        let parent = root.join(format!("projects/p/{session}.jsonl"));
+        fs::create_dir_all(parent.with_extension("").join("subagents")).unwrap();
+        let payload = json!({"session_id": session, "transcript_path": parent.to_string_lossy()});
+        // The shipped take life, so a slow walk never lets the take expire under the assertion.
+        fs::write(root.join("settings.json"), fleetd_infra::json::encode(&json!({"subagent_cap.reservation_ttl_s": 120})).unwrap()).unwrap();
+        let r = Resident::start(&root);
+        assert_eq!(r.live_count(&payload), Some(0), "nothing on disk, no take held");
+        let path = fleetd_infra::spawnreserve::path(&root);
+        let take = fleetd_infra::spawnreserve::Take {
+            id: "toolu_r1".into(),
+            at: now(),
+            session: Some(session.clone()),
+            seat: Some("seat-a".into()),
+            root: None,
+        };
+        fleetd_infra::spawnreserve::under_lock(&path, |takes| takes.insert(take.id.clone(), take)).unwrap();
+        assert_eq!(r.live_count(&payload), Some(1), "the held take is a lane the census cannot see on disk yet");
+        r.stop();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn watched_with_includes_agy_usage_record() {
+        let root = root();
+        let s = Settings::empty();
+        let agy_path = crate::agymeter::record_path(&root, &s);
+        let watched = watched_with(&root, &s);
+        let found = watched.iter().any(|(dir, names)| {
+            Some(dir.as_path()) == agy_path.parent()
+                && match names {
+                    None => true,
+                    Some(list) => agy_path.file_name().is_some_and(|n| list.iter().any(|w| w == n)),
+                }
+        });
+        let _ = fs::remove_dir_all(root);
+        assert!(found, "watched_with must watch agy-usage record {} so held modes stay fresh", agy_path.display());
+    }
+
+    #[test]
+    fn modes_sample_from_held_matches_disk_read_with_zero_rchar() {
+        let root = root();
+        fs::create_dir_all(root.join(".state")).unwrap();
+        let settings_doc = json!({
+            "planner.pace_record": ".state/even-pace.json",
+            "autoswitch.agy_usage_record": "agy-usage.json",
+            "x.pad": "s".repeat(60_000),
+        });
+        fs::write(root.join("settings.json"), fleetd_infra::json::encode(&settings_doc).unwrap()).unwrap();
+        let fresh_until = 1_800_003_600.0;
+        let pace_doc = json!({
+            "ts": 1_800_000_000.0,
+            "fresh_until": fresh_until,
+            "pools": [{
+                "name": "example",
+                "family": "sample",
+                "scope": "shared",
+                "state": "AHEAD",
+                "quota_known": true,
+                "remaining_pct": 96.0,
+                "capacity_pct": 100.0,
+                "ts": 1_800_000_000.0,
+                "pad": "e".repeat(80_000),
+            }]
+        });
+        fs::write(root.join(".state/even-pace.json"), fleetd_infra::json::encode(&pace_doc).unwrap()).unwrap();
+        let agy_doc = json!({
+            "v": 1,
+            "at": 1_800_000_000.0,
+            "bucket": "gemini-weekly",
+            "accounts": [{
+                "name": "acct1",
+                "remaining": 0.9,
+                "resets_at": 1_800_600_000.0,
+                "group": "gemini",
+                "why": null,
+            }]
+        });
+        fs::write(root.join(".state/agy-usage.json"), fleetd_infra::json::encode(&agy_doc).unwrap()).unwrap();
+
+        let rchar = || -> u64 {
+            fs::read_to_string("/proc/thread-self/io")
+                .expect("/proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar")
+        };
+
+        let at = 1_800_000_010.0;
+        let mut pace_state = Pace::default();
+        let held = Held::read(&root, at, &mut pace_state, None, None);
+        assert_eq!(held.publication_fresh_until, Some(fresh_until), "real even-pace.json must expose Some(fresh_until)");
+        assert!(
+            held.next_expiry().is_some_and(|exp| exp <= fresh_until),
+            "Held::next_expiry must schedule publication expiry ({fresh_until}), got {:?}",
+            held.next_expiry()
+        );
+
+        let b0 = rchar();
+        let (from_held, held_until) = modes_sample_for_tick(Some(&held), &root, at).expect("modes_sample_for_tick fresh");
+        let held_delta = rchar().saturating_sub(b0);
+
+        let (from_disk, disk_until) = reading::modes_sample_at(&root, at).expect("modes_sample_at fresh");
+        assert_eq!(held_until, Some(fresh_until), "fresh window must carry Some(deadline)");
+        assert_eq!(held_until, disk_until, "publication_fresh_until must match modes_sample_at");
+        let summarize = |m: &std::collections::BTreeMap<String, crate::modes::Mode>| {
+            m.iter().map(|(k, v)| (k.clone(), v.mode.clone(), v.lanes)).collect::<Vec<_>>()
+        };
+        assert!(from_held.contains_key("sample"), "named mode 'sample' must be present: {:?}", from_held.keys().collect::<Vec<_>>());
+        assert_ne!(from_held["sample"].mode, "UNKNOWN", "fresh sample pool must not be UNKNOWN: {:?}", from_held["sample"]);
+        assert_eq!(summarize(&from_held), summarize(&from_disk), "held modes must match disk modes");
+        assert!(held_delta < 4096, "modes_sample_for_tick inside fresh window must do zero file reads (got {held_delta} B)");
+
+        // After publication expiry WITHOUT any file writes: must fall back to modes_sample_at so quota clears identically.
+        let expired_at = fresh_until + 1.0;
+        let (expired_tick, expired_tick_until) =
+            modes_sample_for_tick(Some(&held), &root, expired_at).expect("modes_sample_for_tick expired");
+        let (expired_disk, expired_disk_until) =
+            reading::modes_sample_at(&root, expired_at).expect("modes_sample_at expired");
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(expired_tick_until, None, "expired publication must not witness a fresh window");
+        assert_eq!(expired_tick_until, expired_disk_until);
+        assert_eq!(
+            summarize(&expired_tick),
+            summarize(&expired_disk),
+            "expired tick sample must match disk modes_sample_at without file writes"
+        );
+        assert_ne!(
+            expired_tick["sample"].mode,
+            from_held["sample"].mode,
+            "expired sample pool must clear fresh quota mode ({:?} vs {:?})",
+            expired_tick["sample"],
+            from_held["sample"]
+        );
     }
 }

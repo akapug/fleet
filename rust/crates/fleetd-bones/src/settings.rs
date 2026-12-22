@@ -191,6 +191,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.births_seat_window_s", kind: Kind::Count { default: 60, min: 0, max: 86_400 } },
     Spec { key: "stack.hub.births_seat_stop", kind: Kind::Bool { default: true } },
     Spec { key: "stack.hub.births_seat_stop_s", kind: Kind::Count { default: 180, min: 0, max: 86_400 } },
+    Spec { key: "stack.hub.births_seat_lead_s", kind: Kind::Count { default: 600, min: 0, max: 86_400 } },
     Spec {
         key: "stack.hub.births_seat_spare",
         kind: Kind::Words {
@@ -408,6 +409,15 @@ const SPECS: &[Spec] = &[
     Spec { key: "sensors.unmeasure_stack", kind: Kind::Bool { default: true } },
     Spec { key: "sensors.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "stack.lead_seat", kind: Kind::Text { default: "" } },
+    Spec { key: "stack.tokens.wall_route_grace_s", kind: Kind::Number { default: 600.0, min: 0.0, max: 86_400.0 } },
+    Spec { key: "stack.tokens.owner", kind: Kind::Text { default: "" } },
+    Spec { key: "stack.comms.unanswered_max_s", kind: Kind::Number { default: 1800.0, min: 0.0, max: 604_800.0 } },
+    Spec { key: "stack.comms.owner", kind: Kind::Text { default: "" } },
+    Spec { key: "stack.memory.window_s", kind: Kind::Number { default: 86_400.0, min: 60.0, max: 2_592_000.0 } },
+    Spec { key: "stack.memory.carry_grace_s", kind: Kind::Number { default: 600.0, min: 0.0, max: 86_400.0 } },
+    Spec { key: "stack.memory.owner", kind: Kind::Text { default: "" } },
+    Spec { key: "stack.esteem.disagree_max", kind: Kind::Count { default: 0, min: 0, max: 100_000 } },
+    Spec { key: "stack.esteem.owner", kind: Kind::Text { default: "" } },
     Spec { key: "stack.fab.probe_cwd", kind: Kind::Text { default: "" } },
     Spec { key: "stack.fab.shell_probe", kind: Kind::Bool { default: true } },
     Spec { key: "stack.fab.shell_seen_s", kind: Kind::Count { default: 600, min: 30, max: 86_400 } },
@@ -477,13 +487,135 @@ pub(crate) fn timed_value(values: &Map<String, Value>, key: &str, now: f64) -> R
     checked(spec, fleetd_infra::settings_until::over(values, key, now))
 }
 
+const FILE_VALUES_CACHE_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileValuesStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileValuesStamp {
+    #[cfg(unix)]
+    fn from_meta(md: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            mtime: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            ctime: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn from_meta(md: &std::fs::Metadata) -> Self {
+        let (s, ns) = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
+        Self {
+            dev: 0,
+            ino: 0,
+            len: md.len(),
+            mtime: s,
+            mtime_nsec: ns,
+            ctime: s,
+            ctime_nsec: ns,
+        }
+    }
+}
+
+struct CachedFileValues {
+    path: std::path::PathBuf,
+    stamp: FileValuesStamp,
+    values: Map<String, Value>,
+}
+
+static FILE_VALUES_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedFileValues>>> =
+    std::sync::OnceLock::new();
+
+fn file_values_cache() -> &'static std::sync::Mutex<Vec<CachedFileValues>> {
+    FILE_VALUES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "bones.settings.file_values",
+                "fleetd-bones/src/settings.rs:FILE_VALUES_CACHE",
+                "stat-keyed settings.json cache for bones file_values",
+            )
+            .bound(FILE_VALUES_CACHE_CAP);
+            let Some(held) = FILE_VALUES_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        std::sync::Mutex::new(Vec::new())
+    })
+}
+
+pub(crate) fn now_secs() -> f64 {
+    if let Some(ns) = fleetd_infra::time::unix_now_ns() {
+        return ns as f64 / 1e9;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 pub(crate) fn file_values(state_root: &Path) -> Map<String, Value> {
-    let mut map: Map<String, Value> = match std::fs::read(state_root.join("settings.json")).map(|b| fleetd_infra::json::decode::<Value>(&b)) {
-        Ok(Ok(Value::Object(map))) => map,
-        _ => Map::new(),
+    let path = state_root.join("settings.json");
+    let pre_stamp = match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.file_type().is_file() => Some(FileValuesStamp::from_meta(&md)),
+        _ => None,
     };
-    by_word(&mut map);
-    map
+    if let Some(stamp) = pre_stamp {
+        if let Ok(held) = file_values_cache().lock() {
+            if let Some(hit) = held.iter().find(|e| e.path == path && e.stamp == stamp) {
+                return hit.values.clone();
+            }
+        }
+    }
+    let parsed: Option<Map<String, Value>> = match std::fs::read(&path).map(|b| fleetd_infra::json::decode::<Value>(&b)) {
+        Ok(Ok(Value::Object(mut map))) => {
+            by_word(&mut map);
+            Some(map)
+        }
+        _ => None,
+    };
+    if let Some(map) = parsed {
+        if let Some(stamp) = pre_stamp {
+            let still_same = std::fs::symlink_metadata(&path)
+                .is_ok_and(|md| md.file_type().is_file() && FileValuesStamp::from_meta(&md) == stamp);
+            if still_same {
+                if let Ok(mut held) = file_values_cache().lock() {
+                    held.retain(|e| e.path != path);
+                    if held.len() >= FILE_VALUES_CACHE_CAP {
+                        held.remove(0);
+                    }
+                    held.push(CachedFileValues {
+                        path,
+                        stamp,
+                        values: map.clone(),
+                    });
+                }
+            }
+        }
+        return map;
+    }
+    if let Ok(mut held) = file_values_cache().lock() {
+        held.retain(|e| e.path != path);
+    }
+    Map::new()
 }
 
 /// Merge each keyed words setting in `values` over its shipped default by word, as `fleet settings get` answers it. A
@@ -799,5 +931,58 @@ mod tests {
         assert!(with(json!({"trace.cache_max_bytes": -1})).is_err());
         assert!(with(json!({"trace.cache_max_bytes": 268_435_457})).is_err());
         assert!(with(json!({"trace.cache_max_bytes": true})).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_values_caches_unchanged_settings_json_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "bones-settings-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "a".repeat(256 * 1024);
+        let path = dir.join("settings.json");
+        std::fs::write(&path, serde_json::json!({"stack.fab_look_s": 45, "pad": pad}).to_string()).unwrap();
+
+        let rchar = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .expect("read /proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+
+        let c0 = rchar();
+        let first = file_values(&dir);
+        let cold = rchar().saturating_sub(c0);
+        assert_eq!(first.get("stack.fab_look_s").and_then(Value::as_u64), Some(45));
+        assert!(cold >= 250_000, "cold read must read settings.json: {cold}");
+
+        let w0 = rchar();
+        for _ in 0..5 {
+            let v = file_values(&dir);
+            assert_eq!(v.get("stack.fab_look_s").and_then(Value::as_u64), Some(45));
+        }
+        let warm = rchar().saturating_sub(w0);
+        assert!(
+            warm < 16_384,
+            "5 unchanged file_values calls must hit stat cache (< 16 KiB, got {warm} B vs cold {cold} B)"
+        );
+
+        // Mutation invalidates immediately.
+        std::fs::write(&path, r#"{"stack.fab_look_s": 90}"#).unwrap();
+        let updated = file_values(&dir);
+        assert_eq!(updated.get("stack.fab_look_s").and_then(Value::as_u64), Some(90));
+
+        // Corrupt file fails open to defaults without returning stale cached values.
+        std::fs::write(&path, "{").unwrap();
+        assert!(file_values(&dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

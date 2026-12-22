@@ -58,6 +58,8 @@ pub fn typed_near(rows: &BTreeMap<String, Value>, seat: &str, reset_at: f64, sla
 }
 
 pub trait Waker {
+    /// Restore a pane watcher's original banner digest and reset on a door wake after restart.
+    fn restore_told(&self, _seat: &str, _told: &str) {}
     /// `(status, detail)` of one guarded continue into `seat` under `key`; `Ok(None)` when it found no record or pane.
     fn resume(&self, seat: &str, line: &str, key: &str) -> Result<Option<(String, String)>, String>;
     fn typed_rows(&self, seat: &str) -> BTreeMap<String, Value>;
@@ -144,6 +146,16 @@ pub struct Owed {
     pub done: bool,
 }
 
+impl Owed {
+    /// The turn is due: not yet closed, its next look has come, and its stated reset has passed. A wall's end is never
+    /// typed before the instant its wall stated: a gate lifted early by a meter reading leaves the seat's own rest (the
+    /// wall door's, read from the same refusal) holding until that instant, so an early look is only held looks and a
+    /// page naming a reset that has not come.
+    pub fn due(&self, now: f64) -> bool {
+        !self.done && now >= self.next_at && now >= self.reset_at
+    }
+}
+
 pub fn same_wall(told: &str, key: &str, slack: i64) -> bool {
     let (old, new): (Vec<&str>, Vec<&str>) = (told.split('|').collect(), key.split('|').collect());
     if old.len() < 2 || new.len() < 2 || old[0] != new[0] {
@@ -168,8 +180,23 @@ impl Owing {
         self.owed.insert(seat.to_owned(), Owed { key: key.to_owned(), reset_at, next_at: reset_at + knobs.skew_s as f64, misses: 0, done: false });
     }
 
+    /// A pending turn a restarted front read back (its stated reset, its next look and its misses so far), restored under
+    /// the same key while its retry schedule could still look at it: up to `reset + skew_s + retry_s * max_misses`. Unlike
+    /// [`Self::owe`] its reset may have passed, since this is a debt already owed, not a newly stated wall. A terminal
+    /// one (`max_misses` reached), one past that bound, or a malformed one is refused. -> restored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(&mut self, seat: &str, key: &str, reset_at: f64, next_at: f64, misses: i64, now: f64, knobs: &Knobs) -> bool {
+        let bound = reset_at + knobs.skew_s as f64 + knobs.retry_s as f64 * knobs.max_misses as f64;
+        let sane = reset_at.is_finite() && reset_at > 0.0 && next_at.is_finite() && next_at >= reset_at && now.is_finite();
+        if !sane || !(0..knobs.max_misses).contains(&misses) || now > bound {
+            return false;
+        }
+        self.owed.insert(seat.to_owned(), Owed { key: key.to_owned(), reset_at, next_at, misses, done: false });
+        true
+    }
+
     pub fn continue_owed(&mut self, seat: &str, record: &Map<String, Value>, now: f64, knobs: &Knobs, waker: Option<&dyn Waker>, pager: Option<&Pager<'_>>) -> Option<(String, String, Option<String>)> {
-        let owed = self.owed.get_mut(seat).filter(|o| !o.done && now >= o.next_at)?;
+        let owed = self.owed.get_mut(seat).filter(|o| o.due(now))?;
         let key = turn_key(seat, owed.reset_at);
         let (status, detail) = type_continue(waker, seat, &knobs.line_for(owed.reset_at), &key, owed.reset_at, knobs.tolerance_s);
         if CONTINUED.contains(&status.as_str()) {

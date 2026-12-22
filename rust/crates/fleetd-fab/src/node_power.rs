@@ -53,7 +53,7 @@ impl PowerHolds for StoreHolds {
     }
 
     fn acquire_power_hold(&self, executor_id: &str, node_id: &str, token: &str, now_s: i64) -> Result<String, PowerUnsafe> {
-        use crate::node_drain::{gen_of, live, running_on, KIND_KEY};
+        use crate::node_drain::{gen_of, live, running_jobs, KIND_KEY};
         use crate::node_lifecycle::{carry_drain, held_refusal};
         let mut guard = lock_unsafe(&self.store)?;
         let snap = guard.snapshot();
@@ -65,7 +65,7 @@ impl PowerHolds for StoreHolds {
         let token = if let Some(h) = snap.node_holds.get(node_id).filter(|h| live(h, now)) {
             let generation = gen_of(h).ok_or_else(held_refusal)?;
             if !matches!(h.extra.get(KIND_KEY).and_then(Value::as_str), Some("drain" | "maintain"))
-                || !running_on(snap, node_id).is_empty() {
+                || running_jobs(snap, node_id).next().is_some() {
                 return Err(held_refusal());
             }
             extra.insert("prior_drain_gen".to_owned(), json!(generation));

@@ -68,6 +68,53 @@ fn adopt_launch(duty: &SeatsDuty, seat: &str, path: &str, flags: &BTreeMap<Strin
     }
 }
 
+/// A `--role` (`fleet seat add`, `fleet seat set`) whose `seats.role_grants` word gives capabilities is a promotion: the
+/// seat-key check grants a key what its record's role gives, with the administrator's key, so naming the role is held to
+/// `fleet seat grant`'s rule ([`super::may_promote`]: the capability `seats.promote_by` names, after
+/// `seats.denied_capabilities`). A role that gives nothing beyond the seat verbs is anyone's to name.
+pub(super) fn role_refusal(duty: &SeatsDuty, call: &Call<'_>, role: Option<&str>, verb: &str) -> Option<CliAnswer> {
+    let role = role?;
+    let refuse = |why: String| Some(CliAnswer::refuse(1, format!("{verb}: --role {role}: {why}; nothing was recorded")));
+    let settings = match start_settings_map(&duty.global_dir) {
+        Ok(map) => map,
+        Err(err) => return refuse(format!("the settings did not read ({err})")),
+    };
+    let gives = match identity::role_grants(settings.get(identity::ROLE_GRANTS), role) {
+        Ok(gives) => gives,
+        Err(err) => return refuse(err.to_string()),
+    };
+    if gives.is_empty() { return None; }
+    match super::may_promote(&duty.global_dir, call.caller, &gives) {
+        Ok((_, true)) => None,
+        Ok((by, false)) => {
+            let who = call.caller_text("name").filter(|s| !s.is_empty()).unwrap_or("the caller");
+            refuse(format!("the role gives {} ({}), and giving capabilities needs {by} ({}), which {who} does not hold",
+                gives.join(", "), identity::ROLE_GRANTS, identity::PROMOTE_BY))
+        }
+        Err(why) => refuse(why),
+    }
+}
+
+/// `fleet seat set --role` grants the seat's key what its new role gives in the same act, through `fleet seat
+/// grant`'s own door ([`super::identity_admin::seat_promote`], the call the seat-key pass makes for a role change),
+/// scoped to this seat and run as the caller, whom [`role_refusal`] already held to the promote rule. Before, the
+/// key gained them only at the next 15-minute pass. None when the role gives nothing; a refusal is named and the
+/// record write stands.
+pub(super) fn role_grant_now(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str) -> Option<String> {
+    let gives = start_settings_map(&duty.global_dir).ok()
+        .and_then(|map| identity::role_grants(map.get(identity::ROLE_GRANTS), role).ok())
+        .filter(|g| !g.is_empty())?;
+    let caps = gives.join(", ");
+    let words = [seat.to_owned(), gives.join(","), "--json".to_owned()];
+    let answer = super::identity_admin::seat_promote(duty, call, &words, "grant");
+    Some(if answer.rc == 0 {
+        format!("fleet seat set: granted: {caps} to {seat}'s key ({})", identity::ROLE_GRANTS)
+    } else {
+        format!("fleet seat set: {seat}'s key was not granted {caps} ({}): {}; the next seat_keys pass grants them",
+            identity::ROLE_GRANTS, answer.lines.iter().chain(&answer.notes).map(String::as_str).collect::<Vec<_>>().join(" "))
+    })
+}
+
 /// Ordinary enrolment and launcher adoption share authority, not the harness requirement.
 pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (words, flags) = match scan_add(rest) {
@@ -102,6 +149,7 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         return CliAnswer::refuse(2, "fleet seat add: --mint-proxy and --upstream-key-file are not served: store the provider key with `fleet secrets put REF --from-file PATH (--json-path A.B | --env-key NAME)`, then write the seat folder's proxy config with `fleet secrets render-proxy <global>/seats/<seat> --provider P --model M --upstream-key-ref REF`; the folder is read as the seat's record on its first read".into());
     }
     if let Some(denied) = add_may_act(duty, call, seat) { return denied; }
+    if let Some(denied) = role_refusal(duty, call, flags.get("--role").map(String::as_str), "fleet seat add") { return denied; }
     let mut record = Map::new();
     for flag in ADD_RECORD_FLAGS {
         if let Some(value) = flags.get(flag) { record.insert(flag[2..].replace('-', "_"), json!(value)); }
@@ -156,12 +204,6 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             Err(err) => return CliAnswer::refuse(1, format!("fleet seat add: {err}")),
         }
     }
-    // Power compaction by the family's default carry bound (`powercompact.optin_default_bytes`), read before anything is
-    // recorded so a file or setting that does not read refuses the add; written once the record is.
-    let optin = match start_settings_map(&duty.global_dir).and_then(|map| powercompact_optin(&duty.global_dir, &map, seat, &record)) {
-        Ok(optin) => optin,
-        Err(err) => return CliAnswer::refuse(1, format!("fleet seat add: power compaction opt-in: {err}")),
-    };
     let register = duty.register();
     let replace = flags.contains_key("--replace");
     // Occupancy, read without importing a folder or running the new-name admission pass (a plan writes nothing, and the
@@ -202,8 +244,15 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             record.get("harness").and_then(Value::as_str).unwrap_or(""),
             record.get("pane_host").and_then(Value::as_str).unwrap_or(""),
         )];
-        if let Some(bytes) = optin {
-            lines.push(format!("  power compaction: opted in at add, max_carry_bytes {bytes} ({OPTIN_BYTES_KEY})"));
+        let carries = crate::carryoptin::power_compact(None, record.get("harness").and_then(Value::as_str));
+        if carries {
+            let family = record.get("family").and_then(Value::as_str);
+            let words = start_settings_map(&duty.global_dir).ok().and_then(|map| map.get(crate::carryoptin::OPTIN_BYTES_KEY).cloned());
+            if let Some(bytes) = crate::carryoptin::bound_from_words(words.as_ref(), family) {
+                lines.push(format!("  power compaction: on by default, max_carry_bytes {bytes} ({}; no file entry written)", crate::carryoptin::OPTIN_BYTES_KEY));
+            } else {
+                lines.push("  power compaction: on by default (no default bound word names its family; the opt-in file only overrides)".to_owned());
+            }
         }
         lines.push(format!("  {}", match start_settings_map(&duty.global_dir) {
             Ok(map) => crate::keycheck::add_plan(&duty.global_dir, &|key| map.get(key).cloned().unwrap_or(Value::Null), &duty.proc_root, seat, &record),
@@ -220,11 +269,8 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
                 record.get("harness").and_then(Value::as_str).unwrap_or(""),
                 record.get("pane_host").and_then(Value::as_str).unwrap_or(""),
             )];
-            if let Some(bytes) = optin {
-                lines.push(match write_optin(&duty.global_dir, seat, bytes) {
-                    Ok(()) => format!("  power compaction: opted in, max_carry_bytes {bytes} ({OPTIN_BYTES_KEY})"),
-                    Err(why) => format!("  power compaction: NOT opted in ({why}); add {seat} to {OPTIN_SEATS} under the global dir"),
-                });
+            if crate::carryoptin::power_compact(None, record.get("harness").and_then(Value::as_str)) {
+                lines.push("  power compaction: on by default for a Claude-harness seat (the opt-in file only overrides)".to_owned());
             }
             let mut answer = CliAnswer::out(0, lines);
             agentmint_on_add(duty, &register, seat, &record, &mut answer);

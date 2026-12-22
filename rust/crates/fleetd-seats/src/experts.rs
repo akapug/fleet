@@ -342,6 +342,64 @@ pub fn active(table: &Table) -> Vec<(&String, &Map<String, Value>)> {
     table.iter().filter_map(|(sid, row)| row.as_object().map(|r| (sid, r))).filter(|(_, r)| got(r, "retired").is_none()).collect()
 }
 
+/// A built-in expert topic seed registered in code so any model family starts from one shared seed
+/// even before an estate builds a local session for it (cross-family `bounded-pack` in [`decide_strategy`]).
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinTopic {
+    pub topic: &'static str,
+    pub seed_sid: &'static str,
+    pub files: &'static [&'static str],
+    pub note: &'static str,
+}
+
+/// Canonical built-in expert topics.
+pub const BUILTIN_TOPICS: &[BuiltinTopic] = &[
+    BuiltinTopic {
+        topic: "orchestrator",
+        seed_sid: "seed-orchestrator",
+        files: &[
+            "rust/crates/fleetd-store/src/settings/products_write/lead_handoff.rs",
+            "rust/crates/fleetd-store/src/settings/timed.rs",
+            "rust/crates/fleetd-bones/src/stack_pass/wake.rs",
+            "rust/crates/fleetd-housekeeping/src/settings_lapse.rs",
+            "rust/crates/fleetd-seats/src/experts.rs",
+        ],
+        note: "Orchestrator rotation and lead hand-off seed: shared starting point for any model family taking the lead role.",
+    },
+];
+
+/// Look up a built-in expert topic by normalized topic name.
+pub fn builtin_topic(topic: &str) -> Option<&'static BuiltinTopic> {
+    let want = norm_topic(topic);
+    BUILTIN_TOPICS.iter().find(|b| norm_topic(b.topic) == want)
+}
+
+/// Synthesize a registry-shaped expert row for a built-in topic seed.
+pub fn builtin_row(seed: &BuiltinTopic) -> (String, Map<String, Value>) {
+    let mut row = Map::new();
+    row.insert("domain".into(), json!(seed.topic));
+    row.insert("topic".into(), json!(seed.topic));
+    row.insert("harness".into(), json!(DEFAULT_HARNESS));
+    row.insert("state".into(), json!("archived"));
+    row.insert("files".into(), json!(seed.files));
+    row.insert("note".into(), json!(seed.note));
+    row.insert("builtin".into(), json!(true));
+    row.insert("seed_rows".into(), json!([]));
+    row.insert("seed_tasks".into(), json!([]));
+    (seed.seed_sid.to_owned(), row)
+}
+
+/// Find an active expert in `table`, falling back to [`BUILTIN_TOPICS`] when no session is built yet.
+pub fn find_expert_or_builtin(table: &Table, topic: &str) -> Option<(String, Map<String, Value>, bool)> {
+    if let Some((sid, row)) = find_expert(table, topic) {
+        return Some((sid, row, false));
+    }
+    builtin_topic(topic).map(|seed| {
+        let (sid, row) = builtin_row(seed);
+        (sid, row, true)
+    })
+}
+
 pub fn find_expert(table: &Table, topic: &str) -> Option<(String, Map<String, Value>)> {
     let want = norm_topic(topic);
     if want.is_empty() {
@@ -454,6 +512,15 @@ pub fn decide_strategy(k: &Knobs, row: &Map<String, Value>, repo: Option<&str>, 
     let harness = text(row, "harness").unwrap_or("claude").to_lowercase();
     let req = family.unwrap_or("").trim().to_lowercase();
     let row_repo = text(row, "repo");
+    if row.get("builtin") == Some(&json!(true)) {
+        let target_fam = if req.is_empty() { harness.as_str() } else { req.as_str() };
+        return json!({
+            "mode": "bounded-pack",
+            "reason": format!("built-in seed ({target_fam}): bounded cv pack starts any family from one seed"),
+            "diff": null,
+            "head": commit_stamp(repo.or(row_repo).unwrap_or(""))
+        });
+    }
     if !req.is_empty() && ![harness.as_str(), "claude-native", "claude-proxy"].contains(&req.as_str()) && !(req == "claude" && harness.starts_with("claude")) {
         return json!({"mode": "bounded-pack", "reason": format!("cross-family ({harness} -> {req}): bounded cv pack avoids whole-session port"),
             "diff": null, "head": commit_stamp(repo.or(row_repo).unwrap_or(""))});
@@ -1094,7 +1161,11 @@ fn list(ctx: &Ctx<'_>, rest: &[String]) -> CliAnswer {
         })
     }).collect();
     if a.flag("--json") {
-        return json_answer(&json!({"experts": items}));
+        let builtins: Vec<Value> = BUILTIN_TOPICS
+            .iter()
+            .map(|b| json!({"topic": b.topic, "sid": b.seed_sid, "files": b.files, "note": b.note}))
+            .collect();
+        return json_answer(&json!({"experts": items, "builtin_topics": builtins}));
     }
     if items.is_empty() {
         return CliAnswer::out(0, vec!["fleet expert list: 0 experts registered".into()]);
@@ -1221,7 +1292,12 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
     let topic = &a.words[0];
     let seat = a.val("--seat").map(str::to_owned);
     let repo = a.val("--repo").map(str::to_owned).or_else(|| ctx.cwd.clone());
-    let files = csv(a.multi.get("--files"));
+    let mut files = csv(a.multi.get("--files"));
+    if files.is_empty() {
+        if let Some(seed) = builtin_topic(topic) {
+            files = seed.files.iter().map(|f| (*f).to_owned()).collect();
+        }
+    }
     let limit = match a.val("--limit").map(|n| n.trim().parse::<i64>()) {
         None => 8,
         Some(Ok(n)) => n.max(1),
@@ -1472,7 +1548,7 @@ fn ask_open(ctx: &Ctx<'_>, k: &Knobs, sub: &str, rest: &[String]) -> CliAnswer {
         Ok(t) => t,
         Err(why) => return refused(1, format!("fleet expert open: {why}")),
     };
-    let Some((sid, row)) = find_expert(&table, &topic) else {
+    let Some((sid, row, is_builtin)) = find_expert_or_builtin(&table, &topic) else {
         return refused(1, format!("fleet expert open: no expert registered for topic {} (run `fleet expert list` or `fleet expert build`)", py_repr(&topic)));
     };
     let repo = a.val("--repo").or_else(|| text(&row, "repo")).map(str::to_owned).or_else(|| ctx.cwd.clone());
@@ -1485,19 +1561,28 @@ fn ask_open(ctx: &Ctx<'_>, k: &Knobs, sub: &str, rest: &[String]) -> CliAnswer {
         return refused(2, "fleet expert open --apply: waking the expert on the Claude --bg host (experts.claude_bg_host) is not supported in fleet 0.1 yet; resume it with the line `fleet expert open TOPIC` prints; nothing ran");
     }
     let cmd = if mode == "bounded-pack" {
-        format!("seed {} with bounded cv pack ({} tokens) for topic {}", a.val("--family").unwrap_or(""), k.cross_family_pack_tokens, py_repr(&topic))
+        let fam = a
+            .val("--family")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| text(&row, "harness").unwrap_or(DEFAULT_HARNESS));
+        format!("seed {fam} with bounded cv pack ({} tokens) for topic {}", k.cross_family_pack_tokens, py_repr(&topic))
     } else if bg {
         format!("claude --resume {sid} --bg")
     } else {
         format!("claude --resume {sid} --fork-session")
     };
-    if !dry {
+    if !dry && !is_builtin {
         if let Err(why) = touch_used(ctx.global, k.expiry.lock_wait_s, &sid, "warm", ctx.now) {
             return refused(1, format!("fleet expert open: {why}"));
         }
     }
     let mut payload = json!({"topic": topic, "sid": sid, "mode": mode, "reason": reason, "built_at_commit": opt(row.get("built_at_commit")),
         "head": plan["head"].clone(), "diff_lines": diff_lines, "cmd": cmd});
+    if is_builtin {
+        payload["builtin"] = json!(true);
+        payload["files"] = json!(files_of(&row));
+    }
     if bg {
         payload["host"] = json!("claude-bg");
         payload["bg_id"] = json!(clip(&sid, 8));

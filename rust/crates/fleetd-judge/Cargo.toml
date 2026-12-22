@@ -1,0 +1,15 @@
+[package]
+name = "fleetd-judge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+description = "Duty 4's Judge, its snapshot runner, the land queue and the coordinator fab's land RPCs call."
+
+[dependencies]
+# Infra alone: a normal dependency on another duty would put that duty's changes back into fab's reach.
+fleetd-infra = { path = "../fleetd-infra" }
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

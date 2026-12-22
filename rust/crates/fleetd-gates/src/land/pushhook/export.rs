@@ -4,6 +4,8 @@
 
 use super::super::git::{self, is_oid};
 use super::reach::{self, FactsCache};
+use super::GitBounds;
+use fleetd_release::export::scrub::{mask_sensitive, name_hits, needle_hits};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -112,20 +114,20 @@ pub fn format_graph_mark(tree: &str, rc: i32, commit: &str) -> String {
 }
 
 /// Execute the export check's graph half (reach census over the tree only; reads no private names/needles list).
-pub fn run_graph_half(repo: &Path, commit: &str, cache: &mut FactsCache) -> Result<(i32, String), String> {
-    let full_ran = git::run(repo, &["rev-parse", "--verify", "-q", commit], Duration::from_secs(60), &[]);
+pub fn run_graph_half(repo: &Path, commit: &str, cache: &mut FactsCache, bound: Duration) -> Result<(i32, String), String> {
+    let full_ran = git::run(repo, &["rev-parse", "--verify", "-q", commit], bound, &[]);
     let full = git::py_strip(&full_ran.out).to_owned();
     if !full_ran.ok() || !is_oid(&full) {
         return Err(format!("rev-parse {commit} failed"));
     }
-    let tree_ran = git::run(repo, &["rev-parse", "--verify", "-q", &format!("{full}^{{tree}}")], Duration::from_secs(60), &[]);
+    let tree_ran = git::run(repo, &["rev-parse", "--verify", "-q", &format!("{full}^{{tree}}")], bound, &[]);
     let tree = git::py_strip(&tree_ran.out).to_owned();
     if !tree_ran.ok() || !is_oid(&tree) {
         return Err(format!("rev-parse {full}^{{tree}} failed"));
     }
-    let snap = reach::git_tree_snapshot(repo, &full)?;
+    let snap = reach::git_tree_snapshot(repo, &full, bound)?;
     let _census = reach::census(&snap, "routes.json", cache, |sha| {
-        let blob = git::run(repo, &["cat-file", "blob", sha], Duration::from_secs(60), &[]);
+        let blob = git::run(repo, &["cat-file", "blob", sha], bound, &[]);
         Ok(blob.ok().then_some(blob.out))
     })?;
     let mut out = String::from("checks passed (--check --part graph: nothing written)\n");
@@ -262,6 +264,7 @@ pub fn export_check_push<L, G, W>(
     commit: &str,
     python: &str,
     ask: &GraphJobAsk,
+    bound: Duration,
     run_lines: L,
     run_graph_node: G,
     run_whole_hub: W,
@@ -286,7 +289,7 @@ where
             Err(why) => ExportDecision::Refuse { reason: why },
         };
     }
-    let tree_ran = git::run(repo, &["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")], Duration::from_secs(60), &[]);
+    let tree_ran = git::run(repo, &["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")], bound, &[]);
     let tree = git::py_strip(&tree_ran.out).to_owned();
     if !tree_ran.ok() || !is_oid(&tree) {
         return ExportDecision::Refuse { reason: format!("{} names no tree", git::short(commit)) };
@@ -331,12 +334,13 @@ pub fn check_export_cached<F>(
     repo: &Path,
     commit: &str,
     list_digest: &str,
+    bound: Duration,
     run_full: F,
 ) -> Result<(bool, bool), String>
 where
     F: FnOnce() -> Result<bool, String>,
 {
-    let tree_ran = git::run(repo, &["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")], Duration::from_secs(60), &[]);
+    let tree_ran = git::run(repo, &["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")], bound, &[]);
     let tree = git::py_strip(&tree_ran.out).to_owned();
     if !tree_ran.ok() || !is_oid(&tree) {
         return Err(format!("rev-parse {commit}^{{tree}} failed"));
@@ -472,72 +476,11 @@ fn needle_forms(text: &str) -> Needles {
     out
 }
 
-fn name_spans(line: &str, names: &[String]) -> Vec<(usize, usize, usize)> {
-    let b = line.as_bytes();
-    let mut words = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_alphanumeric() {
-            let s = i;
-            while i < b.len() && b[i].is_ascii_alphanumeric() {
-                i += 1;
-            }
-            words.push((line[s..i].to_ascii_lowercase(), s, i));
-        } else {
-            i += 1;
-        }
-    }
-    let number = |n: &str| names.iter().position(|x| x == n).map(|p| p + 1);
-    let mut found = Vec::new();
-    for (k, (word, start, end)) in words.iter().enumerate() {
-        if !word.contains('-') {
-            if let Some(n) = number(word) {
-                found.push((*start, *end, n));
-            }
-        }
-        if let Some((next, nstart, nend)) = words.get(k + 1) {
-            if *nstart == end + 1 && matches!(b[*end], b'-' | b'.' | b'_') {
-                if let Some(n) = number(&format!("{word}-{next}")) {
-                    found.push((*start, *nend, n));
-                }
-            }
-        }
-    }
-    found
-}
-
-fn name_hits(line: &str, names: &[String]) -> Vec<usize> {
-    let mut hits: Vec<usize> = name_spans(line, names).into_iter().map(|(_, _, n)| n).collect();
-    hits.sort_unstable();
-    hits.dedup();
-    hits
-}
-
-fn needle_hits(folded: &[u8], needles: &[(usize, Vec<u8>, &'static str)]) -> Vec<(usize, &'static str)> {
-    let mut hits: Vec<(usize, &'static str)> = needles
-        .iter()
-        .filter(|(_, n, _)| !n.is_empty() && folded.windows(n.len()).any(|w| w == n.as_slice()))
-        .map(|(number, _, shape)| (*number, *shape))
-        .collect();
-    hits.sort_unstable();
-    hits.dedup();
-    hits
-}
+// `name_spans`/`name_hits`/`needle_hits` are the export scrub's one matcher (fleetd_release::export::scrub), shared with
+// the export pass: a whole word or up to four hyphen/dot/underscore-joined words, never a second copy here.
 
 fn shown(path: &str, names: &[String], needles: &[(usize, Vec<u8>, &'static str)]) -> String {
-    let mut out = path.to_owned();
-    let mut spans = name_spans(&out, names);
-    spans.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
-    for (start, end, n) in spans {
-        out.replace_range(start..end, &format!("<private-name {n}>"));
-    }
-    for (number, needle, _) in needles {
-        let text = String::from_utf8_lossy(needle).into_owned();
-        while let Some(at) = out.to_lowercase().find(&text) {
-            out.replace_range(at..at + text.len(), &format!("<needle {number}>"));
-        }
-    }
-    out
+    mask_sensitive(path, names, needles)
 }
 
 fn line_id(line: &[u8]) -> String {
@@ -546,8 +489,8 @@ fn line_id(line: &[u8]) -> String {
 }
 
 /// The secret-shaped lines `commit` admits in SECRET_ADMIT: {line id: reason}. A malformed row admits nothing.
-fn admitted(repo: &Path, commit: &str) -> std::collections::BTreeMap<String, String> {
-    let got = git::run(repo, &["show", &format!("{commit}:{SECRET_ADMIT}")], Duration::from_secs(60), &[]);
+fn admitted(repo: &Path, commit: &str, bound: Duration) -> std::collections::BTreeMap<String, String> {
+    let got = git::run(repo, &["show", &format!("{commit}:{SECRET_ADMIT}")], bound, &[]);
     let mut out = std::collections::BTreeMap::new();
     if !got.ok() {
         return out;
@@ -564,7 +507,7 @@ fn admitted(repo: &Path, commit: &str) -> std::collections::BTreeMap<String, Str
 
 /// The lines half: every path and added line of `base..commit` (with no base, every line of `commit`'s tree) against the
 /// lists. -> the refusals (empty: the half passes), or why the change could not be read (the caller refuses on that too).
-pub fn scan_lines(repo: &Path, base: Option<&str>, commit: &str, lists: &ExportLists) -> Result<Vec<String>, String> {
+pub fn scan_lines(repo: &Path, base: Option<&str>, commit: &str, lists: &ExportLists, bounds: GitBounds) -> Result<Vec<String>, String> {
     let mut refusals = Vec::new();
     let names: &[String] = match &lists.names {
         Ok(n) => n,
@@ -580,7 +523,7 @@ pub fn scan_lines(repo: &Path, base: Option<&str>, commit: &str, lists: &ExportL
             &[]
         }
     };
-    let bound = Duration::from_secs(120);
+    let bound = bounds.scan;
     let from = match base {
         Some(b) => b.to_owned(),
         None => {
@@ -602,7 +545,7 @@ pub fn scan_lines(repo: &Path, base: Option<&str>, commit: &str, lists: &ExportL
     if code != 0 {
         return Err(format!("the change {}..{} cannot be read: {}", git::short(&from), git::short(commit), git::said(code, "", &err, 300)));
     }
-    let admits = admitted(repo, commit);
+    let admits = admitted(repo, commit, bounds.call);
     let (mut path, mut seen, mut at) = (String::new(), String::new(), 0usize);
     for raw in diff.split(|b| *b == b'\n') {
         if let Some(p) = raw.strip_prefix(b"+++ ") {

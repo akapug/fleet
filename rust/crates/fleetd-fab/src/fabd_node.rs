@@ -77,6 +77,7 @@ const NON_INHERIT: &[&str] = &[
     "fabd_node.front_unit", "fabd_node.front_cpu_weight", "fabd_node.front_nice", "fabd_node.front_memory_low_gb",
     "fabd_node.data_host", "fabd_node.node_logins", "fabd_node.ssh_includes", ESTATE_ROOT_KEY,
     DEFER_RUNNING_KEY, DEFER_MAX_KEY, DEFER_DRAIN_KEY, "fabd_node.timeout_s", FENCE_REQUIRED_KEY, FENCE_ROOM_KEY,
+    RESTART_INTERVAL_KEY,
 ];
 
 /// The value fabd.json must state for placement.disk_claims_written, and the restarted fabd must run, before a pass lifts the boot fence (lift_dispatch_fence).
@@ -105,6 +106,11 @@ const DEFER_DRAIN_KEY: &str = "fabd_node.defer_drain_max_s";
 const DRAIN_POLL: Duration = Duration::from_secs(10);
 /// What a draining pass keeps of fabd_node.timeout_s for itself, past the restart's own budget.
 const DRAIN_PASS_MARGIN_S: u64 = 60;
+/// The least time, in seconds, between two restarts of fabd beside the front: a restart owed sooner after the last
+/// one (follow.jsonl's newest restart row) is held in the owed-restart mark and goes on the first pass past it, so
+/// a burst of releases that change fabd costs one restart, not one each. 0 never holds.
+const RESTART_INTERVAL_KEY: &str = "fabd_node.restart_min_interval_s";
+const RESTART_INTERVAL_DEFAULT_S: i64 = 3600;
 /// `<fabd_node.root>/<this>`: the restart a pass owes and held, and since when (`{"release": <sha>, "since": <epoch s>}`).
 /// The unit and policy are written before the hold, so this file, not their diff, is what makes the next pass restart.
 const DEFER_MARK: &str = "follow-defer.json";
@@ -127,6 +133,7 @@ fn default_value(key: &str) -> Option<Value> {
         "fabd_node.ssh_includes" => json!(["~/.ssh/config", "/etc/ssh/ssh_config"]),
         ESTATE_ROOT_KEY => json!(ESTATE_ROOT_DEFAULT),
         DEFER_RUNNING_KEY => json!(300), DEFER_MAX_KEY => json!(1800), DEFER_DRAIN_KEY => json!(300), "fabd_node.timeout_s" => json!(600),
+        RESTART_INTERVAL_KEY => json!(RESTART_INTERVAL_DEFAULT_S),
         FENCE_REQUIRED_KEY => json!(false), FENCE_ROOM_KEY => json!(crate::node_defaults::FENCE_ALARM_ROOM),
         _ => return None,
     })
@@ -1688,12 +1695,6 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
             }
         }
     }
-    if unit_changed {
-        write_private_local(&path, &text, 0o644).map_err(|e| format!("fabd-node: writing {}: {e}", path.display()))?;
-        let (rc, said) = remote(conf, &format!("systemctl --user daemon-reload && systemctl --user enable -q {}", sh_quote(&format!("{unit}.service"))), None, 120);
-        if rc != 0 { return Err(format!("fabd-node: {} was written and systemd did not take it (rc {rc}): {}", path.display(), tail_chars(&said, 300))); }
-        say(&format!("fabd-node: wrote {} for release {c12}", path.display()));
-    }
     let ready = conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64;
     let kept = node_attempts_outlive(&state, switch_timeout_s(ready, budget));
     let mut drain = None;
@@ -1703,8 +1704,11 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
             if fence.exists() { lift_fence_here(conf, &state, &fence, say)?; }
             say(&format!("fabd-node: {unit} already runs {c12} on {fh}")); return Ok(0);
         }
-        match restart_hold(conf, &commit, &mark, owed_since, kept)? {
-            Owed::Hold(hold) => { say(&hold); return Ok(0); }
+        // A held restart leaves the unit on the release fabd runs (it is written below, just before the restart), so the
+        // unit, the process and fabd's release_commit agree, and the mark says what is owed and since when.
+        let runs = on_disk.as_deref().and_then(unit_release).map_or_else(|| "a release its unit does not name".to_owned(), |r| release_name(&r));
+        match restart_hold(conf, &commit, &mark, owed_since, kept, last_restart_s(Path::new(root)))? {
+            Owed::Hold(hold) => { say(&format!("{hold}; {unit} runs {} until then", head_chars(&runs, 12))); return Ok(0); }
             Owed::Go(line) => if let Some(line) = line { say(&line); },
             Owed::Drain { min_s, held } => match drain_for_restart(conf, &commit, min_s, held, budget, kept, say) {
                 Ok(done) => drain = Some(done),
@@ -1712,16 +1716,38 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
             },
         }
     }
-    // The restarted fabd boots with dispatch fenced (engine DispatchLease::at_boot) and admits nothing until this pass has
-    // read its effective disk policy (lift_dispatch_fence). The fence stays on any failure below: fail closed.
-    let fence_id = format!("fabd-node-fence-{c12}");
-    write_private_local(&fence, &format!("{fence_id}\n"), 0o600).map_err(|e| format!("fabd-node: writing the dispatch fence {}: {e}", fence.display()))?;
-    let (rc, said) = remote(conf, &format!("systemctl --user restart {qu}"), None, switch_timeout_s(ready, budget));
-    if rc != 0 {
-        // A paused fabd that did not restart is resumed, never left fenced to its lease's end.
+    // A paused fabd that is not restarted is resumed, never left fenced to its lease's end.
+    let resume_drain = |drain: &Option<Value>, say: &mut dyn FnMut(&str)| {
         if let Some(id) = drain.as_ref().and_then(|d| d.get("pause_id")).and_then(Value::as_str) {
             if let Err(r) = admin_dispatch(conf, "resume", id, None, crate::now_ms().saturating_add(600_000)) { say(&format!("fabd-node: WARNING: resuming fabd's dispatch after the failed restart: {}", r.said)); }
         }
+    };
+    if unit_changed {
+        write_private_local(&path, &text, 0o644)
+            .inspect_err(|_| resume_drain(&drain, say))
+            .map_err(|e| format!("fabd-node: writing {}: {e}", path.display()))?;
+        let (rc, said) = remote(conf, &format!("systemctl --user daemon-reload && systemctl --user enable -q {}", sh_quote(&format!("{unit}.service"))), None, 120);
+        if rc != 0 {
+            // Put the unit back as it was, so it names the release fabd runs and the next pass writes and reloads it again.
+            let back = match on_disk.as_deref() {
+                Some(old) => write_private_local(&path, old, 0o644).map_err(|e| e.to_string()),
+                None => fs::remove_file(&path).map_err(|e| e.to_string()),
+            };
+            resume_drain(&drain, say);
+            let back = back.err().map(|e| format!("; putting the unit back failed too ({e})")).unwrap_or_default();
+            return Err(format!("fabd-node: {} was written and systemd did not take it (rc {rc}): {}; the unit is put back as it was{back} and the restart stays owed", path.display(), tail_chars(&said, 300)));
+        }
+        say(&format!("fabd-node: wrote {} for release {c12}", path.display()));
+    }
+    // The restarted fabd boots with dispatch fenced (engine DispatchLease::at_boot) and admits nothing until this pass has
+    // read its effective disk policy (lift_dispatch_fence). The fence stays on any failure below: fail closed.
+    let fence_id = format!("fabd-node-fence-{c12}");
+    write_private_local(&fence, &format!("{fence_id}\n"), 0o600)
+        .inspect_err(|_| resume_drain(&drain, say))
+        .map_err(|e| format!("fabd-node: writing the dispatch fence {}: {e}", fence.display()))?;
+    let (rc, said) = remote(conf, &format!("systemctl --user restart {qu}"), None, switch_timeout_s(ready, budget));
+    if rc != 0 {
+        resume_drain(&drain, say);
         return Err(format!("fabd-node: {unit} on {fh} did not come back on {c12} (rc {rc}): {}", tail_chars(&said, 300)));
     }
     if !(0..=ready.saturating_mul(2)).any(|_| if front_up(15) { true } else { thread::sleep(Duration::from_millis(500)); false }) {
@@ -1874,14 +1900,35 @@ fn node_attempts_outlive(state: &Path, switch_s: u64) -> bool {
 /// `restart_keeps`) that have run past `min_s`, oldest first, with their ages in seconds. A job's age counts from
 /// when it last entered the queue (`queued_ms`, else `created_ms`, as the engine's queue wait does): its attempt began
 /// after that, so no job reads younger than it is (`updated_ms` moves with every grant resize, so it would).
-fn running_past(state_root: &Path, min_s: u64, now_ms: u64, kept: bool) -> Result<Vec<(String, u64)>, String> {
-    let mut old: Vec<(String, u64)> = crate::sqlite_store::read_jobs(state_root, 0)?.into_iter()
-        .filter(|j| j.state == crate::store::JobState::Running && !(kept && crate::engine::restart_keeps(j)))
-        .map(|j| { let base = if j.queued_ms > 0 { j.queued_ms } else { j.created_ms }; (j.job_id, now_ms.saturating_sub(base) / 1000) })
-        .filter(|&(_, age)| age > min_s)
+fn running_past(jobs: &[crate::store::JobRecord], min_s: u64, now_ms: u64, kept: bool) -> Vec<(String, u64)> {
+    oldest_first(jobs.iter().filter(|j| !(kept && crate::engine::restart_keeps(j))), now_ms, min_s)
+}
+
+/// fabd's RUNNING jobs, read once for every hold a pass weighs (running_past, land_gates).
+fn running_jobs(state_root: &Path) -> Result<Vec<crate::store::JobRecord>, String> {
+    Ok(crate::sqlite_store::read_jobs(state_root, 0)?.into_iter().filter(|j| j.state == crate::store::JobState::Running).collect())
+}
+
+/// The land gates fabd runs (engine `land_gate_class`: the land queue's train gate, its pre-gates and land-authority gates),
+/// oldest first, whatever their age: a restart never goes in the middle of one, re-adopted or not.
+fn land_gates(jobs: &[crate::store::JobRecord], now_ms: u64) -> Vec<(String, u64)> {
+    oldest_first(jobs.iter().filter(|j| crate::engine::land_gate_class(j.land_priority, &j.extra).is_some()), now_ms, 0)
+}
+
+fn oldest_first<'a>(jobs: impl Iterator<Item = &'a crate::store::JobRecord>, now_ms: u64, min_s: u64) -> Vec<(String, u64)> {
+    let mut old: Vec<(String, u64)> = jobs
+        .map(|j| { let base = if j.queued_ms > 0 { j.queued_ms } else { j.created_ms }; (j.job_id.clone(), now_ms.saturating_sub(base) / 1000) })
+        .filter(|&(_, age)| min_s == 0 || age > min_s)
         .collect();
     old.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(old)
+    old
+}
+
+/// When a pass last restarted fabd: the newest follow.jsonl row naming the release it restarted onto (`now`), or None.
+fn last_restart_s(root: &Path) -> Option<u64> {
+    let text = read_text_opt(&root.join("follow.jsonl")).ok()??;
+    let row = text.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v.get("now").is_some())?;
+    u64::try_from(UtcTimestamp::parse_rfc3339(val_str(&row, "at")?)?.unix_parts().0).ok()
 }
 
 /// What a pass does with the restart it owes (restart_hold).
@@ -1894,31 +1941,53 @@ enum Owed {
     Drain { min_s: u64, held: u64 },
 }
 
-/// The restart a pass owes, held while fabd runs a job the restart would end (`running_past`, `kept`) past
-/// fabd_node.defer_restart_running_s: Hold(the line), Go when
-/// nothing that old runs or the defer is off, Drain once the hold has lasted fabd_node.defer_restart_max_s (Go, said,
-/// when fabd_node.defer_drain_max_s is 0). The mark is written first, so the restart stays owed whatever this pass
-/// decides; jobs that do not read hold the restart (fail closed) and fail the pass.
-fn restart_hold(conf: &Conf, commit: &str, mark: &Path, owed_since: Option<u64>, kept: bool) -> Result<Owed, String> {
+/// The restart a pass owes: held inside fabd_node.restart_min_interval_s of the last restart, then while fabd runs a land
+/// gate or a job the restart would end (`running_past`, `kept`) past fabd_node.defer_restart_running_s: Hold(the line),
+/// Go when nothing holds it, Drain once a gate or job hold has lasted fabd_node.defer_restart_max_s (Go, said, when
+/// fabd_node.defer_drain_max_s is 0). The mark is written first, so the restart stays owed whatever this pass decides;
+/// jobs that do not read hold the restart (fail closed) and fail the pass.
+fn restart_hold(conf: &Conf, commit: &str, mark: &Path, owed_since: Option<u64>, kept: bool, last_restart: Option<u64>) -> Result<Owed, String> {
     let (c12, unit, root) = (head_chars(commit, 12), conf_str(conf, "fabd_node.front_unit"), conf_str(conf, "fabd_node.root"));
-    let min_s = u64::try_from(conf_i64(conf, DEFER_RUNNING_KEY, 300)).unwrap_or(0);
-    if min_s == 0 { return Ok(Owed::Go(None)); }
     let now = now_epoch_s();
     let since = owed_since.unwrap_or(now);
     write_private_local(mark, &json!({ "release": commit, "since": since }).to_string(), 0o644)
         .map_err(|e| format!("fabd-node: writing the owed-restart mark: {e}"))?;
-    let old = running_past(&Path::new(root).join("state"), min_s, crate::now_ms(), kept).map_err(|e| format!(
-        "fabd-node: defer restart onto {c12}: fabd's jobs did not read ({e}), so {unit} keeps running and is not restarted; the restart stays owed in {}",
-        mark.display(),
-    ))?;
-    let Some((job, age)) = old.first() else { return Ok(Owed::Go(None)) };
-    let (n, held, max_s) = (old.len(), now.saturating_sub(since), u64::try_from(conf_i64(conf, DEFER_MAX_KEY, 1800)).unwrap_or(0));
+    let owed = format!("owed since {} ({}s)", UtcTimestamp::from_unix_parts(i64::try_from(since).unwrap_or(0), 0).map_or_else(|| since.to_string(), UtcTimestamp::format_utc_seconds), now.saturating_sub(since));
+    let gap = u64::try_from(conf_i64(conf, RESTART_INTERVAL_KEY, RESTART_INTERVAL_DEFAULT_S)).unwrap_or(0);
+    if let Some(ago) = last_restart.map(|t| now.saturating_sub(t)).filter(|&ago| ago < gap) {
+        return Ok(Owed::Hold(format!(
+            "fabd-node: defer restart onto {c12}, {owed}: {unit} last restarted {ago}s ago, inside {RESTART_INTERVAL_KEY} {gap}s; it goes on the first pass {}s from now or later",
+            gap - ago,
+        )));
+    }
+    let min_s = u64::try_from(conf_i64(conf, DEFER_RUNNING_KEY, 300)).unwrap_or(0);
+    // Jobs that do not read hold the restart (fail closed), unless fabd_node.defer_restart_running_s is 0, which never
+    // holds on an unread state (as before land gates were read): the restart goes, and says the jobs did not read.
+    let jobs = match running_jobs(&Path::new(root).join("state")) {
+        Ok(jobs) => jobs,
+        Err(e) if min_s == 0 => return Ok(Owed::Go(Some(format!(
+            "fabd-node: restart onto {c12}: fabd's jobs did not read ({e}), so no land gate is known to run, and {DEFER_RUNNING_KEY} is 0"
+        )))),
+        Err(e) => return Err(format!(
+            "fabd-node: defer restart onto {c12}, {owed}: fabd's jobs did not read ({e}), so {unit} keeps running and is not restarted; the restart stays owed in {}",
+            mark.display(),
+        )),
+    };
+    let (held, max_s) = (now.saturating_sub(since), u64::try_from(conf_i64(conf, DEFER_MAX_KEY, 1800)).unwrap_or(0));
+    let gates = land_gates(&jobs, crate::now_ms());
+    let old = if min_s == 0 { Vec::new() } else { running_past(&jobs, min_s, crate::now_ms(), kept) };
+    // A land gate holds whatever fabd_node.defer_restart_running_s says, and like a long job only up to the max hold.
+    let what = match (gates.first(), old.first()) {
+        (None, None) => return Ok(Owed::Go(None)),
+        (Some((job, age)), _) => format!("{} land gate(s) run on fabd (oldest {job} {age}s)", gates.len()),
+        (None, Some((job, age))) => format!("{} running jobs past {min_s}s that a restart ends (oldest {job} {age}s)", old.len()),
+    };
     if held < max_s {
-        return Ok(Owed::Hold(format!("fabd-node: defer restart onto {c12}: {n} running jobs past {min_s}s that a restart ends (oldest {job} {age}s); held {held}s of {DEFER_MAX_KEY} {max_s}s")));
+        return Ok(Owed::Hold(format!("fabd-node: defer restart onto {c12}, {owed}: {what}; held {held}s of {DEFER_MAX_KEY} {max_s}s")));
     }
     if conf_i64(conf, DEFER_DRAIN_KEY, 300) <= 0 {
         return Ok(Owed::Go(Some(format!(
-            "fabd-node: restart onto {c12} anyway: held {held}s, past {DEFER_MAX_KEY} {max_s}s, and {DEFER_DRAIN_KEY} is 0; {n} running jobs past {min_s}s requeue (oldest {job} {age}s)"
+            "fabd-node: restart onto {c12} anyway: held {held}s, past {DEFER_MAX_KEY} {max_s}s, and {DEFER_DRAIN_KEY} is 0; {what} end and requeue"
         ))));
     }
     Ok(Owed::Drain { min_s, held })
@@ -1939,7 +2008,7 @@ fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not
 }
 
 /// The drain at fabd_node.defer_restart_max_s, before the restart it owes: pause fabd's dispatch so no new attempt
-/// starts, then wait, reading fabd's jobs and renewing the pause every DRAIN_POLL, until no job has run past `min_s` or
+/// starts, then wait, reading fabd's jobs and renewing the pause every DRAIN_POLL, until no land gate runs and no job has run past `min_s` or
 /// fabd_node.defer_drain_max_s passes (cut to what fabd_node.timeout_s leaves the pass past the restart's own budget).
 /// Every stage is said. Ok(what the drain did, for follow.jsonl): the restart goes, and whatever still runs requeues;
 /// the restarted fabd holds no pause, since the lease lives in the process. Err(the hold line): another lease holds
@@ -1969,9 +2038,18 @@ fn drain_for_restart(conf: &Conf, commit: &str, min_s: u64, held: u64, budget: i
         }
     }
     let (state, start) = (Path::new(root).join("state"), Instant::now());
+    // What the drain waits for: the land gates fabd runs, then the jobs past min_s a restart ends, oldest first each.
+    let waiting = |jobs: &[crate::store::JobRecord]| {
+        let mut w = land_gates(jobs, crate::now_ms());
+        // min_s 0 holds for no job (fabd_node.defer_restart_running_s 0), so a gate-only drain waits for its gates alone.
+        let long = if min_s == 0 { Vec::new() } else { running_past(jobs, min_s, crate::now_ms(), kept) };
+        let more: Vec<(String, u64)> = long.into_iter().filter(|(j, _)| !w.iter().any(|(g, _)| g == j)).collect();
+        w.extend(more);
+        w
+    };
     let (outcome, left) = loop {
-        let old = match running_past(&state, min_s, crate::now_ms(), kept) {
-            Ok(old) => old,
+        let old = match running_jobs(&state) {
+            Ok(jobs) => waiting(&jobs),
             Err(e) => { say(&format!("fabd-node: WARNING: drain before restart onto {c12}: fabd's jobs did not read ({e}); the restart goes now")); break ("unread", None); }
         };
         if old.is_empty() { break ("drained", Some(old)); }
@@ -1980,15 +2058,15 @@ fn drain_for_restart(conf: &Conf, commit: &str, min_s: u64, held: u64, budget: i
         thread::sleep(DRAIN_POLL.min(Duration::from_secs(bound).saturating_sub(spent)));
         if let Err(r) = admin_dispatch(conf, "renew", &id, None, not_after) {
             say(&format!("fabd-node: WARNING: drain before restart onto {c12}: the pause did not renew ({}); the restart goes now", r.said));
-            break ("lease lost", running_past(&state, min_s, crate::now_ms(), kept).ok());
+            break ("lease lost", running_jobs(&state).ok().map(|j| waiting(&j)));
         }
     };
     let s = start.elapsed().as_secs();
     let requeue = left.as_ref().map_or(Value::Null, |l| json!(l.len()));
     match (outcome, left.as_ref().and_then(|l| l.first())) {
-        ("drained", _) => say(&format!("fabd-node: drained for restart onto {c12} in {s}s: no job runs past {min_s}s; restarting")),
+        ("drained", _) => say(&format!("fabd-node: drained for restart onto {c12} in {s}s: no land gate runs and no job runs past {min_s}s; restarting")),
         (_, Some((job, age))) => say(&format!(
-            "fabd-node: restart onto {c12} after a {s}s drain ({outcome}): {} running jobs past {min_s}s requeue (oldest {job} {age}s)", left.as_ref().map_or(0, Vec::len)
+            "fabd-node: restart onto {c12} after a {s}s drain ({outcome}): {} land gates and running jobs past {min_s}s end and requeue (oldest {job} {age}s)", left.as_ref().map_or(0, Vec::len)
         )),
         _ => say(&format!("fabd-node: restart onto {c12} after a {s}s drain ({outcome})")),
     }
@@ -2004,6 +2082,12 @@ fn plan(release_arg: Option<&Path>, fleet_home: &Path, say: &mut dyn FnMut(&str)
         let (python, _) = node_python(&conf, &release);
         let (text, unit_path) = (front_unit_text(&conf, &release, python.as_deref(), stop_budget_s(&release))?, front_unit_path(&conf)?);
         say(&format!("fabd-node: plan: fabd runs beside the front on {}; this pass would render {} as:\n{text}", conf_str(&conf, "fabd_node.front_host"), unit_path.display()));
+        let runs = read_text_opt(&unit_path).ok().flatten().as_deref().and_then(unit_release).map(|r| release_name(&r));
+        let mark = Path::new(conf_str(&conf, "fabd_node.root")).join(DEFER_MARK);
+        let owed = read_defer_mark(&mark)?.map(|since| format!(
+            "a restart is owed since {} ({})", UtcTimestamp::from_unix_parts(i64::try_from(since).unwrap_or(0), 0).map_or_else(|| since.to_string(), UtcTimestamp::format_utc_seconds), mark.display(),
+        ));
+        say(&format!("fabd-node: plan: {} runs {}; {}", conf_str(&conf, "fabd_node.front_unit"), runs.as_deref().unwrap_or("a release its unit does not name"), owed.as_deref().unwrap_or("no restart is owed")));
         say("fabd-node: plan: nothing was changed");
         return Ok(0);
     }

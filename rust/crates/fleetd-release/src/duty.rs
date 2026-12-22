@@ -25,6 +25,7 @@ use crate::probes::{
 use crate::units::UnitPathInput;
 use crate::{dispatch, CommandOutput, DoorCommand, ReleaseError, ReleaseSettings, RouteCommand};
 use fleetd_infra::argv::{self, Arity, FlagSpec, Grammar, NextValue, Positionals, Repeat, Terminator, UnknownOption, ValueForm};
+use fleetd_infra::breakglass::Proof;
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -184,7 +185,7 @@ impl Duty for ReleaseDuty {
             let global = self.settings.global_root.as_deref().unwrap_or(&self.settings.estate_root);
             return Ok(run(global, &release[1..], call.left()));
         }
-        Ok(serve_release_argv_as(&self.settings, release, now_secs, caller_name(call.caller)).to_value())
+        Ok(serve_release_argv_as(&self.settings, release, now_secs, Proof::of_call(call.caller).as_ref()).to_value())
     }
 }
 
@@ -218,13 +219,8 @@ pub fn serve_release_argv(settings: &ReleaseSettings, words: &[String], now_secs
     serve_release_argv_as(settings, words, now_secs, None)
 }
 
-/// The proved caller's name, which a seat pin's record and journal row carry as its actor.
-fn caller_name(caller: Option<&Value>) -> Option<&str> {
-    caller.and_then(|c| c.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty())
-}
-
-/// [`serve_release_argv`] for an attested caller: a seat pin's actor is the caller the front proved, never a flag.
-pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_secs: u64, attested: Option<&str>) -> CliAnswer {
+/// [`serve_release_argv`] for a proved caller, who is the actor of what it writes, never a flag's word: a seat pin's, a break glass's (which asks for the integrator or the owner, and refuses with no proof) and a hand rollback's.
+pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_secs: u64, attested: Option<&Proof>) -> CliAnswer {
     let tail = match words.first().map(String::as_str) {
         Some("fab") if words.get(1).map(String::as_str) == Some("release") => &words[2..],
         Some("release") => &words[1..],
@@ -235,9 +231,21 @@ pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_s
         Ok(cmd) => cmd,
         Err(err) => return error_to_cli_answer(&err),
     };
-    if let (Some(who), ParsedReleaseCommand::DoorSeatPin { actor, .. } | ParsedReleaseCommand::DoorSeatUnpin { actor, .. }) = (attested, &mut parsed) {
-        *actor = Some(who.to_owned());
-    }
+    let named = match (attested, &mut parsed) {
+        (Some(who), ParsedReleaseCommand::DoorSeatPin { actor, .. } | ParsedReleaseCommand::DoorSeatUnpin { actor, .. }) => {
+            *actor = Some(who.caller.name.clone());
+            Ok(())
+        }
+        (who, ParsedReleaseCommand::FollowBreakGlass(req)) => {
+            let global = Path::new(&settings.door.fleet_settings_path).parent().unwrap_or(Path::new(""));
+            crate::follow::admit_break_glass(global, req, who)
+        }
+        (Some(who), ParsedReleaseCommand::FollowHandRollback { actor, proof, .. } | ParsedReleaseCommand::DoorHandRollback { actor, proof, .. }) => {
+            who.name_for(actor).map(|name| (*actor, *proof) = (name, who.by.clone()))
+        }
+        _ => Ok(()),
+    };
+    if let Err(why) = named { return error_to_cli_answer(&ReleaseError::Blocked(why)); }
     let global = settings.global_root.as_deref().unwrap_or(&settings.estate_root);
     match parsed {
         ParsedReleaseCommand::ExportFollowStatus => {
@@ -548,8 +556,8 @@ fn execute_parsed_release(
         ParsedReleaseCommand::FollowBreakGlass(req) => {
             RouteCommand::FabReleaseFollow(FollowAction::BreakGlass(req))
         }
-        ParsedReleaseCommand::FollowHandRollback { target_sha, actor, reason } => {
-            RouteCommand::FabReleaseFollow(FollowAction::HandRollback { target_sha, actor, reason })
+        ParsedReleaseCommand::FollowHandRollback { target_sha, actor, reason, proof } => {
+            RouteCommand::FabReleaseFollow(FollowAction::HandRollback { target_sha, actor, reason, proof })
         }
         ParsedReleaseCommand::NightlyStatus(_) => {
             RouteCommand::FabReleaseNightly(NightlyAction::Status)
@@ -721,8 +729,8 @@ fn execute_parsed_release(
                 RouteCommand::Door(DoorCommand::RestartResidentsPaced { units, live_jobs, batch_size })
             }
         }
-        ParsedReleaseCommand::DoorHandRollback { channel, target_sha, actor, reason } => {
-            RouteCommand::Door(DoorCommand::HandRollback { channel, target_sha, actor, reason })
+        ParsedReleaseCommand::DoorHandRollback { channel, target_sha, actor, reason, proof } => {
+            RouteCommand::Door(DoorCommand::HandRollback { channel, target_sha, actor, reason, proof })
         }
         ParsedReleaseCommand::DoorRollbackHold { channel, target_sha, reason, expires_at, clear } => {
             RouteCommand::Door(DoorCommand::RollbackHold { channel, target_sha, reason, expires_at, clear })

@@ -3,6 +3,7 @@ use fleetd_bones::clock::{utc_to_system_time, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::secs;
 use fleetd_bones::loops::{DecodeAction, FileTail, RawEvent, ReadState};
 use fleetd_bones::tails::py_str;
+use fleetd_infra::install_kind::InstallKind;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -12,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use fleetd_infra::json::truthy as py_truthy;
 use crate::fire::{FireHome, ScopePolicy};
+use crate::fire_cure::Fab;
 
 /// A setting read as the catalog resolves it: the value, or Null when nothing names the key (the body's own default).
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
@@ -917,6 +919,53 @@ fn keeper_rows(path: Option<&Path>) -> Vec<Value> {
         .collect()
 }
 
+fn land_runs_ledger(global: &Path, setting: &Setting) -> PathBuf {
+    const KEY: &str = "release.follow.land_runs";
+    let raw = match setting(KEY) {
+        Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+        // The catalog default, for a caller that hands the setting fn no catalog.
+        _ => DEFAULT_LAND_RUNS.to_string(),
+    };
+    expand_path(&raw, global)
+}
+
+/// A path setting: `{global}` the fleet global dir, `{fleet}` its parent, `~` the process's home (the same three
+/// words `fleetd_bones::threads::expand` reads, kept here beside the one setting that needs them).
+fn expand_path(raw: &str, global: &Path) -> PathBuf {
+    let fleet = global.parent().unwrap_or(global);
+    let expanded = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
+    if expanded == "~" {
+        return std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("~"));
+    }
+    if let Some(rest) = expanded.strip_prefix("~/") {
+        return std::env::var_os("HOME").map_or_else(|| PathBuf::from(&expanded), |h| PathBuf::from(h).join(rest));
+    }
+    PathBuf::from(expanded)
+}
+
+/// `release.follow.land_runs`'s shipped default (shipped_fleet.json).
+const DEFAULT_LAND_RUNS: &str = "~/.local/state/current-land/land_runs.jsonl";
+
+/// How much of the land door's ledger one pass reads: the record grows by a row per ticket and the trigger only
+/// needs the recent reds whose cures have not started, so it reads the tail under the same 4 MiB bound the
+/// console's reader takes (fleetd-console estate_readers read_pushed_heads), never the whole record.
+const LAND_RUNS_TAIL_BYTES: u64 = 4 << 20;
+
+/// The ledger's recent rows: the whole lines inside its last `LAND_RUNS_TAIL_BYTES`.
+pub fn land_runs_rows(path: &Path) -> Vec<Value> {
+    // fail-open-allow: the land door's ledger is another subsystem's record; absent or unreadable means no rows are known, which ends the pass empty, never an error on this trigger's clock.
+    let Ok((bytes, start)) = fleetd_infra::filecache::read_tail(path, LAND_RUNS_TAIL_BYTES + 1) else { return Vec::new() };
+    let lines = bytes.split(|b| *b == b'\n');
+    let lines: Box<dyn Iterator<Item = &[u8]>> = if start > 0 { Box::new(lines.skip(1)) } else { Box::new(lines) };
+    lines
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| match fleetd_infra::json::decode::<Value>(line) {
+            Ok(Value::Object(o)) => Some(Value::Object(o)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn run_end(rows: &[Value], since: f64) -> Option<f64> {
     rows.iter()
         .filter(|row| matches!(row.get("verdict").and_then(Value::as_str), Some("GREEN") | Some("PROVISIONAL")))
@@ -1018,6 +1067,332 @@ impl CureRedSub {
     }
 }
 
+
+/// The ledger id this trigger mounts under (a sibling of the two cure-red rows above; ledger/duty5.jsonl).
+pub const LAND_RED_SUB: &str = "timer:kernel:sub:fire-cure-red-land";
+
+/// One RESULT red for one lane (fire_cure.rs owns its shape).
+pub use crate::fire_cure::LandRed;
+
+/// The gate job a RESULT red's detail names: `job <id>`, the word `scripts/land`'s answer writes into every red
+/// line it prints (`answer "$t" red "... job $job on $p ..."`, or `job unknown` when the gate named none). The first
+/// whole `job_`-shaped token after the word `job` is it; a detail with none answers empty.
+pub fn red_job_of(detail: &str) -> String {
+    let mut words = detail.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "job" {
+            let id = words.next().unwrap_or_default().trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            if id.starts_with("job_") && id.len() > 4 {
+                return id.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// One red, one trajectory id, keyed on the WHOLE lane and tip.
+///
+/// fire's own ids hold no `/` or `.` (`FireHome::validate_id`), which a hex digest satisfies.
+pub fn land_red_trajectory_id(lane: &str, tip: &str) -> String {
+    format!(
+        "land-{}",
+        &fleetd_infra::crypto::sha256_hex(format!("{lane}\n{tip}").as_bytes())[..16]
+    )
+}
+
+/// The cure's goal, as its record carries it: the red, its gate job, the arm it asks and what makes a patch an offer.
+/// The context the model reads is built when the step runs (fire_cure.rs `build_context`) and kept beside the record
+/// as `files/context.txt`.
+pub fn land_red_goal(red: &LandRed, model: &str) -> String {
+    let reds = if red.ids.is_empty() { "not itemized".to_owned() } else { red.ids.join(", ") };
+    let job = if red.job.is_empty() { "no gate job named".to_owned() } else { format!("gate job {}", red.job) };
+    format!(
+        "cure-a-red: the land door answered RESULT red for lane {} at tip {} (new reds: {reds}; {job}). \
+         Ask the local Qwen4 (model {model}) once, with the failing job's failure lines, the lane's diff and the files the \
+         reds name; a patch is offered to its author only when a Fab job runs the failing job's own command green on the \
+         tip plus the patch and red on the tip alone. No patch may weaken or skip a test. This cure lands nothing and \
+         holds no checkout.",
+        red.lane, red.tip
+    )
+}
+
+/// The model a cure's request names: the one `console.voice_front_model` gives for the endpoint the cure asks
+/// (`console.voice_front_url`), else the local Qwen4. Never `fire.default_model`: that is a trajectory's paid arm, and
+/// an endpoint that honours names would bill it.
+pub fn cure_arm(setting: &Setting) -> String {
+    let named = text_setting(setting, "console.voice_front_model");
+    if named.is_empty() { crate::fire::LOCAL_MODEL_ARM.to_owned() } else { named }
+}
+
+pub fn cure_bridge(setting: &Setting, fire_root: &Path) -> Result<PathBuf, String> {
+    let named = match setting("fire.bridge_path") {
+        Value::String(s) => s,
+        _ => String::new(),
+    };
+    crate::fire_cure::bridge_path(&named, fire_root)
+}
+
+fn text_setting(setting: &Setting, key: &str) -> String {
+    match setting(key) {
+        Value::String(s) => s.trim().to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// A row's own time, in epoch seconds: the door writes `ts` as an RFC 3339 stamp (a number in older rows).
+fn row_at(row: &Value) -> i64 {
+    match row.get("ts") {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) as i64,
+        Some(Value::String(s)) => UtcTimestamp::parse_iso_utc(s).map(|t| t.as_unix_f64() as i64).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The trigger's reading of the door's ledger: every RESULT red that names a lane, oldest row first. A row the
+/// door wrote with no lane (`lane_unknown`) names no lane, so it owes no cure; a row that is not `red` is not a red.
+pub fn land_reds(rows: &[Value]) -> Vec<LandRed> {
+    rows.iter()
+        .filter(|row| row.get("outcome").and_then(Value::as_str) == Some("red"))
+        .filter_map(|row| {
+            let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+            let (lane, tip) = (text("lane"), text("tip"));
+            let detail = text("detail");
+            (!lane.is_empty() && !tip.is_empty()).then(|| LandRed {
+                lane,
+                tip,
+                job: red_job_of(&detail),
+                seat: text("seat"),
+                base: text("base"),
+                ids: crate::fire_cure::red_ids_of(&detail),
+                at: row_at(row),
+            })
+        })
+        .collect()
+}
+
+/// How young a red must be for the mounted trigger to cure it: the criterion's answer is due within 10 minutes, so a
+/// red the trigger first sees later than this (a box that was off, a 4 MiB tail full of yesterday) is history.
+pub const CURE_FRESH_S: i64 = 1800;
+
+/// How many cures run at once beside the clock: each is one model step and two Fab jobs, and a burst of reds queues
+/// behind these rather than all asking the local model and Fab together.
+pub const CURES_IN_FLIGHT: usize = 3;
+
+/// The ledger kinds that end a cure: its verdict told to the author, or a box that could not cure (told to nobody).
+const CURE_DONE: [&str; 2] = ["told", "cure_unready"];
+
+/// Whether red `id` still owes its cure: no record yet, or a record whose ledger holds no end (a cure a restart cut).
+fn cure_due(home: &FireHome, id: &str) -> bool {
+    match home.read_record(id) {
+        Ok(None) => true,
+        Ok(Some(_)) => home
+            .log_ledger(id)
+            .verify_and_read()
+            .map(|events| !events.iter().any(|e| CURE_DONE.contains(&e.kind.as_str())))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+#[derive(Default)]
+pub struct LandRedSub;
+
+impl LandRedSub {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn on(&self, setting: &Setting) -> bool {
+        py_truthy(&setting("fire.cure_red"))
+    }
+
+    /// The ids of the reds whose cure is still owed, as one space-separated key (the same shape the inbox-row
+    /// subscription's predicate answers). A red Fire already cured is that red's cure: nothing starts twice, and a
+    /// restart re-derives it from the record instead of starting a second one.
+    ///
+    /// `since` (the mounted trigger's: now less [`CURE_FRESH_S`]) keeps only reds written since then, and of those only
+    /// each lane's newest: a lane that queued a new tip has moved past its older red.
+    pub fn predicate(&self, rows: &[Value], home: &FireHome, setting: &Setting, since: Option<i64>) -> Option<String> {
+        if !self.on(setting) {
+            return None;
+        }
+        let mut reds = land_reds(rows);
+        if let Some(since) = since {
+            reds.retain(|r| r.at >= since);
+            let mut newest: HashSet<String> = HashSet::new();
+            reds.reverse();
+            reds.retain(|r| newest.insert(r.lane.clone()));
+            reds.reverse();
+        }
+        let mut ids: Vec<String> = Vec::new();
+        for red in reds {
+            let id = land_red_trajectory_id(&red.lane, &red.tip);
+            if !ids.contains(&id) && cure_due(home, &id) {
+                ids.push(id);
+            }
+        }
+        (!ids.is_empty()).then(|| ids.join(" "))
+    }
+
+    /// Cure each red named by `key` in turn, here, and answer each one's end: `Ok` with the verdict told (the patch's
+    /// proof job, or the no), `Err` when the red could not be cured on this box or its record would not start. A red
+    /// under a stop is left due, so lifting the stop cures it.
+    pub fn fire(&self, key: &str, rows: &[Value], home: &FireHome, setting: &Setting, fab: &dyn Fab, tell: &Tell) -> Vec<Result<String, String>> {
+        if !self.on(setting) || key.is_empty() {
+            return Vec::new();
+        }
+        let wanted: HashSet<&str> = key.split_whitespace().collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut answers = Vec::new();
+        for red in land_reds(rows) {
+            let id = land_red_trajectory_id(&red.lane, &red.tip);
+            if !wanted.contains(id.as_str()) || !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(answer) = cure_and_tell(&red, &id, home, setting, fab, tell) {
+                answers.push(answer);
+            }
+        }
+        answers
+    }
+}
+
+/// A red's record, started once (its goal names the red and the arm). The mounted body starts it on the clock thread
+/// before the cure's own thread runs: `FireHome::start` appends to the home's one admissions chain, which only one
+/// writer may extend at a time.
+pub fn start_cure_record(red: &LandRed, id: &str, home: &FireHome, setting: &Setting) -> Result<(), String> {
+    match home.read_record(id) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => home
+            .start(id, &land_red_goal(red, &cure_arm(setting)), ScopePolicy::default(), crate::now_secs())
+            .map(|_| ())
+            .map_err(|e| format!("{id}: {e}")),
+        Err(e) => Err(format!("{id}: {e}")),
+    }
+}
+
+pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, fab: &dyn Fab, tell: &Tell) -> Option<Result<String, String>> {
+    let stops = match home.active_stops(None) {
+        Ok(stops) => stops,
+        Err(e) => return Some(Err(format!("{id}: cannot read Fire stops: {e}"))),
+    };
+    if stops.iter().any(|s| matches!(s.scope.as_str(), "*" | "all") || s.scope == id) {
+        return None;
+    }
+    if let Err(e) = start_cure_record(red, id, home, setting) {
+        return Some(Err(e));
+    }
+    let arm = cure_arm(setting);
+    let events = home.log_ledger(id).verify_and_read().unwrap_or_default();
+    // A verdict a restart cut before its tell is told, not cured again.
+    let kept = events.iter().rev().find_map(|e| match e.kind.as_str() {
+        "cure_red" => Some(crate::fire_cure::Verdict::Patch {
+            patch: e.payload["patch"].as_str().unwrap_or_default().to_owned(),
+            job: e.payload["job"].as_str().unwrap_or_default().to_owned(),
+            red_job: e.payload["red_job"].as_str().unwrap_or_default().to_owned(),
+        }),
+        "cure_no" => Some(crate::fire_cure::Verdict::No(e.payload["why"].as_str().unwrap_or_default().to_owned())),
+        _ => None,
+    });
+    let verdict = match kept {
+        Some(v) => v,
+        None => {
+            let env = crate::fire_cure::CureEnv {
+                repo: text_setting(setting, "fire.repo"),
+                url: text_setting(setting, "console.voice_front_url"),
+                arm,
+                bridge: cure_bridge(setting, home.root()),
+                cfg: crate::fire::FireConfig::read(|key| setting(key)),
+                fab,
+                home,
+            };
+            let verdict = crate::fire_cure::cure(red, id, &env);
+            let ts = crate::now_secs();
+            let recorded = match &verdict {
+                crate::fire_cure::Verdict::Patch { patch, job, red_job } => {
+                    home.record_event(id, "cure_red", json!({"note": "a patch the Fab job proved", "patch": patch, "job": job, "red_job": red_job}), ts)
+                }
+                crate::fire_cure::Verdict::No(why) => home.record_event(id, "cure_no", json!({"why": why}), ts),
+                crate::fire_cure::Verdict::Unready(why) => home.record_event(id, "cure_unready", json!({"why": why}), ts),
+            };
+            if let Err((_, why)) = recorded {
+                return Some(Err(format!("{id}: the verdict did not record: {why}")));
+            }
+            verdict
+        }
+    };
+    if let crate::fire_cure::Verdict::Unready(why) = &verdict {
+        return Some(Err(format!("{id}: {why}")));
+    }
+    let patch_path = home.traj_dir(id).join("files").join("patch.diff");
+    let text = crate::fire_cure::verdict_text(red, &verdict, &patch_path).unwrap_or_default();
+    let said = match &verdict {
+        crate::fire_cure::Verdict::Patch { job, .. } => format!("patch proven by {job}"),
+        crate::fire_cure::Verdict::No(why) => format!("no: {why}"),
+        crate::fire_cure::Verdict::Unready(why) => why.clone(),
+    };
+    let told = if red.seat.is_empty() { Err("the red's row names no seat to tell".to_owned()) } else { tell(&red.seat, &text, id) };
+    let _ = home.record_event(id, "told", json!({"seat": red.seat, "ok": told.is_ok(), "error": told.as_ref().err(), "verdict": said}), crate::now_secs());
+    Some(told.map(|_| format!("{id}: {said}")).map_err(|e| format!("{id}: {said}; the tell failed: {e}")))
+}
+
+/// `timer:kernel:sub:fire-cure-red-land`'s body: the door's ledger's recent rows in, each owed cure run beside the
+/// clock (at most [`CURES_IN_FLIGHT`] at once), never on it: a cure is a model step and Fab jobs, minutes long, and the
+/// clock thread runs every other job.
+struct LandRedSubBody {
+    ledger: PathBuf,
+    home: Arc<FireHome>,
+    setting: Setting,
+    poll: Duration,
+    fab: Arc<dyn Fab>,
+    tell: Tell,
+    /// The reds whose cure runs now: a pass starts none of these again.
+    inflight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Body for LandRedSubBody {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        ctx.wake_in(self.poll);
+        if !py_truthy(&(self.setting)("fire.cure_red")) {
+            return Outcome::Unchanged;
+        }
+        let rows = land_runs_rows(&self.ledger);
+        let now = secs(ctx.now) as i64;
+        let Some(key) = LandRedSub::new().predicate(&rows, &self.home, &self.setting, Some(now - CURE_FRESH_S)) else {
+            return Outcome::Unchanged;
+        };
+        let reds = land_reds(&rows);
+        let mut started = 0;
+        for id in key.split_whitespace() {
+            let mut inflight = hold(&self.inflight);
+            if inflight.len() >= CURES_IN_FLIGHT {
+                break;
+            }
+            if inflight.contains(id) {
+                continue;
+            }
+            let Some(red) = reds.iter().rev().find(|r| land_red_trajectory_id(&r.lane, &r.tip) == id).cloned() else { continue };
+            if let Err(e) = start_cure_record(&red, id, &self.home, &self.setting) {
+                return Outcome::Failed(e);
+            }
+            inflight.insert(id.to_owned());
+            drop(inflight);
+            let (home, setting, fab, tell, inflight) =
+                (Arc::clone(&self.home), Arc::clone(&self.setting), Arc::clone(&self.fab), Arc::clone(&self.tell), Arc::clone(&self.inflight));
+            let id = id.to_owned();
+            let spawned = std::thread::Builder::new().name("fire-cure-red".into()).spawn(move || {
+                let _ = cure_and_tell(&red, &id, &home, &setting, fab.as_ref(), &tell);
+                hold(&inflight).remove(&id);
+            });
+            match spawned {
+                Ok(_) => started += 1,
+                Err(e) => return Outcome::Failed(format!("a cure thread did not start: {e}")),
+            }
+        }
+        if started == 0 { Outcome::Unchanged } else { Outcome::Changed }
+    }
+}
+
 /// `timer:kernel:sub:fire-inbox-row`'s body: the fold's rows in, one `fleet fire inbox-row` trajectory per row id out.
 struct InboxRowSubBody {
     fold: Arc<Mutex<InboxFold>>,
@@ -1079,15 +1454,30 @@ impl Body for InboxRowSubBody {
                 self.known_started.insert(row.id.clone());
             }
         }
-        let held = self
-            .home
-            .active_stops(None)
-            .map(|stops| stops.iter().any(|s| s.scope == "*" || s.scope == "all"))
-            .unwrap_or(false);
+        // Checked lazily only when at least one unstarted row is due to start; fail closed on stop read errors.
+        let stops = match self.home.active_stops(None) {
+            Ok(stops) => stops,
+            Err(e) => return Outcome::Failed(format!("cannot read Fire stops: {e}")),
+        };
+        let held = stops.iter().any(|s| matches!(s.scope.as_str(), "*" | "all"));
+        let effective_key = if held {
+            key
+        } else {
+            key.split_whitespace()
+                .filter(|id| {
+                    let tid = inbox_row_trajectory_id(id);
+                    !stops.iter().any(|s| s.scope == tid)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if !held && effective_key.is_empty() {
+            return Outcome::Unchanged;
+        }
         let ts = secs(ctx.now) as u64;
         let mut started = Vec::new();
         sub.fire(
-            &key,
+            &effective_key,
             &rows,
             held,
             &self.home,
@@ -1370,6 +1760,119 @@ pub struct Resident {
     pub experts_dir: PathBuf,
 }
 
+/// Every ledger job whose setting says it should run but whose body is not mounted, one line each:
+/// `<job>  (<duty>; <setting> reads <value>)`, in ledger order (the id order the registry keeps).
+///
+/// The setting is the registration's own schedule key (`schedule_setting`, else `interval_setting`): a row whose key
+/// names a parenthesised or `LITERAL` word, or a job whose kind is its own body (a unit timer, a remedy, a projection)
+/// is not judged. A key that reads off (`false`, `0`, `off`, `never`, `false`, `disabled`, ...) means the setting
+/// itself says do not run, so it is not listed; a keyed family (`frictionpilot.*`) reads its `<family>.enabled`.
+///
+/// The value is the one the served front reads: `bones.settings()` is the file's values, and the shipped catalog
+/// default stands in for a key the file omits (an absent key is the default, never "nothing"). `fire.cure_red` ships
+/// false, so the cure-red rows (whose body reads that one switch; the ledger names no schedule key for them) are
+/// silent until it is flipped on, and then they are named if no body is mounted to read it.
+///
+/// On a local install a shipped default is nobody's word: only a key its own settings file states is listed (the 0.1.3
+/// walk: 39 such rows were most of what a fresh install printed first).
+pub fn unmounted_should_run(bones: &fleetd_bones::Bones, kind: InstallKind) -> Vec<String> {
+    let owed = |key: &str| kind == InstallKind::Deployed || bones.settings().raw(key).is_some();
+    let mut out = Vec::new();
+    for r in bones.registrations() {
+        if r.is_unit_timer() || r.id.starts_with("timer:kernel:remedy:") || r.id.starts_with("timer:kernel:proj:") {
+            continue;
+        }
+        // A job the ledger says is served elsewhere or dropped owes no body here, whatever its setting reads.
+        if bones.job(&r.id).is_some_and(|j| {
+            j.mounted || matches!(j.unbuilt(), Outcome::ServedElsewhere(_) | Outcome::Dropped(_))
+        }) {
+            continue;
+        }
+        let Some(key) = r.schedule_setting.as_deref().or(r.interval_setting.as_deref()) else {
+            // The cure-red subscriptions: the ledger names no schedule key, their body reads `fire.cure_red`.
+            if r.id.contains("fire-cure-red") {
+                let value = effective_setting(bones, "fire.cure_red");
+                if py_truthy(&value) && owed("fire.cure_red") {
+                    out.push(format!("{}  ({}; fire.cure_red reads {value})", r.id, duty_of(r)));
+                }
+            }
+            continue;
+        };
+        if key.is_empty() || key.starts_with('(') || key.starts_with("LITERAL") {
+            continue;
+        }
+        // The ledger notes some keys beside their names (`bones.poll_s (polled each pass)`): the key is the first word.
+        let key = key.split_whitespace().next().filter(|word| word.contains('.')).unwrap_or(key);
+        let value = effective_setting(bones, key);
+        // A keyed family (`frictionpilot.*`, `gcloop.*`) names its switch at `<family>.enabled`: read that when the
+        // family key itself is no setting, so a family whose switch is off is not listed as should-run.
+        let switch = key.strip_suffix(".*").filter(|_| value.is_null()).map(|family| format!("{family}.enabled"));
+        let value = switch.as_deref().map_or(value, |s| effective_setting(bones, s));
+        // A dotted key nobody set and no catalog ships is a retired switch: it says nothing.
+        if value.is_null() && key.contains('.') {
+            continue;
+        }
+        if setting_says_off(&value) || !owed(switch.as_deref().unwrap_or(key)) {
+            continue;
+        }
+        out.push(format!("{}  ({}; {key} reads {value})", r.id, duty_of(r)));
+    }
+    out
+}
+
+/// The duty whose body a registration is, for a print: `duty 14`, or `unowned`. The ledger's `producer_duty` (whose
+/// crate mounts the body) wins over its `duty` (the clock it rides), as `fleet q jobs` lists it.
+fn duty_of(r: &fleetd_bones::registry::Registration) -> String {
+    r.producer_duty
+        .as_u64()
+        .and_then(|d| u8::try_from(d).ok())
+        .or_else(|| r.duty())
+        .map_or("unowned".to_string(), |d| format!("duty {d}"))
+}
+
+/// A setting as the file has it, else its shipped catalog default (an absent key is the default, never "nothing").
+fn effective_setting(bones: &fleetd_bones::Bones, key: &str) -> Value {
+    if let Some(v) = bones.settings().raw(key) {
+        return v.clone();
+    }
+    static CATALOG: std::sync::OnceLock<fleetd_store::settings::catalog::Catalog> = std::sync::OnceLock::new();
+    let catalog = CATALOG.get_or_init(fleetd_store::settings::catalog::Catalog::shipped_fleet);
+    catalog.default_of(key).map(fleetd_store::settings::val::to_serde).unwrap_or(Value::Null)
+}
+
+/// `q.rs setting_disables_interval`'s own reading of a value, one definition: a boolean false, a number <= 0, or one
+/// of the words a schedule reads as off.
+fn setting_says_off(v: &Value) -> bool {
+    match v {
+        Value::Bool(false) => true,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x <= 0.0),
+        Value::String(s) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "never" | "false" | "disabled")
+        }
+        _ => false,
+    }
+}
+
+/// The release print: one line per job [`unmounted_should_run`] finds, or one line saying every job whose setting
+/// says run is mounted (a local install with none prints nothing). Written to stderr (the start log's stream) and
+/// returned, so a test reads what the release said.
+pub fn report_unmounted(bones: &fleetd_bones::Bones, kind: InstallKind) -> Vec<String> {
+    let rows = unmounted_should_run(bones, kind);
+    let lines = if rows.is_empty() && kind == InstallKind::Local {
+        Vec::new()
+    } else if rows.is_empty() {
+        vec!["duty 14 release: every ledger job whose setting says run is mounted".to_string()]
+    } else {
+        rows.into_iter()
+            .map(|row| format!("duty 14 release: unmounted but its setting says run: {row}"))
+            .collect()
+    };
+    for line in &lines {
+        eprintln!("{line}");
+    }
+    lines
+}
+
 /// The two homes the fire subscriptions read: `(fire home, fab home)`.
 ///
 /// The fire home is `<global>/fire`, the path the front itself names for the inbox state (`fire_inbox_state`,
@@ -1391,7 +1894,8 @@ pub fn fire_mounts(fleet_global: &Path) -> (PathBuf, PathBuf) {
     (fleet_global.join("fire"), fleetd_infra::fabhome::beside(&fleet_home))
 }
 
-/// Mount every duty-14 resident body that has its inputs bound.
+/// Mount every duty-14 resident body owned by `fleetd-actuators`. `timer:pass:friction` is mounted by `fleetd-front`
+/// (`frictionpass::mount`) because it binds `fleetd-hooks` and `fleetd-tasks`.
 pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
     let poll = fleetd_infra::time::safe_duration_secs(num(&r.setting, "bones.poll_s", 60.0).max(1.0));
     let add = |job: &str, label: &str, inputs: Vec<Input>, due_in: Option<Duration>, doc: &str, body: Box<dyn Body>| {
@@ -1526,6 +2030,24 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             home: Arc::clone(&fire_home),
             setting: Arc::clone(&r.setting),
             poll,
+        }),
+    )?;
+
+    let land_runs = land_runs_ledger(&r.experts_dir, &r.setting);
+    add(
+        LAND_RED_SUB,
+        "fire-cure-red-land",
+        vec![Input::File(land_runs.clone())],
+        Some(poll),
+        "one cure-a-red trajectory per RESULT red for one lane in land_runs.jsonl, while fire.cure_red is on",
+        Box::new(LandRedSubBody {
+            ledger: land_runs,
+            home: Arc::clone(&fire_home),
+            setting: Arc::clone(&r.setting),
+            poll,
+            fab: Arc::new(crate::fire_cure::FabCli),
+            tell: Arc::clone(&r.tell),
+            inflight: Arc::new(Mutex::new(HashSet::new())),
         }),
     )?;
 
@@ -2061,5 +2583,47 @@ mod tests {
             keeper_ledger(fab, &repos, global, &override_setting),
             Some(PathBuf::from("/fleet-global/custom-verdicts.jsonl"))
         );
+    }
+
+    #[test]
+    fn red_job_of_reads_the_job_scripts_land_names() {
+        // The two shapes scripts/land writes: a pre-gate red, and a train red with a set after it.
+        assert_eq!(
+            red_job_of("alone onto main 5c1d9bc2c599 (pre-gate): job job_08af73dcaf0f88034ac11f59 on fc8365fe038c; new reds: a, b"),
+            "job_08af73dcaf0f88034ac11f59"
+        );
+        assert_eq!(red_job_of("job job_1a2b3c on head1234; sets: x"), "job_1a2b3c");
+        // A gate that named none says `job unknown`: no id, so the cure names none.
+        assert_eq!(red_job_of("job unknown on head1234"), "");
+        // No `job` word at all, or a word that is not a job id.
+        assert_eq!(red_job_of("at enqueue, before any ticket (LAND_PREFLIGHT): new reds: x"), "");
+        assert_eq!(red_job_of("job not-an-id on head"), "");
+        // The first whole id after the word wins; a later mention does not replace it.
+        assert_eq!(red_job_of("job job_aa on b; then job job_bb"), "job_aa");
+    }
+
+    #[test]
+    fn land_runs_rows_keeps_the_first_whole_line_when_the_cut_falls_on_a_boundary() {
+        let dir = std::env::temp_dir().join(format!("land-runs-tail-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("land_runs.jsonl");
+        let row = |n: usize, pad: usize| json!({"n": n, "pad": "x".repeat(pad)}).to_string() + "\n";
+        let last = row(2, 100);
+        let first_whole = row(1, LAND_RUNS_TAIL_BYTES as usize - last.len() - row(1, 0).len());
+        let head = row(0, 50);
+        std::fs::write(&path, format!("{head}{first_whole}{last}")).unwrap();
+        assert_eq!((first_whole.len() + last.len()) as u64, LAND_RUNS_TAIL_BYTES, "the fixture's tail starts on a row");
+        let rows = land_runs_rows(&path);
+        let ns: Vec<u64> = rows.iter().filter_map(|r| r["n"].as_u64()).collect();
+        assert_eq!(ns, vec![1, 2], "the row the cut starts on is whole, and must be kept; the one before it is outside");
+        // A cut inside the row before: that partial row is dropped and the whole one after it kept.
+        let shorter = row(1, LAND_RUNS_TAIL_BYTES as usize - last.len() - row(1, 0).len() - 1);
+        std::fs::write(&path, format!("{head}{shorter}{last}")).unwrap();
+        let ns: Vec<u64> = land_runs_rows(&path).iter().filter_map(|r| r["n"].as_u64()).collect();
+        assert_eq!(ns, vec![1, 2], "the cut falls inside row 0, which is dropped");
+        std::fs::write(&path, format!("{head}{}{last}", &first_whole[1..])).unwrap();
+        let ns: Vec<u64> = land_runs_rows(&path).iter().filter_map(|r| r["n"].as_u64()).collect();
+        assert_eq!(ns, vec![2], "a row the cut falls inside is partial and dropped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

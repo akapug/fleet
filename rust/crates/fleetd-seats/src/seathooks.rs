@@ -30,13 +30,47 @@ fn read_json_object(path: &Path) -> Result<Option<Map<String, Value>>, String> {
     val.as_object().cloned().ok_or_else(|| "root must be a JSON object".to_owned()).map(Some)
 }
 
+/// The one copy kept beside a file fleet writes, named for it: the bytes that stood there before fleet's rows went in.
+pub(crate) const BACKUP_SUFFIX: &str = ".fleet-backup";
+
+/// Write `doc` over `path`. A file that stood there keeps its mode (a new one is private) and leaves one copy beside it
+/// ([`BACKUP_SUFFIX`]), taken at the first write and again only when fleet's hooks enter a file that holds none, so the
+/// copy is the user's file and never one of fleet's own renders over it (0.1.2 left neither).
 fn write_json_object(path: &Path, doc: Map<String, Value>, trailing_nl: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let mut mode = 0o600;
+    if let Ok(md) = fs::symlink_metadata(path) {
+        mode = md.mode() & 0o777;
+        let (was, cut) = read_no_follow(path, CONFIG_MAX_BYTES, false).map_err(|e| e.to_string())?;
+        if cut { return Err("exceeds 16 MiB size cap".to_owned()); }
+        let holds = |hooks: Option<&Value>| !handlers(hooks, is_fleet).is_empty();
+        let entering = holds(doc.get("hooks")) && !json::decode::<Value>(&was).is_ok_and(|old| holds(old.get("hooks")));
+        let copy = PathBuf::from(format!("{}{BACKUP_SUFFIX}", path.display()));
+        if entering || fs::symlink_metadata(&copy).is_err() {
+            replace_atomic(&copy, &was, ReplaceOptions { mode }).map_err(|e| format!("{}: {e}", copy.display()))?;
+        }
+    }
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc)).map_err(|e| format!("encode JSON: {e}"))?;
     if trailing_nl { bytes.push(b'\n'); }
-    replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())
+    replace_atomic(path, &bytes, ReplaceOptions { mode }).map_err(|e| e.to_string())
+}
+
+/// Take fleet's hooks, any generation's, out of one Claude home's settings.json, every other hook and key kept; dry unless
+/// `apply`. -> how many commands were (or would be) taken out.
+pub(crate) fn remove_hooks(home: &Path, apply: bool) -> Result<usize, String> {
+    let path = home.join("settings.json");
+    let mut doc = read_json_object(&path)?.ok_or("no settings.json there")?;
+    let found = handlers(doc.get("hooks"), is_fleet).len();
+    if found > 0 && apply {
+        if let Some(hooks) = doc.get_mut("hooks").and_then(Value::as_object_mut) {
+            place_rows(hooks, Map::new());
+            if hooks.is_empty() { doc.remove("hooks"); }
+        }
+        write_json_object(&path, doc, false)?;
+    }
+    Ok(found)
 }
 
 fn trimmed<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -472,7 +506,14 @@ pub(crate) fn converge_opencode(seats_root: &Path, settings: &Map<String, Value>
 }
 
 fn is_fleet(hook: &Value) -> bool {
-    hook.get("command").and_then(Value::as_str).is_some_and(is_fleet_command)
+    hook.get("command").and_then(Value::as_str).is_some_and(|command| is_fleet_command(command) || is_retired_fleet_command(command))
+}
+
+pub fn is_retired_fleet_command(command: &str) -> bool {
+    python(concat!(
+        r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:exec )?(?:'?\S*/bin/fleet-hook'?(?:\s|$)",
+        r"|(?:/usr/bin/env )?\S*python[0-9.]*\s+(?:-\S+\s+)*'?\S*(?:/bin/fleet'?\s+hooks|/fleetd/hooks/\S+\.py'?)(?:\s|$))"
+    )).is_ok_and(|rx| rx.is_match(command))
 }
 
 fn is_fleet_command(command: &str) -> bool {
@@ -1002,7 +1043,7 @@ mod hardening_audit_tests {
         assert!(ups.contains("FLEET_HOOK_PATIENCE_MS=10000 "), "the client's patience is milliseconds: {ups}");
         assert_eq!(hooks["UserPromptSubmit"][0]["hooks"][0]["timeout"], json!(15));
         let pre = hooks["PreToolUse"][0]["matcher"].as_str().unwrap();
-        assert!(pre.starts_with("Bash|Monitor|Read|Write|Edit|MultiEdit|NotebookEdit|Agent|^Task$|^TaskStop$|Workflow|Skill|SendMessage|Grep|Glob|^run_terminal_command$"), "{pre}");
+        assert!(pre.starts_with("Bash|Monitor|Read|Write|Edit|MultiEdit|NotebookEdit|Agent|^Task$|^TaskStop$|Workflow|Skill|SendMessage|Grep|Glob|__|^run_terminal_command$"), "{pre}");
         assert_eq!(hooks["PostToolUse"][0]["matcher"], json!("*"));
         // A second install changes nothing: each event keeps one row, and its command is not doubled.
         ensure_for_seat("fleet-main-grok", &record, &settings).expect("reinstall");
@@ -1159,6 +1200,7 @@ mod hardening_audit_tests {
         let mentions = "python3 \"$HOME/.claude/hooks/notes.py\" --doc \"wraps /bin/fleetc hook output\"";
         let execs_other = "exec /opt/stranger/bin/my-hook /bin/fleetc hook --not-ours";
         let legacy = "FLEET_HOOK_PATIENCE_MS=10000 exec /old/front/bin/fleetc hook --sock /old.sock --timeout 10000 --hello 2000";
+        let retired = "FLEET_X=1 exec /old/releases/aaaa/bin/fleet-hook PreToolUse";
         let marked = ": fleet move_seat front-seats; FLEET_HOOK_PATIENCE_MS=5000 exec /old/live/bin/fleetc hook --sock /old.sock --timeout 5000 --hello 2000";
         fs::write(&path, serde_json::to_vec_pretty(&json!({"hooks": {
             "PreToolUse": [
@@ -1166,6 +1208,7 @@ mod hardening_audit_tests {
                 {"hooks": [{"type": "command", "command": execs_other}]},
                 {"hooks": [{"type": "command", "command": legacy}]},
                 {"hooks": [{"type": "command", "command": marked}]},
+                {"hooks": [{"type": "command", "command": retired}]},
             ],
         }})).unwrap()).unwrap();
         let mut settings = Map::new();
@@ -1185,7 +1228,7 @@ mod hardening_audit_tests {
             .collect();
         assert!(commands.contains(&mentions), "a mid-command mention is not ours: {commands:?}");
         assert!(commands.contains(&execs_other), "another binary's exec is not ours: {commands:?}");
-        assert!(!commands.contains(&legacy) && !commands.contains(&marked), "fleet's own rows converge: {commands:?}");
+        assert!(!commands.contains(&legacy) && !commands.contains(&marked) && !commands.contains(&retired), "fleet's own rows converge: {commands:?}");
         assert_eq!(groups.iter().filter(|g| g["hooks"].as_array().unwrap().iter()
             .any(|h| h["command"].as_str().is_some_and(|c| c.starts_with(MARK)))).count(), 1,
             "one fleet row stands where the first fleet command did: {groups:?}");

@@ -131,7 +131,16 @@ elif [ "$FAB_PRIVATE_NAME_CHANGE_SKIP" = "1" ] && fab_skip_leased FAB_PRIVATE_NA
   :
 else
   fab_rung=private-name
-  timeout @CHANGE_TIMEOUT@ "$native_fleetd" commit-guard private-name --change --pass "${FAB_PRIVATE_NAME_CHANGE_PASS:-}"
+  # The bound is the measured default; a run may name its own (the land's own commit does, for the whole fleet tree),
+  # clamped to the cap. Only a plain 1-3 digit value is read, so no leading zero reaches test's integer parse.
+  fab_change_time=@CHANGE_TIMEOUT@
+  case "${@CHANGE_TIME_ENV@:-}" in
+    [1-9]|[1-9][0-9]|[1-9][0-9][0-9])
+      fab_change_time="${@CHANGE_TIME_ENV@}"
+      [ "$fab_change_time" -le @CHANGE_TIMEOUT_MAX@ ] || fab_change_time=@CHANGE_TIMEOUT_MAX@
+      ;;
+  esac
+  timeout "$fab_change_time" "$native_fleetd" commit-guard private-name --change --pass "${FAB_PRIVATE_NAME_CHANGE_PASS:-}"
   fab_change_rc=$?
   fab_rung=
   case "$fab_change_rc" in
@@ -178,13 +187,18 @@ FAB_EDIT_FILES
       case "$fab_edit_rc" in
         0) fab_rung=;;
         1)
-          echo "[fab edit-checks] REFUSED: a line this lane adds fails a check the land preflight runs; fix each line below, then commit again" >&2
+          fab_edit_remedy=$(printf '%s\n' "$fab_edit_out" | sed -n 's/^remedy //p' | head -1)
+          if [ -n "$fab_edit_remedy" ]; then
+            printf '[fab edit-checks] REFUSED: stage the fix and retry -- %s\n' "$fab_edit_remedy" >&2
+          else
+            echo "[fab edit-checks] REFUSED: a line this lane adds fails a check the land preflight runs; stage the fix for each line below and retry" >&2
+          fi
           printf '%s\n' "$fab_edit_out" >&2
           exit 1;;
         *)
           fab_rung=
+          [ "$fab_edit_rc" != 124 ] || fab_edit_out="timed out after @EDIT_TIMEOUT@s${fab_edit_out:+: $fab_edit_out}"
           [ -n "$fab_edit_out" ] || fab_edit_out="no output"
-          [ "$fab_edit_rc" != 124 ] || fab_edit_out="timed out after @EDIT_TIMEOUT@s"
           echo "[fab edit-checks] UNKNOWN (exit $fab_edit_rc): $fab_edit_out; not a pass; the land door judges it" >&2;;
       esac
     fi
@@ -240,9 +254,14 @@ printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard hostpath --pre-pus
 exit 0
 "#;
 
-/// The change rung's bound in each rendered door (`timeout`, seconds): rail_private_name::CHANGE_TIMEOUT_S, measured.
+/// The change rung's bound in each rendered door (`timeout`, seconds): rail_private_name::CHANGE_TIMEOUT_S, measured,
+/// unless the run names its own in FAB_PRIVATE_NAME_CHANGE_TIME_S (the land's own commit does: it commits the whole fleet
+/// tree), capped at CHANGE_TIMEOUT_MAX_S. A value that is no whole number of seconds is the measured default, never 0.
 fn with_change_timeout(text: &str) -> String {
-    text.replace("@CHANGE_TIMEOUT@", &super::rail_private_name::CHANGE_TIMEOUT_S.to_string())
+    use super::rail_private_name::{CHANGE_TIMEOUT_MAX_S, CHANGE_TIMEOUT_S, CHANGE_TIME_ENV};
+    text.replace("@CHANGE_TIMEOUT@", &CHANGE_TIMEOUT_S.to_string())
+        .replace("@CHANGE_TIME_ENV@", CHANGE_TIME_ENV)
+        .replace("@CHANGE_TIMEOUT_MAX@", &CHANGE_TIMEOUT_MAX_S.to_string())
 }
 
 /// The edit-checks rung's bound (commit_guard.edit_checks_timeout_s), baked at install.

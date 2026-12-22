@@ -11,7 +11,7 @@ pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &
         "utilization" => Some(crate::pages_sensors_util::draw_utilization(data, query)),
         "roster" | "team" | "seats" | "trace" => Some(crate::pages_people_trace::draw(page_key, data, door, query)),
         "plan" | "projects" | "pulse" | "quota" => Some(crate::pages_ops_supply::draw(page_key, data, door, query)),
-        "sessions" | "settings" | "signing" | "slice" | "whispers" | "work" => Some(crate::pages_tail::draw(page_key, data, door, query)),
+        "settings" | "signing" | "slice" | "whispers" | "work" => Some(crate::pages_tail::draw(page_key, data, door, query)),
         _ => None,
     }
 }

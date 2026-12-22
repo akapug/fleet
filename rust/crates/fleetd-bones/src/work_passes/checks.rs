@@ -607,10 +607,18 @@ pub fn job_waits(jobs: &BTreeMap<String, Value>, now: f64) -> Vec<WaitRow> {
         let state = obj.get("state").and_then(Value::as_str).unwrap_or("?");
         if obj.get("done").and_then(Value::as_bool).unwrap_or(false)
             || WAIT_TERMINAL.contains(&state)
+            || obj.get("finished").is_some_and(|f| !f.is_null())
         {
             continue;
         }
-        let age = obj.get("created").and_then(Value::as_f64).map(|c| now - c);
+        // The wait it served, from the queue's own record (`queue.waited_s`, the attempt's start less its
+        // queueing), then its start, then its creation: a job that started is not waiting since it was created.
+        let age = obj
+            .get("queue")
+            .and_then(|q| q.get("waited_s"))
+            .and_then(Value::as_f64)
+            .or_else(|| Some(now - obj.get("started").and_then(Value::as_f64)?))
+            .or_else(|| obj.get("created").and_then(Value::as_f64).map(|c| now - c));
         let serves = obj.get("serves").and_then(Value::as_object);
         let seat = serves
             .and_then(|s| s.get("seat"))
@@ -618,7 +626,7 @@ pub fn job_waits(jobs: &BTreeMap<String, Value>, now: f64) -> Vec<WaitRow> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let why = if age.is_none() {
-            Some("the job record carries no created time".into())
+            Some("the job record carries no created, started or queued time".into())
         } else if seat.is_none() {
             let served = serves
                 .and_then(|s| s.get("pass"))

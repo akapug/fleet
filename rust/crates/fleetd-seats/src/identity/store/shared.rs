@@ -113,6 +113,19 @@ pub fn project_repos_ro(root: &Path) -> Result<Option<ProjectRepos>, StoreError>
     super::sqlite::project_repos_ro(root, &Limits::default())
 }
 
+/// One live key's row: whose it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveKey {
+    pub principal_id: Option<String>,
+    pub session_id: Option<String>,
+    pub incarnation_id: Option<String>,
+    pub label: Option<String>,
+}
+
+pub fn live_key_ro(root: &Path, public_key_hex: &str) -> Result<Option<LiveKey>, StoreError> {
+    super::sqlite::live_key_ro(root, &Limits::default(), public_key_hex)
+}
+
 /// Pre-warm the identity store at `root` via a read-only `validate_schema` before handover's `wait_gate` (never
 /// taking `writer.lock`), keeping the idle read-only handle open so the replaced front's close does no checkpoint.
 pub fn prewarm(root: &Path) -> Result<Option<Prewarm>, StoreError> {
@@ -352,14 +365,11 @@ impl Shared {
         session_id: &str,
         incarnation_id: Option<&str>,
     ) -> Result<bool, StoreError> {
-        super::sqlite::key_is_live_ro(
-            &self.root,
-            &self.limits,
-            public_key_hex,
-            principal_id,
-            session_id,
-            incarnation_id,
-        )
+        Ok(super::sqlite::live_key_ro(&self.root, &self.limits, public_key_hex)?.is_some_and(|k| {
+            k.principal_id.as_deref() == Some(principal_id)
+                && k.session_id.as_deref() == Some(session_id)
+                && k.incarnation_id.as_deref() == incarnation_id
+        }))
     }
 
     /// Process-local `seatauth.Gate` counters (`proved`, `would_deny`, `refused`) served by `identity.stats`.

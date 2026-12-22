@@ -796,7 +796,7 @@ pub(crate) fn places(
 }
 
 fn placer(st: &Settings) -> Vec<String> {
-    crate::placer::book_header(&st.places_projects, &st.places_placer_role, &st.places_briefs)
+    crate::placer::book_header(&st.places_projects, &st.places_placer_role, &st.places_briefs, st.places_placer_window_s, st.places_placer_rows)
 }
 
 #[cfg(test)]

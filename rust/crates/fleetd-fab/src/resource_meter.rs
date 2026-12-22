@@ -65,9 +65,14 @@ impl LiveMeter {
             "node": host, "executor": executor, "jobs": jobs, "state": state,
             "claimed": {"cores": held}, "used": {"cores": used}, "busy_samples": live.samples,
         }));
-        let reading = used.map_or_else(|| "?".to_owned(), |v| format!("{v:.2}"));
-        let mark = if red { "RED" } else { state };
-        self.lines.push(format!("  {host} {mark} held/used {held}/{reading} cores, {}/{jobs} jobs measured", live.samples));
+        self.lines.push(match used {
+            Some(busy) => {
+                let mark = if red { "RED" } else { state };
+                format!("  {host} {mark} held/used {held}/{busy:.2} cores, {}/{jobs} jobs measured", live.samples)
+            }
+            None if jobs == 0 => format!("  {host} no job running"),
+            None => format!("  {host} held {held} cores, use not measured yet ({}/{jobs} jobs measured)", live.samples),
+        });
     }
 
     pub(crate) fn finish(self, scope: &str, visible: usize) -> Value {
@@ -79,7 +84,11 @@ impl LiveMeter {
         // Without completed-kind coverage, a live alarm is evidence but quiet is not a pass.
         let state = if self.alarm || queue_state == "RED" { "RED" } else { "UNKNOWN" };
         let mut lines = vec![
-            format!("RESOURCE METER {state}: live cores and site queue; completed runs unknown"),
+            if state == "RED" {
+                "RESOURCE METER RED: live cores and site queue; completed runs not measured yet".to_owned()
+            } else {
+                "RESOURCE METER: no alarm in live cores or the queue; completed runs not measured yet".to_owned()
+            },
             format!("  queue {queue_state}: {}, oldest {}s, {visible} visible", self.queued, self.oldest),
         ];
         lines.extend(self.lines);
@@ -230,6 +239,24 @@ pub fn learn(path: &Path, run: &MeterRun, runs_kept: usize, max_rows: usize, mod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unread_figure_is_told_in_words() {
+        let mut meter = LiveMeter::new(|_| None);
+        meter.node("idle", NODE_EXECUTOR, 0, 0, &LiveNode::default());
+        meter.node("busy", NODE_EXECUTOR, 2, 8, &LiveNode::default());
+        let doc = meter.finish("all", 0);
+        assert_eq!(
+            doc["lines"],
+            json!([
+                "RESOURCE METER: no alarm in live cores or the queue; completed runs not measured yet",
+                "  queue OK: 0, oldest 0s, 0 visible",
+                "  idle no job running",
+                "  busy held 8 cores, use not measured yet (0/2 jobs measured)",
+            ])
+        );
+        assert_eq!(doc["state"], "UNKNOWN", "the state a check reads is as it was");
+    }
 
     #[test]
     fn only_complete_live_windows_can_prove_a_core_alarm() {

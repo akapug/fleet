@@ -27,3 +27,5 @@ main :is(button,summary):focus-visible{outline:2px solid var(--accent);outline-o
  .onyou{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 32px;align-items:start}
  .onyou-col{min-width:0}
 }
+
+.onyou .scroll>table.cols td.nowrap{white-space:normal}

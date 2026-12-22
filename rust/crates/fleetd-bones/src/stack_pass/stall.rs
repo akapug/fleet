@@ -545,7 +545,7 @@ fn wake_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
                 any_unmeasured = true;
                 notes.push(format!("{name}: {}", ev.reasons.join("; ")));
             }
-            LayerState::Ok => pass_n += 1,
+            LayerState::Ok | LayerState::Amber => pass_n += 1,
         }
     }
     let state = if any_broken {
@@ -605,7 +605,7 @@ fn echo_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
                 any_unmeasured = true;
                 notes.push(format!("{name}: {}", ev.reasons.join("; ")));
             }
-            LayerState::Ok => pass_n += 1,
+            LayerState::Ok | LayerState::Amber => pass_n += 1,
         }
     }
     let state = if any_broken {

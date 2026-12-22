@@ -15,13 +15,16 @@ use fleetd_chat::settings::Settings as ChatSettings;
 use fleetd_chat::store::{dm_room, slug, ChatStore};
 use fleetd_chat::types::ChatRow;
 use fleetd_chat::wait::WakePlane;
-use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::fs::{open_no_follow, read_regular, HeldDirectory, ReplaceOptions};
+use fleetd_tasks::Tasks;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,8 +33,8 @@ const DM_PREFIX: &str = "dm-";
 const PROOF_BYTES: usize = 64;
 /// Same cap as `fleetd_chat::ownerread::MARK_MAX_BYTES`.
 const MARK_MAX_BYTES: u64 = 4096;
-/// Default cap on held room summaries (matches `ConsoleSettings::default().max_memo_entries`).
-const DEFAULT_ROOM_ROWS_MAX_ENTRIES: usize = 256;
+/// Default cap on held room summaries (matches `ConsoleSettings::default().max_memo_entries`, sized above live room+DM working sets so LRU never thrashes).
+pub const DEFAULT_ROOM_ROWS_MAX_ENTRIES: usize = 2048;
 /// Default heap byte cap on held room summaries (32 MiB).
 const DEFAULT_ROOM_ROWS_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Default per-sentence TTS upstream timeout (15s: bounds console worker hold and keeps fallback snappy).
@@ -54,6 +57,28 @@ const VOICE_STT_MAX_TIMEOUT_S: f64 = 600.0;
 /// Default and max byte bounds for `console.voice_stt_max_audio_bytes` (`shipped_fleet.json`).
 const VOICE_STT_DEFAULT_MAX_AUDIO: usize = 4 * 1024 * 1024;
 const VOICE_STT_MAX_AUDIO_CAP: usize = 16 * 1024 * 1024;
+/// Upper bound for the millisecond knobs `console.voice_stt_redemption_ms` and
+/// `console.voice_stt_min_speech_ms` (`shipped_fleet.json`; defaults 1000/250 ride the page).
+const VOICE_STT_MAX_TIMING_MS: usize = 60000;
+/// Catalog max for `console.voice_stt_preroll_ms` (`shipped_fleet.json`; default 500 rides the page).
+const VOICE_STT_MAX_PREROLL_MS: usize = 5000;
+/// Strict body cap for `POST /api/owner/voice/eot` (512 KiB covers <= 8 s of 16 kHz mono 16-bit WAV + framing).
+pub(crate) const VOICE_EOT_MAX_BODY_BYTES: usize = 512 * 1024;
+/// Default and catalog bounds for `console.voice_eot_timeout_ms` (`shipped_fleet.json`).
+const VOICE_EOT_DEFAULT_TIMEOUT_MS: usize = 500;
+const VOICE_EOT_MIN_TIMEOUT_MS: usize = 100;
+const VOICE_EOT_MAX_TIMEOUT_MS: usize = 5000;
+/// Catalog max for `console.voice_stt_max_redemption_ms` (`shipped_fleet.json`; default 2500 rides the page).
+const VOICE_STT_MAX_MAX_REDEMPTION_MS: usize = 15000;
+/// Default and max for `console.voice_stt_phantom_ms` (`shipped_fleet.json`): the measured
+/// VAD speech at or under which a filler-only STT transcript is dropped as phantom noise.
+const VOICE_STT_DEFAULT_PHANTOM_MS: usize = 1500;
+const VOICE_STT_MAX_PHANTOM_MS: usize = 60000;
+/// Default and catalog max for `console.voice_stt_keep_turns` (`shipped_fleet.json`):
+/// how many recent voice turn WAV+JSON captures the console keeps under
+/// `<state>/console/voice-turns/` for QC; 0 disables persistence.
+const VOICE_STT_DEFAULT_KEEP_TURNS: u64 = 20;
+const VOICE_STT_MAX_KEEP_TURNS: u64 = 1000;
 /// `console.voice_stt_url` names the transcription endpoint (an OpenAI-compatible
 /// `POST /v1/audio/transcriptions`, the request shape a Parakeet transcription service answers);
 /// unset or blank means unconfigured — the route answers a clear 503 and an unreachable
@@ -263,12 +288,13 @@ fn scan_incremental(path: &Path, prev: &RoomSummary, new_len: u64) -> Option<Roo
 /// Bounded, LRU, symlink-safe, racy-clean (2 s) cache for `read_row_range` room tail slices.
 /// Eliminates full tail re-reads on repeated `/chat` and `/chat/<room>?format=json` draws
 /// (which bypass `PageCache`). Registered in `fleetd_infra::heap::register` under `console.chat.row_range`.
-const ROW_RANGE_CACHE_MAX_ENTRIES: usize = 128;
+const ROW_RANGE_CACHE_MAX_ENTRIES: usize = 512;
 const ROW_RANGE_CACHE_MAX_BYTES: usize = 16 << 20;
 const ROW_RANGE_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
 
 struct CachedRowRange {
     stamp: crate::backing::FileStamp,
+    start_idx: usize,
     base: u64,
     end: u64,
     span_count: usize,
@@ -286,19 +312,19 @@ fn row_range_stamp(meta: &Metadata) -> crate::backing::FileStamp {
 
 #[derive(Default)]
 struct RowRangeCacheState {
-    map: HashMap<(PathBuf, usize), CachedRowRange>,
+    map: HashMap<PathBuf, CachedRowRange>,
     bytes: usize,
     tick: u64,
 }
 
 impl RowRangeCacheState {
-    fn remove(&mut self, key: &(PathBuf, usize)) {
+    fn remove(&mut self, key: &Path) {
         if let Some(old) = self.map.remove(key) {
             self.bytes = self.bytes.saturating_sub(old.approx_bytes);
         }
     }
 
-    fn insert(&mut self, key: (PathBuf, usize), mut entry: CachedRowRange) {
+    fn insert(&mut self, key: PathBuf, mut entry: CachedRowRange) {
         if entry.approx_bytes > ROW_RANGE_CACHE_MAX_ITEM_BYTES || entry.approx_bytes > ROW_RANGE_CACHE_MAX_BYTES {
             return;
         }
@@ -351,9 +377,11 @@ fn row_range_approx_bytes(path: &Path, span_len: usize, row_count: usize, proof_
         .saturating_add(160)
 }
 
+const ROW_RANGE_KEEP_WIDER_MAX_ROWS: usize = 2048;
+
 /// Read and parse only `summary.spans[start_idx..]` in one bounded seek + read, reusing
 /// `ROW_RANGE_CACHE` on settled `(dev, ino, len, mtime_ns, ctime_ns)` hits and O(delta)
-/// proof-verified appends, failing closed on truncation, rewrite, inode swap, or symlink.
+/// proof-verified sliding appends, failing closed on truncation, rewrite, inode swap, or symlink.
 fn read_row_range(store: &ChatStore, room: &str, summary: &RoomSummary, start_idx: usize) -> Option<Arc<Vec<Row>>> {
     if summary.is_unreadable() { return None; }
     let total = summary.spans.len();
@@ -361,43 +389,64 @@ fn read_row_range(store: &ChatStore, room: &str, summary: &RoomSummary, start_id
     let (base, end) = (summary.spans[start_idx].0, summary.spans[total - 1].1);
     let span_count = total - start_idx;
     let room_path = store.room_path(room);
-    let cache_key = (room_path.clone(), start_idx);
     if let Some(stamp) = crate::backing::settled_file_stamp(&room_path) {
         let mut st = lock_unpoison(row_range_cache());
-        if st.map.get(&cache_key).is_some_and(|e| {
-            e.stamp == stamp && e.base == base && e.end == end && e.span_count == span_count
-        }) {
+        let hit_kind = st.map.get(&room_path).and_then(|e| {
+            let aligned = e.start_idx <= start_idx
+                && e.start_idx.saturating_add(e.span_count) == total
+                && summary.spans.get(e.start_idx).is_some_and(|s| s.0 == e.base)
+                && e.stamp == stamp
+                && e.end == end;
+            if !aligned {
+                return None;
+            }
+            if e.start_idx == start_idx {
+                Some(0usize)
+            } else if e.rows.len() == e.span_count {
+                Some(start_idx - e.start_idx)
+            } else {
+                None
+            }
+        });
+        if let Some(shift) = hit_kind {
             st.tick = st.tick.wrapping_add(1);
             let tick = st.tick;
-            if let Some(entry) = st.map.get_mut(&cache_key) {
+            if let Some(entry) = st.map.get_mut(&room_path) {
                 entry.tick = tick;
-                return Some(Arc::clone(&entry.rows));
+                if shift == 0 {
+                    return Some(Arc::clone(&entry.rows));
+                }
+                return Some(Arc::new(entry.rows[shift..].to_vec()));
             }
         }
     }
     let Some(mut file) = open_ro(&room_path) else {
-        lock_unpoison(row_range_cache()).remove(&cache_key);
+        lock_unpoison(row_range_cache()).remove(&room_path);
         return None;
     };
     let Ok(meta) = file.metadata() else { return None; };
     let cur_stamp = row_range_stamp(&meta);
 
-    // Proof-checked O(delta) append / unsettled-same-stamp reuse without holding the cache lock across I/O.
+    // Proof-checked O(delta) sliding append / unsettled-same-stamp reuse without holding the cache lock across I/O.
     let candidate = {
         let st = lock_unpoison(row_range_cache());
-        st.map.get(&cache_key).and_then(|e| {
+        st.map.get(&room_path).and_then(|e| {
             let same_inode = e.stamp.0 == cur_stamp.0 && e.stamp.1 == cur_stamp.1;
-            let base_ok = e.base == base && !e.tail_proof.is_empty() && e.span_count > 0 && span_count >= e.span_count;
+            let prefix_ok = e.start_idx <= start_idx
+                && summary.spans.get(e.start_idx).is_some_and(|s| s.0 == e.base)
+                && (e.start_idx == start_idx || e.rows.len() == e.span_count);
+            let proof_ok = !e.tail_proof.is_empty() && e.span_count > 0 && e.end >= e.tail_proof.len() as u64;
+            let prev_total = e.start_idx.saturating_add(e.span_count);
             let is_append = end > e.end
-                && span_count > e.span_count
-                && summary.spans.get(start_idx + e.span_count).is_some_and(|s| s.0 == e.end)
+                && total > prev_total
+                && summary.spans.get(prev_total).is_some_and(|s| s.0 == e.end)
                 && cur_stamp.2 >= end;
-            let is_same_unsettled = end == e.end && span_count == e.span_count && cur_stamp == e.stamp;
-            (same_inode && base_ok && (is_append || is_same_unsettled))
-                .then(|| (e.end, e.span_count, e.tail_proof.clone(), Arc::clone(&e.rows)))
+            let is_same_unsettled = end == e.end && total == prev_total && cur_stamp == e.stamp;
+            (same_inode && prefix_ok && proof_ok && (is_append || is_same_unsettled))
+                .then(|| (e.start_idx, e.base, e.end, e.span_count, prev_total, e.tail_proof.clone(), Arc::clone(&e.rows)))
         })
     };
-    if let Some((prev_end, prev_span_count, prev_proof, prev_rows)) = candidate {
+    if let Some((prev_start_idx, prev_base, prev_end, prev_span_count, prev_total, prev_proof, prev_rows)) = candidate {
         let proof_len = prev_proof.len();
         let delta_len = usize::try_from(end.saturating_sub(prev_end)).ok();
         let read_start = prev_end.checked_sub(proof_len as u64);
@@ -408,39 +457,66 @@ fn read_row_range(store: &ChatStore, room: &str, summary: &RoomSummary, start_id
                 && delta_buf[..proof_len] == prev_proof[..]
             {
                 if delta_len == 0 {
-                    return Some(prev_rows);
+                    if prev_start_idx == start_idx {
+                        return Some(prev_rows);
+                    }
+                    return Some(Arc::new(prev_rows[start_idx - prev_start_idx..].to_vec()));
                 }
                 let delta_slice = &delta_buf[proof_len..];
-                let mut merged = (*prev_rows).clone();
-                merged.reserve(span_count - prev_span_count);
-                for &(s, e) in &summary.spans[start_idx + prev_span_count..] {
+                let mut appended = Vec::with_capacity(total - prev_total);
+                for &(s, e) in &summary.spans[prev_total..] {
                     let slice = &delta_slice[(s - prev_end) as usize..(e - prev_end) as usize];
                     if let Some(row) = parse_obj(slice.strip_suffix(b"\n").unwrap_or(slice)) {
-                        merged.push(row);
+                        appended.push(row);
                     }
                 }
-                let arc = Arc::new(merged);
+                // Preserve a wider cached window (e.g. room_view) when a narrower suffix (e.g. unread_from_summary)
+                // observes an append, while sliding forward on rolling window advances so memory stays bounded.
                 let new_proof = delta_buf[delta_buf.len().saturating_sub(PROOF_BYTES)..].to_vec();
+                let wider_span_len = usize::try_from(end.saturating_sub(prev_base)).unwrap_or(usize::MAX);
+                let wider_rows_count = prev_rows.len().saturating_add(appended.len());
+                let wider_approx = row_range_approx_bytes(&room_path, wider_span_len, wider_rows_count, new_proof.len());
+                let keep_wider = prev_start_idx < start_idx
+                    && prev_span_count > span_count
+                    && prev_rows.len() == prev_span_count
+                    && wider_rows_count <= ROW_RANGE_KEEP_WIDER_MAX_ROWS
+                    && wider_approx <= ROW_RANGE_CACHE_MAX_ITEM_BYTES;
+                let (cache_start_idx, cache_base, cache_span_count, cache_approx, cache_arc, out_arc) = if keep_wider {
+                    let mut wider = (*prev_rows).clone();
+                    wider.extend(appended);
+                    let shift = start_idx - prev_start_idx;
+                    let out = Arc::new(wider[shift..].to_vec());
+                    let cached = Arc::new(wider);
+                    (prev_start_idx, prev_base, total - prev_start_idx, wider_approx, cached, out)
+                } else {
+                    let drop_prefix = start_idx - prev_start_idx;
+                    let mut slid = Vec::with_capacity(prev_rows.len().saturating_sub(drop_prefix).saturating_add(appended.len()));
+                    slid.extend_from_slice(&prev_rows[drop_prefix..]);
+                    slid.extend(appended);
+                    let span_len = usize::try_from(end.saturating_sub(base)).unwrap_or(usize::MAX);
+                    let approx = row_range_approx_bytes(&room_path, span_len, slid.len(), new_proof.len());
+                    let arc = Arc::new(slid);
+                    (start_idx, base, span_count, approx, Arc::clone(&arc), arc)
+                };
                 if let Meta::File(post) = regular_meta(&room_path) {
                     if row_range_stamp(&post) == cur_stamp {
-                        let span_len = usize::try_from(end.saturating_sub(base)).unwrap_or(usize::MAX);
-                        let approx_bytes = row_range_approx_bytes(&room_path, span_len, arc.len(), new_proof.len());
                         lock_unpoison(row_range_cache()).insert(
-                            cache_key,
+                            room_path.clone(),
                             CachedRowRange {
                                 stamp: cur_stamp,
-                                base,
+                                start_idx: cache_start_idx,
+                                base: cache_base,
                                 end,
-                                span_count,
+                                span_count: cache_span_count,
                                 tail_proof: new_proof,
-                                rows: Arc::clone(&arc),
-                                approx_bytes,
+                                rows: cache_arc,
+                                approx_bytes: cache_approx,
                                 tick: 0,
                             },
                         );
                     }
                 }
-                return Some(arc);
+                return Some(out_arc);
             }
         }
     }
@@ -460,9 +536,10 @@ fn read_row_range(store: &ChatStore, room: &str, summary: &RoomSummary, start_id
         if row_range_stamp(&post) == cur_stamp {
             let approx_bytes = row_range_approx_bytes(&room_path, span_len, arc.len(), tail_proof.len());
             lock_unpoison(row_range_cache()).insert(
-                cache_key,
+                room_path,
                 CachedRowRange {
                     stamp: cur_stamp,
+                    start_idx,
                     base,
                     end,
                     span_count,
@@ -638,11 +715,26 @@ pub struct ChatPage {
     store: ChatStore,
     settings: ChatSettings,
     rows: RoomRows,
+    scoreboard: OnceLock<Arc<dyn Fn() -> Value + Send + Sync>>,
+    briefing: OnceLock<Arc<dyn Fn() -> crate::voice_front::LiveBriefing + Send + Sync>>,
+    voice_front: Arc<crate::voice_front::VoiceFront>,
+    /// Disambiguates voice turn captures written inside the same clock tick.
+    voice_turn_seq: AtomicU64,
+    tasks: OnceLock<Arc<Tasks>>,
 }
 
 pub enum VoiceTts {
     Audio { status: u16, content_type: String, body: Vec<u8> },
     Json(u16, Value),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VoiceTurnMeta {
+    pub preroll_ms: u64,
+    pub speech_ms: u64,
+    pub silence_ms: u64,
+    pub end_reason: String,
+    pub page: String,
 }
 
 impl ChatPage {
@@ -723,7 +815,163 @@ impl ChatPage {
             store: ChatStore::new(chat_dir, state_root).with_settings_root(settings_root),
             settings: ChatSettings::new(settings_root),
             rows: RoomRows::default(),
+            scoreboard: OnceLock::new(),
+            briefing: OnceLock::new(),
+            voice_front: Arc::new(crate::voice_front::VoiceFront::new(
+                chat_dir.to_path_buf(),
+                state_root.to_path_buf(),
+                settings_root.to_path_buf(),
+            )),
+            voice_turn_seq: AtomicU64::new(0),
+            tasks: OnceLock::new(),
         }
+    }
+
+    pub fn chat_dir(&self) -> &Path { &self.store.chat_dir }
+
+    pub fn with_tasks(self, tasks: Arc<Tasks>) -> Self {
+        let _ = self.tasks.set(tasks);
+        self
+    }
+
+    fn bound_tasks(&self) -> Option<Arc<Tasks>> {
+        self.tasks.get().cloned()
+    }
+
+    fn repeat_detector_line(&self, text: &str, private: bool) -> Option<String> {
+        // `foreign` hands back an owned `Option<Value>` (it clones the settled overrides map). A key the
+        // estate's settings do not override reads its shipped catalog default, as the pane half's does.
+        let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+        let knob = |key: &str| -> Option<Value> {
+            self.settings
+                .foreign(key)
+                .or_else(|| catalog.default_of(key).map(fleetd_store::settings::val::to_serde))
+        };
+        // The kill switch: off is quiet, and nothing below runs.
+        if !knob("repeat.enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+            return None;
+        }
+        // The task ledger the composition owns (`ChatPage::with_tasks`); unbound: quiet.
+        // A private text (a DM, or any post in a DM room) is scored, but the re-ask records these words on the shared
+        // ledger instead of a quote of it: only the owner and that seat ever read a DM.
+        let note = private.then_some("owner asked again in a private web DM");
+        self.bound_tasks()?.repeat_line(text, &self.owner_name(), note, &knob)
+    }
+
+    /// The owner's web door answered 200 for `payload`'s text: the repeat line rides the answer's `context`.
+    /// `dm` is the DM door; a post or reply into a `dm-` room is private the same way.
+    fn with_repeat_line(&self, payload: &Map<String, Value>, dm: bool, (status, mut body): (u16, Value)) -> (u16, Value) {
+        if status == 200 {
+            let private = dm || trimmed_str(payload, "room").is_some_and(|room| room.starts_with(DM_PREFIX));
+            if let Some(line) = trimmed_str(payload, "text").and_then(|text| self.repeat_detector_line(text, private)) {
+                // The chat page shows the owner `said` after a send (console_chat.js), so the line rides it too.
+                let said = body.get("said").and_then(Value::as_str).unwrap_or("").to_owned();
+                body["said"] = json!(if said.is_empty() { line.clone() } else { format!("{said} {line}") });
+                body["context"] = json!(line);
+            }
+        }
+        (status, body)
+    }
+
+    pub fn activity_doc(&self) -> Result<Value, String> {
+        let cache = fleetd_chat::activity::cache_path(&self.store.chat_dir);
+        fleetd_chat::activity::refresh(&self.store.chat_dir, &self.store.settings(), &cache)
+    }
+
+    /// Bind the live scoreboard reader (the served console's release-gate card) for the fast voice front digest.
+    pub fn bind_scoreboard(&self, reader: Arc<dyn Fn() -> Value + Send + Sync>) {
+        if self.scoreboard.set(reader).is_err() {
+            // First binding wins (matching ConsoleDuty::bind_goal).
+        }
+    }
+
+    /// Bind the live operational briefing reader (stack, land-flow, capacity load, open directives,
+    /// top P0 tasks) for the fast voice front.
+    pub fn bind_briefing(&self, reader: Arc<dyn Fn() -> crate::voice_front::LiveBriefing + Send + Sync>) {
+        if self.briefing.set(reader).is_err() {
+            // First binding wins.
+        }
+    }
+
+    /// Build a bounded live status digest from the scoreboard, `loop.md` NOW, and cached room summaries.
+    fn voice_front_digest(&self, cfg: &crate::voice_front::FrontConfig) -> crate::voice_front::LiveDigest {
+        let scoreboard = self
+            .scoreboard
+            .get()
+            .map(|read| crate::voice_front::summarize_scoreboard(&read()))
+            .unwrap_or_default();
+        let loop_now = crate::voice_front::extract_loop_now(Path::new(&cfg.loop_md));
+        let (roster, _) = fleetd_chat::roster::roster_checked(&self.store);
+        let roster_seats: HashSet<String> = roster.keys().map(|k| k.to_lowercase()).collect();
+        let owner_names = self.owner_names();
+        let (listed, _) = partial_rooms(&self.store, false);
+        let mut ordered_rooms: Vec<String> = Vec::with_capacity(12);
+        let preferred = slug(&cfg.room);
+        if !preferred.is_empty() && listed.iter().any(|r| r == &preferred) {
+            ordered_rooms.push(preferred.clone());
+        }
+        for name in listed {
+            if ordered_rooms.len() >= 12 {
+                break;
+            }
+            if name != preferred {
+                ordered_rooms.push(name);
+            }
+        }
+        let mut room_tails: Vec<(String, Vec<Row>)> = Vec::new();
+        for name in ordered_rooms {
+            let (src, _) = self.rows.get(&self.store, &name);
+            if src.is_unreadable() {
+                continue;
+            }
+            let total = src.total();
+            let start = total.saturating_sub(20);
+            if let Some(window) = read_row_range(&self.store, &name, &src, start) {
+                room_tails.push((name, (*window).clone()));
+            }
+        }
+        let (open_asks, seat_last_rows) =
+            crate::voice_front::digest_from_room_rows(&room_tails, &roster_seats, &owner_names);
+        let lead_headlines = crate::voice_front::extract_lead_headlines(&room_tails, &cfg.lead, 3);
+        let briefing = self
+            .briefing
+            .get()
+            .map(|read| read())
+            .unwrap_or_else(|| crate::voice_front::LiveBriefing {
+                land_scoreboard: crate::voice_front::read_land_flow_scoreboard(None),
+                ..Default::default()
+            });
+        let routing_table = crate::voice_front::build_routing_table(&self.store, cfg, &roster);
+        crate::voice_front::LiveDigest {
+            scoreboard,
+            loop_now,
+            open_asks,
+            seat_last_rows,
+            lead_headlines,
+            briefing,
+            routing_table,
+            dm_history: Vec::new(),
+            ask_id: String::new(),
+        }
+    }
+
+    fn voice_front_dm_history(
+        &self,
+        cfg: &crate::voice_front::FrontConfig,
+        owner: &str,
+        exclude_id: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let lane = fleetd_chat::store::dm_room(&cfg.seat);
+        let (src, _) = self.rows.get(&self.store, &lane);
+        if src.is_unreadable() {
+            return Vec::new();
+        }
+        let total = src.total();
+        let start = total.saturating_sub(24);
+        let Some(window) = read_row_range(&self.store, &lane, &src, start) else {
+            return Vec::new();
+        };
+        crate::voice_front::extract_recent_dm_turns(&window, owner, &cfg.seat, exclude_id, 2)
     }
 
     /// Configure the entry and byte caps on the room-summary hold.
@@ -844,6 +1092,34 @@ impl ChatPage {
         room["gen"] = json!(gen);
         data.insert("room".into(), room);
         (200, Value::Object(data))
+    }
+
+    pub fn tile_summary(&self, cs: &ConsoleSettings) -> Value {
+        let (listed, mut not_indexed) = partial_rooms(&self.store, false);
+        let now = now_s();
+        let age = |at: f64| (now - at).max(0.0) as i64;
+        let mut total_rows = 0usize;
+        let mut order: Vec<((bool, i64), &str, Option<i64>)> = Vec::with_capacity(listed.len());
+        for name in &listed {
+            let (src, mtime) = self.rows.get(&self.store, name);
+            let total = (!src.is_unreadable()).then(|| src.total());
+            not_indexed += usize::from(total.is_none());
+            total_rows += total.unwrap_or(0);
+            let age_s = mtime.map(age);
+            let spoke_s = src
+                .spoken
+                .as_ref()
+                .and_then(|r| fleetd_infra::time::parse_ts_epoch(r.get("ts")?.as_str()?))
+                .map(age);
+            order.push(((spoke_s.is_none(), spoke_s.or(age_s).unwrap_or(i64::MAX)), name.as_str(), age_s));
+        }
+        order.sort_by_key(|(k, _, _)| *k);
+        order.truncate(cs.chat_rooms_shown);
+        let newest = order
+            .into_iter()
+            .find_map(|(_, room, age_s)| age_s.map(|age_s| json!({"room": room, "age_s": age_s})))
+            .unwrap_or(Value::Null);
+        json!({"rooms": listed.len(), "rows": total_rows, "not_indexed": not_indexed, "newest": newest})
     }
 
     /// A number that changes whenever `room`'s log does; `None` when there is no such room. One stat, so an open page can
@@ -978,8 +1254,15 @@ impl ChatPage {
 
     pub fn controls(&self, data: &mut Map<String, Value>, cs: &ConsoleSettings) {
         let me = self.owner_name();
-        let (roster, _) = fleetd_chat::roster::roster_checked(&self.store);
+        let (roster, failed) = fleetd_chat::roster::roster_checked(&self.store);
         let mut names: Vec<String> = roster.keys().filter(|n| **n != me).cloned().collect();
+        let vf_cfg = self.voice_front.config();
+        let vf_virtual_ok = !failed
+            && vf_cfg.enabled()
+            && fleetd_chat::roster::canonical_keys(&vf_cfg.seat, &roster).is_empty();
+        if vf_virtual_ok && !names.iter().any(|n| n.eq_ignore_ascii_case(&vf_cfg.seat)) {
+            names.push(vf_cfg.seat.clone());
+        }
         names.sort();
         // A private lane is written to by its agent's name; a lane nobody on the roster owns, and the owner's own, only read.
         let mut voice = Value::Null;
@@ -1008,7 +1291,30 @@ impl ChatPage {
                                "auto_send": on("console.voice_auto_send", true),
                                "mock": on("console.voice_mock", false),
                                "tts": tts,
-                               "stt": stt});
+                               "stt": stt,
+                               "stt_phantom_ms": self.voice_size("console.voice_stt_phantom_ms", VOICE_STT_DEFAULT_PHANTOM_MS, VOICE_STT_MAX_PHANTOM_MS)});
+                if stt == "parakeet"
+                    && cs.write_routes.contains("/api/owner/voice/eot")
+                    && self.voice_eot_url().is_some()
+                {
+                    voice["eot"] = json!(true);
+                }
+                for (key, out, min, max) in [
+                    ("console.voice_stt_redemption_ms", "stt_redemption_ms", 0, VOICE_STT_MAX_TIMING_MS),
+                    ("console.voice_stt_min_speech_ms", "stt_min_speech_ms", 0, VOICE_STT_MAX_TIMING_MS),
+                    ("console.voice_stt_preroll_ms", "stt_preroll_ms", 0, VOICE_STT_MAX_PREROLL_MS),
+                    ("console.voice_stt_max_redemption_ms", "stt_max_redemption_ms", 0, VOICE_STT_MAX_MAX_REDEMPTION_MS),
+                ] {
+                    if let Some(n) = self.settings.foreign(key)
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| usize::try_from(n).ok())
+                    {
+                        // Clamp to the catalog's bounds, not a stricter code floor: the page
+                        // owns its own default (a min here would silently replace it), and the
+                        // catalog already refuses a value under its min at the write.
+                        voice[out] = json!(n.clamp(min, max));
+                    }
+                }
             }
         }
         if voice.is_object() { data.insert("voice".into(), voice); }
@@ -1044,7 +1350,7 @@ impl ChatPage {
 
     /// POST /api/owner/chat: his post in a room, as his (his name, origin \`web\`). -> (status, answer).
     pub fn post(&self, payload: &Map<String, Value>) -> (u16, Value) {
-        self.post_with(payload, &web_opts())
+        self.with_repeat_line(payload, false, self.post_with(payload, &web_opts()))
     }
 
     fn post_with(&self, payload: &Map<String, Value>, opts: &PostOptions) -> (u16, Value) {
@@ -1156,7 +1462,7 @@ impl ChatPage {
     }
 
     pub fn reply(&self, payload: &Map<String, Value>) -> (u16, Value) {
-        self.reply_with(payload, &web_opts())
+        self.with_repeat_line(payload, false, self.reply_with(payload, &web_opts()))
     }
 
     fn reply_with(&self, payload: &Map<String, Value>, opts: &PostOptions) -> (u16, Value) {
@@ -1202,7 +1508,7 @@ impl ChatPage {
     }
 
     pub fn dm(&self, payload: &Map<String, Value>) -> (u16, Value) {
-        self.dm_with(payload, &web_opts())
+        self.with_repeat_line(payload, true, self.dm_with(payload, &web_opts()))
     }
 
     fn dm_with(&self, payload: &Map<String, Value>, opts: &PostOptions) -> (u16, Value) {
@@ -1211,12 +1517,28 @@ impl ChatPage {
         let Some(text) = trimmed_str(payload, "text") else { return err_json(400, "text is required"); };
         let (roster, failed) = fleetd_chat::roster::roster_checked(&self.store);
         if failed { return err_json(400, "the roster can't be read; nothing was sent"); }
-        if fleetd_chat::roster::canonical_keys(&seat, &roster).is_empty() {
-            return err_json(400, format!("no seat named {seat} is on the roster"));
-        }
-        match chat_dm(&self.store, &seat, &self.owner_name(), text, opts) {
+        let vf_cfg = self.voice_front.config();
+        let on_roster = !fleetd_chat::roster::canonical_keys(&seat, &roster).is_empty();
+        // Guard against hijacking a real rostered seat's private DM lane if console.voice_front_seat collides with it.
+        let is_voice_front = !on_roster && vf_cfg.enabled() && seat.eq_ignore_ascii_case(&vf_cfg.seat);
+        let target_seat = if is_voice_front {
+            vf_cfg.seat.clone()
+        } else {
+            if !on_roster {
+                return err_json(400, format!("no seat named {seat} is on the roster"));
+            }
+            seat
+        };
+        let owner = self.owner_name();
+        match chat_dm(&self.store, &target_seat, &owner, text, opts) {
             Ok((room, row)) => {
-                let mut answer = json!({"ok": true, "said": format!("Sent to {seat}."), "id": row.id});
+                if is_voice_front {
+                    let mut digest = self.voice_front_digest(&vf_cfg);
+                    digest.dm_history = self.voice_front_dm_history(&vf_cfg, &owner, row.id.as_deref());
+                    digest.ask_id = row.id.clone().unwrap_or_default();
+                    self.voice_front.dispatch_turn(owner, text.to_owned(), digest, vf_cfg);
+                }
+                let mut answer = json!({"ok": true, "said": format!("Sent to {target_seat}."), "id": row.id});
                 if truthy(payload.get("open")) { answer["room"] = json!(room); }
                 (200, answer)
             }
@@ -1295,7 +1617,7 @@ impl ChatPage {
         self.voice_size("console.voice_stt_max_audio_bytes", VOICE_STT_DEFAULT_MAX_AUDIO, VOICE_STT_MAX_AUDIO_CAP)
     }
 
-    pub fn voice_stt(&self, audio: &[u8], content_type: &str) -> (u16, Value) {
+    pub fn voice_stt(&self, audio: &[u8], content_type: &str, turn: Option<&VoiceTurnMeta>) -> (u16, Value) {
         let json = |status: u16, body: Value| (status, body);
         if audio.is_empty() {
             return json(400, json!({"error": "an audio body is required"}));
@@ -1312,6 +1634,18 @@ impl ChatPage {
         {
             return json(400, json!({"error": "Content-Type audio/* is required"}));
         }
+        let meta = turn.cloned().unwrap_or_default();
+        let (status, body) = self.voice_stt_turn(audio, media);
+        self.persist_voice_turn(audio, media, &meta, status, &body);
+        (status, body)
+    }
+
+    /// The upstream half of [`Self::voice_stt`]: everything after the request validated —
+    /// the configured-endpoint check, the multipart envelope, the bounded POST, and the
+    /// transcript extraction. Kept separate so the caller can persist the turn once with
+    /// the answer it produced.
+    fn voice_stt_turn(&self, audio: &[u8], media: &str) -> (u16, Value) {
+        let json = |status: u16, body: Value| (status, body);
         let url = self.settings.foreign("console.voice_stt_url")
             .and_then(|v| v.as_str().map(str::to_owned))
             .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
@@ -1359,6 +1693,122 @@ impl ChatPage {
                     None => json(502, json!({"error": "the STT upstream's reply was not a JSON transcript"})),
                 }
             }
+        }
+    }
+
+    pub fn voice_eot_url(&self) -> Option<String> {
+        if let Some(explicit) = self
+            .settings
+            .foreign("console.voice_eot_url")
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit);
+        }
+        let stt = self
+            .settings
+            .foreign("console.voice_stt_url")
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty())?;
+        stt.trim_end_matches('/')
+            .strip_suffix("/v1/audio/transcriptions")
+            .map(|prefix| format!("{prefix}/v1/audio/eot"))
+    }
+
+    pub fn voice_eot(&self, audio: &[u8], content_type: &str) -> (u16, Value) {
+        if audio.is_empty() {
+            return (400, json!({"error": "an audio body is required"}));
+        }
+        if audio.len() > VOICE_EOT_MAX_BODY_BYTES {
+            return (413, json!({"error": format!("the audio body is over {} bytes", VOICE_EOT_MAX_BODY_BYTES)}));
+        }
+        let media = content_type.split(';').next().unwrap_or("").trim();
+        if !media.to_ascii_lowercase().starts_with("audio/")
+            || !media.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+/".contains(&b))
+        {
+            return (400, json!({"error": "Content-Type audio/* is required"}));
+        }
+        let fallback = || (200, json!({"complete": false, "fallback": true}));
+        let Some(url) = self.voice_eot_url() else {
+            return fallback();
+        };
+        let timeout_ms = self
+            .voice_size("console.voice_eot_timeout_ms", VOICE_EOT_DEFAULT_TIMEOUT_MS, VOICE_EOT_MAX_TIMEOUT_MS)
+            .max(VOICE_EOT_MIN_TIMEOUT_MS);
+        let timeout = std::time::Duration::from_millis(timeout_ms as u64);
+        match fleetd_infra::http::post_reply_bytes(&url, media, audio, &[], timeout) {
+            Err(_) => fallback(),
+            Ok(reply) => {
+                let parsed = serde_json::from_slice::<Value>(&reply.body).ok();
+                let complete = parsed.as_ref().and_then(|v| v.get("complete")).and_then(Value::as_bool);
+                let probability = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("probability"))
+                    .and_then(Value::as_f64)
+                    .filter(|p| p.is_finite());
+                match (complete, probability) {
+                    (Some(c), Some(p)) => (200, json!({"complete": c, "probability": p})),
+                    _ => fallback(),
+                }
+            }
+        }
+    }
+
+    fn persist_voice_turn(&self, audio: &[u8], media: &str, meta: &VoiceTurnMeta, status: u16, body: &Value) {
+        let keep = self
+            .settings
+            .foreign("console.voice_stt_keep_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(VOICE_STT_DEFAULT_KEEP_TURNS)
+            .min(VOICE_STT_MAX_KEEP_TURNS);
+        if keep == 0 || audio.is_empty() {
+            return;
+        }
+        let Ok(root) = std::path::absolute(&self.store.global_dir).and_then(|p| HeldDirectory::open(&p)) else { return };
+        let Ok(console_dir) = root.open_or_create_dir_child(OsStr::new("console")) else { return };
+        let Ok(turns) = console_dir.open_or_create_dir_child(OsStr::new("voice-turns")) else { return };
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let seq = self.voice_turn_seq.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("{nanos:032}-{seq:06}");
+        let sidecar = json!({
+            "ts": fleetd_infra::time::UtcTimestamp::now().map(|t| t.to_string()).unwrap_or_default(),
+            "content_type": media,
+            "bytes": audio.len(),
+            "preroll_ms": meta.preroll_ms,
+            "speech_ms": meta.speech_ms,
+            "silence_ms": meta.silence_ms,
+            "end_reason": meta.end_reason,
+            "page": meta.page,
+            "status": status,
+            "transcript": body.get("transcript"),
+            "error": body.get("error"),
+        });
+        if turns
+            .replace_atomic(OsStr::new(&format!("{stem}.wav")), audio, ReplaceOptions { mode: 0o600 })
+            .is_err()
+        {
+            return;
+        }
+        let _ = turns.replace_atomic(
+            OsStr::new(&format!("{stem}.json")),
+            sidecar.to_string().as_bytes(),
+            ReplaceOptions { mode: 0o600 },
+        );
+        // Bound the directory to the newest `keep` turn pairs: stems sort chronologically
+        // (zero-padded nanos then seq), so the head of the sorted list is the oldest.
+        let Ok(names) = turns.list_names() else { return };
+        let mut stems: BTreeSet<String> = names
+            .iter()
+            .filter_map(|n| n.to_str())
+            .filter_map(|n| n.rsplit_once('.'))
+            .filter(|(s, ext)| (ext == &"wav" || ext == &"json") && s.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+            .map(|(s, _)| s.to_owned())
+            .collect();
+        while stems.len() > keep as usize {
+            let Some(oldest) = stems.iter().next().cloned() else { break };
+            let _ = turns.unlink_child(OsStr::new(&format!("{oldest}.wav")), false);
+            let _ = turns.unlink_child(OsStr::new(&format!("{oldest}.json")), false);
+            stems.remove(&oldest);
         }
     }
 
@@ -1832,7 +2282,9 @@ mod room_rows_cap_tests {
     fn room_rows_bounds_distinct_rooms() {
         let dir = Scratch::new("entries");
         let store = ChatStore::new(&dir.0, &dir.0);
-        let rows = RoomRows::default();
+        let default_rows = RoomRows::default();
+        assert_eq!(default_rows.census().1, DEFAULT_ROOM_ROWS_MAX_ENTRIES);
+        let rows = RoomRows::new(256, DEFAULT_ROOM_ROWS_MAX_BYTES);
         for i in 0..300usize {
             let name = format!("room-{i:03}");
             let line = format!("{}\n", json!({"id": format!("id-{i}"), "text": "hi"}));
@@ -1842,7 +2294,7 @@ mod room_rows_cap_tests {
             assert!(mtime.is_some());
         }
         let (held, max_entries, bytes, max_bytes) = rows.census();
-        assert_eq!(max_entries, DEFAULT_ROOM_ROWS_MAX_ENTRIES);
+        assert_eq!(max_entries, 256);
         assert!(held <= 256, "RoomRows::held grew unbounded to {held} entries (> 256)");
         assert!(bytes.is_some_and(|b| b > 0 && b <= max_bytes), "census bytes out of range: {bytes:?}/{max_bytes}");
     }
@@ -1952,5 +2404,121 @@ mod room_rows_cap_tests {
         assert_eq!(code_off, 200);
         let html_off = draw(&data_off);
         assert!(!html_off.contains("(⌐■_■)"), "face.show_chat=false must hide claimed face: {html_off}");
+    }
+
+    #[test]
+    fn tile_summary_matches_read_on_spoken_priority_and_service_only_rooms() {
+        let dir = Scratch::new("tile-summary-eq");
+        let chat_dir = dir.0.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let now = now_s();
+        let iso = |epoch: f64| {
+            fleetd_infra::time::UtcTimestamp::from_unix_parts(epoch.floor() as i64, 0)
+                .unwrap()
+                .format_utc_seconds()
+        };
+        // Human/agent room spoke 120s ago; service-only room got an automatic row 5s ago.
+        // `read("")` ranks spoken rooms ahead of service-only rooms and reports file `mtime` as `age_s`.
+        let general = chat_dir.join("general.jsonl");
+        std::fs::write(
+            &general,
+            format!("{}\n", json!({"ts": iso(now - 120.0), "id": "g1", "from": "seat-a", "text": "hello"})),
+        )
+        .unwrap();
+        let alerts = chat_dir.join("alerts.jsonl");
+        std::fs::write(
+            &alerts,
+            format!("{}\n", json!({"ts": iso(now - 5.0), "id": "a1", "from": "watch.service", "text": "ping"})),
+        )
+        .unwrap();
+        let page = ChatPage::new(&chat_dir, &dir.0);
+        let cs = ConsoleSettings::default();
+        let (_, full) = page.read("", &Map::new(), &cs);
+        let expected_newest = full["rooms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["age_s"].is_i64())
+            .map_or(Value::Null, |r| json!({"room": r["room"], "age_s": r["age_s"]}));
+        let tile = page.tile_summary(&cs);
+        assert_eq!(tile["rooms"], full["count"]);
+        assert_eq!(tile["rows"], full["rows_total"]);
+        assert_eq!(tile["not_indexed"], full["not_indexed"]);
+        assert_eq!(tile["newest"]["room"], json!("general"), "spoken room must beat newer service-only room");
+        assert_eq!(tile["newest"]["room"], expected_newest["room"]);
+        let got_age = tile["newest"]["age_s"].as_i64().unwrap();
+        let exp_age = expected_newest["age_s"].as_i64().unwrap();
+        assert!((got_age - exp_age).abs() <= 1, "age_s must match read(\"\") mtime age: got {got_age} vs {exp_age}");
+
+        // Respect `chat_rooms_shown == 0` identically to `read("")`.
+        let cs_zero = ConsoleSettings { chat_rooms_shown: 0, ..Default::default() };
+        assert_eq!(page.tile_summary(&cs_zero)["newest"], Value::Null);
+    }
+}
+
+#[cfg(test)]
+mod repeat_window_tests {
+    use super::*;
+    use fleetd_tasks::owner::Chat;
+    use fleetd_tasks::record::{Expect, Record, Row as TaskRow};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Pages(Arc<Mutex<Vec<String>>>);
+    impl Chat for Pages {
+        fn dm(&self, to: &str, _text: &str, _sender: &str) -> Result<String, String> {
+            self.0.lock().unwrap().push(to.to_owned());
+            Ok("dm-1".into())
+        }
+        fn dm_present(&self, _to: &str, _id: &str) -> Option<bool> { Some(true) }
+    }
+
+    struct Estate { root: PathBuf, page: ChatPage, tasks: Arc<Tasks>, pages: Pages }
+    impl Drop for Estate {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+    }
+
+    fn estate() -> Estate {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("fleet-repeat-window-{}-{ns}", std::process::id()));
+        let (global, state, chat) = (root.join("global"), root.join("state"), root.join("global/chat"));
+        for d in [&global, &state, &chat.join("dm")] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(global.join("settings.json"), json!({"chat.owner_names": ["sam"]}).to_string()).unwrap();
+        std::fs::write(chat.join("general.jsonl"), "").unwrap();
+        let settings = fleetd_tasks::settings::Settings::load(&state).unwrap();
+        let mut record = Record::open(&state, settings).unwrap();
+        let row: TaskRow = json!({"id": "task/20851", "kind": "task", "state": "open", "origin": "owner",
+            "owner": "fleet-driver", "title": "stalled work nobody told the owner about", "ev": "add",
+            "by": "lead-seat", "at": 1797000000.0, "touched": 1797000000.0, "rev": 1})
+            .as_object().cloned().unwrap();
+        record.locked(|r| r.publish(row, Expect::Absent).map(|_| ())).unwrap();
+        let pages = Pages::default();
+        let tasks = Arc::new(Tasks::open(&state).with_chat(Box::new(pages.clone())));
+        let page = ChatPage::with_settings_root(&chat, &state, &global).with_tasks(Arc::clone(&tasks));
+        Estate { root, page, tasks, pages }
+    }
+
+    fn reasks(e: &Estate) -> u64 {
+        let rows = e.tasks.rows().unwrap();
+        rows.iter().find(|r| r["id"] == "task/20851").and_then(|r| r["reasks"].as_u64()).unwrap_or(0)
+    }
+
+    #[test]
+    fn a_window_message_never_runs_the_repeat_detector_and_the_owners_post_does() {
+        let e = estate();
+        let ask = "why is stalled work nobody told the owner about still stalled?";
+        let mut fields = Map::from_iter([("room".to_owned(), json!("general")), ("text".to_owned(), json!(ask))]);
+        let (status, body) = e.page.window_message("/api/owner/chat", &mut fields);
+        assert_eq!(status, 200, "the window post did not write: {body}");
+        assert!(body.get("context").is_none(), "a window message answered a repeat line: {body}");
+        assert_eq!(reasks(&e), 0, "a window message re-asked an owner row");
+        assert!(e.pages.0.lock().unwrap().is_empty(), "a window message paged a driver");
+        // The mirror: the owner's own web post of the same words is matched, re-asked and paged.
+        let own = Map::from_iter([("room".to_owned(), json!("general")), ("text".to_owned(), json!(ask))]);
+        let (status, body) = e.page.post(&own);
+        assert_eq!(status, 200, "{body}");
+        assert!(body["context"].as_str().is_some_and(|l| l.contains("task/20851")), "{body}");
+        assert_eq!(reasks(&e), 1);
+        assert_eq!(e.pages.0.lock().unwrap().as_slice(), ["fleet-driver".to_owned()]);
     }
 }

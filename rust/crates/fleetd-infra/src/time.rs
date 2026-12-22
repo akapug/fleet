@@ -4,6 +4,15 @@ use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod age;
+mod speed;
+pub use speed::{core_speed, node_core_speed};
+#[cfg(any(test, feature = "test-support"))]
+#[path = "../tests/support/test_wall.rs"]
+#[doc(hidden)]
+mod test_wall;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use test_wall::{node_wall_scale, scaled_wall, wall_scale, MAX_WALL_SCALE};
 pub use age::{age_dh, age_hm, age_m_dh, age_m_hm, ago_words, pk_span, span_hours, state_age, WholeSeconds};
 
 const DAY: i64 = 86_400;
@@ -812,6 +821,10 @@ fn seconds_of(sec: i64, nsec: i64) -> Result<f64, String> {
 /// via [`advance_test_clock`] / [`advance_test_clock_process`] so racy-clean `mtime`/`ctime` settle checks
 /// execute deterministically without sleeping.
 pub fn unix_now_ns() -> Option<i128> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(held) = HELD_TEST_CLOCK.with(std::cell::Cell::get) {
+        return Some(held.epoch_ns);
+    }
     let base = i128::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()?;
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -825,8 +838,30 @@ pub fn unix_now_ns() -> Option<i128> {
     }
 }
 
+/// The monotonic clock a parking wait keeps its deadlines on: `Instant::now()`. Under `test-support` a thread that holds
+/// its clock ([`hold_test_clock`]) reads the held instant, in step with [`unix_now_ns`].
+pub fn instant_now() -> Instant {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(held) = HELD_TEST_CLOCK.with(std::cell::Cell::get) {
+        return held.at;
+    }
+    Instant::now()
+}
+
+/// How long to park for `d` on that clock: `d` itself. Under `test-support`, on a thread that holds its clock, the held
+/// clock steps over the park instead and nothing is left to wait, so what a wait decides never depends on how busy the
+/// box is.
+pub fn park_for(d: Duration) -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if test_clock::step_held(d) {
+        return Duration::ZERO;
+    }
+    d
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
+    static HELD_TEST_CLOCK: std::cell::Cell<Option<test_clock::Held>> = const { std::cell::Cell::new(None) };
     static TEST_CLOCK_OFFSET_NS: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
 }
 
@@ -841,7 +876,8 @@ mod test_clock;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use test_clock::{
-    ProcessTestClockGuard, TestClockGuard, advance_test_clock, advance_test_clock_process,
+    HeldTestClockGuard, ProcessTestClockGuard, TestClockGuard, advance_test_clock, advance_test_clock_process,
+    hold_test_clock,
 };
 
 #[cfg(test)]

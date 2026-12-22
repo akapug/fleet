@@ -83,9 +83,12 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         Ok(meta) => meta.len(),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {}: {err}", path.display())),
     };
-    if let Err(why) = limits.admit(source_bytes) {
-        return CliAnswer::refuse(1, format!("fleet seat fold: refused - {why}; nothing ran"));
-    }
+    // An over-bound source folds from its tail window (`compaction.fold_source_tail_bytes`) when that window's fold fits
+    // the bound; with no window or one that does not fit, the source is refused by name before anything runs.
+    let read_window = match limits.window(source_bytes) {
+        Ok(window) => window,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet seat fold: refused - {why}; nothing ran")),
+    };
     let settings_map = match read_settings_map(&duty.global_dir) {
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
         Ok(map) => map,
@@ -93,6 +96,19 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let carried = match crate::seed::seed_for_home(&duty.global_dir, &duty.faces_state_dir(), seat, &|s| standing_card(duty.grants_card.as_ref(), &duty.global_dir, &settings_map, s)) {
         Ok(carried) => carried,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: the seed: {err}")),
+    };
+    let rows_block = duty
+        .open_rows
+        .get()
+        .map(|f| {
+            let rows = f(seat);
+            crate::openrows::p0_p1_block_within(&rows, seat, crate::openrows::DEFAULT_CARRY_MAX_BYTES)
+        })
+        .unwrap_or_default();
+    let carried = match (carried, rows_block.is_empty()) {
+        (Some(seed), false) => Some(format!("{seed}\n\n{rows_block}")),
+        (None, false) => Some(rows_block),
+        (seed, true) => seed,
     };
     let bound = match crate::host::Settings::get(&settings, crate::fold::BOUND_SETTING) {
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
@@ -145,6 +161,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         stats: Default::default(), walk: Value::Null, est: 0, real: 0, src_chars: 0, fold_chars: 0,
         fold_signature_chars: 0, per_char: 0.0, per_signature_char: 0.0, requests: 0, dropped_payloads: 0,
         lean: None, expert: None, carried: None, reports: Vec::new(), beacon_wakes: 0, carried_crons: Vec::new(),
+        source_window: None,
     };
     // The child's job (foldchild::answer_for reads exactly these; a placing job also crate::foldplace::Place::of's).
     let mut job = json!({"source": path.to_string_lossy(), "new_id": new_id, "made_at": made_at, "inputs": inputs,
@@ -162,6 +179,9 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let work_dir = duty.faces_state_dir().join("folds").join(placement.as_ref().map_or(session, |(target, _)| target.session.as_str()))
         .join(format!("{}-{}", iso_utc(now as f64).replace(['-', ':'], ""), new_id.replace('-', "")));
     job["work_dir"] = json!(work_dir.to_string_lossy());
+    if let crate::foldjob::ReadWindow::Tail(bytes) = read_window {
+        job["knobs"]["source_tail_bytes"] = json!(bytes);
+    }
     if let Some((target, stamp)) = &placement {
         let cv_exe = crate::host::Settings::text(&settings, "sessions.cv_exe").unwrap_or_default();
         job["place"] = json!(true);
@@ -442,7 +462,8 @@ fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, st
     let (n, s, v) = (|k: &str| report.get(k).and_then(Value::as_i64).unwrap_or(0), |k: &str| report.get(k).and_then(Value::as_str).unwrap_or_default().to_owned(), &report["verbatim"]);
     let vn = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
     let h = &report["history"];
-    CliAnswer::out(0, vec![
+    let window = crate::foldnotice::window_from_report(report).map(|w| format!("  {}", crate::foldnotice::window_line(&w)));
+    CliAnswer::out(0, [
         format!("fleet seat fold: PLACED from {}", s("source")),
         format!("  new session: {}", s("new_session")),
         format!("  read: {} lines, {} bytes", n("read_lines"), n("read_bytes")),
@@ -453,7 +474,7 @@ fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, st
         format!("  placed: {}", s("placed")),
         format!("  switch: fleet seat relaunch <seat> --session {} --why \"fold\"", s("new_session")),
         format!("  rollback: {}", s("rollback")),
-    ])
+    ].into_iter().chain(window).collect())
 }
 
 fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, answer: &Value, as_json: bool) -> CliAnswer {
@@ -469,17 +490,24 @@ fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, a
     };
     let notice = written.last().and_then(|r| r["message"]["content"].as_str()).unwrap_or_default();
     let out = answer.pointer("/report/out").and_then(Value::as_str);
+    let window = answer.get("report").and_then(crate::foldnotice::window_from_report);
     if as_json {
-        return CliAnswer::out(0, vec![json!({
+        let mut doc = json!({
             "seat": seat, "new_session": new_id, "out": out, "made_at": made_at, "placed": false,
             "records": written.len(), "carried": carried, "notice": notice,
-        }).to_string()]);
+        });
+        if let Some(w) = &window {
+            doc["source_tail_bytes"] = json!(w.tail_bytes);
+            doc["source_bytes"] = json!(w.source_bytes);
+        }
+        return CliAnswer::out(0, vec![doc.to_string()]);
     }
     let mut lines = vec![
         format!("fleet seat fold {seat}: made and checked, placed nothing (--dry-run)"),
         format!("  new session: {new_id}, {made_at}"),
         format!("  {} records, the notice carries the seat's seed", written.len()),
     ];
+    lines.extend(window.map(|w| format!("  {}", crate::foldnotice::window_line(&w))));
     lines.extend(out.map(|out| format!("  fold file: {out}")));
     CliAnswer::out(0, lines)
 }

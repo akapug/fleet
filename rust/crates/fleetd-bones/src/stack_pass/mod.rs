@@ -7,6 +7,7 @@ pub mod hook_bar;
 pub mod hub;
 pub mod layers;
 pub mod look;
+pub mod needs;
 pub mod rise;
 pub mod runway;
 pub mod stall;
@@ -14,6 +15,7 @@ pub mod view;
 pub mod wake;
 pub mod watch;
 pub use hook_bar::*;
+pub use needs::*;
 pub use watch::*;
 
 use fleetd_infra::time::ago_words;
@@ -23,10 +25,52 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // -- Shared stack types & helpers -----------------------------------------------------------------------------------
 
-pub const LAYERS: [(&str, &str); 6] = [
-    ("hub", "hub env"), ("fab", "fab"), ("land", "land"),
-    ("live", "release live"), ("routes", "old code unreachable"), ("work", "project and feature work"),
+/// The stack, bottom up: each layer rests on every one below it, and the lowest broken one below `work` holds spawns
+/// that do not name it (`stack.hold_spawns`). Maslow hierarchy: `hub`, `fab`, `land`, `live`, `routes`, `tokens`,
+/// `comms`, `memory`, `esteem`, `work` (craft: project and feature work).
+pub const LAYERS: [(&str, &str); 10] = [
+    ("hub", "hub env"),
+    ("fab", "fab"),
+    ("land", "land"),
+    ("live", "release live"),
+    ("routes", "old code unreachable"),
+    ("tokens", "tokens: creds, account switching, account pools"),
+    ("comms", "comms: a2a answered, beacons armed"),
+    ("memory", "memory: compaction carry and handoff"),
+    ("esteem", "esteem: trusted claims"),
+    ("work", "work: craft, project and feature work"),
 ];
+
+/// A layer's place in [`LAYERS`], 0 for `hub`, or None for a name the stack does not hold.
+pub fn layer_index(name: &str) -> Option<usize> {
+    LAYERS.iter().position(|(n, _)| *n == name)
+}
+
+/// The lowest broken layer below `work`, in [`LAYERS`] order whatever order `rows` hold.
+/// `work` never holds a spawn: it is what the spawns are.
+pub fn lowest_broken(rows: &[LayerRow]) -> Option<&LayerRow> {
+    rows.iter()
+        .filter(|r| r.layer != "work" && r.state == LayerState::Broken)
+        .filter_map(|r| layer_index(&r.layer).map(|i| (i, r)))
+        .min_by_key(|(i, _)| *i)
+        .map(|(_, r)| r)
+}
+
+/// The stack read a spawn's hold reads (`stack.current`): `{lowest}`, the lowest broken layer with its owner of
+/// record and items, or null for none, with `at` and `max_age_s` freshness bounds.
+pub fn stack_read(rows: &[LayerRow], at: f64, max_age_s: f64) -> Value {
+    let lowest = lowest_broken(rows).map(|r| {
+        serde_json::json!({
+            "layer": r.layer,
+            "title": r.title,
+            "state": r.state.as_str(),
+            "owner": r.owner,
+            "read_at": r.read_at,
+            "items": r.items,
+        })
+    });
+    serde_json::json!({ "lowest": lowest, "at": at, "max_age_s": max_age_s })
+}
 
 pub const PANE_BAR: &str = "each pane slice at its box_weight.pane_slices weight";
 pub const TOOL_BAR: &str = "each tool call scope at its box_weight.tool_memory_high_mb and box_weight.tool_io_weight line";
@@ -36,11 +80,16 @@ pub const RESIDENTS_RING_MAX: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum LayerState { Ok, Broken, Unmeasured }
+pub enum LayerState { Ok, Amber, Broken, Unmeasured }
 
 impl LayerState {
     pub fn as_str(self) -> &'static str {
-        match self { LayerState::Ok => "ok", LayerState::Broken => "broken", LayerState::Unmeasured => "unmeasured" }
+        match self {
+            LayerState::Ok => "ok",
+            LayerState::Amber => "amber",
+            LayerState::Broken => "broken",
+            LayerState::Unmeasured => "unmeasured",
+        }
     }
 }
 
@@ -71,13 +120,39 @@ impl StackItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerRow {
-    pub layer: String, pub title: String, pub state: LayerState, pub items: Vec<StackItem>, pub read_at: Option<i64>,
+    pub layer: String,
+    pub title: String,
+    pub state: LayerState,
+    pub items: Vec<StackItem>,
+    pub read_at: Option<i64>,
+    /// The seat answerable for the layer (its `stack.<layer>.owner` setting); empty where none is set.
+    pub owner: String,
 }
 
+/// A layer's own state from its items: broken beats amber (a leg over a soft bar, not a breach: the layer holds no
+/// spawns and wakes nobody), amber beats unmeasured, else ok.
 pub fn layer_state(items: &[StackItem]) -> LayerState {
     if items.iter().any(|i| i.state == LayerState::Broken) { LayerState::Broken }
+    else if items.iter().any(|i| i.state == LayerState::Amber) { LayerState::Amber }
     else if items.iter().any(|i| i.state == LayerState::Unmeasured) { LayerState::Unmeasured }
     else { LayerState::Ok }
+}
+
+/// A layer's legs in `state` and how many legs it has: `1 of 33 legs, console page weight`, each by its item name.
+pub fn legs_phrase(row: &LayerRow, state: LayerState) -> String {
+    let named: Vec<&str> = row.items.iter().filter(|i| i.state == state).map(|i| i.item.as_str()).collect();
+    let legs = if row.items.len() == 1 { "leg" } else { "legs" };
+    let unread = if state == LayerState::Unmeasured { " unread" } else { "" };
+    format!("{} of {} {legs}{unread}, {}", named.len(), row.items.len(), named.join(", "))
+}
+
+/// A layer's verdict as its line reads it: `OK`, `AMBER: 1 of 2 legs, ...`, `BROKEN: 1 of 33 legs, console page weight`, or
+/// `UNMEASURED: 3 of 9 legs unread, fab capacity, ...`; an unmeasured layer names its unread legs, never "broken".
+pub fn layer_verdict(row: &LayerRow) -> String {
+    match row.state {
+        LayerState::Ok => "OK".into(),
+        state => format!("{}: {}", state.as_str().to_uppercase(), legs_phrase(row, state)),
+    }
 }
 
 pub(crate) fn fmt_g(x: f64) -> String {
@@ -422,9 +497,11 @@ pub fn rank_breaches(readings: &[(String, MeterReading)]) -> Vec<(&str, &MeterRe
 }
 
 pub fn named_layers(text: &str) -> Vec<&'static str> {
-    const TOKENS: [(&str, &str); 9] = [
+    const TOKENS: [(&str, &str); 14] = [
         ("old code", "routes"), ("old-code", "routes"), ("release", "live"), ("routes", "routes"),
-        ("live", "live"), ("land", "land"), ("work", "work"), ("hub", "hub"), ("fab", "fab"),
+        ("live", "live"), ("land", "land"), ("work", "work"), ("craft", "work"),
+        ("tokens", "tokens"), ("comms", "comms"), ("memory", "memory"), ("esteem", "esteem"),
+        ("hub", "hub"), ("fab", "fab"),
     ];
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -437,7 +514,13 @@ pub fn named_layers(text: &str) -> Vec<&'static str> {
                 .or_else(|| {
                     let after = rest.strip_prefix("layer")?;
                     let ws = after.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
-                    after.as_bytes().get(ws).filter(|d| (b'1'..=b'6').contains(d)).map(|&d| (5 + ws + 1, LAYERS[(d - b'1') as usize].0))
+                    let num_str = &after[ws..];
+                    let digits = num_str.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    if digits == 0 {
+                        return None;
+                    }
+                    let n: usize = num_str[..digits].parse().ok()?;
+                    (1..=LAYERS.len()).contains(&n).then(|| (5 + ws + digits, LAYERS[n - 1].0))
                 });
             if let Some((len, layer)) = matched {
                 if i + len == bytes.len() || !is_word(bytes[i + len]) {

@@ -1,11 +1,56 @@
 use super::*;
 use crate::signals::ControlSignals;
-#[cfg(target_os = "linux")]
 use std::fs;
-#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixDatagram;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PREFIX: &str = "managed_process::tests::";
+const READY_SOCK_ENV: &str = "MANAGED_PROCESS_READY_SOCK";
+const READY_SOCK_NAME: &str = "ready.sock";
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "managed-{label}-{}-{seq}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn recv_ready(ready: &UnixDatagram) -> io::Result<u8> {
+    let mut byte = [0u8; 1];
+    loop {
+        match ready.recv(&mut byte) {
+            Ok(1) => return Ok(byte[0]),
+            Ok(n) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected 1 ready byte, got {n}"),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 fn fixture_args(name: &str) -> [OsString; 3] {
     [
@@ -83,9 +128,19 @@ fn short_cleanup_preserves_both_term_and_kill_windows() {
 
 #[test]
 fn deadline_kills_a_term_ignoring_group() {
-    let mut child = spawn_fixture("fixture_term_ignore");
-    let result = child.wait(after(50), after(900)).unwrap();
-    assert!(matches!(result, Outcome::TimedOut(s) if s.signal() == Some(libc::SIGKILL)));
+    let scratch = ScratchDir::new("term-ignore");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(fixture_args("fixture_term_ignore_driver"))
+        .current_dir(&scratch.0)
+        .env(READY_SOCK_ENV, READY_SOCK_NAME)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -159,6 +214,24 @@ fn fixture_term_exit() {
 
 #[test]
 #[ignore = "exec-only fixture"]
+fn fixture_term_ignore_driver() {
+    let ready_path = std::env::var_os(READY_SOCK_ENV).expect("ready socket env missing");
+    let ready = UnixDatagram::bind(&ready_path).unwrap();
+    ready
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut child = spawn_fixture("fixture_term_ignore");
+    let signal = recv_ready(&ready).expect("term-ignoring fixture never signaled readiness");
+    assert_eq!(signal, READY);
+    let result = child.wait(after(50), after(900)).unwrap();
+    assert!(
+        matches!(result, Outcome::TimedOut(s) if s.signal() == Some(libc::SIGKILL)),
+        "expected SIGKILL after TERM grace, got {result:?}"
+    );
+}
+
+#[test]
+#[ignore = "exec-only fixture"]
 #[allow(unsafe_code)]
 fn fixture_term_ignore() {
     // SAFETY: this disposable fixture owns its signal disposition before sleep.
@@ -167,6 +240,13 @@ fn fixture_term_ignore() {
         action.sa_sigaction = libc::SIG_IGN;
         assert_eq!(libc::sigemptyset(&mut action.sa_mask), 0);
         assert_eq!(libc::sigaction(libc::SIGTERM, &action, ptr::null_mut()), 0);
+    }
+    if let Some(ready_path) = std::env::var_os(READY_SOCK_ENV) {
+        let sent = UnixDatagram::unbound()
+            .unwrap()
+            .send_to(&[READY], ready_path)
+            .unwrap();
+        assert_eq!(sent, 1);
     }
     thread::sleep(Duration::from_secs(8));
 }

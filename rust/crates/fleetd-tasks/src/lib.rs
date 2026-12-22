@@ -18,6 +18,7 @@ pub mod custody;
 pub mod custodyserve;
 pub mod duetruth;
 pub mod fence;
+pub mod verdict_due;
 pub mod git;
 pub mod gitfiles;
 pub mod goalcriteria;
@@ -26,6 +27,11 @@ pub mod goals;
 pub mod handoff;
 pub mod kept;
 pub mod lane_census;
+
+/// Process-wide statics held by `fleetd-tasks` outside any duty instance.
+pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
+    lane_census::census()
+}
 pub mod lane_ledger;
 pub mod laneboard;
 pub mod lane_spawn;
@@ -41,6 +47,7 @@ pub mod paused;
 pub mod peek;
 pub mod placer;
 pub mod places;
+pub use places::{row_placement, RowPlacement};
 pub mod record;
 pub mod report;
 pub mod resident;
@@ -726,6 +733,18 @@ impl Tasks {
                 let reopened = record::closed(&current);
                 let mut row = current.clone();
                 row.insert("reasks".into(), Value::from(reasks));
+                if let Some(day) = fleetd_infra::time::UtcTimestamp::from_unix_parts(now.floor() as i64, 0)
+                    .map(|t| t.format_utc_date())
+                {
+                    let mut days = current
+                        .get("reask_days")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let n = days.get(day.as_str()).and_then(Value::as_u64).unwrap_or(0).saturating_add(1);
+                    days.insert(day, Value::from(n));
+                    row.insert("reask_days".into(), Value::Object(days));
+                }
                 if reopened {
                     row.insert("state".into(), Value::from("open"));
                 }
@@ -752,6 +771,169 @@ impl Tasks {
         };
         self.chat_port().dm(&paged, &text, by).map_err(|e| format!("{id}: driver page: {e}"))?;
         Ok(Some(paged))
+    }
+
+    pub fn repeat_line(
+        &self,
+        prompt: &str,
+        by: &str,
+        note: Option<&str>,
+        knob: &dyn Fn(&str) -> Option<Value>,
+    ) -> Option<String> {
+        // The ask gate: a `?` or a whole word of `repeat.ask_words` (a greeting or a thank-you carries neither).
+        let ask_words: Vec<String> = knob("repeat.ask_words")
+            .and_then(|v| v.as_array().cloned())
+            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_lowercase).collect())
+            .unwrap_or_default();
+        let lower = prompt.to_lowercase();
+        let mut prompt_tokens: std::collections::BTreeSet<String> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect();
+        // Also recognize apostrophe-collapsed contractions ("don't" -> "dont", "let's" -> "lets").
+        for raw in lower.split(|c: char| !c.is_alphanumeric() && c != '\'') {
+            if raw.contains('\'') {
+                let collapsed: String = raw.chars().filter(|&c| c != '\'').collect();
+                if !collapsed.is_empty() {
+                    prompt_tokens.insert(collapsed);
+                }
+            }
+        }
+        let folded_prompt = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+        let is_ask = prompt.contains('?')
+            || ask_words.iter().any(|w| {
+                let w = w.trim();
+                if w.is_empty() {
+                    false
+                } else if w.contains(char::is_whitespace) {
+                    let phrase = w.split_whitespace().collect::<Vec<_>>().join(" ");
+                    folded_prompt.split(&phrase).count() > 1
+                } else {
+                    prompt_tokens.contains(w)
+                }
+            });
+        if !is_ask {
+            return None;
+        }
+        let origins = knob("repeat.origins")
+            .and_then(|v| v.as_array().cloned())
+            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_lowercase).collect::<Vec<_>>())
+            .unwrap_or_else(|| vec!["owner".to_string()]);
+        let min_terms = knob("repeat.min_terms").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 8) as usize;
+        let min_title_terms = knob("repeat.min_title_terms").and_then(|v| v.as_u64()).unwrap_or(1).clamp(0, 5) as usize;
+        let max_terms = knob("repeat.max_terms").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 8) as usize;
+        let max_rows = knob("repeat.max_rows").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 5) as usize;
+        let max_df = knob("repeat.max_df").and_then(|v| v.as_u64()).unwrap_or(1000).clamp(1, 1_000_000) as usize;
+        let quote_chars = knob("repeat.quote_chars").and_then(|v| v.as_u64()).unwrap_or(70).clamp(20, 300) as usize;
+        // The prompt's topic words: lowercased, punctuation split, stopwords out.
+        let stop = [
+            "the", "a", "an", "is", "are", "was", "were", "be", "been", "being", "do", "does", "did",
+            "have", "has", "had", "will", "would", "could", "should", "can", "may", "might", "must",
+            "shall", "of", "in", "on", "at", "to", "for", "with", "by", "from", "as", "into", "onto",
+            "and", "or", "not", "no", "nor", "but", "so", "yet", "both", "either", "each", "all",
+            "some", "any", "every", "this", "that", "these", "those", "it", "its", "we", "our", "us",
+            "you", "your", "i", "me", "my", "he", "she", "they", "them", "his", "her", "there",
+            "here", "when", "where", "why", "how", "what", "which", "who", "whom", "whose", "still",
+            "please", "pls", "let", "lets", "get", "got", "make", "made", "need", "needs", "want",
+            "wants", "try", "keep", "show", "tell", "give", "use", "look", "let's",
+        ];
+        let words: Vec<String> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() > 1 && !stop.contains(w))
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        // Single-pass, zero-row-clone scan across the task ledger for df and origin-allowed candidates.
+        let (dfs, candidates) = self.scan_repeat_candidates(&origins, &words).ok()?;
+        let mut attested: Vec<(usize, usize)> = dfs
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, df)| df >= 1 && df <= max_df)
+            .map(|(i, df)| (df, i))
+            .collect();
+        attested.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| words[a.1].cmp(&words[b.1])));
+        let topic: std::collections::BTreeSet<usize> = attested
+            .into_iter()
+            .take(max_terms)
+            .map(|(_, i)| i)
+            .collect();
+        if topic.len() < min_terms {
+            return None;
+        }
+        // Score origin-allowed candidates on overlap with the prompt's attested topic words.
+        let mut scored: Vec<(usize, usize, f64, String, bool, String)> = Vec::new();
+        for cand in candidates {
+            let overall = cand.overall_hits.iter().filter(|i| topic.contains(i)).count();
+            let in_title = cand.title_hits.iter().filter(|i| topic.contains(i)).count();
+            if overall < min_terms || in_title < min_title_terms {
+                continue;
+            }
+            scored.push((overall, in_title, cand.touched, cand.id, cand.closed, cand.title));
+        }
+        if scored.is_empty() {
+            return None;
+        }
+        // Best first: most topic words overall, then most in the title, then most recently touched, then id.
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(b.1.cmp(&a.1))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        let mut named: Vec<_> = scored.into_iter().take(max_rows).collect();
+        // The reask: the best OPEN match (an open row asked again is the live repeat); failing that, the
+        // best closed match is reopened (closed but he asked again = it was not done). Name it first.
+        if let Some(open_pos) = named.iter().position(|(_, _, _, _, closed, _)| !*closed) {
+            if open_pos > 0 {
+                let open_row = named.remove(open_pos);
+                named.insert(0, open_row);
+            }
+        }
+        let quote = |raw: &str| -> String {
+            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.chars().count() <= quote_chars {
+                collapsed
+            } else {
+                let cut: String = collapsed.chars().take(quote_chars.saturating_sub(1)).collect();
+                format!("{cut}…")
+            }
+        };
+        let prompt_note = note.map_or_else(|| quote(prompt), str::to_owned);
+        let reask_result = self.reask_owner_repeat(&named[0].3, by, &prompt_note);
+        let mut line = String::from("You've been here before: ");
+        let mut parts = Vec::new();
+        for (rank, (_, _, _, id, closed, title)) in named.iter().enumerate() {
+            let tail = if rank == 0 {
+                match &reask_result {
+                    Ok(Some(_)) => {
+                        if *closed { " (reopened, driver paged)" } else { " (re-asked, driver paged)" }
+                    }
+                    Ok(None) => {
+                        if *closed { " (reopened)" } else { " (re-asked)" }
+                    }
+                    Err(_) => {
+                        if *closed { " (done)" } else { "" }
+                    }
+                }
+            } else if *closed {
+                " (done)"
+            } else {
+                ""
+            };
+            let q = quote(title);
+            if q.is_empty() {
+                parts.push(format!("{id}{tail}"));
+            } else {
+                parts.push(format!("{id}: {q}{tail}"));
+            }
+        }
+        line.push_str(&parts.join("; "));
+        Some(line)
     }
 
     /// Records `keep` passes when the ledger has zero unreadable lines (`unread() == 0`), caught up once under lock.

@@ -93,6 +93,9 @@ pub struct HubReading {
     /// The fullest filesystem of `stack.hub.disk_paths` by free blocks, and by free inodes, with the path it read.
     pub disk_free_pct: Option<(f64, String)>,
     pub inodes_free_pct: Option<(f64, String)>,
+    /// True when `statvfs` succeeded on a dynamic-inode filesystem (`f_files == 0`, e.g. Btrfs) and no watched path
+    /// reported a fixed inode table (`inodes_free_pct` is `None`).
+    pub inodes_dynamic: bool,
     /// Calls past `stack.hub.hook_start_grace_s` of the hook host's start, and their p99 at `stack.hub.hook_min_calls`
     /// or more; the warm-up's calls and p99 beside them, kept out of the bar.
     pub hook_calls: usize,
@@ -138,6 +141,15 @@ fn meminfo_pct(raw: &str) -> Option<f64> {
 }
 
 pub fn sample_hub(roots: &Roots, bars: &Bars, hook: Option<&HookCalls>) -> HubReading {
+    sample_hub_with_statvfs(roots, bars, hook, fleetd_infra::fs::statvfs)
+}
+
+fn sample_hub_with_statvfs(
+    roots: &Roots,
+    bars: &Bars,
+    hook: Option<&HookCalls>,
+    statvfs_fn: impl Fn(&Path) -> std::io::Result<fleetd_infra::fs::Space>,
+) -> HubReading {
     let mut r = HubReading { cores: cores(&roots.sys), ..HubReading::default() };
     match text(&roots.proc.join("loadavg")).and_then(|t| t.split_whitespace().nth(1)?.parse::<f64>().ok()) {
         None => {
@@ -164,24 +176,32 @@ pub fn sample_hub(roots: &Roots, bars: &Bars, hook: Option<&HookCalls>) -> HubRe
     if r.mem_available_pct.is_none() {
         r.why.insert("mem_available_pct", "meminfo unreadable".into());
     }
+    let mut saw_dynamic_inodes = false;
     for path in &bars.disk_paths {
         let at = match path.strip_prefix('~') {
             Some(rest) => match std::env::var_os("HOME") {
                 Some(home) => PathBuf::from(home).join(rest.trim_start_matches('/')),
                 None => {
-                    r.why.insert("disk_free_pct", format!("statvfs {path}: HOME is not set"));
+                    let msg = format!("statvfs {path}: HOME is not set");
+                    r.why.insert("disk_free_pct", msg.clone());
+                    r.why.insert("inodes_free_pct", msg);
                     continue;
                 }
             },
             None => PathBuf::from(path),
         };
-        let space = match fleetd_infra::fs::statvfs(&at) {
+        let space = match statvfs_fn(&at) {
             Ok(s) => s,
             Err(e) => {
-                r.why.insert("disk_free_pct", format!("statvfs {path}: {:?}", e.kind()));
+                let msg = format!("statvfs {path}: {:?}", e.kind());
+                r.why.insert("disk_free_pct", msg.clone());
+                r.why.insert("inodes_free_pct", msg);
                 continue;
             }
         };
+        if space.total > 0 && space.files == 0 {
+            saw_dynamic_inodes = true;
+        }
         let pct = |free: u64, all: u64| (all > 0).then(|| 100.0 * free as f64 / all as f64);
         for (got, slot) in [
             (pct(space.avail, space.total), &mut r.disk_free_pct),
@@ -191,6 +211,9 @@ pub fn sample_hub(roots: &Roots, bars: &Bars, hook: Option<&HookCalls>) -> HubRe
                 *slot = Some((g, path.clone()));
             }
         }
+    }
+    if r.inodes_free_pct.is_none() && saw_dynamic_inodes {
+        r.inodes_dynamic = true;
     }
     let Some(hook) = hook else {
         r.why.insert("hook_p99_ms", "no hook host is bound to the stack look on this front".into());
@@ -265,6 +288,9 @@ pub fn hub_items(bars: &Bars, r: &HubReading) -> Vec<StackItem> {
         .map(|&(got, key, name, bar, high, places, unit)| {
             let bar_text = format!("{}{}{unit}", if high { "< " } else { ">= " }, fmt_g(bar));
             match got {
+                None if key == "inodes_free_pct" && r.inodes_dynamic => {
+                    StackItem::new(name, LayerState::Ok, "dynamic (no fixed inode table)", bar_text)
+                }
                 None => StackItem::new(
                     name,
                     LayerState::Unmeasured,
@@ -581,6 +607,18 @@ fn join_few(rows: &[String]) -> String {
     }
 }
 
+fn fmt_read_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    if bytes >= MIB {
+        format!("{:.1}MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{}KiB", bytes / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
 /// Hub item `timed passes`: `Ok` when all mounted periodic passes ran within `pass_stale_multiple * period_s`
 /// without failing, `Broken` naming stale/failed passes, `Unmeasured` when unbound or in initial startup grace.
 pub fn timed_passes_item(bars: &Bars, passes: Option<&[TimedPass]>, at: f64) -> StackItem {
@@ -683,7 +721,15 @@ pub fn phone_door_item(status: Option<&PhoneDoorStatus>) -> StackItem {
     }
 }
 
-/// One console page's warm draw timings and any budget overruns (`fleetd-console` `PageMetrics::page_times` + `overweight`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConsolePageReads {
+    pub bytes: u64,
+    pub measured: u64,
+    pub unmeasured: u64,
+}
+
+/// One console page's warm draw timings, budget overruns and read totals (`fleetd-console`
+/// `PageMetrics::page_times` + `overweight` + `page_reads`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConsolePageSample {
     pub page: String,
@@ -692,6 +738,8 @@ pub struct ConsolePageSample {
     pub p95_ms: Option<f64>,
     /// Budget overrun descriptions, e.g. `"bytes 300000 > 262144"`, empty when within budget.
     pub overweight: Vec<String>,
+    /// The page's own read bytes since the console started; `None` when no build was measured.
+    pub reads: Option<ConsolePageReads>,
 }
 
 /// Late-bound reader for console page timings and budget overruns.
@@ -708,6 +756,30 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
     );
     let Some(list) = pages else {
         return StackItem::new("console pages", LayerState::Unmeasured, "no console page metrics bound on this front", bar);
+    };
+    let mut read_rows: Vec<(u64, String)> = list
+        .iter()
+        .filter_map(|p| {
+            p.reads
+                .filter(|r| r.measured > 0)
+                .map(|r| (r.bytes, format!("{} {}", p.page, fmt_read_bytes(r.bytes))))
+        })
+        .collect();
+    read_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let unmeasured: u64 = list.iter().filter_map(|p| p.reads).map(|r| r.unmeasured).sum();
+    let reads_clause = if read_rows.is_empty() {
+        if unmeasured > 0 {
+            format!("; reads unmeasured ({unmeasured} builds)")
+        } else {
+            String::new()
+        }
+    } else {
+        let mut clause = format!("; reads {}", join_few(&read_rows.into_iter().map(|(_, s)| s).collect::<Vec<_>>()));
+        if unmeasured > 0 {
+            clause.push_str(&format!(" ({unmeasured} unmeasured"));
+            clause.push(')');
+        }
+        clause
     };
     let mut bad = Vec::new();
     let mut judged: Vec<&ConsolePageSample> = Vec::new();
@@ -731,7 +803,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
         }
     }
     if !bad.is_empty() {
-        return StackItem::new("console pages", LayerState::Broken, join_few(&bad), bar);
+        return StackItem::new("console pages", LayerState::Broken, format!("{}{reads_clause}", join_few(&bad)), bar);
     }
     if let Some(worst) = judged.iter().copied().max_by(|a, b| {
         a.p95_ms
@@ -744,24 +816,26 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
             "console pages",
             LayerState::Ok,
             format!(
-                "{} page(s) within bar (slowest {}: p50 {:.0}ms, p95 {:.0}ms over {} warm draws)",
+                "{} page(s) within bar (slowest {}: p50 {:.0}ms, p95 {:.0}ms over {} warm draws){}",
                 judged.len(),
                 worst.page,
                 worst.p50_ms.unwrap_or_default(),
                 worst.p95_ms.unwrap_or_default(),
-                worst.draws
+                worst.draws,
+                reads_clause
             ),
             bar,
         );
     }
     let max_draws = list.iter().map(|p| p.draws).max().unwrap_or(0);
     let reading = if list.is_empty() {
-        format!("warm-up: 0 warm draws (needs {} per page)", bars.page_min_draws)
+        format!("warm-up: 0 warm draws (needs {} per page){}", bars.page_min_draws, reads_clause)
     } else {
         format!(
-            "warm-up: max {max_draws} warm draws across {} page(s) (needs {})",
+            "warm-up: max {max_draws} warm draws across {} page(s) (needs {}){}",
             list.len(),
-            bars.page_min_draws
+            bars.page_min_draws,
+            reads_clause
         )
     };
     StackItem::new("console pages", LayerState::Ok, reading, bar)
@@ -899,6 +973,7 @@ pub fn discard_guard_item(
     if let Some(v) = verdict {
         let state = match v.state.as_str() {
             "ok" => LayerState::Ok,
+            "amber" => LayerState::Amber,
             "broken" => LayerState::Broken,
             _ => LayerState::Unmeasured,
         };
@@ -1200,5 +1275,39 @@ mod hardening_w2_tests {
         let reading = sample_hub(&roots, &bars, None);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(reading.cores, None);
+    }
+
+    #[test]
+    fn dynamic_inode_filesystem_reads_ok_while_statvfs_error_stays_unmeasured() {
+        let dir = std::env::temp_dir().join(format!("g5-hub-dyn-inodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = Roots { proc: dir.join("proc"), sys: dir.join("sys") };
+        let mut settings = Map::new();
+        settings.insert("stack.hub.disk_paths".into(), Value::Array(vec![Value::String("/overflow".into())]));
+        let bars = Bars::read(&settings).unwrap();
+
+        let btrfs = sample_hub_with_statvfs(&roots, &bars, None, |_| {
+            Ok(fleetd_infra::fs::Space { total: 1000, avail: 600, files: 0, files_avail: 0 })
+        });
+        let btrfs_items = hub_items(&bars, &btrfs);
+        let inodes = btrfs_items.iter().find(|i| i.item == "inodes free").unwrap();
+        assert_eq!(inodes.state, LayerState::Ok, "dynamic-inode fs (f_files==0) must read Ok, not Unmeasured: {inodes:?}");
+        assert!(inodes.reading.starts_with("dynamic"), "{inodes:?}");
+
+        let fixed_low = sample_hub_with_statvfs(&roots, &bars, None, |_| {
+            Ok(fleetd_infra::fs::Space { total: 1000, avail: 600, files: 1000, files_avail: 50 })
+        });
+        let fixed_items = hub_items(&bars, &fixed_low);
+        let fixed_inodes = fixed_items.iter().find(|i| i.item == "inodes free").unwrap();
+        assert_eq!(fixed_inodes.state, LayerState::Broken, "{fixed_inodes:?}");
+        assert_eq!(fixed_inodes.reading, "5%");
+
+        let err_read = sample_hub_with_statvfs(&roots, &bars, None, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        });
+        let err_items = hub_items(&bars, &err_read);
+        let err_inodes = err_items.iter().find(|i| i.item == "inodes free").unwrap();
+        assert_eq!(err_inodes.state, LayerState::Unmeasured, "{err_inodes:?}");
+        assert!(err_inodes.reading.contains("statvfs /overflow"), "{err_inodes:?}");
     }
 }

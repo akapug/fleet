@@ -23,7 +23,7 @@ Kimi, GLM and MiniMax ran in Claude Code through a proxy, and Morph there and in
 ## What we learned
 
 - **A model without a good program of its own does well in Claude Code.** There it gets all of Fleet's hooks: it wakes by itself, the rules protect it, and it keeps your words through a compaction.
-- **A maker's own program sees fewer of the rules.** Fleet wakes it by typing into its window, and some rules don't yet see its own tools for writing files.
+- **A maker's own program is woken differently.** Fleet types a line into its window. Its shell commands and file writes meet the same protection rules as Claude Code's.
 - **Keep what matters at the top or the bottom for `agy`.** It shortens a long result to about its first and last 4.5 KB. Write longer results to a file.
 - **A Devin agent can sit and wait for its own helper.** Ctrl-B moves the helper to the background.
 - **A local model needs a proxy between it and Claude Code.** Claude Code sends effort settings that some model servers refuse, and gives up after 300 seconds without a byte. The proxy translates the first and keeps the line alive.

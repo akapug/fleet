@@ -82,7 +82,7 @@ fn seat_named(named: Option<&str>, environ: &std::collections::BTreeMap<String, 
 pub(crate) fn session_record_seat(state_root: &std::path::Path, session: &str) -> Option<String> {
     Some(session)
         .filter(|sid| single_path_segment(sid))
-        .and_then(|sid| read_json_opt(&state_root.join("sessions").join(format!("{sid}.json"))).ok().flatten())
+        .and_then(|sid| read_seat_record_cached(&state_root.join("sessions").join(format!("{sid}.json"))).ok().flatten())
         .and_then(|d| d.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
 }
 
@@ -274,6 +274,9 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(fleetd_seats::foldswitch::census());
     out.extend(super::state_claim::host_dts_census());
     out.extend(crate::settle::runtime_session::census());
+    out.extend(crate::settle::counters_census());
+    out.push(crate::settle::lifecycle::saecho_pending_census());
+    out.extend(crate::settle::prompt::census());
     out
 }
 
@@ -288,7 +291,7 @@ fn settled_seat_stamp(meta: &fs::Metadata) -> Option<SeatStamp> {
         .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
 }
 
-pub(super) fn read_json_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
+pub(crate) fn read_json_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
     read_seat_record_cached(path)
 }
 
@@ -581,6 +584,19 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
         }
         crate::powercompact::CallerSeat::Mismatch { .. } => String::new(),
     };
+    let open_rows: Vec<Value> = if inject_on && carried.is_some() {
+        match &caller_seat {
+            crate::powercompact::CallerSeat::Seat(Some(_)) => ctx
+                .tasks
+                .get()
+                .filter(|tasks| tasks.root() == ctx.global_dir)
+                .and_then(|tasks| tasks.open_rows().ok())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     // What the same SessionStart(compact) answer carries beside this note: the session-start line (the
     // `sessionstart.answer` fact, read again here; it plans the join and writes nothing). The whole answer is held
     // inside the seat's inline cap, never this note alone (crate::powercompact::fold_carry).
@@ -592,6 +608,43 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
             .map_or(0, |n| if n == 0 { 0 } else { n + 2 })
     } else {
         0
+    };
+    // The plain carry parts (uncomposed head, pending nag, recovery pointer) and the card, sized once so the open
+    // P0/P1 row block below fits inside the seat's inline cap on both the fold arm and the plain arm.
+    let mut nag_consume = None;
+    let plain = match carried {
+        None => String::new(),
+        Some(sid) if !inject_on => {
+            let limit = ctx.settings.get("inject.max_bytes").and_then(Value::as_i64).unwrap_or(200).clamp(0, 200) as usize;
+            Some(crate::powercompact::recovery_line(sid)).filter(|p| p.len() <= limit).unwrap_or_default()
+        }
+        Some(sid) => {
+            let nag = pending_nag(ctx, sid).map(|(text, stamp)| { nag_consume = Some(stamp); text });
+            [Some(UNCOMPOSED_CARRY_HEAD.to_string()), nag, Some(crate::powercompact::recovery_line(sid))].into_iter().flatten().collect::<Vec<_>>().join("\n")
+        }
+    };
+    let seat_inline = match &caller_seat {
+        crate::powercompact::CallerSeat::Seat(s) => s.as_deref(),
+        crate::powercompact::CallerSeat::Mismatch { seat } => Some(seat.as_str()),
+    };
+    let knobs = crate::powercompact::Knobs::new(&ctx.global_dir, &ctx.settings);
+    let inline_cap = knobs.inline_max_bytes(seat_inline);
+    let base_parts = [plain.as_str(), card.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let rows_block = match &caller_seat {
+        crate::powercompact::CallerSeat::Seat(Some(seat)) if !open_rows.is_empty() => {
+            if inline_cap == 0 {
+                fleetd_seats::openrows::p0_p1_block(&open_rows, seat)
+            } else {
+                let sep = if base_parts.is_empty() { 0 } else { 2 };
+                let room = inline_cap.saturating_sub(beside + base_parts.len() + sep);
+                if room == 0 {
+                    String::new()
+                } else {
+                    fleetd_seats::openrows::p0_p1_block_within(&open_rows, seat, room)
+                }
+            }
+        }
+        _ => String::new(),
     };
     let fold = if inject_on {
         crate::powercompact::fold_carry(
@@ -607,6 +660,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
             ctx.fallback_root.get().map(std::path::PathBuf::as_path),
             beside,
             Some(ctx.now_epoch),
+            &open_rows,
         )?
     } else {
         None
@@ -619,41 +673,34 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
         }
         return Ok(json!({"text": fold.text, "digest": sha256_hex(fold.text.as_bytes())}));
     }
-    let mut nag_consume = None;
-    let plain = match carried {
-        None => String::new(),
-        Some(sid) if !inject_on => {
-            let limit = ctx.settings.get("inject.max_bytes").and_then(Value::as_i64).unwrap_or(200).clamp(0, 200) as usize;
-            Some(crate::powercompact::recovery_line(sid)).filter(|p| p.len() <= limit).unwrap_or_default()
-        }
-        Some(sid) => {
-            let nag = pending_nag(ctx, sid).map(|(text, stamp)| { nag_consume = Some(stamp); text });
-            [Some(UNCOMPOSED_CARRY_HEAD.to_string()), nag, Some(crate::powercompact::recovery_line(sid))].into_iter().flatten().collect::<Vec<_>>().join("\n")
-        }
-    };
-    let folded = [plain.as_str(), card.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let folded = [plain.as_str(), rows_block.as_str(), card.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let delegated = if inject_on && compact {
-        let knobs = crate::powercompact::Knobs::new(&ctx.global_dir, &ctx.settings);
         let budget = knobs.delegated_results_bytes();
         match &caller_seat {
             crate::powercompact::CallerSeat::Seat(Some(s)) if budget > 0 => {
-                let render = |b: usize| crate::powercompact::delegated::render_for_seat(&ctx.global_dir, &chat_dir, &fab_home, &ctx.settings, &ctx.environ, &ctx.payload, s, b);
+                let mut proj = crate::powercompact::delegated::collect_for_seat(
+                    &ctx.global_dir,
+                    &chat_dir,
+                    &fab_home,
+                    &ctx.settings,
+                    &ctx.environ,
+                    &ctx.payload,
+                    s,
+                );
+                let full = proj.as_mut().and_then(|p| p.render(budget));
                 let left = match knobs.inline_max_bytes(Some(s)) {
                     0 => None,
                     cap => Some(cap as i64 - beside as i64 - folded.len() as i64),
                 };
-                crate::powercompact::delegated_within(render(budget), left, |b| render(b.min(budget)))
+                crate::powercompact::delegated_within(full, left, |b| {
+                    proj.as_mut().and_then(|p| p.render(b.min(budget)))
+                })
             }
             _ => None,
         }
     } else {
         None
     };
-    let seat_inline = match &caller_seat {
-        crate::powercompact::CallerSeat::Seat(s) => s.as_deref(),
-        crate::powercompact::CallerSeat::Mismatch { seat } => Some(seat.as_str()),
-    };
-    let inline_cap = crate::powercompact::Knobs::new(&ctx.global_dir, &ctx.settings).inline_max_bytes(seat_inline);
     let taken = folded.len() + delegated.as_ref().map(|d| d.len() + 2).unwrap_or(0) + beside;
     let typed_room = if inline_cap == 0 { usize::MAX } else { inline_cap.saturating_sub(taken + 2) };
     let typed = typed_pane_block(ctx, typed_room);
@@ -666,15 +713,15 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
 
 fn read_directives_scope_note(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let seat = resolved_seat(ctx);
-    if let Some(doc) = seat.as_deref().and_then(|s| read_json_opt(&ctx.global_dir.join(".state/directives").join(format!("{s}.scope.json"))).ok().flatten()) {
-        return Ok(doc);
+    if let Some(doc) = seat.as_deref().and_then(|s| read_seat_record_cached(&ctx.global_dir.join(".state/directives").join(format!("{s}.scope.json"))).ok().flatten()) {
+        return Ok((*doc).clone());
     }
     Ok(super::ownerwords::directives_scope_note(ctx, seat.as_deref()))
 }
 
 fn read_directives_prompt_lines(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let seat = resolved_seat(ctx);
-    if let Some(doc) = seat.as_deref().and_then(|s| read_json_opt(&ctx.global_dir.join(".state/directives").join(format!("{s}.prompt.json"))).ok().flatten()) {
+    if let Some(doc) = seat.as_deref().and_then(|s| read_seat_record_cached(&ctx.global_dir.join(".state/directives").join(format!("{s}.prompt.json"))).ok().flatten()) {
         let mut out = Map::from_iter([
             ("text".into(), Value::String(doc.get("text").and_then(Value::as_str).unwrap_or("").to_string())),
             ("ids".into(), Value::Array(doc.get("ids").and_then(Value::as_array).cloned().unwrap_or_default())),
@@ -692,7 +739,7 @@ fn read_refocus_turn(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
     if !enabled || every <= 0 || ctx.sidechain_agent().is_some() { return Ok(json!({ "line": "", "turn_count": 0, "goal_digest": null })); }
     let seg: String = sid.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
     let cpath = ctx.state_root.join(".state/counters").join(format!("{}.json", match seg.trim_matches('.') { "" => "default", s => s }));
-    let turns = match read_json_opt(&cpath) { Ok(Some(d)) => d.get("counters").and_then(|c| c.get("refocus.turns")).and_then(Value::as_i64).unwrap_or(0), Ok(None) => 0, Err(_) => return Err("not_moved:refocus.counter".into()) };
+    let turns = match read_seat_record_cached(&cpath) { Ok(Some(d)) => d.get("counters").and_then(|c| c.get("refocus.turns")).and_then(Value::as_i64).unwrap_or(0), Ok(None) => 0, Err(()) => return Err("not_moved:refocus.counter".into()) };
     let due = turns + 1 >= every;
     let write = json!({ "session": sid, "expect": turns, "value": if due { 0 } else { turns + 1 } });
     if !due { return Ok(json!({ "line": "", "turn_count": turns, "goal_digest": null, "write": write })); }
@@ -940,15 +987,14 @@ fn read_chatdelivery_rest(ctx: &LiveFactContext, args: &Value) -> Result<Value, 
 /// only a regular file reads, the open never blocks, and the cursor is the one the sweep writes in the chat dir the rule
 /// hands (`host.fact("saecho.pending", entry.chat_dir)`). No chat dir, no agent or no transcript: nothing pending.
 fn read_saecho_pending(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    use crate::settle::lifecycle::{echo_cursor, echo_transcript, scan_transcript_lines};
+    use crate::settle::lifecycle::{count_pending_transcript_lines, echo_cursor, echo_transcript};
     let none = || Ok(json!({ "lines": 0 }));
     let Some(chat_dir) = args.as_str().filter(|s| !s.is_empty()).map(Path::new) else { return none(); };
     let text = |k: &str| ctx.payload.get(k).and_then(Value::as_str);
     let Some(agent) = text("agent_id").map(str::trim).filter(|s| !s.is_empty()) else { return none(); };
     let session = text("session_id").unwrap_or("");
     let Some(path) = echo_transcript(agent, session, text("transcript_path"), text("agent_transcript_path")) else { return none(); };
-    let mut lines = 0usize;
-    if scan_transcript_lines(&path, echo_cursor(chat_dir, agent, session), |_| lines += 1).is_none() { return none(); }
+    let Some(lines) = count_pending_transcript_lines(&path, echo_cursor(chat_dir, agent, session), &ctx.settings) else { return none(); };
     Ok(json!({ "lines": lines }))
 }
 
@@ -1491,7 +1537,7 @@ mod keeper_step {
             "score asked_at ({asked_at}) must reflect call ask time ({t_ask}), not late composition time ({now})"
         );
 
-        crate::powercompact::settle_score(&state_root, &score_eff, std::time::Duration::ZERO);
+        crate::powercompact::settle_score(&state_root, &score_eff, std::time::Duration::ZERO, &std::collections::BTreeMap::new());
         let rows: Vec<Value> = std::fs::read_to_string(store.join("scores.jsonl"))
             .unwrap()
             .lines()

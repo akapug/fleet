@@ -327,7 +327,8 @@ impl Drop for TempCaptureGuard {
     }
 }
 
-pub(crate) struct TempDirGuard(pub(crate) PathBuf);
+/// A folder removed when this drops.
+pub struct TempDirGuard(pub PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -351,7 +352,8 @@ fn create_capture_file(root: &Path) -> Result<(TempCaptureGuard, PathBuf), Runne
     Ok((TempCaptureGuard(path.clone()), path))
 }
 
-pub(crate) fn create_temp_dir(root: &Path, prefix: &str) -> Result<TempDirGuard, RunnerError> {
+/// A new folder of its own name under root.
+pub fn create_temp_dir(root: &Path, prefix: &str) -> Result<TempDirGuard, RunnerError> {
     let path = unique_temp_path(root, prefix);
     std::fs::create_dir(&path)
         .map_err(|e| RunnerError::SnapshotMaterializeFailed(format!("create temp dir: {e}")))?;

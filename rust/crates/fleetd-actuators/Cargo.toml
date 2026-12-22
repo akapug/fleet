@@ -6,6 +6,7 @@ license.workspace = true
 description = "Current Duty 14: fire trajectories, actuators, secrets/notify, clarity, and superfan."
 autotests = false
 
+# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 base64ct = { version = "=1.8.3", features = ["alloc"] }
 fleetd-bones = { path = "../fleetd-bones" }

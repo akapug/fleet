@@ -74,7 +74,7 @@ func testFlagTakesValue(flag string) bool {
 		"--input", "--artifact", "--hub-port", "--require", "--serves", "--host", "--role", "--strict",
 		"--executor", "--isolated-network", "--isolated-toolchain", "--supersede-key", "--key",
 		"--priority", "--min-core-speed", "--compiler-use",
-		"--again", "--steps", "--only", "--job-id", "--control", "--rerun-since", "--state":
+		"--again", "--job-id", "--control", "--rerun-since", "--state":
 		return true
 	}
 	return false
@@ -96,7 +96,7 @@ func injectDefaultKind(rest []string, kind string) []string {
 		switch flag {
 		case "--kind":
 			return append([]string{"test"}, rest...)
-		case "--again", "--steps":
+		case "--again":
 			laneChoosesKind = true
 		case "--suite":
 			suiteNamed = true
@@ -105,7 +105,7 @@ func injectDefaultKind(rest []string, kind string) []string {
 			i++
 		}
 	}
-	// The BUILD default of `fab run` is not an override of a recorded kind, step plan, or bare suite.
+	// The BUILD default of `fab run` is not an override of a recorded kind or bare suite.
 	if kind == "BUILD" && (laneChoosesKind || suiteNamed && !hasCommand) {
 		return append([]string{"test"}, rest...)
 	}

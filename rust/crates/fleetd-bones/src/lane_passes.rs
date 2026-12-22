@@ -928,6 +928,7 @@ pub const LANE_FILL_PREFIX: &str = "lane-fill/";
 pub enum LaneFillDecision {
     Nudge(Vec<String>),
     Page(Vec<String>),
+    Start(String),
     Skip(String),
 }
 
@@ -942,6 +943,7 @@ pub fn lanefill_decide(
     window_s: f64,
     unchanged: u64,
     stop_after: u64,
+    headless_helpers: bool,
 ) -> LaneFillDecision {
     let (Some(c), Some(r)) = (cap.filter(|&c| c > 0), running) else {
         return LaneFillDecision::Skip("its budget or its lane count did not read".into());
@@ -958,9 +960,288 @@ pub fn lanefill_decide(
         }
     }
     if stop_after > 0 && unchanged >= stop_after {
+        if headless_helpers {
+            return LaneFillDecision::Start(rows[0].clone());
+        }
         return LaneFillDecision::Page(rows.to_vec());
     }
     LaneFillDecision::Nudge(rows.to_vec())
+}
+
+// ============================================================================
+// 5b. Auto-queue: a seat's pushed, green lane tip is queued for it (red teeth only; the pass is the builder's)
+// ============================================================================
+//
+// Assumed interface, for the builder (the teeth do not change; see the head of `autoqueue_tests` for what moves):
+// - The receipt is a fab job record as `fab job get` prints it: `kind`, `state`, `exit_code`, `tip`, `serves`.
+//   Green for a tip = kind TEST, state SUCCEEDED, exit_code 0, `tip` that exact sha: the same test scripts/land's
+//   builder_gate_check applies to a ticket's builder_gate (scripts/land:5615-5620).
+// - Open tickets are `threads::Queued` (`queue_index` over the land queue's tickets/, threads.rs:407). An answered
+//   ticket (withdrawn, red, pushed, conflict) is a `land_runs.jsonl` row `{tip, outcome}` (scripts/land:4111, 5462).
+//   Any land_runs row for the tip means a ticket existed: never queue it again.
+// - "Red teeth only": every commit over the lane's base is a test commit. A test commit is a conventional `test`
+//   commit (`test:` or `test(...)`). The fixtures also make every test commit touch only test files and the cure
+//   commit touch src, so a path rule reads them the same way.
+// - The seat list is the setting `land.autoqueue_seats` (default `[]`: off).
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoQueueDecision {
+    /// Queue this tip for this seat (then post the ticket in the seat's room).
+    Queue { seat: String, lane: String, tip: String },
+    Skip(String),
+}
+
+/// One commit of a lane over its base (`git log base..tip`): its subject and the paths it changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoQueueCommit {
+    pub sha: String,
+    pub subject: String,
+    pub paths: Vec<String>,
+}
+
+/// Whether a commit is a conventional test commit: subject `test:` or `test(...)` with only test paths.
+fn autoqueue_test_commit(c: &AutoQueueCommit) -> bool {
+    let subj = c.subject.trim_start();
+    let test_subject = subj.starts_with("test:") || subj.starts_with("test(");
+    let test_path = |p: &str| {
+        let low = p.to_ascii_lowercase();
+        low.contains("/tests/") || low.contains("/test/") || low.ends_with("_test.rs") || low.ends_with("_tests.rs") || low.contains("test_")
+    };
+    test_subject || (!c.paths.is_empty() && c.paths.iter().all(|p| test_path(p)))
+}
+
+/// Whether `jobs` holds a green receipt on `tip` itself: a fab TEST job SUCCEEDED with exit code 0 on that exact sha
+/// (the rule scripts/land's builder_gate_check applies to a ticket's builder_gate, scripts/land:5615-5620).
+fn autoqueue_green_receipt(jobs: &[serde_json::Value], tip: &str) -> bool {
+    jobs.iter().any(|j| {
+        j.get("kind").and_then(serde_json::Value::as_str) == Some("TEST")
+            && j.get("state").and_then(serde_json::Value::as_str) == Some("SUCCEEDED")
+            && j.get("exit_code").and_then(serde_json::Value::as_i64) == Some(0)
+            && j.get("tip").and_then(serde_json::Value::as_str) == Some(tip)
+    })
+}
+
+/// Pure auto-queue policy for one seat's pushed lane tip: Queue only when the seat is listed in `land.autoqueue_seats`,
+/// the tip has a green TEST receipt of its own, its commits over base are not red teeth only, and no ticket (open in
+/// `queued`, or answered in `land_runs`) already holds the tip.
+#[allow(clippy::too_many_arguments)]
+pub fn autoqueue_decide(
+    seat: &str,
+    lane: &str,
+    tip: &str,
+    commits: &[AutoQueueCommit],
+    jobs: &[serde_json::Value],
+    queued: &crate::threads::Queued,
+    land_runs: &[serde_json::Value],
+    autoqueue_seats: &[String],
+) -> AutoQueueDecision {
+    if !autoqueue_seats.iter().any(|s| s.trim() == seat) {
+        return AutoQueueDecision::Skip(format!("{seat} is not listed in land.autoqueue_seats"));
+    }
+    if commits.is_empty() {
+        return AutoQueueDecision::Skip(format!("{tip} names no commit over its base"));
+    }
+    if commits.iter().all(autoqueue_test_commit) {
+        return AutoQueueDecision::Skip(format!("{tip} is red teeth only (test commits): never queued"));
+    }
+    if !autoqueue_green_receipt(jobs, tip) {
+        return AutoQueueDecision::Skip(format!("{tip} has no green TEST receipt of its own"));
+    }
+    let bare = lane.strip_prefix("lane/").unwrap_or(lane);
+    if queued.tips.contains(tip) || queued.lanes.contains(lane) || queued.lanes.contains(&format!("lane/{bare}")) || queued.lanes.contains(bare) {
+        return AutoQueueDecision::Skip(format!("{tip} already has a ticket open"));
+    }
+    if land_runs.iter().any(|r| r.get("tip").and_then(serde_json::Value::as_str) == Some(tip)) {
+        return AutoQueueDecision::Skip(format!("{tip} already has an answered ticket in land_runs"));
+    }
+    AutoQueueDecision::Queue { seat: seat.to_owned(), lane: lane.to_owned(), tip: tip.to_owned() }
+}
+
+#[cfg(test)]
+mod autoqueue_tests {
+    use super::*;
+    use crate::threads::Queued;
+
+    // The pass's shapes, as the teeth assume them. The builder lifts these two types into the module beside
+    // `LaneFillDecision` and writes `autoqueue_decide`; a pub item no duty calls is refused today
+    // (REACH_CALLERS_DEAD), so they live here until the pass is mounted.
+    const SEAT: &str = "demo-qwen-2";
+    const LANE: &str = "lane/qwen2-14093-bones-clock-rchar";
+    const RED: &str = "2222222222222222222222222222222222222222";
+    const TIP: &str = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
+
+    fn commit(sha: &str, subject: &str, paths: &[&str]) -> AutoQueueCommit {
+        AutoQueueCommit { sha: sha.into(), subject: subject.into(), paths: paths.iter().map(|p| p.to_string()).collect() }
+    }
+
+    /// The red parent: test commits only.
+    fn red_teeth() -> AutoQueueCommit {
+        commit(RED, "test(bones): red teeth for the clock rchar read", &["rust/crates/fleetd-bones/tests/clock.rs"])
+    }
+
+    /// The lane as qwen-2 left it: the cure over its red parent, newest first.
+    fn cured() -> Vec<AutoQueueCommit> {
+        vec![commit(TIP, "fix(bones): the clock reads rchar", &["rust/crates/fleetd-bones/src/clock.rs"]), red_teeth()]
+    }
+
+    /// A finished fab TEST job on `tip`, as `fab job get` prints it.
+    fn job(tip: &str, state: &str, exit_code: i64) -> Value {
+        json!({
+            "job_id": format!("job_{}", &tip[..8]), "kind": "TEST", "state": state, "exit_code": exit_code, "tip": tip,
+            "tree": "4d4fa698f2aeb0edf66895403373d6e918913140", "serves": {"lane": LANE, "seat": SEAT},
+        })
+    }
+
+    fn seats_on() -> Vec<String> {
+        vec![SEAT.to_string()]
+    }
+
+    fn decide(commits: &[AutoQueueCommit], tip: &str, jobs: &[Value], queued: &Queued, runs: &[Value], seats: &[String]) -> AutoQueueDecision {
+        super::autoqueue_decide(SEAT, LANE, tip, commits, jobs, queued, runs, seats)
+    }
+
+    fn queues(d: &AutoQueueDecision) -> bool {
+        matches!(d, AutoQueueDecision::Queue { .. })
+    }
+
+    /// Case 1 (RED on main: the pass does not exist, the stub skips).
+    #[test]
+    fn autoqueue_a_green_unqueued_tip_of_a_listed_seat_is_queued_exactly_once() {
+        let jobs = [job(TIP, "SUCCEEDED", 0)];
+        let d = decide(&cured(), TIP, &jobs, &Queued::default(), &[], &seats_on());
+        assert_eq!(
+            d,
+            AutoQueueDecision::Queue { seat: SEAT.into(), lane: LANE.into(), tip: TIP.into() },
+            "a listed seat's pushed tip, green on fab, with no ticket, is queued for it"
+        );
+        // The next pass sees the ticket this one made, open, then answered: it never queues the tip again.
+        let mut open = Queued::default();
+        open.lanes.insert(LANE.into());
+        open.tips.insert(TIP.into());
+        let again = decide(&cured(), TIP, &jobs, &open, &[], &seats_on());
+        assert!(!queues(&again), "an open ticket holds the tip: {again:?}");
+        let pushed = [json!({"tip": TIP, "outcome": "pushed", "seat": SEAT, "lane": LANE})];
+        let after = decide(&cured(), TIP, &jobs, &Queued::default(), &pushed, &seats_on());
+        assert!(!queues(&after), "an answered ticket holds the tip: {after:?}");
+    }
+
+    /// Case 2: red teeth only (test commits over the base, green or not): never queued.
+    #[test]
+    fn autoqueue_a_red_teeth_only_tip_is_not_queued() {
+        let jobs = [job(RED, "SUCCEEDED", 0)];
+        let d = decide(&[red_teeth()], RED, &jobs, &Queued::default(), &[], &seats_on());
+        assert!(!queues(&d), "a tip with only test commits over its base is red teeth, never a land: {d:?}");
+    }
+
+    /// Case 3: the tip's ticket was withdrawn: no requeue.
+    #[test]
+    fn autoqueue_a_tip_whose_ticket_was_withdrawn_is_not_requeued() {
+        let jobs = [job(TIP, "SUCCEEDED", 0)];
+        let runs = [json!({"tip": TIP, "outcome": "withdrawn", "detail": "withdrawn by its seat", "seat": SEAT, "lane": LANE})];
+        let d = decide(&cured(), TIP, &jobs, &Queued::default(), &runs, &seats_on());
+        assert!(!queues(&d), "a withdrawn ticket is the seat's word on that tip: {d:?}");
+    }
+
+    /// Case 4: setting off (`land.autoqueue_seats` = []) or the seat not listed: nothing.
+    #[test]
+    fn autoqueue_a_seat_not_listed_is_never_queued() {
+        let jobs = [job(TIP, "SUCCEEDED", 0)];
+        let off = decide(&cured(), TIP, &jobs, &Queued::default(), &[], &[]);
+        assert!(!queues(&off), "land.autoqueue_seats [] is off: {off:?}");
+        let other = decide(&cured(), TIP, &jobs, &Queued::default(), &[], &["fleet-claude-8".to_string()]);
+        assert!(!queues(&other), "a seat the setting does not name: {other:?}");
+    }
+
+    /// Case 5: no green receipt for that exact sha: green on the parent only, or the tip's own job failed or is running.
+    #[test]
+    fn autoqueue_a_tip_with_no_green_receipt_of_its_own_is_not_queued() {
+        let parent_only = [job(RED, "SUCCEEDED", 0)];
+        let d = decide(&cured(), TIP, &parent_only, &Queued::default(), &[], &seats_on());
+        assert!(!queues(&d), "green on the parent says nothing of the tip: {d:?}");
+        let failed = [job(RED, "SUCCEEDED", 0), job(TIP, "FAILED", 101)];
+        let d = decide(&cured(), TIP, &failed, &Queued::default(), &[], &seats_on());
+        assert!(!queues(&d), "the tip's own job is red: {d:?}");
+        let mut running = job(TIP, "RUNNING", 0);
+        running["exit_code"] = Value::Null;
+        let d = decide(&cured(), TIP, &[running], &Queued::default(), &[], &seats_on());
+        assert!(!queues(&d), "the tip's own job has not finished: {d:?}");
+        let none = decide(&cured(), TIP, &[], &Queued::default(), &[], &seats_on());
+        assert!(!queues(&none), "no receipt at all: {none:?}");
+    }
+}
+
+/// RED TEETH for lanefill's fourth decision, Start: an always-on local seat (demo-qwen-2, Qwen4 on a B70) reads the
+/// Nudge and the Page and does not act, so 17 held rows waited with 7 subagents free. A seat whose record allows
+/// headless helpers, once its nudges go unanswered (`unchanged` at or past `stop_after`, the count the pass already
+/// keeps), gets one helper started on the head row instead of a page.
+///
+/// Assumed, for the builder: a bool `headless_helpers` on the seat record (the record `fleetd-front` lib.rs's lane-fill
+/// `names` closure already reads for `family`), carried in the seat's sample and passed into `lanefill_decide`. Rewire
+/// `decide` below to pass it; until then it is dropped, which is the red. `Start`'s payload shape is the builder's: the
+/// teeth read it through `Debug` so they compile today. "Oldest" is the head of `rows`, in the order the reader gives
+/// them (`lanefill_read_seat` ranks queued rows by `rank_key`, then id).
+#[cfg(test)]
+mod lanefill_start_tests {
+    use super::*;
+
+    const NOW: f64 = 10_000.0;
+    const WINDOW: f64 = 1200.0;
+    const STOP_AFTER: u64 = 2;
+
+    /// The decision for a seat with or without the headless-helpers record bit. Today the bit has nowhere to go.
+    #[allow(clippy::too_many_arguments)]
+    fn decide(
+        headless_helpers: bool,
+        cap: Option<i64>,
+        running: Option<i64>,
+        rows: &[String],
+        last_at: Option<f64>,
+        unchanged: u64,
+    ) -> LaneFillDecision {
+        lanefill_decide(cap, running, rows, last_at, NOW, WINDOW, unchanged, STOP_AFTER, headless_helpers)
+    }
+
+    fn rows() -> Vec<String> {
+        vec!["task/old".into(), "task/new".into()]
+    }
+
+    fn is_start(d: &LaneFillDecision) -> bool {
+        format!("{d:?}").starts_with("Start")
+    }
+
+    #[test]
+    fn lanefill_start_an_unanswered_nudge_to_a_headless_seat_starts_the_oldest_row() {
+        let d = decide(true, Some(16), Some(4), &rows(), Some(NOW - WINDOW - 1.0), STOP_AFTER);
+        let shown = format!("{d:?}");
+        assert!(is_start(&d), "a headless-helpers seat whose nudges went unanswered starts a helper, got {shown}");
+        assert!(shown.contains("task/old") && !shown.contains("task/new"), "Start names only the oldest row: {shown}");
+    }
+
+    #[test]
+    fn lanefill_start_a_headless_seat_not_yet_nudged_is_nudged_first() {
+        assert_eq!(decide(true, Some(16), Some(4), &rows(), None, 0), LaneFillDecision::Nudge(rows()));
+        assert_eq!(decide(true, Some(16), Some(4), &rows(), Some(NOW - WINDOW - 1.0), 1), LaneFillDecision::Nudge(rows()));
+    }
+
+    #[test]
+    fn lanefill_start_a_seat_without_the_bit_is_never_started() {
+        assert_eq!(decide(false, Some(16), Some(4), &rows(), None, 0), LaneFillDecision::Nudge(rows()));
+        let d = decide(false, Some(16), Some(4), &rows(), Some(NOW - WINDOW - 1.0), STOP_AFTER);
+        assert!(!is_start(&d), "{d:?}");
+        assert_eq!(d, LaneFillDecision::Page(rows()));
+    }
+
+    #[test]
+    fn lanefill_start_a_headless_seat_with_no_free_lane_is_skipped() {
+        let d = decide(true, Some(16), Some(16), &rows(), Some(NOW - WINDOW - 1.0), STOP_AFTER);
+        assert_eq!(d, LaneFillDecision::Skip("it is at its lane budget".into()));
+    }
+
+    #[test]
+    fn lanefill_start_a_headless_seat_with_no_held_row_is_skipped() {
+        let d = decide(true, Some(16), Some(4), &[], Some(NOW - WINDOW - 1.0), STOP_AFTER);
+        assert_eq!(d, LaneFillDecision::Skip("it owns no queued row".into()));
+    }
 }
 
 pub fn waits_on_own_clock(row: &Value, now: f64) -> bool {
@@ -1001,6 +1282,8 @@ pub struct LaneFillRow {
     pub running: Option<i64>,
     pub why: Option<String>,
     pub queued_set: Option<String>,
+    /// The seat allows headless helpers (`lanefill.headless_seats` names it `on`): an unanswered nudge Starts one.
+    pub headless_helpers: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1032,6 +1315,7 @@ impl LaneFillState {
                     running: data.get("running").and_then(Value::as_i64),
                     why: data.get("why").and_then(Value::as_str).map(String::from),
                     queued_set: data.get("queued_set").and_then(Value::as_str).map(String::from),
+                    headless_helpers: data.get("headless_helpers").and_then(Value::as_bool).unwrap_or(false),
                 },
             );
         } else {

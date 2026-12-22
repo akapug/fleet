@@ -13,7 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_BUSY: i32 = 3;
@@ -25,6 +25,8 @@ pub const EXIT_TAMPERED: i32 = 7;
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const SDK_PIN_DEFAULT: &str = "bridge-mjs-v1";
 
+pub const LOCAL_MODEL_ARM: &str = "qwen4-35b-a3b";
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FireConfig {
     pub(crate) login_home: String,
@@ -35,9 +37,13 @@ pub(crate) struct FireConfig {
     pub(crate) budget_tokens: u64,
     pub(crate) budget_requests: u64,
     pub(crate) budget_output_weight: f64,
+    /// `fire.cures_per_day`: the cures that may ask the model in one UTC day.
+    pub(crate) cures_per_day: u64,
     pub(crate) repo: String,
     pub(crate) adopt_tools: bool,
     pub(crate) inbox_ack_forms: Vec<String>,
+    /// `fire.bridge_path`: the bridge a cure's step runs, empty for the one this release carries.
+    pub(crate) bridge_path: String,
 }
 
 impl Default for FireConfig {
@@ -51,6 +57,7 @@ impl Default for FireConfig {
             budget_tokens: 60_000,
             budget_requests: 12,
             budget_output_weight: 5.0,
+            cures_per_day: 200,
             repo: String::new(),
             adopt_tools: false,
             inbox_ack_forms: vec![
@@ -59,76 +66,68 @@ impl Default for FireConfig {
                 "claim:taken".to_string(),
                 "claim:released".to_string(),
             ],
+            bridge_path: String::new(),
         }
     }
 }
 
 impl FireConfig {
+    /// Every catalog key [`FireConfig::read`] asks for.
+    const KEYS: [&'static str; 13] = [
+        "fire.login_home",
+        "fire.sdk_vendor_dir",
+        "fire.sdk_vendor_sha256",
+        "fire.default_model",
+        "fire.auto_route",
+        "fire.budget_tokens",
+        "fire.budget_requests",
+        "fire.budget_output_weight",
+        "fire.repo",
+        "fire.adopt_tools",
+        "fire.inbox_ack_forms",
+        "fire.bridge_path",
+        "fire.cures_per_day",
+    ];
+
     pub(crate) fn load(global: &Path) -> Self {
-        let mut cfg = Self::default();
         if global.as_os_str().is_empty() {
-            return cfg;
+            return Self::default();
         }
-        let vals = crate::secrets_notify::fleet_settings(
-            global,
-            &[
-                "fire.login_home",
-                "fire.sdk_vendor_dir",
-                "fire.sdk_vendor_sha256",
-                "fire.default_model",
-                "fire.auto_route",
-                "fire.budget_tokens",
-                "fire.budget_requests",
-                "fire.budget_output_weight",
-                "fire.repo",
-                "fire.adopt_tools",
-                "fire.inbox_ack_forms",
-            ],
-        );
-        let text = |idx: usize, fallback: &str| -> String {
-            vals.get(idx)
-                .and_then(|o| o.as_ref())
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| fallback.to_owned())
-        };
-        let flag = |idx: usize, fallback: bool| -> bool {
-            vals.get(idx)
-                .and_then(|o| o.as_ref())
-                .and_then(Value::as_bool)
-                .unwrap_or(fallback)
-        };
-        cfg.login_home = text(0, &cfg.login_home);
-        cfg.sdk_vendor_dir = text(1, &cfg.sdk_vendor_dir);
-        cfg.sdk_vendor_sha256 = text(2, &cfg.sdk_vendor_sha256);
-        let model = text(3, &cfg.default_model);
+        let vals: BTreeMap<&str, Value> = Self::KEYS
+            .into_iter()
+            .zip(crate::secrets_notify::fleet_settings(global, &Self::KEYS))
+            .filter_map(|(key, val)| val.map(|v| (key, v)))
+            .collect();
+        Self::read(|key| vals.get(key).cloned().unwrap_or(Value::Null))
+    }
+
+    /// The configuration as any settings reader answers it: [`FireConfig::load`]'s fold, or the clock's own reader
+    /// (resident.rs), so a cure and `fleet fire step` price by one parse. A null or unusable value is the default.
+    pub(crate) fn read(get: impl Fn(&str) -> Value) -> Self {
+        let mut cfg = Self::default();
+        let text = |key: &str, fallback: &str| get(key).as_str().unwrap_or(fallback).to_owned();
+        let flag = |key: &str, fallback: bool| get(key).as_bool().unwrap_or(fallback);
+        let count = |key: &str, fallback: u64| get(key).as_u64().filter(|&n| n > 0).unwrap_or(fallback);
+        cfg.login_home = text("fire.login_home", &cfg.login_home);
+        cfg.sdk_vendor_dir = text("fire.sdk_vendor_dir", &cfg.sdk_vendor_dir);
+        cfg.sdk_vendor_sha256 = text("fire.sdk_vendor_sha256", &cfg.sdk_vendor_sha256);
+        let model = text("fire.default_model", &cfg.default_model);
         if !model.trim().is_empty() {
             cfg.default_model = model;
         }
-        cfg.auto_route = flag(4, cfg.auto_route);
-        if let Some(n) = vals.get(5).and_then(|o| o.as_ref()).and_then(Value::as_u64).filter(|&n| n > 0) {
-            cfg.budget_tokens = n;
-        }
-        if let Some(n) = vals.get(6).and_then(|o| o.as_ref()).and_then(Value::as_u64).filter(|&n| n > 0) {
-            cfg.budget_requests = n;
-        }
-        if let Some(w) = vals
-            .get(7)
-            .and_then(|o| o.as_ref())
-            .and_then(Value::as_f64)
-            .filter(|w| w.is_finite() && *w > 0.0)
-        {
+        cfg.auto_route = flag("fire.auto_route", cfg.auto_route);
+        cfg.budget_tokens = count("fire.budget_tokens", cfg.budget_tokens);
+        cfg.budget_requests = count("fire.budget_requests", cfg.budget_requests);
+        cfg.cures_per_day = count("fire.cures_per_day", cfg.cures_per_day);
+        if let Some(w) = get("fire.budget_output_weight").as_f64().filter(|w| w.is_finite() && *w > 0.0) {
             cfg.budget_output_weight = w;
         }
-        cfg.repo = text(8, &cfg.repo);
-        cfg.adopt_tools = flag(9, cfg.adopt_tools);
-        if let Some(arr) = vals.get(10).and_then(|o| o.as_ref()).and_then(Value::as_array) {
-            cfg.inbox_ack_forms = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
+        cfg.repo = text("fire.repo", &cfg.repo);
+        cfg.adopt_tools = flag("fire.adopt_tools", cfg.adopt_tools);
+        if let Some(arr) = get("fire.inbox_ack_forms").as_array() {
+            cfg.inbox_ack_forms = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
         }
+        cfg.bridge_path = text("fire.bridge_path", &cfg.bridge_path);
         cfg
     }
 
@@ -151,6 +150,13 @@ impl FireConfig {
         }
     }
 
+    pub fn model_arm(&self, asked: Option<&str>) -> String {
+        match asked.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => m.to_string(),
+            None => self.default_model.clone(),
+        }
+    }
+
     /// Whether a model step has its box-local login and vendor SDK tree configured.
     pub(crate) fn step_ready(&self) -> Result<(), &'static str> {
         if self.login_home.trim().is_empty() {
@@ -164,6 +170,60 @@ impl FireConfig {
         }
         Ok(())
     }
+
+}
+
+/// How long one model step may take: a cure is one small request, and a step that missed this bound is no answer.
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How much of a step's answer (or error text) is kept: a patch and a short trail of its tokens, not a whole transcript.
+const STEP_OUTPUT_CAP: usize = 1 << 20;
+
+/// One model step over the bridge: the request on the bridge's stdin, the answer read back.
+pub struct StepAnswer {
+    /// The model's answer text when the step exited 0.
+    pub answer: String,
+    /// The step's own failure text (its exit code and the end of its error stream) when it did not.
+    pub failure: String,
+}
+
+impl StepAnswer {
+    pub fn ok(&self) -> bool {
+        self.failure.is_empty()
+    }
+}
+
+/// Run ONE model step: `node <bridge>` with `request` on its stdin, bounded at [`STEP_TIMEOUT`] and killed as a group
+/// past it, its answer (stdout) or its own error text (stderr) kept up to [`STEP_OUTPUT_CAP`].
+///
+/// `bridge` is [`crate::fire_cure::bridge_path`]'s result: a caller with no bridge never calls this (a no, not a step attempt), so there
+/// is no fallback model here and none is looked for. A step that cannot start, times out, or exits non-zero is a
+/// failure carrying the bridge's own words, never a made-up answer.
+pub fn run_step(bridge: &Path, request: &str, env: &BTreeMap<String, String>) -> StepAnswer {
+    let mut cmd = std::process::Command::new("node");
+    cmd.arg(bridge);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let got = match fleetd_infra::child::capped(&mut cmd, Some(request.as_bytes()), STEP_TIMEOUT, STEP_OUTPUT_CAP) {
+        Ok(got) => got,
+        Err(e) => return StepAnswer { answer: String::new(), failure: format!("{} did not start: {e}", bridge.display()) },
+    };
+    let err = got.err_text();
+    let why = match got.status {
+        None => format!("{} timed out after {}s running", bridge.display(), STEP_TIMEOUT.as_secs()),
+        Some(status) if status.success() => return StepAnswer { answer: got.out_text(), failure: String::new() },
+        Some(status) => {
+            let code = status.code().unwrap_or(1);
+            // The end of its error stream at a character boundary: a log is bytes, and a cut inside a character would
+            // not print.
+            let keep = 2000;
+            let start = err.len().saturating_sub(keep);
+            let start = (start..err.len()).find(|i| err.is_char_boundary(*i)).unwrap_or(err.len());
+            format!("{} exited {code}: {}", bridge.display(), err[start..].trim())
+        }
+    };
+    StepAnswer { answer: String::new(), failure: why }
 }
 
 // ---------------------------------------------------------------------------
@@ -205,12 +265,12 @@ const SEALED_LEDGER_ENTRIES_CACHE_MAX_BYTES: u64 = 256 * 1024;
 const SEALED_LEDGER_RACY_CLEAN_NS: i128 = 2_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LedgerStatKey {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
+pub(crate) struct LedgerStatKey {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i128,
+    pub(crate) ctime_ns: i128,
 }
 
 #[derive(Clone)]
@@ -237,7 +297,7 @@ struct SealedLedgerCache {
 
 static SEALED_LEDGER_CACHE: OnceLock<Mutex<SealedLedgerCache>> = OnceLock::new();
 
-fn ledger_stat_key(meta: &fs::Metadata) -> LedgerStatKey {
+pub(crate) fn ledger_stat_key(meta: &fs::Metadata) -> LedgerStatKey {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -267,14 +327,14 @@ fn ledger_stat_key(meta: &fs::Metadata) -> LedgerStatKey {
     }
 }
 
-fn now_unix_ns() -> i128 {
+pub(crate) fn now_unix_ns() -> i128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0)
 }
 
-fn is_racy_clean(stat: &LedgerStatKey, now_ns: i128) -> bool {
+pub(crate) fn is_racy_clean(stat: &LedgerStatKey, now_ns: i128) -> bool {
     let latest_ts = stat.mtime_ns.max(stat.ctime_ns);
     latest_ts > 0 && now_ns.saturating_sub(latest_ts) >= SEALED_LEDGER_RACY_CLEAN_NS
 }
@@ -880,6 +940,40 @@ impl FireHome {
         SealedLedger::new(self.root.join("admissions.jsonl"))
     }
 
+    fn verify_admissions(&self) -> Result<(), TamperError> {
+        let path = self.admissions_ledger().path().to_path_buf();
+        if crate::fire_chain::has_chain(&path)? {
+            crate::fire_chain::verify_flchain2(&path).map(|_| ())
+        } else {
+            self.admissions_ledger().verify_tail().map(|_| ())
+        }
+    }
+
+    fn append_admission(&self, ts: u64, kind: &str, payload: Value) -> Result<(), TamperError> {
+        let path = self.admissions_ledger().path().to_path_buf();
+        if crate::fire_chain::has_chain(&path)? {
+            let mut row = serde_json::Map::new();
+            row.insert("what".into(), Value::String(kind.to_string()));
+            if let Some(obj) = payload.as_object() {
+                for (k, v) in obj {
+                    let key = if k == "traj_id" || k == "child_id" {
+                        "trajectory"
+                    } else {
+                        k.as_str()
+                    };
+                    row.insert(key.to_string(), v.clone());
+                }
+            }
+            row.insert("go".into(), Value::Bool(true));
+            row.insert("kind".into(), Value::String("admission".into()));
+            row.insert("at".into(), Value::String(crate::fire_store::stamp(ts as f64)));
+            row.insert("pid".into(), Value::from(std::process::id()));
+            crate::fire_chain::append_flchain2(&path, &Value::Object(row))
+        } else {
+            self.admissions_ledger().append(ts, kind, payload).map(|_| ())
+        }
+    }
+
     pub fn corrections_ledger(&self) -> SealedLedger {
         SealedLedger::new(self.root.join("corrections.jsonl"))
     }
@@ -972,10 +1066,9 @@ impl FireHome {
             successor_id: None,
             scope,
         };
-        self.write_record(&rec)?;
-        self.admissions_ledger()
-            .append(ts, "admit", json!({"traj_id": id, "goal": goal}))
+        self.append_admission(ts, "admit", json!({"traj_id": id, "goal": goal}))
             .map_err(|e| e.to_string())?;
+        self.write_record(&rec)?;
         self.log_ledger(id)
             .append(ts, "start", json!({"goal": goal, "sdk_pin": rec.sdk_pin}))
             .map_err(|e| e.to_string())?;
@@ -997,7 +1090,8 @@ impl FireHome {
         }
     }
 
-    /// Record a stop in `stops/ledger.jsonl`.
+    /// Record a stop in `stops/ledger.jsonl` (or `stops/active/<id>.json` + sealed `FLCHAIN2`
+    /// row when `stops/ledger.jsonl.chain` exists).
     pub fn add_stop(
         &self,
         scope: &str,
@@ -1014,11 +1108,16 @@ impl FireHome {
             actor: actor.to_string(),
             ts,
         };
-        self.stops_ledger().append(
-            ts,
-            "stop",
-            serde_json::to_value(&stop).unwrap_or(Value::Null),
-        )?;
+        let path = self.stops_ledger().path().to_path_buf();
+        if crate::fire_chain::has_chain(&path)? {
+            crate::fire_chain::add_stop_flchain2(&self.root, &stop)?;
+        } else {
+            self.stops_ledger().append(
+                ts,
+                "stop",
+                serde_json::to_value(&stop).unwrap_or(Value::Null),
+            )?;
+        }
         Ok(stop)
     }
 
@@ -1051,14 +1150,24 @@ impl FireHome {
             reason: reason.to_string(),
             ts,
         };
-        self.stops_ledger()
-            .append(ts, "lift", serde_json::to_value(&lift).unwrap_or(Value::Null))
-            .map_err(tamper_err)?;
+        let path = self.stops_ledger().path().to_path_buf();
+        if crate::fire_chain::has_chain(&path).map_err(tamper_err)? {
+            crate::fire_chain::lift_stop_flchain2(&self.root, &lift)?;
+        } else {
+            self.stops_ledger()
+                .append(ts, "lift", serde_json::to_value(&lift).unwrap_or(Value::Null))
+                .map_err(tamper_err)?;
+        }
         Ok(lift)
     }
 
-    /// Compute active stops from `stops/ledger.jsonl`. If `traj_id` is Some, filter to matching or "*".
+    /// Compute active stops from `stops/ledger.jsonl` (or `stops/active/*.json` after `FLCHAIN2`
+    /// verification when `stops/ledger.jsonl.chain` exists). If `traj_id` is Some, filter to matching or "*".
     pub fn active_stops(&self, traj_id: Option<&str>) -> Result<Vec<StopRecord>, TamperError> {
+        let path = self.stops_ledger().path().to_path_buf();
+        if crate::fire_chain::has_chain(&path)? {
+            return crate::fire_chain::active_stops_flchain2(&self.root, traj_id);
+        }
         let entries = self.stops_ledger().verify_and_read()?;
         let mut stops: BTreeMap<String, StopRecord> = BTreeMap::new();
         for entry in entries {
@@ -1080,7 +1189,7 @@ impl FireHome {
             .into_values()
             .filter(|s| match traj_id {
                 None => true,
-                Some(id) => s.scope == "*" || s.scope == id,
+                Some(id) => matches!(s.scope.as_str(), "*" | "all") || s.scope == id,
             })
             .collect();
         Ok(filtered)
@@ -1107,10 +1216,14 @@ impl FireHome {
         };
 
         // Verify all sealed ledgers before mutating anything.
-        for ledger in [self.log_ledger(traj_id), self.admissions_ledger(), self.corrections_ledger()] {
-            if let Err(e) = ledger.verify_tail() {
-                return CommandResult::fail(EXIT_TAMPERED, e.to_string());
-            }
+        if let Err(e) = self.log_ledger(traj_id).verify_tail() {
+            return CommandResult::fail(EXIT_TAMPERED, e.to_string());
+        }
+        if let Err(e) = self.verify_admissions() {
+            return CommandResult::fail(EXIT_TAMPERED, e.to_string());
+        }
+        if let Err(e) = self.corrections_ledger().verify_tail() {
+            return CommandResult::fail(EXIT_TAMPERED, e.to_string());
         }
         let stops = match self.active_stops(Some(traj_id)) {
             Ok(s) => s,
@@ -1212,10 +1325,13 @@ impl FireHome {
             successor_id: None,
             scope: parent.scope.clone(),
         };
+        self.append_admission(
+            ts,
+            "fork",
+            json!({"parent_id": parent_id, "child_id": child_id, "from_seq": from_seq, "reason": reason}),
+        )
+        .map_err(tamper_err)?;
         self.write_record(&child).map_err(|e| (1, e))?;
-        self.admissions_ledger()
-            .append(ts, "fork", json!({"parent_id": parent_id, "child_id": child_id, "from_seq": from_seq, "reason": reason}))
-            .map_err(tamper_err)?;
         self.log_ledger(child_id)
             .append(ts, "fork", json!({"parent_id": parent_id, "from_seq": from_seq, "reason": reason}))
             .map_err(tamper_err)?;
@@ -1304,7 +1420,7 @@ impl FireHome {
     pub fn inbox(&self) -> Result<Vec<InboxRow>, String> {
         let records = self.list_records()?;
         let stops = self.active_stops(None).map_err(|e| e.to_string())?;
-        let global_stop = stops.iter().any(|s| s.scope == "*");
+        let global_stop = stops.iter().any(|s| matches!(s.scope.as_str(), "*" | "all"));
         let stopped_ids: BTreeSet<String> = stops.iter().map(|s| s.scope.clone()).collect();
 
         let mut rows: Vec<InboxRow> = records
@@ -1383,7 +1499,10 @@ fn compute_fire_fingerprint(root: &Path) -> String {
         }
     };
     collect_meta(&root.join("stops/ledger.jsonl"), &mut parts);
+    collect_meta(&root.join("stops/ledger.jsonl.chain"), &mut parts);
+    collect_meta(&root.join("stops/active"), &mut parts);
     collect_meta(&root.join("admissions.jsonl"), &mut parts);
+    collect_meta(&root.join("admissions.jsonl.chain"), &mut parts);
     collect_meta(&root.join("corrections.jsonl"), &mut parts);
     if let Ok(rd) = fs::read_dir(root.join("traj")) {
         let mut dirs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -1538,6 +1657,14 @@ pub fn dispatch(args: &[&str], ctx: &Duty14Context) -> CommandResult {
             "sdk_vendor_dir": cfg.sdk_vendor_dir,
             "sdk_vendor_sha256": cfg.sdk_vendor_sha256,
             "step_ready": cfg.step_ready().is_ok(),
+            // The bridge a step speaks to, or the plain no: a caller sees it before starting anything.
+            // The bridge a cure's step speaks to: the file fire.bridge_path names, else the one this release carries.
+            "bridge": match crate::fire_cure::bridge_path(&cfg.bridge_path, home.root()) {
+                Ok(path) => json!(path.display().to_string()),
+                Err(why) => json!(why),
+            },
+            // The arm a trajectory asks with nothing else named; a cure asks console.voice_front_model instead.
+            "model_arm": cfg.model_arm(None),
         })),
         "start" => {
             let rules = arg_val(rest, "--allow")
@@ -1693,6 +1820,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
             .read(cache, |r, held| r.entries(held.entries.len())),
         );
     }
+    out.extend(crate::fire_chain::census());
     out
 }
 
@@ -1826,6 +1954,13 @@ mod tests {
         assert_eq!(pin.exit_code, 0);
         assert_eq!(pin.data.as_ref().unwrap()["sdk_pin"], json!("deadbeef1234"));
         assert_eq!(pin.data.as_ref().unwrap()["sdk_vendor_dir"], json!("/opt/fire-sdk"));
+        // The arm a request asks with nothing else named is the configured default, not a second guess.
+        assert_eq!(pin.data.as_ref().unwrap()["model_arm"], json!("claude-sonnet-4-6"));
+        assert_eq!(cfg.model_arm(None), "claude-sonnet-4-6");
+        // A caller that names an arm asks that one; the default only stands in when nothing is named.
+        assert_eq!(cfg.model_arm(Some("qwen4-35b-a3b")), "qwen4-35b-a3b");
+        assert_eq!(cfg.model_arm(Some("  ")), "claude-sonnet-4-6");
+        assert_eq!(FireConfig::default().model_arm(None), "claude-haiku-5-5");
 
         let started = dispatch(&["start", "t-cfg", "--goal", "test", "--allow", "*"], &ctx);
         assert_eq!(started.exit_code, 0);

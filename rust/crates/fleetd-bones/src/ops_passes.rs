@@ -188,9 +188,181 @@ pub mod fabbind {
     #[derive(Clone, Debug, PartialEq)]
     pub struct FabItem { pub item: String, pub state: String, pub reading: String, pub bar: String }
 
+    const FABBIND_FILES_CAP: usize = 16;
+    const FABBIND_RACY_NS: i128 = 2_000_000_000;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct FileStamp {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+    }
+
+    impl FileStamp {
+        #[cfg(unix)]
+        fn from_meta(md: &std::fs::Metadata) -> Self {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                dev: md.dev(),
+                ino: md.ino(),
+                len: md.len(),
+                mtime: md.mtime(),
+                mtime_nsec: md.mtime_nsec(),
+                ctime: md.ctime(),
+                ctime_nsec: md.ctime_nsec(),
+            }
+        }
+
+        #[cfg(not(unix))]
+        fn from_meta(md: &std::fs::Metadata) -> Self {
+            let (s, ns) = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
+            Self { dev: 0, ino: 0, len: md.len(), mtime: s, mtime_nsec: ns, ctime: s, ctime_nsec: ns }
+        }
+
+        fn is_settled(&self) -> bool {
+            let mtime_ns = i128::from(self.mtime) * 1_000_000_000 + i128::from(self.mtime_nsec);
+            let ctime_ns = i128::from(self.ctime) * 1_000_000_000 + i128::from(self.ctime_nsec);
+            fleetd_infra::time::unix_now_ns()
+                .is_some_and(|now| now - mtime_ns.max(ctime_ns) >= FABBIND_RACY_NS)
+        }
+    }
+
+    #[derive(Clone)]
+    enum CachedFabbindValue {
+        ClientRoot(String),
+        RegistryProjects(Option<Vec<PathBuf>>),
+    }
+
+    struct CachedFabbindEntry {
+        path: PathBuf,
+        stamp: FileStamp,
+        val: CachedFabbindValue,
+    }
+
+    static FABBIND_FILES_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedFabbindEntry>>> =
+        std::sync::OnceLock::new();
+
+    fn fabbind_files_cache() -> &'static std::sync::Mutex<Vec<CachedFabbindEntry>> {
+        FABBIND_FILES_CACHE.get_or_init(|| {
+            fleetd_infra::heap::register(|| {
+                use fleetd_infra::heap::Reading;
+                let r = Reading::new(
+                    "bones.ops_passes.fabbind_files",
+                    "fleetd-bones/src/ops_passes.rs:FABBIND_FILES_CACHE",
+                    "stat-keyed settings/registry cache for fabbind probe_checkout",
+                )
+                .bound(FABBIND_FILES_CAP);
+                let Some(held) = FABBIND_FILES_CACHE.get() else {
+                    return Some(vec![r.entries(0)]);
+                };
+                Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+            });
+            std::sync::Mutex::new(Vec::new())
+        })
+    }
+
     fn read_json_file(path: &Path) -> Option<Value> {
         let bytes = fleetd_infra::fs::read_regular(path).ok()?;
         fleetd_infra::json::decode(&bytes).ok()
+    }
+
+    fn cached_regular_lookup(path: &Path) -> Option<(FileStamp, Option<CachedFabbindValue>)> {
+        let md = std::fs::symlink_metadata(path).ok()?;
+        if !md.file_type().is_file() {
+            return None;
+        }
+        let stamp = FileStamp::from_meta(&md);
+        let hit = if stamp.is_settled() {
+            fabbind_files_cache()
+                .lock()
+                .ok()
+                .and_then(|held| held.iter().find(|e| e.path == path && e.stamp == stamp).map(|e| e.val.clone()))
+        } else {
+            None
+        };
+        Some((stamp, hit))
+    }
+
+    fn cached_regular_store(path: &Path, stamp: FileStamp, val: CachedFabbindValue) {
+        if !stamp.is_settled() {
+            return;
+        }
+        let unchanged = std::fs::symlink_metadata(path)
+            .is_ok_and(|md| md.file_type().is_file() && FileStamp::from_meta(&md) == stamp);
+        if !unchanged {
+            return;
+        }
+        if let Ok(mut held) = fabbind_files_cache().lock() {
+            held.retain(|e| e.path != path);
+            if held.len() >= FABBIND_FILES_CAP {
+                held.remove(0);
+            }
+            held.push(CachedFabbindEntry { path: path.to_path_buf(), stamp, val });
+        }
+    }
+
+    fn read_client_root_cached(path: &Path) -> String {
+        let pre = cached_regular_lookup(path);
+        if let Some((_, Some(CachedFabbindValue::ClientRoot(root)))) = &pre {
+            return root.clone();
+        }
+        let Some(settings) = read_json_file(path) else {
+            if let Ok(mut held) = fabbind_files_cache().lock() {
+                held.retain(|e| e.path != path);
+            }
+            return String::new();
+        };
+        let root = settings
+            .get("console.fabd_client_root")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if let Some((stamp, _)) = pre {
+            cached_regular_store(path, stamp, CachedFabbindValue::ClientRoot(root.clone()));
+        }
+        root
+    }
+
+    fn read_registry_git_projects_cached(path: &Path) -> Option<Option<Vec<PathBuf>>> {
+        let pre = cached_regular_lookup(path);
+        if let Some((_, Some(CachedFabbindValue::RegistryProjects(projs)))) = &pre {
+            return Some(projs.clone());
+        }
+        let Some(registry) = read_json_file(path) else {
+            if let Ok(mut held) = fabbind_files_cache().lock() {
+                held.retain(|e| e.path != path);
+            }
+            return None;
+        };
+        let projs = registry.get("projects").and_then(Value::as_object).map(|projects| {
+            let mut active = Vec::new();
+            for row in projects.values() {
+                let Some(obj) = row.as_object() else { continue };
+                if obj.get("kind").and_then(Value::as_str) != Some("git")
+                    || obj.get("retired").and_then(Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                let p = obj.get("path").and_then(Value::as_str).unwrap_or("");
+                if !p.is_empty() {
+                    active.push(PathBuf::from(p));
+                }
+            }
+            active
+        });
+        if let Some((stamp, _)) = pre {
+            cached_regular_store(path, stamp, CachedFabbindValue::RegistryProjects(projs.clone()));
+        }
+        Some(projs)
     }
 
     /// The registered checkout the shell probe runs from: `stack.fab.probe_cwd` when set, else the checkout of the
@@ -202,27 +374,23 @@ pub mod fabbind {
             let path = PathBuf::from(named);
             return if path.is_dir() { Ok(path) } else { Err(format!("stack.fab.probe_cwd {named} is not a directory")) };
         }
-        let settings = read_json_file(&global.join("settings.json")).unwrap_or(Value::Null);
-        let client_root = settings.get("console.fabd_client_root").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let client_root = read_client_root_cached(&global.join("settings.json"));
         if client_root.is_empty() {
             return Err("fleetd is bound to no fabd client (console.fabd_client_root is empty), so it names no project checkout; set stack.fab.probe_cwd".to_owned());
         }
-        let registry = read_json_file(&global.join("registry.json")).ok_or_else(|| format!("the fleet registry did not read ({}), so no project checkout is known; set stack.fab.probe_cwd", global.join("registry.json").display()))?;
-        let Some(projects) = registry.get("projects").and_then(Value::as_object) else {
+        let reg_path = global.join("registry.json");
+        let projects = read_registry_git_projects_cached(&reg_path).ok_or_else(|| {
+            format!("the fleet registry did not read ({}), so no project checkout is known; set stack.fab.probe_cwd", reg_path.display())
+        })?;
+        let Some(projects) = projects else {
             return Err("the fleet registry names no project map; set stack.fab.probe_cwd".to_owned());
         };
         let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let target = canonical(&PathBuf::from(client_root));
-        let mut matches: Vec<PathBuf> = Vec::new();
-        for (key, row) in projects {
-            let Some(obj) = row.as_object() else { continue };
-            if obj.get("kind").and_then(Value::as_str) != Some("git") || obj.get("retired").and_then(Value::as_bool) == Some(true) { continue; }
-            let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
-            if !path.is_empty() && canonical(&PathBuf::from(path)) == target {
-                matches.push(PathBuf::from(path));
-            }
-            let _ = key;
-        }
+        let matches: Vec<PathBuf> = projects
+            .into_iter()
+            .filter(|p| canonical(p) == target)
+            .collect();
         match matches.len() {
             1 if matches[0].is_dir() => Ok(matches[0].clone()),
             1 => Err("the project fleetd's fabd client root is bound to has no checkout in the fleet registry; set stack.fab.probe_cwd".to_owned()),
@@ -813,5 +981,61 @@ mod hardening_w2_tests {
         let (ok, _msg) = fabbind::seen(&dir, 100.0, 60.0);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ok, None, "fabbind::seen must refuse symlinked seen file");
+    }
+
+    #[test]
+    fn fabbind_probe_checkout_caches_unchanged_settings_and_registry() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ops-fabbind-cache-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.join("proj-a");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let mut settings = serde_json::Map::new();
+        settings.insert("console.fabd_client_root".into(), json!(project.display().to_string()));
+        settings.insert("pad".into(), json!("p".repeat(64 * 1024)));
+        std::fs::write(dir.join("settings.json"), serde_json::Value::Object(settings).to_string()).unwrap();
+
+        let mut projects = serde_json::Map::new();
+        projects.insert(
+            "proj-a".into(),
+            json!({"kind": "git", "path": project.display().to_string(), "retired": false}),
+        );
+        for i in 0..400 {
+            projects.insert(
+                format!("other-{i:04}"),
+                json!({"kind": "git", "path": format!("/tmp/other-{i:04}"), "retired": true, "note": "x".repeat(256)}),
+            );
+        }
+        std::fs::write(dir.join("registry.json"), json!({"projects": projects}).to_string()).unwrap();
+
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+
+        // Warm call resolves the checkout.
+        let first = fabbind::probe_checkout(&dir, "").expect("resolves proj-a");
+        assert_eq!(first, project);
+
+        // 10 steady-state calls must hit stat-verified cache with ~0 bytes read.
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..10 {
+            assert_eq!(fabbind::probe_checkout(&dir, "").expect("cached proj-a"), project);
+        }
+        let read_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(
+            read_bytes < 8_192,
+            "10 steady-state probe_checkout calls over 192 KiB settings+registry read {read_bytes} B (expected < 8 KiB)"
+        );
+
+        // Mutating registry.json invalidates immediately.
+        std::fs::write(dir.join("registry.json"), json!({"projects": {}}).to_string()).unwrap();
+        let err = fabbind::probe_checkout(&dir, "").unwrap_err();
+        assert!(err.contains("matches 0 registered projects"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

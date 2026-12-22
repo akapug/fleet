@@ -57,6 +57,27 @@ const SEEN_MAX: usize = 4096;
 
 static RULES_WRITTEN: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 
+/// First-turn staging and its compare-and-remove share the rules writer's lock. Track the
+/// message by its own path: a pointer-only publish is not a newer SessionStart message.
+pub(super) fn with_first_turn_lock(path: &Path, generation: Option<u64>, update: impl FnOnce() -> std::io::Result<()>) {
+    let mut written = RULES_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let book = written.get_or_insert_with(Default::default);
+    if generation.zip(book.get(path)).is_some_and(|(incoming, &newest)| incoming <= newest) {
+        return;
+    }
+    // A successful clear also counts: an old settle cannot resurrect it. Failed writes may retry.
+    if let (Ok(()), Some(generation)) = (update(), generation) {
+        remember_generation(book, path.to_owned(), generation);
+    }
+}
+
+fn remember_generation(book: &mut HashMap<PathBuf, u64>, path: PathBuf, generation: u64) {
+    if book.len() >= RULES_WRITTEN_MAX && !book.contains_key(&path) {
+        book.clear();
+    }
+    book.insert(path, generation);
+}
+
 /// A fresh generation for a rules restore read now.
 pub fn rules_generation() -> u64 {
     RULES_GEN.fetch_add(1, Ordering::SeqCst)
@@ -91,10 +112,7 @@ pub fn try_publish_pointer(dir: &Path, session: &str, rules: &str, generation: u
         .collect::<Vec<_>>()
         .join("\n\n");
     let wrote = super::write_text_checked(&path, &format!("{plain}\n"))?;
-    if book.len() >= RULES_WRITTEN_MAX && !book.contains_key(&path) {
-        book.clear();
-    }
-    book.insert(path, generation);
+    remember_generation(book, path, generation);
     Ok(wrote)
 }
 
@@ -152,7 +170,7 @@ pub fn publish(
             .filter(|snap| snap.cursor.is_some());
         match snap {
             Some(snap) => {
-                let knobs = Knobs::new(global_dir, settings);
+                let knobs = Knobs::new(global_dir, settings).with_state_root(state_root);
                 let cap = match knobs.inline_max_bytes(seat) {
                     0 => PERSIST_CHARS,
                     n => n.min(PERSIST_CHARS),
@@ -174,6 +192,7 @@ pub fn publish(
                 );
                 super::condense::sync_transcript_withdrawals_bounded(
                     global_dir,
+                    Some(settings),
                     session,
                     transcript,
                     FALLBACK_TAIL_SCAN_BYTES,
@@ -304,7 +323,7 @@ pub fn after_prompt(state_root: &Path, global_dir: &Path, settings: &BTreeMap<St
     if !inject_enabled(settings) || !text("transcript_path").ends_with(".jsonl") || payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.is_empty()) {
         return Published::default();
     }
-    let power = Knobs::new(global_dir, settings).enabled(&BTreeMap::new(), seat);
+    let power = Knobs::new(global_dir, settings).with_state_root(state_root).enabled(&BTreeMap::new(), seat);
     publish(state_root, global_dir, settings, text("session_id"), text("transcript_path"), seat, power, Some(scan_bytes(settings)), None)
 }
 
@@ -420,17 +439,20 @@ pub struct Seeded {
     pub owed: usize,
 }
 
-/// `seed_carries`: publish the fold fallback of every opted-in seat's registered session, newest transcript first, so the owner-words file is on disk before the session's first answered prompt.
+/// `seed_carries`: publish the fold fallback of every carrying seat's registered session (a Claude-harness seat by default, the opt-in file's entry overriding), newest transcript first, so the owner-words file is on disk before the session's first answered prompt.
 pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Value>) -> Seeded {
     let mut out = Seeded::default();
     if !inject_enabled(settings) {
         return out;
     }
-    let knobs = Knobs::new(global_dir, settings);
+    let knobs = Knobs::new(global_dir, settings).with_state_root(state_root);
     let register = fleetd_seats::record::Register::new(state_root.join("seats"), global_dir.join("seats")).with_global_dir(global_dir);
     let mut found: Vec<(SystemTime, String, String, PathBuf)> = Vec::new();
-    for seat in knobs.optin_seats() {
+    let Ok(names) = register.names() else { return out };
+    for seat in &names {
         let Ok(Some(record)) = register.get_map(seat) else { continue };
+        let harness = fleetd_seats::carryoptin::harness_of(&record);
+        if !knobs.enabled_for_harness(&BTreeMap::new(), Some(seat), harness.as_deref()) { continue; }
         let text = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let (session, home, cli) = (text("session"), text("config_home"), text("cli").trim().to_ascii_lowercase());
         if !valid_session(&session) || home.is_empty() || matches!(cli.as_str(), "codex" | "pi" | "devin") {

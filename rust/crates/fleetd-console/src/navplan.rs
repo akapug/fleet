@@ -2,5 +2,5 @@
 //! the old `Fleet` menu's experimental tail is no longer mixed in with the pages that work.
 
 /// The nav's groups, top to bottom. A group absent from a page's `group` field is not drawn.
-pub const GROUPS: &[&str] = &["Work", "Fleet", "Signals", "Config", "History", "Experimental"];
+pub const GROUPS: &[&str] = &["Work", "Fleet", "Config", "History", "Experimental"];
 

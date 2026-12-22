@@ -24,6 +24,8 @@ const WINDOWS_KEY: &str = "seat.model_windows";
 const AUTO_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
 const QUIET_KEY: &str = "seats.rest_quiet_s";
 const TAIL_KEY: &str = "seats.transcript_tail_bytes";
+/// The capabilities that let a caller other than the seat or its authored project lead switch its model.
+const SWITCH_CAPS_KEY: &str = "seat.model_switch_caps";
 const OPTIONS: &str = "additionalModelOptionsCache";
 const CATALOG: &str = "additionalModelCostsCache";
 const CONFIRM_READS: usize = 3;
@@ -49,6 +51,7 @@ struct Knobs {
     auto_window: i64,
     quiet_s: f64,
     tail_bytes: u64,
+    switch_caps: Vec<String>,
 }
 
 impl Knobs {
@@ -75,6 +78,14 @@ impl Knobs {
             auto_window: int(AUTO_WINDOW_KEY, 1_000_000),
             quiet_s: num(QUIET_KEY, 30.0),
             tail_bytes: s.get(TAIL_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(64 * 1024),
+            // A missing setting takes the shipped grant. Never silently add a grant or
+            // salvage part of the list when a present policy does not read as words.
+            switch_caps: match s.get(SWITCH_CAPS_KEY) {
+                None => vec!["seats.manage".to_owned()],
+                Some(Value::Array(items)) if items.iter().all(Value::is_string) => words(SWITCH_CAPS_KEY, &[]),
+                Some(Value::Null) => Vec::new(),
+                Some(_) => return Err(format!("{SWITCH_CAPS_KEY} must be a list of capability names")),
+            },
         })
     }
 }
@@ -222,13 +233,17 @@ fn account_probe(account_home: Option<&str>, model: &str, k: &Knobs) -> (Option<
         Ok(None) | Err(_) => return (None, "the account's accepted-model list did not read".into()),
     };
     let values = accepted_models(&doc);
-    if values.is_empty() {
-        return (None, "the account's accepted-model list is empty or absent".into());
-    }
-    if !values.contains(model) && !alias_accepted(model, &values, k) {
-        return (None, format!("the account's accepted-model list does not name {model}"));
-    }
-    (Some(if !k.suffix.is_empty() && model.ends_with(&k.suffix) { k.wide } else { k.base }), "account accepted-model list".into())
+    let lag = if values.is_empty() {
+        "the account's accepted-model list is empty or absent".to_owned()
+    } else if !values.contains(model) && !alias_accepted(model, &values, k) {
+        format!("the account's accepted-model list does not name {model}")
+    } else {
+        return (Some(if !k.suffix.is_empty() && model.ends_with(&k.suffix) { k.wide } else { k.base }), "account accepted-model list".into());
+    };
+    // Claude Code fills that cache on its own schedule, so a released model reads absent from every account until it
+    // does; a model the fleet's own setting names was answered before this probe. The file stays Claude Code's to
+    // write.
+    (None, format!("{lag}, and {WINDOWS_KEY} names no window for it"))
 }
 
 /// A claude-proxy seat's probe: the models its proxy config routes ([`crate::proxy::served_models`]) are the list
@@ -256,13 +271,19 @@ fn probes_path(global: &Path) -> PathBuf { global.join(".state").join("seat-mode
 fn cached_probe(global: &Path, record: &Map<String, Value>, model: &str, k: &Knobs, cache: bool) -> (Option<i64>, String) {
     let account_home = text(record, "config_home");
     let proxy = launch_key(record) == "upstream_model";
+    // A native window is policy, not a probe result. A proxy must still prove it routes the model.
+    if !proxy {
+        if let Some(w) = named_window(k, model) { return (Some(w), WINDOWS_KEY.into()); }
+    }
     let key = format!("{}{}|{model}", if proxy { "proxy:" } else { "" }, account_home.unwrap_or(""));
     let at = now();
     let path = probes_path(global);
     let mut held = read_object(&path).unwrap_or_default();
     if let Some(Value::Object(row)) = held.get(&key) {
         let fresh = row.get("at").and_then(Value::as_f64).is_some_and(|t| at - t < k.ttl_s);
-        if let (Some(window), true) = (row.get("window").and_then(Value::as_i64), fresh) {
+        // Older native probes also cached settings; a removed setting must not survive its removal.
+        let from_setting = row.get("source").and_then(Value::as_str) == Some(WINDOWS_KEY);
+        if let (Some(window), true) = (row.get("window").and_then(Value::as_i64), fresh && !from_setting) {
             return (Some(window), row.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("cached probe").to_owned());
         }
     }
@@ -477,6 +498,25 @@ fn turn_end_ready(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Va
     }
 }
 
+/// The word Claude Code's `/model` takes for `model`: the tier alias `seat.model_tier_models` maps to exactly this
+/// id (the window suffix dropped), else the id itself. The confirmation and the readback still read the model's own
+/// family, so an alias the harness maps elsewhere fails, never switches silently.
+fn pane_form(k: &Knobs, model: &str) -> String {
+    let bare = if !k.suffix.is_empty() { model.strip_suffix(k.suffix.as_str()).unwrap_or(model) } else { model };
+    k.tier_models.iter()
+        .filter_map(|w| w.split_once('='))
+        .find(|(tier, actual)| !tier.trim().is_empty() && actual.trim().eq_ignore_ascii_case(bare))
+        .map_or_else(|| model.to_owned(), |(tier, _)| tier.trim().to_owned())
+}
+
+/// The line where Claude Code says it kept its model (`Kept model as …`) in answer to THIS attempt: only below the last `/model <typed>` echo in the tail.
+fn kept_model(tail: &str, typed: &str) -> Option<String> {
+    let echo = format!("/model {typed}");
+    let lines: Vec<&str> = tail.lines().collect();
+    let ours = lines.iter().rposition(|l| l.trim_end().ends_with(echo.as_str()))?;
+    lines[ours + 1..].iter().find(|l| l.contains("Kept model")).map(|l| format!("the harness kept its model ({}): `/model {typed}` was not taken", l.trim()))
+}
+
 fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, model: &str, window: Option<i64>, k: &Knobs) -> Result<String, String> {
     let handle = turn_end_ready(duty, host, record, k, true)?;
     // A second read closes the turn -> send gap; no screen substring alone authorizes a model switch.
@@ -492,7 +532,8 @@ fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, 
     let holds = DutyHolds { duty, register: &register, waking: None };
     let gated = Gated::new(host, Some(&holds), hs.number("seats.presence_settle_s").unwrap_or(2.0))
         .with_harness(text(record, "harness"));
-    match gated.type_into(seat, &handle, &format!("/model {model}"), &mut sleep) {
+    let typed = pane_form(k, model);
+    match gated.type_into(seat, &handle, &format!("/model {typed}"), &mut sleep) {
         Typed::Sent => {}
         Typed::Held { why, .. } => return Err(format!("the seat is held: {why}")),
         Typed::Present(why) => return Err(format!("a person is present in its pane ({why})")),
@@ -504,6 +545,10 @@ fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, 
     let mut confirmed = false;
     for _ in 0..CONFIRM_READS {
         let tail = host.tail(&handle, CONFIRM_TAIL).map_err(pane)?;
+        if let Some(why) = kept_model(&tail, &typed) {
+            escape()?;
+            return Err(why);
+        }
         if tail.contains("Switch model?") {
             if !tail.lines().filter(|l| l.contains("Yes, switch to")).any(|l| model_family(l).contains(&family)) {
                 escape()?;
@@ -525,8 +570,12 @@ fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, 
     keys::type_key(host, &handle, ENTER).map_err(pane)?;
     for _ in 0..CONFIRM_READS {
         let tail = host.tail(&handle, READBACK_TAIL).map_err(pane)?;
+        if let Some(why) = kept_model(&tail, &typed) {
+            escape()?;
+            return Err(why);
+        }
         if !tail.contains("Switch model?") && tail.lines().any(|l| model_family(l).starts_with(&family)) {
-            return Ok(format!("confirmed `/model {model}` and read the actual model on the pane"));
+            return Ok(format!("confirmed `/model {typed}` and read the actual model on the pane"));
         }
         sleep(READ_TICK_S);
     }
@@ -581,7 +630,7 @@ fn record_live_selection(duty: &SeatsDuty, seat: &str, since: Option<f64>, reque
         if current.get(key) != recorded.as_ref() { return false; }
         let mut fields = vec![("model_apply_verified", json!("transcript attachment")), ("upstream_model", json!(chosen)), ("live_model", json!(chosen))];
         if !same {
-            fields.extend([(key, json!(chosen)), ("model_source", json!("launch")), ("model_chosen_by", json!("interactive")), ("model_chosen_at", json!(now()))]);
+            fields.extend([(key, json!(chosen)), ("model_source", json!("launch")), ("model_chosen_by", json!(super::start_args::CHOSEN_INTERACTIVELY)), ("model_chosen_at", json!(now()))]);
             if moves_model(current, &settings) { fields.push(("model", json!(chosen))); }
         }
         for (key, value) in fields { current.insert(key.into(), value); }
@@ -670,6 +719,15 @@ fn lead_refusal(duty: &SeatsDuty, caller: &str, seat: &str, record: &Map<String,
     }
 }
 
+/// Who besides the seat and its lead may switch it, as every refusal names it.
+fn switch_caps_clause(caps: &[String]) -> String {
+    if caps.is_empty() {
+        format!("{SWITCH_CAPS_KEY} names no capability, so no other caller may")
+    } else {
+        format!("or a caller holding {} ({SWITCH_CAPS_KEY})", caps.join(" or "))
+    }
+}
+
 fn doc(duty: &SeatsDuty, k: &Knobs, starts: &Map<String, Value>, seat: &str, record: &Map<String, Value>) -> Value {
     let fold = duty.fact_settings.as_deref().map(|s| FoldSettings(s, &duty.global_dir));
     let plain = DutyRecipeSettings { global: &duty.global_dir };
@@ -684,7 +742,7 @@ fn doc(duty: &SeatsDuty, k: &Knobs, starts: &Map<String, Value>, seat: &str, rec
         "recorded_source": text(record, "model_source").unwrap_or(if recorded.is_some() { launch_key(record) } else { "unrecorded" }),
         "live": live, "live_source": live_source, "start": super::start_args::start_model(record, starts),
         "pending": held.as_ref().and_then(|h| h.get("model")).cloned().unwrap_or(Value::Null),
-        "mismatch": matches!((recorded, live.as_deref()), (Some(r), Some(l)) if r != l),
+        "mismatch": matches!((recorded, live.as_deref()), (Some(r), Some(l)) if !crate::recipe::same_model(r, l)),
         "smaller": matches!((recorded, live.as_deref()), (Some(r), Some(l)) if smaller(&k.tiers, r, l)),
         "outside_name": outside,
     })
@@ -785,7 +843,15 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     }
     let caller = caller_seat(call.caller_text("name").unwrap_or(""));
     if caller != seat {
-        if let Some(why) = lead_refusal(duty, caller, seat, &record) { return refuse_lines(2, &format!("fleet seat model: {why}")); }
+        if let Some(why) = lead_refusal(duty, caller, seat, &record) {
+            let held: BTreeSet<String> = call.caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
+                .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            match duty.holds_any(&held, &k.switch_caps) {
+                Ok(Some(_)) => {}
+                Ok(None) => return refuse_lines(2, &format!("fleet seat model: {why}; {}", switch_caps_clause(&k.switch_caps))),
+                Err(e) => return CliAnswer::refuse(1, format!("fleet seat model: refused - {}", e.detail.unwrap_or_else(|| e.reason.to_owned()))),
+            }
+        }
     }
     let fold = duty.fact_settings.as_deref().map(|s| FoldSettings(s, &duty.global_dir));
     let plain = DutyRecipeSettings { global: &duty.global_dir };
@@ -805,8 +871,13 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     // backfill.
     let launches = !moves_model(&record, &settings_map) || launch_key(&record) == "model" || text(&record, "model") == text(&record, "upstream_model");
     let same = recorded(&record).is_some_and(|r| r == model || (!k.suffix.is_empty() && !model.ends_with(&k.suffix) && r == format!("{model}{}", k.suffix)))
-        && (!driven || launch_model(&record).as_deref() == Some(model.as_str())) && launches;
-    if same && text(&record, "model_source") == Some("launch") && pending(&duty.global_dir, seat).is_none() {
+        && (!driven || launch_model(&record).is_some_and(|lm| crate::recipe::same_model(&lm, &model))) && launches;
+    let chosen = if launch_key(&record) == "model" {
+        super::start_args::verb_chosen(&record).is_some()
+    } else {
+        text(&record, "model_source") == Some("launch")
+    };
+    if same && chosen && pending(&duty.global_dir, seat).is_none() {
         return CliAnswer::out(0, vec![format!("fleet seat model {seat}: already recorded as its launch model: nothing was written and nobody was told")]);
     }
     let (variant, mut window, mut source) = resolve(&duty.global_dir, &record, &model, &k, !dry_run);
@@ -839,7 +910,9 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     match register.update_map(seat, |current| {
         let key = launch_key(current);
         if moves_model(current, &settings_map) { current.insert("model".into(), json!(variant)); }
-        for (key, value) in [(key, json!(variant)), ("model_source", json!("launch")), ("model_chosen_at", json!(chosen_at))] { current.insert(key.into(), value); }
+        // The chooser is stamped with the choice, so a start reads it (start_args::start_model) and an earlier interactive
+        // echo's `model_chosen_by` cannot outlive it.
+        for (key, value) in [(key, json!(variant)), ("model_source", json!("launch")), ("model_chosen_at", json!(chosen_at)), ("model_chosen_by", json!(caller))] { current.insert(key.into(), value); }
         if let Some(moved) = &reaimed {
             for (key, value) in moved { current.insert(key.clone(), value.clone()); }
         }
@@ -941,7 +1014,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Fake { sent: Arc<Mutex<Vec<(String, bool)>>> }
+    struct Fake { sent: Arc<Mutex<Vec<(String, bool)>>>, aliases: Arc<Mutex<Vec<(String, String)>>>, keeps: Arc<Mutex<Option<String>>>, scrollback: Arc<Mutex<String>> }
 
     impl Fake {
         fn sent(&self) -> Vec<(String, bool)> { self.sent.lock().unwrap().clone() }
@@ -958,9 +1031,16 @@ mod tests {
         }
         fn start(&self, _start: &Start) -> Result<String, HostError> { Err(HostError::refused("the fake starts nothing")) }
         fn tail(&self, _handle: &str, _lines: usize) -> Result<String, HostError> {
-            let Some(model) = self.asked() else { return Ok("> ".into()) };
+            // What earlier attempts left on the screen stays above this one's own `/model` echo.
+            let earlier = self.scrollback.lock().unwrap().clone();
+            let Some(asked) = self.asked() else { return Ok(format!("{earlier}> ")) };
+            let echo = format!("{earlier}> /model {asked}\n");
+            if let Some(kept) = self.keeps.lock().unwrap().clone() { return Ok(format!("{echo}  ⎿  {kept}\n> ")); }
+            let shipped = [("haiku", "claude-haiku-5-5"), ("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")];
+            let own = self.aliases.lock().unwrap().iter().find(|(a, _)| *a == asked).map(|(_, m)| m.clone());
+            let model = own.or_else(|| shipped.iter().find(|(a, _)| *a == asked).map(|(_, m)| (*m).to_owned())).unwrap_or(asked);
             let confirmed = self.sent().last().is_some_and(|(t, enter)| t == "\r" && !enter);
-            Ok(if confirmed { format!("  {model}\n> ") } else { format!("Switch model?\n> 1. Yes, switch to {model}\n  2. No") })
+            Ok(if confirmed { format!("{echo}  {model}\n> ") } else { format!("{echo}Switch model?\n> 1. Yes, switch to {model}\n  2. No") })
         }
         fn send(&self, _handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
             self.sent.lock().unwrap().push((text.to_owned(), enter));
@@ -1061,12 +1141,27 @@ mod tests {
     #[test]
     fn an_idle_seat_gets_model_typed() {
         let e = Estate::new("idle");
+        let model = "claude-opus-5-5[1m]";
+        let path = e.home.join(format!("projects/p/{SESSION}.jsonl"));
+        let attachment = json!({"type":"attachment", "attachment":{"type":"model", "identity":{"modelId":model}}});
+        let transcript = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{transcript}{attachment}\n")).unwrap();
+        let (line, why) = apply_pending(&e.duty(), SEAT);
+        assert!(line.is_some(), "{why:?}");
+        assert_eq!(e.record()["model_chosen_by"], "interactive");
+        let mut starts = super::start_settings(&e.global);
+        starts.insert("seat.start_model".into(), json!("claude-fable-5-2"));
+        let start = || crate::duty::start_args::start_model(e.record().as_object().unwrap(), &starts);
+        assert_ne!(start().as_deref(), Some(model));
         e.turn(false);
         let out = e.call(&["seat", "model", SEAT, "claude-opus-5-5[1m]"]);
         assert_eq!(out["rc"], 0, "{out}");
-        assert_eq!(e.fake.sent(), vec![("/model claude-opus-5-5[1m]".to_owned(), true), ("\r".to_owned(), false)]);
+        assert_eq!(start().as_deref(), Some(model), "{out}");
+        let again = e.call(&["seat", "model", SEAT, model]);
+        assert!(text(&again).contains("nothing was written and nobody was told"), "{again}");
+        assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true), ("\r".to_owned(), false)], "the tier alias is the word the pane takes");
         let said = text(&out);
-        assert!(said.contains("fleet seat model: confirmed `/model claude-opus-5-5[1m]` and read the actual model on the pane"), "{said}");
+        assert!(said.contains("fleet seat model: confirmed `/model opus` and read the actual model on the pane"), "{said}");
         assert!(e.pending().is_none(), "a proved switch leaves no pending record");
         let record = e.record();
         assert_eq!(record["upstream_model"], "claude-opus-5-5[1m]");
@@ -1097,8 +1192,8 @@ mod tests {
 
         e.turn(false);
         let (line, why) = apply_pending(&e.duty(), SEAT);
-        assert_eq!(line.as_deref(), Some("confirmed `/model claude-opus-5-5` and read the actual model on the pane"), "{why:?}");
-        assert_eq!(e.fake.sent(), vec![("/model claude-opus-5-5".to_owned(), true), ("\r".to_owned(), false)]);
+        assert_eq!(line.as_deref(), Some("confirmed `/model opus` and read the actual model on the pane"), "{why:?}");
+        assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true), ("\r".to_owned(), false)]);
         assert!(e.pending().is_none(), "the consumer clears what it applied");
         let record = e.record();
         assert_eq!(record["upstream_model"], "claude-opus-5-5");
@@ -1162,6 +1257,104 @@ mod tests {
         assert_eq!(record["model_source"], "launch");
         let line = text(&e.call(&["seat", "model", SEAT]));
         assert!(line.contains("recorded gpt-6.2-sol (launch); live gpt-6.2-sol") && !line.contains("MISMATCH"), "{line}");
+    }
+
+    /// A RELEASE THE ACCOUNT'S CACHE LAGS: `.claude.json` names no `claude-opus-5-6` yet, so the window is the one
+    /// `seat.model_windows` names, and says so; neither naming it is UNKNOWN; a named window beats the account list.
+    #[test]
+    fn a_release_the_accounts_cache_lags_takes_the_named_window() {
+        let e = Estate::new("cache-lag");
+        let plan = |m: &str| text(&e.call(&["seat", "model", SEAT, m, "--dry-run"]));
+        let lagged = plan("claude-opus-5-6[1m]");
+        assert!(lagged.contains("window:  UNKNOWN (the account's accepted-model list does not name claude-opus-5-6[1m], and seat.model_windows names no window for it)"), "{lagged}");
+        let mut settings: Value = serde_json::from_slice(&fs::read(e.global.join("settings.json")).unwrap()).unwrap();
+        settings["seat.model_windows"] = json!(["claude-opus-5-6[1m]=1000000", "claude-opus-5-6=200000", "claude-opus-5-5[1m]=123"]);
+        fs::write(e.global.join("settings.json"), settings.to_string()).unwrap();
+        let named = plan("claude-opus-5-6[1m]");
+        assert!(named.contains("window:  1000000 (seat.model_windows)"), "{named}");
+        assert!(named.contains("apply:   now, into the pane"), "{named}");
+        let bare = plan("claude-opus-5-6");
+        assert!(bare.contains("claude-opus-5-6[1m] - plan") && bare.contains("window:  1000000"), "the wide variant is tried first: {bare}");
+        let named_first = plan("claude-opus-5-5[1m]");
+        assert!(named_first.contains("window:  123 (seat.model_windows)"), "the setting naming it is read before the cache: {named_first}");
+        settings["seat.model_windows"] = json!(["claude-opus-5-6[1m]=1000000"]);
+        fs::write(e.global.join("settings.json"), settings.to_string()).unwrap();
+        let cached = plan("claude-opus-5-5[1m]");
+        assert!(cached.contains("window:  1000000 (account accepted-model list)"), "a model the setting does not name reads the cache: {cached}");
+        fs::write(e.home.join(".claude.json"), "{not json").unwrap();
+        let unread = plan("claude-opus-5-5[1m]");
+        assert!(unread.contains("window:  UNKNOWN (the account's accepted-model list did not read)"), "{unread}");
+    }
+
+    /// THE UPGRADE TO OPUS 5.6: `seat.model_windows` names claude-opus-5-6 at 1000000, which the account's list would
+    /// call the 200000 base, so `opus` plans the 1M window and applies now; the pane is typed the alias it takes
+    /// (`/model claude-opus-5-6[1m]` answered "Kept model as `Opus 5.5`"); and a pane that keeps its model is a failure
+    /// the switch stays pending on, never a success.
+    #[test]
+    fn opus_5_6_plans_its_named_window_types_its_alias_and_a_kept_model_fails() {
+        let e = Estate::new("opus-5-6");
+        let mut settings: Value = serde_json::from_slice(&fs::read(e.global.join("settings.json")).unwrap()).unwrap();
+        settings["seat.model_tier_models"] = json!(["haiku=claude-haiku-5-5", "sonnet=claude-sonnet-5-5", "opus=claude-opus-5-6", "fable=claude-fable-5-2"]);
+        settings["seat.model_windows"] = json!([]);
+        fs::write(e.global.join("settings.json"), settings.to_string()).unwrap();
+        let account = json!({"additionalModelCostsCache": {"claude-opus-5-6": {}}});
+        fs::write(e.home.join(".claude.json"), account.to_string()).unwrap();
+        e.fake.aliases.lock().unwrap().push(("opus".into(), "claude-opus-5-6".into()));
+        e.turn(false);
+        let k = super::Knobs::read(&e.global).unwrap();
+        let (_, bare, _) = super::resolve(&e.global, e.record().as_object().unwrap(), "claude-opus-5-6", &k, true);
+        assert_eq!(bare, Some(200000));
+        assert!(super::probes_path(&e.global).is_file());
+        settings["seat.model_windows"] = json!(["claude-opus-5-6=1000000"]);
+        fs::write(e.global.join("settings.json"), settings.to_string()).unwrap();
+        let plan = text(&e.call(&["seat", "model", SEAT, "opus", "--because", "upgrade", "--dry-run"]));
+        assert!(plan.contains("fleet seat model alpha claude-opus-5-6 - plan") && plan.contains("window:  1000000 (seat.model_windows)"), "{plan}");
+        assert!(plan.contains("apply:   now, into the pane"), "{plan}");
+
+        *e.fake.keeps.lock().unwrap() = Some("Kept model as `Opus 5.5`".into());
+        let kept = text(&e.call(&["seat", "model", SEAT, "opus", "--because", "upgrade"]));
+        assert!(kept.contains("the harness kept its model (⎿  Kept model as `Opus 5.5`): `/model opus` was not taken"), "{kept}");
+        assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true), ("\x1b".to_owned(), false)], "nothing confirms a switch the pane kept, and Escape leaves no modal open");
+        assert_eq!(e.record()["upstream_model"], "claude-fable-5-2[1m]", "a kept model is never recorded as live");
+        assert!(e.pending().is_some(), "the switch stays pending");
+
+        *e.fake.keeps.lock().unwrap() = None;
+        let (line, why) = apply_pending(&e.duty(), SEAT);
+        assert!(line.is_none(), "a live apply is cleared only by the harness's own attachment: {line:?} {why:?}");
+        e.fake.sent.lock().unwrap().clear();
+        let out = text(&e.call(&["seat", "model", SEAT, "opus", "--because", "upgrade"]));
+        assert!(out.contains("confirmed `/model opus` and read the actual model on the pane"), "{out}");
+        assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true), ("\r".to_owned(), false)]);
+        assert_eq!(e.record()["live_model"], "claude-opus-5-6");
+    }
+
+    /// A KEPT LINE FROM AN EARLIER ATTEMPT: the screen still holds an earlier `/model opus` that Claude Code kept, above this attempt's own echo.
+    #[test]
+    fn a_kept_line_left_by_an_earlier_attempt_does_not_fail_a_fresh_switch() {
+        let e = Estate::new("kept-scrollback");
+        *e.fake.scrollback.lock().unwrap() = "> /model opus\n  ⎿  Kept model as `Opus 5.5`\n".into();
+        e.turn(false);
+        let out = e.call(&["seat", "model", SEAT, "claude-opus-5-5[1m]"]);
+        assert_eq!(out["rc"], 0, "{out}");
+        let said = text(&out);
+        assert!(said.contains("confirmed `/model opus` and read the actual model on the pane"), "{said}");
+        assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true), ("\r".to_owned(), false)]);
+        assert_eq!(e.record()["live_model"], "claude-opus-5-5[1m]");
+    }
+
+    /// A REAL KEPT ANSWER BELOW THIS ATTEMPT'S ECHO still fails the switch, names this attempt's own line (not an older
+    /// kept line above it), types Escape so no model screen stays open, and leaves the switch pending.
+    #[test]
+    fn a_kept_answer_below_this_attempts_echo_fails_and_escapes() {
+        let e = Estate::new("kept-fresh");
+        *e.fake.scrollback.lock().unwrap() = "> /model sonnet\n  ⎿  Kept model as `Fable 5.2`\n".into();
+        *e.fake.keeps.lock().unwrap() = Some("Kept model as `Opus 5.5`".into());
+        e.turn(false);
+        let said = text(&e.call(&["seat", "model", SEAT, "claude-opus-5-5[1m]"]));
+        assert!(said.contains("the harness kept its model (⎿  Kept model as `Opus 5.5`): `/model opus` was not taken"), "{said}");
+        assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true), ("\x1b".to_owned(), false)], "Escape follows a kept answer");
+        assert_eq!(e.record()["upstream_model"], "claude-fable-5-2[1m]", "a kept model is never recorded as live");
+        assert!(e.pending().is_some(), "the switch stays pending");
     }
 
     /// A PROXY SEAT'S SWITCH: its window is read from the models its proxy config routes and `seat.model_windows`,
@@ -1353,6 +1546,7 @@ mod hardening_w2_tests {
                 auto_window: 0,
                 quiet_s: bad_quiet,
                 tail_bytes: 1024,
+                switch_caps: Vec::new(),
             };
             assert!(turn_end_ready(&duty, &host, &rec, &k, false).is_err());
         }

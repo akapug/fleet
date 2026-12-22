@@ -15,9 +15,15 @@ use std::time::{Duration, Instant};
 
 pub(crate) const SPELLING: &str = "fab ci trunk";
 pub(crate) const STATE: &str = ".state/trunk-keeper.json";
+/// The record key a judging pass's end stamps, whatever its verdict (pass.rs `end_pass`): the wall clock the keeper
+/// last FINISHED a pass at. The resident `trunk-keeper-overdue` incident reads it (fleetd-front residentpasses.rs
+/// `keeper_last_finish`).
+pub(crate) const FINISHED_AT: &str = "finished_at";
 pub(crate) const LEGACY_STATE: &str = ".state/trunk-keeper.early.json";
 pub(crate) const LOGS: &str = ".state/trunk-keeper";
 pub(crate) const VERDICTS: &str = ".state/trunk-keeper.verdicts.jsonl";
+/// The FLAKED rows the loose-threads computer reads (fleetd-bones threads.rs, beside [`STATE`]): a red that passed on a rerun at the same sha.
+pub(crate) const FLAKES: &str = ".state/flakes.jsonl";
 pub(crate) const LOCK: &str = ".state/trunk-keeper.lock";
 pub(crate) const ATTRIBUTE_LOCK: &str = ".state/trunk-keeper.attribute.lock";
 pub(crate) const INCREMENTAL_LOCK: &str = ".state/trunk-keeper.incremental.lock";
@@ -30,6 +36,15 @@ pub(crate) const LEDGER: &str = ".state/landfast/lands.jsonl";
 pub(crate) const LAND_RUNS: &str = ".state/landfast/land_runs.jsonl";
 pub(crate) const REVERT_MEMORY: &str = ".state/landfast/revert-memory.json";
 pub(crate) const BY: &str = "trunk-keeper";
+/// The bound on the keeper's cheap local git reads that belong to no judged pass (rev-parse --show-toplevel,
+/// remote get-url --push): both answer from the checkout's own metadata, so 30 s is far past any real read and far
+/// under the pass's tasks.trunk_keeper.git_timeout_s law. An invariant of the read's shape, not a knob.
+pub(crate) const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The keeper record lock's wait bound: record mutations are quick, so a holder still running at 30 s is stuck, and
+/// the waiter reports the lock error rather than stall the pass behind it.
+const RECORD_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// The record lock's poll interval: far under RECORD_LOCK_WAIT, so a waiter notices release promptly without spinning.
+const RECORD_LOCK_POLL: Duration = Duration::from_millis(20);
 pub(crate) const TRIED: &str = "incremental_tried";
 pub(crate) const ABANDONED: &str = "abandoned_passes";
 pub(crate) const HISTORY: &str = "whole_green";
@@ -52,7 +67,7 @@ pub(crate) const RC_RED: i32 = 1;
 pub(crate) const RC_USAGE: i32 = 2;
 pub(crate) const RC_UNKNOWN: i32 = 3;
 
-const OWN: [&str; 12] = [
+const OWN: [&str; 13] = [
     "judged",
     "baseline",
     "running",
@@ -65,6 +80,7 @@ const OWN: [&str; 12] = [
     "whole_green",
     "release_history",
     "abandoned_passes",
+    FINISHED_AT,
 ];
 const JUDGE_OWN: [&str; 4] = ["running", "last_run_at", "blockers", "abandoned_passes"];
 const ATTRIBUTION_OWN: [&str; 2] = ["converge", "catches"];
@@ -156,7 +172,7 @@ pub(crate) fn place(
     } else {
         cwd.to_path_buf()
     };
-    let ran = git::run(&here, &["rev-parse", "--show-toplevel"], Duration::from_secs(30), &[]);
+    let ran = git::run(&here, &["rev-parse", "--show-toplevel"], LOCAL_GIT_TIMEOUT, &[]);
     let top_str = git::py_strip(&ran.out);
     if !ran.ok() || top_str.is_empty() {
         return Err(format!("{} is no git checkout: run it in the project's checkout, or name --repo", here.display()));
@@ -168,9 +184,23 @@ pub(crate) fn place(
     };
     let state_dir = match state_dir_arg {
         Some(dir) => PathBuf::from(dir),
-        None => repo_state_dir(fab_home, &train_root(&top, fleet_home)),
+        None => keeper_state_dir(fab_home, fleet_home, &top),
     };
     Ok(Placed { top, project, state_dir })
+}
+
+/// The directory the trunk keeper's record lives in, for the checkout at `top`: `<fab home>/<keyed project>`, its
+/// `.state/trunk-keeper.json` beside `landfast/` (the same `repo_state_dir` the land records under). One resolver for
+/// the keeper that writes it and every reader (fleetd-bones threads' flakes source reads `<this>/.state/trunk-keeper.json`
+/// and the `flakes.jsonl` beside it).
+pub fn keeper_state_dir(fab_home: &Path, fleet_home: &Path, top: &Path) -> PathBuf {
+    repo_state_dir(fab_home, &train_root(top, fleet_home))
+}
+
+/// The trunk keeper's record for the checkout at `top` (`.state/trunk-keeper.json`, [`STATE`]): the file `place` writes
+/// and `load` reads, named once for the front's threads source too.
+pub fn keeper_record(fab_home: &Path, fleet_home: &Path, top: &Path) -> PathBuf {
+    keeper_state_dir(fab_home, fleet_home, top).join(STATE)
 }
 
 /// Read one JSON object record, failing closed on corruption and returning `absent` only on `NotFound`.
@@ -252,7 +282,7 @@ pub(crate) fn with_record_lock<T>(state_dir: &Path, f: impl FnOnce() -> Result<T
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
-    let _guard = LockGuard::exclusive_until(&path, Instant::now() + Duration::from_secs(30), Duration::from_millis(20))
+    let _guard = LockGuard::exclusive_until(&path, Instant::now() + RECORD_LOCK_WAIT, RECORD_LOCK_POLL)
         .map_err(|e| format!("acquiring {}: {e}", path.display()))?;
     f()
 }
@@ -1009,7 +1039,7 @@ fn unjudged_line(top: &Path, state_dir: &Path, judged: &Map<String, Value>, now:
 pub(crate) fn repository_line(top: &Path) -> String {
     let trunk = match lander::trunk_of(top) {
         Ok((remote, branch)) => {
-            let ran = git::run(top, &["remote", "get-url", "--push", &remote], Duration::from_secs(30), &[]);
+            let ran = git::run(top, &["remote", "get-url", "--push", &remote], LOCAL_GIT_TIMEOUT, &[]);
             let url = git::py_strip(&ran.out);
             if ran.ok() && !url.is_empty() {
                 format!("trunk {branch} -> {remote} ({url})")
@@ -1351,6 +1381,31 @@ pub(crate) fn append_verdict(state_dir: &Path, row: &Value) -> Result<(), String
         Err(e) => return Err(format!("reading {}: {e}", path.display())),
     };
     let line = dumps_value(row, None, true);
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push('\n');
+    }
+    existing.push_str(&line);
+    existing.push('\n');
+    replace_atomic(&path, existing.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+pub(crate) fn append_flaked(state_dir: &Path, row: &Value) -> Result<(), String> {
+    let path = state_dir.join(FLAKES);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    let lock = path.with_extension("jsonl.lock");
+    let _guard = LockGuard::exclusive_until(&lock, Instant::now() + Duration::from_secs(30), Duration::from_millis(20))
+        .map_err(|e| format!("acquiring {}: {e}", lock.display()))?;
+    let mut existing = match read_regular(&path) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+    };
+    let line = dumps_value(row, None, true);
+    if existing.lines().any(|l| l.trim() == line.trim()) {
+        return Ok(()); // the same sighting read again: one row, never two
+    }
     if !existing.is_empty() && !existing.ends_with('\n') {
         existing.push('\n');
     }

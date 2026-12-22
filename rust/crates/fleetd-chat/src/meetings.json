@@ -47,6 +47,14 @@
       "min": 1,
       "type": "int"
     },
+    "meeting.stall_skip_roles": {
+      "default": [
+        "representative"
+      ],
+      "doc": "the roles, as a seat's registry record names them (`fleet seat set SEAT --role ROLE`), that a later stall wake never invites: a representative takes only its own person's work. When only such seats have room nobody is asked and the row says so. Empty: every seat with room may be invited (read by the meeting-stall timer at each pass)",
+      "empty_ok": true,
+      "type": "words"
+    },
     "meeting.stall_wakes": {
       "default": 2,
       "doc": "how many wakes one stall gets from fleetd's timer before the meeting is left to read abandoned. The first @-wakes the seat whose move it is (or, when it is resting or has no live beacon, the other side, saying so); each later one invites one live seat with room from the capacity memos. 0 turns the wakes off; `recv` and `status` still read the stall (read by fleetd.chatread.stallwake at each pass; docs/meetings.md)",

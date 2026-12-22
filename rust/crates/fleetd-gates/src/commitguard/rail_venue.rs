@@ -164,7 +164,7 @@ fn origination_lines(base: &str, detail: &str) -> Vec<String> {
         "    cd <the room it prints> && git add <files> && git commit".into(),
         format!("no lane holds this change, so no gate ran on it and no cross-family verdict covers it — a reviewer's own cure is \
 welcome, but it belongs off the tip they reviewed: in a room the reviewer holds, or, for a subagent with no room of its own, a \
-`fab work clone --scratch <repo> <clone> -- --shared` clone fetched back with `git -C <repo> fetch --no-write-fetch-head <clone> \
+`fab work clone <repo> <clone> -- --shared` clone fetched back with `git -C <repo> fetch --no-write-fetch-head <clone> \
 <sha>`, named on the verdict; this is the shared checkout's base branch. And that is not the worst of it: every lane cut from \
 '{base}' afterwards INHERITS the commit silently. Their diff against origin/{base} shows YOUR change as THEIRS, and because a verdict \
 is a statement about a TREE, an APPROVE on their lane covers your commit whether the reviewer noticed it or not. Measured \
@@ -201,7 +201,7 @@ still names {room}:"),
         "    git add <files> && git commit        # in THAT room, not here".into(),
         "or, if this tree is genuinely its own throwaway copy, give it its own history first — `git init` on a copied .git file \
 DOES NOT do that (measured: git leaves the file pointing at the original):".into(),
-        "    fab work clone --scratch <repo> <scratch> -- --shared   # a real clone, no .git file".into(),
+        "    fab work clone <repo> <scratch> -- --shared   # a real clone, no .git file".into(),
         "    git archive HEAD | tar -x -C <empty dir> && git init   # or this".into(),
         format!("AND CHECK THE ROOM YOU COPIED before you do anything else: a copy of this kind has been writing to it, so `git -C {room} \
 status` and `git -C {room} reflog` may already show an index or HEAD your copy moved — undo it there, because that room's tip is \

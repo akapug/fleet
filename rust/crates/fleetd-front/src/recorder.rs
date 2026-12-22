@@ -1,7 +1,7 @@
 
 use crate::settings::{until_view, SETTINGS_FILE};
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular, replace_unsynced, ReplaceOptions};
 use fleetd_infra::pyjson::{dumps, dumps_spaced, PyJson};
 use fleetd_infra::regex::{python, Regex};
 use fleetd_infra::time::civil_from_days;
@@ -615,8 +615,11 @@ impl Writer {
         loop {
             let (batch, gap) = {
                 let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                while q.items.is_empty() && !q.closed && read_at.elapsed() < period {
-                    q = self.shared.ready.wait_timeout(q, period).unwrap_or_else(|e| e.into_inner()).0;
+                while q.items.is_empty() && !q.closed {
+                    let Some(remaining) = period.checked_sub(read_at.elapsed()).filter(|d| !d.is_zero()) else {
+                        break;
+                    };
+                    q = self.shared.ready.wait_timeout(q, remaining).unwrap_or_else(|e| e.into_inner()).0;
                 }
                 if q.closed && q.items.is_empty() {
                     return;
@@ -626,32 +629,54 @@ impl Writer {
                 q.busy = !batch.is_empty();
                 (batch, std::mem::take(&mut q.gap))
             };
-            if read_at.elapsed() >= period {
+            let tick_due = read_at.elapsed() >= period;
+            self.step(batch, gap, tick_due);
+            if tick_due {
                 read_at = Instant::now();
-                self.tick(now());
-            }
-            if gap > 0 {
-                self.write(now(), vec![("gap", PyJson::int(gap as i64)), ("why", PyJson::str("the queue was full"))]);
-            }
-            for (at, offer) in batch {
-                let doc = self.record(offer);
-                self.write(at, doc);
             }
             self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
         }
     }
 
-    /// Every SETTINGS_S: read the settings again and, while on, rewrite the receipt.
-    fn tick(&mut self, now: f64) {
+    /// Execute one writer pass: when a tick is due, refresh settings before writing so a live
+    /// rollback (`cap = 0`) takes effect before the batch lands, write the drained gap/batch, then
+    /// rewrite the canary receipt so the receipt reflects the calls just written in this pass.
+    fn step(&mut self, batch: Vec<(f64, Offer)>, gap: u64, tick_due: bool) {
+        if tick_due {
+            self.refresh_knobs();
+        }
+        if gap > 0 {
+            self.write(now(), vec![("gap", PyJson::int(gap as i64)), ("why", PyJson::str("the queue was full"))]);
+        }
+        for (at, offer) in batch {
+            let doc = self.record(offer);
+            self.write(at, doc);
+        }
+        if tick_due {
+            self.tick_canary(now());
+        }
+    }
+
+    fn refresh_knobs(&mut self) {
         self.knobs = Knobs::read(&self.shared.paths.settings);
         self.shared.on.store(self.knobs.cap > 0, Ordering::Relaxed);
         self.shared.allow_len.store(self.knobs.allow.len(), Ordering::Relaxed);
         self.shared.cap_bytes.store(self.knobs.cap, Ordering::Relaxed);
+    }
+
+    fn tick_canary(&mut self, now: f64) {
         if self.knobs.cap > 0 {
             self.canary(now);
         } else {
             self.canary_last = None;
         }
+    }
+
+    /// Every SETTINGS_S: read the settings again and, while on, rewrite the receipt.
+    #[cfg(test)]
+    fn tick(&mut self, now: f64) {
+        self.refresh_knobs();
+        self.tick_canary(now);
     }
 
     fn allowed(&self, op: &str, member: &str) -> bool {
@@ -857,7 +882,9 @@ impl Writer {
             .ok()
             .filter(|f| f.metadata().is_ok_and(|m| m.is_file()));
         if self.file.as_mut().is_some_and(|f| f.write_all(header.as_bytes()).is_ok()) {
-            if replace_atomic(&folder.join(format!("{hour}.pack.json")), index.as_bytes(), ReplaceOptions { mode: 0o600 }).is_err() {
+            // Advisory sidecar beside the unsynced hour journal: atomic rename avoids torn reads
+            // without forcing two fsync barriers per rotation (matching pk.atomic_write).
+            if replace_unsynced(&folder.join(format!("{hour}.pack.json")), index.as_bytes(), ReplaceOptions { mode: 0o600 }).is_err() {
                 self.shared.bump("writer_errors", 1);
             }
         } else {
@@ -946,14 +973,16 @@ impl Writer {
             ("window_start", window_start.clone()),
         ]);
         let mark = serde_json::json!({"producer": PRODUCER, "window_start": serde_json::from_str::<Value>(&dumps(&window_start)).unwrap_or(Value::Null)});
+        // Periodic telemetry receipt and its producer mark: atomic rename prevents torn reads
+        // without stalling the writer thread on two fsyncs per tick under host I/O pressure.
         if began.as_ref() != mark.get("window_start") {
             let _ = fs::DirBuilder::new().mode(0o700).recursive(true).create(&self.shared.paths.folder);
-            let _ = replace_atomic(&mark_path, mark.to_string().as_bytes(), ReplaceOptions { mode: 0o600 });
+            let _ = replace_unsynced(&mark_path, mark.to_string().as_bytes(), ReplaceOptions { mode: 0o600 });
         }
         if let Some(parent) = receipt.parent() {
             let _ = fs::DirBuilder::new().mode(0o700).recursive(true).create(parent);
         }
-        let _ = replace_atomic(&receipt, dumps_spaced(&doc).as_bytes(), ReplaceOptions { mode: 0o600 });
+        let _ = replace_unsynced(&receipt, dumps_spaced(&doc).as_bytes(), ReplaceOptions { mode: 0o600 });
     }
 }
 
@@ -1428,6 +1457,60 @@ mod tests {
         assert_eq!(hour_of(0.0), "19700101T00");
         assert_eq!(hour_of(1_800_000_000.0), "20270115T08");
         assert!(is_hour("20270115T08.jsonl") && !is_hour("20270115T08.pack.json"));
+    }
+
+    #[test]
+    fn recorder_metadata_writes_do_not_fsync() {
+        const CHILD: &str = "FLEET_RECORDER_NO_FSYNC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Run alone in a child process so sibling unit tests cannot bump the process-wide synced_replaces counter.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "recorder::tests::recorder_metadata_writes_do_not_fsync", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{}\n{stdout}\n{stderr}",
+                output.status
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let rig = rig("nofsync", full_day());
+        let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
+        let at = 1_800_000_000.0;
+        let before = fleetd_infra::fs::synced_replaces();
+        w.write(at, vec![("op", PyJson::str("ping"))]);
+        w.tick(at);
+        w.tick(at + 5.0);
+        let delta = fleetd_infra::fs::synced_replaces() - before;
+        assert_eq!(delta, 0, "recorder metadata writes (pack.json, producer mark, canary receipt) must not fsync, saw {delta} synced_replaces");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&rig.paths().folder.join(format!("{}.pack.json", hour_of(at)))), 0o600);
+        assert_eq!(mode(&rig.paths().folder.join(PRODUCER_MARK)), 0o600);
+        assert_eq!(mode(rig.paths().receipt.as_ref().unwrap()), 0o600);
+        assert_eq!(rig.receipt()["calls"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn a_due_tick_reports_the_batch_drained_in_the_same_pass() {
+        let rig = rig("tickbatch", full_day());
+        let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
+        let at = 1_800_000_000.0;
+        let batch: Vec<(f64, Offer)> = (0..10).map(|n| (at + n as f64 * 0.001, ping(n))).collect();
+        w.step(batch, 0, true);
+        assert_eq!(rig.receipt()["calls"].as_u64(), Some(10), "canary receipt must reflect the batch drained in the same due-tick pass");
+        // Live rollback (cap = 0) still takes effect BEFORE writing the batch when a tick is due.
+        fs::write(rig.dir.join(SETTINGS_FILE), serde_json::json!({DAY_BYTES_KEY: 0, FULL_DAY_KEY: true}).to_string()).unwrap();
+        let rolled_back = vec![(at + 1.0, ping(10))];
+        w.step(rolled_back, 0, true);
+        assert!(!w.shared.on.load(Ordering::Relaxed));
+        assert_eq!(w.shared.count("written_calls"), 10);
+        assert_eq!(w.shared.count("dropped_cap"), 1);
+        assert!(w.canary_last.is_none());
     }
 }
 

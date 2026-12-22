@@ -138,7 +138,7 @@ fn key(m: &Value) -> String {
     text(&m["key"])
 }
 
-fn drain_order(cfg: &Cfg, rows: &[Row], sizes: &BTreeMap<String, f64>) -> Vec<Row> {
+pub(crate) fn drain_order(cfg: &Cfg, rows: &[Row], sizes: &BTreeMap<String, f64>) -> Vec<Row> {
     let reset = |r: &Row| (n(&r.1["reset_at"]).is_none(), n(&r.1["reset_at"]).unwrap_or(0.0), text(&r.0["label"]));
     let mut keys = rows.to_vec();
     if cfg.drain_order == "most_headroom" {
@@ -1259,7 +1259,7 @@ mod hardening_tests {
         assert_eq!(basis["carried_age_s"], json!({"aaaaaaaaaaaaaaaa": 7200.0}));
     }
 
-    /// fleet-seats-expert privacy finding on the promised-reset weighting: member_logins keys are the login's
+    /// demo-expert privacy finding on the promised-reset weighting: member_logins keys are the login's
     /// one-way digest (credhomes::login_digest), never the login itself — account emails are private.
     #[test]
     fn member_logins_publish_only_login_digests_never_the_login() {

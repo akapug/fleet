@@ -192,8 +192,8 @@ func TestTheEnrolDoorRunsOnlyForASeatWithNoKey(t *testing.T) {
 }
 
 func TestAUnitNeverTakesASeatKeyByName(t *testing.T) {
-	global := placeRig(t, "fleet-front-expert", "morph-node")
-	key, name, why := placeKey(unitCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-front-expert"}))
+	global := placeRig(t, "demo-front", "morph-node")
+	key, name, why := placeKey(unitCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "demo-front"}))
 	if key != "" || name != "" {
 		t.Fatalf("a unit declaring a seat name took key=%q name=%q", key, name)
 	}
@@ -207,7 +207,7 @@ func TestAUnitNeverTakesASeatKeyByName(t *testing.T) {
 	if key, _, _ := placeKey(loginSession, global, envOf(map[string]string{"FLEET_CHAT_NAME": "morph-node"})); key != keyOf(global, "morph-node") {
 		t.Fatalf("a login shell declaring its seat lost its key: %q", key)
 	}
-	if key, _, _ := placeKey(paneCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-front-expert"})); key != keyOf(global, "fleet-front-expert") {
+	if key, _, _ := placeKey(paneCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "demo-front"})); key != keyOf(global, "demo-front") {
 		t.Fatalf("a seat pane declaring its name lost its key: %q", key)
 	}
 }

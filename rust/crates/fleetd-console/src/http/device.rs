@@ -4,8 +4,9 @@
 //! constrains cooperating agents but is not evidence of a human at the keyboard.
 use super::{cookie_for_listener, cookie_value, token_equal, Console, HttpRequest, HttpResponse};
 use crate::listen::ListenerKind;
+use fleetd_infra::device_map;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -44,31 +45,13 @@ pub(super) type Lookup = Arc<dyn Fn(SocketAddr) -> Option<DeviceMatch> + Send + 
 pub enum DeviceMatch {
     Verified(OwnerDevice),
     MissingWorker(String),
+    Unidentified(&'static str),
 }
 
 pub struct OwnerDevice {
     pub(super) binding: String,
     /// The daemon's current name for it, to show its owner. It admits nothing: `binding` does.
     pub(super) name: String,
-}
-
-fn pairs<'a>(map: &'a Map<String, Value>, key: &str) -> Option<BTreeMap<&'a str, &'a str>> {
-    let mut pairs = BTreeMap::new();
-    for entry in map.get(key)?.as_array()? {
-        let (left, id) = entry.as_str()?.split_once('/')?;
-        if left.is_empty()
-            || left.contains(char::is_whitespace)
-            || left.contains(char::is_control)
-            || id.is_empty()
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            || pairs.insert(id, left).is_some()
-        {
-            return None;
-        }
-    }
-    Some(pairs)
 }
 
 impl OwnerDevice {
@@ -79,9 +62,15 @@ impl OwnerDevice {
         workers: &BTreeSet<String>,
         (login, id, name): (String, String, String),
     ) -> Option<DeviceMatch> {
-        let owners = pairs(settings, "console.owner_devices")?;
-        let excluded = pairs(settings, "console.worker_devices")?;
-        if owners.get(id.as_str()).copied() != Some(login.as_str())
+        let owners = device_map::pairs(settings.get("console.owner_devices"));
+        let excluded = device_map::pairs(settings.get(device_map::KEY))?;
+        let hand_listed = owners.as_ref().is_some_and(|o| o.get(id.as_str()).copied() == Some(login.as_str()));
+        let owner_login = login_ok(settings, &login);
+        // The hand list stays an override: when `console.owner_devices` is set and malformed,
+        // the console refuses every device exactly as before the login list existed.
+        let list_malformed = settings.contains_key("console.owner_devices") && owners.is_none();
+        if list_malformed
+            || !(hand_listed || owner_login)
             || excluded.contains_key(id.as_str())
             || name.is_empty()
             || name.len() > 255
@@ -103,6 +92,24 @@ impl OwnerDevice {
             name,
         }))
     }
+}
+
+fn login_ok(settings: &Map<String, Value>, login: &str) -> bool {
+    let Some(arr) = settings.get("console.owner_logins").and_then(Value::as_array) else {
+        return false;
+    };
+    arr.iter().any(|word| {
+        let Some(word) = word.as_str() else { return false };
+        let word = word.trim();
+        !word.is_empty()
+            && !word.contains(char::is_whitespace)
+            && !word.contains(char::is_control)
+            && word == login
+    })
+}
+
+pub fn unidentified(why: &'static str) -> DeviceMatch {
+    DeviceMatch::Unidentified(why)
 }
 
 impl Console {
@@ -264,5 +271,5 @@ fn same_page(request: &HttpRequest, listener: ListenerKind) -> bool {
             .header("content-type")
             .and_then(|v| v.split(';').next())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
-            || super::voice_stt_audio_request(request))
+            || super::voice_audio_request(request))
 }

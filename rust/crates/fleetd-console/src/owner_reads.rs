@@ -217,13 +217,16 @@ fn read_burn_families(store: &DecisionStore) -> Result<Value, (u16, String)> {
 /// reads for the door and `capacity set`; this door cannot depend on that crate, so it reads the key itself.
 fn uncapped_width(settings: &Map<String, Value>) -> Option<i64> {
     const KEY: &str = "subagent_cap.declared_uncapped_width";
-    if let Some(n) = settings.get(KEY).and_then(Value::as_i64) {
-        return Some(n);
+    // A setting that is present but no count is UNREAD (the door's own `as_u64` read), never the shipped default as if set
+    // and never the malformed number itself: only an absent key falls to the catalog.
+    if let Some(v) = settings.get(KEY) {
+        return v.as_u64().and_then(|n| i64::try_from(n).ok());
     }
     // Else the shipped catalog's default (12): the same key fleetd-planner's Settings reads when no override saved it.
     fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
         .default_of(KEY)
-        .and_then(|v| val::to_serde(v).as_i64())
+        .and_then(|v| val::to_serde(v).as_u64())
+        .and_then(|n| i64::try_from(n).ok())
 }
 
 fn parse_word_cap(words: &[String], name: &str, now_s: i64, uncapped: Option<i64>) -> Option<(Option<i64>, String)> {

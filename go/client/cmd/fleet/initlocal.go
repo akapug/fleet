@@ -150,6 +150,28 @@ func registryProject(globalDir, checkout string) string {
 	return ""
 }
 
+// initLocalProcesses is every process and its command, one a line (a test seam).
+var initLocalProcesses = func() string {
+	out, _ := exec.Command("ps", "-ax", "-o", "pid=", "-o", "args=").Output()
+	return string(out)
+}
+
+// olderFabd is the process that serves root from another release than ours and that release's name, "" when none does. A
+// fabd this client started names its release in its own command; one a service started from `live` does not, and is not told.
+func olderFabd(root, release string) (pid, runs string) {
+	for _, line := range strings.Split(initLocalProcesses(), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 || !strings.HasSuffix(line, "/bin/fabd --state-root "+root+" serve") {
+			continue
+		}
+		at := filepath.Dir(filepath.Dir(f[1]))
+		if filepath.Base(filepath.Dir(at)) == "releases" && at != release {
+			return f[0], filepath.Base(at)
+		}
+	}
+	return "", ""
+}
+
 // initLocal is the command body: returns the exit status (never os.Exit itself, so tests drive it).
 func initLocal(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fab init-local", flag.ContinueOnError)
@@ -275,6 +297,9 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 	marker := filepath.Join(clientRoot, ".init-local.json")
 	if _, err := os.Stat(marker); err == nil {
 		fmt.Fprintf(stdout, "Fab is already set up: fabd at %s, project %s, client root %s; nothing changed.\n", root, project, clientRoot)
+		if pid, runs := olderFabd(root, release); pid != "" {
+			fmt.Fprintf(stdout, "It still runs the release from before your update (%.12s). Once its jobs have ended: kill %s, then run this again.\n", runs, pid)
+		}
 		fmt.Fprintf(stdout, "Run a job from this checkout: fab test -- sh -c 'echo hello from fab'\n")
 		return 0
 	}

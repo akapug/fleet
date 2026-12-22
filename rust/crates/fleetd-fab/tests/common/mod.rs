@@ -72,20 +72,10 @@ pub fn close_for_restart(svc: FabService, root: &Path) {
     );
 }
 
-/// Multiplier derived from the node's measured `FAB_CORE_SPEED` (never tighter than 1.0x).
-pub fn speed_scale() -> f64 {
-    let speed = std::env::var("FAB_CORE_SPEED")
-        .ok()
-        .and_then(|t| t.trim().parse::<f64>().ok())
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or(1.0);
-    (1.0 / speed).clamp(1.0, 20.0)
-}
-
-/// Scale a wall/CPU time bound by `FAB_CORE_SPEED` so tests keep their exact bound on 1.0 nodes
-/// and still allow slower workers to finish (for example, at 0.28 times the reference speed).
+/// Scale a wall/CPU time bound by `FAB_CORE_SPEED` (fleetd_infra::time::scaled_wall) so tests keep their exact bound on
+/// 1.0 nodes and still allow slower workers to finish (for example, at 0.28 times the reference speed).
 pub fn scale_duration(base: Duration) -> Duration {
-    Duration::from_secs_f64(base.as_secs_f64() * speed_scale())
+    fleetd_infra::time::scaled_wall(base, fleetd_infra::time::node_core_speed())
 }
 
 /// Follow `job_id` of `project` through `call` (one job.wait request in, its answer out) until `until` holds for the job, the job is
@@ -221,4 +211,11 @@ pub fn prior_fabc() -> PathBuf {
         })
         .clone()
         .unwrap_or_else(|why| panic!("prior's fabc client: {why}"))
+}
+
+/// State a device for each of `hosts` in the settings of the fleet home `fleet`, so a fabd served with it enrols them.
+pub fn map_workers(fleet: &Path, hosts: &[&str]) {
+    let pairs: Vec<String> = hosts.iter().enumerate().map(|(n, host)| format!("{host}/nDevice{n}")).collect();
+    std::fs::create_dir_all(fleet.join("_global")).expect("fleet global dir");
+    std::fs::write(fleet.join("_global/settings.json"), serde_json::json!({ "console.worker_devices": pairs }).to_string()).expect("fleet settings");
 }

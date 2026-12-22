@@ -1,6 +1,6 @@
 {
   "unit": "normalized code lines (checks/README.md): non-blank lines of .rs files outside comments, less #[cfg(test)] modules and the crate's tests/, benches/ and examples/ folders",
-  "source": "PLAN.md 'Duties and size budgets', the 12-03 sizing meld: each budget is the top of the duty's converged range",
+  "source": "duty size budget table",
   "raise": "each budget is the crate's reviewed threshold, an explicit number: growth past it is a warning in checks/run, never a red; a review that accepts a new size raises it only with a budget admission, checks/admissions/budget/<id>.json {id, crate, delta, base, date, why}; the project total is derived from the crates",
   "duties": [
     {
@@ -34,9 +34,16 @@
     {
       "duty": 4,
       "crate": "fleetd-gates",
-      "what": "gates, land, Judge, keeper, pushhook",
+      "what": "gates, land, keeper, pushhook",
       "owner": "example",
-      "budget": 33700
+      "budget": 29700
+    },
+    {
+      "duty": 4,
+      "crate": "fleetd-judge",
+      "what": "Judge, snapshot runner, land queue, land coordinator",
+      "owner": "example",
+      "budget": 4000
     },
     {
       "duty": 5,

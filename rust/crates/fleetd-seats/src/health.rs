@@ -159,15 +159,19 @@ fn span(tail: &str) -> Option<(i64, &str)> {
     let (mut rest, mut total) = (tail.trim_start(), None::<i64>);
     loop {
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let mult = match rest[digits..].trim_start().chars().next().filter(|_| digits > 0) {
-            Some('d') => 86_400,
-            Some('h') => 3600,
-            Some('m') => 60,
-            Some('s') => 1,
-            _ => return total.map(|total| (total, rest)),
+        if digits == 0 { return total.map(|total| (total, rest)); }
+        // Match the whole unit: "2 days 3 hours" is not just two days, and months are not minutes.
+        let suffix = rest[digits..].trim_start();
+        let n = suffix.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let mult = match &suffix[..n] {
+            "d" | "day" | "days" => 86_400,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            _ => return None,
         };
         total = Some(total.unwrap_or(0).checked_add(rest[..digits].parse::<i64>().ok()?.checked_mul(mult)?)?);
-        rest = rest[digits..].trim_start()[1..].trim_start();
+        rest = suffix[n..].trim_start();
     }
 }
 
@@ -310,25 +314,168 @@ fn until_stamp(text: &str) -> Option<&str> {
     None
 }
 
+struct ResetClock {
+    hour: i64,
+    minute: i64,
+    zone: Option<String>,
+    end: usize,
+    raw: String,
+    is_dated: bool,
+    is_at: bool,
+    date_ymd: Option<(i64, i64, i64)>,
+}
+
+/// Decode the pane and refusal clock once; their rules for a past clock differ.
+fn reset_clock(wall: &str, dated_rx: &fleetd_infra::regex::Regex, clock_rx: &fleetd_infra::regex::Regex) -> Result<Option<ResetClock>, String> {
+    let dated_cap = dated_rx.captures(wall);
+    let clock_cap = if dated_cap.is_none() { clock_rx.captures(wall) } else { None };
+    if dated_cap.is_none() && clock_cap.is_none() { return Ok(None); }
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let (hour_raw, minute, half, zone, m_end, m_raw, is_dated, is_at, date_ymd) = if let Some(c) = dated_cap {
+        let mo = c.get(1).and_then(|m| MONTHS.iter().position(|w| w.eq_ignore_ascii_case(m.as_str()))).map(|i| (i + 1) as i64);
+        let d = c.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
+        (
+            c.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
+            c.get(4).and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
+            c.get(5).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default(),
+            c.get(6).map(|m| m.as_str().trim().to_owned()),
+            c.get(0).unwrap().end(), c.get(0).unwrap().as_str().trim().to_owned(),
+            true, false, mo.zip(d).map(|(mo, d)| (0, mo, d)),
+        )
+    } else {
+        let c = clock_cap.unwrap();
+        let ymd = c.name("y").zip(c.name("mo")).zip(c.name("d")).map(|((y, mo), d)| (
+            y.as_str().parse().unwrap_or(0), mo.as_str().parse().unwrap_or(0), d.as_str().parse().unwrap_or(0),
+        ));
+        (
+            c.name("h").and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
+            c.name("m").and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
+            c.name("half").map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default(),
+            c.name("zone").map(|m| m.as_str().trim().to_owned()),
+            c.get(0).unwrap().end(), c.get(0).unwrap().as_str().trim().to_owned(),
+            false, c.name("at").is_some() || c.name("at2").is_some(), ymd,
+        )
+    };
+    if !(1..=12).contains(&hour_raw) || !(0..=59).contains(&minute) {
+        return Err(format!("the reset clause names no wall clock ({m_raw})"));
+    }
+    let hour = (if hour_raw == 12 { 0 } else { hour_raw }) + if half == "p" { 12 } else { 0 };
+    Ok(Some(ResetClock { hour, minute, zone, end: m_end, raw: m_raw, is_dated, is_at, date_ymd }))
+}
+
+/// How far behind the ending a printed reset clock may be and still be the one that just passed.
+const JUST_PASSED_S: f64 = 3600.0;
+
+/// A short clock in an error is relative to the observation, unlike a pane that can stay up past its reset.
+/// Share the pane grammars, but choose the next local day/year before converting (tomorrow's offset can differ).
+fn next_reset_clock(clause: &str, now: f64, fallback: Option<&str>) -> Option<f64> {
+    use fleetd_infra::time::{Zone, civil_from_days, days_from_civil};
+    let dated = fleetd_infra::regex::python(DATED_RESET_RE).ok()?;
+    let clock = fleetd_infra::regex::python(RESET_CLOCK_RE).ok()?;
+    let ResetClock { hour, minute, zone: printed, end, raw, is_dated, date_ymd, .. } = reset_clock(clause, &dated, &clock).ok()??;
+    if !clause.starts_with(&raw) || (is_dated && date_ymd.is_none()) { return None; }
+    let tail = &clause[end..];
+    let name = if let Some(zone) = printed.as_deref() {
+        zone.trim()
+    } else if let Some(token) = fleetd_infra::regex::python(ZONE_TOKEN_RE).ok()?.captures(tail) {
+        if !matches!(token[1].to_ascii_uppercase().as_str(), "UTC" | "GMT" | "Z") { return None; }
+        "UTC"
+    } else {
+        if tail.trim_start().starts_with(['(', '+', '-']) { return None; }
+        fallback?
+    };
+    let tz = Zone::load(std::path::Path::new(ZONEINFO_DIR), name).ok()?;
+    let t = now.floor() as i64;
+    let (year, month, day) = tz.date_at(t);
+    if !(1..=9999).contains(&year) { return None; }
+    let passed = hour * 3600 + minute * 60 <= (t + tz.offset_at(t)).rem_euclid(86_400);
+    // The ending is stamped after the provider answered: a clock just behind it is the reset that just passed (the
+    // caller reads it as passed), never the same clock tomorrow; a page's month and day name the nearest such date,
+    // so "Jan 2" read on Dec 31 is next year's and a date just behind is not a year's rest.
+    let (y, mo, d) = match date_ymd {
+        Some((_, m, d)) if is_dated => {
+            let gap = |y: i64| local_to_utc(&tz, y, m, d, hour, minute).map_or(f64::INFINITY, |at| (at - now).abs());
+            ((year - 1)..=(year + 1)).min_by(|a, b| gap(*a).total_cmp(&gap(*b))).map(|y| (y, m, d))?
+        }
+        Some(date) => date,
+        None => {
+            let today = local_to_utc(&tz, year, month, day, hour, minute).filter(|at| now - at < JUST_PASSED_S);
+            civil_from_days(days_from_civil(year, month, day) + i64::from(passed && today.is_none()))
+        }
+    };
+    let at = local_to_utc(&tz, y, mo, d, hour, minute)?;
+    // Zone::wall_to_utc resolves spring gaps with the old offset. A skipped clock is not an instant.
+    let wall = days_from_civil(y, mo, d) * 86_400 + hour * 3600 + minute * 60;
+    (at as i64 + tz.offset_at(at as i64) == wall).then_some(at)
+}
+
+/// THE ONE RESET READING (wall refactor step 2a, docs-scratch/wall-model-1221.md): what a wall's own words say of its end.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reset {
+    NoWall,
+    Undated { banner: String },
+    Dated(f64),
+}
+
+/// A pane's wall read ([`pane_reset`], [`current_wall`]) as its [`Reset`].
+pub fn reset_of(read: &WallReset) -> Reset {
+    match (&read.banner, read.at, read.stated) {
+        (None, _, _) => Reset::NoWall,
+        (Some(_), Some(at), _) => Reset::Dated(at),
+        (Some(_), None, Some(at)) if read.passed => Reset::Dated(at),
+        (Some(banner), _, _) => Reset::Undated { banner: banner.clone() },
+    }
+}
+
+pub fn reset_of_text(text: &str, now: f64, zone: Option<&str>) -> Reset {
+    text_reset(text, now, zone, true)
+}
+
 pub fn dated_wait(text: &str, now: f64, zone: Option<&str>) -> (Option<f64>, Option<String>) {
+    ahead(reset_of_text(text, now, zone), now)
+}
+
+fn ahead(reset: Reset, now: f64) -> (Option<f64>, Option<String>) {
+    match reset {
+        Reset::Dated(at) if at > now => (Some(at), None),
+        Reset::Undated { banner } => (None, Some(banner)),
+        Reset::Dated(_) | Reset::NoWall => (None, None),
+    }
+}
+
+/// Turn endings already combine durations with the proxy's own deadline in `stated_end`.
+/// Only calendar deadlines get the configured grace there. Both readers reject malformed waits.
+fn text_reset(text: &str, now: f64, zone: Option<&str>, include_duration: bool) -> Reset {
     if let Some(stamp) = until_stamp(text) {
         return match rfc3339(stamp) {
-            Some(at) => (Some(at).filter(|at| *at > now), None),
-            None => (None, Some(format!(
+            Some(at) => Reset::Dated(at),
+            None => Reset::Undated { banner: format!(
                 "its dated wait (until {}) is no instant this reader can read",
                 stamp.chars().take(40).collect::<String>()
-            ))),
+            ) },
         };
     }
     if fleetd_infra::regex::python(STATED_AT_RE).is_ok_and(|rx| rx.is_match(text)) {
-        let got = stated_reset(text, zone, now);
-        return match (got.at, got.zone) {
-            (Some(at), _) => (Some(at), None),
-            (None, Some(_)) => (None, None),
-            (None, None) => (None, Some(got.why)),
+        // Read with no clock, so a stamp that passed is its instant, not "passed".
+        let got = stated_reset(text, zone, f64::NEG_INFINITY);
+        return got.at.map_or(Reset::Undated { banner: got.why }, Reset::Dated);
+    }
+    // Do not take over a proxy's singular `reset in` or Devin's `reset in ... (at ... UTC)`.
+    let short = fleetd_infra::regex::python(r"(?i)\bresets\s+(?:(in\b)|at\b|(?:[a-z]{3}\s+)?[0-9])").unwrap();
+    for c in short.captures_iter(text) {
+        let at = if let Some(prefix) = c.get(1) {
+            let seconds = span(&text[prefix.end()..].to_ascii_lowercase()).map(|(s, _)| s);
+            if !include_duration && seconds.is_some() { continue; }
+            seconds.map(|s| now + s as f64)
+        } else {
+            next_reset_clock(&text[c.get(0).unwrap().start()..], now, zone)
+        };
+        return match at {
+            Some(at) if at.is_finite() => Reset::Dated(at),
+            _ => Reset::Undated { banner: "the refusal's reset names no readable duration or zoned clock".into() },
         };
     }
-    (None, None)
+    Reset::NoWall
 }
 
 /// Match `<head>\W+(\d+)` after any of `heads` (case-insensitive), returning the number.
@@ -1731,7 +1878,9 @@ pub fn turn_reading(
             };
             if kind == "rate limit" {
                 let zone = got.provider.as_deref().and_then(|p| vendor_zone(p, &settings.vendor_reset_zone));
-                let (dated, unreadable) = dated_wait(&full, now, zone.as_deref());
+                // The ending, not this tick, fixes the omitted date/year. Re-reading a wall after
+                // midnight or during grace must neither roll it forward nor lose the grace.
+                let (dated, unreadable) = ahead(text_reset(&full, at, zone.as_deref(), false), at);
                 walled = dated;
                 if let Some(why) = unreadable.filter(|_| !structured) { hold_unread = Some(why); }
             }
@@ -1860,7 +2009,12 @@ fn aged(reading: Option<String>, age: f64) -> Option<String> {
 type AnswerFn<'a> = &'a mut dyn FnMut(&str, &crate::cliprompt::Prompt) -> Result<String, String>;
 type PromptAnswer<'a> = Option<AnswerFn<'a>>;
 
-pub fn pane_reading<F, O>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, look: &mut F, owed: &mut O, answer: PromptAnswer<'_>) -> PaneRecord
+/// The seat's own turn sensor `pane_reading`/`look_now` take: the words of a turn running now (its hook record's BUSY or
+/// WORKING, crate::gather::session_hook_turn), or `None` when its hooks do not say so.
+pub type LiveTurn<'a> = Option<&'a mut dyn FnMut() -> Option<String>>;
+
+#[allow(clippy::too_many_arguments)]
+pub fn pane_reading<F, O>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, look: &mut F, owed: &mut O, answer: PromptAnswer<'_>, live: LiveTurn<'_>) -> PaneRecord
 where
     F: FnMut() -> (Option<String>, Option<String>),
     O: FnMut() -> (Option<bool>, Option<String>),
@@ -1875,14 +2029,15 @@ where
             return out;
         }
     }
-    let got = look_now(watch, seat, now, settings, look, owed, answer);
+    let got = look_now(watch, seat, now, settings, look, owed, answer, live);
     watch.look.insert(seat.to_owned(), (now, got.clone()));
     let mut out = got;
     out.looked_s = 0.0;
     out
 }
 
-fn look_now<F, O>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, look: &mut F, owed: &mut O, mut answer: PromptAnswer<'_>) -> PaneRecord
+#[allow(clippy::too_many_arguments)]
+fn look_now<F, O>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, look: &mut F, owed: &mut O, mut answer: PromptAnswer<'_>, mut live: LiveTurn<'_>) -> PaneRecord
 where
     F: FnMut() -> (Option<String>, Option<String>),
     O: FnMut() -> (Option<bool>, Option<String>),
@@ -1912,6 +2067,13 @@ where
         watch.stuck.remove(seat);
         return benign("a prompt is on the pane");
     };
+    if kind == "frozen" || kind == "busy" {
+        if let Some(turn) = live.as_mut().and_then(|turn| turn()) {
+            watch.stuck.remove(seat);
+            let row = words.split_once(": ").map_or(words.as_str(), |(_, row)| row);
+            return benign(&format!("its own hooks read a turn running ({turn}), so its still pane is working, not stuck (its last row: {row})"));
+        }
+    }
     let mut words = words;
     if kind == "prompt" {
         if let Some(prompt) = shown {
@@ -2257,7 +2419,7 @@ pub fn doctor_skills_link(record: &serde_json::Map<String, serde_json::Value>, s
     use crate::home::SkillsLinkStatus as S;
     match status {
         S::Missing => Check { name: "skills-link".into(), verdict: FAULT.into(), detail: detail.to_owned(), remedy: "the existing census owner may create only the absent skills symlink".into(), would_do: None },
-        S::Noncanonical if record.get("harness").and_then(|v| v.as_str()) == Some(crate::recipe::VENDOR_CLI) => Check { name: "skills-link".into(), verdict: FAULT.into(), detail: format!("its skills folder does not resolve to the hub ({detail})"), remedy: "`fleet skills sync --apply` links it to the hub".into(), would_do: None },
+        S::Noncanonical if record.get("harness").and_then(|v| v.as_str()) == Some(crate::recipe::VENDOR_CLI) => Check { name: "skills-link".into(), verdict: FAULT.into(), detail: format!("its skills folder does not resolve to the hub ({detail})"), remedy: "move the link or folder there aside, then `fleet skills sync --apply` links it to the hub".into(), would_do: None },
         S::Ok => Check::new("skills-link", OK, detail.to_owned()),
         S::Noncanonical | S::Unknown => Check::new("skills-link", DOCTOR_UNKNOWN, detail.to_owned()),
     }
@@ -2446,6 +2608,9 @@ pub struct WallReset {
     pub why: String,
     pub banner: Option<String>,
     pub passed: bool,
+    /// The instant the clause names, ahead or passed (`at` holds it only while it is ahead): what [`reset_of`] reads a
+    /// passed reset as.
+    pub stated: Option<f64>,
 }
 
 /// The one ANSI stripper (fleetd_bones), shared with the empty-prompt reader.
@@ -2531,28 +2696,28 @@ fn countdown(rx: &fleetd_infra::regex::Regex, wall: &str, now: f64) -> Option<Wa
         finest = finest.min(mult);
         match n.checked_mul(mult).and_then(|s| total.checked_add(s)) {
             Some(t) => total = t,
-            None => return Some(WallReset { at: None, zone: None, why: format!("the limit line's countdown is no duration ({raw})"), banner: Some(wall), passed: false }),
+            None => return Some(WallReset { at: None, zone: None, why: format!("the limit line's countdown is no duration ({raw})"), banner: Some(wall), passed: false, stated: None }),
         }
     }
     let Some(h) = c.name("h") else {
         let at = now + total as f64;
-        return Some(WallReset { at: Some(at), zone: None, why: format!("resets in {total}s, counted from this read: {}", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: false });
+        return Some(WallReset { at: Some(at), zone: None, why: format!("resets in {total}s, counted from this read: {}", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: false, stated: Some(at) });
     };
     let num = |k: &str| c.name(k).and_then(|m| m.as_str().parse::<i64>().ok()).unwrap_or(0);
     let (hour, minute, second) = (h.as_str().parse::<i64>().unwrap_or(-1), num("mi"), num("se"));
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
-        return Some(WallReset { at: None, zone: None, why: format!("the reset clause names no wall clock ({raw})"), banner: Some(wall), passed: false });
+        return Some(WallReset { at: None, zone: None, why: format!("the reset clause names no wall clock ({raw})"), banner: Some(wall), passed: false, stated: None });
     }
     let (day, clock) = ((now.floor() as i64).div_euclid(86_400), hour * 3600 + minute * 60 + second);
     // The countdown is printed rounded to its finest unit, so the clock may lie up to one such unit (a minute at least) past it.
     let latest = now + (total + finest.max(60)) as f64;
     let Some(at) = [day + 1, day, day - 1].into_iter().map(|d| (d * 86_400 + clock) as f64).find(|at| *at <= latest) else {
-        return Some(WallReset { at: None, zone: None, why: format!("the reset clause names no instant this reader can date ({raw})"), banner: Some(wall), passed: false });
+        return Some(WallReset { at: None, zone: None, why: format!("the reset clause names no instant this reader can date ({raw})"), banner: Some(wall), passed: false, stated: None });
     };
     if at <= now {
-        return Some(WallReset { at: None, zone: Some("UTC".into()), why: format!("its reset {} (UTC) has passed", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: true });
+        return Some(WallReset { at: None, zone: Some("UTC".into()), why: format!("its reset {} (UTC) has passed", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: true, stated: Some(at) });
     }
-    Some(WallReset { at: Some(at), zone: Some("UTC".into()), why: format!("resets {} (UTC)", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: false })
+    Some(WallReset { at: Some(at), zone: Some("UTC".into()), why: format!("resets {} (UTC)", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: false, stated: Some(at) })
 }
 
 /// The window a timeless quota wall names (`daily`, `weekly`, `monthly`; [`QUOTA_WINDOW_RE`]), or None.
@@ -2573,9 +2738,9 @@ pub fn named_window(text: &str) -> Option<&'static str> {
 }
 
 pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Option<&str>, turn_end: Option<&str>) -> WallReset {
-    let none = |why: String, banner: Option<String>| WallReset { at: None, zone: None, why, banner, passed: false };
+    let none = |why: String, banner: Option<String>| WallReset { at: None, zone: None, why, banner, passed: false, stated: None };
     let ok = |at: f64, z: &str, banner: String| WallReset {
-        at: Some(at), zone: Some(z.to_owned()), why: format!("resets {} ({z})", crate::pytext::epoch_ts(at)), banner: Some(banner), passed: false,
+        at: Some(at), zone: Some(z.to_owned()), why: format!("resets {} ({z})", crate::pytext::epoch_ts(at)), banner: Some(banner), passed: false, stated: Some(at),
     };
     let (at_line, lines) = match wall_at(tail, pattern, turn_end) {
         Ok(v) => v,
@@ -2599,48 +2764,20 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
         wall.push(' ');
         wall.push_str(extra.trim());
     }
-    let dated_cap = dated_rx.captures(&wall);
-    let clock_cap = if dated_cap.is_none() { clock_rx.captures(&wall) } else { None };
-    if dated_cap.is_none() && clock_cap.is_none() {
+    let parsed = match reset_clock(&wall, &dated_rx, &clock_rx) {
+        Ok(parsed) => parsed,
+        Err(why) => return none(why, Some(wall)),
+    };
+    let Some(ResetClock { hour, minute, mut zone, end: m_end, raw: m_raw, is_dated, is_at, date_ymd }) = parsed else {
         if let Some(read) = countdown(&count_rx, &wall, now) {
             return read;
         }
         if let Some(span) = wait_in(&wall) {
             let at = now + span as f64;
-            return WallReset { at: Some(at), zone: None, why: format!("resets in {span}s, counted from this read: {}", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: false };
+            return WallReset { at: Some(at), zone: None, why: format!("resets in {span}s, counted from this read: {}", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: false, stated: Some(at) };
         }
         return none("the limit line prints no reset clause this reader can read".into(), Some(wall));
-    }
-    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-    let (hour_raw, minute, half, mut zone, m_end, m_raw, is_dated, is_at, date_ymd) = if let Some(c) = dated_cap {
-        let mo = c.get(1).and_then(|m| MONTHS.iter().position(|w| w.eq_ignore_ascii_case(m.as_str()))).map(|i| (i + 1) as i64);
-        let d = c.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
-        (
-            c.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
-            c.get(4).and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
-            c.get(5).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default(),
-            c.get(6).map(|m| m.as_str().trim().to_owned()),
-            c.get(0).unwrap().end(), c.get(0).unwrap().as_str().trim().to_owned(),
-            true, false, mo.zip(d).map(|(mo, d)| (0, mo, d)),
-        )
-    } else {
-        let c = clock_cap.unwrap();
-        let ymd = c.name("y").zip(c.name("mo")).zip(c.name("d")).map(|((y, mo), d)| (
-            y.as_str().parse().unwrap_or(0), mo.as_str().parse().unwrap_or(0), d.as_str().parse().unwrap_or(0),
-        ));
-        (
-            c.name("h").and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
-            c.name("m").and_then(|m| m.as_str().parse().ok()).unwrap_or(0),
-            c.name("half").map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default(),
-            c.name("zone").map(|m| m.as_str().trim().to_owned()),
-            c.get(0).unwrap().end(), c.get(0).unwrap().as_str().trim().to_owned(),
-            false, c.name("at").is_some() || c.name("at2").is_some(), ymd,
-        )
     };
-    if !(1..=12).contains(&hour_raw) || !(0..=59).contains(&minute) {
-        return none(format!("the reset clause names no wall clock ({m_raw})"), Some(wall));
-    }
-    let hour = (if hour_raw == 12 { 0 } else { hour_raw }) + if half == "p" { 12 } else { 0 };
     if !is_dated && zone.is_none() {
         if let Some(fz) = fallback_zone.filter(|s| !s.trim().is_empty()) {
             if let Some(tok) = ztok_rx.captures(&wall[m_end..]).and_then(|c| c.get(1)) {
@@ -2661,8 +2798,9 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
         let best = [now_y - 1, now_y, now_y + 1].into_iter()
             .filter_map(|y| local_to_utc(&tz, y, mo, d, hour, minute))
             .min_by(|a, b| (a - now).abs().total_cmp(&(b - now).abs()));
-        return match best.filter(|&at| at > now) {
-            Some(at) => ok(at, &zname, wall),
+        return match best {
+            Some(at) if at > now => ok(at, &zname, wall),
+            Some(at) => WallReset { at: None, zone: Some(zname.clone()), why: format!("its reset {} ({zname}) has passed", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: true, stated: Some(at) },
             None => none(format!("the reset clause names a day this reader cannot date ({m_raw})"), Some(wall)),
         };
     }
@@ -2672,7 +2810,7 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
             return none(format!("the reset clause names a day that is no date ({m_raw})"), Some(wall));
         };
         return if at <= now {
-            WallReset { at: None, zone: Some(zname.clone()), why: format!("its reset {} ({zname}) has passed", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: true }
+            WallReset { at: None, zone: Some(zname.clone()), why: format!("its reset {} ({zname}) has passed", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: true, stated: Some(at) }
         } else {
             ok(at, &zname, wall)
         };
@@ -2747,28 +2885,38 @@ pub fn wall_region(tail: &str, pattern: &str, window: usize) -> Result<String, S
     Ok(lines[at..].join("\n"))
 }
 
+/// The wall a pane states now, the one read every pane reader shares: a CLI with no turn-end line only in its current
+/// region ([`wall_region`]; a region that does not cut is no wall, said), its reset by [`pane_reset`].
+fn wall_read(screen: &str, pattern: Option<&str>, turn_end: Option<&str>, zone: Option<&str>, now: f64, window: usize) -> WallReset {
+    let region = match (turn_end, pattern) {
+        (None, Some(p)) => match wall_region(screen, p, window) {
+            Ok(region) => region,
+            Err(why) => return WallReset { at: None, zone: None, why, banner: None, passed: false, stated: None },
+        },
+        _ => screen.to_owned(),
+    };
+    pane_reset(&region, now, pattern, zone, turn_end)
+}
+
 pub fn tail_wall_state(tail: &str, pattern: &str, turn_end: Option<&str>, zone: Option<&str>, now: f64, window: usize) -> (&'static str, String) {
-    if let Some(te) = turn_end {
-        let reset = pane_reset(tail, now, Some(pattern), zone, Some(te));
-        if let Some(banner) = reset.banner.as_deref().filter(|_| !reset.passed) {
-            return (crate::state::LINE_REFUSING, format!("the pane shows: {banner}"));
-        }
-        return (crate::state::LINE_CLEAR, if reset.passed { reset.why } else { "its newest turn shows no wall".into() });
-    }
     let rx = match fleetd_infra::regex::python(pattern) {
         Ok(rx) => rx,
         Err(why) => return (crate::state::UNKNOWN, format!("the seat's wall pattern is no regex ({why})")),
     };
-    match wall_region(tail, pattern, window) {
-        Ok(region) => match rx.find(&region) {
-            Some(m) => {
-                // A wall whose own clock has passed is over even while it stays drawn (a Devin card stays until a line is typed).
-                let reset = pane_reset(&region, now, Some(pattern), zone, None);
-                if reset.passed { (crate::state::LINE_CLEAR, reset.why) } else { (crate::state::LINE_REFUSING, format!("the pane shows: {}", m.as_str())) }
-            }
-            None => (crate::state::LINE_CLEAR, "the pane tail shows no wall".into()),
-        },
-        Err(why) => (crate::state::LINE_CLEAR, why),
+    let read = wall_read(tail, Some(pattern), turn_end, zone, now, window);
+    match reset_of(&read) {
+        Reset::NoWall if turn_end.is_some() => (crate::state::LINE_CLEAR, "its newest turn shows no wall".into()),
+        Reset::NoWall => (crate::state::LINE_CLEAR, read.why),
+        Reset::Dated(at) if at <= now => (crate::state::LINE_CLEAR, read.why),
+        Reset::Dated(_) | Reset::Undated { .. } => {
+            let banner = read.banner.unwrap_or_default();
+            // A CLI with no turn-end line names the limit words its pattern matched, as the region read always has.
+            let shown = match turn_end {
+                Some(_) => banner.as_str(),
+                None => rx.find(&banner).map_or(banner.as_str(), |m| m.as_str()),
+            };
+            (crate::state::LINE_REFUSING, format!("the pane shows: {shown}"))
+        }
     }
 }
 
@@ -2801,11 +2949,8 @@ pub fn current_wall(record: &serde_json::Map<String, serde_json::Value>, setting
     let (pattern, turn_end) = (crate::recipe::wall_regex(record, settings).ok().flatten(), crate::recipe::turn_end(record));
     // A CLI with no turn-end line states only the wall in its current region: a banner newer output followed is an
     // earlier wall, never a new one.
-    let region = match (turn_end, pattern.as_deref()) {
-        (None, Some(p)) => wall_region(screen, p, wall_tail_lines(settings)).unwrap_or_default(),
-        _ => screen.to_owned(),
-    };
-    let mut reset = pane_reset(&region, now, pattern.as_deref(), crate::recipe::wall_zone(record, settings).ok().flatten().as_deref(), turn_end);
+    let zone = crate::recipe::wall_zone(record, settings).ok().flatten();
+    let mut reset = wall_read(screen, pattern.as_deref(), turn_end, zone.as_deref(), now, wall_tail_lines(settings));
     if let (None, false, Some(window), Some(meter)) = (reset.at, reset.passed, reset.banner.as_deref().and_then(quota_window), meter) {
         if let Some(at) = meter(&window).filter(|at| at.is_finite() && *at > now) {
             reset.why = format!("its pane states no time; its {window} meter reads its reset {}", crate::pytext::epoch_ts(at));
@@ -2815,16 +2960,17 @@ pub fn current_wall(record: &serde_json::Map<String, serde_json::Value>, setting
     reset
 }
 
-/// Evaluate a pane tail against the seat's wall regex, `Family::turn_end` and reset clock ([`tail_wall_state`]).
+/// Evaluate a pane tail against the seat's wall regex, `Family::turn_end` and reset clock ([`tail_wall_state`]), the
+/// same read and zone as [`current_wall`].
 pub fn pane_line_state(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn crate::recipe::Settings, tail: &str, now: f64) -> (&'static str, String) {
     let pattern = match crate::recipe::wall_regex(record, settings) {
         Ok(Some(p)) => p,
         Ok(None) => return (crate::state::LINE_CLEAR, "no wall pattern configured".into()),
         Err(err) => return (crate::state::UNKNOWN, format!("wall pattern unread: {err}")),
     };
-    let turn_end = crate::recipe::turn_end(record);
-    let zone = turn_end.and_then(|_| crate::recipe::wall_zone(record, settings).unwrap_or(None));
-    tail_wall_state(tail, &pattern, turn_end, zone.as_deref(), now, wall_tail_lines(settings))
+    // The zone every family's wall is read in, as [`current_wall`] reads it: one reader, one date.
+    let zone = crate::recipe::wall_zone(record, settings).unwrap_or(None);
+    tail_wall_state(tail, &pattern, crate::recipe::turn_end(record), zone.as_deref(), now, wall_tail_lines(settings))
 }
 
 /// A family meter's reset for a quota window (`daily`, `weekly`): the epoch it reads, or None when it reads none.
@@ -2937,14 +3083,14 @@ mod prompt_block_tests {
         let tail = tail.to_owned();
         let mut look = || (Some(tail.clone()), None);
         let mut owed = || (Some(true), None);
-        pane_reading(watch, "grok-seat", at, settings, &mut look, &mut owed, None)
+        pane_reading(watch, "grok-seat", at, settings, &mut look, &mut owed, None, None)
     }
 
     fn read_answer(watch: &mut PaneWatch, tail: &str, at: f64, settings: &PaneSettings, answer: AnswerFn<'_>) -> PaneRecord {
         let tail = tail.to_owned();
         let mut look = || (Some(tail.clone()), None);
         let mut owed = || (Some(true), None);
-        pane_reading(watch, "grok-seat", at, settings, &mut look, &mut owed, Some(answer))
+        pane_reading(watch, "grok-seat", at, settings, &mut look, &mut owed, Some(answer), None)
     }
 
     /// TOOTH: the captured grok permission screen, held still, reads blocked at the CLI's own question once `seats.prompt_stall_s` has passed — confirmed by one fresh re-read, the question named in the reading — while a composer, a working screen and transcript prose never read blocked.
@@ -3029,7 +3175,7 @@ mod prompt_block_tests {
         let tail = grok.to_owned();
         let mut look = || (Some(tail.clone()), None);
         let mut owed = || (Some(false), None);
-        let got = pane_reading(&mut watch, "grok-seat", 1000.0, &settings, &mut look, &mut owed, None);
+        let got = pane_reading(&mut watch, "grok-seat", 1000.0, &settings, &mut look, &mut owed, None, None);
         assert_eq!(got.reading.as_deref(), Some("no rows are owed to it"), "{got:?}");
         let bare = PaneSettings { prompts: Vec::new(), ..settings };
         let mut watch = PaneWatch::default();

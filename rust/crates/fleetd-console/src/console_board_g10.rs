@@ -1,6 +1,6 @@
 
 use crate::backing::PageData;
-use fleetd_infra::fs::{is_symlink_error, read_no_follow};
+use fleetd_infra::fs::read_no_follow;
 use fleetd_seats::fleetdrain;
 use fleetd_seats::nodedrain::{self, DIR, DRAINED, FAILED, RETURNED, RETURNING};
 use fleetd_seats::wake::Reader;
@@ -228,7 +228,7 @@ fn read_prev_boot(global: &Path, btime: u64) -> Result<Option<(String, u64)>, St
             continue;
         }
         let path = entry.path();
-        let (bytes, _) = read_no_follow(&path, MAX_BOOT_READY_BYTES, false)
+        let bytes = crate::backing::read_cached_bounded_bytes(&path, MAX_BOOT_READY_BYTES as usize)
             .map_err(|e| format!("boot-ready receipt {} unreadable: {e}", path.display()))?;
         let doc = fleetd_infra::json::decode_strict(&bytes)
             .map_err(|e| format!("boot-ready receipt {} corrupt: {e}", path.display()))?;
@@ -527,12 +527,14 @@ pub(crate) fn read_boot_ready(global: &Path, proc_root: &Path) -> Value {
         Ok(_) => {}
     }
 
-    let bytes = match read_no_follow(&latest, MAX_BOOT_READY_BYTES, false) {
-        Ok((b, _)) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return boot_ready_missing(&basis),
-        Err(e) if is_symlink_error(&e) => {
-            return boot_ready_unknown(&basis, format!("symlinked boot-ready receipt refused: {basis}"));
-        }
+    // A symlinked receipt is refused by name before the stat-keyed cached read (which would report the refused open
+    // as plain IO); the receipt itself is read on every /progress draw, so an unchanged one costs one stat.
+    if std::fs::symlink_metadata(&latest).is_ok_and(|m| m.file_type().is_symlink()) {
+        return boot_ready_unknown(&basis, format!("symlinked boot-ready receipt refused: {basis}"));
+    }
+    let bytes = match crate::backing::read_cached_bounded_bytes(&latest, MAX_BOOT_READY_BYTES as usize) {
+        Ok(b) => b,
+        Err(crate::backing::ReadError::NotFound) => return boot_ready_missing(&basis),
         Err(e) => {
             return boot_ready_unknown(&basis, format!("boot-ready receipt unreadable ({basis}): {e}"));
         }
@@ -890,8 +892,12 @@ pub(crate) fn draw_drain_summary(v: &Value) -> String {
 }
 
 pub(crate) fn draw_culture_summary(v: &Value) -> String {
+    const HTML_SUMMARY_MAX: usize = 240;
     let verdict = v.get("verdict").and_then(Value::as_str).unwrap_or("UNKNOWN");
     match v.get("summary").and_then(Value::as_str) {
+        Some(s) if s.chars().count() > HTML_SUMMARY_MAX => {
+            format!("{verdict}: {}…", clip_str(s, HTML_SUMMARY_MAX - 1))
+        }
         Some(s) => format!("{verdict}: {s}"),
         None => verdict.to_owned(),
     }
@@ -1579,7 +1585,7 @@ mod tests {
         let cult_r2 = gate10_reading_by_label(&doc2["data"], "every live seat carries its full fleet culture");
         assert_eq!(cult_r2["ok"], json!(true), "planted seat culture must PASS over HTTP: {cult_r2}");
 
-        let (st_html, html) = http_get(&make_console(), "/progress");
+        let (st_html, html) = http_get(&make_console(), "/progress?tab=readings");
         assert_eq!(st_html, 200);
         assert!(html.contains("hub drain") && html.contains("node drain") && html.contains("seat culture"), "{html}");
 
@@ -1622,7 +1628,7 @@ mod tests {
             assert_eq!(answer.rc, 0, "{:?}", answer.notes);
             let verb: Value = serde_json::from_str(&answer.lines[0]).unwrap();
             assert_eq!(verdicts(&verb["gates"]), page_verdicts, "fleet q goal --json and the page grade alike");
-            let (_, html) = http_get(&console, BOARD_PAGE.path);
+            let (_, html) = http_get(&console, &format!("{}?tab=gates", BOARD_PAGE.path));
             for v in page_verdicts.values() {
                 assert!(html.contains(&crate::render::esc(v)), "the page draws {v}: {html}");
             }

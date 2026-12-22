@@ -34,6 +34,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.teammate_families", r#"["savant","qwen4","devin"]"#),
     // How long a row the tick offered is not offered again (0 keeps no memory).
     ("runnext.pair_repeat_s", "43200"),
+    // Whether an offered row whose cited paths the measured trunk no longer holds is flagged stale, and how it is read.
+    ("runnext.stale_target_check", "true"),
+    ("runnext.stale_target_max_paths", "8"),
+    ("runnext.stale_target_suffixes", r#"[".rs",".py",".go",".ts",".tsx",".js",".mjs",".sh",".toml",".json",".jsonl",".yaml",".yml",".md",".sql"]"#),
+    ("runnext.stale_target_projects", "[]"),
     ("tasks.priorities", r#"["P0","P1","P2","P3"]"#),
     ("runnext.task_statuses", r#"["open"]"#),
     ("runnext.tick_seat", r#""""#),
@@ -193,9 +198,16 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.bind_only_spent_pools", "true"),
     ("capacity.unspent_still_window_s", "7200"),
     ("capacity.mode_per_pool", "true"),
+    ("capacity.local_meter_path", r#""~/.fleet/_global/.state/local-engine-meter.json""#),
+    ("capacity.local_min_lane_tps", "20"),
+    ("capacity.local_meter_max_age_s", "180"),
+    ("capacity.local_meter_seats", "[]"),
     ("capacity.unmetered_pool_rooms", "true"),
     ("capacity.pool_accounts", "[]"),
     ("capacity.mode.overspend_share", "1.25"),
+    // The room a family's paced modes land its pool on at the reset: break-even less this margin, never a share under
+    // 1 or evenpace.reserve_pct, which stranded about a quarter of the codex pool.
+    ("capacity.mode.land_margin_pct", r#"["codex=5"]"#),
     ("capacity.mode.unknown_hold_s", "600"),
     // How long a family keeps its last full-read mode while its pool reads only in part: every unread member was read
     // before (a stale pane-host reading), the read accounts' room printed beside it (crate::modes judge, Pool::floor_read).
@@ -231,7 +243,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.under_width_obligation_s", "1800"),
     ("capacity.owing_resurface_s", "300"),
     ("capacity.owing_retell_s", "0"),
-    ("capacity.width_resources", r#"["*=credit", "local-ai-claude=gpu:*"]"#),
+    ("capacity.width_resources", r#"["*=credit"]"#),
     ("capacity.width_hardware_snapshot", r#""~/.local/state/box-booking/plan.json""#),
     ("capacity.width_resource_fresh_s", "300"),
     ("capacity.width_hardware_fresh_s", "2100"),
@@ -417,6 +429,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.push_title", r#""fleet autoswitch""#),
     ("autoswitch.off_home_gauge_max", r#"4"#),
     ("autoswitch.off_home_move", r#"true"#),
+    ("autoswitch.rehomed_seats_hold", r#"true"#),
     ("autoswitch.refusal_words", r#"["weekly limit"]"#),
     ("autoswitch.refusal_window_s", r#"600"#),
     ("autoswitch.refusal_min", r#"2"#),
@@ -446,6 +459,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("pace.main_min_rest_s", "900"),
     ("pace.main_max_rest_s", "10800"),
     ("pace.main_rest_enabled", "true"),
+    ("pace.main_multi_seat", "true"),
+    ("autoswitch.codex_pace_enabled", "true"),
     ("pace.main_burst", r#"[]"#),
     ("autoswitch.agy_usage_record", r#""agy-usage.json""#),
     // How long the agy usage record keeps each account's samples (agymeter.rs `with_history`): the meter-read pools' pace.
@@ -499,6 +514,13 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // How long after the fleet home moved each pass still looks for that question: Claude Code asks at a seat's next
     // message, which can come hours after the switch was recorded. 0 looks only until the switch is recorded.
     ("autoswitch.account_question_look_s", "86400"),
+    // How long after the fleet home moved a kick's pass goes on looking for that question, and how often (Kicker
+    // follow_questions): the question comes at a seat's next message, minutes before the timer's next pass. 0 turns it off.
+    ("autoswitch.account_question_follow_s", "300"),
+    ("autoswitch.account_question_follow_every_s", "20"),
+    // How many passes running may leave a switch unrecorded before the lead of a seat holding it is paged, once per
+    // streak (claude_switch unrecorded_streak). 0 never pages.
+    ("autoswitch.unrecorded_page_passes", "3"),
     ("autoswitch.owner_home", r#""~/.claude""#),
     ("tokencost.cache_read_ratio", "0.1"),
     ("tokencost.cache_write_5m_ratio", "1.25"),
@@ -509,7 +531,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ),
     ("tokencost.record_max_age_s", "172800"),
     ("seatconfig.code_mode_seats", "[]"),
-    ("seatconfig.claude_homes", r#"["~/.claude", "~/.claude-homes/*", "~/.config/orca/claude-profiles/*/home", "{fleet_home}/fleet-claude-home"]"#),
+    ("seatconfig.claude_homes", r#"["{fleet_home}/fleet-claude-home"]"#),
     ("codemode.hours", "24.0"),
     ("codemode.lookback_hours", "48.0"),
     ("codemode.slack_s", "3600.0"),
@@ -658,7 +680,7 @@ impl Settings {
                 let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
                 let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
                 let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-                Some((stamp, now - changed >= 2.0))
+                Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
             }
             _ => None,
         };
@@ -752,7 +774,7 @@ impl Settings {
 
 /// The file exactly as written, never the merge a reader answers: the write path replaces the whole file, so it reads
 /// and writes the words on disk (the same rule the seats cure left its writer under).
-fn read_doc_raw(root: &Path) -> Result<Map<String, Value>, String> {
+pub(crate) fn read_doc_raw(root: &Path) -> Result<Map<String, Value>, String> {
     let path = root.join(OVERRIDES);
     match fleetd_infra::fs::read_no_follow(&path, OVERRIDES_MAX_BYTES, false) {
         Ok((bytes, _)) => fleetd_infra::json::decode::<Map<String, Value>>(&bytes)
@@ -911,7 +933,6 @@ fn planner_defaults_have_catalog_entries() {
         "autoswitch.token_margin_s",
         "burn.certify_lock_wait_s",
         "burn.record_max_bytes",
-        "capacity.expiry_notice_lead_s",
         "capacity.expiry_notice_state_file",
         "capacity.expiry_notice_state_max_bytes",
         "capacity.owing_retell_s",

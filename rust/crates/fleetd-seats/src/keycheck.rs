@@ -1,7 +1,7 @@
 //! The estate half (the selected front verified, the estate lock, the socket and the administrator key) is the
 //! caller's: `fleetd_front::tick` binds it and hands this a [`Front`].
 
-use crate::identity::{check_private, role_capabilities, SeatKey, SCOPED_SET};
+use crate::identity::{check_private, role_capabilities, role_grants, SeatKey, ROLE_GRANTS, SCOPED_SET};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -79,6 +79,20 @@ pub fn recorded_node(global_dir: &Path, state_root: &Path, setting: &dyn Fn(&str
     other_node(seat, &record, setting, proc_root)
 }
 
+/// The role word a seat record names (its `role` field, trimmed and lowercased), None when it names none. One reading for
+/// every reader of a seat's role: the seat-key check's grants ([`recorded_role`]) and the first turn's purpose line.
+pub fn role_word(record: &Map<String, Value>) -> Option<String> {
+    record.get("role").and_then(Value::as_str).map(|r| r.trim().to_lowercase()).filter(|r| !r.is_empty())
+}
+
+/// [`role_word`] of `seat`'s record in the register under `state_root`, read without importing or writing anything. None
+/// when the record names no role or there is no record here: such a seat's key is given the plain seat verbs, never more.
+/// A record that does not read is an error, never "no role".
+pub fn recorded_role(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<String>, String> {
+    let record = crate::duty::register_at(global_dir, state_root).peek_map(seat).map_err(|e| format!("{seat}'s record does not read: {e}"))?;
+    Ok(record.as_ref().and_then(role_word))
+}
+
 /// What ends the wait of a seat whose key is made on another node: the command that enrols that key's public half here.
 /// The setting holding the seat-key check's command line, the words routes.json's timers `seat_keys` row renders into
 /// fleet-seat-keys.service's ExecStart (fleetd-release route_units).
@@ -130,6 +144,9 @@ enum Custody {
 /// What one seat's pass came to, and its line.
 enum Outcome {
     Held(String),
+    /// Held, and its key's grants differ from what its roles give ([`Check::regrant`]): its lines, whether they grant (or
+    /// would grant) what the roles add, and whether they name what the key holds beyond them.
+    Regranted { lines: String, granted: bool, beyond: bool },
     /// Enrolled, or would be.
     Done(String),
     /// Its key is another node's to make, and its public half has not been brought.
@@ -149,6 +166,8 @@ pub struct Check<'a> {
     pub setting: &'a dyn Fn(&str) -> Value,
     /// The other node a seat's record names, None when it names this box or none ([`recorded_node`]).
     pub node: &'a dyn Fn(&str) -> Result<Option<String>, String>,
+    /// The role word a seat's record names, None when it names none ([`recorded_role`]).
+    pub role: &'a dyn Fn(&str) -> Result<Option<String>, String>,
     /// `seats.move_front_ready_s`'s catalog bounds.
     pub ready_bounds: (f64, f64),
     /// The front's socket, for the stamp (absent when the caller names none).
@@ -179,9 +198,16 @@ impl Check<'_> {
             return Ok(());
         }
         let (mut held, mut done, mut owed, mut refused) = (0, 0, Vec::new(), Vec::new());
+        let (mut granted, mut beyond) = (0, 0);
         for seat in &names {
             match self.budget().and_then(|budget| self.ensure(seat, &names, &budget)) {
                 Ok(Outcome::Held(_)) => held += 1,
+                Ok(Outcome::Regranted { lines, granted: g, beyond: b }) => {
+                    held += 1;
+                    granted += usize::from(g);
+                    beyond += usize::from(b);
+                    let _ = writeln!(out, "{lines}");
+                }
                 Ok(Outcome::Done(line)) => {
                     done += 1;
                     let _ = writeln!(out, "{line}");
@@ -203,7 +229,14 @@ impl Check<'_> {
         }
         let named = if refused.is_empty() { String::new() } else { format!(" ({})", refused.join(", ")) };
         let verb = if self.apply { "enrolled" } else { "would enrol" };
-        let _ = writeln!(out, "seat keys: {} catalog seats, {held} held, {done} {verb}, {} refused{named}{}", names.len(), refused.len(), owed_count(&owed));
+        let mut moved = String::new();
+        if granted > 0 {
+            moved.push_str(&format!(", {granted} {}", if self.apply { "granted their roles' capabilities" } else { "would be granted their roles' capabilities" }));
+        }
+        if beyond > 0 {
+            moved.push_str(&format!(", {beyond} holding more than their roles give"));
+        }
+        let _ = writeln!(out, "seat keys: {} catalog seats, {held} held, {done} {verb}, {} refused{named}{}{moved}", names.len(), refused.len(), owed_count(&owed));
         Ok(())
     }
 
@@ -211,7 +244,7 @@ impl Check<'_> {
         validate_seat(seat)?;
         let budget = self.budget()?;
         let names = self.catalog(&budget)?;
-        let (Outcome::Held(line) | Outcome::Done(line) | Outcome::Owed(line)) = self.ensure(seat, &names, &budget)?;
+        let (Outcome::Held(line) | Outcome::Done(line) | Outcome::Owed(line) | Outcome::Regranted { lines: line, .. }) = self.ensure(seat, &names, &budget)?;
         let _ = writeln!(out, "{line}");
         Ok(())
     }
@@ -234,7 +267,13 @@ impl Check<'_> {
                     Ok(Custody::Node(node)) => format!("|node={node}"),
                     _ => String::new(),
                 };
-                format!("{seat}:{}|{}{node}", crate::enrolstamp::stat_field(&key), crate::enrolstamp::stat_field(&half))
+                // What the seat's roles give is an input too, so a role change (its record, the team, seats.integrator_seat,
+                // seats.role_grants) runs the pass whole and reaches a key that is already enrolled.
+                let owed = match self.plan(seat) {
+                    Ok(plan) => format!("|roles={}|caps={}|lead={}", plan.named(), plan.caps.join(","), plan.lead_of.unwrap_or_default()),
+                    Err(_) => "|roles=unread".to_owned(),
+                };
+                format!("{seat}:{}|{}{node}{owed}", crate::enrolstamp::stat_field(&key), crate::enrolstamp::stat_field(&half))
             }).collect(),
         }
     }
@@ -290,14 +329,15 @@ impl Check<'_> {
         }
         let budget = self.budget()?;
         let names = self.catalog(&budget)?;
-        let (role, grants) = self.grants(seat)?;
+        let plan = self.plan(seat)?;
+        let role = plan.role;
         let recorded = names.iter().any(|n| n == seat);
         if !self.apply {
             if recorded {
                 let _ = writeln!(
                     out,
                     "WOULD ENROL {seat}'s public half ({mark}) as {role} through identity.add with {}; writes nothing",
-                    grants.join(", ")
+                    plan.owed().join(", ")
                 );
             } else {
                 let _ = writeln!(
@@ -323,7 +363,7 @@ impl Check<'_> {
             "name": seat,
             "public_key": public,
             "role": role,
-            "capabilities": grants,
+            "capabilities": plan.caps,
         });
         let data = match self.add_checked(add_req.clone(), &budget) {
             Ok(data) => data,
@@ -335,11 +375,13 @@ impl Check<'_> {
             }
         };
         if is_unchanged(&data) {
+            self.grant_scoped(seat, &public, &plan, &budget)?;
             let _ = writeln!(out, "ENROLLED already: {seat}'s public half ({mark}); existing grants preserved");
             return Ok(());
         }
         match self.add_checked(add_req, &budget) {
             Ok(again) if is_unchanged(&again) => {
+                self.grant_scoped(seat, &public, &plan, &budget)?;
                 let _ = writeln!(
                     out,
                     "ENROLLED {seat}'s public half ({mark}) as {role}; the front holds that name with that key, and its private half was never here"
@@ -378,11 +420,12 @@ impl Check<'_> {
             Custody::Here => false,
             Custody::Unmade => true,
         };
-        let (role, grants) = self.grants(seat)?;
+        let plan = self.plan(seat)?;
+        let role = plan.role;
         if minted {
             if !self.apply {
                 return Ok(Outcome::Done(format!("WOULD MINT {seat}'s own key and ENROL it as {role} through identity.add with {}; writes nothing",
-                    grants.join(", "))));
+                    plan.owed().join(", "))));
             }
             mint_own_key(&key)?;
         }
@@ -391,14 +434,14 @@ impl Check<'_> {
             .map(|k| k.public_hex().to_owned())
             .ok_or_else(|| format!("{seat}'s key file is not a private, consistent seat key; it was not replaced, and nothing was enrolled"))?;
         match self.await_key(seat, &key, budget) {
-            ("held", _) => return Ok(Outcome::Held(format!("ENROLLED already: {seat}; existing grants and runtime files preserved"))),
+            ("held", _) => return self.regrant(seat, &public, &plan, budget),
             ("absent", _) => {}
             (state, why) => return Err(format!("the seat's key was {state}: {why}")),
         }
         if !self.apply {
-            return Ok(Outcome::Done(format!("WOULD ENROL {seat} as {role} through identity.add with {}; writes nothing", grants.join(", "))));
+            return Ok(Outcome::Done(format!("WOULD ENROL {seat} as {role} through identity.add with {}; writes nothing", plan.owed().join(", "))));
         }
-        let add = json!({"op": "identity.add", "kind": "seat", "name": seat, "public_key": public, "role": role, "capabilities": grants});
+        let add = json!({"op": "identity.add", "kind": "seat", "name": seat, "public_key": public, "role": role, "capabilities": plan.caps});
         self.add(add, budget).map_err(|why| format!("the front would not enroll {seat}: {why}"))?;
         match self.await_key(seat, &key, budget) {
             ("held", _) => {}
@@ -406,6 +449,7 @@ impl Check<'_> {
                 return Err(format!("the front would not enroll {seat}: the add answered ok, and then the seat's key was {state}: {why}"))
             }
         }
+        self.grant_scoped(seat, &public, &plan, budget)?;
         let with = if minted { " with a key minted for it" } else { "" };
         Ok(Outcome::Done(format!("ENROLLED {seat} as {role}{with}; its own key proved session.whoami; no runtime files changed")))
     }
@@ -485,33 +529,155 @@ impl Check<'_> {
         }
     }
 
-    fn grants(&self, seat: &str) -> Result<(String, Vec<String>), String> {
-        let integrator = (self.setting)("seats.integrator_seat");
-        let (role, key) = if integrator.as_str() == Some(seat) {
-            ("integrator", "seats.move_integrator_grants")
-        } else {
-            ("seat", "seats.move_seat_grants")
-        };
-        let extra = (self.setting)(key);
-        let extra: Vec<&str> = extra.as_array().and_then(|a| a.iter().map(|g| g.as_str().filter(|g| !g.is_empty() && !g.contains(','))).collect())
-            .ok_or_else(|| format!("{key} isn't a list of capabilities: {extra}"))?;
-        let mut out: Vec<String> = Vec::new();
-        let declared = role_capabilities(role).map_err(|e| e.to_string())?;
-        let led = self.leads(seat)?;
-        for cap in declared.into_iter().chain(extra).chain(led.then_some(SCOPED_SET)) {
-            if !out.iter().any(|c| c == cap) {
-                out.push(cap.to_owned());
+    fn plan(&self, seat: &str) -> Result<Plan, String> {
+        let named = name_grants(self.setting, &self.global_dir, &self.fab_global, seat)?;
+        let mut roles = vec![named.role.to_owned()];
+        if let Some(word) = (self.role)(seat)?.filter(|w| !roles.contains(w)) {
+            roles.push(word);
+        }
+        let map = (self.setting)(ROLE_GRANTS);
+        let mut caps = named.caps;
+        for word in &roles {
+            for cap in role_grants(Some(&map), word).map_err(|e| e.to_string())? {
+                if !caps.iter().any(|c| c == cap) {
+                    caps.push(cap.to_owned());
+                }
             }
         }
-        Ok((role.to_owned(), out))
+        Ok(Plan { role: named.role, roles, caps, lead_of: named.lead_of })
     }
 
-    fn leads(&self, seat: &str) -> Result<bool, String> {
-        let members = (self.setting)("seats.project_member_scoped_settings") == json!(true);
-        let want = seat.to_lowercase();
-        Ok(crate::duty::authored_teams(&self.global_dir, &self.fab_global)?.iter().flat_map(|(_, team)| team).any(|m| {
-            m["seat"].as_str().is_some_and(|s| s.to_lowercase() == want) && (members || m["role"] == json!("lead"))
-        }))
+    /// A held key against what its roles give: the re-derive a role change needs, the census without `--apply`. What the
+    /// roles give and the key lacks is granted through `fleet seat grant` (a lead's `settings.scoped_set` through
+    /// identity.grant); what the key holds beyond them is named and left granted, never revoked (`fleetc identity-revoke`
+    /// ends a key, and a new one is enrolled with its roles' set). A key holding exactly its roles' set is only held.
+    fn regrant(&mut self, seat: &str, public: &str, plan: &Plan, budget: &Budget) -> Result<Outcome, String> {
+        let words = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
+        let preview = self.seat_grant(seat, &plan.caps, true, budget)?;
+        let (held, missing) = (words(&preview["held"]), words(&preview["added"]));
+        let scoped_owed = plan.lead_of.is_some() && !held.iter().any(|c| c == SCOPED_SET);
+        let beyond: Vec<&str> = held.iter().map(String::as_str)
+            .filter(|c| !plan.caps.iter().any(|o| o == c) && !(plan.lead_of.is_some() && *c == SCOPED_SET)).collect();
+        let named = plan.named();
+        let mut lines = Vec::new();
+        let granted = !missing.is_empty() || scoped_owed;
+        if granted {
+            let owed: Vec<&str> = missing.iter().map(String::as_str).chain(scoped_owed.then_some(SCOPED_SET)).collect();
+            if self.apply {
+                if !missing.is_empty() {
+                    self.seat_grant(seat, &missing, false, budget)?;
+                }
+                self.grant_scoped(seat, public, plan, budget)?;
+                lines.push(format!("GRANTED {seat} ({named}) {}: its roles give them; every grant its key held stands", owed.join(", ")));
+            } else {
+                lines.push(format!("WOULD GRANT {seat} ({named}) {}: its roles give them and its enrolled key lacks them; writes nothing", owed.join(", ")));
+            }
+        }
+        if !beyond.is_empty() {
+            lines.push(format!("BEYOND ROLE {seat} ({named}) holds {} that its roles do not give; left as granted (`fleetc identity-revoke --name {seat}` ends the key)",
+                beyond.join(", ")));
+        }
+        if lines.is_empty() {
+            return Ok(Outcome::Held(format!("ENROLLED already: {seat}; it holds what its roles ({named}) give, and its runtime files are as they were")));
+        }
+        Ok(Outcome::Regranted { lines: lines.join("\n"), granted, beyond: !beyond.is_empty() })
+    }
+
+    /// `fleet seat grant <seat> <caps> --json` asked of the front with the administrator (identity.promote: it adds what the
+    /// key lacks, writes nothing it holds, and `--dry-run` only reads the plan): the plan or receipt it answers.
+    fn seat_grant(&mut self, seat: &str, caps: &[String], dry_run: bool, budget: &Budget) -> Result<Value, String> {
+        let joined = caps.join(",");
+        let mut words = vec!["seat", "grant", seat, joined.as_str(), "--json"];
+        if dry_run {
+            words.push("--dry-run");
+        }
+        let reply = self.front.call(&self.admin_key, json!({"op": "cli.run", "words": words}), budget.call_timeout())
+            .map_err(|why| format!("fleet seat grant {seat} did not answer ({why})"))?;
+        let lines: Vec<&str> = reply["data"]["lines"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if reply["ok"] != json!(true) || reply["data"]["rc"] != json!(0) {
+            let why = reply["error"].as_str().map(str::to_owned).unwrap_or_else(|| lines.join(" "));
+            return Err(format!("fleet seat grant {seat} was refused: {why}"));
+        }
+        // An apply that found nothing to add answers the one unchanged line, not JSON.
+        Ok(serde_json::from_str(&lines.join("\n")).unwrap_or(Value::Null))
+    }
+
+    /// A lead's `settings.scoped_set` for the project its authored team proves, through identity.grant (identity.add refuses
+    /// it): asked again it answers unchanged. Nothing when the plan proves no lead.
+    fn grant_scoped(&mut self, seat: &str, public: &str, plan: &Plan, budget: &Budget) -> Result<(), String> {
+        let Some(project) = &plan.lead_of else { return Ok(()) };
+        let key = format!("seat-keys:{seat}:{}:{project}", public.get(..16).unwrap_or(public));
+        let ask = json!({"op": "identity.grant", "name": seat, "public_key": public, "capabilities": [SCOPED_SET], "project": project, "key": key});
+        self.add_checked(ask, budget).map(|_| ())
+            .map_err(|(why, _)| format!("the front would not grant {seat} {SCOPED_SET} as an authored member of {project}: {why}"))
+    }
+}
+
+/// What a seat's NAME earns its key, whatever its record's role word says: the enrolment role (`integrator` for the seat
+/// `seats.integrator_seat` names, else `seat`) with its declared verbs and that role's `seats.move_*_grants` additions, and
+/// the authored project whose team proves it a lead (or member, under `seats.project_member_scoped_settings`), whose
+/// `settings.scoped_set` only identity.grant gives. The seat-key check owes a key these ([`Check::plan`]); `fleet seat
+/// rename` reads them for both names, since a seat moved onto a name that earns more is given more at the next pass.
+pub fn name_grants(setting: &dyn Fn(&str) -> Value, global_dir: &Path, fab_global: &Path, seat: &str) -> Result<NameGrants, String> {
+    let (role, key) = if setting("seats.integrator_seat").as_str() == Some(seat) {
+        ("integrator", "seats.move_integrator_grants")
+    } else {
+        ("seat", "seats.move_seat_grants")
+    };
+    let extra = setting(key);
+    let extra: Vec<&str> = extra.as_array().and_then(|a| a.iter().map(|g| g.as_str().filter(|g| !g.is_empty() && !g.contains(','))).collect())
+        .ok_or_else(|| format!("{key} isn't a list of capabilities: {extra}"))?;
+    let mut caps: Vec<String> = Vec::new();
+    for cap in role_capabilities(role).map_err(|e| e.to_string())?.into_iter().chain(extra) {
+        if !caps.iter().any(|c| c == cap) {
+            caps.push(cap.to_owned());
+        }
+    }
+    let members = setting("seats.project_member_scoped_settings") == json!(true);
+    let want = seat.to_lowercase();
+    let lead_of = crate::duty::authored_teams(global_dir, fab_global)?.into_iter().find(|(_, team)| team.iter().any(|m| {
+        m["seat"].as_str().is_some_and(|s| s.to_lowercase() == want) && (members || m["role"] == json!("lead"))
+    })).map(|(project, _)| project);
+    Ok(NameGrants { role, caps, lead_of })
+}
+
+/// What a seat's name earns its key ([`name_grants`]).
+pub struct NameGrants {
+    /// The enrolment role identity.add records: `integrator` or `seat`.
+    pub role: &'static str,
+    /// That role's declared verbs and its `seats.move_*_grants` additions, in order, each once.
+    pub caps: Vec<String>,
+    /// The authored project that proves it a lead (or member), whose `settings.scoped_set` identity.grant gives.
+    pub lead_of: Option<String>,
+}
+
+impl NameGrants {
+    /// Everything the name earns: [`NameGrants::caps`], then `settings.scoped_set` when a team proves it a lead.
+    pub fn earned(&self) -> Vec<&str> {
+        self.caps.iter().map(String::as_str).chain(self.lead_of.is_some().then_some(SCOPED_SET)).collect()
+    }
+}
+
+/// What a seat's key is owed ([`Check::plan`]).
+struct Plan {
+    /// The enrolment role identity.add records: `integrator` or `seat`.
+    role: &'static str,
+    /// The role words its capabilities come from: the enrolment role, then its record's.
+    roles: Vec<String>,
+    /// Every capability those give that identity.add and `fleet seat grant` may give, in order, each once.
+    caps: Vec<String>,
+    /// The authored project that proves it a lead (or member), whose `settings.scoped_set` identity.grant gives.
+    lead_of: Option<String>,
+}
+
+impl Plan {
+    fn named(&self) -> String {
+        self.roles.join(", ")
+    }
+
+    /// Everything it is owed, for a line: [`Plan::caps`], then `settings.scoped_set` when a team proves it a lead.
+    fn owed(&self) -> Vec<&str> {
+        self.caps.iter().map(String::as_str).chain(self.lead_of.is_some().then_some(SCOPED_SET)).collect()
     }
 }
 
@@ -712,6 +878,7 @@ mod hardening_w3_tests {
             fab_global: base.join("fab"),
             setting: &setting,
             node: &|_| Ok(None),
+            role: &|_| Ok(None),
             ready_bounds: (1.0, 60.0),
             sock: None,
             release: "rel".into(),
@@ -740,6 +907,7 @@ mod hardening_w3_tests {
             fab_global: std::env::temp_dir(),
             setting: Box::leak(Box::new(setting)) as &'static dyn Fn(&str) -> Value,
             node: &|_| Ok(None),
+            role: &|_| Ok(None),
             ready_bounds: (1.0, 60.0),
             sock: None,
             release: "rel".into(),

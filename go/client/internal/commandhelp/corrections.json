@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source": "command-tree target and Gone inventory; cold-read relay 1a1965295614; availability is derived from this release's routes.json, never a launch flag",
+  "source": "command-tree target and Gone inventory; availability is derived from this release's routes.json, never a launch flag",
   "entries": [
     {
       "prompt": "fleet post",
@@ -42,7 +42,7 @@
       "group": 2,
       "action": "legacy",
       "target": null,
-      "reason": "Not fab land yet: fleet land merges main in and runs the real lands, and fab land serves no real project (none routed, no forge credential), so a hint would send a pinned seat to a different tool. It names fab land the day fab land serves a real project; tests/test_one_home.py lists land until then."
+      "reason": "Not fab land yet: fleet land merges main in and runs the real lands, and fab land serves no real project (none routed, no forge credential), so a hint would send a pinned seat to a different tool. It names fab land the day fab land serves a real project; the test suite lists land until then."
     },
     {
       "prompt": "fleet mr",
@@ -289,7 +289,7 @@
       "prompt": "fleet chat say",
       "action": "refuse",
       "target": "fleet chat post",
-      "reason": "A room post is fleet chat post; chat say is no verb in either tree (only chat meld say is), and 11-07 a seat took the front refusing it for a moved tree."
+      "reason": "See the suggested command."
     },
     {
       "prompt": "fleet w0",

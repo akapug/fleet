@@ -289,7 +289,7 @@ pub fn held_by(rows: &[Value], seat: &str) -> i64 {
 }
 
 /// The task rows the family board reads, the only ones copied out of duty 8's fold: the open records (each seat's queued rows, `held_by`, and the rank's listed rows) and the closed records their `needs` and `blocked_on` name, which the rank reads settled (`FoldRank::deps`).
-fn rank_rows(read: &crate::board::TaskReader) -> Result<Vec<Value>, String> {
+pub(crate) fn rank_rows(read: &crate::board::TaskReader) -> Result<Vec<Value>, String> {
     read(&|pick| {
         let mut rows = pick(&|r| !fleetd_tasks::record::closed(r));
         let deps = fleetd_tasks::placer::FoldRank::deps(&rows);

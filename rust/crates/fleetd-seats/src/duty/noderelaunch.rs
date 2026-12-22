@@ -57,26 +57,35 @@ pub(super) fn hub(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<St
     }
     let now = bools.contains("--now");
     let drain = !now && !bools.contains("--no-drain");
+    // --fresh: the node starts the seat's harness with no resume (duty/relaunch.rs `fresh_start`), through this same door.
+    let fresh = bools.contains("--fresh");
     if bools.contains("--dry-run") {
-        let doc = json!({"seat": seat, "node": node, "session": session, "cwd": cwd, "drain": drain, "now": now, "nothing_changed": true});
+        let turn = flags.get("--first-turn").copied();
+        let doc = json!({"seat": seat, "node": node, "session": session, "cwd": cwd, "drain": drain, "now": now, "nothing_changed": true, "fresh": fresh, "first_turn": turn});
         if bools.contains("--json") { return json_answer(&doc); }
-        return CliAnswer::out(0, vec![
+        let starts = if fresh { format!("fresh, no resume (leaves {session}, kept as session_prev)") } else { session.clone() };
+        let mut lines = vec![
             format!("fleet seat relaunch {seat} - plan (nothing changed):"),
-            format!("  node: {node}; session: {session}; cwd: {cwd}; drain: {}", if drain { "True" } else { "False" }),
-            "  node-local launch admission and before/after census required; no hub recipe read".to_owned(),
-        ]);
+            format!("  node: {node}; session: {starts}; cwd: {cwd}; drain: {}", if drain { "True" } else { "False" }),
+        ];
+        if fresh {
+            let said = if bools.contains("--no-first-turn") { "none".to_owned() } else { turn.map_or_else(|| "the spawn's default".to_owned(), |t| format!("{t:?}")) };
+            lines.push(format!("  first turn: {said}"));
+        }
+        lines.push("  node-local launch admission and before/after census required; no hub recipe read".to_owned());
+        return CliAnswer::out(0, lines);
     }
     // The drain is the node's: its relaunch owner reads the turn end its own hooks wrote. The hub forwards --now and
     // --no-drain to that drain, the reason and first turn as asked, and `--expect-pid` to be held there: the process it
     // names is the node's, whose census alone can prove it.
-    let mut extra: Vec<String> = ["--now", "--no-drain", "--no-first-turn"].iter().filter(|f| bools.contains(**f)).map(|f| (*f).to_owned()).collect();
+    let mut extra: Vec<String> = ["--now", "--no-drain", "--no-first-turn", "--fresh"].iter().filter(|f| bools.contains(**f)).map(|f| (*f).to_owned()).collect();
     let why = flags.get("--why").copied().or_else(|| words.get(1).copied());
     for (flag, value) in [("--why", why), ("--first-turn", flags.get("--first-turn").copied()), ("--expect-pid", flags.get("--expect-pid").copied())] {
         if let Some(value) = value { extra.extend([flag.to_owned(), value.to_owned()]); }
     }
     let log = duty.state_root.join("seats").join(format!("{seat}.relaunch.log"));
     let queued = CliAnswer::out(0, vec![format!("fleet seat relaunch: {seat} queued on node {node} for session {session}; outcome: {}", log.display())]);
-    let ask = Forward { seat: seat.to_owned(), node: node.to_owned(), session, cwd, extra, record: record.clone() };
+    let ask = Forward { seat: seat.to_owned(), node: node.to_owned(), session, cwd, extra, record: record.clone(), fresh };
     let (caller, sibling) = (call.caller.cloned(), duty.sibling());
     match std::thread::Builder::new().name(format!("relaunch-{seat}")).spawn(move || ask.run(&sibling, caller.as_ref(), held)) {
         Ok(_) => queued,
@@ -93,7 +102,8 @@ fn as_caller<R>(caller: Option<&Value>, act: impl FnOnce(&Call<'_>) -> R) -> R {
 }
 
 /// One planned forward: it owns exactly the binding it planned, never a later record, session or node.
-struct Forward { seat: String, node: String, session: String, cwd: String, extra: Vec<String>, record: Map<String, Value> }
+/// `fresh`: a --fresh ask, whose receipt names the new session the node started, never the one it left.
+struct Forward { seat: String, node: String, session: String, cwd: String, extra: Vec<String>, record: Map<String, Value>, fresh: bool }
 
 enum NodeErr { Refused(String), Failed(&'static str) }
 
@@ -106,9 +116,22 @@ impl Forward {
         } else {
             self.relaunch(duty)
         };
+        // A fresh start's new session is written to the hub's record inside its custody fence (its old one kept as
+        // session_prev by crate::record), so the next relaunch binds the session the node now runs, not the one it left,
+        // without clobbering concurrent updates made while SSH ran.
+        let took = match (&outcome, self.fresh) {
+            (Ok(doc), true) => doc.get("session").and_then(Value::as_str).map(|now| {
+                let register = duty.register();
+                let wrote = register.update_map(seat, |r| { r.insert("session".into(), json!(now)); true })
+                    .map_err(|e| e.to_string())
+                    .and_then(|ok| ok.then_some(()).ok_or_else(|| "no record".to_owned()));
+                match wrote { Ok(()) => format!("; the hub's record names session {now}, session_prev {}", self.session), Err(why) => format!("; the hub's record did not take session {now} ({why})") }
+            }),
+            _ => None,
+        };
         drop(held);
         let said = match outcome {
-            Ok(doc) => fleetd_infra::pyjson::dumps_value(&doc, None, true),
+            Ok(doc) => format!("{}{}", fleetd_infra::pyjson::dumps_value(&doc, None, true), took.unwrap_or_default()),
             // The node's own typed answer that it did not act (`receive` -> `typed_refusal`), bounded here.
             Err(NodeErr::Refused(text)) => format!("remote relaunch REFUSED at node: {text}; no hub fallback"),
             // No replay or local fallback: a lost answer can mean the node acted, so the outcome stays UNKNOWN.
@@ -142,7 +165,9 @@ impl Forward {
         let keys: BTreeSet<&str> = map.keys().map(String::as_str).collect();
         if keys != BTreeSet::from(["node", "seat", "session", "cwd", "before", "after", "rc"]) { return false; }
         let text = |k: &str| map.get(k).and_then(Value::as_str);
-        if (text("node"), text("seat"), text("session"), text("cwd")) != (Some(self.node.as_str()), Some(self.seat.as_str()), Some(self.session.as_str()), Some(self.cwd.as_str()))
+        // A fresh start answers the new session it started, a uuid that is not the one it left.
+        let session = if self.fresh { text("session").is_some_and(|s| session_id(s) && s != self.session) } else { text("session") == Some(self.session.as_str()) };
+        if (text("node"), text("seat"), text("cwd")) != (Some(self.node.as_str()), Some(self.seat.as_str()), Some(self.cwd.as_str())) || !session
             || !(map["rc"].is_i64() && map["rc"].as_i64() == Some(0)) {
             return false;
         }
@@ -233,7 +258,7 @@ fn received(duty: &SeatsDuty, call: &Call<'_>, seat: &str, words: &[&str], flags
         return refused("destination cwd conflicts with binding");
     }
     let mut args: Vec<String> = vec![seat.to_owned()];
-    args.extend(["--now", "--no-drain", "--no-first-turn"].iter().filter(|f| bools.contains(**f)).map(|f| (*f).to_owned()));
+    args.extend(["--now", "--no-drain", "--no-first-turn", "--fresh"].iter().filter(|f| bools.contains(**f)).map(|f| (*f).to_owned()));
     let why = flags.get("--why").copied().or_else(|| words.get(1).copied());
     for (flag, value) in [("--why", why), ("--cwd", flags.get("--cwd").copied()), ("--first-turn", flags.get("--first-turn").copied()), ("--expect-pid", flags.get("--expect-pid").copied())] {
         if let Some(value) = value { args.extend([flag.to_owned(), value.to_owned()]); }
@@ -254,10 +279,17 @@ fn received(duty: &SeatsDuty, call: &Call<'_>, seat: &str, words: &[&str], flags
     }
     let answer = super::relaunch::relaunch_with(duty, call, &args, RelaunchAnswer::AtEnd, super::relaunch::Asked::Held);
     if answer.rc != 0 { return answer; }
+    // A fresh start is proven on the new session its start published to this record, in the same cwd, never the one left.
+    let bound = if !bools.contains("--fresh") { bound } else {
+        match duty.register().get_map(seat).ok().flatten().and_then(|r| binding(&r).ok()).filter(|b| b.1 == bound.1 && b.0 != bound.0) {
+            Some(now) => now,
+            None => return refused(&format!("node start UNKNOWN: its fresh start published no new session to {seat}'s record (it left {})", bound.0)),
+        }
+    };
     let after = match local(duty, seat, &bound) { Ok(a) => a, Err(why) => return refused(&format!("node start UNKNOWN: {why}")) };
     let Some(after) = after.filter(|a| Some(*a) != before) else {
         let queued = crate::relaunchqueue::read(&duty.state_root.join("seats"), seat).map(|_| format!(" (its relaunch is queued to its turn end: {})", answer.lines.join(" "))).unwrap_or_default();
         return refused(&format!("node start UNKNOWN: {}{queued}", if after.is_none() { "no process came up" } else { "no new process birth observed" }));
     };
-    json_answer(&json!({"seat": seat, "node": node, "session": session, "cwd": cwd, "before": before.map(|(p, b)| json!([p, b])), "after": [after.0, after.1], "rc": 0}))
+    json_answer(&json!({"seat": seat, "node": node, "session": bound.0, "cwd": cwd, "before": before.map(|(p, b)| json!([p, b])), "after": [after.0, after.1], "rc": 0}))
 }

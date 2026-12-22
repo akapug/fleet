@@ -17,6 +17,15 @@ main() {
 refuse() { printf 'fleet-upgrade: %s; nothing was changed\n' "$1" >&2; exit 1; }
 [ "$#" -le 1 ] || { printf 'usage: fleet-upgrade [TAG]\n' >&2; exit 2; }
 tag=${1:-}
+case $tag in
+    -h|--help)
+        printf '%s\n' 'usage: fleet-upgrade [TAG]' \
+            'Updates Fleet and Fab to the newest release, or to the one TAG names (v0.1.2), which is also the way back.' \
+            'Your chat, tasks, settings, seats and projects stay. It says what to start again afterwards.'
+        exit 0 ;;
+    latest) tag='' ;;
+    [0-9]*.[0-9]*) tag=v$tag ;;
+esac
 case $tag in -*|*[!0-9A-Za-z._-]*) printf 'usage: fleet-upgrade [TAG]\n' >&2; exit 2 ;; esac
 for tool in curl grep sed ssh-keygen; do
     command -v "$tool" >/dev/null 2>&1 || refuse "$tool is missing"
@@ -36,7 +45,8 @@ while [ -L "$self" ]; do
         *) self="$(dirname -- "$self")/$link" ;;
     esac
 done
-signers="$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)/release-signers"
+mine=$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)
+signers=$mine/release-signers
 [ -r "$signers" ] || refuse "this release has no release-signers file"
 page=${FLEET_RELEASE_URL:-$installed_page}
 if [ -n "$tag" ]; then from=$page/$tag
@@ -47,9 +57,9 @@ else
     esac
 fi
 
-got=$(mktemp -d "${TMPDIR:-/tmp}/fleet-upgrade.XXXXXX")
+got=$(mktemp -d "${TMPDIR:-/tmp}/fleet-upgrade.XXXXXX") || refuse "cannot make a folder in ${TMPDIR:-/tmp} (is the disk full?)"
 trap 'rm -rf -- "$got"' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'printf "\nfleet-upgrade: stopped; fleet --version says which release you have\n" >&2; exit 1' HUP INT TERM
 case "$(uname -s) $(uname -m)" in
     'Linux x86_64') file=fleet-linux-x86_64.tar.gz ;;
     'Linux aarch64'|'Linux arm64') file=fleet-linux-aarch64.tar.gz ;;
@@ -57,7 +67,27 @@ case "$(uname -s) $(uname -m)" in
     'Darwin x86_64') file=fleet-darwin-x86_64.tar.gz ;;
     *) refuse "this release is built for Linux (x86-64, aarch64) and macOS (arm64, x86-64), not $(uname -s) $(uname -m)" ;;
 esac
-fetch() { curl -fsSL --retry 3 -o "$got/$1" "$from/$1" || refuse "$from/$1 could not be fetched"; }
+# The archive is large, so a person sees it come; the small files are fetched in silence.
+fetch() {
+    if [ "$1" = "$file" ] && [ -t 2 ]; then curl -fL --retry 3 --progress-bar -o "$got/$1" "$from/$1" || failed "$?" "$1"
+    else curl -fsSL --retry 3 -o "$got/$1" "$from/$1" 2>"$got/said" || failed "$?" "$1"
+    fi
+}
+# Why curl gave nothing, by its exit code: 22 and 37 a file that is not there, 23 no room to write it, the others no answer.
+failed() {
+    said=''
+    while read -r line; do said=$line; done 2>/dev/null <"$got/said" || :
+    case $1 in
+        23) refuse "no room in $got for $2 (is the disk full?); TMPDIR=FOLDER fleet-upgrade uses another folder" ;;
+        5|6|7|28|35|52|56) refuse "could not reach $from; is this machine online?${said:+ ($said)}" ;;
+    esac
+    if [ "$2" = SHA256SUMS ]; then
+        case "$1 $said" in
+            37*|22*404*) refuse "there is no release ${tag:-to update to} at $page${said:+ ($said)}" ;;
+        esac
+    fi
+    refuse "$from/$2 could not be fetched${said:+ ($said)}"
+}
 sha256_of() {
     if [ "$sha256_cmd" = 'sha256sum' ]; then
         sha256sum <"$1" | sed 's/ .*//'
@@ -76,7 +106,7 @@ if grep -q '^[[:space:]]*[^#[:space:]]' "$signers"; then
     ssh-keygen -Y verify -f "$signers" -I fleet-release -n fleet-release -s "$got/SHA256SUMS.sig" <"$got/SHA256SUMS" >&2 ||
         refuse "no key this release trusts signed $from"
 else
-    printf 'fleet-upgrade: this release is not signed: the release you have names no key to check it with, so nothing shows who made it\n' >&2
+    printf 'fleet-upgrade: this release is not signed yet: its files are checked against the checksums on its page, and nothing shows who made them\n' >&2
 fi
 fetch install
 check install
@@ -93,9 +123,21 @@ else
     case $time in ''|*[!0-9]*) refuse "release $is does not say when it was made" ;; esac
     [ "$time" -ge "$installed_time" ] || refuse "the newest release there, $is, is older than yours; to go back to it: fleet-upgrade $is"
 fi
-fetch "$file"
-check "$file"
+if [ "$(value commit)" = "${mine##*/}" ] && [ -x "$mine/bin/fleetd" ] && [ -x "$mine/bin/fabd" ] && [ -x "$mine/bin/fleetc" ]; then
+    # The installer changes nothing then, and names what still runs an older release.
+    sh "$got/install"
+    printf 'fleet-upgrade: you have %s already%s; nothing was changed\n' "$is" "$([ -n "$tag" ] || printf ', the newest release')"
+    exit 0
+fi
+kept=${mine%/*}/$(value commit)
+if [ -x "$kept/bin/fleetd" ] && [ -x "$kept/bin/fabd" ] && [ -x "$kept/bin/fleetc" ]; then
+    printf 'fleet-upgrade: %s is on this disk from before, so its archive is not downloaded\n' "$is"
+else
+    printf 'fleet-upgrade: downloading %s\n' "$is"
+    fetch "$file"
+    check "$file"
+fi
 sh "$got/install"
-printf 'fleet-upgrade: %s is in place; restart fleetd and fabd to run it\n' "$is"
+printf 'fleet-upgrade: %s is in place; it runs once fleetd and fabd are started again\n' "$is"
 }
 main "$@"

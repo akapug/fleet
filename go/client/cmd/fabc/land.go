@@ -17,8 +17,8 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
-const landUsage = "usage: fab land (--tip SHA | --ref REF) [--repo DIR] [--lane-ref REF] [--env NAME] [--modules M,M] " +
-	"[--agreement-ref JSON] [--key K] [--host H] [--role R] [--detach] [--json] [--dry-run] | fab land status OP [--wait] [--json] | fab land resume OP --key K [--detach] [--json] | fab land --branches [--repo DIR] | fab land log [--since EPOCH] [--limit N] [--json]"
+const landUsage = "usage: fab land (--tip SHA | --ref REF) [--repo DIR] " +
+	"[--key K] [--detach] [--json] (fabd serves no --dry-run, --lane-ref, --env, --modules, --agreement-ref, --host or --role: it refuses each by name) | fab land status OP [--wait] [--json] | fab land resume OP --key K [--detach] [--json] | fab land --branches [--repo DIR] | fab land log [--since EPOCH] [--limit N] [--json]"
 
 const agreementFormat = "fab: agreement publish expects a JSON file {\"record\": \"<record text>\", \"signature\": \"<SSHSIG over the record text>\"} " +
 	"where the record text is a JSON object with fields v,domain,agreement_id,version,state,project,repo,tip,tree,seats,authors,room,issued_at; " +

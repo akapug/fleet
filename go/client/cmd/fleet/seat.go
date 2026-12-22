@@ -110,11 +110,11 @@ func cliCallKey(socket string, words []string, readsStdin bool, text *string, ke
 	words = scheduledServiceWords(words)
 	var answer cliAnswer
 	if keyPath == "" {
-		return answer, errors.New("no seat key (pass --key-file or set FLEETD_KEY_FILE)")
+		return answer, unretried{errors.New("no seat key (pass --key-file or set FLEETD_KEY_FILE)")}
 	}
 	key, err := seatkey.Load(keyPath)
 	if err != nil {
-		return answer, err
+		return answer, unretried{err}
 	}
 	if readsStdin && text == nil {
 		if _, statErr := os.Stat(socket); os.IsNotExist(statErr) {

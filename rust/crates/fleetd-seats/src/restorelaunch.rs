@@ -20,7 +20,7 @@
 //!
 //! Read-only: the register's own records, one census walk, the rest record and the settings the start reads.
 
-use super::{build_relaunch_start, project_mcp, SeatsDuty};
+use super::{build_relaunch_start, paid_start_refusal, project_mcp, SeatsDuty};
 use crate::wake::relaunch::{process_gone, ProcessGone};
 use fleetd_infra::duty::{CliAnswer, Refusal};
 use fleetd_infra::time::UtcTimestamp;
@@ -131,6 +131,9 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
     };
     let mut turn = BTreeMap::new();
     if rested.is_some() { turn.insert("--no-first-turn", ""); }
+    if let Err(why) = paid_start_refusal(duty, record, "fleet seat restore-launch") {
+        return refused(format!("{say}: {why}"));
+    }
     let start = match build_relaunch_start(duty, seat, record, &cwd, Some(&session), None, &turn, false) {
         Ok(start) => start,
         Err(err) => return refused(format!("{say} is seat {seat}'s, and its start did not build ({err}); nothing started, so it never comes up bare: `fleet seat relaunch {seat}` names why")),

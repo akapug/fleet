@@ -16,6 +16,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const PUSH_COUNTER_BYTES: u64 = 8 * 1024 * 1024;
+/// The revert-memory lock's poll interval: far under its shortest wait bound (the 10 s clamp floor), so a waiter
+/// notices the holder's release promptly without spinning.
+const REVERT_LOCK_POLL: Duration = Duration::from_millis(20);
 const PATCH_CONFIG: [&str; 5] = ["--no-replace-objects", "-c", "core.quotePath=true", "-c", "core.attributesFile=/dev/null"];
 const PATCH_DIFF: [&str; 12] = [
     "--binary",
@@ -153,7 +156,8 @@ fn land_gate_id(test: &str) -> bool {
 fn clean_outcome(
     tests: &[String], seen: &Map<String, Value>, top: &Path, sha: &str, bound: Duration,
 ) -> Result<(&'static str, Option<String>), String> {
-    // The land-gate baseline names failures, not which exact IDs exist. The Python module census says nothing about them.
+    // The land-gate baseline names failures, not which exact IDs exist, and the Python module census says nothing about
+    // them: exact exists evidence first, else the tree at `sha` (landgate::presence), else UNKNOWN.
     let present = if !tests.is_empty() && tests.iter().all(|t| land_gate_id(t)) {
         Vec::new()
     } else {
@@ -165,7 +169,11 @@ fn clean_outcome(
         match exists.and_then(|e| e.get(t)).and_then(Value::as_bool) {
             Some(true) => (),
             Some(false) => gone.push(t.as_str()),
-            None if land_gate_id(t) => unknown.push(t.as_str()),
+            None if land_gate_id(t) => match landgate::presence(top, sha, &t[landgate::MODULE.len() + 1..], bound) {
+                Some(true) => (),
+                Some(false) => gone.push(t.as_str()),
+                None => unknown.push(t.as_str()),
+            },
             None if module_of(t, &present).is_none() => gone.push(t.as_str()),
             None => (),
         }
@@ -208,6 +216,9 @@ fn cured_by(ep: &Map<String, Value>, judged: &Map<String, Value>, top: &Path, bo
 }
 
 fn record_clean_end(ep: &mut Map<String, Value>, state_end: &str, why: Option<&str>, sha: &str, now: f64) {
+    // A red that ended needs no revert: whatever blocked or queued one no longer holds main.
+    ep.remove("revert_blocked");
+    ep.remove("revert_intent");
     if let Some(w) = why {
         ep.insert("why".into(), json!(w));
     } else if ep.get("state").and_then(Value::as_str) == Some(PRESENCE_UNKNOWN) {
@@ -352,7 +363,7 @@ fn remember_revert(top: &Path, state_dir: &Path, culprit: &str, parent: &str, te
     let lock_path = path.with_extension("json.lock");
     let lock_wait = bound.clamp(Duration::from_secs(10), Duration::from_secs(3600));
     let deadline = Instant::now().checked_add(lock_wait).unwrap_or_else(Instant::now);
-    let _guard = LockGuard::exclusive_until(&lock_path, deadline, Duration::from_millis(20))
+    let _guard = LockGuard::exclusive_until(&lock_path, deadline, REVERT_LOCK_POLL)
         .map_err(|e| format!("acquiring {}: {e}", lock_path.display()))?;
     let mut rows = load_revert_memory(&path)?;
     for pid in pids {
@@ -528,6 +539,36 @@ fn revert_level(state: &Map<String, Value>, conf: &Conf, now: f64) -> (&'static 
         );
     }
     (ACT, said)
+}
+
+/// This process's release, when it runs from an estate's `releases/<sha>/bin/`: the sha, else None.
+fn own_release() -> Option<String> {
+    let exe = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let release = exe.parent()?.parent()?;
+    let name = release.file_name()?.to_str()?;
+    let under = release.parent()?.file_name()? == "releases";
+    (under && name.len() == 40 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| name.to_owned())
+}
+
+/// Writes `converge.revert_level` {level, why, auto_revert, at, release} into `state` and, under the record lock,
+/// into trunk-keeper.json, on every converge pass: `level` is [`revert_level`]'s own word (ACT, PROPOSE or
+/// UNKNOWN), `why` its reason, `auto_revert` the `tasks.trunk_keeper.auto_revert` this pass read, `release` this
+/// keeper's release when it runs from one. Step 4 reverts only when both read act, so scripts/land revert_proof
+/// counts a revert proof only while `level` is ACT and `auto_revert` true, fresh.
+fn record_revert_level(state_dir: &Path, state: &mut Map<String, Value>, conf: &Conf, level: &str, why: &str, now: f64) -> Result<(), String> {
+    let said = if !conf.auto_revert { format!("tasks.trunk_keeper.auto_revert is off here; {why}") } else { why.to_owned() };
+    let doc = json!({"level": level, "why": said, "auto_revert": conf.auto_revert, "at": now, "release": own_release()});
+    let put = |m: &mut Map<String, Value>| {
+        if let Some(c) = m.entry("converge").or_insert_with(|| json!({})).as_object_mut() {
+            c.insert("revert_level".into(), doc.clone());
+        }
+    };
+    put(state);
+    with_record_lock(state_dir, || {
+        let mut fresh = load(state_dir)?;
+        put(&mut fresh);
+        save_state(state_dir, &mut fresh)
+    })
 }
 
 fn undo_rows(state_dir: &Path, waiting: &BTreeSet<String>) -> Result<BTreeMap<String, Map<String, Value>>, String> {
@@ -762,7 +803,13 @@ fn revert_pair(
     }
     let parent = ep_parent(ep);
     let culprit = ep.get("culprit").and_then(Value::as_str).unwrap_or("");
-    let sha = match revert::make_revert_checked(top, parent, culprit, tip, message, Some(BY), bound) {
+    // scripts/land keeper_revert_p0 reads this trailer: the one author p0 the door always honours is the keeper's revert.
+    let mut trailers = format!("Fleet-Keeper-Revert: {culprit}");
+    // the release whose keeper made it, so a landed revert proves that keeper's revert live (scripts/land front_read)
+    if let Some(release) = own_release() {
+        trailers.push_str(&format!("\nFleet-Keeper-Release: {release}"));
+    }
+    let sha = match revert::make_revert_checked(top, parent, culprit, tip, message, &trailers, Some(BY), bound) {
         MakeRevert::Commit(s) => s,
         MakeRevert::Conflict(why) => return Ok(PairOutcome::Conflict { why }),
         MakeRevert::Error(why) => return Err(why),
@@ -902,6 +949,10 @@ pub(crate) fn converge_and_reconcile(
         }
         Err(why) => (vec![format!("keeper: revert oversight UNKNOWN: {why}")], false, "UNKNOWN", why),
     };
+    // What step 4 below acts on, written each pass so the land front reads the same answer (scripts/land front_read).
+    if let Err(why) = record_revert_level(state_dir, state, conf, level, &level_why, now) {
+        lines.push(format!("keeper: its revert level is not recorded: {why}"));
+    }
     retried = retried || undone;
 
     let open_indices: Vec<usize> = state
@@ -991,7 +1042,6 @@ pub(crate) fn converge_and_reconcile(
                             ep.insert("revert".into(), json!(intent_sha));
                             ep.insert("closed_at".into(), json!(now));
                             ep.remove("memory_hold");
-                            ep.remove("push_uncertain");
                             if !intent_notice.is_empty() {
                                 episode_notice(ep, &intent_notice, conf, project, runner);
                             }
@@ -1007,6 +1057,13 @@ pub(crate) fn converge_and_reconcile(
             // 2. A later verdict that read the episode's scope and no longer reports its reds.
             if let Some((state_end, why)) = cured_by(&ep_snap, &judged, top, bound)? {
                 let jsha = judged.get("sha").and_then(Value::as_str).unwrap_or("");
+                // Main no longer needs the revert it handed the door: take its ticket back (best effort; a train already
+                // gating it may still land it, and the override and reconcile paths read that as any other revert).
+                if let Some(ticket) = door_of(&ep_snap).and_then(|d| d.get("ticket")).and_then(Value::as_str) {
+                    let reason = format!("trunk keeper: main {} no longer needs it ({state_end})", short(jsha));
+                    let ans = runner.run_job(&landgate::withdraw_argv(top, ticket, &reason, BY), notify_timeout);
+                    lines.push(format!("{tag}: withdrew its revert ticket {ticket} (exit {})", ans.code));
+                }
                 if let Some(ep) = episode_mut(state, idx) {
                     record_clean_end(ep, state_end, why.as_deref(), jsha, now);
                     lines.push(match state_end {
@@ -1025,11 +1082,111 @@ pub(crate) fn converge_and_reconcile(
                 continue;
             }
 
+            // 3b. A revert the door holds as a ticket waits for its train: no second pair and no second ticket. Its RESULT
+            //     pushed is read on main by step 1; any other RESULT frees the episode to be proven again on the next main.
+            //     The answer is read from the door's record (landgate::door_answer: the RESULT file while its waiter has
+            //     not read it, else the ticket's land_runs.jsonl row), and only a ticket still queued waits. An answer the
+            //     door lost is posted and the revert queued once more; a second lost answer queues no third (step 4).
+            if let Some(door) = door_of(&ep_snap) {
+                let ticket = door.get("ticket").and_then(Value::as_str).unwrap_or("?").to_owned();
+                let isha = ep_snap.get("revert_intent").and_then(|i| i.get("sha")).and_then(Value::as_str).unwrap_or("").to_owned();
+                let answer = door.get("answer").and_then(Value::as_str).map(Path::new);
+                match landgate::door_answer(answer, &ticket) {
+                    landgate::DoorSaid::Waits => {
+                        lines.push(format!("{tag}: its revert {} waits at the land door as p0 ticket {ticket}", short(&isha)));
+                        continue;
+                    }
+                    landgate::DoorSaid::Answered { word, line } if word == "pushed" || word == "already" => {
+                        lines.push(format!("{tag}: the land door answered its revert ticket {ticket}: {line}; the next pass reads it on main"));
+                        continue;
+                    }
+                    said => {
+                        let lost = door_lost(&ep_snap) + u64::from(matches!(said, landgate::DoorSaid::Lost(_)));
+                        // A red or conflict answer is counted with the main it was read on: the saved proof at that main
+                        // would queue the same revert into the same refusal on every pass (step 3c holds it until main moves).
+                        let answered = match &said {
+                            landgate::DoorSaid::Answered { word, .. } => Some(word.clone()),
+                            _ => None,
+                        };
+                        let refused = door_refused(&ep_snap).0 + u64::from(answered.is_some());
+                        let on = if answered.is_some() { get_trunk(&mut cached_ref, &mut cached_tip)?.1 } else { String::new() };
+                        let (why, next) = match said {
+                            landgate::DoorSaid::Lost(why) if lost >= DOOR_ANSWERS_MAX => (
+                                why,
+                                format!(
+                                    "that is {lost} lost answers, so no further ticket is queued; revert it by hand: fleet land revert {} --apply --because TEXT",
+                                    short(&culprit)
+                                ),
+                            ),
+                            landgate::DoorSaid::Lost(why) => {
+                                (why, format!("the revert of {} is queued once more on the next pass (deadline unchanged)", short(&culprit)))
+                            }
+                            landgate::DoorSaid::Answered { line, .. } if refused >= DOOR_ANSWERS_MAX => (
+                                format!("the land door answered its revert ticket {ticket}: {line}"),
+                                format!(
+                                    "that is {refused} revert tickets answered red or conflict, so no further ticket is queued; revert it by hand: fleet land revert {} --apply --because TEXT",
+                                    short(&culprit)
+                                ),
+                            ),
+                            landgate::DoorSaid::Answered { line, .. } => (
+                                format!("the land door answered its revert ticket {ticket}: {line}"),
+                                format!(
+                                    "the revert of {} is proven and queued again once main moves past {} (deadline unchanged)",
+                                    short(&culprit),
+                                    short(&on)
+                                ),
+                            ),
+                            landgate::DoorSaid::Waits => unreachable!(),
+                        };
+                        let text = format!("[ACT] {}trunk keeper: {why}; {next}", notify_prefix(&notify_seats(&ep_snap, conf)));
+                        if let Some(ep) = episode_mut(state, idx) {
+                            ep.remove("revert_intent");
+                            if lost > 0 {
+                                ep.insert("door_lost".into(), json!(lost));
+                            }
+                            if let Some(word) = &answered {
+                                ep.insert("door_refused".into(), json!({"n": refused, "main": on, "answer": word, "at": now}));
+                            }
+                            episode_notice(ep, &text, conf, project, runner);
+                        }
+                        lines.push(format!("{tag}: {why}"));
+                        retried = true;
+                        continue;
+                    }
+                }
+            }
+
+            // 3c. A revert the door answered red or conflict is queued again only once main has moved past the main it was
+            // answered on, and after DOOR_ANSWERS_MAX such answers not at all (step 4).
+            let (refused, refused_on) = door_refused(&ep_snap);
+            if refused > 0 && refused < DOOR_ANSWERS_MAX {
+                let (_, tip) = get_trunk(&mut cached_ref, &mut cached_tip)?;
+                if tip == refused_on {
+                    lines.push(format!(
+                        "{tag}: the land door answered its revert on main {}, and main has not moved since; it is queued again once main moves past it",
+                        short(&tip)
+                    ));
+                    continue;
+                }
+            }
+
             // 4. Revert authority / oversight hold.
             let held: Option<String> = if !conf.auto_revert {
                 Some("tasks.trunk_keeper.auto_revert is off here".into())
             } else if ep_snap.get("exact").and_then(Value::as_bool) == Some(false) {
                 Some(format!("main is not known to have held {}, so that step may hold several lands", short(&parent)))
+            } else if door_lost(&ep_snap) >= DOOR_ANSWERS_MAX {
+                Some(format!(
+                    "the land door lost the answer to {} of its revert tickets, so no further one is queued; to revert it by hand: fleet land revert {} --apply --because TEXT",
+                    door_lost(&ep_snap),
+                    short(&culprit)
+                ))
+            } else if door_refused(&ep_snap).0 >= DOOR_ANSWERS_MAX {
+                Some(format!(
+                    "the land door refused or answered {} of its revert tickets red or conflict, so no further one is queued; to revert it by hand: fleet land revert {} --apply --because TEXT",
+                    door_refused(&ep_snap).0,
+                    short(&culprit)
+                ))
             } else if let Some(rid) = overriding.get(&culprit) {
                 Some(format!("that land overrides the keeper's revert (receipt {rid}), and an override is never reverted by the keeper"))
             } else if level != ACT {
@@ -1165,14 +1322,24 @@ pub(crate) fn converge_and_reconcile(
                         continue;
                     }
                     PairOutcome::Conflict { why } => {
+                        // Lands stacked on the red tip touch what it touched: the revert no longer applies. Loud, and
+                        // readable: the page names the culprit and the paths, and the episode carries revert_blocked
+                        // (state CONFLICT) for the land and every reader, never a silent UNKNOWN on a red main.
+                        let paths: Vec<String> = why
+                            .split_once(": ")
+                            .map(|(_, files)| files.split_whitespace().map(str::to_owned).collect())
+                            .unwrap_or_default();
                         let text = format!(
-                            "[ACT] {notify_pfx}trunk keeper: red {} from {subject} is past its fix window and {why}; fix it forward by hand",
+                            "[ACT] {notify_pfx}trunk keeper: revert of {} BLOCKED: red {} from {subject} is past its fix window and {why}; main stays red until it is fixed forward by hand",
+                            short(&culprit),
                             tests.join(" ")
                         );
                         if let Some(ep) = episode_mut(state, idx) {
                             ep.insert("state".into(), json!(CONFLICT));
                             ep.insert("why".into(), json!(why));
                             ep.insert("closed_at".into(), json!(now));
+                            ep.insert("revert_blocked".into(), json!({"culprit": culprit, "tip": tip, "paths": paths, "at": now}));
+                            ep.remove("revert_intent");
                             episode_notice(ep, &text, conf, project, runner);
                         }
                         lines.push(format!("{tag}: {why}"));
@@ -1195,9 +1362,13 @@ pub(crate) fn converge_and_reconcile(
                             short(&tip)
                         );
                         if let Some(ep) = episode_mut(state, idx) {
+                            let why = format!("still red at the revert {}", short(&sha));
                             ep.insert("state".into(), json!(NO_CURE));
-                            ep.insert("why".into(), json!(format!("still red at the revert {}", short(&sha))));
                             ep.insert("closed_at".into(), json!(now));
+                            // As CONFLICT: the revert failed, so the land's brake holds (scripts/land admit_blocked, front_read)
+                            // until reconcile settles the episode (record_clean_end removes it).
+                            ep.insert("revert_blocked".into(), json!({"culprit": culprit, "tip": tip, "paths": [], "why": why, "at": now}));
+                            ep.insert("why".into(), json!(why));
                             episode_notice(ep, &text, conf, project, runner);
                         }
                         lines.push(format!("{tag}: the revert would not cure it"));
@@ -1213,9 +1384,11 @@ pub(crate) fn converge_and_reconcile(
                             short(&tip)
                         );
                         if let Some(ep) = episode_mut(state, idx) {
+                            let why = format!("the revert {} adds red {}", short(&sha), new.join(" "));
                             ep.insert("state".into(), json!(NO_CURE));
-                            ep.insert("why".into(), json!(format!("the revert {} adds red {}", short(&sha), new.join(" "))));
                             ep.insert("closed_at".into(), json!(now));
+                            ep.insert("revert_blocked".into(), json!({"culprit": culprit, "tip": tip, "paths": [], "why": why, "at": now}));
+                            ep.insert("why".into(), json!(why));
                             episode_notice(ep, &text, conf, project, runner);
                         }
                         lines.push(format!("{tag}: the revert would add red {}", new.join(" ")));
@@ -1284,26 +1457,79 @@ pub(crate) fn converge_and_reconcile(
                 ep.remove("memory_hold");
             }
 
-            // 11. Push through the normal land door (hooks & FAB_PUSH_IS_LAND=1 included).
-            match revert::push_revert(top, &reference, &sha, &tip, BY, bound, push_bound) {
+            let pushed = if landgate::holds(top, &tip, bound)? {
+                let subject_line = message.lines().next().unwrap_or("revert").to_owned();
+                let ans = runner.run_job(&landgate::queue_argv(top, &sha, &subject_line, BY), push_bound);
+                match landgate::read_queue(&ans.text, ans.code, &sha) {
+                    landgate::Door::Queued { ticket, answer } => {
+                        let text = format!(
+                            "[ACT] {notify_pfx}trunk keeper: {} stayed red past the {wmin}-min fix window, so its revert {} of land {}..{} ({subject}) is queued at the land door as p0 ticket {ticket}; it lands through the door's train. Receipt {rid}; undo once landed: {undo_cmd}",
+                            tests.join(" "),
+                            short(&sha),
+                            short(&parent),
+                            short(&culprit)
+                        );
+                        if let Some(ep) = episode_mut(state, idx) {
+                            if let Some(intent) = ep.get_mut("revert_intent").and_then(Value::as_object_mut) {
+                                intent.insert("door".into(), json!({"ticket": ticket, "answer": answer, "at": now}));
+                            }
+                            episode_notice(ep, &text, conf, project, runner);
+                        }
+                        lines.push(format!("{tag}: its revert {} queued at the land door as p0 ticket {ticket}", short(&sha)));
+                        continue;
+                    }
+                    landgate::Door::Answered { word, line } if word == "pushed" || word == "already" => {
+                        RevertPush::Uncertain(format!("the land door answered {line}; the next pass reads it on main"))
+                    }
+                    landgate::Door::Answered { line, .. } => RevertPush::Refused(line),
+                    landgate::Door::Unread(why) => RevertPush::Uncertain(why),
+                }
+            } else {
+                revert::push_revert(top, &reference, &sha, &tip, BY, bound, push_bound)
+            };
+            match pushed {
+                // A door that gave no ticket, and one that refused the revert at enqueue, are counted as the door's answers to its
+                // tickets are (step 3b): a lost answer is tried once more at once, a refusal once more after main moves (step 3c),
+                // and DOOR_ANSWERS_MAX of either kind hold the episode with the hand revert (step 4). Uncounted, a door that
+                // refused every revert had the keeper re-prove and re-queue it with an [ACT] notice on every pass, and main never
+                // reverted.
                 RevertPush::Uncertain(why) => {
+                    let lost = door_lost(&ep_snap) + 1;
+                    let next = if lost >= DOOR_ANSWERS_MAX {
+                        format!(
+                            "that is {lost} hand-offs with no answer, so no further revert is queued; revert it by hand: fleet land revert {} --apply --because TEXT",
+                            short(&culprit)
+                        )
+                    } else {
+                        "recovery keeps its intent OPEN, observes it, and queues it once more; deadline unchanged".to_owned()
+                    };
                     let text = format!(
-                        "[ACT] {notify_pfx}trunk keeper: revert of {} has an uncertain outcome ({why}); it may have reached main. Recovery keeps its intent OPEN and observes it before retrying; deadline unchanged",
+                        "[ACT] {notify_pfx}trunk keeper: revert of {} has an uncertain outcome ({why}); it may have reached main. {next}",
                         short(&culprit)
                     );
                     if let Some(ep) = episode_mut(state, idx) {
-                        ep.insert("push_uncertain".into(), json!({"at": now, "why": why}));
+                        ep.insert("door_lost".into(), json!(lost));
                         episode_notice(ep, &text, conf, project, runner);
                     }
-                    lines.push(format!("{tag}: {why}; recorded intent retained for observation"));
+                    lines.push(format!("{tag}: {why}; recorded intent retained for observation ({lost} of {DOOR_ANSWERS_MAX})"));
                     cached_tip = None;
                 }
                 RevertPush::Refused(refused) => {
+                    let n = door_refused(&ep_snap).0 + 1;
+                    let next = if n >= DOOR_ANSWERS_MAX {
+                        format!(
+                            "that is {n} refusals, so no further revert is queued; revert it by hand: fleet land revert {} --apply --because TEXT",
+                            short(&culprit)
+                        )
+                    } else {
+                        format!("it is proven and queued again once main moves past {} (deadline unchanged)", short(&tip))
+                    };
                     let text = format!(
-                        "[ACT] {notify_pfx}trunk keeper: revert of {} refused by the normal land door: {refused}; outcome not confirmed; recovery observes its intent before retrying without renewing the deadline",
+                        "[ACT] {notify_pfx}trunk keeper: revert of {} refused by the normal land door: {refused}; {next}",
                         short(&culprit)
                     );
                     if let Some(ep) = episode_mut(state, idx) {
+                        ep.insert("door_refused".into(), json!({"n": n, "main": tip, "answer": "refused", "at": now}));
                         episode_notice(ep, &text, conf, project, runner);
                     }
                     lines.push(format!("{tag}: normal land door reported refusal for {} ({refused}); the next pass observes its intent before retrying", short(&sha)));
@@ -1314,7 +1540,6 @@ pub(crate) fn converge_and_reconcile(
                         ep.insert("state".into(), json!(REVERTED));
                         ep.insert("revert".into(), json!(sha));
                         ep.insert("closed_at".into(), json!(now));
-                        ep.remove("push_uncertain");
                         episode_notice(ep, &notice, conf, project, runner);
                     }
                     log_revert(state, idx, receipt, conf, now);
@@ -1333,6 +1558,48 @@ pub(crate) fn converge_and_reconcile(
     let rec_lines = reconcile(top, state_dir, conf, state, now)?;
     lines.extend(rec_lines);
     Ok((lines, state.clone()))
+}
+
+fn door_lost(ep: &Map<String, Value>) -> u64 {
+    ep.get("door_lost").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// How many of an episode's revert tickets the land door answered red or conflict (step 3b), and the main the last was read on.
+fn door_refused(ep: &Map<String, Value>) -> (u64, String) {
+    let r = ep.get("door_refused");
+    let n = r.and_then(|r| r.get("n")).and_then(Value::as_u64).unwrap_or(0);
+    (n, r.and_then(|r| r.get("main")).and_then(Value::as_str).unwrap_or("").to_owned())
+}
+
+/// The door's failures of one episode's revert, each kind counted on its own: a lost answer queues the revert once more at
+/// once, a red or conflict answer once more after main moves (step 3c); this many of either kind queue no further ticket,
+/// and the episode holds with the hand revert (step 4).
+const DOOR_ANSWERS_MAX: u64 = 2;
+
+fn door_of(ep: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    ep.get("revert_intent")?.get("door")?.as_object()
+}
+
+/// How long a red that cleared may sit at test presence UNKNOWN before it closes GONE.
+const PRESENCE_UNKNOWN_MAX_S: f64 = 7.0 * 86400.0;
+
+/// Why an UNKNOWN episode that no evidence settles ends GONE now: its land left main's history, or a clean verdict dated
+/// at least [`PRESENCE_UNKNOWN_MAX_S`] after `closed_at` still observes main clear. None: it stays UNKNOWN.
+fn unknown_ends(ep: &Map<String, Value>, top: &Path, main: &str, judged_at: Option<f64>, bound: Duration) -> Option<String> {
+    let culprit = ep.get("culprit").and_then(Value::as_str).unwrap_or("");
+    if valid_rev(culprit) && valid_rev(main) && git::run(top, &["merge-base", "--is-ancestor", culprit, main], bound, &[]).code == 1 {
+        return Some(format!("its land {} is no longer on main {}, so its red cannot come back from it", short(culprit), short(main)));
+    }
+    let since = timestamp(ep.get("closed_at"))?;
+    let observed = judged_at?;
+    (observed - since >= PRESENCE_UNKNOWN_MAX_S).then(|| {
+        format!(
+            "its red stayed clear on main for {} d and no gate reads presence for {}; closed GONE (main {})",
+            ((observed - since) / 86400.0).floor(),
+            str_list(ep, "tests").join(" "),
+            short(main)
+        )
+    })
 }
 
 fn episode_mut(state: &mut Map<String, Value>, idx: usize) -> Option<&mut Map<String, Value>> {
@@ -1370,10 +1637,12 @@ fn reconcile(top: &Path, state_dir: &Path, conf: &Conf, state: &mut Map<String, 
                     continue;
                 }
             }
-            let Some((state_end, why)) = cured_by(ep, &judged, top, bound)? else { continue };
-            // Repeated incomplete evidence neither settles UNKNOWN nor renews its timestamp.
+            let Some((mut state_end, mut why)) = cured_by(ep, &judged, top, bound)? else { continue };
+            // Repeated incomplete evidence neither settles UNKNOWN nor renews its timestamp, until the episode's land has
+            // left main or its red has stayed clear past PRESENCE_UNKNOWN_MAX_S: then it closes GONE, saying which.
             if st == PRESENCE_UNKNOWN && state_end == PRESENCE_UNKNOWN {
-                continue;
+                let Some(ended) = unknown_ends(ep, top, jsha, judged_at, bound) else { continue };
+                (state_end, why) = (GONE, Some(ended));
             }
             let culprit = ep.get("culprit").and_then(Value::as_str).unwrap_or("").to_owned();
             let tests = str_list(ep, "tests");
@@ -1381,6 +1650,7 @@ fn reconcile(top: &Path, state_dir: &Path, conf: &Conf, state: &mut Map<String, 
             ep.insert("was".into(), json!(st));
             ep.insert("superseded_by".into(), json!(jsha));
             let what = match state_end {
+                GONE if st == PRESENCE_UNKNOWN => why.clone().unwrap_or_default(),
                 GONE => format!("its tests are no longer in the tree at {} (deleted, not fixed)", short(jsha)),
                 PRESENCE_UNKNOWN => why.unwrap_or_default(),
                 _ => format!("main {} read its tests green", short(jsha)),
@@ -1497,5 +1767,51 @@ mod hardening_w3_tests {
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
         assert!(kept >= 2, "log_revert wiped existing revert history on NaN timestamp (kept={kept})");
+    }
+
+    struct NoJobs;
+    impl JobRunner for NoJobs {
+        fn run_job(&self, _argv: &[String], _timeout: Duration) -> super::super::pass::JobOutput {
+            super::super::pass::JobOutput { code: -1, text: String::new() }
+        }
+        fn capacity(&self, _timeout: Duration) -> Option<Map<String, Value>> {
+            None
+        }
+        fn post_notice(&self, _room: &str, _text: &str, _recipient: Option<&str>, _timeout: Duration) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn each_converge_pass_writes_the_keepers_effective_revert_level() {
+        let dir = std::env::temp_dir().join(format!("keeper-revert-level-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let pass = |conf: &Conf, reverts: Value, now: f64| {
+            let mut state = Map::new();
+            state.insert("converge".into(), json!({"episodes": [], "reverts": reverts}));
+            converge_and_reconcile(&dir, "p", &dir, conf, &mut state, now, &NoJobs).expect("converge");
+            let kept = load(&dir).expect("load");
+            let on_disk = kept.get("converge").and_then(|c| c.get("revert_level")).cloned().unwrap_or(Value::Null);
+            let in_state = state.get("converge").and_then(|c| c.get("revert_level")).cloned().unwrap_or(Value::Null);
+            assert_eq!(on_disk, in_state, "the pass's state and trunk-keeper.json disagree");
+            on_disk
+        };
+        let on = Conf::default();
+        let got = pass(&on, json!([]), 1_700_000_000.0);
+        assert_eq!(got["level"], ACT, "{got}");
+        assert_eq!(got["auto_revert"], true, "{got}");
+        assert_eq!(got["at"], 1_700_000_000.0, "{got}");
+        let off = Conf { auto_revert: false, ..Conf::default() };
+        let got = pass(&off, json!([]), 1_700_000_100.0);
+        assert_eq!(got["auto_revert"], false, "auto_revert false must be written: {got}");
+        assert!(got["why"].as_str().is_some_and(|w| w.contains("tasks.trunk_keeper.auto_revert is off")), "{got}");
+        let demote = Conf { revert_demote_overrides: 1, revert_demote_rate: 0.5, ..Conf::default() };
+        let overridden = json!([{"receipt_id": "r1", "revert": "a".repeat(40), "at": 1_700_000_000.0, "override": {"undo": "b".repeat(40)}}]);
+        let got = pass(&demote, overridden, 1_700_000_200.0);
+        assert_eq!(got["level"], PROPOSE, "an override past the demotion line must read propose: {got}");
+        let got = pass(&on, json!([]), f64::NAN);
+        assert_eq!(got["level"], "UNKNOWN", "a NaN clock must read UNKNOWN: {got}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

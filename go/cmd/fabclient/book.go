@@ -559,7 +559,13 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 	if gb > 0 {
 		fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)
 	}
-	if cores > 0 || gb > 0 {
+	// The full booking carries cards_only; zero cores and memory alone can mean a whole node.
+	booking, _ := reply["booking"].(map[string]any)
+	cardsOnly, _ := booking["cards_only"].(bool)
+	if cardsOnly {
+		fmt.Println("  cards only: no CPU or memory reserved; Fab can still place jobs here")
+	}
+	if cores > 0 || gb > 0 || cardsOnly {
 		if cores > 0 {
 			fmt.Println("  running jobs stay, and the cores they free are not given out again past the booking")
 		} else {

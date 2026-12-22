@@ -1,0 +1,33 @@
+sig-v2 / sig-cv source ports (MIT OR Apache-2.0; MIT selected for this distribution)
+
+Copyright (c) 2026 Ember Arlynx, Alif Jakir, and Contributors
+
+Portions of fleet are adapted from the sig-v2 project's sig-cv and sig-state
+crates (obs_mask.rs, session_seed.rs, assumptions.rs, obs_trim.rs, turns.rs,
+narrow.rs), dual-licensed under MIT OR Apache-2.0. The adapted sections carry
+this attribution in their module headers:
+
+  rust/crates/fleetd-hooks/src/powercompact/condense.rs
+  rust/crates/fleetd-chat/src/lineremap.rs
+
+MIT License
+
+Copyright (c) 2026 Ember Arlynx, Alif Jakir, and Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -279,6 +279,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet seat face":        serveCLI("seat", "face"),
 	"fleet seat faces":       serveCLI("seat", "faces"),
 	"fleet seat agent-mint":   serveCLI("seat", "agent-mint"),
+	"fleet seat lead-handoff": serveCLI("seat", "lead-handoff"),
 
 	"fleet seat board":            serveCLI("seat", "board"),
 	"fleet seat catalog":          serveCLI("seat", "catalog"),
@@ -944,8 +945,8 @@ func routeFail(format string, args ...any) {
 // runRouted is main for a binary run as `fleet` or `fab`.
 func runRouted(product string, args []string) {
 	// Report this binary's version without a release tree, seat identity or resident.
-	if product == "fleet" && len(args) == 1 && (args[0] == "--version" || args[0] == "version") {
-		fmt.Println("fleet " + productVersion)
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "version") {
+		fmt.Println(product + " " + productVersion)
 		return
 	}
 	if doorProbe(product, args) {
@@ -1069,12 +1070,19 @@ func runRouted(product string, args []string) {
 	}
 	door := table.door(product, verb, route, args)
 	_, script := table.Scripts[verb] // a release script answers its own help, and asks no service
-	if door == doorServe && product == "fleet" && !fabVerbs[verb] && !script && asksHelp(args) && chatKeyPath("") == "" {
+	var unkeyed error
+	if door == doorServe && product == "fleet" && !fabVerbs[verb] && !script && asksHelp(args) {
+		unkeyed = helpKeyError()
+	}
+	if unkeyed != nil {
 		// A cache-less front with no key cannot ask the resident parser. Keep
 		// this existing keyless fallback local and budgeted, explicitly a
 		// catalog summary; a keyed front still reaches the actual parser.
 		if movedHelp(verb, domain) {
-			page, _ := sourceHelpPage(table, release, verb, readHelpPages(release))
+			page, kind := sourceHelpPage(table, release, verb, readHelpPages(release))
+			if kind == "summary" {
+				page = unkeyedHelp(page, unkeyed)
+			}
 			fmt.Print(commandhelp.Render(page))
 			os.Exit(0)
 		}

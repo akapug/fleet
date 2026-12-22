@@ -1,7 +1,81 @@
 
 use serde_json::{Map, Value};
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const SETTINGS_FILE_CACHE_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettingsFileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl SettingsFileStamp {
+    #[cfg(unix)]
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        let (s, ns) = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
+        Self {
+            dev: 0,
+            ino: 0,
+            len: m.len(),
+            mtime: s,
+            mtime_nsec: ns,
+            ctime: s,
+            ctime_nsec: ns,
+        }
+    }
+}
+
+struct CachedSettingsDoc {
+    path: PathBuf,
+    stamp: SettingsFileStamp,
+    doc: Map<String, Value>,
+}
+
+static SETTINGS_FILE_CACHE: OnceLock<Mutex<Vec<CachedSettingsDoc>>> = OnceLock::new();
+
+fn settings_file_cache() -> &'static Mutex<Vec<CachedSettingsDoc>> {
+    SETTINGS_FILE_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "housekeeping.settings.file_cache",
+                "fleetd-housekeeping/src/settings.rs:SETTINGS_FILE_CACHE",
+                "stat-keyed settings.json cache for housekeeping Settings::load",
+            )
+            .bound(SETTINGS_FILE_CACHE_CAP);
+            let Some(held) = SETTINGS_FILE_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(Vec::new())
+    })
+}
 
 const CATALOGS: [&str; 10] = [
     include_str!("settings/gc.json"),
@@ -80,20 +154,79 @@ pub struct Settings {
 impl Settings {
     pub fn load(global: &Path) -> Settings {
         let now = fleetd_infra::time::UtcTimestamp::now().map_or(f64::NAN, fleetd_infra::time::UtcTimestamp::as_unix_f64);
-        let (overrides, raw_overrides, broken) = match fleetd_infra::fs::read_regular(&global.join("settings.json")) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(doc)) => {
-                    let doc = fleetd_infra::settings_until::until_view(&doc, now);
-                    let raw_overrides = doc.clone();
-                    let mut doc = doc;
-                    by_word(&mut doc);
-                    (doc, raw_overrides, None)
+        let path = global.join("settings.json");
+        let pre_stamp = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| SettingsFileStamp::from_meta(&m));
+        let cached_doc = pre_stamp.and_then(|stamp| {
+            settings_file_cache().lock().ok().and_then(|held| {
+                held.iter()
+                    .find(|e| e.path == path && e.stamp == stamp)
+                    .map(|e| e.doc.clone())
+            })
+        });
+        let (overrides, raw_overrides, broken) = if let Some(doc) = cached_doc {
+            let doc = fleetd_infra::settings_until::until_view(&doc, now);
+            let raw_overrides = doc.clone();
+            let mut doc = doc;
+            by_word(&mut doc);
+            (doc, raw_overrides, None)
+        } else {
+            match fleetd_infra::fs::read_regular(&path) {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(Value::Object(parsed_doc)) => {
+                        if let Some(stamp) = pre_stamp {
+                            let still_same = std::fs::symlink_metadata(&path)
+                                .ok()
+                                .filter(|m| m.file_type().is_file())
+                                .is_some_and(|m| SettingsFileStamp::from_meta(&m) == stamp);
+                            if still_same {
+                                if let Ok(mut held) = settings_file_cache().lock() {
+                                    held.retain(|e| e.path != path);
+                                    if held.len() >= SETTINGS_FILE_CACHE_CAP {
+                                        held.remove(0);
+                                    }
+                                    held.push(CachedSettingsDoc {
+                                        path: path.clone(),
+                                        stamp,
+                                        doc: parsed_doc.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        let doc = fleetd_infra::settings_until::until_view(&parsed_doc, now);
+                        let raw_overrides = doc.clone();
+                        let mut doc = doc;
+                        by_word(&mut doc);
+                        (doc, raw_overrides, None)
+                    }
+                    Ok(_) => {
+                        if let Ok(mut held) = settings_file_cache().lock() {
+                            held.retain(|e| e.path != path);
+                        }
+                        (Map::new(), Map::new(), Some("is not a JSON object".to_string()))
+                    }
+                    Err(e) => {
+                        if let Ok(mut held) = settings_file_cache().lock() {
+                            held.retain(|e| e.path != path);
+                        }
+                        (Map::new(), Map::new(), Some(format!("does not parse: {e}")))
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Ok(mut held) = settings_file_cache().lock() {
+                        held.retain(|e| e.path != path);
+                    }
+                    (Map::new(), Map::new(), None)
                 }
-                Ok(_) => (Map::new(), Map::new(), Some("is not a JSON object".to_string())),
-                Err(e) => (Map::new(), Map::new(), Some(format!("does not parse: {e}"))),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Map::new(), Map::new(), None),
-            Err(e) => (Map::new(), Map::new(), Some(format!("cannot be read: {e}"))),
+                Err(e) => {
+                    if let Ok(mut held) = settings_file_cache().lock() {
+                        held.retain(|e| e.path != path);
+                    }
+                    (Map::new(), Map::new(), Some(format!("cannot be read: {e}")))
+                }
+            }
         };
         Settings { overrides, raw_overrides, broken }
     }

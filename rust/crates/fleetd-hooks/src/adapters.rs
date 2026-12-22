@@ -1,9 +1,13 @@
 //! Vendor hook event & payload adapters (`agy:*`, `devin:*`, `opencode:*`, Cursor camelCase, Grok's payload)
 //! and canonical harness gate rendering.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::OpenOptions;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use fleetd_infra::json;
 use fleetd_seats::seathooks::{CURSOR_TOOLS, DEVIN_TOOLS, GROK_TOOLS};
@@ -1850,6 +1854,22 @@ fn py_json_obj(pairs: &[(&str, Value)]) -> String {
 
 /// Bounded tail read window for AGY `CHECKPOINT` compaction-boundary detection (4 MiB).
 const AGY_CHECKPOINT_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+/// Progressive cold-read initial tail window (64 KiB) before reading the remaining prefix.
+const AGY_CHECKPOINT_FAST_TAIL: u64 = 64 * 1024;
+/// Maximum conversations held in the incremental AGY checkpoint cache.
+const AGY_CHECKPOINT_CACHE_MAX: usize = 128;
+/// Heap byte ceiling for the incremental AGY checkpoint cache.
+const AGY_CHECKPOINT_CACHE_MAX_BYTES: usize = 1 << 20;
+/// Tail overlap bytes verified before accepting an append-only advance.
+const AGY_CHECKPOINT_VERIFY_BYTES: usize = 4096;
+/// Head probe bytes verified at `window_start` inside the 2 s racy window.
+const AGY_CHECKPOINT_HEAD_PROBE: usize = 256;
+/// Maximum trailing partial line retained between append-only advances.
+const AGY_CHECKPOINT_MAX_TRAILING: usize = 64 * 1024;
+/// Idle eviction TTL for cached AGY checkpoint entries (10 min).
+const AGY_CHECKPOINT_IDLE: Duration = Duration::from_secs(600);
+/// Git racy-clean window (2 s).
+const AGY_CHECKPOINT_RACY_NS: i64 = 2_000_000_000;
 
 /// Observation of AGY's `transcript.jsonl` compaction checkpoints (`type == "CHECKPOINT"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1867,30 +1887,196 @@ pub(crate) enum AgyTranscriptCheckpoint {
     Unread,
 }
 
-/// Inspect the AGY transcript named by `transcriptPath` or `transcript_path` (if any) for the
-/// latest `CHECKPOINT` compaction step. Returns `None` when the payload names no transcript path.
-pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscriptCheckpoint> {
-    let raw = non_empty_str(payload, "transcriptPath")
-        .or_else(|| non_empty_str(payload, "transcript_path"))?;
-    let normalized = fleetd_tasks::lane_census::normalize_agy_transcript_path(raw);
-    let Ok(tail) = crate::transcript_tail::read_tail_default(
-        Path::new(normalized.as_ref()),
-        AGY_CHECKPOINT_TAIL_BYTES,
-    ) else {
-        return Some(AgyTranscriptCheckpoint::Unread);
+#[derive(Clone)]
+struct AgyCheckpointEntry {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    settled_proof: bool,
+    window_start: u64,
+    truncated: bool,
+    head_probe: Vec<u8>,
+    tail_overlap: Vec<u8>,
+    trailing_partial: Vec<u8>,
+    scanned_end: u64,
+    latest_checkpoint: Option<(u64, i64)>,
+    latest_step: Option<(u64, i64)>,
+    earliest_step: Option<(u64, i64)>,
+    last_access: Instant,
+}
+
+impl AgyCheckpointEntry {
+    fn to_observation(&self) -> AgyTranscriptCheckpoint {
+        AgyTranscriptCheckpoint::Read {
+            latest_checkpoint: self.latest_checkpoint.map(|(_, step)| step),
+            latest_step: self.latest_step.map(|(_, step)| step),
+            earliest_step: self.earliest_step.map(|(_, step)| step),
+            truncated: self.truncated,
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.head_probe.capacity()
+            + self.tail_overlap.capacity()
+            + self.trailing_partial.capacity()
+            + 256
+    }
+}
+
+#[derive(Default)]
+struct AgyCheckpointCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<PathBuf, (u64, AgyCheckpointEntry)>,
+    order: BTreeMap<u64, PathBuf>,
+}
+
+impl AgyCheckpointCache {
+    fn prune_idle(&mut self, now: Instant) {
+        while let Some((&oldest_tick, oldest_path)) = self.order.first_key_value() {
+            let expired = self
+                .entries
+                .get(oldest_path)
+                .is_none_or(|(_, e)| now.saturating_duration_since(e.last_access) >= AGY_CHECKPOINT_IDLE);
+            if !expired {
+                break;
+            }
+            if let Some(path) = self.order.remove(&oldest_tick) {
+                if let Some((_, entry)) = self.entries.remove(&path) {
+                    self.total_bytes = self.total_bytes.saturating_sub(entry.approx_bytes());
+                }
+            }
+        }
+    }
+
+    fn touch_and_clone(&mut self, path: &Path, now: Instant) -> Option<AgyCheckpointEntry> {
+        self.prune_idle(now);
+        let old_tick = self.entries.get(path)?.0;
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(k) = self.order.remove(&old_tick) {
+            self.order.insert(self.tick, k);
+        }
+        let slot = self.entries.get_mut(path)?;
+        slot.0 = self.tick;
+        slot.1.last_access = now;
+        Some(slot.1.clone())
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if let Some((old_tick, entry)) = self.entries.remove(path) {
+            self.order.remove(&old_tick);
+            self.total_bytes = self.total_bytes.saturating_sub(entry.approx_bytes());
+        }
+    }
+
+    fn put(&mut self, path: PathBuf, entry: AgyCheckpointEntry, now: Instant) {
+        self.prune_idle(now);
+        self.remove(&path);
+        let cost = entry.approx_bytes();
+        if cost > AGY_CHECKPOINT_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        while self.entries.len() >= AGY_CHECKPOINT_CACHE_MAX
+            || self.total_bytes.saturating_add(cost) > AGY_CHECKPOINT_CACHE_MAX_BYTES
+        {
+            let Some((_, oldest_path)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, old)) = self.entries.remove(&oldest_path) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes());
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.order.insert(self.tick, path.clone());
+        self.entries.insert(path, (self.tick, entry));
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+    }
+}
+
+static AGY_CHECKPOINT_CACHE: OnceLock<Mutex<AgyCheckpointCache>> = OnceLock::new();
+
+fn agy_checkpoint_cache() -> &'static Mutex<AgyCheckpointCache> {
+    AGY_CHECKPOINT_CACHE.get_or_init(Default::default)
+}
+
+/// Process-wide heap census reading for the bounded incremental AGY checkpoint cache.
+pub(crate) fn checkpoint_census() -> fleetd_infra::heap::Reading {
+    let reading = fleetd_infra::heap::Reading::new(
+        "hooks.adapters.agy_checkpoint",
+        "adapters.rs:AGY_CHECKPOINT_CACHE",
+        "bounded incremental AGY transcript checkpoint cache",
+    )
+    .bound(AGY_CHECKPOINT_CACHE_MAX)
+    .bound_bytes(AGY_CHECKPOINT_CACHE_MAX_BYTES as u64);
+    let Some(cache) = AGY_CHECKPOINT_CACHE.get() else {
+        return reading.entries(0).bytes(0);
     };
-    let raw_slice = tail.as_slice();
-    let slice = if tail.truncated {
-        match raw_slice.iter().position(|&b| b == b'\n') {
-            Some(nl) => &raw_slice[nl + 1..],
-            None => &[],
+    match fleetd_infra::heap::peek(cache) {
+        Ok(mut held) => {
+            held.prune_idle(Instant::now());
+            reading
+                .entries(held.entries.len())
+                .bytes(held.total_bytes as u64)
+        }
+        Err(why) => reading.skipped(why),
+    }
+}
+
+fn cp_stat_ns(secs: i64, nsec: i64) -> Option<i64> {
+    secs.checked_mul(1_000_000_000)?.checked_add(nsec)
+}
+
+fn cp_is_settled(mtime_ns: Option<i64>, ctime_ns: Option<i64>) -> bool {
+    let Some(now_ns) = fleetd_infra::time::unix_now_ns().and_then(|n| i64::try_from(n).ok()) else {
+        return false;
+    };
+    let (Some(m), Some(c)) = (mtime_ns, ctime_ns) else {
+        return false;
+    };
+    i128::from(now_ns) - i128::from(m.max(c)) > i128::from(AGY_CHECKPOINT_RACY_NS)
+}
+
+fn cp_read_exact(fh: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    fh.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::with_capacity(len);
+    fh.by_ref().take(len as u64).read_to_end(&mut buf).ok()?;
+    (buf.len() == len).then_some(buf)
+}
+
+type StepAt = (u64, i64);
+type HeadAndEarliest = (Vec<u8>, Option<StepAt>);
+
+/// Scan `raw` (starting at file byte `base_offset`) in reverse for the newest `CHECKPOINT`
+/// `(line_lo, step_index)` and newest `step_index` `(line_lo, step_index)`. When `skip_first` is
+/// true, the first partial line up to and including the first `\n` is skipped.
+fn cp_scan_slice_rev(
+    raw: &[u8],
+    base_offset: u64,
+    skip_first: bool,
+) -> (Option<StepAt>, Option<StepAt>) {
+    let start_idx = if skip_first {
+        match raw.iter().position(|&b| b == b'\n') {
+            Some(nl) => nl + 1,
+            None => return (None, None),
         }
     } else {
-        raw_slice
+        0
     };
-    let mut latest_checkpoint: Option<i64> = None;
-    let mut latest_step: Option<i64> = None;
-    for line in slice.rsplit(|&b| b == b'\n') {
+    let mut latest_checkpoint: Option<(u64, i64)> = None;
+    let mut latest_step: Option<(u64, i64)> = None;
+    let mut end = raw.len();
+    while end > start_idx {
+        let line_start = raw[start_idx..end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(start_idx, |p| start_idx + p + 1);
+        let line = &raw[line_start..end];
+        end = line_start.saturating_sub(1);
         if line.is_empty() {
             continue;
         }
@@ -1902,37 +2088,396 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
             continue;
         };
         let step = obj.get("step_index").and_then(Value::as_i64);
+        let file_lo = base_offset.saturating_add(line_start as u64);
         if latest_step.is_none() {
-            latest_step = step;
+            if let Some(s) = step {
+                latest_step = Some((file_lo, s));
+            }
         }
-        if has_cp
-            && obj.get("type").and_then(Value::as_str) == Some("CHECKPOINT")
-            && step.is_some()
-        {
-            latest_checkpoint = step;
-            if latest_step.is_some() {
-                break;
+        if has_cp && obj.get("type").and_then(Value::as_str) == Some("CHECKPOINT") {
+            if let Some(s) = step {
+                latest_checkpoint = Some((file_lo, s));
+                if latest_step.is_some() {
+                    break;
+                }
             }
         }
     }
-    let earliest_step = if tail.truncated {
-        slice.split(|&b| b == b'\n').find_map(|line| {
-            if line.is_empty() {
-                return None;
-            }
-            serde_json::from_slice::<Value>(line)
+    (latest_checkpoint, latest_step)
+}
+
+fn cp_first_step_in_slice(
+    raw: &[u8],
+    base_offset: u64,
+    skip_first: bool,
+) -> Option<(u64, i64)> {
+    let mut cursor = if skip_first {
+        raw.iter().position(|&b| b == b'\n').map(|nl| nl + 1)?
+    } else {
+        0
+    };
+    while cursor < raw.len() {
+        let rel_nl = raw[cursor..].iter().position(|&b| b == b'\n');
+        let line_end = rel_nl.map_or(raw.len(), |p| cursor + p);
+        let line = &raw[cursor..line_end];
+        let file_lo = base_offset.saturating_add(cursor as u64);
+        if !line.is_empty() {
+            if let Some(step) = serde_json::from_slice::<Value>(line)
                 .ok()
                 .and_then(|v| v.get("step_index").and_then(Value::as_i64))
-        })
+            {
+                return Some((file_lo, step));
+            }
+        }
+        match rel_nl {
+            Some(p) => cursor += p + 1,
+            None => break,
+        }
+    }
+    None
+}
+
+/// Read the head probe (`<= 256 B`) and the first complete line's `step_index` at `window_start`
+/// without reading the entire 4 MiB window. Returns `None` if a single line spans > 256 KiB so the
+/// caller falls back to a full bounded tail read.
+fn cp_read_earliest_at(
+    fh: &mut std::fs::File,
+    window_start: u64,
+    file_size: u64,
+) -> Option<HeadAndEarliest> {
+    let avail = file_size.saturating_sub(window_start);
+    if avail == 0 {
+        return Some((Vec::new(), None));
+    }
+    let steps = [16_384u64, 65_536u64, 262_144u64];
+    for want in steps {
+        let read_len = usize::try_from(avail.min(want)).ok()?;
+        let buf = cp_read_exact(fh, window_start, read_len)?;
+        let head_probe = buf[..buf.len().min(AGY_CHECKPOINT_HEAD_PROBE)].to_vec();
+        let reached_eof = window_start.saturating_add(read_len as u64) >= file_size;
+        if let Some(first_nl) = buf.iter().position(|&b| b == b'\n') {
+            let after = &buf[first_nl + 1..];
+            // Only parse lines that are complete within `buf` (or up to EOF).
+            let complete_end = if reached_eof {
+                after.len()
+            } else {
+                match after.iter().rposition(|&b| b == b'\n') {
+                    Some(last_nl) => last_nl + 1,
+                    None => 0,
+                }
+            };
+            if complete_end > 0 {
+                if let Some(found) = cp_first_step_in_slice(
+                    &after[..complete_end],
+                    window_start.saturating_add(first_nl as u64 + 1),
+                    false,
+                ) {
+                    return Some((head_probe, Some(found)));
+                }
+            }
+            if reached_eof {
+                return Some((head_probe, None));
+            }
+        } else if reached_eof {
+            return Some((head_probe, None));
+        }
+    }
+    None
+}
+
+fn cp_trailing_bounds(raw: &[u8], base_offset: u64) -> (u64, Vec<u8>) {
+    match raw.iter().rposition(|&b| b == b'\n') {
+        Some(last_nl) => {
+            let scanned_end = base_offset.saturating_add(last_nl as u64 + 1);
+            let rem = &raw[last_nl + 1..];
+            let trailing = if rem.len() <= AGY_CHECKPOINT_MAX_TRAILING {
+                rem.to_vec()
+            } else {
+                Vec::new()
+            };
+            (scanned_end, trailing)
+        }
+        None => {
+            let trailing = if raw.len() <= AGY_CHECKPOINT_MAX_TRAILING {
+                raw.to_vec()
+            } else {
+                Vec::new()
+            };
+            (base_offset, trailing)
+        }
+    }
+}
+
+/// Inspect the AGY transcript named by `transcriptPath` or `transcript_path` (if any) for the
+/// latest `CHECKPOINT` compaction step. Returns `None` when the payload names no transcript path.
+///
+/// Uses a bounded, stat-and-append-keyed cache (`AGY_CHECKPOINT_CACHE`) with progressive cold reads
+/// (`64 KiB` fast tail -> remaining prefix up to `4 MiB`) so steady-state `agy:PreInvocation` calls
+/// read 0 B (settled), <= 512 B (racy probe), or `4 KiB + delta` (append) instead of re-reading or
+/// pinning 4 MiB buffers in `TailCache`.
+pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscriptCheckpoint> {
+    let raw = non_empty_str(payload, "transcriptPath")
+        .or_else(|| non_empty_str(payload, "transcript_path"))?;
+    let normalized = fleetd_tasks::lane_census::normalize_agy_transcript_path(raw);
+    let path = Path::new(normalized.as_ref());
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    // fail-open-allow: unreadable or non-regular transcript returns AgyTranscriptCheckpoint::Unread (fail-safe re-delivery)
+    let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
+        return Some(AgyTranscriptCheckpoint::Unread);
+    };
+    let Ok(meta) = fh.metadata() else {
+        return Some(AgyTranscriptCheckpoint::Unread);
+    };
+    if !meta.is_file() {
+        return Some(AgyTranscriptCheckpoint::Unread);
+    }
+
+    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+    let mtime_opt = cp_stat_ns(meta.mtime(), meta.mtime_nsec());
+    let ctime_opt = cp_stat_ns(meta.ctime(), meta.ctime_nsec());
+    let settled = cp_is_settled(mtime_opt, ctime_opt);
+    let now = Instant::now();
+
+    if size == 0 {
+        return Some(AgyTranscriptCheckpoint::Read {
+            latest_checkpoint: None,
+            latest_step: None,
+            earliest_step: None,
+            truncated: false,
+        });
+    }
+
+    let cached = agy_checkpoint_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .touch_and_clone(path, now);
+
+    if let Some(mut entry) = cached {
+        if entry.dev == dev && entry.ino == ino {
+            // Case 1: unchanged size & stat.
+            if size == entry.size
+                && mtime_opt == Some(entry.mtime_ns)
+                && ctime_opt == Some(entry.ctime_ns)
+            {
+                if entry.settled_proof && settled {
+                    return Some(entry.to_observation());
+                }
+                let head_ok = entry.head_probe.is_empty()
+                    || cp_read_exact(&mut fh, entry.window_start, entry.head_probe.len())
+                        .is_some_and(|b| b == entry.head_probe);
+                let tail_vlen = entry.tail_overlap.len().min(AGY_CHECKPOINT_HEAD_PROBE);
+                let tail_ok = head_ok
+                    && (tail_vlen == 0
+                        || cp_read_exact(&mut fh, size - tail_vlen as u64, tail_vlen).is_some_and(
+                            |b| b.as_slice() == &entry.tail_overlap[entry.tail_overlap.len() - tail_vlen..],
+                        ));
+                let still_same = tail_ok
+                    && fh
+                        .metadata()
+                        .is_ok_and(|m| m.len() == size && m.dev() == dev && m.ino() == ino);
+                if still_same {
+                    if settled && !entry.settled_proof {
+                        entry.settled_proof = true;
+                        entry.last_access = now;
+                        agy_checkpoint_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .put(path.to_path_buf(), entry.clone(), now);
+                    }
+                    return Some(entry.to_observation());
+                }
+            }
+
+            // Case 2: append-only growth — verify overlap and scan only appended bytes.
+            if size > entry.size {
+                let delta = size - entry.size;
+                let complete_trailing = entry
+                    .scanned_end
+                    .saturating_add(entry.trailing_partial.len() as u64)
+                    == entry.size;
+                if delta < AGY_CHECKPOINT_TAIL_BYTES && complete_trailing && !entry.tail_overlap.is_empty() {
+                    let vlen = entry.tail_overlap.len();
+                    if let Ok(need) = usize::try_from((vlen as u64).saturating_add(delta)) {
+                        if let Some(patch) = cp_read_exact(&mut fh, entry.size - vlen as u64, need) {
+                            if patch[..vlen] == entry.tail_overlap[..] {
+                                let appended = &patch[vlen..];
+                                let mut combined =
+                                    Vec::with_capacity(entry.trailing_partial.len() + appended.len());
+                                combined.extend_from_slice(&entry.trailing_partial);
+                                combined.extend_from_slice(appended);
+                                let scan_base = entry.scanned_end;
+                                let (new_cp, new_step) = cp_scan_slice_rev(&combined, scan_base, false);
+                                let (new_scanned_end, new_trailing) =
+                                    cp_trailing_bounds(&combined, scan_base);
+                                let new_window_start = size.saturating_sub(AGY_CHECKPOINT_TAIL_BYTES);
+                                let new_truncated = new_window_start > 0;
+                                let latest_checkpoint = new_cp
+                                    .or(entry.latest_checkpoint)
+                                    .filter(|&(lo, _)| !new_truncated || lo > new_window_start);
+                                let latest_step = new_step
+                                    .or(entry.latest_step)
+                                    .filter(|&(lo, _)| !new_truncated || lo > new_window_start);
+                                let head_and_earliest = if !new_truncated {
+                                    if entry.head_probe.len() == AGY_CHECKPOINT_HEAD_PROBE
+                                        || entry.head_probe.len() as u64 == size
+                                    {
+                                        Some((entry.head_probe.clone(), None))
+                                    } else {
+                                        let hlen = (size as usize).min(AGY_CHECKPOINT_HEAD_PROBE);
+                                        cp_read_exact(&mut fh, 0, hlen).map(|h| (h, None))
+                                    }
+                                } else if entry.truncated
+                                    && entry.earliest_step.is_some_and(|(es_lo, _)| es_lo > new_window_start)
+                                {
+                                    let hlen = usize::try_from(
+                                        size.saturating_sub(new_window_start)
+                                            .min(AGY_CHECKPOINT_HEAD_PROBE as u64),
+                                    )
+                                    .unwrap_or(0);
+                                    cp_read_exact(&mut fh, new_window_start, hlen)
+                                        .map(|h| (h, entry.earliest_step))
+                                } else {
+                                    cp_read_earliest_at(&mut fh, new_window_start, size)
+                                };
+                                if let Some((head_probe, earliest_step)) = head_and_earliest {
+                                    let new_vlen = AGY_CHECKPOINT_VERIFY_BYTES.min(size as usize);
+                                    let new_overlap = if patch.len() >= new_vlen {
+                                        patch[patch.len() - new_vlen..].to_vec()
+                                    } else {
+                                        patch.clone()
+                                    };
+                                    let updated = AgyCheckpointEntry {
+                                        dev,
+                                        ino,
+                                        size,
+                                        mtime_ns: mtime_opt.unwrap_or(0),
+                                        ctime_ns: ctime_opt.unwrap_or(0),
+                                        settled_proof: settled,
+                                        window_start: new_window_start,
+                                        truncated: new_truncated,
+                                        head_probe,
+                                        tail_overlap: new_overlap,
+                                        trailing_partial: new_trailing,
+                                        scanned_end: new_scanned_end,
+                                        latest_checkpoint,
+                                        latest_step,
+                                        earliest_step,
+                                        last_access: now,
+                                    };
+                                    let obs = updated.to_observation();
+                                    if mtime_opt.is_some() && ctime_opt.is_some() {
+                                        agy_checkpoint_cache()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .put(path.to_path_buf(), updated, now);
+                                    }
+                                    return Some(obs);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 3: cold/rotated/truncated miss — progressive tail scan (64 KiB fast tail first; read
+    // remaining prefix up to 4 MiB only when no CHECKPOINT was found in the last 64 KiB).
+    let window_start = size.saturating_sub(AGY_CHECKPOINT_TAIL_BYTES);
+    let truncated = window_start > 0;
+    let fast_len = usize::try_from(size.min(AGY_CHECKPOINT_FAST_TAIL)).unwrap_or(0);
+    let fast_start = size - fast_len as u64;
+    let Some(fast_buf) = cp_read_exact(&mut fh, fast_start, fast_len) else {
+        return Some(AgyTranscriptCheckpoint::Unread);
+    };
+    let fast_cut = fast_start > 0;
+    let (fast_cp, fast_step) = cp_scan_slice_rev(&fast_buf, fast_start, fast_cut);
+    let (scanned_end, trailing_partial) = cp_trailing_bounds(&fast_buf, fast_start);
+    let ov_len = AGY_CHECKPOINT_VERIFY_BYTES.min(fast_buf.len());
+    let tail_overlap = fast_buf[fast_buf.len() - ov_len..].to_vec();
+
+    if !fast_cut || (fast_cp.is_some() && fast_step.is_some()) {
+        let head_and_earliest = if !fast_cut {
+            let head_probe = fast_buf[..fast_buf.len().min(AGY_CHECKPOINT_HEAD_PROBE)].to_vec();
+            Some((head_probe, None))
+        } else if truncated {
+            cp_read_earliest_at(&mut fh, window_start, size)
+        } else {
+            let hlen = usize::try_from(size.min(AGY_CHECKPOINT_HEAD_PROBE as u64)).unwrap_or(0);
+            cp_read_exact(&mut fh, 0, hlen).map(|h| (h, None))
+        };
+        if let Some((head_probe, earliest_step)) = head_and_earliest {
+            let built = AgyCheckpointEntry {
+                dev,
+                ino,
+                size,
+                mtime_ns: mtime_opt.unwrap_or(0),
+                ctime_ns: ctime_opt.unwrap_or(0),
+                settled_proof: settled,
+                window_start,
+                truncated,
+                head_probe,
+                tail_overlap,
+                trailing_partial,
+                scanned_end,
+                latest_checkpoint: fast_cp,
+                latest_step: fast_step,
+                earliest_step,
+                last_access: now,
+            };
+            let obs = built.to_observation();
+            if mtime_opt.is_some() && ctime_opt.is_some() {
+                agy_checkpoint_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(path.to_path_buf(), built, now);
+            }
+            return Some(obs);
+        }
+    }
+
+    // No CHECKPOINT in the last 64 KiB (or huge first line at window_start): read only the missing
+    // prefix `[window_start .. fast_start]` without re-reading `fast_buf`.
+    let prefix_len = usize::try_from(fast_start.saturating_sub(window_start)).unwrap_or(0);
+    let Some(mut full_buf) = cp_read_exact(&mut fh, window_start, prefix_len) else {
+        return Some(AgyTranscriptCheckpoint::Unread);
+    };
+    full_buf.extend_from_slice(&fast_buf);
+    let (latest_checkpoint, latest_step) = cp_scan_slice_rev(&full_buf, window_start, truncated);
+    let earliest_step = if truncated {
+        cp_first_step_in_slice(&full_buf, window_start, true)
     } else {
         None
     };
-    Some(AgyTranscriptCheckpoint::Read {
+    let head_probe = full_buf[..full_buf.len().min(AGY_CHECKPOINT_HEAD_PROBE)].to_vec();
+    let built = AgyCheckpointEntry {
+        dev,
+        ino,
+        size,
+        mtime_ns: mtime_opt.unwrap_or(0),
+        ctime_ns: ctime_opt.unwrap_or(0),
+        settled_proof: settled,
+        window_start,
+        truncated,
+        head_probe,
+        tail_overlap,
+        trailing_partial,
+        scanned_end,
         latest_checkpoint,
         latest_step,
         earliest_step,
-        truncated: tail.truncated,
-    })
+        last_access: now,
+    };
+    let obs = built.to_observation();
+    if mtime_opt.is_some() && ctime_opt.is_some() {
+        agy_checkpoint_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(path.to_path_buf(), built, now);
+    }
+    Some(obs)
 }
 
 impl AdapterRuntime {

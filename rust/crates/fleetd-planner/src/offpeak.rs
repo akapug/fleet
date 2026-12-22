@@ -668,6 +668,9 @@ fn describe(window: &Value) -> String {
 
 const CLOCK_URLS: &[(&str, &str)] = &[("deepseek", "https://api.deepseek.com/user/balance")];
 const CLOCK_TIMEOUT_S: i64 = 5;
+/// The largest timezone offset an HTTP-date zone may carry: Python's datetime.timezone admits a total offset
+/// strictly between -24 h and +24 h, so 86_400 s is the protocol's own bound, not a tuning dial.
+const MAX_ZONE_OFFSET_S: i64 = 86_400;
 
 /// The vendor clock's configuration: the vendor→URL map an open is proved against and the bound its HEAD runs under.
 #[derive(Clone, Debug)]
@@ -869,7 +872,7 @@ fn parse_http_date(header: &str) -> Option<f64> {
     };
     let offset = (hhmm / 100) * 3600 + (hhmm % 100) * 60;
     // datetime.timezone requires a total offset strictly between -24 and +24 hours.
-    if offset.abs() >= 86_400 {
+    if offset.abs() >= MAX_ZONE_OFFSET_S {
         return None;
     }
     Some(

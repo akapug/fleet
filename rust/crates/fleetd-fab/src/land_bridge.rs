@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 //! Production Duty 4 `LandBridge` adapter connecting `fleetd-fab` RPCs (including
 //! commandless `job.submit kind=LAND` from kept Go `fabc`) to
-//! `fleetd-gates::bridge::GateLandCoordinator`.
+//! `fleetd-judge::bridge::GateLandCoordinator`.
 
 use crate::policy::canonical_json_bytes;
 use crate::sqlite_store::FABD_DB_FILE_NAME;
 use crate::{base64_encode, ErrorCode, FabError, LandBridge};
-use fleetd_gates::bridge::{
+use fleetd_judge::bridge::{
     CoordinatorError, GateLandCoordinator, LandProposalOutcome, LandProposalRequest, LandReceipt,
     PrMergeRequest, PrReview, PullRequestRecord, TrunkDeclaration, DEFAULT_TARGET_REF,
 };
-use fleetd_gates::judge::{
+use fleetd_judge::judge::{
     CheckId, CheckKind, CommandSpec, ConePath, GateCheckSpec, GateConfig, GateRefusal, RepoId,
     StaticContractSpec, ToothSpec,
 };

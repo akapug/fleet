@@ -37,6 +37,17 @@ const SNAPSHOT_MAX_BYTES: u64 = 16 << 20;
 const RECORD_MAX_BYTES: u64 = 1 << 20;
 const DAY_S: i64 = 86_400;
 const DEVIN_FREE_WINDOW_S: i64 = 3600;
+/// A settings file that does not read is retried on this cadence: slower than the worker poll so a corrupt file
+/// cannot spin the pass, faster than moneyread.interval_s so a repaired file is noticed within a minute. A failure
+/// cadence inside the pass, not an operator dial.
+const SETTINGS_RETRY: Duration = Duration::from_secs(60);
+/// The shortest a reported devin free-limit window reads: under it the window would claim to have closed while the
+/// refusal line that opened it is still fresh.
+const FREE_WINDOW_MIN_S: f64 = 60.0;
+/// A devin quota field is a percent; past 100 the parse refuses the reading rather than invent one.
+const QUOTA_PERCENT_MAX: u64 = 100;
+/// RFC3339 fractional seconds are kept to nanosecond precision; further digits are cut, never rounded.
+const ISO_FRAC_DIGITS_MAX: usize = 9;
 const RATE_LIMIT_KIND: &str = "rate-limit";
 const DEVIN_FREE_EVIDENCE_S: f64 = 7.0 * 86_400.0;
 const DEVIN_LOG_TAIL: u64 = 1 << 18;
@@ -73,6 +84,7 @@ enum PbVal {
     Bytes(Vec<u8>),
 }
 
+/// protobuf varint wire format: 7 payload bits a byte, 0x80 marks continuation — the format's own shape, not a knob.
 fn pb_varint(mut value: u64) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
@@ -178,7 +190,7 @@ pub fn devin_status(body: &[u8]) -> Result<DevinStatus, String> {
         };
         let left = match plan_status.get(&rem_f).and_then(|v| v.last()) {
             None => 0u64,
-            Some(PbVal::Varint(l)) if *l <= 100 => *l,
+            Some(PbVal::Varint(l)) if *l <= QUOTA_PERCENT_MAX => *l,
             _ => return None,
         };
         Some((100.0 - left as f64, reset as f64))
@@ -356,7 +368,7 @@ fn devin_free_window(sources: &[FreeSource], now: f64) -> Value {
     if let Some((at, reset)) = latest.filter(|&(_, reset)| reset > now) {
         window["used_percent"] = json!(100.0);
         window["reset_at"] = json!(reset);
-        window["seconds"] = json!((reset - at).max(60.0));
+        window["seconds"] = json!((reset - at).max(FREE_WINDOW_MIN_S));
         return window;
     }
     window["used_percent"] = json!(0.0);
@@ -558,7 +570,7 @@ fn parse_kimi_iso(raw: &str) -> Option<f64> {
     if !(after_t.ends_with(['Z', 'z']) || after_t.contains(['+', '-'])) { return None; }
     if let Some(dot) = text.find('.') {
         let frac = text[dot + 1..].bytes().take_while(u8::is_ascii_digit).count();
-        if frac > 9 { text.replace_range(dot + 1 + 9..dot + 1 + frac, ""); }
+        if frac > ISO_FRAC_DIGITS_MAX { text.replace_range(dot + 1 + ISO_FRAC_DIGITS_MAX..dot + 1 + frac, ""); }
     }
     UtcTimestamp::parse_rfc3339(&text).or_else(|| UtcTimestamp::parse_iso_utc(&text)).map(UtcTimestamp::as_unix_f64)
 }
@@ -867,17 +879,26 @@ fn safe_interval(s: &Settings) -> Duration {
     fleetd_infra::time::safe_duration_secs(secs)
 }
 
+/// The worker poll cadence (moneyread.poll_s): how soon a pass looks again while a probe is in flight or was just
+/// spawned, clamped to the catalog's law like safe_interval.
+fn safe_poll(s: &Settings) -> Duration {
+    let raw = s.number("moneyread.poll_s").unwrap_or(1.0);
+    let secs = if raw.is_finite() { raw.clamp(1.0, 60.0) } else { 1.0 };
+    fleetd_infra::time::safe_duration_secs(secs)
+}
+
 impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let s = match Settings::load(&self.root) {
             Ok(s) => s,
             Err(why) => {
-                ctx.wake_in(Duration::from_secs(60));
+                ctx.wake_in(SETTINGS_RETRY);
                 return Outcome::Failed(why);
             }
         };
         let interval = safe_interval(&s);
+        let poll = safe_poll(&s);
         if !s.flag("moneyread.enabled") {
             ctx.wake_in(interval);
             return Outcome::Unchanged;
@@ -888,7 +909,7 @@ impl Body for Pass {
                 return Outcome::Failed("moneyread worker state lock poisoned".into());
             };
             if guard.in_flight {
-                ctx.wake_in(Duration::from_secs(1));
+                ctx.wake_in(poll);
                 return Outcome::Unchanged;
             }
             guard.completed.take()
@@ -923,7 +944,7 @@ impl Body for Pass {
         }) {
             Ok(handle) => {
                 self.worker = Some(handle);
-                ctx.wake_in(Duration::from_secs(1));
+                ctx.wake_in(poll);
                 Outcome::Unchanged
             }
             Err(e) => {

@@ -577,7 +577,7 @@ fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Setting
         // An abandoned room's HEAD need not be the trunk's: every commit it names off the trunk, HEAD too, is pinned.
         let abandoned = pin_word(&room.why) == 2;
         let pinning = !own.is_empty() && (abandoned || (!own.contains(&snap.head) && (pins(room) || recorded())));
-        // Once a pin is owed the room never falls back to the trash, even when the pin itself fails (fleet-codex).
+        // Once a pin is owed the room never falls back to the trash, even when the pin itself fails (demo-codex).
         owed.set(owed.get() || pinning);
         if let Some(tip) = own.iter().find(|tip| !pinning || (!abandoned && **tip == snap.head)) {
             return Err(Keep::Refused("not-landed", format!("commit {tip} is not on {trunk}")));

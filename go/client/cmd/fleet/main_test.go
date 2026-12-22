@@ -159,7 +159,9 @@ func TestHookMissCountedContractUnchanged(t *testing.T) {
 // handshake then drops the request unanswered, "deny"/"stderronly" carry
 // the hook.policy ok:true exit/stderr members, "dropfirst" closes its first
 // connection before the hello and answers the rest, "detail"/"failed" carry
-// ok:false detail, and "slow"/"slowlate" answer after a delay.
+// ok:false detail, "coldthenanswer" refuses the first call work_saturated
+// and answers every later connection, and "slow"/"slowlate" answer after a
+// delay.
 func fakeFleetd(t *testing.T, root, mode string) (sockPath string, stop func()) {
 	t.Helper()
 	sockPath = filepath.Join(root, "run", "fleetd.sock")
@@ -187,7 +189,7 @@ func fakeFleetd(t *testing.T, root, mode string) (sockPath string, stop func()) 
 				conn.Close() // accepted, then gone before the hello: a fleetd dying mid-restart
 				continue
 			}
-			go func(c net.Conn) {
+			go func(c net.Conn, n int) {
 				defer c.Close()
 				var hello map[string]any
 				if err := proto.ReadFrame(c, &hello); err != nil {
@@ -239,11 +241,26 @@ func fakeFleetd(t *testing.T, root, mode string) (sockPath string, stop func()) 
 					time.Sleep(2100 * time.Millisecond)
 					_ = proto.WriteFrame(c, map[string]any{
 						"ok": true, "action": "late-answer"})
+				case "coldthenanswer", "hook_deadline", "hook_unavailable", "handler_deadline", "shed":
+					// A second call always succeeds, exposing any accidental replay.
+					if n == 1 {
+						code, detail := mode, "evaluation stopped"
+						switch mode {
+						case "coldthenanswer":
+							code, detail = "work_saturated", "no thread for the call's body"
+						case "shed":
+							code, detail = "hook_unavailable", "the hook queue is full"
+						}
+						_ = proto.WriteFrame(c, map[string]any{"ok": false, "error": code, "detail": detail})
+					} else {
+						_ = proto.WriteFrame(c, map[string]any{
+							"ok": true, "action": "{\"hookSpecificOutput\":{\"additionalContext\":\"x\"}}"})
+					}
 				default: // "okfalse"
 					_ = proto.WriteFrame(c, map[string]any{
 						"ok": false, "error": "hook_unavailable"})
 				}
-			}(conn)
+			}(conn, accepted)
 		}
 	}()
 	return sockPath, func() {

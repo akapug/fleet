@@ -9,7 +9,7 @@ use fleetd_store::SettingsDuty;
 use serde_json::{json, Map, Value};
 
 pub const USAGE: &str = "capacity [board [--project P] [--all] [--json] | longtail [--json] | tokens [--json] | rules [--json] | \
-probe [--dry] [--json] | lanes [--json] | set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] \
+probe [--dry] [--json] | lanes [--json] | standby [--json] [BATCH ROOT]... | set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] \
 [--premise <store-id>] | stated [--json] | stated add ... | stated paste ...]";
 const SET_USAGE: &str =
     "capacity set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] [--premise <store-id>] [--ceiling]";
@@ -45,6 +45,7 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], store: Option<(&SettingsDut
         "board" => crate::board::serve(call, rest),
         "longtail" => crate::longtail::serve(call, rest),
         "lanes" => crate::lanes::serve(call, rest),
+        "standby" => crate::standby::serve(call, rest),
         "stated" => crate::stated::serve(call, rest),
         "tokens" => crate::tokens::serve(call, rest),
         v => refuse(2, "unknown_subverb", format!("fleet capacity {v:?}: unknown subverb ({USAGE})"), json_out),

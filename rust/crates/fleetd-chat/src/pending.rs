@@ -210,11 +210,16 @@ pub fn recipients(m: &Row, keys: &BTreeMap<String, String>, unresolved: bool) ->
     }
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let clean: Vec<char> = address::strip_code_spans(text_of(m)).chars().collect();
+    let clean_str = address::strip_code_spans(text_of(m));
+    let clean: Vec<char> = clean_str.chars().collect();
+    let mut lead_unresolved: Option<BTreeSet<String>> = None;
     let edge = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let mut i = 0;
     while i < clean.len() {
-        if clean[i] == '@' && (i == 0 || !edge(clean[i - 1])) {
+        if clean[i] == '@'
+            && (i == 0 || !edge(clean[i - 1]))
+            && clean.get(i + 1).is_some_and(char::is_ascii_alphanumeric)
+        {
             let mut j = i + 1;
             while j < clean.len() && j - i <= 64 && edge(clean[j]) {
                 j += 1;
@@ -230,7 +235,17 @@ pub fn recipients(m: &Row, keys: &BTreeMap<String, String>, unresolved: bool) ->
                 let k = cf.as_ref().and_then(|c| keys.get(c).cloned());
                 let k = match (k, &cf) {
                     (Some(k), _) => Some(k),
-                    (None, Some(c)) if unresolved && !c.is_empty() => Some(tok.clone()),
+                    (None, Some(c)) if unresolved && !c.is_empty() => {
+                        // Only lead-addressed non-roster tokens count as UNRESOLVED addressees; mid-sentence
+                        // prose tokens like "@you" or "@mentions" must not mint ghost pending recipients.
+                        let leads = lead_unresolved.get_or_insert_with(|| {
+                            address::addressed_tokens(&clean_str)
+                                .into_iter()
+                                .filter_map(|t| canonical(t.trim_end_matches('.')))
+                                .collect()
+                        });
+                        leads.contains(c).then(|| tok.clone())
+                    }
                     _ => None,
                 };
                 let cfs = cf.clone().unwrap_or_default();
@@ -306,8 +321,461 @@ fn ack_line(line: &[u8]) -> AckLine {
     AckLine::Act(act)
 }
 
-/// `{row id: {canonical seat or "withdrawn:<seat>"}}` derived incrementally from a room's ack records.
-pub type AckMap = BTreeMap<String, BTreeSet<Option<String>>>;
+/// Compact parsed ack line for [`MAP_TAILS`]: extracts only `(row_ids, seat/withdrawn token)` directly
+/// from JSONL without materializing `serde_json::Map<String, Value>` or cloning `note`/`evidence`/`ts`.
+enum AckMapLine {
+    Fold(Vec<String>, Option<String>),
+    Skip,
+    Torn,
+}
+
+#[derive(Default)]
+enum RawRows {
+    #[default]
+    Falsy,
+    TruthyNonArray,
+    Array(Vec<Option<String>>),
+}
+
+struct OptJsonStr(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptJsonStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptJsonStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any json value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptJsonStr(Some(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptJsonStr(Some(v)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptJsonStr(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptJsonStr(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptJsonStr(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptJsonStr(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptJsonStr(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptJsonStr(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptJsonStr(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptJsonStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawRows {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RawRows;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any json value")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v { RawRows::TruthyNonArray } else { RawRows::Falsy })
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(if v == 0 { RawRows::Falsy } else { RawRows::TruthyNonArray })
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(if v == 0 { RawRows::Falsy } else { RawRows::TruthyNonArray })
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(if v == 0.0 { RawRows::Falsy } else { RawRows::TruthyNonArray })
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(if v.is_empty() { RawRows::Falsy } else { RawRows::TruthyNonArray })
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawRows::Falsy)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawRows::Falsy)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(OptJsonStr(item)) = seq.next_element::<OptJsonStr>()? {
+                    out.push(item);
+                }
+                Ok(if out.is_empty() { RawRows::Falsy } else { RawRows::Array(out) })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut non_empty = false;
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {
+                    non_empty = true;
+                }
+                Ok(if non_empty { RawRows::TruthyNonArray } else { RawRows::Falsy })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+enum AckField {
+    Row,
+    Rows,
+    Seat,
+    State,
+    Id,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for AckField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = AckField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ack field name")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "row" => AckField::Row,
+                    "rows" => AckField::Rows,
+                    "seat" => AckField::Seat,
+                    "state" => AckField::State,
+                    "id" => AckField::Id,
+                    _ => AckField::Other,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(V)
+    }
+}
+
+#[derive(Default)]
+struct RawAckObj {
+    row: Option<String>,
+    rows: RawRows,
+    seat: Option<String>,
+    state: Option<String>,
+    id: Option<String>,
+}
+
+enum RawAckJson {
+    Obj(RawAckObj),
+    NonObj,
+}
+
+impl<'de> serde::Deserialize<'de> for RawAckJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RawAckJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("json ack record")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawAckJson::NonObj)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawAckJson::NonObj)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawAckJson::NonObj)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawAckJson::NonObj)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawAckJson::NonObj)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawAckJson::NonObj)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawAckJson::NonObj)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(RawAckJson::NonObj)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut obj = RawAckObj::default();
+                while let Some(field) = map.next_key::<AckField>()? {
+                    match field {
+                        AckField::Row => obj.row = map.next_value::<OptJsonStr>()?.0,
+                        AckField::Rows => obj.rows = map.next_value::<RawRows>()?,
+                        AckField::Seat => obj.seat = map.next_value::<OptJsonStr>()?.0,
+                        AckField::State => obj.state = map.next_value::<OptJsonStr>()?.0,
+                        AckField::Id => obj.id = map.next_value::<OptJsonStr>()?.0,
+                        AckField::Other => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RawAckJson::Obj(obj))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Exact zero-Map equivalent of `ack_line` + `fold_ack_act` + `render::ack_ids`.
+fn ack_map_line(line: &[u8]) -> AckMapLine {
+    let Ok(s) = std::str::from_utf8(line) else {
+        return AckMapLine::Torn;
+    };
+    let parsed = match serde_json::from_str::<RawAckJson>(s) {
+        Ok(RawAckJson::Obj(obj)) => obj,
+        Ok(RawAckJson::NonObj) => return AckMapLine::Skip,
+        Err(_) => return AckMapLine::Torn,
+    };
+    let key = match parsed.row {
+        Some(k) => k,
+        None => match (parsed.state.as_deref(), parsed.id.as_deref(), parsed.seat.as_deref()) {
+            (Some("withdrawn"), Some(id), Some(seat)) if !id.is_empty() && !seat.is_empty() => id.to_owned(),
+            _ => return AckMapLine::Skip,
+        },
+    };
+    let ids = match parsed.rows {
+        RawRows::TruthyNonArray => return AckMapLine::Skip,
+        RawRows::Falsy => {
+            if key.is_empty() {
+                return AckMapLine::Skip;
+            }
+            vec![key]
+        }
+        RawRows::Array(items) => {
+            let Some(first) = items.first().and_then(Option::as_deref).filter(|id| !id.is_empty()) else {
+                return AckMapLine::Skip;
+            };
+            if items.len() > 1 {
+                let all_valid: Option<Vec<String>> = items
+                    .iter()
+                    .map(|item| item.as_deref().filter(|id| !id.is_empty()).map(str::to_owned))
+                    .collect();
+                all_valid.unwrap_or_else(|| vec![first.to_owned()])
+            } else {
+                vec![first.to_owned()]
+            }
+        }
+    };
+    let who = parsed.seat.as_deref().and_then(canonical);
+    let token = if parsed.state.as_deref() == Some("withdrawn") {
+        Some(format!("withdrawn:{}", who.as_deref().unwrap_or("None")))
+    } else {
+        who
+    };
+    AckMapLine::Fold(ids, token)
+}
+
+/// Compact per-room interned token set for [`AckMap`]: avoids allocating a 376-byte `BTreeSet`
+/// leaf node per row when nearly every row has 1-2 ackers.
+/// Token ID `0` represents `None` (missing/unparseable seat); `id > 0` indexes `AckMap::tokens[id - 1]`.
+#[derive(Clone, Debug)]
+enum AckTokenSet {
+    One(u32),
+    Many(Box<[u32]>),
+}
+
+impl AckTokenSet {
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(s) => s.len(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(s) => s,
+        }
+    }
+
+    fn insert(&mut self, id: u32) {
+        match self {
+            Self::One(cur) if *cur == id => {}
+            Self::One(cur) => {
+                let pair = if *cur < id { [*cur, id] } else { [id, *cur] };
+                *self = Self::Many(Box::new(pair));
+            }
+            Self::Many(slice) => {
+                if let Err(pos) = slice.binary_search(&id) {
+                    let mut next = Vec::with_capacity(slice.len() + 1);
+                    next.extend_from_slice(&slice[..pos]);
+                    next.push(id);
+                    next.extend_from_slice(&slice[pos..]);
+                    *self = Self::Many(next.into_boxed_slice());
+                }
+            }
+        }
+    }
+}
+
+/// Borrowed view of the seat / `withdrawn:<seat>` tokens recorded for one row in an [`AckMap`].
+#[derive(Clone, Copy)]
+pub struct AckTokens<'a> {
+    tokens: &'a [Arc<str>],
+    set: &'a AckTokenSet,
+}
+
+impl<'a> AckTokens<'a> {
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.len() == 0
+    }
+
+    pub fn contains_none(&self) -> bool {
+        self.set.as_slice().contains(&0)
+    }
+
+    pub fn contains_str(&self, s: &str) -> bool {
+        self.set
+            .as_slice()
+            .iter()
+            .any(|&id| id > 0 && self.tokens.get((id - 1) as usize).is_some_and(|t| t.as_ref() == s))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Option<&'a str>> + '_ {
+        self.set
+            .as_slice()
+            .iter()
+            .map(|&id| (id > 0).then(|| self.tokens.get((id - 1) as usize).map(Arc::as_ref)).flatten())
+    }
+}
+
+/// Compact `{row id: {canonical seat or "withdrawn:<seat>"}}` derived incrementally from a room's ack records.
+/// Interns seat tokens per room and stores single-acker rows inline (~5-10x smaller than
+/// `BTreeMap<String, BTreeSet<Option<String>>>`) so multi-room steady-state passes stay well within
+/// `chat.ack_tails_hold_bytes`.
+#[derive(Clone, Debug, Default)]
+pub struct AckMap {
+    tokens: Vec<Arc<str>>,
+    token_ids: HashMap<Arc<str>, u32>,
+    rows: HashMap<Box<str>, AckTokenSet>,
+}
+
+impl AckMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn contains_key(&self, rid: &str) -> bool {
+        self.rows.contains_key(rid)
+    }
+
+    pub fn get(&self, rid: &str) -> Option<AckTokens<'_>> {
+        let set = self.rows.get(rid)?;
+        Some(AckTokens { tokens: &self.tokens, set })
+    }
+
+    fn intern(&mut self, token: Option<&str>) -> u32 {
+        let Some(s) = token else { return 0 };
+        if let Some(&id) = self.token_ids.get(s) {
+            return id;
+        }
+        let id = u32::try_from(self.tokens.len().saturating_add(1)).unwrap_or(u32::MAX);
+        let shared: Arc<str> = Arc::from(s);
+        self.tokens.push(Arc::clone(&shared));
+        self.token_ids.insert(shared, id);
+        id
+    }
+
+    pub fn insert(&mut self, rid: &str, token: Option<&str>) {
+        let id = self.intern(token);
+        if let Some(set) = self.rows.get_mut(rid) {
+            set.insert(id);
+        } else {
+            self.rows.insert(Box::<str>::from(rid), AckTokenSet::One(id));
+        }
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.tokens.shrink_to_fit();
+        self.token_ids.shrink_to_fit();
+        self.rows.shrink_to_fit();
+    }
+
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        let hash_table = |cap: usize, slot: usize| -> usize {
+            if cap == 0 {
+                return 0;
+            }
+            let scaled = usize::try_from((cap as u128).saturating_mul(8) / 7).unwrap_or(usize::MAX);
+            let buckets = scaled.checked_next_power_of_two().unwrap_or(usize::MAX);
+            buckets.saturating_mul(slot.saturating_add(1))
+        };
+        let mut total = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<AckMap>();
+        total = total.saturating_add(self.tokens.capacity().saturating_mul(std::mem::size_of::<Arc<str>>()));
+        for t in &self.tokens {
+            total = total.saturating_add(2 * std::mem::size_of::<usize>() + t.len());
+        }
+        total = total.saturating_add(hash_table(
+            self.token_ids.capacity(),
+            std::mem::size_of::<(Arc<str>, u32)>(),
+        ));
+        total = total.saturating_add(hash_table(
+            self.rows.capacity(),
+            std::mem::size_of::<(Box<str>, AckTokenSet)>(),
+        ));
+        for (k, set) in &self.rows {
+            total = total.saturating_add(k.len());
+            if let AckTokenSet::Many(many) = set {
+                total = total.saturating_add(many.len().saturating_mul(std::mem::size_of::<u32>()));
+            }
+        }
+        total as u64
+    }
+}
+
+impl PartialEq for AckMap {
+    fn eq(&self, other: &Self) -> bool {
+        if self.rows.len() != other.rows.len() {
+            return false;
+        }
+        self.rows.keys().all(|k| {
+            let Some(a) = self.get(k) else { return false };
+            let Some(b) = other.get(k) else { return false };
+            a.len() == b.len()
+                && a.iter().all(|tok| match tok {
+                    None => b.contains_none(),
+                    Some(s) => b.contains_str(s),
+                })
+        })
+    }
+}
+
+impl Eq for AckMap {}
+
+fn fold_ack_map_entry(map: &mut AckMap, ids: Vec<String>, token: Option<String>) {
+    for id in ids {
+        map.insert(&id, token.as_deref());
+    }
+}
 
 /// `{sid8: [indices into acts]}` of non-withdrawn session-bound ack records, so `ChatRooms::recorded` scans only
 /// one session's acks instead of the room's whole ack history.
@@ -323,7 +791,7 @@ fn fold_ack_act(map: &mut AckMap, act: &Row) {
         who
     };
     for id in ack_ids(act) {
-        map.entry(id).or_default().insert(token.clone());
+        map.insert(&id, token.as_deref());
     }
 }
 
@@ -502,16 +970,130 @@ type AckTails = std::sync::Mutex<AckTailCache>;
 /// and `chat.ack_tails_hold_bytes` heap bytes (LRU eviction) plus a 10-minute idle TTL.
 static TAILS: std::sync::OnceLock<AckTails> = std::sync::OnceLock::new();
 
-fn exact_btree_bytes(len: usize, slot: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let nodes = len.div_ceil(7);
-    let per_node = slot
-        .saturating_mul(11)
-        .saturating_add(12 * std::mem::size_of::<usize>() + 16);
-    nodes.saturating_mul(per_node)
+/// Compact `{row id: {seat / withdrawn:<seat>}}` tail snapshot for [`ack_map_shared`], avoiding full
+/// `Vec<Row>` retention (~10x smaller than [`AckSnap`]) so multi-room steady-state passes stay resident
+/// within `chat.ack_tails_hold_bytes` without LRU thrashing.
+struct AckMapSnap {
+    dev: u64,
+    ino: u64,
+    off: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    settled: Option<crate::statkey::Stamp>,
+    by_row: Arc<AckMap>,
+    heap_bytes: u64,
+    torn: bool,
 }
+
+struct AckMapTailEntry {
+    snap: Arc<AckMapSnap>,
+    accounted_bytes: u64,
+    last_access: std::time::Instant,
+}
+
+#[derive(Default)]
+struct AckMapTailCache {
+    lru: crate::statkey::Lru<std::path::PathBuf, AckMapTailEntry>,
+    total_bytes: u64,
+}
+
+impl AckMapTailCache {
+    fn evict_expired(&mut self, now: std::time::Instant, ttl: std::time::Duration) {
+        while let Some((_, entry)) = self.lru.peek_oldest() {
+            if now.saturating_duration_since(entry.last_access) < ttl {
+                break;
+            }
+            if let Some((_, gone)) = self.lru.pop_oldest() {
+                self.total_bytes = self.total_bytes.saturating_sub(gone.accounted_bytes);
+            }
+        }
+    }
+
+    fn evict_to_limits(&mut self, max_files: usize, max_bytes: u64) {
+        while self.lru.len() > max_files || self.total_bytes > max_bytes {
+            let Some((_, gone)) = self.lru.pop_oldest() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(gone.accounted_bytes);
+        }
+    }
+
+    fn remove(&mut self, path: &std::path::Path) {
+        if let Some(gone) = self.lru.remove_val(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(gone.accounted_bytes);
+        }
+    }
+
+    fn get_fresh(
+        &mut self,
+        path: &std::path::Path,
+        now: std::time::Instant,
+        max_files: usize,
+        max_bytes: u64,
+        ttl: std::time::Duration,
+    ) -> Option<Arc<AckMapSnap>> {
+        self.evict_expired(now, ttl);
+        self.evict_to_limits(max_files, max_bytes);
+        let entry = self.lru.get_mut(path)?;
+        entry.last_access = now;
+        Some(Arc::clone(&entry.snap))
+    }
+
+    fn insert(
+        &mut self,
+        path: std::path::PathBuf,
+        snap: Arc<AckMapSnap>,
+        now: std::time::Instant,
+        max_files: usize,
+        max_bytes: u64,
+        ttl: std::time::Duration,
+    ) {
+        self.evict_expired(now, ttl);
+        let supersede = self.lru.peek(&path).is_some_and(|cur| {
+            let c = &cur.snap;
+            (c.dev, c.ino) == (snap.dev, snap.ino)
+                && (c.mtime_ns, c.ctime_ns) >= (snap.mtime_ns, snap.ctime_ns)
+                && c.off > snap.off
+        });
+        if supersede {
+            self.evict_to_limits(max_files, max_bytes);
+            return;
+        }
+        let accounted_bytes = snap
+            .heap_bytes
+            .saturating_add(path.capacity() as u64)
+            .saturating_add(ACK_TAIL_SLOT_OVERHEAD_BYTES);
+        if max_bytes == 0 || accounted_bytes > max_bytes {
+            self.remove(&path);
+            self.evict_to_limits(max_files, max_bytes);
+            return;
+        }
+        self.remove(&path);
+        let target_files = max_files.max(1);
+        while self.lru.len() >= target_files
+            || self.total_bytes.saturating_add(accounted_bytes) > max_bytes
+        {
+            let Some((_, gone)) = self.lru.pop_oldest() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(gone.accounted_bytes);
+        }
+        self.lru.insert(
+            path,
+            AckMapTailEntry { snap, accounted_bytes, last_access: now },
+            target_files,
+        );
+        self.total_bytes = self.total_bytes.saturating_add(accounted_bytes);
+    }
+}
+
+type AckMapTails = std::sync::Mutex<AckMapTailCache>;
+
+/// Compact per-room `AckMap` tail cache backing [`ack_map_shared`]: bounded by `chat.ack_tails_max`
+/// files, `chat.ack_tails_hold_bytes` heap bytes (LRU), and the 10-minute idle TTL.
+static MAP_TAILS: std::sync::OnceLock<AckMapTails> = std::sync::OnceLock::new();
 
 fn exact_row_heap(row: &Row) -> u64 {
     let bytes = fleetd_infra::heap::bytes_of(row);
@@ -520,19 +1102,7 @@ fn exact_row_heap(row: &Row) -> u64 {
 }
 
 fn exact_ack_map_bytes(map: &AckMap) -> u64 {
-    let mut total = exact_btree_bytes(
-        map.len(),
-        std::mem::size_of::<(String, BTreeSet<Option<String>>)>(),
-    );
-    for (k, set) in map {
-        total = total
-            .saturating_add(k.capacity())
-            .saturating_add(exact_btree_bytes(set.len(), std::mem::size_of::<Option<String>>()));
-        for s in set.iter().flatten() {
-            total = total.saturating_add(s.capacity());
-        }
-    }
-    total.saturating_add(2 * std::mem::size_of::<usize>() + std::mem::size_of::<AckMap>()) as u64
+    map.heap_bytes()
 }
 
 fn exact_session_map_bytes(map: &AckSessionMap) -> u64 {
@@ -575,6 +1145,7 @@ fn build_ack_map(acts: &[Row]) -> AckMap {
     for act in acts {
         fold_ack_act(&mut map, act);
     }
+    map.shrink_to_fit();
     map
 }
 
@@ -618,13 +1189,42 @@ fn census_in(tails: &AckTails, max_files: usize, max_bytes: u64) -> fleetd_infra
     }
 }
 
-/// The ack tails: rooms whose ack records are held parsed, bounded by `chat.ack_tails_max` files,
-/// `chat.ack_tails_hold_bytes` heap bytes (LRU), and a 10-minute idle TTL swept non-blockingly here.
+fn compute_map_snap_heap_bytes(by_row: &AckMap) -> u64 {
+    let arc_snap = (2 * std::mem::size_of::<usize>() + std::mem::size_of::<AckMapSnap>()) as u64;
+    arc_snap.saturating_add(exact_ack_map_bytes(by_row))
+}
+
+fn map_census_in(tails: &AckMapTails, max_files: usize, max_bytes: u64) -> fleetd_infra::heap::Reading {
+    let reading = fleetd_infra::heap::Reading::new(
+        "chat.pending.ack_maps",
+        "pending.rs:MAP_TAILS",
+        "chat.ack_tails_max files / chat.ack_tails_hold_bytes LRU + 10m idle TTL",
+    )
+    .bound(max_files)
+    .bound_bytes(max_bytes);
+    match fleetd_infra::heap::peek(tails) {
+        Ok(mut held) => {
+            held.evict_expired(std::time::Instant::now(), ACK_TAILS_IDLE_TTL);
+            held.evict_to_limits(max_files, max_bytes);
+            reading.entries(held.lru.len()).bytes(held.total_bytes)
+        }
+        Err(why) => reading.skipped(why),
+    }
+}
+
+/// The ack tails: rooms whose ack records or compact ack maps are held parsed, bounded by
+/// `chat.ack_tails_max` files, `chat.ack_tails_hold_bytes` heap bytes (LRU), and a 10-minute idle TTL.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(tails) = TAILS.get() else { return Vec::new() };
     let max_files = ACK_TAILS_MAX.load(std::sync::atomic::Ordering::Relaxed);
     let max_bytes = ACK_TAILS_HOLD_BYTES.load(std::sync::atomic::Ordering::Relaxed);
-    vec![census_in(tails, max_files, max_bytes)]
+    let mut out = Vec::new();
+    if let Some(tails) = TAILS.get() {
+        out.push(census_in(tails, max_files, max_bytes));
+    }
+    if let Some(map_tails) = MAP_TAILS.get() {
+        out.push(map_census_in(map_tails, max_files, max_bytes));
+    }
+    out
 }
 
 fn empty_acts() -> Arc<Vec<Row>> {
@@ -1020,10 +1620,203 @@ pub(crate) fn ack_acts_by_session(store: &ChatStore, room: &str) -> (Arc<Vec<Row
     (acts, by_session, fault)
 }
 
-/// Shared zero-clone `{row id: {canonical seat / withdrawn:<seat>}}` ack index, updated incrementally per append.
+fn evict_ack_map_snap(tails: &AckMapTails, path: &std::path::Path) {
+    if let Ok(mut held) = tails.lock() {
+        held.remove(path);
+    }
+}
+
+fn store_ack_map_snap(
+    tails: &AckMapTails,
+    path: std::path::PathBuf,
+    snap: Arc<AckMapSnap>,
+    max_files: usize,
+    max_bytes: u64,
+) {
+    if let Ok(mut held) = tails.lock() {
+        held.insert(path, snap, std::time::Instant::now(), max_files, max_bytes, ACK_TAILS_IDLE_TTL);
+    }
+}
+
+fn ack_map_state_in(
+    tails: &AckMapTails,
+    store: &ChatStore,
+    room: &str,
+    publish_globals: bool,
+) -> (Arc<AckMap>, Option<String>) {
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let path = store.ack_path(room);
+    let (max_files, max_bytes) = ack_tail_limits(store, publish_globals);
+    let now = std::time::Instant::now();
+    let unreadable = |e: std::io::Error| {
+        (empty_ack_map(), Some(format!("ack state unreadable ({})", crate::readop::py_exc_name(&e))))
+    };
+    let not_regular = || (empty_ack_map(), Some("ack state unreadable (OSError)".into()));
+    let torn_err = || (empty_ack_map(), Some("torn ack state".into()));
+
+    let pre_meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            evict_ack_map_snap(tails, &path);
+            return (empty_ack_map(), None);
+        }
+        Err(e) => return unreadable(e),
+    };
+    let held = tails.lock().ok().and_then(|mut t| {
+        t.get_fresh(&path, now, max_files, max_bytes, ACK_TAILS_IDLE_TTL)
+    });
+    if pre_meta.file_type().is_file() {
+        if let Some(stamp) = settled_regular_stamp(&pre_meta) {
+            if let Some(ref snap) = held {
+                if snap.settled == Some(stamp) {
+                    if snap.torn {
+                        return torn_err();
+                    }
+                    return (Arc::clone(&snap.by_row), None);
+                }
+            }
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let mut fh = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            evict_ack_map_snap(tails, &path);
+            return (empty_ack_map(), None);
+        }
+        Err(e) => return unreadable(e),
+    };
+    let meta = match fh.metadata() {
+        Ok(m) => m,
+        Err(e) => return unreadable(e),
+    };
+    if !meta.file_type().is_file() && !meta.is_dir() {
+        return not_regular();
+    }
+    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.size());
+    let (mtime_ns, ctime_ns) = meta_times_ns(&meta);
+    let settled_now = settled_regular_stamp(&meta);
+
+    let mut resumed = held.filter(|t| {
+        (t.dev, t.ino) == (dev, ino)
+            && t.off <= size
+            && (t.off < size || (t.mtime_ns, t.ctime_ns) == (mtime_ns, ctime_ns))
+    });
+    let mut data = Vec::new();
+    let mut read_from = |at: u64, buf: &mut Vec<u8>| {
+        buf.clear();
+        fh.seek(SeekFrom::Start(at)).and_then(|_| fh.read_to_end(buf))
+    };
+    let mut base_off = resumed.as_ref().map_or(0, |t| t.off);
+    let mut read = read_from(base_off.saturating_sub(1), &mut data);
+    let mut slice_start = 0usize;
+    if base_off > 0 && read.is_ok() {
+        if data.first() == Some(&b'\n') {
+            slice_start = 1;
+        } else {
+            resumed = None;
+            base_off = 0;
+            slice_start = 0;
+            read = read_from(0, &mut data);
+        }
+    }
+    if let Err(e) = read {
+        return unreadable(e);
+    }
+    let slice = &data[slice_start..];
+
+    if slice.is_empty() {
+        if let Some(snap) = resumed {
+            if settled_now.is_some() && snap.settled != settled_now && snap.off == size {
+                let promoted = Arc::new(AckMapSnap {
+                    dev,
+                    ino,
+                    off: snap.off,
+                    mtime_ns,
+                    ctime_ns,
+                    settled: settled_now,
+                    by_row: Arc::clone(&snap.by_row),
+                    heap_bytes: snap.heap_bytes,
+                    torn: snap.torn,
+                });
+                store_ack_map_snap(tails, path, promoted, max_files, max_bytes);
+            }
+            if snap.torn {
+                return torn_err();
+            }
+            return (Arc::clone(&snap.by_row), None);
+        }
+    }
+
+    let whole = slice.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+    let (map_arc, torn) = if whole > 0 {
+        let mut parsed_new: Vec<(Vec<String>, Option<String>)> = Vec::new();
+        let mut torn = resumed.as_ref().is_some_and(|s| s.torn);
+        for line in slice[..whole].split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            match ack_map_line(line) {
+                _ if torn => break,
+                AckMapLine::Fold(ids, token) => parsed_new.push((ids, token)),
+                AckMapLine::Skip => {}
+                AckMapLine::Torn => torn = true,
+            }
+        }
+        if parsed_new.is_empty() && !torn {
+            (resumed.as_ref().map_or_else(empty_ack_map, |s| Arc::clone(&s.by_row)), false)
+        } else {
+            let mut by_row = resumed.as_ref().map_or_else(AckMap::new, |s| (*s.by_row).clone());
+            for (ids, token) in parsed_new {
+                fold_ack_map_entry(&mut by_row, ids, token);
+            }
+            by_row.shrink_to_fit();
+            (Arc::new(by_row), torn)
+        }
+    } else if let Some(snap) = &resumed {
+        (Arc::clone(&snap.by_row), snap.torn)
+    } else {
+        (empty_ack_map(), false)
+    };
+
+    let next_off = base_off + whole as u64;
+    let snap_settled = settled_now.filter(|_| whole == slice.len() && next_off == size);
+    let heap_bytes = compute_map_snap_heap_bytes(&map_arc);
+    let next_snap = Arc::new(AckMapSnap {
+        dev,
+        ino,
+        off: next_off,
+        mtime_ns,
+        ctime_ns,
+        settled: snap_settled,
+        by_row: Arc::clone(&map_arc),
+        heap_bytes,
+        torn,
+    });
+    store_ack_map_snap(tails, path, next_snap, max_files, max_bytes);
+
+    if torn {
+        return torn_err();
+    }
+    if whole < slice.len() {
+        return match ack_map_line(&slice[whole..]) {
+            AckMapLine::Fold(ids, token) => {
+                let mut by_row = (*map_arc).clone();
+                fold_ack_map_entry(&mut by_row, ids, token);
+                (Arc::new(by_row), None)
+            }
+            AckMapLine::Skip => (map_arc, None),
+            AckMapLine::Torn => torn_err(),
+        };
+    }
+    (map_arc, None)
+}
+
+/// Shared zero-clone `{row id: {canonical seat / withdrawn:<seat>}}` ack index, backed by the compact
+/// [`MAP_TAILS`] cache so multi-room steady-state passes avoid `Vec<Row>` LRU thrashing.
 pub fn ack_map_shared(store: &ChatStore, room: &str) -> (Arc<AckMap>, Option<String>) {
-    let (_, by_row, _, fault) = ack_state(store, room, true);
-    (by_row, fault)
+    let map_tails = MAP_TAILS.get_or_init(Default::default);
+    ack_map_state_in(map_tails, store, room, true)
 }
 
 #[cfg(test)]
@@ -1212,7 +2005,7 @@ impl ProjectionCache {
     }
 }
 
-type CursorEntry = Result<Option<Map<String, Value>>, Fault>;
+type CursorEntry = Result<Option<crate::cursor::CursorOffsets>, Fault>;
 
 /// Per-call memoization of roster lookups, cursor reads, and `.seen` stats (`pendingview.py memo`).
 pub(crate) struct ConsumeMemo<'a> {
@@ -1262,8 +2055,14 @@ fn owed_fold(shown: &Shown) -> (BTreeMap<(String, String), String>, Option<Strin
     (pairs, why)
 }
 
+/// Catch up the process-wide owed index for `store` once (for off-clock startup warm-up so the
+/// first outbound obligation check does not pay cold multi-room scanning on the bones clock thread).
+pub fn warm_owed_index(store: &ChatStore) {
+    crate::owedindex::warm_index(store);
+}
+
 impl Pending<'_> {
-    fn cursor(&self, room: &str, seat: &str, session: Option<&str>) -> Result<Option<Map<String, Value>>, Fault> {
+    fn cursor(&self, room: &str, seat: &str, session: Option<&str>) -> Result<Option<crate::cursor::CursorOffsets>, Fault> {
         let mut name = format!("{}.cursor.{}", slug(room), seat_key(seat));
         if let Some(s) = session.filter(|s| !s.is_empty()) {
             name.push('.');
@@ -1271,15 +2070,12 @@ impl Pending<'_> {
         }
         let path = self.store.state_path("cursor", &name);
         let shown = path.to_string_lossy().to_string();
-        let bytes = match fleetd_infra::fs::read_regular(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(fault("cursor", &shown, crate::readop::py_exc_name(&e))),
-        };
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Object(c)) if c.get("off").is_some_and(Value::is_i64) => Ok(Some(c)),
-            Ok(_) => Err(fault("cursor", &shown, "malformed")),
-            Err(_) => Err(fault("cursor", &shown, "undecodable")),
+        match crate::cursor::read_pending_offsets(&path) {
+            crate::cursor::PendingCursorRead::Missing => Ok(None),
+            crate::cursor::PendingCursorRead::Valid(c) => Ok(Some(c)),
+            crate::cursor::PendingCursorRead::Malformed => Err(fault("cursor", &shown, "malformed")),
+            crate::cursor::PendingCursorRead::Undecodable => Err(fault("cursor", &shown, "undecodable")),
+            crate::cursor::PendingCursorRead::Io(e) => Err(fault("cursor", &shown, crate::readop::py_exc_name(&e))),
         }
     }
 
@@ -1301,6 +2097,89 @@ impl Pending<'_> {
             return Some(max);
         }
         row.and_then(|r| r.get("last_seen")).and_then(Value::as_f64)
+    }
+
+    /// Zero-row-decode variant of [`Self::consume_state`] using [`AckMap`] directly for `owed_batch`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn consume_state_meta(
+        &self,
+        room: &str,
+        dev: u64,
+        ino: u64,
+        end: u64,
+        tid: &str,
+        scf: &str,
+        ts_epoch: Option<i64>,
+        recipient: &str,
+        acks: &AckMap,
+        memo: &mut ConsumeMemo<'_>,
+        failed: bool,
+        faults: &mut Vec<Fault>,
+    ) -> &'static str {
+        let rcf = canonical(recipient).unwrap_or_default();
+        if !tid.is_empty() {
+            if let Some(toks) = acks.get(tid) {
+                let withdrawn_key = if scf.is_empty() {
+                    "withdrawn:None".to_string()
+                } else {
+                    format!("withdrawn:{scf}")
+                };
+                if toks.contains_str(&withdrawn_key) {
+                    return "acted";
+                }
+                let recip_acked = if rcf.is_empty() {
+                    toks.contains_none() || toks.contains_str("withdrawn:None")
+                } else {
+                    toks.contains_str(&rcf) || toks.contains_str(&format!("withdrawn:{rcf}"))
+                };
+                if recip_acked {
+                    return "acted";
+                }
+            }
+        }
+        if failed {
+            faults.push(fault("roster", "the seat roster", "unreadable"));
+            return "unknown";
+        }
+        let found = !rcf.is_empty() && memo.found.contains(&rcf);
+        let row = (!rcf.is_empty()).then(|| memo.roster_rows.get(&rcf).copied()).flatten();
+        let session = row.and_then(|r| r.get("session")).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let cur_key = (room.to_string(), if rcf.is_empty() { recipient.to_string() } else { rcf.clone() });
+        let cur = memo
+            .cursors
+            .entry(cur_key)
+            .or_insert_with(|| match session.map(|s| self.cursor(room, recipient, Some(s))) {
+                Some(Err(f)) => Err(f),
+                Some(Ok(Some(c))) => Ok(Some(c)),
+                _ => self.cursor(room, recipient, None),
+            })
+            .clone();
+        let cur = match cur {
+            Err(f) => {
+                faults.push(f);
+                return "unknown";
+            }
+            Ok(c) => c,
+        };
+        if !found {
+            return "unresolved";
+        }
+        let same = cur.as_ref().is_some_and(|c| c.dev == Some(dev) && c.ino == Some(ino));
+        let base = if same { cur.as_ref().map_or(0, |c| c.base) } else { 0 };
+        if end <= base {
+            return "baselined";
+        }
+        if same && end <= cur.as_ref().and_then(|c| u64::try_from(c.off).ok()).unwrap_or(0) {
+            return "seen";
+        }
+        let seen_key = if rcf.is_empty() { recipient.to_string() } else { rcf };
+        let ls = *memo.last_seen.entry(seen_key).or_insert_with(|| self.last_seen(recipient, row));
+        if let (Some(ls), Some(mts)) = (ls, ts_epoch) {
+            if ls as i64 > mts {
+                return "seen";
+            }
+        }
+        "sent"
     }
 
     /// pendingview.consume_state.
@@ -1351,12 +2230,12 @@ impl Pending<'_> {
         if !found {
             return "unresolved".into();
         }
-        let same = cur.as_ref().is_some_and(|c| c.get("dev").and_then(Value::as_u64) == Some(owe.dev) && c.get("ino").and_then(Value::as_u64) == Some(owe.ino));
-        let base = if same { cur.as_ref().and_then(|c| c.get("base")).and_then(Value::as_u64).unwrap_or(0) } else { 0 };
+        let same = cur.as_ref().is_some_and(|c| c.dev == Some(owe.dev) && c.ino == Some(owe.ino));
+        let base = if same { cur.as_ref().map_or(0, |c| c.base) } else { 0 };
         if owe.end <= base {
             return "baselined".into();
         }
-        if same && owe.end <= cur.as_ref().and_then(|c| c.get("off")).and_then(Value::as_u64).unwrap_or(0) {
+        if same && owe.end <= cur.as_ref().and_then(|c| u64::try_from(c.off).ok()).unwrap_or(0) {
             return "seen".into();
         }
         let seen_key = if rcf.is_empty() { recipient.to_string() } else { rcf };
@@ -1369,6 +2248,84 @@ impl Pending<'_> {
         "sent".into()
     }
 
+    /// Single-ask owed check for `obligation:outbound`: returns `(state, fault_why)` for
+    /// `(aid, target)` sent by `seat`, resolving only the slot matching `aid` instead of every
+    /// historical ask `seat` ever sent (preventing 400ms+ clock stalls on active senders).
+    pub fn owed_pair(&self, seat: &str, aid: &str, target: &str) -> (Option<String>, Option<String>) {
+        let auth = crate::readop::AuthorizedSeat::for_seat(self.store, seat, false);
+        let mut sender_names: BTreeSet<String> = auth.aliases.iter().filter_map(|a| canonical(a)).collect();
+        if let Some(scf) = canonical(&auth.seat) {
+            sender_names.insert(scf);
+        }
+        let (rows, failed) = roster::roster_checked(self.store);
+        let mut faults = Vec::new();
+        if failed {
+            faults.push(fault("roster", "the seat roster", "unreadable"));
+        }
+        let mut batch = crate::owedindex::query_batch(
+            self.store,
+            &[crate::owedindex::Query::FromRid { names: sender_names.clone(), rid: aid }],
+            &mut faults,
+        );
+        let owes: Vec<_> = batch
+            .pop()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| {
+                crate::readop::dm_row_party_allowed(
+                    self.store,
+                    &auth.dm_lanes,
+                    Some(&auth.aliases),
+                    &o.room,
+                    &o.row,
+                    auth.read_any_lane,
+                )
+            })
+            .collect();
+        let touched_rooms: BTreeSet<String> = owes.iter().map(|o| slug(&o.room)).collect();
+        crate::readop::filter_dm_faults(self.store, &mut faults, &auth.dm_lanes, &touched_rooms, auth.read_any_lane);
+        let keys = roster_keys(&rows);
+        let mut memo = ConsumeMemo::new(&rows);
+        let no_acks = BTreeMap::new();
+        let want_target = canonical(target).unwrap_or_else(|| target.to_lowercase());
+        let mut state: Option<String> = None;
+        let mut seen_rows = BTreeSet::new();
+        for owe in &owes {
+            let m = &owe.row;
+            let room = slug(&owe.room);
+            if !owe.rid.is_empty() && !seen_rows.insert((room.clone(), owe.rid.clone())) {
+                continue;
+            }
+            if room.starts_with(crate::store::DM_PREFIX) && !truthy(m.get("dm")) {
+                continue;
+            }
+            for (cf, shown) in recipients(m, &keys, true) {
+                if sender_names.iter().any(|a| recipient_matches(&cf, a)) || !owe.to.contains(&cf) {
+                    continue;
+                }
+                if !failed && !truthy(m.get("dm")) && !keys.contains_key(&cf) && !seat_shaped(&cf) {
+                    continue;
+                }
+                let target_key = canonical(&shown).unwrap_or_else(|| shown.to_lowercase());
+                if target_key != want_target {
+                    continue;
+                }
+                let mut row_faults = Vec::new();
+                let st = self.consume_state(m, owe, &shown, &no_acks, &mut memo, failed, &mut row_faults);
+                faults.extend(row_faults.iter().cloned());
+                if st != "acted" {
+                    state = Some(st);
+                }
+            }
+        }
+        let mut reasons: BTreeSet<String> = BTreeSet::new();
+        for f in &faults {
+            reasons.insert(format!("{} {} {}", f.kind, f.r#where, f.reason));
+        }
+        let why = (!reasons.is_empty()).then(|| reasons.into_iter().collect::<Vec<_>>().join("; "));
+        (state, why)
+    }
+
     /// `pendingview.owed_pairs`: `({(row_id, folded_target): state}, fault_why)` over all
     /// non-`done-unchecked` outbound pending pairs of `seat`.
     pub fn owed_pairs(&self, seat: &str) -> (BTreeMap<(String, String), String>, Option<String>) {
@@ -1376,10 +2333,9 @@ impl Pending<'_> {
     }
 
     /// [`owed_pairs`] over the cached projection ([`pending_cached`]): repeated reads reuse one
-    /// [`ProjectionCache`] entry while every authority directory & setting stands unchanged, instead
-    /// of re-running the owed index's catch-up (room listing, per-room metadata, alias map,
-    /// changed-room re-reads) per read — the outbound remedy's owed reader on duty 9's clock.
-    pub fn owed_pairs_cached(
+    /// [`ProjectionCache`] entry while every authority directory & setting stands unchanged.
+    #[cfg(test)]
+    fn owed_pairs_cached(
         &self,
         cache: &ProjectionCache,
         seat: &str,
@@ -2556,6 +3512,496 @@ mod tests {
         let fresh = view.owed_pairs("sender");
         assert!(catch_ups() > before, "the uncached owed reader must re-run catch_up per read");
         assert_eq!(fresh, grown, "both readers must agree on the same pairs");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn owed_pair_matches_owed_pairs_and_resolves_only_the_named_ask() {
+        let root = std::env::temp_dir().join(format!(
+            "chat-owed-pair-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::new(root.join("chat"), root.join("global"));
+        store.ensure_dirs().unwrap();
+        let settings = Settings::new(&root);
+        let view = Pending { store: &store, settings: &settings };
+        let ts = "2026-12-20T12:00:00Z";
+        let roster_path = store.chat_dir.join(".roster.json");
+        std::fs::write(
+            &roster_path,
+            json!({
+                "sender": {"joined": ts},
+                "worker-a": {"joined": ts},
+                "worker-b": {"joined": ts},
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Populate 200 unrelated asks across a sibling room and 1 target ask in the target room.
+        let mut sibling_lines = String::new();
+        for i in 0..200u32 {
+            let row = json!({
+                "id": format!("hist{:08x}", i),
+                "from": "sender",
+                "ts": ts,
+                "text": format!("@worker-b [ACT] unrelated historical ask {i}"),
+            });
+            sibling_lines.push_str(&row.to_string());
+            sibling_lines.push('\n');
+        }
+        std::fs::write(store.room_path("history"), sibling_lines).unwrap();
+        let target_id = "target000001";
+        let target_row = json!({
+            "id": target_id,
+            "from": "sender",
+            "ts": ts,
+            "text": "@worker-a @worker-b [ACT] active ask",
+        });
+        std::fs::write(store.room_path("main"), format!("{target_row}\n")).unwrap();
+
+        // Warm index off the timed path via warm_owed_index.
+        warm_owed_index(&store);
+
+        // 1. Parity across sent, unknown ask, and second target.
+        let (all_pairs, all_why) = view.owed_pairs("sender");
+        assert_eq!(all_why, None);
+        assert_eq!(
+            view.owed_pair("sender", target_id, "worker-a"),
+            (all_pairs.get(&(target_id.into(), "worker-a".into())).cloned(), None)
+        );
+        assert_eq!(view.owed_pair("sender", target_id, "worker-a").0.as_deref(), Some("sent"));
+        assert_eq!(view.owed_pair("sender", "missing00001", "worker-a"), (None, None));
+
+        // 2. Acking worker-a discharges only worker-a while worker-b stays owed.
+        record(
+            &store,
+            "main",
+            &Act {
+                seat: "worker-a",
+                keys: &[target_id.to_string()],
+                state: "done",
+                session: None,
+                note: Some("done"),
+                evidence: None,
+            },
+        )
+        .unwrap();
+        let (after_ack, after_why) = view.owed_pairs("sender");
+        assert_eq!(after_why, None);
+        assert_eq!(
+            view.owed_pair("sender", target_id, "worker-a"),
+            (after_ack.get(&(target_id.into(), "worker-a".into())).cloned(), None)
+        );
+        assert_eq!(view.owed_pair("sender", target_id, "worker-a"), (None, None));
+        assert_eq!(view.owed_pair("sender", target_id, "worker-b").0.as_deref(), Some("sent"));
+
+        // 3. Fail closed when the roster cannot be read.
+        std::fs::write(&roster_path, b"{bad json").unwrap();
+        let (st_bad, why_bad) = view.owed_pair("sender", target_id, "worker-a");
+        assert!(st_bad.is_none() && why_bad.as_deref().is_some_and(|w| w.contains("roster")), "must fail closed: {st_bad:?} {why_bad:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recipients_ignores_prose_at_tokens_and_hyphen_fragments_while_keeping_lead_unresolved() {
+        let mut keys = BTreeMap::new();
+        keys.insert("worker-a".into(), "worker-a".into());
+        let row = |text: &str| -> Row {
+            serde_json::json!({"id": "r00000000001", "from": "sender", "text": text})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+
+        // Prose `@-notification`, `@-address`, `@you`, `@mentions` must never mint UNRESOLVED recipients.
+        let prose = row("owner @-notification LIVE on main; check @-address and @mentions for @you and @worker-a");
+        assert_eq!(recipients(&prose, &keys, true), vec![("worker-a".into(), "worker-a".into())]);
+        assert_eq!(recipients(&prose, &keys, false), vec![("worker-a".into(), "worker-a".into())]);
+
+        // Lead-addressed retired/unknown seat still surfaces as UNRESOLVED for the sender view (`unresolved=true`),
+        // while a hyphen-leading lead token like `@-notification` is never a seat.
+        let lead = row("@retired-seat please review; ignore @you and @-notification in prose");
+        assert_eq!(recipients(&lead, &keys, true), vec![("retired-seat".into(), "retired-seat".into())]);
+        assert!(recipients(&lead, &keys, false).is_empty());
+
+        let bad_lead = row("@-notification status update");
+        assert!(recipients(&bad_lead, &keys, true).is_empty());
+    }
+
+    #[test]
+    fn ack_map_shared_avoids_vec_row_thrashing_across_many_rooms_under_hold_budget() {
+        use std::time::Duration;
+
+        let rand = fleetd_infra::crypto::hex_encode(
+            &fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0u8; 6]),
+        );
+        let root = std::env::temp_dir().join(format!("pending-ack-map-budget-{rand}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("state/ack")).unwrap();
+        // Budget fits all 48 compact AckMaps (~1 MiB) with headroom, but cannot hold 48 full Vec<Row>
+        // snapshots (~12 MiB) when ack_map_shared routes through TAILS.
+        std::fs::write(
+            root.join("settings.json"),
+            json!({"chat.ack_tails_max": 512, "chat.ack_tails_hold_bytes": 2_500_000}).to_string(),
+        )
+        .unwrap();
+        let store = ChatStore::new(&root, &root);
+
+        let rooms: Vec<String> = (0..48).map(|i| format!("room-{i:02}")).collect();
+        for (ri, room) in rooms.iter().enumerate() {
+            let mut body = String::with_capacity(40_000);
+            for j in 0..120u64 {
+                let rid = format!("r{ri:02}{j:09x}");
+                let line = json!({
+                    "ts": "2026-12-21T12:00:00Z",
+                    "seat": "seat-alpha",
+                    "row": rid,
+                    "state": "done",
+                    "session": "sess1234",
+                    "note": format!("evidence: reply {j:012x} padding-to-match-live-ack-row-payload-size-xxxxxxxxxxxxxxxxxxxx"),
+                    "evidence": {"reply": format!("{j:012x}"), "sha": format!("{j:040x}")},
+                });
+                body.push_str(&line.to_string());
+                body.push('\n');
+            }
+            std::fs::write(store.ack_path(room), &body).unwrap();
+        }
+
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+
+        // Warm pass across all 48 rooms.
+        for room in &rooms {
+            let (map, fault) = ack_map_shared(&store, room);
+            assert!(fault.is_none(), "warm fault on {room}: {fault:?}");
+            assert_eq!(map.len(), 120);
+        }
+
+        // Steady-state second pass across all 48 rooms must not thrash or re-read disk.
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for room in &rooms {
+            let (map, fault) = ack_map_shared(&store, room);
+            assert!(fault.is_none(), "steady fault on {room}: {fault:?}");
+            assert_eq!(map.len(), 120);
+        }
+        let read_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            read_bytes < 8_192,
+            "48 steady-state ack_map_shared calls under 2.5 MiB budget read {read_bytes} B (expected < 8 KiB without Vec<Row> LRU thrashing)"
+        );
+    }
+
+    #[test]
+    fn consume_state_meta_reads_settled_cursors_through_cursor_memo() {
+        use std::time::Duration;
+
+        let rand = fleetd_infra::crypto::hex_encode(
+            &fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0u8; 6]),
+        );
+        let root = std::env::temp_dir().join(format!("pending-cursor-memo-{rand}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::new(&root, &root);
+        store.ensure_dirs().unwrap();
+        std::fs::write(root.join("settings.json"), "{}").unwrap();
+        crate::roster::join(&store, "worker-a", "room-0").unwrap();
+        crate::roster::join(&store, "sender", "room-0").unwrap();
+
+        let cursor_dir = store.state_family_dir("cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        let mut rooms = Vec::new();
+        for i in 0..10usize {
+            let room = format!("room-{i}");
+            let rpath = store.room_path(&room);
+            let row = json!({
+                "id": format!("ask{i:09}"),
+                "from": "sender",
+                "ts": "2026-12-21T12:00:00Z",
+                "text": "@worker-a please check this",
+            });
+            std::fs::write(&rpath, format!("{row}\n")).unwrap();
+            let meta = std::fs::metadata(&rpath).unwrap();
+            use std::os::unix::fs::MetadataExt as _;
+            let cpath = crate::cursor::cursor_path(&store, &room, "worker-a", None, false);
+            let cur = json!({
+                "v": 2,
+                "dev": meta.dev(),
+                "ino": meta.ino(),
+                "off": 0,
+                "base": 0,
+                "active": true,
+                "rid": null,
+                "row": null,
+                "at": [meta.dev(), meta.ino(), 0],
+                "pad": "x".repeat(512),
+            });
+            std::fs::write(&cpath, cur.to_string()).unwrap();
+            rooms.push((room, meta.dev(), meta.ino(), meta.len()));
+        }
+
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+
+        let settings = Settings::new(&root);
+        let view = Pending { store: &store, settings: &settings };
+        let (roster_rows, failed) = roster::roster_checked_shared(&store);
+        assert!(!failed);
+        let empty_acks = AckMap::new();
+
+        let future_ts = crate::readop::now_epoch() + 3600;
+
+        // Warm once so settled cursors populate chat.cursor.memo.
+        {
+            let mut memo = ConsumeMemo::new(&roster_rows);
+            let mut faults = Vec::new();
+            for (room, dev, ino, end) in &rooms {
+                let st = view.consume_state_meta(
+                    room, *dev, *ino, *end, "ask000000000", "sender", Some(future_ts),
+                    "worker-a", &empty_acks, &mut memo, false, &mut faults,
+                );
+                assert_eq!(st, "sent");
+            }
+            assert!(faults.is_empty(), "{faults:?}");
+        }
+
+        // 20 fresh passes (new ConsumeMemo each pass, as stack-fab does each tick) must hit cursor memo with ~0 disk reads.
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..20 {
+            let mut memo = ConsumeMemo::new(&roster_rows);
+            let mut faults = Vec::new();
+            for (room, dev, ino, end) in &rooms {
+                let st = view.consume_state_meta(
+                    room, *dev, *ino, *end, "ask000000000", "sender", Some(future_ts),
+                    "worker-a", &empty_acks, &mut memo, false, &mut faults,
+                );
+                assert_eq!(st, "sent");
+            }
+            assert!(faults.is_empty(), "{faults:?}");
+        }
+        let read_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            read_bytes < 4_096,
+            "20 steady-state consume_state_meta passes over 10 settled cursors read {read_bytes} B (expected < 4 KiB via chat.cursor.memo)"
+        );
+    }
+
+    #[test]
+    fn ack_map_shared_matches_ack_acts_across_variants_appends_truncation_torn_and_rollback() {
+        let map_tails = AckMapTails::default();
+        let rand = fleetd_infra::crypto::hex_encode(
+            &fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0u8; 6]),
+        );
+        let root = std::env::temp_dir().join(format!("pending-ack-map-parity-{rand}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("state/ack")).unwrap();
+        std::fs::write(root.join("settings.json"), "{}").unwrap();
+        let store = ChatStore::new(&root, &root);
+
+        let lines = [
+            // Normal single-row ack with ignored extra fields
+            r#"{"row":"r1","seat":"@Seat-One","state":"done","ts":"2026-12-21T00:00:00Z","note":"ignored","evidence":{"k":"v"}}"#,
+            // Multi-row ack via `rows`
+            r#"{"row":"r2","rows":["r2","r3"],"seat":"seat-two","state":"done"}"#,
+            // Multi-row ack where one element is invalid -> falls back to first element only (render::ack_ids parity)
+            r#"{"row":"r4","rows":["r4",123],"seat":"seat-two","state":"done"}"#,
+            // Truthy non-array `rows` -> Skip
+            r#"{"row":"r5","rows":true,"seat":"seat-two","state":"done"}"#,
+            // Falsy `rows` (`[]`, `0`, `false`, `""`, `{}`) -> falls back to `row`
+            r#"{"row":"r6","rows":[],"seat":"seat-two","state":"done"}"#,
+            r#"{"row":"r7","rows":0,"seat":"seat-two","state":"done"}"#,
+            // Withdrawn by `id` without `row`
+            r#"{"id":"r8","seat":"Seat-Three","state":"withdrawn"}"#,
+            // Withdrawn with `row` and missing seat -> withdrawn:None
+            r#"{"row":"r9","state":"withdrawn"}"#,
+            // Non-object JSON -> Skip
+            r#"[1, 2, 3]"#,
+            r#"42"#,
+            // Missing row/id -> Skip
+            r#"{"seat":"seat-x","state":"done"}"#,
+        ];
+        let ack_path = store.ack_path("parity");
+        let mut content = lines.join("\n");
+        content.push('\n');
+        std::fs::write(&ack_path, &content).unwrap();
+
+        let (acts, act_fault) = ack_acts_shared(&store, "parity");
+        assert!(act_fault.is_none());
+        let expected = build_ack_map(&acts);
+        let (got, map_fault) = ack_map_state_in(&map_tails, &store, "parity", false);
+        assert!(map_fault.is_none());
+        assert_eq!(*got, expected, "compact ack_map_line must match ack_line+fold_ack_act exactly");
+
+        // Trailing unterminated line surfaces without polluting cached offset.
+        content.push_str(r#"{"row":"r10","seat":"seat-four","state":"done"}"#);
+        std::fs::write(&ack_path, &content).unwrap();
+        let (acts2, _) = ack_acts_shared(&store, "parity");
+        let (got2, f2) = ack_map_state_in(&map_tails, &store, "parity", false);
+        assert!(f2.is_none());
+        assert_eq!(*got2, build_ack_map(&acts2));
+        assert!(got2.contains_key("r10"));
+
+        // Completing the line with newline + appending another row updates incrementally.
+        content.push('\n');
+        content.push_str("{\"row\":\"r11\",\"seat\":\"seat-five\",\"state\":\"done\"}\n");
+        std::fs::write(&ack_path, &content).unwrap();
+        let (acts3, _) = ack_acts_shared(&store, "parity");
+        let (got3, f3) = ack_map_state_in(&map_tails, &store, "parity", false);
+        assert!(f3.is_none());
+        assert_eq!(*got3, build_ack_map(&acts3));
+        assert!(got3.contains_key("r11"));
+
+        // Truncation/replacement invalidates immediately.
+        std::fs::write(&ack_path, "{\"row\":\"fresh1\",\"seat\":\"seat-six\",\"state\":\"done\"}\n").unwrap();
+        let (got4, f4) = ack_map_state_in(&map_tails, &store, "parity", false);
+        assert!(f4.is_none());
+        assert_eq!(got4.len(), 1);
+        assert!(got4.contains_key("fresh1"));
+
+        // Torn JSON fails closed.
+        std::fs::write(&ack_path, "{\"row\":\"fresh1\",\"seat\":\"seat-six\"}\n{broken\n").unwrap();
+        let (got5, f5) = ack_map_state_in(&map_tails, &store, "parity", false);
+        assert!(got5.is_empty());
+        assert_eq!(f5.as_deref(), Some("torn ack state"));
+
+        // Dynamic rollback chat.ack_tails_hold_bytes = 0 clears cache immediately while preserving output.
+        std::fs::write(&ack_path, "{\"row\":\"rb1\",\"seat\":\"seat-rb\",\"state\":\"done\"}\n").unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            json!({"chat.ack_tails_max": 32, "chat.ack_tails_hold_bytes": 0}).to_string(),
+        )
+        .unwrap();
+        let (got6, f6) = ack_map_state_in(&map_tails, &store, "parity", false);
+        assert!(f6.is_none());
+        assert!(got6.contains_key("rb1"));
+        let r = map_census_in(&map_tails, 32, 0);
+        assert_eq!(r.owner, "chat.pending.ack_maps");
+        assert_eq!(r.entries, 0);
+        assert_eq!(r.bytes, Some(0));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_cursor_memo_preserves_fault_classification_and_invalidates_on_change() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::time::Duration;
+
+        let rand = fleetd_infra::crypto::hex_encode(
+            &fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0u8; 6]),
+        );
+        let root = std::env::temp_dir().join(format!("pending-cursor-faults-{rand}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::new(&root, &root);
+        store.ensure_dirs().unwrap();
+        std::fs::write(root.join("settings.json"), "{}").unwrap();
+        crate::roster::join(&store, "worker-a", "room-x").unwrap();
+        let settings = Settings::new(&root);
+        let view = Pending { store: &store, settings: &settings };
+        let (roster_rows, failed) = roster::roster_checked_shared(&store);
+        assert!(!failed);
+        let empty_acks = AckMap::new();
+        let rpath = store.room_path("room-x");
+        std::fs::write(&rpath, "{\"id\":\"a1\",\"from\":\"sender\",\"text\":\"@worker-a hi\"}\n").unwrap();
+        let rmeta = std::fs::metadata(&rpath).unwrap();
+        let future_ts = crate::readop::now_epoch() + 3600;
+
+        // 1. Missing cursor -> no fault, "sent".
+        {
+            let mut memo = ConsumeMemo::new(&roster_rows);
+            let mut faults = Vec::new();
+            let st = view.consume_state_meta(
+                "room-x", rmeta.dev(), rmeta.ino(), rmeta.len(), "a1", "sender", Some(future_ts),
+                "worker-a", &empty_acks, &mut memo, false, &mut faults,
+            );
+            assert_eq!(st, "sent");
+            assert!(faults.is_empty(), "{faults:?}");
+        }
+
+        let cpath = crate::cursor::cursor_path(&store, "room-x", "worker-a", None, false);
+        std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+
+        // 2. Malformed cursor (missing integer `off`) -> fault "malformed" even after settling in memo.
+        std::fs::write(&cpath, r#"{"v":2,"off":"not-int"}"#).unwrap();
+        {
+            let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+            for _ in 0..2 {
+                let mut memo = ConsumeMemo::new(&roster_rows);
+                let mut faults = Vec::new();
+                let st = view.consume_state_meta(
+                    "room-x", rmeta.dev(), rmeta.ino(), rmeta.len(), "a1", "sender", Some(future_ts),
+                    "worker-a", &empty_acks, &mut memo, false, &mut faults,
+                );
+                assert_eq!(st, "unknown");
+                assert_eq!(faults.len(), 1);
+                assert_eq!(faults[0].reason, "malformed");
+            }
+        }
+
+        // 3. Undecodable JSON -> fault "undecodable".
+        std::fs::write(&cpath, b"{not valid json").unwrap();
+        {
+            let mut memo = ConsumeMemo::new(&roster_rows);
+            let mut faults = Vec::new();
+            let st = view.consume_state_meta(
+                "room-x", rmeta.dev(), rmeta.ino(), rmeta.len(), "a1", "sender", Some(future_ts),
+                "worker-a", &empty_acks, &mut memo, false, &mut faults,
+            );
+            assert_eq!(st, "unknown");
+            assert_eq!(faults.len(), 1);
+            assert_eq!(faults[0].reason, "undecodable");
+        }
+
+        // 4. Symlink cursor -> fail closed (IO fault, never followed).
+        let target = root.join("symlink-target.json");
+        std::fs::write(&target, json!({"dev": rmeta.dev(), "ino": rmeta.ino(), "off": rmeta.len(), "base": 0}).to_string()).unwrap();
+        std::fs::remove_file(&cpath).unwrap();
+        std::os::unix::fs::symlink(&target, &cpath).unwrap();
+        {
+            let mut memo = ConsumeMemo::new(&roster_rows);
+            let mut faults = Vec::new();
+            let st = view.consume_state_meta(
+                "room-x", rmeta.dev(), rmeta.ino(), rmeta.len(), "a1", "sender", Some(future_ts),
+                "worker-a", &empty_acks, &mut memo, false, &mut faults,
+            );
+            assert_eq!(st, "unknown");
+            assert_eq!(faults.len(), 1);
+            assert_ne!(faults[0].reason, "malformed");
+            assert_ne!(faults[0].reason, "undecodable");
+        }
+
+        // 5. Replacing cursor with valid settled file at off=0 then advancing off>=len invalidates memo immediately.
+        std::fs::remove_file(&cpath).unwrap();
+        std::fs::write(&cpath, json!({"v": 2, "dev": rmeta.dev(), "ino": rmeta.ino(), "off": 0, "base": 0}).to_string()).unwrap();
+        {
+            let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+            let mut memo = ConsumeMemo::new(&roster_rows);
+            let mut faults = Vec::new();
+            let st = view.consume_state_meta(
+                "room-x", rmeta.dev(), rmeta.ino(), rmeta.len(), "a1", "sender", Some(future_ts),
+                "worker-a", &empty_acks, &mut memo, false, &mut faults,
+            );
+            assert_eq!(st, "sent");
+            assert!(faults.is_empty());
+        }
+        let tmp = cpath.with_extension("tmp");
+        std::fs::write(&tmp, json!({"v": 2, "dev": rmeta.dev(), "ino": rmeta.ino(), "off": rmeta.len(), "base": 0}).to_string()).unwrap();
+        std::fs::rename(&tmp, &cpath).unwrap();
+        {
+            let mut memo = ConsumeMemo::new(&roster_rows);
+            let mut faults = Vec::new();
+            let st = view.consume_state_meta(
+                "room-x", rmeta.dev(), rmeta.ino(), rmeta.len(), "a1", "sender", Some(future_ts),
+                "worker-a", &empty_acks, &mut memo, false, &mut faults,
+            );
+            assert_eq!(st, "seen");
+            assert!(faults.is_empty());
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

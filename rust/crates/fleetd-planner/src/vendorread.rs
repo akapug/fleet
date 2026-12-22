@@ -385,12 +385,15 @@ pub fn probe(cred: &Cred, opener: &dyn Opener, timeout_s: f64) -> Result<Vec<Val
 pub fn read_once(creds: &[Cred], now: f64, opener: &dyn Opener, s: &Settings) -> Value {
     let timeout_s = s.number("vendorread.timeout_s").filter(|t| *t > 0.0)
         .or_else(|| Settings::empty().number("vendorread.timeout_s")).unwrap_or_default();
-    let (mut providers, mut families): (Map<String, Value>, BTreeMap<String, BTreeSet<String>>) = (Map::new(), BTreeMap::new());
+    let mut providers: Map<String, Value> = Map::new();
+    let mut families: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut drawn_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for cred in creds {
         let pool = PROVIDERS.iter().find(|p| p.0 == cred.provider).map_or(cred.provider.as_str(), |p| p.1);
         let slot = providers.entry(cred.provider.clone())
             .or_insert_with(|| json!({"pool": pool, "kind": cred.kind, "accounts": {}, "families": [], "why": null}));
         families.entry(cred.provider.clone()).or_default().extend(cred.families.iter().cloned());
+        drawn_by.entry(cred.provider.clone()).or_default().extend(cred.seats.keys().cloned());
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(cred, opener, timeout_s)))
             .unwrap_or_else(|_| Err("the probe panicked".into()));
         slot["accounts"][cred.label.as_str()] = match read {
@@ -405,6 +408,11 @@ pub fn read_once(creds: &[Cred], now: f64, opener: &dyn Opener, s: &Settings) ->
         };
     }
     for (provider, fams) in families { providers[&provider]["families"] = json!(fams); }
+    for (provider, seats) in drawn_by {
+        if !seats.is_empty() {
+            providers[&provider]["drawn_by"] = json!(seats);
+        }
+    }
     json!({"v": RECORD_V, "at": now, "providers": providers, "why": null})
 }
 

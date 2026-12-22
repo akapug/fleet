@@ -5,7 +5,10 @@
 //! carrying unknown/extra fields so round-trip fidelity is 100% preserved.
 
 use serde_json::{Map, Value};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const KC_DEV: u16 = 1 << 0;
 const KC_INO: u16 = 1 << 1;
@@ -156,6 +159,15 @@ impl KnownCursor {
     }
 }
 
+/// Minimal cursor offset fields needed by `Pending::consume_state_meta` without materializing a JSON map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CursorOffsets {
+    pub(crate) dev: Option<u64>,
+    pub(crate) ino: Option<u64>,
+    pub(crate) base: u64,
+    pub(crate) off: i64,
+}
+
 #[derive(Clone)]
 pub(super) enum CachedCursor {
     Known(Arc<KnownCursor>),
@@ -180,6 +192,27 @@ impl CachedCursor {
         }
     }
 
+    pub(super) fn offsets(&self) -> std::io::Result<Option<CursorOffsets>> {
+        match self {
+            Self::Known(kc) => {
+                if kc.flags & KC_OFF == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(CursorOffsets {
+                    dev: (kc.flags & KC_DEV != 0).then_some(kc.dev),
+                    ino: (kc.flags & KC_INO != 0).then_some(kc.ino),
+                    base: if kc.flags & KC_BASE != 0 { kc.base } else { 0 },
+                    off: kc.off,
+                }))
+            }
+            Self::Raw(raw) => {
+                let row: Value = serde_json::from_slice(raw)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                Ok(offsets_from_value(&row))
+            }
+        }
+    }
+
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Known(kc) => {
@@ -191,4 +224,176 @@ impl CachedCursor {
             Self::Raw(raw) => raw.len(),
         }
     }
+}
+
+pub(super) fn offsets_from_value(row: &Value) -> Option<CursorOffsets> {
+    let map = row.as_object()?;
+    let off = map.get("off").and_then(Value::as_i64)?;
+    Some(CursorOffsets {
+        dev: map.get("dev").and_then(Value::as_u64),
+        ino: map.get("ino").and_then(Value::as_u64),
+        base: map.get("base").and_then(Value::as_u64).unwrap_or(0),
+        off,
+    })
+}
+
+pub(super) const CURSOR_MEMO_MAX: usize = 4096;
+pub(super) const CURSOR_MEMO_MAX_BYTES: usize = 2 << 20;
+pub(super) type MemoStamp = crate::statkey::Stamp;
+
+pub(super) type MemoEntry = (MemoStamp, CachedCursor, u64, bool);
+
+#[derive(Default)]
+pub(super) struct CursorMemo {
+    pub(super) entries: HashMap<Arc<Path>, MemoEntry>,
+    pub(super) order: BTreeMap<u64, Arc<Path>>,
+    seq: u64,
+    pub(super) bytes: usize,
+}
+
+impl CursorMemo {
+    fn cost(path: &Path, cached: &CachedCursor) -> usize { path.as_os_str().len().saturating_add(cached.heap_bytes()) }
+
+    pub(super) fn get(&mut self, path: &Path, stamp: MemoStamp, settled: bool) -> Option<CachedCursor> {
+        let entry = self.entries.get_mut(path)?;
+        if entry.0 != stamp || !(entry.3 || settled) { return None; }
+        let old = entry.2;
+        self.seq = self.seq.wrapping_add(1);
+        entry.2 = self.seq;
+        if let Some(k) = self.order.remove(&old) { self.order.insert(self.seq, k); }
+        Some(entry.1.clone())
+    }
+
+    pub(super) fn insert(&mut self, path: &Path, stamp: MemoStamp, cached: CachedCursor, wt: bool) {
+        self.remove(path);
+        let cost = Self::cost(path, &cached);
+        if cost > CURSOR_MEMO_MAX_BYTES { return; }
+        while self.entries.len() >= CURSOR_MEMO_MAX || self.bytes.saturating_add(cost) > CURSOR_MEMO_MAX_BYTES {
+            let Some((_, oldest)) = self.order.pop_first() else { break; };
+            if let Some((_, old_cached, _, _)) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(Self::cost(&oldest, &old_cached));
+            }
+        }
+        let key: Arc<Path> = Arc::from(path);
+        self.seq = self.seq.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(cost);
+        self.order.insert(self.seq, Arc::clone(&key));
+        self.entries.insert(key, (stamp, cached, self.seq, wt));
+    }
+
+    pub(super) fn remove(&mut self, path: &Path) {
+        if let Some((_, old_cached, old_seq, _)) = self.entries.remove(path) {
+            self.order.remove(&old_seq);
+            self.bytes = self.bytes.saturating_sub(Self::cost(path, &old_cached));
+        }
+    }
+}
+
+pub(super) type Memo = Mutex<CursorMemo>;
+
+pub(super) fn memo() -> &'static Memo {
+    static MEMO: OnceLock<Memo> = OnceLock::new();
+    MEMO.get_or_init(Default::default)
+}
+
+pub(super) fn read_through_memo_in(target: &Memo, path: &Path) -> std::io::Result<Value> {
+    let st = fs::symlink_metadata(path)?;
+    if !st.file_type().is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let stamp = crate::statkey::stamp_of(&st);
+    let settled = crate::statkey::is_settled(stamp);
+    let invalid = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    if let Ok(mut held) = target.lock() {
+        if let Some(cached) = held.get(path, stamp, settled) {
+            drop(held);
+            return cached.to_value();
+        }
+    }
+    let bytes = fleetd_infra::fs::read_regular(path)?;
+    let row: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+    if settled {
+        let cached = CachedCursor::from_value(&row)?;
+        if let Ok(mut held) = target.lock() { held.insert(path, stamp, cached, false); }
+    }
+    Ok(row)
+}
+
+pub(super) fn read_through_memo(path: &Path) -> std::io::Result<Value> {
+    read_through_memo_in(memo(), path)
+}
+
+/// Read a cursor JSON object through the stat-validated memo (used by `wake::furthest`).
+pub(crate) fn read_cached_object(path: &Path) -> Option<Map<String, Value>> {
+    if let Ok(Value::Object(map)) = read_through_memo(path) { Some(map) } else { None }
+}
+
+/// Result of reading a cursor file through `chat.cursor.memo` with `Pending::cursor`'s exact fault classification.
+pub(crate) enum PendingCursorRead<T> {
+    Missing,
+    Valid(T),
+    Malformed,
+    Undecodable,
+    Io(std::io::Error),
+}
+
+fn read_pending_raw<T>(
+    path: &Path,
+    from_cached: impl FnOnce(&CachedCursor) -> std::io::Result<Option<T>>,
+    from_value: impl FnOnce(Value) -> Option<T>,
+) -> PendingCursorRead<T> {
+    let pre = match fs::symlink_metadata(path) {
+        Ok(st) if st.file_type().is_file() => {
+            let stamp = crate::statkey::stamp_of(&st);
+            let settled = crate::statkey::is_settled(stamp);
+            if let Ok(mut held) = memo().lock() {
+                if let Some(cached) = held.get(path, stamp, settled) {
+                    drop(held);
+                    return match from_cached(&cached) {
+                        Ok(Some(v)) => PendingCursorRead::Valid(v),
+                        Ok(None) => PendingCursorRead::Malformed,
+                        Err(_) => PendingCursorRead::Undecodable,
+                    };
+                }
+            }
+            Some((stamp, settled))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PendingCursorRead::Missing,
+        _ => None,
+    };
+    let bytes = match fleetd_infra::fs::read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PendingCursorRead::Missing,
+        Err(e) => return PendingCursorRead::Io(e),
+    };
+    let row: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return PendingCursorRead::Undecodable,
+    };
+    if let Some((stamp, true)) = pre {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && crate::statkey::stamp_of(&m) == stamp) {
+            if let Ok(cached) = CachedCursor::from_value(&row) {
+                if let Ok(mut held) = memo().lock() {
+                    held.insert(path, stamp, cached, false);
+                }
+            }
+        }
+    }
+    match from_value(row) {
+        Some(v) => PendingCursorRead::Valid(v),
+        None => PendingCursorRead::Malformed,
+    }
+}
+
+/// Zero-map-allocation stat-cached cursor offsets read for `Pending::cursor`.
+pub(crate) fn read_pending_offsets(path: &Path) -> PendingCursorRead<CursorOffsets> {
+    read_pending_raw(path, CachedCursor::offsets, |val| offsets_from_value(&val))
+}
+
+pub(super) fn forget_in(target: &Memo, path: &Path) {
+    if let Ok(mut held) = target.lock() { held.remove(path); }
+}
+
+pub(super) fn forget(path: &Path) {
+    forget_in(memo(), path);
 }

@@ -29,6 +29,10 @@ base64ct = { version = "=1.8.3", features = ["alloc"] }
 # here, never in a duty crate. regex-lite: no dependencies, no unsafe, Python's ASCII dialect minus lookaround.
 regex-lite = { version = "=0.1.9" }
 toml = "=0.8.23"
+# Transitive feature unification (same invariant as serde/rc and self dev-dep test-support): rustls in
+# fleetd-console/fleetd-front enables zeroize's default (`alloc`); unifying it here keeps every `-p <crate>` build on
+# the same metadata hash as `--workspace` without adding new vendored crates.
+zeroize = "=1.9.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

@@ -445,41 +445,158 @@ fn met(
     }
 }
 
-fn judge(path: &Path, event: Option<&str>, max_bytes: u64) -> Result<Option<f64>, String> {
-    let (bytes, _, meta) = fleetd_infra::fs::read_no_follow_meta(path, max_bytes, false)
-        .map_err(|_| "receipt unreadable")?;
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid receipt JSON")?;
-    let verdict = doc["verdict"]
-        .as_str()
-        .filter(|v| !v.trim().is_empty())
-        .ok_or("missing verdict")?;
-    if !verdict.to_ascii_lowercase().starts_with("pass") {
-        return Ok(None);
-    }
-    if let Some(ev) = event {
-        let activated = match &doc["activates"] {
-            Value::Array(a) => a.iter().any(|v| v.as_str() == Some(ev)),
-            Value::Object(m) => m.contains_key(ev),
-            Value::String(s) => s == ev,
-            Value::Null => false,
-            _ => return Err("invalid activates".into()),
-        };
-        if !activated {
-            return Ok(None);
+const RECEIPT_CACHE_CAP: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReceiptFileStat {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl ReceiptFileStat {
+    #[cfg(unix)]
+    fn from_meta(md: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            mtime: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            ctime: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
         }
     }
-    let at = match doc.get("met_since") {
-        None | Some(Value::Null) => meta
+
+    #[cfg(not(unix))]
+    fn from_meta(md: &std::fs::Metadata) -> Self {
+        let (s, ns) = md
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|t| t.as_secs_f64()),
-        Some(Value::String(s)) => UtcTimestamp::parse_iso_utc(s.trim()).map(|t| t.as_unix_f64()),
-        Some(v) => v.as_f64(),
-    };
-    at.filter(|t| t.is_finite() && *t > 0.0)
-        .map(Some)
-        .ok_or_else(|| "invalid receipt timestamp".into())
+            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
+        Self {
+            dev: 0,
+            ino: 0,
+            len: md.len(),
+            mtime: s,
+            mtime_nsec: ns,
+            ctime: s,
+            ctime_nsec: ns,
+        }
+    }
+}
+
+type ReceiptCacheKey = (PathBuf, Option<String>, u64);
+
+struct CachedReceiptEntry {
+    key: ReceiptCacheKey,
+    stamp: ReceiptFileStat,
+    met_at: Option<f64>,
+}
+
+static RECEIPT_CACHE: std::sync::OnceLock<Mutex<Vec<CachedReceiptEntry>>> =
+    std::sync::OnceLock::new();
+
+fn receipt_cache() -> &'static Mutex<Vec<CachedReceiptEntry>> {
+    RECEIPT_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "front.readiness.receipts",
+                "fleetd-front/src/readiness.rs:RECEIPT_CACHE",
+                "stat-keyed readiness receipt judge cache",
+            )
+            .bound(RECEIPT_CACHE_CAP);
+            let Some(held) = RECEIPT_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn judge(path: &Path, event: Option<&str>, max_bytes: u64) -> Result<Option<f64>, String> {
+    let key: ReceiptCacheKey = (path.to_path_buf(), event.map(str::to_owned), max_bytes);
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_file() {
+            let stamp = ReceiptFileStat::from_meta(&md);
+            if let Ok(held) = receipt_cache().lock() {
+                if let Some(hit) = held.iter().find(|e| e.key == key && e.stamp == stamp) {
+                    return Ok(hit.met_at);
+                }
+            }
+        }
+    }
+
+    let parsed = (|| -> Result<(Option<f64>, ReceiptFileStat, bool), String> {
+        let (bytes, _, meta) = fleetd_infra::fs::read_no_follow_meta(path, max_bytes, false)
+            .map_err(|_| "receipt unreadable")?;
+        let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid receipt JSON")?;
+        let verdict = doc["verdict"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or("missing verdict")?;
+        if !verdict.to_ascii_lowercase().starts_with("pass") {
+            return Ok((None, ReceiptFileStat::from_meta(&meta), meta.file_type().is_file()));
+        }
+        if let Some(ev) = event {
+            let activated = match &doc["activates"] {
+                Value::Array(a) => a.iter().any(|v| v.as_str() == Some(ev)),
+                Value::Object(m) => m.contains_key(ev),
+                Value::String(s) => s == ev,
+                Value::Null => false,
+                _ => return Err("invalid activates".into()),
+            };
+            if !activated {
+                return Ok((None, ReceiptFileStat::from_meta(&meta), meta.file_type().is_file()));
+            }
+        }
+        let at = match doc.get("met_since") {
+            None | Some(Value::Null) => meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|t| t.as_secs_f64()),
+            Some(Value::String(s)) => UtcTimestamp::parse_iso_utc(s.trim()).map(|t| t.as_unix_f64()),
+            Some(v) => v.as_f64(),
+        };
+        let resolved = at
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .ok_or_else(|| "invalid receipt timestamp".to_string())?;
+        Ok((Some(resolved), ReceiptFileStat::from_meta(&meta), meta.file_type().is_file()))
+    })();
+
+    match parsed {
+        Ok((met_at, stamp, is_file)) => {
+            if is_file
+                && std::fs::symlink_metadata(path).is_ok_and(|md| {
+                    md.file_type().is_file() && ReceiptFileStat::from_meta(&md) == stamp
+                })
+            {
+                if let Ok(mut held) = receipt_cache().lock() {
+                    held.retain(|e| e.key != key);
+                    if held.len() >= RECEIPT_CACHE_CAP {
+                        held.remove(0);
+                    }
+                    held.push(CachedReceiptEntry { key, stamp, met_at });
+                }
+            }
+            Ok(met_at)
+        }
+        Err(e) => {
+            if let Ok(mut held) = receipt_cache().lock() {
+                held.retain(|entry| entry.key != key);
+            }
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -678,5 +795,57 @@ mod tests {
         assert!(
             unknown.breaches.is_empty() && unknown.live.is_empty() && !unknown.unknown.is_empty()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_rchar() -> u64 {
+        let text = std::fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
+        text.lines()
+            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readiness_receipt_cache_avoids_rereading_unchanged_large_receipts() {
+        let root = std::env::temp_dir().join(format!(
+            "readiness-receipt-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let receipt = root.join("scoreboard.json");
+        let pad = "x".repeat(512 * 1024);
+        let body = serde_json::json!({"verdict": "PASS", "met_since": 1234, "pad": pad}).to_string();
+        std::fs::write(&receipt, &body).unwrap();
+        let limits = ReceiptLimits { files: 64, bytes: 8 << 20 };
+
+        let r0 = thread_rchar();
+        assert_eq!(met("receipt:{global}/scoreboard.json", &root, &root, limits), Ok(Some(1234.0)));
+        let cold_rchar = thread_rchar().saturating_sub(r0);
+        assert!(cold_rchar >= 500_000, "cold read must read full receipt: {cold_rchar}");
+
+        let w0 = thread_rchar();
+        for _ in 0..5 {
+            assert_eq!(met("receipt:{global}/scoreboard.json", &root, &root, limits), Ok(Some(1234.0)));
+        }
+        let warm_rchar = thread_rchar().saturating_sub(w0);
+        assert!(
+            warm_rchar < 16_384,
+            "5 steady-state receipt checks on unchanged 512 KiB file must hit stat cache (< 16 KiB, got {warm_rchar} B vs cold {cold_rchar} B)"
+        );
+
+        // Mutating the receipt invalidates immediately.
+        std::fs::write(&receipt, r#"{"verdict":"FAIL","met_since":1234}"#).unwrap();
+        assert_eq!(met("receipt:{global}/scoreboard.json", &root, &root, limits), Ok(None));
+
+        // Corrupting the receipt fails closed (never serves stale cached PASS).
+        std::fs::write(&receipt, "{").unwrap();
+        assert!(met("receipt:{global}/scoreboard.json", &root, &root, limits).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

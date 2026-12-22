@@ -507,10 +507,22 @@ impl BgScanState {
                 }
             }
         }
-        let (Some(Value::Object(result)), Some(Value::Array(blocks))) = (result, content) else { return };
         if kind != "user" {
             return;
         }
+        let Some(Value::Array(blocks)) = content else { return };
+        let Some(Value::Object(result)) = result else {
+            // Non-object toolUseResult (MCP content array, "Error: ..." string, or absent) never launches background
+            // work; forget its completed tool_use_ids so MCP/error-heavy sessions stay inside BG_SCAN_ENTRY_MAX_BYTES.
+            for block in blocks {
+                if let Some(id) = block.get("tool_use_id").filter(|t| truthy(Some(t))).map(py_str) {
+                    if !self.launched.contains_key(&id) && !self.unresolved.contains(&id) {
+                        self.calls.remove(&id);
+                    }
+                }
+            }
+            return;
+        };
         let Some(tool_id) = blocks
             .iter()
             .find_map(|b| b.get("tool_use_id").filter(|t| truthy(Some(t))))
@@ -521,6 +533,18 @@ impl BgScanState {
         let is_async = truthy(result.get("isAsync"))
             || result.get("status").and_then(Value::as_str) == Some("async_launched");
         let agent = result.get("agentId").filter(|a| truthy(Some(a))).map(py_str);
+        // A CALL THAT LAUNCHED NOTHING IS FORGOTTEN AT ITS RESULT: the answer names only launches (`calls` is read for
+        // those in `order`). Kept, every tool call of a lead seat's session stayed (11k-89k calls, 2-15 MB), past
+        // BG_SCAN_ENTRY_MAX_BYTES, so its scan was never cached and each relaunch ask read its whole 0.14-2.2 GB
+        // transcript again.
+        let launches = is_async || (number > inherited && result.get("backgroundTaskId").is_some_and(|t| truthy(Some(t))));
+        for block in blocks {
+            if let Some(id) = block.get("tool_use_id").filter(|t| truthy(Some(t))).map(py_str) {
+                if !(launches && id == tool_id) && !self.launched.contains_key(&id) && !self.unresolved.contains(&id) {
+                    self.calls.remove(&id);
+                }
+            }
+        }
         if number <= inherited {
             // A launch the fold copied from its source belongs to the source's process, unless a resumed harness adopted it.
             if is_async && self.state.get(&tool_id) != Some(&"ended") {
@@ -1355,6 +1379,95 @@ mod hardening_tests {
         std::os::unix::fs::symlink(&target, recuts.join("sym-seat.json")).unwrap();
         assert!(read(&global, "sym-seat").is_none(), "symlinked switch record must be refused");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Bytes this thread has read so far (/proc/thread-self/io `rchar`), when it reads.
+    fn thread_read_bytes() -> Option<u64> {
+        let io = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+        io.lines().find_map(|l| l.strip_prefix("rchar:")).and_then(|v| v.trim().parse().ok())
+    }
+
+    /// Calls that launched nothing are forgotten at their result: the scan stays cached, and the next read takes only
+    /// the bytes appended since.
+    #[test]
+    fn a_lead_sessions_background_scan_stays_cached_and_reads_only_what_was_appended() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("foldswitch-bgscan-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("lead.jsonl");
+        let line = |rec: Value| format!("{rec}\n");
+        let call = |id: &str, name: &str, input: Value, result: Value| {
+            line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}}))
+                + &line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}, "toolUseResult": result}))
+        };
+        let mut text = call("toolu_lane", "Agent", json!({"description": "a builder lane"}), json!({"isAsync": true, "status": "async_launched"}));
+        let words = "x".repeat(100);
+        for n in 0..20_000 {
+            text.push_str(&call(&format!("toolu_{n:08}"), "Bash", json!({"description": format!("{n} {words}")}), json!({"stdout": "ok"})));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let first = running_background(&path, None, None).unwrap().unwrap();
+        assert_eq!(first.iter().map(|r| r.what.as_str()).collect::<Vec<_>>(), vec!["a builder lane"]);
+        let held = bg_scan_cache().lock().unwrap().entries.get(&path).map(|e| (e.bytes, e.offset));
+        let (bytes, offset) = held.unwrap_or_else(|| panic!("a {} byte lead transcript's scan was not cached", text.len()));
+        assert!(bytes < BG_SCAN_ENTRY_MAX_BYTES && offset == text.len() as u64, "{bytes} {offset}");
+
+        let notice = "<task-notification>\n<task-id>x</task-id>\n<tool-use-id>toolu_lane</tool-use-id>\n<status>completed</status>\n<summary></summary>\n</task-notification>";
+        let appended = line(json!({"type": "attachment", "attachment": {"type": "queued_command", "prompt": notice, "commandMode": "task-notification"}}));
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, appended.as_bytes()).unwrap();
+        drop(f);
+        let before = thread_read_bytes();
+        let second = running_background(&path, None, None).unwrap().unwrap();
+        let read = before.zip(thread_read_bytes()).map(|(a, b)| b - a);
+        assert!(second.is_empty(), "{:?}", second.iter().map(|r| &r.what).collect::<Vec<_>>());
+        if let Some(read) = read {
+            eprintln!("bg scan: {} byte transcript, cached state {bytes} bytes, the read after a {} byte append took {read} bytes", text.len(), appended.len());
+            assert!(read < appended.len() as u64 + 4096, "the second scan read {read} bytes of a {} byte transcript", text.len());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_object_tool_results_are_pruned_so_mcp_and_error_heavy_sessions_stay_cached() {
+        let root = std::env::temp_dir().join(format!("foldswitch-bgscan-nonobj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("lead-mcp.jsonl");
+        let line = |rec: Value| format!("{rec}\n");
+        let mut text = line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_lane", "name": "Agent", "input": {"description": "a builder lane"}}]}}))
+            + &line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_lane", "content": "ok"}]}, "toolUseResult": {"isAsync": true, "status": "async_launched"}}));
+        let words = "y".repeat(100);
+        for n in 0..10_000 {
+            let id = format!("toolu_mcp_{n:06}");
+            text.push_str(&line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "mcp__example__read", "input": {"description": format!("{n} {words}")}}]}})));
+            text.push_str(&line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}, "toolUseResult": [{"type": "text", "text": "ok"}]})));
+        }
+        for n in 0..10_000 {
+            let id = format!("toolu_err_{n:06}");
+            text.push_str(&line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"description": format!("{n} {words}")}}]}})));
+            text.push_str(&line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": true, "content": "boom"}]}, "toolUseResult": "Error: boom"})));
+        }
+        // A pending tool_use whose tool_result has not been written yet must stay in `calls` until it arrives.
+        text.push_str(&line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_pending", "name": "Agent", "input": {"description": "late subagent"}}]}})));
+        std::fs::write(&path, &text).unwrap();
+
+        let first = running_background(&path, None, None).unwrap().unwrap();
+        assert_eq!(first.iter().map(|r| r.what.as_str()).collect::<Vec<_>>(), vec!["a builder lane"]);
+        let held = bg_scan_cache().lock().unwrap().entries.get(&path).map(|e| (e.bytes, e.offset));
+        let (bytes, offset) = held.unwrap_or_else(|| panic!("a {} byte MCP/error transcript's scan was not cached", text.len()));
+        assert!(bytes < BG_SCAN_ENTRY_MAX_BYTES && offset == text.len() as u64, "{bytes} {offset}");
+
+        // Now complete the first agent and deliver the async result for the previously pending tool_use.
+        let notice = "<task-notification>\n<task-id>x</task-id>\n<tool-use-id>toolu_lane</tool-use-id>\n<status>completed</status>\n<summary></summary>\n</task-notification>";
+        let appended = line(json!({"type": "attachment", "attachment": {"type": "queued_command", "prompt": notice, "commandMode": "task-notification"}}))
+            + &line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_pending", "content": "ok"}]}, "toolUseResult": {"isAsync": true, "status": "async_launched"}}));
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, appended.as_bytes()).unwrap();
+        drop(f);
+        let second = running_background(&path, None, None).unwrap().unwrap();
+        assert_eq!(second.iter().map(|r| r.what.as_str()).collect::<Vec<_>>(), vec!["late subagent"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

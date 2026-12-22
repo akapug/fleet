@@ -153,8 +153,8 @@ pub(crate) fn seat_word_stands(root: &Path, s: &Settings, seat: &str, now: f64) 
     words.get(seat).and_then(CapWord::standing).is_some()
 }
 
-const LANES_KEY: &str = "subagent_cap.family_lanes";
-const WORDS_KEY: &str = "subagent_cap.by_family";
+pub(crate) const LANES_KEY: &str = "subagent_cap.family_lanes";
+pub(crate) const WORDS_KEY: &str = "subagent_cap.by_family";
 pub const CEILING_KEY: &str = "subagent_cap.ceiling";
 /// Whether the spawn door bounds a seat by the measured ceiling the board publishes for it ([`Inputs::spawn_limit`]).
 pub const MEASURED_BINDS_KEY: &str = "capacity.measured_ceiling_binds";
@@ -380,6 +380,37 @@ impl Inputs {
             .min_by(f64::total_cmp)
     }
 
+    /// These inputs as they stand at `when`: the same settings, register and readings, with every word, ceiling, budget and
+    /// pace cut judged ended or standing at that instant. What a word's end leaves a seat (capexpiry.rs).
+    pub(crate) fn at(&self, when: f64) -> Inputs {
+        let mut clock = self.clock.clone();
+        clock.now = when;
+        let words = self.words.iter().filter_map(|(n, w)| Some((n.clone(), words::cap_word(&w.word, &clock)?))).collect();
+        let typed = |w: Vec<&String>| w.into_iter().cloned().collect::<Vec<_>>();
+        let ceilings = words::ceilings(&typed(self.ceilings.values().map(|w| &w.word).collect()), &clock);
+        let budgets = words::budgets(&typed(self.budgets.values().map(|b| &b.word).collect()), &clock);
+        let mut then = Inputs {
+            settings: self.settings.clone(),
+            words,
+            ceilings,
+            budgets,
+            register: self.register.clone(),
+            catalog: self.catalog.clone(),
+            verdicts: None,
+            derived: self.derived.clone(),
+            activity: self.activity.clone(),
+            credit: self.credit.clone(),
+            agy_room: self.agy_room.clone(),
+            measured: self.measured.clone(),
+            pace_cuts: self.pace_cuts.iter().filter(|(_, (_, until))| *until > when).map(|(s, c)| (s.clone(), *c)).collect(),
+            pace_unread: self.pace_unread.clone(),
+            shares: BTreeMap::new(),
+            clock,
+        };
+        then.shares = then.compute_shares();
+        then
+    }
+
     fn compute_shares(&self) -> BTreeMap<String, Share> {
         let mut out = BTreeMap::new();
         for (_, f) in self.fams() {
@@ -542,10 +573,18 @@ impl Inputs {
 
     /// [`Self::limit`] as the spawn rule judges it: bounded by the seat's published measured ceiling ([`Self::measured_under`]).
     pub fn spawn_limit(&self, seat: &str) -> Result<Cap, Raised> {
+        self.spawn_limit_bound(seat).map(|(cap, _)| cap)
+    }
+
+    /// [`Self::spawn_limit`] and whether the measured ceiling is what bounds it: the guard's number (`subagent_cap.limit`)
+    /// and the spawn line's (crate::reading) are this one answer, and the line names the bound when there is one.
+    pub fn spawn_limit_bound(&self, seat: &str) -> Result<(Cap, bool), Raised> {
         let cap = self.limit(seat)?;
         Ok(match self.measured_under(seat, &cap.limit) {
-            Some((lanes, said)) => Cap { limit: Limit::Lanes(lanes), source: format!("{said} caps {}; levers: capacity.mode_words, pace.main_burst", cap.source) },
-            None => cap,
+            Some((lanes, said)) => {
+                (Cap { limit: Limit::Lanes(lanes), source: format!("{said} caps {}; levers: capacity.mode_words, pace.main_burst", cap.source) }, true)
+            }
+            None => (cap, false),
         })
     }
 

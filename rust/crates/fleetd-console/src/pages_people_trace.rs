@@ -473,7 +473,8 @@ fn parse_agent_row<'a>(data: &PageData, r: &'a Value, now_s: f64, zone: &fleetd_
         }
     } else if carry_dot.is_some_and(|d| d.dot == "bad") {
         let msg = carry_dot.map_or("memory carry missed", |d| {
-            if d.reading.contains("not opted in") { "carry not opted in" }
+            if d.reading.contains("opted out") { "carry opted out" }
+            else if d.reading.contains("not opted in") { "carry not opted in" }
             else if d.reading.contains("missed") { "memory carry missed" }
             else { "memory carry broken" }
         });
@@ -496,7 +497,10 @@ fn parse_agent_row<'a>(data: &PageData, r: &'a Value, now_s: f64, zone: &fleetd_
     } else if is_proven_down(&state) {
         Some(("bad", clip(&reason, 48)))
     } else if carry_dot.is_some_and(|d| d.dot == "warn") {
-        Some(("warn", "carry degraded".to_owned()))
+        let msg = carry_dot.map_or("carry degraded", |d| {
+            if d.reading.contains("opted out") { "carry opted out" } else { "carry degraded" }
+        });
+        Some(("warn", msg.to_owned()))
     } else if can == "resting" || held {
         Some(("warn", "held".to_owned()))
     } else if harness_dot.is_some_and(|d| d.dot == "bad") {
@@ -848,7 +852,7 @@ fn draw_agents(
         // Compute grid classes for full desktop (`ag-c{ncol}`) and compact desktop (`ag-m{md_col}` when family/window hide).
         let ncol = active_cols.len();
         let md_col = active_cols.iter().filter(|&&(k, _, _)| !matches!(k, "family" | "window")).count();
-        let _ = write!(out, r#"<div class="ag-list ag-c{ncol} ag-m{md_col}"><div class="agh"><span>Agent</span><span>State &amp; now</span><span class="sp">24h</span><span>Helpers</span>"#);
+        let _ = write!(out, r#"<div class="ag-list ag-c{ncol} ag-m{md_col}"><div class="agh"><span class="mf" title="Mood"></span><span>Agent</span><span>State &amp; now</span><span class="sp">24h</span><span>Helpers</span>"#);
         for &(col_key, col_label, _) in &active_cols {
             let hide = if matches!(col_key, "family" | "window") { r#" class="m""# } else { "" };
             let _ = write!(out, r#"<span data-col="{col_key}"{hide}>{}</span>"#, esc(col_label));
@@ -1023,9 +1027,51 @@ fn is_grouped_row_text(d: &DotReading) -> bool {
 }
 fn is_grouped_agents_why(w: &str) -> bool { w == "UNKNOWN: no unique live seat process was proved" }
 
+/// Narrow first-column Mood face cell for the Agents list (from `roster::enrich_mood`):
+/// fresh check-in draws its emoji face with word/said/age title; stale or missing never draws a face.
+fn mood_face_cell(r: &Value, compact: bool) -> String {
+    let m = &r["mood"];
+    if !m.is_object() || m["level"].is_null() {
+        let title = if compact { "no reading" } else { "no reading: the seat has not checked in" };
+        return format!(r#"<span class="mf u" title="{title}">·</span>"#);
+    }
+    let word = m["mood"].as_str().unwrap_or("");
+    let said = m["said"].as_str().unwrap_or("");
+    let stale = m["stale"].as_bool() == Some(true);
+    let title = if compact {
+        if stale {
+            "stale".to_owned()
+        } else if !word.is_empty() {
+            word.to_owned()
+        } else {
+            said.to_owned()
+        }
+    } else {
+        let ago = m["age_s"].as_u64().map(|a| format!(", {} ago", ago_words(a))).unwrap_or_default();
+        let base = if said.is_empty() || said == word {
+            format!("{word}{ago}")
+        } else {
+            format!("{word}: {said}{ago}")
+        };
+        if stale { format!("stale: {base}, past mood.fresh_s") } else { base }
+    };
+    if stale {
+        return format!(r#"<span class="mf u" title="{}">·</span>"#, esc(&title));
+    }
+    let face = m["face"].as_str().unwrap_or("");
+    if face.is_empty() {
+        format!(r#"<span class="mf u" title="{}">·</span>"#, esc(&title))
+    } else {
+        format!(r#"<span class="mf" title="{}">{}</span>"#, esc(&title), esc(face))
+    }
+}
+
 fn draw_agent_item(r: &AgentRow<'_>, ctx: &AgentDrawCtx<'_>, open_attr: &str, out: &mut String) {
     let AgentDrawCtx { active_cols, door, can_dm, compact_ok_dots, zone, grouped_dots, grouped_whys } = *ctx;
     let _ = write!(out, r#"<details data-seat="{}"{open_attr}><summary>"#, esc(&r.seat));
+
+    // Col 0: Narrow Mood face column
+    out.push_str(&mood_face_cell(r.raw, compact_ok_dots));
 
     // Col 1: Face + Name
     let face_pfx = if r.face.is_empty() {
@@ -1554,7 +1600,7 @@ pub(crate) fn draw_trace_row_html(r: &TraceRow) -> String {
     };
     let args = r.args.as_ref().map(val_str).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into());
     format!(
-        r#"<tr><td class="id" data-h="Time"{time_title}><code>{}</code></td><td class="seat" data-h="Seat" title="{}">{}</td><td data-h="Track">{}</td><td data-h="Kind"><span class="pill">{}</span></td><td data-h="Event">{}</td><td data-h="Duration">{}</td><td class="sub" data-h="Arguments">{}</td></tr>"#,
+        r#"<tr><td class="id" data-h="Time"{time_title}><code>{}</code></td><td class="seat" data-h="Seat" title="{}">{}</td><td data-h="Track">{}</td><td data-h="Kind"><span class="pill">{}</span></td><td data-h="Event">{}</td><td data-h="Duration">{}</td><td class="sub" data-h="Arguments"><code>{}</code></td></tr>"#,
         esc(&time_text), esc(&r.seat), esc(&r.seat), esc(&r.track),
         esc(format!("{} {}", r.ph, phase_word(&r.ph)).trim()), esc(&r.name), esc(&dur), esc(&args),
     )

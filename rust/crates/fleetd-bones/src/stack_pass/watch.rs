@@ -1496,7 +1496,7 @@ impl SensorBoard {
                 reading: row.clone(),
             };
         }
-        if !matches!(row.state, LayerState::Ok | LayerState::Broken)
+        if !matches!(row.state, LayerState::Ok | LayerState::Amber | LayerState::Broken)
             || row.trust != TrustState::Trusted
         {
             let why = if row.reading.is_empty() {
@@ -1834,6 +1834,12 @@ mod resident_growth_tests {
         match board.read(&sid, T0 + 40.0 * STEP + 5.0) {
             BoardRead::Ok(r) => assert_eq!(r.state, LayerState::Ok),
             other => panic!("expected BoardRead::Ok, got {other:?}"),
+        }
+        // An AMBER reading is a read, not Unknown: a trusted sensor over its soft bar still answers.
+        board.readings.get_mut(&sid).unwrap().state = LayerState::Amber;
+        match board.read(&sid, T0 + 40.0 * STEP + 5.0) {
+            BoardRead::Ok(r) => assert_eq!(r.state, LayerState::Amber),
+            other => panic!("expected BoardRead::Ok for an amber reading, got {other:?}"),
         }
     }
 

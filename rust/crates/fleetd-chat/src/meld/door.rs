@@ -2,6 +2,7 @@
 use super::block::{self as meldblock};
 use super::{converge, coordinate, meeting, standing};
 use crate::agreement::{self, RoomRecord};
+use crate::landing::{self, Landing};
 use crate::postop::{Poster, Refused};
 use crate::render::{Line, Row};
 use crate::rows::read_checked;
@@ -288,6 +289,28 @@ pub fn finished(rows: Vec<Row>) -> bool {
         .filter(|s| s.epoch == Some(epoch) && matches!(s.marker, Some("DONE" | "ABORT")))
         .map(|s| s.from.clone())
         .collect();
+    parties.is_subset(&closed)
+}
+
+/// Whether a minted meld room's newest epoch is closed: every party closed with a door-sealed
+/// `DONE` or `ABORT` ([`finished`]), or any party ended the epoch with `ABORT`.
+pub(crate) fn is_closed_room(rows: Vec<Row>) -> bool {
+    let room = Room::of(rows);
+    let (Some(epoch), Some(convener), seed) = room.seed(None, true) else { return false };
+    if convener.is_empty() {
+        return false;
+    }
+    let mut parties: BTreeSet<String> = invited(seed.as_deref().unwrap_or("")).into_iter().collect();
+    parties.insert(convener);
+    let mut closed = BTreeSet::new();
+    for s in room.said().filter(|s| s.epoch == Some(epoch)) {
+        if s.marker == Some("ABORT") && parties.contains(&s.from) {
+            return true;
+        }
+        if matches!(s.marker, Some("DONE" | "ABORT")) {
+            closed.insert(s.from.clone());
+        }
+    }
     parties.is_subset(&closed)
 }
 
@@ -822,7 +845,7 @@ impl Door<'_> {
             project_id: self.poster.me.project_id.as_deref(),
             repo_id: None,
         };
-        agreement::room_record_with(self.store, &self.store.global_dir, &ctx, room, false).ok()
+        agreement::room_record_with(self.store, &self.store.global_dir, &ctx, room).ok()
     }
 
     /// `life_of`: the meeting's state at this epoch, read from every row of it.
@@ -872,7 +895,7 @@ impl Door<'_> {
             return if got.is_some_and(|r| !r.heard.contains(&self.seat)) { "sealing" } else { "abandoned" }.into();
         }
         if status == "done-mutual" {
-            return if tip.is_none() { "sealed" } else { "unknown_review" }.into();
+            return if tip.is_none() { "sealed" } else { "sealed_review" }.into();
         }
         if matches!(life.state.as_str(), "abandoned" | "stalled") {
             return life.state;
@@ -917,13 +940,24 @@ impl Door<'_> {
         let key = key.map_or_else(|| self.next_key(room_name, room, st, idx), str::to_string);
         let NextTip { tip, agreed, about } = self.next_tip(room, st);
         // A land line names an AGREED tip or none: the invite tip alone is no land target.
-        let key = if !agreed && matches!(key.as_str(), "sealed_review" | "landed_review" | "unknown_review") { "unagreed_review".into() } else { key };
+        // The tip agreed here may have landed since, or be one no trunk here can answer for: the land line is only for a tip
+        // known not to have.
+        let (mut trunk, mut why) = (String::new(), String::new());
+        let key = match (key.as_str(), tip.as_deref().filter(|_| agreed)) {
+            ("sealed_review", None) => "unagreed_review".into(),
+            ("sealed_review", Some(tip)) => match landing::of_tip(&self.store.global_dir, self.poster.settings, tip) {
+                Landing::Landed(by) => { trunk = by; "landed_review".into() }
+                Landing::Unlanded => key,
+                Landing::Unknown(reason) => { why = reason; "unknown_review".into() }
+            },
+            _ => key,
+        };
         let open: BTreeSet<String> = st.accept.difference(&st.done).cloned().collect();
         let who = if !open.is_empty() { sorted(&open) } else if !st.accept.is_empty() { sorted(&st.accept) } else { st.invited.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect() };
         let agree = tip.as_deref().map(|tip| meldblock::agree_command(room_name, tip, st.role == "convener", &st.invited)).unwrap_or_default();
         let who = names(&who, ", ");
         t_next(&key, &[kv("via", &self.via), kv("room", room_name), kv("who", if who.is_empty() { "the peer".into() } else { who }),
-                       kv("tip", tip.as_deref().unwrap_or("SHA")), kv("agree", agree), kv("about", about)])
+                       kv("tip", tip.as_deref().unwrap_or("SHA")), kv("agree", agree), kv("about", about), kv("trunk", safe(&trunk)), kv("why", safe(&why))])
     }
 
     /// `_members`: who is in this seat's epoch.
@@ -1372,6 +1406,28 @@ impl Door<'_> {
 
     fn refuse(&self, key: &str, kw: Kw) -> Refused {
         refuse(&self.via, key, kw)
+    }
+
+    /// Where `invite`'s topic starts among `args`: `args[1]` is the peer word as ever, and each word after
+    /// it is a peer too while it is an `@word` or a bare word naming a roster seat or live alias — the
+    /// topic starts at the first word that is neither. The name set is `registered_names`, the same one
+    /// `unknown_addressee_refusal` reads; an `@word` naming no seat still reaches `invitee` and refuses
+    /// there as `unknown_seat`. With no roster readable the reading stays today's one word.
+    fn invite_topic_at(&self, args: &[String]) -> usize {
+        let (rows, failed) = crate::roster::roster_checked_shared(self.store);
+        if failed {
+            return 2;
+        }
+        let known: BTreeSet<String> = crate::roster::registered_names(&rows, now_s()).into_iter().map(|n| n.to_lowercase()).collect();
+        let mut at = 2;
+        while let Some(word) = args.get(at) {
+            let peer = word.starts_with('@') || crate::names::canonical(word).is_some_and(|c| known.contains(&c));
+            if !peer {
+                break;
+            }
+            at += 1;
+        }
+        at
     }
 
     /// `_seat_word` + `_invitee`: the roster seat a verb's seat word names, or the refusal of the whole verb.
@@ -2254,7 +2310,7 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
             .collect();
         let fallback = if meeting::norms_search(&seed).is_some() { meeting::Norms::default() } else { team.clone() };
         let norms = meeting::read_norms(&seed, &fallback);
-        let record = agreement::room_record_with(store, &store.global_dir, &agreement::TargetContext::default(), &room_name, false).ok();
+        let record = agreement::room_record_with(store, &store.global_dir, &agreement::TargetContext::default(), &room_name).ok();
         let life = meeting::lifecycle(&spoken, &parties, now, &norms, record.as_ref());
         if matches!(life.state.as_str(), "agreed" | "abandoned" | "closed") {
             continue;
@@ -2636,10 +2692,14 @@ impl Door<'_> {
         if topic_tag.as_deref().is_some_and(|t| !converge::TOPICS.contains(&t)) {
             return Err(self.refuse("contest_topic", &[kv("topics", converge::TOPICS.join(","))]));
         }
-        let Some(peers) = args.get(1) else {
+        if args.get(1).is_none() {
             return Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() });
-        };
-        let (room, mut out) = self.invite(peers, &args[2..].join(" "), into.as_deref(), ring.as_deref(), tip.as_deref(), None, converging, blind, topic_tag.as_deref(), coordinate)?;
+        }
+        // `args[1]` is the peer word as ever; every word after it is a peer too while it is an @word or a
+        // bare word naming a roster seat or live alias, and the topic starts at the first word that is
+        // neither (meld_invite_peers.rs: `invite PEER[,PEER...] TOPIC` written space-separated).
+        let at = self.invite_topic_at(&args);
+        let (room, mut out) = self.invite(&args[1..at].join(" "), &args[at..].join(" "), into.as_deref(), ring.as_deref(), tip.as_deref(), None, converging, blind, topic_tag.as_deref(), coordinate)?;
         if wait {
             out.recv_after = Some(room);
         }

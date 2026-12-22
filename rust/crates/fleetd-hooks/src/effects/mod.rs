@@ -195,6 +195,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "hooktext_teach", phase: Phase::After, args: &[("session", Arg::Text), ("kind", Arg::Text), ("home", Arg::TextOrNull)] },
     OpSpec { op: "refocus_turns", phase: Phase::After, args: &[("session", Arg::Text), ("turns", Arg::Int)] },
     OpSpec { op: "mood_ask_mark", phase: Phase::After, args: &[("state_dir", Arg::Text), ("seat", Arg::Text), ("now", Arg::Json)] },
+    OpSpec { op: "mood_blocker_write", phase: Phase::After, args: &[("seat", Arg::Text), ("blocker", Arg::Text)] },
     OpSpec { op: "stoppaused_latch", phase: Phase::After, args: &[("path", Arg::Text), ("mark", Arg::Text)] },
     OpSpec { op: "beacon_latch", phase: Phase::After, args: &[("path", Arg::Text), ("state", Arg::Text), ("epoch", Arg::Text)] },
     OpSpec { op: "mood_latch", phase: Phase::After, args: &[("path", Arg::Text), ("epoch", Arg::Text)] },
@@ -211,6 +212,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "sensor_log", phase: Phase::After, args: &[("row", Arg::Json)] },
     OpSpec { op: "intent_append", phase: Phase::After, args: &[("text", Arg::Text), ("session", Arg::TextOrNull)] },
     OpSpec { op: "friction_record", phase: Phase::After, args: &[("guard", Arg::Text), ("reason", Arg::Text), ("session", Arg::TextOrNull), ("facts", Arg::Json)] },
+    OpSpec { op: "spawn_reservation", phase: Phase::After, args: &[("id", Arg::Text)] },
     OpSpec { op: "compactend_nag", phase: Phase::After, args: &[("session", Arg::Text), ("text", Arg::Text)] },
     OpSpec { op: "reflex_latch", phase: Phase::After, args: &[("session", Arg::Text), ("latch", Arg::Json)] },
     OpSpec { op: "greeted_mark", phase: Phase::After, args: &[("day", Arg::Text), ("ts", Arg::Text)] },
@@ -239,7 +241,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     // A SessionStart(compact) fold's score row, written as its one terminal row once the answer reached the seat.
     OpSpec { op: "powercompact_score", phase: Phase::After, args: &[("row", Arg::Json), ("transcript", Arg::Text)] },
     OpSpec { op: "powercompact_incident", phase: Phase::After, args: &[("session", Arg::Text), ("epoch", Arg::Text), ("attempt", Arg::Text), ("witness_sha", Arg::Text), ("seat", Arg::Text)] },
-    OpSpec { op: "powercompact_rules", phase: Phase::After, args: &[("session", Arg::Text), ("rules", Arg::Json), ("generation", Arg::Int)] },
+    OpSpec { op: "powercompact_rules", phase: Phase::After, args: &[("session", Arg::Text), ("rules", Arg::Json), ("generation", Arg::Int), ("first_turn", Arg::Json)] },
     OpSpec { op: "turn_door", phase: Phase::After, args: &[("chat_dir", Arg::Text), ("latch", Arg::Text), ("cursor", Arg::Json), ("verb", Arg::Text), ("message", Arg::Json), ("seat", Arg::Text), ("session", Arg::Text)] },
 ];
 

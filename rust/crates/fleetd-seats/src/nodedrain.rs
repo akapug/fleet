@@ -271,6 +271,18 @@ const ENDPOINT_FIELDS: [&str; 4] = ["agent_cmd", "base_url", "endpoint", "upstre
 
 fn field<'r>(record: &'r Map<String, Value>, k: &str) -> Option<&'r str> { record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) }
 
+/// `seats.node_endpoint_families` (`node:family` words) as node -> the seat families and providers it serves; a word
+/// that does not read (`node:` or `:family` empty) names nothing.
+pub fn endpoint_families(words: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for word in words {
+        if let Some((node, family)) = word.split_once(':').filter(|(n, f)| !n.is_empty() && !f.is_empty()) {
+            out.entry(node.to_owned()).or_default().push(family.to_owned());
+        }
+    }
+    out
+}
+
 /// Whether `node`'s `seats.node_endpoint_families` words name the seat's family or provider.
 fn words_serve(record: &Map<String, Value>, words: &[String]) -> bool {
     ["family", "provider"].iter().filter_map(|k| field(record, k)).any(|f| words.iter().any(|w| w == f))

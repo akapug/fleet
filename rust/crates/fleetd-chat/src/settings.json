@@ -263,17 +263,6 @@
       "default": true,
       "doc": "an @all that needs an ACT from the seat (fleet.needs_act: bare or [ACT], not typed [FYI]) reaches a seat working in another project's cwd (the hook's project_only scope) as it reaches every other joined seat: at its tool boundary, in its pending count, and on its beacon, once.: a busy lead in another project never saw an @all correction, because its hook dropped the row and moved its wake cursor past it, while its idle beacon had woken it on the @all before. An @all its poster typed [FYI] keeps 's narrowing. Off restores that narrowing for every @all outside the seat's own project room"
     },
-    "wake.service_fyi_quiet": {
-      "type": "bool",
-      "default": false,
-      "node": false,
-      "off_class": "deliberate",
-      "flip_row": "task/23143",
-      "off_because": "first slice: hold routine authenticated service [FYI] rows readable without waking idle beacons; ships default-off until replay and live dogfood pass",
-      "until": "2026-12-05",
-      "on_test": "tests/fleetd/test_13143_wake_predicate.py",
-      "doc": "When true, an authenticated fleet service row (machine.is_machine(from), excluding seat-events and owner rails) carrying a leading [FYI] declaration (not in quoted prose) and no urgent_over_fyi keyword is held readable for the next boundary without waking the idle beacon. Owner lines, peer DMs, actual @-asks, and seat/role-owned [ACT] rows still wake once. Off restores prior behavior."
-    },
     "subaddress.label_cap": {
       "type": "int",
       "default": 48,
@@ -1212,6 +1201,50 @@
         "steers_nothing": "how long a quiet coordinate meld reads abandoned; its parties' own conversation"
       }
     },
+    "meld.dissent_days": {
+      "default": 30,
+      "doc": "days `fleet q dissent` reads when --days is absent: the meld epochs and rapid ends inside the window it judges, each a dissent when it closed without AGREED or its outcome blocks judge SPLIT, OPEN until a later meld on the same named topic AGREES (read by `fleet q dissent` at each call)",
+      "max": 3650,
+      "min": 0,
+      "scope": "project",
+      "type": "int",
+      "authority": {
+        "steers_nothing": "how far back the open-dissent census reads; reporting"
+      }
+    },
+    "meld.dissent_stale_s": {
+      "default": 604800,
+      "doc": "seconds a dissent must be old before `fleet q dissent`'s census counts it in its second number, the share of dissents at least this old that are still open; the header prints the bound in days, or hours under a day (read by `fleet q dissent` at each call)",
+      "max": 31536000,
+      "min": 3600,
+      "scope": "project",
+      "type": "int",
+      "authority": {
+        "steers_nothing": "the age at which the open-dissent census calls a dissent still open; reporting"
+      }
+    },
+    "meld.dissent_topic_chars": {
+      "default": 800,
+      "doc": "characters `fleet q dissent` keeps of a topic's whitespace-joined text: the bound shows in each line's quoted topic and --json row, and the match key a later entry resolves a dissent on is the same truncated text casefolded, so a small bound merges topics that differ only past it (read by `fleet q dissent` at each call)",
+      "max": 2000,
+      "min": 40,
+      "scope": "project",
+      "type": "int",
+      "authority": {
+        "steers_nothing": "how much of a dissent's topic the census shows and matches on; reporting"
+      }
+    },
+    "meld.dissent_why_chars": {
+      "default": 120,
+      "doc": "characters `fleet q dissent` keeps of a dissent's why on each text line — the lifecycle's or the rapid record's own words; --json always prints it whole, and 0 drops the clause (read by `fleet q dissent` at each call)",
+      "max": 2000,
+      "min": 0,
+      "scope": "project",
+      "type": "int",
+      "authority": {
+        "steers_nothing": "how much of a dissent's why the census line shows; reporting"
+      }
+    },
     "meld.round_pack": {
       "default": true,
       "doc": "whether a converge meld builds a ROUND PACK: at each REVEAL and at each say that posts a new round's tip, fleet writes one verbatim seed file (problem, owner words, the winning take, every other take and HOLD, the tip's diff stat and cited spans, fab receipts) under the state dir and the round's NEXT line names it, so every participant takes the round from a fresh context that reads it whole. Off: no pack, and the REVEAL and every say post today's rows (read by fleetd.chatread.parts.converge and meld at each reveal and tip say; `fleet chat meld pack` builds one by hand either way)",
@@ -1504,31 +1537,6 @@
       "max": 100,
       "doc": "Delivered re-arm attempts per DEAF spell before the owner page is owed once."
     },
-    "beacons.a2a_slo_enabled": {
-      "type": "bool",
-      "default": false,
-      "node": false,
-      "off_because": "ships the A2A answer SLO pane re-delivery and 15-min lead page gated off until explicitly flipped live",
-      "off_class": "deliberate",
-      "flip_row": "task/23130",
-      "until": "2026-12-03",
-      "on_test": "tests/fleetd/test_a2a_slo_replay.py",
-      "doc": "Whether Beacons.rearm_pass enforces the A2A answer SLO: re-deliver an unanswered @-mention into a non-resting seat's pane through the existing draft guard at beacons.a2a_redeliver_s (5 min) and page its lead once at beacons.a2a_page_lead_s (15 min) even if the pane is unsafe."
-    },
-    "beacons.a2a_redeliver_s": {
-      "type": "int",
-      "default": 300,
-      "min": 60,
-      "max": 86400,
-      "doc": "Seconds an @-mention may sit unanswered on a non-resting seat before Beacons.rearm_pass re-delivers it into the seat pane through the existing draft guard when beacons.a2a_slo_enabled is on."
-    },
-    "beacons.a2a_page_lead_s": {
-      "type": "int",
-      "default": 900,
-      "min": 60,
-      "max": 86400,
-      "doc": "Seconds an @-mention may sit unanswered on a non-resting seat before Beacons.rearm_pass pages the seat's project lead once per ask row when beacons.a2a_slo_enabled is on, even if the pane is unsafe."
-    },
     "beacons.census_room_bytes": {
       "type": "int",
       "default": 2097152,
@@ -1656,10 +1664,11 @@
       "default": [
         "ask-close",
         "main-watch",
-        "reaper"
+        "reaper",
+        "voice-front"
       ],
       "empty_ok": true,
-      "doc": "Additional service sender names (beside the canonical fleet machine subsystems and closes-marked rows) classified as service by chat.wait.wake_kinds so their routine status/FYI traffic never wakes a waiter unless explicitly enabled."
+      "doc": "Additional service sender names (beside the canonical fleet machine subsystems and closes-marked rows) classified as service by chat.wait.wake_kinds so their routine status/FYI traffic never wakes a waiter unless explicitly enabled. A name here is also addressable: a DM or @-mention to it is sent, not refused as having no roster row (voice-front is the console's voice lane, console.voice_front_seat)."
     },
     "chat.wait.backlog_digest_min_rows": {
       "type": "int",
@@ -1693,6 +1702,13 @@
       "min": 0,
       "max": 86400,
       "doc": "Seconds a review ask may wait on its reviewer before it reads review-overdue in chat.pending and the resident's beacon pass reroutes it once to a reviewer of another family than its author's with a free lane (the fewest open review asks first), or tells its author none is free (owner feature ask, PLAN.md: review-wait is a first-class state with a clock and a visible queue position). The first pass a front runs takes the asks already overdue as its baseline. 0 turns it off."
+    },
+    "chat.review_reroute_skip": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "not_a_switch": "empty skips nobody; listing seats excludes only those seats from review reroute candidates",
+      "doc": "Seats the review reroute never picks as a reviewer candidate (a seat name, matched case-insensitively): a seat listed here still receives its own asks but is passed over when a review ask past chat.review_reroute_s is rerouted to another family's seat. Empty (the default) skips nobody."
     }
   }
 }

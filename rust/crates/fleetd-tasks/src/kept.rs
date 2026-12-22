@@ -1,6 +1,13 @@
+//! A question about named objects alone (full SHAs: a merge base, a diff, a patch id) rests on no watch: nothing that
+//! moves a ref or a room changes it. Those answers (`Fixed`) stand on the repository's `Ground`, the few files that can
+//! change what an object reads as, checked by stat at every question, so neither a lost event nor `work.git_kept_s` ends
+//! one still being asked. One nobody asked for `work.git_kept_s` goes, and they have a `work.git_kept_bytes` of their own.
+//! They outlive the process too ([`Kept::take_unsaved`], [`Kept::adopt`]): a restart finds them on disk under the ground they
+//! stood on. Every release restarts the front, and at 450 rooms its first board asked git for 294 s what it had known.
 
 use crate::git::{Git, How, Ran};
 use fleetd_infra::wait::{Signal, Waiter};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
@@ -81,7 +88,99 @@ struct ConfigCore {
     core_gen: u64,
 }
 
+/// A file's identity as one stat says it: (dev, ino, size, mtime ns, ctime ns), None when it is not there.
+type Stamp = Option<(u64, u64, u64, i128, i128)>;
+
+fn stamp(path: &Path) -> Stamp {
+    const NS: i128 = 1_000_000_000;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    let ns = |s: i64, n: i64| i128::from(s) * NS + i128::from(n);
+    Some((m.dev(), m.ino(), m.size(), ns(m.mtime(), m.mtime_nsec()), ns(m.ctime(), m.ctime_nsec())))
+}
+
+/// A directory's target `(dev, ino)` (following links so a linked repository carries the identity of the repository
+/// it points at now).
+fn dir_id(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()))
+}
+
+/// What can change git's answer about named objects: the repository's own directory identities (`common` and
+/// `common/objects`, so another repository recreated or linked at the same path never inherits these answers),
+/// the grafts, shallow, replace, alternates and attributes marks, and the config outside the branch and remote
+/// sections (a lane claim writes those many times a minute).
+#[derive(Clone, Debug, PartialEq)]
+struct Ground {
+    repo: [(u64, u64); 2],
+    marks: [Stamp; 7],
+    config: [u8; 32],
+}
+
+impl Ground {
+    /// This ground in one word, for a process that cannot compare it field by field.
+    fn name(&self) -> String {
+        fleetd_infra::crypto::sha256_hex(format!("{self:?}").as_bytes())
+    }
+}
+
+/// One repository's answers about named objects, and the facts read from them.
+struct Fixed {
+    /// The config file as last hashed: it is read again only when its stat moved.
+    config_at: Stamp,
+    ground: Ground,
+    /// Moves with the ground, so an answer read across a change is never kept.
+    generation: u64,
+    held: HashMap<Key, Settled>,
+}
+
+struct Settled {
+    ran: Ran,
+    asked: Instant,
+    size: usize,
+}
+
+/// What one settled answer costs beyond its text: its key's words, the map's row and the allocator's rounding.
+const SETTLED_ROW: usize = 256;
+/// A fixed answer longer than this is not written to disk: the trunk's message walk, one call that every land makes again.
+const SAVED_ROW_MAX: usize = 64 << 10;
+/// The fixed answers are written again once those new since the last write are one part in this many of all held, so the
+/// bytes written follow the bytes learned, and a restart asks again for less than that part.
+const SAVE_SHARE: usize = 16;
+
+/// The fixed answers on disk.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Saved {
+    v: String,
+    repos: Vec<SavedRepo>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedRepo {
+    common: PathBuf,
+    ground: String,
+    rows: Vec<SavedRow>,
+}
+
+/// (cwd, words, code, stdout, stderr)
+type SavedRow = (PathBuf, Vec<String>, i32, String, String);
+
+/// Which build's answers these are: a verdict kept as a fact is the judge's reading, so another judge starts cold. It is
+/// taken from the judge's own text, so no one has a number to raise.
+fn saved_version() -> String {
+    let mut h = fleetd_infra::crypto::Sha256Running::new();
+    for text in [include_str!("kept.rs"), include_str!("vcs.rs")] {
+        h.update(text.as_bytes());
+    }
+    h.hexdigest()
+}
+
 pub struct Kept {
+    /// Answers about named objects, by common dir (see the module header).
+    fixed: HashMap<PathBuf, Fixed>,
+    fixed_bytes: usize,
+    /// Bytes of fixed answers settled since the last `take_unsaved`.
+    unsaved: usize,
+    generations: u64,
+    swept: Instant,
     waiter: Option<Waiter>,
     bounds: Bounds,
     /// A generation per watched directory (any event in it), per entry (an event naming it), and per directory itself
@@ -102,11 +201,42 @@ pub struct Kept {
     pub started: u64,
 }
 
+/// State carried between `Kept::begin` and `Kept::finish` / `Kept::abort` so slow git or file I/O
+/// runs without holding the board's shared resident mutex.
+pub(crate) struct PendingRun {
+    key: Key,
+    claim: Option<(Vec<Dep>, Vec<PathBuf>)>,
+    before: Vec<(Dep, u64, u64)>,
+    epoch: u64,
+    pub(crate) file_bytes: usize,
+}
+
+/// Outcome of `Kept::begin`: either a fresh kept answer or an armed miss ready to run lock-free.
+pub(crate) enum Begin {
+    Hit(Ran),
+    Miss(PendingRun),
+}
+
 impl Kept {
     /// A kept-answer store; with no inotify at all every read runs live, as before.
     pub fn new(bounds: Bounds) -> Kept {
+        Kept::on(Waiter::new(bounds.buffer).ok(), bounds)
+    }
+
+    /// A throwaway direct reader with no inotify fd: answers via `gitfiles` when possible and falls back to live git,
+    /// without allocating watches or touching the board's shared resident.
+    pub(crate) fn direct(file_bytes: usize) -> Kept {
+        Kept::on(None, Bounds { watch_max: 0, kept_for: Duration::ZERO, kept_bytes: 0, buffer: 0, file_bytes })
+    }
+
+    fn on(waiter: Option<Waiter>, bounds: Bounds) -> Kept {
         Kept {
-            waiter: Waiter::new(bounds.buffer).ok(),
+            fixed: HashMap::new(),
+            fixed_bytes: 0,
+            unsaved: 0,
+            generations: 0,
+            swept: Instant::now(),
+            waiter,
             bounds,
             dirs: HashMap::new(),
             entries: HashMap::new(),
@@ -124,6 +254,7 @@ impl Kept {
 
     pub fn set_bounds(&mut self, bounds: Bounds) {
         self.bounds = bounds;
+        self.fit();
     }
 
     /// Apply what the kernel queued, without waiting.
@@ -338,10 +469,186 @@ impl Kept {
             && held.deps.iter().all(|(dep, own, me)| waiter.watching(dep.dir()) && self.gens(dep) == (*own, *me))
     }
 
-    /// One git call: the kept answer when nothing it rests on moved, else a run whose answer is kept when every
-    /// dependency was watched before it began and none moved while it ran. `deps` is asked only on a miss, and a
-    /// recent refusal reads live without walking again unless it was for capacity and there is more room now.
-    pub fn run(&mut self, git: &Git, cwd: &Path, args: &[&str], deps: impl FnOnce() -> Vec<Dep>, how: How) -> Ran {
+    /// The generation `common`'s fixed answers stand on now, None when nothing about it may be kept (no kept time or
+    /// bytes, or a config this reader does not hold whole). A changed ground drops every answer that stood on it.
+    fn ground(&mut self, common: &Path) -> Option<u64> {
+        if self.bounds.kept_for.is_zero() || self.bounds.kept_bytes == 0 {
+            self.drop_fixed(common);
+            return None;
+        }
+        let (Some(common_id), Some(objects_id)) = (dir_id(common), dir_id(&common.join("objects"))) else {
+            self.drop_fixed(common);
+            return None;
+        };
+        let config_at = stamp(&common.join("config"));
+        let marks = [
+            stamp(&common.join("shallow")),
+            stamp(&common.join("info/grafts")),
+            stamp(&common.join("info/attributes")),
+            stamp(&common.join("refs/replace")),
+            stamp(&common.join("config.worktree")),
+            stamp(&common.join("objects/info/alternates")),
+            common.parent().and_then(|top| stamp(&top.join(".gitattributes"))),
+        ];
+        let config = match self.fixed.get(common) {
+            Some(f) if f.config_at == config_at => Some(f.ground.config),
+            _ => config_non_branch_remote_digest(common, self.bounds.file_bytes.max(MIN_CONFIG_BYTES)),
+        };
+        let Some(config) = config else {
+            self.drop_fixed(common);
+            return None;
+        };
+        let ground = Ground { repo: [common_id, objects_id], marks, config };
+        if let Some(f) = self.fixed.get_mut(common) {
+            if f.ground == ground {
+                f.config_at = config_at;
+                return Some(f.generation);
+            }
+        }
+        self.drop_fixed(common);
+        self.generations += 1;
+        let generation = self.generations;
+        self.fixed.insert(common.to_path_buf(), Fixed { config_at, ground, generation, held: HashMap::new() });
+        Some(generation)
+    }
+
+    fn drop_fixed(&mut self, common: &Path) {
+        if let Some(gone) = self.fixed.remove(common) {
+            self.fixed_bytes -= gone.held.values().map(|s| s.size).sum::<usize>();
+        }
+    }
+
+    /// Keep `rows` when `common` still stands on `generation`; past the byte bound the longest unasked quarter goes.
+    fn settle(&mut self, common: &Path, generation: Option<u64>, rows: Vec<(Key, Ran)>) {
+        if generation.is_none() || self.ground(common) != generation {
+            return;
+        }
+        let asked = Instant::now();
+        let Some(fixed) = self.fixed.get_mut(common) else { return };
+        for (key, ran) in rows {
+            let size = SETTLED_ROW + key.1.iter().map(String::len).sum::<usize>() + ran.out.len() + ran.err.len();
+            self.fixed_bytes += size;
+            self.unsaved += size;
+            if let Some(old) = fixed.held.insert(key, Settled { ran, asked, size }) {
+                self.fixed_bytes -= old.size;
+            }
+        }
+        self.fit();
+    }
+
+    fn fit(&mut self) {
+        while self.fixed_bytes > self.bounds.kept_bytes {
+            let mut ages: Vec<Instant> = self.fixed.values().flat_map(|f| f.held.values().map(|s| s.asked)).collect();
+            if ages.is_empty() {
+                break;
+            }
+            ages.sort_unstable();
+            let past = ages[(ages.len() - 1) / 4];
+            self.shed(|s| s.asked > past);
+        }
+    }
+
+    fn shed(&mut self, stays: impl Fn(&Settled) -> bool) {
+        for fixed in self.fixed.values_mut() {
+            fixed.held.retain(|_, s| stays(s));
+        }
+        self.fixed_bytes = self.fixed.values().flat_map(|f| f.held.values().map(|s| s.size)).sum();
+    }
+
+    /// Once per `work.git_kept_s`, the fixed answers nobody asked for in that time go (a trunk that moved on leaves its).
+    fn sweep(&mut self) {
+        let kept_for = self.bounds.kept_for;
+        if self.swept.elapsed() >= kept_for {
+            self.swept = Instant::now();
+            self.shed(|s| s.asked.elapsed() < kept_for);
+        }
+    }
+
+    /// The fixed answers to write to disk now, when enough of them are new.
+    pub(crate) fn take_unsaved(&mut self) -> Option<Saved> {
+        if self.unsaved == 0 || self.unsaved * SAVE_SHARE < self.fixed_bytes {
+            return None;
+        }
+        self.unsaved = 0;
+        let row = |(key, s): (&Key, &Settled)| {
+            let (cwd, args, stdin) = key;
+            (stdin.is_none() && s.size <= SAVED_ROW_MAX).then(|| (cwd.clone(), args.clone(), s.ran.code, s.ran.out.clone(), s.ran.err.clone()))
+        };
+        let repos = self
+            .fixed
+            .iter()
+            .map(|(common, f)| SavedRepo { common: common.clone(), ground: f.ground.name(), rows: f.held.iter().filter_map(row).collect() })
+            .collect();
+        Some(Saved { v: saved_version(), repos })
+    }
+
+    /// Take back what another process saved, for each repository that still stands on the same ground.
+    pub(crate) fn adopt(&mut self, saved: Saved) {
+        if saved.v != saved_version() {
+            return;
+        }
+        let unsaved = self.unsaved;
+        for repo in saved.repos {
+            let generation = self.ground(&repo.common);
+            let Some(fixed) = self.fixed.get(&repo.common).filter(|f| f.ground.name() == repo.ground) else { continue };
+            let rows = repo
+                .rows
+                .into_iter()
+                .map(|(cwd, args, code, out, err)| ((cwd, args, None), Ran { code, out, err }))
+                .filter(|(key, _)| !fixed.held.contains_key(key))
+                .collect();
+            self.settle(&repo.common, generation, rows);
+        }
+        self.unsaved = unsaved;
+    }
+
+    /// One git call about named objects alone (crate::vcs decides which are): its answer stands while `common`'s ground
+    /// does. Only an answer that stands is kept ([`answered`]).
+    pub fn run_fixed(&mut self, git: &Git, common: &Path, cwd: &Path, args: &[&str], how: How) -> Ran {
+        self.sweep();
+        let generation = self.ground(common);
+        let key: Key = (
+            cwd.to_path_buf(),
+            args.iter().map(|a| a.to_string()).chain([format!("raw={}", how.raw)]).collect(),
+            how.stdin.map(<[u8]>::to_vec),
+        );
+        if let Some(held) = self.fixed.get_mut(common).and_then(|f| f.held.get_mut(&key)) {
+            held.asked = Instant::now();
+            return held.ran.clone();
+        }
+        self.started += 1;
+        let ran = git.call(cwd, args, how);
+        if answered(args, &ran) {
+            self.settle(common, generation, vec![(key, ran.clone())]);
+        }
+        ran
+    }
+
+    /// The facts of `kind` kept for `names`, with the generation they stand on: what `learn` takes back beside the
+    /// facts read for the names that had none.
+    pub fn facts(&mut self, common: &Path, kind: &str, names: &[&str]) -> (Option<u64>, Vec<Option<String>>) {
+        self.sweep();
+        let generation = self.ground(common);
+        let now = Instant::now();
+        let mut fixed = self.fixed.get_mut(common);
+        let found = names
+            .iter()
+            .map(|name| {
+                let held = fixed.as_mut()?.held.get_mut(&fact_key(kind, name))?;
+                held.asked = now;
+                Some(held.ran.out.clone())
+            })
+            .collect();
+        (generation, found)
+    }
+
+    pub fn learn(&mut self, common: &Path, kind: &str, generation: Option<u64>, facts: Vec<(String, String)>) {
+        let rows = facts.into_iter().map(|(name, out)| (fact_key(kind, &name), Ran { code: 0, out, err: String::new() })).collect();
+        self.settle(common, generation, rows);
+    }
+
+    /// Phase 1 of a split kept read: drain inotify, check for a fresh hit, or arm watches for a lock-free miss.
+    pub(crate) fn begin(&mut self, cwd: &Path, args: &[&str], deps: impl FnOnce() -> Vec<Dep>, how: How) -> Begin {
         self.drain();
         self.expire();
         let key: Key = (
@@ -351,7 +658,7 @@ impl Kept {
         );
         if let Some(held) = self.held.get(&key) {
             if self.fresh(held) {
-                return held.ran.clone();
+                return Begin::Hit(held.ran.clone());
             }
         }
         let claim = self.prepare(&key, deps);
@@ -364,36 +671,96 @@ impl Kept {
                 (d.clone(), own, me)
             }).collect()
         });
-        let epoch = self.epoch;
-        // A question the repository's own files answer is read here (crate::gitfiles); git is started for the rest.
-        let ran = match crate::gitfiles::answer(cwd, args, how, self.bounds.file_bytes) {
-            Some(read) => read,
-            None => {
-                self.started += 1;
-                git.call(cwd, args, how)
-            }
-        };
-        self.drain();
-        if self.held.contains_key(&key) {
-            self.drop_held(&key);
-            self.order.retain(|k| k != &key);
+        Begin::Miss(PendingRun {
+            key,
+            claim,
+            before,
+            epoch: self.epoch,
+            file_bytes: self.bounds.file_bytes,
+        })
+    }
+
+    /// Phase 2 of a split kept read: commit the answer produced lock-free if nothing moved while it ran.
+    pub(crate) fn finish(&mut self, pending: PendingRun, ran: Ran, ran_git: bool) -> Ran {
+        if ran_git {
+            self.started += 1;
         }
-        let Some((deps, dirs)) = claim else { return ran };
+        self.drain();
+        // If an inotify overflow (`forget`) cleared every claim while the lock was yielded, do not release
+        // directories that belong to the newer epoch.
+        if pending.epoch != self.epoch {
+            return ran;
+        }
+        if self.held.contains_key(&pending.key) {
+            self.drop_held(&pending.key);
+            self.order.retain(|k| k != &pending.key);
+        }
+        let Some((deps, dirs)) = pending.claim else { return ran };
         let anchors = anchors(&deps).into_iter().filter_map(|d| self.claims.get(&d).map(|claim| (d, claim.id))).collect();
-        let held = Held { ran: ran.clone(), deps: before, dirs, anchors, epoch, at: Instant::now(), size: ran.out.len() + ran.err.len() };
+        let held = Held {
+            ran: ran.clone(),
+            deps: pending.before,
+            dirs,
+            anchors,
+            epoch: pending.epoch,
+            at: Instant::now(),
+            size: ran.out.len() + ran.err.len(),
+        };
         if !self.fresh(&held) {
             self.release(&held.dirs);
             return ran;
         }
         self.bytes += held.size;
-        self.order.push_back(key.clone());
-        self.held.insert(key, held);
+        self.order.push_back(pending.key.clone());
+        self.held.insert(pending.key, held);
         while self.bytes > self.bounds.kept_bytes {
             let Some(old) = self.order.pop_front() else { break };
             self.drop_held(&old);
         }
         ran
     }
+
+    /// Release watches claimed by `begin` when the lock-free read aborts before `finish`.
+    pub(crate) fn abort(&mut self, pending: PendingRun) {
+        if pending.epoch == self.epoch {
+            if let Some((_, dirs)) = pending.claim {
+                self.release(&dirs);
+            }
+        }
+    }
+
+    /// One git call: the kept answer when nothing it rests on moved, else a run whose answer is kept when every
+    /// dependency was watched before it began and none moved while it ran. `deps` is asked only on a miss, and a
+    /// recent refusal reads live without walking again unless it was for capacity and there is more room now.
+    pub fn run(&mut self, git: &Git, cwd: &Path, args: &[&str], deps: impl FnOnce() -> Vec<Dep>, how: How) -> Ran {
+        let pending = match self.begin(cwd, args, deps, how) {
+            Begin::Hit(ran) => return ran,
+            Begin::Miss(pending) => pending,
+        };
+        // A question the repository's own files answer is read here (crate::gitfiles); git is started for the rest.
+        let (ran, ran_git) = match crate::gitfiles::answer(cwd, args, how, pending.file_bytes) {
+            Some(read) => (read, false),
+            None => (git.call(cwd, args, how), true),
+        };
+        self.finish(pending, ran, ran_git)
+    }
+}
+
+/// The ground's config is read even where `work.git_file_bytes` 0 sends every question to git: it is a check, not an answer.
+const MIN_CONFIG_BYTES: usize = 16 << 20;
+
+/// Whether `ran` is git's answer about the objects: exit 0, the 1 with which a merge base says no, or the 1 with which a
+/// merge says conflict and names the tree it wrote. Any other 1 can be an object a fetch has yet to bring.
+pub(crate) fn answered(args: &[&str], ran: &Ran) -> bool {
+    match (ran.code, args.first()) {
+        (0, _) | (1, Some(&"merge-base")) => true,
+        (1, Some(&"merge-tree")) => !ran.out.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn fact_key(kind: &str, name: &str) -> Key {
+    (PathBuf::new(), vec![kind.to_owned(), name.to_owned()], None)
 }
 
 /// A directory's (device, inode), never through a link.
@@ -502,29 +869,6 @@ pub fn repo_deps(common: &Path, limit: usize) -> Option<Vec<Dep>> {
         out.extend(sub_out);
     }
     Some(out)
-}
-
-/// Dependencies for pure commit-SHA immutable graph/diff queries (objects never mutate; only shallow/grafts/replace
-/// or non-branch/remote config can alter them, bounded by `work.git_kept_s`).
-pub fn object_deps(common: &Path) -> Vec<Dep> {
-    let mut out = vec![
-        Dep::Entry(common.to_path_buf(), "shallow".into()),
-        Dep::ConfigNonBranchRemote(common.to_path_buf()),
-    ];
-    let info = common.join("info");
-    if std::fs::symlink_metadata(&info).is_ok_and(|m| m.is_dir()) {
-        out.push(Dep::Entry(info, "grafts".into()));
-    }
-    let replace = common.join("refs/replace");
-    if std::fs::symlink_metadata(&replace).is_ok_and(|m| m.is_dir()) {
-        out.push(Dep::Dir(replace));
-    } else {
-        let refs = common.join("refs");
-        if std::fs::symlink_metadata(&refs).is_ok_and(|m| m.is_dir()) {
-            out.push(Dep::Entry(refs, "replace".into()));
-        }
-    }
-    out
 }
 
 /// Dependencies for config/remote reads (`config --local`, `remote`).
@@ -756,6 +1100,209 @@ mod tests {
         let before = kept.started;
         status(kept, room);
         kept.started - before
+    }
+
+    #[test]
+    fn an_answer_about_named_objects_stands_while_it_is_asked_for_and_the_ground_does_not_move() {
+        let r = scratch("fixed");
+        repo(&r);
+        let common = r.join(".git");
+        let head = sh(&r, &["rev-parse", "HEAD"]);
+        let git = Git { timeout: Duration::from_secs(30) };
+        let mut kept = kept();
+        let asks = |kept: &mut Kept| {
+            let before = kept.started;
+            let ran = kept.run_fixed(&git, &common, &r, &["rev-list", &head], How { read: true, ..How::default() });
+            assert_eq!((ran.code, ran.out.as_str()), (0, head.as_str()));
+            kept.started - before
+        };
+        assert_eq!((asks(&mut kept), asks(&mut kept)), (1, 0));
+
+        // Asked again within each kept time, it outlives any number of them; the store that ended each at 900 s ran git
+        // again for every one of a board's questions four times an hour.
+        for _ in 0..3 {
+            let part = kept.bounds.kept_for * 2 / 3;
+            kept.swept -= part;
+            for held in kept.fixed.values_mut().flat_map(|f| f.held.values_mut()) {
+                held.asked -= part;
+            }
+            assert_eq!(asks(&mut kept), 0);
+        }
+        let past = kept.bounds.kept_for;
+        kept.swept -= past;
+        for held in kept.fixed.values_mut().flat_map(|f| f.held.values_mut()) {
+            held.asked -= past;
+        }
+        assert_eq!(asks(&mut kept), 1, "nobody asked for a whole kept time");
+
+        // A lost event queue is nothing to it, nor is a lane's own config section.
+        kept.forget();
+        sh(&r, &["config", "branch.lane/a.fabLeaseHolder", "seat-a"]);
+        assert_eq!(asks(&mut kept), 0);
+        sh(&r, &["config", "diff.renames", "false"]);
+        assert_eq!(asks(&mut kept), 1, "a setting git may read for the answer");
+        std::fs::write(common.join("info/grafts"), "").unwrap();
+        assert_eq!(asks(&mut kept), 1, "a graft");
+
+        // What was read across a change is not kept.
+        let (was, _) = kept.facts(&common, "kind", &["name"]);
+        sh(&r, &["config", "diff.renames", "true"]);
+        kept.learn(&common, "kind", was, vec![("name".into(), "old".into())]);
+        assert_eq!(kept.facts(&common, "kind", &["name"]).1, [None]);
+
+        // An object git does not have yet is asked again: a fetch brings it.
+        std::fs::write(r.join("late"), "late\n").unwrap();
+        let late = sh(&r, &["hash-object", "late"]);
+        let mut has = || kept.run_fixed(&git, &common, &r, &["cat-file", "-e", &late], How { read: true, ..How::default() }).code;
+        assert_eq!(has(), 1);
+        sh(&r, &["hash-object", "-w", "late"]);
+        assert_eq!(has(), 0);
+        // A merge that conflicts says so with 1 and the tree it wrote; with 1 and no word, git had no object to merge.
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let mut merges = || {
+            let before = kept.started;
+            let ran = kept.run_fixed(&git, &common, &r, &["merge-tree", "--write-tree", absent, &head], How { read: true, ..How::default() });
+            assert_eq!((ran.code, ran.out.as_str()), (1, ""), "{}", ran.err);
+            kept.started - before
+        };
+        assert_eq!((merges(), merges()), (1, 1));
+
+        // The settings' own way back: no bytes, or no time, keeps nothing and serves nothing kept before.
+        for none in [Bounds { kept_bytes: 0, ..kept.bounds }, Bounds { kept_for: Duration::ZERO, ..kept.bounds }] {
+            let was = kept.bounds;
+            asks(&mut kept);
+            kept.set_bounds(none);
+            assert_eq!((asks(&mut kept), asks(&mut kept)), (1, 1));
+            kept.set_bounds(was);
+            assert_eq!((asks(&mut kept), asks(&mut kept)), (1, 0));
+        }
+
+        kept.bounds.kept_bytes = 4 * SETTLED_ROW;
+        let (now, _) = kept.facts(&common, "kind", &[]);
+        for i in 0..64 {
+            kept.learn(&common, "kind", now, vec![(i.to_string(), i.to_string())]);
+        }
+        assert!(kept.fixed_bytes <= kept.bounds.kept_bytes);
+        assert_eq!(kept.fixed_bytes, kept.fixed.values().flat_map(|f| f.held.values()).map(|s| s.size).sum::<usize>());
+        assert_eq!(kept.facts(&common, "kind", &["63"]).1, [Some("63".to_owned())], "the newest stays");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// What a release does to the front: another process, the same repository.
+    #[test]
+    fn a_saved_answer_is_taken_back_on_its_own_ground_by_its_own_judge() {
+        let r = scratch("saved");
+        repo(&r);
+        let common = r.join(".git");
+        let head = sh(&r, &["rev-parse", "HEAD"]);
+        let git = Git { timeout: Duration::from_secs(30) };
+        let asks = |kept: &mut Kept| {
+            let before = kept.started;
+            kept.run_fixed(&git, &common, &r, &["rev-list", &head], How { read: true, ..How::default() });
+            kept.started - before
+        };
+        let mut first = kept();
+        asks(&mut first);
+        let (now, _) = first.facts(&common, "kind", &[]);
+        first.learn(&common, "kind", now, vec![("name".into(), "fact".into()), ("long".into(), "x".repeat(SAVED_ROW_MAX))]);
+        let bytes = serde_json::to_vec(&first.take_unsaved().expect("new answers")).unwrap();
+        assert!(bytes.len() < SAVED_ROW_MAX, "the long one is asked again: {} bytes", bytes.len());
+        assert!(first.take_unsaved().is_none(), "nothing new, nothing written");
+        first.learn(&common, "kind", now, vec![("one more".into(), String::new())]);
+        assert!(first.take_unsaved().is_none(), "one answer more does not write all of them again");
+
+        let restart = |change: &dyn Fn(&mut Saved)| {
+            let mut saved: Saved = serde_json::from_slice(&bytes).unwrap();
+            change(&mut saved);
+            let mut next = kept();
+            next.adopt(saved);
+            next
+        };
+        let mut next = restart(&|_| {});
+        assert_eq!(asks(&mut next), 0);
+        assert_eq!(next.facts(&common, "kind", &["name"]).1, [Some("fact".to_owned())]);
+        assert!(next.take_unsaved().is_none(), "what was read back is not new");
+        assert_eq!(asks(&mut restart(&|s| s.v = "another judge".into())), 1);
+        assert_eq!(asks(&mut restart(&|s| s.repos[0].ground = "another ground".into())), 1);
+        let mut small = Kept::new(Bounds { kept_bytes: 0, ..kept().bounds });
+        small.adopt(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!((small.fixed_bytes, asks(&mut small)), (0, 1), "keeping switched off");
+
+        std::fs::write(common.join("info/grafts"), "").unwrap();
+        assert_eq!(asks(&mut restart(&|_| {})), 1, "a graft made while no one watched");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// Another repository placed at the same path (recreated or linked) or one whose alternates moved must never
+    /// inherit settled answers from the old repository — neither in process nor after a restart from disk.
+    #[test]
+    fn a_replaced_repository_or_changed_alternates_never_inherits_settled_answers() {
+        let base = scratch("replaced-ground");
+        let r = base.join("repo");
+        repo(&r);
+        let common = r.join(".git");
+        let head1 = sh(&r, &["rev-parse", "HEAD"]);
+        let git = Git { timeout: Duration::from_secs(30) };
+
+        let mut first = kept();
+        let got = first.run_fixed(&git, &common, &r, &["rev-list", &head1], How { read: true, ..How::default() });
+        assert_eq!((got.code, got.out.as_str()), (0, head1.as_str()));
+        let bytes = serde_json::to_vec(&first.take_unsaved().expect("saved from repo 1")).unwrap();
+
+        // Replace `r` with another repository at the exact same path (identical default config, no marks).
+        std::fs::rename(&r, base.join("repo-old")).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        sh(&r, &["init", "-q"]);
+        let live_after = first.run_fixed(&git, &common, &r, &["rev-list", &head1], How { read: true, ..How::default() });
+        assert_ne!(live_after.code, 0, "in-process kept answered for another repository: {live_after:?}");
+
+        let mut restarted = kept();
+        restarted.adopt(serde_json::from_slice(&bytes).unwrap());
+        let before = restarted.started;
+        let cold_after = restarted.run_fixed(&git, &common, &r, &["rev-list", &head1], How { read: true, ..How::default() });
+        assert_eq!(restarted.started - before, 1, "checkpoint answered for another repository at the same path");
+        assert_ne!(cold_after.code, 0, "repo 2 does not hold repo 1's commit: {cold_after:?}");
+
+        // A symlinked checkout path retargeted to another repository must likewise reject the saved answers.
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        repo(&repo_a);
+        std::fs::create_dir_all(&repo_b).unwrap();
+        sh(&repo_b, &["init", "-q"]);
+        let head_a = sh(&repo_a, &["rev-parse", "HEAD"]);
+        let link = base.join("cur");
+        std::os::unix::fs::symlink(&repo_a, &link).unwrap();
+        let link_common = link.join(".git");
+        let mut sym_first = kept();
+        assert_eq!(sym_first.run_fixed(&git, &link_common, &link, &["rev-list", &head_a], How { read: true, ..How::default() }).code, 0);
+        let sym_bytes = serde_json::to_vec(&sym_first.take_unsaved().expect("saved via link")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&repo_b, &link).unwrap();
+        let mut sym_next = kept();
+        sym_next.adopt(serde_json::from_slice(&sym_bytes).unwrap());
+        let sym_after = sym_next.run_fixed(&git, &link_common, &link, &["rev-list", &head_a], How { read: true, ..How::default() });
+        assert_ne!(sym_after.code, 0, "retargeted symlink inherited repo-a's saved answer: {sym_after:?}");
+
+        // Removing objects/info/alternates removes objects that used to resolve; saved answers must not outlive it.
+        let alt_src = base.join("alt-src");
+        let alt_dst = base.join("alt-dst");
+        repo(&alt_src);
+        let alt_head = sh(&alt_src, &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(&alt_dst).unwrap();
+        sh(&alt_dst, &["init", "-q"]);
+        let alt_file = alt_dst.join(".git/objects/info/alternates");
+        std::fs::write(&alt_file, format!("{}\n", alt_src.join(".git/objects").display())).unwrap();
+        let alt_common = alt_dst.join(".git");
+        let mut alt_first = kept();
+        assert_eq!(alt_first.run_fixed(&git, &alt_common, &alt_dst, &["cat-file", "-e", &alt_head], How { read: true, ..How::default() }).code, 0);
+        let alt_bytes = serde_json::to_vec(&alt_first.take_unsaved().expect("saved with alternates")).unwrap();
+        std::fs::remove_file(&alt_file).unwrap();
+        let mut alt_next = kept();
+        alt_next.adopt(serde_json::from_slice(&alt_bytes).unwrap());
+        let alt_after = alt_next.run_fixed(&git, &alt_common, &alt_dst, &["cat-file", "-e", &alt_head], How { read: true, ..How::default() });
+        assert_ne!(alt_after.code, 0, "removed alternates still answered exit 0 from saved checkpoint: {alt_after:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1187,4 +1734,5 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got.is_ok(), "head_deps must refuse a FIFO HEAD without blocking");
     }
+
 }

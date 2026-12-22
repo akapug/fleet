@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// git's mode for a gitlink: it names a commit, not lines.
 pub const GITLINK: &[u8] = b"160000";
 pub const SYMLINK: &[u8] = b"120000";

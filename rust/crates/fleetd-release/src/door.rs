@@ -1989,8 +1989,13 @@ pub fn rollback(
 }
 
 /// Operator hand rollback to the channel's kept rollback release.
+///
+/// What it needs: the kept target, a reason and a name. It needs no proof of the name (`proof` says what proved it, or
+/// that nothing did): it only goes back to the release that last served, and it is wanted when the front is down and may
+/// prove nobody. A name the caller's key disproves is refused before this (duty::serve_release_argv_as).
+#[allow(clippy::too_many_arguments)]
 pub fn hand_rollback(
-    estate_root: &Path, channel: Channel, target_sha: &str, actor: &str, reason: &str,
+    estate_root: &Path, channel: Channel, target_sha: &str, actor: &str, reason: &str, proof: &str,
     settings: &ReleaseSettings, now_secs: u64,
 ) -> Result<FlipOutcome, ReleaseError> {
     validate_sha(target_sha, settings.sha_hex_len)?;
@@ -2015,6 +2020,7 @@ pub fn hand_rollback(
         ("action".to_owned(), serde_json::json!("rollback")),
         ("hand_rollback".to_owned(), serde_json::json!(true)),
         ("actor".to_owned(), serde_json::json!(actor)),
+        ("actor_proof".to_owned(), serde_json::json!(proof)),
         ("reason".to_owned(), serde_json::json!(reason)),
     ]);
     flip_locked(estate_root, channel, target_sha, &gates, true, true, None, extra, settings, now_secs)
@@ -3390,8 +3396,8 @@ pub fn run_door_command(
         DoorCommand::RestartResidentsPaced { units: unit_list, live_jobs, batch_size } => {
             do_restart_residents(estate_root, &unit_list, live_jobs, batch_size, settings)
         }
-        DoorCommand::HandRollback { channel, target_sha, actor, reason } => {
-            let outcome = hand_rollback(estate_root, channel, &target_sha, &actor, &reason, settings, now_secs)?;
+        DoorCommand::HandRollback { channel, target_sha, actor, reason, proof } => {
+            let outcome = hand_rollback(estate_root, channel, &target_sha, &actor, &reason, &proof, settings, now_secs)?;
             Ok(CommandOutput::ok(format!("hand-rolled back {} -> {} (actor={actor})", channel.as_str(), outcome.to_sha), Some(serde_json::to_value(&outcome)?)))
         }
         DoorCommand::RollbackHold { channel, target_sha, reason, expires_at, clear } => {

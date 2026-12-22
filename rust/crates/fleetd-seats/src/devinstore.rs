@@ -4,12 +4,20 @@
 
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Where the CLI keeps its store under a data home.
 pub const STORE: &str = "devin/cli/sessions.db";
 pub const LOCKS: &str = "session_locks";
 const STORE_BUSY: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum distinct Devin SQLite stores kept open read-only in this process.
+const DEVIN_CONN_CAP: usize = 16;
+/// Maximum cached query results held per open store at one `PRAGMA data_version`.
+const DEVIN_QUERY_CAP: usize = 256;
+/// Conservative per-connection SQLite handle memory estimate for `heap_census`.
+const DEVIN_CONN_ESTIMATE_BYTES: usize = 4096;
 /// A session counts as a live process's own when active at or after it started, less this slack.
 pub const START_SLACK_S: f64 = 5.0;
 pub const NEWEST_IN_DIR_SQL: &str = "select id, last_activity_at from sessions where working_directory = ? order by last_activity_at desc limit 1";
@@ -83,39 +91,202 @@ pub fn store_of(record: &Map<String, Value>) -> Option<PathBuf> {
     home.map(|h| Path::new(&h).join(STORE))
 }
 
+struct CachedDevinDb {
+    ino: (u64, u64),
+    conn: rusqlite::Connection,
+    data_version: Option<i64>,
+    holds: BTreeMap<String, bool>,
+    nodes: BTreeMap<String, i64>,
+    in_dir: BTreeMap<(String, String), bool>,
+    newest: BTreeMap<String, Option<(String, Option<f64>)>>,
+    tick: u64,
+}
+
+impl CachedDevinDb {
+    fn new(ino: (u64, u64), conn: rusqlite::Connection) -> Self {
+        Self {
+            ino,
+            conn,
+            data_version: None,
+            holds: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            in_dir: BTreeMap::new(),
+            newest: BTreeMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn query_count(&self) -> usize {
+        self.holds.len() + self.nodes.len() + self.in_dir.len() + self.newest.len()
+    }
+
+    fn clear_queries(&mut self) {
+        self.holds.clear();
+        self.nodes.clear();
+        self.in_dir.clear();
+        self.newest.clear();
+    }
+
+    fn trim_queries_for_insert(&mut self) {
+        if self.query_count() >= DEVIN_QUERY_CAP {
+            self.clear_queries();
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let str_map = |m: &BTreeMap<String, bool>| m.keys().map(|k| k.capacity() + 32).sum::<usize>();
+        let nodes_b: usize = self.nodes.keys().map(|k| k.capacity() + 40).sum();
+        let in_dir_b: usize = self.in_dir.keys().map(|(a, b)| a.capacity() + b.capacity() + 64).sum();
+        let newest_b: usize = self
+            .newest
+            .iter()
+            .map(|(k, v)| k.capacity() + v.as_ref().map_or(0, |(id, _)| id.capacity()) + 64)
+            .sum();
+        DEVIN_CONN_ESTIMATE_BYTES + str_map(&self.holds) + nodes_b + in_dir_b + newest_b
+    }
+}
+
+#[derive(Default)]
+struct DevinConnPool {
+    tick: u64,
+    entries: BTreeMap<PathBuf, CachedDevinDb>,
+}
+
+static DEVIN_CONNS: OnceLock<Mutex<DevinConnPool>> = OnceLock::new();
+
+fn devin_conns() -> &'static Mutex<DevinConnPool> {
+    DEVIN_CONNS.get_or_init(Default::default)
+}
+
+/// Heap census reading for the bounded Devin SQLite connection + query cache.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    vec![fleetd_infra::heap::Reading::new(
+        "seats.devinstore.conns",
+        "devinstore.rs:DEVIN_CONNS",
+        "DEVIN_CONN_CAP",
+    )
+    .bound(DEVIN_CONN_CAP)
+    .read(devin_conns(), |r, pool| {
+        let bytes: usize = pool
+            .entries
+            .iter()
+            .map(|(p, db)| p.as_os_str().len() + db.heap_bytes())
+            .sum();
+        r.entries(pool.entries.len()).bytes(bytes as u64)
+    })]
+}
+
 /// The store opened read-only, or why it did not open; an absent one is never made.
 fn open_store(store: &Path) -> Result<rusqlite::Connection, String> {
     use rusqlite::{Connection, OpenFlags};
     let shown = store.to_string_lossy();
-    match std::fs::symlink_metadata(store) {
-        Ok(m) if m.file_type().is_file() => {}
-        Ok(_) => return Err(format!("{shown} is not a regular file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{shown} is absent")),
-        Err(_) => return Err(format!("{shown} did not open (OperationalError)")),
-    }
     let con = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|_| format!("{shown} did not open (OperationalError)"))?;
     let _ = con.busy_timeout(STORE_BUSY);
     Ok(con)
 }
 
+fn stat_regular_ino(store: &Path) -> Result<(u64, u64), String> {
+    let shown = store.to_string_lossy();
+    match std::fs::symlink_metadata(store) {
+        Ok(m) if m.file_type().is_file() => Ok((m.dev(), m.ino())),
+        Ok(_) => Err(format!("{shown} is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("{shown} is absent")),
+        Err(_) => Err(format!("{shown} did not open (OperationalError)")),
+    }
+}
+
+/// Run a read-only query against a pooled, `(dev, ino)` + `PRAGMA data_version`-validated SQLite handle.
+/// Checks out the handle so the pool lock is never held across SQLite I/O; drops the handle on any error.
+fn with_cached_db<T>(store: &Path, f: impl FnOnce(&mut CachedDevinDb) -> Result<T, String>) -> Result<T, String> {
+    let key = PathBuf::from(crate::pytext::abs_normpath(&store.to_string_lossy()));
+    let ino = match stat_regular_ino(store) {
+        Ok(ino) => ino,
+        Err(err) => {
+            if let Ok(mut pool) = devin_conns().lock() {
+                pool.entries.remove(&key);
+            }
+            return Err(err);
+        }
+    };
+    let cached = devin_conns()
+        .lock()
+        .ok()
+        .and_then(|mut pool| {
+            let matches = pool.entries.get(&key).is_some_and(|e| e.ino == ino);
+            if matches {
+                pool.entries.remove(&key)
+            } else {
+                pool.entries.remove(&key);
+                None
+            }
+        });
+    let mut db = match cached {
+        Some(db) => db,
+        None => CachedDevinDb::new(ino, open_store(store)?),
+    };
+    let shown = store.to_string_lossy();
+    let dv = db
+        .conn
+        .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+        .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+    if db.data_version != Some(dv) {
+        db.clear_queries();
+        db.data_version = Some(dv);
+    }
+    let out = f(&mut db)?;
+    if let Ok(mut pool) = devin_conns().lock() {
+        if !pool.entries.contains_key(&key) {
+            while pool.entries.len() >= DEVIN_CONN_CAP {
+                let Some(oldest) = pool.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                pool.entries.remove(&oldest);
+            }
+        }
+        pool.tick = pool.tick.wrapping_add(1);
+        db.tick = pool.tick;
+        pool.entries.insert(key, db);
+    }
+    Ok(out)
+}
+
 /// Whether the seat's store holds `session`, whichever folder it ran in; Err when the store does not read.
 pub fn holds(record: &Map<String, Value>, session: &str) -> Result<bool, String> {
     let store = store_of(record).ok_or("its record names no Devin data home")?;
-    match open_store(&store)?.query_row("select 1 from sessions where id = ?", [session], |_| Ok(())) {
-        Ok(()) => Ok(true),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-        Err(_) => Err(format!("{} did not read (DatabaseError)", store.display())),
-    }
+    let shown = store.display().to_string();
+    with_cached_db(&store, |db| {
+        if let Some(&found) = db.holds.get(session) {
+            return Ok(found);
+        }
+        let found = match db.conn.query_row("select 1 from sessions where id = ?", [session], |_| Ok(())) {
+            Ok(()) => true,
+            Err(rusqlite::Error::QueryReturnedNoRows) => false,
+            Err(_) => return Err(format!("{shown} did not read (DatabaseError)")),
+        };
+        db.trim_queries_for_insert();
+        db.holds.insert(session.to_owned(), found);
+        Ok(found)
+    })
 }
 
 /// How many message nodes the seat's store holds for `session`: the CLI's own history rows, each one of which a
 /// resume (`-r`) loads before its first prompt. Err when the store does not read.
 pub fn session_nodes(record: &Map<String, Value>, session: &str) -> Result<i64, String> {
     let store = store_of(record).ok_or("its record names no Devin data home")?;
-    open_store(&store)?
-        .query_row("select count(*) from message_nodes where session_id = ?", [session], |r| r.get::<_, i64>(0))
-        .map_err(|_| format!("{} did not read (DatabaseError)", store.display()))
+    let shown = store.display().to_string();
+    with_cached_db(&store, |db| {
+        if let Some(&count) = db.nodes.get(session) {
+            return Ok(count);
+        }
+        let count = db
+            .conn
+            .query_row("select count(*) from message_nodes where session_id = ?", [session], |r| r.get::<_, i64>(0))
+            .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+        db.trim_queries_for_insert();
+        db.nodes.insert(session.to_owned(), count);
+        Ok(count)
+    })
 }
 
 pub fn locked_session(record: &Map<String, Value>, proc_root: &Path, pid: i32) -> Option<String> {
@@ -136,36 +307,70 @@ pub fn locked_session(record: &Map<String, Value>, proc_root: &Path, pid: i32) -
     if held.is_empty() {
         return None;
     }
-    let (con, directory) = (open_store(&store).ok()?, crate::pytext::abs_normpath(directory));
-    let mut mine = Vec::new();
-    for session in held {
-        match con.query_row("select 1 from sessions where id = ? and working_directory = ?", [&session, &directory], |_| Ok(())) {
-            Ok(()) => mine.push(session),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {}
-            Err(_) => return None,
+    let directory = crate::pytext::abs_normpath(directory);
+    let mut mine = with_cached_db(&store, |db| {
+        let mut matched = Vec::new();
+        for session in held {
+            let key = (session.clone(), directory.clone());
+            let found = if let Some(&hit) = db.in_dir.get(&key) {
+                hit
+            } else {
+                let res = match db.conn.query_row(
+                    "select 1 from sessions where id = ? and working_directory = ?",
+                    [&session, &directory],
+                    |_| Ok(()),
+                ) {
+                    Ok(()) => true,
+                    Err(rusqlite::Error::QueryReturnedNoRows) => false,
+                    Err(_) => return Err("db read error".to_owned()),
+                };
+                db.trim_queries_for_insert();
+                db.in_dir.insert(key, res);
+                res
+            };
+            if found {
+                matched.push(session);
+            }
         }
-    }
+        Ok(matched)
+    })
+    .ok()?;
     mine.pop().filter(|_| mine.is_empty())
 }
 
 pub fn live_session(store: &Path, directory: &str, since: f64) -> Result<String, String> {
-    let (con, shown) = (open_store(store)?, store.to_string_lossy());
+    let shown = store.to_string_lossy().into_owned();
     let dir = crate::pytext::abs_normpath(directory);
-    let picked = con.query_row(NEWEST_IN_DIR_SQL, [&dir], |r| Ok((r.get::<_, rusqlite::types::Value>(0)?, r.get::<_, rusqlite::types::Value>(1)?)));
-    let (id, at) = match picked {
-        Ok(row) => row,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Err("its devin store names no session of this run".to_owned()),
-        Err(_) => return Err(format!("{shown} did not read (DatabaseError)")),
-    };
-    let id = match id {
-        rusqlite::types::Value::Text(s) if !s.is_empty() => s,
-        rusqlite::types::Value::Integer(i) => i.to_string(),
-        _ => return Err("its devin store names no session of this run".to_owned()),
-    };
-    let at = match at {
-        rusqlite::types::Value::Integer(i) => Some(i as f64),
-        rusqlite::types::Value::Real(f) => Some(f),
-        _ => None,
+    let newest = with_cached_db(store, |db| {
+        if let Some(hit) = db.newest.get(&dir) {
+            return Ok(hit.clone());
+        }
+        let picked = db.conn.query_row(NEWEST_IN_DIR_SQL, [&dir], |r| {
+            Ok((r.get::<_, rusqlite::types::Value>(0)?, r.get::<_, rusqlite::types::Value>(1)?))
+        });
+        let val = match picked {
+            Ok((id_val, at_val)) => {
+                let id = match id_val {
+                    rusqlite::types::Value::Text(s) if !s.is_empty() => Some(s),
+                    rusqlite::types::Value::Integer(i) => Some(i.to_string()),
+                    _ => None,
+                };
+                let at = match at_val {
+                    rusqlite::types::Value::Integer(i) => Some(i as f64),
+                    rusqlite::types::Value::Real(f) => Some(f),
+                    _ => None,
+                };
+                id.map(|s| (s, at))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(_) => return Err(format!("{shown} did not read (DatabaseError)")),
+        };
+        db.trim_queries_for_insert();
+        db.newest.insert(dir.clone(), val.clone());
+        Ok(val)
+    })?;
+    let Some((id, at)) = newest else {
+        return Err("its devin store names no session of this run".to_owned());
     };
     if at.is_none_or(|a| a < since - START_SLACK_S) {
         return Err(BEFORE_RUN.to_owned());

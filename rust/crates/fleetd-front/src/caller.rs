@@ -2,9 +2,13 @@
 use fleetd_infra::account::{self, Account};
 use fleetd_infra::shell::normpath;
 use serde_json::{Map, Value};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unreadable(pub &'static str);
@@ -163,24 +167,51 @@ pub fn env_of(pid: i32, uid: u32, keep: impl Fn(&str) -> bool) -> Option<Map<Str
     #[cfg(target_os = "linux")]
     {
         let proc_dir = format!("/proc/{pid}");
-        let before = started(&proc_dir).ok()?;
+        let env_meta = stat_environ(&proc_dir).ok()?;
+        let before = proc_identity(&proc_dir).ok()?;
+        let cached = lookup_proc_environ(&proc_dir, &before, env_meta);
+        if let Some(hit) = cached {
+            let euid_ok = match hit.verified_euid {
+                Some(euid) => euid == uid,
+                None => {
+                    let status = std::fs::read_to_string(format!("{proc_dir}/status")).ok()?;
+                    let euid = effective_uid(&status)?;
+                    if proc_identity(&proc_dir).ok()? != before {
+                        return None;
+                    }
+                    record_verified_euid(&proc_dir, &before, env_meta, euid);
+                    euid == uid
+                }
+            };
+            if !euid_ok || hit.raw_empty {
+                return None;
+            }
+            let mut env = Map::new();
+            for (name, val) in hit.env.iter() {
+                if keep(name) {
+                    env.insert(name.clone(), val.clone());
+                }
+            }
+            return Some(env);
+        }
         let status = std::fs::read_to_string(format!("{proc_dir}/status")).ok()?;
         if effective_uid(&status) != Some(uid) {
             return None;
         }
-        let raw = std::fs::read(format!("{proc_dir}/environ")).ok()?;
-        if raw.is_empty() || started(&proc_dir).ok()? != before {
+        let raw = fleetd_infra::fs::read_regular(Path::new(&format!("{proc_dir}/environ"))).ok()?;
+        if proc_identity(&proc_dir).ok()? != before {
+            return None;
+        }
+        let parsed = environ(&raw);
+        let raw_empty = raw.is_empty();
+        insert_proc_environ(&proc_dir, before, env_meta, Arc::new(parsed.clone()), raw_empty, Some(uid));
+        if raw_empty {
             return None;
         }
         let mut env = Map::new();
-        for row in raw.split(|b| *b == 0) {
-            let Some(eq) = row.iter().position(|b| *b == b'=') else {
-                continue;
-            };
-            let name = String::from_utf8_lossy(&row[..eq]);
+        for (name, val) in parsed {
             if keep(&name) {
-                let value = String::from_utf8_lossy(&row[eq + 1..]).into_owned();
-                env.insert(name.into_owned(), Value::String(value));
+                env.insert(name, val);
             }
         }
         Some(env)
@@ -230,33 +261,265 @@ fn environ(raw: &[u8]) -> Map<String, Value> {
     env
 }
 
+const PROC_ENVIRON_CACHE_MAX_ENTRIES: usize = 256;
+const PROC_ENVIRON_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const PROC_NANOS_PER_SEC: i128 = 1_000_000_000;
+
+/// Process identity read in one `/proc/<pid>/stat` read: `start_ticks` (field 22) catches PID reuse,
+/// while optional `startstack` (field 28) and `comm` catch in-place `execve` on the same PID.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcIdentity {
+    start_ticks: u64,
+    startstack: Option<u64>,
+    comm: String,
+}
+
+/// Zero-`rchar` metadata stamp of `<proc_dir>/environ`: refuses symlinks, verifies ownership/mode on
+/// real `/proc/<pid>`, and also tracks `(dev, ino, len, mtime, ctime)` for synthetic non-`/proc/` dirs.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EnvironMeta {
+    uid: u32,
+    mode: u32,
+    fake_stamp: Option<(u64, u64, u64, i128, i128)>,
+}
+
+#[cfg(target_os = "linux")]
+struct ProcEnvironEntry {
+    tick: u64,
+    ident: ProcIdentity,
+    meta: EnvironMeta,
+    env: Arc<Map<String, Value>>,
+    raw_empty: bool,
+    verified_euid: Option<u32>,
+    approx_bytes: usize,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ProcEnvironCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<String, ProcEnvironEntry>,
+}
+
+#[cfg(target_os = "linux")]
+static PROC_ENVIRON_CACHE: OnceLock<Mutex<ProcEnvironCache>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn proc_environ_cache() -> &'static Mutex<ProcEnvironCache> {
+    PROC_ENVIRON_CACHE.get_or_init(|| Mutex::new(ProcEnvironCache::default()))
+}
+
+/// Live heap census reading for [`ProcEnvironCache::entries`], registered in `heap::register_front`.
+pub(crate) fn proc_environ_cache_reading() -> fleetd_infra::heap::Reading {
+    let r = fleetd_infra::heap::Reading::new(
+        "front.caller.proc_environ",
+        "caller.rs:ProcEnvironCache::entries",
+        "caller.PROC_ENVIRON_CACHE_MAX",
+    )
+    .bound(PROC_ENVIRON_CACHE_MAX_ENTRIES)
+    .bound_bytes(PROC_ENVIRON_CACHE_MAX_BYTES as u64);
+    #[cfg(target_os = "linux")]
+    {
+        let Some(cache) = PROC_ENVIRON_CACHE.get() else {
+            return r.entries(0).bytes(0);
+        };
+        r.read(cache, |r, c| {
+            r.entries(c.entries.len()).bytes(c.total_bytes as u64).estimate()
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        r.entries(0).bytes(0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stat_environ(proc_dir: &str) -> Result<EnvironMeta, Unreadable> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(format!("{proc_dir}/environ")).map_err(|e| named(&e))?;
+    if !meta.file_type().is_file() {
+        return Err(Unreadable("OSError"));
+    }
+    let fake_stamp = if !proc_dir.starts_with("/proc/") {
+        let mtime_ns = i128::from(meta.mtime()) * PROC_NANOS_PER_SEC + i128::from(meta.mtime_nsec());
+        let ctime_ns = i128::from(meta.ctime()) * PROC_NANOS_PER_SEC + i128::from(meta.ctime_nsec());
+        Some((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns))
+    } else {
+        None
+    };
+    Ok(EnvironMeta {
+        uid: meta.uid(),
+        mode: meta.mode(),
+        fake_stamp,
+    })
+}
+
+#[cfg(target_os = "linux")]
+struct CachedProcEnviron {
+    env: Arc<Map<String, Value>>,
+    raw_empty: bool,
+    verified_euid: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_proc_environ(
+    proc_dir: &str,
+    ident: &ProcIdentity,
+    meta: EnvironMeta,
+) -> Option<CachedProcEnviron> {
+    let mut cache = proc_environ_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let matches = cache
+        .entries
+        .get(proc_dir)
+        .is_some_and(|e| e.ident == *ident && e.meta == meta);
+    if !matches {
+        return None;
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    let entry = cache.entries.get_mut(proc_dir)?;
+    entry.tick = tick;
+    Some(CachedProcEnviron {
+        env: Arc::clone(&entry.env),
+        raw_empty: entry.raw_empty,
+        verified_euid: entry.verified_euid,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn record_verified_euid(proc_dir: &str, ident: &ProcIdentity, meta: EnvironMeta, euid: u32) {
+    let mut cache = proc_environ_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.entries.get_mut(proc_dir) {
+        if entry.ident == *ident && entry.meta == meta {
+            entry.verified_euid = Some(euid);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn insert_proc_environ(
+    proc_dir: &str,
+    ident: ProcIdentity,
+    meta: EnvironMeta,
+    env: Arc<Map<String, Value>>,
+    raw_empty: bool,
+    verified_euid: Option<u32>,
+) {
+    let approx_bytes = 128
+        + proc_dir.len()
+        + ident.comm.capacity()
+        + fleetd_infra::heap::HeapSize::heap_bytes(env.as_ref());
+    if approx_bytes > PROC_ENVIRON_CACHE_MAX_BYTES / 2 {
+        return;
+    }
+    let mut cache = proc_environ_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = cache.entries.remove(proc_dir) {
+        cache.total_bytes = cache.total_bytes.saturating_sub(old.approx_bytes);
+    }
+    while cache.entries.len() >= PROC_ENVIRON_CACHE_MAX_ENTRIES
+        || cache.total_bytes.saturating_add(approx_bytes) > PROC_ENVIRON_CACHE_MAX_BYTES
+    {
+        let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.tick)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(old) = cache.entries.remove(&oldest) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    cache.total_bytes = cache.total_bytes.saturating_add(approx_bytes);
+    cache.entries.insert(
+        proc_dir.to_owned(),
+        ProcEnvironEntry {
+            tick,
+            ident,
+            meta,
+            env,
+            raw_empty,
+            verified_euid,
+            approx_bytes,
+        },
+    );
+}
+
 #[cfg(target_os = "linux")]
 fn read_proc_dir(proc_dir: &str) -> Result<Caller, Unreadable> {
-    let before = started(proc_dir).map_err(|e| named(&e))?;
+    // Warm path: read live cwd (0 rchar), stat environ (0 rchar, refuses symlinks), then read stat ONCE.
+    // Because any cached entry was populated under a full before==after bracket, seeing the exact same
+    // (start_ticks, startstack, comm) after read_link(cwd) proves the process stayed the same across cwd.
+    let cwd = std::fs::read_link(format!("{proc_dir}/cwd")).map_err(|e| named(&e))?;
+    let env_meta = stat_environ(proc_dir)?;
+    let before = proc_identity(proc_dir).map_err(|e| named(&e))?;
+    if let Some(hit) = lookup_proc_environ(proc_dir, &before, env_meta) {
+        return Ok(Caller {
+            env: hit.env.as_ref().clone(),
+            cwd: cwd.to_string_lossy().into_owned(),
+        });
+    }
     let raw = fleetd_infra::fs::read_regular(Path::new(&format!("{proc_dir}/environ")))
         .map_err(|e| named(&e))?;
-    let cwd = std::fs::read_link(format!("{proc_dir}/cwd")).map_err(|e| named(&e))?;
-    if started(proc_dir).map_err(|e| named(&e))? != before {
+    let cwd_fresh = std::fs::read_link(format!("{proc_dir}/cwd")).map_err(|e| named(&e))?;
+    if proc_identity(proc_dir).map_err(|e| named(&e))? != before {
         return Err(Unreadable("ProcessLookupError"));
     }
+    let env_map = environ(&raw);
+    insert_proc_environ(
+        proc_dir,
+        before,
+        env_meta,
+        Arc::new(env_map.clone()),
+        raw.is_empty(),
+        None,
+    );
     Ok(Caller {
-        env: environ(&raw),
-        cwd: cwd.to_string_lossy().into_owned(),
+        env: env_map,
+        cwd: cwd_fresh.to_string_lossy().into_owned(),
+    })
+}
+
+/// Read the process identity from `/proc/<pid>/stat` in a single read (refusing symlinked `stat`):
+/// `comm`, field 22 `starttime` (clock ticks since boot), and optional field 28 `startstack`.
+#[cfg(target_os = "linux")]
+fn proc_identity(proc_dir: &str) -> io::Result<ProcIdentity> {
+    let bytes = fleetd_infra::fs::read_regular(Path::new(&format!("{proc_dir}/stat")))?;
+    let stat = String::from_utf8(bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let (prefix, rest) = stat
+        .rsplit_once(')')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat has no comm"))?;
+    let comm = prefix
+        .split_once('(')
+        .map(|(_, c)| c.to_owned())
+        .unwrap_or_default();
+    let mut fields = rest.split_whitespace();
+    let start_ticks = fields
+        .nth(19)
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat has no start time"))?;
+    // Field 28 (`startstack`) is index 25 after ')'; we already consumed indices 0..=19, so advance 5 more.
+    let startstack = fields.nth(5).and_then(|t| t.parse().ok());
+    Ok(ProcIdentity {
+        start_ticks,
+        startstack,
+        comm,
     })
 }
 
 /// The process's start time in clock ticks since boot (/proc/<pid>/stat field 22, counted after the command's closing
 /// parenthesis, which may itself hold spaces).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn started(proc_dir: &str) -> io::Result<u64> {
-    let bytes = fleetd_infra::fs::read_regular(Path::new(&format!("{proc_dir}/stat")))?;
-    let stat = String::from_utf8(bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let rest = stat.rsplit_once(')').map(|(_, rest)| rest).unwrap_or("");
-    rest.split_whitespace()
-        .nth(19)
-        .and_then(|t| t.parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat has no start time"))
+    proc_identity(proc_dir).map(|id| id.start_ticks)
 }
 
 fn named(e: &io::Error) -> Unreadable {
@@ -445,5 +708,97 @@ mod tests {
         let env_err = read_proc_dir(env_dir.to_str().unwrap());
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(env_err.err(), Some(Unreadable("OSError")), "read_proc_dir must refuse symlinked environ");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_rchar() -> u64 {
+        let text = std::fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
+        text.lines()
+            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+            .expect("rchar in /proc/thread-self/io")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wave9_proc_environ_cache_cuts_warm_rchar_and_invalidates_on_pid_reuse_exec_and_cwd() {
+        let base = std::env::temp_dir().join(format!("g5-caller-cache-w9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proc_dir = base.join("proc_4242");
+        let cwd_a = base.join("cwd_a");
+        let cwd_b = base.join("cwd_b");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::create_dir_all(&cwd_a).unwrap();
+        std::fs::create_dir_all(&cwd_b).unwrap();
+
+        let make_stat = |comm: &str, start_ticks: u64, startstack: u64| {
+            // Fields after ')': 3..=21 (19 fields), 22=start_ticks, 23..=27 (5 fields), 28=startstack.
+            format!(
+                "4242 ({comm}) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 {start_ticks} 100 200 300 400 500 {startstack} 0\n"
+            )
+        };
+        let mut big_env = b"FLEET_CHAT_NAME=seat-alpha\0HOME=/mock/alpha\0".to_vec();
+        for i in 0..480usize {
+            big_env.extend_from_slice(format!("PAD_{i:04}={}\0", "x".repeat(90)).as_bytes());
+        }
+        assert!(big_env.len() > 45_000, "test environ must mimic ~46KB agent environ");
+
+        std::fs::write(proc_dir.join("stat"), make_stat("agent", 10001, 0x7fff_1000)).unwrap();
+        std::fs::write(proc_dir.join("environ"), &big_env).unwrap();
+        std::os::unix::fs::symlink(&cwd_a, proc_dir.join("cwd")).unwrap();
+
+        let pstr = proc_dir.to_str().unwrap();
+        let cold = read_proc_dir(pstr).expect("cold read");
+        assert_eq!(cold.env.get("FLEET_CHAT_NAME").and_then(Value::as_str), Some("seat-alpha"));
+        assert_eq!(cold.cwd, cwd_a.to_string_lossy());
+
+        // 20 warm calls on unchanged (pid, start_ticks, startstack): environ must NOT be re-read (~1x stat only).
+        let r0 = thread_rchar();
+        for _ in 0..20 {
+            let got = read_proc_dir(pstr).expect("warm read");
+            assert_eq!(got.env.get("FLEET_CHAT_NAME").and_then(Value::as_str), Some("seat-alpha"));
+            assert_eq!(got.cwd, cwd_a.to_string_lossy());
+        }
+        let warm_bytes = thread_rchar().saturating_sub(r0);
+        assert!(
+            warm_bytes < (big_env.len() as u64) * 2,
+            "20 warm read_proc_dir calls must not re-read 48KB environ each time (read {warm_bytes} B, env={} B)",
+            big_env.len()
+        );
+
+        // Changing cwd must take effect immediately without caching cwd.
+        std::fs::remove_file(proc_dir.join("cwd")).unwrap();
+        std::os::unix::fs::symlink(&cwd_b, proc_dir.join("cwd")).unwrap();
+        let moved = read_proc_dir(pstr).expect("cwd moved");
+        assert_eq!(moved.cwd, cwd_b.to_string_lossy(), "cwd must never be cached");
+        assert_eq!(moved.env.get("FLEET_CHAT_NAME").and_then(Value::as_str), Some("seat-alpha"));
+
+        // PID reuse (start_ticks changed) must immediately invalidate and read fresh environ.
+        std::fs::write(proc_dir.join("stat"), make_stat("agent", 20002, 0x7fff_1000)).unwrap();
+        std::fs::write(proc_dir.join("environ"), b"FLEET_CHAT_NAME=seat-beta\0").unwrap();
+        let reused = read_proc_dir(pstr).expect("pid reused");
+        assert_eq!(
+            reused.env.get("FLEET_CHAT_NAME").and_then(Value::as_str),
+            Some("seat-beta"),
+            "changed start_ticks must invalidate cached environ immediately"
+        );
+
+        // In-place execve (same start_ticks, new startstack) must immediately invalidate.
+        std::fs::write(proc_dir.join("stat"), make_stat("agent", 20002, 0x7fff_9999)).unwrap();
+        std::fs::write(proc_dir.join("environ"), b"FLEET_CHAT_NAME=seat-gamma\0").unwrap();
+        let execed = read_proc_dir(pstr).expect("execve changed startstack");
+        assert_eq!(
+            execed.env.get("FLEET_CHAT_NAME").and_then(Value::as_str),
+            Some("seat-gamma"),
+            "changed startstack must invalidate cached environ immediately"
+        );
+
+        // Cache must report live entries and finite bounds through proc_environ_cache_reading().
+        let entry = proc_environ_cache_reading();
+        assert_eq!(entry.owner, "front.caller.proc_environ");
+        assert_eq!(entry.source_field, "caller.rs:ProcEnvironCache::entries");
+        assert!(entry.entries >= 1 && entry.bytes.is_some_and(|b| b > 0), "expected live entry: {entry:?}");
+        assert!(entry.bound.is_some() && entry.bound_bytes.is_some(), "cache must report finite bounds: {entry:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -27,7 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// The ledger registration the look is mounted on (ledger/duty5.jsonl, interval `stack.look_s`).
 pub const LOOK: &str = "timer:kernel:tick:stack-hub";
@@ -41,12 +41,6 @@ const SAID_MAX: usize = 200;
 
 pub(super) fn safe_duration_secs(secs: f64) -> Duration {
     fleetd_infra::time::safe_duration_secs(secs)
-}
-
-fn add_instant(base: Instant, dur: Duration) -> Instant {
-    base.checked_add(dur)
-        .or_else(|| base.checked_add(Duration::from_secs(86_400 * 365)))
-        .unwrap_or(base)
 }
 
 fn is_safe_rel_path(raw: &str) -> bool {
@@ -192,7 +186,14 @@ impl LookSettings {
                 look_s: num("stack.look_s")?,
                 rooms: words("stack.andon.rooms")?.unwrap_or_default(),
                 exempt_seats: words("stack.andon.exempt_seats")?.unwrap_or_default(),
-                integrator_seat: get("seats.integrator_seat")?.as_str().unwrap_or_default().to_owned(),
+                integrator_seat: crate::settings::timed_value(
+                    values,
+                    "seats.integrator_seat",
+                    crate::settings::now_secs(),
+                )?
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             },
             dead_trigger_ignore: words(crate::dead_trigger::DEAD_TRIGGER_IGNORE_KEY)?.unwrap_or_default(),
             units_read_timeout: safe_duration_secs(num("bones.units_read_timeout_s")?),
@@ -616,6 +617,17 @@ pub struct SeatMark {
     pub stop: bool,
 }
 
+/// A seat cgroup's births ask that is not answered yet, over however many runs: when it was asked, its last look at or
+/// over the bar, whether its lead was told, and what it started over the looks at or over the bar since.
+#[derive(Clone, Debug, Default)]
+pub struct SeatAsk {
+    pub at: f64,
+    pub over: f64,
+    pub told: bool,
+    pub looks: u64,
+    pub kinds: births::Kinds,
+}
+
 /// What the latest look read, for the items, the obligations' discharges and the remedy.
 #[derive(Debug, Default)]
 pub struct Hub {
@@ -652,14 +664,16 @@ pub struct Hub {
     /// What the look read at the held storm's first look: its onset, the births item and the slice that look took.
     pub storm_read: Option<(i64, StackItem, Option<births::Slice>)>,
     pub seat_births: BTreeMap<String, SeatMark>,
+    /// The seat bar's unanswered asks by seat cgroup. In memory only: a restart asks again and waits again.
+    pub seat_asks: BTreeMap<String, SeatAsk>,
     last: Option<BTreeMap<String, ResidentUnitSample>>,
     onsets: BTreeMap<String, i64>,
-    /// One look's remedy writes share `box_weight.pane_pass_s`: (the look, when its budget ends).
-    pass: Option<(f64, Instant)>,
+    /// One look's remedy writes share `box_weight.pane_pass_s`: (the look, what its writes have left).
+    pass: Option<(f64, Duration)>,
     /// Each off tool scope's onset: one episode keeps one `tool-weigh` obligation.
     tool_onsets: BTreeMap<String, i64>,
-    /// One look's `tool-weigh` writes share `box_weight.tool_pass_s`: (the look, when its budget ends).
-    tool_pass: Option<(f64, Instant)>,
+    /// One look's `tool-weigh` writes share `box_weight.tool_pass_s`: (the look, what its writes have left).
+    tool_pass: Option<(f64, Duration)>,
     /// Live reader for the front's oldest running write attempt, bound once the front starts.
     attempt_reader: Option<super::deadlines::AttemptRead>,
     pub accept: super::acceptq::AcceptState,
@@ -1346,9 +1360,13 @@ fn tool_obligation(
     }
 }
 
+/// An ask is answered when the seat then stays under the bar for `stack.hub.births_seat_lead_s`; runs that break and
+/// start again inside that are the same unanswered ask. One still over the bar for the seat window that long after its
+/// ask opens `stack/seat-births/lead/<unit>/<asked>`, once: the wake tells the seat's project lead.
 pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obligation> {
     let runs = &born.seats;
     hub.seat_births.retain(|unit, _| runs.contains_key(unit));
+    hub.seat_asks.retain(|_, ask| born.at - ask.over < s.seat_lead_s);
     let mut obs = Vec::new();
     for (unit, run) in runs {
         let held = hub.seat_births.entry(unit.clone()).or_insert(SeatMark { since: run.since, ..SeatMark::default() });
@@ -1357,24 +1375,47 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
         }
         let Some(seat) = run.seat.clone() else { continue };
         let ran = run.seen - run.since;
-        for (step, due, on) in [("ask", s.seat_window_s, true), ("stop", s.seat_stop_s, s.seat_stop)] {
-            let done = if step == "ask" { held.ask } else { held.stop };
-            if on && ran >= due && !done {
-                if step == "ask" {
-                    held.ask = true;
-                } else {
-                    held.stop = true;
-                }
-                let since = run.since as i64;
+        let ask = ran >= s.seat_window_s && !held.ask;
+        let stop = s.seat_stop && run.spawner_held().is_some_and(|own| own >= s.seat_stop_s) && !held.stop;
+        held.ask |= ask;
+        held.stop |= stop;
+        if ask {
+            hub.seat_asks.entry(unit.clone()).or_insert(SeatAsk { at: run.seen, ..SeatAsk::default() });
+        }
+        // The ask still unanswered this look: when it was made, and what its page says.
+        let mut unanswered: Option<(f64, Value)> = None;
+        if let Some(ask) = hub.seat_asks.get_mut(unit) {
+            ask.over = run.seen;
+            if let Some(read) = born.from.as_ref().and_then(|from| match from {
+                births::Slice::Read(read) => read.kinds.get(unit),
+                _ => None,
+            }) {
+                births::add_kinds(&mut ask.kinds, read);
+            }
+            ask.looks += 1;
+            if ran >= s.seat_window_s && run.seen - ask.at >= s.seat_lead_s && !ask.told {
+                ask.told = true;
+                let commands = births::top_kinds(&ask.kinds, s.top);
+                unanswered = Some((ask.at, json!({"asked": ask.at, "looks": ask.looks, "commands": commands})));
+            }
+        }
+        let steps = [
+            ("ask", ask.then_some((run.since, Value::Null))),
+            ("stop", stop.then_some((run.since, Value::Null))),
+            ("lead", unanswered),
+        ];
+        for (step, due) in steps {
+            if let Some((at, lead)) = due {
+                let since = at as i64;
                 obs.push(Obligation {
                     id: format!("stack/seat-births/{step}/{unit}/{since}"),
                     owner: seat.clone(),
                     deadline: crate::clock::safe_system_time(run.seen.max(0.0)),
                     remedy: WAKE_REMEDY.into(),
-                    args: json!({"seat": seat, "seat_births": step, "run": run, "stop_on": s.seat_stop}),
+                    args: json!({"seat": seat, "seat_births": step, "run": run, "stop_on": s.seat_stop, "lead": lead}),
                     why: format!(
                         "{unit} over the births seat bar since {}: {step}",
-                        clock_hm(Some(run.since))
+                        clock_hm(Some(at))
                     ),
                     keep_breached: false,
                     revisable: None,
@@ -1531,6 +1572,40 @@ pub fn systemctl() -> Run {
     })
 }
 
+/// Run one write of the latest look inside its pass budget: `budget` is what that look's writes may take in all, each at
+/// most an equal share for the `offs` lines that read off. None: under PASS_FLOOR is left, so nothing is written. A write is
+/// charged all the time it ran, its spawn and its kill past the share included, so the writes take the budget in all; the
+/// time between two writes is free: an end on the clock charged the pass for whatever a busy box did there, so a slice
+/// after a hung one got no try at that look.
+fn write_in_pass(
+    hub: &Held,
+    pass: fn(&mut Hub) -> &mut Option<(f64, Duration)>,
+    budget: Duration,
+    offs: usize,
+    run: &Run,
+    argv: &[String],
+) -> Option<Result<(), String>> {
+    let (at, left) = {
+        let mut held = hold(hub);
+        let at = held.at.unwrap_or_default();
+        match *pass(&mut held) {
+            Some((look_at, left)) if look_at == at => (at, left),
+            _ => *pass(&mut held).insert((at, budget)),
+        }
+    };
+    if left <= PASS_FLOOR {
+        return None;
+    }
+    let share = left.min(budget / u32::try_from(offs.max(1)).unwrap_or(u32::MAX));
+    let began = fleetd_infra::time::instant_now();
+    let ran = run(argv, share);
+    let took = fleetd_infra::time::instant_now().saturating_duration_since(began);
+    if let Some((_, left)) = pass(&mut hold(hub)).as_mut().filter(|(look_at, _)| *look_at == at) {
+        *left = left.saturating_sub(took);
+    }
+    Some(ran)
+}
+
 pub fn pane_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::RemedyFn {
     Box::new(move |b: &Breach| {
         let look = match LookSettings::load(&state_root) {
@@ -1573,24 +1648,14 @@ pub fn pane_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
             WeighDecision::RetryUnknown(why) => return retry(why),
             WeighDecision::WriteOff(w) => w,
         };
-        let budget = safe_duration_secs(look.pane_pass_s);
-        let end = {
-            let mut held = hold(&hub);
-            let at = held.at.unwrap_or_default();
-            match held.pass {
-                Some((look_at, end)) if look_at == at => end,
-                _ => held.pass.insert((at, add_instant(Instant::now(), budget))).1,
-            }
-        };
-        let left = end.saturating_duration_since(Instant::now());
-        if left <= PASS_FLOOR {
+        let argv = set_property_argv(&name, &writes);
+        let Some(ran) = write_in_pass(&hub, |h| &mut h.pass, safe_duration_secs(look.pane_pass_s), offs, &run, &argv) else {
             return retry(format!(
                 "this pass spent its box_weight.pane_pass_s {}s on other pane slices",
                 super::fmt_g(look.pane_pass_s)
             ));
-        }
-        let share = left.min(budget / u32::try_from(offs.max(1)).unwrap_or(u32::MAX));
-        if let Err(e) = run(&set_property_argv(&name, &writes), share) {
+        };
+        if let Err(e) = ran {
             return retry(format!("pane slice line not set: {name}: {e}"));
         }
         let got = pane_judged(want, pane_line(&path));
@@ -1676,24 +1741,14 @@ pub fn tool_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
             WeighDecision::RetryUnknown(why) => return retry(why),
             WeighDecision::WriteOff(w) => w,
         };
-        let budget = safe_duration_secs(look.tool_pass_s);
-        let end = {
-            let mut held = hold(&hub);
-            let at = held.at.unwrap_or_default();
-            match held.tool_pass {
-                Some((look_at, end)) if look_at == at => end,
-                _ => held.tool_pass.insert((at, add_instant(Instant::now(), budget))).1,
-            }
-        };
-        let left = end.saturating_duration_since(Instant::now());
-        if left <= PASS_FLOOR {
+        let argv = set_property_argv(&name, &writes);
+        let Some(ran) = write_in_pass(&hub, |h| &mut h.tool_pass, safe_duration_secs(look.tool_pass_s), offs, &run, &argv) else {
             return retry(format!(
                 "this pass spent its box_weight.tool_pass_s {}s on other tool scopes",
                 super::fmt_g(look.tool_pass_s)
             ));
-        }
-        let share = left.min(budget / u32::try_from(offs.max(1)).unwrap_or(u32::MAX));
-        if let Err(e) = run(&set_property_argv(&name, &writes), share) {
+        };
+        if let Err(e) = ran {
             return retry(format!("tool scope line not set: {name}: {e}"));
         }
         let (got_high, got_io) = tool_line(&path);

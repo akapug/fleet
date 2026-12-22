@@ -78,6 +78,12 @@ pub fn process_tree_births_in(proc_root: &Path, root_pid: u32) -> Option<Process
     Some(ProcessTreeBirths { processes, threads, stats_read })
 }
 
+/// Snapshot only this parent's children. Verify parentage and identity before acting on a PID.
+#[cfg(target_os = "linux")]
+pub fn children_of(pid: u32) -> Vec<u32> {
+    direct_children(Path::new("/proc"), pid)
+}
+
 /// Direct children the kernel still lists under this process (`/proc/<pid>/task/<tid>/children`).
 fn direct_children(proc_root: &Path, pid: u32) -> Vec<u32> {
     let mut kids = Vec::new();
@@ -290,6 +296,30 @@ pub fn thread_read_bytes() -> Option<u64> {
 /// Bytes the calling thread has read: macOS exposes no per-thread rchar counter, so unknown is `None`, never 0.
 #[cfg(target_os = "macos")]
 pub fn thread_read_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn thread_read_mark() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+    Some((io_counter(&text, "rchar:")?, text.len() as u64))
+}
+
+/// No per-thread rchar counter off Linux: unknown is `None`, never 0.
+#[cfg(not(target_os = "linux"))]
+pub fn thread_read_mark() -> Option<(u64, u64)> {
+    None
+}
+
+/// The rchar delta since `mark` ([`thread_read_mark`]), saturating; `None` when either end could not read.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn thread_read_delta(mark: Option<(u64, u64)>) -> Option<u64> {
+    let (before, own) = mark?;
+    thread_read_bytes().map(|after| after.saturating_sub(before.saturating_add(own)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn thread_read_delta(_mark: Option<(u64, u64)>) -> Option<u64> {
     None
 }
 
@@ -601,8 +631,20 @@ fn is_self_or_own_pgid(raw_pid: libc::pid_t) -> (bool, libc::pid_t) {
 /// leaves recycled PIDs untouched (`VerifiedSignalOutcome::Skipped`). When `pid` is not its own group leader, only
 /// `pid` is signaled so sibling processes in a shared group are spared.
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 pub fn signal_verified(pid: u32, starttime: u64, sig: i32) -> io::Result<VerifiedSignalOutcome> {
+    signal_verified_linux(pid, starttime, sig, true)
+}
+
+/// Like `signal_verified`, but use only the verified pidfd even for a group leader.
+/// Never targets the group and never falls back to a numerical PID.
+#[cfg(target_os = "linux")]
+pub fn signal_pid_verified(pid: u32, starttime: u64, sig: i32) -> io::Result<VerifiedSignalOutcome> {
+    signal_verified_linux(pid, starttime, sig, false)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn signal_verified_linux(pid: u32, starttime: u64, sig: i32, allow_group: bool) -> io::Result<VerifiedSignalOutcome> {
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"));
     };
@@ -656,7 +698,7 @@ pub fn signal_verified(pid: u32, starttime: u64, sig: i32) -> io::Result<Verifie
         return Err(err);
     }
 
-    let target_group = pgrp == raw_pid && pgrp > 1 && pgrp != own_pgid;
+    let target_group = allow_group && pgrp == raw_pid && pgrp > 1 && pgrp != own_pgid;
     if target_group {
         loop {
             // SAFETY: pidfd is held open and verified to match (pid, starttime, pgrp == pid != own_pgid).
@@ -2281,6 +2323,23 @@ mod tests {
     }
 
     #[test]
+    fn thread_read_mark_and_delta_measure_the_threads_own_reads() {
+        #[cfg(target_os = "linux")]
+        {
+            let mark = thread_read_mark().expect("procfs io counters");
+            let _ = std::fs::read("/proc/self/status").unwrap();
+            let delta = thread_read_delta(Some(mark)).expect("both ends measurable");
+            assert!(delta > 0, "reading /proc/self/status on this thread must move its rchar: {delta}");
+            assert_eq!(thread_read_delta(None), None, "no mark, no reading — never a zero");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(thread_read_mark(), None);
+            assert_eq!(thread_read_delta(None), None);
+        }
+    }
+
+    #[test]
     fn macos_start_usec_packs_and_guards_overflow() {
         assert_eq!(macos_start_usec(1_700_000_000, 123_456), Some(1_700_000_000_123_456));
         assert_eq!(macos_start_usec(0, 0), Some(0));
@@ -2639,6 +2698,11 @@ mod hardening_tests {
             signal_verified(gpid, gstart.wrapping_add(1), SIGTERM).unwrap(),
             VerifiedSignalOutcome::Skipped
         );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(signal_pid_verified(gpid, gstart.wrapping_add(1), SIGTERM).unwrap(), VerifiedSignalOutcome::Skipped);
+            assert_eq!(signal_pid_verified(gpid, gstart, 0).unwrap(), VerifiedSignalOutcome::SignaledPid);
+        }
         assert_eq!(signal_verified(gpid, gstart, SIGTERM).unwrap(), VerifiedSignalOutcome::SignaledGroup);
         let _ = group_child.wait();
 

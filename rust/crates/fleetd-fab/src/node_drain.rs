@@ -1,5 +1,11 @@
 //! `fab node drain|maintain|return`: a node's maintenance hold bound to a drain generation, on the one record every
 //! placement already reads (`StoreSnapshot::node_holds`, the hold `fab maint` sets).
+//!
+//! A RED hold is a drain asked for as one (`fab node drain NODE --red-hold`, action `red-hold`, whose reason must
+//! start with [`RED_PREFIX`]; a plain drain is a full drain whatever its reason says). It fences land and gate work
+//! only (a job whose class is not `bulk`: a land, a push proof, the keeper, a land-authority gate), so ordinary
+//! work still places there; it never replaces a live hold, withdraws no launch, projects no maintenance marker, and
+//! lasts `node.red_hold_ttl_s` unless `fab node return` ends it first.
 
 use crate::store::{JobRecord, JobState, NodeHold, StoreSnapshot};
 use crate::{FabConfig, FabError};
@@ -9,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// `NodeHold.extra` key: the drain generation that set the hold.
 pub const GEN_KEY: &str = "drain_gen";
-/// `NodeHold.extra` key: `drain` (a hold with `node.drain_ttl_s`) or `maintain` (no expiry).
+/// `NodeHold.extra` key: `drain` (a hold with `node.drain_ttl_s`), `maintain` (no expiry) or `red` (a RED hold, above).
 pub const KIND_KEY: &str = "drain_kind";
 /// Job submit field (kept in `JobRecord.extra`): this job is the return canary of that drain generation.
 pub const CANARY_KEY: &str = "drain_canary";
@@ -22,6 +28,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("node.drain_wait_s", "how long `fab node drain` waits for the node's running jobs to finish before it returns (the hold stays)"),
     ("node.drain_poll_s", "how often `fab node drain` and `fab node return` read the node while they wait"),
     ("node.drain_ttl_s", "how long a `fab node drain` hold lasts before it ends by itself (`fab node maintain`: never)"),
+    ("node.red_hold_ttl_s", "how long a RED hold (`fab node drain --red-hold`, land and gate work only) lasts before it ends by itself"),
     ("node.return_probe", "the health probe `fab node return` runs first, argv with {node} (run with FAB_FORCE=1: the maintenance's own probe)"),
     ("node.return_canary_command", "the canary job `fab node return` places on the node, argv"),
     ("node.return_canary_cores", "the canary job's cores"),
@@ -35,6 +42,7 @@ fn default_of(key: &str) -> Value {
         "node.drain_wait_s" => json!(1800),
         "node.drain_poll_s" => json!(30),
         "node.drain_ttl_s" => json!(4 * 3600),
+        "node.red_hold_ttl_s" => json!(6 * 3600),
         // Check just the returning node. Set node.return_probe to the installed fab-suite path and its arguments.
         "node.return_probe" => json!([crate::node_defaults::RETURN_PROBE_EXE, "--check", "{node}"]),
         "node.return_canary_command" => json!(["bash", "-c", "true"]),
@@ -65,10 +73,15 @@ pub fn live(hold: &NodeHold, now: u64) -> bool {
     hold.expires_ms.is_none_or(|e| e > now)
 }
 
+/// `hold` is a RED hold: it fences land and gate work only.
+pub fn is_red(hold: &NodeHold) -> bool {
+    hold.extra.get(KIND_KEY).and_then(Value::as_str) == Some(RED_KIND)
+}
+
 /// `hold` keeps a job off its node: every job while it lives, whoever submitted it, save a drain's own generation's
-/// return canary.
-pub fn fences(hold: &NodeHold, canary: Option<&str>, now: u64) -> bool {
-    if !live(hold, now) {
+/// return canary; a RED hold only land and gate work (`land`).
+pub fn fences(hold: &NodeHold, canary: Option<&str>, land: bool, now: u64) -> bool {
+    if !live(hold, now) || (is_red(hold) && !land) {
         return false;
     }
     match gen_of(hold) {
@@ -81,7 +94,7 @@ pub fn fences(hold: &NodeHold, canary: Option<&str>, now: u64) -> bool {
 /// `canary`, if any) is not the canary of. A plain hold fences placement only; a drain fences the launch too, so a drain
 /// set between an attempt's placement and its launch sends it back to the queue unlaunched.
 pub fn launch_withdrawn(holds: &BTreeMap<String, NodeHold>, host: &str, canary: Option<&str>, now: u64) -> Option<String> {
-    let hold = holds.get(host).filter(|h| live(h, now))?;
+    let hold = holds.get(host).filter(|h| live(h, now) && !is_red(h))?;
     let gen = gen_of(hold)?;
     (canary != Some(gen)).then(|| format!("launch_withdrawn: {host} is draining ({gen})"))
 }
@@ -91,6 +104,11 @@ pub fn canary_of(job: &JobRecord) -> Option<&str> {
     job.extra.get(CANARY_KEY).and_then(Value::as_str).filter(|g| !g.is_empty())
 }
 
+/// The reason a drain starts with to set a RED hold (scripts/land's node hold writes it, then its evidence).
+pub const RED_PREFIX: &str = "node-red:";
+/// `KIND_KEY` of a RED hold.
+pub const RED_KIND: &str = "red";
+
 /// A new generation id: the hold's time in ms and 6 random hex digits.
 pub fn new_gen(now_ms: u64) -> String {
     let salt = fleetd_infra::crypto::random_bytes::<3>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_else(|_| format!("{:06x}", now_ms % 0x100_0000));
@@ -98,13 +116,17 @@ pub fn new_gen(now_ms: u64) -> String {
 }
 
 /// The jobs started on `host` and not ended: what a drain waits out.
-pub fn running_on(snap: &StoreSnapshot, host: &str) -> Vec<Value> {
-    snap.jobs
-        .values()
-        .filter(|j| j.assigned_host.as_deref() == Some(host) && j.state.is_live() && j.state != JobState::Accepted)
+pub fn running_jobs<'a>(snap: &'a StoreSnapshot, host: &'a str) -> impl Iterator<Item = &'a JobRecord> + 'a {
+    snap.jobs.values().filter(move |j| j.assigned_host.as_deref() == Some(host) && j.state.is_live() && j.state != JobState::Accepted)
+}
+
+/// `running_jobs` as a drain answers them. `land`: the row is land or gate work, the only work a RED hold fences, so the
+/// only work `fab node return` of a RED hold waits out (ordinary work places and runs under one by design).
+pub fn running_on(snap: &StoreSnapshot, config: &FabConfig, host: &str) -> Vec<Value> {
+    running_jobs(snap, host)
         .map(|j| json!({
             "job": j.job_id, "project": j.project, "by": j.submitted_by, "state": format!("{:?}", j.state).to_uppercase(),
-            "cores": j.allocated_cores, "canary": canary_of(j),
+            "cores": j.allocated_cores, "canary": canary_of(j), "land": crate::engine::JobEngine::land_work_under(config, j),
         }))
         .collect()
 }
@@ -124,20 +146,31 @@ fn stale(node: &str, msg: String, kind: &str) -> FabError {
 
 /// The hold a drain of `node` by `actor` sets now, or why none: a live plain hold of another's is never replaced (its
 /// setter clears it first); a drain hold, anyone's, is replaced by a new generation, so the older generation's return
-/// is stale.
-pub fn drain_hold(snap: &StoreSnapshot, config: &FabConfig, node: &str, actor: &str, reason: &str, maintain: bool, now: u64) -> Result<NodeHold, FabError> {
+/// is stale. `red`: the request asked for a RED hold by its action (never read from the reason, so a full drain whose
+/// reason happens to start with node-red: stays a full drain).
+#[allow(clippy::too_many_arguments)]
+pub fn drain_hold(snap: &StoreSnapshot, config: &FabConfig, node: &str, actor: &str, reason: &str, maintain: bool, red: bool, now: u64) -> Result<NodeHold, FabError> {
     if !snap.nodes.contains_key(node) {
         return Err(FabError::not_found(format!("node '{node}' not found")));
     }
     if let Some(h) = snap.node_holds.get(node).filter(|h| live(h, now) && gen_of(h).is_none() && h.holder != actor) {
         return Err(stale(node, format!("HELD: {node} is held by {} ({}); a drain never replaces another's hold: its setter clears it (fab maint {node} clear) first", h.holder, crate::node_lifecycle::display_maint_reason(&h.reason)), "HELD"));
     }
+    let red = red && !maintain;
+    if let Some(h) = snap.node_holds.get(node).filter(|h| red && live(h, now)) {
+        return Err(stale(node, format!("HELD: {node} is already held by {} ({}); a RED hold never replaces a live hold", h.holder, crate::node_lifecycle::display_maint_reason(&h.reason)), "HELD"));
+    }
+    // A booking waits under a hold (op_node_drain displaces it): a RED hold is no maintenance, so it never takes a booked node.
+    if let Some(b) = snap.bookings.get(node).filter(|b| red && b.is_live_at(now)) {
+        return Err(stale(node, format!("BOOKED: {node} is booked by {} until {}; a RED hold never takes a booked node", b.owner, b.expires_ms / 1000), "BOOKED"));
+    }
     let gen = new_gen(now);
     let expires_ms = if maintain { None } else {
-        let ttl_s = setting(snap, config, "node.drain_ttl_s").as_u64().filter(|s| *s > 0).unwrap_or(4 * 3600);
+        let (key, fallback) = if red { ("node.red_hold_ttl_s", 6 * 3600) } else { ("node.drain_ttl_s", 4 * 3600) };
+        let ttl_s = setting(snap, config, key).as_u64().filter(|s| *s > 0).unwrap_or(fallback);
         Some(now.saturating_add(ttl_s.saturating_mul(1000)))
     };
-    let kind = if maintain { "maintain" } else { "drain" };
+    let kind = if maintain { "maintain" } else if red { RED_KIND } else { "drain" };
     let until_s = expires_ms.map_or(NO_END_S, |e| e / 1000);
     let mut extra = BTreeMap::new();
     extra.insert(GEN_KEY.to_owned(), json!(gen));
@@ -169,7 +202,7 @@ pub fn refuse_return(snap: &StoreSnapshot, node: &str, gen: &str, canary_job: &s
 pub fn marker_lines(snap: &StoreSnapshot, now: u64) -> BTreeMap<String, String> {
     snap.node_holds
         .values()
-        .filter(|h| live(h, now) && !h.host.is_empty() && !h.host.starts_with('.') && !h.host.contains('/'))
+        .filter(|h| live(h, now) && !is_red(h) && !h.host.is_empty() && !h.host.starts_with('.') && !h.host.contains('/'))
         .map(|h| (h.host.clone(), marker_line(h)))
         .collect()
 }
@@ -243,13 +276,29 @@ mod tests {
     #[test]
     fn a_drain_fences_its_own_holder_and_lets_only_its_canary_through() {
         let plain = hold("alice", None, None);
-        assert!(fences(&plain, None, 10), "a plain fab maint hold fences its holder's own jobs too (admission_held)");
-        assert!(fences(&plain, Some("d1-aa"), 10), "a plain hold lets no canary through");
+        assert!(fences(&plain, None, false, 10), "a plain fab maint hold fences its holder's own jobs too (admission_held)");
+        assert!(fences(&plain, Some("d1-aa"), false, 10), "a plain hold lets no canary through");
         let drain = hold("alice", Some("d1-aa"), None);
-        assert!(fences(&drain, None, 10), "a drain fences its holder's own strict pins too");
-        assert!(fences(&drain, Some("d0-old"), 10), "another generation's canary is fenced");
-        assert!(!fences(&drain, Some("d1-aa"), 10), "its own generation's canary passes");
-        assert!(!fences(&hold("alice", Some("d1-aa"), Some(5)), None, 10), "an expired hold fences nothing");
+        assert!(fences(&drain, None, false, 10), "a drain fences its holder's own strict pins too");
+        assert!(fences(&drain, Some("d0-old"), false, 10), "another generation's canary is fenced");
+        assert!(!fences(&drain, Some("d1-aa"), false, 10), "its own generation's canary passes");
+        assert!(!fences(&hold("alice", Some("d1-aa"), Some(5)), None, false, 10), "an expired hold fences nothing");
+    }
+
+    #[test]
+    fn a_red_hold_fences_land_work_only_withdraws_no_launch_and_projects_no_marker() {
+        let mut red = hold("alice", Some("d1-aa"), None);
+        red.reason = format!("{RED_PREFIX} 2 land gates red alone here, green alone elsewhere");
+        red.extra.insert(KIND_KEY.to_owned(), json!(RED_KIND));
+        assert!(fences(&red, None, true, 10), "land and gate work waits off a RED-held node");
+        assert!(!fences(&red, None, false, 10), "ordinary work still places there");
+        let mut holds = BTreeMap::new();
+        holds.insert("n1".to_owned(), red.clone());
+        assert_eq!(launch_withdrawn(&holds, "n1", None, 10), None, "a RED hold fences placement only");
+        let mut snap = StoreSnapshot::new("d", 1, "w".to_owned());
+        snap.node_holds = holds;
+        assert!(marker_lines(&snap, 10).is_empty(), "a RED hold is no maintenance: no marker");
+        assert!(fences(&hold("alice", Some("d1-aa"), None), None, false, 10), "a plain drain fences ordinary work as before");
     }
 
     #[test]

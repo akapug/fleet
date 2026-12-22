@@ -1,4 +1,5 @@
-//! Only a named failure from the runner that was actually invoked can supply a debug selector.
+//! Only a named failure from the runner that was actually invoked, or from a fab job's log read back by its job id
+//! (`fab tail`, `fab job log`, a grep or script over the attempt log), can supply a debug selector.
 use std::path::Path;
 
 use fleetd_infra::shell;
@@ -101,7 +102,18 @@ pub(crate) fn selector(payload: &Map<String, Value>, failure_event: bool, trap_r
     if !(own_exit && exit > 0) && !texts.iter().flat_map(|t| window(t)).any(|line| runner.failed(line)) {
         return None;
     }
-    texts.iter().find_map(|t| window(t).find_map(|line| runner.name(line))).map(str::to_owned)
+    // fab's own selector line names the test as the debugger takes it; else the runner's first named failure.
+    texts.iter().find_map(|t| debug_id(t)).map(str::to_owned).or_else(|| texts.iter().find_map(|t| runner.first_name(t)))
+}
+
+// fleetd-fab's failure_debug.sh prints the first failing test as `pa debug --test` takes it: `[fab.test.failure_debug] <id>`.
+fn debug_id(text: &str) -> Option<&str> {
+    window(text).find_map(|line| safe(line.strip_prefix("[fab.test.failure_debug] ")?))
+}
+
+// Go names a failed test's package after all its failures, in the first `FAIL\t<import path>\t<time>` line after it.
+fn go_package(line: &str) -> Option<&str> {
+    line.strip_prefix("FAIL\t")?.split_once('\t').map(|(pkg, _)| pkg)
 }
 
 // The trimmed lines of a text's tail. Failures are usually at the end. Never turn a clipped line into a name.
@@ -119,15 +131,34 @@ enum Runner {
     Go,
     Pytest,
     Workspace,
+    /// A fab job's log read back after the run: any runner's shapes, and its exit is never the runner's.
+    JobLog,
 }
 
 // The runner and whether the command's exit is that runner's own. `None` when no recognised runner is called. The trap
 // wrapper's `eval "$1"` returns the wrapped command's exit, so the wrapped command is read in its place.
 fn runner(command: &str, trap_root: &Path) -> Option<(Runner, bool)> {
-    match crate::hubcost::trap_payload(trap_root, command) {
-        Some(wrapped) => runner_in(&wrapped, MAX_SCRIPT_NESTING),
-        None => runner_in(command, MAX_SCRIPT_NESTING),
-    }
+    let wrapped = crate::hubcost::trap_payload(trap_root, command);
+    let command = wrapped.as_deref().unwrap_or(command);
+    runner_in(command, MAX_SCRIPT_NESTING).or_else(|| names_a_job(command).then_some((Runner::JobLog, false)))
+}
+
+// Whether the command names a fab job id (`job_` and 24 hex digits, fleetd-fab's `job.submit`), the one word every
+// read of a job's log carries: `fab tail NODE JOB`, `fab job log JOB`, a grep or a script over `results/JOB/att_*.log`.
+// The command's text is searched whole, so a heredoc script's words count too.
+fn names_a_job(command: &str) -> bool {
+    const HEX: usize = 24;
+    let bytes = command.as_bytes();
+    command.match_indices("job_").any(|(at, _)| {
+        let end = at + 4 + HEX;
+        (at == 0 || !is_word(bytes[at - 1]))
+            && bytes.get(at + 4..end).is_some_and(|id| id.iter().all(|b| b.is_ascii_hexdigit()))
+            && bytes.get(end).is_none_or(|&b| !is_word(b))
+    })
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 // The last top-level call, after nothing but `cd`s, decides the exit. When that call (bare or after `fab test --`)
@@ -207,6 +238,7 @@ impl Runner {
             Self::Cargo => cargo,
             Self::Go => go,
             Self::Workspace => cargo || go,
+            Self::JobLog => cargo || go || Self::Pytest.failed(line),
             // `1 failed, 2 passed in 0.12s`, with or without the `=` rule around it.
             Self::Pytest => {
                 let mut count = false;
@@ -219,13 +251,35 @@ impl Runner {
         }
     }
 
+    // The first failing test the text names. Cargo names one three ways: its `test X ... FAILED` line, the
+    // `---- X stdout ----` header of its panic, and the closing `failures:` list, which is all a `| tail` may keep.
+    // A Go test is qualified by its package, `<import path>::<Test>`, as a name alone is ambiguous across packages.
+    fn first_name(self, text: &str) -> Option<String> {
+        let mut after_failures = false;
+        let mut lines = window(text);
+        let (name, go) = lines.by_ref().find_map(|line| {
+            let listed = after_failures && self.cargo();
+            after_failures = line == "failures:";
+            let go = line.starts_with("--- FAIL: ");
+            listed.then(|| safe(line)).flatten().map(|n| (n, false)).or_else(|| Some((self.name(line)?, go)))
+        })?;
+        let qualified = go.then(|| lines.find_map(go_package)).flatten().map(|pkg| format!("{pkg}::{name}"));
+        Some(qualified.filter(|id| safe(id).is_some()).unwrap_or_else(|| name.to_owned()))
+    }
+
+    fn cargo(self) -> bool {
+        matches!(self, Self::Cargo | Self::Workspace | Self::JobLog)
+    }
+
     fn name(self, line: &str) -> Option<&str> {
-        let name = if matches!(self, Self::Cargo | Self::Workspace) && line.starts_with("test ") {
+        let name = if self.cargo() && line.starts_with("test ") {
             line.strip_prefix("test ")?.strip_suffix(" ... FAILED")?
-        } else if matches!(self, Self::Go | Self::Workspace) {
+        } else if self.cargo() && line.starts_with("---- ") {
+            line.strip_prefix("---- ")?.strip_suffix(" stdout ----")?
+        } else if matches!(self, Self::Go | Self::Workspace | Self::JobLog) && line.starts_with("--- FAIL: ") {
             let rest = line.strip_prefix("--- FAIL: ")?;
             rest.split_once(" (").map_or(rest, |(name, _)| name)
-        } else if matches!(self, Self::Pytest) {
+        } else if matches!(self, Self::Pytest | Self::JobLog) {
             let rest = line.strip_prefix("FAILED ")?;
             let node = rest.split_once(" - ").map_or(rest, |(node, _)| node);
             node.split_once(".py::").filter(|(_, test)| !test.is_empty())?;
@@ -233,13 +287,17 @@ impl Runner {
         } else {
             return None;
         };
-        // One literal shell word, never an option, glob, traversal or fragment of a quoted name.
-        (name.len() <= MAX_SELECTOR_BYTES
-            && name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            && !name.contains("..")
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:/.-".contains(&b)))
-        .then_some(name)
+        safe(name)
     }
+}
+
+// One literal shell word, never an option, glob, traversal or fragment of a quoted name.
+fn safe(name: &str) -> Option<&str> {
+    (name.len() <= MAX_SELECTOR_BYTES
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:/.-".contains(&b)))
+    .then_some(name)
 }
 
 #[cfg(test)]
@@ -311,7 +369,7 @@ mod tests {
             }
         }
         for (cmd, out, expected) in [
-            ("bash -c 'go test ./... | tail'", "--- FAIL: TestOne (0.01s)\nFAIL\tpkg/x\t0.1s", "TestOne"),
+            ("bash -c 'go test ./... | tail'", "--- FAIL: TestOne (0.01s)\nFAIL\tpkg/x\t0.1s", "pkg/x::TestOne"),
             ("pytest -q | tail -5", "FAILED tests/a.py::test_b - x\n1 failed, 2 passed in 0.1s", "tests/a.py::test_b"),
             ("fab test -- scripts/test-workspace | tail", "test a ... FAILED\nerror: test failed, to rerun pass --lib", "a"),
         ] {
@@ -344,6 +402,54 @@ mod tests {
         for script in ["/g/.state/hub-cost/scripts/t.sh", "/g/.state/hooks/.state/hub-cost/scripts/x/t.sh", "/tmp/t.sh", "t.sh"] {
             assert_eq!(at(script), None, "{script}");
         }
+    }
+
+    #[test]
+    fn a_job_log_read_by_its_id_names_any_runner_failure() {
+        let cargo = "failures:\n    a::b\n\ntest result: FAILED. 1 passed; 1 failed";
+        for (cmd, out, expected) in [
+            ("fab tail node-a job_0123456789abcdef01234567 | tail -5", cargo, Some("a::b")),
+            ("fab job log job_0123456789abcdef01234567", "---- a::c stdout ----\ntest result: FAILED. 0 passed; 1 failed", Some("a::c")),
+            ("grep FAIL /s/results/job_0123456789abcdef01234567/att_1.log", "--- FAIL: TestOne (0.01s)\nFAIL\tpkg/x\t0.1s", Some("pkg/x::TestOne")),
+            ("python3 - <<'PY'\nopen('job_0123456789abcdef01234567.log')\nPY", "FAILED t/a.py::test_b - x\n1 failed in 0.1s", Some("t/a.py::test_b")),
+            // A passing summary, an id one digit short or long, or one inside a longer word: silent.
+            ("fab tail node-a job_0123456789abcdef01234567", "test a ... FAILED\ntest result: ok. 1 passed", None),
+            ("fab tail node-a job_0123456789abcdef0123456", cargo, None),
+            ("fab tail node-a job_0123456789abcdef012345678", cargo, None),
+            ("fab tail node-a xjob_0123456789abcdef01234567", cargo, None),
+        ] {
+            let p = json!({"tool_name":"Bash", "tool_input":{"command":cmd}, "tool_response":{"exitCode":0,"stdout":out}});
+            assert_eq!(selector(p.as_object().unwrap(), false, Path::new("/nowhere")).as_deref(), expected, "{cmd}");
+        }
+        // The closing list names the test only right under `failures:`, and only for cargo's shapes.
+        let p = json!({"tool_name":"Bash", "tool_input":{"command":"go test ./... | tail"}, "tool_response":{"exitCode":0,"stdout":"failures:\n    a::b\nFAIL"}});
+        assert_eq!(selector(p.as_object().unwrap(), false, Path::new("/nowhere")), None);
+    }
+
+    #[test]
+    fn a_go_failure_is_named_with_its_package() {
+        let fab = "--- FAIL: TestSame (0.00s)\nFAIL\nFAIL\texample.com/m/b\t0.003s\nFAIL\n\n[fab.test.failure_debug] example.com/m/b::TestSame\npa debug: stopped at b/x_test.go:9";
+        let jid = "fab job log job_0123456789abcdef01234567";
+        for (cmd, out, expected) in [
+            ("fab test --repo . -- go test ./...", fab, "example.com/m/b::TestSame"),
+            (jid, fab, "example.com/m/b::TestSame"),
+            // The runner's selector line wins even when a filter dropped the package line.
+            ("fab test --repo . -- bash -c 'go test ./... | grep FAIL'", "--- FAIL: TestSame (0.00s)\nFAIL\n[fab.test.failure_debug] example.com/m/b::TestSame", "example.com/m/b::TestSame"),
+            // Without that line: the first test, with the first package line after it; a later package never claims it.
+            ("go test ./...", "--- FAIL: TestSame (0.00s)\nFAIL\nFAIL\texample.com/m/b\t0.003s\n--- FAIL: TestOther (0.00s)\nFAIL\tother/c\t0.1s", "example.com/m/b::TestSame"),
+            ("go test ./...", "    --- FAIL: TestOne/sub (0.01s)\nFAIL\tpkg/x\t0.1s", "pkg/x::TestOne/sub"),
+            // No package line, or one that is not a selector: the bare name, as before.
+            ("go test ./...", "--- FAIL: TestSame (0.00s)\nFAIL", "TestSame"),
+            ("go test ./...", "--- FAIL: TestSame (0.00s)\nFAIL\texample.org/../bad\t0.1s", "TestSame"),
+            // Cargo shapes never take a Go package.
+            ("cargo test", "test a::b ... FAILED\nFAIL\tpkg/x\t0.1s", "a::b"),
+        ] {
+            let p = json!({"tool_name":"Bash", "tool_input":{"command":cmd}, "tool_response":{"exitCode":1,"stdout":out}});
+            assert_eq!(selector(p.as_object().unwrap(), false, Path::new("/nowhere")).as_deref(), Some(expected), "{cmd}\n{out}");
+        }
+        // An unsafe selector line is never used; the runner's own name stands.
+        let p = json!({"tool_name":"Bash", "tool_input":{"command":"cargo test"}, "tool_response":{"exitCode":1,"stdout":"test a ... FAILED\n[fab.test.failure_debug] --help"}});
+        assert_eq!(selector(p.as_object().unwrap(), false, Path::new("/nowhere")).as_deref(), Some("a"));
     }
 
     #[test]

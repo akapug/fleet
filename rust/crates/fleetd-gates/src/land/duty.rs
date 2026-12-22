@@ -535,6 +535,7 @@ impl LandDuty {
         use super::pushhook::export::{self, ExportDecision, ExportLists, GraphJobResult};
         use super::pushhook::reach::FactsCache;
         let cwd = match check_lane(cwd.to_owned()) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
+        let bounds = super::pushhook::GitBounds::load(self.lander.fab_home());
         let mut positional = Vec::new();
         let mut base: Option<&str> = None;
         let mut it = rest.iter();
@@ -550,7 +551,7 @@ impl LandDuty {
         let slot_dir = self.lander.project_state_dir(&cwd).join("export-check");
         let mut cache = FactsCache::new();
         if rest.iter().any(|a| a == "--part=graph") {
-            return match export::run_graph_half(&cwd, commit, &mut cache) {
+            return match export::run_graph_half(&cwd, commit, &mut cache, bounds.call) {
                 Ok((rc, out)) => CliAnswer::out(rc, out.lines().map(str::to_owned).collect()),
                 Err(e) => CliAnswer { lines: Vec::new(), notes: vec![e], rc: 1 },
             };
@@ -564,7 +565,7 @@ impl LandDuty {
         let lists = ExportLists::load(&self.lander.fleet_home().join("_global"), patterns.as_deref());
         let refused = std::cell::RefCell::new(Vec::<String>::new());
         let run_lines = |r: &Path, c: &str| -> Result<i32, String> {
-            let found = export::scan_lines(r, base, c, &lists)?;
+            let found = export::scan_lines(r, base, c, &lists, bounds)?;
             let rc = i32::from(!found.is_empty());
             refused.borrow_mut().extend(found);
             Ok(rc)
@@ -578,11 +579,11 @@ impl LandDuty {
             let key = format!("{}:{}", lists.digest(), base.unwrap_or("tree"));
             let mut run = || -> Result<bool, String> {
                 Ok((run_lines(&cwd, commit)? == 0)
-                    && export::run_graph_half(&cwd, commit, &mut cache).map(|(rc, _)| rc == 0)?)
+                    && export::run_graph_half(&cwd, commit, &mut cache, bounds.call).map(|(rc, _)| rc == 0)?)
             };
             let checked_env = self.lander.env_var(export::CHECKED_ENV);
             return match export::checked_file(checked_env.as_deref(), &slot_dir) {
-                Some(cache_path) => match export::check_export_cached(&cache_path, &cwd, commit, &key, run) {
+                Some(cache_path) => match export::check_export_cached(&cache_path, &cwd, commit, &key, bounds.call, run) {
                     Ok((true, from_cache)) => CliAnswer::out(0, vec![format!("export-check ok cached={from_cache}")]),
                     Ok((false, _)) => refusal("REFUSED: export-check failed".into()),
                     Err(e) => refusal(e),
@@ -622,8 +623,9 @@ impl LandDuty {
             commit,
             "python3",
             &ask,
+            bounds.call,
             run_lines,
-            |r, c, _t, _a| match export::run_graph_half(r, c, &mut cache) {
+            |r, c, _t, _a| match export::run_graph_half(r, c, &mut cache, bounds.call) {
                 Ok((rc, out)) => GraphJobResult {
                     client_exit: Some(rc),
                     stdout: out,
@@ -643,7 +645,7 @@ impl LandDuty {
             },
             |r, c| {
                 let mut hub_cache = FactsCache::new();
-                export::run_graph_half(r, c, &mut hub_cache).map(|(rc, _)| rc)
+                export::run_graph_half(r, c, &mut hub_cache, bounds.call).map(|(rc, _)| rc)
             },
         );
         match dec {
@@ -659,12 +661,14 @@ impl LandDuty {
         };
         use std::collections::{BTreeMap, BTreeSet};
         let cwd = match check_lane(cwd.to_owned()) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
+        let bounds = super::pushhook::GitBounds::load(self.lander.fab_home());
         let base = rest.first().map(String::as_str).unwrap_or("origin/main");
         let head = rest.get(1).map(String::as_str).unwrap_or("HEAD");
         let res = selection::plan_push_selection(
             &cwd,
             base,
             head,
+            bounds.call,
             |_trees| (Vec::<LaneReceipt>::new(), Vec::new()),
             |_req: &NodeSelectionRequest| {
                 Ok(NodeSelectionAnswer { selected: BTreeSet::new(), plan_reruns: BTreeMap::new() })

@@ -93,106 +93,14 @@ fn reason_of(err: &std::io::Error) -> &'static str {
 
 #[path = "cursor_cache.rs"]
 mod cursor_cache;
-use cursor_cache::CachedCursor;
-
-const CURSOR_MEMO_MAX: usize = 4096;
-const CURSOR_MEMO_MAX_BYTES: usize = 2 << 20;
-type MemoStamp = crate::statkey::Stamp;
-
-type MemoEntry = (MemoStamp, CachedCursor, u64, bool);
-
-#[derive(Default)]
-struct CursorMemo {
-    entries: HashMap<Arc<Path>, MemoEntry>,
-    order: BTreeMap<u64, Arc<Path>>,
-    seq: u64,
-    bytes: usize,
-}
-
-impl CursorMemo {
-    fn cost(path: &Path, cached: &CachedCursor) -> usize { path.as_os_str().len().saturating_add(cached.heap_bytes()) }
-
-    fn get(&mut self, path: &Path, stamp: MemoStamp, settled: bool) -> Option<CachedCursor> {
-        let entry = self.entries.get_mut(path)?;
-        if entry.0 != stamp || !(entry.3 || settled) { return None; }
-        let old = entry.2;
-        self.seq = self.seq.wrapping_add(1);
-        entry.2 = self.seq;
-        if let Some(k) = self.order.remove(&old) { self.order.insert(self.seq, k); }
-        Some(entry.1.clone())
-    }
-
-    fn insert(&mut self, path: &Path, stamp: MemoStamp, cached: CachedCursor, wt: bool) {
-        self.remove(path);
-        let cost = Self::cost(path, &cached);
-        if cost > CURSOR_MEMO_MAX_BYTES { return; }
-        while self.entries.len() >= CURSOR_MEMO_MAX || self.bytes.saturating_add(cost) > CURSOR_MEMO_MAX_BYTES {
-            let Some((_, oldest)) = self.order.pop_first() else { break; };
-            if let Some((_, old_cached, _, _)) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(Self::cost(&oldest, &old_cached));
-            }
-        }
-        let key: Arc<Path> = Arc::from(path);
-        self.seq = self.seq.wrapping_add(1);
-        self.bytes = self.bytes.saturating_add(cost);
-        self.order.insert(self.seq, Arc::clone(&key));
-        self.entries.insert(key, (stamp, cached, self.seq, wt));
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some((_, old_cached, old_seq, _)) = self.entries.remove(path) {
-            self.order.remove(&old_seq);
-            self.bytes = self.bytes.saturating_sub(Self::cost(path, &old_cached));
-        }
-    }
-}
-
-type Memo = Mutex<CursorMemo>;
-
-fn memo() -> &'static Memo {
-    static MEMO: OnceLock<Memo> = OnceLock::new();
-    MEMO.get_or_init(Default::default)
-}
-
-fn read_through_memo_in(target: &Memo, path: &Path) -> std::io::Result<Value> {
-    let st = fs::symlink_metadata(path)?;
-    if !st.file_type().is_file() {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    }
-    let stamp = crate::statkey::stamp_of(&st);
-    let settled = crate::statkey::is_settled(stamp);
-    let invalid = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
-    if let Ok(mut held) = target.lock() {
-        if let Some(cached) = held.get(path, stamp, settled) {
-            drop(held);
-            return cached.to_value();
-        }
-    }
-    let bytes = fleetd_infra::fs::read_regular(path)?;
-    let row: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
-    if settled {
-        let cached = CachedCursor::from_value(&row)?;
-        if let Ok(mut held) = target.lock() { held.insert(path, stamp, cached, false); }
-    }
-    Ok(row)
-}
-
-fn read_through_memo(path: &Path) -> std::io::Result<Value> {
-    read_through_memo_in(memo(), path)
-}
-
-/// Read a cursor JSON object through the stat-validated memo (used by `wake::furthest`).
-pub(crate) fn read_cached_object(path: &Path) -> Option<Map<String, Value>> {
-    if let Ok(Value::Object(map)) = read_through_memo(path) { Some(map) } else { None }
-}
-
-fn forget_in(target: &Memo, path: &Path) {
-    if let Ok(mut held) = target.lock() { held.remove(path); }
-}
-
-fn forget(path: &Path) {
-    forget_in(memo(), path);
-}
+pub(crate) use cursor_cache::{
+    read_cached_object, read_pending_offsets, CursorOffsets, PendingCursorRead,
+};
+use cursor_cache::{
+    forget, memo, read_through_memo, CachedCursor, MemoStamp, CURSOR_MEMO_MAX_BYTES,
+};
+#[cfg(test)]
+use cursor_cache::{forget_in, read_through_memo_in, CursorMemo, Memo, MemoEntry, CURSOR_MEMO_MAX};
 
 pub fn checked(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool) -> (Option<Value>, Option<Fault>) {
     let path = cursor_path(store, room, seat, session, beacon);

@@ -1,6 +1,6 @@
 //! Duty 6 (`HooksDuty`) implementing [`fleetd_infra::duty::Duty`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -168,6 +168,7 @@ const AFTERFX_DRAIN_INTERVAL: Duration = Duration::from_secs(2);
 struct AfterfxWatermark {
     last_drain: Option<Instant>,
     compact: crate::settle::afterfx::CompactWatermark,
+    compact_index: crate::settle::afterfx::CompactIndex,
     retry_backoff: Option<Duration>,
     next_retry_at: Option<Instant>,
     tracked_bytes: u64,
@@ -632,6 +633,56 @@ impl Drop for AfterfxHeld<'_> {
     }
 }
 
+/// Bounded FIFO-evicting key set with O(1) lookup, insert, and eviction.
+/// Keeps `HooksDuty::after_seen` and `HooksDuty::after_done` lock holds O(1) on every post-answer
+/// `settled()` call instead of scanning `after_seen_cap` (4096) heap strings linearly under a
+/// global mutex while `handle_policy()` continues admitting new connections.
+#[derive(Default)]
+struct RingSet {
+    order: VecDeque<Arc<str>>,
+    index: HashSet<Arc<str>>,
+}
+
+impl RingSet {
+    fn contains(&self, key: &str) -> bool {
+        self.index.contains(key)
+    }
+
+    fn insert(&mut self, key: &str, cap: usize) -> bool {
+        if self.index.contains(key) {
+            return false;
+        }
+        let arc: Arc<str> = Arc::from(key);
+        self.index.insert(Arc::clone(&arc));
+        self.order.push_back(arc);
+        let cap = cap.max(1);
+        while self.order.len() > cap {
+            if let Some(old) = self.order.pop_front() {
+                self.index.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        let slots = self
+            .order
+            .capacity()
+            .saturating_add(self.index.capacity())
+            .saturating_mul(std::mem::size_of::<Arc<str>>());
+        let strings: usize = self
+            .order
+            .iter()
+            .map(|s| s.len().saturating_add(2 * std::mem::size_of::<usize>()))
+            .sum();
+        slots.saturating_add(strings) as u64
+    }
+}
+
 /// Duty 6 production server seam plugged into `fleetd-front`.
 pub struct HooksDuty {
     host: ProductionRuleHost,
@@ -639,7 +690,7 @@ pub struct HooksDuty {
     config: HooksDutyConfig,
     inject_config: InjectConfig,
     stats: Mutex<StatsInner>,
-    after_seen: Mutex<VecDeque<String>>,
+    after_seen: Mutex<RingSet>,
     /// Answers staged until the front has tried to write them (`Duty::settled`), oldest first, under their tokens.
     staged: Mutex<VecDeque<StagedEntry>>,
     inflight: AtomicUsize,
@@ -671,7 +722,7 @@ pub struct HooksDuty {
     friction_tasks: Option<Arc<fleetd_tasks::Tasks>>,
     /// Native task-verb and room-post seams for `fleet friction autopilot`, bound by the front composition.
     friction_seams: Option<crate::friction::FrictionSeams>,
-    after_done: Mutex<VecDeque<String>>,
+    after_done: Mutex<RingSet>,
     /// Serializes journal drains against each other. Live settles never take it: a live settle and a drain exclude
     /// each other per key through `afterfx_inflight`, so one slow after-work never queues every other call's
     /// settlement behind it (each call holds its admission slot until its settlement ends: a global lock here
@@ -689,6 +740,10 @@ pub struct HooksDuty {
     /// Live journal appends (a staged settlement, a live settle's terminal mark) share it; a compaction, which rewrites
     /// the file, takes it alone, so no append lands between its read and its replace. Appends never wait on each other.
     afterfx_journal: std::sync::RwLock<()>,
+    /// Brief lock serializing ONLY the page-cache `O_APPEND` write + `CompactIndex::note_append`
+    /// update (never JSON serialization or fsync) so `(dev, ino, disk_len, tail_probe)` stays
+    /// strictly ordered with `after-effects.jsonl` on disk.
+    afterfx_write_mu: Mutex<()>,
     afterfx_last: Mutex<BTreeMap<PathBuf, AfterfxWatermark>>,
     /// Cached attempt counts for currently open failing keys, seeded by `drain_after_work` (or
     /// first live failure) so `settle_delivered` does not re-scan the entire journal per failure.
@@ -702,6 +757,8 @@ pub struct HooksDuty {
     afterfx_compacts: AtomicU64,
     /// Coalesced fsync coordinator for `after-effects.jsonl` appends (moves `sync_all` off the hook reply path).
     afterfx_syncer: Arc<crate::settle::afterfx::Syncer>,
+    /// Bounded slow-lane observer for delivered contextual (JIT/reflex) notes (`relevance.observe_fires`).
+    fire_observer: Arc<crate::fireobserve::FireObserver>,
 }
 
 impl HooksDuty {
@@ -867,7 +924,7 @@ impl HooksDuty {
 
     fn observe(&self, observer: &Observer, call: &DutyCall<'_>, event: Event, payload: &Object, seat: Option<&str>,
                refused: Option<String>) {
-        let Some(seat) = self.resolve_seat(call, payload, seat) else { return };
+        let Some(seat) = seat.filter(|s| !s.is_empty()).map(str::to_owned) else { return };
         let hook_pid = call.request.get("pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok());
         observer(Observed { seat, event: event.as_str().to_owned(), payload: payload.clone(), hook_pid, refused });
     }
@@ -884,17 +941,12 @@ impl HooksDuty {
         self.after_done
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|k| k == key)
+            .contains(key)
     }
 
     fn note_after_done(&self, key: &str) {
         let mut done = self.after_done.lock().unwrap_or_else(|e| e.into_inner());
-        done.push_back(key.to_string());
-        let cap = self.config.after_seen_cap.max(1);
-        while done.len() > cap {
-            done.pop_front();
-        }
+        done.insert(key, self.config.after_seen_cap);
     }
 
     /// One staged answer's hold on its after-work key ends — `settled` found its entry, or the staging
@@ -935,42 +987,68 @@ impl HooksDuty {
         AfterfxClaim::Waited
     }
 
-    fn note_afterfx_self_append(&self, root: &Path, written: Option<u64>) -> bool {
-        if let Some(n) = written {
-            let mut last = self.afterfx_last.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(wm) = last.get_mut(root) {
-                if wm.tracked_bytes_init {
-                    wm.tracked_bytes = wm.tracked_bytes.saturating_add(n);
-                }
+    fn note_afterfx_self_append_row(
+        &self,
+        root: &Path,
+        op: &str,
+        key: &str,
+        rec: &crate::settle::afterfx::AppendedRow,
+    ) {
+        let mut last = self.afterfx_last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wm) = last.get_mut(root) {
+            if wm.tracked_bytes_init {
+                wm.tracked_bytes = wm.tracked_bytes.saturating_add(rec.bytes);
             }
-            true
-        } else {
-            false
+            wm.compact_index.note_append(op, key, rec);
         }
     }
 
     fn journal_afterfx(&self, root: &Path, key: &str, token: &str, s: &Settlement) -> bool {
         self.afterfx_pending_appends.fetch_add(1, Ordering::AcqRel);
-        let written = crate::settle::afterfx::journal_queued(root, key, token, s, &self.afterfx_syncer);
-        let ok = self.note_afterfx_self_append(root, written);
+        let written = crate::settle::afterfx::journal_queued_indexed(
+            root,
+            key,
+            token,
+            s,
+            &self.afterfx_syncer,
+            &self.afterfx_write_mu,
+            |rec| self.note_afterfx_self_append_row(root, "pending", key, rec),
+        );
         self.afterfx_pending_appends.fetch_sub(1, Ordering::Release);
-        ok
+        written.is_some()
     }
 
     fn mark_afterfx(&self, root: &Path, key: &str, token: &str, op: &str, why: Option<&str>) -> bool {
         self.afterfx_pending_appends.fetch_add(1, Ordering::AcqRel);
-        let written = crate::settle::afterfx::mark_queued(root, key, token, op, why, &self.afterfx_syncer);
-        let ok = self.note_afterfx_self_append(root, written);
+        let written = crate::settle::afterfx::mark_queued_indexed(
+            root,
+            key,
+            token,
+            op,
+            why,
+            &self.afterfx_syncer,
+            &self.afterfx_write_mu,
+            |rec| self.note_afterfx_self_append_row(root, op, key, rec),
+        );
         self.afterfx_pending_appends.fetch_sub(1, Ordering::Release);
-        ok
+        written.is_some()
     }
 
     fn fail_afterfx(&self, root: &Path, key: &str, token: &str, n: u64, why: &str, s: &Settlement) -> bool {
         self.afterfx_pending_appends.fetch_add(1, Ordering::AcqRel);
-        let written = crate::settle::afterfx::fail_queued(root, key, token, n, why, s, &self.afterfx_syncer);
-        let ok = self.note_afterfx_self_append(root, written);
+        let written = crate::settle::afterfx::fail_queued_indexed(
+            root,
+            key,
+            token,
+            n,
+            why,
+            s,
+            &self.afterfx_syncer,
+            &self.afterfx_write_mu,
+            |rec| self.note_afterfx_self_append_row(root, "fail", key, rec),
+        );
         self.afterfx_pending_appends.fetch_sub(1, Ordering::Release);
-        ok
+        written.is_some()
     }
 
     pub fn drain_after_work(&self) {
@@ -1139,7 +1217,14 @@ impl HooksDuty {
             return;
         }
         let _alone = self.afterfx_journal.write().unwrap_or_else(|e| e.into_inner());
-        let res = crate::settle::afterfx::compact_with_stats(root, retain, now_epoch);
+        let _write_alone = self.afterfx_write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = {
+            let mut last = self.afterfx_last.lock().unwrap_or_else(|e| e.into_inner());
+            last.get_mut(root)
+                .map(|wm| std::mem::take(&mut wm.compact_index))
+                .unwrap_or_default()
+        };
+        let res = crate::settle::afterfx::compact_with_index(root, retain, now_epoch, &mut index);
         let mtime = res
             .as_ref()
             .and_then(|_| std::fs::metadata(crate::settle::afterfx::path(root)).ok())
@@ -1151,12 +1236,19 @@ impl HooksDuty {
             let mut last = self.afterfx_last.lock().unwrap_or_else(|e| e.into_inner());
             let wm = last.entry(root.to_path_buf()).or_default();
             wm.compact.record(&res, now_instant, now_epoch, mtime);
-            // Under `afterfx_journal.write()` no live appends are in flight, so `res.after_bytes`
-            // is the exact file size on disk.
+            wm.compact_index = index;
+            // Under `afterfx_journal.write()` + `afterfx_write_mu` no live appends are in flight,
+            // so `res.after_bytes` is the exact file size on disk.
             wm.tracked_bytes = res.after_bytes;
             wm.tracked_bytes_init = true;
             wm.tracked_mtime = mtime;
+        } else {
+            let mut last = self.afterfx_last.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(wm) = last.get_mut(root) {
+                wm.compact_index.invalidate();
+            }
         }
+        drop(_write_alone);
         drop(_alone);
     }
 
@@ -1309,13 +1401,18 @@ impl HooksDuty {
             Some(hook) => crate::settle::afterfx::Syncer::with_sync_hook(hook),
             None => crate::settle::afterfx::Syncer::new(),
         });
+        let fire_observer = Arc::new(crate::fireobserve::FireObserver::from_settings(
+            &host.config().global_dir,
+            &host.config().settings,
+            inject_config.clone(),
+        ));
         Self {
             host,
             adapters,
             config: duty_cfg,
             inject_config,
             stats: Mutex::new(StatsInner::default()),
-            after_seen: Mutex::new(VecDeque::new()),
+            after_seen: Mutex::new(RingSet::default()),
             staged: Mutex::new(VecDeque::new()),
             inflight: AtomicUsize::new(0),
             state_root: None,
@@ -1335,18 +1432,20 @@ impl HooksDuty {
             friction_wake: None,
             friction_tasks: None,
             friction_seams: None,
-            after_done: Mutex::new(VecDeque::new()),
+            after_done: Mutex::new(RingSet::default()),
             afterfx_apply: Mutex::new(()),
             afterfx_inflight: Mutex::new(BTreeMap::new()),
             afterfx_staged: Mutex::new(BTreeMap::new()),
             afterfx_retry_owed: AtomicUsize::new(0),
             afterfx_journal: std::sync::RwLock::new(()),
+            afterfx_write_mu: Mutex::new(()),
             afterfx_last: Mutex::new(BTreeMap::new()),
             afterfx_open_attempts: Mutex::new(None),
             afterfx_pending_appends: AtomicUsize::new(0),
             afterfx_scans: AtomicU64::new(0),
             afterfx_compacts: AtomicU64::new(0),
             afterfx_syncer,
+            fire_observer,
         }
     }
 
@@ -1412,9 +1511,16 @@ impl HooksDuty {
         spoken: &str,
         payload: &Object,
         call: &DutyCall<'_>,
-        beside: usize,
-    ) -> Option<String> {
+        cached_checkpoint: &mut Option<Option<crate::adapters::AgyTranscriptCheckpoint>>,
+    ) -> Option<(String, usize)> {
         if !matches!(kind, crate::adapters::AdapterKind::Agy) || spoken != "agy:PreInvocation" {
+            return None;
+        }
+        // Subagents/sidechains never carry powercompact checkpoints; skip before any transcript read.
+        if ["agent_id", "agentId", "isSidechain"]
+            .iter()
+            .any(|k| payload.get(*k).is_some_and(crate::facts::truthy))
+        {
             return None;
         }
         let conv = payload
@@ -1433,19 +1539,26 @@ impl HooksDuty {
         let (peer_env, seat) = self.agy_peer_env_and_seat(payload, call, Some(conv));
         let cfg = self.host.config();
         let live = self.host.live_settings();
-        if !crate::powercompact::Knobs::new(&cfg.global_dir, &live).enabled(&peer_env, seat.as_deref()) {
+        let knobs = crate::powercompact::Knobs::new(&cfg.global_dir, &live)
+            .with_state_root(cfg.front_state_root());
+        if !knobs.enabled(&peer_env, seat.as_deref()) {
             return None;
         }
-        let checkpoint = crate::adapters::agy_transcript_checkpoint(payload);
+        let checkpoint = *cached_checkpoint
+            .get_or_insert_with(|| crate::adapters::agy_transcript_checkpoint(payload));
+        let inline_max = knobs.inline_max_bytes(seat.as_deref());
+        // Owner words always get the full `inline_max` budget untouched (beside = 0); pinned rules yield behind them.
         crate::powercompact::agy_checkpoint_carry(
             &cfg.global_dir,
+            Some(cfg.front_state_root()),
             &live,
             &peer_env,
             payload,
             seat.as_deref(),
             checkpoint,
-            beside,
+            0,
         )
+        .map(|block| (block, inline_max))
     }
 
     fn agy_wake_pinned(
@@ -1454,50 +1567,90 @@ impl HooksDuty {
         spoken: &str,
         payload: &Object,
         call: &DutyCall<'_>,
+        max_alongside: Option<usize>,
+        cached_checkpoint: &mut Option<Option<crate::adapters::AgyTranscriptCheckpoint>>,
     ) -> String {
         if !matches!(kind, crate::adapters::AdapterKind::Agy) || spoken != "agy:PreInvocation" { return String::new(); }
-        let Some(opened) = self.adapters.agy_invocation(payload) else { return String::new(); };
+        let Some(conv) = payload
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return String::new();
+        };
         let cfg = self.host.config();
         let sb = |k: &str, d: bool| cfg.settings.get(k).and_then(Value::as_bool).unwrap_or(d);
         if !sb("hooks.agy_wake_pinned", true) || !sb("inject.enabled", false) { return String::new(); }
         let cap = cfg.settings.get("inject.max_bytes").and_then(Value::as_u64).unwrap_or(200) as usize;
-        if !self.adapters.agy_mark_woken(&opened) { return String::new(); }
+        let home = cfg.environ.get("HOME").map(String::as_str);
+        let seen_dir = crate::settle::inject_seen_dir(&cfg.global_dir, &cfg.settings, home);
+        let checkpoint = *cached_checkpoint
+            .get_or_insert_with(|| crate::adapters::agy_transcript_checkpoint(payload));
+        let heard = crate::settle::prompt::heard_pinned(&seen_dir, conv);
+        let checkpoint_pending = matches!(
+            checkpoint,
+            Some(crate::adapters::AgyTranscriptCheckpoint::Read {
+                latest_checkpoint: Some(cp),
+                ..
+            }) if cp > 0
+                && !matches!(
+                    heard,
+                    Ok(Some(ref prior)) if prior.pinned_checkpoint_covered(cp)
+                )
+        );
+        let opened = self.adapters.agy_invocation(payload);
+        let marked = if checkpoint_pending {
+            self.adapters.agy_forget_conversation(conv);
+            opened.as_ref().is_some_and(|o| self.adapters.agy_mark_woken(o))
+        } else {
+            let Some(ref o) = opened else { return String::new(); };
+            if !self.adapters.agy_mark_woken(o) { return String::new(); }
+            true
+        };
         let began = Instant::now();
         let cwd = payload.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| {
             payload.get("workspacePaths").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).filter(|s| !s.is_empty())
         });
         let Ok(Some(wake)) = self.host.render_agy_wake_pinned(cwd) else {
-            self.adapters.agy_unmark_woken(&opened);
+            if marked {
+                if let Some(ref o) = opened {
+                    self.adapters.agy_unmark_woken(o);
+                }
+            }
             return String::new();
         };
-        if wake.0.is_empty() || wake.0.len() + 1 > cap {
-            self.adapters.agy_unmark_woken(&opened);
+        if wake.0.is_empty()
+            || wake.0.len() + 1 > cap
+            || max_alongside.is_some_and(|room| wake.0.len() > room)
+        {
+            if marked {
+                if let Some(ref o) = opened {
+                    self.adapters.agy_unmark_woken(o);
+                }
+            }
             return String::new();
         }
-        let home = cfg.environ.get("HOME").map(String::as_str);
-        let seen_dir = crate::settle::inject_seen_dir(&cfg.global_dir, &cfg.settings, home);
         let digest = crate::settle::prompt::pinned_digest(&wake.0);
-        let (_peer_env, seat) = self.agy_peer_env_and_seat(payload, call, Some(&opened.0));
+        let (_peer_env, seat) = self.agy_peer_env_and_seat(payload, call, Some(conv));
         let (once_per_context, redeliver_every_turns) =
             self.host.pinned_delivery_policy_for_seat(seat.as_deref());
         let rec = crate::settle::prompt::AgyWakeRecord {
             global_dir: &cfg.global_dir,
             settings: &cfg.settings,
             home,
-            session: &opened.0,
+            session: conv,
             wake: &wake,
             began,
         };
-        let checkpoint = crate::adapters::agy_transcript_checkpoint(payload);
         let mut reset_seen = false;
         if once_per_context {
-            if let Ok(Some(ref prior)) = crate::settle::prompt::heard_pinned(&seen_dir, &opened.0) {
+            if let Ok(Some(ref prior)) = heard {
                 if prior.checkpoint_crossed(checkpoint) {
                     let _removed_seen = crate::sessionstart::forget_seen_only(
                         &cfg.global_dir,
                         &cfg.settings,
                         home,
-                        &opened.0,
+                        conv,
                     );
                     reset_seen = true;
                 } else if prior.is_fresh(&digest, redeliver_every_turns) {
@@ -1549,15 +1702,26 @@ impl HooksDuty {
                     routed = true;
                     (ev, mapped)
                 } else {
-                    let wake = self.agy_wake_pinned(kind, spoken, &raw_payload, call);
+                    let mut cached_checkpoint = None;
                     let carry = self.agy_wake_checkpoint_carry(
                         kind,
                         spoken,
                         &raw_payload,
                         call,
-                        if wake.is_empty() { 0 } else { wake.len() + 2 },
+                        &mut cached_checkpoint,
                     );
-                    let combined = match (carry, wake.is_empty()) {
+                    let max_alongside = carry.as_ref().and_then(|(c, inline_max)| {
+                        (*inline_max > 0).then(|| inline_max.saturating_sub(c.len().saturating_add(2)))
+                    });
+                    let wake = self.agy_wake_pinned(
+                        kind,
+                        spoken,
+                        &raw_payload,
+                        call,
+                        max_alongside,
+                        &mut cached_checkpoint,
+                    );
+                    let combined = match (carry.map(|(c, _)| c), wake.is_empty()) {
                         (Some(c), true) => c,
                         (Some(c), false) => format!("{c}\n\n{wake}"),
                         (None, true) => String::new(),
@@ -1662,6 +1826,19 @@ impl HooksDuty {
             let peer_cwd = call.request.get("cwd").and_then(Value::as_str);
             if let Some(cwd) = peer_cwd.filter(|s| s.starts_with('/')) {
                 norm_payload.insert("cwd".into(), Value::String(cwd.to_owned()));
+            }
+        }
+        // A headless helper's start carries FLEET_HELPER_AGENT (fleetd-seats launch_headless_helper): promote it to the
+        // payload fields a Claude subagent's own hook call carries (agent_id, agent_type), so every rule and fact treats
+        // the helper as a child agent of its seat, never as the seat's main process (beacon, mood, stop holds, carry).
+        if !norm_payload.get("agent_id").is_some_and(json::truthy) {
+            if let Some(agent) = call.request.get("env").and_then(Value::as_object)
+                .and_then(|e| e.get("FLEET_HELPER_AGENT")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                norm_payload.insert("agent_id".into(), Value::String(agent.to_owned()));
+                if !norm_payload.get("agent_type").is_some_and(json::truthy) {
+                    norm_payload.insert("agent_type".into(), Value::String("headless-helper".into()));
+                }
             }
         }
         let payload_bytes = json::encode(&Value::Object(norm_payload.clone())).map_err(|e| {
@@ -1958,7 +2135,7 @@ impl HooksDuty {
             let seat = self.resolve_seat(call, &norm_payload, proved);
             // The seat's event goes to its observer (a hand-over: the memo writer runs on its own thread, after this answer).
             if let Some(observer) = &self.observer {
-                self.observe(observer, call, canonical_event, &norm_payload, proved, refused.clone());
+                self.observe(observer, call, canonical_event, &norm_payload, seat.as_deref(), refused.clone());
             }
             if let Some(on_event) = &self.event_observer {
                 on_event(canonical_event.as_str(), &norm_payload);
@@ -2197,7 +2374,31 @@ impl HooksDuty {
         crate::settle::notary::record(env.global_dir, &live_settings, settlement, seat);
         let record = crate::settle::record::with_git_bin(
             self.host.config().git_bin.as_deref(),
-            || crate::settle::rung_writes(&env, settlement, Some(&key)),
+            || {
+                if settlement.event == Event::UserPromptSubmit {
+                    let ticket = crate::settle::rung_writes_prompt_observed(
+                        &env,
+                        &live_settings,
+                        settlement,
+                        Some(&self.fire_observer),
+                    );
+                    if let Some(ticket) = ticket {
+                        let live_handle = self.host.live_settings_handle();
+                        if self
+                            .after_pool
+                            .try_submit(AfterLane::Slow, move || {
+                                ticket.run(|| crate::fireobserve::observe_enabled(&live_handle.current()));
+                            })
+                            .is_err()
+                        {
+                            self.stats.lock().unwrap_or_else(|e| e.into_inner()).after_busy += 1;
+                        }
+                    }
+                    Ok(())
+                } else {
+                    crate::settle::rung_writes(&env, settlement, Some(&key))
+                }
+            },
         );
         let reset_conv = match settlement.event {
             Event::SessionStart if settlement.after.iter().any(|e| e.op == "sessionstart_boundary") => true,
@@ -2254,15 +2455,7 @@ impl HooksDuty {
     /// twice while a true retry settles once. Bounded by `after_seen_cap`; the after-work keeps no receipt of its own.
     fn first_after(&self, call_id: &str) -> bool {
         let mut seen = self.after_seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.iter().any(|existing| existing == call_id) {
-            return false;
-        }
-        seen.push_back(call_id.to_string());
-        let cap = self.config.after_seen_cap.max(1);
-        while seen.len() > cap {
-            seen.pop_front();
-        }
-        true
+        seen.insert(call_id, self.config.after_seen_cap)
     }
 
     fn handle_after(&self, call: &DutyCall<'_>) -> Result<Value, Refusal> {
@@ -2315,7 +2508,7 @@ impl HooksDuty {
         // Same key as `settle`: an answer made elsewhere settles by its call id and payload digest (crate::settle::settle_key).
         let key = crate::settle::settle_key(&settlement.call_id, &settlement.payload);
         let mut seen = self.after_seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.iter().any(|existing| existing == &key) {
+        if seen.contains(&key) {
             drop(seen);
             self.stats.lock().unwrap_or_else(|e| e.into_inner()).after_only_duplicate += 1;
             return Ok(json!({"duplicate": true}));
@@ -2341,11 +2534,7 @@ impl HooksDuty {
         {
             return Err(Refusal::with("work_saturated", "hook after short queue is saturated"));
         }
-        seen.push_back(key);
-        let cap = self.config.after_seen_cap.max(1);
-        while seen.len() > cap {
-            seen.pop_front();
-        }
+        seen.insert(&key, self.config.after_seen_cap);
         drop(seen);
         self.stats.lock().unwrap_or_else(|e| e.into_inner()).after_only += 1;
         Ok(json!({}))
@@ -2378,6 +2567,7 @@ impl HooksDuty {
             out.insert("interpreter".into(), interpreter());
             out.insert("after_waiting".into(), after_waiting);
             out.insert("after_slow_waiting".into(), after_slow_waiting);
+            out.insert("fire_observation".into(), self.fire_observer.stats());
             out.insert(
                 "afterfx_inflight".into(),
                 json!(self.afterfx_inflight.lock().unwrap_or_else(|e| e.into_inner()).len()),
@@ -2565,7 +2755,7 @@ impl HooksDuty {
         if !self.config.relevance_scorer_enabled {
             return Err(Refusal::with(
                 "scorer_unconfigured",
-                "no relevance scorer is configured (relevance.scorer_url)",
+                "no relevance scorer is configured",
             ));
         }
 
@@ -2704,7 +2894,7 @@ impl Duty for HooksDuty {
         out.push(
             Reading::new("hooks.after_seen", "duty.rs:HooksDuty::after_seen", "hooks.after_seen_cap")
                 .bound(self.config.after_seen_cap)
-                .read(&self.after_seen, |r, seen| r.of(seen.len(), seen)),
+                .read(&self.after_seen, |r, seen| r.entries(seen.len()).bytes(seen.heap_bytes())),
         );
         out.push(Reading::new("hooks.staged", "duty.rs:HooksDuty::staged", "settled or evicted per answer").read(&self.staged, |r, staged| {
             r.entries(staged.len()).bytes((staged.capacity() * std::mem::size_of::<(String, Settlement)>()) as u64)
@@ -2733,6 +2923,20 @@ impl Duty for HooksDuty {
                 out.push(qjs_mod.entries(qjs.modules).bytes(qjs.module_bytes));
             }
         }
+        out.push(
+            Reading::new(
+                "hooks.afterfx.compact_index",
+                "duty.rs:HooksDuty::afterfx_last",
+                "COMPACT_INDEX_MAX_BYTES (16 MiB) write-through after-effects.jsonl compaction index",
+            )
+            .bound(crate::settle::afterfx::COMPACT_INDEX_MAX_ENTRIES)
+            .bound_bytes(crate::settle::afterfx::COMPACT_INDEX_MAX_BYTES as u64)
+            .read(&self.afterfx_last, |r, map| {
+                let entries: usize = map.values().map(|wm| wm.compact_index.entry_count()).sum();
+                let bytes: usize = map.values().map(|wm| wm.compact_index.approx_bytes()).sum();
+                r.entries(entries).bytes(bytes as u64)
+            }),
+        );
         out.push(crate::facts::mood::seats_census_reading());
         out
     }
@@ -4025,5 +4229,290 @@ export function judge(_facts: any, _host: any) {
             started.is_finite() && started > 1_700_000_000.0 && started <= now + 1.0,
             "unexpected started: {started} vs now {now}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn afterfx_steady_state_compaction_rchar_stays_bounded_with_parity_and_invalidation() {
+        fn thread_rchar() -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .expect("/proc/thread-self/io")
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar:"))
+                .and_then(|v| v.trim().parse().ok())
+                .expect("rchar field")
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "g5-afterfx-compaction-rchar-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("rules")).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            json!({
+                crate::settle::afterfx::COMPACT_MIN_BYTES_KEY: 16 * 1024,
+                crate::settle::afterfx::COMPACT_MIN_INTERVAL_KEY: 60,
+                crate::settle::afterfx::COMPACT_BURST_BYTES_KEY: 512 * 1024,
+                crate::settle::afterfx::COMPACT_MAX_INTERVAL_KEY: 300,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut chain = ChainConfig::for_global(&root);
+        chain.rules_dir = Some(root.join("rules"));
+        let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
+
+        let journal_root = duty.journal_root();
+        let file = crate::settle::afterfx::path(&journal_root);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let now_epoch = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(1_800_000_000.0);
+        let t0 = Instant::now();
+        let pad_why = "w".repeat(120);
+        let mut seed = String::with_capacity(3 * 1024 * 1024 + 65536);
+        let mut idx = 0usize;
+        while seed.len() < 3 * 1024 * 1024 {
+            let at = now_epoch - 600.0 + (idx as f64) * 0.001;
+            seed.push_str(
+                &json!({
+                    "op": "done",
+                    "k": format!("seed_{idx:05}"),
+                    "t": format!("t_seed_{idx:05}"),
+                    "why": pad_why,
+                    "at": at
+                })
+                .to_string(),
+            );
+            seed.push('\n');
+            idx += 1;
+        }
+        std::fs::write(&file, &seed).unwrap();
+
+        // Cold pass: seeds watermark (and compaction index once cured).
+        duty.maybe_drain_afterfx_at(t0, now_epoch);
+        assert_eq!(duty.afterfx_compacts.load(Ordering::Relaxed), 0);
+
+        let make_settlement = |cid: &str, payload_blob: &str, at: f64| crate::settle::Settlement {
+            call_id: cid.to_string(),
+            event: Event::PostToolUse,
+            payload: serde_json::json!({
+                "tool_name": "Bash",
+                "tool_response": payload_blob,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            action: String::new(),
+            stderr: String::new(),
+            exit: 0,
+            denied: false,
+            at,
+            after: Vec::new(),
+            friction: Default::default(),
+            reads: None,
+            chat_name: Some("seat-rchar".into()),
+            chat_dir: None,
+            canonical: None,
+        };
+
+        let small_blob = "x".repeat(4096);
+        let burst_blob = "B".repeat(700 * 1024);
+
+        let r0 = thread_rchar();
+        let mut t = t0;
+        let mut ep = now_epoch;
+        for cycle in 0..6usize {
+            if cycle == 2 {
+                // Burst cycle: one huge >64 KiB pending payload followed immediately by done,
+                // triggering burst_cap compaction inside min_interval_s.
+                t += Duration::from_secs(5);
+                ep += 5.0;
+                for j in 0..10usize {
+                    let k = format!("burst_{cycle}_{j}");
+                    let tok = format!("tok_{k}");
+                    let s = make_settlement(&k, &burst_blob, ep);
+                    assert!(duty.journal_afterfx(&journal_root, &k, &tok, &s));
+                    assert!(duty.mark_afterfx(&journal_root, &k, &tok, "done", None));
+                }
+            } else {
+                // Periodic growth cycle: >50% of 3 MiB retained baseline (capped at 512 KiB burst_bytes).
+                t += Duration::from_secs(65);
+                ep += 65.0;
+                for j in 0..140usize {
+                    let k = format!("steady_{cycle}_{j}");
+                    let tok = format!("tok_{k}");
+                    let s = make_settlement(&k, &small_blob, ep);
+                    assert!(duty.journal_afterfx(&journal_root, &k, &tok, &s));
+                    assert!(duty.mark_afterfx(&journal_root, &k, &tok, "done", None));
+                }
+            }
+            duty.maybe_drain_afterfx_at(t, ep);
+        }
+        let warm_rchar = thread_rchar().saturating_sub(r0);
+        assert_eq!(
+            duty.afterfx_compacts.load(Ordering::Relaxed),
+            6,
+            "all 6 cycles must compact after-effects.jsonl"
+        );
+        assert!(
+            warm_rchar < 64 * 1024,
+            "6 warm steady+burst after-effects.jsonl compactions over 3 MiB retained journal read {warm_rchar} B (expected < 64 KiB)"
+        );
+
+        // Verify parity: all seeded + steady + burst keys survived as terminal `done` and zero remain open.
+        let sc = crate::settle::afterfx::scan(&journal_root);
+        assert!(sc.open.is_empty(), "expected 0 open keys after compaction: {:?}", sc.open);
+        assert_eq!(sc.keys.get("seed_00000").and_then(|s| s.terminal.as_deref()), Some("done"));
+        assert_eq!(sc.keys.get("burst_2_9").and_then(|s| s.terminal.as_deref()), Some("done"));
+        assert_eq!(sc.keys.get("steady_5_139").and_then(|s| s.terminal.as_deref()), Some("done"));
+
+        // External append must be preserved on next compaction (invalidates/tails index safely).
+        let ext_k = "external_done_key";
+        assert!(crate::settle::afterfx::mark(&journal_root, ext_k, "tok_ext", "done", None));
+        t += Duration::from_secs(65);
+        ep += 65.0;
+        for j in 0..140usize {
+            let k = format!("post_ext_{j}");
+            let tok = format!("tok_{k}");
+            let s = make_settlement(&k, &small_blob, ep);
+            assert!(duty.journal_afterfx(&journal_root, &k, &tok, &s));
+            assert!(duty.mark_afterfx(&journal_root, &k, &tok, "done", None));
+        }
+        duty.maybe_drain_afterfx_at(t, ep);
+        let sc_ext = crate::settle::afterfx::scan(&journal_root);
+        assert_eq!(
+            sc_ext.keys.get(ext_k).and_then(|s| s.terminal.as_deref()),
+            Some("done"),
+            "external append must survive compaction without loss"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn after_done_and_after_seen_rings_are_idempotent_and_fifo_bounded() {
+        let root = std::env::temp_dir().join(format!(
+            "hooks-ringset-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut duty = HooksDuty::open(&root).expect("open HooksDuty");
+        duty.config.after_seen_cap = 4;
+
+        // Idempotent note_after_done must not push duplicate entries that evict earlier distinct keys.
+        duty.note_after_done("k0");
+        for _ in 0..8 {
+            duty.note_after_done("k1");
+        }
+        assert!(
+            duty.after_done("k0"),
+            "repeated note_after_done for k1 must not evict distinct key k0"
+        );
+        assert!(duty.after_done("k1"));
+
+        // Distinct keys past cap=4 evict strictly FIFO.
+        duty.note_after_done("k2");
+        duty.note_after_done("k3");
+        assert!(duty.after_done("k0"), "cap=4 holds k0..k3");
+        duty.note_after_done("k4");
+        assert!(!duty.after_done("k0"), "k4 must evict oldest key k0");
+        assert!(duty.after_done("k1") && duty.after_done("k4"));
+
+        // first_after tracks uniqueness and FIFO eviction at cap=4.
+        assert!(duty.first_after("s0"));
+        assert!(!duty.first_after("s0"), "duplicate first_after must return false");
+        assert!(duty.first_after("s1"));
+        assert!(duty.first_after("s2"));
+        assert!(duty.first_after("s3"));
+        assert!(!duty.first_after("s0"), "s0 still in cap=4 ring");
+        assert!(duty.first_after("s4"), "s4 evicts s0");
+        assert!(duty.first_after("s0"), "evicted s0 can be inserted again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn helper_agent_env_promotes_agent_id_and_replaces_falsy_agent_type() {
+        let root = std::env::temp_dir().join(format!("g5-hooks-helper-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("rules")).unwrap();
+        std::fs::write(
+            root.join("rules/echo_agent.ts"),
+            r#"
+export const descriptor = {
+  id: "echo-agent",
+  events: ["PreToolUse"],
+  phase: "judge",
+  cost: "cheap",
+  facts: ["payload:agent_id", "payload:agent_type"],
+  effects: [],
+};
+export function judge(_facts: any, host: any) {
+  return {
+    kind: "refuse",
+    reason: `id=${String(host.fact("payload", "agent_id"))} type=${String(host.fact("payload", "agent_type"))}`,
+  };
+}
+"#,
+        )
+        .unwrap();
+        let mut chain = ChainConfig::for_global(&root);
+        chain.rules_dir = Some(root.join("rules"));
+        chain.rungs = vec!["echo-agent".into()];
+        let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
+
+        let call_with = |payload: Value| {
+            let req: Map<String, Value> = json!({
+                "event": "PreToolUse",
+                "payload": payload,
+                "env": { "FLEET_CHAT_NAME": "seat-a", "FLEET_HELPER_AGENT": "helper-seat-a-task-1" }
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let call = DutyCall {
+                op: "hook.policy",
+                request: &req,
+                caller: None,
+                roster: &NoRoster,
+                deadline: Instant::now() + Duration::from_secs(10),
+            };
+            duty.call(&call).unwrap()
+        };
+
+        let null_fields = call_with(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": "/",
+            "tool_input": { "command": "echo hi" },
+            "agent_id": null,
+            "agent_type": null
+        }));
+        let stderr = null_fields.get("stderr").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            stderr.contains("id=helper-seat-a-task-1 type=headless-helper"),
+            "falsy agent_id/agent_type must both be promoted from FLEET_HELPER_AGENT; got: {null_fields}"
+        );
+
+        let existing = call_with(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": "/",
+            "tool_input": { "command": "echo hi" },
+            "agent_id": "sub-99",
+            "agent_type": "Explore"
+        }));
+        let existing_stderr = existing.get("stderr").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            existing_stderr.contains("id=sub-99 type=Explore"),
+            "explicit subagent agent_id/agent_type must not be overwritten; got: {existing}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

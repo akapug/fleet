@@ -22,8 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const RACY_NS: i64 = 2_000_000_000;
+/// The same racy window in unix seconds as an `f64`, for callers whose stamps are
+/// `mtime + mtime_nsec * 1e-9` second values (the settings/override file-stamp checks across the crates).
+/// An invariant of the stamp protocol, never a knob: a file touched inside git's racy-clean window
+/// proves nothing about its contents, so no catalog key may move it.
+pub const RACY_S: f64 = 2.0;
 /// Distinct `(path, slice)` entries the cache holds; past it the least recently read goes.
-const CACHE_MAX_ENTRIES: usize = 1024;
+const CACHE_MAX_ENTRIES: usize = 4096;
 /// Heap bytes the cache may hold across all entries (counted as path + bytes + overhead).
 const CACHE_MAX_BYTES: usize = 64 << 20;
 /// One entry's ceiling: the largest tail slice a reader asks for today is the land phases window

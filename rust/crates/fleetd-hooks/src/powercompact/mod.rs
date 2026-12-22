@@ -21,6 +21,8 @@ pub(crate) mod delegated;
 pub mod fallback;
 mod incident;
 pub(crate) mod owners;
+pub(crate) mod practices;
+pub(crate) use practices::{first_turn_delivered, pending_first_turn, stage_first_turn};
 mod render;
 mod score;
 
@@ -34,7 +36,7 @@ use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
 use fleetd_infra::heap::Reading;
 use serde_json::Value;
 
-pub use attach::{fold_carry, hook_compact, inline_carry, precompact, release, render_manifest, settle_consume, settle_precompact, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
+pub use attach::{fold_carry, hook_compact, inline_carry, precompact, precompact_in, release, render_manifest, settle_consume, settle_precompact, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
 pub(crate) use attach::{agy_checkpoint_carry, delegated_within};
 pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, record_restore, record_withdrawal, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
 pub use incident::{settle_incident, INCIDENT};
@@ -83,33 +85,45 @@ pub fn caller_seat(bound: Option<&crate::Bound>, session: &str, unsigned: impl F
 /// The knobs one call reads: the effective settings and the opt-in file under the fleet global.
 pub struct Knobs<'a> {
     global_dir: &'a Path,
+    state_root: Option<&'a Path>,
     settings: &'a BTreeMap<String, Value>,
-    optin: BTreeMap<String, serde_json::Map<String, Value>>,
+    optin: BTreeMap<String, Value>,
 }
 
 impl<'a> Knobs<'a> {
     pub fn new(global_dir: &'a Path, settings: &'a BTreeMap<String, Value>) -> Self {
-        Knobs { global_dir, settings, optin: load_optin(global_dir) }
+        Knobs { global_dir, state_root: None, settings, optin: load_optin(global_dir) }
     }
 
-    pub fn enabled(&self, environ: &BTreeMap<String, String>, seat: Option<&str>) -> bool {
+    pub fn with_state_root(mut self, state_root: &'a Path) -> Self {
+        self.state_root = Some(state_root);
+        self
+    }
+
+    /// `powercompact.enabled(seat)` with an already-read `harness` (avoids re-reading the seat record when in hand).
+    pub fn enabled_for_harness(&self, environ: &BTreeMap<String, String>, seat: Option<&str>, harness: Option<&str>) -> bool {
         let off = live_settings_doc(self.global_dir)
             .and_then(|v| v.get(ENABLED_SETTING).and_then(Value::as_bool))
             .or_else(|| self.settings.get(ENABLED_SETTING).and_then(Value::as_bool));
         if off == Some(false) { return false; }
-        environ.get(ENV_ENABLE).map(String::as_str) == Some("1")
-            || seat.map(str::trim).filter(|s| !s.is_empty()).is_some_and(|s| self.optin.contains_key(s))
+        if environ.get(ENV_ENABLE).map(String::as_str) == Some("1") { return true; }
+        let Some(seat) = seat.map(str::trim).filter(|s| !s.is_empty()) else { return false; };
+        let entry = fleetd_seats::carryoptin::entry_for(&self.optin, seat);
+        fleetd_seats::carryoptin::power_compact(entry, harness)
     }
 
-    /// `optin_seats`: the seats the opt-in file names.
-    fn optin_seats(&self) -> impl Iterator<Item = &String> {
-        self.optin.keys()
+    pub fn enabled(&self, environ: &BTreeMap<String, String>, seat: Option<&str>) -> bool {
+        let harness = seat
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| fleetd_seats::carryoptin::record_harness(self.state_root, self.global_dir, s));
+        self.enabled_for_harness(environ, seat, harness.as_deref())
     }
 
-    /// A per-seat integer option (never a bool).
+    /// A per-seat integer option (never a bool) from the entry's object, when the entry is one.
     fn seat_int(&self, seat: Option<&str>, key: &str) -> Option<i64> {
         let seat = seat.map(str::trim).filter(|s| !s.is_empty())?;
-        self.optin.get(seat)?.get(key).filter(|v| !v.is_boolean()).and_then(Value::as_i64)
+        fleetd_seats::carryoptin::entry_for(&self.optin, seat)?.get(key).filter(|v| !v.is_boolean()).and_then(Value::as_i64)
     }
 
     fn setting_int(&self, key: &str) -> Option<i64> {
@@ -123,8 +137,34 @@ impl<'a> Knobs<'a> {
             .map_or(DEFAULT_INLINE_MAX_BYTES, |v| v as usize)
     }
 
+    /// The carry bound: the entry (a bare number or the object's `max_carry_bytes`), else the seat family's word in
+    /// `powercompact.optin_default_bytes` (native seats with no family inherit `seats.native_family`), else the `*`
+    /// word, else the default.
     fn carry_max_bytes(&self, seat: Option<&str>) -> usize {
-        self.seat_int(seat, "max_carry_bytes").filter(|v| *v > 0).map_or(DEFAULT_CARRY_MAX_BYTES, |v| v as usize)
+        let seat = seat.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(seat) = seat {
+            if let Some(b) = fleetd_seats::carryoptin::entry_bound(fleetd_seats::carryoptin::entry_for(&self.optin, seat)) {
+                return b as usize;
+            }
+        }
+        let (harness, rec_family) = seat
+            .map(|s| fleetd_seats::carryoptin::record_words(self.state_root, self.global_dir, s))
+            .unwrap_or((None, None));
+        let family = rec_family.or_else(|| {
+            (harness.as_deref() == Some("claude-native")).then(|| {
+                self.settings
+                    .get("seats.native_family")
+                    .or_else(|| crate::facts::catalog_default("seats.native_family"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_owned)
+            }).flatten()
+        });
+        let words = self.settings.get(fleetd_seats::carryoptin::OPTIN_BYTES_KEY)
+            .or_else(|| crate::facts::catalog_default(fleetd_seats::carryoptin::OPTIN_BYTES_KEY));
+        fleetd_seats::carryoptin::bound_from_words(words, family.as_deref())
+            .map_or(DEFAULT_CARRY_MAX_BYTES, |v| v as usize)
     }
 
     fn tail_window_s(&self, seat: Option<&str>) -> i64 {
@@ -197,25 +237,11 @@ fn live_settings_doc(global_dir: &Path) -> Option<Arc<Value>> {
 }
 
 /// `_load_optin`: `{seat: options}` from a list of names or an object of per-seat options; {} on any fault.
-fn load_optin(global_dir: &Path) -> BTreeMap<String, serde_json::Map<String, Value>> {
+fn load_optin(global_dir: &Path) -> BTreeMap<String, Value> {
     let Ok(bytes) = fleetd_infra::fs::read_regular(&store_dir(global_dir).join(OPTIN_FILE)) else { return BTreeMap::new() };
-    // A file that still names a seat by a former name opts in the seat that name became: a rename moves the file's entry
-    // (seats.rename_keyed_state_files), and this read covers the entry nobody moved. The current name's own entry
-    // wins, an explicit false included, so the alias merge comes before the false/null filter.
-    let entries = optin_entries(&bytes);
-    fleetd_seats::record::by_current_name(global_dir, entries, |v| !matches!(v, Value::Bool(false) | Value::Null))
-        .into_iter()
-        .map(|(k, v)| (k, if let Value::Object(m) = v { m } else { Default::default() }))
-        .collect()
-}
-
-/// The opt-in file's `(name, entry)` pairs, unfiltered: a list names seats (each `true`), an object maps them.
-fn optin_entries(bytes: &[u8]) -> Vec<(String, Value)> {
-    match fleetd_infra::json::decode::<Value>(bytes) {
-        Ok(Value::Array(items)) => items.iter().filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), Value::Bool(true))).collect(),
-        Ok(Value::Object(map)) => map.into_iter().filter(|(k, _)| !k.trim().is_empty()).collect(),
-        _ => Vec::new(),
-    }
+    // Entries are kept as written, false/null included (the rule reads them: false opts out); a former name resolves to
+    // the seat it became (crate::carryoptin::optin_entries over by_current_name: the current name's own entry wins).
+    fleetd_seats::carryoptin::optin_entries(global_dir, &bytes).unwrap_or_default()
 }
 
 fn store_dir(global_dir: &Path) -> PathBuf {
@@ -368,6 +394,7 @@ pub(crate) fn census() -> Vec<Reading> {
     let mut out = vec![text];
     out.extend(owners::census());
     out.extend(fallback::census());
+    out.extend(delegated::census());
     out
 }
 
@@ -504,6 +531,74 @@ mod tests {
         assert!(Knobs::new(&dir, &on).enabled(&env, Some("seat-b")), "env still carries");
         assert!(!Knobs::new(&dir, &on).enabled(&BTreeMap::new(), Some("seat-b")), "no opt-in, no env: no carry");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_seat_is_power_compact_by_default_hooks_knobs() {
+        let dir = std::env::temp_dir().join(format!("g5-pc-default-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(store_dir(&dir)).unwrap();
+        let front = dir.join("fleetd-front");
+        fs::create_dir_all(front.join("seats")).unwrap();
+        for (seat, harness, family) in [
+            ("quill-native", "claude-native", "zeta"),
+            ("quill-proxy", "claude-proxy", "eta"),
+            ("quill-out", "claude-native", "zeta"),
+            ("quill-num", "claude-proxy", "eta"),
+            ("quill-vendor", "vendor-cli", "zeta"),
+        ] {
+            let rec = json!({"seat": seat, "harness": harness, "family": family});
+            fleetd_seats::record::put_map(&fleetd_seats::record::Register::new(front.join("seats"), front.join("seats")), seat, &mut rec.as_object().cloned().unwrap()).unwrap();
+        }
+        let file = json!({"quill-out": false, "quill-num": 16384, "quill-kept": {"max_carry_bytes": 4096}});
+        let mut settings = BTreeMap::new();
+        settings.insert("powercompact.optin_default_bytes".to_owned(), json!(["zeta=32768", "*=65536"]));
+        let env = BTreeMap::new();
+        let mut wrong = Vec::new();
+        for (label, written) in [("file names others", true), ("file absent", false)] {
+            let path = store_dir(&dir).join(OPTIN_FILE);
+            if written { fs::write(&path, file.to_string()).unwrap(); } else { let _ = fs::remove_file(&path); }
+            let knobs = Knobs::new(&dir, &settings);
+            let mut want_on = vec![("quill-native", true), ("quill-proxy", true), ("quill-vendor", false)];
+            if written { want_on.extend([("quill-out", false), ("quill-num", true)]); }
+            for (seat, want) in want_on {
+                let got = knobs.enabled(&env, Some(seat));
+                if got != want { wrong.push(format!("{label}: {seat} power-compact {got}, want {want}")); }
+            }
+            let mut want_bound = vec![("quill-native", 32768), ("quill-proxy", 65536)];
+            if written { want_bound.extend([("quill-num", 16384), ("quill-kept", 4096)]); }
+            for (seat, want) in want_bound {
+                let got = knobs.carry_max_bytes(Some(seat));
+                if got != want { wrong.push(format!("{label}: {seat} carry bound {got}, want {want}")); }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "a Claude seat is power-compact by default, the file only overrides: {wrong:#?}");
+    }
+
+    #[test]
+    fn case_insensitive_override_and_native_family_fallback_in_hooks_knobs() {
+        let dir = std::env::temp_dir().join(format!("g5-pc-case-native-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(store_dir(&dir)).unwrap();
+        let front = dir.join("fleetd-front");
+        fs::create_dir_all(front.join("seats")).unwrap();
+        fleetd_seats::record::put_map(&fleetd_seats::record::Register::new(front.join("seats"), front.join("seats")), "quill-case-out", &mut json!({"seat": "quill-case-out", "harness": "claude-native", "family": "zeta"}).as_object().cloned().unwrap()).unwrap();
+        fleetd_seats::record::put_map(&fleetd_seats::record::Register::new(front.join("seats"), front.join("seats")), "quill-case-num", &mut json!({"seat": "quill-case-num", "harness": "claude-proxy", "family": "eta"}).as_object().cloned().unwrap()).unwrap();
+        fleetd_seats::record::put_map(&fleetd_seats::record::Register::new(front.join("seats"), front.join("seats")), "quill-legacy-native", &mut json!({"seat": "quill-legacy-native", "harness": "claude-native"}).as_object().cloned().unwrap()).unwrap();
+        fs::write(store_dir(&dir).join(OPTIN_FILE), json!({"QUILL-CASE-OUT": false, "QUILL-CASE-NUM": 16384}).to_string()).unwrap();
+        let mut settings = BTreeMap::new();
+        settings.insert("powercompact.optin_default_bytes".to_owned(), json!(["claude=32768", "*=65536"]));
+        settings.insert("seats.native_family".to_owned(), json!("claude"));
+        let knobs = Knobs::new(&dir, &settings);
+        let env = BTreeMap::new();
+        let out_enabled = knobs.enabled(&env, Some("quill-case-out"));
+        let num_bound = knobs.carry_max_bytes(Some("quill-case-num"));
+        let legacy_bound = knobs.carry_max_bytes(Some("quill-legacy-native"));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!out_enabled, "case-insensitive false must opt out a Claude seat");
+        assert_eq!(num_bound, 16384, "case-insensitive numeric entry must set carry bound");
+        assert_eq!(legacy_bound, 32768, "legacy claude-native record without family must inherit seats.native_family");
     }
 
     #[test]

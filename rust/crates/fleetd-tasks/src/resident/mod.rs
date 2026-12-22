@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod agreedowed;
 pub mod asks;
+pub mod autoqueue;
 pub mod follows;
 pub mod goalround;
 pub mod helperpool;
@@ -15,6 +17,7 @@ pub mod laneend;
 pub mod lanefill;
 pub mod lanespawn;
 pub mod placebook;
+pub mod placer;
 pub mod pushretry;
 pub mod ownerwait;
 pub mod rowclock;
@@ -60,7 +63,7 @@ pub fn values_arc(root: &Path) -> Arc<Map<String, Value>> {
             let stamp: SettingsStamp = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
             let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
             let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-            Some((stamp, now - changed >= 2.0))
+            Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
         }
         Ok(_) => return Arc::new(Map::new()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Arc::new(Map::new()),

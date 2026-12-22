@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub type TaskRows = Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>;
 
 pub const TASKS_NOT_BOUND: &str = "no task ledger is bound to this console";
-const WORK_KEYS: &[&str] = &["id", "title", "owner", "priority", "ts", "labels", "continued_as", "verdict", "successor"];
+const WORK_KEYS: &[&str] = &["id", "title", "owner", "priority", "ts", "labels", "continued_as", "verdict", "successor", "intent"];
 const SEATS_DOWN_SHOWN: &[&str] = &["Cut off", "Crashed", "Gone", "Paused", "Unattended"];
 const SEATS_PROVEN_DOWN: &[&str] = &["Cut off", "Crashed"];
 const SEATS_RESTING: &[&str] = &["Paused"];
@@ -116,7 +116,7 @@ fn release_fact() -> Value {
         return json!({"state": "unknown", "why": "this process's executable path did not read"});
     };
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
-    let manifest = fleetd_infra::fs::read_no_follow(&root.join("artifact-manifest.json"), 1 << 20, false).ok().and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok());
+    let manifest = crate::backing::read_cached_bounded_bytes(&root.join("artifact-manifest.json"), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let commit = manifest.as_ref().and_then(|m| m.get("commit")).and_then(Value::as_str).map(str::to_owned).unwrap_or(name);
     json!({"state": "ok", "commit": commit, "path": root.display().to_string()})
 }
@@ -169,10 +169,8 @@ fn on_you_fact(decisions: Option<&DecisionStore>) -> Value {
 
 fn chat_fact(chat: Option<&ChatPage>, settings: &ConsoleSettings) -> Value {
     let Some(chat) = chat else { return json!({"state": "unknown", "why": "the chat store is not bound to this console"}) };
-    let (_, data) = chat.read("", &Map::new(), settings);
-    let newest = data["rooms"].as_array().into_iter().flatten().find(|r| r["age_s"].is_i64())
-        .map_or(Value::Null, |r| json!({"room": r["room"], "age_s": r["age_s"]}));
-    json!({"state": "ok", "rooms": data["count"], "rows": data["rows_total"], "not_indexed": data["not_indexed"], "newest": newest})
+    let data = chat.tile_summary(settings);
+    json!({"state": "ok", "rooms": data["rooms"], "rows": data["rows"], "not_indexed": data["not_indexed"], "newest": data["newest"]})
 }
 
 fn unknown_fact(why: impl AsRef<str>) -> Value { json!({"state": "unknown", "why": why.as_ref()}) }
@@ -295,7 +293,7 @@ pub(crate) fn read_home(
     facts.insert("pages".into(), crate::registry::pages_json());
     facts.insert("page_groups".into(), crate::registry::page_groups_json());
     facts.insert("experimental_pages".into(), crate::registry::experimental_pages_json());
-    if let Some(Value::Object(obj)) = fleetd_infra::fs::read_no_follow(&store.run_path("artifact-manifest.json"), 1 << 20, false).ok().and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok()) {
+    if let Some(Value::Object(obj)) = crate::backing::read_cached_bounded_bytes(&store.run_path("artifact-manifest.json"), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
         if let Some(notes @ Value::Array(_)) = obj.get("notes") { facts.insert("notes".into(), notes.clone()); }
         if let (Some(art), Some(rel)) = (obj.get("artifact").and_then(Value::as_str).filter(|s| !s.is_empty()), facts.get_mut("release").and_then(Value::as_object_mut)) { rel.insert("artifact".into(), json!(art)); }
     }
@@ -395,7 +393,7 @@ pub(crate) fn draw_home(data: &PageData, door: Option<&str>) -> String {
         let (pools, spent, unread) = (n(&s["pools"]), n(&s["spent"]), n(&s["unread"]));
         (big, format!("{name}{says}; {pools} pool{}, {spent} spent, {unread} not read", if pools == 1 { "" } else { "s" }), spent > 0 || sh.is_none())
     }));
-    tiles.push_str(&opt_tile("/roster", "Fleet mood", &f["mood"], |m| {
+    tiles.push_str(&opt_tile("/seats", "Fleet mood", &f["mood"], |m| {
         let low = n(&m["counts"]["1"]) + n(&m["counts"]["2"]);
         (mood_counts(&m["counts"]), format!("of the roster's {} seats: {} stale, {} no reading; each seat's face and its capability dots on the Agent roster", n(&m["seats"]), n(&m["stale"]), n(&m["no_reading"])), low > 0)
     }));

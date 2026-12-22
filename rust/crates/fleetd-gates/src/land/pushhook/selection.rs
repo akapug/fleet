@@ -58,6 +58,7 @@ pub fn lane_read<F>(
     base: &str,
     head: &str,
     head_tree: &str,
+    bound: Duration,
     mut covers_of: F,
 ) -> Result<LaneRead, String>
 where
@@ -72,17 +73,17 @@ where
     let mut trees: BTreeMap<String, String> = BTreeMap::new();
     trees.insert(head_tree.to_owned(), head.to_owned());
 
-    let parents_ran = git::run(repo, &["rev-list", "--parents", "-n", "1", "--end-of-options", head], Duration::from_secs(60), &[]);
+    let parents_ran = git::run(repo, &["rev-list", "--parents", "-n", "1", "--end-of-options", head], bound, &[]);
     if parents_ran.ok() {
         for parent in parents_ran.out.split_whitespace().skip(1) {
             if !is_oid(parent) {
                 continue;
             }
-            let held = git::run(repo, &["merge-base", "--is-ancestor", "--end-of-options", parent, base], Duration::from_secs(60), &[]).ok();
+            let held = git::run(repo, &["merge-base", "--is-ancestor", "--end-of-options", parent, base], bound, &[]).ok();
             if held {
                 continue;
             }
-            let ptree_ran = git::run(repo, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{parent}^{{tree}}")], Duration::from_secs(60), &[]);
+            let ptree_ran = git::run(repo, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{parent}^{{tree}}")], bound, &[]);
             let ptree = git::py_strip(&ptree_ran.out).to_owned();
             if ptree_ran.ok() && is_oid(&ptree) {
                 trees.entry(ptree).or_insert_with(|| parent.to_owned());
@@ -100,7 +101,7 @@ where
     let mut bases = BTreeMap::new();
     for commit in by_commit.keys() {
         if commit != head && valid_rev(commit) {
-            let mb_ran = git::run(repo, &["merge-base", "--end-of-options", commit, base], Duration::from_secs(60), &[]);
+            let mb_ran = git::run(repo, &["merge-base", "--end-of-options", commit, base], bound, &[]);
             let mb = git::py_strip(&mb_ran.out).to_owned();
             if mb_ran.ok() && is_oid(&mb) {
                 bases.insert(commit.clone(), mb);
@@ -133,6 +134,7 @@ pub fn plan_push_selection<R, N, H>(
     repo: &Path,
     base: &str,
     head: &str,
+    bound: Duration,
     read_receipts: R,
     run_node_selection: N,
     mut hub_rerun_fallback: H,
@@ -148,14 +150,14 @@ where
     if !valid_rev(head) {
         return Err(format!("invalid head revision {head:?}"));
     }
-    let tree_ran = git::run(repo, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{head}^{{tree}}")], Duration::from_secs(60), &[]);
+    let tree_ran = git::run(repo, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{head}^{{tree}}")], bound, &[]);
     let head_tree = git::py_strip(&tree_ran.out).to_owned();
     if !tree_ran.ok() || !is_oid(&head_tree) {
         return Err(format!("rev-parse {head}^{{tree}} failed"));
     }
 
     // Step 1: read lane receipts BEFORE selection.
-    let lane_got = lane_read(repo, base, head, &head_tree, read_receipts)?;
+    let lane_got = lane_read(repo, base, head, &head_tree, bound, read_receipts)?;
     let extra_plans = lane_plans(&lane_got);
 
     // Step 2: run selection on the node carrying the lane rerun plans.
@@ -263,7 +265,7 @@ mod hardening_w3_tests {
         let head = git(&["rev-parse", "HEAD"]);
         let tree = git(&["rev-parse", "HEAD^{tree}"]);
 
-        let res = lane_read(&repo, &head, "--all", &tree, |_| (Vec::new(), Vec::new()));
+        let res = lane_read(&repo, &head, "--all", &tree, Duration::from_secs(60), |_| (Vec::new(), Vec::new()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err(), "lane_read accepted --all option injection as head: {res:?}");
     }

@@ -1579,7 +1579,7 @@ fn transcript_size(store: &BackingStore, rec: &Value, session: &str) -> Option<u
 }
 
 fn read_sessions(store: &BackingStore, primary: PathBuf) -> PageData {
-    doc_or(store, "session catalog", primary, |p| {
+    let mut data = doc_or(store, "session catalog", primary, |p| {
         let (mut by_id, mut bytes, mut seat_meta) = (BTreeMap::new(), 0u64, BTreeMap::<String, (String, String, String)>::new());
         let (hdir, sdir) = (store.root().join("harness-sessions"), store.root().join("seats"));
         if let Ok((items, b)) = read_dir_vals(store, &sdir) {
@@ -1618,7 +1618,29 @@ fn read_sessions(store: &BackingStore, primary: PathBuf) -> PageData {
         }
         if by_id.is_empty() { unknown_doc("session catalog", p, &ReadError::NotFound) }
         else { ready_doc("session catalog", if hdir.is_dir() { &hdir } else { &sdir }, bytes, json!({"state": "ok", "sessions": by_id.into_values().collect::<Vec<_>>()})) }
-    })
+    });
+    // Classify once per catalog refresh, not per query. Keep every row for ?synthetic=1
+    // and carry only the flag, never the estate's settings, into the cached document.
+    if let Some(doc) = data.facts.get_mut("document") {
+        let rows = if doc.is_array() { Some(doc) } else if doc.get("sessions").is_some_and(Value::is_array) {
+            doc.get_mut("sessions")
+        } else {
+            doc.get_mut("rows")
+        };
+        if let Some(rows) = rows.and_then(Value::as_array_mut) {
+            const KEY: &str = "sessions.synthetic_title_prefixes";
+            let settings = EstateSettings::read(store).ok();
+            let prefixes = settings.as_ref().and_then(|s| s.get(KEY)).and_then(Value::as_array)
+                .or_else(|| SHIPPED_FLEET["keys"][KEY]["default"].as_array());
+            let prefixes: Vec<_> = prefixes.into_iter().flatten().filter_map(Value::as_str).filter(|p| !p.is_empty()).collect();
+            for row in rows {
+                if prefixes.iter().any(|p| sv(row, "title").starts_with(*p)) {
+                    row["synthetic"] = Value::Bool(true);
+                }
+            }
+        }
+    }
+    data
 }
 
 fn is_hex40(s: &str) -> bool {
@@ -1962,8 +1984,7 @@ pub(crate) fn read_features(store: &BackingStore) -> PageData {
 const CONFIG_DISABLED_SUFFIX: &str = ".disabled";
 const CONFIG_DEFAULT_SKILL_HOMES: &[&str] = &["~/.claude/skills", "~/.claude-homes/*/skills"];
 const CONFIG_DEFAULT_HOOK_HOMES: &[&str] = &[
-    "~/.claude", "~/.claude-homes/*", "~/.config/orca/claude-profiles/*/home",
-    "{fleet_home}/fleet-claude-home", "{fleet_home}/_global/seats/*/claude",
+    "{fleet_home}/fleet-claude-home", "{fleet_home}/homes/*", "{fleet_home}/_global/seats/*/claude",
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
 const CONFIG_HOME_FILES: &[(&str, &str)] = &[("settings.json", "settings"), ("CLAUDE.md", "memory"), ("AGENTS.md", "memory")];

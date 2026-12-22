@@ -7,6 +7,7 @@ use crate::nativejoin::{session_busy, WaitFence};
 use crate::roster::aliases_for;
 use crate::store::{slug, ChatStore, DM_PREFIX};
 use crate::types::ChatRow;
+use fleetd_infra::time::{instant_now, park_for};
 use fleetd_infra::{crypto, duty::Refusal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -827,7 +828,7 @@ impl WakePlane {
         if seat.is_empty() { return Err(map_err(ChatError::InvalidInput("seat cannot be empty".into()))); }
         let seat_lower = seat.to_lowercase();
         let cutoff = deadline.checked_sub(Duration::from_millis(200)).unwrap_or(deadline);
-        let start = Instant::now();
+        let start = instant_now();
         let park_until = if fence.is_some() {
             let reserve = Duration::from_millis(store.settings().usize("chat.wait_final_fence_reserve_ms") as u64);
             cutoff.checked_sub(reserve).unwrap_or(start).max(start)
@@ -908,10 +909,10 @@ impl WakePlane {
             let names_vec: Vec<String> = my_names.iter().cloned().collect();
             // Acquire before the final watch drain and scan, never while the waiter is parked. Keep it
             // across a retry of that look, so its negative answer and any offered ring use the same binding.
-            if let Some(fence) = fence.filter(|_| final_guard.is_none() && Instant::now() >= end) {
+            if let Some(fence) = fence.filter(|_| final_guard.is_none() && instant_now() >= end) {
                 final_guard = Some(fence.hold(store, cutoff)?);
             }
-            if final_guard.is_some() && Instant::now() >= cutoff {
+            if final_guard.is_some() && instant_now() >= cutoff {
                 return Err(session_busy());
             }
             if let Some(w) = watch.filter(|w| w.watched()) {
@@ -978,7 +979,7 @@ impl WakePlane {
                 if read_names() != my_names {
                     // A follow has no fence cutoff. At the end of its hold, carry the incomplete
                     // scan to the next call instead of retrying past the deadline under churn.
-                    if fence.is_none() && Instant::now() >= end {
+                    if fence.is_none() && instant_now() >= end {
                         return Ok(WaitOutcome::empty(format!("{tok}:more"), self.instance.clone(), false, None, true));
                     }
                     armed_pass = is_arm;
@@ -1037,7 +1038,7 @@ impl WakePlane {
                     held_rooms.extend(found.iter().map(|f| f.room.clone()));
                     if let Ok(mut guard) = self.state.lock() { guard.set_held_rooms(held_key.clone(), held_rooms.clone()); }
                     let floor = fleetd_infra::time::safe_duration_secs(settings.number("chat.wake_min_recheck_s").max(0.0));
-                    recheck_at = look.recheck.map(|r| Instant::now() + fleetd_infra::time::safe_duration_secs((r - now_s).max(0.0)).max(floor));
+                    recheck_at = look.recheck.map(|r| instant_now() + fleetd_infra::time::safe_duration_secs((r - now_s).max(0.0)).max(floor));
                 }
                 if let Some(digest) = scan.digest {
                     // An unread window stays this seat's (:more walks every room again); held rooms persist on the plane
@@ -1049,7 +1050,7 @@ impl WakePlane {
                     });
                 }
                 if !held_now && scan.has_more {
-                    if Instant::now() >= end && (fence.is_none() || final_guard.is_some()) {
+                    if instant_now() >= end && (fence.is_none() || final_guard.is_some()) {
                         return Ok(WaitOutcome::empty(format!("{tok}:more"), self.instance.clone(), false, None, true));
                     }
                     continue;
@@ -1057,7 +1058,7 @@ impl WakePlane {
             }
 
             base_token = Some(tok.clone());
-            let now = Instant::now();
+            let now = instant_now();
             if now >= end {
                 if fence.is_some() && final_guard.is_none() {
                     continue;
@@ -1073,14 +1074,14 @@ impl WakePlane {
                         continue;
                     }
                 }
-                if final_guard.is_some() && Instant::now() >= cutoff {
+                if final_guard.is_some() && instant_now() >= cutoff {
                     return Err(session_busy());
                 }
                 return Ok(WaitOutcome::empty(tok, self.instance.clone(), false, None, true));
             }
             let guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
             let park_until = recheck_at.map_or(end, |r| r.min(end));
-            let _ = self.cond.wait_timeout_while(guard, park_until.saturating_duration_since(now), |g| {
+            let _ = self.cond.wait_timeout_while(guard, park_for(park_until.saturating_duration_since(now)), |g| {
                 g.generation == mine_gen
                     && g.is_current(seat_lower, &req.kind, mark)
                     && !g.is_retired(waiter_id)
@@ -1467,10 +1468,7 @@ fn is_service_sender(settings: &crate::settings::Settings, row: &Map<String, Val
     if from.is_empty() {
         return false;
     }
-    if crate::store::is_machine(from) || row.get("closes").is_some_and(|v| !v.is_null()) {
-        return true;
-    }
-    settings.words("chat.wait.service_senders").iter().any(|s| s.trim().eq_ignore_ascii_case(from))
+    crate::store::is_service_name(settings, from) || row.get("closes").is_some_and(|v| !v.is_null())
 }
 
 fn classify_wake_kind(settings: &crate::settings::Settings, room: &str, row: &Map<String, Value>, names: &[String]) -> &'static str {

@@ -16,9 +16,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Maximum entries retained in [`MCP_DOC_CACHE`].
-const MCP_DOC_CACHE_MAX_ENTRIES: usize = 256;
-/// Maximum estimated resident heap bytes retained in [`MCP_DOC_CACHE`] (16 MiB).
-const MCP_DOC_CACHE_MAX_BYTES: usize = 16 << 20;
+const MCP_DOC_CACHE_MAX_ENTRIES: usize = 512;
+/// Maximum estimated resident heap bytes retained in [`MCP_DOC_CACHE`] (32 MiB).
+const MCP_DOC_CACHE_MAX_BYTES: usize = 32 << 20;
 /// Maximum raw document bytes eligible for caching (4 MiB).
 const MCP_DOC_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
 /// Racy-clean guard window in nanoseconds (2s): files modified within this window are read fresh
@@ -215,6 +215,63 @@ pub const RESTRICTIONS: [&str; 3] = ["disabledMcpServers", "deniedMcpServers", "
 
 pub const HOME_KEY: &str = "mcp.home_inventories";
 
+/// Strip unrelated Claude Code state (`tipsHistory`, `projects[*].history`, feature-flag caches)
+/// from `.claude.json` before caching so 100+ seats' ~300 KiB user files occupy ~0.15 MiB instead
+/// of overflowing `MCP_DOC_CACHE`, while preserving every key `mcp.rs` inspects (`mcpServers`,
+/// `RESTRICTIONS`, `oauthAccount.emailAddress`, and per-project `mcpServers` + `RESTRICTIONS` or
+/// non-object shape errors).
+fn project_claude_json(mut map: Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for key in ["mcpServers", "disabledMcpServers", "deniedMcpServers", "allowedMcpServers"] {
+        if let Some(val) = map.remove(key) {
+            out.insert(key.to_owned(), val);
+        }
+    }
+    if let Some(oa) = map.remove("oauthAccount") {
+        let kept = match oa {
+            Value::Object(mut obj) => {
+                let mut slim = Map::new();
+                if let Some(email) = obj.remove("emailAddress") {
+                    slim.insert("emailAddress".to_owned(), email);
+                }
+                Value::Object(slim)
+            }
+            other => other,
+        };
+        out.insert("oauthAccount".to_owned(), kept);
+    }
+    if let Some(projects) = map.remove("projects") {
+        let kept = match projects {
+            Value::Object(projs) => {
+                let mut slim_projs = Map::new();
+                for (proj_key, proj_val) in projs {
+                    match proj_val {
+                        Value::Object(mut local) => {
+                            let mut slim_local = Map::new();
+                            for k in ["mcpServers", "disabledMcpServers", "deniedMcpServers", "allowedMcpServers"] {
+                                if let Some(v) = local.remove(k) {
+                                    slim_local.insert(k.to_owned(), v);
+                                }
+                            }
+                            if !slim_local.is_empty() {
+                                slim_projs.insert(proj_key, Value::Object(slim_local));
+                            }
+                        }
+                        Value::Null => {}
+                        other => {
+                            slim_projs.insert(proj_key, other);
+                        }
+                    }
+                }
+                Value::Object(slim_projs)
+            }
+            other => other,
+        };
+        out.insert("projects".to_owned(), kept);
+    }
+    out
+}
+
 /// One document read: `document(path, limit, missing=)`.
 ///
 /// Backed by [`MCP_DOC_CACHE`] (racy-clean, stat-keyed, ancestor-symlink-verified, bounded, registered
@@ -261,8 +318,9 @@ fn document(path: &Path, limit: u64, missing: bool) -> Result<Arc<Map<String, Va
     };
     let value: Value =
         serde_json::from_slice(&raw).map_err(|_| "MCP document could not be read".to_owned())?;
+    let is_claude_json = path.file_name() == Some(std::ffi::OsStr::new(".claude.json"));
     let map = match value {
-        Value::Object(map) => map,
+        Value::Object(map) => if is_claude_json { project_claude_json(map) } else { map },
         _ => return Err("MCP document is not an object".to_owned()),
     };
     let doc = Arc::new(map);
@@ -271,8 +329,13 @@ fn document(path: &Path, limit: u64, missing: bool) -> Result<Arc<Map<String, Va
         && post_stamp.len == raw.len() as u64
         && confined_settled_stamp(path) == Some((post_stamp, true))
     {
+        let cache_bytes = if is_claude_json {
+            serde_json::to_vec(&*doc).map_or(raw.len(), |v| v.len())
+        } else {
+            raw.len()
+        };
         if let Ok(mut c) = mcp_doc_cache().lock() {
-            c.insert(path.to_path_buf(), post_stamp, Arc::clone(&doc), raw.len());
+            c.insert(path.to_path_buf(), post_stamp, Arc::clone(&doc), cache_bytes);
         }
     }
     Ok(doc)

@@ -56,6 +56,20 @@ impl Tail {
         }
     }
 
+    /// Cursor positioned at the current end of an existing regular file so the first read takes
+    /// only bytes appended after construction. Absent or non-regular paths start at offset 0;
+    /// later rotation or truncation resets to 0 as usual.
+    pub fn at_end(path: &Path) -> Tail {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Tail {
+                path: path.to_path_buf(),
+                id: Some((meta.dev(), meta.ino())),
+                at: meta.size(),
+            },
+            _ => Tail::new(path),
+        }
+    }
+
     /// The byte offset the next read starts at.
     pub fn at(&self) -> u64 {
         self.at
@@ -412,5 +426,48 @@ mod hardening_w3_tests {
             peak < 64 << 10,
             "seek_since_bounded with 1 KiB line cap over 256 KiB line peaked at {peak} bytes"
         );
+    }
+
+    #[test]
+    fn tail_at_end_skips_preexisting_bytes_and_resets_on_truncation_or_rotation() {
+        use std::io::Write;
+        let scratch = Scratch::new();
+        let path = scratch.0.join("ledger.jsonl");
+
+        // Absent file starts at 0 and reads once created.
+        let mut absent = Tail::at_end(&path);
+        assert_eq!(absent.at(), 0);
+        std::fs::write(&path, b"old-1\nold-2\n").unwrap();
+        let d0 = absent.read(4096).unwrap();
+        assert_eq!(d0.bytes, b"old-1\nold-2\n");
+        assert!(!d0.reset);
+
+        // Existing file starts at EOF and skips prior bytes until new lines are appended.
+        let mut tail = Tail::at_end(&path);
+        assert_eq!(tail.at(), 12);
+        let empty = tail.read(4096).unwrap();
+        assert!(empty.bytes.is_empty());
+        assert!(!empty.reset);
+
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"new-3\n").unwrap();
+        drop(f);
+        let d1 = tail.read(4096).unwrap();
+        assert_eq!(d1.bytes, b"new-3\n");
+        assert!(!d1.reset);
+
+        // Truncation resets to 0 and reports reset = true.
+        std::fs::write(&path, b"fresh\n").unwrap();
+        let d2 = tail.read(4096).unwrap();
+        assert_eq!(d2.bytes, b"fresh\n");
+        assert!(d2.reset);
+
+        // Atomic rename (inode rotation) resets to 0 and reports reset = true.
+        let tmp = scratch.0.join("ledger.jsonl.tmp");
+        std::fs::write(&tmp, b"rotated-line-longer-than-before\n").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let d3 = tail.read(4096).unwrap();
+        assert_eq!(d3.bytes, b"rotated-line-longer-than-before\n");
+        assert!(d3.reset);
     }
 }

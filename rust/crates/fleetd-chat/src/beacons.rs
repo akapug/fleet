@@ -842,42 +842,60 @@ fn ago(seconds: f64) -> String {
 /// (BUSY). No edge, a stale edge, or a known dead program remains DEAF. The pane/program verdict belongs to `readings`,
 /// not a second seat reader here.
 pub fn wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, settings: &Settings, global_dir: &Path) -> (String, String) {
+    observed_wake_path(seat, readings, now, proc, settings, global_dir).unwrap_or_else(|| {
+        (COVERED.to_string(), "the beacon registry could not be listed, so no absence is claimed".to_string())
+    })
+}
+
+/// A blind registry is not evidence of a working wake path. Only the legacy absence alarm defaults to COVERED.
+pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, settings: &Settings, global_dir: &Path) -> Option<(String, String)> {
     // 1. A seat only its pane wakes.
     if matches!(readings.pane_wakes, Reading::Known(true)) {
         if let Reading::Known(Some(_state)) = &readings.down {
-            return (
+            return Some((
                 DEAF.to_string(),
                 "the seat's program has no live pane or process, so a pane line cannot wake it".to_string(),
-            );
+            ));
         }
-        return (
+        return Some((
             PANE.to_string(),
             "only its pane wakes it: a line typed into its idle pane".to_string(),
-        );
+        ));
     }
     // 2. A wait parked on THIS resident.
     if let Reading::Known(Some(pid)) = &readings.live_waiter {
-        return (COVERED.to_string(), format!("a wait is parked on this fleetd (pid {pid})"));
+        return Some((COVERED.to_string(), format!("a wait is parked on this fleetd (pid {pid})")));
     }
     // 3. The registry rows.
     let where_ = registry_dir(global_dir);
     let (rows, blind) = entries(&where_, seat, now, proc, settings);
+    wake_path_from_rows(&where_, &rows, blind, readings, now, proc, settings)
+}
+
+/// Evaluate the registry-row stage of [`observed_wake_path`] using pre-fetched registry rows so batch callers
+/// (such as the capacity board) list `.state/beacons` once per board instead of once per seat.
+pub(crate) fn wake_path_from_rows(
+    where_: &Path,
+    rows: &[RegistryRow],
+    blind: bool,
+    readings: &Readings,
+    now: f64,
+    proc: &Path,
+    settings: &Settings,
+) -> Option<(String, String)> {
     if blind {
-        return (
-            COVERED.to_string(),
-            "the beacon registry could not be listed, so no absence is claimed".to_string(),
-        );
+        return None;
     }
     let mut waking: Vec<serde_json::Value> = Vec::new();
     let mut terminal: Vec<serde_json::Value> = Vec::new();
-    for row in &rows {
-        let Some(body) = row_body(&where_, row) else { continue };
+    for row in rows {
+        let Some(body) = row_body(where_, row) else { continue };
         if phase_not_waiting(&body) {
             continue;
         }
         let ended_null = body.get("ended").map(serde_json::Value::is_null).unwrap_or(true);
         if ended_null && alive(&body, proc) {
-            return (COVERED.to_string(), format!("pid {} waits for it", row.pid));
+            return Some((COVERED.to_string(), format!("pid {} waits for it", row.pid)));
         }
         let item = terminal_state(&body, now, settings);
         let rearm = item.get("rearm_age").map(|v| !v.is_null()).unwrap_or(false);
@@ -890,7 +908,7 @@ pub fn wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, setting
         // A hook counter is not proof of life on its own: a Gone/Crashed recipient can leave one fresh. Reuse the one
         // program verdict the post already reads, including its own fresh-beat veto.
         if let Reading::Known(Some(state)) = &readings.down {
-            return (DEAF.to_string(), format!("no live beacon: program down ({state}), no live pane or process"));
+            return Some((DEAF.to_string(), format!("no live beacon: program down ({state}), no live pane or process")));
         }
         if matches!(readings.busy, Reading::Known(true)) {
             let window = settings.number("beacon_doorbell.busy_hook_s");
@@ -899,14 +917,14 @@ pub fn wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, setting
                 Reading::Known(_) => "duty 2's census does not read its program down",
                 Reading::Unknown => "duty 2's program census is UNKNOWN, so a down program is not ruled out",
             };
-            return (
+            return Some((
                 BUSY.to_string(),
                 format!("{MID_TURN} (its hooks or posts fired inside the configured {window}s live-turn window, after its last turn end; {program})"),
-            );
+            ));
         }
         let why = terminal_reason(&terminal);
         let detail = if why.is_empty() { String::new() } else { format!(": {why}") };
-        return (DEAF.to_string(), format!("no live beacon{detail}"));
+        return Some((DEAF.to_string(), format!("no live beacon{detail}")));
     }
     let row = waking
         .iter()
@@ -919,10 +937,55 @@ pub fn wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, setting
     let past = row.get("rearm_age").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
     let why_word = row.get("why").and_then(serde_json::Value::as_str).unwrap_or("");
     let grace = settings.number("beacons.rearm_grace_s");
-    (
+    Some((
         WAKING.to_string(),
         format!("{why_word} {} ago; re-arm expected within {}", ago(past), ago(grace - past)),
-    )
+    ))
+}
+
+/// Inspect pre-fetched registry rows for a seat (when the registry was readable): returns `Some((verdict, why))`
+/// immediately when the registry alone decides COVERED or WAKING (so batch callers skip `down_verdict` and
+/// `busy_hook`), or `None` when the seat falls through to the down/busy/DEAF decision.
+pub(crate) fn registry_fast_verdict(
+    where_: &Path,
+    rows: &[RegistryRow],
+    now: f64,
+    proc: &Path,
+    settings: &Settings,
+) -> Option<(String, String)> {
+    let mut waking: Vec<serde_json::Value> = Vec::new();
+    for row in rows {
+        let Some(body) = row_body(where_, row) else { continue };
+        if phase_not_waiting(&body) {
+            continue;
+        }
+        let ended_null = body.get("ended").map(serde_json::Value::is_null).unwrap_or(true);
+        if ended_null && alive(&body, proc) {
+            return Some((COVERED.to_string(), format!("pid {} waits for it", row.pid)));
+        }
+        let item = terminal_state(&body, now, settings);
+        if item.get("rearm_age").is_some_and(|v| !v.is_null()) {
+            waking.push(item);
+        }
+    }
+    if waking.is_empty() {
+        return None;
+    }
+    let row = waking
+        .iter()
+        .min_by(|a, b| {
+            let av = a.get("rearm_age").and_then(serde_json::Value::as_f64).unwrap_or(f64::MAX);
+            let bv = b.get("rearm_age").and_then(serde_json::Value::as_f64).unwrap_or(f64::MAX);
+            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("waking is non-empty");
+    let past = row.get("rearm_age").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+    let why_word = row.get("why").and_then(serde_json::Value::as_str).unwrap_or("");
+    let grace = settings.number("beacons.rearm_grace_s");
+    Some((
+        WAKING.to_string(),
+        format!("{why_word} {} ago; re-arm expected within {}", ago(past), ago(grace - past)),
+    ))
 }
 
 /// The BUSY verdict's lead: a seat in a turn is reachable by the doorbell its next tool-boundary hook rings, never
@@ -1211,6 +1274,7 @@ mod tests {
         let readings = Readings::default();
         let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global);
         assert_eq!(verdict, COVERED, "an unreadable registry never claims absence: {why}");
+        assert!(observed_wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global).is_none());
         assert!(why.contains("could not be listed"), "{why}");
         let _ = fs::remove_dir_all(&global);
     }

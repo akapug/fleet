@@ -226,7 +226,7 @@ fn account_stat(path: &std::path::Path) -> Option<(AccountStat, bool)> {
     Some((AccountStat { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ns, ctime_ns }, settled))
 }
 
-pub(crate) fn account_of(kind: &str, home: Option<&str>) -> Option<String> {
+pub fn account_of(kind: &str, home: Option<&str>) -> Option<String> {
     let home = home.filter(|h| !h.is_empty())?;
     if kind == "codex" {
         return std::path::Path::new(home).file_name().map(|n| n.to_string_lossy().into_owned());

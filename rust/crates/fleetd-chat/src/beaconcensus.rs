@@ -511,6 +511,9 @@ pub fn evidence_json(e: &Evidence) -> Value {
         "oldest_row": e.oldest_row, "newest_row": e.newest_row, "owed_at": e.owed_at, "scanned": e.scanned,
         // In step with `owed_at`: who sent each owed row (deafwake.rs names a held seat's senders to its lead).
         "owed_from": e.owed_rows.iter().map(|r| r.get("from").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
+        // In step with `owed_at`: whether the rest route carried each owed row to the seat's lead as it was written
+        // (deafwake.rs pages a held seat's lead again only for a row it did not).
+        "owed_routed": e.owed_rows.iter().map(|r| Value::Bool(r.get("routed").and_then(Value::as_bool).unwrap_or(false))).collect::<Vec<_>>(),
         "seen": e.seen.iter().map(|(r, i)| json!([r, i])).collect::<Vec<_>>(),
         "bounded": e.bounded.iter().map(|(room, (o, d))| (room.clone(), json!([o, d]))).collect::<Map<_, _>>(),
         "estate": [e.estate.0, e.estate.1], "basis": e.basis, "unfolded": {"rooms": e.unfolded.0, "complete": e.unfolded.1},
@@ -653,8 +656,37 @@ impl Beacons {
         Some(out)
     }
 
-    /// Per-seat stat-validated backlog reading: serves unchanged complete readings with 0 file reads and updates `waited` to `now`.
+    /// The seat's cache and candidate memo do not watch the lead's DM lane. Resolve intent after both,
+    /// including on cache hits: a failed copy may arrive on retry without changing the original.
     fn read_backlog_cached(
+        &self,
+        seat: &str,
+        asked: Option<&str>,
+        scope: &crate::deliverable::Scope,
+        now: f64,
+        also: &[&str],
+    ) -> Reading {
+        let mut reading = self.read_source_backlog(seat, asked, scope, now, also);
+        for row in &mut reading.evidence.owed_rows {
+            let Some(lane) = row["room"].as_str().filter(|r| r.starts_with(crate::store::DM_PREFIX)) else { continue };
+            // Only room routes have same-row proof. Match restroute::deliver's keyed copy, not just its id.
+            let delivered = match (row["routed_to"].as_str(), row["id"].as_str()) {
+                (Some(to), Some(id)) if !id.is_empty() => {
+                    let key = format!("rest-route:{lane}:{id}:{}", to.to_lowercase());
+                    let copy_id = crate::post::keyed_id(SENDER, &key);
+                    crate::span_index::find_last_by_id(&self.store, &crate::store::dm_room(to), &copy_id)
+                        .ok().flatten().is_some_and(|copy| copy.from == SENDER
+                            && copy.extra.get(crate::restroute::ROUTED_ROW).and_then(Value::as_str) == Some(id))
+                }
+                _ => false,
+            };
+            row["routed"] = json!(delivered);
+        }
+        reading
+    }
+
+    /// Per-seat stat-validated backlog reading: serves unchanged complete readings with 0 file reads and updates `waited` to `now`.
+    fn read_source_backlog(
         &self,
         seat: &str,
         asked: Option<&str>,
@@ -1173,11 +1205,27 @@ impl SeatsReads {
         })
     }
 
+    /// Reuse `SeatsDuty`'s shared TTL census cache for `self.proc.root`, so periodic passes
+    /// (`stack-fab`, `board_beacons`) do not walk `/proc` a second time right after `SeatsDuty`
+    /// already walked it. Still runs `held_pids_gone` so freshly dead PIDs refresh immediately.
+    fn shared_cached_census(&self, extra_comms: &[&str], check_seats: &[&str]) -> Option<Arc<fleetd_seats::census::Census>> {
+        let mut opts = self.seats.walk_options();
+        for c in extra_comms {
+            opts.vendored.extend(fleetd_seats::census::names_of(c));
+        }
+        let c = Arc::new(self.seats.walk_census_cached_at(&self.proc.root, &opts));
+        (!check_seats.iter().any(|s| Self::held_pids_gone(&self.proc, &c, s))).then_some(c)
+    }
+
     fn cached_census(&self, seat: &str, need_comm: Option<&str>) -> Arc<fleetd_seats::census::Census> {
         let candidate = self.lock_held().as_ref().and_then(|h| {
             (h.at.elapsed() < DOWN_VERDICT_CENSUS_TTL && need_comm.is_none_or(|c| h.vendored.contains(c))).then(|| Arc::clone(&h.census))
         });
         if let Some(c) = candidate.filter(|c| !Self::held_pids_gone(&self.proc, c, seat)) { return c; }
+        let extra: Vec<&str> = need_comm.into_iter().collect();
+        if let Some(c) = self.shared_cached_census(&extra, &[seat]) {
+            return c;
+        }
         self.walk(need_comm, true)
     }
 
@@ -1195,6 +1243,14 @@ impl SeatsReads {
     fn walk(&self, need_comm: Option<&str>, keep_incomplete: bool) -> Arc<fleetd_seats::census::Census> {
         let mut vendored = self.seats.vendor_comms();
         if let Some(c) = need_comm { vendored.extend(fleetd_seats::census::names_of(c)); }
+        self.walk_with_vendored(vendored, keep_incomplete)
+    }
+
+    fn walk_with_vendored(
+        &self,
+        vendored: std::collections::BTreeSet<String>,
+        keep_incomplete: bool,
+    ) -> Arc<fleetd_seats::census::Census> {
         // Filed under each seat's current name, as every duty reader's census is: a seat renamed while it ran keeps its
         // former name in its environ, and a walk filed by that name split its process from its waiter.
         let walked = Arc::new(self.seats.by_current_names(fleetd_seats::census::walk(
@@ -1205,6 +1261,95 @@ impl SeatsReads {
             *self.lock_held() = Some(HeldCensus { at: std::time::Instant::now(), vendored, census: Arc::clone(&walked) });
         }
         walked
+    }
+
+    /// Batch version of [`SeatSide::down_verdict`] for board-wide beacon evaluation: evaluates all `seats`
+    /// over ONE cached census + ONE lazy `verdicts_with_census` pass, and if any seats look `Crashed` or
+    /// `Gone`, confirms the entire down subset with AT MOST ONE fresh `/proc` walk instead of N separate walks.
+    pub(crate) fn down_verdicts(&self, seats: &[String]) -> BTreeMap<String, Option<String>> {
+        let mut out = BTreeMap::new();
+        if seats.is_empty() {
+            return out;
+        }
+        let mut need_comms: Vec<String> = Vec::new();
+        let mut recorded_seats: Vec<String> = Vec::new();
+        for seat in seats {
+            if let Ok(Some(rec)) = self.seats.seat_record(seat) {
+                if let Some(comm) = fleetd_seats::recipe::vendor_comm(&rec) {
+                    need_comms.push(comm);
+                }
+                recorded_seats.push(seat.clone());
+            } else {
+                out.insert(seat.clone(), None);
+            }
+        }
+        if recorded_seats.is_empty() {
+            return out;
+        }
+        let candidate = self.lock_held().as_ref().and_then(|h| {
+            let comms_ok = need_comms.iter().all(|c| h.vendored.contains(c));
+            (h.at.elapsed() < DOWN_VERDICT_CENSUS_TTL && comms_ok).then(|| Arc::clone(&h.census))
+        });
+        let cached = match candidate.filter(|c| !recorded_seats.iter().any(|s| Self::held_pids_gone(&self.proc, c, s))) {
+            Some(c) => c,
+            None => {
+                let extra: Vec<&str> = need_comms.iter().map(String::as_str).collect();
+                let check: Vec<&str> = recorded_seats.iter().map(String::as_str).collect();
+                if let Some(c) = self.shared_cached_census(&extra, &check) {
+                    c
+                } else {
+                    let mut vendored = self.seats.vendor_comms();
+                    for c in &need_comms {
+                        vendored.extend(fleetd_seats::census::names_of(c));
+                    }
+                    self.walk_with_vendored(vendored, true)
+                }
+            }
+        };
+        let is_down = |s: &str| matches!(s, fleetd_seats::state::CRASHED | fleetd_seats::state::GONE);
+        let first = self.seats.verdicts_with_census(&recorded_seats, &cached, &self.proc.root);
+        let mut down_candidates: Vec<String> = Vec::new();
+        for seat in &recorded_seats {
+            match first.get(seat) {
+                Some(Ok(st)) if is_down(st) => down_candidates.push(seat.clone()),
+                _ => {
+                    out.insert(seat.clone(), None);
+                }
+            }
+        }
+        if down_candidates.is_empty() {
+            return out;
+        }
+        // Confirm all down candidates with ONE fresh census walk.
+        let mut vendored = self.seats.vendor_comms();
+        for c in &need_comms {
+            vendored.extend(fleetd_seats::census::names_of(c));
+        }
+        let fresh = self.walk_with_vendored(vendored, false);
+        if !fresh.complete() {
+            for seat in down_candidates {
+                let st = first.get(&seat).and_then(|r| r.as_ref().ok()).cloned();
+                out.insert(seat, st);
+            }
+            return out;
+        }
+        let still_missing: Vec<String> = down_candidates
+            .iter()
+            .filter(|seat| {
+                let alive = fresh.by_seat.get(seat.as_str()).is_some_and(|p| !p.is_empty());
+                if alive {
+                    out.insert((*seat).clone(), None);
+                }
+                !alive
+            })
+            .cloned()
+            .collect();
+        let confirmed = self.seats.verdicts_with_census(&still_missing, &fresh, &self.proc.root);
+        for seat in still_missing {
+            let st = confirmed.get(&seat).and_then(|r| r.as_ref().ok()).filter(|s| is_down(s)).cloned();
+            out.insert(seat, st);
+        }
+        out
     }
 }
 
@@ -1342,7 +1487,10 @@ impl SeatSide for SeatsReads {
         record.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::hookless(h, Some(record)))
     }
 
-    fn last_turn(&self, _session: Option<&str>, _now: f64) -> Option<f64> { None }
+    fn last_turn(&self, session: Option<&str>, now: f64) -> Option<f64> {
+        let (call, opened, ended) = fleetd_seats::gather::hook_edges(&self.global_dir, session?, now)?;
+        [call, opened, ended].into_iter().flatten().reduce(f64::max)
+    }
     fn turn_opened(&self, session: &str, now: f64) -> Result<Option<f64>, String> {
         fleetd_seats::gather::hook_edges(&self.global_dir, session, now)
             .map(|(_, opened, _)| opened)
@@ -1382,9 +1530,11 @@ impl SeatSide for SeatsReads {
 }
 
 impl Beacons {
-    /// The beacon census's held state: duty 2's consumption census over this duty's rooms.
+    /// The beacon census's held state: duty 2's consumption census over this duty's rooms plus `ChatRooms`' bounded window cache.
     pub(crate) fn heap_census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        self.backlog.census("chat.beacons.backlog")
+        let mut out = self.backlog.census("chat.beacons.backlog");
+        out.push(self.backlog.rooms().heap_census());
+        out
     }
 }
 
@@ -1699,6 +1849,70 @@ mod down_verdict_reuse_tests {
     }
 
     #[test]
+    fn down_verdicts_batch_equals_per_seat_down_verdict() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("g5-down-batch-eq-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let chat = root.join("chat");
+        let proc_dir = root.join("proc");
+        let _guard = CleanProc { root: root.clone(), proc_dir: proc_dir.clone() };
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        for (seat, session) in [
+            ("gone-seat", "11111111-1111-1111-1111-111111111111"),
+            ("live-seat", "22222222-2222-2222-2222-222222222222"),
+            ("late-seat", "33333333-3333-3333-3333-333333333333"),
+        ] {
+            let Value::Object(mut rec) = json!({"seat": seat, "harness": "claude", "session": session, "ts": "2023-11-14T22:13:20Z"}) else { unreachable!() };
+            fleetd_seats::record::put_map(&reg, seat, &mut rec).unwrap();
+        }
+        let claude_home = root.join("claude-home");
+        fs::create_dir_all(&claude_home).unwrap();
+        let plant = |pid: i32, seat: &str, start: u64, tty: &str| {
+            let dir = proc_dir.join(pid.to_string());
+            fs::create_dir_all(dir.join("fd")).unwrap();
+            fs::write(dir.join("stat"), proc_stat_line(pid, "claude", 1, pid, start)).unwrap();
+            fs::write(dir.join("cmdline"), b"/opt/claude/bin/claude\0").unwrap();
+            fs::write(
+                dir.join("environ"),
+                format!("HOME={}\0CLAUDE_CONFIG_DIR={}\0FLEET_CHAT_NAME={seat}\0", root.display(), claude_home.display()),
+            )
+            .unwrap();
+            symlink("/opt/claude/bin/claude", dir.join("exe")).unwrap();
+            symlink(&root, dir.join("cwd")).unwrap();
+            symlink(tty, dir.join("fd/0")).unwrap();
+            dir
+        };
+        let live_dir = plant(3048171, "live-seat", 33_466_846, "/dev/pts/41");
+        let new_reads = || {
+            let duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+            SeatsReads::new(duty, &global, &global, &proc_dir)
+        };
+        let (batch, single) = (new_reads(), new_reads());
+        assert!(batch.procs().complete && single.procs().complete, "the held censuses must walk");
+        // Started after both held walks: only a fresh walk sees it.
+        plant(3048200, "late-seat", 33_466_900, "/dev/pts/42");
+
+        let names: Vec<String> = ["gone-seat", "live-seat", "late-seat", "no-record-seat"].map(str::to_owned).to_vec();
+        let per_seat = |reads: &SeatsReads| -> BTreeMap<String, Option<String>> {
+            names.iter().map(|s| (s.clone(), reads.down_verdict(s).map(|(st, _, _)| st))).collect()
+        };
+        let want = per_seat(&single);
+        assert_eq!(batch.down_verdicts(&names), want);
+        assert!(want["gone-seat"].is_some(), "the control must read gone-seat down: {want:?}");
+        assert!(want["live-seat"].is_none() && want["late-seat"].is_none() && want["no-record-seat"].is_none(), "{want:?}");
+
+        // live-seat dies inside the hold: both must see it down at once.
+        fs::remove_dir_all(&live_dir).unwrap();
+        let want = per_seat(&single);
+        assert_eq!(batch.down_verdicts(&names), want);
+        assert!(want["live-seat"].is_some(), "the control must read the dead live-seat down: {want:?}");
+    }
+
+    #[test]
     fn census_parted_catches_up_owed_index_once_across_all_seats() {
         let root = std::env::temp_dir().join(format!(
             "fleetd-beacon-owed-once-{}-{}",
@@ -1751,6 +1965,54 @@ mod down_verdict_reuse_tests {
             "census_parted over 5 seats must catch up OwedIndex once per pass, not once per seat (ran {} times)",
             after - before
         );
+    }
+
+    #[test]
+    fn held_dm_requires_a_durable_copy_even_on_a_warm_census() {
+        use crate::store::dm_room;
+        let root = std::env::temp_dir().join(format!("held-dm-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let chat = global.join("chat");
+        let proc_dir = root.join("proc");
+        let _clean = CleanProc { root: root.clone(), proc_dir: proc_dir.clone() };
+        fs::create_dir_all(chat.join("dm")).unwrap();
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let lane = dm_room("seat-a");
+        let dm = json!({"id":"aa0000000011", "from":"peer", "dm":"seat-a", "to":["seat-a"],
+                        "ts":"2026-12-13T17:00:01Z", "text":"@seat-a help", "routed_to":"lead-seat"});
+        fs::write(store.room_path(&lane), format!("{dm}\n")).unwrap();
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let reads = Arc::new(SeatsReads::new(duty, &global, &global, &proc_dir));
+        let beacons = Beacons::new(store.clone(), Settings::new(&global), reads, &proc_dir);
+        let scope = crate::deliverable::seat_scope(&store, "seat-a", 1_797_183_500);
+        let pass = |latch: &Map<String, Value>| {
+            let r = beacons.read_backlog_cached("seat-a", Some("11111111-1111-1111-1111-111111111101"), &scope, 1_797_183_500.0, &[]);
+            assert_eq!(r.evidence.owed_rows.len(), 1, "{r:?}");
+            let row = json!({"seat":"seat-a", "verdict":"RESTING", "rest_since":100.0, "undrained_evidence":evidence_json(&r.evidence)});
+            crate::deafwake::plan_held(&[row], latch, 1_797_183_500.0).1
+        };
+        // A routed row already paged this episode. The next DM's intent alone must page once.
+        let mut latch = Map::new();
+        latch.insert("held:seat-a".into(), json!({"rest":100.0,"newest":200.0,"unrouted":0}));
+        let due = pass(&latch);
+        assert_eq!(due.len(), 1, "missing copy must page");
+        assert_eq!(due[0].unrouted, 1);
+        let mut told = latch.clone();
+        told["held:seat-a"]["unrouted"] = json!(1);
+        told["held:seat-a"]["unrouted_newest"] = json!(due[0].unrouted_newest);
+        assert!(pass(&told).is_empty());
+        // Only the target lane changes. The real writer's late copy must now suppress a second page.
+        crate::restroute::deliver(&store, &lane, dm.as_object().unwrap()).unwrap().unwrap();
+        assert!(pass(&latch).is_empty(), "durable copy must count on a cache hit");
+        assert!(pass(&latch).is_empty());
+        let target = store.room_path(&dm_room("lead-seat"));
+        let mut wrong: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        wrong["routed_row"] = json!("another-original");
+        fs::write(target, format!("{wrong}\n")).unwrap();
+        assert_eq!(pass(&latch).len(), 1, "the keyed id alone is not proof");
     }
 
     #[test]
@@ -2004,5 +2266,69 @@ mod down_verdict_reuse_tests {
         for row in warm_rep["seats"].as_array().expect("warm seats rows") {
             assert_eq!(row["undrained_evidence"]["oldest"], json!(["main", "ping-all"]));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn down_verdicts_reuses_shared_seats_census_cache_when_proc_roots_match() {
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-chat-down-verdicts-shared-census-{}",
+            crate::cursor::now_ns()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let chat = root.join("chat");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+
+        let seat_name = "live-pane-seat";
+        let pad = "P".repeat(2500);
+        // 300 fake processes (~1.5 MiB total) including our live seat process
+        for pid in 20_000..20_300 {
+            let pdir = proc_dir.join(pid.to_string());
+            fs::create_dir_all(pdir.join("fd")).unwrap();
+            let mut fields = vec!["S".to_owned(), "1".to_owned(), pid.to_string(), pid.to_string()];
+            fields.resize(19, "0".to_owned());
+            fields.push((1000 + pid as u64).to_string());
+            let stat = format!("{pid} (claude) {}\n", fields.join(" "));
+            fs::write(pdir.join("stat"), stat).unwrap();
+            let env = if pid == 20_000 {
+                format!("HOME={}\0FLEET_CHAT_NAME={seat_name}\0PAD={pad}\0", root.display())
+            } else {
+                format!("HOME={}\0PAD={pad}\0", root.display())
+            };
+            fs::write(pdir.join("cmdline"), format!("/opt/claude/bin/claude\0--pad={pad}\0")).unwrap();
+            fs::write(pdir.join("environ"), env).unwrap();
+            std::os::unix::fs::symlink("/opt/claude/bin/claude", pdir.join("exe")).unwrap();
+            std::os::unix::fs::symlink(&root, pdir.join("cwd")).unwrap();
+        }
+
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        let Value::Object(mut rec) = json!({
+            "seat": seat_name,
+            "harness": "claude",
+            "ts": "2026-12-13T16:00:00Z",
+        }) else { unreachable!() };
+        fleetd_seats::record::put_map(&reg, seat_name, &mut rec).unwrap();
+
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let reads = SeatsReads::new(Arc::clone(&seats_duty), &global, &global, &proc_dir);
+
+        // Prime SeatsDuty's census cache for `proc_dir` (as `stack-fab`'s `read_seat_releases` does 100ms before `comms`).
+        let _primed = seats_duty.walk_census_cached_at(&proc_dir, &seats_duty.walk_options());
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let ans = reads.down_verdicts(&[seat_name.to_string()]);
+        let delta = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(ans.get(seat_name), Some(&None), "live seat must not read down: {ans:?}");
+        assert!(
+            delta < 128 * 1024,
+            "down_verdicts must reuse SeatsDuty's warm census cache instead of walking 300 fake PIDs again (< 128 KiB, got {delta} B)"
+        );
     }
 }

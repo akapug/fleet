@@ -397,8 +397,9 @@ impl Custody {
             .into_iter()
             .flat_map(|m| m.values())
             .filter(|row| {
+                // Open as a seat may start it (record::work_status): a native clock is no seat at work.
                 !truthy(&row["owner"])
-                    && row["status"].as_str() == Some("open")
+                    && row.as_object().and_then(crate::record::work_status) == Some("open")
                     && crate::actuator::serves_of(target, row, &live.any_project)
             })
             .collect();
@@ -406,7 +407,7 @@ impl Custody {
         let mut reasons: Vec<Value> = Vec::new();
         for row in rows {
             if truthy(&row["owner"])
-                || row["status"].as_str() != Some("open")
+                || row.as_object().and_then(crate::record::work_status) != Some("open")
                 || !crate::actuator::serves_of(target, row, &live.any_project)
             {
                 continue;
@@ -831,7 +832,7 @@ fn settled_regular_stamp(path: &Path) -> Option<(FileStamp, bool)> {
             let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
             let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
             let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-            Some((stamp, now - changed >= 2.0))
+            Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
         }
         _ => None,
     }

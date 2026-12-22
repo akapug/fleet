@@ -5,7 +5,9 @@
 //! never opened and nothing is sent to any listener: the read cannot be answered by the process it judges.
 //!
 //! sock_diag is Linux's (`NETLINK_SOCK_DIAG`, `unix_diag_req`). Off Linux the dump answers `Unsupported` by name and
-//! carries no row, which is what the reader degrades on; no Darwin mechanism is invented for it.
+//! carries no row, which is what the reader degrades on; no Darwin mechanism is invented for it. A Linux kernel whose
+//! `unix_diag` handler never registered (built without `CONFIG_UNIX_DIAG`, or the module will not load) answers the
+//! kernel's -ENOENT the same `Unsupported` way: the mechanism the kernel does not carry, said by name.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -145,6 +147,14 @@ fn parse_datagram(mut data: &[u8], out: &mut BTreeMap<String, (u64, u64, u64)>) 
             };
             if code != 0 {
                 return match code.checked_neg() {
+                    // -ENOENT is the kernel's "no diag handler for this family" answer (net/core/sock_diag.c
+                    // __sock_diag_cmd: sock_diag_handlers[family] is NULL after sock_load_diag_module), i.e. a
+                    // kernel with no registered unix_diag. The crate's standing answer for an absent kernel
+                    // feature is ErrorKind::Unsupported — the same one the off-Linux unix_listeners gives.
+                    Some(libc::ENOENT) => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "sock_diag: this kernel has no AF_UNIX diag handler (unix_diag absent or not loadable)",
+                    )),
                     Some(errno) if errno > 0 => Err(io::Error::from_raw_os_error(errno)),
                     _ => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -497,7 +507,17 @@ mod hardening_tests {
         let _c1 = UnixStream::connect(&sock_path).unwrap();
         let _c2 = UnixStream::connect(&sock_path).unwrap();
 
-        let table = unix_listeners().expect("sock_diag dump answers on Linux");
+        let table = match unix_listeners() {
+            Ok(table) => table,
+            // A kernel with no AF_UNIX diag handler answers Unsupported by name (the kernel's -ENOENT, mapped in
+            // parse_datagram), the same answer the off-Linux read gives: the live tooth skips there, as
+            // child.rs's live systemd-run tooth skips with no user bus.
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                eprintln!("skipping live sock_diag tooth: {e}");
+                return;
+            }
+            Err(e) => panic!("sock_diag dump answers on Linux: {e}"),
+        };
         let key = sock_path.to_string_lossy();
         let (_inode, queue, max) = table
             .get(key.as_ref())

@@ -1045,7 +1045,8 @@ impl LiveReads<'_> {
             return (Fact::Unknown, Some(format!("{unwatched}the wall pattern does not compile here ({why})")));
         }
         let window = self.settings.count(crate::health::WALL_TAIL_LINES_KEY).map_or(crate::health::WALL_TAIL_LINES_DEFAULT, |n| n as usize);
-        let (word, why) = crate::health::tail_wall_state(&tail, &pattern, rec.and_then(recipe::turn_end), None, self.now, window);
+        let zone = rec.and_then(|r| recipe::zone_of(r, &self.settings.words(recipe::ZONE_KEY).unwrap_or_default()));
+        let (word, why) = crate::health::tail_wall_state(&tail, &pattern, rec.and_then(recipe::turn_end), zone.as_deref(), self.now, window);
         let fact = if word == state::UNKNOWN { Fact::Unknown } else { Fact::word(word) };
         (fact, Some(format!("{unwatched}{}", clip(&why, 220))))
     }

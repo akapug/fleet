@@ -905,6 +905,57 @@ pub fn load(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
     })
 }
 
+/// The account name(s) `doc` explicitly identifies as the pane host's ambient/active login
+/// (`active_account_id`, else any row with `"ambient": true`). Empty when `doc` carries neither.
+fn doc_ambient_accounts(doc: &Value, rows: &[Value]) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    if let Some(active_id) = doc["active_account_id"].as_str().filter(|id| !id.is_empty()) {
+        for r in rows {
+            if r["account_id"].as_str() == Some(active_id) {
+                if let Some(name) = r["name"].as_str().filter(|n| !n.is_empty()) {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for r in rows {
+            if r["ambient"].as_bool() == Some(true) {
+                if let Some(name) = r["name"].as_str().filter(|n| !n.is_empty()) {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Drop any OTHER pool in `pools` (except index `keep_idx`) for the same `(quota_group, login_group)` so one account
+/// never survives twice across `detail` + `shared` rooms (e.g. a published sibling beside the pane-host pool).
+fn drop_duplicate_account_pools(pools: &mut Vec<Pool>, keep_idx: usize, group: &str, login_group: &[String]) {
+    let mut idx = 0usize;
+    pools.retain(|p| {
+        let cur = idx;
+        idx += 1;
+        if cur == keep_idx {
+            return true;
+        }
+        let same_group = p.room
+            .get("quota_group")
+            .and_then(Value::as_str)
+            .is_some_and(|g| g.eq_ignore_ascii_case(group));
+        if !same_group {
+            return true;
+        }
+        let by_acct = p.room
+            .get("account")
+            .and_then(Value::as_str)
+            .is_some_and(|a| login_group.iter().any(|m| m == a));
+        let by_sibling = login_group.iter().any(|m| p.name == format!("{group} pool {m}"));
+        !(by_acct || by_sibling)
+    });
+}
+
 /// `pools` with ONE POOL PER DISTINCT AGY LOGIN: two configured accounts reading the same login collapse into ONE pool whose `members` list the whole group and whose `same_account_note` names the duplicate login, so the board never double-counts 93%+94%=187%.
 pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) -> Vec<Pool> {
     let doc = &*planning_doc(doc, s, now);
@@ -921,6 +972,9 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
     let age = (now - at).max(0.0);
     let stale = (age > max_age).then(|| format!("agy usage record {} old (autoswitch.agy_usage_max_age_s {}s)", pools::span(age), max_age as i64));
     let named = crate::modes::pool_accounts(s);
+    let doc_ambient = doc_ambient_accounts(doc, rows);
+    let has_explicit_ambient = !doc_ambient.is_empty()
+        || rows.iter().any(|r| r.get("ambient").and_then(Value::as_bool).is_some());
     let configured_ambient: std::collections::BTreeSet<String> = agy::accounts(&s.words("autoswitch.agy_accounts"))
         .into_iter()
         .filter(|a| a.home().is_none())
@@ -957,26 +1011,31 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
         }
 
         // Match an existing pane-host pool for any member of this login group (preferring lead).
-        // When `capacity.pool_accounts` is empty (generic shipped default), an ambient login group
-        // matches the pane-host pool `<group> pool` of the same quota group (whether unstamped or
-        // already stamped with a member of this login group), while non-ambient published sibling
-        // pools `<group> pool <acct>` still fall through to in-place replacement below.
-        let is_ambient_group = login_group.iter().any(|m| {
-            readings.get(m.as_str()).and_then(|r| r.get("ambient")).and_then(Value::as_bool) == Some(true)
-                || configured_ambient.contains(m)
-        });
+        // When `doc` explicitly names the ambient/active login (`active_account_id` or `"ambient": true/false`),
+        // ONLY the ambient login group may claim the pane-host pool `<group> pool`, overriding any stale
+        // `capacity.pool_accounts` pin (e.g. `gemini models pool=acct1` after Orca rotated ambient to `acct2`),
+        // so another account's `weekly_meter` is never grafted onto the ambient login's `fold` and `left_pct`.
+        let is_ambient_group = if has_explicit_ambient {
+            login_group.iter().any(|m| doc_ambient.contains(m))
+        } else {
+            login_group.iter().any(|m| configured_ambient.contains(m))
+        };
         let pane_pool_name = format!("{group} pool");
         let at_pool = login_group
             .iter()
             .find_map(|member| {
-                pools.iter().position(|p| named.get(&p.name) == Some(member) && group_key(p).as_deref() == Some(group.as_str()))
+                pools.iter().position(|p| {
+                    named.get(&p.name) == Some(member)
+                        && group_key(p).as_deref() == Some(group.as_str())
+                        && (p.name != pane_pool_name || !has_explicit_ambient || is_ambient_group)
+                })
             })
             .or_else(|| {
                 is_ambient_group.then(|| {
                     pools.iter().position(|p| {
                         group_key(p).as_deref() == Some(group.as_str())
                             && p.name == pane_pool_name
-                            && !named.contains_key(&p.name)
+                            && (has_explicit_ambient || !named.contains_key(&p.name))
                             && p.room
                                 .get("account")
                                 .and_then(Value::as_str)
@@ -1014,8 +1073,9 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
         // the same weekly meter. In particular the pane's 24h fold can straddle a weekly reset.
         let best = best_got["name"].as_str().unwrap_or(lead);
         let pace = if stale.is_none() { meter_pace(&doc["history"][best], now, s) } else { json!([]) };
+        let hist = if stale.is_none() && doc["history"][best].is_array() { doc["history"][best].clone() } else { json!([]) };
         let weekly = remaining.filter(|_| why.is_none() && group_of(best_got).as_ref() == Some(&group))
-            .map(|f| json!({"left":100.0*f, "reset":best_got["resets_at"].as_f64(), "at":read, "pace":pace}));
+            .map(|f| json!({"left":100.0*f, "reset":best_got["resets_at"].as_f64(), "at":read, "pace":pace, "history":hist}));
         let digests: Vec<&str> = login_group.iter().filter_map(|n| readings.get(n.as_str()).and_then(|r| r["login_digest"].as_str()))
             .filter(|d| !d.is_empty()).collect();
         if let Some(i) = at_pool.filter(|&i| pools[i].remaining_pct.is_some() && pools[i].why.is_none()) {
@@ -1037,6 +1097,7 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
             if let Some(note) = &note {
                 pools[i].room.insert("same_account_note".into(), json!(note));
             }
+            drop_duplicate_account_pools(&mut pools, i, &group, login_group);
             continue;
         }
 
@@ -1087,10 +1148,17 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
         if !digests.is_empty() {
             pool.room.insert("login_digests".into(), json!(digests));
         }
-        match at_pool {
-            Some(i) => pools[i] = pool,
-            None => pools.push(pool),
-        }
+        let keep_idx = match at_pool {
+            Some(i) => {
+                pools[i] = pool;
+                i
+            }
+            None => {
+                pools.push(pool);
+                pools.len() - 1
+            }
+        };
+        drop_duplicate_account_pools(&mut pools, keep_idx, &group, login_group);
     }
     pools
 }

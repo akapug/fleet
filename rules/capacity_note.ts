@@ -258,11 +258,11 @@ function stackCheck(host: Host, seat: string | null): [Verdict | null, string | 
   if (kind === "explorer" || kind === "Explore" || kind === "research") {
     return [null, "[fleet stack] " + phrase + ". This spawn is read-only (kind " + kind + "), so it is not held: a read or a search " +
       "changes nothing that exists. Work that changes something still owes `LAYER: <the layer this work is in: hub, fab, land, live, " +
-      "routes or work> | changes: <existing path this work changes or deletes>`."];
+      "routes, tokens, comms, memory, esteem or work> | changes: <existing path this work changes or deletes>`."];
   }
   const line: MissingLine = {
     check: "stack-hold",
-    paste: "LAYER: <the layer this work is in: hub, fab, land, live, routes or work> | changes: <existing path this work changes or deletes>",
+    paste: "LAYER: <the layer this work is in: hub, fab, land, live, routes, tokens, comms, memory, esteem or work> | changes: <existing path this work changes or deletes>",
     why: "HELD: " + phrase + " (layer " + n + "; the work above it rests on it, fleet q stack). Name the existing path this " +
       "work changes or deletes. Work that touches nothing that exists is a second system beside the first; say which " +
       "organ it belongs in. A helper that only reads starts as kind explorer and is not held.",

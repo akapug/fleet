@@ -1,4 +1,5 @@
 
+use super::ahead;
 use super::conf::Conf;
 use super::pass::{attribute_pass, curing_pass, incremental_pass, verdict_pass, ProcessRunner};
 use super::state::{
@@ -245,7 +246,7 @@ fn run_checked(a: &Args, ctx: &TickContext<'_>, out: &mut dyn Write) -> Result<i
         );
         // Line 1 names the checkout this answer is about, before any verdict (see `repository_line`).
         let _ = writeln!(out, "{}", repository_line(&placed.top));
-        for line in lines {
+        for line in lines.into_iter().chain(ahead::status(&placed.state_dir)) {
             let _ = writeln!(out, "{line}");
         }
         return Ok(rc);
@@ -289,11 +290,17 @@ fn run_checked(a: &Args, ctx: &TickContext<'_>, out: &mut dyn Write) -> Result<i
         };
         if should_wake_attribution(&wake_ctx, &vstate) {
             if let Some(note) = maybe_wake_attribution(&wake_ctx, &vstate, |unit| {
-                request_start_via_systemctl(unit, Duration::from_secs(1))
+                request_start_via_systemctl(unit, Duration::from_secs(conf.wake_timeout_s.max(1) as u64))
             }) {
                 vlines.push(note);
             }
         }
+        // The day's clock-ahead job rides on the pass that judged main; its fault is a line, never the pass's.
+        let judged = vstate.get("judged").and_then(|j| j.get("sha")).and_then(|s| s.as_str());
+        vlines.extend(
+            ahead::step(&placed.top, &placed.project, &placed.state_dir, &conf, judged, ctx.now, ctx.runner)
+                .unwrap_or_else(|why| vec![format!("clock-ahead: UNKNOWN: {why}")]),
+        );
         (vlines, vstate)
     };
     let (summary, _rc) = read_lines(&state, false, None, None, None, Some(&placed.state_dir), ctx.now);

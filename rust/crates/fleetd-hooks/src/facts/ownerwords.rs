@@ -12,7 +12,7 @@ use fleetd_infra::regex::{python as py_regex, Regex};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 
-use super::{catalog_default, is_py_space, read_json_opt, LiveFactContext, LiveReader};
+use super::{catalog_default, is_py_space, LiveFactContext, LiveReader};
 use crate::settle::owner_provenance::Ledgers;
 
 pub(crate) static READERS: &[(&str, LiveReader)] = &[("ownerwords.find", read_find), ("ownerwords.nearest", read_nearest)];
@@ -735,12 +735,20 @@ fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
             idx.refresh_miss(transcript, miss_cap(ctx), &ctx.settings, &reader);
             hit = idx.find(span);
         }
+        // The record's `why` blocks a hit only when the record exists but cannot be trusted (corrupt, unreadable).
+        // An absent record ("no record yet") leaves the transcript as the fresher source: the harness re-stamps a
+        // delivered prompt as a second `user` record with the same `promptId`, a new `uuid` and `copyOf` the first
+        // record's uuid, so inside a re-stamped turn the tail window holds the copy, whose own record the backfill
+        // above indexes as the owner's words. When one answered, the hit stands and `why` goes null, so the rule
+        // quotes instead of saying UNKNOWN.
+        let absent_record = idx.why.as_ref().is_some_and(|w| w.starts_with("no record yet at "));
         match (&idx.why, hit) {
-            (Some(why), _) => json!({"hit": null, "why": why}),
-            (None, Some((row, at))) => json!({
+            (Some(why), Some(_)) if !absent_record => json!({"hit": null, "why": why}),
+            (Some(_), Some((row, at))) | (None, Some((row, at))) => json!({
                 "hit": {"id": row.id, "at": row.at, "excerpt": excerpt(&row.flat, at, width), "cite": cite(&row.id)},
                 "why": null,
             }),
+            (Some(why), None) => json!({"hit": null, "why": why}),
             (None, None) => json!({"hit": null, "why": null}),
         }
     }))
@@ -1370,7 +1378,7 @@ fn scope_note_already_said(ctx: &LiveFactContext, session: &str, steer: &str) ->
     let trimmed = seg.trim_matches('.');
     let safe = if trimmed.is_empty() { "default" } else { trimmed };
     let path = ctx.state_root.join(".state/scope-notes").join(format!("{safe}.json"));
-    read_json_opt(&path)
+    super::seat::read_json_cached(&path)
         .ok()
         .flatten()
         .and_then(|d| d.get("entries").and_then(Value::as_array).cloned())

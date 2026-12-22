@@ -227,6 +227,121 @@ impl GatewayConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod gateway_drain {
+    use fleetd_infra::proc::{children_of, process_comm_and_ppid, process_life_sid, signal_pid_verified, SIGKILL, SIGTERM};
+    use std::collections::BTreeSet;
+    use std::process::Child;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const POLL: Duration = Duration::from_millis(25);
+
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    struct Session {
+        pid: u32,
+        birth: u64,
+        sid: i64,
+    }
+
+    impl Session {
+        fn capture(pid: u32, parent: u32, sid: i64) -> Option<Self> {
+            let (birth, _) = process_life_sid(pid)?;
+            let session = Self { pid, birth, sid };
+            (session.parent()? == parent).then_some(session)
+        }
+
+        // Recheck birth after reading comm/ppid. Once the listener exits, reparenting
+        // is expected; only the identities captured while attached remain eligible.
+        fn parent(self) -> Option<u32> {
+            let (comm, parent) = process_comm_and_ppid(self.pid)?;
+            (matches!(comm.as_str(), "sshd-session" | "sshd")
+                && process_life_sid(self.pid)? == (self.birth, self.sid)).then_some(parent)
+        }
+    }
+
+    fn snapshot(listener: u32, sessions: &mut BTreeSet<Session>) {
+        for pid in children_of(listener) {
+            let Some(leader) = Session::capture(pid, listener, i64::from(pid)) else { continue };
+            sessions.insert(leader);
+            // Only the same-session sshd worker, never the forced command's separate
+            // session. Recheck the leader after enumeration to rule out a reused PID.
+            for worker in children_of(pid) {
+                if let Some(member) = Session::capture(worker, pid, leader.sid) {
+                    if leader.parent() == Some(listener) {
+                        sessions.insert(member);
+                    }
+                }
+            }
+        }
+    }
+
+    fn signal(pid: u32, birth: u64, sig: i32) {
+        if let Err(err) = signal_pid_verified(pid, birth, sig) {
+            eprintln!("fabd: gateway pidfd signal {sig} to {pid}: {err}");
+        }
+    }
+
+    pub(super) fn stop(child: &mut Child, budget: Duration) {
+        let start = Instant::now();
+        let deadline = start + budget;
+        let listener = child.id();
+        let mut sessions = BTreeSet::new();
+        // The unreaped Child pins the listener PID. TERM can orphan all session
+        // leaders immediately, so take the first snapshot before sending it.
+        snapshot(listener, &mut sessions);
+        let birth = process_life_sid(listener).map(|(birth, _)| birth);
+        if let Some(birth) = birth {
+            signal(listener, birth, SIGTERM);
+        }
+        let mut forced = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("fabd: gateway listener {listener} wait failed: {err}");
+                    break;
+                }
+            }
+            snapshot(listener, &mut sessions);
+            if !forced && start.elapsed() >= budget / 2 {
+                if let Some(birth) = birth {
+                    signal(listener, birth, SIGKILL);
+                }
+                forced = true;
+            }
+            if Instant::now() >= deadline {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    eprintln!("fabd: gateway listener {listener} did not drain");
+                }
+                // Still signal the verified sessions, without adding another wait.
+                break;
+            }
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        }
+
+        // One shared grace period, not a wait per session. Keep the worker's own
+        // identity for escalation even when its leader exits on TERM.
+        for sig in [SIGTERM, SIGKILL] {
+            for session in &sessions {
+                if session.parent().is_some() {
+                    signal(session.pid, session.birth, sig);
+                }
+            }
+            let until = if sig == SIGTERM { start + budget * 3 / 4 } else { deadline };
+            loop {
+                sessions.retain(|s| s.parent().is_some());
+                if sessions.is_empty() { return; }
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() { break; }
+                thread::sleep(POLL.min(remaining));
+            }
+        }
+        eprintln!("fabd: {} gateway session processes did not drain", sessions.len());
+    }
+}
+
 struct GatewayRuntime {
     stopping: bool,
     child_pid: Option<u32>,
@@ -450,18 +565,23 @@ impl GatewayDaemon {
                 Ok(None) => {
                     let stopping = self.runtime.lock().map(|r| r.stopping).unwrap_or(true);
                     if stopping {
-                        let pid = child.id();
-                        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
-                        let deadline = Instant::now() + backoff;
-                        while Instant::now() < deadline {
-                            if matches!(child.try_wait(), Ok(Some(_))) {
-                                break;
+                        #[cfg(target_os = "linux")]
+                        gateway_drain::stop(&mut child, backoff);
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let pid = child.id();
+                            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+                            let deadline = Instant::now() + backoff;
+                            while Instant::now() < deadline {
+                                if matches!(child.try_wait(), Ok(Some(_))) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(25));
                             }
-                            thread::sleep(Duration::from_millis(25));
-                        }
-                        if matches!(child.try_wait(), Ok(None)) {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            if matches!(child.try_wait(), Ok(None)) {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
                         }
                         if let Ok(mut rt) = self.runtime.lock() {
                             rt.child_pid = None;

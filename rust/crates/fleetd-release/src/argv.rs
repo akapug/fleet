@@ -5,6 +5,7 @@
 
 use crate::door::Channel;
 use crate::follow::BreakGlassRequest;
+use fleetd_infra::breakglass::UNPROVED;
 use crate::ReleaseError;
 use fleetd_infra::argv::{
     self, Arity, FlagSpec, Grammar, NextValue, Parsed, Positionals, Repeat, Terminator,
@@ -152,7 +153,8 @@ pub enum ParsedReleaseCommand {
     FollowStatus,
     FollowRun { timer: bool, front_down: Option<String> },
     FollowBreakGlass(BreakGlassRequest),
-    FollowHandRollback { target_sha: String, actor: String, reason: String },
+    /// `proof`: what proved `actor` (fleetd_infra::breakglass::Proof), here nothing yet.
+    FollowHandRollback { target_sha: String, actor: String, reason: String, proof: String },
     NightlyStatus(NightlyOptions),
     NightlyRun(NightlyOptions),
     NightlyInstallTimer { host: Option<String> },
@@ -191,7 +193,7 @@ pub enum ParsedReleaseCommand {
     DoorGc { channel: Channel, dry_run: bool, force: bool, scheduled: bool, #[serde(default)] apply: bool, #[serde(default)] follower: GcFollower },
     DoorDrainCalls,
     DoorRestartResidents { units: Vec<String>, live_jobs: Option<usize>, batch_size: Option<usize> },
-    DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String },
+    DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String, proof: String },
     DoorRollbackHold { channel: Channel, target_sha: Option<String>, reason: Option<String>, expires_at: Option<u64>, clear: bool },
     DoorForkWatch { channel: Channel, forks_per_sec: Option<String> },
     DoorSettingCanaryOpen {
@@ -281,6 +283,7 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
             target_sha,
             actor: flag_value(&parsed, "--actor").unwrap_or_default(),
             reason: flag_value(&parsed, "--reason").unwrap_or_default(),
+            proof: UNPROVED.to_owned(),
         });
     }
 
@@ -302,6 +305,7 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
             actor: flag_value(&parsed, "--actor").unwrap_or_default(),
             reason: flag_value(&parsed, "--reason").unwrap_or_default(),
             ttl_secs,
+            proof: None,
         }));
     }
 
@@ -628,6 +632,7 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
                 target_sha: (*target_sha).to_owned(),
                 actor: flag_value(&parsed, "--actor").unwrap_or_default(),
                 reason: flag_value(&parsed, "--reason").unwrap_or_default(),
+                proof: UNPROVED.to_owned(),
             })
         }
         "rollback-hold" => Ok(ParsedReleaseCommand::DoorRollbackHold {

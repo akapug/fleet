@@ -379,7 +379,7 @@ impl BackingStore {
                 page.key,
                 &self.root,
                 true,
-                "read through the console's ConsoleBoard reading plus the journal's activity.json (crate::activity_page), never a file of its own",
+                "read through the console's ConsoleBoard reading plus the chat store's activity reader (crate::activity_page), never a file of its own",
             )),
             SourceKind::DueTruth => PageData::unknown(SourceReport::unknown(
                 page.key,
@@ -634,6 +634,15 @@ impl BackingStore {
             self.limits.max_json_document_bytes,
         ) {
             Ok((named, bytes)) => {
+                // A stub a read imported from a renamed seat's old folder is no seat of its own: every register read drops
+                // it (Register::renamed_stub), so this one does, or the former name lists as a Crashed seat of its own.
+                let named = match walk.and_then(|walk| walk.global_dir()) {
+                    Some(global) => {
+                        let register = fleetd_seats::record::Register::new(&path, global.join("seats")).with_global_dir(global);
+                        named.into_iter().filter(|(stem, map)| !register.renamed_stub(stem, map)).collect()
+                    }
+                    None => named,
+                };
                 let stems: Vec<String> = named.iter().map(|(stem, _)| stem.clone()).collect();
                 let named: Vec<(String, Map<String, Value>)> = named
                     .into_iter()
@@ -829,7 +838,7 @@ impl BackingStore {
         } else {
             self.global("attest-chain.jsonl")
         };
-        let raw = match read_bounded_bytes(&chain_path, self.limits.max_log_read_bytes) {
+        let raw = match read_cached_bounded_bytes(&chain_path, self.limits.max_log_read_bytes) {
             Ok(bytes) => bytes,
             Err(why) => {
                 let mut data = PageData::unknown(SourceReport::unknown(
@@ -1039,12 +1048,12 @@ pub(crate) fn open_read(path: &Path) -> std::io::Result<File> {
 /// `roster`, `seat_card`, `sensors`, `estate_readers`, and `owner_reads`). Registered once in
 /// `fleetd_infra::heap::register`. Sized to hold the live estate working set (seat records,
 /// harness-sessions, fire trajectories, sensor ledgers, and loop tails) without LRU thrashing.
-const FILE_CACHE_MAX_ENTRIES: usize = 2048;
-const FILE_CACHE_MAX_BYTES: usize = 32 << 20;
+const FILE_CACHE_MAX_ENTRIES: usize = 4096;
+const FILE_CACHE_MAX_BYTES: usize = 64 << 20;
 /// One entry may fill up to 4 MiB. It was a flat 2 MiB: the owner's record reader
 /// (`decisions.rs::read_owner_words`, `console.decisions_read_bytes` 4 MiB shipped) reads a 4 MiB tail of a 6.9 MB
 /// `owner-words.jsonl` on every `/on-you` and `/home` draw, and the 2 MiB ceiling silently dropped the insert so
-/// every draw re-read the 4 MiB from disk. Keeping it pinned at 4 MiB even when `FILE_CACHE_MAX_BYTES` rises to 32
+/// every draw re-read the 4 MiB from disk. Keeping it pinned at 4 MiB even when `FILE_CACHE_MAX_BYTES` rises to 64
 /// MiB preserves `seats_readiness`'s > 4.5 MiB packed-refs exclusion.
 const FILE_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
 const FILE_CACHE_RACY_NS: i64 = 2_000_000_000;
@@ -1301,9 +1310,9 @@ fn read_cached_tail_bytes_inner(
                         let same_inode = entry.stamp.0 == stamp.0 && entry.stamp.1 == stamp.1;
                         let grew = stamp.2 > entry.stamp.2;
                         let delta = stamp.2.saturating_sub(entry.stamp.2);
+                        let same_unsettled = stamp == entry.stamp;
                         if same_inode
-                            && grew
-                            && delta < max_bytes as u64
+                            && (same_unsettled || (grew && delta < max_bytes as u64))
                             && !entry.tail_probe.is_empty()
                             && entry.stamp.2 >= entry.tail_probe.len() as u64
                         {
@@ -1348,7 +1357,31 @@ fn read_cached_tail_bytes_inner(
     if let Some(TailAppendCandidate { stamp: prev_stamp, start: prev_start, bytes: prev_bytes, probe: prev_probe }) = append_candidate {
         let same_inode = post_stamp.0 == prev_stamp.0 && post_stamp.1 == prev_stamp.1;
         let probe_len = prev_probe.len();
-        if same_inode && len > prev_stamp.2 && probe_len > 0 && prev_stamp.2 >= probe_len as u64 {
+        if same_inode
+            && len == prev_stamp.2
+            && post_stamp == prev_stamp
+            && probe_len > 0
+            && prev_stamp.2 >= probe_len as u64
+        {
+            let read_start = prev_stamp.2 - probe_len as u64;
+            let mut probe = vec![0u8; probe_len];
+            if file.seek(SeekFrom::Start(read_start)).is_ok()
+                && file.read_exact(&mut probe).is_ok()
+                && probe == prev_probe
+                && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && meta_stamp(&m).0 == post_stamp)
+            {
+                if let Ok(mut c) = file_cache().lock() {
+                    if c.entries.get(&key).is_some_and(|e| e.stamp == prev_stamp) {
+                        c.tick = c.tick.wrapping_add(1);
+                        let tick = c.tick;
+                        if let Some(entry_mut) = c.entries.get_mut(&key) {
+                            entry_mut.tick = tick;
+                        }
+                    }
+                }
+                return Ok((prev_bytes, prev_start));
+            }
+        } else if same_inode && len > prev_stamp.2 && probe_len > 0 && prev_stamp.2 >= probe_len as u64 {
             let delta = len - prev_stamp.2;
             let new_start = len.saturating_sub(max_bytes as u64);
             if delta < max_bytes as u64 && prev_start <= new_start {
@@ -1603,10 +1636,6 @@ fn parse_stamp_epoch(value: Option<&Value>) -> Option<f64> {
             .or_else(|| UtcTimestamp::parse_iso_utc(s.trim()).map(UtcTimestamp::as_unix_f64)),
         _ => None,
     }
-}
-
-fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadError> {
-    read_cached_bounded_bytes(path, max_bytes).map(|arc| arc.to_vec())
 }
 
 fn read_bounded_file(file: File, max_bytes: usize) -> Result<Vec<u8>, ReadError> {

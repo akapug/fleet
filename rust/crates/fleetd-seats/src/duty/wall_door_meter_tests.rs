@@ -60,7 +60,7 @@ impl Estate {
         self.looks.set(self.looks.get() + 1);
         let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
         let tell = |_: &str, text: &str, _: &str| self.told.borrow_mut().push(text.to_owned());
-        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell };
+        let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
         let ending = |_: &Map<String, Value>| self.page.borrow().as_ref().map(|(at, text)| json!({"uuid": format!("p-{at}"), "at": at, "error": "rate_limit", "text": text}));
         let meter = |cli: &str, window: &str, _: f64| {
             self.asked.borrow_mut().push((cli.to_owned(), window.to_owned()));
@@ -121,12 +121,14 @@ fn the_look_that_ends_the_rest_at_the_meters_reset_does_not_rest_it_again() {
     let end = metered() + GRACE;
     e.look(end - 1.0);
     assert!(!rest::over(&e.rest(), end - 1.0), "it rests until the date");
-    let rested = e.bytes();
+    let rested = e.rest();
     let lines = e.look(end + 1.0);
-    assert!(lines.iter().any(|l| l.contains("wall door typed its first line")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("wall door did not type")), "{lines:?}");
+    // The resume at its date ends the rest it opened (wall tooth fault c), and no look rests it again.
+    let same = |r: &rest::RestRecord| (r.at, r.until, r.by.clone()) == (rested.at, rested.until, rested.by.clone()) && r.ended.is_some();
     for now in [end + 1.0, end + 61.0, end + 3600.0] {
         let lines = e.look(now);
-        assert!(rest::over(&e.rest(), now) && e.bytes() == rested, "at {now} it is not rested again: {lines:?} {:?}", e.rest());
+        assert!(rest::over(&e.rest(), now) && same(&e.rest()), "at {now} it is not rested again and its rest reads ended: {lines:?} {:?}", e.rest());
     }
     assert!(e.entry()["resumed"].is_number(), "{}", e.entry());
     let Value::Object(entry) = e.entry() else { panic!("an entry") };
@@ -222,7 +224,7 @@ fn look_recorded(e: &Estate, page: &str, ended: f64, now: f64) -> Vec<String> {
     fs::write(dir.join("counters.json"), json!({"call-edges": 2, "turn-ended-at": ended, "turn-ended-error": "rate_limit", "turn-ended-prompt": "p-1", "turn-ended-text": page}).to_string()).unwrap();
     let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
     let tell = |_: &str, text: &str, _: &str| e.told.borrow_mut().push(text.to_owned());
-    let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell };
+    let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
     let ending = |record: &Map<String, Value>| crate::health_read::recorded_failure(&e.global, record.get("session").and_then(Value::as_str).unwrap_or(""), now);
     e.duty.wall_door_turn(&Door::new(&e.global), &seams, &ending, &|_, _, _| Err("no meter is bound here".into()), now)
 }
@@ -261,6 +263,70 @@ fn a_night_of_reach_attempts_at_the_recorded_wall_sends_zero_lines() {
     }
     assert_eq!(host.sends.get(), 0, "lines typed through the weekly wall");
     assert_eq!(held, 54, "every attempt must be held, not merely refused");
+}
+
+/// A fresh reach can reset the quiet period every five minutes. The first read must already
+/// rest the seat; later reads of the same ending must not move the wall into another day or year.
+#[test]
+fn recorded_provider_resets_rest_immediately_and_do_not_slide() {
+    let start = at("2026-12-20T16:00:00Z");
+    for (page, reset) in [
+        ("You've hit your weekly limit · resets Dec 23, 5am (America/Los_Angeles)", "2026-12-23T13:00:00Z"),
+        ("You've hit your 5-hour limit · resets 1:10am (America/Los_Angeles)", "2026-12-21T09:10:00Z"),
+        ("You hit your weekly limit. Resets at 5:00 PM UTC.", "2026-12-20T17:00:00Z"),
+    ] {
+        let e = proxied();
+        let end = at(reset) + GRACE;
+        let lines = look_recorded(&e, page, start, start + 1.0);
+        assert_eq!(e.rest().until, Some(end), "{page}: {lines:?}");
+        let before = e.rest();
+        let notices = e.told.borrow().len();
+        for now in [start + 360.0, start + 720.0, end - 1.0] {
+            look_recorded(&e, page, start, now);
+            assert!(!rest::over(&e.rest(), now), "{page}: ended early");
+        }
+        assert_eq!(e.told.borrow().len(), notices, "{page}: repeated notice");
+        look_recorded(&e, page, start, end + 1.0);
+        assert!(rest::over(&e.rest(), end + 1.0), "{page}: rest was extended");
+        let after = e.rest();
+        assert_eq!((after.at, after.until, &after.by), (before.at, before.until, &before.by), "{page}: re-rested on the same ending");
+        assert!(after.ended.is_some(), "{page}: the resume at its date ends the rest it opened (wall tooth fault c): {after:?}");
+    }
+}
+
+/// A quota page that states no date at all: the pool's meter alone dates the wall. The door rests the seat until
+/// it, once for that ending, and lets it go after it.
+#[test]
+fn a_page_with_no_date_rests_until_the_pools_meter_and_comes_back() {
+    const QUOTA: &str = "Your daily usage quota has been exhausted.";
+    let e = Estate::grok();
+    *e.page.borrow_mut() = Some((ended(), QUOTA.to_owned()));
+    let end = metered() + GRACE;
+    let lines = e.look(ended() + 60.0);
+    assert_eq!((e.rest().by.as_str(), e.rest().until), (walldoor::BY, Some(end)), "{lines:?}");
+    assert!(e.rest().because.contains("by its pool's meter"), "{}", e.rest().because);
+    assert_eq!(e.asked.borrow().iter().map(|(_, w)| w.as_str()).collect::<Vec<_>>(), ["daily"]);
+    let (before, told) = (e.bytes(), e.told.borrow().len());
+    for (now, meter) in [(ended() + 400.0, Ok(metered() + 7.0)), (end - 1.0, Err("the meter went unread".to_owned()))] {
+        *e.meter.borrow_mut() = meter;
+        e.look(now);
+        assert!(!rest::over(&e.rest(), now), "ended early at {now}");
+    }
+    assert_eq!((e.bytes(), e.told.borrow().len()), (before, told), "one ending is entered once");
+    let lines = e.look(end + 1.0);
+    assert!(rest::over(&e.rest(), end + 1.0), "it comes back after the meter's reset: {lines:?}");
+    let Value::Object(entry) = e.entry() else { panic!("an entry") };
+    assert!(Door::first_line(&entry).contains("by your pool's meter"), "{}", Door::first_line(&entry));
+    for now in [end + 61.0, end + 3600.0] {
+        e.look(now);
+        assert!(rest::over(&e.rest(), now), "rested again at {now}");
+    }
+    // Nothing dates the wall without a meter reading: the door rests nothing and seat-health's one continue stands.
+    let e = Estate::grok();
+    *e.page.borrow_mut() = Some((ended(), QUOTA.to_owned()));
+    *e.meter.borrow_mut() = Err("no reading".into());
+    e.look(ended() + 60.0);
+    assert!(matches!(read::rest_record(&e.global, SEAT), Reader::Absent));
 }
 
 #[test]
@@ -306,4 +372,197 @@ fn a_refusal_dates_its_wall_by_the_later_of_the_proxys_own_wait_and_the_vendors(
     let e = proxied();
     look_recorded(&e, "429 1 cooling down (reset in 99999999999999999d)", ended(), ended() + 600.0);
     assert!(matches!(read::rest_record(&e.global, SEAT), Reader::Absent), "a wait no clock holds dates nothing");
+}
+
+/// A Claude seat on the switch pool's home, whose login names `account`: the home is a link onto that account's profile.
+fn on_pool_home(e: &Estate, account: &str) -> PathBuf {
+    let home = e.root.join("fleet-claude-home");
+    let profile = e.root.join(format!("profile-{account}"));
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join(".claude.json"), json!({"oauthAccount": {"emailAddress": account}}).to_string()).unwrap();
+    let _ = fs::remove_file(&home);
+    std::os::unix::fs::symlink(&profile, &home).unwrap();
+    home
+}
+
+/// Autoswitch moved the home onto another pool account within minutes, and the rests stood: chat waiters deaf and
+/// P1 rows handed out for five days. A rest must never outlive its wall: the door's next look after the home's
+/// account changes ends it and types its first line, once.
+#[test]
+fn a_wall_rest_ends_when_its_seats_home_moves_off_the_walled_account() {
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    let home = on_pool_home(&e, "pool-a@example.com");
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    let rested = e.rest();
+    assert_eq!((rested.by.as_str(), rested.ended.is_none()), (walldoor::BY, true), "{}", rested.because);
+    assert!(rested.because.contains("no vendor CLI with a login on this host"), "the meter it could not read: {}", rested.because);
+    assert!(e.asked.borrow().is_empty(), "a Claude seat's account meter is not the host's");
+    // Control: the home still names the walled account, so the wall stands and the rest holds.
+    e.look(ended() + 660.0);
+    assert!(e.rest().ended.is_none() && !rest::over(&e.rest(), ended() + 660.0), "the wall stands while the home is on it: {:?}", e.rest());
+    // Autoswitch moves the home onto another account: the next look ends the rest, long before the page's date.
+    on_pool_home(&e, "pool-b@example.com");
+    let lines = e.look(ended() + 720.0);
+    let after = e.rest();
+    assert!(rest::over(&after, ended() + 720.0) && after.ended.is_some(), "the rest ends with the wall: {lines:?} {after:?}");
+    assert_eq!((after.at, after.until), (rested.at, rested.until), "the door's own rest is the one ended");
+    assert!(e.entry()["resumed"].is_number() && e.entry()["moved_to"] == json!("pool-b@example.com"), "{}", e.entry());
+    let Value::Object(entry) = e.entry() else { panic!("an entry") };
+    assert!(Door::first_line(&entry).contains("your home moved onto pool-b@example.com"), "{}", Door::first_line(&entry));
+    assert!(e.told.borrow().iter().any(|t| t.contains("moved off pool-a@example.com")), "{:?}", e.told.borrow());
+    // The same page read again is the same wall: it is not rested again.
+    for now in [ended() + 780.0, ended() + 3600.0] {
+        let lines = e.look(now);
+        assert!(rest::over(&e.rest(), now) && e.rest().at == rested.at, "at {now} it is not rested again: {lines:?} {:?}", e.rest());
+    }
+}
+
+/// BREAK 1 (live mount_wall_door passes stop: None, waker: None): when a wall rest ends early because the home
+/// moved off the walled account before `resume_at`, `wall_door_turn` must still detect the pane host and bind
+/// `DutyWaker`, never skipping waker binding because `now < resume_at`.
+#[test]
+fn a_wall_lift_before_its_date_binds_the_pane_waker() {
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    fs::create_dir_all(e.global.join("front/panes")).unwrap();
+    fs::write(e.global.join("settings.json"), json!({"seats.pane_host": "headless"}).to_string()).unwrap();
+    let home = on_pool_home(&e, "pool-a@example.com");
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    assert!(e.rest().ended.is_none());
+
+    on_pool_home(&e, "pool-b@example.com");
+    let lines = e.look(ended() + 720.0);
+    assert!(rest::over(&e.rest(), ended() + 720.0), "rest must end on switch: {lines:?}");
+    let said = e.entry()["resume_said"].as_str().unwrap_or("").to_owned();
+    assert_ne!(
+        said, "did not type: no pane waker is bound here",
+        "early switch lift must bind the pane waker instead of skipping it before resume_at: {lines:?}"
+    );
+}
+
+/// BREAK 2 (excluded homes, unreadable settings, non-email accounts, hand rests): an excluded home
+/// (`switchrule.excluded_homes`) must never be lifted early (whether excluded at entry, added later, or switched
+/// onto); unreadable settings and non-email / unreadable / empty `.claude.json` must fail closed; a manual rest
+/// set by a hand over the wall rest must never be lifted.
+#[test]
+fn an_excluded_home_or_unreadable_settings_or_non_email_is_never_lifted_early() {
+    // (a) Excluded at entry: never lifted when `.claude.json` changes.
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    fs::write(e.global.join("settings.json"), json!({"switchrule.excluded_homes": ["own@example.org"]}).to_string()).unwrap();
+    let home = on_pool_home(&e, "own@example.org");
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    on_pool_home(&e, "pool-b@example.com");
+    let lines = e.look(ended() + 720.0);
+    assert!(e.rest().ended.is_none(), "an excluded home must never be lifted: {lines:?} {:?}", e.rest());
+
+    // (b) Excluded added after entry, or destination is excluded: never lifted.
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    let home = on_pool_home(&e, "pool-a@example.com");
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    fs::write(e.global.join("settings.json"), json!({"switchrule.excluded_homes": ["own@example.org"]}).to_string()).unwrap();
+    on_pool_home(&e, "own@example.org");
+    let lines = e.look(ended() + 720.0);
+    assert!(e.rest().ended.is_none(), "moving onto an excluded home must not lift: {lines:?} {:?}", e.rest());
+
+    // (c) Unreadable settings.json fails closed: never lifted.
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    let home = on_pool_home(&e, "pool-a@example.com");
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    fs::write(e.global.join("settings.json"), "{").unwrap();
+    on_pool_home(&e, "pool-b@example.com");
+    let lines = e.look(ended() + 720.0);
+    assert!(e.rest().ended.is_none(), "unreadable settings must fail closed: {lines:?} {:?}", e.rest());
+
+    // (d) Non-email placeholder ("unknown") or missing/empty `.claude.json` fails closed.
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    let home = on_pool_home(&e, "pool-a@example.com");
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    on_pool_home(&e, "unknown");
+    let lines = e.look(ended() + 720.0);
+    assert!(e.rest().ended.is_none(), "non-email placeholder must fail closed: {lines:?} {:?}", e.rest());
+
+    // (e) A manual rest written by a hand after the wall rest stands untouched when the home switches.
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    let home = on_pool_home(&e, "pool-a@example.com");
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    let manual = rest::mark(&e.global, SEAT, "owner pause", "owner", "owner", None, ended() + 650.0).unwrap();
+    on_pool_home(&e, "pool-b@example.com");
+    let lines = e.look(ended() + 720.0);
+    assert_eq!(e.rest(), manual, "an owner rest set by hand must never be lifted: {lines:?}");
+}
+
+/// BREAK 3 (non-native Claude seats): `claude-proxy`, `vendor-cli`, and remote-node seats do not spend the hub's
+/// `.claude.json` login, so a switch on the shared Claude home must never lift their wall rests.
+#[test]
+fn a_proxy_or_vendor_or_remote_seat_is_never_lifted_by_a_claude_home_switch() {
+    for (case, record) in [
+        ("claude-proxy", json!({"harness": crate::recipe::CLAUDE_PROXY, "session": "s-1"})),
+        ("vendor-cli", json!({"harness": crate::recipe::VENDOR_CLI, "cli": "grok"})),
+        ("remote-claude", json!({"harness": crate::recipe::CLAUDE_NATIVE, "node": "node-a"})),
+    ] {
+        let e = Estate::new(record);
+        let home = on_pool_home(&e, "pool-a@example.com");
+        let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+        rec.insert("config_home".into(), json!(home.display().to_string()));
+        record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+        *e.meter.borrow_mut() = Err("no meter".into());
+        e.look(ended() + 600.0);
+        assert!(e.rest().ended.is_none(), "{case}: expected initial wall rest");
+
+        on_pool_home(&e, "pool-b@example.com");
+        let lines = e.look(ended() + 720.0);
+        assert!(
+            e.rest().ended.is_none() && !rest::over(&e.rest(), ended() + 720.0),
+            "{case}: a Claude home switch must never lift this seat's rest: {lines:?} {:?}",
+            e.rest()
+        );
+    }
+}
+
+/// BREAK 4 (rehomed seat): a Claude seat walled on `home_a` and then rehomed onto `home_b` must not be lifted when
+/// `home_a` (the home it left) later switches to another account.
+#[test]
+fn a_rehomed_seat_is_not_lifted_when_its_former_home_switches() {
+    let e = Estate::new(json!({"harness": crate::recipe::CLAUDE_NATIVE}));
+    let home_a = on_pool_home(&e, "pool-a@example.com");
+    let home_b = e.root.join("other-home");
+    fs::create_dir_all(&home_b).unwrap();
+    fs::write(home_b.join(".claude.json"), json!({"oauthAccount": {"emailAddress": "pool-a@example.com"}}).to_string()).unwrap();
+
+    let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+    rec.insert("config_home".into(), json!(home_a.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    e.look(ended() + 600.0);
+    assert!(e.rest().ended.is_none());
+
+    // Seat is rehomed onto home_b; later home_a switches onto pool-b.
+    rec.insert("config_home".into(), json!(home_b.display().to_string()));
+    record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    on_pool_home(&e, "pool-b@example.com");
+    let lines = e.look(ended() + 720.0);
+    assert!(
+        e.rest().ended.is_none() && !rest::over(&e.rest(), ended() + 720.0),
+        "switching a former home must not lift a rehomed seat: {lines:?} {:?}",
+        e.rest()
+    );
 }

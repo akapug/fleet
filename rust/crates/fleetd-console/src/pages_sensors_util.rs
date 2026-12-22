@@ -677,16 +677,19 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
         out.push_str("<p>No lane sample in this window yet: the bones clock writes one a minute (bones.lanecap.sample_s).</p>");
     }
     let mut idle_families: Vec<&FamSeries> = Vec::new();
+    let active_count = families.iter().filter(|f| fam_filter.is_some() || f.ma > 0.0 || f.mr > 0.0).count();
+    let chart_buckets = if fam_filter.is_some() { BUCKETS } else { (240 / active_count.max(1)).clamp(12, BUCKETS) };
     for f in &families {
         if fam_filter.is_none() && f.ma <= 0.0 && f.mr <= 0.0 {
             idle_families.push(f);
             continue;
         }
         let mode_s = f.mode.as_deref().map_or_else(String::new, |m| format!(" &middot; mode {}", esc(m)));
+        let chart = if chart_buckets < f.pts.len() { util_chart(&downsample_pts(&f.pts, chart_buckets), hours) } else { util_chart(&f.pts, hours) };
         let _ = write!(
             out,
-            "<h2>{} <small>mean {} of {} lanes running ({}){mode_s}</small></h2>{}",
-            esc(&f.fam), fmt_num(f.mr), fmt_num(f.ma), fmt_pct(f.pct), util_chart(&f.pts, hours)
+            "<h2>{} <small>mean {} of {} lanes running ({}){mode_s}</small></h2>{chart}",
+            esc(&f.fam), fmt_num(f.mr), fmt_num(f.ma), fmt_pct(f.pct)
         );
     }
     if !idle_families.is_empty() {
@@ -816,6 +819,23 @@ fn fmt_svg(v: f64) -> String {
     let r = (v * 10.0).round() / 10.0;
     let r = if r == 0.0 { 0.0 } else { r };
     format!("{r:.1}").trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn downsample_pts(pts: &[Option<BucketPt>], target: usize) -> Vec<Option<BucketPt>> {
+    let (n, target) = (pts.len(), target.max(1));
+    (0..target).map(|i| {
+        let (lo, hi) = (i * n / target, ((i + 1) * n / target).max(i * n / target + 1).min(n));
+        let (mut r, mut a, mut u, mut t, mut c, mut mode) = (0.0, 0.0, 0.0, 0.0, 0usize, None::<String>);
+        for p in pts[lo..hi].iter().flatten() {
+            r += p.running; a += p.available; u += p.unknown; t += p.t; c += 1;
+            if matches!(p.mode.as_deref(), Some("WALLED" | "UNKNOWN"))
+                || (!matches!(mode.as_deref(), Some("WALLED" | "UNKNOWN")) && p.mode.is_some())
+            {
+                mode = p.mode.clone();
+            }
+        }
+        (c > 0).then(|| BucketPt { t: t / c as f64, running: r / c as f64, available: a / c as f64, unknown: u / c as f64, mode })
+    }).collect()
 }
 
 fn util_chart(points: &[Option<BucketPt>], hours: u64) -> String {

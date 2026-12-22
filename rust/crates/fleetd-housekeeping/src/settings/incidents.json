@@ -315,11 +315,9 @@
     },
     "tmp_quota.remedy_paths": {
       "type": "words",
-      "default": [
-        "/tmp"
-      ],
+      "default": [],
       "empty_ok": true,
-      "doc": "The RED paths the runtime module remedy may move stale entries out of. /tmp only by default: /var/tmp shares a filesystem with the trash, so a move frees nothing there, and /dev/shm carries the fleet's chat bus. Empty: the remedy moves nothing and the pass pages after tmp_quota.page_after_remedies."
+      "doc": "The RED paths fleetd's remedy may move stale entries out of, whoever of this uid made them. Empty by default: the remedy moves nothing and the pass pages after tmp_quota.page_after_remedies. On a machine that is fleet's own, name /tmp. Not /var/tmp, which shares a filesystem with the trash, so a move frees nothing there, nor /dev/shm, which carries the fleet's chat bus."
     },
     "tmp_quota.stale_s": {
       "type": "int",

@@ -1,11 +1,13 @@
 //! Claude Code's account question, the last thing an account switch leaves open. After the fleet home moved, a
 //! running seat's next message is answered by two pages: "This session belongs to another account", its cursor on
 //! "Exit Claude Code", and after "Copy to <email> (<name>) and continue" a second one, "Copy this session to
-//! <email>?", its cursor on "Go Back". A bare Enter ends the seat on the first page and undoes the choice on the
-//! second, so no key goes that a read of the screen did not place. The rows, as each of those versions draws them,
-//! and the only ones a key goes into: "Exit Claude Code", "Change login", "Copy to <email> (<name>) and continue",
-//! then "enter to confirm"; and "Copy this session to <email>?" over "Continue", "Go Back", then "enter to
-//! confirm".
+//! <email> (<name>)?", its cursor on "Go Back". A bare Enter ends the seat on the first page and undoes the choice
+//! on the second, so no key goes that a read of the screen did not place. The rows, as each of those versions draws
+//! them, and the only ones a key goes into: "Exit Claude Code", "Change login", "Copy to <email> (<name>) and
+//! continue", then "enter to confirm"; and "Copy this session to <email>?" over "Continue", "Go Back", then "enter
+//! to confirm". The pages are read by fleetd_seats::accountpage, from `seats.account_question_pages` (2.1.354's
+//! second page ends "esc to cancel"), with the steps toward the pick; a start's watch reads and walks the same
+//! pages after a rehome.
 //!
 //! Copying shares the conversation with another account, so `autoswitch.account_copy_auto_send` is off as shipped: the seat's
 //! lead is told once, with the exact choice. On, it is answered only for the account the fleet home points at now, in the
@@ -18,158 +20,14 @@
 //! says nothing of what it holds: a seat whose project has an account of its own is a person's, and
 //! `autoswitch.account_copy_never` names the seats and projects fleet answers for nobody.
 use super::{email_of, login, read_json, real, rule, safe_secs, DialogBinding, DialogKey, DialogPane, HostAccount, Pass, DIALOG_SPENT};
+use fleetd_seats::accountpage::{drawn, never_names, read, Key, Page, Pages, Question, COPY_READS, EMAIL};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-const HEAD: &str = "This session belongs to another account";
 /// The family a Claude Code account's pool is listed under in capacity.homed_pools (publisher/mod.rs FAMILIES).
 const CLAUDE_POOL_FAMILY: &str = "anthropic";
-const SIGNED_IN: &str = "Logged in as ";
-const EXIT: &str = "Exit Claude Code";
-const CHANGE: &str = "Change login";
-const COPY: &str = "Copy to ";
-const COPY_END: &str = " and continue";
-const CONFIRM_HEAD: &str = "Copy this session to ";
-const CONTINUE: &str = "Continue";
-const BACK: &str = "Go Back";
-const CHOOSE_FOOTER: &str = "enter to confirm \u{b7} esc to exit";
-const CONFIRM_FOOTER: &str = "enter to confirm \u{b7} esc to go back";
-/// Why a page is refused for how it is drawn, whatever its cursor: kept with the rows that were seen ([`drawn`]).
-const NOT_WHOLE: &str = "its question does not read whole";
-const NOT_KNOWN: &str = "its options are not the ones fleet knows, row for row";
-/// How many more settles the last page gets to leave the screen.
-const COPY_READS: usize = 5;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Page {
-    Choose,
-    Confirm,
-}
-
-/// One page of the question as a read of the screen places it: its option rows, the one its cursor is on, and the one that
-/// carries the session over. `cursor` is `Err` with what the read could not prove; such a page gets no key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Question {
-    page: Page,
-    email: String,
-    /// The account the page says it is logged in as; the second page names none of its own.
-    signed_in: Option<String>,
-    options: Vec<String>,
-    cursor: Result<usize, String>,
-    target: usize,
-}
-
-/// A screen row without its padding and box strokes: whether the cursor leads it, and its words.
-fn row(line: &str) -> (bool, &str) {
-    let drawn = |c: char| c.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&c);
-    let text = line.trim_matches(drawn);
-    text.strip_prefix(['\u{276f}', '>']).map_or((false, text), |rest| (true, rest.trim_start_matches(drawn)))
-}
-
-/// The address that starts `text`, lower-cased as the homes' own are.
-fn address(text: &str) -> Option<String> {
-    let word = text.split_whitespace().next()?.trim_end_matches('?').to_lowercase();
-    word.contains('@').then_some(word)
-}
-
-/// A row a page offers, by its words.
-type Shape = fn(&str) -> bool;
-
-/// A row that offers a copy at all: enough to know the page is the question.
-fn copies(text: &str) -> bool {
-    text.starts_with(COPY) && address(&text[COPY.len()..]).is_some()
-}
-
-/// The copy row whole: "Copy to <email> and continue", or "Copy to <email> (<name>) and continue" with <name> one group
-/// that holds no parentheses of its own. More words may change what the row does.
-fn copies_whole(text: &str) -> bool {
-    let Some(offer) = text.strip_prefix(COPY).and_then(|t| t.strip_suffix(COPY_END)) else { return false };
-    let (email, name) = offer.split_once(' ').map_or((offer, None), |(email, name)| (email, Some(name)));
-    let bare = |s: &str| !s.is_empty() && !s.contains(['(', ')']);
-    email.contains('@') && bare(email) && name.is_none_or(|n| n.strip_prefix('(').and_then(|n| n.strip_suffix(')')).is_some_and(bare))
-}
-
-/// Each page's options, in the order Claude Code draws them (2.1.347 to 2.1.353), and the one that carries the session over.
-static CHOOSE: [Shape; 3] = [|t| t == EXIT, |t| t == CHANGE, copies_whole];
-static CONFIRM: [Shape; 2] = [|t| t == CONTINUE, |t| t == BACK];
-
-/// The question page `screen` ends on, or None. Its last option is within `last_rows` non-blank rows of the end and no
-/// cursor row follows: below a page only quoted in a conversation, the seat's own input box draws one.
-pub(super) fn read(screen: &str, last_rows: usize) -> Option<Question> {
-    let rows: Vec<(bool, &str)> = screen.lines().map(row).filter(|(cursor, text)| *cursor || !text.is_empty()).collect();
-    let head = rows.iter().rposition(|(_, t)| t.starts_with(HEAD) || (t.starts_with(CONFIRM_HEAD) && address(&t[CONFIRM_HEAD.len()..]).is_some()))?;
-    let (asked, body) = (rows[head].1, &rows[head + 1..]);
-    let find = |want: Shape| body.iter().position(|(_, t)| want(t));
-    let (page, shapes, footer, target, email, signed_in, whole) = if let Some(rest) = asked.strip_prefix(CONFIRM_HEAD) {
-        let email = address(rest)?;
-        let whole = rest.strip_suffix('?').is_some_and(|a| !a.contains(char::is_whitespace));
-        find(CONFIRM[1])?;
-        (Page::Confirm, &CONFIRM[..], CONFIRM_FOOTER, find(CONFIRM[0])?, email.clone(), Some(email), whole)
-    } else {
-        let copy = find(copies)?;
-        let email = address(&body[copy].1[COPY.len()..])?;
-        let signed_in = find(|t| t.starts_with(SIGNED_IN)).and_then(|at| address(&body[at].1[SIGNED_IN.len()..]));
-        (Page::Choose, &CHOOSE[..], CHOOSE_FOOTER, copy, email, signed_in, asked == HEAD && copies_whole(body[copy].1))
-    };
-    let seen: Vec<usize> = shapes.iter().filter_map(|shape| find(*shape)).collect();
-    // The row that offers the copy bounds the page even when it does not read whole, so its cursor there is a cursor on the
-    // page, a fault, and never a question unseen.
-    let span = || seen.iter().copied().chain([target]);
-    let (first, last) = (span().min()?, span().max()?);
-    let known = seen.len() == shapes.len()
-        && seen.iter().enumerate().all(|(i, at)| *at == first + i)
-        && shapes.iter().all(|shape| body.iter().filter(|(_, t)| shape(t)).count() == 1)
-        && body.get(last + 1).is_some_and(|(cursor, t)| !cursor && t.to_lowercase() == footer);
-    let fault = if !whole {
-        Some(NOT_WHOLE)
-    } else if !known {
-        Some(NOT_KNOWN)
-    } else {
-        None
-    };
-    if last + last_rows < body.len() || body[last + 1..].iter().any(|(cursor, _)| *cursor) {
-        return None;
-    }
-    let on: Vec<usize> = (0..=last).filter(|at| body[*at].0).collect();
-    let cursor = match on[..] {
-        [at] if at >= first && fault.is_none() => Ok(at - first),
-        _ => Err(fault.unwrap_or("its cursor is not proven on one option").to_owned()),
-    };
-    Some(Question { page, email, signed_in, options: body[first..=last].iter().map(|(_, t)| (*t).to_owned()).collect(), cursor, target: target - first })
-}
-
-/// The rows of a page fleet refused for how it is drawn, as the next cure's fixture: the non-empty rows from the question
-/// through the footer, the cursor's marked "> ", each address masked to `<acct>@domain`, at most `max` of them. Empty for a
-/// page whose cursor was refused for any other reason, or that is not a question.
-pub(super) fn drawn(screen: &str, last_rows: usize, max: usize) -> Vec<String> {
-    if !read(screen, last_rows).is_some_and(|q| q.cursor.as_ref().is_err_and(|why| why == NOT_WHOLE || why == NOT_KNOWN)) {
-        return Vec::new();
-    }
-    let rows: Vec<(bool, &str)> = screen.lines().map(row).filter(|(cursor, text)| *cursor || !text.is_empty()).collect();
-    let head = rows.iter().rposition(|(_, t)| t.starts_with(HEAD) || t.starts_with(CONFIRM_HEAD)).unwrap_or(0);
-    let footer = |t: &str| t.to_lowercase().starts_with("enter to ");
-    // Without the end marker, subsequent rows may belong to the surrounding conversation.
-    let Some(at) = rows[head..].iter().position(|(_, t)| footer(t)) else { return Vec::new() };
-    rows[head..=head + at].iter().take(max).map(|(cursor, text)| format!("{}{}", if *cursor { "> " } else { "" }, mask(text))).collect()
-}
-
-/// `text` with the local part of every address replaced by `<acct>`; the domain and every run of spaces stay, since a
-/// column's padding is part of how a page is drawn.
-fn mask(text: &str) -> String {
-    // Preserve separators and padding, never an interior prefix. If several addresses are
-    // joined by an unknown separator, keep only the last domain rather than a local part.
-    text.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
-        .map(|word| match word.rsplit_once('@') {
-            Some((local, domain)) => {
-                let opening = local.len() - local.trim_start_matches(['(', '<', '[', '"']).len();
-                format!("{}<acct>@{domain}", &local[..opening])
-            }
-            None => word.to_owned(),
-        })
-        .collect()
-}
 
 /// A transcript's `session-owner` and `derived-from` rows, the whole file read a line at a time. A row that names either and
 /// does not parse is an `Err`, never a row passed over; a last line still being written is left out.
@@ -194,8 +52,13 @@ enum Halt {
 }
 
 impl Pass<'_> {
+    /// The question's pages (`seats.account_question_pages`, fleetd_seats::accountpage): the shipped ones when unset or unread.
+    fn pages(&self) -> Pages {
+        Pages::of(Some(&self.s.get(fleetd_seats::accountpage::KEY))).0
+    }
+
     fn question_on(&self, screen: &str) -> Option<Question> {
-        read(screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize)
+        read(screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize, &self.pages())
     }
 
     /// Whether a read shows the account question at all.
@@ -217,10 +80,8 @@ impl Pass<'_> {
 
     /// Why `autoswitch.account_copy_never` keeps this seat's question for a person, or Ok.
     fn never_copied(&self, seat: &str, rec: &Value) -> Result<(), String> {
-        let never = self.s.words("autoswitch.account_copy_never");
-        let project = rec["project"].as_str().map(str::trim).filter(|p| !p.is_empty());
-        let folder = project.and_then(|p| Path::new(p).file_name()).and_then(|n| n.to_str());
-        if let Some(word) = never.iter().find(|w| [Some(seat), project, folder].into_iter().flatten().any(|n| n.eq_ignore_ascii_case(w.trim()))) {
+        let never = self.s.words(fleetd_seats::accountpage::NEVER_KEY);
+        if let Some(word) = never_names(seat, rec["project"].as_str(), &never) {
             return Err(format!("autoswitch.account_copy_never names {word}"));
         }
         Ok(())
@@ -380,23 +241,28 @@ impl Pass<'_> {
             lines.push(format!("account question {seat}: {why}; pressed nothing, its lead was told"));
             return None;
         }
+        let pages = self.pages();
+        let (copy, go_on) = (pages.choose.options[pages.choose.pick].replace(EMAIL, &question.email), &pages.confirm.options[pages.confirm.pick]);
         let choice = match &allowed {
-            Ok(()) if question.page == Page::Confirm => format!("\"{CONTINUE}\""),
-            Ok(()) => format!("\"{COPY}{}{COPY_END}\", then \"{CONTINUE}\"", question.email),
-            Err(no) => format!("a person decides, because fleet cannot vouch for \"{COPY}{}{COPY_END}\" ({no})", question.email),
+            Ok(()) if question.page == Page::Confirm => format!("\"{go_on}\""),
+            Ok(()) => format!("\"{copy}\", then \"{go_on}\""),
+            Err(no) => format!("a person decides, because fleet cannot vouch for \"{copy}\" ({no})"),
         };
+        // Where the cursor starts on each page: its first option, then the second page's other one.
+        let (first_at, then_at) = (pages.choose.options.first().map_or("", String::as_str),
+            pages.confirm.options.iter().enumerate().find(|(i, _)| *i != pages.confirm.pick).map_or("", |(_, o)| o.as_str()));
         // Off, held, or of an unknown generation, nothing looked at what the conversation is.
         let unchecked = if allowed.is_ok() && !checked { " Copy it only if its project has no account of its own and it holds no customer data: fleet did not check that." } else { "" };
         let pressed = if kind == "stuck" { "fleet sends it nothing more" } else { "fleet pressed nothing" };
-        let body = format!("fleet-autoswitch: {seat} is stopped at Claude Code's account question ({HEAD}); {pressed}: {why}. The exact choice its pane \
-needs: {choice}. Move the cursor there before Enter: it starts on \"{EXIT}\", then on \"{BACK}\".{unchecked}");
+        let body = format!("fleet-autoswitch: {seat} is stopped at Claude Code's account question ({}); {pressed}: {why}. The exact choice its pane \
+needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\", then on \"{then_at}\".{unchecked}", pages.choose.question);
         let generation = fleetd_infra::crypto::sha256_hex(bound.to_string().as_bytes());
         let told = self.tell_question(seat, &body, &format!("autoswitch/account-question/{kind}/{seat}/{}", generation.get(..16).unwrap_or_default()), lines);
         lines.push(format!("account question {seat}: {why}; {pressed}; {told}"));
         // A page that did not go is owed: the next pass tells it. A stuck attempt is kept either way, so it is never replayed.
         if kind == "stuck" || told.starts_with("page: ") || told.ends_with("posted") {
             let mut row = json!({"binding": bound, "kind": kind, "why": why, "source": source, "at": self.now});
-            let kept = drawn(&pane.screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize, self.num("autoswitch.account_question_rows_max").max(0.0) as usize);
+            let kept = drawn(&pane.screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize, self.num("autoswitch.account_question_rows_max").max(0.0) as usize, &pages);
             if !kept.is_empty() { row["rows"] = json!(kept); }
             asked.insert(seat.to_owned(), row);
         }
@@ -475,11 +341,8 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{EXIT}\", th
         let mut pressed = false;
         loop {
             let at = now.cursor.clone().map_err(|why| if pressed { Halt::Stuck(why) } else { Halt::Untouched(why) })?;
-            let (key, next) = match at.cmp(&now.target) {
-                std::cmp::Ordering::Less => (DialogKey::Down, at + 1),
-                std::cmp::Ordering::Greater => (DialogKey::Up, at - 1),
-                std::cmp::Ordering::Equal => (DialogKey::Enter, at),
-            };
+            let (step_key, next) = now.next_key().map_err(|why| if pressed { Halt::Stuck(why) } else { Halt::Untouched(why) })?;
+            let key = match step_key { Key::Down => DialogKey::Down, Key::Up => DialogKey::Up, Key::Enter => DialogKey::Enter };
             let step = format!("{:?}/{key:?}/{at}", now.page).to_lowercase();
             let sent = self.seams.account_key(seat, binding, key, &step, &|screen| self.question_on(screen).as_ref() == Some(&now)).map_err(|e| {
                 let why = format!("{key:?} on \"{}\" was not sent ({e})", now.options[at]);
@@ -506,7 +369,7 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{EXIT}\", th
                 let same_pane = pane.binding.as_ref().is_none_or(|b| b.pane == binding.pane);
                 return if seen.is_none() && same_pane { Ok(pane) } else { Err(unproven()) };
             }
-            let expected = |q: &Question| if key == DialogKey::Enter { q.page == Page::Confirm && q.email == now.email } else { *q == Question { cursor: Ok(next), ..now.clone() } };
+            let expected = |q: &Question| now.moved_to(step_key, next, q);
             now = seen.filter(|q| pane.binding.as_ref() == Some(binding) && expected(q)).ok_or_else(unproven)?;
         }
     }

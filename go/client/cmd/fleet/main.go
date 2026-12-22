@@ -570,6 +570,52 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 	// answer cannot hand the same payload to yet another consumer.
 	replayBlocked := nativeCallAttempted || c.IsNative()
 	hookSock.dialed(c)
+	// Retry only a failed worker spawn or the two admission sheds in
+	// fleetd-hooks/duty.rs. Evaluation itself can return hook_unavailable
+	// or hook_deadline after recording usage. An attempt id deduplicates
+	// settlement, not that work, and older fronts may have dropped it.
+	shed := resp.Error == "work_saturated" || (resp.Error == "hook_unavailable" &&
+		(resp.Detail == "over the in-flight limit" || resp.Detail == "the hook queue is full"))
+	if err == nil && !resp.OK && shed {
+		// Ask only the endpoint that refused, within the original budget.
+		servedNative, servedPath := c.IsNative(), c.Path()
+		c.Close()
+		if within := timeout - time.Since(began); within > coldRetryFloor {
+			var nc *sock.Client
+			var nerr error
+			if servedNative {
+				tryHello := fullHello
+				if within < tryHello {
+					tryHello = within
+				}
+				nc, nerr = sock.DialNativeOnly(servedPath, tryHello)
+			} else {
+				var w time.Duration
+				var t int
+				nc, w, t, nerr = sock.DialWait(path, fullHello, within, dialStep(), mayWait)
+				waited += w
+				tries += t
+			}
+			if nerr == nil {
+				hookSock.dialed(nc)
+				c = nc
+				if callLeft := timeout - time.Since(began); callLeft > 0 {
+					resp, err = callHook(c, callLeft)
+					resp, err = dropAttempt(resp, err, func(within time.Duration) (*sock.Client, time.Duration, int, error) {
+						if servedNative {
+							tryHello := fullHello
+							if within < tryHello {
+								tryHello = within
+							}
+							nc2, derr := sock.DialNativeOnly(servedPath, tryHello)
+							return nc2, 0, 0, derr
+						}
+						return sock.DialWait(path, fullHello, within, dialStep(), mayWait)
+					})
+				}
+			}
+		}
+	}
 	if err != nil {
 		c.Close()
 		if replayBlocked {
@@ -627,6 +673,11 @@ var coldNoAnswer = map[string]bool{
 	"hook_unavailable": true,
 	"work_saturated":   true,
 }
+
+// coldRetryFloor is the least of the caller's --timeout that must remain before a cold
+// no-answer is asked once more: under it the retry's own dial and body would spend the
+// whole budget and read as the same unread it already was.
+const coldRetryFloor = time.Second
 
 var contextEvents = map[string]bool{"UserPromptSubmit": true}
 
@@ -1447,6 +1498,10 @@ func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeo
 			continue
 		}
 		if !valued[name] {
+			// A text search is not a read flag: the verb that does it is `fleet chat search`.
+			if name == "grep" || name == "search" || name == "find" {
+				return nil, "", 0, "", false, fmt.Sprintf("fleetc: chat read: unknown flag --%s; to search a room's text use `fleet chat search PATTERN --room ROOM`", name)
+			}
 			return nil, "", 0, "", false, fmt.Sprintf("fleetc: chat read: unknown flag --%s", name)
 		}
 		if !hasValue {
@@ -2584,7 +2639,7 @@ func runChatWait(args []string) {
 			ackUntil, bounded := time.Now().Add(chatPatience), !carryUntil.IsZero()
 			if bounded && until.Before(ackUntil) {
 				// A carry owed bounds the acknowledgement by the loop's one cutoff, the earlier of the carry window and
-				// --timeout (fleet-codex, meld-1795650172, meld-1795650609).
+				// --timeout (demo-codex, meld-1795650172, meld-1795650609).
 				ackUntil = until
 			}
 			if *data.Ring == printed {

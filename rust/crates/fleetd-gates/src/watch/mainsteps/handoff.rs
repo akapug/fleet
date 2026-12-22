@@ -21,20 +21,30 @@ const NANOS_PER_SEC: i128 = 1_000_000_000;
 #[cfg(test)]
 static TEST_IDLE_NOW_SHIFT_NS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// One holder of the test idle-clock shift at a time: with two tests shifting the same process-global clock in
+/// parallel, the second's save/restore dropped the first's shift back to 0 mid-test (the first then saw an
+/// unshifted, racy clock and its idle pass spawned git). Serialized here rather than saved/restored per test.
 #[cfg(test)]
-pub(super) struct IdleClockShiftGuard(i64);
+static TEST_IDLE_CLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(super) struct IdleClockShiftGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: i64,
+}
 
 #[cfg(test)]
 impl Drop for IdleClockShiftGuard {
     fn drop(&mut self) {
-        TEST_IDLE_NOW_SHIFT_NS.store(self.0, std::sync::atomic::Ordering::SeqCst);
+        TEST_IDLE_NOW_SHIFT_NS.store(self.prev, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 #[cfg(test)]
 pub(super) fn shift_idle_clock_ns(shift_ns: i64) -> IdleClockShiftGuard {
+    let lock = TEST_IDLE_CLOCK_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let prev = TEST_IDLE_NOW_SHIFT_NS.swap(shift_ns, std::sync::atomic::Ordering::SeqCst);
-    IdleClockShiftGuard(prev)
+    IdleClockShiftGuard { _lock: lock, prev }
 }
 
 fn idle_now_ns() -> Option<i128> {

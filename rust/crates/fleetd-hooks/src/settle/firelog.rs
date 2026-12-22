@@ -60,8 +60,11 @@ fn seat_key(seat: Option<&str>) -> String {
     if trimmed.is_empty() { "_unnamed".to_string() } else { trimmed.to_string() }
 }
 
-fn log_dir(env: &Env<'_>) -> PathBuf {
-    super::expand_dir(env.global_dir, env.settings, env.home, "inject.fire_log_dir", Some("{global}/.state/whisper-fires"))
+/// `<inject.fire_log_dir>/<seat_key>.jsonl`: the one seat's fire log, for its writer here and its reader, the
+/// power-compact carry's PRACTICES (crate::powercompact::practices).
+pub(crate) fn log_path(global_dir: &Path, settings: &std::collections::BTreeMap<String, Value>, home: Option<&str>, seat: Option<&str>) -> PathBuf {
+    super::expand_dir(global_dir, settings, home, "inject.fire_log_dir", Some("{global}/.state/whisper-fires"))
+        .join(format!("{}.jsonl", seat_key(seat.filter(|s| !s.is_empty()))))
 }
 
 /// Case-sensitive glob matching (`fnmatch.fnmatchcase`: `*`, `?`, `[...]`).
@@ -166,7 +169,7 @@ pub(crate) fn record(env: &Env<'_>, turn: Turn<'_>) {
     }
     let seat = turn.seat.filter(|s| !s.is_empty());
     let session = turn.session.filter(|s| !s.is_empty());
-    let path = log_dir(env).join(format!("{}.jsonl", seat_key(seat)));
+    let path = log_path(env.global_dir, env.settings, env.home, seat);
     if let Some(sid) = session {
         close(env, sid);
     }

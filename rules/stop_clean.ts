@@ -336,6 +336,7 @@ function reStop(ctx: StopContextExt, host: Host): Verdict {
   const beacon = host.fact("chat.beacon");
   if (beacon.status === "not_moved") return { kind: "abstain" };
   const effects: Effect[] = beacon.latch ? [{ op: "beacon_latch", args: beacon.latch }] : [];
+  if (beacon.hold === null && beacon.rest) return { kind: "note", text: beacon.rest, effects: effects.length > 0 ? effects : undefined };
   if (beacon.hold !== null) {
     const stopLimit = typeof ctx.stop_line_chars === "number" ? ctx.stop_line_chars : 300;
     return {
@@ -473,6 +474,8 @@ export function judge(_facts: Facts, host: Host): Verdict {
   }
 
   const blocks: Array<readonly [string, string]> = [];
+  // A resting seat's Stop owes no beacon (chat.beacon names the rest once): when nothing else holds, the turn ends with it.
+  let restNote: string | null = null;
   if (!ctx.keeping && ctx.inbox_enabled) {
     const inbox = host.fact("chat.inbox");
     if (inbox.status === "not_moved") {
@@ -488,6 +491,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
     }
     if (beacon.hold !== null) blocks.push(["beacon", beacon.hold]);
     if (beacon.latch) effects.push({ op: "beacon_latch", args: beacon.latch });
+    restNote = beacon.rest ?? null;
   }
   if (!ctx.keeping) {
     const mood = host.fact("stop.mood");
@@ -548,5 +552,6 @@ export function judge(_facts: Facts, host: Host): Verdict {
       effects: effects.length > 0 ? effects : undefined,
     };
   }
+  if (restNote !== null) return { kind: "note", text: restNote, effects: effects.length > 0 ? effects : undefined };
   return { kind: "abstain", effects: effects.length > 0 ? effects : undefined };
 }

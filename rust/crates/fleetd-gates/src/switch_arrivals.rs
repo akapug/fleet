@@ -186,8 +186,9 @@ enum State<'a> {
     Matching(Option<&'a str>),
 }
 
-const DIFF_TREE_EDGE_BATCH: usize = 64;
+const DIFF_TREE_EDGE_BATCH: usize = 16;
 const DIFF_TREE_MAX_BATCH_BYTES: usize = 4 << 20;
+const DIFF_TREE_MAX_EDGE_LINES: usize = 200;
 
 /// Detect whether `text` holds all `key_count` entries of `"keys": { ... }` on single lines at one uniform
 /// leading ASCII-space indentation. By the pigeonhole principle, if `key_count` parsed cleanly and there are
@@ -475,24 +476,87 @@ fn semantic_origins(
         commit_blob.insert(id, oid_s);
     }
 
-    // Build an undirected adjacency graph over unique blobs using parent edges inside `revisions`,
-    // then extract one anchor per connected component (newest blob first) and a spanning forest.
-    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    // Build candidate undirected edges over unique blobs using parent edges inside `revisions` plus
+    // chronological bridges between adjacent unique blobs so disconnected single-line components share
+    // one anchor instead of fetching a full 1.8 MiB blob per component.
+    let mut candidate_pairs: Vec<(String, String)> = Vec::new();
+    let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut push_pair = |a: &str, b: &str| {
+        if a == b {
+            return;
+        }
+        let key = if a < b {
+            (a.to_owned(), b.to_owned())
+        } else {
+            (b.to_owned(), a.to_owned())
+        };
+        if seen_pairs.insert(key.clone()) {
+            candidate_pairs.push(key);
+        }
+    };
     for line in &revisions {
         let mut ids = line.split_whitespace();
         let Some(id) = ids.next() else { continue };
         let Some(bu) = commit_blob.get(id) else { continue };
         for p in ids {
             if let Some(bp) = commit_blob.get(p) {
-                if bp != bu {
-                    adj.entry(bu.clone()).or_default().push(bp.clone());
-                    adj.entry(bp.clone()).or_default().push(bu.clone());
+                push_pair(bu, bp);
+            }
+        }
+    }
+    for pair in unique_blobs.windows(2) {
+        push_pair(&pair[0], &pair[1]);
+    }
+
+    // Filter out whole-file reformat edges (e.g. 1-line compact <-> single-line-per-key) via one
+    // lightweight `--numstat` batch before constructing the spanning forest.
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    if !candidate_pairs.is_empty() {
+        let mut ns_input = String::new();
+        let mut ordered_edges: Vec<(&str, &str, &str)> = Vec::with_capacity(candidate_pairs.len());
+        for (a, b) in &candidate_pairs {
+            let (Some(&rep_a), Some(&rep_b)) = (blob_rep.get(a), blob_rep.get(b)) else {
+                continue;
+            };
+            ns_input.push_str(rep_b);
+            ns_input.push(' ');
+            ns_input.push_str(rep_a);
+            ns_input.push('\n');
+            ordered_edges.push((a.as_str(), b.as_str(), rep_b));
+        }
+        if let Ok(ns_out) = read.git_input(&["diff-tree", "--stdin", "--numstat", "--", path], Some(ns_input.as_bytes())) {
+            let mut next_idx = 0usize;
+            let mut cur_idx: Option<usize> = None;
+            let mut clean_flags = vec![false; ordered_edges.len()];
+            for line in ns_out.lines() {
+                if next_idx < ordered_edges.len() && line == ordered_edges[next_idx].2 {
+                    cur_idx = Some(next_idx);
+                    next_idx += 1;
+                    continue;
+                }
+                if let Some(idx) = cur_idx {
+                    let mut parts = line.split('\t');
+                    if let (Some(add_s), Some(del_s), Some(_)) = (parts.next(), parts.next(), parts.next()) {
+                        if let (Ok(add), Ok(del)) = (add_s.parse::<usize>(), del_s.parse::<usize>()) {
+                            if add.saturating_add(del) <= DIFF_TREE_MAX_EDGE_LINES {
+                                clean_flags[idx] = true;
+                            }
+                        }
+                    }
+                    cur_idx = None;
+                }
+            }
+            for ((a, b, _), ok) in ordered_edges.into_iter().zip(clean_flags) {
+                if ok {
+                    adj.entry(a.to_owned()).or_default().push(b.to_owned());
+                    adj.entry(b.to_owned()).or_default().push(a.to_owned());
                 }
             }
         }
     }
+
     let mut anchors: Vec<String> = Vec::new();
-    let mut tree_edges: Vec<(String, String)> = Vec::new();
+    let mut tree_edges: Vec<(String, String, String)> = Vec::new();
     let mut seen_blobs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for oid in unique_blobs.iter().rev() {
         if !seen_blobs.insert(oid.clone()) {
@@ -504,7 +568,7 @@ fn semantic_origins(
             if let Some(nbrs) = adj.get(&cur) {
                 for nxt in nbrs {
                     if seen_blobs.insert(nxt.clone()) {
-                        tree_edges.push((cur.clone(), nxt.clone()));
+                        tree_edges.push((oid.clone(), cur.clone(), nxt.clone()));
                         bfs.push_back(nxt.clone());
                     }
                 }
@@ -521,50 +585,79 @@ fn semantic_origins(
         cand_idx.entry(c.key).or_default().push(i);
     }
 
-    // Propagate single-line key diffs along spanning-tree edges whose source already has a verified
-    // single-line indent; any multi-line/structural diff or oversized batch leaves `to` unresolved
-    // and falls back cleanly to `cat-file --batch` below.
+    // Track interior nodes that have children in `tree_edges`: if an edge to an interior node fails
+    // (oversized or non-clean diff), re-anchoring that one node preserves diff propagation for its
+    // entire subtree instead of falling back to `cat-file --batch` for every descendant.
+    let mut has_children: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, from, _) in &tree_edges {
+        has_children.insert(from.clone());
+    }
+
+    // Propagate single-line key diffs along spanning-tree edges whose component anchor has a verified
+    // single-line indent, in small bisecting batches; an oversized or dirty edge never aborts its
+    // siblings or later batches.
     let diffable: Vec<(String, String)> = tree_edges
         .into_iter()
-        .filter(|(from, _)| {
-            // Keep edge if at least one anchor has a detected single-line indent.
-            blob_indents.values().any(Option::is_some) && blob_rep.contains_key(from)
+        .filter_map(|(anchor, from, to)| {
+            let anchor_single = blob_indents.get(&anchor).and_then(Option::as_ref).is_some();
+            (anchor_single && blob_rep.contains_key(&from) && blob_rep.contains_key(&to))
+                .then_some((from, to))
         })
         .collect();
+
     if !diffable.is_empty() {
-        'batches: for batch in diffable.chunks(DIFF_TREE_EDGE_BATCH) {
+        let mut pending: std::collections::VecDeque<&[(String, String)]> =
+            diffable.chunks(DIFF_TREE_EDGE_BATCH).collect();
+        while let Some(batch) = pending.pop_front() {
             if Instant::now() >= read.until {
                 return Err("switch arrival timeout".into());
             }
             let mut input = String::new();
-            let mut edge_by_rep: HashMap<&str, (&str, &str)> = HashMap::with_capacity(batch.len());
+            let mut active: Vec<(&str, &str, &str)> = Vec::with_capacity(batch.len());
             for (from, to) in batch {
                 let Some(&rep_from) = blob_rep.get(from) else { continue };
                 let Some(&rep_to) = blob_rep.get(to) else { continue };
+                if matches!(blob_matches.get(from), Some(None))
+                    || matches!(blob_indents.get(from), Some(None))
+                {
+                    continue;
+                }
                 input.push_str(rep_to);
                 input.push(' ');
                 input.push_str(rep_from);
                 input.push('\n');
-                edge_by_rep.insert(rep_to, (from.as_str(), to.as_str()));
+                active.push((from.as_str(), to.as_str(), rep_to));
             }
-            if input.is_empty() {
+            if active.is_empty() {
                 continue;
             }
-            let Ok(out) = read.git_input(&["diff-tree", "--stdin", "-p", "-U0", "--", path], Some(input.as_bytes())) else {
-                break 'batches;
+            let diff_out = read
+                .git_input(&["diff-tree", "--stdin", "-p", "-U0", "--", path], Some(input.as_bytes()))
+                .ok()
+                .filter(|out| out.len() <= DIFF_TREE_MAX_BATCH_BYTES);
+            let Some(out) = diff_out else {
+                if batch.len() > 1 {
+                    let mid = batch.len() / 2;
+                    pending.push_front(&batch[mid..]);
+                    pending.push_front(&batch[..mid]);
+                } else if let Some((_, to)) = batch.first() {
+                    if has_children.contains(to) && !blob_matches.contains_key(to) {
+                        fetch_catalog_blobs(read, std::slice::from_ref(to), candidates, &mut blob_matches, &mut blob_indents)?;
+                    }
+                }
+                continue;
             };
-            if out.len() > DIFF_TREE_MAX_BATCH_BYTES {
-                break 'batches;
-            }
-            // Split diff-tree output into per-edge blocks keyed by the leading `<rep_to>` OID line.
-            let mut blocks: HashMap<&str, String> = HashMap::with_capacity(batch.len());
+            // Split diff-tree output into per-edge blocks sequentially in input order.
+            let mut blocks: HashMap<&str, String> = HashMap::with_capacity(active.len());
+            let mut next_idx = 0usize;
             let mut cur_rep: Option<&str> = None;
             let mut cur_buf = String::new();
             for line in out.lines() {
-                if edge_by_rep.contains_key(line) {
-                    if let Some(prev) = cur_rep.replace(line) {
+                if next_idx < active.len() && line == active[next_idx].2 {
+                    if let Some(prev) = cur_rep.replace(active[next_idx].2) {
                         blocks.insert(prev, std::mem::take(&mut cur_buf));
                     }
+                    next_idx += 1;
                 } else if cur_rep.is_some() {
                     cur_buf.push_str(line);
                     cur_buf.push('\n');
@@ -574,16 +667,25 @@ fn semantic_origins(
                 blocks.insert(prev, cur_buf);
             }
             // Apply in BFS order so parent (`from`) is resolved before child (`to`).
+            let mut reanchor: Vec<String> = Vec::new();
             for (from, to) in batch {
                 let Some(&rep_to) = blob_rep.get(to) else { continue };
-                let Some(block) = blocks.get(rep_to) else { continue };
-                let Some(Some(from_matches)) = blob_matches.get(from) else { continue };
-                let Some(Some(indent)) = blob_indents.get(from) else { continue };
-                if let Some(next_matches) = apply_clean_diff_block(block, indent, from_matches, candidates, &cand_idx) {
-                    let indent_clone = indent.clone();
+                let resolved = (|| {
+                    let block = blocks.get(rep_to)?;
+                    let from_matches = blob_matches.get(from)?.as_ref()?;
+                    let indent = blob_indents.get(from)?.as_ref()?;
+                    let next_matches = apply_clean_diff_block(block, indent, from_matches, candidates, &cand_idx)?;
+                    Some((next_matches, indent.clone()))
+                })();
+                if let Some((next_matches, indent_clone)) = resolved {
                     blob_matches.insert(to.clone(), Some(next_matches));
                     blob_indents.insert(to.clone(), Some(indent_clone));
+                } else if has_children.contains(to) && !blob_matches.contains_key(to) {
+                    reanchor.push(to.clone());
                 }
+            }
+            if !reanchor.is_empty() {
+                fetch_catalog_blobs(read, &reanchor, candidates, &mut blob_matches, &mut blob_indents)?;
             }
         }
     }
@@ -837,7 +939,7 @@ mod tests {
 
     #[test]
     fn the_age_starts_when_the_switch_reached_main() {
-        let dir = crate::runner::create_temp_dir(&std::env::temp_dir(), "switch-age").unwrap();
+        let dir = fleetd_judge::runner::create_temp_dir(&std::env::temp_dir(), "switch-age").unwrap();
         let repo = &dir.0;
         let at = |date: &str, args: &[&str]| {
             let got = git::run(
@@ -958,7 +1060,7 @@ mod tests {
 
     #[test]
     fn single_line_catalog_history_uses_diff_tree_instead_of_reading_every_full_blob() {
-        let dir = crate::runner::create_temp_dir(&std::env::temp_dir(), "switch-diff-tree").unwrap();
+        let dir = fleetd_judge::runner::create_temp_dir(&std::env::temp_dir(), "switch-diff-tree").unwrap();
         let repo = &dir.0;
         let at = |date: &str, args: &[&str]| {
             let got = git::run(
@@ -1064,6 +1166,132 @@ mod tests {
         assert!(
             bytes < 350_000,
             "cat-file blob bytes must stay under 350 KB instead of reading ~2 MB across 15 commits (got {bytes} bytes across {blobs} blobs)"
+        );
+    }
+
+    #[test]
+    fn oversized_or_reformat_diff_edge_does_not_abandon_clean_single_line_history() {
+        let dir = fleetd_judge::runner::create_temp_dir(&std::env::temp_dir(), "switch-oversized-edge").unwrap();
+        let repo = &dir.0;
+        let at = |date: &str, args: &[&str]| {
+            let got = git::run(
+                repo,
+                args,
+                BOUND,
+                &[
+                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                    ("GIT_AUTHOR_DATE", date),
+                    ("GIT_COMMITTER_DATE", date),
+                    ("GIT_AUTHOR_NAME", "t"),
+                    ("GIT_COMMITTER_NAME", "t"),
+                    ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+                    ("GIT_COMMITTER_EMAIL", "t@example.invalid"),
+                ],
+            );
+            assert!(got.ok(), "{args:?}: {}", got.err);
+            got.out.trim().to_owned()
+        };
+        at(BASE, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(repo.join(FLEET).parent().unwrap()).unwrap();
+
+        let pad = "p".repeat(512);
+        let render = |target_default: bool, target_doc: &str, extra_val: usize, retired_val: &str, compact: bool| -> String {
+            let entry = |k: &str, v: serde_json::Value, comma: bool| -> String {
+                let k_json = serde_json::to_string(k).unwrap();
+                let v_json = serde_json::to_string(&v).unwrap();
+                let tail = if comma { "," } else { "" };
+                format!("    {k_json}: {v_json}{tail}")
+            };
+            let mut lines = Vec::with_capacity(260);
+            lines.push(String::from("{"));
+            lines.push(format!("  \"schema\": {},", serde_json::json!(1)));
+            lines.push(format!("  \"retired\": {},", serde_json::json!({"old.key": retired_val})));
+            lines.push(String::from("  \"keys\": {"));
+            for i in 0..240 {
+                lines.push(entry(
+                    &format!("pad.key_{i:03}"),
+                    serde_json::json!({"type": "text", "default": pad, "doc": format!("pad {i}")}),
+                    true,
+                ));
+            }
+            lines.push(entry(
+                "target.switch",
+                serde_json::json!({"type": "bool", "default": target_default, "doc": target_doc}),
+                true,
+            ));
+            lines.push(entry(
+                "unrelated.churn",
+                serde_json::json!({"type": "int", "default": extra_val, "doc": "churn"}),
+                false,
+            ));
+            lines.push(String::from("  }"));
+            lines.push(String::from("}"));
+            let pretty = lines.join("\n") + "\n";
+            if compact {
+                let parsed: serde_json::Value = serde_json::from_str(&pretty).unwrap();
+                serde_json::to_string(&parsed).unwrap() + "\n"
+            } else {
+                pretty
+            }
+        };
+
+        // Commit 0..3: single-line-per-key history before the switch flipped.
+        fs::write(repo.join(FLEET), render(true, "initial", 0, "gone", false)).unwrap();
+        at(BASE, &["add", "."]);
+        at(BASE, &["commit", "-qm", "c0"]);
+        for i in 1..=3 {
+            fs::write(repo.join(FLEET), render(true, "initial", i, "gone", false)).unwrap();
+            at(BASE, &["commit", "-qam", &format!("pre-{i}")]);
+        }
+        // Commit 4: semantic origin where target.switch flips true -> false.
+        fs::write(repo.join(FLEET), render(false, "flipped", 4, "gone", false)).unwrap();
+        at(WRITTEN, &["commit", "-qam", "flip\n\nFleet-Seat: flip-author"]);
+        let flip_sha = at(WRITTEN, &["rev-parse", "HEAD"]);
+
+        // Commits 5..7: single-line churn.
+        for i in 5..=7 {
+            fs::write(repo.join(FLEET), render(false, "flipped", i, "gone", false)).unwrap();
+            at(ARRIVED, &["commit", "-qam", &format!("mid-{i}")]);
+        }
+        // Commit 8: 1-line compact reformat (simulates older minified catalog blob in history).
+        fs::write(repo.join(FLEET), render(false, "flipped", 8, "gone", true)).unwrap();
+        at(ARRIVED, &["commit", "-qam", "compact-reformat"]);
+
+        // Commit 9: back to single-line-per-key.
+        fs::write(repo.join(FLEET), render(false, "flipped", 9, "gone", false)).unwrap();
+        at(ARRIVED, &["commit", "-qam", "single-line-again"]);
+
+        // Commits 10..15: single-line edits including a doc edit on target.switch at commit 13.
+        for i in 10..=15 {
+            let doc = if i == 13 { "doc-tweaked" } else { "flipped" };
+            fs::write(repo.join(FLEET), render(false, doc, i, "gone", false)).unwrap();
+            at(ARRIVED, &["commit", "-qam", &format!("after-{i}\n\nFleet-Seat: later-seat")]);
+        }
+        let release = at(ARRIVED, &["rev-parse", "HEAD"]);
+        at(ARRIVED, &["update-ref", MAIN, &release]);
+
+        let keys = vec![("fleet".to_string(), "target.switch".to_string())];
+        TEST_CAT_FILE_BLOBS.with(|c| c.set(0));
+        TEST_CAT_FILE_BYTES.with(|c| c.set(0));
+        let (dates, why) = landings(&keys, repo, Some(&release), BOUND, MAIN, LIMITS);
+        let blobs = TEST_CAT_FILE_BLOBS.with(std::cell::Cell::get);
+        let bytes = TEST_CAT_FILE_BYTES.with(std::cell::Cell::get);
+
+        assert_eq!(why, None);
+        assert_eq!(
+            dates[&keys[0]],
+            Some(Origin {
+                at: 1796367898.0,
+                commit: flip_sha,
+                seat: Some("flip-author".into()),
+            }),
+            "semantic origin must cross a reformat boundary accurately"
+        );
+        // Across 16 commits (15 single-line + 1 compact reformat), only the newest anchor, the compact blob,
+        // and at most one re-anchor past the compact boundary (<= 3 blobs) should ever be fetched via cat-file.
+        assert!(
+            blobs <= 3,
+            "a single reformat boundary must not abandon all older single-line commits to cat-file (got {blobs} blobs, {bytes} bytes)"
         );
     }
 }

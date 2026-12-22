@@ -112,7 +112,7 @@ impl DutyHolds<'_> {
             return None;
         }
         let tail = self.duty.pane_tail(record, PANE_WALL_HOLD_LINES, now, false).0?;
-        let told = self.duty.walls.lock().ok().and_then(|w| w.0.notified.get(seat).cloned());
+        let told = self.duty.walls.lock().ok().and_then(|w| w.notified.get(seat).cloned());
         let meter = |window: &str| self.duty.meter_reset(seat, record, window, now);
         crate::health::wall_holds_typing(record, &settings, &tail, now, Some(&meter), told.as_deref())
     }
@@ -148,7 +148,7 @@ impl crate::host::Holds for DutyHolds<'_> {
 impl DutyHolds<'_> {
     fn hold_episode_with(&self, seat: &str, drain_rest: Option<&DrainRest<'_>>) -> Result<(Option<String>, Option<String>), crate::host::HostError> {
         use crate::host::HostError;
-        use crate::lifecycle::{episode, park_binding, PARK_FIELD, PARK_TERMINAL};
+        use crate::lifecycle::{episode, park_binding, PARK_FIELD};
         let held = |why: String, token: String| Ok((Some(why), Some(token)));
         let record = self.register.get_map(seat).map_err(|e| HostError::unreadable(e.to_string()))?
             .ok_or_else(|| HostError::unreadable("the seat record disappeared"))?;
@@ -167,24 +167,24 @@ impl DutyHolds<'_> {
             if record.get("desired_down").is_some_and(|v| !v.is_null()) {
                 return held("desired-down holds this seat".into(), "desired-down".into());
             }
-            match crate::wake::read::rest_record(&self.duty.global_dir, seat) {
-                crate::wake::Reader::Unknown(why) => return Err(HostError::unreadable(why)),
-                crate::wake::Reader::Read(r) if !crate::wake::rest::over(&r, now) => {
-                    let own_drain = drain_rest.is_some_and(|d| {
-                        Some(r.at) == d.rest_at
-                            && crate::nodedrain::maintenance_of(&r)
-                                .is_some_and(|(n, g)| n == d.node && g == d.gen)
-                    });
-                    if !own_drain {
-                        return held(crate::wake::rest::phrase(&r), "rest".into());
-                    }
+            // The rest and the wall park are the one wall reader's (crate::wallstate), the reads seat_hold shares; the freeze
+            // stays pane_freeze_hold's above, the stricter read the wake path takes too.
+            use crate::wallstate::{wall_state, Hold, Records, WallState};
+            let own_drain = |r: &crate::wake::rest::RestRecord| drain_rest.is_some_and(|d| {
+                Some(r.at) == d.rest_at && crate::nodedrain::maintenance_of(r).is_some_and(|(n, g)| n == d.node && g == d.gen)
+            });
+            let records = Records { record: Some(&record), freeze_dir: None, passes: Some(&own_drain), ..Records::global(&self.duty.global_dir) };
+            match wall_state(&records, seat, now).map_err(HostError::unreadable)? {
+                WallState::Open { hold: Hold::Rest(r), .. } => return held(crate::wake::rest::phrase(&r), "rest".into()),
+                WallState::Open { hold: Hold::Park(e), .. } => {
+                    return held(format!("it is walled: seat wall park {} is {}", e.id, e.phase), format!("wallpark:{}", e.id));
                 }
-                _ => {}
+                WallState::Open { hold: Hold::Freeze(_), .. } | WallState::Due { .. } | WallState::Closed => {}
             }
         }
         let whole = Value::Object(record);
-        let episode = episode(&whole).map_err(HostError::unreadable)?;
         if let Some(wake) = self.waking {
+            let episode = episode(&whole).map_err(HostError::unreadable)?;
             let raw = &whole[PARK_FIELD];
             // A due wake types over a watch, or over the freeze its own wake just thawed (wallpark::Lifecycle::wake).
             if wake.seat != seat || !episode.as_ref().is_some_and(|e| e.id == wake.id && e.phase == "wake_due" && matches!(e.hold.as_str(), "watch" | "freeze"))
@@ -193,8 +193,6 @@ impl DutyHolds<'_> {
             {
                 return held("its due wall park custody no longer matches this wake".into(), format!("wallpark:{}", wake.id));
             }
-        } else if let Some(e) = episode.filter(|e| !PARK_TERMINAL.contains(&e.phase.as_str())) {
-            return held(format!("it is walled: seat wall park {} is {}", e.id, e.phase), format!("wallpark:{}", e.id));
         } else if let Some((why, token)) = whole.as_object().and_then(|record| self.pane_wall_hold(seat, record, now)) {
             return held(why, token);
         }
@@ -452,7 +450,7 @@ impl FenceWrite<'_> {
 }
 
 /// The generation of `row`'s conversation: its process birth and its hook word's filing time, or why it is UNKNOWN.
-fn generation_of(state_root: &Path, row: &crate::census::Row) -> Result<String, String> {
+pub(super) fn generation_of(state_root: &Path, row: &crate::census::Row) -> Result<String, String> {
     let config = crate::sessions::SessionConfig::default();
     let path = state_root.join(&config.hook_sessions_dir).join(format!("{}{}", row.pid, config.session_ext));
     let (bytes, cut) = fleetd_infra::fs::read_no_follow(&path, config.max_session_file_bytes, false)

@@ -21,13 +21,20 @@ func TestBookEndEarlyHintNamesReturnedID(t *testing.T) {
 		if req["whole"] != nil {
 			book["id"], book["state"] = "b1796800001-56cd78", "DRAINING"
 		}
+		if req["purpose"] == "cards=gpu-0 battery" {
+			return map[string]any{"ok": true, "book": book, "booking": map[string]any{"cards_only": true}}, true
+		}
 		return map[string]any{"ok": true, "book": book}, true
 	})
 	for _, tc := range []struct{ flag, value, id string }{
+		{"--purpose", "cards=gpu-0 battery", "b1796800000-12ab34"},
 		{"--cores", "2", "b1796800000-12ab34"},
 		{"--whole", "maintenance", "b1796800001-56cd78"},
 	} {
 		code, stdout, stderr := captureRouted([]string{"book", "n002", "--hours", "1", tc.flag, tc.value, "--client-root", root})
+		if strings.Contains(stdout, "cards only") != (tc.flag == "--purpose") || strings.Contains(stdout, "is refused") != (tc.flag == "--whole") || strings.Contains(stdout, "pinned one waits") != (tc.flag == "--whole") {
+			t.Errorf("%s: wrong placement advice: %q", tc.flag, stdout)
+		}
 		want := "end it early: fab book n002 end --id " + tc.id
 		if code != 0 || stderr != "" || !strings.HasSuffix(strings.TrimSpace(stdout), want) {
 			t.Fatalf("%s: want %q; code=%d stdout=%q stderr=%q", tc.flag, want, code, stdout, stderr)
@@ -59,7 +66,7 @@ func TestRow4BookEndIdThroughRunRouted(t *testing.T) {
 			"displaced": false,
 			"book": map[string]any{
 				"id":     fabclient.Str(req["id"]),
-				"holder": "local-ai-claude",
+				"holder": "demo-local-claude",
 				"state":  "ACTIVE",
 			},
 		}, true

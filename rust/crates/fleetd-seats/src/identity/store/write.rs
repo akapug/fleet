@@ -245,6 +245,24 @@ pub fn apply_operation<D: Driver>(
     apply_with_policy(store, context, namespace, key, verb, verb, write_scope(verb), payload, limits, validate, mutate)
 }
 
+/// A seats lead's promotion (store/promote.rs `delegate`): the operation is `verb`'s act, journaled and narrowed to its
+/// tables, authorized by `capability` (seats.manage); its validation authorizes each capability it hands on.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_delegated<D: Driver>(
+    store: &mut Opened<D>,
+    context: &Context,
+    namespace: &str,
+    key: &str,
+    verb: &str,
+    capability: &str,
+    payload: &Map<String, Value>,
+    limits: &Limits,
+    validate: Validation<'_>,
+    mutate: Mutation<'_>,
+) -> Result<Receipt, StoreError> {
+    apply_with_policy(store, context, namespace, key, verb, capability, write_scope(verb), payload, limits, Some(validate), mutate)
+}
+
 /// The scoped issuer has its own durable verb; authorization uses an existing grant on the actor.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_scope_issue<D: Driver>(
@@ -294,8 +312,8 @@ fn apply_with_policy<D: Driver>(
     mut validate: Option<Validation<'_>>,
     mutate: Mutation<'_>,
 ) -> Result<Receipt, StoreError> {
-    for word in [namespace, key, verb] {
-        model::check_id(word, limits)?;
+    for (field, word) in [("namespace", namespace), ("key", key), ("verb", verb)] {
+        model::check_id(word, limits).map_err(|e| StoreError::new(e.code, format!("{field}: {}", e.detail.unwrap_or_default())))?;
     }
     if payload.len() > limits.max_json_items {
         return Err(StoreError::bare(code::INPUT_LIMIT));

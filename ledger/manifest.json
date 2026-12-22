@@ -72,7 +72,7 @@
   },
   "divergences": {
     "source": "divergences.jsonl",
-    "count": 285,
+    "count": 287,
     "ids": [
       "drop-autofold",
       "drop-seathealth-fold-remedy",
@@ -358,12 +358,14 @@
       "a-plain-mention-only-answers-whole-asks-already-shown",
       "seat-attribution-other-remote-tips-verified-upstreams-only",
       "abandoned-room-no-branch-holds-goes-past-the-window",
-      "hub-cost-file-root-not-a-walk"
+      "hub-cost-file-root-not-a-walk",
+      "fab-p0-land-floor-by-finish",
+      "seat-key-esc-at-cli-question"
     ],
     "counts_by_duty": {
       "01-front-router": 18,
-      "02-seats-sessions": 55,
-      "03-fab": 51,
+      "02-seats-sessions": 56,
+      "03-fab": 52,
       "04-gates-land-judge": 30,
       "05-bones-timers": 13,
       "06-hooks-rulehost": 42,
@@ -565,7 +567,9 @@
       "a-plain-mention-only-answers-whole-asks-already-shown",
       "seat-attribution-other-remote-tips-verified-upstreams-only",
       "abandoned-room-no-branch-holds-goes-past-the-window",
-      "hub-cost-file-root-not-a-walk"
+      "hub-cost-file-root-not-a-walk",
+      "fab-p0-land-floor-by-finish",
+      "seat-key-esc-at-cli-question"
     ]
   }
 }

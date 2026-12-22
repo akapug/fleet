@@ -104,6 +104,7 @@ impl World {
             "agent_cmd": format!("env XDG_DATA_HOME={} devin --model swe-2-1-medium --permission-mode dangerous", home.display()),
             "worktree": root.join("tree"), "pane_host": "headless", "handle": "pane_1"});
         record::put_map(&duty.register(), SEAT, record.as_object_mut().unwrap()).unwrap();
+        duty.bind_pane_door(crate::walldoor::Door::new(&global), global.join(".state/landfast")).unwrap();
         World { root, duty }
     }
     /// The seat's facts as the park's guard reads them, for a failure message.
@@ -241,6 +242,128 @@ fn an_override_of_one_clis_wall_word_keeps_every_other_clis() {
     let seen = crate::health::pane_line_state(json!({"harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "agy --model gemini-x"}).as_object().unwrap(),
         &DutyRecipeSettings { global }, "⚠ Individual quota reached. Resets in 70h17m5s.\n", T0);
     assert_eq!(seen.0, crate::state::LINE_REFUSING, "{seen:?}");
+}
+
+fn fresh_daily() -> Value {
+    let mut snapshot = money(&["devin-shared"], DAILY_0800);
+    snapshot["readings"][0]["measured_at"] = json!(T0 - 30.0);
+    snapshot["readings"][0]["seats"] = json!(["devin-shared"]);
+    snapshot
+}
+
+fn configure(world: &World, key: &str, value: Value) {
+    let path = world.duty.global_dir.join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings[key] = value;
+    fs::write(path, settings.to_string()).unwrap();
+}
+
+#[test]
+fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
+    use crate::{wake::{read, Reader}, walldoor::{self, Door, Seams}};
+    let world = World::new(DSFLASH, Some(fresh_daily()));
+    configure(&world, "bones.seathealth.dated_wait_grace_s", json!(37));
+    let global = &world.duty.global_dir;
+    let until = DAILY_0800 + 37.0;
+    let lines = world.pass(T0);
+    let Reader::Read(rest) = read::rest_record(global, SEAT) else { panic!("missing REST: {lines:?}") };
+    assert_eq!((rest.by.as_str(), rest.until), (walldoor::BY, Some(until)));
+    assert!(rest.because.contains("meter") && !rest.because.contains("stated wait"), "{}", rest.because);
+    world.pass(T0 + 5.0);
+    // Simulate a front restart once the money reader is stale: the door still owns this wake.
+    world.duty.walls.lock().unwrap().notified.clear();
+    world.pass(T0 + 4000.0);
+    assert_eq!(world.park(), Value::Null);
+    assert!(!Door::new(global).owed().unwrap().contains_key(SEAT));
+    let door = Door::new(global);
+    let entry = door.held().unwrap()[SEAT].clone();
+    assert_eq!(entry["rest_at"], json!(T0));
+    assert_eq!(entry["resume_at"], json!(until));
+    assert_eq!(entry["stopped"], false);
+    let host = TypingHost { sends: RefCell::default() };
+    let register = world.duty.register();
+    let settings = DutyRecipeSettings { global };
+    let waker = DutyWaker { duty: &world.duty, register: &register, host_name: "headless", host: &host, settings: &settings, now: until, waking: None };
+    let seams = Seams { lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None), stop: None, resume: None,
+        waker: Some(&waker), quiet: None, tell: &|_, _, _| {}, hands: None };
+    let tick = |now| world.duty.wall_door_turn(&door, &seams, &|_| None,
+        &|_, _, _| panic!("a pane-only wall must not borrow the host meter"), now);
+    assert!(tick(until - 1.0).is_empty());
+    assert!(host.sends.borrow().is_empty());
+    let woke = tick(until);
+    assert!(tick(until + 5.0).is_empty());
+    let sends = host.sends.borrow();
+    assert_eq!(sends.len(), 1, "{woke:?}");
+    assert!(woke.iter().any(|l| l.contains("wall door typed its first line")), "{woke:?}");
+    assert!(sends[0].contains("your pool's meter"), "{sends:?}");
+}
+
+#[test]
+fn timeless_devin_rest_requires_one_fresh_owned_measured_spent_window() {
+    for (key, value) in [("/measured_at", json!(T0 - 121.0)), ("/measured_at", json!(T0 + 1.0)),
+        ("/measured_at", Value::Null), ("/seats", json!(["another"])), ("/families", json!(["another"])),
+        ("/windows/0/source", json!("estimated")), ("/windows/0/used_percent", json!(99)),
+        ("/windows/0/reset_at", json!(T0)), ("no_seats", Value::Null), ("two_windows", Value::Null), ("duplicate", Value::Null)] {
+        let mut snapshot = fresh_daily();
+        if key == "no_seats" {
+            snapshot["readings"][0].as_object_mut().unwrap().remove("seats");
+        } else if key == "two_windows" {
+            let windows = snapshot["readings"][0]["windows"].as_array_mut().unwrap();
+            windows.push(windows[0].clone());
+        } else if key == "duplicate" {
+            let mut other = snapshot["readings"][0].clone();
+            other["account"] = json!("another");
+            snapshot["readings"].as_array_mut().unwrap().push(other);
+        } else {
+            *snapshot["readings"][0].pointer_mut(key).unwrap() = value;
+        }
+        let world = World::new(DSFLASH, Some(snapshot));
+        configure(&world, "moneyread.interval_s", json!(60));
+        let lines = world.pass(T0);
+        assert_eq!(world.park(), Value::Null, "{key}: {lines:?}");
+        assert!(!crate::walldoor::Door::new(&world.duty.global_dir).owed().unwrap().contains_key(SEAT), "{key}");
+        assert!(matches!(crate::wake::read::rest_record(&world.duty.global_dir, SEAT), crate::wake::Reader::Absent), "{key}: {lines:?}");
+    }
+}
+
+#[test]
+fn timeless_devin_retries_the_same_page_after_the_meter_or_door_recovers() {
+    use crate::{wake::{read, Reader}, walldoor};
+    for stale in [true, false] {
+        let mut snapshot = fresh_daily();
+        if stale { snapshot["readings"][0]["measured_at"] = json!(T0 - 4000.0); }
+        let world = World::new(DSFLASH, Some(snapshot));
+        let global = &world.duty.global_dir;
+        let ledger = global.join(".state").join(walldoor::RECORD);
+        if !stale { fs::write(&ledger, "unreadable").unwrap(); }
+        world.pass(T0);
+        assert!(matches!(read::rest_record(global, SEAT), Reader::Absent));
+        assert_eq!(world.park(), Value::Null);
+        if stale {
+            fs::write(global.join(".state/money-readers.json"), fresh_daily().to_string()).unwrap();
+        } else {
+            fs::write(&ledger, "{}").unwrap();
+        }
+        let lines = world.pass(T0 + 5.0);
+        assert!(matches!(read::rest_record(global, SEAT), Reader::Read(r) if r.by == walldoor::BY), "stale={stale}: {lines:?}");
+    }
+}
+
+#[test]
+fn timeless_devin_page_respects_manual_rest_and_door_policy() {
+    use crate::{wake::{read, rest, Reader}, walldoor};
+    let world = World::new(DSFLASH, Some(fresh_daily()));
+    let global = &world.duty.global_dir;
+    rest::mark(global, SEAT, "manual", "operator", "owner", None, T0 - 1.0).unwrap();
+    world.pass(T0);
+    assert!(matches!(read::rest_record(global, SEAT), Reader::Read(r) if r.by == "operator"));
+    for (key, value) in [(walldoor::ENABLED_KEY, json!(false)), (walldoor::MIN_KEY, json!(86400))] {
+        let world = World::new(DSFLASH, Some(fresh_daily()));
+        configure(&world, key, value);
+        let lines = world.pass(T0);
+        assert!(matches!(read::rest_record(&world.duty.global_dir, SEAT), Reader::Absent), "{key}: {lines:?}");
+        assert_eq!(world.park()["phase"], json!("parked"), "{lines:?}");
+    }
 }
 
 /// (3b) The timeless daily quota wall parks on the meter's reset, and only on it.

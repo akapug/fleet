@@ -17,6 +17,7 @@ pub mod export_pieces;
 pub mod follow;
 pub mod release_follower;
 mod release_follower_build;
+pub mod release_follow_rehearse;
 pub mod release_follow_repin;
 pub mod release_follow_watch;
 mod gc_holds;
@@ -345,6 +346,7 @@ pub enum DoorCommand {
         target_sha: String,
         actor: String,
         reason: String,
+        proof: String,
     },
     RollbackHold {
         channel: door::Channel,

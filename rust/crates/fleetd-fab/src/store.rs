@@ -301,7 +301,46 @@ pub struct NodeRecord {
     #[serde(flatten, default)] pub extra: BTreeMap<String, Value>,
 }
 
+/// Keep both values even in the runner cache: a failed reload, or a delayed launch or
+/// resize, must not turn a temporary reserve into a standing one.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NodeReserve {
+    pub threads: Option<u32>,
+    pub ram_gb: Option<f64>,
+    pub situational: Option<SituationalReserve>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct SituationalReserve {
+    pub until: f64,
+    pub threads: Option<u32>,
+    pub ram_gb: Option<f64>,
+}
+
+impl NodeReserve {
+    pub fn at(self, now_s: f64) -> (Option<f64>, Option<u32>) {
+        match self.situational {
+            Some(s) if now_s < s.until => (s.ram_gb.or(self.ram_gb), s.threads.or(self.threads)),
+            _ => (self.ram_gb, self.threads),
+        }
+    }
+
+    pub fn effective(self) -> (u32, u64) {
+        let (ram, threads) = self.at(now_ms() as f64 / 1000.0);
+        (threads.unwrap_or_default(), (ram.unwrap_or_default() * crate::BYTES_PER_GIB as f64) as u64)
+    }
+}
+
 impl NodeRecord {
+    pub(crate) fn reserve(&self) -> NodeReserve {
+        NodeReserve {
+            threads: self.extra.get("reserve_threads").or_else(|| self.extra.get("capabilities")?.get("reserve_threads"))
+                .and_then(Value::as_u64).and_then(|r| u32::try_from(r).ok()),
+            ram_gb: self.extra.get("reserve_ram_gb").and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0),
+            situational: self.extra.get("reserve_situational").and_then(|v| SituationalReserve::deserialize(v).ok()),
+        }
+    }
+
     /// Set the node's status and the readings `report` carries (load, speed, idle, pressure, wall ratio, disk and memory), as a probe would record them; a reading it does not carry keeps its value.
     pub fn apply_report(&mut self, status: NodeStatus, report: &Value) {
         let first = |keys: &[&str]| keys.iter().find_map(|k| report.get(*k));
@@ -335,6 +374,7 @@ impl NodeRecord {
             || [idle, pressure, io_psi, mem_psi, ratio].iter().any(Option::is_some);
         if carried {
             self.measured_at_ms = Some(u64_of(&["measured_at_ms"]).unwrap_or_else(now_ms));
+            self.extra.remove(crate::probe::IDLE_WINDOW_START_MS_KEY);
         }
         // Equal free space does not imply the same slot contents. A separate disk report has no slot sample.
         if first(&["disk_total_bytes", "disk_used_bytes", "disk_free_bytes"]).is_some() {
@@ -422,9 +462,15 @@ impl NodeBooking {
     /// A memory booking's GiB (`fab book HOST --mem-gb N`): placement judges the node's memory less these.
     pub fn booked_mem_gb(&self) -> Option<u64> { self.extra.get("mem_gb").and_then(Value::as_u64).filter(|m| *m > 0) }
     /// A booking of the whole node (neither cores nor memory named, `fab book HOST --whole WHY`): fab places nothing there while it is live and not yielded.
-    pub fn is_whole(&self) -> bool { self.booked_cores().is_none() && self.booked_mem_gb().is_none() }
+    pub fn is_whole(&self) -> bool { self.booked_cores().is_none() && self.booked_mem_gb().is_none() && !self.holds_cards_only() }
+    /// A cards booking that named no cores or memory (`fab book HOST --hours N --purpose 'cards=C WHAT'`, recorded under
+    /// booking.cards_hold_cpu false): it holds its cards and no CPU, so every core of its node stays fab's from its start.
+    pub fn holds_cards_only(&self) -> bool { self.extra.get(CARDS_ONLY_KEY).and_then(Value::as_bool).unwrap_or(false) }
     pub fn book_id(&self) -> Option<&str> { self.extra.get("id").and_then(Value::as_str) }
 }
+
+/// The booking extra that marks a cards-only booking (NodeBooking::holds_cards_only).
+pub const CARDS_ONLY_KEY: &str = "cards_only";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomGrant {

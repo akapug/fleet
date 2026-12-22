@@ -33,7 +33,16 @@ pub struct Mark {
     pub id: String,
 }
 
-type MarkCache = Mutex<std::collections::HashMap<(u64, u64), Option<(u64, String)>>>;
+// A deleted room's inode can be reused by any room. Birth time survives appends;
+// without it, prefer a miss on append to inheriting another generation's marker.
+type MarkKey = (u64, u64, PathBuf, Option<SystemTime>, i64);
+type MarkEntries = std::collections::HashMap<MarkKey, Option<(u64, String)>>;
+type MarkCache = Mutex<MarkEntries>;
+
+fn mark_key(path: &Path, meta: &fs::Metadata) -> MarkKey {
+    let birth = meta.created().ok();
+    (meta.dev(), meta.ino(), path.to_owned(), birth, if birth.is_some() { 0 } else { ctime_ns(meta) })
+}
 
 /// `chat.wake_marks_max` as the last [`mark`] read it, for the census (0 until a mark is read).
 static MARKS_MAX: AtomicU64 = AtomicU64::new(0);
@@ -44,7 +53,7 @@ fn marks() -> &'static MarkCache {
 }
 
 /// Keep one room file's marker offset, every kept one dropped first once `max` are kept.
-fn keep_mark(held: &mut std::collections::HashMap<(u64, u64), Option<(u64, String)>>, key: (u64, u64), got: Option<(u64, String)>, max: usize) {
+fn keep_mark(held: &mut MarkEntries, key: MarkKey, got: Option<(u64, String)>, max: usize) {
     if held.len() >= max && !held.contains_key(&key) {
         held.clear();
     }
@@ -109,27 +118,55 @@ fn commit_both(store: &ChatStore, room: &str, seat: &str, session: Option<&str>,
     Ok(())
 }
 
-/// `bootsettle.mark`: this boot's restore marker in `room`, else `None`. Kept per `(dev, ino)`: the restore writes a room by
+/// Validate one candidate marker line at `[off..end)` on `file`: must end with `\n` and parse
+/// as a JSON object with `id == mid`, `from == "journal"`, and truthy `restored`.
+fn marker_at_span(file: &fs::File, off: u64, end: u64, mid: &str) -> bool {
+    let Some(len) = end.checked_sub(off) else { return false };
+    if len == 0 || len > (fleetd_infra::lines::LINE_MAX_BYTES as u64).saturating_add(1) {
+        return false;
+    }
+    let Ok(bytes) = fleetd_infra::lines::read_span(file, off, len) else { return false };
+    let Some(raw) = bytes.strip_suffix(b"\n") else { return false };
+    let line = String::from_utf8_lossy(raw);
+    let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&line) else { return false };
+    row.get("id").and_then(Value::as_str) == Some(mid)
+        && row.get("from").and_then(Value::as_str) == Some("journal")
+        && row.get("restored").is_some_and(|v| crate::render::truthy(Some(v)))
+}
+
+/// `bootsettle.mark`: this boot's restore marker in `room`, else `None`. Kept per room and file generation: the restore writes a room by
 /// replacing it whole, so a file with no marker never gains one, and rows are only appended after it.
 pub fn mark(store: &ChatStore, room: &str) -> Option<Mark> {
     if room.starts_with(DM_PREFIX) { return None; } // a DM lane is never put back on the bus, so it holds no marker
     let path = store.room_path(room);
     let st = regular_meta(&path)?;
-    let key = (st.dev(), st.ino());
+    let key = mark_key(&path, &st);
     if let Ok(held) = marks().lock() {
         if let Some(got) = held.get(&key) {
             return got.as_ref().map(|(end, id)| Mark { dev: key.0, ino: key.1, end: *end, id: id.clone() });
         }
     }
     let mid = marker_id(&slug(room));
-    let Ok(data) = fleetd_infra::fs::read_regular(&path) else { return None };
-    let end = find_marker(&data, &mid);
+    let (file, meta) = open_regular_read(&path).ok()?;
+    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+    let key = mark_key(&path, &meta);
+    let end = if let Some(spans) = crate::rowindex::lookup_id_spans_if_clean(store, room, &file, dev, ino, size, &mid) {
+        spans
+            .into_iter()
+            .rev()
+            .find_map(|(off, span_end)| marker_at_span(&file, off, span_end, &mid).then_some(span_end))
+    } else {
+        // Keep the fallback bytes bound to the same file as the key, even through a rotation.
+        let mut data = Vec::new();
+        file.take(size).read_to_end(&mut data).ok()?;
+        find_marker(&data, &mid)
+    };
     if let Ok(mut held) = marks().lock() {
         let max = store.settings().usize("chat.wake_marks_max").max(1);
         MARKS_MAX.store(max as u64, Ordering::Relaxed);
         keep_mark(&mut held, key, end.map(|e| (e, mid.clone())), max);
     }
-    end.map(|e| Mark { dev: key.0, ino: key.1, end: e, id: mid })
+    end.map(|e| Mark { dev, ino, end: e, id: mid })
 }
 
 /// `bootsettle.start`: (offset, row id) a position minted from the room's start stands at, past this boot's restore marker
@@ -1077,7 +1114,7 @@ fn note_signals(signals: &[Signal], shared: &WatchShared, chat_dir: &Path, dm_mi
     retry_dm
 }
 
-/// The restore-marker offsets, one per room file (device, inode) looked at, all dropped past `chat.wake_marks_max`.
+/// The restore-marker offsets, one per room file generation looked at, all dropped past `chat.wake_marks_max`.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     let reading = fleetd_infra::heap::Reading::new("chat.wake.marks", "wake.rs:MARKS", "chat.wake_marks_max");
     let reading = match MARKS_MAX.load(Ordering::Relaxed) {
@@ -1146,12 +1183,13 @@ mod tests {
     #[test]
     fn marker_offsets_are_held_to_chat_wake_marks_max() {
         let mut held = std::collections::HashMap::new();
+        let key = |ino| (1, ino, PathBuf::from("ops"), None, 0);
         for ino in 0..5u64 {
-            keep_mark(&mut held, (1, ino), None, 3);
+            keep_mark(&mut held, key(ino), None, 3);
             assert!(held.len() <= 3, "{held:?}");
         }
-        keep_mark(&mut held, (1, 4), Some((9, "x".into())), 3);
-        assert_eq!(held.get(&(1, 4)), Some(&Some((9, "x".to_string()))), "a kept file is replaced, not a clear");
+        keep_mark(&mut held, key(4), Some((9, "x".into())), 3);
+        assert_eq!(held.get(&key(4)), Some(&Some((9, "x".to_string()))), "a kept file is replaced, not a clear");
         let (dir, store) = temp_store_with("marks-max", json!({"chat.wake_marks_max": 2}));
         assert_eq!(store.settings().usize("chat.wake_marks_max"), 2);
         let (ddir, default) = temp_store("marks-default");
@@ -1175,6 +1213,19 @@ mod tests {
         let (off, rid) = start(&store, "ops");
         assert_eq!((off, rid), (0, None), "no marker: the room's start");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_marker_does_not_follow_an_inode_to_a_different_room() {
+        let (dir, store) = temp_store("marker-owner");
+        let mid = marker_id("ops");
+        let marker = json!({"id": mid, "from": "journal", "restored": 1});
+        write_room(&store, "ops", &[marker]);
+        assert_eq!(mark(&store, "ops").unwrap().id, mid);
+        // Reuse exactly the device/inode pair without relying on an allocator to recycle it.
+        fs::rename(store.room_path("ops"), store.room_path("rj")).unwrap();
+        assert_eq!(start(&store, "rj"), (0, None), "another room cannot inherit the ops marker");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

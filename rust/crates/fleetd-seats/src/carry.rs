@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 /// How long the recovery view's git reads may take, all told (`fleet handoff recover --git-budget-ms`'s default).
 pub const GIT_BUDGET_MS: u64 = 5000;
 pub const CARRY_SCAN_BYTES: u64 = 41_943_040;
-const CARRY_MEMO_CAP: usize = 256;
+const CARRY_MEMO_CAP: usize = 64;
+const CARRY_CACHE_MAX_BYTES: usize = 16 << 20;
+const CARRY_CACHE_MAX_ENTRY_BYTES: usize = 4 << 20;
 const CARRY_PROOF_BYTES: usize = 64;
 
 pub struct CarryOptions<'a> {
@@ -123,22 +125,88 @@ enum CarryRow {
 
 type CarryStamp = (u64, u64, u64, i64, i64, i64, i64);
 
+#[derive(Clone, Debug)]
+struct CachedCarryRow {
+    start: u64,
+    row: CarryRow,
+}
+
 #[derive(Clone)]
 struct CarryMemoEntry {
     seq: u64,
     stamp: CarryStamp,
     offset: u64,
     proof: Vec<u8>,
-    rows: Vec<CarryRow>,
+    rows: Vec<CachedCarryRow>,
+    bytes: usize,
 }
 
 #[derive(Default)]
 struct CarryCache {
     seq: u64,
-    entries: HashMap<(PathBuf, u64), CarryMemoEntry>,
+    total_bytes: usize,
+    entries: BTreeMap<(PathBuf, u64), CarryMemoEntry>,
 }
 
 static CARRY_CACHE: LazyLock<Mutex<CarryCache>> = LazyLock::new(|| Mutex::new(CarryCache::default()));
+
+fn carry_row_heap_bytes(row: &CarryRow) -> usize {
+    match row {
+        CarryRow::Boundary => 0,
+        CarryRow::Owner(s) | CarryRow::Assistant(s) => s.capacity(),
+    }
+}
+
+fn carry_entry_bytes(key: &(PathBuf, u64), entry: &CarryMemoEntry) -> usize {
+    std::mem::size_of::<((PathBuf, u64), CarryMemoEntry)>()
+        .saturating_add(key.0.as_os_str().len())
+        .saturating_add(entry.proof.capacity())
+        .saturating_add(entry.rows.capacity().saturating_mul(std::mem::size_of::<CachedCarryRow>()))
+        .saturating_add(
+            entry
+                .rows
+                .iter()
+                .map(|r| carry_row_heap_bytes(&r.row))
+                .fold(0usize, usize::saturating_add),
+        )
+}
+
+impl CarryCache {
+    fn remove(&mut self, key: &(PathBuf, u64)) {
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    fn insert(&mut self, key: (PathBuf, u64), mut entry: CarryMemoEntry) {
+        self.remove(&key);
+        if entry.rows.capacity() > entry.rows.len().saturating_mul(2).max(32) {
+            entry.rows.shrink_to_fit();
+        }
+        entry.bytes = carry_entry_bytes(&key, &entry);
+        if entry.bytes > CARRY_CACHE_MAX_ENTRY_BYTES || entry.bytes > CARRY_CACHE_MAX_BYTES {
+            return;
+        }
+        while self.entries.len() >= CARRY_MEMO_CAP
+            || (self.total_bytes.saturating_add(entry.bytes) > CARRY_CACHE_MAX_BYTES && !self.entries.is_empty())
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        let seq = self.seq.wrapping_add(1);
+        self.seq = seq;
+        entry.seq = seq;
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.entries.insert(key, entry);
+    }
+}
 
 fn carry_stamp(meta: &fs::Metadata) -> CarryStamp {
     (
@@ -194,14 +262,27 @@ fn parse_carry_line(line: &[u8]) -> Option<CarryRow> {
 /// and serving unchanged files from memory with zero transcript bytes read.
 fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::io::Error> {
     let scan_bytes = scan_bytes.max(1);
-    let mut file = fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true)?;
-    let meta = file.metadata()?;
+    let key = (path.to_path_buf(), scan_bytes);
+    let mut file = match fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true) {
+        Ok(file) => file,
+        Err(e) => {
+            evict_carry_entry(&key);
+            return Err(e);
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => {
+            evict_carry_entry(&key);
+            return Err(e);
+        }
+    };
     if !meta.is_file() {
+        evict_carry_entry(&key);
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
     let stamp = carry_stamp(&meta);
     let file_len = stamp.2;
-    let key = (path.to_path_buf(), scan_bytes);
 
     let prior = {
         let mut cache = CARRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
@@ -210,7 +291,7 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
         if let Some(entry) = cache.entries.get_mut(&key) {
             if entry.stamp == stamp {
                 entry.seq = seq;
-                return Ok(entry.rows.clone());
+                return Ok(entry.rows.iter().map(|r| r.row.clone()).collect());
             }
             Some(entry.clone())
         } else {
@@ -228,16 +309,29 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
             file.seek(SeekFrom::Start(entry.offset))?;
             file.by_ref().take(delta_len).read_to_end(&mut buf)?;
             let whole_end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-            for line in buf[..whole_end].split(|&b| b == b'\n') {
+            let mut cursor = entry.offset;
+            for raw_line in buf[..whole_end].split_inclusive(|&b| b == b'\n') {
+                let line_start = cursor;
+                cursor = cursor.saturating_add(raw_line.len() as u64);
+                let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
                 if let Some(row) = parse_carry_line(line) {
-                    entry.rows.push(row);
+                    entry.rows.push(CachedCarryRow { start: line_start, row });
+                }
+            }
+            let window_start = file_len.saturating_sub(scan_bytes);
+            if window_start > 0 {
+                // Match cold tail read: a cut read at `window_start > 0` skips to the first `\n` at/after `window_start`,
+                // so only lines starting strictly after `window_start` remain in the tail window.
+                let keep_from = entry.rows.partition_point(|r| r.start <= window_start);
+                if keep_from > 0 {
+                    entry.rows.drain(..keep_from);
                 }
             }
             let new_offset = entry.offset.saturating_add(whole_end as u64);
             let proof_len = CARRY_PROOF_BYTES.min(new_offset as usize);
             let new_proof = read_proof(&mut file, new_offset, proof_len).unwrap_or_default();
-            let mut out = entry.rows.clone();
-            if whole_end < buf.len() {
+            let mut out: Vec<CarryRow> = entry.rows.iter().map(|r| r.row.clone()).collect();
+            if whole_end < buf.len() && (window_start == 0 || new_offset > window_start) {
                 if let Some(row) = parse_carry_line(&buf[whole_end..]) {
                     out.push(row);
                 }
@@ -266,42 +360,36 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
     let slice = &raw[body_start..];
     let whole_end = slice.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
     let mut rows = Vec::new();
-    for line in slice[..whole_end].split(|&b| b == b'\n') {
+    let mut cursor = start.saturating_add(body_start as u64);
+    for raw_line in slice[..whole_end].split_inclusive(|&b| b == b'\n') {
+        let line_start = cursor;
+        cursor = cursor.saturating_add(raw_line.len() as u64);
+        let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
         if let Some(row) = parse_carry_line(line) {
-            rows.push(row);
+            rows.push(CachedCarryRow { start: line_start, row });
         }
     }
     let committed_offset = start.saturating_add(body_start as u64).saturating_add(whole_end as u64);
     let proof_len = CARRY_PROOF_BYTES.min(committed_offset as usize);
     let proof = read_proof(&mut file, committed_offset, proof_len).unwrap_or_default();
-    let mut out = rows.clone();
+    let mut out: Vec<CarryRow> = rows.iter().map(|r| r.row.clone()).collect();
     if whole_end < slice.len() {
         if let Some(row) = parse_carry_line(&slice[whole_end..]) {
             out.push(row);
         }
     }
-    store_carry_entry(key, CarryMemoEntry { seq: 0, stamp, offset: committed_offset, proof, rows });
+    store_carry_entry(key, CarryMemoEntry { seq: 0, stamp, offset: committed_offset, proof, rows, bytes: 0 });
     Ok(out)
 }
 
-fn store_carry_entry(key: (PathBuf, u64), mut entry: CarryMemoEntry) {
+fn evict_carry_entry(key: &(PathBuf, u64)) {
     let mut cache = CARRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if cache.entries.len() >= CARRY_MEMO_CAP && !cache.entries.contains_key(&key) {
-        let mut by_age: Vec<(u64, (PathBuf, u64))> = cache
-            .entries
-            .iter()
-            .map(|(k, v)| (v.seq, k.clone()))
-            .collect();
-        by_age.sort_unstable_by_key(|(s, _)| *s);
-        let drop_n = by_age.len() / 2;
-        for (_, old_key) in by_age.into_iter().take(drop_n) {
-            cache.entries.remove(&old_key);
-        }
-    }
-    let seq = cache.seq.wrapping_add(1);
-    cache.seq = seq;
-    entry.seq = seq;
-    cache.entries.insert(key, entry);
+    cache.remove(key);
+}
+
+fn store_carry_entry(key: (PathBuf, u64), entry: CarryMemoEntry) {
+    let mut cache = CARRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    cache.insert(key, entry);
 }
 
 pub fn render_block(opts: &CarryOptions<'_>) -> Result<String, String> {
@@ -490,7 +578,10 @@ pub fn facts_card(facts: Option<&Value>, self_seat: Option<&str>, source: &str, 
 const SCORES_FILE: &str = "scores.jsonl";
 /// One terminal record per fold identity under the store, `<session>.<fold id>.json` (the kept client's `carryFoldsPath`).
 const FOLDS_DIR: &str = "folds";
-const FOLD_SCAN_BYTES: u64 = 16 << 20;
+/// Also the shipped default and hard upper bound of `carry.fold_scan_bytes`.
+pub const FOLD_SCAN_BYTES: u64 = 16 << 20;
+/// `carry.fold_scan_bytes`: the most transcript tail bytes one cold [`FoldScan::read_for`] may read (tighten-only).
+pub const FOLD_SCAN_BOUND_SETTING: &str = "carry.fold_scan_bytes";
 
 fn plain_name(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -525,6 +616,8 @@ pub struct FoldScan {
     offset: u64,
     /// The starting byte of the window that seeded `seen` (so we know how far back `seen` covers).
     window_start: u64,
+    /// The byte offset of the first complete line parsed into `seen` (always at a line boundary when `< offset`).
+    first_complete: u64,
     /// Trailing proof bytes ending at `offset` (verifies append-only continuity across cached calls).
     proof: Vec<u8>,
     /// Whether the first read began past the file's start (its tail was cut).
@@ -534,10 +627,26 @@ pub struct FoldScan {
     readable: bool,
     /// The next read starts inside a record (the cut tail's first line): skip to its end.
     partial: bool,
+    /// The unparsed prefix `[window_start, first_complete)`: a cut record whose head lies before `window_start`.
+    /// Kept so a backward prepend completes that record from the earlier bytes instead of re-reading the tail.
+    head: Vec<u8>,
 }
 
 const FOLD_SCAN_CACHE_CAP: usize = 64;
 const FOLD_SCAN_WINDOWS: &[u64] = &[512 * 1024, 2 * 1024 * 1024, FOLD_SCAN_BYTES];
+
+/// The progressive cold windows under `bound`: `512 KiB -> 2 MiB -> 16 MiB` clipped to the bound, ending at it.
+fn fold_scan_windows(bound: u64) -> Vec<u64> {
+    let bound = bound.clamp(1, FOLD_SCAN_BYTES);
+    let mut windows: Vec<u64> = Vec::new();
+    for window in FOLD_SCAN_WINDOWS.iter().copied().chain(std::iter::once(bound)) {
+        let window = window.min(bound);
+        if windows.last() != Some(&window) {
+            windows.push(window);
+        }
+    }
+    windows
+}
 
 #[derive(Default)]
 struct FoldScanCache {
@@ -547,26 +656,36 @@ struct FoldScanCache {
 
 static FOLD_SCAN_CACHE: LazyLock<Mutex<FoldScanCache>> = LazyLock::new(|| Mutex::new(FoldScanCache::default()));
 
-/// Non-blocking heap census reading for `seats.carry.fold_scan`.
+/// Non-blocking heap census readings for `seats.carry.fold_scan` and `seats.carry.rows`.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let base = fleetd_infra::heap::Reading::new(
+    let fold_scan = fleetd_infra::heap::Reading::new(
         "seats.carry.fold_scan",
         "carry.rs:FOLD_SCAN_CACHE",
         "FOLD_SCAN_CACHE_CAP (64) incremental transcript compact_boundary cursors",
     )
-    .bound(FOLD_SCAN_CACHE_CAP);
-    let reading = base.read(&FOLD_SCAN_CACHE, |r, c| {
+    .bound(FOLD_SCAN_CACHE_CAP)
+    .read(&FOLD_SCAN_CACHE, |r, c| {
         let bytes: u64 = c
             .entries
             .iter()
             .map(|(p, (_, s))| {
                 let seen_b: usize = s.seen.iter().map(|(u, _)| u.capacity() + 32).sum();
-                (std::mem::size_of::<FoldScan>() + p.as_os_str().len() + s.proof.capacity() + seen_b) as u64
+                (std::mem::size_of::<FoldScan>() + p.as_os_str().len() + s.proof.capacity() + s.head.capacity() + seen_b) as u64
             })
             .fold(0u64, u64::saturating_add);
         r.entries(c.entries.len()).bytes(bytes)
     });
-    vec![reading]
+    let carry_rows = fleetd_infra::heap::Reading::new(
+        "seats.carry.rows",
+        "carry.rs:CARRY_CACHE",
+        "CARRY_MEMO_CAP (64) / CARRY_CACHE_MAX_BYTES (16 MiB) incremental transcript carry rows",
+    )
+    .bound(CARRY_MEMO_CAP)
+    .bound_bytes(CARRY_CACHE_MAX_BYTES as u64)
+    .read(&CARRY_CACHE, |r, c| {
+        r.entries(c.entries.len()).bytes(c.total_bytes as u64)
+    });
+    vec![fold_scan, carry_rows]
 }
 
 /// Clone the cached incremental [`FoldScan`] for `transcript`, or a fresh default on miss.
@@ -603,19 +722,88 @@ pub fn save_fold_scan(transcript: &Path, scan: FoldScan) {
 }
 
 impl FoldScan {
+    fn parse_boundaries(slice: &[u8], out: &mut Vec<(String, Option<f64>)>) {
+        for line in slice.split(|&b| b == b'\n') {
+            if !line.windows(18).any(|w| w == b"\"compact_boundary\"") {
+                continue;
+            }
+            let Ok(r) = fleetd_infra::json::decode::<Value>(line) else { continue };
+            if r.get("type").and_then(Value::as_str) != Some("system")
+                || r.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
+                || r.get("isSidechain").and_then(Value::as_bool).unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(uuid) = r.get("uuid").and_then(Value::as_str).filter(|u| plain_name(u)) else { continue };
+            let at = r.get("timestamp").and_then(Value::as_str).and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339);
+            out.push((uuid.to_owned(), at.map(fleetd_infra::time::UtcTimestamp::as_unix_f64)));
+        }
+    }
+
     fn scan_window(&mut self, file: &mut fs::File, id: (u64, u64), file_len: u64, window: u64) -> bool {
         let offset = file_len.saturating_sub(window);
         *self = FoldScan {
             id: Some(id),
             offset,
             window_start: offset,
+            first_complete: file_len,
             proof: Vec::new(),
             cut: offset > 0,
             seen: Vec::new(),
             readable: false,
             partial: offset > 0,
+            head: Vec::new(),
         };
         self.read_tail_from(file, file_len)
+    }
+
+    /// Widen an already-scanned tail backward to `next_start` by reading ONLY the disjoint bytes `[next_start, window_start)` — never a byte already read.
+    fn prepend_from(&mut self, file: &mut fs::File, id: (u64, u64), next_start: u64) -> bool {
+        if next_start >= self.window_start {
+            return true;
+        }
+        if self.id != Some(id) {
+            return self.readable;
+        }
+        let take = self.window_start - next_start;
+        let Ok(cap) = usize::try_from(take) else {
+            return self.readable;
+        };
+        let mut combined = Vec::with_capacity(cap + self.head.len());
+        if file.seek(SeekFrom::Start(next_start)).is_err()
+            || file.by_ref().take(take).read_to_end(&mut combined).is_err()
+        {
+            return self.readable;
+        }
+        let got = combined.len();
+        combined.extend_from_slice(&self.head);
+        let skip = if next_start > 0 {
+            match combined[..got].iter().position(|&b| b == b'\n') {
+                Some(i) => i + 1,
+                None => {
+                    self.window_start = next_start;
+                    self.cut = true;
+                    self.head = combined;
+                    self.readable = true;
+                    return true;
+                }
+            }
+        } else {
+            0
+        };
+        let end = combined.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        if end > skip {
+            let mut earlier = Vec::new();
+            Self::parse_boundaries(&combined[skip..end], &mut earlier);
+            earlier.extend(std::mem::take(&mut self.seen));
+            self.seen = earlier;
+        }
+        self.head = combined[..skip].to_vec();
+        self.window_start = next_start;
+        self.first_complete = next_start + skip as u64;
+        self.cut = next_start > 0;
+        self.readable = true;
+        true
     }
 
     fn read_tail_from(&mut self, file: &mut fs::File, file_len: u64) -> bool {
@@ -633,27 +821,22 @@ impl FoldScan {
         let start = if self.partial {
             match buf.iter().position(|&b| b == b'\n') {
                 Some(i) => i + 1,
-                None => return true,
+                None => {
+                    if self.offset == self.window_start {
+                        self.head = buf;
+                    }
+                    return true;
+                }
             }
         } else {
             0
         };
         let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1).filter(|&e| e >= start) else { return true };
-        for line in buf[start..end].split(|&b| b == b'\n') {
-            if !line.windows(18).any(|w| w == b"\"compact_boundary\"") {
-                continue;
-            }
-            let Ok(r) = fleetd_infra::json::decode::<Value>(line) else { continue };
-            if r.get("type").and_then(Value::as_str) != Some("system")
-                || r.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
-                || r.get("isSidechain").and_then(Value::as_bool).unwrap_or(false)
-            {
-                continue;
-            }
-            let Some(uuid) = r.get("uuid").and_then(Value::as_str).filter(|u| plain_name(u)) else { continue };
-            let at = r.get("timestamp").and_then(Value::as_str).and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339);
-            self.seen.push((uuid.to_owned(), at.map(fleetd_infra::time::UtcTimestamp::as_unix_f64)));
+        if self.offset == self.window_start {
+            self.first_complete = self.window_start + start as u64;
+            self.head = buf[..start].to_vec();
         }
+        Self::parse_boundaries(&buf[start..end], &mut self.seen);
         self.offset += end as u64;
         self.partial = false;
         let plen = CARRY_PROOF_BYTES.min(self.offset as usize);
@@ -691,6 +874,13 @@ impl FoldScan {
     /// and stopping as soon as the prior boundary before `asked_at` is found (or the whole file is read).
     /// Produces identical [`FoldMarks`] to [`Self::read`] while avoiding 16 MiB cold reads when a recent boundary exists.
     pub fn read_for(&mut self, transcript: &Path, asked_at: f64) -> bool {
+        self.read_for_bounded(transcript, asked_at, FOLD_SCAN_BYTES)
+    }
+
+    /// [`Self::read_for`] under an explicit `bound` (`carry.fold_scan_bytes`, tighten-only): a cold read takes
+    /// at most `bound` trailing bytes of the transcript, in the same disjoint progressive windows clipped to it.
+    pub fn read_for_bounded(&mut self, transcript: &Path, asked_at: f64, bound: u64) -> bool {
+        let bound = bound.clamp(1, FOLD_SCAN_BYTES);
         // fail-open-allow: an unreadable transcript answers what was read so far (nothing: unknown, so the fold is scored unkeyed), never a boundary
         let Ok(mut file) = fleetd_infra::fs::open_no_follow(transcript, fs::OpenOptions::new().read(true), false) else {
             return self.readable;
@@ -703,23 +893,31 @@ impl FoldScan {
         let file_len = meta.len();
         let can_resume = self.id == Some(id)
             && file_len >= self.offset
-            && file_len.saturating_sub(self.offset) <= FOLD_SCAN_BYTES
+            && file_len.saturating_sub(self.offset) <= bound
             && (self.offset == 0
                 || read_proof(&mut file, self.offset, self.proof.len()).as_deref() == Some(self.proof.as_slice()));
+        let mut seeded = false;
         if can_resume {
             let ok = self.read_tail_from(&mut file, file_len);
             if !self.cut || self.marks(asked_at).after.is_some() {
                 return ok;
             }
             let covered = file_len.saturating_sub(self.window_start);
-            if covered >= FOLD_SCAN_BYTES {
+            if covered >= bound {
                 return ok;
             }
+            seeded = ok;
         }
-        for &window in FOLD_SCAN_WINDOWS {
-            if !self.scan_window(&mut file, id, file_len, window) {
+        for window in fold_scan_windows(bound) {
+            let ok = if seeded {
+                self.prepend_from(&mut file, id, file_len.saturating_sub(window))
+            } else {
+                self.scan_window(&mut file, id, file_len, window)
+            };
+            if !ok {
                 return self.readable;
             }
+            seeded = true;
             if !self.cut || self.marks(asked_at).after.is_some() {
                 return true;
             }
@@ -813,6 +1011,70 @@ mod fold_scan_tests {
         assert_eq!(scan.marks(asked), FoldMarks { fold: Some("b-2".into()), after: Some("b-1".into()) });
         assert_eq!(scan.offset, before + own.len() as u64, "only the appended line was read");
         assert_eq!(scan.seen.len(), 2, "each boundary once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_20mb_transcript_is_read_at_most_once_and_within_the_bound() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-foldscan-bound-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("twenty.jsonl");
+        let pad = format!("{}\n", serde_json::json!({"type": "progress", "pad": "p".repeat(4000)}));
+        let mut f = fs::File::create(&t).unwrap();
+        let mut written = 0u64;
+        while written < 20 * 1024 * 1024 {
+            f.write_all(pad.as_bytes()).unwrap();
+            written += pad.len() as u64;
+        }
+        drop(f);
+        let file_len = fs::metadata(&t).unwrap().len();
+        assert!(file_len >= 20 * 1024 * 1024);
+        let asked = fleetd_infra::time::UtcTimestamp::parse_rfc3339("2026-12-12T12:00:00Z").unwrap().as_unix_f64();
+
+        // The default bound: the last 16 MiB of a 20 MiB transcript, each byte at most once.
+        let mut scan = FoldScan::default();
+        let mark = fleetd_infra::proc::thread_read_mark();
+        assert!(scan.read_for(&t, asked));
+        let read = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert_eq!(scan.window_start, file_len - FOLD_SCAN_BYTES, "only the bounded tail is scanned");
+        assert!(read <= FOLD_SCAN_BYTES, "cold read_for read {read} B of a {file_len} B transcript, over the {FOLD_SCAN_BYTES} B bound");
+        assert_eq!(scan.marks(asked), FoldMarks { fold: None, after: None }, "a cut tail with no boundary is unknown, not first");
+
+        // A tighter bound (the setting's value): only that tail is read.
+        let bound = 2 << 20;
+        let mut tight = FoldScan::default();
+        let mark = fleetd_infra::proc::thread_read_mark();
+        assert!(tight.read_for_bounded(&t, asked, bound));
+        let read = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert_eq!(tight.window_start, file_len - bound, "a tighter bound scans only its tail");
+        assert!(read <= bound, "bounded read_for read {read} B of a {file_len} B transcript, over the {bound} B bound");
+        assert_eq!(tight.marks(asked), FoldMarks { fold: None, after: None });
+
+        // A boundary inside the tighter bound is still found, with the same marks as a full read.
+        let with_boundary = dir.join("boundary.jsonl");
+        {
+            let mut f = fs::File::create(&with_boundary).unwrap();
+            let mut written = 0u64;
+            while written < 4 * 1024 * 1024 {
+                f.write_all(pad.as_bytes()).unwrap();
+                written += pad.len() as u64;
+            }
+            f.write_all(boundary("b-prev", "2026-12-12T11:00:00Z").as_bytes()).unwrap();
+            for _ in 0..100 {
+                f.write_all(pad.as_bytes()).unwrap();
+            }
+        }
+        let len = fs::metadata(&with_boundary).unwrap().len();
+        let asked2 = fleetd_infra::time::UtcTimestamp::parse_rfc3339("2026-12-12T12:00:00Z").unwrap().as_unix_f64();
+        let mut oracle = FoldScan::default();
+        assert!(oracle.read(&with_boundary));
+        let want = oracle.marks(asked2);
+        assert_eq!(want.after.as_deref(), Some("b-prev"));
+        let mut bounded = FoldScan::default();
+        assert!(bounded.read_for_bounded(&with_boundary, asked2, len));
+        assert_eq!(bounded.marks(asked2), want, "a bound covering the boundary gives the full read's marks");
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -1195,6 +1457,205 @@ mod ring_fault_tests {
             hc.iter().any(|r| r.owner == "seats.carry.fold_scan"),
             "heap_census must report seats.carry.fold_scan"
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod carry_cache_bound_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "fleet-carry-bound-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_assistant_transcript(path: &Path, payload_bytes: usize, marker: &str) {
+        let mut f = fs::File::create(path).unwrap();
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": format!("{marker}:{}", "a".repeat(payload_bytes)) }
+        });
+        writeln!(f, "{line}").unwrap();
+    }
+
+    #[test]
+    fn carry_cache_bounds_entries_bytes_oversized_and_reports_census() {
+        let d = temp_dir("bounds");
+        let max_entries: usize = 64;
+        let max_bytes: u64 = 16 << 20;
+
+        // 1. Entry count cap: 80 distinct small transcripts must not exceed 64 cached entries.
+        let small_budget = 64 * 1024;
+        for i in 0..80usize {
+            let p = d.join(format!("small-{i:03}.jsonl"));
+            write_assistant_transcript(&p, 2048, &format!("small-{i}"));
+            let opts = CarryOptions {
+                transcript: &p,
+                ring: None,
+                seat: Some("s"),
+                recover: true,
+                git_exe: None,
+                git_budget_ms: 100,
+            };
+            let out = render_block_bounded(&opts, small_budget).unwrap();
+            assert!(out.contains(&format!("small-{i}")));
+        }
+        {
+            let cache = CARRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                cache.entries.len() <= max_entries,
+                "CARRY_CACHE retained {} entries, exceeding cap {max_entries}",
+                cache.entries.len()
+            );
+        }
+
+        // 2. Total byte cap under entry cap: 12 x 2 MiB (~24 MiB > 16 MiB) must evict oldest entries.
+        let med_budget = 4 * 1024 * 1024;
+        let mut med_keys = Vec::new();
+        for i in 0..12usize {
+            let p = d.join(format!("med-{i:02}.jsonl"));
+            write_assistant_transcript(&p, 2 << 20, &format!("med-{i}"));
+            let opts = CarryOptions {
+                transcript: &p,
+                ring: None,
+                seat: Some("s"),
+                recover: true,
+                git_exe: None,
+                git_budget_ms: 100,
+            };
+            let out = render_block_bounded(&opts, med_budget).unwrap();
+            assert!(out.contains(&format!("med-{i}")));
+            med_keys.push((p, med_budget));
+        }
+        {
+            let cache = CARRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            let retained = med_keys.iter().filter(|k| cache.entries.contains_key(*k)).count();
+            assert!(
+                retained <= 8,
+                "CARRY_CACHE retained {retained}/12 x 2 MiB entries (~{} MiB), exceeding 16 MiB byte cap",
+                retained * 2
+            );
+            assert!(
+                !cache.entries.contains_key(&med_keys[0]),
+                "oldest 2 MiB entry must be evicted when total bytes exceed 16 MiB"
+            );
+            assert!(
+                cache.entries.contains_key(&med_keys[11]),
+                "newest 2 MiB entry must remain cached"
+            );
+        }
+
+        // 3. Oversized single entry (> 4 MiB) renders accurately, is not cached, and does not evict a small entry.
+        let keep_p = d.join("keep-small.jsonl");
+        write_assistant_transcript(&keep_p, 1024, "keep-small-marker");
+        let keep_opts = CarryOptions {
+            transcript: &keep_p,
+            ring: None,
+            seat: Some("s"),
+            recover: true,
+            git_exe: None,
+            git_budget_ms: 100,
+        };
+        assert!(render_block_bounded(&keep_opts, small_budget).unwrap().contains("keep-small-marker"));
+
+        let huge_p = d.join("huge-5mib.jsonl");
+        let huge_budget = 8 << 20;
+        write_assistant_transcript(&huge_p, 5 << 20, "huge-marker");
+        let huge_opts = CarryOptions {
+            transcript: &huge_p,
+            ring: None,
+            seat: Some("s"),
+            recover: true,
+            git_exe: None,
+            git_budget_ms: 100,
+        };
+        assert!(render_block_bounded(&huge_opts, huge_budget).unwrap().contains("huge-marker"));
+        {
+            let cache = CARRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                !cache.entries.contains_key(&(huge_p.clone(), huge_budget)),
+                "oversized (>4 MiB) entry must not be retained in CARRY_CACHE"
+            );
+            assert!(
+                cache.entries.contains_key(&(keep_p.clone(), small_budget)),
+                "oversized entry bypass must not evict existing small cached entries"
+            );
+        }
+
+        // 4. Heap census reports seats.carry.rows with explicit entry + byte bounds.
+        let hc = crate::heap_census();
+        let reading = hc
+            .iter()
+            .find(|r| r.owner == "seats.carry.rows")
+            .expect("heap_census must report seats.carry.rows for CARRY_CACHE");
+        assert_eq!(reading.bound, Some(max_entries));
+        assert_eq!(reading.bound_bytes, Some(max_bytes));
+        assert!(reading.entries <= max_entries);
+        assert!(reading.bytes.unwrap_or(u64::MAX) <= max_bytes);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn carry_cache_incremental_append_prunes_rows_outside_scan_window() {
+        let d = temp_dir("append-prune");
+        let p = d.join("growing.jsonl");
+        let scan_bytes: u64 = 64 * 1024;
+        {
+            let mut f = fs::File::create(&p).unwrap();
+            let first = serde_json::json!({
+                "type": "user",
+                "turnOrigin": "human",
+                "message": { "content": "ancient-prompt-outside-window" }
+            });
+            writeln!(f, "{first}").unwrap();
+            let pad = serde_json::json!({
+                "type": "assistant",
+                "message": { "content": format!("chunk1:{}", "x".repeat(40 * 1024)) }
+            });
+            writeln!(f, "{pad}").unwrap();
+        }
+        let opts = CarryOptions {
+            transcript: &p,
+            ring: None,
+            seat: Some("s"),
+            recover: true,
+            git_exe: None,
+            git_budget_ms: 100,
+        };
+        let first_block = render_block_bounded(&opts, scan_bytes).unwrap();
+        assert!(first_block.contains("ancient-prompt-outside-window"));
+
+        // Append two 40 KiB chunks (each <= 64 KiB scan_bytes so incremental follow runs both times).
+        // After both appends, file_len > 120 KiB and the first line is strictly outside the 64 KiB tail.
+        for tag in ["chunk2", "chunk3"] {
+            let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            let chunk = serde_json::json!({
+                "type": "assistant",
+                "message": { "content": format!("{tag}:{}", "y".repeat(40 * 1024)) }
+            });
+            writeln!(f, "{chunk}").unwrap();
+            let block = render_block_bounded(&opts, scan_bytes).unwrap();
+            assert!(block.contains(tag));
+        }
+
+        let final_block = render_block_bounded(&opts, scan_bytes).unwrap();
+        assert!(final_block.contains("chunk3"), "newest chunk must be present");
+        assert!(
+            !final_block.contains("ancient-prompt-outside-window"),
+            "incremental append must prune rows that slid outside scan_bytes instead of retaining them forever"
+        );
+
         let _ = fs::remove_dir_all(&d);
     }
 }

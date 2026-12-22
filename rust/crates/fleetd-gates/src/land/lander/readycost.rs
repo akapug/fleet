@@ -464,6 +464,7 @@ pub fn read(
     tickets: &[TicketTip],
 ) -> ReadyCost {
     let (_, stale_s, _) = read_config(fleet_home, fab_home, now);
+    let mconf = super::meter::MeterSettings::read(fleet_home, fab_home, now);
     let root = project_root(where_);
     let path = repo_state_dir(fab_home, &train_root(&root, fleet_home))
         .join(".state")
@@ -482,12 +483,12 @@ pub fn read(
     let mut trunk_head: Option<Option<String>> = None;
     let mut on_main = |tip: &str| -> bool {
         let head = trunk_head.get_or_insert_with(|| {
-            let ran = git::run(where_, &["rev-parse", "--verify", "-q", &trunk_ref], Duration::from_secs(10), &[]);
+            let ran = git::run(where_, &["rev-parse", "--verify", "-q", &trunk_ref], Duration::from_secs(mconf.git_probe_s), &[]);
             let sha = git::py_strip(&ran.out);
             (ran.ok() && !sha.is_empty()).then(|| sha.to_owned())
         });
         let Some(head) = head.as_deref() else { return false };
-        git::run(where_, &["merge-base", "--is-ancestor", tip, head], Duration::from_secs(10), &[]).ok()
+        git::run(where_, &["merge-base", "--is-ancestor", tip, head], Duration::from_secs(mconf.git_probe_s), &[]).ok()
     };
     ready_cost(rows.as_deref(), now, &[], tickets, &[], stale_s, truncated, Some(&mut on_main))
 }

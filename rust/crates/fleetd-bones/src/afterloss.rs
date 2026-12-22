@@ -84,8 +84,11 @@ pub struct AfterLossSettings {
 
 impl AfterLossSettings {
     pub fn read(values: &Map<String, Value>) -> Result<AfterLossSettings, String> {
+        let now = crate::settings::now_secs();
         let get = |key: &str| value(values, key);
-        let text = |key: &str| get(key).map(|v| v.as_str().unwrap_or_default().to_owned());
+        let text = |key: &str| {
+            crate::settings::timed_value(values, key, now).map(|v| v.as_str().unwrap_or_default().to_owned())
+        };
         let seat = Some(text("bones.afteronly.page_seat")?).filter(|s| !s.is_empty())
             .or(Some(text("incidents.lead_seat")?).filter(|s| !s.is_empty()));
         Ok(AfterLossSettings {

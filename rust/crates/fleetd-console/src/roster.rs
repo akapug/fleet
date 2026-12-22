@@ -2,8 +2,8 @@
 //! autofold + can-work + last-turn + code-mode + live children) enrichment over the single `SeatWalk` pass.
 
 use crate::backing::{
-    open_read, read_cached_bounded_bytes, read_cached_tail_bytes, settled_dir_stamp, settled_file_stamp, FileStamp,
-    PageData, ReadError,
+    open_read, read_cached_append_tail_bytes, read_cached_bounded_bytes, settled_dir_stamp, settled_file_stamp,
+    FileStamp, PageData, ReadError,
 };
 use crate::seat_walk::{ChildCensus, RosterSources};
 use fleetd_chat::store::{seat_key, ChatStore};
@@ -111,9 +111,9 @@ fn build_proc_node(pid: i32, by_pid: &HashMap<i32, &ProcRow>, children_of: &Hash
     json!({"pid": r.pid, "parent_pid": r.parent_pid, "cli": r.cli, "session": r.session, "harness_pid": r.harness_pid, "headless": r.headless, "children": kids})
 }
 
-/// Bounded tail lines from a JSONL file (non-regular / missing -> Err).
+/// Bounded tail lines from an append-only JSONL ledger (non-regular / missing -> Err).
 fn read_tail_lines(path: &Path, max_bytes: u64) -> Result<Vec<String>, String> {
-    let (raw, start) = read_cached_tail_bytes(path, max_bytes as usize).map_err(|e| e.to_string())?;
+    let (raw, start) = read_cached_append_tail_bytes(path, max_bytes as usize).map_err(|e| e.to_string())?;
     let slice: &[u8] = if start > 0 {
         if let Some(nl) = raw.iter().position(|&b| b == b'\n') { &raw[nl + 1..] } else { &[] }
     } else {

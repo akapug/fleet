@@ -1078,7 +1078,7 @@ impl Pass {
                     None => episode["why"] = json!("no seat to wake: stack.lead_seat, seats.integrator_seat and \
                         tasks.trunk_keeper.escalation_seat are empty"),
                     Some(seat) => {
-                        let row = LayerRow { layer: "hub".into(), title: "hub env".into(), state: LayerState::Broken, read_at: None,
+                        let row = LayerRow { layer: "hub".into(), title: "hub env".into(), state: LayerState::Broken, read_at: None, owner: String::new(),
                             items: vec![StackItem::new(words(&item["name"]), LayerState::Broken, words(&item["reading"]), words(&item["bar"]))] };
                         let text = format!("@{seat} layer 1 hub has been broken {}: {}. Everything above it rests on it: put a fixer \
                             on it before new work starts there (a spawn brief states `LAYER: hub` to serve it). fleet q stack",

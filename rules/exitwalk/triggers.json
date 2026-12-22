@@ -383,15 +383,15 @@
         "prompt": "probe",
         "subagent_type": "exitwalk"
       },
-      "seat": "fleet-devin-swe21",
+      "seat": "demo-devin",
       "facts": {
         "seat.of": {
-          "seat": "fleet-devin-swe21"
+          "seat": "demo-devin"
         },
         "proxy.qualified_width_bound": false,
         "planpace.reading": {
           "at": 1800000000.0,
-          "seat": "fleet-devin-swe21",
+          "seat": "demo-devin",
           "key": "devin/swe-2",
           "family": "devin",
           "window_s": 600.0,
@@ -447,7 +447,7 @@
           },
           "key_total": null,
           "seats": [
-            "fleet-devin-swe21"
+            "demo-devin"
           ]
         },
         "planpace.line": "[fleet plan-pace] devin on devin/swe-2 is at its computed lane ceiling: 5 builders running, target 5 (start); last 600s: 1.2% 429s on 1234 calls, 0 deaths; uncached input tokens/min median 1.0M, max 2.0M of 10.0M; output tokens/min median 0.5M, max 0.8M of 5.0M. Hold this new builder: start it when a running one ends; headroom raises the target on each planpace.target_step_s, whether or not the old target was reached (`fleet q planpace`).",

@@ -466,6 +466,21 @@ pub fn status_word(row: &Row) -> Option<&str> {
     row.get("status").and_then(Value::as_str).or_else(|| ledger_status(s(row, "state")))
 }
 
+/// The status word a row is judged STARTABLE by (may a seat begin it now?), which is not the word it is counted
+/// open by. A native record's state is a follow-through clock: `active` is a clock revised after it ran late
+/// (goals.rs revise, `slowed`), `late` a due that passed; neither says a seat is working the row, so a native open,
+/// orphaned, active or late record reads `open` here, though `union::task_row` folds active and late to
+/// `in_progress` for the readers that count load. A seat working a native row shows by its claim, lane or dispatch
+/// refs (`actuator::row_reason`), never its clock. A ledger row, with no record state, keeps its own status: there
+/// `in_progress` was a seat's own word that it started.
+pub fn work_status(row: &Row) -> Option<&str> {
+    match s(row, "state") {
+        "open" | "orphaned" | "active" | "late" => Some("open"),
+        native if STATES.contains(&native) => ledger_status(native),
+        _ => row.get("status").and_then(Value::as_str),
+    }
+}
+
 pub fn owner_of(row: &Row) -> &str {
     let owner = s(row, "owner").trim();
     if owner.eq_ignore_ascii_case("unowned") || owner == "-" { "" } else { owner }
@@ -621,6 +636,20 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_status_reads_a_native_clock_as_open_and_a_ledger_word_as_said() {
+        let row = |v: Value| v.as_object().cloned().unwrap();
+        for state in ["open", "orphaned", "active", "late"] {
+            let folded = crate::union::task_row(&row(serde_json::json!({"id": "task/1", "kind": "task", "state": state})));
+            assert_eq!(work_status(&folded), Some("open"), "{state}");
+        }
+        assert_eq!(work_status(&row(serde_json::json!({"state": "met"}))), Some("in_progress"));
+        assert_eq!(work_status(&row(serde_json::json!({"state": "done", "status": "closed"}))), Some("closed"));
+        assert_eq!(work_status(&row(serde_json::json!({"status": "in_progress"}))), Some("in_progress"));
+        assert_eq!(work_status(&row(serde_json::json!({"status": "open"}))), Some("open"));
+        assert_eq!(work_status(&row(serde_json::json!({}))), None);
+    }
 
     #[test]
     fn record_history_does_not_keep_note_bodies_resident_in_ram() {

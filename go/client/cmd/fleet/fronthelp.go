@@ -238,6 +238,9 @@ func productHelp(table *routeTable, release, product string) string {
 	if product == "lab" && table.Routes["lab eval"] == routeNew && nativeRoute(release, "lab eval") {
 		fmt.Fprintln(&out, "\n"+labUsage)
 	}
+	if product != "lab" {
+		out.WriteString("To update Fleet and Fab: fleet-upgrade (fleet-upgrade --help)\n")
+	}
 	out.WriteString(howTo(table, release, product))
 	out.WriteString(strings.Replace(helpFooter, "\nMoved means a registered native handler,", "\nEach command listed has a registered native handler here,", 1))
 	return out.String()
@@ -517,7 +520,9 @@ func diagnose(table *routeTable, release, product string, args []string) {
 			unknown = true
 		}
 	}
-	if unknown {
+	if unknown && len(words) > 0 && (words[0] == "upgrade" || words[0] == "update") && product != "lab" {
+		fmt.Fprintf(os.Stderr, "%s: to update Fleet and Fab, run `fleet-upgrade`. Nothing changed.\n", product)
+	} else if unknown {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q (typo or unavailable in this build); %s --help lists its catalog. Nothing changed.\n", product, strings.Join(words, " "), product)
 		nearestHint(next)
 	} else {

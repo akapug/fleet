@@ -18,6 +18,7 @@ main p,main li,main dd,main .say,main .why{max-width:78ch}
 body>.notice{margin:12px clamp(12px,3vw,32px) 0}
 .bar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:6px;height:var(--bar);padding:0 clamp(12px,3vw,32px);background:var(--card);border-bottom:1px solid var(--line)}
 .brand{font-weight:700;color:var(--accent);margin-right:12px}.bar .basic{font-size:var(--t-xs);color:var(--mut);border:1px solid var(--line2);border-radius:99px;padding:0 6px;margin-right:12px}
+.adv-toggle{font-size:var(--t-xs);color:var(--mut);border:1px solid var(--line2);border-radius:99px;padding:4px 10px;white-space:nowrap}.adv-toggle:hover{background:var(--hover)}.adv-toggle.on{color:var(--accent);border-color:var(--accent);background:var(--soft)}
 .asof{margin-left:auto;white-space:nowrap}
 
 @media (min-width:961px){
@@ -73,6 +74,7 @@ article{padding:7px 2px;border-bottom:1px solid var(--line)}.foreign-badge{font-
  #menu+label{display:block;margin-left:8px;padding:8px 14px;border:1px solid var(--line2);border-radius:6px;cursor:pointer}
  #menu:focus-visible+label{outline:2px solid var(--accent)}
  #menu+label,.bar button{min-height:24px}
+ .adv-toggle{min-height:24px;display:inline-flex;align-items:center}
  .bar{gap:8px}
  nav{display:none;position:absolute;top:var(--bar);left:0;right:0;flex-direction:column;align-items:stretch;padding:6px;background:var(--elev);border-bottom:1px solid var(--line2);max-height:calc(100dvh - var(--bar));overflow-y:auto;box-shadow:0 6px 18px rgba(0,0,0,.3)}
  #menu:checked~nav{display:flex}
@@ -96,7 +98,7 @@ span.face{display:inline;padding:0;background:none;border:0;border-radius:0}
 .cards{display:grid;gap:10px}.card .ctx{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.card ul{margin:6px 0;padding-left:18px}.card li .sub{margin:0 0 6px}.card label input{max-width:100%}
 .said{margin:6px 0 0;font-size:var(--t-sm);color:var(--mut)}.said.bad{color:var(--bad)}
 /* Who reads the page: the one card before sign-in, the one line after it. A hub window has one line and its button. */
-.signin.window{max-width:none;padding:6px 14px;border-color:var(--line2);font-size:var(--t-sm)}.window .windows,#approved-window{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.window p,#approved-window :is(p,button,details){margin:0}:is(.window,#approved-window) summary{font-weight:400;color:var(--mut)}:is(.window,#approved-window) details[open]{flex-basis:100%}#approved-window{max-width:none}#approved-window button{padding:4px 12px}.signin.window button{margin:0;padding:6px 12px}
+.signin.window,.signin.compact{max-width:none;padding:6px 14px;border-color:var(--line2);font-size:var(--t-sm)}.signin.compact{margin:0 0 10px;border-radius:8px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.compact p{margin:0;max-width:none}.signin.compact details{margin:0}.signin.compact summary{font-weight:400;color:var(--mut)}.signin.compact details[open]{flex-basis:100%}.window .windows,#approved-window{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.window p,#approved-window :is(p,button,details){margin:0}:is(.window,#approved-window) summary{font-weight:400;color:var(--mut)}:is(.window,#approved-window) details[open]{flex-basis:100%}#approved-window{max-width:none}#approved-window button{padding:4px 12px}.signin.window button{margin:0;padding:6px 12px}
 .signin,.me{max-width:46rem}.signin{padding:18px 20px;margin:0 0 20px;background:var(--card);border:1px solid var(--accent);border-radius:12px}body>.signin{margin:16px clamp(14px,2.2vw,40px) 0}
 .signin a{color:var(--accent);overflow-wrap:anywhere}.signin h2{margin:0 0 4px}.signin p{margin:0 0 12px}.signin>p:last-child,.signin details{margin:0}
 #device-windows{margin:0 0 16px;max-width:46rem}#device-windows summary{cursor:pointer;color:var(--accent)}.windows{overflow-wrap:anywhere}.windows button,#copy-door{margin:4px 8px 4px 0;padding:8px 12px;font:inherit;color:var(--accent);background:var(--card);border:1px solid;border-radius:8px;cursor:pointer}.windows button:disabled{opacity:.6}.windows p:empty{margin:0}
@@ -115,7 +117,7 @@ main{overflow-wrap:break-word}td,dd,.notice,.stats{overflow-wrap:anywhere}.scrol
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 table.cols{width:100%;table-layout:auto}
 table.cols th{white-space:normal;overflow-wrap:normal;word-break:normal}
-table.cols td{overflow-wrap:anywhere;word-break:normal}
+table.cols td{overflow-wrap:break-word;word-break:normal}
 .scroll>table.cols{min-width:max-content}
 
 @media (min-width:1200px){.scroll>table.cols{min-width:0}}
@@ -123,7 +125,8 @@ table.cols td{overflow-wrap:anywhere;word-break:normal}
 .scroll>table.cols code{overflow-wrap:break-word;word-break:normal}
 table.cols :is(th,td).nowrap,table.cols :is(th,td).num{white-space:nowrap;overflow-wrap:normal;word-break:normal}
 table.cols :is(th,td).num{font-variant-numeric:tabular-nums}
-table.cols-quota th,table.cols-quota td:first-child{white-space:nowrap;overflow-wrap:normal;word-break:normal}
+table.cols-quota th{white-space:nowrap;overflow-wrap:normal;word-break:normal}
+table.cols-quota td:first-child{white-space:normal;overflow-wrap:normal;word-break:normal}
 table.cols-plan :is(th,td):nth-child(1),table.cols-plan :is(th,td):nth-child(2),table.cols-plan :is(th,td):nth-child(4),table.cols-plan :is(th,td):nth-child(5){white-space:nowrap;overflow-wrap:normal;word-break:normal}
 table.cols-plan td:nth-child(3){white-space:normal;overflow-wrap:break-word;word-break:normal}
 table.cols-plan td:nth-child(6) b,table.cols-plan td:nth-child(7) b{white-space:nowrap}
@@ -135,12 +138,12 @@ table.cols td.id:has(>.sub>a){max-width:none}
 table.cols :is(th,td).seat{max-width:var(--col-seat,16ch)}
 table.cols :is(th,td).project{max-width:var(--col-project,20ch)}
 table.cols :is(th,td).prose{white-space:normal;overflow-wrap:break-word;width:auto;max-width:none}
-table.chain td.prose .id,table.chain td.prose .sub{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;overflow-wrap:normal}
+table.chain td.prose .id,table.chain td.prose .sub{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;overflow-wrap:normal;max-width:30rem}
 .traits{margin:4px 0 0;white-space:normal;display:flex;flex-wrap:wrap;gap:3px}
 .traits i{font-style:normal;display:inline-block;font-size:var(--t-xs);font-weight:500;padding:0 6px;border:1px solid var(--line2);border-radius:99px;color:var(--mut);white-space:nowrap}
 .traits i[data-color=green]{color:var(--ok);border-color:var(--ok)}
 .traits i[data-color=yellow]{color:var(--warn);border-color:var(--warn)}
 .traits i[data-color=red]{color:var(--bad);border-color:var(--bad)}
 .laptop{color:var(--mut)}.laptop small{border:1px dashed var(--line2);border-radius:99px;padding:0 6px}
-@media (min-width:761px){.scroll>table.cols{min-width:0}.scroll>table.cols th{white-space:normal}.scroll>table.cols :is(td,code){overflow-wrap:anywhere}}
+@media (min-width:761px){.scroll>table.cols{min-width:0}.scroll>table.cols th{white-space:normal}.scroll>table.cols td{overflow-wrap:break-word}.scroll>table.cols code{overflow-wrap:anywhere}}
 @media (max-width:760px){.scroll>table.cols,.scroll>table.cols :is(thead,tbody,tr,td){display:block;width:100%;min-width:0;max-width:none;white-space:normal}.scroll>table.cols tr{padding:8px 10px;margin:6px 0;background:var(--card);border:1px solid var(--line);border-radius:8px}.scroll>table.cols th{display:none}.scroll>table.cols td{border:0;padding:2px 0;overflow-wrap:anywhere}}

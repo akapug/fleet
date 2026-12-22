@@ -4,7 +4,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -451,13 +452,46 @@ impl Drop for Syncer {
     }
 }
 
-fn append_row_nosync(path: &Path, row: &Value) -> Option<u64> {
+fn serialize_row(row: &Value) -> Option<Vec<u8>> {
+    let mut line = serde_json::to_vec(row).ok()?;
+    line.push(b'\n');
+    Some(line)
+}
+
+// Length and a tail probe cannot detect an in-place edit earlier in the journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JournalStamp {
+    id: (u64, u64),
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl JournalStamp {
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
+            id: (m.dev(), m.ino()),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+
+    fn at_path(path: &Path, len: u64) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        (meta.is_file() && meta.len() == len).then(|| Self::from_meta(&meta))
+    }
+
+    fn matches_path(self, path: &Path) -> bool {
+        Self::at_path(path, self.len) == Some(self)
+    }
+}
+
+fn append_serialized_nosync(path: &Path, line: &[u8]) -> Option<(JournalStamp, JournalStamp)> {
     let parent = path.parent().map(Path::to_path_buf)?;
     if std::fs::create_dir_all(&parent).is_err() {
         return None;
     }
-    let mut line = serde_json::to_vec(row).ok()?;
-    line.push(b'\n');
     let mut f = open_no_follow(
         path,
         std::fs::OpenOptions::new().create(true).append(true).mode(0o600),
@@ -465,7 +499,18 @@ fn append_row_nosync(path: &Path, row: &Value) -> Option<u64> {
     )
     .ok()?;
     use std::io::Write as _;
-    f.write_all(&line).ok()?;
+    let before = JournalStamp::from_meta(&f.metadata().ok()?);
+    f.write_all(line).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some((before, JournalStamp::from_meta(&meta)))
+}
+
+fn append_row_nosync(path: &Path, row: &Value) -> Option<u64> {
+    let line = serialize_row(row)?;
+    append_serialized_nosync(path, &line)?;
     Some(line.len() as u64)
 }
 
@@ -477,10 +522,105 @@ fn append_row(path: &Path, row: &Value) -> bool {
     true
 }
 
-fn append_row_queued_bytes(path: &Path, row: &Value, syncer: &Syncer) -> Option<u64> {
-    let written = append_row_nosync(path, row)?;
+/// Receipt of a self-appended row written through [`journal_queued_indexed`],
+/// [`mark_queued_indexed`], or [`fail_queued_indexed`].
+pub struct AppendedRow {
+    pub bytes: u64,
+    before: JournalStamp,
+    after: JournalStamp,
+    pub at: f64,
+    pub line: Vec<u8>,
+}
+
+fn append_row_indexed_inner(
+    path: &Path,
+    row: &Value,
+    at: f64,
+    syncer: &Syncer,
+    write_mu: &Mutex<()>,
+    on_written: impl FnOnce(&AppendedRow),
+) -> Option<u64> {
+    // Serialize JSON outside the append lock; hold `write_mu` only across the page-cache
+    // `O_APPEND` write + in-memory index update so the journal stamp stays
+    // strictly ordered with the file on disk.
+    let line = serialize_row(row)?;
+    let written = line.len() as u64;
+    let ok = {
+        let _guard = write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        match append_serialized_nosync(path, &line) {
+            Some((before, after)) => {
+                let rec = AppendedRow { bytes: written, before, after, at, line };
+                on_written(&rec);
+                true
+            }
+            None => false,
+        }
+    };
+    if !ok {
+        return None;
+    }
     syncer.note(path.to_path_buf());
     Some(written)
+}
+
+/// Journal one staged settlement as `pending`, updating `on_written` under `write_mu` in exact
+/// `O_APPEND` order and scheduling durability through `syncer`.
+pub fn journal_queued_indexed(
+    state_root: &Path,
+    key: &str,
+    token: &str,
+    s: &Settlement,
+    syncer: &Syncer,
+    write_mu: &Mutex<()>,
+    on_written: impl FnOnce(&AppendedRow),
+) -> Option<u64> {
+    let at = now();
+    let row = serde_json::json!({
+        "op": "pending", "k": key, "t": token, "s": to_wire(s), "at": at,
+    });
+    append_row_indexed_inner(&path(state_root), &row, at, syncer, write_mu, on_written)
+}
+
+/// Mark a journaled key `done`, `drop`, or `conflict`, updating `on_written` under `write_mu` in
+/// exact `O_APPEND` order and scheduling durability through `syncer`.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_queued_indexed(
+    state_root: &Path,
+    key: &str,
+    token: &str,
+    op: &str,
+    why: Option<&str>,
+    syncer: &Syncer,
+    write_mu: &Mutex<()>,
+    on_written: impl FnOnce(&AppendedRow),
+) -> Option<u64> {
+    let at = now();
+    let mut row = serde_json::json!({"op": op, "k": key, "t": token, "at": at});
+    if let Some(why) = why {
+        row["why"] = Value::from(why);
+    }
+    append_row_indexed_inner(&path(state_root), &row, at, syncer, write_mu, on_written)
+}
+
+/// Mark a failed apply `fail`, updating `on_written` under `write_mu` in exact `O_APPEND` order
+/// and scheduling durability through `syncer`.
+#[allow(clippy::too_many_arguments)]
+pub fn fail_queued_indexed(
+    state_root: &Path,
+    key: &str,
+    token: &str,
+    n: u64,
+    why: &str,
+    s: &Settlement,
+    syncer: &Syncer,
+    write_mu: &Mutex<()>,
+    on_written: impl FnOnce(&AppendedRow),
+) -> Option<u64> {
+    let at = now();
+    let row = serde_json::json!({
+        "op": "fail", "k": key, "t": token, "n": n, "why": why, "s": to_wire(s), "at": at,
+    });
+    append_row_indexed_inner(&path(state_root), &row, at, syncer, write_mu, on_written)
 }
 
 /// Journal one staged settlement as `pending`, keyed, carrying the front's settle token.
@@ -492,21 +632,6 @@ pub fn journal(state_root: &Path, key: &str, token: &str, s: &Settlement) -> boo
     append_row(&path(state_root), &row)
 }
 
-/// Journal one staged settlement as `pending`, scheduling durability through `syncer`.
-/// Returns the bytes written on success, or `None` when fail-open append failed.
-pub fn journal_queued(
-    state_root: &Path,
-    key: &str,
-    token: &str,
-    s: &Settlement,
-    syncer: &Syncer,
-) -> Option<u64> {
-    let row = serde_json::json!({
-        "op": "pending", "k": key, "t": token, "s": to_wire(s), "at": now(),
-    });
-    append_row_queued_bytes(&path(state_root), &row, syncer)
-}
-
 /// Mark a journaled key `done`, `drop` or `conflict` (terminal).
 pub fn mark(state_root: &Path, key: &str, token: &str, op: &str, why: Option<&str>) -> bool {
     let mut row = serde_json::json!({"op": op, "k": key, "t": token, "at": now()});
@@ -516,45 +641,11 @@ pub fn mark(state_root: &Path, key: &str, token: &str, op: &str, why: Option<&st
     append_row(&path(state_root), &row)
 }
 
-/// Mark a journaled key `done`, `drop` or `conflict`, scheduling durability through `syncer`.
-/// Returns the bytes written on success, or `None` when fail-open append failed.
-pub fn mark_queued(
-    state_root: &Path,
-    key: &str,
-    token: &str,
-    op: &str,
-    why: Option<&str>,
-    syncer: &Syncer,
-) -> Option<u64> {
-    let mut row = serde_json::json!({"op": op, "k": key, "t": token, "at": now()});
-    if let Some(why) = why {
-        row["why"] = Value::from(why);
-    }
-    append_row_queued_bytes(&path(state_root), &row, syncer)
-}
-
 pub fn fail(state_root: &Path, key: &str, token: &str, n: u64, why: &str, s: &Settlement) -> bool {
     let row = serde_json::json!({
         "op": "fail", "k": key, "t": token, "n": n, "why": why, "s": to_wire(s), "at": now(),
     });
     append_row(&path(state_root), &row)
-}
-
-/// Mark a failed apply `fail`, scheduling durability through `syncer`.
-/// Returns the bytes written on success, or `None` when fail-open append failed.
-pub fn fail_queued(
-    state_root: &Path,
-    key: &str,
-    token: &str,
-    n: u64,
-    why: &str,
-    s: &Settlement,
-    syncer: &Syncer,
-) -> Option<u64> {
-    let row = serde_json::json!({
-        "op": "fail", "k": key, "t": token, "n": n, "why": why, "s": to_wire(s), "at": now(),
-    });
-    append_row_queued_bytes(&path(state_root), &row, syncer)
 }
 
 /// What the journal says of one key once every row is folded in order.
@@ -733,12 +824,649 @@ impl CompactWatermark {
     }
 }
 
+/// Trailing bytes read to verify the file on disk matches the write-through compaction index
+/// before compacting from memory without re-reading the multi-MiB journal.
+const COMPACT_INDEX_PROBE_BYTES: usize = 64;
+/// Fixed chunk size for [`CompactIndex`] terminal-row storage (256 KiB). Sized above glibc's
+/// 128 KiB `MMAP_THRESHOLD` so each chunk allocates via `mmap` and returns directly to the OS on
+/// compaction or drop without arena fragmentation or 2x `Vec` doubling waste.
+const COMPACT_INDEX_CHUNK_BYTES: usize = 256 << 10;
+/// Hard byte cap on [`CompactIndex`]'s terminal-row chunk arena (16 MiB). Past this, the index
+/// invalidates itself and compaction falls back transparently to disk `read_regular`.
+pub const COMPACT_INDEX_MAX_BYTES: usize = 16 << 20;
+/// Hard entry cap on [`CompactIndex`] (128k distinct keys).
+pub const COMPACT_INDEX_MAX_ENTRIES: usize = 128_000;
+/// Sentinel empty slot in [`CompactIndex`]'s open-addressed index table.
+const COMPACT_INDEX_EMPTY_SLOT: u32 = u32::MAX;
+/// Initial power-of-two slot count when allocating [`CompactIndex`]'s open-addressed table.
+const COMPACT_INDEX_MIN_TABLE_SLOTS: usize = 64;
+/// Load-factor threshold (`entries * LOAD_NUM >= slots * LOAD_DEN`, i.e. 0.70) for rehashing
+/// [`CompactIndex`]'s open-addressed table, keeping probe chains short at 4 bytes per slot.
+const COMPACT_INDEX_LOAD_NUM: usize = 10;
+const COMPACT_INDEX_LOAD_DEN: usize = 7;
+/// Growth factor for power-of-two table sizing (`table.len() * TABLE_GROW_FACTOR`).
+const COMPACT_INDEX_TABLE_GROW: usize = 2;
+/// FNV-1a 64-bit offset basis and prime for hashing settle keys in [`CompactIndex`]'s table.
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Minimum non-control ASCII byte in JSON strings (bytes below this require `\uXXXX` escaping).
+const JSON_FIRST_UNESCAPED_BYTE: u8 = 0x20;
+/// Packed bit flags in [`IndexedRow::flags`].
+const ROW_FLAG_FINAL_TERMINAL: u8 = 1 << 0;
+const ROW_FLAG_TERMINAL: u8 = 1 << 1;
+const ROW_FLAG_ESCAPED_KEY: u8 = 1 << 2;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = FNV1A_OFFSET_BASIS;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV1A_PRIME);
+    }
+    h
+}
+
+/// Locate an unescaped UTF-8 key verbatim inside a serialized JSON object line (`"k":"<key>"`).
+/// Returns the byte offset of `<key>` inside `line` when found verbatim, or `None` when the key
+/// needs JSON escaping or uses non-standard encoding.
+fn locate_unescaped_key_in_line(line: &[u8], key: &[u8]) -> Option<usize> {
+    if key.iter().any(|&b| b == b'"' || b == b'\\' || b < JSON_FIRST_UNESCAPED_BYTE) {
+        return None;
+    }
+    const NEEDLE: &[u8] = b"\"k\":";
+    let mut pos = 0usize;
+    while pos.saturating_add(NEEDLE.len()) <= line.len() {
+        let rel = line[pos..].windows(NEEDLE.len()).position(|w| w == NEEDLE)?;
+        let mut cursor = pos + rel + NEEDLE.len();
+        while cursor < line.len() && line[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < line.len() && line[cursor] == b'"' {
+            let start = cursor + 1;
+            let end = start.saturating_add(key.len());
+            if end < line.len() && &line[start..end] == key && line[end] == b'"' {
+                return Some(start);
+            }
+        }
+        pos = pos + rel + NEEDLE.len();
+    }
+    None
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct IndexedRow {
+    at: f64,
+    /// Byte offset in `chunks[chunk_idx]` of the line (WITHOUT trailing `\n`).
+    line_off: u32,
+    /// Byte length of the line (WITHOUT trailing `\n`).
+    line_len: u32,
+    /// Byte offset of key bytes: inside `escaped_keys` when `ROW_FLAG_ESCAPED_KEY` is set,
+    /// otherwise directly inside `chunks[chunk_idx]` (zero duplicate key storage).
+    key_off: u32,
+    /// Byte length of the key.
+    key_len: u16,
+    /// Chunk index in `CompactIndex::chunks`.
+    chunk_idx: u8,
+    /// Packed `ROW_FLAG_*` bits.
+    flags: u8,
+}
+
+impl IndexedRow {
+    fn is_final_terminal(self) -> bool {
+        (self.flags & ROW_FLAG_FINAL_TERMINAL) != 0
+    }
+
+    fn is_terminal(self) -> bool {
+        (self.flags & ROW_FLAG_TERMINAL) != 0
+    }
+
+    fn is_escaped_key(self) -> bool {
+        (self.flags & ROW_FLAG_ESCAPED_KEY) != 0
+    }
+}
+
+/// Tracks the observed generation and tail of the journal across self-appends
+/// and compactions so steady-state periodic and burst compactions verify the 64-byte tail probe
+/// and compact directly from memory (0 multi-MiB `read_regular` calls, 0 per-key `String` heap
+/// fragmentation). Open (`pending`/`fail`) rows are NEVER copied into the line chunks — only
+/// compact terminal rows (`done`/`conflict`/`drop`) are stored in fixed 256 KiB chunks with an
+/// open-addressed `Vec<u32>` hash table pointing directly at the key bytes inside each stored line,
+/// eliminating both superseded `pending` payload retention and `HashMap<String, usize>` overhead.
+/// Any inode swap, truncation, external append, observable same-size edit, symlink, cap overrun, or
+/// still-open row at compaction time falls back cleanly to full disk compaction.
+#[derive(Debug, Clone)]
+pub struct CompactIndex {
+    valid: bool,
+    stamp: Option<JournalStamp>,
+    tail_probe: [u8; COMPACT_INDEX_PROBE_BYTES],
+    tail_probe_len: u8,
+    chunks: Vec<Vec<u8>>,
+    chunk_bytes: usize,
+    escaped_keys: Vec<u8>,
+    entries: Vec<IndexedRow>,
+    table: Vec<u32>,
+    // Slot of the first occurrence, as in the disk compactor. A pending row reserves its
+    // position but not its payload. A reopened drop keeps its existing indexed slot.
+    open_keys: HashMap<String, usize>,
+    dropped: usize,
+    all_canonical: bool,
+}
+
+impl Default for CompactIndex {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            stamp: None,
+            tail_probe: [0u8; COMPACT_INDEX_PROBE_BYTES],
+            tail_probe_len: 0,
+            chunks: Vec::new(),
+            chunk_bytes: 0,
+            escaped_keys: Vec::new(),
+            entries: Vec::new(),
+            table: Vec::new(),
+            open_keys: HashMap::new(),
+            dropped: 0,
+            all_canonical: false,
+        }
+    }
+}
+
+impl CompactIndex {
+    /// Drop all indexed state and reclaim buffers (forces next compaction to read from disk).
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.stamp = None;
+        self.tail_probe_len = 0;
+        self.chunks = Vec::new();
+        self.chunk_bytes = 0;
+        self.escaped_keys = Vec::new();
+        self.entries = Vec::new();
+        self.table = Vec::new();
+        self.open_keys = HashMap::new();
+        self.dropped = 0;
+        self.all_canonical = false;
+    }
+
+    /// Number of indexed keys currently held (terminal + currently open).
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn reserve_open(&mut self, key: &str) {
+        self.open_keys.insert(key.to_owned(), self.entries.len());
+        self.entries.push(IndexedRow::default());
+    }
+
+    /// Approximate heap bytes owned by this index (for `HooksDuty::census`).
+    pub fn approx_bytes(&self) -> usize {
+        let chunks_cap: usize = self.chunks.iter().map(Vec::capacity).sum();
+        let open_bytes: usize = self
+            .open_keys
+            .keys()
+            .map(|k| k.capacity().saturating_add(std::mem::size_of::<(String, usize)>()))
+            .sum();
+        chunks_cap
+            .saturating_add(self.chunks.capacity().saturating_mul(std::mem::size_of::<Vec<u8>>()))
+            .saturating_add(self.escaped_keys.capacity())
+            .saturating_add(self.entries.capacity().saturating_mul(std::mem::size_of::<IndexedRow>()))
+            .saturating_add(self.table.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(open_bytes)
+    }
+
+    fn set_tail_probe_from_slice(&mut self, bytes: &[u8]) {
+        let keep = bytes.len().min(COMPACT_INDEX_PROBE_BYTES);
+        self.tail_probe[..keep].copy_from_slice(&bytes[bytes.len() - keep..]);
+        self.tail_probe_len = keep as u8;
+    }
+
+    fn update_tail_probe_from_append(&mut self, appended: &[u8]) {
+        if appended.is_empty() {
+            return;
+        }
+        if appended.len() >= COMPACT_INDEX_PROBE_BYTES {
+            self.set_tail_probe_from_slice(appended);
+            return;
+        }
+        let old_len = self.tail_probe_len as usize;
+        let combined = old_len + appended.len();
+        if combined <= COMPACT_INDEX_PROBE_BYTES {
+            self.tail_probe[old_len..combined].copy_from_slice(appended);
+            self.tail_probe_len = combined as u8;
+        } else {
+            let keep_old = COMPACT_INDEX_PROBE_BYTES - appended.len();
+            self.tail_probe.copy_within(old_len - keep_old..old_len, 0);
+            self.tail_probe[keep_old..COMPACT_INDEX_PROBE_BYTES].copy_from_slice(appended);
+            self.tail_probe_len = COMPACT_INDEX_PROBE_BYTES as u8;
+        }
+    }
+
+    fn slice(&self, row: &IndexedRow) -> &[u8] {
+        let chunk = &self.chunks[row.chunk_idx as usize];
+        let start = row.line_off as usize;
+        let end = start.saturating_add(row.line_len as usize);
+        &chunk[start..end]
+    }
+
+    fn key_bytes(&self, row: &IndexedRow) -> &[u8] {
+        let start = row.key_off as usize;
+        let end = start.saturating_add(row.key_len as usize);
+        if row.is_escaped_key() {
+            &self.escaped_keys[start..end]
+        } else {
+            &self.chunks[row.chunk_idx as usize][start..end]
+        }
+    }
+
+    fn find_entry(&self, key: &[u8]) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = (fnv1a_64(key) as usize) & mask;
+        loop {
+            let raw = self.table[slot];
+            if raw == COMPACT_INDEX_EMPTY_SLOT {
+                return None;
+            }
+            let idx = raw as usize;
+            if self.key_bytes(&self.entries[idx]) == key {
+                return Some(idx);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn ensure_table_capacity(&mut self, next_entries: usize, inserting: usize) {
+        if !self.table.is_empty()
+            && next_entries.saturating_mul(COMPACT_INDEX_LOAD_NUM)
+                < self.table.len().saturating_mul(COMPACT_INDEX_LOAD_DEN)
+        {
+            return;
+        }
+        let mut next_slots = self
+            .table
+            .len()
+            .saturating_mul(COMPACT_INDEX_TABLE_GROW)
+            .max(COMPACT_INDEX_MIN_TABLE_SLOTS);
+        while next_entries.saturating_mul(COMPACT_INDEX_LOAD_NUM)
+            >= next_slots.saturating_mul(COMPACT_INDEX_LOAD_DEN)
+        {
+            next_slots = next_slots.saturating_mul(COMPACT_INDEX_TABLE_GROW);
+        }
+        let mut next_table = vec![COMPACT_INDEX_EMPTY_SLOT; next_slots];
+        let mask = next_slots - 1;
+        for (idx, row) in self.entries.iter().enumerate() {
+            // Open slots have no stored line. The caller inserts the new terminal exactly once.
+            if !row.is_terminal() || idx == inserting {
+                continue;
+            }
+            let Ok(idx_u32) = u32::try_from(idx) else {
+                continue;
+            };
+            let mut slot = (fnv1a_64(self.key_bytes(row)) as usize) & mask;
+            while next_table[slot] != COMPACT_INDEX_EMPTY_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            next_table[slot] = idx_u32;
+        }
+        self.table = next_table;
+    }
+
+    fn insert_table_entry(&mut self, idx: usize, key: &[u8]) {
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            return;
+        };
+        self.ensure_table_capacity(self.entries.len(), idx);
+        let mask = self.table.len() - 1;
+        let mut slot = (fnv1a_64(key) as usize) & mask;
+        while self.table[slot] != COMPACT_INDEX_EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        self.table[slot] = idx_u32;
+    }
+
+    fn push_terminal_row(
+        &mut self,
+        key: &[u8],
+        line_no_nl: &[u8],
+        final_terminal: bool,
+        at: f64,
+    ) -> Option<IndexedRow> {
+        let key_len = u16::try_from(key.len()).ok()?;
+        let line_len = u32::try_from(line_no_nl.len()).ok()?;
+        let needed = line_no_nl.len().saturating_add(1);
+        if self.chunk_bytes.saturating_add(needed) > COMPACT_INDEX_MAX_BYTES {
+            return None;
+        }
+        let fits_last = self
+            .chunks
+            .last()
+            .is_some_and(|c| c.len().saturating_add(needed) <= c.capacity());
+        if !fits_last {
+            if self.chunks.len() >= u8::MAX as usize {
+                return None;
+            }
+            // Charge the unused ends too: a row cannot straddle chunks.
+            let allocated: usize = self.chunks.iter().map(Vec::capacity).sum();
+            let remaining = COMPACT_INDEX_MAX_BYTES.saturating_sub(allocated);
+            if needed > remaining {
+                return None;
+            }
+            let cap = needed.max(COMPACT_INDEX_CHUNK_BYTES).min(remaining);
+            self.chunks.push(Vec::with_capacity(cap));
+        }
+        let chunk_idx = u8::try_from(self.chunks.len().checked_sub(1)?).ok()?;
+        let chunk = self.chunks.last_mut()?;
+        let line_off = u32::try_from(chunk.len()).ok()?;
+        chunk.extend_from_slice(line_no_nl);
+        chunk.push(b'\n');
+        self.chunk_bytes = self.chunk_bytes.saturating_add(needed);
+
+        let mut flags = ROW_FLAG_TERMINAL;
+        if final_terminal {
+            flags |= ROW_FLAG_FINAL_TERMINAL;
+        }
+        let key_off = match locate_unescaped_key_in_line(line_no_nl, key) {
+            Some(rel) => line_off.checked_add(u32::try_from(rel).ok()?)?,
+            None => {
+                flags |= ROW_FLAG_ESCAPED_KEY;
+                let off = u32::try_from(self.escaped_keys.len()).ok()?;
+                self.escaped_keys.extend_from_slice(key);
+                off
+            }
+        };
+        Some(IndexedRow {
+            at,
+            line_off,
+            line_len,
+            key_off,
+            key_len,
+            chunk_idx,
+            flags,
+        })
+    }
+
+    /// Fold one self-appended row into the write-through index. Invalidates immediately on any
+    /// generation or post-append length mismatch or memory cap.
+    pub fn note_append(&mut self, op: &str, key: &str, rec: &AppendedRow) {
+        if !self.valid {
+            return;
+        }
+        // Check the generation *before* our write changes both timestamps and the tail.
+        if self.stamp != Some(rec.before)
+            || rec.before.id != rec.after.id
+            || rec.before.len.checked_add(rec.bytes) != Some(rec.after.len)
+        {
+            self.invalidate();
+            return;
+        }
+        self.stamp = Some(rec.after);
+        self.update_tail_probe_from_append(&rec.line);
+
+        let line_no_nl = match rec.line.strip_suffix(b"\n") {
+            Some(stripped) => stripped,
+            None => {
+                self.all_canonical = false;
+                &rec.line
+            }
+        };
+        let final_terminal = matches!(op, "done" | "conflict");
+        let terminal = final_terminal || op == "drop";
+        let key_bytes = key.as_bytes();
+
+        if !terminal {
+            // Open (`pending`/`fail`) rows are NEVER buffered into `chunks`: track only the live
+            // key in `open_keys` (empty when quiet) so superseded payloads never bloat heap.
+            if self.open_keys.contains_key(key) {
+                self.dropped = self.dropped.saturating_add(1);
+            } else if let Some(idx) = self.find_entry(key_bytes) {
+                self.dropped = self.dropped.saturating_add(1);
+                // A redelivery reopens a weak drop. Keep its key in the table until replaced;
+                // the nonempty open map already forces disk compaction.
+                if !self.entries[idx].is_final_terminal() {
+                    self.open_keys.insert(key.to_owned(), idx);
+                }
+            } else if self.entry_count() >= COMPACT_INDEX_MAX_ENTRIES {
+                self.invalidate();
+            } else {
+                self.reserve_open(key);
+            }
+            return;
+        }
+
+        let slot = self.open_keys.remove(key).or_else(|| self.find_entry(key_bytes));
+        if let Some(idx) = slot {
+            self.dropped = self.dropped.saturating_add(1);
+            if self.entries[idx].is_final_terminal() {
+                return;
+            }
+        } else if self.entry_count() >= COMPACT_INDEX_MAX_ENTRIES {
+            self.invalidate();
+            return;
+        }
+        let Some(row) = self.push_terminal_row(key_bytes, line_no_nl, final_terminal, rec.at)
+        else {
+            self.invalidate();
+            return;
+        };
+        if let Some(idx) = slot {
+            let indexed = self.entries[idx].is_terminal();
+            self.entries[idx] = row;
+            if !indexed {
+                self.insert_table_entry(idx, key_bytes);
+            }
+        } else {
+            let idx = self.entries.len();
+            self.entries.push(row);
+            self.insert_table_entry(idx, key_bytes);
+        }
+    }
+}
+
+fn verify_tail_probe(file: &mut std::fs::File, disk_len: u64, expected: &[u8]) -> bool {
+    if disk_len == 0 {
+        return expected.is_empty();
+    }
+    if expected.is_empty() || (expected.len() as u64) > disk_len {
+        return false;
+    }
+    let start = disk_len - expected.len() as u64;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut got = [0u8; COMPACT_INDEX_PROBE_BYTES];
+    let slot = &mut got[..expected.len()];
+    file.read_exact(slot).is_ok() && slot == expected
+}
+
+/// Seed `index` from a freshly canonicalized journal matching `file` on disk.
+fn seed_index_from_canonical<'a>(
+    stamp: JournalStamp,
+    disk_bytes: &[u8],
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8], bool, bool, f64)>,
+    expected_entries: usize,
+    index: &mut CompactIndex,
+) {
+    if expected_entries > COMPACT_INDEX_MAX_ENTRIES {
+        index.invalidate();
+        return;
+    }
+    let mut next = CompactIndex::default();
+    next.entries.reserve_exact(expected_entries);
+    for (key, line, final_terminal, terminal, at) in rows {
+        if !terminal {
+            let Ok(k_str) = std::str::from_utf8(key) else {
+                index.invalidate();
+                return;
+            };
+            next.reserve_open(k_str);
+            continue;
+        }
+        let Some(row) = next.push_terminal_row(key, line, final_terminal, at) else {
+            index.invalidate();
+            return;
+        };
+        let idx = next.entries.len();
+        next.entries.push(row);
+        next.insert_table_entry(idx, key);
+    }
+    next.set_tail_probe_from_slice(disk_bytes);
+    next.stamp = Some(stamp);
+    next.dropped = 0;
+    next.all_canonical = true;
+    next.valid = true;
+    *index = next;
+}
+
+/// Compact `after-effects.jsonl` using `index` when the generation and the 64-byte tail
+/// probe verify the file on disk matches our write-through state (reading only <= 64 B instead of
+/// the whole multi-MiB journal). Falls back transparently to full disk compaction on cold start,
+/// external writes/rotations, symlinks, or open rows, and re-seeds `index` afterward.
+pub fn compact_with_index(
+    state_root: &Path,
+    retain_s: f64,
+    now: f64,
+    index: &mut CompactIndex,
+) -> Option<CompactResult> {
+    let file = path(state_root);
+    let mut fh = match open_no_follow(&file, std::fs::OpenOptions::new().read(true), false) {
+        Ok(f) => f,
+        Err(_) => {
+            index.invalidate();
+            return None;
+        }
+    };
+    let meta = match fh.metadata() {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            index.invalidate();
+            return None;
+        }
+    };
+    let stamp = JournalStamp::from_meta(&meta);
+    let disk_len = stamp.len;
+
+    // Fast path: index matches file generation and 64-byte tail probe, with no
+    // open rows on disk. Total disk read is <= 64 bytes.
+    if index.valid
+        && index.open_keys.is_empty()
+        && index.stamp == Some(stamp)
+        && verify_tail_probe(&mut fh, disk_len, &index.tail_probe[..index.tail_probe_len as usize])
+    {
+        drop(fh);
+        let mut oldest_terminal_at: Option<f64> = None;
+        let mut kept_bytes: usize = 0;
+        let mut expired: usize = 0;
+        let mut surviving: usize = 0;
+        for entry in &index.entries {
+            debug_assert!(entry.is_terminal(), "no open keys on the fast path");
+            if now - entry.at > retain_s {
+                expired += 1;
+                continue;
+            }
+            oldest_terminal_at = Some(match oldest_terminal_at {
+                Some(cur) => cur.min(entry.at),
+                None => entry.at,
+            });
+            kept_bytes = kept_bytes.saturating_add(entry.line_len as usize).saturating_add(1);
+            surviving += 1;
+        }
+        let total_dropped = index.dropped.saturating_add(expired);
+        if total_dropped == 0 && index.all_canonical && kept_bytes as u64 == disk_len {
+            return Some(CompactResult {
+                before_bytes: disk_len,
+                after_bytes: disk_len,
+                dropped: 0,
+                rewrote: false,
+                oldest_terminal_at,
+            });
+        }
+        // Build compacted output in one contiguous mmap-sized pass.
+        let mut out = Vec::with_capacity(kept_bytes);
+        for entry in &index.entries {
+            if now - entry.at > retain_s {
+                continue;
+            }
+            out.extend_from_slice(index.slice(entry));
+            out.push(b'\n');
+        }
+        if !stamp.matches_path(&file) || replace_atomic(&file, &out, ReplaceOptions { mode: 0o600 }).is_err() {
+            index.invalidate();
+            return None;
+        }
+        let after_bytes = out.len() as u64;
+        // Rebuild compact chunked index from surviving entries (zero per-key String allocations).
+        let mut next = CompactIndex::default();
+        if let Some(replacement) = JournalStamp::at_path(&file, after_bytes) {
+            next.entries.reserve_exact(surviving);
+            let mut ok = surviving <= COMPACT_INDEX_MAX_ENTRIES;
+            if ok {
+                for entry in &index.entries {
+                    if now - entry.at > retain_s {
+                        continue;
+                    }
+                    let key = index.key_bytes(entry);
+                    let slice = index.slice(entry);
+                    let Some(row) = next.push_terminal_row(key, slice, entry.is_final_terminal(), entry.at) else {
+                        ok = false;
+                        break;
+                    };
+                    let idx = next.entries.len();
+                    next.entries.push(row);
+                    next.insert_table_entry(idx, key);
+                }
+            }
+            if ok {
+                next.set_tail_probe_from_slice(&out);
+                next.stamp = Some(replacement);
+                next.dropped = 0;
+                next.all_canonical = true;
+                next.valid = true;
+                *index = next;
+            } else {
+                index.invalidate();
+            }
+        } else {
+            index.invalidate();
+        }
+        return Some(CompactResult {
+            before_bytes: disk_len,
+            after_bytes,
+            dropped: total_dropped,
+            rewrote: true,
+            oldest_terminal_at,
+        });
+    }
+
+    // Fallback path: read the already-opened regular fd from offset 0 (no second open, no symlink
+    // TOCTOU), compact with identical semantics, and seed `index` from the canonical result.
+    index.invalidate();
+    if fh.seek(SeekFrom::Start(0)).is_err() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(disk_len).unwrap_or(0));
+    if fh.read_to_end(&mut bytes).is_err() || bytes.len() as u64 != disk_len {
+        return None;
+    }
+    drop(fh);
+    compact_bytes_and_seed(&file, bytes, retain_s, now, Some((index, stamp)))
+}
+
 /// Rewrite the journal keeping, per key, its latest row when the key is still open or its terminal
 /// row is inside the retention window — skipping disk rewrite completely when zero rows would be
 /// dropped and the file is already canonical.
 pub fn compact_with_stats(state_root: &Path, retain_s: f64, now: f64) -> Option<CompactResult> {
     let file = path(state_root);
     let bytes = read_regular(&file).ok()?;
+    compact_bytes_and_seed(&file, bytes, retain_s, now, None)
+}
+
+fn compact_bytes_and_seed(
+    file: &Path,
+    bytes: Vec<u8>,
+    retain_s: f64,
+    now: f64,
+    index: Option<(&mut CompactIndex, JournalStamp)>,
+) -> Option<CompactResult> {
     let before_bytes = bytes.len() as u64;
     let text = String::from_utf8_lossy(&bytes);
     // Size the index above glibc's 128 KiB MMAP_THRESHOLD on large journals so the temporary hash
@@ -779,11 +1507,13 @@ pub fn compact_with_stats(state_root: &Path, retain_s: f64, now: f64) -> Option<
     }
     let mut oldest_terminal_at: Option<f64> = None;
     let mut kept_bytes: usize = 0;
+    let mut surviving_keys: usize = 0;
     for entry in &kept {
         if entry.terminal && now - entry.at > retain_s {
             dropped += 1;
             continue;
         }
+        surviving_keys += 1;
         if entry.terminal {
             oldest_terminal_at = Some(match oldest_terminal_at {
                 Some(cur) => cur.min(entry.at),
@@ -795,6 +1525,22 @@ pub fn compact_with_stats(state_root: &Path, retain_s: f64, now: f64) -> Option<
     // Zero-drop fast path: every line survived verbatim in order with valid UTF-8 and `\n`
     // endings, so rewriting would produce identical bytes. Skip allocation and replace_atomic.
     if dropped == 0 && matches!(text, Cow::Borrowed(_)) && kept_bytes == bytes.len() {
+        if let Some((index, stamp)) = index {
+            if !stamp.matches_path(file) {
+                return None;
+            }
+            let mut key_by_idx: Vec<Option<&str>> = vec![None; kept.len()];
+            for (k, &idx) in &by_key {
+                if idx < key_by_idx.len() {
+                    key_by_idx[idx] = Some(k.as_ref());
+                }
+            }
+            let iter = kept.iter().enumerate().filter_map(|(idx, entry)| {
+                let k = key_by_idx[idx]?;
+                Some((k.as_bytes(), entry.line.as_bytes(), entry.final_terminal, entry.terminal, entry.at))
+            });
+            seed_index_from_canonical(stamp, &bytes, iter, surviving_keys, index);
+        }
         return Some(CompactResult {
             before_bytes,
             after_bytes: before_bytes,
@@ -811,10 +1557,32 @@ pub fn compact_with_stats(state_root: &Path, retain_s: f64, now: f64) -> Option<
         out.extend_from_slice(entry.line.as_bytes());
         out.push(b'\n');
     }
-    replace_atomic(&file, &out, ReplaceOptions { mode: 0o600 }).ok()?;
+    if index.as_ref().is_some_and(|(_, stamp)| !stamp.matches_path(file)) {
+        return None;
+    }
+    replace_atomic(file, &out, ReplaceOptions { mode: 0o600 }).ok()?;
+    let after_bytes = out.len() as u64;
+    if let Some((index, _)) = index {
+        let mut key_by_idx: Vec<Option<&str>> = vec![None; kept.len()];
+        for (k, &idx) in &by_key {
+            if idx < key_by_idx.len() {
+                key_by_idx[idx] = Some(k.as_ref());
+            }
+        }
+        let iter = kept.iter().enumerate().filter_map(|(idx, entry)| {
+            if entry.terminal && now - entry.at > retain_s {
+                return None;
+            }
+            let k = key_by_idx[idx]?;
+            Some((k.as_bytes(), entry.line.as_bytes(), entry.final_terminal, entry.terminal, entry.at))
+        });
+        if let Some(replacement) = JournalStamp::at_path(file, after_bytes) {
+            seed_index_from_canonical(replacement, &out, iter, surviving_keys, index);
+        }
+    }
     Some(CompactResult {
         before_bytes,
-        after_bytes: out.len() as u64,
+        after_bytes,
         dropped,
         rewrote: true,
         oldest_terminal_at,
@@ -1290,6 +2058,279 @@ mod tests {
         assert!(!compact_due(&dir, &huge_wm, retain_s, t0 + COMPACT_MIN_INTERVAL, e0 + 60.0));
         f.set_len(huge_base + COMPACT_BURST_BYTES).unwrap();
         assert!(compact_due(&dir, &huge_wm, retain_s, t0 + COMPACT_MIN_INTERVAL, e0 + 60.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_index_counts_open_rows_toward_the_seed_limit() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("g5-afterfx-seed-limit-{}", std::process::id()));
+        let file = path(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        for i in 0..=COMPACT_INDEX_MAX_ENTRIES {
+            writeln!(bytes, "{}", serde_json::json!({"op": "pending", "k": i.to_string()})).unwrap();
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        let mut index = CompactIndex::default();
+        let result = compact_with_index(&dir, 3600.0, 1.0, &mut index).unwrap();
+        assert!(!result.rewrote);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert!(!index.valid, "oversized seed retained {} keys", index.entry_count());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_index_matches_disk_order_when_open_keys_finish_in_reverse() {
+        let dir = std::env::temp_dir().join(format!("g5-afterfx-order-{}", std::process::id()));
+        let file = path(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"{\"op\":\"pending\",\"k\":\"first\"}\n").unwrap();
+        let mut index = CompactIndex::default();
+        compact_with_index(&dir, 3600.0, 1.0, &mut index).unwrap();
+        let syncer = Syncer::new();
+        let write_mu = Mutex::new(());
+        for (op, key) in [("pending", "second"), ("done", "second"), ("done", "first")] {
+            let row = serde_json::json!({"op": op, "k": key, "at": 1.0});
+            append_row_indexed_inner(&file, &row, 1.0, &syncer, &write_mu, |rec| index.note_append(op, key, rec)).unwrap();
+        }
+        assert!(index.valid && index.open_keys.is_empty());
+        let reference = dir.join("reference");
+        compact_bytes_and_seed(&reference, std::fs::read(&file).unwrap(), 3600.0, 1.0, None).unwrap();
+        compact_with_index(&dir, 3600.0, 1.0, &mut index).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), std::fs::read_to_string(reference).unwrap());
+        assert_eq!(index.table.iter().filter(|&&slot| slot != COMPACT_INDEX_EMPTY_SLOT).count(), index.entry_count());
+        syncer.shutdown(Duration::from_secs(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_index_preserves_same_length_prefix_rewrite_before_and_after_self_append() {
+        use std::os::unix::fs::FileExt as _;
+
+        let dir = std::env::temp_dir().join(format!("g5-afterfx-prefix-{}", std::process::id()));
+        let file = path(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let syncer = Syncer::new();
+        let write_mu = Mutex::new(());
+        for append in [true, false] {
+            let seed = concat!(
+                "{\"k\":\"first\",\"op\":\"done\",\"at\":100.0}\n",
+                "{\"k\":\"second\",\"op\":\"done\",\"at\":100.0}\n",
+                "{\"k\":\"expire\",\"op\":\"done\",\"at\":1.0}\n",
+            );
+            std::fs::write(&file, seed).unwrap();
+            let mut index = CompactIndex::default();
+            assert!(!compact_with_index(&dir, 100.0, 100.0, &mut index).unwrap().rewrote);
+            assert!(index.valid && index.open_keys.is_empty());
+            let offset = seed.find("first").unwrap();
+            assert!(offset + "first".len() + COMPACT_INDEX_PROBE_BYTES < seed.len());
+            let fd = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            fd.write_all_at(b"other", offset as u64).unwrap();
+            // Force a distinct generation even on coarse timestamp filesystems.
+            fd.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+            assert_eq!(fd.metadata().unwrap().len(), seed.len() as u64);
+            if append {
+                for op in ["pending", "done"] {
+                    let row = serde_json::json!({"op": op, "k": "third", "at": 100.0});
+                    append_row_indexed_inner(&file, &row, 100.0, &syncer, &write_mu, |rec| {
+                        index.note_append(op, "third", rec);
+                    }).unwrap();
+                }
+            }
+            let reference = dir.join("reference");
+            compact_bytes_and_seed(&reference, std::fs::read(&file).unwrap(), 100.0, 102.0, None).unwrap();
+            let expected = std::fs::read_to_string(reference).unwrap();
+            assert!(expected.contains("other") && !expected.contains("first"));
+            assert!(compact_with_index(&dir, 100.0, 102.0, &mut index).unwrap().rewrote);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), expected, "append={append}");
+            assert!(index.valid);
+        }
+        syncer.shutdown(Duration::from_secs(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_index_handles_inode_swap_tail_tamper_symlink_and_oversized_open_rows() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "g5-afterfx-compact-index-edges-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = path(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let syncer = Syncer::new();
+        let write_mu = Mutex::new(());
+        let mut index = CompactIndex::default();
+
+        // Seed 3 terminal rows and run cold compact_with_index to populate index.
+        let base_at = 50_000.0;
+        let seed_lines = [
+            serde_json::json!({"op": "done", "k": "k_old", "t": "t0", "at": base_at - 3500.0}).to_string(),
+            serde_json::json!({"op": "done", "k": "k_keep", "t": "t1", "at": base_at - 10.0}).to_string(),
+        ];
+        std::fs::write(&file, format!("{}\n", seed_lines.join("\n"))).unwrap();
+        let r0 = compact_with_index(&dir, 3600.0, base_at, &mut index).expect("cold seed");
+        assert!(!r0.rewrote, "canonical seed should zero-drop skip");
+        assert!(index.valid);
+
+        // 1. Open pending rows (small or oversized) stay out of `chunks` (0 payload bytes copied)
+        //    and force safe disk fallback if compacted while still open, preserving the open row verbatim.
+        let mut huge = sample();
+        huge.payload.insert("tool_response".into(), Value::String("H".repeat(96 * 1024)));
+        let buf_before = index.chunk_bytes;
+        assert!(journal_queued_indexed(&dir, "k_huge", "t_huge", &huge, &syncer, &write_mu, |rec| {
+            index.note_append("pending", "k_huge", rec);
+        })
+        .is_some());
+        assert_eq!(index.open_keys.len(), 1);
+        assert_eq!(index.chunk_bytes, buf_before, "open row must not copy payload into index chunks");
+        let r_open = compact_with_index(&dir, 3600.0, base_at + 1.0, &mut index).expect("open fallback");
+        assert!(!r_open.rewrote, "single open row with no drops stays canonical");
+        assert_eq!(index.open_keys.len(), 1, "still-open row stays in open_keys after fallback seed");
+        assert_eq!(index.chunk_bytes, buf_before, "fallback seed must not buffer open payload");
+        let sc_open = scan(&dir);
+        assert!(sc_open.open.iter().any(|k| k == "k_huge"), "open oversized row must survive compaction");
+
+        // Mark k_huge done -> supersedes oversized pending row and compacts cleanly on fast path.
+        assert!(mark_queued_indexed(&dir, "k_huge", "t_huge", "done", None, &syncer, &write_mu, |rec| {
+            index.note_append("done", "k_huge", rec);
+        })
+        .is_some());
+        assert!(index.open_keys.is_empty());
+        let r_done = compact_with_index(&dir, 3600.0, base_at + 2.0, &mut index).expect("done compact");
+        assert!(r_done.rewrote);
+        assert!(r_done.after_bytes < 2048, "huge pending payload must be dropped: {}", r_done.after_bytes);
+
+        // 2. Retention expiry drops k_old when now advances past base_at + 101.0.
+        let r_exp = compact_with_index(&dir, 3600.0, base_at + 200.0, &mut index).expect("expiry compact");
+        assert!(r_exp.rewrote);
+        let sc_exp = scan(&dir);
+        assert!(!sc_exp.keys.contains_key("k_old"), "expired k_old must be reaped");
+        assert_eq!(sc_exp.keys.get("k_keep").and_then(|s| s.terminal.as_deref()), Some("done"));
+        assert_eq!(sc_exp.keys.get("k_huge").and_then(|s| s.terminal.as_deref()), Some("done"));
+
+        // 3. Same-size in-place tamper at the tail must be caught by 64-byte tail probe.
+        let raw = std::fs::read_to_string(&file).unwrap();
+        let tampered = raw.replace("k_huge", "k_HUGE");
+        assert_eq!(raw.len(), tampered.len());
+        std::fs::write(&file, &tampered).unwrap();
+        let r_tamper = compact_with_index(&dir, 3600.0, base_at + 205.0, &mut index).expect("tamper fallback");
+        assert!(!r_tamper.rewrote);
+        assert!(scan(&dir).keys.contains_key("k_HUGE"), "tail tamper must invalidate index and reload from disk");
+
+        // 4. External atomic inode swap must invalidate index and reload cleanly.
+        let tmp = file.with_extension("swap");
+        let swapped = serde_json::json!({"op": "done", "k": "k_swapped", "t": "ts", "at": base_at + 206.0}).to_string();
+        std::fs::write(&tmp, format!("{swapped}\n")).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        let r_swap = compact_with_index(&dir, 3600.0, base_at + 210.0, &mut index).expect("inode swap fallback");
+        assert!(!r_swap.rewrote);
+        assert!(scan(&dir).keys.contains_key("k_swapped"));
+
+        // 5. Symlink at after-effects.jsonl must fail closed and invalidate index without touching target.
+        let decoy = dir.join("decoy.jsonl");
+        std::fs::write(&decoy, "SENTINEL\n").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        symlink(&decoy, &file).unwrap();
+        assert!(compact_with_index(&dir, 3600.0, base_at + 220.0, &mut index).is_none());
+        assert!(!index.valid);
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "SENTINEL\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_index_steady_pending_done_retains_zero_pending_garbage_and_preserves_drop_reopen_and_escaped_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-afterfx-compact-index-steady-heap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = path(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let syncer = Syncer::new();
+        let write_mu = Mutex::new(());
+        let mut index = CompactIndex::default();
+
+        let base_at = 60_000.0;
+        let seed_line = serde_json::json!({"op": "done", "k": "seed_0", "t": "t0", "at": base_at}).to_string();
+        std::fs::write(&file, format!("{seed_line}\n")).unwrap();
+        assert!(compact_with_index(&dir, 3600.0, base_at, &mut index).is_some());
+        assert!(index.valid);
+
+        // Weak drop -> reopened pending -> final done, plus JSON-escaped key.
+        let mut s = sample();
+        s.payload.insert("tool_input".into(), Value::String("x".repeat(400)));
+        assert!(mark_queued_indexed(&dir, "k_reopen", "t1", "drop", None, &syncer, &write_mu, |rec| {
+            index.note_append("drop", "k_reopen", rec);
+        })
+        .is_some());
+        assert!(journal_queued_indexed(&dir, "k_reopen", "t2", &s, &syncer, &write_mu, |rec| {
+            index.note_append("pending", "k_reopen", rec);
+        })
+        .is_some());
+        assert_eq!(index.open_keys.len(), 1);
+        assert!(mark_queued_indexed(&dir, "k_reopen", "t2", "done", None, &syncer, &write_mu, |rec| {
+            index.note_append("done", "k_reopen", rec);
+        })
+        .is_some());
+        assert!(index.open_keys.is_empty());
+
+        let esc_key = "PostToolUse:esc\"key\\1";
+        assert!(journal_queued_indexed(&dir, esc_key, "te", &s, &syncer, &write_mu, |rec| {
+            index.note_append("pending", esc_key, rec);
+        })
+        .is_some());
+        assert!(mark_queued_indexed(&dir, esc_key, "te", "done", None, &syncer, &write_mu, |rec| {
+            index.note_append("done", esc_key, rec);
+        })
+        .is_some());
+        assert!(journal_queued_indexed(&dir, esc_key, "te2", &s, &syncer, &write_mu, |rec| {
+            index.note_append("pending", esc_key, rec);
+        })
+        .is_some());
+        assert!(index.open_keys.is_empty(), "pending after final done must not reopen");
+
+        // Simulate 12,000 steady pending (~550 B) + done (~95 B) cycles without compaction.
+        // Without dropping pending payloads & per-key String allocations, this grew >7 MiB.
+        for i in 0..12_000usize {
+            let k = format!("PostToolUse:s-mem-w0:toolu_{i:05}#0123456789abcdef");
+            let tok = format!("tok_{i:05}");
+            assert!(journal_queued_indexed(&dir, &k, &tok, &s, &syncer, &write_mu, |rec| {
+                index.note_append("pending", &k, rec);
+            })
+            .is_some());
+            assert!(mark_queued_indexed(&dir, &k, &tok, "done", None, &syncer, &write_mu, |rec| {
+                index.note_append("done", &k, rec);
+            })
+            .is_some());
+        }
+        assert!(index.open_keys.is_empty());
+        assert!(
+            index.approx_bytes() < 3 * 1024 * 1024,
+            "12,000 steady pending+done rows should stay well under 3 MiB in CompactIndex, got {} B",
+            index.approx_bytes()
+        );
+
+        let res = compact_with_index(&dir, 3600.0, base_at + 10.0, &mut index).expect("fast compact");
+        assert!(res.rewrote);
+        assert!(index.valid);
+        let sc = scan(&dir);
+        assert!(sc.open.is_empty());
+        assert_eq!(sc.keys.get("k_reopen").and_then(|st| st.terminal.as_deref()), Some("done"));
+        assert_eq!(sc.keys.get(esc_key).and_then(|st| st.terminal.as_deref()), Some("done"));
+        assert_eq!(
+            sc.keys
+                .get("PostToolUse:s-mem-w0:toolu_11999#0123456789abcdef")
+                .and_then(|st| st.terminal.as_deref()),
+            Some("done")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

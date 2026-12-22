@@ -127,7 +127,7 @@ pub struct RunOut {
 }
 
 /// What `worktree-gc` answers.
-pub const WORKTREE_GC_IS_WORK_GC: &str = "worktree-gc: the lane rooms are handled by the work-gc pass; remote-backup quarantine (gcloop.worktree_backup_remotes) is not in fleet 0.1";
+pub const WORKTREE_GC_IS_WORK_GC: &str = "worktree-gc: the lane rooms are handled by the work-gc pass; remote-backup quarantine is not in fleet 0.1";
 
 pub fn worktree_gc(repos: &Repos) -> RunOut {
     let mut lines: Vec<String> = repos.lines().into_iter().map(|l| format!("worktree-gc: {l}")).collect();

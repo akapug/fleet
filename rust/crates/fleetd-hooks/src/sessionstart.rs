@@ -24,7 +24,7 @@ const SEEN_TTL_S: u64 = 7 * 86_400;
 const COUNTERS_LOCK_WAIT: Duration = Duration::from_secs(1);
 const COUNTERS_LOCK_STEP: Duration = Duration::from_millis(5);
 const SEEN_LOCK_WAIT: Duration = Duration::from_secs(5);
-/// The most bytes a seat key document may hold, metadata included (fleet-codex's confined reader).
+/// The most bytes a seat key document may hold, metadata included (demo-codex's confined reader).
 const MAX_SEAT_KEY_BYTES: u64 = 4096;
 const RUNTIME_LABELS: &[(&str, &str)] =
     &[("agent_harness", "AGENT_HARNESS"), ("family", "MODEL_FAMILY"), ("backend", "MODEL_BACKEND"), ("model", "MODEL_ID")];
@@ -202,10 +202,11 @@ pub fn key_dir(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Option<
     Some(if path.is_absolute() { path.to_path_buf() } else { global_dir.join(path) })
 }
 
-/// The enrolled seat a key file names, read only from the key directory (fleet-codex's confined reader): the path's
+/// The enrolled seat a key file names, read only from the key directory (demo-codex's confined reader): the path's
 /// directory must be the key directory itself, held without following a link and owned by this uid, writable by no one
-/// else; the file a direct child, a private regular file of this uid with one link and at most MAX_SEAT_KEY_BYTES, whose
-/// seed makes the public key it names; that key resolved through the front's identity store to a seat.
+/// else; the file a direct child, a private regular file of this uid with at most MAX_SEAT_KEY_BYTES, every one of whose
+/// links stands in that same directory ([`links_all_held`]), whose seed makes the public key it names; that key resolved
+/// through the front's identity store to a seat.
 pub fn key_seat(path: &Path, key_dir: Option<&Path>, seam: &dyn SessionStartSeam) -> KeySeat {
     let held = || -> Option<String> {
         let dir = key_dir?;
@@ -216,18 +217,29 @@ pub fn key_seat(path: &Path, key_dir: Option<&Path>, seam: &dyn SessionStartSeam
         // The configured directory resolves as the owner wrote it; from there on nothing is followed.
         let held = HeldDirectory::open(&fs::canonicalize(dir).ok()?).ok()?;
         let uid = fleetd_infra::peer::effective_uid();
-        let meta = held.metadata().ok()?;
-        if meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        let dir_meta = held.metadata().ok()?;
+        if dir_meta.uid() != uid || dir_meta.mode() & 0o022 != 0 {
             return None;
         }
         let file = held.open_read(name).ok()?;
         let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != uid || meta.mode() & 0o077 != 0 || !(1..=MAX_SEAT_KEY_BYTES).contains(&meta.len()) {
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || !(1..=MAX_SEAT_KEY_BYTES).contains(&meta.len()) {
+            return None;
+        }
+        if meta.nlink() != 1 && !links_all_held(&held, meta.dev(), meta.ino(), meta.nlink()) {
             return None;
         }
         let mut bytes = Vec::new();
-        file.take(MAX_SEAT_KEY_BYTES + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > MAX_SEAT_KEY_BYTES {
+        (&file).take(MAX_SEAT_KEY_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        // A directory walk is not a snapshot. Discard evidence if the held directory or
+        // open file changed during verification, or this name no longer refers to it.
+        let child = held.stat_child(name).ok()?;
+        let stamp = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec(), m.nlink());
+        if (child.dev, child.ino) != (meta.dev(), meta.ino())
+            || stamp(&file.metadata().ok()?) != stamp(&meta)
+            || stamp(&held.metadata().ok()?) != stamp(&dir_meta)
+            || bytes.len() as u64 > MAX_SEAT_KEY_BYTES
+        {
             return None;
         }
         let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
@@ -239,6 +251,24 @@ pub fn key_seat(path: &Path, key_dir: Option<&Path>, seam: &dyn SessionStartSeam
         Some(seat) => KeySeat::Enrolled(seat),
         None => KeySeat::NotHeld,
     }
+}
+
+/// Every link of the key file (`dev`, `ino`, `nlink` links) is a direct child of the held key directory. A seat rename
+/// links the key under the new name and keeps the old name's link for the live process whose FLEETD_KEY_FILE names it
+/// (fleetd-seats rename.rs step 4), so a renamed seat's key has two or more links, all here; a link anywhere else is
+/// refused, as the one-link rule refused it.
+fn links_all_held(held: &HeldDirectory, dev: u64, ino: u64, nlink: u64) -> bool {
+    if nlink == 0 { return false; }
+    let Ok(entries) = held.read_dir() else { return false };
+    let mut here = 0u64;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let Ok(s) = held.stat_child(&entry.file_name()) else { return false };
+        if s.dev == dev && s.ino == ino {
+            here += 1;
+        }
+    }
+    here == nlink
 }
 
 fn launder(s: &str) -> String {
@@ -561,9 +591,11 @@ fn session_started(global_dir: &Path, sid: &str, pane: Option<&str>, source: &st
     }
     if !source.is_empty() { doc.set("session-start-source", PyJson::str(source)); }
     write_py_json_atomic(&path, &doc);
+    crate::settle::invalidate_counters_cache(&path);
 }
 
-/// Drop `<seen_dir>/<slug>.json` (unlink, else truncate) under its lock. False only when suppression provably survived.
+/// Drop `<seen_dir>/<slug>.json` under its lock. On contention defer the drop, not the epoch:
+/// PostCompact must never overwrite a vouched SessionStart marker or modify a busy seen file.
 fn drop_seen_file(seen_dir: &Path, session: &str) -> bool {
     let slug = pk_slug(session);
     let (seen, lock) = (seen_dir.join(format!("{slug}.json")), seen_dir.join(format!("{slug}.json.lock")));
@@ -573,14 +605,30 @@ fn drop_seen_file(seen_dir: &Path, session: &str) -> bool {
     let lock_ok = fleetd_infra::fs::open_no_follow(&lock, OpenOptions::new().append(true).create(true), true)
         .and_then(|f| f.metadata()).is_ok_and(|m| m.is_file());
     if !lock_ok { return false; }
-    let Ok(_held) = LockGuard::exclusive_until(&lock, Instant::now() + SEEN_LOCK_WAIT, COUNTERS_LOCK_STEP) else { return false };
-    let dropped = fs::remove_file(&seen).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
+    match LockGuard::exclusive_until(&lock, Instant::now() + SEEN_LOCK_WAIT, COUNTERS_LOCK_STEP) {
+        Ok(held) => drop_locked_seen(&seen, &held),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            let pending = seen.with_extension("json.reset");
+            fleetd_infra::fs::open_no_follow(&pending, OpenOptions::new().write(true).create_new(true), true)
+                .is_ok() || reset_pending(&seen)
+        }
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn reset_pending(seen: &Path) -> bool {
+    fs::symlink_metadata(seen.with_extension("json.reset")).is_ok_and(|m| m.is_file())
+}
+
+pub(crate) fn drop_locked_seen(seen: &Path, _held: &LockGuard) -> bool {
+    let dropped = fs::remove_file(seen).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
     if !dropped {
-        let truncated = fleetd_infra::fs::open_no_follow(&seen, OpenOptions::new().write(true), true)
+        let truncated = fleetd_infra::fs::open_no_follow(seen, OpenOptions::new().write(true), true)
             .and_then(|f| if f.metadata()?.is_file() { f.set_len(0) } else { Err(std::io::ErrorKind::InvalidInput.into()) })
             .is_ok();
         if !truncated { return false; }
     }
+    let _ = fs::remove_file(seen.with_extension("json.reset"));
     true
 }
 
@@ -665,6 +713,21 @@ mod hardening_w3_tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
+
+    #[test]
+    fn an_unlinked_file_has_no_held_name() {
+        let root = std::env::temp_dir().join(format!("sessionstart-unlinked-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = HeldDirectory::open(&root).unwrap();
+        let path = root.join("ordinary-file");
+        let file = std::fs::File::create_new(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.nlink(), 0);
+        let held = links_all_held(&dir, meta.dev(), meta.ino(), meta.nlink());
+        fs::remove_dir(&root).unwrap();
+        assert!(!held, "no name left in the held directory");
+    }
 
     #[test]
     fn forget_session_does_not_block_on_fifo_lock() {

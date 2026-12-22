@@ -345,7 +345,7 @@ fn load5(path: &Path) -> Result<f64, String> {
 }
 
 /// A seat's running helpers from its fresh free-slots memo (`stopguard.slots_memo_s`).
-fn running(root: &Path, s: &Settings, seat: &str, now: f64) -> Option<u64> {
+pub(crate) fn running(root: &Path, s: &Settings, seat: &str, now: f64) -> Option<u64> {
     let path = crate::seatlive::memo_path(&s.path(root, "planner.slots_dir"), seat);
     let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
     // fail-open-allow: a seat whose memo does not read has no running count (None), which the hold's line says as "memo unread"; nothing is admitted or capped on it
@@ -380,6 +380,8 @@ pub struct Doors {
     pub push: Option<crate::Push>,
     /// The escalation lead: who a cap word's expiry notice goes to when no seat owns the word (capexpiry.rs).
     pub lead: Option<crate::agentcost::Lead>,
+    /// The fab home, whose settings' timed values end too (settingends.rs); None reads the fleet's alone.
+    pub fab: Option<std::path::PathBuf>,
 }
 
 /// One cap word the probe writes for this mode: a count, or "default" to remove the word.

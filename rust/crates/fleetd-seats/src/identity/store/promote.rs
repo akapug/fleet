@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::identity::{role_capabilities, valid_label, AUTOSWITCH_RUN, CAPABILITIES, PROMOTE_BY, SCOPED_SET};
+use crate::identity::{role_capabilities, valid_label, AUTOSWITCH_RUN, CAPABILITIES, DELEGATE_BY, PROMOTE_BY, SCOPED_SET};
 
 use super::code;
 use super::driver::{Driver, Sql, Tx};
@@ -42,6 +42,8 @@ struct PromotionRequest {
     wanted: Vec<String>,
     /// What the unchanged line names: `every <role> capability`, or the sorted capability list.
     what: String,
+    /// A seats lead's promotion: the capabilities it may hand on (the role words'), authorized by [`DELEGATE_BY`].
+    delegate: Option<Vec<String>>,
 }
 
 fn validate_request(request: &Map<String, Value>) -> Result<PromotionRequest, StoreError> {
@@ -116,7 +118,17 @@ fn validate_request(request: &Map<String, Value>) -> Result<PromotionRequest, St
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err(StoreError::new(code::INVALID_INPUT, "dry_run must be boolean")),
     };
-    Ok(PromotionRequest { name: name.to_owned(), key, dry_run, by: by.to_owned(), role, wanted, what })
+    let delegate = match request.get("delegate") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(
+            items.iter()
+                .map(|item| item.as_str().filter(|cap| CAPABILITIES.contains(cap)).map(str::to_owned))
+                .collect::<Option<Vec<String>>>()
+                .ok_or_else(invalid_capabilities)?,
+        ),
+        Some(_) => return Err(invalid_capabilities()),
+    };
+    Ok(PromotionRequest { name: name.to_owned(), key, dry_run, by: by.to_owned(), role, wanted, what, delegate })
 }
 
 fn dedicated_grant_only(capability: &str) -> bool {
@@ -143,14 +155,24 @@ struct PromotionPlan {
     added: Vec<String>,
 }
 
-fn promotion_plan(
-    tx: &mut dyn Tx,
-    caller: &Context,
-    name: &str,
-    wanted: &[String],
-    by: &str,
-) -> Result<PromotionPlan, StoreError> {
-    write::authorize(tx, caller, by)?;
+fn promotion_plan(tx: &mut dyn Tx, caller: &Context, ask: &PromotionRequest) -> Result<PromotionPlan, StoreError> {
+    let (name, wanted) = (ask.name.as_str(), ask.wanted.as_slice());
+    match &ask.delegate {
+        None => write::authorize(tx, caller, &ask.by)?,
+        Some(grantable) => {
+            write::authorize(tx, caller, DELEGATE_BY)?;
+            for cap in wanted {
+                if !grantable.contains(cap) {
+                    return Err(StoreError::new(
+                        code::AUTH_DENIED,
+                        format!("{cap} is given by no seats.role_grants role, so giving it needs {}", ask.by),
+                    ));
+                }
+                // The giver holds it live: a lead hands on only what its own key holds.
+                write::authorize(tx, caller, cap)?;
+            }
+        }
+    }
     let project = caller.project_id.clone();
     let repo = caller.repo_id.clone();
     let target = tx.query_one(
@@ -212,8 +234,8 @@ pub fn promote<D: Driver>(
     if ask.dry_run {
         let mut plan = None;
         store.driver.execute_in_tx(&mut |tx| {
-            write::authorize(tx, caller, VERB)?;
-            plan = Some(promotion_plan(tx, caller, &ask.name, &ask.wanted, &ask.by)?);
+            write::authorize(tx, caller, if ask.delegate.is_some() { DELEGATE_BY } else { VERB })?;
+            plan = Some(promotion_plan(tx, caller, &ask)?);
             Ok(())
         })?;
         let plan = plan.ok_or_else(|| StoreError::bare(code::STORAGE_IO))?;
@@ -231,10 +253,13 @@ pub fn promote<D: Driver>(
         Value::Array(ask.wanted.iter().cloned().map(Value::String).collect()),
     );
     payload.insert("by".to_owned(), Value::String(ask.by.clone()));
+    if ask.delegate.is_some() {
+        payload.insert("delegated_by".to_owned(), Value::String(DELEGATE_BY.to_owned()));
+    }
 
     let plan = std::cell::RefCell::new(None::<PromotionPlan>);
     let mut validate = |tx: &mut dyn Tx| -> Result<(), StoreError> {
-        *plan.borrow_mut() = Some(promotion_plan(tx, caller, &ask.name, &ask.wanted, &ask.by)?);
+        *plan.borrow_mut() = Some(promotion_plan(tx, caller, &ask)?);
         Ok(())
     };
     let mut mutate = |tx: &mut dyn Tx| -> Result<Value, StoreError> {
@@ -251,17 +276,12 @@ pub fn promote<D: Driver>(
             "added": plan.added,
         }))
     };
-    match write::apply_operation(
-        store,
-        caller,
-        NAMESPACE,
-        &ask.key,
-        VERB,
-        &payload,
-        limits,
-        Some(&mut validate),
-        &mut mutate,
-    ) {
+    let applied = if ask.delegate.is_some() {
+        write::apply_delegated(store, caller, NAMESPACE, &ask.key, VERB, DELEGATE_BY, &payload, limits, &mut validate, &mut mutate)
+    } else {
+        write::apply_operation(store, caller, NAMESPACE, &ask.key, VERB, &payload, limits, Some(&mut validate), &mut mutate)
+    };
+    match applied {
         Ok(receipt) => Ok(Promoted::Committed(Box::new(receipt))),
         Err(err) if err.code == ALREADY_HOLDING => Ok(Promoted::Unchanged(unchanged_line(&ask.name, &ask.what))),
         Err(err) => Err(err),

@@ -1,7 +1,9 @@
 use super::{
     append_authorized, resolve, short, text, unavailable, Book, Rows, Say, Settings, Tasks, LEDGER, USAGE,
 };
+use crate::git::{Git, How};
 use crate::owner::{now_ts, say_line};
+use crate::vcs::SELECTION_ENV;
 use fleetd_infra::{
     crypto::{hex_encode, random_bytes, sha256_hex},
     duty::{Call, Refusal},
@@ -337,6 +339,42 @@ fn line(ledger: &Ledger, row: &impl Serialize) -> Result<Vec<u8>, Say> {
     ledger.line(row).map_err(|e| refused(1, &unavailable(e)))
 }
 
+/// What a tip's own commit proves of its author.
+enum TipAuthor {
+    /// The seat the tip's commit stamps in its `Fleet-Seat` trailer.
+    Verified(String),
+    /// The commit reads and names no seat: why.
+    Unproved(String),
+    /// The commit does not read here (no repo named, no exact tip, or git cannot resolve it there): why.
+    Unread(String),
+}
+
+/// The seat a tip's own commit stamps as its author: the `Fleet-Seat` trailer of the tip itself in `repo`.
+/// Several trailers read as the land's conflict author does (fleetd-gates conflict.rs author_of): the last.
+/// The read is bounded by the call's own deadline, never past it (at most 60 s).
+fn tip_author(repo: Option<&str>, tip: &str, deadline: Instant) -> TipAuthor {
+    let Some(repo) = repo.filter(|r| !r.is_empty()) else {
+        return TipAuthor::Unread("the row names no repo_root to read its tip in".into());
+    };
+    if !crate::owner::preread::full_tip(tip) {
+        return TipAuthor::Unread(format!("{tip:?} is not an exact commit id"));
+    }
+    let left = deadline.saturating_duration_since(Instant::now()).min(std::time::Duration::from_secs(60));
+    let git = Git { timeout: left };
+    let ran = git.call(Path::new(repo), &["log", "-1", "--format=%(trailers:key=Fleet-Seat,valueonly)", tip],
+        How { unset: &SELECTION_ENV, ..How::default() });
+    if !ran.ok() {
+        return TipAuthor::Unread(format!("git cannot resolve the tip {tip} in {repo}"));
+    }
+    let seat = ran.out.lines().last().map(str::trim).unwrap_or("");
+    if !fleetd_chat::names::is_seat_token(seat) {
+        return TipAuthor::Unproved(format!(
+            "the tip {tip} names no provable author: no Fleet-Seat seat trailer on its commit, so the bench cannot be asked for the author"
+        ));
+    }
+    TipAuthor::Verified(seat.to_owned())
+}
+
 /// The reader family a pair names for an author family, if any (`land.read.pairs`).
 fn preferred_family(product: &Product, author_family: &str) -> Option<String> {
     let pairs: Vec<String> = product.lookup("land.read.pairs", None)
@@ -352,14 +390,18 @@ fn seat_record(t: &Tasks, seat: &str) -> Option<serde_json::Map<String, Value>> 
     fleetd_seats::record::record_read(state, seat).ok().flatten()
 }
 
+/// The authored lead of a seat's project, as the seat register and the project's team name it.
+fn project_lead(t: &Tasks, seat: &str) -> Option<String> {
+    seat_record(t, seat)
+        .and_then(|r| r.get("project").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|project| fleetd_seats::duty::project_lead(t.root(), &project).ok().flatten())
+}
+
 /// A review ask names its project's authored lead, and the setting has not turned the redirect off.
 fn redirects(t: &Tasks, product: &Product, sender: &str, recipient: &str) -> bool {
     let on = product.lookup("dispatch.review_lead_redirect", None)
         .and_then(|(v, _)| val::to_serde(&v).as_bool()).unwrap_or(true);
-    on && seat_record(t, sender)
-        .and_then(|r| r.get("project").and_then(Value::as_str).map(str::to_owned))
-        .and_then(|project| fleetd_seats::duty::project_lead(t.root(), &project).ok().flatten())
-        .is_some_and(|lead| lead == recipient)
+    on && project_lead(t, sender).is_some_and(|lead| lead == recipient)
 }
 
 /// Whether the named lead already is the reader the pairs choose; a lead of unknown family stays the reader.
@@ -372,13 +414,14 @@ fn lead_is_reader(t: &Tasks, lead: &str, author_family: &str, preferred: Option<
     }
 }
 
-/// The one reader pick: a free reader of the paired family first, never the author's family, ties by tip.
+/// The one reader pick: a free reader of the paired family first, never the author's family, the sender's project lead only when no other eligible reader exists, ties by tip.
+#[allow(clippy::too_many_arguments)]
 fn pick_reader<'b>(t: &Tasks, call: &Call<'_>, product: &Product, a: &mut Ask<'b>,
                    bench: &'b fleetd_chat::meld::review::LandBench, preferred: Option<String>,
-                   skip: &[&str]) -> Option<(&'b str, &'b str)> {
+                   lead: Option<&str>, skip: &[&str]) -> Option<(&'b str, &'b str)> {
     let mut readers: Vec<_> = bench.readers.iter().collect();
     readers.sort_by_cached_key(|(name, family, busy)| (*busy, Some(family) != preferred.as_ref(),
-        sha256_hex(format!("{}:{name}", a.tip).as_bytes())));
+        Some(name.as_str()) == lead, sha256_hex(format!("{}:{name}", a.tip).as_bytes())));
     for (name, family, _) in readers {
         if skip.contains(&name.as_str()) || family == &bench.author_family
             || call.roster.known(name) != Some(true) { continue; }
@@ -396,7 +439,89 @@ pub(in crate::owner) fn run(
     args: &[String],
     body: Option<&str>,
 ) -> Result<Say, Refusal> {
-    let (Some(caller), Some(sender)) = (call.caller, call.seat()) else {
+    let Some(sender) = call.seat() else {
+        return Err(Refusal::with("AUTH_DENIED", "a dispatch needs an enrolled seat"));
+    };
+    send_as(t, call, sender, args, body, &mut None)
+}
+
+impl Tasks {
+    /// The review reroute's superseding send (fleetd-chat reach.rs `sweep`, bound by the front's beacon pass): the
+    /// open review row `row` (an id or its prefix, as an [ACT] ask names it) addressed to `stalled` is carried on to
+    /// `reviewer` for the same lane and tip, exactly as `fab dispatch send REVIEWER LANE --ref TIP --kind review
+    /// --supersedes ROW --to-named`, with the row's own sender kept as the sender. The new row is then the replacement's,
+    /// so its `fab dispatch verdict NEW TIP` passes the recipient gate (verdict.rs `prepare`, reviewrows.rs
+    /// `check_land_read`), which stays exactly as it is; the old row is marked superseded by it. `call` is the resident's
+    /// machine caller (the administrator key), which must hold events.append. A row already superseded to `reviewer`
+    /// answers that successor, so a retry never writes twice; any other state is refused with why.
+    pub fn reroute_review(&self, call: &Call<'_>, row: &str, stalled: &str, reviewer: &str, why: &str) -> Result<String, String> {
+        let parent = super::lookup(self, row)?;
+        let id = text(&parent, "id");
+        let successor = text(&parent, "superseded_by");
+        if !successor.is_empty() {
+            let next = super::lookup(self, successor)?;
+            return if fleetd_chat::names::recipient_matches(reviewer, text(&next, "recipient")) {
+                Ok(successor.to_owned())
+            } else {
+                Err(format!("row {} is already superseded by {} to {}", short(id), short(successor), text(&next, "recipient")))
+            };
+        }
+        if parent["kind"] != "review" || parent["status"] != "open" {
+            return Err(format!("row {} is a {} row, {}: only an open review row is carried on", short(id),
+                text(&parent, "kind"), text(&parent, "status")));
+        }
+        if !fleetd_chat::names::recipient_matches(stalled, text(&parent, "recipient")) {
+            return Err(format!("row {} is addressed to {}, not {stalled}", short(id), text(&parent, "recipient")));
+        }
+        let sender = text(&parent, "sender");
+        if sender.is_empty() {
+            return Err(format!("row {} names no sender", short(id)));
+        }
+        let authors = self.review_authors(id)
+            .map_err(|why| format!("the reroute of row {} is held and the row stays with {stalled}: {why}", short(id)))?;
+        if let Some(author) = authors.into_iter().find(|a| fleetd_chat::names::recipient_matches(reviewer, a)) {
+            return Err(format!("{reviewer} authored row {} ({author}); a review needs a non-author reader", short(id)));
+        }
+        let args = ["send", reviewer, text(&parent, "lane"), "--kind", "review", "--ref", text(&parent, "tip"), "--supersedes", id, "--to-named"]
+            .map(String::from);
+        let mut recorded = None;
+        let said = send_as(self, call, sender, &args, Some(why), &mut recorded)
+            .map_err(|r| format!("{}{}", r.reason, r.detail.map(|d| format!(" ({d})")).unwrap_or_default()))?;
+        recorded.ok_or_else(|| {
+            let words = if said.stderr().trim().is_empty() { said.stdout() } else { said.stderr() };
+            format!("nothing recorded: {}", words.trim())
+        })
+    }
+}
+
+impl Tasks {
+    /// The seats that authored review dispatch row `row` (an id or its prefix), none of whom may read it: the row's sender (the asking seat) and its tip's own `Fleet-Seat` author (the same reading `send auto` asks the bench for).
+    pub fn review_authors(&self, row: &str) -> Result<Vec<String>, String> {
+        let found = super::lookup(self, row)?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let seat = match tip_author(found["repo_root"].as_str(), text(&found, "tip"), deadline) {
+            TipAuthor::Verified(seat) => seat,
+            TipAuthor::Unproved(why) | TipAuthor::Unread(why) => return Err(format!("the tip's author is unknown: {why}")),
+        };
+        let mut out: Vec<String> = Some(text(&found, "sender")).filter(|s| !s.is_empty()).map(str::to_owned).into_iter().collect();
+        if !out.iter().any(|a| fleetd_chat::names::recipient_matches(a, &seat)) {
+            out.push(seat);
+        }
+        Ok(out)
+    }
+}
+
+/// One send whose row names `sender` as its asker: the caller's own seat for `fab dispatch send`, the row's sender for
+/// the review reroute's superseding send. `recorded` gets the new row's id once the row is published.
+fn send_as(
+    t: &Tasks,
+    call: &Call<'_>,
+    sender: &str,
+    args: &[String],
+    body: Option<&str>,
+    recorded: &mut Option<String>,
+) -> Result<Say, Refusal> {
+    let Some(caller) = call.caller else {
         return Err(Refusal::with("AUTH_DENIED", "a dispatch needs an enrolled seat"));
     };
     call.roster.authorize(caller, "events.append")?;
@@ -417,9 +542,18 @@ pub(in crate::owner) fn run(
             || a.land.is_some_and(|(_, author)| sender != author)) {
             return Ok(refused(1, "land author or signed project UNKNOWN"));
         }
+        let bench_author = if a.land.is_none() {
+            match tip_author(a.repo, a.tip, call.deadline) {
+                TipAuthor::Verified(seat) => seat,
+                TipAuthor::Unproved(why) if a.auto => return Ok(refused(1, &why)),
+                TipAuthor::Unproved(_) | TipAuthor::Unread(_) => sender.to_owned(),
+            }
+        } else {
+            sender.to_owned()
+        };
         // Never hold the dispatch lock over the seat census or an audience check.
         let got = match &t.land_bench {
-            Some(read) => t.with_review_rows(|_, held| held).and_then(|held| read(sender, a.tip, &held)),
+            Some(read) => t.with_review_rows(|_, held| held).and_then(|held| read(&bench_author, a.tip, &held)),
             None => Err("review bench unavailable".to_owned()),
         };
         match got {
@@ -428,7 +562,9 @@ pub(in crate::owner) fn run(
                 let preferred = preferred_family(&product, &b.author_family);
                 if must || !lead_is_reader(t, a.recipient, &b.author_family, preferred.as_deref()) {
                     let was = a.recipient;
-                    families = pick_reader(t, call, &product, &mut a, b, preferred, &[sender, if must { "" } else { was }]);
+                    let lead = project_lead(t, sender);
+                    families = pick_reader(t, call, &product, &mut a, b, preferred, lead.as_deref(),
+                        &[sender, if must { "" } else { was }]);
                     if !must && families.is_some() { moved = Some(was); }
                 }
             }
@@ -584,6 +720,7 @@ pub(in crate::owner) fn run(
     if let Err(say) = result {
         return Ok(say);
     }
+    *recorded = Some(id.clone());
     let room = fleetd_chat::meld::standing::room_for(sender, a.recipient);
     let note = format!(
         "[ACT] @{} {sender} asks a {} of {} at {} (row {}): {}",
@@ -603,7 +740,7 @@ pub(in crate::owner) fn run(
     if let Some(lead) = moved {
         say.out(&format!("the lead is not the default reader; sent to {} (land.read.pairs); --to-named keeps {lead}", a.recipient));
     }
-    match t.chat.dispatch_ask(&room, &note, &format!("send:{id}")) {
+    match t.chat.dispatch_ask(&room, a.kind, &note, &format!("send:{id}")) {
         Ok(receipt) if !receipt.is_empty() => {
             let ack = publish(t, call, bounds, |_, ledger| {
                 line(
@@ -688,35 +825,43 @@ mod tests {
 
     // A hub with a project whose authored lead shares the author's family; the paired family has one reader.
     fn hub(tag: &str) -> (std::path::PathBuf, Tasks) {
+        hub_with(tag, "claude", vec![("seat-lead".into(), "claude".into(), false), ("seat-b".into(), "codex".into(), false)])
+    }
+
+    // The same hub with the lead of `lead_family` and the bench offering `readers` for a claude author.
+    fn hub_with(tag: &str, lead_family: &str, readers: Vec<(String, String, bool)>) -> (std::path::PathBuf, Tasks) {
         let base = std::env::temp_dir().join(format!("{tag}-{}", crate::owner::new_id().unwrap()));
         let (root, repo) = (base.join(".fleet/_global"), base.join("repos/alpha"));
         for d in [&root.join("seats"), &repo, &base.join(".fab/_global")] { fs::create_dir_all(d).unwrap(); }
         let repo_s = repo.to_string_lossy().into_owned();
         fs::write(root.join("registry.json"), json!({"version":1,"projects":{"alpha":{"name":"alpha","path":repo_s}}}).to_string()).unwrap();
         fs::write(base.join(".fab/_global/registry-authored.json"), json!({"version":1,"projects":{}}).to_string()).unwrap();
-        for (name, family) in [("seat-a", "claude"), ("seat-lead", "claude"), ("seat-b", "codex")] {
+        for (name, family) in [("seat-a", "claude"), ("seat-lead", lead_family), ("seat-b", "codex")] {
             fs::write(root.join(format!("seats/{name}.json")),
                 json!({"family":family,"model":"fixture","project":"alpha"}).to_string()).unwrap();
         }
-        let members = [json!({"seat":"seat-lead","family":"claude","role":"lead"})];
+        let members = [json!({"seat":"seat-lead","family":lead_family,"role":"lead"})];
         let policy = fleetd_seats::team::home_policy(&root).unwrap();
         fleetd_seats::team::write_team(&root, &fleetd_seats::team::TeamWrite { key: "alpha", expect: 0, members: &members,
             by: "owner", reason: "fixture", no_lead: false, apply: true, lock_wait: Duration::ZERO }, &policy)
             .unwrap_or_else(|e| panic!("fixture team: {e:?}"));
-        let tasks = Tasks::open(&root).with_land_bench(Arc::new(|_, _, _| Ok(LandBench {
+        let tasks = Tasks::open(&root).with_land_bench(Arc::new(move |_, _, _| Ok(LandBench {
             author_family: "claude".into(),
-            readers: vec![("seat-lead".into(), "claude".into(), false), ("seat-b".into(), "codex".into(), false)],
+            readers: readers.clone(),
         })));
         (base, tasks)
     }
 
     fn ask(tasks: &Tasks, words: &[&str]) -> (Say, Vec<Value>) {
+        ask_at(tasks, &"d".repeat(40), "/repo", words)
+    }
+
+    fn ask_at(tasks: &Tasks, tip: &str, repo: &str, words: &[&str]) -> (Say, Vec<Value>) {
         let caller = json!({"name":"seat-a","seat_id":"a","project_id":"p"});
         let request = json!({});
         let call = Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(&caller),
             roster: &Enrolled, deadline: Instant::now() + Duration::from_secs(10) };
-        let tip = "d".repeat(40);
-        let args: Vec<String> = ["send", words[0], "lane/a", "read", "--kind", "review", "--new-work", "--ref", &tip, "--repo", "/repo"]
+        let args: Vec<String> = ["send", words[0], "lane/a", "read", "--kind", "review", "--new-work", "--ref", tip, "--repo", repo]
             .iter().chain(&words[1..]).map(|s| s.to_string()).collect();
         let said = run(tasks, &call, &args, None).unwrap();
         let rows = tasks.with_dispatch_rows(Clone::clone).unwrap().into_values().collect();
@@ -760,6 +905,52 @@ mod tests {
     }
 
     #[test]
+    fn send_auto_ranks_the_project_lead_last_among_eligible_readers() {
+        // The tip "a"*40 hashes seat-lead ahead of seat-b, so only the lead rank keeps the lead off.
+        let tip = "a".repeat(40);
+        assert!(sha256_hex(format!("{tip}:seat-lead").as_bytes()) < sha256_hex(format!("{tip}:seat-b").as_bytes()));
+        let (base, tasks) = hub_with("auto-lead-last", "codex",
+            vec![("seat-lead".into(), "codex".into(), false), ("seat-b".into(), "codex".into(), false)]);
+        let (said, rows) = ask_at(&tasks, &tip, "/repo", &["auto"]);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["recipient"], "seat-b", "auto picked the project lead while another reader was free");
+        fs::remove_dir_all(base).unwrap();
+
+        let (base, tasks) = hub_with("auto-lead-only", "codex",
+            vec![("seat-lead".into(), "codex".into(), false), ("seat-a".into(), "claude".into(), false)]);
+        let (said, rows) = ask_at(&tasks, &tip, "/repo", &["auto"]);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows[0]["recipient"], "seat-lead", "the lead reads when it is the only eligible reader");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    // A review naming the lead for another seat's tip asks the bench for the tip's author, as auto does:
+    // the codex author's tip keeps the claude lead, where the sender's family would move it to the author.
+    #[test]
+    fn a_lead_redirect_reads_the_tip_author_not_the_sender() {
+        let (base, hub_tasks) = hub("lead-tip-author");
+        let repo = base.join("repos/alpha");
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "feat: seat-b's tip\n\nFleet-Seat: seat-b\n"]);
+        let tip = git_in(&repo, &["rev-parse", "HEAD"]);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let tasks = Tasks::open(hub_tasks.root()).with_land_bench(Arc::new(move |author: &str, _: &str, _: &_| {
+            seen.lock().unwrap().push(author.to_owned());
+            Ok(LandBench {
+                author_family: if author == "seat-b" { "codex" } else { "claude" }.into(),
+                readers: vec![("seat-lead".into(), "claude".into(), false), ("seat-b".into(), "codex".into(), false)],
+            })
+        }));
+        let (said, rows) = ask_at(&tasks, &tip, &repo.to_string_lossy(), &["seat-lead"]);
+        assert_eq!(*asked.lock().unwrap(), ["seat-b"], "the redirect asked the bench for the sender");
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows[0]["recipient"], "seat-lead", "the redirect sent the review to the tip's own author");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn send_auto_without_a_land_ticket_records_the_paired_reader() {
         let (base, tasks) = hub("auto-open");
         let (said, rows) = ask(&tasks, &["auto"]);
@@ -769,6 +960,191 @@ mod tests {
         assert_eq!(rows[0]["author_family"], "claude");
         assert_eq!(rows[0]["reviewer_family"], "codex");
         assert!(rows[0].get("land_ticket").is_none_or(Value::is_null));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    fn git_in(repo: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(repo)
+            .args(["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    // A repo whose one commit is the tip under review; `trailer` is its Fleet-Seat author, if any.
+    // seat-a (claude) sends, seat-b (codex) and seat-c (claude) are the bench; the stub records the author it is asked for.
+    fn authored(tag: &str, trailer: Option<&str>) -> (std::path::PathBuf, Tasks, Arc<std::sync::Mutex<Vec<String>>>, String, String) {
+        let base = std::env::temp_dir().join(format!("{tag}-{}", crate::owner::new_id().unwrap()));
+        let (root, repo) = (base.join("hub"), base.join("repo"));
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let family = |seat: &str| if seat == "seat-b" { "codex" } else { "claude" };
+        for name in ["seat-a", "seat-b", "seat-c"] {
+            fs::write(root.join(format!("seats/{name}.json")), json!({"family":family(name),"model":"fixture"}).to_string()).unwrap();
+        }
+        let git = |args: &[&str]| git_in(&repo, args);
+        git(&["init", "-q"]);
+        let message = match trailer {
+            Some(seat) => format!("feat: the author's tip\n\nFleet-Seat: {seat}\n"),
+            None => "feat: a tip with no seat trailer\n".to_owned(),
+        };
+        git(&["commit", "-q", "--allow-empty", "-m", &message]);
+        let tip = git(&["rev-parse", "HEAD"]);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let tasks = Tasks::open(&root).with_land_bench(Arc::new(move |author: &str, _: &str, _: &_| {
+            seen.lock().unwrap().push(author.to_owned());
+            Ok(LandBench {
+                author_family: if author == "seat-b" { "codex" } else { "claude" }.into(),
+                readers: vec![("seat-a".into(), "claude".into(), false), ("seat-b".into(), "codex".into(), false),
+                              ("seat-c".into(), "claude".into(), false)],
+            })
+        }));
+        (base, tasks, asked, repo.to_string_lossy().into_owned(), tip)
+    }
+
+    fn send_auto_as_seat_a(tasks: &Tasks, repo: &str, tip: &str) -> (Say, Vec<Value>) {
+        let caller = json!({"name":"seat-a","seat_id":"a","project_id":"p"});
+        let request = json!({});
+        let call = Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(&caller),
+            roster: &Enrolled, deadline: Instant::now() + Duration::from_secs(10) };
+        let args = ["send", "auto", "lane/b", "read", "--kind", "review", "--new-work", "--ref", tip, "--repo", repo].map(String::from);
+        let said = run(tasks, &call, &args, None).unwrap();
+        let rows = tasks.with_dispatch_rows(Clone::clone).unwrap().into_values().collect();
+        (said, rows)
+    }
+
+    #[test]
+    fn send_auto_for_another_seats_tip_reads_the_tip_author_not_the_sender() {
+        let (base, tasks, asked, repo, tip) = authored("auto-author", Some("seat-b"));
+        let (said, rows) = send_auto_as_seat_a(&tasks, &repo, &tip);
+        assert_eq!(*asked.lock().unwrap(), ["seat-b"],
+            "the reader bench must be asked for the tip's Fleet-Seat author seat-b, not the sender seat-a");
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0]["recipient"], "seat-b", "the review went to the tip's own author");
+        assert_eq!(rows[0]["recipient"], "seat-c");
+        assert_eq!(rows[0]["author_family"], "codex");
+        assert_eq!(rows[0]["reviewer_family"], "claude");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn send_auto_refuses_a_tip_whose_author_is_unknown() {
+        let (base, tasks, _, repo, tip) = authored("auto-no-author", None);
+        let (said, rows) = send_auto_as_seat_a(&tasks, &repo, &tip);
+        assert_ne!(said.code, 0, "a tip with no Fleet-Seat trailer has no provable author; sent: {}", said.stdout());
+        assert!(said.stderr().contains("author"), "{}", said.stderr());
+        assert!(rows.is_empty(), "nothing recorded for an unknown author");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_rerouted_review_row_is_superseded_to_the_replacement_whose_verdict_the_recipient_gate_accepts() {
+        let root = std::env::temp_dir().join(format!("reroute-supersede-{}", crate::owner::new_id().unwrap()));
+        fs::create_dir_all(root.join("seats")).unwrap();
+        for (name, family) in [("seat-a", "claude"), ("seat-b", "codex"), ("seat-c", "gemini")] {
+            fs::write(root.join(format!("seats/{name}.json")), json!({"family":family,"model":"fixture"}).to_string()).unwrap();
+        }
+        let tasks = Tasks::open(&root);
+        let request = json!({});
+        let as_seat = |name: &str| json!({"name":name,"seat_id":name});
+        let call = |caller: &'static Value| Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(caller),
+            roster: &Enrolled, deadline: Instant::now() + Duration::from_secs(10) };
+        let leak = |v: Value| -> &'static Value { Box::leak(Box::new(v)) };
+        let (seat_a, seat_b, seat_c) = (leak(as_seat("seat-a")), leak(as_seat("seat-b")), leak(as_seat("seat-c")));
+        // The resident's machine caller: an identity with no seat (the administrator key).
+        let resident = leak(json!({"name":"admin"}));
+        // seat-a's own tip in a repo the row names, so the door verifies its author.
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "feat: seat-a's tip\n\nFleet-Seat: seat-a\n"]);
+        let tip = git_in(&repo, &["rev-parse", "HEAD"]);
+        let repo = repo.to_string_lossy().into_owned();
+        let args = ["send", "seat-b", "lane/x", "read", "--kind", "review", "--new-work", "--ref", &tip, "--repo", &repo].map(String::from);
+        let said = run(&tasks, &call(seat_a), &args, None).unwrap();
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        let rows = tasks.with_dispatch_rows(Clone::clone).unwrap();
+        let old = rows.keys().next().unwrap().clone();
+
+        assert_eq!(tasks.review_authors(&old).unwrap(), ["seat-a"]);
+        let to_author = tasks.reroute_review(&call(resident), &old[..12], "seat-b", "seat-a", "why").unwrap_err();
+        assert!(to_author.contains("non-author"), "{to_author}");
+        // A reroute naming another stalled seat than the row's recipient writes nothing.
+        assert!(tasks.reroute_review(&call(resident), &old[..12], "seat-c", "seat-c", "why").is_err());
+        let new = tasks.reroute_review(&call(resident), &old[..12], "seat-b", "seat-c", "rerouted: seat-b did not answer").unwrap();
+        let rows = tasks.with_dispatch_rows(Clone::clone).unwrap();
+        // (a) a row to the replacement for the same lane and tip, superseding the old one, its sender kept.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[&new]["recipient"], "seat-c");
+        assert_eq!(rows[&new]["supersedes"], old.as_str());
+        assert_eq!(rows[&new]["sender"], "seat-a");
+        assert_eq!(rows[&new]["lane"], "lane/x");
+        assert_eq!(rows[&new]["tip"], tip.as_str());
+        assert_eq!(rows[&old]["superseded_by"], new.as_str());
+        // (d) the same reroute again answers the same successor and writes nothing more.
+        assert_eq!(tasks.reroute_review(&call(resident), &old, "seat-b", "seat-c", "again").unwrap(), new);
+        assert_eq!(tasks.with_dispatch_rows(|r| r.len()).unwrap(), 2);
+        assert!(tasks.reroute_review(&call(resident), &old, "seat-b", "seat-a", "elsewhere").is_err(), "a superseded row is carried on once");
+
+        let verdict = |caller: &'static Value, row: &str| {
+            let args = ["verdict", row, &tip, "--concur", "read", "the", "tip"].map(String::from);
+            super::super::record(&tasks, &call(caller), "fab dispatch", &args).unwrap()
+        };
+        // The gate is unchanged: the replacement's verdict on the OLD row is still not its to record.
+        let refused = verdict(seat_c, &old);
+        assert!(tasks.with_dispatch_rows(|r| r[&old]["status"] == "open").unwrap(), "{} {}", refused.stdout(), refused.stderr());
+        // (b) the replacement's verdict on its own row is accepted by the recipient gate.
+        let said = verdict(seat_c, &new);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        let rows = tasks.with_dispatch_rows(Clone::clone).unwrap();
+        assert_eq!(rows[&new]["status"], "verdict");
+        assert_eq!(rows[&new]["polarity"], "concur");
+        // (c) the original recipient's late verdict on its superseded row is kept as today's supersede keeps it: on the
+        // old row, which stays marked superseded, so the land's read meter never counts it (meter/reviews.rs).
+        let late = verdict(seat_b, &old);
+        let rows = tasks.with_dispatch_rows(Clone::clone).unwrap();
+        assert_eq!(rows[&old]["superseded_by"], new.as_str(), "{} {}", late.stdout(), late.stderr());
+        assert_eq!(rows[&new]["status"], "verdict", "the late read leaves the successor's verdict alone");
+        // A closed or answered row is never carried on.
+        assert!(tasks.reroute_review(&call(resident), &new, "seat-c", "seat-b", "after the verdict").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_reroute_of_a_row_whose_tip_author_is_unknown_is_held_with_its_named_reader() {
+        let (base, tasks, _, repo, tip) = authored("reroute-unknown", Some("seat-c"));
+        fs::write(tasks.root().join("seats/seat-d.json"), json!({"family":"gemini","model":"fixture"}).to_string()).unwrap();
+        let request = json!({});
+        let call = |caller: &'static Value| Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(caller),
+            roster: &Enrolled, deadline: Instant::now() + Duration::from_secs(10) };
+        let seat_a: &'static Value = Box::leak(Box::new(json!({"name":"seat-a","seat_id":"seat-a"})));
+        let resident: &'static Value = Box::leak(Box::new(json!({"name":"admin"})));
+        let send = |extra: &[&str]| {
+            let args: Vec<String> = ["send", "seat-b", "lane/x", "read", "--kind", "review", "--new-work", "--ref", &tip]
+                .iter().chain(extra).map(|s| s.to_string()).collect();
+            let said = run(&tasks, &call(seat_a), &args, None).unwrap();
+            assert_eq!(said.code, 0, "{}", said.stderr());
+        };
+        // seat-a asks seat-b to read seat-c's tip and names no repo: the row has no repo_root.
+        send(&[]);
+        let old = tasks.with_dispatch_rows(|r| r.keys().next().unwrap().clone()).unwrap();
+        let held = tasks.reroute_review(&call(resident), &old, "seat-b", "seat-c", "why");
+        let why = held.expect_err("the reroute handed seat-c's tip to seat-c: its author was unknown, so it must hold");
+        assert!(why.contains("author is unknown"), "{why}");
+        assert!(tasks.reroute_review(&call(resident), &old, "seat-b", "seat-d", "why").is_err(), "no reader is safe while the author is unknown");
+        let rows = tasks.with_dispatch_rows(Clone::clone).unwrap();
+        assert_eq!(rows.len(), 1, "a held reroute writes nothing");
+        assert_eq!(rows[&old]["recipient"], "seat-b", "the named reader keeps the row");
+        assert!(!truthy(&rows[&old]["superseded_by"]));
+
+        // The same tip asked with its repo: the author is verified, so it alone (and the asker) is excluded.
+        send(&["--repo", &repo]);
+        let new = tasks.with_dispatch_rows(|r| r.keys().find(|k| **k != old).unwrap().clone()).unwrap();
+        let to_author = tasks.reroute_review(&call(resident), &new, "seat-b", "seat-c", "why").unwrap_err();
+        assert!(to_author.contains("non-author"), "{to_author}");
+        tasks.reroute_review(&call(resident), &new, "seat-b", "seat-d", "rerouted").unwrap();
         fs::remove_dir_all(base).unwrap();
     }
 }

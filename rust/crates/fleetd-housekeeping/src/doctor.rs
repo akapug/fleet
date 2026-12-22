@@ -222,6 +222,25 @@ pub const UNBUILT_SEAT_CHECKS: [&str; 17] = [
     "permission rules", "settings", "permission mode", "unanswered hooks", "skills", "saved session", "harness",
 ];
 
+/// A Claude seat's home against fleet's harness keys (fleetd_seats::harnesskeys), read dry as its start would render them: FAULT naming each key off fleet's word, n/a for a seat with no Claude home or one `seatconfig.claude_homes` does not name.
+pub fn harness_keys_check(record: &Map<String, Value>, global: &Path, state_root: &Path) -> Check {
+    const NAME: &str = "harness keys";
+    let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
+    if !matches!(harness, "claude-native" | "claude-proxy") {
+        return Check::say(NAME, NA, format!("a {harness} seat has no Claude home"));
+    }
+    let Some(home) = record.get("config_home").and_then(Value::as_str).filter(|h| !h.trim().is_empty()) else {
+        return Check::say(NAME, NA, "its record names no config home");
+    };
+    match fleetd_seats::duty::harness_drift(global, state_root, Path::new(home)) {
+        Ok(None) => Check::say(NAME, NA, format!("seatconfig.claude_homes does not name {home}")),
+        Ok(Some(said)) if said.is_empty() => Check::say(NAME, OK, format!("{home} holds fleet's keys")),
+        Ok(Some(said)) => Check::new(NAME, FAULT, format!("{home} is off fleet's keys: {}", said.join("; ")),
+            "`fleet seat supervise --render-harness-keys --apply` renders them", None),
+        Err(why) => Check::unknown(NAME, why),
+    }
+}
+
 /// The setting naming this node's estate defaults file, whose effort rows are the policy [`effort_check`] judges by.
 pub const ESTATE_DEFAULTS_SETTING: &str = "seats.estate_defaults_file";
 const EFFORT: &str = "effortLevel";
@@ -485,8 +504,8 @@ const WORKTREE_REMEDY: &str = "worktree resume";
 pub const SKILLS_MISSING_NAME: &str = "seat home missing skills link";
 pub const SKILLS_ELSEWHERE_NAME: &str = "seat home skills link points elsewhere";
 const SKILLS_MISSING_REMEDY: &str = "the existing census owner may create only the absent skills symlink";
-const SKILLS_VENDOR_RELINK_REMEDY: &str = "`fleet skills sync --apply` links it to the hub";
-const SKILLS_USER_RELINK_REMEDY: &str = "`fleet skills sync --apply` relinks it to the hub; needs user";
+const SKILLS_VENDOR_RELINK_REMEDY: &str = "move the link or folder there aside, then `fleet skills sync --apply` links it to the hub";
+const SKILLS_USER_RELINK_REMEDY: &str = "move the link or folder there aside, then `fleet skills sync --apply` links it to the hub; needs user";
 
 pub fn read_skills_hub(fab_global: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let canon = |raw: &str| {
@@ -572,7 +591,7 @@ fn resolve_skills_home(
 /// Distinguishes:
 /// - absent `skills` leaf -> `FAULT` named [`SKILLS_MISSING_NAME`] with the create-only remedy;
 /// - existing leaf pointing elsewhere / noncanonical -> named [`SKILLS_ELSEWHERE_NAME`]: `FAULT`
-///   for `vendor-cli` (remedy: `fleet skills sync --apply` relink), `UNKNOWN` for Claude homes
+///   for `vendor-cli` (remedy: move it aside, then `fleet skills sync --apply`), `UNKNOWN` for Claude homes
 ///   (user decision, never adopted);
 /// - symlink resolving to the canonical hub directory -> `ok`.
 pub fn seat_skills_link_check(
@@ -830,6 +849,7 @@ pub fn render_doctor(
         let unknown = seats
             .iter()
             .flat_map(|(_, rows)| rows)
+            .chain(estate.unwrap_or(&[]))
             .filter(|c| c.verdict == UNKNOWN)
             .count();
         let unrun = if not_run.is_empty() { String::new() } else {

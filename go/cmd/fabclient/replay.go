@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -16,11 +15,8 @@ import (
 type laneC struct {
 	again        string // --again JOB: rerun JOB's commit and tree on the node that ran it
 	againNamed   bool
-	stepsFile    string // --steps FILE: the snapshot's plan FILE, run as a supervised step plan
-	stepsNamed   bool
-	only         []string // --only NAME...: steps of that plan
-	jobID        string   // --job-id: the runner's name for a run, the key when --key is not named
-	control      string   // --control main: observe the configured trunk, not the snapshot
+	jobID        string // --job-id: the runner's name for a run, the key when --key is not named
+	control      string // --control main: observe the configured trunk, not the snapshot
 	controlNamed bool
 	cacheResults bool   // --cache-results: record native observations
 	rerunSince   string // --rerun-since REF
@@ -32,11 +28,6 @@ type laneC struct {
 // any --gate-* counts too.
 var againConflictWords = []string{"--patch", "--ref", "--tree", "--host", "--strict", "--fallback", "--control",
 	"--push-qualification-json"}
-
-// stepsConflictWords are the options a --steps plan refuses (client.py cmd_test): a step plan runs only its declared
-// reads in its own sandbox.
-var stepsConflictWords = []string{"--again", "--input", "--state", "--secret", "--volume", "--open-home",
-	"--compiler-use", "--control", "--push-qualification-json", "--artifact"}
 
 // take reads a lane C word at args[i] (flagName its name, needVal its value reader) into c; false when the word is not
 // lane C's, and ok false when its value is missing.
@@ -51,10 +42,6 @@ func (c *laneC) take(flagName string, needVal func(string) (string, bool), needB
 	switch flagName {
 	case "--again":
 		return val(func(v string) { c.again, c.againNamed = v, true })
-	case "--steps":
-		return val(func(v string) { c.stepsFile, c.stepsNamed = v, true })
-	case "--only":
-		return val(func(v string) { c.only = append(c.only, v) })
 	case "--job-id":
 		return val(func(v string) { c.jobID = v })
 	case "--control":
@@ -73,24 +60,7 @@ func (c *laneC) take(flagName string, needVal func(string) (string, bool), needB
 	return false, true
 }
 
-func (c *laneC) argRefusal(named, command []string, kindNamed string) string {
-	if len(c.only) > 0 && !c.stepsNamed {
-		return "fab: --only names steps of a --steps plan; name the plan with --steps FILE"
-	}
-	if c.stepsNamed {
-		if len(command) > 0 {
-			return "fab: --steps runs its plan's own commands; drop the command after `--`"
-		}
-		for _, word := range stepsConflictWords {
-			if slices.Contains(named, word) {
-				return fmt.Sprintf("fab: --steps conflicts with %s: a step plan runs only its declared reads in its own"+
-					" sandbox; drop one", word)
-			}
-		}
-		if kindNamed != "" && kindNamed != "TEST" {
-			return "fab: --steps is a TEST job; drop --kind"
-		}
-	}
+func (c *laneC) argRefusal(named []string) string {
 	if c.againNamed {
 		for _, word := range named {
 			if slices.Contains(againConflictWords, word) || strings.HasPrefix(word, "--gate-") {
@@ -234,6 +204,9 @@ func againSource(b *fabclient.Binding, project, jobID, repoDir string) (*rerun, 
 	if !fabclient.Truthy(asked) {
 		asked = resources["cpu_millicores"]
 	}
+	if fabclient.Truthy(job["cores_unasked"]) {
+		asked = nil // Its submit named no core count: the figure is the server's own most, for the server to choose again.
+	}
 	if milli, ok := fabclient.NumIntOK(asked); ok && milli > 0 {
 		r.resources["cpu_millicores"] = milli
 		if least, ok := fabclient.NumIntOK(resources["cpu_min_millicores"]); ok && least > 0 && least < milli {
@@ -246,40 +219,4 @@ func againSource(b *fabclient.Binding, project, jobID, repoDir string) (*rerun, 
 		}
 	}
 	return r, nil
-}
-
-// stepsCommand is the admitted command for a step plan (client.py steps_command): reuse is the server's to decide.
-func stepsCommand(path string, only []string) []string {
-	command := []string{"fab-step-plan"}
-	for _, name := range only {
-		command = append(command, "--only", name)
-	}
-	return append(command, path)
-}
-
-// stepsPath is --steps NAME as the snapshot holds it: relative to the repository root (an absolute name inside it is
-// accepted), never leaving it.
-func stepsPath(repoDir, name string) (string, error) {
-	path := name
-	if filepath.IsAbs(name) {
-		top, err := fabclient.Git(repoDir, "rev-parse", "--show-toplevel")
-		if err != nil {
-			return "", err
-		}
-		// The plan may not exist here (it is the snapshot's): try the name as given, then both sides resolved.
-		path, _ = filepath.Rel(top, filepath.Clean(name))
-		if path == "" || path == ".." || strings.HasPrefix(path, "../") {
-			realTop, errTop := filepath.EvalSymlinks(top)
-			realName, errName := filepath.EvalSymlinks(name)
-			if errTop == nil && errName == nil {
-				path, _ = filepath.Rel(realTop, realName)
-			}
-		}
-	}
-	path = filepath.ToSlash(filepath.Clean(path))
-	if path == "." || path == ".." || strings.HasPrefix(path, "../") || strings.HasPrefix(path, "/") {
-		return "", refusal(fmt.Sprintf("fab: --steps %s: the plan is a file of the snapshot, inside the repository; nothing was"+
-			" submitted", name))
-	}
-	return path, nil
 }

@@ -179,6 +179,14 @@ impl Watch {
         out
     }
 
+    /// Whether `m`'s owed window closed after the last readable fold (`read_at`): no read saw the deadline, so the
+    /// close is D5's unseen jurisdiction. The sub defers the row's red page to the next fold's missed judgment
+    /// rather than spending the row's one keyed wake on the ordinary red words (job_c1f6adce3deb2a304857de79: a
+    /// slow fold let the sub judge red off a stale `read_at` and page a row live by its unseen deadline).
+    fn closed_unseen(&self, m: &Marked) -> bool {
+        matches!(m.verdict, Verdict::Owed(since) if since + self.window > self.read_at)
+    }
+
     pub fn phrase(&self, now: f64) -> Option<String> {
         if self.unread.is_some() {
             return None;
@@ -360,10 +368,16 @@ impl Body for Job {
         }
         let window_min = (w.window / 60.0) as u64;
         let mut failed = Vec::new();
-        let red = w.red(now).into_iter().map(|(id, m, age)| {
-            let owed_min = (age / 60.0) as u64;
-            (id, &m.owner, format!("row {id} carries a {REF} ref and is not live {owed_min} min after its mark"))
-        });
+        // A window that closed after the last readable fold is unseen (D5): the next fold's missed judgment pages it
+        // as late or unseen, or not at all for a met row — never the ordinary red words off a stale `read_at`.
+        let red = w
+            .red(now)
+            .into_iter()
+            .filter(|&(_, m, _)| !w.closed_unseen(m))
+            .map(|(id, m, age)| {
+                let owed_min = (age / 60.0) as u64;
+                (id, &m.owner, format!("row {id} carries a {REF} ref and is not live {owed_min} min after its mark"))
+            });
         let missed = w.missed.iter().map(|(id, m)| {
             let due = clock_hm(Some(m.due));
             (id.as_str(), &m.owner, format!("row {id}'s {REF} window closed at {due} while no read of the task list was made"))
@@ -461,5 +475,20 @@ mod hardening_tests {
         };
         let mut ctx = Ctx::for_test(UNIX_EPOCH + Duration::from_secs(1000));
         assert!(matches!(job.run(&mut ctx), Outcome::Changed | Outcome::Unchanged));
+    }
+
+    /// The sub defers a red whose window closed after the last readable fold to the next fold's missed judgment
+    /// (job_c1f6adce3deb2a304857de79); a close at or before `read_at` was seen and pages as before.
+    #[test]
+    fn a_window_closed_unseen_is_deferred_and_a_seen_close_is_not() {
+        let watch = Watch { window: 120.0, read_at: 1000.0, ..Watch::default() };
+        let marked = |verdict| Marked { owner: None, title: String::new(), verdict };
+        // due = since + window: 1001 and 1020 are past read_at (unseen); 1000 and 220 a fold saw.
+        assert!(watch.closed_unseen(&marked(Verdict::Owed(881.0))));
+        assert!(watch.closed_unseen(&marked(Verdict::Owed(900.0))));
+        assert!(!watch.closed_unseen(&marked(Verdict::Owed(880.0))));
+        assert!(!watch.closed_unseen(&marked(Verdict::Owed(100.0))));
+        assert!(!watch.closed_unseen(&marked(Verdict::Live)));
+        assert!(!watch.closed_unseen(&marked(Verdict::Waiting("task/2".into()))));
     }
 }

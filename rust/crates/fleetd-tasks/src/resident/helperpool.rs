@@ -224,7 +224,14 @@ impl State {
         open.sort_by(|a, b| { let (x, y) = (a.rank(), b.rank()); x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then(x.2.cmp(&y.2)) });
         let (claims, free): (Vec<&Pooled>, Vec<&Pooled>) = open.iter().partition(|r| r.claimed.is_some());
         let helpers: Vec<(String, &str)> = k.panes.keys().map(|s| (s.clone(), "pane")).chain(keyed.iter().map(|s| (s.clone(), "dm"))).collect();
-        let title = |r: &Pooled| r.str("title").unwrap_or("").chars().take(60).collect::<String>();
+        let title = |r: &Pooled| {
+            let intent = match r.str("intent") {
+                Some("work") => "[work] ",
+                Some("scale") => "[scale] ",
+                _ => "",
+            };
+            format!("{intent}{}", r.str("title").unwrap_or("").chars().take(60).collect::<String>())
+        };
         let mut out = vec![format!("helper-pool: {} open ({} free, {} claimed), {} ready, {} helpers{}", open.len(), free.len(),
             claims.len(), self.ready.len(), helpers.len(), if k.enabled { "" } else { "; OFF (helperpool.enabled)" })];
         for r in claims {
@@ -263,7 +270,12 @@ fn brief(row: &Pooled, seat: &str, lead: &str, path: &Path, chars: usize) -> Str
     }
     let needs = row.needs().into_iter().collect::<Vec<_>>().join(",");
     let id = row.str("id").unwrap_or("");
-    format!("[ACT] @{seat} helper pool: {id} is yours now (size {}, needs {}): {}. Do: {act}. When done, write your whole result \
+    let intent = match row.str("intent") {
+        Some("work") => "[work] ",
+        Some("scale") => "[scale] ",
+        _ => "",
+    };
+    format!("[ACT] @{seat} helper pool: {intent}{id} is yours now (size {}, needs {}): {}. Do: {act}. When done, write your whole result \
         (verdict lines, evidence) to {} in ONE write; the pool closes {id} and hands it to {lead}, or close it yourself: fab task \
         close {id} <one line>. The next row comes by itself; no need to ask.", row.size().map_or("None".into(), |s| s.to_string()),
         if needs.is_empty() { "nothing special" } else { &needs }, squeeze(row.str("title").unwrap_or("")).chars().take(200).collect::<String>(),

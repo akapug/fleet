@@ -92,9 +92,13 @@ pub struct Assignment {
     pub assigned_at: f64,
 }
 
+/// The words every typed assignment line opens with: the stop guard (fleetd-hooks away_ending, away.ending_refuses_idle_act)
+/// reads a prompt carrying them as an act owed this turn.
+pub const LINE_LEAD: &str = "start your open assignment";
+
 /// The one fixed line the door types (it adds `[from seat-events] `): a task row's title or the ask's own owed line.
 pub fn line(a: &Assignment) -> String {
-    format!("start your open assignment {}: {}", a.id, a.title)
+    format!("{LINE_LEAD} {}: {}", a.id, a.title)
 }
 
 /// One seat a sweep types to this pass.

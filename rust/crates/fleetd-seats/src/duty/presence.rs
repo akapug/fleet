@@ -159,7 +159,7 @@ pub(super) fn agentmint_on_add(duty: &SeatsDuty, register: &Register, seat: &str
     let knobs = match agentmint_knobs(duty) {
         Ok(knobs) if !knobs.mint_on_add => return,
         Ok(knobs) => knobs,
-        Err(why) => return answer.notes.push(format!("agentmint: {seat} is not an agent on the agent service: {why}; the seat is added")),
+        Err(why) => return answer.notes.push(format!("agentmint: {seat} is not an agent on the agent service: {why}; the seat is added, and `fleet seat agent-mint {seat}` mints it once that reads")),
     };
     let minted = register.names().map_err(|e| format!("the register does not read ({e})"))
         .and_then(|others| crate::agentmint::mint(&duty.global_dir, seat, record, &others, &knobs, &mut crate::agentmint::OwnerSlot::default()));
@@ -226,7 +226,7 @@ fn agentmint_face(duty: &SeatsDuty, seat: &str, face: Option<&str>, answer: &mut
         Ok(knobs) => match crate::agentmint::mirror_face(&duty.global_dir, seat, &record, &face, &knobs) {
             None => {}
             Some(Ok(line)) => answer.lines.push(line),
-            Some(Err(why)) => answer.notes.push(why),
+            Some(Err(why)) => answer.notes.push(format!("{why}; `fleet seat agent-mint --faces {seat}` sends it again")),
         },
         Err(why) => answer.notes.push(not_sent(why)),
     }

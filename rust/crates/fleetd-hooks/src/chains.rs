@@ -16,7 +16,7 @@ use std::time::Instant;
 use fleetd_infra::json;
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::apart::{
     ApartEngine, ApartLimits, ApartStats, ApartTracker, DEFAULT_POOL_SIZE, POOL_SIZE_KEY,
@@ -560,6 +560,11 @@ impl ProductionRuleHost {
         self.live_settings.current()
     }
 
+    /// Shared live-invalidating settings handle for slow-lane after-work closures.
+    pub(crate) fn live_settings_handle(&self) -> Arc<crate::facts::LiveSettings> {
+        Arc::clone(&self.live_settings)
+    }
+
     /// `(once_per_context, inject.pinned_redeliver_every_turns)` for `seat` under the live settings
     /// (`inject.pinned_once_per_context`, `inject.pinned_once_per_context_seats`, `inject.pinned_redeliver_every_turns`),
     /// so `fleet settings set` flips any of them without a restart: the prompt chain and the agy wake both ask
@@ -649,6 +654,9 @@ impl ProductionRuleHost {
         }
 
         let event = call.event();
+        // The spawn door's lane reservation this call took, if any: carried to the answer's settlement so the
+        // subagent's own record, not a TTL, frees it (crate::spawnreserve, step 1 below).
+        let mut lane_reservation: Option<ValidatedEffect> = None;
         // The seat the caller's key proves (crate::Bound, set once by the duty), by name.
         let proved = call.bound().map(|b| b.seat.as_str());
         let scalars = Scalars::of_call(call);
@@ -681,6 +689,31 @@ impl ProductionRuleHost {
                     hint: None,
                 }));
             }
+            let (reservation, refusal) = self.reserve_spawn_lane(call, proved);
+            if let Some(refusal) = refusal {
+                return Ok(Ok(EvaluatedCall {
+                    judgment: Judgment {
+                        verdict: Verdict::Refuse { reason: refusal },
+                        notes: Vec::new(),
+                    },
+                    call_id: call_id.to_string(),
+                    effects_committed: 0,
+                    // A refused launch's take is dropped too (settle::answered releases on either outcome).
+                    after: reservation.into_iter().collect(),
+                    rung_timings: vec![RungTiming {
+                        id: SPAWN_GUARD.to_string(),
+                        wall_ms: 0.0,
+                        read_bytes: 0,
+                    }],
+                    friction: crate::settle::friction::Tally {
+                        seat: self.friction_seat(call),
+                        ..crate::settle::friction::Tally::refused(SPAWN_GUARD, &self.config.effective_bypass_prefix())
+                    },
+                    deferred: Vec::new(),
+                    hint: None,
+                }));
+            }
+            lane_reservation = reservation;
         }
 
         if event == Event::UserPromptSubmit {
@@ -816,6 +849,9 @@ impl ProductionRuleHost {
 
         // What the fact readers staged for after the answer (a carried power-compact fold's consumption) rides with it.
         after.extend(call.take_staged());
+        // The spawn's lane reservation is released once this answer has left, whatever the batch said: it is the
+        // run's own take, not a rule's effect (crate::spawnreserve).
+        after.extend(lane_reservation);
 
         // 4. Compose the hosted answers into a whole-hook Judgment via the single composer.
         let compose_opts = ComposeOptions {
@@ -882,16 +918,78 @@ impl ProductionRuleHost {
         match event {
             Event::UserPromptSubmit => {
                 let prompt = call.payload().get("prompt").and_then(Value::as_str).unwrap_or("");
-                if crate::settle::prompt::bg_result(prompt) {
-                    if matches!(judgment.verdict, Verdict::Allow { .. }) && !after.iter().any(|e| e.op == "consume_note") {
-                        judgment.notes.clear();
-                    }
-                } else if let Some(note) = fence_note {
+                let bg_held = crate::settle::prompt::bg_result(prompt)
+                    && matches!(judgment.verdict, Verdict::Allow { .. })
+                    && !after.iter().any(|e| e.op == "consume_note");
+                if let Some(note) = fence_note.filter(|_| !crate::settle::prompt::bg_result(prompt)) {
                     judgment.notes.insert(0, note);
                 }
+                // AGY post-CHECKPOINT power-compaction owner-words carry (routed agy:PreInvocation -> UserPromptSubmit):
+                // runs BEFORE prompt enrichment with beside=0 so owner words always win the full inline_max_bytes cap
+                // untouched, and pinned rules yield behind them when the remaining room cannot hold them whole.
+                let agy_carry = if matches!(judgment.verdict, Verdict::Allow { .. }) {
+                    let agy_conv = call
+                        .payload()
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let bound_mismatch = call
+                        .bound()
+                        .and_then(|b| b.session.as_deref())
+                        .is_some_and(|s| Some(s) != agy_conv);
+                    let agy_sidechain = ["agent_id", "agentId", "isSidechain"]
+                        .iter()
+                        .any(|k| call.payload().get(*k).is_some_and(crate::facts::truthy));
+                    if agy_conv.is_some()
+                        && !bound_mismatch
+                        && !agy_sidechain
+                        && !self.is_stamped_machine(call)
+                    {
+                        let seat = self.call_seat(call);
+                        let live = self.live_settings();
+                        let knobs = crate::powercompact::Knobs::new(&self.config.global_dir, &live)
+                            .with_state_root(self.config.front_state_root());
+                        if knobs.enabled(environ, seat.as_deref()) {
+                            let checkpoint = crate::adapters::agy_transcript_checkpoint(call.payload());
+                            let inline_max = knobs.inline_max_bytes(seat.as_deref());
+                            crate::powercompact::agy_checkpoint_carry(
+                                &self.config.global_dir,
+                                Some(self.config.front_state_root()),
+                                &live,
+                                environ,
+                                call.payload(),
+                                seat.as_deref(),
+                                checkpoint,
+                                0,
+                            )
+                            .map(|block| (block, inline_max))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let agy_carry_remaining = agy_carry.as_ref().and_then(|(c, inline_max)| {
+                    (*inline_max > 0).then(|| inline_max.saturating_sub(c.len().saturating_add(2)))
+                });
                 // The lanes' sample rides the answer to its settlement, which writes the prompt's ledgers.
-                let rendered = self.enrich_user_prompt_submit(call, &mut judgment)?;
+                let rendered = self.enrich_user_prompt_submit(call, &mut judgment, agy_carry_remaining)?;
                 self.mood_ask_short(&mut judgment, rendered.seat.as_deref());
+                if bg_held {
+                    const BG_DEFAULT: usize = 480;
+                    let budget = match self.config.setting_usize("inject.bg_result_budget", BG_DEFAULT) {
+                        0 => BG_DEFAULT,
+                        n => n,
+                    };
+                    let chat_dir = self.call_chat_dir(call.peer_environ().unwrap_or(&self.config.environ));
+                    if let Some(notice) = crate::prompt_lanes::posture_lane(&self.config.global_dir, Some(&chat_dir), budget) {
+                        judgment.notes.insert(0, notice);
+                    }
+                    crate::prompt_lanes::keep_directives_within(&mut judgment.notes, budget, "inject.bg_result_budget");
+                }
                 if let Some(past) = rendered.posture_over_budget {
                     after.extend(crate::hooktext::over_budget_effect(
                         "away",
@@ -902,36 +1000,8 @@ impl ProductionRuleHost {
                 after.extend(rendered.effect());
                 // `end_of_turn.hints`: the Stop's one line rides this prompt as a note, spent by its settlement.
                 if matches!(judgment.verdict, Verdict::Allow { .. }) {
-                    // AGY post-CHECKPOINT power-compaction owner-words carry (routed agy:PreInvocation -> UserPromptSubmit):
-                    // runs independently of `inject.enabled` / `inject.max_bytes`, capped by `inline_max_bytes`.
-                    let agy_conv = call
-                        .payload()
-                        .get("conversationId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty());
-                    let bound_mismatch = call
-                        .bound()
-                        .and_then(|b| b.session.as_deref())
-                        .is_some_and(|s| Some(s) != agy_conv);
-                    if agy_conv.is_some() && !bound_mismatch && !self.is_sub32b_or_stamped_machine(call) {
-                        let live = self.live_settings();
-                        if crate::powercompact::Knobs::new(&self.config.global_dir, &live)
-                            .enabled(environ, rendered.seat.as_deref())
-                        {
-                            let checkpoint = crate::adapters::agy_transcript_checkpoint(call.payload());
-                            let beside: usize = judgment.notes.iter().map(|n| n.len() + 2).sum();
-                            if let Some(carry) = crate::powercompact::agy_checkpoint_carry(
-                                &self.config.global_dir,
-                                &live,
-                                environ,
-                                call.payload(),
-                                rendered.seat.as_deref(),
-                                checkpoint,
-                                beside,
-                            ) {
-                                judgment.notes.push(carry);
-                            }
-                        }
+                    if let Some((carry, _)) = agy_carry {
+                        judgment.notes.insert(0, carry);
                     }
                     crate::settle::endturn::deliver(
                         &self.config.global_dir,
@@ -951,7 +1021,8 @@ impl ProductionRuleHost {
                 if let crate::powercompact::CallerSeat::Seat(seat) =
                     crate::powercompact::caller_seat(call.bound(), session, || self.compact_seat(call, environ))
                 {
-                    let (hint, mut capture) = crate::powercompact::precompact(
+                    let (hint, mut capture) = crate::powercompact::precompact_in(
+                        Some(self.config.front_state_root()),
                         &self.config.global_dir,
                         &self.config.settings,
                         environ,
@@ -1042,9 +1113,10 @@ impl ProductionRuleHost {
                 if matches!(judgment.verdict, Verdict::Allow { .. }) {
                     let seat = self.call_seat(call);
                     let now = UtcTimestamp::now().map_or(0, |t| t.unix_parts().0);
+                    let settings = self.live_settings();
                     if let Some(reason) = crate::away_ending::stop_ending(
                         &self.config.global_dir,
-                        &self.config.settings,
+                        &settings,
                         environ,
                         call.payload(),
                         seat.as_deref(),
@@ -1269,6 +1341,115 @@ impl ProductionRuleHost {
         }
     }
 
+    /// The seat's cap as `subagent_cap.ts` reads it (`subagent_cap.limit`): `None` when it does not read (the rule
+    /// defers), or when it reads 0 (a walled pool: the rule refuses with its own words, so this guard takes no lane
+    /// ahead of it).
+    fn spawn_reserve_limit(&self, call: &Call, seat: Option<&str>) -> Option<i64> {
+        let seat = seat.filter(|s| !s.is_empty())?;
+        // The takes live under the front's bound state root, the one this guard's census counts from (census_live).
+        let reserve_root = self.config.fallback_root.get().cloned();
+        let mut host = self.fact_host(call, reserve_root.as_deref());
+        let mut ask = |fact: &str| host.read(fact, &Value::String(seat.to_owned())).ok();
+        let limit = ask("subagent_cap.limit")?;
+        if limit.get("not_moved").is_some() {
+            return None;
+        }
+        let cap = limit.get("limit").and_then(Value::as_i64)?;
+        if ask("subagent_cap.qualification").is_some_and(|qual| qual.get("cap").and_then(Value::as_i64) == Some(0)) {
+            return None;
+        }
+        Some(cap)
+    }
+
+    /// The fact host of this call, as the hosted rules read it: every live reader and every fact another duty serves.
+    fn fact_host(&self, call: &Call, reserve_root: Option<&Path>) -> crate::facts::CallFactHost {
+        let ctx = crate::facts::LiveFactContext::new(
+            self.config.global_dir.clone(),
+            self.config.state_root.clone(),
+            Scalars::of_call(call),
+            call.payload().clone(),
+            call.peer_environ().unwrap_or(&self.config.environ).clone(),
+            self.config.settings.clone(),
+            Arc::new(self.config.fact_caps.clone()),
+            None,
+        );
+        let ctx = match reserve_root {
+            Some(root) => ctx.with_reserve_root(root),
+            None => ctx,
+        };
+        let ctx = Arc::new(ctx);
+        let mut host = crate::facts::CallFactHost::with_live_readers(ctx);
+        let payload = Value::Object(call.payload().clone());
+        for (name, read) in &self.config.external_facts {
+            let (read, payload) = (Arc::clone(read), payload.clone());
+            host.register_reader(name.as_str(), Box::new(move |args: &Value| read(args, &payload)));
+        }
+        host
+    }
+
+    /// One lane of a spawn, taken before the hosted batch: `(the release owed, the refusal)`.
+    ///
+    /// The take is exclusive under the record's one lock (`spawnreserve::reserve`), so N launches started at once
+    /// take N different lanes and the last one past the cap is refused here. `live` is the disk count ONLY: the takes
+    /// are what this guard adds to it, and the census a rule reads counts them too (`census::Knobs::reserving`), so
+    /// both instruments judge the same number.
+    fn reserve_spawn_lane(&self, call: &Call, seat: Option<&str>) -> (Option<ValidatedEffect>, Option<String>) {
+        let payload = call.payload();
+        let Some(tool) = payload.get("tool_name").and_then(Value::as_str) else { return (None, None) };
+        if !SPAWN_TOOLS.contains(&tool) {
+            return (None, None);
+        }
+        let (on, ttl) = crate::spawnreserve::knobs(&self.config.settings);
+        if !on {
+            return (None, None);
+        }
+        let Some(cap) = self.spawn_reserve_limit(call, seat) else { return (None, None) };
+        let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+        // The census is sampled INSIDE the record's lock (the closure below), so the count the decision uses is the
+        // one at the decision: a count sampled before the lock can go stale while another launch's record appears.
+        let mut sampled: Option<Option<i64>> = None;
+        let census = || {
+            *sampled.get_or_insert_with(|| self.census_live(call, cap))
+        };
+        let outcome = crate::spawnreserve::reserve(&self.config.state_root, cap, census, payload, seat, ttl, now);
+        let live = sampled.flatten().unwrap_or(0).max(0);
+        match outcome {
+            Ok(Some(take)) => {
+                let mut args = Map::new();
+                args.insert("id".to_string(), Value::String(take.id));
+                let effect = ValidatedEffect { op: "spawn_reservation".to_string(), args };
+                (Some(effect), None)
+            }
+            // A census that did not read is the rule's own unread case: it admits with a note, never a refusal here.
+            Ok(None) if sampled.flatten().is_none() => (None, None),
+            Ok(None) => {
+                let reason = if live >= cap {
+                    format!(
+                        "subagent cap (spawn): seat {} has {live} live subagent(s) (subagents on disk and launch reservations), cap {cap}: this spawn would make {}, over the cap [source: subagent_cap.limit]. Drain existing children through land; kill none.",
+                        seat.unwrap_or("?"),
+                        live.saturating_add(1),
+                    )
+                } else {
+                    format!(
+                        "subagent cap (spawn): seat {} cannot reserve this launch ({live} live on disk): its tool id is already reserved or in-flight launches fill cap {cap} [source: subagent_cap.limit]. Drain existing children through land; kill none.",
+                        seat.unwrap_or("?"),
+                    )
+                };
+                (None, Some(reason))
+            }
+            // Fail open: a record that does not read or lock admits unreserved, never a refusal.
+            Err(_) => (None, None),
+        }
+    }
+
+    /// The hook fact reads the disk census. The reservation adds this seat's outstanding takes under lock;
+    /// the planner's separate free-slots memo uses `Knobs::reserving` to include them itself.
+    fn census_live(&self, call: &Call, cap: i64) -> Option<i64> {
+        self.fact_host(call, None).read("subagents.live", &json!({"enough": cap})).ok()
+            .and_then(|v| v.get("live").and_then(Value::as_i64))
+            .filter(|n| *n >= 0)
+    }
+
     fn commit_effects(
         &self,
         call_id: &str,
@@ -1354,175 +1535,9 @@ impl ProductionRuleHost {
         if hook_prompt(call.payload(), prompt, &self.config.global_dir, &settings) != HookPrompt::Owner {
             return None;
         }
-        // The ask gate: a `?` or a whole word of `repeat.ask_words` (a greeting or a thank-you carries neither).
-        let ask_words: Vec<String> = knob("repeat.ask_words")
-            .and_then(Value::as_array)
-            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_lowercase).collect())
-            .unwrap_or_else(|| {
-                crate::facts::catalog_default("repeat.ask_words")
-                    .and_then(Value::as_array)
-                    .map(|list| list.iter().filter_map(Value::as_str).map(str::to_lowercase).collect())
-                    .unwrap_or_default()
-            });
-        let lower = prompt.to_lowercase();
-        let mut prompt_tokens: std::collections::BTreeSet<String> = lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_string)
-            .collect();
-        // Also recognize apostrophe-collapsed contractions ("don't" -> "dont", "let's" -> "lets").
-        for raw in lower.split(|c: char| !c.is_alphanumeric() && c != '\'') {
-            if raw.contains('\'') {
-                let collapsed: String = raw.chars().filter(|&c| c != '\'').collect();
-                if !collapsed.is_empty() {
-                    prompt_tokens.insert(collapsed);
-                }
-            }
-        }
-        let folded_prompt = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-        let is_ask = prompt.contains('?')
-            || ask_words.iter().any(|w| {
-                let w = w.trim();
-                if w.is_empty() {
-                    false
-                } else if w.contains(char::is_whitespace) {
-                    let phrase = w.split_whitespace().collect::<Vec<_>>().join(" ");
-                    folded_prompt.split(&phrase).count() > 1
-                } else {
-                    prompt_tokens.contains(w)
-                }
-            });
-        if !is_ask {
-            return None;
-        }
         // The task ledger the duty 8 resident owns (`HooksDuty::with_friction_tasks`); unbound: quiet.
         let tasks = self.config.tasks.get()?;
-        let origins = knob("repeat.origins")
-            .and_then(Value::as_array)
-            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_lowercase).collect::<Vec<_>>())
-            .unwrap_or_else(|| {
-                crate::facts::catalog_default("repeat.origins")
-                    .and_then(Value::as_array)
-                    .map(|list| list.iter().filter_map(Value::as_str).map(str::to_lowercase).collect::<Vec<_>>())
-                    .unwrap_or_else(|| vec!["owner".to_string()])
-            });
-        let min_terms = knob("repeat.min_terms").and_then(Value::as_u64).unwrap_or(2).clamp(1, 8) as usize;
-        let min_title_terms = knob("repeat.min_title_terms").and_then(Value::as_u64).unwrap_or(1).clamp(0, 5) as usize;
-        let max_terms = knob("repeat.max_terms").and_then(Value::as_u64).unwrap_or(3).clamp(1, 8) as usize;
-        let max_rows = knob("repeat.max_rows").and_then(Value::as_u64).unwrap_or(2).clamp(1, 5) as usize;
-        let max_df = knob("repeat.max_df").and_then(Value::as_u64).unwrap_or(1000).clamp(1, 1_000_000) as usize;
-        let quote_chars = knob("repeat.quote_chars").and_then(Value::as_u64).unwrap_or(70).clamp(20, 300) as usize;
-        // The owner's prompt's topic words: lowercased, punctuation split, stopwords out, attested in
-        // 1..=max_df ledger rows, rarest first, capped at `max_terms`. A row must carry at least
-        // `min_terms` of them overall (title, next, note or comments) and `min_title_terms` in its title.
-        let stop = [
-            "the", "a", "an", "is", "are", "was", "were", "be", "been", "being", "do", "does", "did",
-            "have", "has", "had", "will", "would", "could", "should", "can", "may", "might", "must",
-            "shall", "of", "in", "on", "at", "to", "for", "with", "by", "from", "as", "into", "onto",
-            "and", "or", "not", "no", "nor", "but", "so", "yet", "both", "either", "each", "all",
-            "some", "any", "every", "this", "that", "these", "those", "it", "its", "we", "our", "us",
-            "you", "your", "i", "me", "my", "he", "she", "they", "them", "his", "her", "there",
-            "here", "when", "where", "why", "how", "what", "which", "who", "whom", "whose", "still",
-            "please", "pls", "let", "lets", "get", "got", "make", "made", "need", "needs", "want",
-            "wants", "try", "keep", "show", "tell", "give", "use", "look", "let's",
-        ];
-        let words: Vec<String> = lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.chars().count() > 1 && !stop.contains(w))
-            .map(str::to_string)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if words.is_empty() {
-            return None;
-        }
-        // Single-pass, zero-row-clone scan across the task ledger for df and origin-allowed candidates.
-        let (dfs, candidates) = tasks.scan_repeat_candidates(&origins, &words).ok()?;
-        let mut attested: Vec<(usize, usize)> = dfs
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, df)| df >= 1 && df <= max_df)
-            .map(|(i, df)| (df, i))
-            .collect();
-        attested.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| words[a.1].cmp(&words[b.1])));
-        let topic: std::collections::BTreeSet<usize> = attested
-            .into_iter()
-            .take(max_terms)
-            .map(|(_, i)| i)
-            .collect();
-        if topic.len() < min_terms {
-            return None;
-        }
-        // Score origin-allowed candidates on overlap with the prompt's attested topic words.
-        let mut scored: Vec<(usize, usize, f64, String, bool, String)> = Vec::new();
-        for cand in candidates {
-            let overall = cand.overall_hits.iter().filter(|i| topic.contains(i)).count();
-            let in_title = cand.title_hits.iter().filter(|i| topic.contains(i)).count();
-            if overall < min_terms || in_title < min_title_terms {
-                continue;
-            }
-            scored.push((overall, in_title, cand.touched, cand.id, cand.closed, cand.title));
-        }
-        if scored.is_empty() {
-            return None;
-        }
-        // Best first: most topic words overall, then most in the title, then most recently touched, then id.
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.cmp(&a.1))
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| b.3.cmp(&a.3))
-        });
-        let mut named: Vec<_> = scored.into_iter().take(max_rows).collect();
-        // The reask: the best OPEN match (an open row asked again is the live repeat); failing that, the
-        // best closed match is reopened (closed but he asked again = it was not done). Name it first.
-        if let Some(open_pos) = named.iter().position(|(_, _, _, _, closed, _)| !*closed) {
-            if open_pos > 0 {
-                let open_row = named.remove(open_pos);
-                named.insert(0, open_row);
-            }
-        }
-        let quote = |raw: &str| -> String {
-            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            if collapsed.chars().count() <= quote_chars {
-                collapsed
-            } else {
-                let cut: String = collapsed.chars().take(quote_chars.saturating_sub(1)).collect();
-                format!("{cut}…")
-            }
-        };
-        let by = seat.unwrap_or("owner");
-        let prompt_note = quote(prompt);
-        let reask_result = tasks.reask_owner_repeat(&named[0].3, by, &prompt_note);
-        let mut line = String::from("You've been here before: ");
-        let mut parts = Vec::new();
-        for (rank, (_, _, _, id, closed, title)) in named.iter().enumerate() {
-            let tail = if rank == 0 {
-                match &reask_result {
-                    Ok(Some(_)) => {
-                        if *closed { " (reopened, driver paged)" } else { " (re-asked, driver paged)" }
-                    }
-                    Ok(None) => {
-                        if *closed { " (reopened)" } else { " (re-asked)" }
-                    }
-                    Err(_) => {
-                        if *closed { " (done)" } else { "" }
-                    }
-                }
-            } else if *closed {
-                " (done)"
-            } else {
-                ""
-            };
-            let q = quote(title);
-            if q.is_empty() {
-                parts.push(format!("{id}{tail}"));
-            } else {
-                parts.push(format!("{id}: {q}{tail}"));
-            }
-        }
-        line.push_str(&parts.join("; "));
-        Some(line)
+        tasks.repeat_line(prompt, seat.unwrap_or("owner"), None, &|key| knob(key).cloned())
     }
 
     fn mood_ask_short(&self, judgment: &mut Judgment, seat: Option<&str>) {
@@ -1545,6 +1560,7 @@ impl ProductionRuleHost {
         &self,
         call: &Call,
         judgment: &mut Judgment,
+        agy_carry_remaining: Option<usize>,
     ) -> Result<crate::settle::prompt::Rendered, EvaluationError> {
         let prompt = call
             .payload()
@@ -1576,7 +1592,7 @@ impl ProductionRuleHost {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !self.prompt_enrichment_allowed(call, prompt, inject_enabled) {
-            if !self.is_sub32b_or_stamped_machine(call) {
+            if !self.is_stamped_machine(call) {
                 let posture_budget = self.config.setting_usize("inject.posture_budget", 200);
                 let session = call.payload().get("session_id").and_then(Value::as_str);
                 let ending = crate::prompt_lanes::ending_lane(
@@ -1635,6 +1651,7 @@ impl ProductionRuleHost {
         let repeat_line = self.repeat_detector_line(call, prompt, rendered.seat.as_deref());
 
         let mut pinned_block: Option<(String, String)> = None;
+        let mut pinned_delivered_ids: Vec<String> = Vec::new();
         let mut pinned_in_context = false;
         if keep("store") {
             if let Some(mut lane) = self.lane.build_pinned_lane(project.as_deref()) {
@@ -1662,54 +1679,59 @@ impl ProductionRuleHost {
                 let lines = render_pinned(&admitted, &pinned_cfg);
                 if !lines.is_empty() {
                     let text = lines.join("\n");
-                    let digest = crate::settle::prompt::pinned_digest(&text);
-                    let (once_per_context, redeliver_every_turns) =
-                        self.pinned_delivery_policy_for_seat(rendered.seat.as_deref());
-                    let agy_checkpoint = call
-                        .payload
-                        .get("conversationId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .and_then(|_| crate::adapters::agy_transcript_checkpoint(&call.payload));
-                    let already_heard = once_per_context
-                        && session
+                    let deferred_by_carry = agy_carry_remaining.is_some_and(|room| text.len() > room);
+                    if !deferred_by_carry {
+                        let digest = crate::settle::prompt::pinned_digest(&text);
+                        let (once_per_context, redeliver_every_turns) =
+                            self.pinned_delivery_policy_for_seat(rendered.seat.as_deref());
+                        let agy_checkpoint = call
+                            .payload
+                            .get("conversationId")
+                            .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
-                            .is_some_and(|sid| {
-                                match crate::settle::prompt::heard_pinned(&seen_dir, sid) {
-                                    Ok(Some(ref prior)) if prior.checkpoint_crossed(agy_checkpoint) => {
-                                        let _removed_seen = crate::sessionstart::forget_seen_only(
-                                            &self.config.global_dir,
-                                            &self.config.settings,
-                                            home,
-                                            sid,
-                                        );
-                                        false
+                            .and_then(|_| crate::adapters::agy_transcript_checkpoint(&call.payload));
+                        let already_heard = once_per_context
+                            && session
+                                .filter(|s| !s.is_empty())
+                                .is_some_and(|sid| {
+                                    match crate::settle::prompt::heard_pinned(&seen_dir, sid) {
+                                        Ok(Some(ref prior)) if prior.checkpoint_crossed(agy_checkpoint) => {
+                                            let _removed_seen = crate::sessionstart::forget_seen_only(
+                                                &self.config.global_dir,
+                                                &self.config.settings,
+                                                home,
+                                                sid,
+                                            );
+                                            false
+                                        }
+                                        Ok(Some(ref prior)) => prior.is_fresh(&digest, redeliver_every_turns),
+                                        _ => false,
                                     }
-                                    Ok(Some(ref prior)) => prior.is_fresh(&digest, redeliver_every_turns),
-                                    _ => false,
-                                }
-                            });
-                    if already_heard {
-                        pinned_in_context = true;
-                        rendered.in_context = rendered.in_context.saturating_add(delivered_ids.len());
-                    } else {
-                        if let Some(crate::adapters::AgyTranscriptCheckpoint::Read {
-                            latest_checkpoint,
-                            latest_step,
-                            ..
-                        }) = agy_checkpoint
-                        {
-                            rendered.pinned_checkpoint = latest_checkpoint.filter(|t| *t > 0);
-                            rendered.pinned_step = latest_step.filter(|t| *t >= 0);
+                                });
+                        if already_heard {
+                            pinned_in_context = true;
+                            rendered.in_context = rendered.in_context.saturating_add(delivered_ids.len());
+                        } else {
+                            if let Some(crate::adapters::AgyTranscriptCheckpoint::Read {
+                                latest_checkpoint,
+                                latest_step,
+                                ..
+                            }) = agy_checkpoint
+                            {
+                                rendered.pinned_checkpoint = latest_checkpoint.filter(|t| *t > 0);
+                                rendered.pinned_step = latest_step.filter(|t| *t >= 0);
+                            }
+                            rendered.fired.extend(delivered_ids.iter().cloned());
+                            pinned_delivered_ids = delivered_ids;
+                            pinned_block = Some((text, digest));
                         }
-                        rendered.fired.extend(delivered_ids);
-                        pinned_block = Some((text, digest));
                     }
                 }
             }
         }
 
         let mut jit_block: Option<String> = None;
+        let mut jit_candidate_lines: Vec<(String, String)> = Vec::new();
         if keep("store") && !prompt.trim().is_empty() {
             if let (Some(store_dir), Some(now)) = (self.config.store_dir.as_deref(), UtcTimestamp::now()) {
                 let store_wall = crate::heldwall::step_wall(
@@ -1800,11 +1822,13 @@ impl ProductionRuleHost {
                                     BudgetLane::Jit => c.typed_id.clone(),
                                 }),
                         );
-                        let mut jit_lines: Vec<String> = composed
-                            .kept
-                            .into_iter()
-                            .filter_map(|i| text_by_id.remove(&i.id))
-                            .collect();
+                        let mut jit_lines: Vec<String> = Vec::new();
+                        for item in composed.kept {
+                            if let Some(line) = text_by_id.remove(&item.id) {
+                                jit_candidate_lines.push((item.id, line.clone()));
+                                jit_lines.push(line);
+                            }
+                        }
                         if let Some(marker) = budget_marker(&composed.cut, inject_cfg) {
                             jit_lines.push(marker);
                         }
@@ -1834,16 +1858,19 @@ impl ProductionRuleHost {
 
         // 3. Reflex, owner posture (plus ghost-tip pilot), and bones state pulse lanes (`gap-prompt-lanes-every-harness`).
         let arrival_kind = crate::prompt_lanes::classify_prompt_arrival(call.payload(), prompt);
-        let mut reflex_block = if keep("reflex") {
-            crate::prompt_lanes::reflex_lane_for_arrival(
+        let (mut reflex_block, reflex_candidate_lines) = if keep("reflex") {
+            match crate::prompt_lanes::reflex_lane_items_for_arrival(
                 &self.config.global_dir,
                 project.as_deref(),
                 prompt,
                 Some(arrival_kind),
                 reflex_budget,
-            )
+            ) {
+                Some((block, items)) => (Some(block), items),
+                None => (None, Vec::new()),
+            }
         } else {
-            None
+            (None, Vec::new())
         };
         let chat_dir = environ
             .get("FLEET_CHAT_DIR")
@@ -1971,30 +1998,32 @@ impl ProductionRuleHost {
             None
         };
 
-        // Bound non-pinned arrival lanes (`jit`, `reflex`, `state`) by `inject.prompt_budget - pinned_bytes`
-        // and the seat's own `inject.window_cap_ladder` tier when resolved (posture stays outside prompt_budget).
+        // Bound non-pinned arrival lanes (`state` first, then `reflex`, then `jit`) by `inject.prompt_budget - pinned_bytes`
+        // and the seat's own prose budget (`inject.prose_budget_by`, else its `inject.window_cap_ladder` tier); the owner's
+        // posture stays outside both. A lane the bound cuts or drops is named in the fire log as `lane:<name>` under
+        // `withheld.budget`: a seat at its budget is a finding (bloat), never a silent loss.
         let pinned_bytes = pinned_block.as_ref().map_or(0, |(p, _)| p.len());
-        let seat_win = crate::inject_format::seat_window_tokens(
+        let mut arrival_limit = crate::inject_format::seat_prose_budget(
             &self.config.global_dir,
             &self.config.settings,
             environ,
             rendered.seat.as_deref(),
         );
-        let mut arrival_limit: Option<usize> = seat_win.map(|w| {
-            crate::inject_format::window_cap(&self.config.settings, Some(w), usize::MAX)
-        });
         if prompt_budget > 0 {
             let rem = prompt_budget.saturating_sub(pinned_bytes);
             arrival_limit = Some(arrival_limit.map_or(rem, |c| c.min(rem)));
         }
         if let Some(limit) = arrival_limit {
             let mut used = 0usize;
-            for slot in [&mut state_block, &mut reflex_block, &mut jit_block] {
+            for (name, slot) in [("state", &mut state_block), ("reflex", &mut reflex_block), ("jit", &mut jit_block)] {
                 if let Some(text) = slot.as_ref() {
                     let room = limit.saturating_sub(used);
                     if text.len() <= room {
                         used += text.len();
-                    } else if room == 0 {
+                        continue;
+                    }
+                    rendered.withheld_budget.push(format!("lane:{name}"));
+                    if room == 0 {
                         *slot = None;
                     } else {
                         let cut = crate::prompt_lanes::join_within_budget(std::slice::from_ref(text), room);
@@ -2031,9 +2060,32 @@ impl ProductionRuleHost {
         if let Some((lane, digest)) = pinned_block {
             rendered.pinned = lane.len();
             rendered.pinned_block = Some(digest);
+            rendered.fired_pinned = pinned_delivered_ids;
             judgment.notes.push(lane);
         }
+        // The first-turn message after a compaction (crate::powercompact::practices): the practices, and the rules restore
+        // when the start's answer had no room for it, staged by SessionStart(compact) so they ride IN ADDITION to the
+        // owner words that answer holds. Its own section, each part under its own budget and outside inject.max_bytes;
+        // said once: settlement removes it when this answer has left with it.
+        if inject_enabled {
+            let staged = session
+                .filter(|s| !s.is_empty())
+                .and_then(|sid| self.config.fallback_root.get().and_then(|root| crate::powercompact::pending_first_turn(root, sid)));
+            if let Some((digest, text)) = staged {
+                rendered.first_turn = Some(digest);
+                judgment.notes.push(text);
+            }
+        }
         if let Some(lane) = reflex_block {
+            let delivered_lines: BTreeSet<&str> = lane.lines().collect();
+            for (id, line) in &reflex_candidate_lines {
+                if delivered_lines.contains(line.as_str()) {
+                    rendered.fired_reflex.push(id.clone());
+                    rendered
+                        .score_candidates
+                        .push((format!("reflex:{id}"), crate::fireobserve::note(line)));
+                }
+            }
             rendered.reflex = lane.len();
             judgment.notes.push(lane);
         }
@@ -2052,6 +2104,17 @@ impl ProductionRuleHost {
             judgment.notes.push(lane);
         }
         if let Some(lane) = jit_block {
+            let delivered_lines: BTreeSet<&str> = lane.lines().collect();
+            let mut jit_scores = Vec::new();
+            for (id, line) in &jit_candidate_lines {
+                if delivered_lines.contains(line.as_str()) {
+                    rendered.fired_jit.push(id.clone());
+                    jit_scores.push((id.clone(), crate::fireobserve::note(line)));
+                }
+            }
+            // Place JIT candidates ahead of reflex candidates, preserving delivery order.
+            jit_scores.extend(rendered.score_candidates);
+            rendered.score_candidates = jit_scores;
             rendered.jit = lane.len();
             judgment.notes.push(lane);
         }
@@ -2074,16 +2137,7 @@ impl ProductionRuleHost {
         Ok(rendered)
     }
 
-    fn is_sub32b_or_stamped_machine(&self, call: &Call) -> bool {
-        let model = call
-            .harness_words()
-            .get("FLEET_MODEL_FAMILY")
-            .or_else(|| call.peer_environ().unwrap_or(&self.config.environ).get("FLEET_MODEL_FAMILY"))
-            .map(String::as_str)
-            .unwrap_or("");
-        if crate::settle::prompt::local_sub_32b(model) {
-            return true;
-        }
+    fn is_stamped_machine(&self, call: &Call) -> bool {
         const MACHINE_STAMPS: [&str; 7] = [
             "agent_id",
             "agentId",
@@ -2099,7 +2153,7 @@ impl ProductionRuleHost {
     }
 
     fn prompt_enrichment_allowed(&self, call: &Call, prompt: &str, inject_enabled: bool) -> bool {
-        if self.is_sub32b_or_stamped_machine(call) {
+        if self.is_stamped_machine(call) {
             return false;
         }
         if crate::settle::owner_provenance::opens_a_machine_envelope(prompt)
@@ -2492,6 +2546,10 @@ const SPAWN_WIP: &str = "spawn-wip";
 const LEGACY_FENCE: &str = "legacy-fence";
 const IMAGE_READ: &str = "image-read";
 const POST_GUARD: &str = "post-guard";
+/// The spawn door's lane reservation rung (crate::spawnreserve): the guard's own name in a refusal's friction tally.
+const SPAWN_GUARD: &str = "subagent-cap";
+/// The tools that start a subagent, the cap's own subject (`rules/subagent_cap.ts`).
+const SPAWN_TOOLS: [&str; 2] = ["Agent", "Task"];
 
 
 fn normalized_tool_for(event: Event, payload: &Object) -> Option<&str> {
@@ -2578,6 +2636,59 @@ mod failopen_wave4_tests {
         assert!(
             load_pinned_entries_from_file(&link).is_err(),
             "load_pinned_entries_from_file must refuse symlinked pinned file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_ending_reads_live_settings_when_idle_act_toggled_off() {
+        let dir = scratch_dir("stop-live-settings");
+        let session = "sess-stop-live";
+        let settings_path = dir.join("settings.json");
+        fs::write(&settings_path, json!({ "away.ending_mode": "headline" }).to_string()).unwrap();
+
+        let transcript = dir.join(format!("{session}.jsonl"));
+        let wake = json!({
+            "type": "user", "sessionId": session, "isSidechain": false, "promptId": "p-wake",
+            "origin": {"kind": "task-notification", "producer": "session-task"},
+            "timestamp": "2026-12-21T11:26:06Z",
+            "message": {"role": "user", "content": "<task-notification>\n<event>[fleet chat #meld-0 → seat-a @2026-12-21T11:26:06Z] dispatches: (a fleet service, not the owner) [ACT] @seat-a review abc123</event>\n</task-notification>"}
+        });
+        fs::write(&transcript, format!("{wake}\n")).unwrap();
+
+        let mut cfg = ChainConfig::for_global(&dir);
+        cfg.settings = BTreeMap::from([("away.ending_mode".to_string(), json!("headline"))]);
+        let host = ProductionRuleHost::from_parts(cfg, None, None, "test").expect("host");
+
+        let stop_body = serde_json::to_vec(&json!({
+            "session_id": session,
+            "transcript_path": transcript.to_string_lossy(),
+            "last_assistant_message": "ACL82 // idle headline"
+        }))
+        .unwrap();
+        let call1 = Call::decode(Event::Stop, &stop_body).expect("call1");
+        let eval1 = host.evaluate_call(&call1, "stop-live-1", SelectionMode::Full).expect("eval1");
+        assert!(
+            matches!(&eval1.judgment.verdict, Verdict::Refuse { reason } if reason.starts_with("[fleet stop-guard] AWAY(idleact)")),
+            "expected idleact refusal while setting is on, got {:?}",
+            eval1.judgment.verdict
+        );
+
+        // Live-flip away.ending_refuses_idle_act off via atomic settings.json replacement (new inode).
+        let tmp = dir.join("settings.json.tmp");
+        fs::write(
+            &tmp,
+            json!({ "away.ending_mode": "headline", "away.ending_refuses_idle_act": false }).to_string(),
+        )
+        .unwrap();
+        fs::rename(&tmp, &settings_path).unwrap();
+
+        let call2 = Call::decode(Event::Stop, &stop_body).expect("call2");
+        let eval2 = host.evaluate_call(&call2, "stop-live-2", SelectionMode::Full).expect("eval2");
+        assert!(
+            matches!(eval2.judgment.verdict, Verdict::Allow { .. }),
+            "turning away.ending_refuses_idle_act off in settings.json must take effect live, got {:?}",
+            eval2.judgment.verdict
         );
         let _ = fs::remove_dir_all(&dir);
     }

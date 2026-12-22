@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Default 20 in-place console write routes (`fleetd/defaults.d/console.json` `console.write_routes`).
+/// Default 21 in-place console write routes (`fleetd/defaults.d/console.json` `console.write_routes`).
 pub const DEFAULT_WRITE_ROUTES: &[&str] = &[
     "/api/owner/chat",
     "/api/owner/chat/open",
@@ -20,6 +20,7 @@ pub const DEFAULT_WRITE_ROUTES: &[&str] = &[
     "/api/owner/actuators",
     "/api/owner/voice/tts",
     "/api/owner/voice/stt",
+    "/api/owner/voice/eot",
     "/api/decisions/verdict",
     "/api/decisions/comment",
     "/api/decisions/deliver",
@@ -33,33 +34,8 @@ pub const DEFAULT_WRITE_ROUTES: &[&str] = &[
 /// Default chat reactions (`fleetd/defaults.d/console.json` `console.chat_reacts`).
 pub const DEFAULT_CHAT_REACTS: &[&str] = &["👍", "🎉", "🔥", "❤️", "👀"];
 
-pub const DEFAULT_GAUGE_PAGES: &[&str] = &["home", "chat", "health"];
-
-/// Default console residents (`console.residents`). The unit that serves the owner's console.
-pub const DEFAULT_RESIDENTS: &[&str] = &["fleet-fleetd-current"];
-
 /// Default skill homes (`fleetd/defaults.d/console.json` `console.skill_homes`).
 pub const DEFAULT_SKILL_HOMES: &[&str] = &["~/.claude/skills", "~/.claude-homes/*/skills"];
-
-/// Default project skip dirs (`fleetd/defaults.d/console.json` `console.project_skip_dirs`).
-pub const DEFAULT_PROJECT_SKIP_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "target",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "dist",
-    "build",
-    ".next",
-    ".cache",
-    "vendor",
-    ".worktrees",
-    ".worktree",
-];
-
-/// Default burndown ratchet marks (`fleetd/defaults.d/console.json` `console.burndown_marks`).
-pub const DEFAULT_BURNDOWN_MARKS: &[&str] = &["40", "30", "20", "10", "0"];
 
 /// Default ledger projects (`console.ledger_projects`).
 pub const DEFAULT_LEDGER_PROJECTS: &[&str] = &["fleet"];
@@ -170,10 +146,9 @@ settings_struct! {
         lan_name: String = String::new(),
         canonical_host: String = "127.0.0.1".into(),
         port: u16 = 7433,
-        default_port: u16 = 7433,
         tailnet_bind: String = String::new(),
         tailnet_peers: BTreeSet<IpAddr> = BTreeSet::new(),
-        tailnet_retry_s: u64 = 30,
+        owner_logins: Vec<String> = Vec::new(),
         tls: bool = false,
         /// The PEM certificate chain the TLS listener serves, read when `tls` is on.
         tls_cert: String = String::new(),
@@ -188,11 +163,7 @@ settings_struct! {
         chat_reacts: Vec<String> = owned(DEFAULT_CHAT_REACTS),
         notice: String = String::new(),
         timezone: String = String::new(),
-        old_url: String = "http://127.0.0.1:7433/".into(),
-        residents: Vec<String> = owned(DEFAULT_RESIDENTS),
         user_mode: String = "vibecoder".into(),
-        render_worker: String = "off".into(),
-        render_timeout_s: f64 = 2.0,
         max_connections: usize = 32,
         max_header_bytes: usize = 8_192,
         max_request_bytes: usize = 8_192,
@@ -209,11 +180,8 @@ settings_struct! {
         timings_window: usize = 256,
         page_start_grace_s: f64 = 60.0,
         page_window_s: f64 = 1_800.0,
-        gauge_every_s: f64 = 30.0,
-        gauge_pages: Vec<String> = owned(DEFAULT_GAUGE_PAGES),
-        gauge_timeout_s: f64 = 10.0,
         gauge_refresh_after_s: f64 = 600.0,
-        max_memo_entries: usize = 256,
+        max_memo_entries: usize = 2048,
         memo_max_bytes: usize = 134_217_728,
         json_cache_max_bytes: usize = 67_108_864,
         memo_kept_prefixes: Vec<String> = owned(DEFAULT_MEMO_KEPT_PREFIXES),
@@ -229,46 +197,26 @@ settings_struct! {
         chat_presence_s: u64 = 900,
         chat_quiet_days: f64 = 1.0,
         chat_unread_cap: usize = 200,
-        chat_unread_ttl_s: f64 = 30.0,
         chat_ttl_s: f64 = 10.0,
-        answers_shown: usize = 8,
         seats_ttl_s: f64 = 30.0,
         quota_ttl_s: f64 = 60.0,
-        timers_ttl_s: f64 = 60.0,
         vitals_ttl_s: f64 = 60.0,
-        fabd_client_root: String = String::new(),
-        fabd_timeout_s: f64 = 30.0,
         fabd_ttl_s: f64 = 15.0,
-        utilization_read_bytes: usize = 33_554_432,
         utilization_ttl_s: u64 = 30,
-        friction_days: u64 = 7,
-        friction_top: usize = 5,
         slice_turns_shown: usize = 20,
         skill_homes: Vec<String> = owned(DEFAULT_SKILL_HOMES),
-        project_roots: Vec<String> = Vec::new(),
-        project_skip_dirs: Vec<String> = owned(DEFAULT_PROJECT_SKIP_DIRS),
-        usage_history_hours: u64 = 168,
-        usage_history_max_bytes: usize = 33_554_432,
-        usage_history_path: String = "~/.cache/fleet/native-usage-history.jsonl".into(),
         /// `console.node_history_dir`: where example-project's node-history writes history.json and history.html (/node-history).
         node_history_dir: String = "~/.cache/pack-vitals".into(),
         node_history_max_bytes: usize = 67_108_864,
-        storage_max_bytes: usize = 1_048_576,
         sessions_shown: usize = 60,
         sessions_all: usize = 20_000,
-        tray_max: usize = 12,
+        /// `console.tray_max`: the most sessions the Sessions page's launch tray holds.
+        tray_max: usize = 20,
         sessions_ttl_s: f64 = 60.0,
-        sessions_timeout_s: f64 = 120.0,
-        roster_rows_shown: usize = 200,
         work_rows_shown: usize = 40,
         work_ttl_s: f64 = 60.0,
-        burndown_days: u64 = 14,
-        burndown_hours: u64 = 72,
-        burndown_marks: Vec<String> = owned(DEFAULT_BURNDOWN_MARKS),
         morning_trend_file: String = "{global}/.state/morning-trend.jsonl".into(),
         lands_shown: usize = 60,
-        keeper_stale_days: u64 = 7,
-        evals_shown: usize = 30,
         models_ttl_s: f64 = 60.0,
         lands_ttl_s: f64 = 60.0,
         lanes_ttl_s: f64 = 300.0,
@@ -278,17 +226,13 @@ settings_struct! {
         signing_seats_ttl_s: f64 = 300.0,
         events_tail_bytes: usize = 262_144,
         plan_ttl_s: f64 = 60.0,
-        old_verb_ttl_s: u64 = 300,
-        old_verb_timeout_s: u64 = 120,
         settings_rows_shown: usize = 100,
-        whispers_turns_shown: usize = 40,
         whispers_window_h: u64 = 24,
         map_ttl_s: f64 = 60.0,
         map_search_s: f64 = 5.0,
         loop_ttl_s: f64 = 30.0,
         ledger_projects: Vec<String> = owned(DEFAULT_LEDGER_PROJECTS),
         readonly_ledgers: Vec<String> = owned(DEFAULT_READONLY_LEDGERS),
-        rollup_memory_max_gb: usize = 4,
         max_json_document_bytes: usize = 1_048_576,
         /// `console.decisions_read_bytes`: the owner-decision and owner-ask ledgers read whole up to this, else UNKNOWN.
         decisions_read_bytes: usize = 4_194_304,
@@ -346,12 +290,6 @@ fn ov_bool(map: &Map<String, Value>, key: &str, dst: &mut bool) {
 
 fn ov_u16(map: &Map<String, Value>, key: &str, dst: &mut u16) {
     if let Some(v) = map.get(key).and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok()) { *dst = v; }
-}
-
-fn ov_u16_between(map: &Map<String, Value>, key: &str, min: u16, max: u16, dst: &mut u16) {
-    if let Some(v) = map.get(key).and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok()).filter(|n| (min..=max).contains(n)) {
-        *dst = v;
-    }
 }
 
 fn ov_usize_min(map: &Map<String, Value>, key: &str, min: u64, dst: &mut usize) {
@@ -507,7 +445,7 @@ impl ConsoleSettings {
             "plan" | "big-asks" => self.plan_ttl_s,
             "map" => self.map_ttl_s,
             "loop" | "trace" => self.loop_ttl_s,
-            "whispers" | "sensors" | "progress" | "activity" | "pulse" => self.refresh_s as f64,
+            "whispers" | "sensors" | "progress" | "activity" | "pulse" | "fire" | "experts" => self.refresh_s as f64,
             k if k == crate::console_board::ALIAS_PAGE.key => self.refresh_s as f64,
             _ => 0.0,
         }
@@ -545,6 +483,9 @@ impl ConsoleSettings {
         if let Some(arr) = map.get("console.tailnet_peers").and_then(Value::as_array) {
             self.tailnet_peers = arr.iter().filter_map(parse_tailnet_peer).collect();
         }
+        if let Some(arr) = map.get("console.owner_logins").and_then(Value::as_array) {
+            self.owner_logins = arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+        }
         ov_bool(map, "console.tls", &mut self.tls);
         if let Some(v) = map.get("console.tls_cert").and_then(Value::as_str) { self.tls_cert = v.trim().to_owned(); }
         if let Some(v) = map.get("console.tls_key").and_then(Value::as_str) { self.tls_key = v.trim().to_owned(); }
@@ -565,10 +506,6 @@ impl ConsoleSettings {
         ov_f64_max(map, "console.page_start_grace_s", 3_600.0, &mut self.page_start_grace_s);
 
         // The catalog keys the struct already holds. A value outside the catalog's bounds keeps the default.
-        ov_usize_between(map, "console.answers_shown", 1, 200, &mut self.answers_shown);
-        ov_u64_between(map, "console.burndown_days", 1, 365, &mut self.burndown_days);
-        ov_u64_between(map, "console.burndown_hours", 1, 720, &mut self.burndown_hours);
-        ov_words(map, "console.burndown_marks", &mut self.burndown_marks);
         ov_u64_between(map, "console.chat_presence_s", 30, 86_400, &mut self.chat_presence_s);
         ov_f64_between(map, "console.chat_quiet_days", 0.0, 365.0, &mut self.chat_quiet_days);
         ov_words(map, "console.chat_reacts", &mut self.chat_reacts);
@@ -576,22 +513,12 @@ impl ConsoleSettings {
         ov_usize_between(map, "console.chat_rows_shown", 1, 1_000, &mut self.chat_rows_shown);
         ov_f64_between(map, "console.chat_ttl_s", 0.0, 3_600.0, &mut self.chat_ttl_s);
         ov_usize_between(map, "console.chat_unread_cap", 1, 100_000, &mut self.chat_unread_cap);
-        ov_f64_between(map, "console.chat_unread_ttl_s", 0.0, 3_600.0, &mut self.chat_unread_ttl_s);
         ov_usize_between(map, "console.column_id_ch", 4, 80, &mut self.column_id_ch);
         ov_usize_between(map, "console.column_project_ch", 4, 80, &mut self.column_project_ch);
         ov_usize_between(map, "console.column_seat_ch", 4, 80, &mut self.column_seat_ch);
-        ov_usize_between(map, "console.evals_shown", 1, 5_000, &mut self.evals_shown);
         ov_usize_between(map, "console.events_tail_bytes", 4_096, 16_777_216, &mut self.events_tail_bytes);
-        ov_text(map, "console.fabd_client_root", &mut self.fabd_client_root);
-        ov_f64_between(map, "console.fabd_timeout_s", 0.1, 60.0, &mut self.fabd_timeout_s);
         ov_f64_between(map, "console.fabd_ttl_s", 0.0, 3_600.0, &mut self.fabd_ttl_s);
         ov_usize_between(map, "console.fill_workers", 1, 64, &mut self.fill_workers);
-        ov_u64_between(map, "console.friction_days", 1, 28, &mut self.friction_days);
-        ov_usize_between(map, "console.friction_top", 1, 100, &mut self.friction_top);
-        ov_f64_between(map, "console.gauge_every_s", 0.0, 3_600.0, &mut self.gauge_every_s);
-        ov_words(map, "console.gauge_pages", &mut self.gauge_pages);
-        ov_f64_between(map, "console.gauge_timeout_s", 1.0, 120.0, &mut self.gauge_timeout_s);
-        ov_u64_between(map, "console.keeper_stale_days", 1, 365, &mut self.keeper_stale_days);
         ov_usize_between(map, "console.lands_shown", 1, 5_000, &mut self.lands_shown);
         ov_f64_between(map, "console.lands_ttl_s", 0.0, 3_600.0, &mut self.lands_ttl_s);
         ov_f64_between(map, "console.lanes_ttl_s", 0.0, 3_600.0, &mut self.lanes_ttl_s);
@@ -613,9 +540,6 @@ impl ConsoleSettings {
         // `clock.zone` is the owner's clock for every owner-facing time (the morning report, the burn clock, the intent
         // log all read it). The console reads the same key so its times are in the owner's zone, not UTC.
         if let Some(v) = nonempty_str(map, "clock.zone") { self.clock_zone = v.to_owned(); }
-        ov_text(map, "console.old_url", &mut self.old_url);
-        ov_u64_between(map, "console.old_verb_timeout_s", 1, 600, &mut self.old_verb_timeout_s);
-        ov_u64_between(map, "console.old_verb_ttl_s", 0, 86_400, &mut self.old_verb_ttl_s);
         ov_ranks_usize(map, "console.page_budget_bytes", &mut self.budgets.bytes);
         ov_ranks_f64(map, "console.page_budget_cold_ms", &mut self.budgets.cold_ms);
         ov_ranks_usize(map, "console.page_budget_linked", &mut self.budgets.linked);
@@ -625,46 +549,29 @@ impl ConsoleSettings {
         ov_ranks_usize(map, "console.page_budget_requests", &mut self.budgets.requests);
         ov_ranks_usize(map, "console.page_budget_script_bytes", &mut self.budgets.script_bytes);
         ov_f64_between(map, "console.plan_ttl_s", 0.0, 3_600.0, &mut self.plan_ttl_s);
-        ov_words(map, "console.project_roots", &mut self.project_roots);
-        ov_words(map, "console.project_skip_dirs", &mut self.project_skip_dirs);
         ov_f64_between(map, "console.projects_ttl_s", 0.0, 3_600.0, &mut self.projects_ttl_s);
         ov_f64_between(map, "console.quota_ttl_s", 0.0, 3_600.0, &mut self.quota_ttl_s);
         ov_f64_between(map, "console.read_timeout_s", 0.1, 300.0, &mut self.read_timeout_s);
         ov_words(map, "console.readonly_ledgers", &mut self.readonly_ledgers);
         ov_u64_between(map, "console.refresh_s", 0, 3_600, &mut self.refresh_s);
-        ov_f64_between(map, "console.render_timeout_s", 0.05, 30.0, &mut self.render_timeout_s);
-        ov_choice(map, "console.render_worker", &["off", "shadow", "on"], &mut self.render_worker);
         ov_f64_between(map, "console.request_timeout_s", 0.1, 300.0, &mut self.request_timeout_s);
-        ov_words(map, "console.residents", &mut self.residents);
-        ov_usize_between(map, "console.rollup_memory_max_gb", 1, 64, &mut self.rollup_memory_max_gb);
-        ov_usize_between(map, "console.roster_rows_shown", 1, 5_000, &mut self.roster_rows_shown);
         ov_f64_between(map, "console.seats_ttl_s", 0.0, 3_600.0, &mut self.seats_ttl_s);
-        ov_f64_between(map, "console.sessions_timeout_s", 1.0, 600.0, &mut self.sessions_timeout_s);
         ov_f64_between(map, "console.sessions_ttl_s", 0.0, 3_600.0, &mut self.sessions_ttl_s);
         ov_usize_between(map, "console.settings_rows_shown", 1, 10_000, &mut self.settings_rows_shown);
         ov_usize_between(map, "console.signing_rows_shown", 1, 1_000, &mut self.signing_rows_shown);
         ov_f64_between(map, "console.signing_seats_ttl_s", 0.0, 3_600.0, &mut self.signing_seats_ttl_s);
         ov_f64_between(map, "console.signing_ttl_s", 0.0, 3_600.0, &mut self.signing_ttl_s);
         ov_usize_between(map, "console.slice_turns_shown", 1, 500, &mut self.slice_turns_shown);
-        ov_usize_between(map, "console.storage_max_bytes", 1_024, 16_777_216, &mut self.storage_max_bytes);
         ov_usize_between(map, "console.table_stack_px", 320, 2_000, &mut self.table_stack_px);
         ov_u64_between(map, "console.window_ttl_s", 1, 86_400, &mut self.window_ttl_s);
         ov_u64_between(map, "console.window_request_s", 1, 600, &mut self.window_request_s);
-        ov_u64_between(map, "console.tailnet_retry_s", 1, 3_600, &mut self.tailnet_retry_s);
-        ov_f64_between(map, "console.timers_ttl_s", 5.0, 3_600.0, &mut self.timers_ttl_s);
         ov_usize_between(map, "console.tray_max", 1, 64, &mut self.tray_max);
-        ov_u64_between(map, "console.usage_history_hours", 1, 720, &mut self.usage_history_hours);
-        ov_usize_between(map, "console.usage_history_max_bytes", 65_536, 268_435_456, &mut self.usage_history_max_bytes);
-        ov_text(map, "console.usage_history_path", &mut self.usage_history_path);
-        ov_usize_between(map, "console.utilization_read_bytes", 65_536, 1_073_741_824, &mut self.utilization_read_bytes);
         ov_u64_between(map, "console.utilization_ttl_s", 1, 3_600, &mut self.utilization_ttl_s);
         ov_f64_between(map, "console.vitals_ttl_s", 0.0, 3_600.0, &mut self.vitals_ttl_s);
-        ov_usize_between(map, "console.whispers_turns_shown", 1, 1_000, &mut self.whispers_turns_shown);
         ov_usize_between(map, "console.work_rows_shown", 1, 10_000, &mut self.work_rows_shown);
         ov_f64_between(map, "console.work_ttl_s", 0.0, 3_600.0, &mut self.work_ttl_s);
         ov_usize_between(map, "console.workers", 1, 64, &mut self.workers);
         ov_choice(map, "user.mode", &["vibecoder", "engineer"], &mut self.user_mode);
-        ov_u16_between(map, "web.default_port", 1, 65_535, &mut self.default_port);
     }
 }
 
@@ -705,37 +612,29 @@ mod tests {
     fn a_host_override_reaches_each_catalog_key_the_console_holds() {
         let mut settings = ConsoleSettings::default();
         let doc = json!({
-            "console.answers_shown": 12,
+            "console.tray_max": 12,
             "console.chat_reacts": ["ok"],
             "console.notice": "hello",
-            "console.render_worker": "on",
             "console.chat_ttl_s": 4.5,
             "console.page_budget_bytes": {"chat": 1000},
             "user.mode": "engineer",
-            "web.default_port": 7440,
         });
         settings.apply_overrides(doc.as_object().unwrap());
-        assert_eq!(settings.answers_shown, 12);
+        assert_eq!(settings.tray_max, 12);
         assert_eq!(settings.chat_reacts, vec!["ok".to_owned()]);
         assert_eq!(settings.notice, "hello");
-        assert_eq!(settings.render_worker, "on");
         assert_eq!(settings.chat_ttl_s, 4.5);
         assert_eq!(settings.budgets.bytes.get("chat"), Some(&1000));
         assert_eq!(settings.budgets.bytes.get("*"), Some(&65_536), "a named page does not wipe the other budgets");
         assert_eq!(settings.user_mode, "engineer");
-        assert_eq!(settings.default_port, 7440);
 
         let mut kept = ConsoleSettings::default();
         kept.apply_overrides(json!({
-            "console.answers_shown": 0,
-            "console.render_worker": "sideways",
+            "console.tray_max": 0,
             "user.mode": "nope",
-            "web.default_port": 0,
         }).as_object().unwrap());
-        assert_eq!(kept.answers_shown, 8, "below the catalog minimum keeps the default");
-        assert_eq!(kept.render_worker, "off");
+        assert_eq!(kept.tray_max, 20, "below the catalog minimum keeps the default");
         assert_eq!(kept.user_mode, "vibecoder");
-        assert_eq!(kept.default_port, 7433);
     }
 
     #[test]
@@ -752,6 +651,22 @@ mod tests {
         assert_eq!(settings.page_ttl_s("pulse"), settings.refresh_s as f64);
         assert!(settings.page_ttl_s("pulse") > 0.0);
         assert!(settings.effective_ttl_s("pulse", true) >= settings.gauge_refresh_after_s);
+    }
+
+    #[test]
+    fn fire_page_uses_refresh_ttl_and_gauge_hold() {
+        let settings = ConsoleSettings::default();
+        assert_eq!(settings.page_ttl_s("fire"), settings.refresh_s as f64);
+        assert!(settings.page_ttl_s("fire") > 0.0);
+        assert!(settings.effective_ttl_s("fire", true) >= settings.gauge_refresh_after_s);
+    }
+
+    #[test]
+    fn experts_page_uses_refresh_ttl_and_gauge_hold() {
+        let settings = ConsoleSettings::default();
+        assert_eq!(settings.page_ttl_s("experts"), settings.refresh_s as f64);
+        assert!(settings.page_ttl_s("experts") > 0.0);
+        assert!(settings.effective_ttl_s("experts", true) >= settings.gauge_refresh_after_s);
     }
 
     #[test]
@@ -774,6 +689,17 @@ mod tests {
                 "{key} gauge hold"
             );
         }
+    }
+
+    #[test]
+    fn max_memo_entries_defaults_to_room_rows_cap_and_honors_explicit_override() {
+        let mut settings = ConsoleSettings::default();
+        assert_eq!(settings.max_memo_entries, crate::chat::DEFAULT_ROOM_ROWS_MAX_ENTRIES);
+        assert_eq!(settings.max_memo_entries, 2048);
+        let mut map = Map::new();
+        map.insert("console.max_memo_entries".into(), serde_json::json!(64));
+        settings.apply_overrides(&map);
+        assert_eq!(settings.max_memo_entries, 64);
     }
 }
 

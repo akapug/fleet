@@ -26,6 +26,20 @@ pub fn tasks(global: &Path, state_root: &Path, tasks: Arc<Tasks>) -> Arc<dyn Tas
     Arc::new(LandTasks { global: global.to_path_buf(), state_root: state_root.to_path_buf(), tasks, identities: OnceLock::new() })
 }
 
+/// The review reroute's dispatch door (fleetd-chat reach.rs, `Seams::supersede_review`): duty 8's
+/// `Tasks::reroute_review` in process, as the administrator key's own identity, the machine caller every resident
+/// dispatch write proves itself with, never a shelled `fab dispatch send`.
+pub fn review_reroute(global: &Path, state_root: &Path, tasks: Arc<Tasks>) -> crate::residentpasses::ReviewDoor {
+    let reader = Arc::clone(&tasks);
+    let door = LandTasks { global: global.to_path_buf(), state_root: state_root.to_path_buf(), tasks, identities: OnceLock::new() };
+    crate::residentpasses::ReviewDoor {
+        authors: Arc::new(move |row: &str| reader.review_authors(row)),
+        supersede: Arc::new(move |row: &str, stalled: &str, reviewer: &str, why: &str| {
+            door.as_admin("owner.run", Map::new(), |tasks, call| tasks.reroute_review(call, row, stalled, reviewer, why))?
+        }),
+    }
+}
+
 /// Duty 6's native task operator for `fleet friction autopilot` (`task.report`, `task.comment`, `task.update`),
 /// reusing the front's administrator-key call seam (`LandTasks::call`).
 pub fn friction_task_op(global: &Path, state_root: &Path, tasks: Arc<Tasks>) -> fleetd_hooks::friction::NativeTaskOp {
@@ -60,18 +74,14 @@ impl LandTasks {
         serde_json::to_value(&*identity).map_err(|e| e.to_string())
     }
 
-    /// One `task.<verb>` with `args`, as the administrator's identity -> its stdout, or why it was refused.
-    fn call(&self, verb: &str, args: Vec<String>) -> Result<String, String> {
+    /// `act` over duty 8 with a call of `op` carrying `request`, as the administrator's identity, under `op`'s
+    /// handler deadline.
+    fn as_admin<T>(&self, op: &str, request: Map<String, Value>, act: impl FnOnce(&Tasks, &Call<'_>) -> T) -> Result<T, String> {
         let caller = self.admin_caller()?;
-        let op = format!("task.{verb}");
-        let mut request = Map::new();
-        request.insert("args".into(), json!(args));
-        request.insert("cwd".into(), json!(self.global.to_string_lossy()));
-        request.insert("whole".into(), json!(true));
         let settings = self.settings();
         let timeout = settings
             .handler_deadlines
-            .get(&op)
+            .get(op)
             .copied()
             .unwrap_or(settings.handler_timeout);
         let now = Instant::now();
@@ -79,8 +89,19 @@ impl LandTasks {
             .checked_add(timeout)
             .or_else(|| now.checked_add(MAX_DEADLINE_FALLBACK))
             .unwrap_or(now);
-        let call = Call { op: &op, request: &request, caller: Some(&caller), roster: self.identities(), deadline };
-        let reply = self.tasks.call(&call).map_err(|r| format!("native task port: {}{}", r.reason, r.detail.map(|d| format!(" ({d})")).unwrap_or_default()))?;
+        let call = Call { op, request: &request, caller: Some(&caller), roster: self.identities(), deadline };
+        Ok(act(&self.tasks, &call))
+    }
+
+    /// One `task.<verb>` with `args`, as the administrator's identity -> its stdout, or why it was refused.
+    fn call(&self, verb: &str, args: Vec<String>) -> Result<String, String> {
+        let op = format!("task.{verb}");
+        let mut request = Map::new();
+        request.insert("args".into(), json!(args));
+        request.insert("cwd".into(), json!(self.global.to_string_lossy()));
+        request.insert("whole".into(), json!(true));
+        let reply = self.as_admin(&op, request, |tasks, call| tasks.call(call))?
+            .map_err(|r| format!("native task port: {}{}", r.reason, r.detail.map(|d| format!(" ({d})")).unwrap_or_default()))?;
         let exit = reply.get("exit").and_then(Value::as_i64).ok_or("native task port returned an invalid response")?;
         let text = |k: &str| reply.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
         if exit != 0 {

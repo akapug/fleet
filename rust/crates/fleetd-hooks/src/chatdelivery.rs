@@ -860,12 +860,29 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
     let start = json!({"off": 0});
     let mut crossed_any = false;
     for room in named_rooms(&store, &words, text, &own, seat) {
-        if cursor::checked(&store, &room, seat, Some(session), false).0.is_none()
-            || cursor::checked(&store, &room, seat, Some(session), true).0.is_none()
-        {
+        let Some(delivery_cur) = cursor::checked(&store, &room, seat, Some(session), false).0 else {
+            continue;
+        };
+        if cursor::checked(&store, &room, seat, Some(session), true).0.is_none() {
             continue;
         }
-        let Ok(Some(got)) = delivery::window(&store, &room, &start, Some(scan)) else { continue };
+        // Skip rooms already caught up at EOF (nothing to discharge), and on rooms larger than
+        // `scan` read from `delivery_cur` instead of offset 0 so discharge stays warm in
+        // `room_tails` without evicting the tail window and actually sees rows near `delivery_cur`.
+        let window_cur = match fs::symlink_metadata(store.room_path(&room)) {
+            Ok(st) if st.file_type().is_file() => {
+                if at_of(&delivery_cur) == (Some(st.dev()), Some(st.ino()), Some(st.size())) {
+                    continue;
+                }
+                if st.size() > scan as u64 {
+                    &delivery_cur
+                } else {
+                    &start
+                }
+            }
+            _ => &start,
+        };
+        let Ok(Some(got)) = delivery::window(&store, &room, window_cur, Some(scan)) else { continue };
         let (dev, ino) = (got.dev.unwrap_or(0), got.ino.unwrap_or(0));
         let rows: Vec<&Row> = got.entries.iter().filter_map(|(r, _, _)| r.as_ref()).collect();
         let idx = Index::of(&rows);
@@ -1443,11 +1460,41 @@ mod d6_chat_delivery_quiet {
 
     #[test]
     fn coalesce_held_fyi_bounds_quiet_valid_until_and_delivers_when_ripe() {
-        let e = estate("coalesce-ripe", json!({"chat.wake_coalesce_s": 2}));
+        // chat.wake_coalesce_s is 10 s here, not 2: append_row writes `ts` with format_utc_seconds (whole seconds, truncated),
+        // so a boundary pass that runs a second or more after the append saw a 2 s window already run out and delivered the
+        // young row instead of holding it (5 land-gate reds: job_b9edfc73a97334c231475dda, job_e96b49dafbfa9b4fd04fca51, ...).
+        // The tight window bound is pinned against the test's OWN clock through boundary::hold_until below; the e2e window
+        // stays well under QUIET_TTL_S (30 s), so valid_until still names the ripen instant and never the TTL.
+        const WINDOW_S: i64 = 10;
+        let e = estate("coalesce-ripe", json!({"chat.wake_coalesce_s": WINDOW_S}));
         init_empty_room_at_eof(&e.store, "main");
         init_empty_room_at_eof(&e.store, "ops");
         append_row(&e.store, "ops", "bob", "[FYI] deploy finished smoothly", "cc0000000001", None);
         set_cursors_at(&e.store, "ops", 0);
+
+        // The window itself, no real-clock race: a row 1 s old is held until it leaves the window; a row past the window
+        // is not held. `hold_until` is the predicate the pass judges with (fleetd-chat boundary.rs).
+        let settings = e.store.settings();
+        let names = fleetd_chat::deliverable::seat_names(SEAT, &fleetd_chat::delivery::seat_scope(&e.store, SEAT));
+        let now_i = fleetd_infra::time::UtcTimestamp::now().unwrap().unix_parts().0;
+        let now = fleetd_infra::time::UtcTimestamp::from_unix_parts(now_i, 0).unwrap().as_unix_f64();
+        let ts_of = |unix_s: i64| fleetd_infra::time::UtcTimestamp::from_unix_parts(unix_s, 0).unwrap().format_utc_seconds();
+        let row_at = |unix_s: i64| -> fleetd_chat::render::Row {
+            json!({"ts": ts_of(unix_s), "from": "bob", "text": "[FYI] deploy finished smoothly", "id": "cc0000000001"})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            fleetd_chat::boundary::hold_until(&settings, &[row_at(now_i - 1)], &names, now),
+            Some(now + WINDOW_S as f64 - 1.0),
+            "a 1 s old FYI row is held until it leaves the window"
+        );
+        assert_eq!(
+            fleetd_chat::boundary::hold_until(&settings, &[row_at(now_i - WINDOW_S - 1)], &names, now),
+            None,
+            "a row past chat.wake_coalesce_s is not held"
+        );
 
         let (duty, _pass_calls) = open_duty(&e);
 
@@ -1463,16 +1510,14 @@ mod d6_chat_delivery_quiet {
         let pub_at = entry["published_at"].as_f64().unwrap();
         let valid_until = quiet["valid_until"].as_f64().unwrap();
         assert!(
-            valid_until > pub_at && valid_until <= pub_at + 2.5,
-            "coalesce-held quiet valid_until must be bounded by ripen time (~2s), not 30s: {entry}"
+            valid_until > pub_at && valid_until <= pub_at + WINDOW_S as f64 + 0.5,
+            "coalesce-held quiet valid_until must be bounded by ripen time (~{WINDOW_S}s), not QUIET_TTL_S 30s: {entry}"
         );
 
-        // Backdate the FYI row's `ts` in ops.jsonl and expire `quiet.valid_until` by 5 s
-        // so the next hook call exercises the exact `defer("ripe")` -> ripe FYI delivery path without sleeping.
+        // Backdate the FYI row's `ts` in ops.jsonl past the window and expire `quiet.valid_until` with it, so the next
+        // hook call exercises the exact `defer("ripe")` -> ripe FYI delivery path without sleeping.
         let now_s = fleetd_infra::time::UtcTimestamp::now().unwrap().unix_parts().0;
-        let ripe_ts = fleetd_infra::time::UtcTimestamp::from_unix_parts(now_s - 5, 0)
-            .unwrap()
-            .format_utc_seconds();
+        let ripe_ts = ts_of(now_s - WINDOW_S - 1);
         let ops_path = e.store.room_path("ops");
         let mut row: Value = serde_json::from_str(fs::read_to_string(&ops_path).unwrap().trim()).unwrap();
         row["ts"] = json!(ripe_ts);
@@ -1480,7 +1525,7 @@ mod d6_chat_delivery_quiet {
         line.push(b'\n');
         fs::write(&ops_path, &line).unwrap();
         let mut aged_entry = entry.clone();
-        aged_entry["quiet"]["valid_until"] = json!(valid_until - 5.0);
+        aged_entry["quiet"]["valid_until"] = json!(valid_until - (WINDOW_S as f64 + 1.0));
         fs::write(entry_path(&e.root, SESSION), serde_json::to_vec(&aged_entry).unwrap()).unwrap();
 
         let ans2 = hook_post(&duty, &e, "PostToolUse", "toolu_coal_2").unwrap();

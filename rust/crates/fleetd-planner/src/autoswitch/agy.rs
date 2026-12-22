@@ -1198,12 +1198,6 @@ reset: it moves as at the floor")],
     lines
 }
 
-/// The state key the lane cuts of the main-seat pace are recorded under: `{seat: {lanes, until, at, burn, window, pool, why}}`.
-pub const PACE_TRIM_KEY: &str = "agy_pace_trim";
-
-/// What every pace rest's `because` starts with: how the pass knows a standing rest is its own.
-pub const PACE_HEAD: &str = "agy pace: ";
-
 fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&str>) -> Vec<String> {
     let modes = match crate::reading::switch_modes_at(&p.root, p.now) {
         Ok(m) => m,
@@ -1217,124 +1211,7 @@ fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&st
     let Some(mp) = modes.values().flat_map(|m| m.paces.iter()).find(|x| matches_acct(x)) else {
         return vec![format!("agy {seat} pace UNKNOWN: no judged pool reads account {active_name}: nothing rested")];
     };
-    let held = p.get("agy_pace")[seat].clone();
-    let standing = match fleetd_seats::lifecycle::read_rest(&p.root, seat) {
-        fleetd_seats::lifecycle::RestReading::Read(r) => r.filter(|r| !fleetd_seats::wake::rest::over(r, p.now)),
-        fleetd_seats::lifecycle::RestReading::Unreadable(why) => return vec![format!("agy {seat} pace: its rest record does not read ({why}): nothing rested or lifted")],
-    };
-    let ours = standing.as_ref().is_some_and(|r| r.because.starts_with(PACE_HEAD) && r.until.is_some() && r.until == held["until"].as_f64());
-    if ours {
-        let (at, b, w) = (held["at"].as_f64().unwrap_or(p.now), held["burn"].as_f64().unwrap_or_default(), held["window_s"].as_f64().unwrap_or_default());
-        let Some(why) = mp.lift(seat, at, b, w, &p.s, p.now) else {
-            return vec![format!("agy {seat} pace: resting until {} (recorded: {})", rule::short(held["until"].as_f64()), held["rest"].as_str().unwrap_or_default())];
-        };
-        if p.dry {
-            return vec![format!("agy {seat} pace: {why}: WOULD end its rest")];
-        }
-        return match p.seams.unrest(seat, &format!("{PACE_HEAD}{why}")) {
-            Ok(detail) => {
-                p.set_pace(seat, Value::Null);
-                let text = format!("fleet-autoswitch: {seat}'s pace rest ended early: {why} ({detail}).");
-                let told = p.notify(seat, &text, "lifted");
-                vec![format!("agy {seat} pace: {why}: rest ended ({detail}; {told})")]
-            }
-            Err(e) => vec![format!("agy {seat} pace: {why}, but its rest did NOT end ({e}); it ends by itself at {}", rule::short(held["until"].as_f64()))],
-        };
-    }
-    if standing.is_some() {
-        return vec![format!("agy {seat} pace: it rests by another hand; the pace never writes over that rest")];
-    }
-    let trim = p.get(PACE_TRIM_KEY)[seat].clone();
-    if trim["until"].as_f64().is_some_and(|u| u > p.now) {
-        let (lanes, until) = (trim["lanes"].as_i64().unwrap_or_default(), rule::short(trim["until"].as_f64()));
-        let Some(why) = mp.released(seat, &p.s, p.now) else {
-            return vec![format!("agy {seat} pace: its lanes stand cut to {lanes} until {until} (recorded: {})", trim["why"].as_str().unwrap_or_default())];
-        };
-        if p.dry {
-            return vec![format!("agy {seat} pace: {why}: WOULD end its lane cut")];
-        }
-        p.set_trim(seat, Value::Null);
-        let told = p.notify(seat, &format!("fleet-autoswitch: {seat}'s pace lane cut ended early: {why}."), "trim-lifted");
-        return vec![format!("agy {seat} pace: {why}: lane cut ended ({told})")];
-    }
-    if !trim.is_null() && !p.dry {
-        p.set_trim(seat, Value::Null);
-    }
-    // The seat's lanes as authorized with no pace cut applied (its own word or share): the burn is judged against that width,
-    // never against the cut this pass wrote last, so one burn judged twice cuts to the same count. A seat with no cap is
-    // judged at the lanes it runs.
-    let authorized = match crate::capacity::Inputs::load(&p.root, p.now).cap_before_ceilings(seat) {
-        Ok(crate::capacity::Limit::Lanes(n)) => i64::try_from(n).ok(),
-        Ok(crate::capacity::Limit::Uncapped) => mp.lanes,
-        _ => None,
-    };
-    match mp.verdict(seat, &p.s, p.now, authorized) {
-        crate::modes::Verdict::Trim { lanes, why } => {
-            let (window, b, w) = mp.burn.clone().unwrap_or_default();
-            let (until, n) = (p.now + w, format!("{lanes} lane{}", if lanes == 1 { "" } else { "s" }));
-            if p.dry {
-                return vec![format!("agy {seat} pace: {why}: WOULD trim it to {n} until {}", rule::short(Some(until)))];
-            }
-            p.set_trim(seat, json!({"lanes": lanes, "until": until, "at": p.now, "burn": b, "window": window, "pool": mp.pool, "why": why}));
-            let told = p.notify(seat, &format!("fleet-autoswitch: {why}; it keeps working, trimmed to {n} until {}.", rule::short(Some(until))), "trim");
-            vec![format!("agy {seat} pace: {why}: trimmed to {n} until {} ({told})", rule::short(Some(until)))]
-        }
-        crate::modes::Verdict::Within(why) => vec![format!("agy {seat} pace: {why}")],
-        crate::modes::Verdict::Unknown(why) => vec![format!("agy {seat} pace UNKNOWN: {why}: nothing rested")],
-        crate::modes::Verdict::Rest { until, why } if p.dry => vec![format!("agy {seat} pace: {why}: WOULD rest it until {}", rule::short(Some(until)))],
-        crate::modes::Verdict::Rest { until, why } => match p.seams.park(seat, until, &format!("{PACE_HEAD}{why}")) {
-            Ok(detail) => {
-                let (window, b, w) = mp.burn.clone().unwrap_or_default();
-                p.set_pace(seat, json!({"until": until, "at": p.now, "burn": b, "window": window, "window_s": w, "pool": mp.pool, "rest": detail}));
-                let told = p.notify(seat, &format!("fleet-autoswitch: {why}."), "rest");
-                vec![format!("agy {seat} pace: {why}: rest {detail} ({told})")]
-            }
-            Err(e) => vec![format!("agy {seat} pace: {why}: rest REFUSED ({e}); nothing recorded")],
-        },
-    }
-}
-
-impl Pass<'_> {
-    fn set_trim(&mut self, seat: &str, entry: Value) {
-        let mut doc = self.get(PACE_TRIM_KEY).as_object().cloned().unwrap_or_default();
-        if entry.is_null() {
-            doc.remove(seat);
-        } else {
-            doc.insert(seat.into(), entry);
-        }
-        self.set(PACE_TRIM_KEY, Value::Object(doc));
-    }
-
-    fn set_pace(&mut self, seat: &str, entry: Value) {
-        let mut doc = self.get("agy_pace").as_object().cloned().unwrap_or_default();
-        if entry.is_null() {
-            doc.remove(seat);
-        } else {
-            doc.insert(seat.into(), entry);
-        }
-        self.set("agy_pace", Value::Object(doc));
-    }
-
-    /// One keyed row to the seat and one to each registered lead of its project (the register's `role`), as the mode edges
-    /// tell (crate::modetell): what was told, or why not.
-    fn notify(&self, seat: &str, text: &str, kind: &str) -> String {
-        let room = self.s.text("autoswitch.chat_room");
-        let project = |r: &Value| r["project"].as_str().filter(|x| !x.is_empty()).map(str::to_owned);
-        let (leads, why) = match self.seams.records() {
-            Ok(recs) => {
-                let mine = recs.iter().find(|(s, _)| s == seat).and_then(|(_, r)| project(r));
-                (recs.iter().filter(|(s, r)| s != seat && r["role"] == "lead" && mine.is_some() && project(r) == mine)
-                    .map(|(s, _)| s.clone()).collect::<Vec<_>>(), None)
-            }
-            Err(e) => (Vec::new(), Some(format!("its lead UNKNOWN ({e})"))),
-        };
-        let key = format!("agy-pace/{seat}/{kind}@{}", self.now as i64);
-        let said: Vec<String> = std::iter::once(seat.to_owned()).chain(leads).map(|to| match self.seams.say(&room, text, Some(&to), Some(&key)) {
-            Ok(()) => format!("told {to}"),
-            Err(e) => format!("{to} NOT told ({e})"),
-        }).collect();
-        said.into_iter().chain(why).collect::<Vec<_>>().join(", ")
-    }
+    super::pace::seat(p, "agy", seat, mp)
 }
 
 /// One end of a move: the home whose env words the recipe carries, and the login's name and record key (the registry's name

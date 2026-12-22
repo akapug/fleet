@@ -81,8 +81,11 @@ pub fn bind(socket: &Path) -> Result<UnixListener, String> {
     }
     let listener = via_dir(socket, |p| UnixListener::bind(p))
         .map_err(|e| format!("bind {}: {e}", socket.display()))?;
-    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("{}: {e}", socket.display()))?;
+    if let Err(e) = fs::set_permissions(socket, fs::Permissions::from_mode(0o600)) {
+        let _ = shutdown_unix_listener(&listener);
+        let _ = fs::remove_file(socket);
+        return Err(format!("{}: {e}", socket.display()));
+    }
     Ok(listener)
 }
 
@@ -256,6 +259,16 @@ pub struct Acceptor {
     turned: OnceLock<TurnHook>,
     /// Admitted calls that ran to their end in the call pool since the acceptor was made: the call pool's progress.
     finished: AtomicU64,
+    /// True once [`Acceptor::spawn_holding`] lent this listener to a child process, so [`Drop`] never shuts it down.
+    handed: AtomicBool,
+}
+
+impl Drop for Acceptor {
+    fn drop(&mut self) {
+        if self.made.is_some() && !*self.handed.get_mut() {
+            let _ = shutdown_unix_listener(&self.listener);
+        }
+    }
 }
 
 /// Marks the accept loop out on every way `serve_draining` returns.
@@ -298,6 +311,7 @@ impl Acceptor {
             looping: (Mutex::new(false), Condvar::new()),
             turned: OnceLock::new(),
             finished: AtomicU64::new(0),
+            handed: AtomicBool::new(false),
         })
     }
 
@@ -579,6 +593,8 @@ impl Acceptor {
     #[allow(unsafe_code)]
     pub fn spawn_holding(&self, cmd: &mut Command) -> io::Result<Child> {
         use std::os::unix::process::CommandExt;
+        // From here a child may hold the listening socket: Drop must leave it listening.
+        self.handed.store(true, Ordering::SeqCst);
         let fd = self.listener.as_raw_fd();
         // SAFETY: the hook runs in the forked child before exec and calls only fcntl(2) and dup2(2), both
         // async-signal-safe, on a descriptor this acceptor holds open for its whole life.
@@ -645,6 +661,22 @@ pub fn exec_holding(cmd: &mut Command, held: &OwnedFd) -> io::Error {
 /// holds an inherited `SOCK_CLOEXEC` duplicate of the descriptor until `execve(2)`.
 #[allow(unsafe_code)]
 pub fn shutdown_tcp_listener(listener: &std::net::TcpListener) -> io::Result<()> {
+    // SAFETY: `listener` owns a live socket descriptor for the duration of this call;
+    // `shutdown(2)` takes only the descriptor and mode and dereferences no pointers.
+    let rc = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Shut down a listening `UnixListener` (`shutdown(SHUT_RDWR)`) so the kernel sets `RCV_SHUTDOWN`
+/// on the underlying `AF_UNIX` socket immediately and subsequent `connect(2)` probes fail with
+/// `ECONNREFUSED`, even if a concurrently forked child still holds an inherited `SOCK_CLOEXEC`
+/// duplicate of the descriptor until `execve(2)`.
+#[allow(unsafe_code)]
+pub fn shutdown_unix_listener(listener: &UnixListener) -> io::Result<()> {
     // SAFETY: `listener` owns a live socket descriptor for the duration of this call;
     // `shutdown(2)` takes only the descriptor and mode and dereferences no pointers.
     let rc = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
@@ -854,8 +886,16 @@ mod tests {
 
         for round in 0..ROUNDS {
             // Seed an abandoned socket so every racing thread enters the abandoned-check + unlink + bind window.
+            // Explicitly shut down `stale` before closing it: under parallel test load a sibling thread's
+            // pre-exec child (fork..execve) briefly holds a SOCK_CLOEXEC dup of `stale`, keeping the Unix
+            // socket in TCP_LISTEN across `drop(stale)` so every racing `bind()` probe connects `Ok` and
+            // rejects the socket as live (0 winners, 8 losers).
             let _ = fs::remove_file(&sock);
             let stale = UnixListener::bind(&sock).unwrap();
+            #[cfg(target_os = "linux")]
+            shutdown_unix_listener(&stale).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let _ = shutdown_unix_listener(&stale);
             drop(stale);
             assert!(sock.exists());
 
@@ -871,25 +911,29 @@ mod tests {
             }
 
             let mut winners = Vec::new();
-            let mut losers = 0usize;
+            let mut loser_errs = Vec::new();
             for h in handles {
                 match h.join().unwrap() {
                     Ok(listener) => winners.push(listener),
-                    Err(_) => losers += 1,
+                    Err(err) => loser_errs.push(err),
                 }
             }
 
             assert_eq!(
                 winners.len(),
                 1,
-                "round {round}: exactly one racing bind must win, got {} winners and {losers} losers",
-                winners.len()
+                "round {round}: exactly one racing bind must win, got {} winners and {} losers: {loser_errs:?}",
+                winners.len(),
+                loser_errs.len()
             );
-            assert_eq!(losers, THREADS - 1);
+            assert_eq!(loser_errs.len(), THREADS - 1);
             assert!(
                 via_dir(&sock, |p| UnixStream::connect(p)).is_ok(),
                 "round {round}: winner's socket must remain live and never be unlinked"
             );
+            for listener in &winners {
+                let _ = shutdown_unix_listener(listener);
+            }
             drop(winners);
         }
 
@@ -1088,5 +1132,52 @@ mod hardening_tests {
         let rebound =
             std::net::TcpListener::bind(addr).expect("stopped listener port must be immediately rebindable");
         drop(rebound);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_unix_listener_stops_listening_even_with_inherited_fd() {
+        let dir = Scratch::new("unix-shutdown");
+        let sock = dir.0.join("stale.sock");
+        let stale = UnixListener::bind(&sock).unwrap();
+        let _inherited = stale.try_clone().unwrap();
+        shutdown_unix_listener(&stale).unwrap();
+        drop(stale);
+
+        let err = UnixStream::connect(&sock)
+            .expect_err("connect must be refused even while an inherited dup fd is still open");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let p = sock.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                bind(&p)
+            }));
+        }
+        let mut winners = Vec::new();
+        let mut loser_errs = Vec::new();
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(l) => winners.push(l),
+                Err(e) => loser_errs.push(e),
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one racing bind must win even while an inherited dup fd is still open, got {} winners and {} losers: {loser_errs:?}",
+            winners.len(),
+            loser_errs.len()
+        );
+        assert_eq!(loser_errs.len(), 7);
+        assert!(via_dir(&sock, |p| UnixStream::connect(p)).is_ok());
+        for listener in &winners {
+            let _ = shutdown_unix_listener(listener);
+        }
+        drop(winners);
     }
 }

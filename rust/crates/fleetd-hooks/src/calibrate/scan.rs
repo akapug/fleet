@@ -463,7 +463,7 @@ fn text_of(content: Option<&Value>, require_text_type: bool) -> String {
 struct Scanner<'a> {
     window: usize, overlap: f64, case_chars: usize, bag_words: usize,
     miss_lookback: i64, miss_rules_per_corr: usize, corr_words: Vec<String>,
-    pat: Patterns, store: Option<&'a StoreSnap>, rows: Vec<Value>,
+    pat: Patterns, store: Option<&'a StoreSnap>, rows: Vec<Value>, corrections: Vec<Value>, census: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -476,7 +476,8 @@ impl<'a> Scanner<'a> {
             miss_lookback: cfg.i64("calibrate.miss_lookback_turns", 3).max(1),
             miss_rules_per_corr: cfg.usize("calibrate.miss_rules_per_correction", 2).max(1),
             corr_words: cfg.words("calibrate.correction_words", &DEFAULT_CORRECTION_WORDS).into_iter().map(|w| w.to_lowercase()).collect(),
-            pat: Patterns::new(cfg), store, rows: Vec::new(),
+            pat: Patterns::new(cfg), store, rows: Vec::new(), corrections: Vec::new(),
+            census: cfg.bool("calibrate.corrections_census", true),
         }
     }
 
@@ -655,8 +656,17 @@ impl<'a> Scanner<'a> {
         s.kind = Some(arrival_kind(&text).to_string());
         self.close(s, true, false);
         let head120 = text.chars().take(120).collect::<String>().to_lowercase();
-        if s.kind.as_deref() == Some("typed") && s.saw_assistant && self.store.is_some() && strong_correction(&head120, &self.corr_words) {
-            self.on_misses(s, &text, line_time(raw));
+        if s.kind.as_deref() == Some("typed") && s.saw_assistant && strong_correction(&head120, &self.corr_words) {
+            let at = line_time(raw);
+            if self.census {
+                self.corrections.push(json!({
+                    "t": at, "session": s.session, "project": s.project, "turn": s.turn,
+                    "head": text.chars().take(self.case_chars).collect::<String>(),
+                }));
+            }
+            if self.store.is_some() {
+                self.on_misses(s, &text, at);
+            }
         }
     }
 
@@ -874,7 +884,9 @@ pub(crate) fn scan(cfg: &Cfg, files: Option<&[PathBuf]>, days: Option<f64>, now:
     }
     if let Some(cm) = cursor_map { for (k, v) in cm { out_cursor.entry(k.clone()).or_insert_with(|| v.clone()); } }
     let rows: Vec<Value> = sc.rows.into_iter().filter(|r| jf64(r, "t").is_none_or(|t| t >= since)).collect();
+    let corrections: Vec<Value> = sc.corrections.into_iter().filter(|r| jf64(r, "t").is_none_or(|t| t >= since)).collect();
     let _ = append_jsonl(&cfg.state_path("labels.jsonl"), &rows);
+    let _ = append_jsonl(&cfg.state_path("corrections.jsonl"), &corrections);
     let _ = write_json_atomic(&cfg.state_path("cursor.json"), &Value::Object(out_cursor));
     rows
 }
@@ -966,6 +978,39 @@ pub(crate) fn read_labels(cfg: &Cfg, since: f64) -> Vec<Value> {
         .filter_map(|raw| serde_json::from_slice::<Value>(raw).ok())
         .filter(|r| r.is_object() && jf64(r, "t").unwrap_or(0.0) >= since)
         .collect()
+}
+
+/// The ledger is append-only and the scan's resume state is a cursor file that can be lost (`cursor.json` deleted, a
+/// state dir rebuilt): a transcript scanned again re-appends its corrections. The count a caller reads must not depend
+/// on that, so the reader collapses the ledger to one row per (session, turn) — the last one written wins. `t` is part
+/// of the row, not of the key, so a re-count lands on the same day it did the first time.
+pub(crate) fn read_corrections(cfg: &Cfg) -> Vec<Value> {
+    let bytes = match read_regular(&cfg.state_path("corrections.jsonl")) { Ok(b) => b, Err(_) => return Vec::new() };
+    let mut seen: BTreeSet<(String, String, i64)> = BTreeSet::new();
+    let mut rows: Vec<Value> = bytes.split(|&b| b == b'\n').filter(|raw| !raw.is_empty())
+        .filter_map(|raw| serde_json::from_slice::<Value>(raw).ok())
+        .filter(|r| r.is_object() && r.get("t").is_some_and(|t| t.is_number() || t.is_null()))
+        .filter(|r| seen.insert((jstr(r, "project").to_string(), jstr(r, "session").to_string(), r.get("turn").and_then(Value::as_i64).unwrap_or(0))))
+        .collect();
+    rows.sort_by(|a, b| jf64(a, "t").unwrap_or(0.0).partial_cmp(&jf64(b, "t").unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
+    rows
+}
+
+/// Corrections per UTC day over the whole correction ledger: `[{"day": "YYYY-MM-DD", "count": N}, ...]`, oldest day
+/// first. `t` null (a row with no timestamp) counts under the `?` day, last. This is the INFERRED (keyword) count the
+/// row's criterion asks for: a typed prompt whose head matches `calibrate.correction_words` after the seat has answered,
+/// read off the transcripts but matched by keyword, not measured from a store or a receipt.
+pub(crate) fn corrections_per_day(cfg: &Cfg) -> Vec<Value> {
+    use std::collections::BTreeMap;
+    let mut by_day: BTreeMap<String, usize> = BTreeMap::new();
+    for r in read_corrections(cfg) {
+        let day = match jf64(&r, "t") {
+            Some(t) => { let (y, m, d) = fleetd_infra::time::civil_from_days((t as i64).div_euclid(86400)); format!("{y:04}-{m:02}-{d:02}") }
+            None => "?".to_string(),
+        };
+        *by_day.entry(day).or_insert(0) += 1;
+    }
+    by_day.into_iter().map(|(day, count)| json!({"day": day, "count": count})).collect()
 }
 
 #[cfg(test)]

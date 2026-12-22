@@ -15,7 +15,6 @@ const OFF_KEYS: &[&str] = &["compaction.fold_auto", "compaction.fold_seat_words"
 const HTML_ROWS_SHOWN: usize = 60;
 const SETTINGS_ROWS_SHOWN: usize = 200;
 const SETTINGS_PAGE_SIZE: usize = 40;
-const TRAY_MAX: usize = 20;
 const WORK_ROWS_SHOWN: usize = 100;
 const LANDS_SHOWN: usize = 10;
 const JOBS_SHOWN: usize = 5;
@@ -39,14 +38,13 @@ const HELD_KINDS: &[&str] = &["budget", "cap", "cooled"];
 
 pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
     let title = match page_key {
-        "sessions" => "Sessions", "settings" => "Settings", "signing" => "Signing",
+        "settings" => "Settings", "signing" => "Signing",
         "slice" => "Slice", "whispers" => "Whispers", "work" => "Work", _ => page_key,
     };
     if data.state == "unknown" {
         return unknown_panel(page_key, title, data);
     }
     let body = match page_key {
-        "sessions" => draw_sessions(data, door, query),
         "settings" => draw_settings(data, door, query),
         "signing" => draw_signing(data, query),
         "slice" => draw_slice(data),
@@ -55,6 +53,15 @@ pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &
         _ => String::new(),
     };
     format!(r#"<section class="panel" data-view="{}">{body}</section>"#, esc(page_key))
+}
+
+/// `/sessions`, whose launch tray holds at most `tray_max` sessions (`console.tray_max`).
+pub(crate) fn draw_sessions_page(data: &PageData, door: Option<&str>, query: &Map<String, Value>, tray_max: usize) -> String {
+    if data.state == "unknown" {
+        return unknown_panel("sessions", "Sessions", data);
+    }
+    let body = draw_sessions(data, door, query, tray_max);
+    format!(r#"<section class="panel" data-view="sessions">{body}</section>"#)
 }
 
 fn stamp_epoch(v: &Value) -> Option<f64> {
@@ -127,7 +134,7 @@ fn tray_href(ids: &[String], q: &str, all: bool, synthetic: bool) -> String {
     if p.is_empty() { "/sessions".into() } else { format!("/sessions?{}", p.join("&")) }
 }
 
-fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
+fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>, tray_max: usize) -> String {
     let doc = data.facts.get("document").unwrap_or(&Value::Null);
     let doc_state = sv(doc, "state");
     if !doc_state.is_empty() && doc_state != "ok" {
@@ -139,7 +146,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let needle = q.to_ascii_lowercase();
     let mut held = Vec::new();
     for sid in qv(query, "tray").split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if !held.iter().any(|x| x == sid) && held.len() < TRAY_MAX { held.push(sid.to_owned()); }
+        if !held.iter().any(|x| x == sid) && held.len() < tray_max { held.push(sid.to_owned()); }
     }
     let listed: Vec<&Value> = all_rows.iter().filter(|r| synthetic || !bopt(r, "synthetic")).collect();
     let synthetic_hidden = if synthetic { 0 } else { all_rows.len().saturating_sub(listed.len()) };
@@ -616,7 +623,7 @@ fn draw_signing_agents(seats: Option<&Value>) -> String {
     }
     let rows = seats.get("rows").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     if rows.is_empty() {
-        return format!(r#"{title}<p>Not recorded yet. None of the {} seats with a model proxy keeps a record of its tool calls. A seat starts one when its proxy config has a <code>notary:</code> block switched on (<code>notary.enabled</code>).</p>"#, u64_val(seats, &["proxied"]).unwrap_or(0));
+        return format!(r#"{title}<p>Not recorded yet. No seat keeps a record of its tool calls yet ({} with a model proxy). A seat starts one when named in <code>notary.seats</code> (proxy <code>notary.enabled</code> or hook-recorded <code>notary/notary.jsonl</code>).</p>"#, u64_val(seats, &["proxied"]).unwrap_or(0));
     }
     let cards: String = rows.iter().map(|row| {
         let (seat, qs, d) = (sv(row, "seat"), qenc(sv(row, "seat")), row.get("digest").unwrap_or(&Value::Null));
@@ -693,7 +700,7 @@ fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: O
             rows.push((format!("{}&#39;s record of its tool calls", esc(seat)), cnt, esc(words), format!("box {}", esc(sv(r, "box"))), r.get("begins").filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), utc_hm), head, ch.into()));
         }
     } else {
-        rows.push(("Seats&#39; records of their tool calls".into(), NOT_YET.into(), NOT_YET.into(), "no seat&#39;s model proxy keeps a record of its tool calls".into(), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
+        rows.push(("Seats&#39; records of their tool calls".into(), NOT_YET.into(), NOT_YET.into(), "no seat keeps a record of its tool calls yet".into(), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
     }
     rows.push(("Paid test runs".into(), NOT_YET.into(), NOT_YET.into(), format!(r#"fleet keeps no receipt for a paid test run yet; when kept here it reads &quot;{}&quot;"#, esc(SIGNED_STRENGTH)), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
     let chat_rows = chat.and_then(|c| if sv(c, "state") == "reading" { Some("reading".into()) } else { c.get("rows").map(val_text) }).unwrap_or_else(|| "0".into());

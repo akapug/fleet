@@ -1,9 +1,7 @@
 //! Frontier prose budgeter (`DYNAMIC_PROSE_MAX_TOKENS = 200`) and zero-prose gates:
 //!   - `inject.enabled == false` -> 0 bytes
-//!   - Local model family `< 32B` -> 0 bytes
 //!   - `ArrivalKind::BgResult` (`BG_RESULT`) -> 0 bytes
-//!   - `ArrivalKind::PeerWake` -> passes when `inject.enabled` is true and model is not sub-32B local
-//!   - `injectbudget` cut stub -> exit code `2`
+//!   - `ArrivalKind::PeerWake` -> passes when `inject.enabled` is true
 
 use crate::settings_ops;
 use crate::store_jit;
@@ -16,8 +14,6 @@ use std::path::Path;
 pub const DYNAMIC_PROSE_MAX_TOKENS: usize = 200;
 /// Default byte ceiling if `inject.max_bytes` is unset.
 pub const DEFAULT_INJECT_MAX_BYTES: usize = 1600;
-/// Local model parameter threshold in billions: below 32B receives zero dynamic prose.
-const LOCAL_MODEL_MIN_PARAMS_B: f64 = 32.0;
 
 /// Arrival class of the current turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,9 +30,6 @@ pub struct InjectRequest<'a> {
     pub state_root: &'a Path,
     pub project: Option<&'a str>,
     pub prompt: &'a str,
-    pub model_family: &'a str,
-    pub model_params_b: Option<f64>,
-    pub is_local_model: bool,
     pub arrival: ArrivalKind,
     pub max_bytes_override: Option<usize>,
     pub now: f64,
@@ -87,28 +80,6 @@ pub fn estimate_tokens(text: &str) -> usize {
     words.max(by_chars)
 }
 
-/// Returns `true` when the seat is a local model strictly below 32B parameters.
-pub fn is_sub_32b_local(model_family: &str, model_params_b: Option<f64>, is_local: bool) -> bool {
-    if !is_local {
-        return false;
-    }
-    if let Some(params) = model_params_b {
-        return params < LOCAL_MODEL_MIN_PARAMS_B;
-    }
-    // Infer parameter count from model name suffix like `qwen2.5-14b`, `llama3-8b`, `gemma-27b`.
-    let low = model_family.to_ascii_lowercase();
-    for token in low.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
-        if let Some(num) = token.strip_suffix('b') {
-            if let Ok(val) = num.parse::<f64>() {
-                if val.is_finite() && val > 0.0 {
-                    return val < LOCAL_MODEL_MIN_PARAMS_B;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Check zero-prose gates and build a budgeted dynamic prose block (`<= 200` tokens, `<= max_bytes`).
 pub fn build_inject(req: &InjectRequest<'_>) -> InjectResult {
     // Gate 1: `inject.enabled == false`
@@ -120,11 +91,6 @@ pub fn build_inject(req: &InjectRequest<'_>) -> InjectResult {
     // Gate 2: `BG_RESULT` always receives zero dynamic prose.
     if req.arrival == ArrivalKind::BgResult {
         return blocked("BG_RESULT");
-    }
-
-    // Gate 3: Local seats strictly below 32B receive zero dynamic prose.
-    if is_sub_32b_local(req.model_family, req.model_params_b, req.is_local_model) {
-        return blocked("local<32B");
     }
 
     let max_tokens =

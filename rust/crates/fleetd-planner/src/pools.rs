@@ -250,7 +250,12 @@ impl Pool {
 }
 
 fn single_meter_forecast(pool: &Pool, p: &Value, now: f64) -> Option<Forecast> {
-    let accounts_ok = match p.get("accounts") {
+    single_meter_credit(pool, p, now, 0.0)
+}
+
+pub(crate) fn single_meter_credit(pool: &Pool, p: &Value, now: f64, extra_credit: f64) -> Option<Forecast> {
+    let accounts = p.get("accounts").or_else(|| pool.room.get("accounts"));
+    let accounts_ok = match accounts {
         None | Some(Value::Null) => true,
         Some(v) => v.as_f64() == Some(1.0),
     };
@@ -259,7 +264,7 @@ fn single_meter_forecast(pool: &Pool, p: &Value, now: f64) -> Option<Forecast> {
         return None;
     }
     let meter = json!({"key": "meter", "label": pool.name, "left_pct": left, "size": 1.0,
-                       "next_reset_at": now + reset_h * HOUR, "credit_pct": pool.credit_pct.unwrap_or(0.0)});
+                       "next_reset_at": now + reset_h * HOUR, "credit_pct": pool.credit_pct.unwrap_or(0.0) + extra_credit});
     let rate = pool.burn_pct_h;
     let walk = crate::publisher::fold::refill_walk(&[&meter], rate.unwrap_or(0.0), now, reset_h, 0.0, None, 0.0);
     let fc = Forecast {
@@ -389,14 +394,22 @@ pub fn vendor_pool(provider: &str, now: f64, slot: &Value, age: Option<f64>, max
     let name = format!("{pool_word} pool");
     let mut members: Vec<String> = accounts.keys().cloned().collect();
     members.sort();
-    json!({"name": name, "family": pool_word, "scope": "shared", "pool_id": name, "accounts": accounts.len().max(1),
+    let mut doc = json!({"name": name, "family": pool_word, "scope": "shared", "pool_id": name, "accounts": accounts.len().max(1),
            "ts": now, "state": if used.is_none() { "UNKNOWN" } else { "READ" }, "used_pct": used,
            "left_pct": used.map(|u| ((100.0 - u) * 10.0).round() / 10.0), "capacity_pct": 100.0,
            "window_min": window_min, "burst_of": burst_of,
            "reset_at": best.and_then(|(_, b, _)| b.get("reset_at")).cloned().unwrap_or(Value::Null),
-           "source": "vendor meter", "age_s": age, "windows": windows, "fresh_until": age.map(|a| now - a + max_age),
+           "source": "vendor meter", "vendor_provider": provider, "age_s": age, "windows": windows,
+           "fresh_until": age.map(|a| now - a + max_age),
            "members": members, "accounts_detail": Value::Object(accounts.clone()),
-           "best_account": best.map(|(k, _, _)| k), "why": why})
+           "best_account": best.map(|(k, _, _)| k), "why": why});
+    if let Some(fams) = slot.get("families").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+        doc["families"] = fams.clone();
+    }
+    if let Some(drawn) = slot.get("drawn_by").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+        doc["drawn_by"] = drawn.clone();
+    }
+    doc
 }
 
 fn is_vendor_slot(p: &Value) -> bool {
@@ -586,9 +599,9 @@ pub(crate) fn from_room(room: &Value, now: f64) -> Option<Pool> {
         ("fresh_until", room["fresh_until"].clone()), ("best_account", room["best_account"].clone()),
         ("window_min", room["window_min"].clone()), ("accounts_detail", room["accounts_detail"].clone()),
     ] { pool.room.insert(k.to_owned(), v); }
-    // The model group a bucket room is in and the account it is read under (the agy account pools, crate::agymeter): what
-    // the Antigravity binding and `draws` read, carried only where the room states them.
-    for k in ["quota_group", "account", "burst_of", "fold"] {
+    // The model group a bucket room is in, the account it is read under (the agy account pools, crate::agymeter),
+    // and the vendor-meter family/provider coverage (`families`, `vendor_provider`) carried only where the room states them.
+    for k in ["quota_group", "account", "burst_of", "fold", "families", "vendor_provider"] {
         if let Some(v) = room.get(k).filter(|v| !v.is_null()) { pool.room.insert(k.to_owned(), v.clone()); }
     }
     Some(pool)
@@ -635,14 +648,33 @@ fn merge_builtin(builtin: Vec<Pool>, external: Vec<Pool>, why: &mut Vec<String>)
     out
 }
 
+/// Whether an assembled external room carries a live, non-expired quota reading.
+fn room_is_read(r: &Value) -> bool {
+    let expired = r.get("expired").is_some_and(|e| !e.is_null() && *e != Value::Bool(false));
+    !expired && r["state"].as_str() != Some("UNKNOWN") && num(&r["left_pct"]).is_some()
+}
+
 fn merge_layers(pane: Vec<Value>, vendor: Vec<Value>, stated: Vec<Value>, now: f64) -> Vec<Pool> {
     let mut base = pane;
-    for layer in [vendor, stated] {
+    for (layer, is_stated) in [(vendor, false), (stated, true)] {
         let mut later: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
         for r in layer { if let Some(n) = text(&r["name"]) { later.insert(n, r); } }
         let mut merged: Vec<Value> = Vec::with_capacity(base.len() + later.len());
         for r in base {
-            match text(&r["name"]).and_then(|n| later.remove(&n)) { Some(v) => merged.push(v), None => merged.push(r) }
+            match text(&r["name"]).and_then(|n| later.remove(&n)) {
+                Some(v) => {
+                    let base_ok = room_is_read(&r);
+                    let later_ok = room_is_read(&v);
+                    if is_stated {
+                        if !base_ok && later_ok { merged.push(v); } else { merged.push(r); }
+                    } else if base_ok && !later_ok {
+                        merged.push(r);
+                    } else {
+                        merged.push(v);
+                    }
+                }
+                None => merged.push(r),
+            }
         }
         merged.extend(later.into_values()); // BTreeMap iterates name-sorted
         base = merged;
@@ -689,5 +721,22 @@ mod tests {
         let no_reset = Pool::of(&json!({"quota_known": true, "accounts": 1, "capacity_pct": 100.0, "remaining_pct": 2.0,
                                        "actual_pct_per_h": 0.5}), now, None, None).forecast;
         assert_eq!(no_reset.why.as_deref(), Some("dated single-meter or whole-pool forecast unread"), "no reset ahead");
+    }
+
+    #[test]
+    fn a_promised_single_meter_walks_with_the_promise_as_credit() {
+        let now = 1_000_000.0;
+        let record = json!({"name": "acct1", "family": "anthropic", "state": "AHEAD", "quota_known": true, "accounts": 1,
+                            "capacity_pct": 100.0, "remaining_pct": 30.0, "next_reset_at": now + 72.0 * HOUR,
+                            "actual_pct_per_h": 0.5});
+        let pool = Pool::of(&record, now, None, None);
+        let fc = single_meter_credit(&pool, &Value::Null, now, 100.0).unwrap();
+        assert_eq!((fc.break_even, fc.dry_at, fc.through, fc.known), (Some(1.806), None, Some(1_259_200.0), true), "{fc:?}");
+        let plain = single_meter_credit(&pool, &Value::Null, now, 0.0).unwrap();
+        assert_eq!((plain.break_even, plain.dry_at), (Some(0.417), Some(1_216_000.0)), "{plain:?}");
+        // The meter gate is the record's account count: an aggregate row proves no single meter, promise or not.
+        let multi = Pool::of(&json!({"quota_known": true, "accounts": 4, "capacity_pct": 100.0, "remaining_pct": 30.0,
+                                      "next_reset_at": now + 72.0 * HOUR, "actual_pct_per_h": 0.5}), now, None, None);
+        assert!(single_meter_credit(&multi, &Value::Null, now, 100.0).is_none(), "an aggregate room has no single-meter walk");
     }
 }

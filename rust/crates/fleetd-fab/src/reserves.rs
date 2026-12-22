@@ -6,7 +6,11 @@
 //! at p0 (it waits for a node at or above it rather than starting below), soft at any other priority. A soft floor relaxes
 //! after `placement.land.floor_patience_s`; other land work always holds a floor of its own, and the fallback only when the job has no finish estimate on any node it may use. With
 //! an estimate, the wall decides: land work never starts on a node whose expected finish passes its wall while some node
-//! could meet it (`JobEngine::place_among`). `placement.land.floor_patience_s` 0 turns the land floor off.
+//! could meet it (`JobEngine::place_among`). `placement.land.floor_patience_s` 0 turns the land floor off. A p0 gate's
+//! hard floor is finish-aware (`placement.land.floor_finish_aware`, default on): while no node at the floor can start it,
+//! a node under the floor takes it when its learned walls finish it there sooner than the expected wait for a node at the
+//! floor (its running jobs' expected ends, else `placement.land.floor_wait_estimate_s` or the gate's own wait so far) plus
+//! its run there. Off, or with no estimate, the floor holds hard.
 //!
 //! Replaced: the p0 hold (`placement.p0_gate_outranks`), its preempt (`placement.gate_preempt_after_s`, which logged
 //! 2,523 "frees 0" lines), the gate floor (`placement.gate_floor.*`), the strict land floor (scripts/land
@@ -23,6 +27,13 @@ pub const LEND_KEY: &str = "placement.reserves_lend";
 pub const LAND_FLOOR_KEY: &str = "placement.land.min_core_speed";
 /// How long a land floor holds before slower nodes may take the job.
 pub const LAND_PATIENCE_KEY: &str = "placement.land.floor_patience_s";
+/// A p0 land gate's hard floor gives way to a node under it that is expected to finish the gate sooner than the
+/// gate's expected wait plus its run on a node at the floor. false holds the floor hard whatever the finish.
+pub const LAND_FINISH_AWARE_KEY: &str = "placement.land.floor_finish_aware";
+/// The wait a p0 land gate expects for a node at its floor when the queue has no estimate of that node's release (its
+/// running jobs have no learned walls, or a pin or a hold keeps it): this many seconds, or as long as the gate has waited
+/// already when that is longer.
+pub const LAND_FLOOR_WAIT_KEY: &str = "placement.land.floor_wait_estimate_s";
 /// The land reserve serves work at a reserve priority (fab.reserve_priorities, p0: the land queue's train gate, a
 /// p0 release build) first: while one waits short on a node, land work below that priority (the queue's pre-gates
 /// and preflights) starts on none of the reserve's cores there, and the yield round sends young such work back to
@@ -30,6 +41,8 @@ pub const LAND_PATIENCE_KEY: &str = "placement.land.floor_patience_s";
 pub const LAND_FIRST_KEY: &str = "placement.land.reserve_first";
 pub const DEFAULT_LAND_FLOOR_MILLI: u32 = 500;
 pub const DEFAULT_LAND_PATIENCE_S: u64 = 300;
+/// LAND_FLOOR_WAIT_KEY's default: the land floor's own patience (300).
+pub const DEFAULT_LAND_FLOOR_WAIT_S: u64 = DEFAULT_LAND_PATIENCE_S;
 /// A borrower's record on its job: `{host, cores, least, kinds: {kind: cores}}`.
 pub const BORROW_KEY: &str = "reserve_borrow";
 /// A borrower asked to stop: `{attempt, host, kind, why, asked_ms, sent_ms}`; it keeps its claim until that attempt ends.
@@ -160,6 +173,10 @@ pub struct Policy {
     game_lends_gates: bool,
     pub land_floor_milli: u32,
     pub land_patience_s: u64,
+    /// LAND_FINISH_AWARE_KEY (default true).
+    pub land_finish_aware: bool,
+    /// LAND_FLOOR_WAIT_KEY (default DEFAULT_LAND_FLOOR_WAIT_S).
+    pub land_floor_wait_s: u64,
     /// LAND_FIRST_KEY (default true).
     pub land_first: bool,
 }
@@ -174,6 +191,8 @@ impl Policy {
             share: [1.0; 6], yield_s: [60; 6], age_cap_s: [None; 6], floors: Vec::new(), game_prefixes: Vec::new(), game_lends_gates: false,
             land_floor_milli: get(LAND_FLOOR_KEY).and_then(Value::as_f64).map_or(DEFAULT_LAND_FLOOR_MILLI, |f| (f * 1000.0).round() as u32),
             land_patience_s: get(LAND_PATIENCE_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_PATIENCE_S),
+            land_finish_aware: get(LAND_FINISH_AWARE_KEY).and_then(Value::as_bool).unwrap_or(true),
+            land_floor_wait_s: get(LAND_FLOOR_WAIT_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_FLOOR_WAIT_S),
             land_first: get(LAND_FIRST_KEY).and_then(Value::as_bool).unwrap_or(true),
         };
         let shipped = parse_table(&shipped_table()).unwrap_or_default();
@@ -231,6 +250,8 @@ pub fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
     if key == LAND_FLOOR_KEY { return Some(ok(v.as_f64().is_some_and(|f| f.is_finite() && f > 0.0 && f <= 100.0), "a core speed above 0")); }
     if key == LAND_PATIENCE_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
     if key == LAND_FIRST_KEY { return Some(ok(v.is_boolean(), "true or false")); }
+    if key == LAND_FINISH_AWARE_KEY { return Some(ok(v.is_boolean(), "true or false")); }
+    if key == LAND_FLOOR_WAIT_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
     None
 }
 

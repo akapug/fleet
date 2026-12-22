@@ -28,7 +28,7 @@ fn record_stat(path: &Path, now: f64) -> Option<(RecordStamp, bool)> {
     }
     let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
     let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    Some((stamp, now - changed >= 2.0))
+    Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
 }
 
 fn private_stat(path: &Path) -> Option<(PrivateStamp, bool)> {
@@ -38,7 +38,7 @@ fn private_stat(path: &Path) -> Option<(PrivateStamp, bool)> {
     }
     let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.mode(), m.nlink());
     let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    Some((stamp, wall_now_s() - changed >= 2.0))
+    Some((stamp, wall_now_s() - changed >= fleetd_infra::filecache::RACY_S))
 }
 
 fn settings_stat(root: &Path) -> Option<RecordStamp> {

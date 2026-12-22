@@ -160,7 +160,7 @@ const ACCEPTED: &str = "A close citing a commit is accepted when every sha it na
 
 const UNHELD: &str = "could not be checked in any repository";
 
-pub(crate) fn path_ref(text: &str) -> bool {
+pub fn path_ref(text: &str) -> bool {
     let b = text.as_bytes();
     if b.is_empty() || b[0] == b'/' || b[0] == b'~' || text.contains("://") {
         return false;

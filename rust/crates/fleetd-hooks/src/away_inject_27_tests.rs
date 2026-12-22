@@ -289,6 +289,7 @@ fn inject_prompt_budget_and_prompt_pinned_pct_reorder_and_cap_pinned() {
         etype: "premise".into(),
         statement: "Alpha rule about deployment pipeline verification steps.".into(),
         gloss: String::new(),
+        source: String::new(),
         confidence: 0.9,
         status: "live".into(),
         load_class: "always".into(),
@@ -302,6 +303,7 @@ fn inject_prompt_budget_and_prompt_pinned_pct_reorder_and_cap_pinned() {
         etype: "premise".into(),
         statement: "Beta rule about rust clippy lints and compiler checks.".into(),
         gloss: String::new(),
+        source: String::new(),
         confidence: 0.9,
         status: "live".into(),
         load_class: "always".into(),
@@ -336,13 +338,15 @@ fn inject_prompt_budget_and_prompt_pinned_pct_reorder_and_cap_pinned() {
     let alarm = pinned_alarm(&admitted, &cfg).unwrap();
     assert!(alarm.contains("inject.prompt_budget"), "{alarm}");
 
-    // Raising inject.prompt_pinned_pct to 100 lets BOTH rules fit under 150B.
+    // Raising inject.prompt_pinned_pct to 100 lets BOTH rules fit under 150B: 73B (rule-beta) + 1 + 35B (its source
+    // line) + 76B (rule-alpha) = 185B, so the budget here is the room both need, source lines included.
     settings.insert("inject.prompt_pinned_pct".into(), json!(100));
     let share_100 = prompt_pinned_budget(&settings, pb, 1860);
     assert_eq!(share_100, 150);
-    let cfg_all = PinnedConfig { pinned_budget: share_100, ..PinnedConfig::default() };
+    let cfg_all = PinnedConfig { pinned_budget: 190, ..PinnedConfig::default() };
     let admitted_all = pinned_admission(&lane, &[], &cfg_all).unwrap();
     assert_eq!(admitted_all.ids.len(), 2);
+    assert!(admitted_all.lines.iter().any(|l| l.contains("no owner source")), "the first rule's source line is charged too: {:?}", admitted_all.lines);
 }
 
 #[test]

@@ -32,6 +32,7 @@ export const descriptor: RungDescriptor = {
     "setting:shared_checkout.refuse_shallow",
     "setting:shared_checkout.clean_ff",
     "setting:shared_checkout.clean_ff_branch",
+    "setting:shared_checkout.wt_room_globs",
     "git.calls",
     "git.head",
     "git.common_dir",
@@ -420,7 +421,9 @@ function formatLeaseHolder(row: { readonly [key: string]: Json }, now: number): 
   return LEASE_HOLDER.replace(/%d|%s/g, () => parts[at++] ?? "");
 }
 
-export function judge(_facts: Facts, host: Host): Verdict {
+export function judge(facts: Facts, host: Host): Verdict {
+  const room = handRoom(facts, host);
+  if (room !== null) return room;
   // `_shared_top` reads `judge.rail_profile` on every call, and `opted_in` reads `work.shared_checkout_projects` every
   // call; both are asked at the same places here, so a call that reaches neither read leaves neither in the fact log.
   const sharedTop = (at: string): string | null => {
@@ -804,4 +807,82 @@ function gitCommitCheck(
     return null;
   }
   return checkPathspecs("commit", at, top, specs, live, seat, now, host);
+}
+
+/** A call that could be `git worktree add`: the words `worktree` then `add` in its text. Read before any fact, so a call
+ * without them asks nothing new (the recorded parity fact logs this rule replays stay the logs it reads). */
+const WORKTREE_ADD = /\bworktree\b[\s\S]*\badd\b/;
+/** `git worktree add` options whose value is the next word. */
+const WORKTREE_ADD_VALUED: readonly string[] = ["-b", "-B", "--reason"];
+
+/** The `<path>` word of `git worktree add [<options>] <path> [<commit-ish>]`, or null when the call is no add or names none. */
+function worktreeAddPath(rest: readonly Word[]): Word | null {
+  if (rest.length === 0 || rest[0].text !== "add") return null;
+  for (let i = 1; i < rest.length; i += 1) {
+    const w = rest[i];
+    if (w.text === "--") return i + 1 < rest.length ? rest[i + 1] : null;
+    if (w.dynamic || w.glob || !w.text.startsWith("-")) return w;
+    if (WORKTREE_ADD_VALUED.includes(w.text)) i += 1;
+  }
+  return null;
+}
+
+/** `path` made absolute against `at` and cut to its segments, `.` and `..` read as the kernel reads them lexically. */
+function segments(path: string, at: string): string[] {
+  const out: string[] = [];
+  for (const part of (path.startsWith("/") ? path : at + "/" + path).split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return out;
+}
+
+/** One glob segment as a whole-segment RegExp: `*` any run within the segment, `?` one character, the rest literal. */
+function segmentGlob(glob: string): RegExp {
+  let src = "";
+  for (const ch of glob) {
+    src += ch === "*" ? "[^/]*" : ch === "?" ? "[^/]" : ch.replace(/[\\^$.|+()[\]{}]/g, "\\$&");
+  }
+  return new RegExp("^" + src + "$");
+}
+
+/** The room directory `path` falls inside under one of `globs`, or null. A glob is matched against consecutive segments
+ * anywhere in the path (`*-wt/*`: a segment ending `-wt` and one below it); a leading `/` anchors it at the root. */
+function roomOf(path: readonly string[], globs: readonly string[]): string | null {
+  for (const glob of globs) {
+    const pattern = glob.split("/").filter((p) => p !== "").map(segmentGlob);
+    if (pattern.length === 0 || pattern.length > path.length) continue;
+    const last = glob.startsWith("/") ? 0 : path.length - pattern.length;
+    for (let start = 0; start <= last; start += 1) {
+      if (pattern.every((re, k) => re.test(path[start + k]))) return "/" + path.slice(0, start + 1).join("/");
+    }
+  }
+  return null;
+}
+
+function handRoom(facts: Facts, host: Host): Verdict | null {
+  if (facts.command === null || !WORKTREE_ADD.test(facts.command)) return null;
+  const calls = host.fact("git.calls", { verbs: ["worktree"] });
+  if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
+  let globs: readonly string[] | null = null;
+  for (const entry of calls) {
+    const call = gitCall(entry);
+    if (call.help) continue;
+    const path = worktreeAddPath(call.rest);
+    if (path === null) continue;
+    if (globs === null) {
+      const raw = host.fact("setting", "shared_checkout.wt_room_globs");
+      globs = Array.isArray(raw) ? raw.filter((g): g is string => typeof g === "string" && g.trim() !== "").map((g) => g.trim()) : [];
+    }
+    if (globs.length === 0) return null;
+    if (path.dynamic || path.glob || (call.at === null && !path.text.startsWith("/"))) {
+      return { kind: "cannot_decide", why: "shared_checkout: a `git worktree add` path the shell has yet to settle" };
+    }
+    const room = roomOf(segments(path.text, call.at ?? "/"), globs);
+    if (room === null) continue;
+    const why = "`git worktree add " + path.text + "` would make a lane room by hand inside " + room + ", where `fab work list` and its gc never see it (12-21: 92 hand-made rooms, 34.4 GB). Make the room with `fab work claim <lane>` from the repository: it resolves the real checkout, records the room and prints its path (shared_checkout.wt_room_globs).";
+    return { kind: "refuse", reason: why };
+  }
+  return null;
 }

@@ -98,7 +98,7 @@ impl Estate {
 
     /// The wall door rests the seat until `until`, through its own door. -> what it said.
     fn walled(&self, until: f64) -> String {
-        let wall = Wall { until, reading: "walled", since: until - 7200.0, meter: &|| Err("no meter is bound here".into()) };
+        let wall = Wall { until, reading: "walled", since: until - 7200.0, meter: &|| Err("no meter is bound here".into()), login: None };
         seams(|s| Door::new(&self.global).enter(s, SEAT, &wall, record::now_epoch()))
     }
 
@@ -117,7 +117,7 @@ impl Estate {
 /// The wall door's seams with no lane, no ticket and no waker; its own pages go nowhere.
 fn seams<T>(f: impl FnOnce(&Seams<'_>) -> T) -> T {
     let (lanes, tickets, tell) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None), |_: &str, _: &str, _: &str| {});
-    f(&Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell })
+    f(&Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None })
 }
 
 fn ahead() -> f64 { (record::now_epoch() + 7200.0).floor() }
@@ -180,7 +180,7 @@ fn the_wall_doors_own_tick_ends_its_rest_whatever_the_pane_shows() {
     let lines = seams(|s| e.duty.wall_door_turn(&Door::new(&e.global), s, &|_| None, &|_, _, _| Err("no meter is bound here".into()), until + 1.0));
     let Reader::Read(held) = read::rest_record(&e.global, SEAT) else { panic!("the rest record reads") };
     assert!(held.by == walldoor::BY && rest::over(&held, until + 1.0), "{held:?}");
-    assert!(lines.iter().any(|l| l.starts_with("walled-seat: wall door typed its first line")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("walled-seat: wall door did not type")), "{lines:?}");
     assert!(!e.entry()["resumed"].is_null() && e.entry()["released"].is_null(), "{}", e.entry());
     assert!(e.rows().is_empty() && e.writes().is_empty(), "the tick says what it always said");
 }

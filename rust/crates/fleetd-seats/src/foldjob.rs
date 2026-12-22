@@ -13,6 +13,9 @@ pub const MEMORY_KEY: &str = "compaction.fold_child_memory_bytes";
 /// Measured bytes of a fold's working set per byte of its source.
 pub const RATIO_KEY: &str = "compaction.fold_working_set_ratio";
 pub const TIMEOUT_KEY: &str = "compaction.fold_child_timeout_s";
+/// `compaction.fold_source_tail_bytes`: the tail window an over-bound fold reads instead of its whole source (0 keeps
+/// an over-bound source refused).
+pub const TAIL_WINDOW_KEY: &str = "compaction.fold_source_tail_bytes";
 pub const RECEIPT_KEY: &str = "compaction.fold_receipt_wait_s";
 pub const KEEP_KEY: &str = "compaction.fold_files_keep_s";
 const KEEP_S_DEFAULT: f64 = 172800.0;
@@ -27,6 +30,16 @@ pub struct Limits {
     pub working_set_ratio: f64,
     pub timeout: Duration,
     pub receipt_wait: Duration,
+    /// The most bytes of an over-bound source a fold reads from its tail; 0 refuses an over-bound source.
+    pub source_tail_bytes: u64,
+}
+
+/// What of a source a fold reads: the whole file, or the last `Tail(bytes)` when the whole source is over the child's
+/// memory bound and a positive tail window fits inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadWindow {
+    Whole,
+    Tail(u64),
 }
 
 impl Limits {
@@ -55,17 +68,23 @@ impl Limits {
         } else {
             return Err(format!("{RECEIPT_KEY} must not be negative (got {wait})"));
         };
+        let tail = num(TAIL_WINDOW_KEY)?;
+        if !(tail >= 0.0 && tail <= u64::MAX as f64) {
+            return Err(format!("{TAIL_WINDOW_KEY} must be a byte count (got {tail})"));
+        }
         Ok(Limits {
             memory_bytes: memory as u64,
             working_set_ratio: ratio,
             timeout,
             receipt_wait,
+            source_tail_bytes: tail as u64,
         })
     }
 
-    /// THE FRONT'S GUARD: a source whose fold would need more than the child's bound is refused with a named reason before
-    /// any process starts, never served into an out-of-memory kill.
-    pub fn admit(&self, source_bytes: u64) -> Result<(), String> {
+    /// THE FRONT'S GUARD: a source whose fold would need more than the child's bound folds from its tail window
+    /// (`compaction.fold_source_tail_bytes`) when that window's own fold fits the bound; otherwise it is refused with a
+    /// named reason before any process starts, never served into an out-of-memory kill.
+    pub fn window(&self, source_bytes: u64) -> Result<ReadWindow, String> {
         if !self.working_set_ratio.is_finite() || self.working_set_ratio <= 0.0 {
             return Err(format!(
                 "working_set_over_bound: {RATIO_KEY} is not a finite positive number ({})",
@@ -73,16 +92,31 @@ impl Limits {
             ));
         }
         let need = source_bytes as f64 * self.working_set_ratio;
-        if !need.is_finite() || need > self.memory_bytes as f64 {
-            return Err(format!(
-                "working_set_over_bound: the source is {source_bytes} bytes and its fold needs about {} bytes ({RATIO_KEY} {}), \
-                 over {MEMORY_KEY} {}",
-                need.round() as u64,
-                self.working_set_ratio,
-                self.memory_bytes
-            ));
+        if need.is_finite() && need <= self.memory_bytes as f64 {
+            return Ok(ReadWindow::Whole);
         }
-        Ok(())
+        let tail = self.source_tail_bytes;
+        let tail_need = tail as f64 * self.working_set_ratio;
+        if tail > 0 && tail < source_bytes && tail_need.is_finite() && tail_need <= self.memory_bytes as f64 {
+            return Ok(ReadWindow::Tail(tail));
+        }
+        let tail_why = if tail > 0 {
+            format!("; and the tail window ({TAIL_WINDOW_KEY} {tail} bytes, needing about {} bytes) does not fit either", tail_need.round() as u64)
+        } else {
+            String::new()
+        };
+        Err(format!(
+            "working_set_over_bound: the source is {source_bytes} bytes and its fold needs about {} bytes ({RATIO_KEY} {}), \
+             over {MEMORY_KEY} {}{tail_why}",
+            need.round() as u64,
+            self.working_set_ratio,
+            self.memory_bytes
+        ))
+    }
+
+    /// Whether the fold may run on `source_bytes`, by whatever window [`Self::window`] names.
+    pub fn admit(&self, source_bytes: u64) -> Result<(), String> {
+        self.window(source_bytes).map(|_| ())
     }
 }
 
@@ -458,6 +492,7 @@ mod hardening_tests {
         m.insert(RATIO_KEY.to_owned(), json!(2.0));
         m.insert(TIMEOUT_KEY.to_owned(), json!(60.0));
         m.insert(RECEIPT_KEY.to_owned(), json!(5.0));
+        m.insert(TAIL_WINDOW_KEY.to_owned(), json!(0));
         MapSettings(m)
     }
 
@@ -551,6 +586,7 @@ mod hardening_tests {
             working_set_ratio: f64::NAN,
             timeout: Duration::from_secs(10),
             receipt_wait: Duration::ZERO,
+            source_tail_bytes: 0,
         };
         assert!(nan_limits.admit(1_000_000).is_err(), "NaN working_set_ratio must fail closed, not admit");
     }
@@ -576,6 +612,7 @@ mod running_image_tests {
                 working_set_ratio: 1.0,
                 timeout: std::time::Duration::from_secs(60),
                 receipt_wait: std::time::Duration::ZERO,
+                source_tail_bytes: 0,
             };
             let answer = super::child_runner(None)(&serde_json::json!({}), &limits);
             let why = answer["why"].as_str().unwrap_or_default();

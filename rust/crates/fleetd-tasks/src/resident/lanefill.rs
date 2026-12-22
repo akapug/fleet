@@ -23,6 +23,11 @@ pub type Names = Arc<dyn Fn(&[String]) -> Vec<String> + Send + Sync>;
 pub type Read = Arc<dyn Fn(&str, f64) -> Value + Send + Sync>;
 pub type Waker = Arc<dyn Fn(&str, &[String], Option<i64>) -> Result<(String, String), String> + Send + Sync>;
 pub type Lead = Arc<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
+/// Launch ONE headless helper for `(seat, row)` with the seat's own launch recipe (built by duty 2's `build_start`
+/// and run by the headless pane host): Ok is the pane handle the ledger keeps to tell whether it still runs.
+pub type Launch = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+/// Whether the helper behind a pane handle is still alive (the headless host's own pid-start-time proof).
+pub type Alive = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 struct Knobs {
     enabled: bool,
@@ -70,15 +75,19 @@ fn slug(s: &str) -> String {
     if out.is_empty() { "default".into() } else { out }
 }
 
-pub struct Ledger(PathBuf);
+pub struct Ledger {
+    dir: PathBuf,
+    /// The fleet's global directory, whose records [`fleetd_seats::wallstate::wall_state`] reads before any nudge.
+    global: PathBuf,
+}
 
 impl Ledger {
     pub fn under(global: &Path) -> Ledger {
-        Ledger(global.join(".state").join("lanefill"))
+        Ledger { dir: global.join(".state").join("lanefill"), global: global.to_owned() }
     }
 
     fn path(&self, seat: &str) -> PathBuf {
-        self.0.join(format!("{}.json", slug(seat)))
+        self.dir.join(format!("{}.json", slug(seat)))
     }
 
     fn doc(&self, seat: &str) -> Map<String, Value> {
@@ -86,7 +95,7 @@ impl Ledger {
     }
 
     fn write(&self, seat: &str, doc: &Map<String, Value>) {
-        let _ = std::fs::create_dir_all(&self.0);
+        let _ = std::fs::create_dir_all(&self.dir);
         let bytes = Value::Object(doc.clone()).to_string();
         let _ = fleetd_infra::fs::replace_atomic(&self.path(seat), bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
     }
@@ -116,13 +125,34 @@ impl Ledger {
             let cut = keys.len().saturating_sub(CHAT_KEYS_KEPT);
             keys.drain(..cut);
         }
-        let doc = json!({"at": at, "rows": rows, "state": state, "unchanged": count + u64::from(sent), "paged": null, "chat_keys": keys});
-        self.write(seat, doc.as_object().expect("an object"));
+        // A changed queue re-arms nudging, not the helper. Keep its handle until a later Start replaces it.
+        let mut doc = self.doc(seat);
+        doc.extend(json!({"at": at, "rows": rows, "state": state, "unchanged": count + u64::from(sent), "paged": null, "chat_keys": keys})
+            .as_object().expect("an object").clone());
+        self.write(seat, &doc);
     }
 
     fn record_page(&self, seat: &str, at: f64) {
         let mut doc = self.doc(seat);
         doc.insert("paged".into(), json!(at));
+        self.write(seat, &doc);
+    }
+
+    /// The helper this seat's last `Start` launched: its row and the pane handle, when the ledger holds one.
+    pub fn started(&self, seat: &str) -> Option<(String, String)> {
+        let doc = self.doc(seat);
+        let started = doc.get("started")?.as_object()?;
+        let row = started.get("row")?.as_str()?.to_owned();
+        let handle = started.get("handle")?.as_str()?.to_owned();
+        (!handle.is_empty()).then_some((row, handle))
+    }
+
+    /// One ledger line for a `Start`: the row, when, and the helper's pane handle (the anchor moves with it, so the
+    /// next start waits a window).
+    fn record_start(&self, seat: &str, at: f64, row: &str, handle: &str) {
+        let mut doc = self.doc(seat);
+        doc.insert("at".into(), json!(at));
+        doc.insert("started".into(), json!({"row": row, "at": at, "handle": handle}));
         self.write(seat, &doc);
     }
 }
@@ -138,6 +168,10 @@ pub struct Nudge {
     pub waker: Option<Waker>,
     pub tell: Tell,
     pub lead: Lead,
+    /// Launches one headless helper for a row on `LaneFillDecision::Start`; None: Start is a named failure.
+    pub launch: Option<Launch>,
+    /// Whether a launched helper's handle is still alive (never a second helper for a row while one runs).
+    pub alive: Option<Alive>,
 }
 
 impl Nudge {
@@ -162,10 +196,24 @@ impl Nudge {
         for key in keys {
             let seat = key.split('@').next().unwrap_or_default();
             let Some(row) = state.seats.get(seat) else { continue };
+            // A WALLED SEAT IS OWED NOTHING (wall tooth fault a): no nudge, no row and no helper start while its rest or the
+            // wall door holds it, nor while the door owes it its resume; each line would be spent as a retry against the
+            // wall. The one wall reader decides, over the global records (lanefill holds no seat record, so a wall park or
+            // a freeze is read by the typer's own hold gate). A lapsed rest the door did not date is read again from its
+            // pane by the wall door's pass, which rests a still-walled seat again.
+            use fleetd_seats::wallstate::{wall_state, Records, WallState};
+            match wall_state(&Records::global(&self.ledger.global), seat, now) {
+                Ok(WallState::Closed | WallState::Due { confirmed: false, .. }) => {}
+                Ok(_) => continue,
+                Err(why) => {
+                    failed.push(format!("{seat} (its wall did not read, so nothing was sent: {why})"));
+                    continue;
+                }
+            }
             let standing = seat_state(row.running, row.queued_set.as_deref(), &row.rows);
             let (count, paged) = self.ledger.unchanged(seat, &standing);
             let anchor = self.ledger.nudged_at(seat);
-            match lanefill_decide(row.cap, row.running, &row.rows, anchor, now, window, count, stop_after) {
+            match lanefill_decide(row.cap, row.running, &row.rows, anchor, now, window, count, stop_after, row.headless_helpers) {
                 LaneFillDecision::Skip(_) => {}
                 LaneFillDecision::Page(rows) => {
                     if paged {
@@ -185,10 +233,34 @@ impl Nudge {
                         Some(why) => failed.push(format!("{seat} (stopped after {count} unchanged nudge(s); its lead was not told: {why})")),
                     }
                 }
+                LaneFillDecision::Start(row) => {
+                    // ONE live helper per seat: the ledger's single Start handle (row, handle) is checked against the
+                    // headless host's own liveness; while it runs a later Start (even with a new head row) is skipped,
+                    // so the handle is never overwritten under a running helper; once dead, the owed row starts one.
+                    if let Some((_, handle)) = self.ledger.started(seat) {
+                        if self.alive.as_ref().is_some_and(|a| a(&handle)) {
+                            continue;
+                        }
+                    }
+                    match &self.launch {
+                        None => failed.push(format!("{seat} (lanefill Start for {row}: no helper launcher is bound here)")),
+                        Some(launch) => match launch(seat, &row) {
+                            Ok(handle) => self.ledger.record_start(seat, now, &row, &handle),
+                            Err(e) => failed.push(format!("{seat} (lanefill Start for {row}: {e})")),
+                        },
+                    }
+                }
                 LaneFillDecision::Nudge(rows) => {
                     let mut sorted = rows.clone();
                     sorted.sort();
-                    let key_id = format!("lanefill:{seat}:{}", sorted.join(","));
+                    // The front has no pane waker. Give each owed headless nudge its own chat delivery,
+                    // stable across retries until the ledger advances. A held row still never counts twice.
+                    let key_id = if row.headless_helpers && stop_after > 0 {
+                        let at = (anchor.unwrap_or(row.since) * 1e6).round() as i64;
+                        format!("lanefill:{seat}:headless:{at}:{}", sorted.join(","))
+                    } else {
+                        format!("lanefill:{seat}:{}", sorted.join(","))
+                    };
                     let pane_why = match &self.waker {
                         None => "no pane waker is bound here".to_owned(),
                         Some(waker) => match waker(seat, &rows, row.cap) {
@@ -247,12 +319,15 @@ impl Body for Part {
             Job::Query(_) => Outcome::Unchanged,
             Job::Tick(names, read) => {
                 ctx.wake_in(super::safe_duration(k.look_s));
-                if !k.enabled || k.families.is_empty() {
+                if !k.enabled {
                     return Outcome::Unchanged;
                 }
                 let mut seats = names(&k.families);
                 seats.sort();
                 let mut s = hold(&self.held);
+                if seats.is_empty() && s.state.seats.is_empty() {
+                    return Outcome::Unchanged;
+                }
                 for seat in &seats {
                     let doc = read(seat, now);
                     s.state.apply(now, &doc);
@@ -301,6 +376,8 @@ pub struct Binds {
     pub waker: Option<Waker>,
     pub tell: Tell,
     pub lead: Lead,
+    pub launch: Option<Launch>,
+    pub alive: Option<Alive>,
 }
 
 pub fn mount(bones: &Bones, global: &Path, b: Binds) -> Result<(), String> {
@@ -314,7 +391,7 @@ pub fn mount(bones: &Bones, global: &Path, b: Binds) -> Result<(), String> {
     };
     crate::books::register(bones.state_root(), "lane-fill", &reader);
     bones.project("lane-fill", 8, mount(Vec::new(), false, "seats under their lane budget with owned rows queued", part(Job::Query(reader))))?;
-    let nudge = Arc::new(Nudge { ledger: Ledger::under(global), waker: b.waker, tell: b.tell, lead: b.lead });
+    let nudge = Arc::new(Nudge { ledger: Ledger::under(global), waker: b.waker, tell: b.tell, lead: b.lead, launch: b.launch, alive: b.alive });
     bones.mount(SUB, mount(vec![Input::Job(TICK.into())], false, "each seat a window past its last nudge, typed or posted once",
         part(Job::Nudge(nudge))))?;
     bones.mount(TICK, mount(Vec::new(), true, "each named vendor-CLI seat's lane budget, running lanes and queued rows",
@@ -363,6 +440,8 @@ mod hardening_tests {
             waker: None,
             tell: Arc::new(|_, _, _| Ok(())),
             lead: Arc::new(|_| Ok(None)),
+            launch: None,
+            alive: None,
         };
         mount(&bones, &global, binds).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

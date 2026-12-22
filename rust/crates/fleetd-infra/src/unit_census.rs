@@ -99,16 +99,25 @@ pub fn io_class(e: &io::Error) -> &'static str {
     }
 }
 
+/// Why the census is empty where there is none to take: systemd is not installed, or not what this machine booted (a
+/// container, macOS). A reader that finds this word failed to read nothing.
+pub const NO_USER_MANAGER: &str = "no systemd user manager runs here";
+
 pub fn user_units() -> Units {
     let argv = ["--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager"];
     let mut cmd = std::process::Command::new("systemctl");
     cmd.args(argv);
     let got = match crate::child::bounded(&mut cmd, None, std::time::Duration::from_secs(20)) {
         Ok(got) => got,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(NO_USER_MANAGER.into()),
         Err(e) => return Err(format!("the user manager did not answer ({})", io_class(&e))),
     };
     let Some(status) = got.status else { return Err("the user manager did not answer (TimeoutExpired)".into()) };
     let code = status.code().unwrap_or(-1);
+    // sd_booted(3): the folder systemd makes when it is the init this machine runs.
+    if code != 0 && std::fs::symlink_metadata("/run/systemd/system").is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Err(NO_USER_MANAGER.into());
+    }
     if code != 0 {
         return Err(format!("systemctl --user list-units exited {code}"));
     }

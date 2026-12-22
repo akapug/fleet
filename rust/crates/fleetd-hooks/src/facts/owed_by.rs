@@ -319,7 +319,7 @@ const PENDING_TICKETS_CACHE_CAP: usize = 8;
 const MAIN_REVLIST_CACHE_CAP: usize = 16;
 const MAIN_REVLIST_MAX_COMMITS: usize = 20_000;
 const PENDING_REVLIST_MAX_COMMITS: usize = 5000;
-const CHERRY_CACHE_CAP: usize = 2048;
+const CARRIED_CACHE_CAP: usize = 2048;
 const ANCESTRY_CACHE_CAP: usize = 2048;
 const BRANCH_STATE_CACHE_CAP: usize = 8;
 const BRANCH_STATE_MAX_REFS: usize = 8192;
@@ -422,7 +422,7 @@ struct PendingTicketsCache {
 }
 
 #[derive(Default)]
-struct CherryCache {
+struct CarriedCache {
     tick: u64,
     entries: HashMap<(PathBuf, String, String), (u64, bool)>,
 }
@@ -476,10 +476,10 @@ fn main_revlist_cache() -> &'static Mutex<MainRevlistCache> {
     CACHE.get_or_init(|| Mutex::new(MainRevlistCache::default()))
 }
 
-fn cherry_cache() -> &'static Mutex<CherryCache> {
-    static CACHE: OnceLock<Mutex<CherryCache>> = OnceLock::new();
+fn carried_cache() -> &'static Mutex<CarriedCache> {
+    static CACHE: OnceLock<Mutex<CarriedCache>> = OnceLock::new();
     ensure_heap_registered();
-    CACHE.get_or_init(|| Mutex::new(CherryCache::default()))
+    CACHE.get_or_init(|| Mutex::new(CarriedCache::default()))
 }
 
 fn ancestry_cache() -> &'static Mutex<AncestryCache> {
@@ -519,13 +519,13 @@ fn ensure_heap_registered() {
             )
             .bound(MAIN_REVLIST_CACHE_CAP)
             .read(main_revlist_cache(), |r, st| r.of(st.entries.len(), &st.entries));
-            let r_cherry = fleetd_infra::heap::Reading::new(
-                "hooks.owed_by.cherry",
-                "facts/owed_by.rs:cherry_cache",
-                "immutable (main_sha, tip) git cherry cache",
+            let r_carried = fleetd_infra::heap::Reading::new(
+                "hooks.owed_by.carried",
+                "facts/owed_by.rs:carried_cache",
+                "immutable (main_sha, tip) carried-on-main cache (git merge-tree, git cherry)",
             )
-            .bound(CHERRY_CACHE_CAP)
-            .read(cherry_cache(), |r, st| r.of(st.entries.len(), &st.entries));
+            .bound(CARRIED_CACHE_CAP)
+            .read(carried_cache(), |r, st| r.of(st.entries.len(), &st.entries));
             let r_ancestry = fleetd_infra::heap::Reading::new(
                 "hooks.owed_by.ancestry",
                 "facts/owed_by.rs:ancestry_cache",
@@ -540,7 +540,7 @@ fn ensure_heap_registered() {
             )
             .bound(BRANCH_STATE_CACHE_CAP)
             .read(branch_state_cache(), |r, st| r.of(st.entries.len(), &st.entries));
-            Some(vec![r_land, r_pending, r_rev, r_cherry, r_ancestry, r_branch])
+            Some(vec![r_land, r_pending, r_rev, r_carried, r_ancestry, r_branch])
         });
     });
 }
@@ -809,46 +809,226 @@ fn parse_cherry_carried(out: &str) -> bool {
     saw_minus && !saw_plus
 }
 
-fn cherry_carried_cached(repo_s: &str, dirs: Option<&(PathBuf, PathBuf)>, main_sha: Option<&str>, tip: &str) -> bool {
-    use super::git::GitRun;
-    if !is_oid(tip) {
-        return false;
+/// One `git merge-tree --stdin` answer per input pair, in order: (clean, tree). Each merge prints its status (`1`
+/// clean, `0` conflicted), its tree and, under `--name-only`, its conflicted paths, then an empty field (ending
+/// `\0\0`). None when the answer has another shape (a cut output, a missing object), so nothing is read from it.
+fn parse_merge_tree_batch(out: &str, n: usize) -> Option<Vec<(bool, String)>> {
+    if n == 0 {
+        return out.is_empty().then(Vec::new);
     }
-    if let (Some((_, common_dir)), Some(sha)) = (dirs, main_sha) {
-        let key = (common_dir.clone(), sha.to_owned(), tip.to_ascii_lowercase());
-        {
-            let mut cache = cherry_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if cache.entries.contains_key(&key) {
-                cache.tick = cache.tick.wrapping_add(1);
-                let tick = cache.tick;
-                if let Some(entry) = cache.entries.get_mut(&key) {
+    let mut fields = out.strip_suffix('\0')?.split('\0');
+    let mut merges = Vec::with_capacity(n);
+    for _ in 0..n {
+        let clean = match fields.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        let tree = fields.next().filter(|t| is_oid(t))?;
+        while !fields.next()?.is_empty() {}
+        merges.push((clean, tree.to_owned()));
+    }
+    fields.next().is_none().then_some(merges)
+}
+
+fn merge_changes_nothing_batch(repo_s: &str, main: &str, tips: &[&str]) -> Option<Vec<bool>> {
+    use super::git::GitRun;
+    if tips.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut stdin = format!("{main} {main}\n");
+    for tip in tips {
+        stdin.push_str(&format!("{main} {tip}\n"));
+    }
+    let args = ["merge-tree", "--stdin", "--no-messages", "--name-only"];
+    let timeout_s = 2.0 * (tips.len() + 1) as f64;
+    #[cfg(test)]
+    OWED_BY_GIT_CALLS.with(|c| c.set(c.get() + 1));
+    let GitRun::Exited(0, out) = super::git::run_git_bounded_stdin(repo_s, &args, stdin.as_bytes(), timeout_s) else {
+        return None;
+    };
+    let merges = parse_merge_tree_batch(&out, tips.len() + 1)?;
+    let (main_clean, main_tree) = &merges[0];
+    if !main_clean {
+        return None;
+    }
+    Some(merges[1..].iter().map(|(clean, tree)| *clean && tree == main_tree).collect())
+}
+
+/// Filter `tips` to those that resolve to local commits (and verify `main` does too) in one `git cat-file` batch.
+/// Returns `None` if `cat-file` fails or `main` is not a commit.
+fn local_commit_indices(repo_s: &str, main: &str, tips: &[&str]) -> Option<Vec<usize>> {
+    use super::git::GitRun;
+    let mut stdin = format!("{main}^{{commit}}\n");
+    for tip in tips {
+        stdin.push_str(&format!("{tip}^{{commit}}\n"));
+    }
+    #[cfg(test)]
+    OWED_BY_GIT_CALLS.with(|c| c.set(c.get() + 1));
+    let GitRun::Exited(0, out) =
+        super::git::run_git_bounded_stdin(repo_s, &["cat-file", "--batch-check=%(objecttype)"], stdin.as_bytes(), 2.0)
+    else {
+        return None;
+    };
+    let mut lines = out.lines();
+    if lines.next()?.trim() != "commit" {
+        return None;
+    }
+    let mut valid = Vec::new();
+    for i in 0..tips.len() {
+        if lines.next()?.trim() == "commit" {
+            valid.push(i);
+        }
+    }
+    lines.next().is_none().then_some(valid)
+}
+
+/// Isolate valid tips when a batch `merge-tree --stdin` fails (e.g. one tip has unrelated histories or blows the
+/// output cap) by bisecting, capped at `budget` extra spawns so pathological batches stay bounded.
+fn merge_changes_nothing_bisect(
+    repo_s: &str,
+    main: &str,
+    tips: &[&str],
+    indices: &[usize],
+    out: &mut [Option<bool>],
+    budget: &mut usize,
+) {
+    if indices.is_empty() || *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let slice: Vec<&str> = indices.iter().map(|&i| tips[i]).collect();
+    if let Some(res) = merge_changes_nothing_batch(repo_s, main, &slice) {
+        for (&idx, ans) in indices.iter().zip(res) {
+            out[idx] = Some(ans);
+        }
+        return;
+    }
+    if indices.len() == 1 {
+        return;
+    }
+    let mid = indices.len() / 2;
+    merge_changes_nothing_bisect(repo_s, main, tips, &indices[..mid], out, budget);
+    merge_changes_nothing_bisect(repo_s, main, tips, &indices[mid..], out, budget);
+}
+
+/// For each tip, whether merging it into `main` changes nothing (clean, and the result is main's own tree): its change
+/// is on main, however it got there (a re-cut, a cherry-pick, a merge-only tip). Happy path is one
+/// `git merge-tree --stdin` process for every tip (its first pair merges main into itself for main's tree). If the
+/// batch fails (a missing/pruned object, a non-commit OID, or an unrelated-history tip), a single `cat-file` strips
+/// non-commits and bounded bisection isolates any remaining bad tip so one unreadable tip never poisons the rest.
+fn merge_changes_nothing(repo_s: &str, main: &str, tips: &[&str]) -> Vec<Option<bool>> {
+    if tips.is_empty() {
+        return Vec::new();
+    }
+    if let Some(res) = merge_changes_nothing_batch(repo_s, main, tips) {
+        return res.into_iter().map(Some).collect();
+    }
+    let mut out = vec![None; tips.len()];
+    if tips.len() == 1 {
+        return out;
+    }
+    let Some(valid) = local_commit_indices(repo_s, main, tips) else {
+        return out;
+    };
+    if valid.is_empty() {
+        return out;
+    }
+    let mut budget = 16usize;
+    if valid.len() < tips.len() {
+        merge_changes_nothing_bisect(repo_s, main, tips, &valid, &mut out, &mut budget);
+    } else {
+        let mid = valid.len() / 2;
+        merge_changes_nothing_bisect(repo_s, main, tips, &valid[..mid], &mut out, &mut budget);
+        merge_changes_nothing_bisect(repo_s, main, tips, &valid[mid..], &mut out, &mut budget);
+    }
+    out
+}
+
+/// The tips main already carries, each answer cached per (main sha, tip): merging the tip into main changes nothing
+/// (`merge_changes_nothing`, one batch for every uncached tip), or else `git cherry` marks each of its commits `-`
+/// (an equal patch-id upstream, though main has moved on past it). A conflicted or changing merge, a `+` line, an
+/// empty cherry answer, a missing object or a failed read leaves the tip owed; only a definite answer is cached.
+fn carried_on_main_cached<'a>(
+    repo_s: &str,
+    dirs: Option<&(PathBuf, PathBuf)>,
+    main_sha: Option<&str>,
+    tips: &[&'a str],
+) -> HashSet<&'a str> {
+    use super::git::GitRun;
+    let key = |tip: &str| dirs.zip(main_sha).map(|((_, common), sha)| (common.clone(), sha.to_owned(), tip.to_ascii_lowercase()));
+    let mut carried = HashSet::new();
+    let mut misses: Vec<&'a str> = Vec::new();
+    let mut miss_seen: HashSet<String> = HashSet::new();
+    {
+        let mut cache = carried_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        for &tip in tips.iter().filter(|t| is_oid(t)) {
+            match key(tip).and_then(|k| cache.entries.get_mut(&k)) {
+                Some(entry) => {
                     entry.0 = tick;
-                    return entry.1;
+                    if entry.1 {
+                        carried.insert(tip);
+                    }
+                }
+                None => {
+                    if miss_seen.insert(tip.to_ascii_lowercase()) {
+                        misses.push(tip);
+                    }
                 }
             }
         }
-        let GitRun::Exited(0, out) = git_run(repo_s, &["cherry", sha, tip], 2.0) else {
-            return false;
+    }
+    if misses.is_empty() {
+        return carried;
+    }
+    let main = main_sha.unwrap_or(MAIN_REF);
+    let merged = merge_changes_nothing(repo_s, main, &misses);
+    let mut carried_lc: HashSet<String> = HashSet::new();
+    let mut answers = Vec::new();
+    for (i, &tip) in misses.iter().enumerate() {
+        let answer = match merged[i] {
+            Some(true) => Some(true),
+            merge => match git_run(repo_s, &["cherry", main, tip], 2.0) {
+                GitRun::Exited(0, out) => match parse_cherry_carried(&out) {
+                    true => Some(true),
+                    false => merge.map(|_| false),
+                },
+                _ => None,
+            },
         };
-        let carried = parse_cherry_carried(&out);
-        let mut cache = cherry_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.entries.contains_key(&key) && cache.entries.len() >= CHERRY_CACHE_CAP {
+        if answer == Some(true) {
+            carried_lc.insert(tip.to_ascii_lowercase());
+        }
+        if let (Some(answer), Some(k)) = (answer, key(tip)) {
+            answers.push((k, answer));
+        }
+    }
+    if !carried_lc.is_empty() {
+        for &tip in tips.iter().filter(|t| is_oid(t)) {
+            if carried_lc.contains(&tip.to_ascii_lowercase()) {
+                carried.insert(tip);
+            }
+        }
+    }
+    if !answers.is_empty() {
+        let mut cache = carried_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.entries.len() + answers.len() > CARRIED_CACHE_CAP {
             let mut by_age: Vec<(u64, (PathBuf, String, String))> = cache.entries.iter().map(|(k, (t, _))| (*t, k.clone())).collect();
             by_age.sort_unstable_by_key(|(t, _)| *t);
-            let drop_n = by_age.len() / 2;
+            let drop_n = (by_age.len() / 2).max(answers.len());
             for (_, old_key) in by_age.into_iter().take(drop_n) {
                 cache.entries.remove(&old_key);
             }
         }
         cache.tick = cache.tick.wrapping_add(1);
         let tick = cache.tick;
-        cache.entries.insert(key, (tick, carried));
-        return carried;
+        for (k, answer) in answers.into_iter().take(CARRIED_CACHE_CAP) {
+            cache.entries.insert(k, (tick, answer));
+        }
     }
-    match git_run(repo_s, &["cherry", MAIN_REF, tip], 2.0) {
-        GitRun::Exited(0, out) => parse_cherry_carried(&out),
-        _ => false,
-    }
+    carried
 }
 
 fn feed_bytes(h: &mut fleetd_infra::crypto::Sha256Run, bytes: &[u8]) {
@@ -1278,7 +1458,8 @@ fn pending_descendant_tips(
 /// The red rows no longer owed, as (lane, tip) pairs: main holds the tip or explicitly credits its port (one
 /// bounded `git rev-list` in `release.follow.repo` since the oldest red row less a week), the lane's branch
 /// is gone from a fresh checkout, a newer pending ticket in the land queue carries the tip as an ancestor on
-/// another lane, or main holds the same patch under another SHA (`git cherry`). A failed read proves nothing:
+/// another lane, or its change is on main through another commit (merging it into main changes nothing, or `git
+/// cherry` finds its patches there). A failed read proves nothing:
 /// a false "owed" is seen and closed, a false "landed" is never seen.
 fn settled_tips(
     global_dir: &Path,
@@ -1387,12 +1568,13 @@ fn settled_tips(
         held.extend(fleetd_tasks::retire::superseded_conflicts(global_dir, common, seat, &conflicts, now));
         open.retain(|row| !held.contains(&(row.0.clone(), row.1.clone())));
     }
-    // Phase 3: the remaining live lanes whose change reached main under another SHA. `git cherry` marks each of the
-    // tip's commits not upstream `-` when an equal patch-id is already there; a `+` line, a missing object or a failed
-    // read leaves the row owed — and so does an empty answer.
+    // Phase 3: the remaining live lanes whose change reached main under another commit. Merging the tip into main
+    // changes nothing, or `git cherry` finds each of its patches on main. An empty cherry answer alone is still no
+    // evidence: a merge can carry its own change.
+    let tips: Vec<&str> = open.iter().map(|row| row.1.as_str()).collect();
+    let carried = carried_on_main_cached(&repo_s, dirs.as_ref(), main_sha.as_deref(), &tips);
     for row in open {
-        let tip = row.1.as_str();
-        if cherry_carried_cached(&repo_s, dirs.as_ref(), main_sha.as_deref(), tip) {
+        if carried.contains(row.1.as_str()) {
             held.insert((row.0.clone(), row.1.clone()));
         }
     }
@@ -1553,16 +1735,15 @@ mod cache_tests {
         assert!(after_delete.is_empty(), "deleted lane/beta must drop immediately: {after_delete:?}");
 
         // Verify all four caches are registered in fleetd_infra::heap with finite bounds.
-        let registered = fleetd_infra::heap::registered();
         for owner in [
             "hooks.owed_by.land_runs",
             "hooks.owed_by.main_revlist",
-            "hooks.owed_by.cherry",
+            "hooks.owed_by.carried",
             "hooks.owed_by.branch_state",
         ] {
-            let reading = registered.iter().find(|r| r.owner == owner).unwrap_or_else(|| panic!("missing heap reading {owner}"));
+            let reading = crate::facts::heap_test::cache_reading(owner);
             assert!(reading.bound.is_some(), "{owner} must declare a finite bound");
-            assert!(reading.entries >= 1, "{owner} must report live entries");
+            assert!(reading.entries >= 1, "{owner} must report live entries: {reading:?}");
         }
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1845,13 +2026,85 @@ mod cache_tests {
         let warm_git = OWED_BY_GIT_CALLS.with(|c| c.get());
         assert_eq!(warm_git, 0, "warm reads with pending child ticket must spawn 0 git processes (got {warm_git})");
 
-        let registered = fleetd_infra::heap::registered();
         for owner in ["hooks.owed_by.pending_tickets", "hooks.owed_by.ancestry"] {
-            let reading = registered.iter().find(|r| r.owner == owner).unwrap_or_else(|| panic!("missing heap reading {owner}"));
+            let reading = crate::facts::heap_test::cache_reading(owner);
             assert!(reading.bound.is_some(), "{owner} must declare a finite bound");
-            assert!(reading.entries >= 1, "{owner} must report live entries");
+            assert!(reading.entries >= 1, "{owner} must report live entries: {reading:?}");
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_tip_does_not_defeat_carried_cache_for_sibling_live_tips() {
+        let root = std::env::temp_dir().join(format!("fleet-owed-missing-cache-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        let bare = root.join("origin.git");
+        let repo = root.join("repo");
+        let global = root.join("global");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        git_at(&bare, &["init", "--bare", "-q"]);
+        git_at(&repo, &["init", "-q", "-b", "main"]);
+        git_at(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_at(&repo, &["add", "base.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "init"]);
+        let base_tip = git_at(&repo, &["rev-parse", "HEAD"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        git_at(&repo, &["checkout", "-q", "-b", "lane/live"]);
+        std::fs::write(repo.join("live.txt"), "live\n").unwrap();
+        git_at(&repo, &["add", "live.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "live"]);
+        let live_tip = git_at(&repo, &["rev-parse", "HEAD"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "lane/live"]);
+        let missing_ref = format!("{base_tip}:refs/heads/lane/missing");
+        git_at(&repo, &["push", "-q", "origin", &missing_ref]);
+        git_at(&repo, &["checkout", "-q", "main"]);
+        git_at(&repo, &["fetch", "-q", "origin"]);
+
+        let land_runs = root.join("land_runs.jsonl");
+        let now = 1_797_300_000.0;
+        let old_ts = "2026-12-14T20:00:00Z";
+        let missing_tip = "f".repeat(40);
+        std::fs::write(
+            &land_runs,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"ts": old_ts, "seat": "seat-mix", "lane": "lane/missing", "tip": missing_tip, "outcome": "red"}),
+                json!({"ts": old_ts, "seat": "seat-mix", "lane": "lane/live", "tip": live_tip, "outcome": "red"}),
+                json!({"ts": old_ts, "seat": "seat-live", "lane": "lane/live", "tip": live_tip, "outcome": "red"}),
+            ),
+        )
+        .unwrap();
+
+        let mut settings = BTreeMap::new();
+        settings.insert("release.follow.land_runs".into(), json!(land_runs.to_str().unwrap()));
+        settings.insert("release.follow.repo".into(), json!(repo.to_str().unwrap()));
+        settings.insert("refocus.owed_tip_after_s".into(), json!(60));
+        let env = BTreeMap::new();
+
+        let cold = red_tips(&global, &settings, &env, "seat-mix", now);
+        assert_eq!(cold.len(), 2, "both missing and live stay owed: {cold:?}");
+
+        OWED_BY_GIT_CALLS.with(|c| c.set(0));
+        let warm = red_tips(&global, &settings, &env, "seat-live", now);
+        assert_eq!(warm.len(), 1, "live stays owed: {warm:?}");
+        let warm_git = OWED_BY_GIT_CALLS.with(|c| c.get());
+        assert_eq!(warm_git, 0, "missing sibling must not prevent caching lane/live (got {warm_git} git spawns)");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_merge_tree_batch_rejects_truncated_records() {
+        let oid = "a".repeat(40);
+        assert_eq!(parse_merge_tree_batch(&format!("1\0{oid}\0\0"), 1), Some(vec![(true, oid.clone())]));
+        assert_eq!(parse_merge_tree_batch(&format!("0\0{oid}\0a.txt\0\0"), 1), Some(vec![(false, oid.clone())]));
+        assert_eq!(parse_merge_tree_batch(&format!("1\0{oid}\0"), 1), None, "truncated clean record must be rejected");
+        assert_eq!(parse_merge_tree_batch(&format!("0\0{oid}\0a.txt\0"), 1), None, "truncated conflict record must be rejected");
+        assert_eq!(parse_merge_tree_batch(&format!("1\0{oid}\0\0\0"), 1), None, "trailing extra NUL must be rejected");
     }
 }

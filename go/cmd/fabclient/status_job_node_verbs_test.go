@@ -374,7 +374,7 @@ func TestWave2BookCLI(t *testing.T) {
 						"book": map[string]any{
 							"id":      "b1796800000-12ab34",
 							"state":   "ACTIVE",
-							"holder":  "local-ai-claude",
+							"holder":  "demo-local-claude",
 							"prio":    0,
 							"cores":   2,
 							"mem_gb":  16,

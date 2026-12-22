@@ -7,6 +7,7 @@
 use crate::ackop::Acker;
 use crate::settings::Settings;
 use crate::store::ChatStore;
+pub use fleetd_infra::breakglass::{admit, CallerContext};
 use fleetd_infra::crypto;
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use serde_json::{json, Map, Value};
@@ -26,13 +27,6 @@ pub const REF: &str = "origin/main";
 /// The temp parent each break-glass tree sits in is named this plus a random tag (`<tmp>/breakglass-<tag>/<sha12>`); work
 /// gc reads it to leave these rooms to their owner (fleetd_tasks::retire::lifecycles).
 pub const TREE_PARENT_PREFIX: &str = "breakglass-";
-
-/// Authenticated caller context proved on the fleetd socket.
-#[derive(Debug, Clone)]
-pub struct CallerContext {
-    pub name: String,
-    pub principal_id: Option<String>,
-}
 
 /// Output of materializing `origin/main` into a temporary detached worktree.
 #[derive(Debug, Clone)]
@@ -72,22 +66,6 @@ fn is_sha40(s: &str) -> bool {
 
 fn err_outcome(why: impl Into<String>) -> EntryOutcome {
     EntryOutcome { lines: Vec::new(), notes: Vec::new(), rc: 1, why: Some(why.into()) }
-}
-
-/// `breakglass.admit`: `None` when `ctx` carries a proved identity matching `integrator` or one of
-/// `owners`; otherwise the refusal reason.
-pub fn admit(ctx: &CallerContext, integrator: &str, owners: &[String], what: &str) -> Option<String> {
-    let name = ctx.name.trim();
-    if name.is_empty() || ctx.principal_id.as_deref().is_none_or(|p| p.trim().is_empty()) {
-        let who = if name.is_empty() { "an unnamed caller" } else { name };
-        return Some(format!("{who} carries no proved identity; {what}"));
-    }
-    let integ = integrator.trim();
-    if (!integ.is_empty() && name == integ) || owners.iter().any(|o| o.eq_ignore_ascii_case(name)) {
-        return None;
-    }
-    let shown = if integ.is_empty() { "unset" } else { integ };
-    Some(format!("{name} is neither the integrator (seats.integrator_seat: {shown}) nor the owner; {what}"))
 }
 
 /// Append one durable JSONL row to `<state_dir>/<ledger>` (`breakglass.record`).

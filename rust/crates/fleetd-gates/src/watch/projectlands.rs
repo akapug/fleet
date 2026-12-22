@@ -411,7 +411,7 @@ mod tests {
                 "argv": ["cargo", "test", "-p", "fleetd-gates"],
             });
             if idx % 2 == 0 {
-                row["serves"] = json!({"lane": "lane/demo", "seat": "fleet-neon"});
+                row["serves"] = json!({"lane": "lane/demo", "seat": "demo-gemini"});
             }
             list_rows.push(row);
         }

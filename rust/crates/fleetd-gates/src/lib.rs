@@ -3,8 +3,6 @@
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "gates, land, Judge, keeper, pushhook";
 
-pub mod bridge;
-pub mod bridge_receipts;
 pub mod commitguard;
 pub mod evalstatus;
 pub mod gate;
@@ -13,55 +11,23 @@ pub mod gate_mint;
 pub(crate) mod gate_reuse;
 pub mod gate_run;
 pub mod gate_shards;
-pub mod judge;
 pub mod keeper;
 pub mod land;
 pub(crate) mod land_lease;
 pub mod pushhook;
-pub mod runner;
 pub mod switch_arrivals;
 pub mod watch;
 
-use fleetd_infra::crypto::{hex_decode_lower, hex_encode, sha256};
+use fleetd_infra::crypto::sha256;
+use fleetd_judge::{ArtifactTree, GitOid};
 
 /// The crate's process-wide memos no duty holds, for the front's heap census: the Judge's blob digests and
 /// the land meter/config stat-keyed caches.
 pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = judge::census();
+    let mut out = fleetd_judge::heap_census();
     out.extend(land::lander::caches_census());
     out.extend(land::lander::meter::census());
     out
-}
-
-/// A full Git object ID, not a ref, abbreviation, or Git's null OID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GitOid(OidBytes);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OidBytes {
-    Sha1([u8; 20]),
-    Sha256([u8; 32]),
-}
-
-impl GitOid {
-    pub fn from_hex(value: &str) -> Option<Self> {
-        if !matches!(value.len(), 40 | 64) || value.bytes().all(|byte| byte == b'0') {
-            return None;
-        }
-        let bytes = hex_decode_lower(value)?;
-        let oid = match bytes.as_slice() {
-            bytes if value.len() == 40 => OidBytes::Sha1(bytes.try_into().ok()?),
-            bytes => OidBytes::Sha256(bytes.try_into().ok()?),
-        };
-        Some(Self(oid))
-    }
-
-    pub fn to_hex(&self) -> String {
-        match self.0 {
-            OidBytes::Sha1(bytes) => hex_encode(&bytes),
-            OidBytes::Sha256(bytes) => hex_encode(&bytes),
-        }
-    }
 }
 
 /// The registered project and proposed commit. OID syntax alone does not prove object kind.
@@ -79,10 +45,6 @@ impl Candidate {
         Some(Self { project, commit })
     }
 }
-
-/// The artifact evaluated by the gate, which may be a prospective merge tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArtifactTree(pub GitOid);
 
 /// Digest of the exact input cone under the receipt adapter's existing hash contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,16 +110,11 @@ pub enum Refusal {
 
 /// Proof for this exact scope and envelope, not permission to land or push.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Qualified<'a> {
-    scope: &'a Scope,
+pub struct Qualified {
     receipt_sha256: [u8; 32],
 }
 
-impl<'a> Qualified<'a> {
-    pub fn scope(&self) -> &'a Scope {
-        self.scope
-    }
-
+impl Qualified {
     /// Audit identity of the supplied envelope bytes, not an authentication mechanism.
     pub fn receipt_sha256(&self) -> [u8; 32] {
         self.receipt_sha256
@@ -165,11 +122,11 @@ impl<'a> Qualified<'a> {
 }
 
 /// Compare authenticated claims with a scope independently resolved by the caller.
-pub fn qualify<'a>(
-    expected: &'a Scope,
+pub fn qualify(
+    expected: &Scope,
     envelope: Option<&[u8]>,
     verifier: &dyn ReceiptVerifier,
-) -> Result<Qualified<'a>, Refusal> {
+) -> Result<Qualified, Refusal> {
     let envelope = envelope
         .filter(|bytes| !bytes.is_empty())
         .ok_or(Refusal::MissingReceipt)?;
@@ -191,7 +148,6 @@ pub fn qualify<'a>(
         return Err(Refusal::NotPassed(claims.result));
     }
     Ok(Qualified {
-        scope: expected,
         receipt_sha256: sha256(&[envelope]),
     })
 }

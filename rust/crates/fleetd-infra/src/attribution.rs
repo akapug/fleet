@@ -306,7 +306,7 @@ mod tests {
             "fix(export): treat same-path replacement as projection\n\n",
             "Generated with [Devin](https://devin.ai)\n\n",
             "Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>\n",
-            "Fleet-Seat: fleet-devin-swe21\n",
+            "Fleet-Seat: demo-devin\n",
         );
         assert_eq!(
             authoring_lines(real_commit, &marks, &models),
@@ -343,7 +343,7 @@ Devin seats sat at a wall until a hand typed into the pane.
     Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
     Generated with [Devin](https://devin.ai)
 
-Fleet-Seat: fleet-devin-swe21
+Fleet-Seat: demo-devin
 ";
         assert!(authoring_lines(prose_commit, &marks, &models).is_empty(), "prose and indented quotes must pass");
         assert!(credit(prose_commit, &human_noreply, &human_noreply, &marks, &models).is_none());
@@ -360,7 +360,7 @@ Fleet-Seat: fleet-devin-swe21
             "Generated with [Sphinx](https://sphinx-doc.org)",
             "Generated with [Docs](https://example.com/devin.ai)",
             "Generated with [Tool](https://notdevin.ai)",
-            "Fleet-Seat: fleet-devin-swe21",
+            "Fleet-Seat: demo-devin",
         ] {
             let msg = format!("fix: clean\n\n{clean_line}\n");
             assert!(

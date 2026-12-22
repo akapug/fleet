@@ -8,6 +8,16 @@ exec 3>&1
 summary=$(
     "$@" 3>&- 2>&1 | tee -p >(LC_ALL=C awk '
         { sub(/\r$/, ""); gsub(/\033\[[0-9;]*m/, "") }
+        # Cargo names each test binary as it starts it; the last before a failure is the one that failed.
+        name == "" && /^ *Running .*\([^ ()]+\)$/ { exe=$NF; exe=substr(exe, 2, length(exe)-2) }
+        # Go names the package after all its failures. Keep the first test
+        # through the standalone FAIL; EOF before the summary leaves it bare.
+        name != "" {
+            if (!/^FAIL\t[^\t]+\t/) next
+            split($0, summary, /\t/)
+            name=summary[2] "::" name
+            exit
+        }
         # unittest prints module.Class[.method]. Use the method frame for
         # the file (__main__ is not a path); never fall through to a later test.
         /^(FAIL|ERROR): [^ ]+ \([^)]+\)/ {
@@ -31,20 +41,24 @@ summary=$(
             name=file "::" class "::" method
         }
         /^test [^ ]+ \.\.\. FAILED$/ { name=$2 }
-        /^--- FAIL: Test/ { name=$3 }
+        /^[^ ]+ --- FAILED$/ { name=$1 }
+        /^--- FAIL: Test/ { name=$3; next }
         /^FAILED [^ ]+\.py::/ { name=substr($0, 8); sub(/ - .*/, "", name) }
-        name != "" {
-            if (length(name) <= 512 && name ~ /^[a-zA-Z0-9_][a-zA-Z0-9_:.\/-]*(\[[a-zA-Z0-9_:. =,\/-]+\])?$/ && name !~ /\.\./) print "id:" name
-            exit
+        name != "" { exit }
+        END {
+            if (length(name) <= 512 && name ~ /^[a-zA-Z0-9_][a-zA-Z0-9_:.\/-]*(\[[a-zA-Z0-9_:. =,\/-]+\])?$/ && name !~ /\.\./) {
+                print "id:" name
+                if (length(exe) <= 1024 && exe ~ /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/+-]*$/) print "exe:" exe
+            }
         }
     ') >&3
     printf 'rc:%s\n' "${PIPESTATUS[0]}"
 )
 exec 3>&-
 # The parser and the command may finish in either order. Never evaluate log text.
-id=
+id='' exe=''
 while IFS= read -r item; do
-    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; esac
+    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; esac
 done <<< "$summary"
 if [[ $rc != 0 && -n $id ]]; then
     printf '\n[fab.test.failure_debug] %s\n' "$id"
@@ -55,7 +69,8 @@ if [[ $rc != 0 && -n $id ]]; then
     elif path=$(type -P "$bin"); then
         (( cap <= left )) || cap=$left
         # The tool has a cooperative deadline; enforce it also if the tool hangs.
-        timeout -s KILL "$cap" "$path" --debug-inline --test "$id" --cap-s "$cap" </dev/null 2>/dev/null | head -c 8192
+        # The binary that failed is still there: a debugger that takes it has nothing to build.
+        FAB_FAILED_TEST_EXE=$exe timeout -s KILL "$cap" "$path" --debug-inline --test "$id" --cap-s "$cap" </dev/null 2>/dev/null | head -c 8192
         case ${PIPESTATUS[0]} in 124|137) printf 'pa debug: not stopped: time limit reached\n';; esac
     else
         printf 'pa debug: not run: %s unavailable on this worker\n' "$bin"

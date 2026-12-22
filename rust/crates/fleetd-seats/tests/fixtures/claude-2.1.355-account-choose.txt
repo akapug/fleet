@@ -1,0 +1,49 @@
+ ▐▛███▛█   Claude Code v2.1.355
+▝▜██████▀  Opus 5.6 · Claude Ultra
+ ▝▝   ▝▝   ~/dev/example/repo
+
+⚠ Code Mode (experimental) is on
+
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
+  1 more notice hidden (ctrl+o to expand)
+
+❯ Reply with only the word ONE. Use no tools.
+
+● ONE
+
+✻ Worked for 0s · done 9:56 PM
+
+❯ Reply with only the word TWO. Use no tools.
+
+∷ This session belongs to another account, so nothing was sent. Send a message to choose which account to use.
+
+∷ Remote Control disconnected — signed-in claude.ai account or organization changed on this machine — run /remote-control to start a session for the current account, or
+  /login to switch back, then /remote-control
+
+❯ Reply with only the word THREE. Use no tools.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  This session belongs to another account
+
+  Started as    another account
+  Logged in as  b@example.org (Example B)
+
+  ❯ Exit Claude Code
+    Change login
+    Copy to b@example.org (Example B) and continue
+
+
+  enter to confirm · esc to exit

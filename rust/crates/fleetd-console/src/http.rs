@@ -1,7 +1,7 @@
 //! Bounded HTTP/1.1 console surface, SSE sensor stream, fragment parts, and write admission.
 
 use crate::backing::{BackingStore, PageData, ReadLimits};
-use crate::chat::{ChatPage, UnreadCache, UnreadSummary};
+use crate::chat::{ChatPage, UnreadCache, UnreadSummary, VoiceTurnMeta};
 use crate::decisions::DecisionStore;
 use crate::cache::{
     over_budget, page_weight, ColdLookup, FillPool, PageCache, PageMetrics, PostWriteInvalidator,
@@ -25,7 +25,7 @@ use std::net::{IpAddr, SocketAddr};
 
 mod device;
 mod window;
-pub use device::{DeviceMatch, OwnerDevice};
+pub use device::{unidentified, DeviceMatch, OwnerDevice};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -114,6 +114,7 @@ pub struct Console {
     board_cache: crate::live::BoardCache,
     board: Arc<crate::console_board::ConsoleBoard>,
     unread_cache: Mutex<UnreadCache>,
+    voice_briefing_cache: Mutex<Option<(std::time::Instant, crate::voice_front::LiveBriefing)>>,
 }
 
 pub type SliceRead = Arc<dyn Fn(usize) -> Value + Send + Sync>;
@@ -122,11 +123,13 @@ static CHAT_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_cs
 const HOME_STYLE: &str = include_str!("../assets/console_homegrid.css");
 static ON_YOU_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_on_you.css")]));
 static SEATS_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_seats.css")]));
-static ACTIVITY_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_activity.css")]));
+const LOOK_CSS: &str = include_str!("../assets/console_look.css");
+static ACTIVITY_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, include_str!("../assets/console_activity.css")]));
 const HOMEGRID_CSS: &[u8] = include_bytes!("../assets/console_homegrid.css");
 const HOMEGRID_JS: &[u8] = include_bytes!("../assets/console_homegrid.js");
 const VOICE_CSS: &[u8] = include_bytes!("../assets/console_voice.css");
 const VOICE_STT_PATH: &str = "/api/owner/voice/stt";
+const VOICE_EOT_PATH: &str = "/api/owner/voice/eot";
 /// The absolute ceiling on one voice/stt request body — above every catalogued
 /// `console.voice_stt_max_audio_bytes` value (its own max is 16 MiB), so the catalog knob can
 /// never ask the front to hold more than this. It is also the cap when no chat page is bound
@@ -179,7 +182,7 @@ impl Console {
             limiter: ConnectionLimiter::new(), authority, writer,
             chat: None, decisions: None, front_health: None, slice: None, seat_walk: None,
             tasks: None, due_truth: None, child_census: None, roster_sources: None,
-            live: crate::live::LiveSources::default(), board_cache: crate::live::BoardCache::default(), board, unread_cache: Mutex::new(UnreadCache::default()),
+            live: crate::live::LiveSources::default(), board_cache: crate::live::BoardCache::default(), board, unread_cache: Mutex::new(UnreadCache::default()), voice_briefing_cache: Mutex::new(None),
         }.with_board_cache(crate::live::BoardCache::default()))
     }
 
@@ -326,9 +329,63 @@ impl Console {
         data.facts.get("card").cloned().unwrap_or(serde_json::Value::Null)
     }
 
+    /// Cached 15 s operational briefing snapshot for the fast voice front (stack top lines,
+    /// land-flow scoreboard, capacity board load line, open owner directives, top P0 tasks).
+    pub fn voice_briefing(&self) -> crate::voice_front::LiveBriefing {
+        let now = std::time::Instant::now();
+        {
+            let guard = self.voice_briefing_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, ref cached)) = *guard {
+                if now.saturating_duration_since(at) < crate::voice_front::BRIEFING_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let stack_top = self
+            .live
+            .op
+            .as_ref()
+            .and_then(|op| {
+                let mut req = Map::new();
+                req.insert("words".into(), serde_json::json!(["fleet", "q", "stack"]));
+                op(fleetd_infra::duty::WORDS_OP, req).ok()
+            })
+            .and_then(|v| v.get("stdout").and_then(Value::as_str).map(crate::voice_front::summarize_stack_output))
+            .unwrap_or_default();
+        let land_scoreboard = crate::voice_front::read_land_flow_scoreboard(None);
+        let capacity_load = self
+            .live
+            .op
+            .as_ref()
+            .and_then(|op| self.board_cache.get_or_refresh(op, 60.0).ok())
+            .map(|b| crate::voice_front::summarize_capacity_board(&b.doc))
+            .unwrap_or_default();
+        let open_directives = self
+            .decisions
+            .as_ref()
+            .map(|d| crate::voice_front::summarize_open_directives(&d.web_queue()))
+            .unwrap_or_default();
+        let top_p0_tasks = self
+            .tasks
+            .as_ref()
+            .and_then(|read| read().ok())
+            .map(|rows| crate::voice_front::summarize_p0_tasks(&rows))
+            .unwrap_or_default();
+        let fresh = crate::voice_front::LiveBriefing {
+            stack_top,
+            land_scoreboard,
+            capacity_load,
+            open_directives,
+            top_p0_tasks,
+        };
+        let mut guard = self.voice_briefing_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((std::time::Instant::now(), fresh.clone()));
+        fresh
+    }
+
     pub fn seat_check(&self, seat: &str) -> serde_json::Value {
-        let Some(page) = page_by_key("roster") else {
-            return serde_json::json!({"state": "unknown", "why": "the roster page is not registered"});
+        let Some(page) = page_by_key("seats") else {
+            return serde_json::json!({"state": "unknown", "why": "the seats page is not registered"});
         };
         let data = self.read_data(page, "", &Map::new());
         crate::roster::seat_check_doc(&data, seat)
@@ -462,7 +519,7 @@ impl Console {
                 "transfer-encoding is not supported",
             ));
         }
-        if !self.admitted(peer, listener, &request, serving_port) {
+        if !self.admitted(addr, listener, &request, serving_port) {
             drain_content_length(body_stream, &request, self.settings.max_request_bytes);
             return Dispatch::Response(HttpResponse::plain(
                 403,
@@ -478,7 +535,9 @@ impl Console {
             }
         }
         let remote = matches!(listener, ListenerKind::Tailnet | ListenerKind::TailnetTls)
-            && self.owner_device.is_some();
+            && self.owner_device.is_some()
+            && (!self.settings.owner_logins.is_empty()
+                || !self.settings.write_routes.is_empty());
         // Assets and fragments never carry controls. Keep them read-only and
         // off the identity pool, even when the browser sends its session cookie.
         let ancillary = matches!(request.method.as_str(), "GET" | "HEAD")
@@ -489,10 +548,11 @@ impl Console {
         {
             self.lookup_device(SocketAddr::new(peer, addr.port()))
         } else { None };
-        let (device, missing_worker) = match matched {
-            Some(DeviceMatch::Verified(device)) => (Some(device), None),
-            Some(DeviceMatch::MissingWorker(worker)) if request.method == "GET" => (None, Some(worker)),
-            _ => (None, None),
+        let (device, missing_worker, unidentified) = match matched {
+            Some(DeviceMatch::Verified(device)) => (Some(device), None, None),
+            Some(DeviceMatch::MissingWorker(worker)) if request.method == "GET" => (None, Some(worker), None),
+            Some(DeviceMatch::Unidentified(why)) if request.method == "GET" => (None, None, Some(why)),
+            _ => (None, None, None),
         };
         if request.method == "POST" {
             if target.path.starts_with("/api/window/") || request.header("x-fleet-window").is_some() {
@@ -552,9 +612,10 @@ impl Console {
                 self.metrics.note_walk(walk);
             }
         }
-        self.answer_page(&target, &request, peer, listener, device.as_ref(), missing_worker.as_deref())
+        self.answer_page(&target, &request, peer, listener, device.as_ref(), missing_worker.as_deref(), unidentified)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn answer_page(
         &self,
         target: &Target,
@@ -563,6 +624,7 @@ impl Console {
         listener: ListenerKind,
         device: Option<&OwnerDevice>,
         missing_worker: Option<&str>,
+        unidentified: Option<&str>,
     ) -> Dispatch {
         if target.path == "/console_homegrid.css" {
             return Dispatch::Response(HttpResponse {
@@ -612,7 +674,7 @@ impl Console {
         }
         let first = target.path.trim_start_matches('/').split('/').next().unwrap_or("");
         let key = if first.is_empty() { "home" } else { first };
-        let page = match page_by_key(key) {
+        let page = match page_by_key(key).or_else(|| crate::registry::alias_page_by_key(key)) {
             Some(page) => page,
             None if key == crate::console_board::PAGE.key && self.board_on() => &crate::console_board::PAGE,
             None if key == crate::console_board::ALIAS_PAGE.key && self.board_on() => &crate::console_board::ALIAS_PAGE,
@@ -647,6 +709,7 @@ impl Console {
             && is_loopback_peer(peer)
             && request.header(GAUGE_HEADER) == Some("1");
         let began = Instant::now();
+        let read_mark = fleetd_infra::proc::thread_read_mark();
         let renewal = device.and_then(|d| self.device_cookie(request, d));
         let is_json = target.query.get("format").and_then(Value::as_str) == Some("json");
         if !is_json && matches!(page.key, "roster" | "team") {
@@ -693,12 +756,10 @@ impl Console {
                     make_read_only(&mut data);
                 }
                 let spent_ms = began.elapsed().as_secs_f64() * 1000.0;
-                self.metrics.note_page_wall(
-                    &format!("{}.{part}", page.key),
-                    spent_ms,
-                    Some(0.0),
-                    gauge,
-                );
+                let read_key = format!("{}.{part}", page.key);
+                self.metrics.note_page_wall(&read_key, spent_ms, Some(0.0), gauge);
+                self.metrics
+                    .note_page_read(&read_key, fleetd_infra::proc::thread_read_delta(read_mark));
                 if is_json {
                     return Dispatch::Response(HttpResponse {
                         status: 200,
@@ -811,6 +872,8 @@ impl Console {
             let spent_ms = began.elapsed().as_secs_f64() * 1000.0;
             self.metrics
                 .note_page_wall(page.key, spent_ms, Some(0.0), gauge);
+            self.metrics
+                .note_page_read(page.key, fleetd_infra::proc::thread_read_delta(read_mark));
             return Dispatch::Response(HttpResponse {
                 status,
                 content_type: "application/json; charset=utf-8".into(),
@@ -880,11 +943,8 @@ impl Console {
             Some(crate::decisions::draw_on_you_with(&data, &self.settings))
         } else if page.key == "health" {
             Some(crate::health::draw(&data))
-        } else if page.key == crate::console_board::PAGE.key || page.key == crate::console_board::ALIAS_PAGE.key
-            || page.key == crate::activity_page::PAGE.key {
-            let mut html = crate::console_board::draw(&data);
-            html.push_str(&crate::activity_page::compose(&data));
-            Some(html)
+        } else if crate::activity_page::is_board(page.key) {
+            Some(crate::activity_page::draw(&data, page.path, &target.query))
         } else if page.key == "seats" {
             let can_dm = !read_only && self.settings.write_routes.contains("/api/owner/dm");
             let zone = crate::render::display_zone(&self.settings);
@@ -895,6 +955,8 @@ impl Console {
             Some(crate::home_work::draw_home(&data, door.as_deref()))
         } else if page.key == "map" {
             Some(crate::map_page::draw(&data, &target.query))
+        } else if page.key == "sessions" {
+            Some(crate::pages_tail::draw_sessions_page(&data, door.as_deref(), &target.query, self.settings.tray_max))
         } else {
             crate::pages_b1::draw(page, &data, &target.query, page_write, door.as_deref())
                 .or_else(|| crate::render::draw_view(page.key, &data, door.as_deref(), &target.query))
@@ -907,12 +969,20 @@ impl Console {
                 && read_only
                 && self.owner_device.is_some()
             {
-                let entry = match (device, missing_worker) {
-                    (Some(_), _) => Entry::Device,
-                    (None, Some(worker)) => Entry::Unproven(worker),
-                    (None, None) => Entry::Viewer,
+                let entry = match (device, missing_worker, unidentified) {
+                    (Some(_), _, _) => Entry::Device,
+                    (None, Some(worker), _) => Entry::Unproven(worker),
+                    (None, None, Some(why)) => Entry::Unidentified(why),
+                    (None, None, None) => Entry::Viewer,
                 };
-                body.insert_str(0, &sign_in_card(entry));
+                let at = if crate::activity_page::is_board(page.key) { body.len() } else { 0 };
+                body.insert_str(at, &sign_in_card(entry));
+            }
+        }
+        if crate::activity_page::is_board(page.key) {
+            if let Some(body) = &mut main {
+                let neutral = crate::console_board::neutral_page(body.as_str());
+                *body = neutral;
             }
         }
         let script = if chat_page { CHAT_SCRIPT.as_str() }
@@ -923,7 +993,7 @@ impl Console {
             else if page.key == "home" { HOME_SCRIPT.as_str() }
             else if !page.parts.is_empty() { PARTS_SCRIPT.as_str() }
             else { SHELL_SCRIPT.as_str() };
-        let style = if chat_page { CHAT_STYLE.as_str() } else if page.key == "home" { HOME_STYLE } else if on_you_page { ON_YOU_STYLE.as_str() } else if page.key == "seats" { SEATS_STYLE.as_str() } else if page.key == crate::activity_page::PAGE.key || page.key == crate::console_board::PAGE.key || page.key == crate::console_board::ALIAS_PAGE.key { ACTIVITY_STYLE.as_str() } else { "" };
+        let style = if chat_page { CHAT_STYLE.as_str() } else if page.key == "home" { HOME_STYLE } else if on_you_page { ON_YOU_STYLE.as_str() } else if page.key == "seats" { SEATS_STYLE.as_str() } else if crate::activity_page::is_board(page.key) { ACTIVITY_STYLE.as_str() } else { "" };
         let unread = self.chat.as_deref().map(|c| c.unread_summary(&self.settings, &self.unread_cache));
         let chat_badge = unread.as_ref().and_then(UnreadSummary::badge);
         let total = unread.as_ref().map(UnreadSummary::total);
@@ -951,6 +1021,8 @@ impl Console {
         let weight = page_weight(&html);
         self.metrics.record_overweight(page.key, over_budget(&self.settings.budgets, page.key, &weight));
         self.metrics.note_page_wall(page.key, began.elapsed().as_secs_f64() * 1000.0, Some(0.0), gauge);
+        self.metrics
+            .note_page_read(page.key, fleetd_infra::proc::thread_read_delta(read_mark));
         Dispatch::Response(HttpResponse {
             status, content_type: "text/html; charset=utf-8".into(),
             body: html.into_bytes(), extra_headers, head_only: request.method == "HEAD",
@@ -965,6 +1037,7 @@ impl Console {
         let (cache, cancel_key) = (Arc::clone(&self.cache), cache_key.clone());
         let submitted = self.fills.submit(Box::new(move || {
             let mut guard = FillClaimGuard { cache: Arc::clone(&cache), key: cache_key.clone(), claim, armed: true };
+            let read_mark = fleetd_infra::proc::thread_read_mark();
             let fresh = read_page_data(
                 &store, &settings, chat.as_deref(), decisions.as_deref(),
                 front_health.as_deref(), &metrics, seat_walk.as_deref(), slice.as_ref(), tasks.as_ref(), due_truth.as_ref(),
@@ -972,6 +1045,7 @@ impl Console {
                 Some(&cache), None, None,
                 page, &arg, &query,
             );
+            metrics.note_page_read(page.key, fleetd_infra::proc::thread_read_delta(read_mark));
             cache.finish_fill(cache_key, claim, fresh);
             guard.armed = false;
         }));
@@ -984,6 +1058,7 @@ impl Console {
             return;
         };
         let (store, cache) = (self.store.clone(), Arc::clone(&self.cache));
+        let metrics = Arc::clone(&self.metrics);
         let submitted = self.fills.submit(Box::new(move || {
             let mut guard = FillClaimGuard {
                 cache: Arc::clone(&cache),
@@ -991,7 +1066,9 @@ impl Console {
                 claim,
                 armed: true,
             };
+            let read_mark = fleetd_infra::proc::thread_read_mark();
             let fresh = pack_old_orca_report(store.read_old_orca_daemons(walk.as_ref()));
+            metrics.note_page_read(OLD_ORCA_CACHE_KEY, fleetd_infra::proc::thread_read_delta(read_mark));
             cache.finish_fill(OLD_ORCA_CACHE_KEY.to_owned(), claim, fresh);
             guard.armed = false;
         }));
@@ -1128,12 +1205,42 @@ impl Console {
             return too_large();
         }
         let content_type = request.header("content-type").unwrap_or("").to_owned();
-        match self.chat.as_ref().map(|chat| chat.voice_stt(&audio, &content_type)) {
+        let turn = voice_turn_meta(request);
+        match self.chat.as_ref().map(|chat| chat.voice_stt(&audio, &content_type, turn.as_ref())) {
             Some((status, body)) => HttpResponse::json(status, body),
             None => HttpResponse::json(
                 503,
                 serde_json::json!({"error": "the chat page is not mounted; voice/stt has no upstream"}),
             ),
+        }
+    }
+
+    fn answer_voice_eot<S: Read>(&self, request: &HttpRequest, stream: &mut S) -> HttpResponse {
+        let cap = crate::chat::VOICE_EOT_MAX_BODY_BYTES;
+        let too_large = || {
+            HttpResponse::json(
+                413,
+                serde_json::json!({"error": "the audio body is required, and at most 524288 bytes (512 KiB)"}),
+            )
+        };
+        let Some(size) = request
+            .header("content-length")
+            .and_then(|x| x.parse::<usize>().ok())
+            .filter(|size| *size <= cap)
+        else {
+            return too_large();
+        };
+        if size == 0 {
+            return HttpResponse::json(400, serde_json::json!({"error": "an audio body is required"}));
+        }
+        let mut audio = vec![0u8; size];
+        if stream.read_exact(&mut audio).is_err() {
+            return too_large();
+        }
+        let content_type = request.header("content-type").unwrap_or("").to_owned();
+        match self.chat.as_ref().map(|chat| chat.voice_eot(&audio, &content_type)) {
+            Some((status, body)) => HttpResponse::json(status, body),
+            None => HttpResponse::json(200, serde_json::json!({"complete": false, "fallback": true})),
         }
     }
 
@@ -1147,6 +1254,8 @@ impl Console {
     ) -> HttpResponse {
         let response = if path == VOICE_STT_PATH {
             self.answer_voice_stt(request, body_stream)
+        } else if path == VOICE_EOT_PATH {
+            self.answer_voice_eot(request, body_stream)
         } else {
         let payload = match self.write_payload(request, body_stream) {
             Ok(payload) => payload,
@@ -1267,7 +1376,7 @@ impl Console {
             return Err("a write comes from this console's own page (Sec-Fetch-Site)");
         }
         if request.header("content-type").and_then(|v| v.split(';').next()).map(str::trim).map(|v| v.eq_ignore_ascii_case("application/json")) != Some(true)
-            && !voice_stt_audio_request(request)
+            && !voice_audio_request(request)
         {
             return Err("a write is a JSON body from the page's own script");
         }
@@ -1319,10 +1428,11 @@ impl Console {
             && self.authority.valid_owner_session(token)
     }
 
-    fn admitted(&self, peer: IpAddr, listener: ListenerKind, request: &HttpRequest, serving_port: u16) -> bool {
+    fn admitted(&self, addr: SocketAddr, listener: ListenerKind, request: &HttpRequest, serving_port: u16) -> bool {
         let Some(host) = request.header("host") else {
             return false;
         };
+        let peer = normalize_ip(addr.ip());
         match listener {
             ListenerKind::Loopback => {
                 is_loopback_peer(peer)
@@ -1334,37 +1444,27 @@ impl Console {
                     && (host_is_name(host, &self.settings.lan_name, serving_port)
                         || self.lan_bind.is_some_and(|ip| host_allowed(host, &ip.to_string(), serving_port)))
             }
-            ListenerKind::Tailnet => {
+            ListenerKind::Tailnet | ListenerKind::TailnetTls => {
+                if listener == ListenerKind::TailnetTls && (!self.settings.tls || self.settings.tls_port == 0) {
+                    return false;
+                }
                 let Some(door) = &self.tailnet else {
                     return false;
                 };
-                let norm_peer = normalize_ip(peer);
-                if !door.allowed_peers.contains(&norm_peer) {
+                let port = if listener == ListenerKind::TailnetTls { self.settings.tls_port } else { serving_port };
+                if !door.allowed_peers.contains(&peer)
+                    && (self.settings.owner_logins.is_empty()
+                        || self.owner_device.is_none()
+                        || !matches!(self.lookup_device(addr), Some(DeviceMatch::Verified(_))))
+                {
                     return false;
                 }
                 let Some((name, _)) = split_host(host) else {
                     return false;
                 };
                 !is_loopback_name(&name)
-                    && (host_allowed(host, &door.bind_host, serving_port)
-                        || host_is_name(host, &self.tailnet_name, serving_port))
-            }
-            ListenerKind::TailnetTls => {
-                if !self.settings.tls || self.settings.tls_port == 0 {
-                    return false;
-                }
-                let Some(door) = &self.tailnet else {
-                    return false;
-                };
-                if !door.allowed_peers.contains(&normalize_ip(peer)) {
-                    return false;
-                }
-                let Some((name, _)) = split_host(host) else {
-                    return false;
-                };
-                !is_loopback_name(&name)
-                    && (host_allowed(host, &door.bind_host, self.settings.tls_port)
-                        || host_is_name(host, &self.tailnet_name, self.settings.tls_port))
+                    && (host_allowed(host, &door.bind_host, port)
+                        || host_is_name(host, &self.tailnet_name, port))
             }
         }
     }
@@ -1436,10 +1536,7 @@ fn page_cache_key(page: &Page, arg: &str, query: &Map<String, Value>) -> String 
     if matches!(page.source, crate::registry::SourceKind::SeatRecords | crate::registry::SourceKind::RosterRecords) {
         return "seats".to_owned();
     }
-    if page.key == crate::console_board::PAGE.key
-        || page.key == crate::console_board::ALIAS_PAGE.key
-        || page.key == crate::activity_page::PAGE.key
-    {
+    if crate::activity_page::is_board(page.key) {
         return crate::console_board::PAGE.key.to_owned();
     }
     if page.key == "sensors" && arg.is_empty() {
@@ -1507,8 +1604,28 @@ fn page_cache_key(page: &Page, arg: &str, query: &Map<String, Value>) -> String 
     }
 }
 
-fn voice_stt_audio_request(request: &HttpRequest) -> bool {
-    parse_target(&request.target).is_some_and(|t| t.path == VOICE_STT_PATH)
+fn voice_turn_meta(request: &HttpRequest) -> Option<VoiceTurnMeta> {
+    let num = |name: &str| request.header(name).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+    let text = |name: &str, cap: usize| {
+        request
+            .header(name)
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(cap)
+            .collect::<String>()
+    };
+    Some(VoiceTurnMeta {
+        preroll_ms: num("x-fleet-voice-preroll-ms"),
+        speech_ms: num("x-fleet-voice-speech-ms"),
+        silence_ms: num("x-fleet-voice-silence-ms"),
+        end_reason: text("x-fleet-voice-end-reason", 32),
+        page: text("x-fleet-page", 128),
+    })
+}
+
+fn voice_audio_request(request: &HttpRequest) -> bool {
+    parse_target(&request.target).is_some_and(|t| t.path == VOICE_STT_PATH || t.path == VOICE_EOT_PATH)
         && request
             .header("content-type")
             .and_then(|v| v.split(';').next())
@@ -1783,13 +1900,10 @@ fn read_page_data(
     page: &Page, arg: &str, query: &Map<String, Value>,
 ) -> PageData {
     match page.key {
-        // The board answers under its own name and under the alias it keeps up; a `match` pattern cannot hold a
-        // path expression, so the alias is a guard beside the board's own key.
-        k if k == crate::console_board::PAGE.key || k == crate::console_board::ALIAS_PAGE.key || k == crate::activity_page::PAGE.key => {
+        k if crate::activity_page::is_board(k) => {
             let seats = held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill);
             let board_data = board.read_with_seats(&crate::health::read(front_health, metrics, settings), live.op.as_ref(), Some(&seats));
-            let journal = board_data.facts.get("config").and_then(|c| c.get("journal")).and_then(Value::as_str).map(std::path::Path::new);
-            crate::activity_page::enrich(&board_data, journal)
+            crate::activity_page::enrich(&board_data, chat)
         }
         "home" => crate::home_work::read_home(
             store, settings, chat, decisions, seat_walk, child_census, roster_sources, tasks, live, cache, refill,

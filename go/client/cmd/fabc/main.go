@@ -346,7 +346,7 @@ esac`
 // jsBoolFlags take no value; every other --flag before "--" takes one.
 var jsBoolFlags = map[string]bool{"--detach": true, "--json": true, "--quiet": true,
 	"--quiet-node": true, "--independent-of-key": true, "--isolated-home": true,
-	"--open-home": true, "--fallback": true, "--help": true, "-h": true}
+	"--open-home": true, "--docker": true, "--fallback": true, "--help": true, "-h": true}
 
 // cmdJS splits argv into the job's flags and the runner's args, checks the
 // hub-side facts the old CLI checked (package.json, the script exists),
@@ -522,6 +522,13 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	executor, _, argv, err := take(argv, "--executor")
 	if err != nil {
 		return die(err.Error())
+	}
+	booking, bookingFound, argv, err := take(argv, "--booking")
+	if err != nil {
+		return die(err.Error())
+	}
+	if !bookingFound {
+		booking = os.Getenv("FAB_BOOKING")
 	}
 	requires, argv, err := takeAll(argv, "--require")
 	if err != nil {
@@ -713,7 +720,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	var detach, asJSON, quiet, openHome, cancelOnExit bool
+	var detach, asJSON, quiet, openHome, docker, cancelOnExit bool
 	cancelOnExit, argv = flag(argv, "--cancel-on-exit")
 	cancelOnExit = cancelOnExit || os.Getenv("FAB_CANCEL_ON_EXIT") == "1"
 	if detach, argv = flag(argv, "--detach"); detach {
@@ -724,6 +731,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	}
 	if openHome, argv = flag(argv, "--open-home"); openHome {
 	}
+	docker, argv = flag(argv, "--docker")
 	// --isolated-home is the default here; accepted so a command line moves
 	// over unchanged. flag() removes one occurrence, as _flag does.
 	_, argv = flag(argv, "--isolated-home")
@@ -874,6 +882,9 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if network != "" {
 		fields["isolated_network"] = network
 	}
+	if docker {
+		fields["docker"] = true
+	}
 	if priorityFound {
 		fields["priority"] = priority
 	}
@@ -1007,6 +1018,9 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	}
 	if len(secretNames) > 0 {
 		fields["secrets"] = secretNames
+	}
+	if booking != "" {
+		fields["booking"] = booking
 	}
 
 	if rungConn != nil && !rungWaitIdle(rungConn) {

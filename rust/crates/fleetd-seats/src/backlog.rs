@@ -84,12 +84,25 @@ pub struct Owed {
     pub from: Value,
     pub dm: bool,
     pub meld: bool,
+    /// Room routes are durable on this very row, in the addressees' `routed_from` caps.
+    pub routed: Vec<String>,
+    /// DM intent only. Chat checks the target's copy independently of this memo.
+    pub routed_to: Option<String>,
 }
 
 impl Owed {
     fn of(row: &Row) -> Self {
         let get = |k: &str| row.get(k).cloned().unwrap_or(Value::Null);
-        Owed { id: get("id"), ts: get("ts"), from: get("from"), dm: row.get("dm").is_some_and(truthy), meld: py_str(row.get("text")).contains("[MELD ") }
+        let routed_to = row.get("routed_to").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_owned);
+        let caps = row.get("addressees").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|c| c.get("routed_from").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned));
+        Owed { id: get("id"), ts: get("ts"), from: get("from"), dm: row.get("dm").is_some_and(truthy), meld: py_str(row.get("text")).contains("[MELD "),
+               routed: caps.collect(), routed_to }
+    }
+
+    /// Whether the room row itself proves delivery for `seat`.
+    pub fn routed_for(&self, seat: &str) -> bool {
+        self.routed.iter().any(|s| s.trim().eq_ignore_ascii_case(seat.trim()))
     }
 }
 
@@ -335,7 +348,11 @@ impl<R: Rooms> Backlog<R> {
             };
             let (id, from, ts) = (id_str(&c.row.id), or_q(&c.row.from), or_q(&c.row.ts));
             ev.owed_at.push(at);
-            ev.owed_rows.push(json!({"room": room, "id": id, "from": from, "ts": ts}));
+            let mut owed = json!({"room": room, "id": id, "from": from, "ts": ts, "routed": c.row.routed_for(seat)});
+            if let Some(to) = &c.row.routed_to {
+                owed["routed_to"] = json!(to);
+            }
+            ev.owed_rows.push(owed);
             if oldest.is_none_or(|o| at < o) {
                 oldest = Some(at);
                 ev.oldest = Some((room.clone(), id.clone()));

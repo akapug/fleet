@@ -169,7 +169,10 @@ impl HealSettings {
             max_open: count("heal.max_open", 10).max(0) as usize,
             answer_hours: num("heal.answer_hours", 24.0),
             answer_text: values.get("heal.answer_hours").map_or("24".into(), Value::to_string),
-            lead_seat: values.get("heal.lead_seat").and_then(Value::as_str).unwrap_or_default().to_string(),
+            lead_seat: fleetd_infra::settings_until::over(values, "heal.lead_seat", crate::settings::now_secs())
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             page_retry_s: num("heal.drift_bar.page_retry_s", 300.0),
             log_settle_s: num("heal.log_settle_s", 120.0),
             drift_paths: words("heal.drift_paths"),

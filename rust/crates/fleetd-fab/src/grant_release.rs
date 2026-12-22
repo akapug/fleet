@@ -146,8 +146,17 @@ pub struct CoreAsk {
     pub strict: bool,
 }
 
+/// One reading of a running job's CPU counter (its scope's cpu.stat usage_usec, which counts the run's whole life).
+/// `launch` marks the reading the engine puts at the job's launch (its counter's zero, `JobEngine::sample_busy`) when its
+/// first real reading comes with no earlier one kept (a fabd restart wipes them): the pair from it to that reading is the
+/// run's exact mean, not a gap in the readings.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CpuSample { pub when_s: f64, pub cpu_usec: u64 }
+pub struct CpuSample { pub when_s: f64, pub cpu_usec: u64, pub launch: bool }
+
+impl CpuSample {
+    /// A reading the node made.
+    pub fn read(when_s: f64, cpu_usec: u64) -> Self { Self { when_s, cpu_usec, launch: false } }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantDirection { Grow, Shrink }
@@ -177,14 +186,22 @@ impl GrantRoundTracker {
 
     /// One round over the running jobs: each `(key, state, samples, contested)`, where `contested` names the job waiting
     /// for cores on its node that is no less urgent than it (`grant_move`), if any.
-    pub fn run_round<F>(&mut self, jobs: &mut [(&str, &mut RunningJobGrantState, &[CpuSample], Option<&str>)], moment_s: f64, now_mono_s: f64, policy: &GrantReleasePolicy, mut resize_fn: F) -> Vec<(String, GrantMove, bool)>
-    where F: FnMut(&str, &mut GrantMove) -> bool {
+    /// Look up placement history only for an eligible, contested grant missing a window. The
+    /// estimate is never a CPU sample and goes through the same resize acknowledgement and backoff.
+    pub fn run_round(&mut self, jobs: &mut [(&str, &mut RunningJobGrantState, &[CpuSample], Option<&str>)], moment_s: f64, now_mono_s: f64, policy: &GrantReleasePolicy,
+        mut prior: impl FnMut(&str) -> Option<(u32, String)>, mut resize_fn: impl FnMut(&str, &mut GrantMove) -> bool,
+    ) -> Vec<(String, GrantMove, bool)> {
         if policy.grant_release_interval_s == 0 { return Vec::new(); }
         let (mut live, mut applied) = (BTreeSet::new(), Vec::new());
         for (key, state, samples, contested) in jobs.iter_mut() {
             live.insert((*key).to_string());
             let prev = self.memory.get(*key).copied();
-            let Some(mut mv) = grant_move(state, samples, moment_s, now_mono_s, prev, policy, *contested) else { continue };
+            let plan = grant_move(state, samples, moment_s, now_mono_s, prev, policy, *contested).or_else(|| {
+                let waiter = (*contested)?;
+                if prev.is_some_and(|p| now_mono_s - p.at_mono_s < policy.grant_release_interval_s as f64) { return None; }
+                prior_shrink(state, samples, moment_s, policy, waiter, || prior(key))
+            });
+            let Some(mut mv) = plan else { continue };
             // The resize may take less than the move asked (a GROW clamped to its node's claim room) and says so in mv.
             let ok = resize_fn(key, &mut mv);
             if ok { move_claim(state, mv.cores, moment_s); }
@@ -225,8 +242,22 @@ pub fn window_rate(samples: &[CpuSample]) -> Option<f64> {
     pair_rate(*samples.first()?, *samples.last()?)
 }
 
+/// Cores used over the newest interval the node itself read, or None before one: a pair from a launch reading is the
+/// run's whole-life mean, not its present use.
 pub fn latest_rate(samples: &[CpuSample]) -> Option<f64> {
-    (samples.len() >= 2).then(|| pair_rate(samples[samples.len() - 2], samples[samples.len() - 1])).flatten()
+    read_interval(samples).then(|| pair_rate(samples[samples.len() - 2], samples[samples.len() - 1])).flatten()
+}
+
+/// Whether the newest pair of readings is one the node made both of: a launch reading and one read are a window for
+/// the meter (`claim_decision`), never grounds for moving a grant (the process-tree fallback counter loses exited
+/// children, and a whole-life mean hides the job's present bursts).
+fn read_interval(samples: &[CpuSample]) -> bool {
+    samples.len() >= 2 && !samples[samples.len() - 2].launch
+}
+
+/// The readings the node made: a leading launch reading dropped.
+pub(crate) fn node_readings(samples: &[CpuSample]) -> &[CpuSample] {
+    match samples.first() { Some(s) if s.launch => &samples[1..], _ => samples }
 }
 
 pub fn window_p90(samples: &[CpuSample], window_s: f64) -> Option<f64> {
@@ -242,6 +273,8 @@ pub fn sampled_p90(samples: &[CpuSample], now_mono_s: f64, policy: &GrantRelease
     let fresh = policy.learned_claim_fresh_s;
     if !fresh.is_finite() || fresh < 0.0 || !now_mono_s.is_finite() || samples.is_empty() { return None; }
     if !finite_in(now_mono_s - samples[samples.len() - 1].when_s, 0.0, fresh) { return None; }
+    // A percentile window is the node's own readings: the launch pair's mean says nothing of a burst inside it.
+    let samples = node_readings(samples);
     if samples.windows(2).any(|w| { let g = w[1].when_s - w[0].when_s; !g.is_finite() || g > fresh }) { return None; }
     window_p90(samples, window_override_s.unwrap_or(policy.busy_window_s) as f64)
 }
@@ -315,6 +348,9 @@ pub struct ClaimDecision {
     pub(crate) held: u32,
     pub(crate) held_back: u32,
     pub(crate) sample_unavailable: u32,
+    /// A job running less than its window (`MeterRejection::Young`): its window is not due yet, which is no fault, so it
+    /// is kept apart from sample_unavailable (the claims alarm's unread leg).
+    pub(crate) young: u32,
     pub(crate) use_and_margin: u32,
     /// Only the extra width the minimum protects above use and margin.
     pub(crate) protected_width: u32,
@@ -367,8 +403,17 @@ pub(crate) fn claim_decision(state: &RunningJobGrantState, samples: &[CpuSample]
         return ClaimDecision { held, held_back: held, meter_cores, meter_rejection, ..Default::default() };
     };
     let Ok((mean, window_s)) = window else {
-        return ClaimDecision { held, sample_unavailable: held, meter_cores, meter_rejection, ..Default::default() };
+        return if meter_rejection == Some(MeterRejection::Young) {
+            ClaimDecision { held, young: held, meter_cores, meter_rejection, ..Default::default() }
+        } else {
+            ClaimDecision { held, sample_unavailable: held, meter_cores, meter_rejection, ..Default::default() }
+        };
     };
+    // A launch reading and one read meter the job, but no move may take its cores before an interval the node read
+    // (`grant_move`), so none are reported reclaimable: they are held back until then.
+    if !read_interval(samples) {
+        return ClaimDecision { held, held_back: held, meter_cores, meter_rejection, ..Default::default() };
+    }
     let used = mean.max(latest_rate(samples).unwrap_or(0.0));
     let need = used * policy.grant_release_margin;
     let target = ceil_cores(need, policy.grant_release_floor_cores.max(least)).min(held);
@@ -392,25 +437,54 @@ fn claim_usage(state: &RunningJobGrantState, samples: &[CpuSample], now_s: f64, 
     if samples.len() < 2 {
         return Err(if young { MeterRejection::Young } else { MeterRejection::TooFewPoints });
     }
-    let (first, last, fresh) = (samples[0], samples[samples.len() - 1], policy.learned_claim_fresh_s);
-    let window_s = last.when_s - first.when_s;
-    // A nonfinite span is invalid input, not a real gap between readings.
-    if !window_s.is_finite() { return Err(MeterRejection::Invalid); }
+    let (last, fresh) = (samples[samples.len() - 1], policy.learned_claim_fresh_s);
+    if !(last.when_s - samples[0].when_s).is_finite() { return Err(MeterRejection::Invalid); }
     if !finite_in(now_s - last.when_s, 0.0, fresh) { return Err(MeterRejection::StaleNewest); }
-    // A gap between readings the endpoints alone do not prove (window_rate checks only the
-    // endpoints). A nonfinite internal gap is invalid input; a finite one wider than the freshness
-    // bound is a real gap.
-    if samples.windows(2).any(|w| { let g = w[1].when_s - w[0].when_s; !g.is_finite() }) {
-        return Err(MeterRejection::Invalid);
+    // The seat buffer can outlive the shorter contested window. Never average across a hole, but
+    // once a whole window follows the last hole it stands on its own. Launch to first scope read
+    // is covered by the whole-life counter, not a missing observation.
+    let mut start = 0;
+    for (i, pair) in samples.windows(2).enumerate() {
+        let gap = pair[1].when_s - pair[0].when_s;
+        if !gap.is_finite() { return Err(MeterRejection::Invalid); }
+        if !pair[0].launch && gap > fresh { start = i + 1; }
     }
-    if samples.windows(2).any(|w| w[1].when_s - w[0].when_s > fresh) {
-        return Err(MeterRejection::Gap);
-    }
+    let samples = &samples[start..];
+    let window_s = last.when_s - samples[0].when_s;
     if window_s < least_window {
+        if start > 0 { return Err(MeterRejection::Gap); }
         return Err(if young { MeterRejection::Young } else { MeterRejection::ShortSpan });
     }
     // A rate the window could not compute is invalid input, distinct from a gap.
     Ok((window_rate(samples).ok_or(MeterRejection::Invalid)?, window_s))
+}
+
+/// A missing window is not evidence of idle cores. Under contention only, offer the same
+/// width this mature elastic job would start on now, never less than observed demand.
+fn prior_shrink(state: &RunningJobGrantState, samples: &[CpuSample], now: f64, policy: &GrantReleasePolicy,
+    waiter: &str, prior: impl FnOnce() -> Option<(u32, String)>,
+) -> Option<GrantMove> {
+    let least = movable_least(state, policy)?;
+    let age = now - state.running_since_s?;
+    if !age.is_finite() || age < policy.busy_window_fab_s.min(policy.busy_window_s) as f64
+        || state.ask.strict || !seat_ask(&state.ask, policy) || state.p0_idle_floor > 0 { return None; }
+    let reason = claim_usage(state, samples, now, policy).err()?;
+    if matches!(reason, MeterRejection::Invalid | MeterRejection::Young) { return None; }
+    // A launch mean alone is never grounds to resize; a partial node interval may raise the
+    // estimate, not lower it. Discard neither a burst nor a higher mean in the short window.
+    let reads = node_readings(samples);
+    if reads.len() < 2 && reads.len() != samples.len() { return None; }
+    let mut floor = least.max(policy.grant_release_floor_cores);
+    if reads.len() >= 2 {
+        let used = window_rate(reads)?.max(latest_rate(reads)?);
+        floor = ceil_cores(used * policy.grant_release_margin, floor);
+    }
+    let held = held_cores(state);
+    if floor >= held { return None; }
+    let (width, why) = prior()?;
+    let cores = width.max(floor);
+    (cores < held).then(|| GrantMove { cores, direction: GrantDirection::Shrink,
+        why: format!("no measured window ({reason:?}); learned width {width}, floor {floor}: {why}; for {waiter}") })
 }
 
 /// An automatic resize may return a later growth, not the width a gate started with.
@@ -433,6 +507,8 @@ pub fn grow_ceiling(state: &RunningJobGrantState) -> u32 {
 }
 
 pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s: f64, now_mono_s: f64, last: Option<LastGrantMove>, policy: &GrantReleasePolicy, contested: Option<&str>) -> Option<GrantMove> {
+    // No move before an interval the node itself read (`read_interval`): a launch reading's mean is no present use.
+    if !read_interval(samples) { return None; }
     let (seat, least) = (seat_ask(&state.ask, policy), movable_least(state, policy)?);
     let (margin, interval) = (policy.grant_release_margin, policy.grant_release_interval_s as f64);
     let (claim, window) = (held_cores(state), if seat { policy.busy_window_s } else { policy.busy_window_fab_s.min(policy.busy_window_s) });
@@ -554,13 +630,13 @@ mod claim_tests {
         }
     }
 
-    fn sample(when_s: f64, cpu_usec: u64) -> CpuSample { CpuSample { when_s, cpu_usec } }
+    fn sample(when_s: f64, cpu_usec: u64) -> CpuSample { CpuSample::read(when_s, cpu_usec) }
 
     fn parts(state: &RunningJobGrantState, samples: &[CpuSample], policy: &GrantReleasePolicy) -> [u32; 5] {
         let d = claim_decision(state, samples, 60.0, policy);
         let parts = [d.held_back, d.sample_unavailable, d.use_and_margin, d.protected_width, d.idle.map_or(0, |ic| ic.idle())];
         assert_eq!(d.held, 8);
-        assert_eq!(parts.iter().sum::<u32>(), d.held);
+        assert_eq!(parts.iter().sum::<u32>() + d.young, d.held);
         assert_eq!(d.idle, idle_claim(state, samples, 60.0, policy));
         parts
     }
@@ -594,6 +670,38 @@ mod claim_tests {
     }
 
     #[test]
+    fn a_full_fresh_window_after_a_gap_can_serve_a_waiter() {
+        let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
+        let mut state = grant();
+        state.running_since_s = Some(0.0);
+        // The 300 s buffer still includes a hole. Only the last 60 s are contiguous, at one core.
+        let s = [sample(0.0, 0), sample(90.0, 720_000_000), sample(120.0, 750_000_000), sample(150.0, 780_000_000)];
+        assert_eq!(claim_decision(&state, &s[..3], 120.0, &policy).meter_rejection, Some(MeterRejection::Gap));
+        let d = claim_decision(&state, &s, 150.0, &policy);
+        assert_eq!(d.meter_cores, Some(1.0));
+        assert_eq!(d.idle.unwrap().window_s, 60.0);
+        let mv = grant_move(&state, &s, 150.0, 150.0, None, &policy, Some("waiting")).unwrap();
+        assert_eq!((mv.direction, mv.cores), (GrantDirection::Shrink, 2));
+        assert!(grant_move(&state, &s, 150.0, 150.0, None, &policy, None).is_none());
+        assert_eq!(claim_decision(&state, &s, 181.0, &policy).meter_rejection, Some(MeterRejection::StaleNewest));
+    }
+
+    #[test]
+    fn a_prior_never_overrides_measured_use_or_a_launch_only_window() {
+        let policy = GrantReleasePolicy::default();
+        let mut state = grant();
+        state.running_since_s = Some(0.0);
+        let plan = |s: &[CpuSample]| prior_shrink(&state, s, 90.0, &policy, "waiting", || Some((2, "history".into())));
+        let launch = CpuSample { when_s: 0.0, cpu_usec: 0, launch: true };
+        assert!(plan(&[launch, sample(50.0, 0)]).is_none());
+        assert!(plan(&[sample(30.0, 0), sample(90.0, 0)]).is_none(), "a complete window takes precedence");
+        assert!(plan(&[sample(75.0, 0), sample(90.0, 120_000_000)]).is_none(), "busy now");
+        let burst = [sample(60.0, 0), sample(75.0, 0), sample(90.0, 60_000_000)];
+        assert_eq!(plan(&burst).unwrap().cores, 5, "four cores in the newest interval plus margin");
+        assert_eq!(claim_decision(&state, &burst, 90.0, &policy).meter_rejection, Some(MeterRejection::ShortSpan));
+    }
+
+    #[test]
     fn claim_decision_distinguishes_missing_evidence_from_immovable_grants() {
         let mut state = grant();
         let policy = GrantReleasePolicy { learned_claim_fresh_s: 30.0, ..Default::default() };
@@ -605,6 +713,79 @@ mod claim_tests {
         state.grant_by = Some("operator".into());
         assert_eq!(parts(&state, &[], &policy), [8, 0, 0, 0, 0]);
         assert_eq!(parts(&state, &full, &policy), [8, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_young_jobs_claim_is_not_sample_unavailable() {
+        let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
+        let mut young = grant();
+        young.running_since_s = Some(100.0);
+        let d = claim_decision(&young, &[sample(100.0, 0), sample(120.0, 20_000_000)], 120.0, &policy);
+        assert_eq!(d.meter_rejection, Some(MeterRejection::Young));
+        assert_eq!(d.sample_unavailable, 0, "a young job's window is not due yet, not unavailable");
+        assert_eq!(d.young, 8);
+    }
+
+    #[test]
+    fn a_launch_mean_is_not_a_seats_recent_use() {
+        let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
+        let mut state = grant();
+        state.running_since_s = Some(0.0);
+        // Ten minutes at eight cores after 70 quiet minutes: the first reading after adoption
+        // averages one core, even though all eight were busy throughout the last 300 s.
+        let samples = [CpuSample { when_s: 0.0, cpu_usec: 0, launch: true }, sample(4800.0, 4_800_000_000), sample(4810.0, 4_880_000_000)];
+        let plan = |s: &[CpuSample], waiter| {
+            let now = s.last().unwrap().when_s;
+            grant_move(&state, s, now, now, None, &policy, waiter)
+        };
+        assert_eq!(claim_decision(&state, &samples[..2], 4800.0, &policy).meter_cores, Some(1.0));
+        assert!(plan(&samples[..2], None).is_none(), "a lifetime mean is not a seat p90");
+        assert!(plan(&samples[..2], Some("waiting")).is_none(), "no observed interval yet");
+        assert!(!matches!(plan(&samples, Some("waiting")), Some(m) if m.direction == GrantDirection::Shrink));
+        let mut quiet = samples;
+        quiet[2].cpu_usec = quiet[1].cpu_usec;
+        assert!(plan(&quiet, None).is_none(), "ten quiet seconds are not a seat window");
+        assert!(matches!(plan(&quiet, Some("waiting")), Some(m) if m.direction == GrantDirection::Shrink));
+    }
+
+    /// A launch reading and one real one are a window for the meter, never for a move: no grow, contested shrink or
+    /// unopposed shrink before an interval the node itself read.
+    #[test]
+    fn a_launch_reading_alone_moves_no_grant() {
+        let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
+        let mut state = grant();
+        state.running_since_s = Some(0.0);
+        let seeded = [CpuSample { when_s: 0.0, cpu_usec: 0, launch: true }, sample(600.0, 600_000_000)];
+        assert_eq!(latest_rate(&seeded), None);
+        assert_eq!(grant_move(&state, &seeded, 600.0, 600.0, None, &policy, Some("waiter")), None);
+        assert_eq!(grant_move(&state, &seeded, 600.0, 600.0, None, &policy, None), None);
+        let hot = [seeded[0], sample(600.0, 4_800_000_000)];
+        assert_eq!(grant_move(&state, &hot, 600.0, 600.0, None, &policy, None), None, "nor a grow on the mean");
+        // One interval the node read moves it.
+        let read = [seeded[0], seeded[1], sample(615.0, 615_000_000)];
+        assert!(grant_move(&state, &read, 615.0, 615.0, None, &policy, Some("waiter")).is_some());
+    }
+
+    /// The launch reading a restart puts before a job's first real one: its pair is the run's mean, never a gap, so the
+    /// job is judged at once; a gap between two real readings still rejects.
+    #[test]
+    fn a_launch_reading_is_a_window_not_a_gap() {
+        let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
+        let mut state = grant();
+        state.running_since_s = Some(0.0);
+        let launch = CpuSample { when_s: 0.0, cpu_usec: 0, launch: true };
+        let seeded = [launch, sample(600.0, 600_000_000)];
+        let d = claim_decision(&state, &seeded, 600.0, &policy);
+        assert_eq!((d.meter_rejection, d.meter_cores), (None, Some(1.0)));
+        // Metered, but held back until an interval the node read: no move could take its cores yet.
+        assert_eq!((d.held_back, d.sample_unavailable, d.idle), (8, 0, None));
+        assert_eq!(sampled_p90(&seeded, 600.0, &policy, Some(300)), None, "a percentile is the node's own readings");
+        let read = [launch, seeded[1], sample(615.0, 615_000_000)];
+        let d = claim_decision(&state, &read, 615.0, &policy);
+        assert_eq!(d.idle.map(|ic| (ic.held, ic.target, ic.window_s)), Some((8, 2, 615.0)));
+        let real = [sample(0.0, 0), sample(600.0, 600_000_000)];
+        assert_eq!(claim_decision(&state, &real, 600.0, &policy).meter_rejection, Some(MeterRejection::Gap));
+        assert_eq!(sampled_p90(&real, 600.0, &policy, Some(300)), None);
     }
 
     #[test]

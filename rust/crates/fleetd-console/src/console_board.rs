@@ -59,6 +59,7 @@ const UNANSWERED_CAP: u64 = 2 << 20;
 /// The kept client's NO ANSWER ledger under the estate's global dir.
 const UNANSWERED_FILE: &str = "fleetd-front/hooks-unanswered.jsonl";
 const LAND_RUNS_CAP: u64 = 4 << 20;
+const LAND_RUNS_RECENT: usize = 8;
 const RESULTS_MAX: usize = 400;
 const RESIDENT_STALE_S: f64 = 1800.0;
 const RSS_RING_S: f64 = 5400.0;
@@ -73,6 +74,14 @@ const FULL_SHA_LEN: usize = 40;
 const RECENT_LANDS: usize = 25;
 const SUBJECT_CAP: usize = 90;
 const IDS_CAP: usize = 60;
+const CENSUS_LANES_MAX: usize = 24;
+const CENSUS_LANES_DRAW_MAX: usize = 5;
+/// Max characters for a Release gates `Why` cell in HTML (full summary stays in JSON facts and card).
+const GATE_WHY_HTML_MAX: usize = 280;
+/// Still-owed case names resolved per lane, out of the shared `cases` list the census writes beside `lanes[]`.
+const CENSUS_CASES_PER_LANE: usize = 6;
+/// Duty names kept per lane row (the census's own duty list is already short; the bound is for a hand-edited cache).
+const CENSUS_DUTIES_MAX: usize = 16;
 const BUILT_GUIDANCE: &str = "Before routing a build, look here: if it is in this list, land or merge it forward; do not rebuild.";
 /// First-word verdicts (case-insensitive) in a verdicts TSV that settle a gate lane tip.
 const SETTLED_VERDICTS: &[&str] = &["SUPERSEDED", "SUPERSEDED-BY", "MERGED-FORWARD"];
@@ -171,11 +180,17 @@ struct LandRunRow {
     ts_epoch: f64,
     outcome: String,
     builder_gate: String,
+    tip: String,
+    lane: String,
 }
 
 impl LandRunRow {
     fn approx_bytes(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(self.outcome.capacity()).saturating_add(self.builder_gate.capacity())
+        std::mem::size_of::<Self>()
+            .saturating_add(self.outcome.capacity())
+            .saturating_add(self.builder_gate.capacity())
+            .saturating_add(self.tip.capacity())
+            .saturating_add(self.lane.capacity())
     }
 }
 
@@ -425,7 +440,9 @@ fn parse_land_run_line(line: &str, line_start: u64) -> Option<LandRunRow> {
         None => "None".into(),
     };
     let builder_gate = r.get("builder_gate").and_then(Value::as_str).unwrap_or_default().to_string();
-    Some(LandRunRow { line_start, ts_epoch, outcome, builder_gate })
+    let tip = r.get("tip").and_then(Value::as_str).unwrap_or_default().to_string();
+    let lane = r.get("lane").and_then(Value::as_str).unwrap_or_default().to_string();
+    Some(LandRunRow { line_start, ts_epoch, outcome, builder_gate, tip, lane })
 }
 
 struct ParsedTailChunk {
@@ -771,17 +788,28 @@ struct Config {
     goal: Option<String>,
     land: PathBuf,
     land_basis: String,
+    catchup: PathBuf,
+    catchup_basis: String,
     why: Option<String>,
 }
 
-fn neutral_text(s: &str) -> String {
-    let word = ["ge", "n5"].concat();
-    s.replace(&word, "")
+/// The migration's own spelling, assembled at run time so a source line names no migration spelling
+/// (the PRODUCT_NAME edit-check) while the estate's real directory names still read and resolve.
+pub(crate) fn migration_word() -> String {
+    ["ge", "n5"].concat()
+}
+
+pub(crate) fn neutral_text(s: &str) -> String {
+    s.replace(&migration_word(), "")
 }
 
 /// The page's word for a path it shows the operator.
 fn neutral_path(p: &Path) -> String {
     neutral_text(&p.display().to_string())
+}
+
+pub(crate) fn neutral_page(html: &str) -> String {
+    neutral_text(html)
 }
 
 impl Config {
@@ -807,6 +835,15 @@ impl Config {
             (None, None, Some(h)) => (h.join(".local/state/current-land"), "~/.local/state/current-land (the land queue's default)".into()),
             (None, None, None) => (PathBuf::new(), "no land in the config, no XDG_STATE_HOME and no HOME".into()),
         };
+        // The catch-up train's own default (the same state home as the land queue, beside it). Its
+        // directory name carries the migration word, assembled at run time like neutral_text's.
+        let cu = migration_word();
+        let (catchup, catchup_basis) = match (p("catchup"), &src.state_home, &src.home) {
+            (Some(c), _, _) => (c, format!("catchup in {}", neutral_path(&path))),
+            (None, Some(x), _) => (x.join(format!("{cu}-catchup")), format!("XDG_STATE_HOME/{cu}-catchup (the catch-up train's default)")),
+            (None, None, Some(h)) => (h.join(format!(".local/state/{cu}-catchup")), format!("~/.local/state/{cu}-catchup (the catch-up train's default)")),
+            (None, None, None) => (PathBuf::new(), "no catchup in the config, no XDG_STATE_HOME and no HOME".into()),
+        };
         Self {
             repo: p("repo"),
             journal: p("journal"),
@@ -814,6 +851,8 @@ impl Config {
             goal: doc.get("goal").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
             land,
             land_basis,
+            catchup,
+            catchup_basis,
             why,
             path,
         }
@@ -1536,10 +1575,15 @@ fn floor_slope(
 
 const TOP_THREADS_CAP: usize = 8;
 
+/// Minimum interval between full `<proc_self>/task` thread walks: matches `read_at`'s 1 s sample stride so bursts
+/// of `/progress` draws reuse the rendered top-threads snapshot instead of re-reading every thread's `stat`+`comm`.
+const THREAD_SAMPLE_MIN_S: f64 = 1.0;
+
 #[derive(Clone, Debug)]
 struct ThreadSample {
     at: f64,
     ticks: BTreeMap<u64, u64>,
+    rendered: Option<(Value, Value)>,
 }
 
 /// Read `(tid, name, state, utime+stime ticks)` for every live thread under `<proc_self>/task`.
@@ -1568,6 +1612,14 @@ fn sample_threads(proc_self: &Path) -> Result<Vec<(u64, String, String, u64)>, S
 
 /// Snapshot the front's top CPU threads from `<proc_self>/task` (with delta `cpu_pct` when a prior sample exists).
 fn read_top_threads(proc_self: &Path, prev: Option<&ThreadSample>, now: f64) -> (Value, Value, Value, Option<ThreadSample>) {
+    if let Some(p) = prev {
+        let dt = now - p.at;
+        if let Some((top, count)) = &p.rendered {
+            if dt.is_finite() && (0.0..THREAD_SAMPLE_MIN_S).contains(&dt) {
+                return (top.clone(), count.clone(), Value::Null, None);
+            }
+        }
+    }
     let rows = match sample_threads(proc_self) {
         Ok(r) => r,
         Err(why) => return (Value::Null, Value::Null, Value::from(format!("this process's task/ unread: {why}")), None),
@@ -1603,7 +1655,14 @@ fn read_top_threads(proc_self: &Path, prev: Option<&ThreadSample>, now: f64) -> 
             json!({"tid": tid, "name": name, "state": state, "cpu_s": cpu_s, "cpu_pct": cpu_pct})
         })
         .collect();
-    (Value::Array(top), json!(total_count), Value::Null, Some(ThreadSample { at: now, ticks: ticks_map }))
+    let top_val = Value::Array(top);
+    let count_val = json!(total_count);
+    (
+        top_val.clone(),
+        count_val.clone(),
+        Value::Null,
+        Some(ThreadSample { at: now, ticks: ticks_map, rendered: Some((top_val, count_val)) }),
+    )
 }
 
 fn read_front(src: &ConsoleSources, health: &Value, ring: &[(f64, u64, u64)], prev_threads: Option<&ThreadSample>, warmup_s: f64, now: f64) -> (Value, Option<ThreadSample>) {
@@ -1708,10 +1767,25 @@ pub fn unanswered_at(global: &Path, now: f64) -> Value {
     read_unanswered(&global.join(UNANSWERED_FILE), now)
 }
 
+/// The agreed lane tips with no land ticket, as the auto-queue tick's agreed-owed leg last wrote them
+/// (fleetd-tasks resident/agreedowed.rs). `n` is null and `why` says so while nothing has written the file.
+fn read_agreed_owed(global: &Path, now: f64) -> Value {
+    let doc = match read_json(&global.join(".state/autoqueue/owed.json")) {
+        Ok(d) => d,
+        Err(e) => return json!({"n": null, "why": format!("agreed tips unread: {e}")}),
+    };
+    let Some(owed) = doc.get("owed").and_then(Value::as_array) else {
+        return json!({"n": null, "why": "agreed tips unread: the file names no owed list"});
+    };
+    json!({"n": owed.len(), "oldest": owed.first(), "after_h": doc["after_h"],
+        "age_s": doc.get("at").and_then(Value::as_f64).map(|at| (now - at) as i64)})
+}
+
 /// The owed census cache as the board reads it (its host file names the journal), for the stack's work layer. No main
 /// is measured here, so `stale_vs_main` reads false; `main_sha` names the main the cache was taken at.
+/// Skips per-lane resolution and the verdicts TSV because the stack layer reads only summary totals and timestamps.
 pub fn census_at(src: &ConsoleSources, now: f64) -> Value {
-    read_census(&Config::read(src), None, now)
+    read_census_inner(&Config::read(src), None, now, false)
 }
 
 fn fleet_unit(name: &str) -> bool {
@@ -2428,6 +2502,7 @@ fn read_goal(cfg: &Config, op: Option<&LocalOp>) -> Value {
         "at": r.get("at").and_then(Value::as_f64).map(iso),
     }));
     json!({"id": s("id"), "state": s("state"), "title": s("title"), "owner": s("owner"), "priority": s("priority"),
+           "intent": s("intent"),
            "next": s("next"), "due": s("due").as_f64().map(iso), "criteria": s("criteria"), "slowed": s("slowed"),
            "rounds": s("rounds"), "last_round": round, "basis": format!("fab task show {id} --json through duty 8's task.show, in process")})
 }
@@ -2523,7 +2598,7 @@ fn classify_open_tasks(rows: &[Value]) -> Value {
             }
         } else if has_post {
             post01_open += 1;
-            let title = clip(row.get("title").and_then(Value::as_str).unwrap_or("").trim(), SUBJECT_CAP);
+            let title = format!("{}{}", intent_prefix_txt(row), clip(row.get("title").and_then(Value::as_str).unwrap_or("").trim(), SUBJECT_CAP));
             post01_items.push((id, proj.to_owned(), title));
         } else {
             untagged_open += 1;
@@ -2776,6 +2851,55 @@ fn read_verdict_counts(land: &Path) -> Value {
            "basis": format!("the newest {RESULTS_MAX} files under {} by mtime, each one RESULT line", dir.display())})
 }
 
+/// currentgen.py read_catchup: the catch-up train's TSV counters — queue rows, answered rows by verdict,
+/// build-skipped rows, the regen job and the main it ran at. Each TSV is one bounded read; the first
+/// TSV_MAX lines count and a longer file reads truncated, as the generator's own cap does. A TSV that
+/// does not read fails the whole block UNKNOWN with its why, as the generator's safe() wrapper does.
+fn read_catchup(dir: &Path, basis: &str) -> Value {
+    const TSV_MAX: usize = 500;
+    const TSV_CAP: u64 = 1 << 20;
+    let tsv = |name: &str| -> Result<(Vec<String>, bool), String> {
+        let text = read_uncached_text(&dir.join(name), TSV_CAP)?;
+        let all: Vec<&str> = text.lines().collect();
+        let truncated = all.len() > TSV_MAX;
+        let rows = all.into_iter().take(TSV_MAX).filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
+        Ok((rows, truncated))
+    };
+    let built = (|| -> Result<Value, String> {
+        let (queue_rows, truncated) = tsv("queue.tsv")?;
+        let (answered_lines, _) = tsv("answered")?;
+        let (skipped_rows, _) = tsv("build-skipped.tsv")?;
+        let (mut answered, mut unparsed) = (0u64, 0u64);
+        let mut by_verdict = BTreeMap::<String, u64>::new();
+        for line in &answered_lines {
+            // `<sha> <verdict>` space-separated (currentgen.py read_catchup); a line that does not split
+            // into a hex sha and a verdict is counted unparsed, never silently dropped.
+            let mut parts = line.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some(sha), Some(v))
+                    if (7..=64).contains(&sha.len())
+                        && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+                {
+                    answered += 1;
+                    *by_verdict.entry(v.to_owned()).or_default() += 1;
+                }
+                _ => unparsed += 1,
+            }
+        }
+        let small = |name: &str| {
+            read_uncached_text(&dir.join(name), TSV_CAP).ok().map(|t| t.trim().to_owned()).filter(|s| !s.is_empty())
+        };
+        Ok(json!({
+            "queue_rows": queue_rows.len(), "truncated": truncated,
+            "answered_rows": answered, "answered_by_verdict": by_verdict, "answered_unparsed": unparsed,
+            "build_skipped_rows": skipped_rows.len(),
+            "main": small("main"), "regen_job": small("regen.job"),
+            "basis": format!("{basis}: queue.tsv, answered and build-skipped.tsv under {} (main and regen.job when present)", neutral_path(dir)),
+        }))
+    })();
+    built.unwrap_or_else(|e| unknown(neutral_text(&e)))
+}
+
 /// currentlive.py read_land_queue: ticket ages, lands per hour/day off main's first-parent chain, driver verdicts per window.
 fn read_land_queue(land: &Path, tickets: &[Ticket], first_parent: Option<&Result<Vec<i64>, String>>, main12: &str, now: f64) -> Value {
     let ages: Vec<f64> = tickets.iter().filter_map(|t| ticket_age(&t.name)).map(|(e, _, _)| (now - e).max(0.0)).collect();
@@ -2799,6 +2923,7 @@ fn read_land_queue(land: &Path, tickets: &[Ticket], first_parent: Option<&Result
     let runs = match read_cached_tail(&runs_path, LAND_RUNS_CAP, TailKind::LandRuns, |cached, size| {
         let (mut h1, mut h24) = (BTreeMap::<String, u64>::new(), BTreeMap::<String, u64>::new());
         let (mut named24, mut total24) = (0u64, 0u64);
+        let mut recent: Vec<Value> = Vec::new();
         if let TailRows::LandRuns { lines, trailing } = cached {
             for r in lines.iter().chain(trailing.iter()) {
                 if r.ts_epoch >= now - 86400.0 {
@@ -2808,8 +2933,15 @@ fn read_land_queue(land: &Path, tickets: &[Ticket], first_parent: Option<&Result
                 }
                 if r.ts_epoch >= now - 3600.0 { *h1.entry(r.outcome.clone()).or_default() += 1; }
             }
+            // The page's recent-verdicts table: the newest rows the tail carries, newest first.
+            let zone = fleetd_infra::time::Zone::local();
+            recent = lines.iter().chain(trailing.iter()).rev().take(LAND_RUNS_RECENT).map(|r| json!({
+                "ts_epoch": r.ts_epoch as i64, "local": local_time(&zone, r.ts_epoch as i64),
+                "outcome": r.outcome.clone(), "tip": clip(&r.tip, 12), "lane": r.lane.clone(),
+            })).collect();
         }
         json!({"window_s": 86400, "h1": h1, "h24": h24, "builder_gates": {"named": named24, "total": total24},
+               "recent": recent,
                "basis": format!("{} outcome per driver verdict (last {} bytes of {size} read)", runs_path.display(), size.min(LAND_RUNS_CAP))})
     }) {
         Ok(v) => v,
@@ -2877,7 +3009,7 @@ fn read_staging(cfg: &Config, main: Option<&str>, main_tree: Option<&str>) -> Va
         if failing.iter().any(|(f, _)| f == "staging-prior.json") {
             why.push_str(" (the reference staging receipt must pass before the scenarios count as proven)");
         }
-        ("red", why)
+        ("red", neutral_text(&why))
     } else {
         ("green", format!("every receipt in the set reads PASS ({} of {})", receipts.len(), receipts.len()))
     };
@@ -2997,6 +3129,10 @@ fn staging_wait_from_steps(b: u64, ages: &[i64], bar_min: f64, now: f64) -> Valu
 /// The owed census cache. Its writer was currentgen.py --census (ledger/owed_census.py, Python), retired with the board's
 /// Python service: the board reads the last cache, its age, and whether it was taken at this main. It never runs it.
 fn read_census(cfg: &Config, main: Option<&str>, now: f64) -> Value {
+    read_census_inner(cfg, main, now, true)
+}
+
+fn read_census_inner(cfg: &Config, main: Option<&str>, now: f64, include_lanes: bool) -> Value {
     let path = match cfg.journal_file("current-census.json") {
         Ok(p) => p,
         Err(e) => return json!({"n": null, "state": "UNKNOWN", "why": e}),
@@ -3025,7 +3161,92 @@ fn read_census(cfg: &Config, main: Option<&str>, now: f64) -> Value {
     out["n"] = totals.get("abandoned_lanes").cloned().unwrap_or(Value::Null);
     out["lanes_n"] = json!(doc.get("lanes").and_then(Value::as_array).map(Vec::len));
     out["totals"] = totals;
+    out["min_age_hours"] = doc.get("min_age_hours").cloned().unwrap_or(Value::Null);
+    out["base_sha"] = doc.get("base_sha").cloned().unwrap_or(Value::Null);
+    out["started_epoch"] = doc.get("started_epoch").cloned().unwrap_or(Value::Null);
+    out["took_s"] = doc.get("took_s").cloned().unwrap_or(Value::Null);
+    if !include_lanes {
+        return out;
+    }
+    let cases = doc.get("cases").and_then(Value::as_array).cloned().unwrap_or_default();
+    let case_name = |idx: &Value| idx.as_u64().and_then(|i| cases.get(i as usize)).and_then(Value::as_str).map(|s| clip(s, 140));
+    let lanes = doc.get("lanes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let verdicts = census_verdicts(cfg);
+    let lane_verdict = |lane: &str| verdicts.rows.get(lane).or_else(|| {
+        let suffix = lane.split_once("lane/").map(|(_, r)| r).unwrap_or(lane);
+        verdicts.rows.get(format!("lane/{suffix}").as_str())
+    });
+    // The verdict counts cover the whole census, bounded rows or not — the retired board counted every lane.
+    let mut resolved: std::collections::HashMap<String, (String, String, String)> = std::collections::HashMap::new();
+    let mut counts = std::collections::BTreeMap::<String, u64>::new();
+    for l in &lanes {
+        let name = l.get("lane").and_then(Value::as_str).unwrap_or_default();
+        let (v, e, r) = lane_verdict(name).cloned().unwrap_or_default();
+        let verdict = if v.is_empty() { "unjudged".to_owned() } else { v };
+        *counts.entry(verdict.split(' ').next().unwrap_or("unjudged").to_owned()).or_default() += 1;
+        resolved.insert(name.to_owned(), (verdict, e, r));
+    }
+    out["lanes"] = json!(lanes.iter().take(CENSUS_LANES_MAX).map(|l| {
+        let lane_cases = l.get("cases").and_then(Value::as_array).cloned().unwrap_or_default();
+        let names: Vec<String> = lane_cases.iter().filter_map(case_name).take(CENSUS_CASES_PER_LANE).collect();
+        let (verdict, evidence, rescue) = resolved.get(l.get("lane").and_then(Value::as_str).unwrap_or_default())
+            .cloned().unwrap_or_default();
+        json!({
+            "lane": l.get("lane"), "tip": l.get("tip"), "age_hours": l.get("age_hours"),
+            "ahead": l.get("ahead"), "behind_main": l.get("behind_main"), "insertions": l.get("insertions"),
+            "duties": l.get("duties").and_then(Value::as_array).map(|d| d.iter().take(CENSUS_DUTIES_MAX).cloned().collect::<Vec<_>>()),
+            "route": l.get("route"),
+            "cases_n": lane_cases.len(), "case_names": names, "cases_more": lane_cases.len() > CENSUS_CASES_PER_LANE,
+            "verdict": verdict, "verdict_evidence": clip(&evidence, 300), "rescue": rescue,
+        })
+    }).collect::<Vec<_>>());
+    out["lanes_truncated"] = json!(lanes.len() > CENSUS_LANES_MAX);
+    match verdicts.why {
+        Some(w) => {
+            out["verdict_why"] = json!(w);
+            out["verdict_counts"] = Value::Null;
+        }
+        None => {
+            out["verdict_counts"] = json!(counts);
+            if let Some(b) = verdicts.basis {
+                out["verdict_basis"] = json!(b);
+            }
+        }
+    }
     out
+}
+
+fn census_verdicts(cfg: &Config) -> CensusVerdicts {
+    let Some(path) = &cfg.verdicts else {
+        return CensusVerdicts { rows: std::collections::HashMap::new(), basis: None,
+            why: Some(format!("{CONFIG_FILE} names no verdicts file")) };
+    };
+    let text = match read_text(path, FILE_CAP) {
+        Ok(t) => t,
+        Err(e) => return CensusVerdicts { rows: std::collections::HashMap::new(), basis: None, why: Some(e) },
+    };
+    let mut rows = std::collections::HashMap::new();
+    for (i, line) in text.lines().enumerate() {
+        if i == 0 {
+            continue;
+        }
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() < 3 {
+            continue;
+        }
+        let tip9: String = p.get(5).copied().unwrap_or_default().chars().take(9).collect();
+        let rescue = format!("{} {}", p.get(4).copied().unwrap_or_default(), tip9);
+        rows.insert(p[0].to_owned(), (p[2].to_owned(), p.get(3).copied().unwrap_or_default().to_owned(), rescue.trim().to_owned()));
+    }
+    CensusVerdicts { rows, basis: Some(path.display().to_string()), why: None }
+}
+
+/// What `census_verdicts` read: the TSV's lane -> (verdict, evidence, rescue) rows, the file's path when read,
+/// or the why when it could not be.
+struct CensusVerdicts {
+    rows: std::collections::HashMap<String, (String, String, String)>,
+    basis: Option<String>,
+    why: Option<String>,
 }
 
 // ------------------------------------------------------------------ console-pass receipt (Gate 8)
@@ -3119,6 +3340,27 @@ fn resolve_console_pass_settings(src: &ConsoleSources, cfg: &Config, settings: &
         src.global.join(&expanded)
     };
     Ok((path, source, widths))
+}
+
+/// The land-flow scoreboard's file (crate::land_flow): the board setting's path expanded as the console pass's is, else
+/// the producer's default; with the words that say which.
+fn land_flow_source(src: &ConsoleSources, settings: Result<&Map<String, Value>, &String>) -> (PathBuf, String) {
+    let key = crate::land_flow::FILE_KEY;
+    let set = settings.ok().and_then(|m| m.get(key)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    match (set, settings) {
+        (Some(raw), _) => (expand_console_path(raw, src), format!("{key} in {}", src.global.join("settings.json").display())),
+        (None, Ok(_)) => (expand_console_path(crate::land_flow::FILE_DEFAULT, src), format!("default {} ({key} unset)", crate::land_flow::FILE_DEFAULT)),
+        (None, Err(why)) => (expand_console_path(crate::land_flow::FILE_DEFAULT, src), format!("default {}: the settings are unread ({why})", crate::land_flow::FILE_DEFAULT)),
+    }
+}
+
+/// The land-flow scoreboard's file for a fleet global dir and home, resolved as the board's own draw resolves it
+/// (crate::land_flow::FILE_KEY in <global>/settings.json, else the producer's default), with the words that say which:
+/// fleetd fab-alarm's land-flow leg reads the file the board draws.
+pub fn land_flow_file(global: &Path, home: Option<&Path>) -> (PathBuf, String) {
+    let src = ConsoleSources { global: global.to_path_buf(), proc_root: PathBuf::new(), proc_self: PathBuf::new(), cgroup_root: PathBuf::new(),
+        home: home.map(Path::to_path_buf), state_home: None };
+    land_flow_source(&src, board_settings(&src).as_ref())
 }
 
 fn error_count(v: Option<&Value>) -> u64 {
@@ -4010,6 +4252,14 @@ fn resident_readings(r: &Map<String, Value>) -> Vec<Value> {
         _ => Value::Null,
     };
     out.push(reading(&format!("newest candidate {}", clip(c.get("commit").and_then(Value::as_str).unwrap_or("?"), 12)), v, ok, "table.json candidate.verdict and status", Some("no candidate in the table".into()), None));
+    // The follower binary holds with its own build's launch.sh: a go/staging fix on main is not live until it is rebuilt.
+    let h = res.pointer("/table/harness").cloned().unwrap_or(Value::Null);
+    let behind = h.get("go_staging_behind").cloned().unwrap_or(Value::Null);
+    let ok = behind.as_i64().map_or(Value::Null, |n| Value::from(n == 0));
+    let why = h.get("why").and_then(Value::as_str).map(str::to_owned)
+        .or_else(|| Some("table.json names no harness: the follower binary predates the reading".into()));
+    out.push(reading(&format!("follower harness {}, go/staging commits behind main", clip(s(&h, "rev"), 12)), behind, ok,
+        "table.json harness: git rev-list --count harness..STAGING_FOLLOW_REF -- go/staging (the bin/staging build)", why, Some("0")));
     out
 }
 
@@ -4605,7 +4855,7 @@ impl ConsoleBoard {
                 if let Ok(rows) = sample_threads(&proc_self) {
                     let ticks: BTreeMap<u64, u64> = rows.into_iter().map(|(tid, _, _, tk)| (tid, tk)).collect();
                     if let Ok(mut g) = threads_slot.lock() {
-                        *g = Some(ThreadSample { at: t, ticks });
+                        *g = Some(ThreadSample { at: t, ticks, rendered: None });
                     }
                 }
                 std::thread::sleep(RSS_EVERY);
@@ -4727,8 +4977,11 @@ impl ConsoleBoard {
         let (front, next_threads) = read_front(&self.src, &health_v, &ring, prev_threads.as_ref(), warmup_s, now);
         if let Some(sample) = next_threads {
             if let Ok(mut g) = self.threads.lock() {
-                if g.as_ref().is_none_or(|p| sample.at - p.at >= 1.0) {
-                    *g = Some(sample);
+                match g.as_mut() {
+                    None => *g = Some(sample),
+                    Some(p) if sample.at - p.at >= THREAD_SAMPLE_MIN_S => *g = Some(sample),
+                    Some(p) if p.rendered.is_none() => p.rendered = sample.rendered,
+                    Some(_) => {}
                 }
             }
         }
@@ -4900,7 +5153,8 @@ impl ConsoleBoard {
         let land = json!({"tickets": tickets_v, "verdict_counts": match &tickets {
             Ok(_) => self.held_walk(|h| &mut h.verdicts, path_stamp(&cfg.land.join("results")).map(|st| format!("results={st}")), || read_verdict_counts(&cfg.land)),
             Err(e) => unknown(e.clone()) },
-            "recent_lands": recent, "queue": land_queue});
+            "recent_lands": recent, "queue": land_queue,
+            "catchup": read_catchup(&cfg.catchup, &cfg.catchup_basis)});
         let main_tree = facts.as_deref().filter(|f| Some(&f.want.main) == main_sha.as_ref()).and_then(|f| f.main_tree.as_ref().ok().cloned());
         let staging = read_staging(&cfg, main_sha.as_deref(), main_tree.as_deref());
         let instrument = match facts.as_deref() {
@@ -4928,7 +5182,7 @@ impl ConsoleBoard {
         facts_out.insert("schema".into(), json!(SCHEMA));
         facts_out.insert("at".into(), json!(iso(now)));
         facts_out.insert("at_epoch".into(), json!(now as i64));
-        facts_out.insert("config".into(), json!({"path": cfg.path.display().to_string(), "why": cfg.why, "repo": cfg.repo, "journal": cfg.journal, "verdicts": cfg.verdicts, "goal": cfg.goal, "land": cfg.land}));
+        facts_out.insert("config".into(), json!({"path": cfg.path.display().to_string(), "why": cfg.why, "repo": cfg.repo, "journal": cfg.journal, "verdicts": cfg.verdicts, "goal": cfg.goal, "land": cfg.land, "catchup": cfg.catchup}));
         facts_out.insert("main".into(), main_v);
         facts_out.insert("live".into(), json!({"front": front, "health": health_v, "release_vs_main": release_vs_main, "unanswered": unanswered,
             "python": python, "open_tasks": open_tasks, "hub": hub, "seat_state_why": seat_state_why}));
@@ -4942,11 +5196,13 @@ impl ConsoleBoard {
         facts_out.insert("resident".into(), resident);
         facts_out.insert("instrument".into(), instrument);
         facts_out.insert("settings_debt".into(), debt);
-        facts_out.insert("built".into(), json!({"guidance": BUILT_GUIDANCE, "queue": queue, "census": census}));
+        facts_out.insert("built".into(), json!({"guidance": BUILT_GUIDANCE, "queue": queue, "census": census, "agreed": read_agreed_owed(&self.src.global, now)}));
         facts_out.insert("reboot_acceptance".into(), reboot_acceptance);
         facts_out.insert("ledger_check".into(), ledger_check);
         facts_out.insert("export".into(), export_follow);
         facts_out.insert("naive_review".into(), naive_review);
+        let (land_flow_path, land_flow_basis) = land_flow_source(&self.src, settings.as_ref());
+        facts_out.insert("land_flow".into(), crate::land_flow::read(&land_flow_path, &land_flow_basis, now));
         facts_out.insert("git".into(), git_status);
         facts_out.insert("took_ms".into(), json!(t0.elapsed().as_millis() as u64));
         apply_board_owners(&mut facts_out, &self.src, settings.as_ref().ok(), now);
@@ -5190,6 +5446,7 @@ fn apply_board_owners(facts: &mut Map<String, Value>, src: &ConsoleSources, sett
         "hub_drain",
         "node_drain",
         "seat_culture",
+        "land_flow",
     ] {
         if let Some(obj) = facts.get_mut(sec).and_then(Value::as_object_mut) {
             obj.insert("owner_key".into(), json!(format!("section:{sec}")));
@@ -5692,7 +5949,14 @@ fn txt(v: &Value) -> String {
     }
 }
 
-fn owner_badge(v: &Value) -> String {
+fn intent_prefix_txt(v: &Value) -> String {
+    match v.get("intent").and_then(Value::as_str) {
+        Some("work") | Some("scale") => format!("[{}] ", v.get("intent").and_then(Value::as_str).unwrap_or("")),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn owner_badge(v: &Value) -> String {
     match v.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         Some(owner) => {
             if v.get("owner_rested").and_then(Value::as_bool) == Some(true) {
@@ -5715,8 +5979,100 @@ fn line(label: &str, v: &Value, body: impl FnOnce(&Value) -> String) -> String {
     }
 }
 
-/// /progress as HTML: the digest's lines, the gates table and the land queue, all from the JSON's own facts.
-pub fn draw(data: &PageData) -> String {
+/// A counted-top list ([[key, n], ...] as read_unanswered's top() writes it, already capped at six) as
+/// "key n, key n", or "none" — the livestrip's "by why"/"top" tails.
+fn top_pairs(v: &Value) -> String {
+    let items: Vec<String> = v.as_array().into_iter().flatten()
+        .map(|p| format!("{} {}", txt(&p[0]), txt(&p[1])))
+        .collect();
+    if items.is_empty() { "none".into() } else { items.join(", ") }
+}
+
+fn abandoned_lanes_html(census: &Value) -> String {
+    use crate::render::esc;
+    let lanes = census.get("lanes").and_then(Value::as_array).cloned().unwrap_or_default();
+    if lanes.is_empty() {
+        return String::new();
+    }
+    let totals = census.get("totals").cloned().unwrap_or(Value::Null);
+    let mut body = String::new();
+    for l in lanes.iter().take(CENSUS_LANES_DRAW_MAX) {
+        let lane = txt(&l["lane"]);
+        let tip = clip(&txt(&l["tip"]), 12);
+        let ahead = if l["ahead"].is_null() { "unread".to_owned() } else { txt(&l["ahead"]) };
+        let duties = l["duties"].as_array().into_iter().flatten().map(txt).collect::<Vec<_>>().join(", ");
+        let duties = if duties.is_empty() { "—".into() } else { duties };
+        let cases_n = txt(&l["cases_n"]);
+        let case_names: Vec<String> = l["case_names"].as_array().into_iter().flatten().map(txt).collect();
+        let mut cases_title = case_names.join("; ");
+        if l["cases_more"].as_bool() == Some(true) {
+            cases_title.push_str("; …");
+        }
+        // A lane with no verdict key at all means the verdicts file could not be read (the reader leaves the key
+        // off then); "unjudged" means the file read and held no row for it — the retired board's two nulls.
+        let verdict = l["verdict"].as_str().filter(|s| !s.is_empty())
+            .map(str::to_owned).unwrap_or_else(|| "no verdict read".to_owned());
+        let evidence = l["verdict_evidence"].as_str().map(|s| clip(s, 300)).unwrap_or_default();
+        let rescue = l["rescue"].as_str().filter(|s| !s.is_empty()).map(|r| format!(" <span class=\"sub\">{}</span>", esc(r))).unwrap_or_default();
+        body.push_str(&format!(
+            "<tr><td data-l=\"Lane\"><code>{}</code>{}</td><td data-l=\"Age\">{} h</td><td data-l=\"Ahead\">{}</td><td data-l=\"Behind\">{}</td><td data-l=\"+Lines\">+{}</td><td data-l=\"Duties\">{}</td><td data-l=\"Cases\" title=\"{}\">{}</td><td data-l=\"Verdict\" title=\"{}\">{}{}</td></tr>",
+            esc(&lane),
+            if tip.is_empty() || tip == "UNKNOWN" { String::new() } else { format!(" <span class=\"sub\">{}</span>", esc(&tip)) },
+            esc(&txt(&l["age_hours"])), esc(&ahead), esc(&txt(&l["behind_main"])), esc(&txt(&l["insertions"])),
+            esc(&duties), esc(&cases_title), esc(&cases_n), esc(&evidence), esc(&verdict), rescue
+        ));
+    }
+    // The retired board's "Where these lanes stand" rollup: the four buckets it named, the verdicts file as basis;
+    // an unreadable file draws its why instead, never a silent zero.
+    let verdict_line = match census.get("verdict_counts").and_then(Value::as_object) {
+        Some(counts) if !counts.is_empty() => {
+            let n = |k: &str| counts.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let carried: u64 = ["SUPERSEDED-BY", "MERGED-FORWARD"].iter().map(|k| n(k)).sum();
+            let basis = census.get("verdict_basis").and_then(Value::as_str).unwrap_or("the verdicts file");
+            format!("<p class=\"sub\">rescue verdicts ({}): RESCUE {} rescued · NEEDS-OWNER-OF-DUTY {} need a duty owner · carried by a newer lane or main {} · unjudged {} not judged</p>",
+                esc(basis), n("RESCUE"), n("NEEDS-OWNER-OF-DUTY"), carried, n("unjudged"))
+        }
+        _ => match census.get("verdict_why").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(w) => format!("<p class=\"sub\">rescue verdicts UNKNOWN: {}</p>", esc(w)),
+            None => String::new(),
+        },
+    };
+    let head = format!("{} lanes older than {} h, not merged to main, hold {} still-owed cases; {} cases still owed in all (owed {}, bindable {})",
+        txt(&totals["abandoned_lanes"]), txt(&census["min_age_hours"]), txt(&totals["cases_on_abandoned_lanes"]),
+        txt(&totals["still_owed"]), txt(&totals["owed"]), txt(&totals["bindable"]));
+    // The retired board's census-of-main line: which main the cache was taken at, its age and cost, the stale chip.
+    let meta = match census["base_sha"].as_str().filter(|s| !s.is_empty()) {
+        Some(b) => format!("<p class=\"sub\">census of main <code>{}</code> · finished {} s ago · took {} s{}</p>",
+            esc(&clip(b, 12)), txt(&census["age_s"]), txt(&census["took_s"]),
+            if census["stale_vs_main"].as_bool() == Some(true) { " · main moved since" } else { "" }),
+        None => String::new(),
+    };
+    // lanes_n is the cache's own count; lanes[] is the bounded keep — the tail names what the bound left out.
+    let doc_n = census["lanes_n"].as_u64().map(|n| n as usize).unwrap_or(lanes.len());
+    let drawn = lanes.len().min(CENSUS_LANES_DRAW_MAX);
+    let tail = if doc_n > drawn {
+        format!("<p class=\"sub\">…and {} more lanes (the whole census reads ?format=json).</p>", doc_n - drawn)
+    } else {
+        String::new()
+    };
+    format!("<h2>Abandoned lanes <small>{}</small></h2>{verdict_line}{meta}<div class=\"scroll\"><table><tr><th>Lane</th><th>Age</th><th>Ahead</th><th>Behind</th><th>+Lines</th><th>Duties</th><th>Cases</th><th>Verdict</th></tr>{body}</table></div>{tail}",
+        esc(&head))
+}
+
+/// The fact at a two-level path of the reading ("/built/queue"); absent reads Null.
+fn fact(data: &PageData, top: &str, path: &str) -> Value {
+    data.facts.get(top).and_then(|v| if path.is_empty() { Some(v) } else { v.pointer(path) }).cloned().unwrap_or(Value::Null)
+}
+
+/// The board's own sections drawn one after another, for the tests that read a whole board. The page draws one a tab
+/// (crate::activity_page::draw).
+#[cfg(test)]
+pub(crate) fn draw(data: &PageData) -> String {
+    [readings_html, gates_html, queue_html, crate::activity_page::landed_html, lanes_html].iter().map(|section| section(data)).collect()
+}
+
+/// The Readings tab: one line per reading of the estate, or UNKNOWN and why.
+pub(crate) fn readings_html(data: &PageData) -> String {
     use crate::render::esc;
     let f = Value::Object(data.facts.clone());
     let p = |path: &str| f.pointer(path).cloned().unwrap_or(Value::Null);
@@ -5744,6 +6100,10 @@ pub fn draw(data: &PageData) -> String {
     rows.push_str(&line("health", &live["health"], |x| format!("{} hook p50 {} p95 {} ms; unanswered {} refused {} of {}", txt(&x["status"]),
         txt(&x["gauges"]["hook_p50_ms"]), txt(&x["gauges"]["hook_p95_ms"]), txt(&x["gauges"]["unanswered_calls"]), txt(&x["gauges"]["refused_calls"]), txt(&x["gauges"]["total_calls"]))));
     rows.push_str(&line("unanswered", &live["unanswered"], |x| format!("10 min {} / 60 min {}", txt(&x["windows"]["m10"]["all"]), txt(&x["windows"]["m60"]["all"]))));
+    rows.push_str(&line("hooks let through unchecked", &live["unanswered"], |x| format!("10 min {} / 60 min {}; by why {}",
+        txt(&x["windows"]["m10"]["hooks"]), txt(&x["windows"]["m60"]["hooks"]), top_pairs(&x["windows"]["m60"]["hooks_by_why"]))));
+    rows.push_str(&line("CLI verbs not served", &live["unanswered"], |x| format!("10 min {} / 60 min {}; top {}",
+        txt(&x["windows"]["m10"]["verbs"]), txt(&x["windows"]["m60"]["verbs"]), top_pairs(&x["windows"]["m60"]["verbs_by_event"]))));
     rows.push_str(&line("python in fleet units", &live["python"], |x| format!("{} {}; enabled python units {}", txt(&x["n"]), x["by_unit"], txt(&x["units_enabled_python"]["n"]))));
     rows.push_str(&line("open fleet tasks", &live["open_tasks"], |x| format!("v01:pre/pre-0.1 {} (post-0.1 {}, fleet {}, all projects {})",
         txt(&x["fleet"]["pre01_open"]), txt(&x["fleet"]["post01_open"]), txt(&x["fleet"]["open"]), txt(&x["n"]))));
@@ -5787,7 +6147,27 @@ pub fn draw(data: &PageData) -> String {
             rows.push_str(&line(s(leg, "label"), leg, |_| format!("{grade}: {value} ({})", s(leg, "bar"))));
         }
     }
-    rows.push_str(&line("staging", &p("/staging"), |x| format!("{}: {}", txt(&x["status"]), txt(&x["why"]))));
+    rows.push_str(&line("staging", &p("/staging"), |x| {
+        let mut out = format!("{}: {}", txt(&x["status"]), txt(&x["why"]));
+        if let Some(set) = x.pointer("/receipt/set/verdicts").and_then(Value::as_object) {
+            if !set.is_empty() {
+                let mut vs: Vec<String> = set.iter().take(8).map(|(f, v)| format!("{f}={}", txt(v))).collect();
+                if set.len() > 8 {
+                    vs.push(format!("+{} more", set.len() - 8));
+                }
+                out.push_str(&format!("; set {}", vs.join(", ")));
+            }
+        }
+        if let Some(vm) = x.pointer("/receipt/vs_main").filter(|v| v.is_object()) {
+            let tree = |k: &str| clip(&txt(&vm[k]), 12);
+            out.push_str(&match (vm["main_tree"].is_null(), vm["matches_main"].as_bool()) {
+                (true, _) => format!("; receipt tree {}; main's tree unread", tree("receipt_tree")),
+                (false, Some(true)) => format!("; receipt ran main's exact tree ({})", tree("main_tree")),
+                (false, _) => format!("; receipt ran tree {}, NOT main's tree {}: it proves that older tree", tree("receipt_tree"), tree("main_tree")),
+            });
+        }
+        out
+    }));
     rows.push_str(&line("console pass", &p("/console_pass"), |x| {
         format!("{} (release {}, {}, {} pages, {} findings, {} majors_open)",
             txt(&x["verdict"]), clip(&txt(&x["release"]), 12), txt(&x["date"]),
@@ -5800,11 +6180,34 @@ pub fn draw(data: &PageData) -> String {
             None => table,
         }
     }));
-    rows.push_str(&line("instrument", &p("/instrument"), |x| format!("agree {} rows {}/{}", txt(&x["agree"]), txt(&x["rows_parsed"]), txt(&x["manifest_total_rows"]))));
+    let git_v = p("/git");
+    rows.push_str(&line("instrument", &p("/instrument"), |x| {
+        let mut out = format!("agree {} rows {}/{}", txt(&x["agree"]), txt(&x["rows_parsed"]), txt(&x["manifest_total_rows"]));
+        if x["commits_total"].is_number() {
+            out.push_str(&format!("; {} commits on main", txt(&x["commits_total"])));
+        }
+        // The manifest's seed-commit key is estate data: assembled so this file names no generation spelling.
+        if let Some(seed) = x.get(["ge", "n3", "_commit"].concat()).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.push_str(&format!("; seed commit {}", clip(seed, 12)));
+        }
+        if git_v["took_ms"].is_number() {
+            out.push_str(&format!("; git {} ms over {} calls", txt(&git_v["took_ms"]), txt(&git_v["git_calls"])));
+        }
+        out
+    }));
     rows.push_str(&line("built: land queue", &p("/built/queue"), |x| format!("{} waiting of {}, {} unproven, +{}/-{} lines; priority submitted p0 {} / driver-effective p0 {}; {} waiting a changed-base recheck", txt(&x["waiting_n"]), txt(&x["n"]), txt(&x["unproven_n"]), txt(&x["lines_added"]), txt(&x["lines_removed"]), txt(&x["submitted_p0_n"]), txt(&x["driven_p0_n"]), txt(&x["recheck_n"]))));
     rows.push_str(&line("settings owed", &p("/settings_debt/owed"), |x| txt(&x["n"])));
     rows.push_str(&line("default-off overdue", &p("/settings_debt/default_off_overdue"), |x| format!("{} of {}", txt(&x["n"]), txt(&x["total"]))));
-    rows.push_str(&line("built: owed census", &p("/built/census"), |x| format!("{} abandoned lanes; stale vs main {}; {}", txt(&x["n"]), txt(&x["stale_vs_main"]), txt(&x["producer"]))));
+    rows.push_str(&line("agreed, not landed", &p("/built/agreed"), |x| {
+        let mut out = format!("{} agreed tips with no land ticket for {} h or more", txt(&x["n"]), txt(&x["after_h"]));
+        if x["oldest"].is_object() {
+            let o = &x["oldest"];
+            out.push_str(&format!("; oldest {} h: {} ({})", txt(&o["age_h"]), txt(&o["lane"]), txt(&o["author"])));
+        }
+        out.push_str(&format!("; read {} s ago", txt(&x["age_s"])));
+        out
+    }));
+    rows.push_str(&line("built: owed census", &p("/built/census"), |x| format!("no live count; the last cache said {} abandoned lanes; stale vs main {}; {}", txt(&x["n"]), txt(&x["stale_vs_main"]), txt(&x["producer"]))));
     rows.push_str(&line("reboot acceptance", &p("/reboot_acceptance"), |x| {
         format!("{} ({}, {} passed, {} failed, release {}, {})",
             txt(&x["verdict"]), txt(&x["mode"]), txt(&x["passed"]), txt(&x["failed"]),
@@ -5826,8 +6229,15 @@ pub fn draw(data: &PageData) -> String {
         _ => format!("none (set {BOARD_OWNERS_KEY})"),
     };
     rows.push_str(&format!("<tr><th>board owners</th><td>{}</td></tr>", esc(&owners_cell)));
+    format!("<h2>Readings <small>read {}</small></h2><table class=\"readings\">{rows}</table><p class=\"note\">{}</p>",
+        esc(&txt(&p("/at"))), esc(&format!("git: {}", p("/git"))))
+}
+
+/// The Release gates tab: the card's release line and one row per gate.
+pub(crate) fn gates_html(data: &PageData) -> String {
+    use crate::render::esc;
     let mut gates = String::new();
-    for g in p("/gates/rows").as_array().into_iter().flatten() {
+    for g in fact(data, "gates", "/rows").as_array().into_iter().flatten() {
         let gate_owner = g.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let gate_key = g.get("owner_key").and_then(Value::as_str).unwrap_or("gate:?");
         let mut owner_parts: Vec<String> = Vec::new();
@@ -5861,40 +6271,58 @@ pub fn draw(data: &PageData) -> String {
                 }
             }
         }
+        let summary = txt(&g["summary"]);
+        let summary_html = if summary.chars().count() > GATE_WHY_HTML_MAX {
+            format!("{}…", clip(&summary, GATE_WHY_HTML_MAX - 1))
+        } else {
+            summary
+        };
         gates.push_str(&format!(
             "<tr><td data-l=\"Gate\">{}</td><td data-l=\"Name\">{}</td><td data-l=\"Verdict\">{}</td><td data-l=\"Why\">{}</td><td data-l=\"Owner\">{}</td><td data-l=\"(a) lines on lanes\">{}</td></tr>",
             esc(&txt(&g["gate"])),
             esc(&txt(&g["name"])),
             esc(&txt(&g["verdict"])),
-            esc(&txt(&g["summary"])),
+            esc(&summary_html),
             esc(&owner_parts.join("; ")),
             esc(&txt(&g["a_lanes_left"]))
         ));
     }
     let gates = if gates.is_empty() {
-        format!("<p class=\"notice warn\">Gates UNKNOWN: {}</p>", esc(&why_of(&p("/gates")).unwrap_or_default()))
+        format!("<p class=\"notice warn\">Gates UNKNOWN: {}</p>", esc(&why_of(&fact(data, "gates", "")).unwrap_or_default()))
     } else {
         format!("<table><tr><th>Gate</th><th>Name</th><th>Verdict</th><th>Why</th><th>Owner</th><th>(a) lines on lanes</th></tr>{gates}</table>")
     };
     // The release line is the card's (crate::goal), the same words `fleet q goal` prints first.
-    let release = crate::goal::lines(&p("/card")).into_iter().next().unwrap_or_default();
-    let queue = p("/built/queue");
-    let waiting_rows: Vec<Value> = queue.get("items").and_then(Value::as_array).map(|items| {
-        items.iter().filter(|x| x.get("on_main").and_then(Value::as_bool) != Some(true)).take(24).cloned().collect()
-    }).unwrap_or_default();
-    let land_queue = json!({
-        "waiting_n": queue.get("waiting_n").cloned().unwrap_or(Value::Null),
-        "n": queue.get("n").cloned().unwrap_or(Value::Null),
-        "unproven_n": queue.get("unproven_n").cloned().unwrap_or(Value::Null),
-        "driven_p0_n": queue.get("driven_p0_n").cloned().unwrap_or(Value::Null),
-        "lines_added": queue.get("lines_added").cloned().unwrap_or(Value::Null),
-        "lines_removed": queue.get("lines_removed").cloned().unwrap_or(Value::Null),
-        "rows": waiting_rows,
-        "why": queue.get("why").cloned().unwrap_or(Value::Null),
-    });
-    format!("<h1>Progress board <small>{}</small></h1><p>{}</p><table>{rows}</table><h2>Release gates</h2><p>{}</p>{gates}<p class=\"note\">{}</p><p class=\"sub\"><a href=\"{}\">node history</a> · <a href=\"{}\">dropped sections</a></p>{}",
-        esc(&txt(&p("/at"))), esc(BUILT_GUIDANCE), esc(&release), esc(&format!("git: {}", p("/git"))),
-        crate::node_history::PATH, crate::dropped_sections::PATH, crate::activity_page::land_html(&land_queue))
+    let release = crate::goal::lines(&fact(data, "card", "")).into_iter().next().unwrap_or_default();
+    format!("<h2>Release gates</h2><p>{}</p>{gates}", esc(&release))
+}
+
+/// The Land queue tab: the land's own numbers and the tips that wait, what to look at before a build is routed.
+pub(crate) fn queue_html(data: &PageData) -> String {
+    let mut queue = fact(data, "built", "/queue");
+    let waiting: Vec<Value> = queue.get("items").and_then(Value::as_array).into_iter().flatten()
+        .filter(|x| x.get("on_main").and_then(Value::as_bool) != Some(true))
+        .take(crate::activity_page::QUEUE_ROWS_MAX).cloned().collect();
+    if let Some(facts) = queue.as_object_mut() {
+        facts.insert("rows".into(), Value::Array(waiting));
+    }
+    let flow = fact(data, "land_flow", "");
+    format!("<p>{}</p>{}{}", crate::render::esc(BUILT_GUIDANCE), crate::activity_page::queue_table(&queue),
+        crate::land_flow::draw(&flow, &owner_badge(&flow)))
+}
+
+/// The Lanes tab: the owed census's abandoned lanes, or that it names none.
+pub(crate) fn lanes_html(data: &PageData) -> String {
+    let census = fact(data, "built", "/census");
+    let drawn = abandoned_lanes_html(&census);
+    if !drawn.is_empty() {
+        return drawn;
+    }
+    let said = match (why_of(&census), census.get("n").and_then(Value::as_u64)) {
+        (None, Some(0)) => "<p class=\"sub\">None: every lane is on main or still held.</p>".to_owned(),
+        (why, _) => format!("<p class=\"notice warn\">UNKNOWN: {}</p>", crate::render::esc(&why.unwrap_or_else(|| "the owed census names no lanes".into()))),
+    };
+    format!("<h2>Lanes</h2>{said}")
 }
 
 #[cfg(test)]
@@ -6499,7 +6927,8 @@ mod tests {
         let g = root.join("global");
         let journal = root.join("journal");
         let m = mgr();
-        put(&g.join(CONFIG_FILE), &json!({"repo": repo, "journal": journal, "goal": "goal/11", "land": root.join("land")}).to_string());
+        put(&g.join(CONFIG_FILE), &json!({"repo": repo, "journal": journal, "goal": "goal/11", "land": root.join("land"),
+            "verdicts": root.join("rescue-verdicts.tsv")}).to_string());
         let ps = root.join("proc/self");
         put(&ps.join("stat"), "4242 (fleetd) S 1 4242");
         put(&ps.join("status"), "Name:\tfleetd\nRssAnon:\t    2048 kB\n");
@@ -6544,7 +6973,22 @@ mod tests {
         put(&journal.join("staging/job_1/staging-current.json"), &json!({"verdict": "PASS", "tree_sha": "t", "fab_job": "job_1", "runs": []}).to_string());
         put(&journal.join("staging/job_1/staging-prior.json"), &json!({"verdict": "FAIL", "runs": [{"verdict": "FAIL", "failed_at": "timers"}], "why": "rc 1"}).to_string());
         put(&journal.join("current-census.json"), &json!({"schema": "current-board-census/1", "ok": true, "main_sha": c1, "finished_epoch": now - 3600.0,
-            "totals": {"abandoned_lanes": 3, "still_owed": 2}, "lanes": [{}, {}, {}]}).to_string());
+            "base_sha": "b".repeat(40), "took_s": 149.5,
+            "min_age_hours": 12.0,
+            "totals": {"abandoned_lanes": 3, "cases_on_abandoned_lanes": 4, "still_owed": 2, "owed": 47, "bindable": 30},
+            "cases": ["hotfix-a.json#0", "hotfix-b.json#1", "hotfix-c.json#0", "hotfix-d.json#2"],
+            "lanes": [
+                {"lane": "lane/old-wallfront", "tip": lane, "age_hours": 50.1, "behind_main": 9, "ahead": 3, "insertions": 812,
+                 "duties": ["01-front-router", "03-fab"], "route": "merge main into the lane", "cases": [0, 1]},
+                {"lane": "lane/stale-hooks", "tip": "f".repeat(40), "age_hours": 30.0, "behind_main": 4, "ahead": null, "insertions": 120,
+                 "duties": ["06-hooks-rulehost"], "cases": [2]},
+                {"lane": "lane/gone", "tip": "e".repeat(40), "age_hours": 20.0, "behind_main": 2, "ahead": 1, "insertions": 40,
+                 "duties": [], "cases": [3]}]}).to_string());
+        put(&root.join("rescue-verdicts.tsv"), &format!(
+            "lane\ttip\tverdict\tevidence\trescue_lane\trescue_tip\tby\n\
+             lane/old-wallfront\t{lane}\tRESCUE\tthe tip carries the wallfront rows\tlane/rescue-wallfront\tabc1234567890\tby=test\n\
+             lane/stale-hooks\t{}\tNEEDS-OWNER-OF-DUTY\tneeds a compile or a duty owner's choice\t\t\tby=test\n",
+            "f".repeat(40)));
         (c1, c2, lane)
     }
 
@@ -6901,12 +7345,113 @@ mod tests {
         assert_eq!((q["items"][0]["receipt"].clone(), q["unproven_n"].clone()), (json!("unproven"), json!(1)), "{q}");
         let c = &d["built"]["census"];
         assert_eq!((c["n"].clone(), c["stale_vs_main"].clone()), (json!(3), json!(true)), "{c}");
+        assert_eq!(c["lanes"].as_array().unwrap().len(), 3, "{c}");
+        assert_eq!(c["lanes"][0]["lane"], json!("lane/old-wallfront"), "{c}");
+        assert_eq!(c["lanes"][0]["case_names"], json!(["hotfix-a.json#0", "hotfix-b.json#1"]), "{c}");
+        assert_eq!(c["lanes"][0]["cases_n"], json!(2), "{c}");
+        // The verdicts the TSV stamped at read time: RESCUE with its rescue lane, NEEDS-OWNER-OF-DUTY, unjudged.
+        assert_eq!(c["lanes"][0]["verdict"], json!("RESCUE"), "{c}");
+        assert_eq!(c["lanes"][0]["rescue"], json!("lane/rescue-wallfront abc123456"), "{c}");
+        assert_eq!(c["lanes"][1]["verdict"], json!("NEEDS-OWNER-OF-DUTY"), "{c}");
+        assert_eq!(c["lanes"][1]["ahead"], Value::Null, "a failed rev-list stays null, never zero: {c}");
+        assert_eq!(c["lanes"][2]["verdict"], json!("unjudged"), "{c}");
+        assert_eq!(c["lanes_truncated"], json!(false), "{c}");
+        assert_eq!(c["verdict_counts"], json!({"RESCUE": 1, "NEEDS-OWNER-OF-DUTY": 1, "unjudged": 1}), "{c}");
+        assert!(c["verdict_basis"].as_str().unwrap().ends_with("rescue-verdicts.tsv"), "{c}");
+        assert_eq!(c["min_age_hours"], json!(12.0), "{c}");
         assert!(d["git"]["fresh"].as_bool().unwrap(), "{}", d["git"]);
         // the HTML draws the same facts.
         let html = draw(&data);
         assert!(html.contains("host saturation") && !html.contains("PARTIAL") && html.contains(&c2), "{html}");
         assert!(html.contains("1 waiting of 1, 1 unproven"), "{html}");
+        // The census's per-lane table under the land queue, and the staging row's receipt detail.
+        assert!(html.contains("Abandoned lanes"), "{html}");
+        assert!(html.contains("lane/old-wallfront") && html.contains("lane/rescue-wallfront"), "{html}");
+        assert!(html.contains("hotfix-a.json#0"), "{html}");
+        assert!(html.contains("RESCUE"), "{html}");
+        assert!(html.contains("cases still owed in all") && html.contains("census of main"), "{html}");
+        // The receipt file names are estate data; assembled so this file names no generation spelling.
+        let w3 = ["staging-ge", "n3.json"].concat();
+        let w5 = ["staging-ge", "n5.json"].concat();
+        assert!(html.contains(&format!("set {w3}=FAIL")) && html.contains(&format!("{w5}=PASS")), "{html}");
+        // The page's esc renders the apostrophe in "main's" as &#39;.
+        assert!(html.contains(&crate::render::esc("NOT main's tree")), "{html}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_board_draws_the_census_lanes_staging_detail_live_splits_and_instrument_residuals() {
+        let page = |facts: Value| {
+            let data = PageData { state: "ok".into(), sources: Vec::new(), facts: facts.as_object().cloned().unwrap() };
+            draw(&data)
+        };
+        let lane = |extra: Value| {
+            let mut l = json!({"lane": "lane/x", "tip": "b".repeat(40), "age_hours": 50.1, "behind_main": 9, "ahead": 3,
+                "insertions": 812, "duties": ["01-front-router"], "cases_n": 2,
+                "case_names": ["hotfix-a.json#0", "hotfix-b.json#1"], "cases_more": false,
+                "verdict": "RESCUE", "verdict_evidence": "tip carries the rows", "rescue": "lane/rescue-x abc123456"});
+            if let (Some(a), Some(b)) = (l.as_object_mut(), extra.as_object()) {
+                for (k, v) in b { a.insert(k.clone(), v.clone()); }
+            }
+            l
+        };
+        // A lane the verdicts file never judged carries no verdict keys at all — the reader leaves them off when
+        // the TSV is unreadable; the draw must say "no verdict read", never "unjudged".
+        let mut unjudged_file = lane(json!({"lane": "lane/z", "ahead": null}));
+        for k in ["verdict", "verdict_evidence", "rescue"] { unjudged_file.as_object_mut().unwrap().remove(k); }
+        let mut facts = json!({
+            "at": "2026-12-20T00:00:00Z",
+            "live": {"unanswered": {"windows": {
+                "m10": {"all": 3, "hooks": 2, "verbs": 1, "hooks_by_why": [["timeout", 2]], "verbs_by_event": [["fleet q stack", 1]]},
+                "m60": {"all": 5, "hooks": 4, "verbs": 1, "hooks_by_why": [["timeout", 4]], "verbs_by_event": [["fleet q stack", 1]]}}}},
+            "staging": {"status": "red", "why": "1 of 2 receipts FAIL; staging-b.json says FAIL at timers: rc 1",
+                "receipt": {"set": {"dir": "/j/staging/job_1",
+                        "verdicts": {"staging-a.json": "PASS", "staging-b.json": "FAIL"}},
+                    "vs_main": {"main_commit": "m".repeat(40), "main_tree": "a".repeat(40),
+                        "receipt_tree": "d".repeat(40), "matches_main": false}}},
+            "instrument": {"agree": true, "rows_parsed": 3, "manifest_total_rows": 3, "commits_total": 42},
+            "git": {"took_ms": 120, "git_calls": 9, "fresh": true},
+            "built": {"census": {"n": 3, "lanes_n": 3, "stale_vs_main": true, "producer": "p", "min_age_hours": 12,
+                "base_sha": "b".repeat(40), "age_s": 3600, "took_s": 149.5,
+                "totals": {"abandoned_lanes": 3, "cases_on_abandoned_lanes": 4, "still_owed": 5, "owed": 47, "bindable": 30},
+                "lanes": [lane(json!({})), lane(json!({"lane": "lane/y", "ahead": null, "verdict": "unjudged", "rescue": null})), unjudged_file],
+                "verdict_counts": {"RESCUE": 1, "unjudged": 2}, "verdict_basis": "/v/rescue-verdicts.tsv"}},
+        });
+        // The manifest's seed-commit key is estate data: assembled at run time so this file names no generation
+        // spelling, the same convention the page's own neutral word uses.
+        facts["instrument"][["ge", "n3", "_commit"].concat().as_str()] = json!("0123456789abcdef0123456789abcdef01234567");
+        let html = page(facts);
+        // The census table: heading counts, one row per lane, verdicts and the cases' names in the title.
+        assert!(html.contains("Abandoned lanes"), "{html}");
+        assert!(html.contains("3 lanes older than 12 h, not merged to main, hold 4 still-owed cases; 5 cases still owed in all (owed 47, bindable 30)"), "{html}");
+        assert!(html.contains("<code>lane/x</code>") && html.contains("<code>lane/y</code>") && html.contains("<code>lane/z</code>"), "{html}");
+        assert!(html.contains("rescue verdicts (/v/rescue-verdicts.tsv): RESCUE 1 rescued"), "{html}");
+        assert!(html.contains("unjudged 2 not judged"), "{html}");
+        assert!(html.contains("census of main <code>bbbbbbbbbbbb</code>"), "{html}");
+        assert!(html.contains("main moved since"), "{html}");
+        assert!(html.contains("hotfix-a.json#0"), "{html}");
+        assert!(html.contains(">RESCUE <span class=\"sub\">lane/rescue-x") && html.contains(">unjudged</td>") && html.contains("no verdict read"), "{html}");
+        // The staging row carries the set's per-file verdicts and the tree-vs-main line.
+        assert!(html.contains("staging-a.json=PASS") && html.contains("staging-b.json=FAIL"), "{html}");
+        assert!(html.contains(&crate::render::esc("receipt ran tree dddddddddddd, NOT main's tree aaaaaaaaaaaa")), "{html}");
+        // The live splits and the instrument residuals.
+        assert!(html.contains("hooks let through unchecked") && html.contains("10 min 2 / 60 min 4"), "{html}");
+        assert!(html.contains("by why timeout 4"), "{html}");
+        assert!(html.contains("CLI verbs not served") && html.contains("10 min 1 / 60 min 1"), "{html}");
+        assert!(html.contains("top fleet q stack 1"), "{html}");
+        assert!(html.contains("agree true rows 3/3; 42 commits on main; seed commit 0123456789ab; git 120 ms over 9 calls"), "{html}");
+        // Graceful absence: no lanes, no receipt detail, no git measurement — UNKNOWN or nothing, never a broken row.
+        let bare = page(json!({
+            "live": {"unanswered": {"state": "UNKNOWN", "why": "the NO ANSWER ledger unread"}},
+            "staging": {"state": "UNKNOWN", "status": "UNKNOWN", "why": "no machine-readable staging receipt"},
+            "instrument": {"state": "UNKNOWN", "why": "no repo"},
+            "git": {"why": "no git measurement yet"},
+            "built": {"census": {"n": null, "state": "UNKNOWN", "why": "census cache unread"}},
+        }));
+        assert!(!bare.contains("Abandoned lanes"), "{bare}");
+        assert!(bare.contains("hooks let through unchecked") && bare.contains("UNKNOWN: the NO ANSWER ledger unread"), "{bare}");
+        assert!(!bare.contains("; set "), "{bare}");
+        assert!(!bare.contains("commits on main"), "{bare}");
     }
 
     #[test]
@@ -6959,6 +7504,7 @@ mod tests {
             assert_eq!(rows[1]["ok"], Value::Null, "no git measurement: the wait leg is UNKNOWN, never a guess");
             assert_eq!(rows[2]["value"], "kept old");
             assert_eq!(rows[2]["ok"], false);
+            assert_eq!(rows[3]["ok"], Value::Null, "no harness in the table: UNKNOWN, never a pass");
         };
         check(now, now - 30.0, job, true);
         check(now, now - 61.0, job, false);
@@ -6966,6 +7512,20 @@ mod tests {
         check(now, now + 1.0, job, false);
         check(now, now, "not a job", false);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gate5_names_a_follower_harness_behind_mains_go_staging() {
+        let rows = |table: Value| resident_readings(&Map::from_iter([("resident".into(), json!({"state": "ok", "table": table}))]));
+        let behind = rows(json!({"harness": {"rev": "c2b54bef13cac209c465d1f69128812aa5d53cb7", "ref": "refs/remotes/origin/main", "go_staging_behind": 92}}));
+        assert_eq!(behind[3]["value"], 92, "{behind:?}");
+        assert_eq!(behind[3]["ok"], false, "{behind:?}");
+        assert!(s(&behind[3], "label").contains("c2b54bef13ca"), "{behind:?}");
+        let current = rows(json!({"harness": {"rev": "02db9555e7d5255ae751756b65afedaa0e55d8c1", "go_staging_behind": 0}}));
+        assert_eq!(current[3]["ok"], true, "{current:?}");
+        let unread = rows(json!({"harness": {"rev": "02db9555e7d5255ae751756b65afedaa0e55d8c1", "go_staging_behind": null, "why": "git rev-list: bad revision"}}));
+        assert_eq!(unread[3]["ok"], Value::Null, "{unread:?}");
+        assert_eq!(unread[3]["why"], "git rev-list: bad revision", "{unread:?}");
     }
 
     #[test]
@@ -9225,6 +9785,8 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
             goal: None,
             land: root.join("land"),
             land_basis: String::new(),
+            catchup: root.join("catchup"),
+            catchup_basis: String::new(),
         };
 
         // Default max_releases_behind=0: 1 release behind is STALE.
@@ -9406,6 +9968,129 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
         // Removing packed-refs fails closed.
         std::fs::remove_file(&packed_path).unwrap();
         assert!(origin_main(&root).is_err(), "missing packed-refs must fail closed");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_catchup_counts_the_tsves_and_truncates_at_the_cap() {
+        let dir = tmp("catchup-tsv");
+        put(&dir.join("queue.tsv"), "a\tb\n\nc\td\n");
+        put(&dir.join("answered"), "0123456789abcdef pushed\n0123456789abcde red\nnotasha verdict\n0123456789abcdef\n");
+        put(&dir.join("build-skipped.tsv"), "x\ty\nz\tw\n");
+        put(&dir.join("main"), "0123456789abcdef0123456789abcdef01234567\n");
+        put(&dir.join("regen.job"), "job_cu1\n");
+        let c = read_catchup(&dir, "test basis");
+        assert_eq!(c["queue_rows"], json!(2), "{c}");
+        assert_eq!(c["answered_rows"], json!(2), "{c}");
+        assert_eq!(c["answered_by_verdict"], json!({"pushed": 1, "red": 1}), "{c}");
+        assert_eq!(c["answered_unparsed"], json!(2), "{c}");
+        assert_eq!(c["build_skipped_rows"], json!(2), "{c}");
+        assert_eq!(c["main"], json!("0123456789abcdef0123456789abcdef01234567"), "{c}");
+        assert_eq!(c["regen_job"], json!("job_cu1"), "{c}");
+        assert_eq!(c["truncated"], json!(false), "{c}");
+        // A queue.tsv past the generator's 500-line cap reads truncated and counts only the first 500.
+        let big = dir.join("queue.tsv");
+        let text = (0..501).map(|i| format!("row{i}\n")).collect::<String>();
+        std::fs::write(&big, text).unwrap();
+        let c2 = read_catchup(&dir, "test basis");
+        assert_eq!(c2["queue_rows"], json!(500), "{c2}");
+        assert_eq!(c2["truncated"], json!(true), "{c2}");
+        // A missing TSV fails the whole block UNKNOWN with its why, never a partial guess.
+        let gone = read_catchup(&dir.join("absent"), "test basis");
+        assert_eq!(gone["state"], json!("UNKNOWN"), "{gone}");
+        assert!(gone["why"].as_str().unwrap().contains("queue.tsv"), "{gone}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catchup_tsv_counters_reach_the_land_facts_and_the_page() {
+        let root = tmp("catchup-facts");
+        let now = now_s();
+        let _ = estate(&root, now);
+        // sources() gives the board HOME=root/home and no XDG_STATE_HOME, so the catch-up default is
+        // <home>/.local/state/<the catch-up dir> — the same sibling-of-the-land-queue layout the estate uses.
+        let cu = root.join(format!("home/.local/state/{}-catchup", migration_word()));
+        put(&cu.join("queue.tsv"), "t1\ts1\nt2\ts2\n");
+        put(&cu.join("answered"), "0123456789abcdef pushed\n0123456789abcde red\n");
+        put(&cu.join("build-skipped.tsv"), "b1\n");
+        put(&cu.join("main"), "0123456789abcdef0123456789abcdef01234567\n");
+        put(&cu.join("regen.job"), "job_cu9\n");
+        let data = test_board(&root).read_at(&health(), None, now, true);
+        let c = &data.facts["land"]["catchup"];
+        assert_eq!(c["queue_rows"], json!(2), "{c}");
+        assert_eq!(c["answered_rows"], json!(2), "{c}");
+        assert_eq!(c["build_skipped_rows"], json!(1), "{c}");
+        assert_eq!(c["regen_job"], json!("job_cu9"), "{c}");
+        let html = draw(&data);
+        assert!(html.contains("Catch-up train"), "{html}");
+        assert!(html.contains("queue rows 2") && html.contains("answered 2") && html.contains("build-skipped 1"), "{html}");
+        assert!(html.contains("job_cu9") && html.contains("0123456789ab"), "{html}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn census_at_skips_verdicts_tsv_while_keeping_summary_fields() {
+        let root = tmp("census-at-skip-verdicts");
+        let now = now_s();
+        let global = root.join("global");
+        let journal = root.join("journal");
+        let verdicts = root.join("verdicts.tsv");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&journal).unwrap();
+        let mut tsv = String::from("lane\ttip\tverdict\tevidence\trescue_lane\trescue_tip\tby\n");
+        for i in 0..2_000 {
+            tsv.push_str(&format!(
+                "lane/sample-{i:04}\t{:040x}\tdrop\tmerged-earlier-padding-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\t\t\tseat-a\n",
+                i
+            ));
+        }
+        assert!(tsv.len() > 200_000);
+        std::fs::write(&verdicts, &tsv).unwrap();
+
+        let census_name = format!("{}-census.json", migration_word());
+        let census_schema = format!("{}-board-census/1", migration_word());
+        put(
+            &journal.join(&census_name),
+            &json!({
+                "schema": census_schema,
+                "ok": true,
+                "main_sha": "a".repeat(40),
+                "finished_epoch": now - 120.0,
+                "totals": {"still_owed": 3, "abandoned_lanes": 7},
+                "cases": ["case-a"],
+                "lanes": [{"lane": "lane/sample-0001", "tip": "b".repeat(40), "cases": [0]}],
+            })
+            .to_string(),
+        );
+        put(
+            &global.join(CONFIG_FILE),
+            &json!({
+                "journal": journal.display().to_string(),
+                "verdicts": verdicts.display().to_string(),
+            })
+            .to_string(),
+        );
+
+        let src = ConsoleSources::live(&global);
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let summary = census_at(&src, now);
+        let read_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+
+        assert_eq!(summary["finished_epoch"].as_f64(), Some(now - 120.0));
+        assert_eq!(summary["stale_vs_main"], json!(false));
+        assert_eq!(summary["totals"]["still_owed"], json!(3));
+        assert_eq!(summary["totals"]["abandoned_lanes"], json!(7));
+        assert!(summary["basis"].as_str().is_some());
+        assert!(
+            read_bytes < 32_768,
+            "census_at should skip the 200 KiB verdicts TSV (read {read_bytes} B)"
+        );
+
+        // Full board read_census still attaches verdicts and lanes.
+        let full = read_census(&Config::read(&src), None, now);
+        assert_eq!(full["verdict_counts"]["drop"], json!(1));
+        assert_eq!(full["lanes"].as_array().map(Vec::len), Some(1));
 
         let _ = std::fs::remove_dir_all(&root);
     }

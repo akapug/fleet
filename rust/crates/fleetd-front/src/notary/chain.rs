@@ -187,6 +187,10 @@ pub(super) fn unknown(err: &io::Error) -> Option<Report> {
     err.get_ref().filter(|e| e.is::<Unproved>()).map(|e| Report { unknown: Some(format!("UNKNOWN: {e}")), ..Report::default() })
 }
 
+pub(super) fn moved_error() -> io::Error {
+    io::Error::other(Unproved::Moved)
+}
+
 struct Target {
     path: PathBuf,
     file: File,
@@ -202,6 +206,10 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn remaining_budget(&self) -> u64 {
+        self.left
+    }
+
     pub(super) fn open(path: &Path, budget: Option<u64>) -> io::Result<Self> {
         let files = chain_files(path)?.into_iter().map(|(path, listed)| {
             let file = open(&path).map_err(moved_if_missing)?;
@@ -259,32 +267,298 @@ impl Snapshot {
             if found.is_some() {
                 return Ok(());
             }
-            let closed = self.closed(i);
-            let mut reader = self.reader(i, 0, self.files[i].stamp.len())?;
-            let chunk = reader.chunk(chunk);
-            each_line(&mut reader, chunk, closed, None, |line| {
-                if found.is_some() {
-                    return Ok(());
-                }
-                let parsed = row(line)?;
-                let matches_seq = int(parsed.get("seq")) == Some(seq)
-                    || (seq == 0 && text(&parsed, "k") == Some("g"));
-                if matches_seq {
-                    let doc: serde_json::Value = serde_json::from_slice(line)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    found = Some(doc);
-                }
-                Ok(())
-            })
-            .map(|_| ())
+            found = self.find_entry_in_file(i, seq, chunk)?;
+            Ok(())
         });
         self.stable()?;
         result.map(|()| found)
     }
 
+    /// Locate the first row matching `seq` in file `i`. For monotonic logs larger than
+    /// `FIND_ENTRY_LINEAR_WINDOW`, binary-searches to the lower bound of `seq` using small
+    /// probes (~16 KiB) so single-entry lookups read O(log N) bytes instead of scanning a
+    /// multi-100 MiB ledger from byte 0 to EOF. Falls back to an early-exit linear scan on
+    /// small or non-monotonic files, preserving exact first-match-in-file-order semantics.
+    fn find_entry_in_file(&mut self, i: usize, seq: i64, chunk: usize) -> io::Result<Option<serde_json::Value>> {
+        let file_len = self.files[i].stamp.len();
+        if file_len == 0 {
+            return Ok(None);
+        }
+        let closed = self.closed(i);
+        let probe_chunk = chunk.clamp(1, FIND_ENTRY_PROBE_CHUNK);
+        let linear_chunk = chunk.clamp(1, FIND_ENTRY_LINEAR_WINDOW as usize);
+        if file_len <= FIND_ENTRY_LINEAR_WINDOW {
+            return match self.scan_entry_from(i, 0, seq, closed, None, linear_chunk)? {
+                ScanOutcome::Found(doc) => Ok(Some(doc)),
+                ScanOutcome::NotFound | ScanOutcome::NonMonotonic => Ok(None),
+            };
+        }
+
+        let Some(first) = self.probe_line_at_or_after(i, 0, closed, probe_chunk)? else {
+            return Ok(None);
+        };
+        if first.matches(seq) {
+            let doc: serde_json::Value = serde_json::from_slice(&first.raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(Some(doc));
+        }
+
+        let hi_seq = match self.probe_last_seq(i, closed, probe_chunk)? {
+            TailProbe::NonMonotonic => return self.find_entry_linear(i, seq, closed, linear_chunk),
+            TailProbe::Last(last) if last < first.seq => {
+                return self.find_entry_linear(i, seq, closed, linear_chunk);
+            }
+            TailProbe::Last(last) if seq > last => return Ok(None),
+            TailProbe::Last(last) => Some(last),
+            TailProbe::Unknown => None,
+        };
+        if seq < first.seq {
+            return Ok(None);
+        }
+
+        let (mut lo, mut hi) = (first.line_end, file_len);
+        let (mut lo_seq, mut hi_seq) = (first.seq, hi_seq);
+        while hi.saturating_sub(lo) > FIND_ENTRY_LINEAR_WINDOW {
+            let mid = lo + (hi - lo) / 2;
+            let Some(probed) = self.probe_line_at_or_after(i, mid, closed, probe_chunk)? else {
+                break;
+            };
+            if probed.seq < lo_seq || hi_seq.is_some_and(|hs| probed.seq > hs) {
+                return self.find_entry_linear(i, seq, closed, linear_chunk);
+            }
+            if probed.line_start >= hi {
+                break;
+            }
+            if probed.seq < seq {
+                lo = probed.line_end;
+                lo_seq = probed.seq;
+            } else {
+                hi = mid;
+                hi_seq = Some(probed.seq);
+            }
+        }
+
+        match self.scan_entry_from(i, lo, seq, closed, Some(lo_seq), probe_chunk)? {
+            ScanOutcome::Found(doc) => Ok(Some(doc)),
+            ScanOutcome::NotFound => Ok(None),
+            ScanOutcome::NonMonotonic => self.find_entry_linear(i, seq, closed, linear_chunk),
+        }
+    }
+
+    fn find_entry_linear(&mut self, i: usize, seq: i64, closed: bool, chunk: usize) -> io::Result<Option<serde_json::Value>> {
+        match self.scan_entry_from(i, 0, seq, closed, None, chunk)? {
+            ScanOutcome::Found(doc) => Ok(Some(doc)),
+            ScanOutcome::NotFound | ScanOutcome::NonMonotonic => Ok(None),
+        }
+    }
+
+    /// Return the first complete non-blank line carrying a `seq` (or genesis `"k":"g"`) that starts
+    /// at or after `offset` (when `offset > 0`, skips the partial line up through the first `\n`).
+    fn probe_line_at_or_after(&mut self, i: usize, offset: u64, closed: bool, probe_chunk: usize) -> io::Result<Option<ProbedLine>> {
+        let file_len = self.files[i].stamp.len();
+        if offset >= file_len {
+            return Ok(None);
+        }
+        let mut reader = self.reader(i, offset, file_len)?;
+        let step = probe_chunk.max(1);
+        let mut buf = vec![0u8; step];
+        let mut held = Vec::new();
+        let mut held_start = offset;
+        let mut skipped_partial = offset == 0;
+        loop {
+            let got = reader.read(&mut buf)?;
+            if got > 0 {
+                held.extend_from_slice(&buf[..got]);
+            }
+            if !skipped_partial {
+                if let Some(nl) = held.iter().position(|&b| b == b'\n') {
+                    let drop_n = nl + 1;
+                    held.drain(..drop_n);
+                    held_start += drop_n as u64;
+                    skipped_partial = true;
+                } else if got == 0 {
+                    return Ok(None);
+                } else {
+                    held_start += held.len() as u64;
+                    held.clear();
+                    continue;
+                }
+            }
+            while let Some((line_len, consume)) = next_complete_line(&held, got == 0 && closed) {
+                let line = &held[..line_len];
+                let line_start = held_start;
+                let line_end = held_start + consume as u64;
+                if !line.iter().all(u8::is_ascii_whitespace) {
+                    let parsed = row(line)?;
+                    if let Some(seq) = entry_seq(&parsed) {
+                        return Ok(Some(ProbedLine {
+                            line_start,
+                            line_end,
+                            seq,
+                            is_genesis: text(&parsed, "k") == Some("g"),
+                            raw: line.to_vec(),
+                        }));
+                    }
+                }
+                held.drain(..consume);
+                held_start = line_end;
+            }
+            if got == 0 {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Inspect the last `FIND_ENTRY_TAIL_PROBE` bytes of file `i` to determine the tail `seq`
+    /// (for O(1) rotated-segment skipping) and detect tail non-monotonicity.
+    fn probe_last_seq(&mut self, i: usize, closed: bool, probe_chunk: usize) -> io::Result<TailProbe> {
+        let file_len = self.files[i].stamp.len();
+        let start = file_len.saturating_sub(FIND_ENTRY_TAIL_PROBE);
+        let mut reader = self.reader(i, start, file_len)?;
+        let step = probe_chunk.max(1);
+        let mut buf = vec![0u8; step];
+        let mut tail = Vec::with_capacity((file_len - start) as usize);
+        loop {
+            let got = reader.read(&mut buf)?;
+            if got == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..got]);
+        }
+        let body = if start > 0 {
+            let Some(nl) = tail.iter().position(|&b| b == b'\n') else {
+                return Ok(TailProbe::Unknown);
+            };
+            &tail[nl + 1..]
+        } else {
+            &tail[..]
+        };
+        let complete = if closed {
+            body
+        } else {
+            let Some(last_nl) = body.iter().rposition(|&b| b == b'\n') else {
+                return Ok(TailProbe::Unknown);
+            };
+            &body[..last_nl]
+        };
+        let mut last_seq: Option<i64> = None;
+        for line in complete.split(|&b| b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
+            let parsed = row(line)?;
+            if let Some(seq) = entry_seq(&parsed) {
+                if last_seq.is_some_and(|prev| seq < prev) {
+                    return Ok(TailProbe::NonMonotonic);
+                }
+                last_seq = Some(seq);
+            }
+        }
+        Ok(last_seq.map_or(TailProbe::Unknown, TailProbe::Last))
+    }
+
+    /// Scan complete lines starting at line boundary `start`, returning on the first match.
+    /// When `monotonic_floor` is `Some(floor)`, stops early once `entry_seq > seq`, or reports
+    /// `ScanOutcome::NonMonotonic` if a decreasing `seq` is encountered so the caller can fall back.
+    fn scan_entry_from(
+        &mut self,
+        i: usize,
+        start: u64,
+        seq: i64,
+        closed: bool,
+        monotonic_floor: Option<i64>,
+        chunk: usize,
+    ) -> io::Result<ScanOutcome> {
+        let file_len = self.files[i].stamp.len();
+        let mut reader = self.reader(i, start, file_len)?;
+        let step = chunk.max(1);
+        let mut buf = vec![0u8; step];
+        let mut held = Vec::new();
+        let mut prev_seq = monotonic_floor;
+        loop {
+            let got = reader.read(&mut buf)?;
+            if got > 0 {
+                held.extend_from_slice(&buf[..got]);
+            }
+            let end = if got == 0 && closed {
+                held.len()
+            } else {
+                held.iter().rposition(|&b| b == b'\n').map_or(0, |idx| idx + 1)
+            };
+            for line in held[..end].split(|&b| b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
+                let parsed = row(line)?;
+                if entry_matches(&parsed, seq) {
+                    let doc: serde_json::Value = serde_json::from_slice(line)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    return Ok(ScanOutcome::Found(doc));
+                }
+                if monotonic_floor.is_some() {
+                    if let Some(row_seq) = entry_seq(&parsed) {
+                        if prev_seq.is_some_and(|p| row_seq < p) {
+                            return Ok(ScanOutcome::NonMonotonic);
+                        }
+                        prev_seq = Some(row_seq);
+                        if row_seq > seq {
+                            return Ok(ScanOutcome::NotFound);
+                        }
+                    }
+                }
+            }
+            held.drain(..end);
+            if got == 0 {
+                return Ok(ScanOutcome::NotFound);
+            }
+        }
+    }
+
     fn closed(&self, i: usize) -> bool {
         // Keep the core's handling of the last listed file, even when the open log is absent.
         i + 1 < self.files.len()
+    }
+}
+
+const FIND_ENTRY_PROBE_CHUNK: usize = 16 << 10;
+const FIND_ENTRY_LINEAR_WINDOW: u64 = 64 << 10;
+const FIND_ENTRY_TAIL_PROBE: u64 = 32 << 10;
+
+struct ProbedLine {
+    line_start: u64,
+    line_end: u64,
+    seq: i64,
+    is_genesis: bool,
+    raw: Vec<u8>,
+}
+
+impl ProbedLine {
+    fn matches(&self, target: i64) -> bool {
+        self.seq == target || (target == 0 && self.is_genesis)
+    }
+}
+
+enum TailProbe {
+    Last(i64),
+    Unknown,
+    NonMonotonic,
+}
+
+enum ScanOutcome {
+    Found(serde_json::Value),
+    NotFound,
+    NonMonotonic,
+}
+
+fn entry_seq(parsed: &PyJson) -> Option<i64> {
+    int(parsed.get("seq")).or_else(|| (text(parsed, "k") == Some("g")).then_some(0))
+}
+
+fn entry_matches(parsed: &PyJson, seq: i64) -> bool {
+    int(parsed.get("seq")) == Some(seq) || (seq == 0 && text(parsed, "k") == Some("g"))
+}
+
+fn next_complete_line(held: &[u8], at_closed_eof: bool) -> Option<(usize, usize)> {
+    if let Some(nl) = held.iter().position(|&b| b == b'\n') {
+        Some((nl, nl + 1))
+    } else if at_closed_eof && !held.is_empty() {
+        Some((held.len(), held.len()))
+    } else {
+        None
     }
 }
 
@@ -901,5 +1175,130 @@ mod hardening_tests {
         let res = chain_files(&fifo);
         let _ = std::fs::remove_dir_all(&base);
         assert!(res.is_err(), "FIFO path must be rejected before open(): {res:?}");
+    }
+
+    #[test]
+    fn find_entry_reads_bounded_bytes_on_large_log_and_preserves_order() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("notary-find-entry-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let log = base.join("notary.jsonl");
+        let pad = "x".repeat(2000);
+        {
+            let mut f = std::io::BufWriter::new(File::create(&log).unwrap());
+            writeln!(f, "{}", serde_json::json!({"k": "g", "seq": 0, "log": "l1", "pk": "00", "t": 1.0})).unwrap();
+            writeln!(f, "{}", serde_json::json!({"k": "h", "seq": 0, "log": "l1", "fp": "00", "t": 1.0, "sig": "AA=="})).unwrap();
+            for seq in 1..=4200i64 {
+                if seq == 2500 {
+                    continue; // deliberate gap to test missing mid-file seq
+                }
+                let row = serde_json::json!({
+                    "k": "e",
+                    "seq": seq,
+                    "t": seq as f64,
+                    "prev": "00",
+                    "body": {"tool": "Bash", "input": format!("{pad}-{seq}")}
+                });
+                writeln!(f, "{row}").unwrap();
+                if seq % 100 == 0 {
+                    let head = serde_json::json!({"k": "h", "seq": seq, "log": "l1", "fp": "00", "t": seq as f64 + 0.5, "sig": "AA=="});
+                    writeln!(f, "{head}").unwrap();
+                }
+            }
+            // Incomplete trailing line on open file must be ignored.
+            write!(f, "{}", serde_json::json!({"k": "e", "seq": 4201, "t": 4201.0, "body": {"tool": "Read"}})).unwrap();
+            f.flush().unwrap();
+        }
+        let file_len = std::fs::metadata(&log).unwrap().len();
+        assert!(file_len > 8 * 1024 * 1024, "fixture must exceed 8 MiB (got {file_len})");
+
+        let prod_chunk = 8 << 20; // production notary.read_chunk_bytes
+        let max_allowed_read = 512 * 1024u64;
+
+        // Present entries (genesis, early, mid, head-shared, near-EOF) must return exact first matching row in bounded I/O.
+        for (seq, want_k) in [(0, "g"), (1, "e"), (100, "e"), (2000, "e"), (4199, "e"), (4200, "e")] {
+            let mut snap = Snapshot::open(&log, Some(256 << 20)).unwrap();
+            let got = snap.find_entry(seq, prod_chunk).unwrap().expect("expected entry");
+            assert_eq!(got["k"].as_str(), Some(want_k), "seq {seq} must return first row kind {want_k}: {got}");
+            assert_eq!(got["seq"].as_i64(), Some(seq), "seq mismatch: {got}");
+            assert!(
+                snap.read <= max_allowed_read,
+                "seq {seq} read {} bytes on {file_len}-byte log (limit {max_allowed_read})",
+                snap.read
+            );
+        }
+
+        // Missing entries (gap, past-EOF, incomplete trailing line) must return None in bounded I/O.
+        for missing in [2500, 4201, 99999] {
+            let mut snap = Snapshot::open(&log, Some(256 << 20)).unwrap();
+            let got = snap.find_entry(missing, prod_chunk).unwrap();
+            assert!(got.is_none(), "missing seq {missing} must return None: {got:?}");
+            assert!(
+                snap.read <= max_allowed_read,
+                "missing seq {missing} read {} bytes on {file_len}-byte log (limit {max_allowed_read})",
+                snap.read
+            );
+        }
+
+        // Tiny budget still fails closed with Unproved::Budget.
+        let mut tight = Snapshot::open(&log, Some(32)).unwrap();
+        let err = tight.find_entry(2000, prod_chunk).unwrap_err();
+        assert!(unknown(&err).is_some(), "tiny budget must fail closed with Unproved::Budget: {err}");
+
+        // Rotated closed segment + open log: lookup in open log skips closed segment; lookup in closed segment skips open log.
+        let rot_dir = base.join("rotated");
+        std::fs::create_dir_all(&rot_dir).unwrap();
+        let seg = rot_dir.join("notary.jsonl.1-1500");
+        let open_log = rot_dir.join("notary.jsonl");
+        {
+            let mut f = std::io::BufWriter::new(File::create(&seg).unwrap());
+            writeln!(f, "{}", serde_json::json!({"k": "g", "seq": 0, "log": "l2", "pk": "00", "t": 1.0})).unwrap();
+            for seq in 1..=1500i64 {
+                writeln!(f, "{}", serde_json::json!({"k": "e", "seq": seq, "t": seq as f64, "body": {"input": format!("{pad}-{seq}")}})).unwrap();
+            }
+            f.flush().unwrap();
+        }
+        {
+            let mut f = std::io::BufWriter::new(File::create(&open_log).unwrap());
+            writeln!(f, "{}", serde_json::json!({"k": "g", "log": "l2", "pk": "00", "prev": "aa", "t": 1501.0})).unwrap();
+            for seq in 1501..=3500i64 {
+                writeln!(f, "{}", serde_json::json!({"k": "e", "seq": seq, "t": seq as f64, "body": {"input": format!("{pad}-{seq}")}})).unwrap();
+            }
+            f.flush().unwrap();
+        }
+        for target_seq in [700i64, 2800i64] {
+            let mut snap = Snapshot::open(&open_log, Some(256 << 20)).unwrap();
+            let got = snap.find_entry(target_seq, prod_chunk).unwrap().expect("rotated lookup");
+            assert_eq!(got["seq"].as_i64(), Some(target_seq));
+            assert!(
+                snap.read <= max_allowed_read,
+                "rotated lookup seq {target_seq} read {} bytes (limit {max_allowed_read})",
+                snap.read
+            );
+        }
+
+        // Non-monotonic (tampered/out-of-order) log falls back to linear scan and still finds seq.
+        let weird = base.join("weird.jsonl");
+        {
+            let mut f = std::io::BufWriter::new(File::create(&weird).unwrap());
+            writeln!(f, "{}", serde_json::json!({"k": "e", "seq": 500, "t": 1.0, "body": {"input": &pad}})).unwrap();
+            for s in 1..=60i64 {
+                writeln!(f, "{}", serde_json::json!({"k": "e", "seq": 500 + s, "t": 2.0, "body": {"input": &pad}})).unwrap();
+            }
+            writeln!(f, "{}", serde_json::json!({"k": "e", "seq": 100, "t": 3.0, "body": {"input": "found-out-of-order"}})).unwrap();
+            writeln!(f, "{}", serde_json::json!({"k": "e", "seq": 400, "t": 4.0, "body": {"input": &pad}})).unwrap();
+            f.flush().unwrap();
+        }
+        let mut snap = Snapshot::open(&weird, Some(256 << 20)).unwrap();
+        let got = snap.find_entry(100, prod_chunk).unwrap().expect("non-monotonic fallback must find seq 100");
+        assert_eq!(got["body"]["input"].as_str(), Some("found-out-of-order"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

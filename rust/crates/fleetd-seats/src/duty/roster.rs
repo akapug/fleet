@@ -25,7 +25,15 @@ pub(super) fn seat_sessions(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         }
     }
     let settings = match read_settings_map(&duty.global_dir) { Ok(s) => s, Err(e) => return CliAnswer::refuse(1, format!("fleet sessions: {e}")) };
-    let n = limit.unwrap_or(settings.get(if all_view { "console.sessions_all" } else { "console.sessions_shown" }).and_then(Value::as_u64).unwrap_or(if all_view { 20_000 } else { 60 }) as usize);
+    let sessions_limit = super::settings::fleet_setting(&settings, "sessions.limit", &duty.state_root)
+        .ok().and_then(|v| v.as_u64());
+    let sessions_all = super::settings::fleet_setting(&settings, "console.sessions_all", &duty.state_root)
+        .ok().and_then(|v| v.as_u64());
+    let n = limit.unwrap_or(if all_view {
+        sessions_all.unwrap_or(20_000)
+    } else {
+        sessions_limit.unwrap_or(25)
+    } as usize);
     let tmpdir = settings.get("sessions.cv_tmpdir").and_then(Value::as_str);
     let result = if poll {
         crate::sessions::cv_poll(&duty.state_root.join("cv-sessions-seen.json"), cv_exe, n, tmpdir).map(|edges| json!({"edges": edges}))
@@ -175,7 +183,8 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             "rest": live.map(crate::wake::rest::phrase), "requests": requests,
             "stale_binary": harness.get(&v.seat).and_then(crate::harnessver::behind_phrase),
             "maintenance": rested.as_ref().and_then(|r| crate::nodedrain::status_phrase(r, now)),
-            "relaunch": crate::relaunchqueue::read(&duty.state_root.join("seats"), &v.seat).map(|q| crate::relaunchqueue::phrase(&q))}));
+            "relaunch": crate::relaunchqueue::read(&duty.state_root.join("seats"), &v.seat).map(|q| crate::relaunchqueue::phrase(&q)),
+            "pending_move": super::seatset::pending_phrase(&v.record)}));
     }
     if let Some(want) = words.first() {
         if rows.is_empty() { return CliAnswer::refuse(1, format!("fleet seat status: no seat named {want}")); }
@@ -197,7 +206,8 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         let queued = text(r, "relaunch").map(|p| format!(" [relaunch {p}]")).unwrap_or_default();
         let maintenance = text(r, "maintenance").map(|p| format!(" [{p}]")).unwrap_or_default();
         let stale = text(r, "stale_binary").map(|p| format!(" [{p}]")).unwrap_or_default();
-        lines.push(format!("{:<wide$}  {:<13} {:<13} {}{maintenance}{resting}{queued}{stale} | {phrase}", text(r, "seat").unwrap_or_default(),
+        let moving = text(r, "pending_move").map(|p| format!(" [{p}]")).unwrap_or_default();
+        lines.push(format!("{:<wide$}  {:<13} {:<13} {}{maintenance}{resting}{queued}{moving}{stale} | {phrase}", text(r, "seat").unwrap_or_default(),
             text(r, "harness").unwrap_or_else(|| "-".into()), text(r, "state").unwrap_or_default(), text(r, "reason").unwrap_or_default(), wide = wide));
     }
     CliAnswer::out(0, lines)
@@ -494,20 +504,24 @@ pub(super) fn seat_names(global_dir: &Path, register: &Register, rest: &[String]
         Ok(rows) => rows,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat names: {err}")),
     };
-    let drift: Vec<&record::NameRow> = rows.iter().filter(|r| r.class != record::CANONICAL).collect();
+    let drift: Vec<&record::NameRow> = rows.iter().filter(|r| r.class != record::CANONICAL && r.class != record::KEPT).collect();
+    let kept: Vec<&record::NameRow> = rows.iter().filter(|r| r.class == record::KEPT).collect();
     let check = flags.contains("--check");
     if flags.contains("--json") {
-        let to_val = |r: &record::NameRow| json!({"seat": r.seat, "family": r.family, "proposed": r.proposed, "detail": r.detail, "class": r.class, "why": r.why});
+        let to_val = |r: &record::NameRow| json!({"seat": r.seat, "family": r.family, "proposed": r.proposed, "detail": r.detail, "class": r.class, "why": r.why, "former": r.former});
         let doc = json!({"rows": rows.iter().map(to_val).collect::<Vec<_>>(), "drift": drift.iter().copied().map(to_val).collect::<Vec<_>>()});
         return CliAnswer::out(if check && !drift.is_empty() { 1 } else { 0 }, pretty_lines(&doc));
     }
     if check {
-        if drift.is_empty() { return CliAnswer::out(0, vec!["fleet seat names: every seat reads CANONICAL".into()]); }
-        let lines = drift.iter().map(|r| match r.proposed.as_deref() {
-            Some(name) if r.why.is_empty() => format!("{} -> {name} (rename at next relaunch)", r.seat),
+        if drift.is_empty() && kept.is_empty() { return CliAnswer::out(0, vec!["fleet seat names: every seat reads CANONICAL".into()]); }
+        // Nothing renames a seat at relaunch, so a name off the pattern is reported and kept, never promised a rename.
+        let lines = rows.iter().filter(|r| r.class != record::CANONICAL).map(|r| match r.proposed.as_deref() {
+            Some(name) if r.class == record::KEPT =>
+                format!("{}: differs from pattern {name}; owner-chosen name (formerly {}), kept", r.seat, r.former.join(", ")),
+            Some(name) if r.why.is_empty() => format!("{}: differs from pattern {name} (kept)", r.seat),
             _ => format!("{} -> UNKNOWN ({})", r.seat, r.why.chars().filter(|&c| c == '\t' || !c.is_control()).collect::<String>()),
         }).collect();
-        return CliAnswer::out(1, lines);
+        return CliAnswer::out(if drift.is_empty() { 0 } else { 1 }, lines);
     }
     let lines = rows.iter().map(|r| {
         let family = r.family.as_deref().filter(|s| !s.is_empty()).unwrap_or("?");

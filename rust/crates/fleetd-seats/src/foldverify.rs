@@ -49,14 +49,18 @@ fn str_of<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
 
 /// Each JSON object record in the first `size` bytes of `path`, with its 1-based line, one at a time (foldprocess::parse
 /// reads the same lines the same way: a line that is not a JSON object is no record).
-fn each_record(path: &Path, size: u64, mut each: impl FnMut(i64, &Value)) -> Result<(), String> {
-    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
+fn each_record(path: &Path, start: u64, end: u64, mut each: impl FnMut(i64, &Value)) -> Result<(), String> {
+    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
-    let mut reader = BufReader::with_capacity(1 << 20, file.take(size));
+    if start > 0 {
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::Start(start)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let mut reader = BufReader::with_capacity(1 << 20, file.take(end.saturating_sub(start)));
     let mut line = Vec::new();
     let mut n = 0i64;
     loop {
@@ -98,10 +102,24 @@ pub fn verify_with_condensed(
     condensed_replies: &BTreeSet<String>,
     condensed_owners: &BTreeSet<String>,
 ) -> Result<(Counts, Vec<Violation>), String> {
+    verify_windowed(path, 0, size, fold, w, condensed_replies, condensed_owners)
+}
+
+/// Like [`verify_with_condensed`], over the bytes `[start, end)` of `path`: the tail window an over-bound fold read
+/// (foldprocess::snapshot_tail). Every reported line number counts from 1 within the window.
+pub fn verify_windowed(
+    path: &Path,
+    start: u64,
+    end: u64,
+    fold: &[Value],
+    w: &Walked<'_>,
+    condensed_replies: &BTreeSet<String>,
+    condensed_owners: &BTreeSet<String>,
+) -> Result<(Counts, Vec<Violation>), String> {
     let by: HashMap<&str, &Value> = fold.iter().filter_map(|d| str_of(d, "uuid").filter(|u| !u.is_empty()).map(|u| (u, d))).collect();
     let (mut n, mut bad, mut texts, mut goals) = (Counts::default(), Vec::new(), Vec::new(), Vec::new());
     let in_hist = |u: Option<&str>| u.is_some_and(|u| w.hist_ids.contains(u));
-    each_record(path, size, |line, s| {
+    each_record(path, start, end, |line, s| {
         let u = str_of(s, "uuid");
         let f = u.and_then(|u| by.get(u)).copied();
         if !w.source_id.is_empty() && goal_evidence(s) && owned_goal(s, Some(w.source_id)) {

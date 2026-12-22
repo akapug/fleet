@@ -2,11 +2,11 @@
 
 use crate::engine::JobEngine;
 use crate::node_runner::{NodeRunner, RUST_TARGET_SH, SshOutput};
-use crate::requirements::{self, BROWSER, INSTALLED_TARGETS_LIMIT, RUST_TARGET, RUST_TOOLCHAIN_TARGET};
+use crate::requirements::{self, BROWSER, HOST_FACT, INSTALLED_TARGETS_LIMIT, PROBE, RUST_TARGET, RUST_TOOLCHAIN_TARGET};
 
 /// Every `capabilities` key the node probe writes into a node record, in the order of the readings
 /// `commit_outcome` zips with it. Tests that compare state across the async local probe strip exactly these.
-pub const PROBE_CAPABILITIES: [&str; 3] = [RUST_TARGET, RUST_TOOLCHAIN_TARGET, BROWSER];
+pub const PROBE_CAPABILITIES: [&str; 5] = [RUST_TARGET, RUST_TOOLCHAIN_TARGET, BROWSER, PROBE, HOST_FACT];
 use crate::store::{FabStore, NodeRecord};
 use crate::{now_ms, FabConfig, FabError};
 use serde::{Deserialize, Serialize};
@@ -451,11 +451,31 @@ pub struct RemoteAnswer {
     pub boot_id: String,
     pub load_1m: Option<f64>,
     pub mem_avail_bytes: Option<u64>,
+    /// A probe tried to read usable memory and failed, unlike a legacy reply without the tag.
+    pub memory_unread: bool,
     /// `hot_disk_kb`: the node's hot disk as (size, available) bytes, `None` unread.
     pub hot_disk_bytes: Option<(u64, u64)>,
+    /// Scheduler time before issuing the remote df. Direct point samples use `at_ms`.
+    pub disk_probe_started_ms: Option<u64>,
+    /// `work_disk_kb SIZE AVAIL DEV`: the overflow work volume as (size, available) bytes with its device id, `None`
+    /// when the node renders no work volume beside its hot tier or the path does not read.
+    pub work_disk_bytes: Option<(u64, u64, u64)>,
+    /// The work volume's mount point, the words after its device id on `work_disk_kb` (the name its disk health readings go
+    /// by, engine overflow_health); None from a probe that printed none.
+    pub work_disk_mount: Option<String>,
+    /// `work_slot_idle_read` and `work_slot_idle <repo key>.<n> BYTES`: each unleased warm slot on the overflow volume
+    /// (`<work volume>/fab-spill/.target`) as its last exit left it; None when the answer read no work volume. Never
+    /// credited against the hot store's free space, whose slots go by the same names.
+    pub work_slot_idle_bytes: Option<BTreeMap<String, u64>>,
+    /// `io_psi_full_avg60`: the node-wide I/O full stall, whatever placement.stall_psi_scope reads for the node's own
+    /// stall; the overflow volume's health bar reads it (engine overflow_health, placement.overflow_max_io_full_pct).
+    pub host_io_full_pct: Option<f64>,
     /// `slot_now_kb ATT KB`: each running attempt's leased warm slot as this answer read it, after its free space
     /// (SlotNow); an attempt whose du did not finish is absent.
     pub slot_now_bytes: BTreeMap<String, u64>,
+    /// `slot_idle_read` and `slot_idle <repo key>.<n> BYTES`: each unleased warm slot as its last exit left it, read after
+    /// its free space (SlotNow::idle); None when the answer read no slots.
+    pub slot_idle_bytes: Option<BTreeMap<String, u64>>,
     /// `hot_io`: cumulative writes and busy time on the hot filesystem's block device.
     pub hot_io: Option<crate::write_rate::DeviceSample>,
     /// Explicit tmpfs observation, not inferred from a missing block sample.
@@ -472,6 +492,8 @@ pub struct RemoteAnswer {
     pub compute_usage: Option<Value>,
     /// `browsers <engine>-<build>...` or `browsers -` (`[]`): Playwright browser builds in `node.browsers_dir`; `None` unread.
     pub browsers: Option<Vec<String>>,
+    /// `probe NAME...` or `probe -` (`[]`): the `node.capability_probes` names that held for the login; `None` unread.
+    pub probes: Option<Vec<String>>,
     /// `power_ac 1|0|-`: on mains power (or no battery), on battery, unread (crate::light_node::POWER_AC_KEY).
     pub power_ac: Option<bool>,
 }
@@ -493,6 +515,24 @@ pub fn compute_usage(lines: &[&str]) -> Option<Value> {
         "docker": { "cpu_usec": docker.0, "memory_bytes": docker.1 },
         "total": { "cpu_usec": sum(user.0, docker.0), "memory_bytes": sum(user.1, docker.1) },
     }))
+}
+
+/// The `slot_idle <repo key>.<n> BYTES` lines as bytes by slot name, None without the `slot_idle_read` line (the answer read
+/// no slots); a malformed or repeated name is absent.
+fn slot_idle_lines(lines: &[&str]) -> Option<BTreeMap<String, u64>> { idle_lines(lines, "slot_idle") }
+
+/// The `<tag> <repo key>.<n> BYTES` lines as bytes by slot name, None without the `<tag>_read` line.
+fn idle_lines(lines: &[&str], tag: &str) -> Option<BTreeMap<String, u64>> {
+    if !lines.contains(&format!("{tag}_read").as_str()) { return None; }
+    let (mut out, mut twice) = (BTreeMap::new(), BTreeSet::new());
+    let prefix = format!("{tag} ");
+    for words in lines.iter().filter_map(|l| l.strip_prefix(prefix.as_str())).map(|r| r.split_whitespace().collect::<Vec<_>>()) {
+        let [name, bytes] = words.as_slice() else { continue };
+        let Ok(bytes) = bytes.parse::<u64>() else { continue };
+        if out.insert((*name).to_owned(), bytes).is_some() { twice.insert((*name).to_owned()); }
+    }
+    out.retain(|n, _| !twice.contains(n));
+    Some(out)
 }
 
 /// The `slot_now_kb ATT KB` lines as bytes by attempt; an unread (`-`), malformed or repeated attempt is absent.
@@ -606,6 +646,25 @@ fn parse_browsers(lines: &[&str]) -> Option<Vec<String>> {
     Some(found.into_iter().collect())
 }
 
+/// Parse the probe's one `probe` line: `probe -` -> `Some(vec![])`, absent or duplicated -> `None` (unknown), else the
+/// sorted literal names (requirements::capability_probes_sh).
+fn parse_probes(lines: &[&str]) -> Option<Vec<String>> { parse_tag_list(lines, PROBE) }
+
+/// The probe's one `host_fact` line (requirements::HOST_FACT), read as parse_probes reads its line: the host facts that
+/// hold, `-` none, absent or duplicated unknown.
+fn parse_host_facts(lines: &[&str]) -> Option<Vec<String>> { parse_tag_list(lines, HOST_FACT) }
+
+fn parse_tag_list(lines: &[&str], tag: &str) -> Option<Vec<String>> {
+    let mut rows = lines.iter().filter(|l| **l == tag || l.strip_prefix(tag).is_some_and(|r| r.starts_with(' ')));
+    let row = *rows.next()?;
+    if rows.next().is_some() { return None; }
+    let words: Vec<&str> = row.split_whitespace().skip(1).collect();
+    if words == ["-"] { return Some(Vec::new()); }
+    if words.is_empty() || !words.iter().all(|w| requirements::known_literal(w)) { return None; }
+    let found: BTreeSet<String> = words.into_iter().map(str::to_owned).collect();
+    Some(found.into_iter().collect())
+}
+
 fn resolve_local_browsers_dir(dir: &str) -> Option<PathBuf> {
     if !crate::node_runner::valid_browsers_dir(dir) { return None; }
     if dir.starts_with('/') { return Some(PathBuf::from(dir)); }
@@ -626,6 +685,8 @@ fn scan_browsers_dir(dir: &Path) -> Vec<String> {
 /// A remote probe's reply read as an outcome under `placement.stall_psi_scope`: `None` is a probe its deadline
 /// ended unanswered.
 pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u64, timeout_ms: u64, stall: impl Into<StallScope>) -> ProbeOutcome {
+    // Callers with only a duration round out the fractional millisecond. The live runner records the exact start.
+    let start = now_ms().saturating_sub(elapsed_ms.saturating_add(1));
     let stall = stall.into();
     match reply {
         None => ProbeOutcome::TimedOut { elapsed_ms, timeout_ms },
@@ -645,24 +706,40 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 .filter(|l1| l1.is_finite() && *l1 >= 0.0);
             // The tagged lines end where the optional rust_target record begins.
             let tags: Vec<&str> = lines.take_while(|l| *l != "rust_target installed").collect();
-            let mem_avail_bytes = tagged(&tags, "mem_avail_kb")
-                .and_then(|w| match w.as_slice() { [v] => v.parse::<u64>().ok(), _ => None })
+            let memory = tagged(&tags, "mem_avail_kb");
+            let mem_avail_bytes = memory.as_deref()
+                .and_then(|w| match w { [v] => v.parse::<u64>().ok(), _ => None })
                 .filter(|&kb| kb > 0)
                 .and_then(|kb| kb.checked_mul(1024));
             let hot_disk_bytes = tagged(&tags, "hot_disk_kb")
                 .and_then(|w| match w.as_slice() { [s, a] => Some((s.parse::<u64>().ok()?, a.parse::<u64>().ok()?)), _ => None })
                 .filter(|&(s, a)| s > 0 && a <= s)
                 .and_then(|(s, a)| Some((s.checked_mul(1024)?, a.checked_mul(1024)?)));
+            // The overflow work volume beside the hot disk: size and avail in KiB, then its device id and its mount point
+            // (an older probe printed none). The probe already drops it when its device is hot's, so a reading here is a
+            // volume of its own.
+            let work_words = tagged(&tags, "work_disk_kb");
+            let work_disk_bytes = work_words.as_deref()
+                .and_then(|w| match w { [s, a, d, ..] => Some((s.parse::<u64>().ok()?, a.parse::<u64>().ok()?, d.parse::<u64>().ok()?)), _ => None })
+                .filter(|&(s, a, _)| s > 0 && a <= s)
+                .and_then(|(s, a, d)| Some((s.checked_mul(1024)?, a.checked_mul(1024)?, d)));
+            let work_disk_mount = work_disk_bytes.and(work_words.as_deref())
+                .and_then(|w| w.get(3..)).map(|m| m.join(" ")).filter(|m| m.starts_with('/'));
             let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = remote_stall_psi(&tags, &stall);
             ProbeOutcome::Answered(RemoteAnswer {
-                boot_id: boot.to_owned(), load_1m, mem_avail_bytes, hot_disk_bytes, slot_now_bytes: slot_now_lines(&tags), hot_io: hot_io(&tags, boot),
+                boot_id: boot.to_owned(), load_1m, mem_avail_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
+                hot_disk_bytes, work_disk_bytes, work_disk_mount, work_slot_idle_bytes: idle_lines(&tags, "work_slot_idle"),
+                host_io_full_pct: tagged_pct(&tags, "io_psi_full_avg60"),
+                slot_now_bytes: slot_now_lines(&tags), slot_idle_bytes: slot_idle_lines(&tags), hot_io: hot_io(&tags, boot),
                 hot_io_memory: matches!(tagged(&tags, "hot_io_memory").as_deref(), Some(["1"]))
                     && !tags.iter().any(|line| line.starts_with("hot_io ")),
                 cpu_idle_pct: tagged_pct(&tags, "cpu_idle_pct"), at_ms: now_ms(),
+                disk_probe_started_ms: Some(start),
                 cpu_pressure_some_pct: tagged_pct(&tags, "cpu_psi_some_avg10"),
                 io_pressure_full_pct, memory_pressure_full_pct, stall_source,
                 compute_usage: compute_usage(&tags),
                 browsers: parse_browsers(&tags),
+                probes: parse_probes(&tags),
                 power_ac: match tagged(&tags, "power_ac").as_deref() { Some(["1"]) => Some(true), Some(["0"]) => Some(false), _ => None },
             })
         }
@@ -674,6 +751,8 @@ pub struct RustTargetInventory {
     pub default_targets: serde_json::Value,
     pub toolchain_targets: serde_json::Value,
     pub browsers: serde_json::Value,
+    pub probes: serde_json::Value,
+    pub host_facts: serde_json::Value,
 }
 
 impl RustTargetInventory {
@@ -682,6 +761,8 @@ impl RustTargetInventory {
             default_targets: json!(target_record(output, RUST_TARGET, false)),
             toolchain_targets: json!(target_record(output, RUST_TOOLCHAIN_TARGET, true)),
             browsers: Value::Null,
+            probes: Value::Null,
+            host_facts: Value::Null,
         }
     }
 }
@@ -701,6 +782,7 @@ pub struct LocalHostProber {
     prev_stat: Mutex<HashMap<String, CpuStatSample>>,
     initial_delta_delay: Duration, stall: StallScope,
     browsers_dir: Option<PathBuf>,
+    inventory_script: String,
 }
 
 impl LocalHostProber {
@@ -711,12 +793,15 @@ impl LocalHostProber {
         if let Some(h) = cfg.effective_scheduler_host().filter(|s| !s.is_empty()) { hosts.insert(h.to_owned()); }
         if let Some(sys_host) = read_system_hostname(&paths.proc_root) { hosts.insert(sys_host); }
         let browsers_dir = crate::node_runner::configured_browsers_dir(cfg).and_then(|d| resolve_local_browsers_dir(&d));
-        Self { paths, local_hosts: hosts, prev_stat: Mutex::new(HashMap::new()), initial_delta_delay: Duration::from_millis(cfg.probe_initial_delta_ms), stall: StallScope::of(cfg), browsers_dir }
+        let caps = requirements::capability_probes_sh(cfg.extra.get(requirements::CAPABILITY_PROBES_SETTING)).unwrap_or_default();
+        Self { paths, local_hosts: hosts, prev_stat: Mutex::new(HashMap::new()), initial_delta_delay: Duration::from_millis(cfg.probe_initial_delta_ms), stall: StallScope::of(cfg), browsers_dir,
+            inventory_script: format!("{caps}\n{RUST_TARGET_SH}") }
     }
 
     pub fn with_paths(paths: SensorPaths, local_hosts: impl IntoIterator<Item = String>, initial_delta_delay: Duration) -> Self {
         let browsers_dir = resolve_local_browsers_dir(crate::node_runner::DEFAULT_BROWSERS_DIR);
-        Self { paths, local_hosts: local_hosts.into_iter().collect(), prev_stat: Mutex::new(HashMap::new()), initial_delta_delay, stall: StallScope::from("fab"), browsers_dir }
+        Self { paths, local_hosts: local_hosts.into_iter().collect(), prev_stat: Mutex::new(HashMap::new()), initial_delta_delay, stall: StallScope::from("fab"), browsers_dir,
+            inventory_script: format!("{}\n{RUST_TARGET_SH}", requirements::capability_probes_sh(None).unwrap_or_default()) }
     }
 
     /// Take a single direct local sensor reading for `host`.
@@ -757,9 +842,19 @@ impl NodeProber for LocalHostProber {
     fn rust_targets(&self, host: &str, timeout: Duration) -> Option<RustTargetInventory> {
         if !self.handles(host) { return None; }
         let mut probe = std::process::Command::new("bash");
-        probe.args(["-c", RUST_TARGET_SH, "placement-rustup", &(INSTALLED_TARGETS_LIMIT + 1).to_string()]);
-        Some(match fleetd_infra::child::capped(&mut probe, None, timeout, 2 * INSTALLED_TARGETS_LIMIT + 256) {
-            Ok(out) if out.finished() && out.code() == Some(0) => std::str::from_utf8(&out.out).ok().map(RustTargetInventory::parse).unwrap_or_default(),
+        // Same policy and single bounded child as the remote placement read. Only the first
+        // line belongs to the capability probe; rustup output must never supply that reading.
+        probe.args(["-c", &self.inventory_script, "placement-rustup", &(INSTALLED_TARGETS_LIMIT + 1).to_string()]);
+        let limit = 2 * INSTALLED_TARGETS_LIMIT + 384 + requirements::PROBE_LINE_LIMIT;
+        Some(match fleetd_infra::child::capped(&mut probe, None, timeout, limit) {
+            Ok(out) if out.finished() && out.code() == Some(0) => std::str::from_utf8(&out.out).ok().map(|text| {
+                let mut inv = RustTargetInventory::parse(text);
+                // The capability probe's two lines (`probe`, then `host_fact`) come before rustup's output.
+                let head: Vec<&str> = text.lines().take(2).collect();
+                inv.probes = json!(parse_probes(&head));
+                inv.host_facts = json!(parse_host_facts(&head));
+                inv
+            }).unwrap_or_default(),
             _ => RustTargetInventory::default(),
         })
     }
@@ -778,7 +873,9 @@ fn target_record<'a>(output: &'a str, kind: &str, qualified: bool) -> Option<Vec
 
 fn remote_target_inventory(reply: &SshOutput) -> RustTargetInventory {
     if reply.rc != 0 { return RustTargetInventory::default(); }
-    reply.stdout.splitn(3, '\n').nth(2).map(RustTargetInventory::parse).unwrap_or_default()
+    let mut inv = reply.stdout.splitn(3, '\n').nth(2).map(RustTargetInventory::parse).unwrap_or_default();
+    inv.host_facts = json!(parse_host_facts(&reply.stdout.lines().collect::<Vec<_>>()));
+    inv
 }
 
 /// Raw remote load average for node-list display, not the placement health sensor's `load`.
@@ -787,6 +884,15 @@ pub(crate) const REMOTE_PROBE_LOAD_KEY: &str = "remote_probe_load_1m";
 pub(crate) const COMPUTE_USAGE_KEY: &str = "compute_usage";
 /// A node record whose last answered probe read no hot disk (`hot_disk_kb -`): placement refuses its disk (engine.rs).
 pub(crate) const DISK_UNREAD_KEY: &str = "disk_unread";
+pub(crate) const MEMORY_UNREAD_KEY: &str = "memory_unread";
+/// A node record's overflow work volume as its last answered probe read it (`work_disk_kb SIZE AVAIL DEV`):
+/// `{size_bytes, avail_bytes, dev}`, absent when the node renders none beside its hot tier (placement.disk_overflow).
+pub(crate) const WORK_DISK_KEY: &str = "work_disk";
+/// In the work volume's record: each unleased warm slot on it by name, as its last exit left it (`work_slot_idle`).
+pub(crate) const WORK_SLOT_IDLE_KEY: &str = "slot_idle_bytes";
+/// A node record's node-wide I/O full stall (avg60 %) as its last answered probe read it, `{pct, at_ms}`, the probe's
+/// `io_psi_full_avg60` whatever placement.stall_psi_scope reads for its own stall (engine overflow_health).
+pub(crate) const HOST_IO_FULL_KEY: &str = "host_io_full";
 /// A node record's leased warm slots as its last answered probe read them, beside the hot disk it read (`SlotNow`).
 pub(crate) const SLOT_NOW_KEY: &str = "slot_now";
 pub(crate) const BROWSERS_KEY: &str = "browsers";
@@ -795,7 +901,13 @@ pub(crate) const BROWSERS_KEY: &str = "browsers";
 /// the free space it read (`hot_disk_kb`), with that free space's figures, so a claim credits a slot only against the
 /// free space it was read beside (engine disk_claim_of).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlotNow { pub total_bytes: u64, pub used_bytes: u64, pub at_ms: u64, pub slots: BTreeMap<String, u64> }
+pub struct SlotNow {
+    pub total_bytes: u64, pub used_bytes: u64, pub at_ms: u64, pub slots: BTreeMap<String, u64>,
+    /// Each unleased warm slot by name (`<repo key>.<n>`) as its last exit left it (`slot_idle`), read in the same answer
+    /// after the free space: the node drops that reading before a lease or a gc removal touches the slot, so it holds
+    /// across a fabd restart (engine scratch_by_host). None: the answer read no slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub idle: Option<BTreeMap<String, u64>>,
+}
 
 impl SlotNow {
     /// The node's slot reading while its hot disk figures are still the ones that answer read beside it; None when any
@@ -808,6 +920,19 @@ impl SlotNow {
 
 /// A node record whose measured idle is a remote probe's /proc/stat window (`cpu_idle_pct`), not the local sensors.
 pub(crate) const IDLE_WINDOW_KEY: &str = "idle_window";
+/// The hub time when the remote probe carrying `cpu_idle_pct` began, paired to `measured_at_ms` so a later update
+/// cannot inherit a stale bound (`idle_window_covered_at_ms`).
+pub(crate) const IDLE_WINDOW_START_MS_KEY: &str = "idle_window_start_ms";
+
+/// Earliest hub timestamp guaranteed covered by `node`'s current CPU reading: for a remote probe whose `/proc/stat`
+/// window began after the probe launched, that launch time (when paired to `node.measured_at_ms`), else `measured_at_ms`.
+pub(crate) fn idle_window_covered_at_ms(node: &NodeRecord) -> Option<u64> {
+    let at = node.measured_at_ms?;
+    let start = node.extra.get(IDLE_WINDOW_START_MS_KEY)
+        .filter(|v| v.get("at_ms").and_then(Value::as_u64) == Some(at))
+        .and_then(|v| v.get("start_ms").and_then(Value::as_u64));
+    Some(start.map_or(at, |s| s.min(at)))
+}
 
 /// The boot a node's record is bound to, None while no answer has named one.
 pub(crate) fn boot_id_of(node: &NodeRecord) -> Option<String> {
@@ -858,6 +983,7 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
         ProbeOutcome::Skipped => {}
         ProbeOutcome::Measured(reading) => {
             node.measured_at_ms = Some(reading.measured_at_ms);
+            node.extra.remove(IDLE_WINDOW_START_MS_KEY);
             node.measured_load_1m = reading.measured_load_1m;
             node.measured_idle_pct = reading.measured_idle_pct;
             node.cpu_pressure_some_pct = reading.cpu_pressure_some_pct;
@@ -887,16 +1013,38 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
             }
             if let Some(mem) = answer.mem_avail_bytes.filter(|&b| b > 0) {
                 node.memory_available_bytes = mem;
+                node.extra.remove(MEMORY_UNREAD_KEY);
                 node.extra.insert(crate::light_node::MEMORY_READ_KEY.to_owned(), json!(answer.at_ms));
             } else {
-                // A missing or zero sample invalidates light-node admission and recall immediately.
-                // Preserve the legacy inventory value for nodes without an interactive floor.
+                // An omitted tag on a legacy probe changes neither inventory nor a previous refusal.
+                // An explicit failure invalidates the last reading until a fresh one arrives.
                 node.extra.remove(crate::light_node::MEMORY_READ_KEY);
+                if answer.memory_unread {
+                    node.memory_available_bytes = 0;
+                    node.extra.insert(MEMORY_UNREAD_KEY.to_owned(), json!(true));
+                }
             }
             // A light node's ac_only reads this answer's power, never an older one (crate::light_node).
             match answer.power_ac {
                 Some(ac) => { node.extra.insert(crate::light_node::POWER_AC_KEY.to_owned(), json!(ac)); }
                 None => { node.extra.remove(crate::light_node::POWER_AC_KEY); }
+            }
+            // The overflow work volume beside the hot tier (placement.disk_overflow), as this answer read it: its size,
+            // available and device, or unread when the node renders none or the path does not read.
+            // Beside them its mount point (the name its disk health readings go by) and its idle warm slots' bytes.
+            match answer.work_disk_bytes {
+                Some((size, avail, dev)) => {
+                    let mut doc = json!({"size_bytes": size, "avail_bytes": avail, "dev": dev});
+                    if let Some(m) = &answer.work_disk_mount { doc["mount"] = json!(m); }
+                    if let Some(idle) = &answer.work_slot_idle_bytes { doc[WORK_SLOT_IDLE_KEY] = json!(idle); }
+                    node.extra.insert(crate::probe::WORK_DISK_KEY.to_owned(), doc);
+                }
+                None => { node.extra.remove(crate::probe::WORK_DISK_KEY); }
+            }
+            // The node-wide I/O full stall as this answer read it, stamped, for the overflow volume's health bar.
+            match answer.host_io_full_pct {
+                Some(p) => { node.extra.insert(HOST_IO_FULL_KEY.to_owned(), json!({"pct": p, "at_ms": answer.at_ms})); }
+                None => { node.extra.remove(HOST_IO_FULL_KEY); }
             }
             // The hot disk as this probe measured it replaces the inventory's static disk_free_gb; an answer that read
             // none marks the figure unread, and placement refuses the node's disk rather than trust the static one.
@@ -905,7 +1053,9 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
                     node.disk_total_bytes = size;
                     node.disk_used_bytes = size - avail;
                     node.extra.remove(DISK_UNREAD_KEY);
-                    let now = SlotNow { total_bytes: size, used_bytes: size - avail, at_ms: answer.at_ms, slots: answer.slot_now_bytes.clone() };
+                    // df runs before the rest of the probe. Its reply time cannot order it after a concurrent room read.
+                    let at_ms = answer.disk_probe_started_ms.unwrap_or(answer.at_ms).min(answer.at_ms);
+                    let now = SlotNow { total_bytes: size, used_bytes: size - avail, at_ms, slots: answer.slot_now_bytes.clone(), idle: answer.slot_idle_bytes.clone() };
                     node.extra.insert(SLOT_NOW_KEY.to_owned(), json!(now));
                 }
                 None => { node.extra.insert(DISK_UNREAD_KEY.to_owned(), json!(true)); node.extra.remove(SLOT_NOW_KEY); }
@@ -914,14 +1064,18 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
             // on it and the measured bound caps them (engine claim_limit). Unread is no reading, never the last one.
             match answer.cpu_idle_pct {
                 Some(idle) => {
+                    // The probe's /proc/stat window runs during the SSH flight. Its reply time cannot order it after a start dispatched mid-flight.
+                    let start_ms = answer.disk_probe_started_ms.unwrap_or(answer.at_ms).min(answer.at_ms);
                     node.measured_idle_pct = Some(idle);
                     node.measured_at_ms = Some(answer.at_ms);
                     node.extra.insert(IDLE_WINDOW_KEY.to_owned(), json!(true));
+                    node.extra.insert(IDLE_WINDOW_START_MS_KEY.to_owned(), json!({"start_ms": start_ms, "at_ms": answer.at_ms}));
                 }
                 None => {
                     node.measured_idle_pct = None;
                     node.measured_at_ms = None;
                     node.extra.remove(IDLE_WINDOW_KEY);
+                    node.extra.remove(IDLE_WINDOW_START_MS_KEY);
                 }
             }
             // Each answer replaces the last: a figure this probe did not read is unknown, never the old one.
@@ -1242,13 +1396,16 @@ impl NodeProbeRunner {
                 if let Some(remote) = remote {
                     if in_time() {
                         let left = remaining();
+                        let probe_start_ms = now_ms();
                         let mut replies = if left.is_zero() { BTreeMap::new() }
                             else { remote.place_probe(std::slice::from_ref(&host_w), &[], Some(left)) };
                         let reply = if remaining().is_zero() { None } else { replies.remove(&host_w) };
-                        let outcome = remote_outcome(reply.as_ref(), started.elapsed().as_millis() as u64, timeout_ms, &scope);
+                        let mut outcome = remote_outcome(reply.as_ref(), started.elapsed().as_millis() as u64, timeout_ms, &scope);
                         let mut targets = reply.as_ref().and_then(|r| r.as_ref().ok()).map(remote_target_inventory).unwrap_or_default();
-                        if let ProbeOutcome::Answered(ref answer) = outcome {
+                        if let ProbeOutcome::Answered(ref mut answer) = outcome {
+                            answer.disk_probe_started_ms = Some(probe_start_ms);
                             targets.browsers = answer.browsers.as_ref().map_or(Value::Null, |b| json!(b));
+                            targets.probes = answer.probes.as_ref().map_or(Value::Null, |p| json!(p));
                         }
                         if in_time() {
                             answered_at = Self::commit_outcome(&store, &engine, &host_w, &outcome, quarantine_ms, Some(targets), false, Some(&slot_w));
@@ -1377,7 +1534,7 @@ impl NodeProbeRunner {
                     }
                     let caps = node.extra.entry("capabilities".to_owned()).or_insert_with(|| json!({}));
                     if !caps.is_object() { *caps = json!({}); }
-                    for (kind, reading) in PROBE_CAPABILITIES.into_iter().zip([targets.default_targets, targets.toolchain_targets, targets.browsers]) {
+                    for (kind, reading) in PROBE_CAPABILITIES.into_iter().zip([targets.default_targets, targets.toolchain_targets, targets.browsers, targets.probes, targets.host_facts]) {
                         if caps.get(kind) != Some(&reading) {
                             caps_changed = true;
                             caps[kind] = reading;
@@ -2152,6 +2309,43 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A reading whose slot changed since, whose lease a live holder names, or that is not a number is no reading; an
+    /// answer always says it read the slots.
+    #[test]
+    fn a_probe_reads_each_idle_slot_as_its_last_exit_left_it() {
+        let dir = std::env::temp_dir().join(format!("fleetd-probe-idle-{}-{}", std::process::id(), now_ms()));
+        let (r, home) = (dir.join("r"), dir.join("home"));
+        let (lease, logs, target) = (r.join("hot/target/.lease"), home.join("fab/logs"), r.join("hot/target"));
+        for d in [&lease, &logs] { fs::create_dir_all(d).unwrap(); }
+        // Slot 0 is the repo key's own directory, slot n its key.n; each slot exists before its exit wrote its reading.
+        for s in ["prj-rep", "prj-rep.1", "prj-rep.2", "prj-rep.3"] { fs::create_dir_all(target.join(s)).unwrap(); }
+        for (name, bytes) in [("prj-rep.0", "5000"), ("prj-rep.1", "7000"), ("prj-rep.2", "9000"), ("prj-rep.3", "x1")] {
+            fs::write(lease.join(format!("{name}.bytes")), format!("{bytes}
+")).unwrap();
+        }
+        // Slot 1's lease names a live holder; slot 2 was built in after its reading; slot 4's directory is gone.
+        fs::write(lease.join("prj-rep.1"), "att_live
+").unwrap();
+        fs::write(logs.join("att_live.lease"), "1 0
+").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::File::options().write(true).open(lease.join("prj-rep.2.bytes")).unwrap().set_modified(old).unwrap();
+        fs::write(lease.join("prj-rep.4.bytes"), "11
+").unwrap();
+        let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab.slice\n{}", crate::node_runner::PROBE_SH))
+            .env("R", &r).env("HOME", &home).env("FABD_PROBE_CPU_WINDOW_S", "0").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let out = String::from_utf8(out.stdout).unwrap();
+        let tags: Vec<&str> = out.lines().collect();
+        assert_eq!(slot_idle_lines(&tags), Some(BTreeMap::from([("prj-rep.0".to_owned(), 5000)])), "{out}");
+        assert!(out.find("hot_disk_kb").unwrap() < out.find("slot_idle_read").unwrap(), "the free space first: {out}");
+        let _ = fs::remove_dir_all(&dir);
+        // An answer with no read line read no slots; a repeated name is absent.
+        assert_eq!(slot_idle_lines(&["slot_idle a.0 1"]), None);
+        assert_eq!(slot_idle_lines(&["slot_idle_read", "slot_idle a.0 1", "slot_idle a.0 2", "slot_idle a.1 3", "slot_idle a.2 -"]),
+            Some(BTreeMap::from([("a.1".to_owned(), 3)])));
+    }
+
     #[test]
     fn a_probe_reads_each_leased_slot_after_the_free_space_and_keeps_them_together() {
         let dir = std::env::temp_dir().join(format!("fleetd-probe-slots-{}-{}", std::process::id(), now_ms()));
@@ -2370,11 +2564,14 @@ mod remote_probe_tests {
             fs::write(nodes.join("has_cpu"), format!("{cpu}\n")).unwrap();
             fs::write(nodes.join("has_memory"), format!("{memory}\n")).unwrap();
         };
+        let cg = root.join("cg");
         let probe = || {
-            let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab.slice\n{}", crate::node_runner::PROBE_SH))
-                .env("FABD_PROC_ROOT", &proc).env("FABD_SYS_ROOT", root.join("sys")).output().unwrap();
+            let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab-build.slice\nDS=fab-docker.slice\n{}", crate::node_runner::PROBE_SH))
+                .env("FABD_PROC_ROOT", &proc).env("FABD_SYS_ROOT", root.join("sys")).env("FABD_CGROUP_ROOT", &cg)
+                .env("FABD_PRESSURE_ROOT", root.join("pressure")).env("HOME", &root).env("R", &root).output().unwrap();
             assert!(out.status.success(), "{out:?}");
             let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, "fab") else { panic!() };
+            assert_eq!(a.memory_unread, a.mem_avail_bytes.is_none(), "the probe must explicitly report failed reads");
             a.mem_avail_bytes.map(|b| b / 1024)
         };
         let (avail, slow) = (361_165_128u64, 253_352_500 + 2_014_576 + 2_504_412 + 12);
@@ -2395,6 +2592,59 @@ mod remote_probe_tests {
         assert_eq!(probe(), Some(1));
         meminfo(avail);
         lists("0-1", "0-2");
+        // The login's ancestors already include the child's charges (including shmem). Only compare
+        // headrooms, even before systemd has created the compute slice. Ignore system/docker siblings.
+        let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        let user = cg.join("user.slice");
+        let parent = user.join(format!("user-{0}.slice/user@{0}.service/fab.slice", uid.trim()));
+        let child = parent.join("fab-build.slice");
+        let docker = cg.join("fab.slice/fab-docker.slice");
+        fs::create_dir_all(&docker).unwrap();
+        fs::write(docker.join("memory.max"), "0\n").unwrap();
+        fs::write(docker.join("memory.current"), "0\n").unwrap();
+        fs::create_dir_all(&user).unwrap();
+        fs::write(cg.join("cgroup.controllers"), "cpu io memory\n").unwrap();
+        fs::write(user.join("memory.max"), "max\n").unwrap();
+        assert_eq!(probe(), Some(avail - slow), "unlimited, no current needed");
+        fs::write(user.join("memory.max"), "171798691840\n").unwrap();
+        fs::write(user.join("memory.current"), "0\n").unwrap();
+        assert_eq!(probe(), Some(avail - slow), "NUMA is tighter");
+        fs::write(user.join("memory.current"), "171798683648\n").unwrap();
+        assert_eq!(probe(), Some(8), "user.slice alone, no login subtree yet");
+        // A quiet build node at its ancestor cap can still have many GiB of cold file pages.
+        let stat = user.join("memory.stat");
+        fs::write(&stat, "file 65536\nshmem 8192\ninactive_file 32768\nfile_dirty 4096\nfile_writeback 2048\n").unwrap();
+        assert_eq!(probe(), Some(34), "credit only inactive pages less dirty and writeback");
+        fs::write(&stat, "file 65536\nshmem 57344\ninactive_file 32768\nfile_dirty 0\nfile_writeback 0\n").unwrap();
+        assert_eq!(probe(), Some(16), "never credit more than non-shmem file pages");
+        for bad in ["", "file_writeback max\n", "file_writeback -1\n", "file_writeback 0\nfile_writeback 0\n",
+                    "file_writeback 9223372036854775808\n", "file_writeback 32768\n"] {
+            fs::write(&stat, format!("file 65536\nshmem 0\ninactive_file 32768\nfile_dirty 4096\n{bad}")).unwrap();
+            assert_eq!(probe(), Some(8), "missing, invalid or fully busy cache: {bad:?}");
+        }
+        fs::write(&stat, "file 65536\nshmem 0\ninactive_file 32768\nfile_dirty 0\nfile_writeback 0\n").unwrap();
+        fs::create_dir_all(&child).unwrap();
+        fs::write(parent.join("memory.high"), "16384\n").unwrap();
+        fs::write(parent.join("memory.current"), "12288\n").unwrap();
+        fs::write(child.join("memory.max"), "16384\n").unwrap();
+        fs::write(child.join("memory.current"), "8192\n").unwrap();
+        fs::write(child.join("memory.stat"), "shmem 8192\n").unwrap();
+        assert_eq!(probe(), Some(4), "intermediate high minus its own current");
+        fs::write(child.join("memory.high"), "11264\n").unwrap();
+        assert_eq!(probe(), Some(3), "child high, no second shmem charge");
+        fs::write(child.join("memory.max"), "8192\n").unwrap();
+        assert_eq!(probe(), Some(1), "exhausted is a fresh reading");
+        fs::write(child.join("memory.current"), "12288\n").unwrap();
+        assert_eq!(probe(), Some(1), "over limit");
+        fs::write(child.join("memory.current"), "bad\n").unwrap();
+        assert_eq!(probe(), None, "malformed current under a finite cap");
+        fs::remove_file(child.join("memory.current")).unwrap();
+        assert_eq!(probe(), None, "missing current under a finite cap");
+        fs::write(child.join("memory.current"), "0\n").unwrap();
+        fs::write(child.join("memory.high"), "bad\n").unwrap();
+        assert_eq!(probe(), None, "malformed limit");
+        fs::remove_file(cg.join("cgroup.controllers")).unwrap();
+        assert_eq!(probe(), Some(avail - slow), "no cgroup v2 tree");
         fs::remove_file(nodes.join("node2/meminfo")).unwrap();
         assert_eq!(probe(), None, "a CPU-less node that cannot be read leaves the figure unread, never the whole box");
         let _ = fs::remove_dir_all(&root);
@@ -2492,6 +2742,225 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// host_fact (requirements::HOST_FACT): the probe reads the host facts real-host tests need on every pass, whatever
+    /// node.capability_probes names, so such a test places only where they were measured: user.slice delegating cpu (a
+    /// systemd host; a node with no systemd has no user.slice) and the kernel's unix sock_diag (its unix_diag module loaded,
+    /// built in or installed). A reply without the line, or with two, is unknown. The local probe of this host agrees with
+    /// an independent read of each: the cgroup file, and a live sock_diag dump.
+    #[test]
+    fn the_probe_measures_the_host_facts_real_host_tests_need_and_an_unread_one_is_unknown() {
+        let dir = std::env::temp_dir().join(format!("fleetd-hostfact-{}-{}", std::process::id(), now_ms()));
+        let home = dir.join("login");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = FabConfig::for_dir(dir.join("state"));
+        let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg));
+        let read = |root: &Path| {
+            let out = std::process::Command::new("bash").arg("-uc").arg(&script)
+                .env("HOME", &home).env("FABD_LOGIN_HOME", &home).env("R", dir.join("node-root"))
+                .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin").env("FAB_PROBE_ROOT", root)
+                .output().expect("run the probe");
+            assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
+            remote_target_inventory(&ssh_ok(&String::from_utf8(out.stdout).unwrap())).host_facts
+        };
+        let kernel = String::from_utf8(std::process::Command::new("uname").arg("-r").output().unwrap().stdout).unwrap();
+        let modules = |root: &Path| root.join("lib/modules").join(kernel.trim());
+        // A systemd host whose kernel loaded unix_diag; one that builds it in; one that installs it for autoload.
+        let systemd = dir.join("root-systemd");
+        fs::create_dir_all(systemd.join("sys/fs/cgroup/user.slice")).unwrap();
+        fs::write(systemd.join("sys/fs/cgroup/user.slice/cgroup.subtree_control"), "memory cpu pids\n").unwrap();
+        fs::create_dir_all(systemd.join("sys/module/unix_diag")).unwrap();
+        let builtin = dir.join("root-builtin");
+        fs::create_dir_all(modules(&builtin)).unwrap();
+        fs::write(modules(&builtin).join("modules.builtin"), "kernel/net/unix/unix_diag.ko\n").unwrap();
+        let installed = dir.join("root-installed");
+        let module = modules(&installed).join("kernel/net/unix/unix_diag.ko.zst");
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        fs::write(modules(&installed).join("modules.dep"), "kernel/net/unix/unix_diag.ko.zst:\n").unwrap();
+        let netboot = dir.join("root-netboot");
+        fs::create_dir_all(modules(&netboot)).unwrap();
+        fs::write(modules(&netboot).join("modules.builtin"), "kernel/not_unix_diag.ko\n").unwrap();
+        fs::write(modules(&netboot).join("modules.dep"), "other.ko: unix_diag.ko\nunix_diag.ko.old:\n").unwrap();
+        fs::write(modules(&netboot).join("unix_diag.ko"), b"fixture").unwrap();
+        fs::write(modules(&netboot).join("unix_diag.ko.old"), b"fixture").unwrap();
+
+        let empty = read(&systemd);
+        let slice = systemd.join("sys/fs/cgroup/user.slice");
+        fs::create_dir_all(slice.join("user-1000.slice")).unwrap();
+        fs::write(slice.join("user-1000.slice/cpu.weight"), "100x\n").unwrap();
+        let malformed = read(&systemd);
+        fs::create_dir_all(slice.join("user-1001.slice")).unwrap();
+        fs::write(slice.join("user-1001.slice/cpu.weight"), "100\n").unwrap();
+        fs::write(slice.join("cgroup.subtree_control"), "memory pids\n").unwrap();
+        assert_eq!(read(&systemd), json!(["unix_sock_diag"]), "weight without delegation");
+        fs::write(slice.join("cgroup.subtree_control"), "memory cpu pids\n").unwrap();
+        let stale = read(&installed);
+        fs::write(module, b"fixture").unwrap();
+        assert_eq!(read(&installed), json!(["unix_sock_diag"]));
+        fs::create_dir_all(installed.join("proc/sys/kernel")).unwrap();
+        fs::write(installed.join("proc/sys/kernel/modules_disabled"), "1\n").unwrap();
+        assert_eq!(
+            [empty, malformed, stale, read(&installed), read(&netboot)],
+            [json!(["unix_sock_diag"]), json!(["unix_sock_diag"]), json!([]), json!([]), json!([])],
+            "empty delegated slice, malformed weight, stale index, disabled loading, unrelated entries"
+        );
+        assert_eq!(read(&systemd), json!(["unix_sock_diag", "user_slice_cpu"]));
+        assert_eq!(read(&builtin), json!(["unix_sock_diag"]));
+
+        let node = |caps: Value| {
+            let mut n: NodeRecord = serde_json::from_value(json!({
+                "host": "box", "total_cores": 8, "status": "online", "labels": {}, "last_seen_ms": 0,
+                "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0,
+            })).unwrap();
+            n.extra.insert("capabilities".into(), caps);
+            n
+        };
+        let need = "host_fact=user_slice_cpu";
+        assert_eq!(requirements::evidence(&node(json!({"host_fact": read(&systemd)})), need), requirements::Evidence::Supported);
+        assert_eq!(requirements::evidence(&node(json!({"host_fact": read(&netboot)})), need), requirements::Evidence::Unsupported);
+        assert_eq!(requirements::evidence(&node(json!({"host_fact": read(&builtin)})), need), requirements::Evidence::Unsupported);
+        assert_eq!(requirements::evidence(&node(json!({"probe": []})), need), requirements::Evidence::Unknown, "never read: unknown");
+        for rows in [vec!["host_fact user_slice_cpu", "host_fact -"], vec!["probe -"], vec!["host_fact user_slice_cpu UnKnOwN"]] {
+            assert_eq!(parse_host_facts(&rows), None, "{rows:?}");
+        }
+        assert!(remote_target_inventory(&SshOutput { rc: 1, ..ssh_ok("boot\nhost_fact user_slice_cpu\n") }).host_facts.is_null());
+
+        let local = LocalHostProber::for_config(&cfg).rust_targets("local", Duration::from_secs(10)).unwrap().host_facts;
+        let facts: Vec<String> = serde_json::from_value(local.clone()).unwrap_or_else(|_| panic!("the local probe read its line: {local}"));
+        let slice = Path::new("/sys/fs/cgroup/user.slice");
+        let cpu = fs::read_to_string(slice.join("cgroup.subtree_control")).is_ok_and(|s| s.split_whitespace().any(|c| c == "cpu"))
+            && fs::read_dir(slice).is_ok_and(|mut entries| entries.any(|entry| {
+                let Ok(entry) = entry else { return false };
+                entry.file_name().to_str().is_some_and(|n| n.starts_with("user-") && n.ends_with(".slice"))
+                    && fs::read_to_string(entry.path().join("cpu.weight")).is_ok_and(|s| s.trim().parse::<u32>().is_ok())
+            }));
+        assert_eq!(facts.iter().any(|f| f == "user_slice_cpu"), cpu, "{facts:?}");
+        let dump = fleetd_infra::sockdiag::unix_listeners();
+        assert_eq!(facts.iter().any(|f| f == "unix_sock_diag"), dump.is_ok(), "{facts:?} against a live dump: {dump:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// --require probe=NAME (requirements::PROBE): the periodic probe, run as the job login, measures each
+    /// node.capability_probes name and commits the ones that hold, so a job that needs a device and a program places on
+    /// every node that has them now, never on one an inventory line or a --host pin remembers.
+    #[test]
+    fn capability_probes_commit_what_the_login_holds_for_require_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fleetd-capprobe-{}-{}", std::process::id(), now_ms()));
+        let home = dir.join("login");
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let dev = dir.join("dev-node");
+        fs::write(&dev, b"").unwrap();
+        let prog = home.join(".local/bin/fake-vmm");
+        fs::write(&prog, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+        let setting = json!({
+            "vm": {"rw": [dev.to_string_lossy()], "programs": ["fake-vmm", "sh"]},
+            "vm-gone": {"rw": [dir.join("no-dev").to_string_lossy()], "programs": ["fake-vmm"]},
+            "init": {"present": [dir.join("run-systemd-system").to_string_lossy()]},
+            "tool": {"programs": ["no-such-program-capprobe"]},
+        });
+        let answer = |setting: Option<Value>| {
+            let mut cfg = FabConfig::for_dir(dir.join("state"));
+            if let Some(s) = setting { cfg.extra.insert(requirements::CAPABILITY_PROBES_SETTING.to_owned(), s); }
+            let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg));
+            let out = std::process::Command::new("bash").arg("-uc").arg(script)
+                .env("HOME", &home).env("FABD_LOGIN_HOME", &home).env("R", dir.join("node-root"))
+                .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin")
+                .output().expect("run the probe");
+            assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            match remote_outcome(Some(&Ok(ssh_ok(&stdout))), 10, 5000, "fab") {
+                ProbeOutcome::Answered(a) => a,
+                other => panic!("expected Answered: {other:?}\n{stdout}"),
+            }
+        };
+        let held = answer(Some(setting.clone()));
+        assert_eq!(held.probes, Some(vec!["vm".to_owned()]), "only vm holds: its path is read-write and its programs are on the job PATH");
+
+        let mut snap = crate::store::StoreSnapshot::new("capprobe-test", 1, "capprobe-test".into());
+        snap.nodes.insert("box".into(), serde_json::from_value(json!({
+            "host": "box", "total_cores": 4, "status": "online",
+            "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
+        })).unwrap());
+        struct MemStore(crate::store::StoreSnapshot);
+        impl FabStore for MemStore {
+            fn writer_epoch(&self) -> u64 { 1 }
+            fn writer_instance(&self) -> &str { "capprobe-test" }
+            fn snapshot(&self) -> &crate::store::StoreSnapshot { &self.0 }
+            fn snapshot_mut(&mut self) -> &mut crate::store::StoreSnapshot { &mut self.0 }
+            fn commit(&mut self) -> Result<(), FabError> { Ok(()) }
+            fn append_audit(&mut self, _: &str, _: &str, _: &str) -> Result<crate::store::AuditEntry, FabError> { unreachable!() }
+            fn verify_audit_chain(&self) -> Result<u64, FabError> { unreachable!() }
+        }
+        let cfg = FabConfig::for_dir(dir.join("state"));
+        let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore(snap))));
+        let engine = Arc::new(JobEngine::new(cfg, store.clone(), Arc::new(crate::engine::LocalProcessExecutor::new(dir.join("results"), 1))));
+        let commit = |outcome: ProbeOutcome, probes: Value| {
+            let inv = RustTargetInventory { probes, ..RustTargetInventory::default() };
+            NodeProbeRunner::commit_outcome(&store, &engine, "box", &outcome, 0, Some(inv), false, None);
+            let guard = store.lock().unwrap();
+            let node = guard.snapshot().nodes["box"].clone();
+            node
+        };
+        let probes = json!(held.probes.clone().unwrap());
+        let node = commit(ProbeOutcome::Answered(held), probes);
+        assert_eq!(requirements::evidence(&node, "probe=vm"), requirements::Evidence::Supported);
+        for absent in ["probe=vm-gone", "probe=init", "probe=tool", "probe=never-configured"] {
+            assert_eq!(requirements::evidence(&node, absent), requirements::Evidence::Unsupported, "{absent}");
+        }
+
+        // No setting: the line still answers `probe -`, so a name no node probes reads absent and refuses at submit.
+        let none = answer(None);
+        assert_eq!(none.probes, Some(vec![]));
+        let node = commit(ProbeOutcome::Answered(none), json!([]));
+        assert_eq!(requirements::evidence(&node, "probe=vm"), requirements::Evidence::Unsupported);
+
+        // An unanswered probe never keeps the last reading: the kind reads unknown.
+        let node = commit(ProbeOutcome::TimedOut { elapsed_ms: 5000, timeout_ms: 5000 }, Value::Null);
+        assert_eq!(requirements::evidence(&node, "probe=vm"), requirements::Evidence::Unknown);
+
+        // The setting is judged at load: a path in programs, a relative path, an unknown key or an empty probe refuses.
+        for bad in [json!({"x": {"programs": ["/usr/bin/qemu"]}}), json!({"x": {"rw": ["dev/kvm"]}}),
+                    json!({"x": {"rw": ["/dev/kvm'"]}}), json!({"x": {"devices": ["/dev/kvm"]}}), json!({"x": {}}), json!({"bad name": {"present": ["/x"]}})] {
+            assert!(requirements::capability_probes_sh(Some(&bad)).is_err(), "{bad}");
+            let state = dir.join(format!("bad-{}", now_ms()));
+            fs::create_dir_all(&state).unwrap();
+            fs::write(state.join("fabd.json"), json!({"schema": 2, "domain_name": "cp-bad", "policy": {"node.capability_probes": bad}}).to_string()).unwrap();
+            let err = crate::daemon::load_fab_config(&state, None, None).unwrap_err();
+            assert!(err.to_string().contains("node.capability_probes"), "{err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capability_probe_local_inventory_reports_presence_absence_and_no_policy() {
+        let mut cfg = FabConfig::for_dir(std::env::temp_dir());
+        let read = |cfg: &FabConfig| LocalHostProber::for_config(cfg).rust_targets("local", Duration::from_secs(5)).unwrap().probes;
+        assert_eq!(read(&cfg), json!([]));
+        cfg.extra.insert(requirements::CAPABILITY_PROBES_SETTING.into(), json!({
+            "root": {"present": ["/"], "programs": ["sh"]}, "missing": {"present": ["/dev/null/absent"]}
+        }));
+        assert_eq!(read(&cfg), json!(["root"]));
+    }
+
+    #[test]
+    fn capability_probe_bad_readings_are_unknown_not_partial_evidence() {
+        for rows in [vec!["probe vm", "probe -"], vec!["probe"], vec!["probe vm -"], vec!["probe vm UnKnOwN"], vec!["probe vm invalid!"]] {
+            assert_eq!(parse_probes(&rows), None, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn capability_probe_policy_rejects_reserved_names_empty_unknown_fields_and_oversize_scripts() {
+        let mut oversized = json!({});
+        for n in 0..16 {
+            oversized[format!("disk{n}")] = json!({"rw": vec![format!("/{}", "a".repeat(200)); 16]});
+        }
+        for invalid in [json!({"UnKnOwN": {"present": ["/"]}}), json!({"vm": {"present": ["/"], "typo": []}}), oversized] {
+            assert!(requirements::capability_probes_sh(Some(&invalid)).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn local_host_prober_scans_browsers_dir_and_commits_browser_capability() {
         let dir = std::env::temp_dir().join(format!("fleetd-local-browsers-{}-{}", std::process::id(), now_ms()));
@@ -2537,6 +3006,8 @@ mod remote_probe_tests {
             default_targets: json!(["x86_64-unknown-linux-gnu"]),
             toolchain_targets: json!([]),
             browsers: json!(prober.browsers("local").unwrap()),
+            probes: Value::Null,
+            host_facts: Value::Null,
         };
         let reading = prober.sample_host("local", Duration::from_millis(50));
         assert!(NodeProbeRunner::commit_outcome(

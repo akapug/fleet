@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "doc": "Every piece of fleet, each once: what it owns on an estate and what it needs. The one table `fleet pieces` uninstalls and restores from and tests/test_repo_integrity.py checks: every shipped settings key, judge rung, routed verb, service and PATH link belongs to exactly one piece. settings: key prefixes (a bare word is that word and a dot; the longest prefix wins). members: the piece's entries in a shared list setting. routes: verb prefixes the compiled front stops serving while the piece is off. A foundation piece is removed only with its release, by the release door.",
+  "doc": "Every piece of fleet, each once: what it owns on an estate and what it needs. The one table `fleet pieces` uninstalls and restores from and the test suite checks: every shipped settings key, judge rung, routed verb, service and PATH link belongs to exactly one piece. settings: key prefixes (a bare word is that word and a dot; the longest prefix wins). members: the piece's entries in a shared list setting. routes: verb prefixes the compiled front stops serving while the piece is off. A foundation piece is removed only with its release, by the release door.",
   "lists": [
     "judge.rungs"
   ],

@@ -6,6 +6,9 @@
 //! an outsider. The rows are the record (a sealed `meld-stall` fact plus one ask per
 //! woken seat), so a restart reads its typed epoch/count and neither repeats nor forgets one.
 //!
+//! A seat whose registry record names a role in `meeting.stall_skip_roles` (a representative: it takes only its own
+//! person's work) is never invited; the row then says so.
+//!
 //! The same pass reveals a converge meld's blind round when its entry window passes (parts/converge.py `look`), and
 //! ends a rapid meld (door::rapid `look`) that passed its time bound with no party waiting to see it: a room written
 //! or due is also looked at for that, and its time bound is its due time, so the meld's one end record is written even
@@ -26,6 +29,7 @@ const SLOTS_FRESH: &str = "stopguard.slots_memo_s";
 const SLOTS_FRESH_DEFAULT: f64 = 300.0;
 const WAKES: &str = "meeting.stall_wakes";
 const REWAKE: &str = "meeting.stall_rewake_m";
+const SKIP_ROLES: &str = "meeting.stall_skip_roles";
 
 fn cap(settings: &Settings) -> f64 {
     let c = settings.number(LOOK_MAX);
@@ -226,6 +230,8 @@ fn invite(
         .filter(|p| !p.is_empty())
         .map(str::to_string);
     let taken: BTreeSet<String> = parties.iter().map(|p| cf(p)).chain(asked.iter().cloned()).collect();
+    let skip_roles: BTreeSet<String> = settings.words(SKIP_ROLES).iter().map(|r| cf(r)).collect();
+    let mut own_work: Vec<String> = Vec::new();
     for (seat, memo) in seats {
         if taken.contains(&cf(&seat)) {
             continue;
@@ -235,6 +241,10 @@ fn invite(
             if !(mp.is_none() || mp.and_then(Value::as_str) == Some(proj)) {
                 continue;
             }
+        }
+        if let Some(role) = poster.seat_role(&seat).filter(|r| skip_roles.contains(&cf(r))) {
+            own_work.push(format!("{seat} is a {role}"));
+            continue;
         }
         if reach(poster, &seat, now).is_ok() {
             let key = if n.ask() == Some("help") { "stall_invite_help" } else { "stall_invite" };
@@ -246,7 +256,10 @@ fn invite(
             return (words, vec![seat]);
         }
     }
-    let reason = if why.is_empty() { "every seat with room is in it, resting, deaf or on another team".to_string() } else { why };
+    let mut reason = if why.is_empty() { "every seat with room is in it, resting, deaf or on another team".to_string() } else { why };
+    if !own_work.is_empty() {
+        reason = format!("{reason}, or takes only its own person's work: {}", own_work.join(", "));
+    }
     let mut kw = c.to_vec();
     kw.push(kv("reason", reason));
     kw.push(kv("abandon", n.abandon_h()));
@@ -919,6 +932,56 @@ mod tests {
         }
         assert!(wakes[1].contains("is=\"2\""), "the second wake is the rewake's: {}", wakes[1]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The seat registry alone: each seat's record names its role.
+    struct Roles(BTreeMap<String, &'static str>);
+
+    impl SeatSide for Roles {
+        fn procs(&self) -> crate::beaconcensus::Procs { crate::beaconcensus::Procs { complete: true, ..Default::default() } }
+        fn record(&self, seat: &str) -> serde_json::Map<String, Value> {
+            self.0.get(seat).map(|r| serde_json::Map::from_iter([("role".to_string(), Value::from(*r))])).unwrap_or_default()
+        }
+        fn facts(&self, _: &str) -> crate::beaconcensus::SeatFacts { crate::beaconcensus::SeatFacts { agent: Some(true), busy: false, turn_failure: None } }
+        fn prove(&self, _: u64) -> Option<crate::beaconcensus::Proof> { None }
+        fn alive(&self, _: &Value) -> bool { true }
+        fn rest(&self, _: &str, _: f64) -> (&'static str, String) { ("", String::new()) }
+        fn hookless(&self, _: &serde_json::Map<String, Value>) -> bool { false }
+        fn last_turn(&self, _: Option<&str>, _: f64) -> Option<f64> { None }
+        fn turn_opened(&self, _: &str, _: f64) -> Result<Option<f64>, String> { Ok(None) }
+        fn process_start(&self, _: &str, _: &serde_json::Map<String, Value>) -> Result<f64, String> { Err("unused".into()) }
+    }
+
+    #[test]
+    fn a_later_stall_never_invites_a_representative_and_says_why() {
+        for (role, asked) in [("representative", false), ("worker", true)] {
+            let (dir, store, settings, plane) = scratch();
+            let now = real_now();
+            let (n, e) = (now as i64, now as i64 - 3600);
+            let room = "meld-9-open";
+            write_rows(&store, room, n, &[(3600, "alice", seed_text(e, "bob")), (3590, "bob", ready_text("bob", e))]);
+            for s in ["alice", "bob", "dave"] {
+                beacon(&store, s);
+            }
+            let slots = store.fleet_global().join(".state").join("stopguard-slots-dave.json");
+            let later = now + 1900.0;
+            std::fs::write(&slots, serde_json::json!({"v": 1, "seat": "dave", "at": later, "free": 3, "running": 0, "effective": 3}).to_string()).unwrap();
+            let side = Roles(BTreeMap::from([("dave".to_string(), role)]));
+            let mut watch = Watch::new();
+            watch.pass_once(&store, &settings, &plane, Some(&side), now);
+            watch.pass_once(&store, &settings, &plane, Some(&side), later);
+            let wakes: Vec<String> = room_rows(&store, room)
+                .iter()
+                .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
+                .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
+                .collect();
+            assert_eq!(wakes.len(), 2, "{role}: the first stall and its rewake each post one row: {wakes:?}");
+            assert_eq!(wakes[1].contains("of=\"dave\""), asked, "{role}: {}", wakes[1]);
+            if !asked {
+                assert!(!wakes[1].contains('@') && wakes[1].contains("takes only its own person's work: dave is a representative"), "{}", wakes[1]);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

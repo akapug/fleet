@@ -254,7 +254,7 @@ pub fn draw(data: &PageData) -> String {
                         .map(|s| format!(", age {}", fleetd_infra::time::age_m_dh(s)))
                         .unwrap_or_default();
                     let tag = if r.get("overdue").and_then(Value::as_bool) == Some(true) { " (OVERDUE)" } else { "" };
-                    format!("<li>{} — daemon {} ({}), since {}{}{}</li>", esc(seat), esc(dver), esc(dexe), esc(since_iso), esc(&age), tag)
+                    format!("<li>{} — daemon {} ({}), since {}{}{}</li>", esc(seat), esc(dver), crate::pages_b1::code_path(dexe), esc(since_iso), esc(&age), tag)
                 })
                 .collect();
             for d in old.get("drifted_daemons").and_then(Value::as_array).into_iter().flatten() {

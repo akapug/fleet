@@ -256,7 +256,13 @@ pub fn clocked(rows: &BTreeMap<String, Arc<Map<String, Value>>>, commits: &[(Str
         if !matches!(s(row, "kind"), "" | "task") || !matches!(s(row, "status"), "open" | "in_progress") {
             continue;
         }
-        if row.get("closed").is_some_and(|c| !c.is_null()) {
+        // The row's status is its current word and comes first: a reopen (the repeat detector sets state open and
+        // keeps the closed object, lib.rs:792) leaves a stale close behind, and a row open now is not dropped by it.
+        // Only a row with no status word is judged by its close keys (a legacy close is status + closed_at).
+        let status = s(row, "status");
+        if matches!(status, "closed" | "archived")
+            || (status.is_empty() && (row.get("closed").is_some_and(|c| !c.is_null()) || row.get("closed_at").is_some_and(|c| !c.is_null())))
+        {
             continue;
         }
         let owner = s(row, "owner");

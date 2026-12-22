@@ -980,8 +980,11 @@ pub fn estate_homes(patterns: &[String], fleet_home: &Path) -> Vec<PathBuf> {
         }
         for path in glob(&pattern) {
             let norm = normalize(&path);
-            if !out.contains(&norm) {
-                out.push(norm);
+            let named = (norm.starts_with(fleet_home) && !pattern.contains(['*', '?', '['])).then(|| fs::read_link(&norm).ok()).flatten();
+            for home in std::iter::once(norm).chain(named.filter(|t| t.is_absolute()).map(|t| normalize(&t))) {
+                if !out.contains(&home) {
+                    out.push(home);
+                }
             }
         }
     }
@@ -1102,9 +1105,20 @@ pub fn seat_skills_link(
     (SkillsLinkStatus::Noncanonical, "skills is an existing directory, file or noncanonical link; needs user; left untouched".into())
 }
 
+/// Whether the pass may point `skills` at the hub where it links `to` now: fleet's own link, its text a path inside the
+/// fleet home (an older hub), or a broken one. Any other link is one the user made (0.1.2 replaced it).
+fn skills_link_is_ours(real: &Path, to: &Path, fleet_home: &Path) -> bool {
+    let at = real.join(to);
+    let plain = !at.components().any(|part| part == std::path::Component::ParentDir);
+    let homes = [Some(fleet_home.to_path_buf()), fs::canonicalize(fleet_home).ok()];
+    plain && homes.iter().flatten().any(|home| at.starts_with(home))
+        || fs::metadata(&at).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn sync_skills_homes(
     claude_homes: &[(String, PathBuf)], aside: &std::collections::BTreeMap<PathBuf, (String, String, Vec<String>)>,
-    vendor_words: &[String], user_home: &Path, hub: &Path, apply: bool,
+    vendor_words: &[String], user_home: &Path, hub: &Path, fleet_home: &Path, apply: bool,
 ) -> Result<Vec<String>, Error> {
     let hub_real = fs::canonicalize(hub).map_err(|e| Error::unreadable(format!("skills hub unreadable: {e}")))?;
     let (mut rendered, mut lines) = (std::collections::BTreeSet::<PathBuf>::new(), Vec::new());
@@ -1127,11 +1141,13 @@ pub fn sync_skills_homes(
                 if apply { std::os::unix::fs::symlink(hub, &leaf).map_err(|e| Error::unreadable(format!("cannot link {}: {e}", leaf.display())))?; }
             }
             Ok(md) if md.file_type().is_symlink() => {
-                let tgt = fs::read_link(&leaf).map(|t| if t.is_absolute() { t } else { real.join(t) }).ok();
-                if tgt.as_deref().and_then(|t| fs::canonicalize(t).ok()).as_deref() == Some(hub_real.as_path()) {
+                let to = fs::read_link(&leaf).map_err(|e| Error::unreadable(format!("cannot read {}: {e}", leaf.display())))?;
+                if fs::canonicalize(real.join(&to)).ok().as_deref() == Some(hub_real.as_path()) {
                     lines.push(format!("  {label}: skills ok"));
+                } else if !skills_link_is_ours(&real, &to, fleet_home) {
+                    lines.push(format!("  {label}: skills link is yours, left as it is ({})", to.display()));
                 } else {
-                    lines.push(format!("  {label}: skills relink"));
+                    lines.push(format!("  {label}: skills relink (was {})", to.display()));
                     if apply {
                         fs::remove_file(&leaf).map_err(|e| Error::unreadable(format!("cannot unlink {}: {e}", leaf.display())))?;
                         std::os::unix::fs::symlink(hub, &leaf).map_err(|e| Error::unreadable(format!("cannot relink {}: {e}", leaf.display())))?;

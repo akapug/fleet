@@ -175,7 +175,7 @@ fn scan_prompt_in_tail(
             let found = (doc.get("sessionId").and_then(Value::as_str) == Some(session_id)).then_some((doc, line_start));
             return Some(TailScan { found, dev, ino, file_len: size, scanned_end });
         }
-        crate::transcript_tail::PromptLookup::NotFound { dev, ino, size, scanned_end } => {
+        crate::transcript_tail::PromptLookup::NotFound { dev, ino, size, scanned_end, .. } => {
             return Some(TailScan { found: None, dev, ino, file_len: size, scanned_end });
         }
         crate::transcript_tail::PromptLookup::Fallback => {}

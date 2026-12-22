@@ -20,8 +20,8 @@ const BYPASS: &str = "bypass:";
 const LEASE_KEY: &str = "land.bnw_lease";
 const LEASE_FIELDS: [&str; 4] = ["seat", "fix", "granted_by", "expires"];
 const SKIPS_FIELD: &str = "skips";
-const SKIPS: [&str; 6] = ["FAB_HOSTPATH_SKIP", "FAB_SECRET_SKIP", "FAB_CONFLICT_MARKER_SKIP", "FAB_NEVER_TRACK_SKIP", "FAB_IDENTITY_SKIP",
-    "FLEET_REVERT_TREE_OVERRIDE"];
+const SKIPS: [&str; 7] = ["FAB_HOSTPATH_SKIP", "FAB_SECRET_SKIP", "FAB_CONFLICT_MARKER_SKIP", "FAB_NEVER_TRACK_SKIP", "FAB_IDENTITY_SKIP",
+    "FAB_EDIT_CHECKS_SKIP", "FLEET_REVERT_TREE_OVERRIDE"];
 const EXAMPLE: &str = "seat=SEAT; fix=FIX; granted_by=WHO; expires=2026-11-21T08:00Z";
 const SKIP_RUNG: &str = "[fleet bypass-lease]";
 const USAGE: &str = "usage: native friction record [-h] [--reason REASON] [--lease] [--tip TIP] guard";

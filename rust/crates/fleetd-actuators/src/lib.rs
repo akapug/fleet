@@ -28,6 +28,8 @@ pub use duty14::{reads_caller_env, SecretsNotify, CALLER_ENV};
 mod elder;
 pub use elder::Elder;
 pub mod fire;
+pub mod fire_cure;
+mod fire_chain;
 pub mod fire_stops;
 pub mod fire_store;
 mod fire_list;

@@ -1,7 +1,7 @@
 //! Reads:
 //! - `inject.jit_entry_chars`, `inject.cut_marker`, `inject.cut_exception_words`
 //! - `inject.entry_render`, `inject.pointer_gloss_chars`
-//! - `inject.cooldown_escape_pct`, `inject.window_cap_ladder`
+//! - `inject.cooldown_escape_pct`, `inject.window_cap_ladder`, `inject.prose_budget_by`
 //! - `inject.prompt_budget`, `inject.prompt_pinned_pct`
 //! - `inject.lean_keeps`
 
@@ -359,6 +359,33 @@ pub(crate) fn window_cap(settings: &Settings, seat_window: Option<i64>, flat: us
         }
     }
     tiers.last().map_or(flat, |&(_, cap)| cap)
+}
+
+pub(crate) fn seat_prose_budget(
+    global_dir: &Path,
+    settings: &Settings,
+    environ: &BTreeMap<String, String>,
+    seat: Option<&str>,
+) -> Option<usize> {
+    let words: Vec<(String, usize)> = setting(settings, "inject.prose_budget_by")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|w| w.split_once('='))
+        .filter_map(|(k, v)| Some((k.trim().to_ascii_lowercase(), v.trim().parse::<usize>().ok().filter(|n| *n > 0)?)))
+        .collect();
+    let named = |name: &str| {
+        let name = name.trim().to_ascii_lowercase();
+        words.iter().find(|(k, _)| !name.is_empty() && *k == name).map(|(_, n)| *n)
+    };
+    seat.and_then(named)
+        .or_else(|| environ.get("FLEET_MODEL_ID").and_then(|m| named(m)))
+        .or_else(|| environ.get("FLEET_MODEL_FAMILY").and_then(|m| named(m)))
+        .or_else(|| {
+            seat_window_tokens(global_dir, settings, environ, seat).map(|w| window_cap(settings, Some(w), usize::MAX))
+        })
+        .filter(|n| *n > 0 && *n != usize::MAX)
 }
 
 /// Whether this prompt runs under the lean profile (`FLEET_PROFILE=lean`, else `<home>/.fab/_global/profile` == "lean").

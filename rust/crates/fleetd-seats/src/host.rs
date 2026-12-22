@@ -4343,13 +4343,18 @@ pub mod tmux {
     use super::*;
     use crate::clock::{self, SharedClock};
 
+    /// A pane is matched by the SESSION the process sits in (`leader`, the walk's own stat read), not by the process's
+    /// pid: on tmux the pane runs a shell that leads the session and the seat's claude is a descendant of it in that
+    /// same session, so a leader-pid match names no pane for the seat's own process. A pid that leads no session
+    /// matches only a pane whose leader is that pid, as before.
+    ///
     /// The list is read at first use, not at construction, so the resolver holds only `Vec<Pane>` — plain
     /// `Send + Sync` data — and never the pane host itself, whose `dyn PaneHost` is not `Sync` (the census
     /// walk shares the resolver across threads). It is read lazily because a walk that meets no process
     /// needing it (every environ carries `ORCA_TERMINAL_HANDLE`, as under Orca) must ask the host for no
     /// pane: the zero-pane-host-calls tooth (`duty2_state_trust_dialog`) reads construction-time lists as
     /// calls.
-    pub fn census_pane_resolver(global: &std::path::Path, state_root: &std::path::Path) -> Option<std::sync::Arc<dyn Fn(i32) -> Option<String> + Send + Sync>> {
+    pub fn census_pane_resolver(global: &std::path::Path, state_root: &std::path::Path) -> Option<crate::census::PaneResolver> {
         // The pane list is read lazily, at the resolver's first pid — not at construction — so a walk that
         // meets no process needing it (every environ carries `ORCA_TERMINAL_HANDLE`, as under Orca) asks the
         // host for no pane: the zero-pane-host-calls tooth (`duty2_state_trust_dialog`) reads a
@@ -4367,14 +4372,15 @@ pub mod tmux {
         let global = global.to_path_buf();
         let state_root = state_root.to_path_buf();
         let panes: std::sync::OnceLock<Vec<Pane>> = std::sync::OnceLock::new();
-        Some(std::sync::Arc::new(move |pid: i32| {
+        Some(std::sync::Arc::new(move |pid: i32, session: Option<i32>| {
             let panes = panes.get_or_init(|| {
                 let duty = crate::duty::DutyHostSettings { global: &global, state_root: &state_root };
                 super::host_of(&duty, &name).ok().and_then(|h| h.list(None).ok()).unwrap_or_default()
             });
+            let want = session.unwrap_or(pid);
             panes
                 .iter()
-                .find(|pane| pane.alive && pane.leader == Some(i64::from(pid)))
+                .find(|pane| pane.alive && pane.leader == Some(i64::from(want)))
                 .map(|pane| pane.handle.clone())
         }))
     }
@@ -4611,6 +4617,15 @@ pub mod tmux {
         }))
     }
 
+    /// The session leader of `pid`, from `/proc/<pid>/stat`'s session field (field 6, after the comm's own
+    /// parenthesised name). `None` when the pid has no stat to read, and the caller keeps what it had.
+    fn session_of(pid: i64) -> Option<i64> {
+        // fail-open-allow: a pid with no readable stat (gone, or another user's) keeps tmux's own pane_pid as the leader
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(3)?.parse::<i64>().ok().filter(|sid| *sid > 0)
+    }
+
     impl PaneHost for Tmux {
         fn name(&self) -> &str {
             "tmux"
@@ -4820,6 +4835,8 @@ pub mod tmux {
             }
         }
 
+        /// `exec` preserves both pid and session. Only a local pane's pid can be resolved in this host's
+        /// `/proc`. For an SSH reply or an unreadable local stat, keep the pid tmux listed.
         fn list_rows(&self, out: &str) -> Result<Vec<Pane>, HostError> {
             let now = self.clock.now();
             let mut rows = Vec::new();
@@ -4834,7 +4851,11 @@ pub mod tmux {
                 if !seen.insert(row.handle.clone()) {
                     continue;
                 }
-                rows.push(row);
+                let leader = match self.node {
+                    None => row.leader.and_then(session_of).or(row.leader),
+                    Some(_) => row.leader,
+                };
+                rows.push(Pane { leader, ..row });
             }
             Ok(rows)
         }
@@ -5553,6 +5574,14 @@ pub mod keys {
 
     pub fn is_turn_ending(name: &str) -> bool {
         TURN_ENDING.contains(&name_of(name).as_str())
+    }
+
+    /// The one turn-ending key a CLI's own question takes: Escape dismisses the question (Claude Code's exit dialog backs out
+    /// with the exit not taken), and no turn runs while it shows.
+    pub const DISMISS: &str = "esc";
+
+    pub fn refused_here(name: &str, at_question: bool) -> bool {
+        is_turn_ending(name) && !(at_question && name_of(name) == DISMISS)
     }
 
     /// One byte, one character (`keys.text_of`, latin-1): 0x02 goes back on the wire as 0x02, never two UTF-8 bytes.

@@ -777,6 +777,12 @@ fn load_outcomes_checkpoint(
 pub struct Outcomes {
     want: usize,
     cursors: HashMap<PathBuf, CursorEntry>,
+    /// `(dev, ino) -> path of the cursor entry that owns this inode`. Multi-profile homes symlink
+    /// `<profile>/projects` to one shared tree, so the same transcript is read through diverging
+    /// path aliases; aliasing each `(dev, ino)` back to its owning path lets every alias resume
+    /// the same cursor (O(delta)) instead of missing on the uncanonicalized `PathBuf` key and
+    /// re-running a cold full `budget` scan.
+    inode_owners: HashMap<(u64, u64), PathBuf>,
     checkpoint: Option<PathBuf>,
     dirty: bool,
     touch: u64,
@@ -790,6 +796,7 @@ impl Outcomes {
         Self {
             want,
             cursors: HashMap::new(),
+            inode_owners: HashMap::new(),
             checkpoint: None,
             dirty: false,
             touch: 0,
@@ -799,17 +806,95 @@ impl Outcomes {
         }
     }
 
+    /// Remember that `(dev, ino)` is owned by the cursor at `owner`.
+    fn note_inode_owner(&mut self, dev: u64, ino: u64, owner: &Path) {
+        self.inode_owners.insert((dev, ino), owner.to_path_buf());
+    }
+
+    /// Forget the cursor at `path` and its inode ownership if `path` currently owns it.
+    fn drop_cursor(&mut self, path: &Path) -> bool {
+        let Some(removed) = self.cursors.remove(path) else {
+            return false;
+        };
+        if self
+            .inode_owners
+            .get(&(removed.dev, removed.ino))
+            .map(PathBuf::as_path)
+            == Some(path)
+        {
+            self.inode_owners.remove(&(removed.dev, removed.ino));
+        }
+        true
+    }
+
+    /// Drop every cursor (and `whole` flag) whose inode is `(dev, ino)`, including alias paths
+    /// that share the inode with `path`. Returns whether any cursor was dropped.
+    fn drop_inodes(&mut self, dev: u64, ino: u64) -> bool {
+        let before = self.cursors.len();
+        self.cursors.retain(|p, c| {
+            let same = c.dev == dev && c.ino == ino;
+            if same {
+                self.whole.remove(p);
+            }
+            !same
+        });
+        self.inode_owners.remove(&(dev, ino));
+        self.cursors.len() != before
+    }
+
     fn with_checkpoint(mut self, checkpoint: PathBuf) -> Self {
-        self.cursors = load_outcomes_checkpoint(&checkpoint, self.want).unwrap_or_default();
+        use std::collections::hash_map::Entry;
+
+        let loaded = load_outcomes_checkpoint(&checkpoint, self.want).unwrap_or_default();
+        // A legacy checkpoint can have one saved history per path, even when
+        // several paths name the same inode. Identical histories can share a
+        // cursor. For disagreements neither offset nor path orders freshness;
+        // leave the inode uncached so the next read scans the transcript once.
+        let mut by_inode: HashMap<(u64, u64), Option<(PathBuf, CursorEntry)>> =
+            HashMap::with_capacity(loaded.len());
+        let mut needs_save = false;
+        for (path, entry) in loaded {
+            match by_inode.entry((entry.dev, entry.ino)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Some((path, entry)));
+                }
+                Entry::Occupied(mut slot) => {
+                    needs_save = true;
+                    match slot.get_mut() {
+                        Some((cur_path, cur)) if cur.same_cursor(&entry) => {
+                            if path < *cur_path {
+                                *cur_path = path;
+                            }
+                        }
+                        ambiguous => *ambiguous = None,
+                    }
+                }
+            }
+        }
+        self.cursors.clear();
+        self.inode_owners.clear();
+        for (key, saved) in by_inode {
+            if let Some((path, entry)) = saved {
+                self.inode_owners.insert(key, path.clone());
+                self.cursors.insert(path, entry);
+            }
+        }
         self.checkpoint = Some(checkpoint);
-        self.dirty = false;
+        self.dirty = needs_save;
         self
     }
 
-    /// Drop what is held of `path`: the next read of it is cold.
+    /// Drop what is held of `path` (and any alias sharing its inode): the next read of it is cold.
     fn forget(&mut self, path: &Path) {
         self.whole.remove(path);
-        if self.cursors.remove(path).is_some() {
+        let mut dropped = self.drop_cursor(path);
+        // fail-open-allow: best-effort alias inode invalidation; `path`'s own cursor is already dropped and an unreadable path cannot resume.
+        if let Ok(st) = fs::symlink_metadata(path) {
+            if st.file_type().is_file() && self.drop_inodes(st.dev(), st.ino()) {
+                dropped = true;
+            }
+        }
+        if dropped {
             self.dirty = true;
         }
     }
@@ -818,7 +903,7 @@ impl Outcomes {
         let fh = match open_no_follow(path, fs::OpenOptions::new().read(true), true) {
             Ok(f) => f,
             Err(_) => {
-                if self.cursors.remove(path).is_some() {
+                if self.drop_cursor(path) {
                     self.dirty = true;
                 }
                 self.whole.remove(path);
@@ -826,14 +911,14 @@ impl Outcomes {
             }
         };
         let Ok(st) = fh.metadata() else {
-            if self.cursors.remove(path).is_some() {
+            if self.drop_cursor(path) {
                 self.dirty = true;
             }
             self.whole.remove(path);
             return Vec::new();
         };
         if !st.is_file() {
-            if self.cursors.remove(path).is_some() {
+            if self.drop_cursor(path) {
                 self.dirty = true;
             }
             self.whole.remove(path);
@@ -842,6 +927,48 @@ impl Outcomes {
         let dev = st.dev();
         let ino = st.ino();
         let size = st.size();
+
+        // If `path` already holds a cursor for a different inode (file rotated/replaced at `path`),
+        // release that stale path->old_inode binding first so `inode_owners` never keeps a dangling
+        // pointer to `path` and so we can still adopt a sibling cursor for the new `(dev, ino)`.
+        if self
+            .cursors
+            .get(path)
+            .is_some_and(|held| held.dev != dev || held.ino != ino)
+        {
+            self.drop_cursor(path);
+            self.whole.remove(path);
+            self.dirty = true;
+        }
+
+        // Resolve the cursor for this inode across symlinked profile aliases: `path` may hold no
+        // cursor of its own while a sibling alias path holds the same `(dev, ino)` cursor. When
+        // that happens, adopt the sibling's entry (and `whole` flag) under `path` so every alias
+        // resumes the same cursor (O(delta)) instead of triggering a cold full scan per alias.
+        if !self.cursors.contains_key(path) {
+            let adopted = self
+                .inode_owners
+                .get(&(dev, ino))
+                .cloned()
+                .and_then(|owner| {
+                    let entry = self.cursors.remove(owner.as_path())?;
+                    if entry.dev == dev && entry.ino == ino {
+                        Some((owner, entry))
+                    } else {
+                        self.cursors.insert(owner, entry);
+                        None
+                    }
+                });
+            if let Some((owner, entry)) = adopted {
+                if let Some(whole) = self.whole.remove(owner.as_path()) {
+                    self.whole.insert(path.to_path_buf(), whole);
+                }
+                self.cursors.insert(path.to_path_buf(), entry);
+                self.note_inode_owner(dev, ino, path);
+            } else {
+                return self.cold_scan(&fh, path, dev, ino, size, budget);
+            }
+        }
 
         let valid_resume = self.cursors.get(path).is_some_and(|held| {
             held.dev == dev
@@ -864,6 +991,7 @@ impl Outcomes {
                 let changed = !next.same_cursor(&held);
                 let rows = next.rows.clone();
                 self.cursors.insert(path.to_path_buf(), next);
+                self.note_inode_owner(dev, ino, path);
                 if changed {
                     self.dirty = true;
                 }
@@ -871,8 +999,26 @@ impl Outcomes {
             }
         }
 
-        let end = Self::line_end_file(&fh, size, budget as u64);
-        let Some(tail_hash) = tail_hash_at(&fh, end) else {
+        // The held cursor is stale (truncated, rotated, rewritten, or tail mismatch): drop every
+        // cursor for this inode and re-scan cold once.
+        if self.drop_inodes(dev, ino) {
+            self.dirty = true;
+        }
+        self.cold_scan(&fh, path, dev, ino, size, budget)
+    }
+
+    /// Cold full-window scan of `path` up to `size`, storing the fresh cursor under `path`.
+    fn cold_scan(
+        &mut self,
+        fh: &File,
+        path: &Path,
+        dev: u64,
+        ino: u64,
+        size: u64,
+        budget: usize,
+    ) -> Vec<BoundaryRow> {
+        let end = Self::line_end_file(fh, size, budget as u64);
+        let Some(tail_hash) = tail_hash_at(fh, end) else {
             return Vec::new();
         };
         let (mut got, complete) = auto_compactions(path, self.want, None, budget, Some(end));
@@ -893,7 +1039,15 @@ impl Outcomes {
             .get(path)
             .is_none_or(|prev| !prev.same_cursor(&next));
         let rows = next.rows.clone();
+        if self
+            .cursors
+            .get(path)
+            .is_some_and(|prev| prev.dev != dev || prev.ino != ino)
+        {
+            self.drop_cursor(path);
+        }
         self.cursors.insert(path.to_path_buf(), next);
+        self.note_inode_owner(dev, ino, path);
         if changed {
             self.dirty = true;
         }
@@ -981,6 +1135,11 @@ impl Outcomes {
     fn prune_and_bound(&mut self) {
         self.cursors
             .retain(|path, _| fs::symlink_metadata(path).is_ok());
+        self.inode_owners.retain(|&(dev, ino), owner| {
+            self.cursors
+                .get(owner.as_path())
+                .is_some_and(|c| c.dev == dev && c.ino == ino)
+        });
         if self.cursors.len() <= MAX_OUTCOMES_CURSORS {
             return;
         }
@@ -992,7 +1151,7 @@ impl Outcomes {
         by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let drop_n = self.cursors.len() - MAX_OUTCOMES_CURSORS;
         for (_, path) in by_age.into_iter().take(drop_n) {
-            self.cursors.remove(&path);
+            self.drop_cursor(&path);
             self.whole.remove(&path);
         }
     }
@@ -1791,7 +1950,7 @@ impl PrecomputeRefresher {
                 }
             }
         }
-        if self.setting_bool("precompute.force_all_homes", true) {
+        if self.setting_bool("precompute.force_all_homes", false) {
             if state.covered.is_none() {
                 state.covered = Some(self.coverage());
             }
@@ -1830,7 +1989,7 @@ impl PrecomputeRefresher {
                 candidates.push(PathBuf::from(h));
             }
         }
-        if self.setting_bool("precompute.force_all_homes", true) {
+        if self.setting_bool("precompute.force_all_homes", false) {
             if let Some(cov) = &state.covered {
                 for h in cov.keys() {
                     candidates.push(PathBuf::from(h));
@@ -2122,7 +2281,7 @@ impl PrecomputeRefresher {
         self.sweep_scratch(now);
         let force = self.words("precompute.force_flags");
         let mut st = self.read_state_cached(state);
-        state.covered = if self.setting_bool("precompute.force_all_homes", true) {
+        state.covered = if self.setting_bool("precompute.force_all_homes", false) {
             Some(self.coverage())
         } else {
             Some(BTreeMap::new())
@@ -3033,7 +3192,7 @@ impl PrecomputeRefresher {
 
     pub fn dry_run(&self, now: f64) -> JsonMap {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.covered = if self.setting_bool("precompute.force_all_homes", true) {
+        state.covered = if self.setting_bool("precompute.force_all_homes", false) {
             Some(self.coverage())
         } else {
             Some(BTreeMap::new())
@@ -3098,7 +3257,7 @@ impl PrecomputeRefresher {
             join_or_none("precompute.seats"),
             join_or_none("precompute.proxy_seats"),
             join_or_none("precompute.exclude_seats"),
-            if self.setting_bool("precompute.force_all_homes", true) {
+            if self.setting_bool("precompute.force_all_homes", false) {
                 "on"
             } else {
                 "off"
@@ -3217,7 +3376,7 @@ impl PrecomputeRefresher {
             ParsedCmd::Status { as_json } => {
                 let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 state.stamps.clear();
-                state.covered = if self.setting_bool("precompute.force_all_homes", true) {
+                state.covered = if self.setting_bool("precompute.force_all_homes", false) {
                     Some(self.coverage())
                 } else {
                     Some(BTreeMap::new())
@@ -4744,6 +4903,137 @@ mod tests {
         assert!(o_ev.read(&vanished, DEFAULT_TAIL_BYTES).is_empty());
         o_ev.save_if_dirty();
         assert!(!load_outcomes_checkpoint(&ckpt, STATUS_WINDOW).unwrap().contains_key(&vanished));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outcomes_inode_aliasing_prunes_rotates_dedupes_checkpoint_and_forgets() {
+        let dir = tmp_dir("outcomes-inode-qc");
+        let shared = dir.join("shared/projects/proj");
+        fs::create_dir_all(&shared).unwrap();
+        let real_a = shared.join("a.jsonl");
+        let real_b = shared.join("b.jsonl");
+        let line1 = compact_line("2027-01-15T08:00:00Z", true, 1000);
+        let line2 = compact_line("2027-01-15T09:00:00Z", false, 2000);
+        fs::write(&real_a, format!("{line1}{line2}")).unwrap();
+        fs::write(&real_b, &line1).unwrap();
+
+        let p1 = dir.join("p1");
+        let p2 = dir.join("p2");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+        std::os::unix::fs::symlink(dir.join("shared/projects"), p1.join("projects")).unwrap();
+        std::os::unix::fs::symlink(dir.join("shared/projects"), p2.join("projects")).unwrap();
+        let alias1_a = p1.join("projects/proj/a.jsonl");
+        let alias2_a = p2.join("projects/proj/a.jsonl");
+
+        // 1. Alias adoption transfers `whole` flag and keeps `inode_owners` 1:1 with `cursors`.
+        let mut o = Outcomes::new(STATUS_WINDOW);
+        assert_eq!(o.read(&alias1_a, DEFAULT_TAIL_BYTES).len(), 2);
+        assert_eq!(o.whole.get(&alias1_a), Some(&true));
+        let bytes_before = o.bytes_read;
+        assert_eq!(o.read(&alias2_a, DEFAULT_TAIL_BYTES).len(), 2);
+        assert_eq!(o.bytes_read, bytes_before, "alias adoption at rest must read 0 bytes");
+        assert_eq!(o.whole.get(&alias2_a), Some(&true), "alias adoption must preserve `whole`");
+        assert_eq!(o.cursors.len(), 1);
+        assert_eq!(o.inode_owners.len(), 1);
+
+        // 2. `forget(&alias1_a)` invalidates cursor even while `alias2_a` owns the inode.
+        o.forget(&alias1_a);
+        assert!(o.cursors.is_empty());
+        assert!(o.inode_owners.is_empty());
+        let bytes_after_forget = o.bytes_read;
+        assert_eq!(o.read(&alias1_a, DEFAULT_TAIL_BYTES).len(), 2);
+        assert!(o.bytes_read > bytes_after_forget, "forget via non-owning alias must force cold read");
+
+        // 3. `prune_and_bound` actually removes dead `inode_owners` entries when files disappear.
+        let ephemeral = shared.join("ephemeral.jsonl");
+        fs::write(&ephemeral, &line1).unwrap();
+        assert_eq!(o.read(&ephemeral, DEFAULT_TAIL_BYTES).len(), 1);
+        assert_eq!(o.inode_owners.len(), 2);
+        fs::remove_file(&ephemeral).unwrap();
+        o.prune_and_bound();
+        assert_eq!(o.cursors.len(), 1);
+        assert_eq!(o.inode_owners.len(), 1, "prune_and_bound must prune dead inode_owners");
+
+        // 4. Rotation at `path_x` cleans stale `(old_dev, old_ino) -> path_x` so an alias to the
+        //    old inode cannot steal `path_x`'s new cursor, and `path_x` adopts a sibling cursor
+        //    if the new inode is already tracked.
+        let path_x = dir.join("x.jsonl");
+        let old_hardlink = dir.join("x-old-hardlink.jsonl");
+        fs::write(&path_x, &line1).unwrap();
+        fs::hard_link(&path_x, &old_hardlink).unwrap();
+        let old_meta = fs::metadata(&path_x).unwrap();
+        assert_eq!(o.read(&path_x, DEFAULT_TAIL_BYTES).len(), 1);
+        // Replace `path_x` atomically with a new inode that already has a cursor via `real_b`.
+        assert_eq!(o.read(&real_b, DEFAULT_TAIL_BYTES).len(), 1);
+        let bytes_before_rot = o.bytes_read;
+        fs::remove_file(&path_x).unwrap();
+        fs::hard_link(&real_b, &path_x).unwrap();
+        assert_eq!(o.read(&path_x, DEFAULT_TAIL_BYTES).len(), 1);
+        assert_eq!(
+            o.bytes_read, bytes_before_rot,
+            "rotated path landing on an already-tracked inode must adopt sibling cursor"
+        );
+        assert!(
+            !o.inode_owners.contains_key(&(old_meta.dev(), old_meta.ino())),
+            "old inode ownership must not remain dangling on rotated path"
+        );
+        // Reading the old hardlink must NOT clobber `path_x`'s cursor for `real_b`.
+        let new_meta = fs::metadata(&path_x).unwrap();
+        assert_eq!(o.read(&old_hardlink, DEFAULT_TAIL_BYTES).len(), 1);
+        assert_eq!(
+            o.inode_owners.get(&(new_meta.dev(), new_meta.ino())),
+            Some(&path_x),
+            "reading old inode alias must not clobber rotated path's new cursor"
+        );
+
+        // 5. The farther legacy cursor is not necessarily the fresher history.
+        //    Recover the rows from the transcript once, then reuse the same cursor under either alias.
+        let ckpt = dir.join(".state").join(OUTCOMES_STATE);
+        fs::create_dir_all(ckpt.parent().unwrap()).unwrap();
+        let st_a = fs::metadata(&real_a).unwrap();
+        let fh_a = fs::File::open(&real_a).unwrap();
+        let off_low = line1.len() as u64;
+        let off_high = st_a.size();
+        let hash_low = tail_hash_at(&fh_a, off_low).unwrap();
+        let hash_high = tail_hash_at(&fh_a, off_high).unwrap();
+        let legacy_doc = serde_json::json!({
+            "schema": OUTCOMES_CKPT_SCHEMA,
+            "want": STATUS_WINDOW,
+            "cursors": {
+                alias1_a.to_string_lossy(): {
+                    "dev": st_a.dev(),
+                    "ino": st_a.ino(),
+                    "offset": off_low,
+                    "tail_hash": format!("{hash_low:016x}"),
+                    "rows": [{"at": 1_800_000_000.0, "auto": true, "precomputed": true, "ms": 1000.0}]
+                },
+                alias2_a.to_string_lossy(): {
+                    "dev": st_a.dev(),
+                    "ino": st_a.ino(),
+                    "offset": off_high,
+                    "tail_hash": format!("{hash_high:016x}"),
+                    "rows": [
+                        {"at": 1_800_000_000.0, "auto": true, "precomputed": true, "ms": 9000.0},
+                        {"at": 1_800_003_600.0, "auto": true, "precomputed": false, "ms": 2000.0}
+                    ]
+                }
+            }
+        });
+        fs::write(&ckpt, serde_json::to_vec(&legacy_doc).unwrap()).unwrap();
+        let expected = Outcomes::new(STATUS_WINDOW).read(&real_a, DEFAULT_TAIL_BYTES);
+        assert_eq!(expected.len(), 2);
+        let mut o_ckpt = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        assert_eq!(o_ckpt.read(&alias1_a, DEFAULT_TAIL_BYTES), expected);
+        let bytes_after_recovery = o_ckpt.bytes_read;
+        assert_eq!(o_ckpt.read(&alias2_a, DEFAULT_TAIL_BYTES), expected);
+        assert_eq!(o_ckpt.bytes_read, bytes_after_recovery, "a second alias must not rescan");
+        o_ckpt.save_if_dirty();
+        let mut restarted = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt);
+        assert_eq!(restarted.read(&alias1_a, DEFAULT_TAIL_BYTES), expected);
+        assert_eq!(restarted.bytes_read, 0, "the repaired checkpoint must stay warm on restart");
 
         let _ = fs::remove_dir_all(&dir);
     }

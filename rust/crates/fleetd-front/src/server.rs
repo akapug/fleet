@@ -36,6 +36,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// A line about the settings or the console: standard error, and the terminal of a start by hand.
+macro_rules! say {
+    ($($words:tt)*) => { fleetd_infra::hand_start::say(&format!($($words)*)) };
+}
+
 /// The protocol version this front speaks (client/PROTOCOL.md: v1).
 pub const PROTO: u64 = 1;
 pub const SERVER: &str = "fleetd/0.1";
@@ -522,6 +527,7 @@ pub(crate) struct WebStackSlots {
     pub(crate) phone_door: Arc<Mutex<Option<fleetd_bones::stack_pass::hub::PhoneDoorStatus>>>,
     pub(crate) console_pages: Arc<OnceLock<fleetd_bones::stack_pass::hub::ConsolePagesRead>>,
     pub(crate) tailnet_rebind: Arc<OnceLock<TailnetRebinder>>,
+    pub(crate) repeat_tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
 }
 
 mod owner_peer;
@@ -563,7 +569,7 @@ fn bind_lan(settings: &ConsoleSettings) -> Option<(IpAddr, TcpListener)> {
     }) {
         Ok(bound) => Some(bound),
         Err(e) => {
-            eprintln!("fleetd: console not served on the LAN ({e}): setting console.lan_name");
+            say!("fleetd: console not served on the LAN ({e}): setting console.lan_name");
             None
         }
     }
@@ -573,7 +579,7 @@ fn start_lan(console: &Arc<Console>, ip: IpAddr, listener: TcpListener) -> Optio
     let handle = match start_console_http(listener, Arc::clone(console), ListenerKind::Lan) {
         Ok(handle) => handle,
         Err(e) => {
-            eprintln!("fleetd: console not served on the LAN ({e}): setting console.lan_name");
+            say!("fleetd: console not served on the LAN ({e}): setting console.lan_name");
             return None;
         }
     };
@@ -581,12 +587,12 @@ fn start_lan(console: &Arc<Console>, ip: IpAddr, listener: TcpListener) -> Optio
     let port = console.settings().port;
     let mdns = match MdnsName::publish("avahi-publish", name, ip) {
         Ok(publisher) => {
-            eprintln!("fleetd: console http://{name}:{port}/ (LAN, signed-in owner only)");
+            say!("fleetd: console http://{name}:{port}/ (LAN, signed-in owner only)");
             Some(publisher)
         }
         Err(e) => {
-            eprintln!("fleetd: {name} not published over mDNS (avahi-publish: {e})");
-            eprintln!("fleetd: console http://{ip}:{port}/ (LAN, signed-in owner only)");
+            say!("fleetd: {name} not published over mDNS (avahi-publish: {e})");
+            say!("fleetd: console http://{ip}:{port}/ (LAN, signed-in owner only)");
             None
         }
     };
@@ -645,14 +651,14 @@ fn start_web_listeners(
     let overrides = match read_settings_map(global) {
         Ok(map) => map,
         Err(e) => {
-            eprintln!("fleetd: console settings unreadable ({e}); using defaults");
+            say!("fleetd: console settings unreadable ({e}); using defaults");
             Map::new()
         }
     };
     let mut console_settings = ConsoleSettings::default();
     console_settings.apply_overrides(&overrides);
     for refused in console_settings.refuse_bad_names() {
-        eprintln!("fleetd: console name refused ({refused})");
+        say!("fleetd: console name refused ({refused})");
     }
     let mut door_settings = OwnerDoorSettings {
         state_root: state_root.to_path_buf(),
@@ -679,7 +685,7 @@ fn start_web_listeners(
                     Some(listener)
                 }
                 Err(e) => {
-                    eprintln!(
+                    say!(
                         "fleetd: console not served on {}:{} ({e}): settings web.bind, console.port",
                         console_settings.bind_host, console_settings.port
                     );
@@ -687,7 +693,7 @@ fn start_web_listeners(
                 }
             },
             Err(e) => {
-                eprintln!(
+                say!(
                     "fleetd: console not served on {}:{} ({e}): settings web.bind, console.port",
                     console_settings.bind_host, console_settings.port
                 );
@@ -713,7 +719,14 @@ fn start_web_listeners(
         store = store.with_seat_verb(verb);
     }
     let decisions = Arc::new(store);
-    let backend = Arc::new(ConsoleDoorBackend::new(Arc::clone(&decisions)));
+    let repeat_tasks: Option<Arc<fleetd_tasks::Tasks>> = web_slots
+        .as_ref()
+        .and_then(|slots| slots.repeat_tasks.get().cloned());
+    let mut backend = ConsoleDoorBackend::new(Arc::clone(&decisions));
+    if let Some(repeat_tasks) = repeat_tasks.clone() {
+        backend = backend.with_tasks(repeat_tasks);
+    }
+    let backend = Arc::new(backend);
     let door = Arc::new(
         OwnerDoor::new_unpublished(door_settings, backend.clone())
             .map_err(|e| format!("owner door init: {e}"))?,
@@ -725,7 +738,7 @@ fn start_web_listeners(
         let raw_tailnet_bind = console_settings.tailnet_bind.clone();
         let mut tailnet_refused = None;
         if let Err(e) = console_settings.validate_tailnet_overrides(&overrides) {
-            eprintln!("fleetd: console not served on the tailnet (refused: {e})");
+            say!("fleetd: console not served on the tailnet (refused: {e})");
             tailnet_refused = Some(format!("refused: {e}"));
             console_settings.tailnet_bind.clear();
             console_settings.tailnet_peers.clear();
@@ -734,7 +747,12 @@ fn start_web_listeners(
         let room_rows_cap = (console_settings.max_memo_entries, console_settings.json_cache_max_bytes.min(32 * 1024 * 1024));
         let fleet_settings: Arc<dyn fleetd_seats::host::Settings + Send + Sync> = Arc::new(FleetSettings::new(global, state_root));
         let seat_health = bones.map(|b| bones_health_reader(b, Arc::clone(identities)));
-        let chat_page = Arc::new(ChatPage::with_settings_root(chat_dir, state_root, global).with_room_rows_cap(room_rows_cap.0, room_rows_cap.1));
+        let mut chat_page =
+            ChatPage::with_settings_root(chat_dir, state_root, global).with_room_rows_cap(room_rows_cap.0, room_rows_cap.1);
+        if let Some(repeat_tasks) = repeat_tasks {
+            chat_page = chat_page.with_tasks(repeat_tasks);
+        }
+        let chat_page = Arc::new(chat_page);
         let console = match Console::try_new(
             state_root.to_path_buf(),
             console_settings,
@@ -787,8 +805,6 @@ fn start_web_listeners(
             None => console,
         };
         let tailnet_name = console.tailnet_door().and_then(|td| tailnet_dns_name(td.bind_ip));
-        // A viewer is not an owner. Read the effective list on use, including
-        // first enrollment and revocation. Skip daemon and Fab reads until opt-in.
         let console = match console.tailnet_door().map(|td| td.bind_ip) {
             Some(bind) => {
                 let global = global.to_path_buf();
@@ -799,12 +815,22 @@ fn start_web_listeners(
                     let raw = read_settings_map(&global).ok()?;
                     let now = fleetd_infra::time::UtcTimestamp::now()?.as_unix_f64();
                     let current = crate::settings::until_view(&raw, now);
-                    if current.get("console.owner_devices")?.as_array()?.is_empty() { return None; }
+                    let hand_listed = current.get("console.owner_devices").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+                    let owner_logins = current.get("console.owner_logins").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+                    if !hand_listed && !owner_logins { return None; }
                     let mut settings = ConsoleSettings::default();
                     settings.apply_overrides(&current);
                     settings.validate_tailnet_overrides(&current).ok()?;
-                    if !settings.tailnet_peers.contains(&peer.ip()) || settings.tailnet_bind.parse::<IpAddr>().ok()? != bind { return None; }
-                    let identity = owner_peer::identity(peer, bind, limit, timeout)?;
+                    if settings.tailnet_bind.parse::<IpAddr>().ok()? != bind { return None; }
+                    if !settings.tailnet_peers.contains(&peer.ip()) && !owner_logins { return None; }
+                    let identity = match owner_peer::identity(peer, bind, limit, timeout) {
+                        Some(identity) => identity,
+                        None => {
+                            return Some(fleetd_console::http::unidentified(
+                                "the tailnet daemon could not identify this device (unreachable, a tagged node, or not answerable)",
+                            ));
+                        }
+                    };
                     let workers = crate::fab_share::registered_worker_names(&global, &current, rows, timeout)?;
                     fleetd_console::http::OwnerDevice::verified(&current, &workers, identity)
                 }))
@@ -838,6 +864,14 @@ fn start_web_listeners(
             let console = Arc::downgrade(&console);
             console_duty.bind_goal(std::sync::Arc::new(move || console.upgrade().map_or(serde_json::Value::Null, |c| c.goal_card())));
         }
+        {
+            let console_s = Arc::downgrade(&console);
+            chat_page.bind_scoreboard(std::sync::Arc::new(move || console_s.upgrade().map_or(serde_json::Value::Null, |c| c.goal_card())));
+            let console_b = Arc::downgrade(&console);
+            chat_page.bind_briefing(std::sync::Arc::new(move || {
+                console_b.upgrade().map_or_else(fleetd_console::VoiceBriefing::default, |c| c.voice_briefing())
+            }));
+        }
         let handle = match start_console_http(listener, Arc::clone(&console), ListenerKind::Loopback) {
             Ok(handle) => handle,
             Err(e) => {
@@ -846,13 +880,21 @@ fn start_web_listeners(
                 return Err(format!("console start: {e}"));
             }
         };
-        eprintln!("fleetd: console {}", console.settings().url());
+        crate::startlog::console(&console.settings().url());
         if let Some(slots) = web_slots {
             let weak_console = Arc::downgrade(&console);
             let _ = slots.console_pages.set(Arc::new(move || {
                 let c = weak_console.upgrade()?;
                 let times = c.metrics().page_times(c.settings());
                 let over = c.metrics().overweight();
+                let reads = c.metrics().page_reads();
+                let sample_reads = |page: &str| {
+                    reads.get(page).map(|r| fleetd_bones::stack_pass::hub::ConsolePageReads {
+                        bytes: r.bytes,
+                        measured: r.measured,
+                        unmeasured: r.unmeasured,
+                    })
+                };
                 let mut rows: Vec<fleetd_bones::stack_pass::hub::ConsolePageSample> = times
                     .into_iter()
                     .map(|(page, t)| {
@@ -860,24 +902,42 @@ fn start_web_listeners(
                             .get(&page)
                             .map(|m| m.iter().map(|(k, e)| format!("{k} {} > {}", e.actual, e.budget)).collect())
                             .unwrap_or_default();
+                        let reads = sample_reads(&page);
                         fleetd_bones::stack_pass::hub::ConsolePageSample {
                             page,
                             draws: t.draws,
                             p50_ms: t.p50_ms,
                             p95_ms: t.p95_ms,
                             overweight,
+                            reads,
                         }
                     })
                     .collect();
                 for (page, m) in over {
                     if !rows.iter().any(|r| r.page == page) {
                         let overweight = m.into_iter().map(|(k, e)| format!("{k} {} > {}", e.actual, e.budget)).collect();
+                        let reads = sample_reads(&page);
                         rows.push(fleetd_bones::stack_pass::hub::ConsolePageSample {
                             page,
                             draws: 0,
                             p50_ms: None,
                             p95_ms: None,
                             overweight,
+                            reads,
+                        });
+                    }
+                }
+                // A page key with reads but no timing yet (fill thread beat the first draw's note, or a
+                // part key) still reports its bytes; `draws: 0` keeps it out of the bar's judgement.
+                for page in reads.keys() {
+                    if !rows.iter().any(|r| r.page == *page) {
+                        rows.push(fleetd_bones::stack_pass::hub::ConsolePageSample {
+                            page: page.clone(),
+                            draws: 0,
+                            p50_ms: None,
+                            p95_ms: None,
+                            overweight: Vec::new(),
+                            reads: sample_reads(page),
                         });
                     }
                 }
@@ -894,9 +954,9 @@ fn start_web_listeners(
                 .and_then(|tl| start_console_http(tl, Arc::clone(&console), ListenerKind::Tailnet))
             {
                 Ok(th) => {
-                    eprintln!("fleetd: console http://{addr}/ (tailnet)");
+                    say!("fleetd: console http://{addr}/ (tailnet)");
                     if let Some(name) = &tailnet_name {
-                        eprintln!("fleetd: console http://{name}:{bound_port}/ (tailnet)");
+                        say!("fleetd: console http://{name}:{bound_port}/ (tailnet)");
                     }
                     phone_status = fleetd_bones::stack_pass::hub::PhoneDoorStatus::Bound {
                         addr,
@@ -905,7 +965,7 @@ fn start_web_listeners(
                     Some(th)
                 }
                 Err(e) => {
-                    eprintln!(
+                    say!(
                         "fleetd: console not served on the tailnet ({e}): settings console.tailnet_bind, console.tailnet_peers"
                     );
                     phone_status = fleetd_bones::stack_pass::hub::PhoneDoorStatus::Failed { addr, why: e.to_string() };
@@ -922,32 +982,32 @@ fn start_web_listeners(
                     Ok(config) => match bind_tailnet(td.bind_ip, tls_port) {
                         Ok(tl) => match start_console_tls_http(tl, Arc::clone(&console), ListenerKind::TailnetTls, config) {
                             Ok(th) => {
-                                eprintln!("fleetd: console https://{}:{}/ (tailnet TLS)", td.bind_host, tls_port);
+                                say!("fleetd: console https://{}:{}/ (tailnet TLS)", td.bind_host, tls_port);
                                 Some(th)
                             }
                             Err(e) => {
-                                eprintln!("fleetd: console TLS listener not started on {tls_port} ({e}); the plaintext tailnet console stays up");
+                                say!("fleetd: console TLS listener not started on {tls_port} ({e}); the plaintext tailnet console stays up");
                                 None
                             }
                         },
                         Err(e) => {
-                            eprintln!("fleetd: console TLS port {tls_port} busy ({e}); the plaintext tailnet console stays up");
+                            say!("fleetd: console TLS port {tls_port} busy ({e}); the plaintext tailnet console stays up");
                             None
                         }
                     },
                     Err(e) => {
-                        eprintln!("fleetd: console TLS config refused ({e}); the plaintext tailnet console stays up");
+                        say!("fleetd: console TLS config refused ({e}); the plaintext tailnet console stays up");
                         None
                     }
                 },
                 (_, Err(e)) => {
-                    eprintln!("fleetd: console TLS key material unreadable ({e}); the plaintext tailnet console stays up");
+                    say!("fleetd: console TLS key material unreadable ({e}); the plaintext tailnet console stays up");
                     None
                 }
                 (None, Ok(_)) => {
                     // TLS is on but there is no tailnet door: the TLS listener has nowhere to bind.
                     // Fail closed — no TLS listener, and the plaintext activation is untouched.
-                    eprintln!("fleetd: console TLS on but no tailnet door to bind; the TLS listener is not started");
+                    say!("fleetd: console TLS on but no tailnet door to bind; the TLS listener is not started");
                     None
                 }
             }
@@ -1066,7 +1126,7 @@ pub(crate) fn start_with_opening(
     listen::check_private(state_root)?;
     let (mut settings, said) = Settings::read(global)?;
     for line in said {
-        eprintln!("fleetd: settings: {line}");
+        say!("fleetd: settings: {line}");
     }
     fleetd_infra::lines::set_line_max(settings.ledger_line_max_bytes);
     // A gated start (listen.rs `wait_gate`) runs beside the front serving the socket: until its gate opens it says no
@@ -1086,7 +1146,7 @@ pub(crate) fn start_with_opening(
         .find(|op| routes.get(op).is_none())
     {
         // A value the front's law refuses reads the default, as every refused key does (Settings::read).
-        eprintln!(
+        say!(
             "fleetd: settings: {}: fleetd.handler_deadlines_s: REFUSED (fleetd.handler_deadlines_s names {op}, no op of the route table); the default stands",
             global.join(crate::settings::SETTINGS_FILE).display()
         );
@@ -1356,7 +1416,9 @@ fn wait_for_release_file(path: &Path, max: Duration) {
 /// The identities read from the store, and the store's opening: its domain id and writer epoch.
 type OpenedIdentities = (Arc<Identities>, (String, u64));
 
-/// Open the writer store at `state_root`. A gated successor or its fallback retries `WRITER_LOCKED` until its deadline.
+/// Open the writer store at `state_root`. A gated successor or its fallback retries a held store until its deadline, on
+/// the held socket, whichever lock is held: `writer.lock` (`WRITER_LOCKED`) or the engine's own (`STORAGE_BUSY`, which the
+/// store never waits on itself).
 /// Only the gated successor has a predecessor to end at that deadline, with one extra tail to acquire the lock.
 pub(crate) fn take_identity_store(
     state_root: &Path,
@@ -1375,11 +1437,14 @@ pub(crate) fn take_identity_store_with_prewarm(
     mut replaced: Option<&crate::handover::Replaced>,
     prewarm: &mut Option<fleetd_seats::identity::store::open::Prewarm>,
 ) -> Result<Arc<fleetd_seats::identity::store::shared::Shared>, String> {
-    use fleetd_seats::identity::store::{code::WRITER_LOCKED, shared};
+    use fleetd_seats::identity::store::{
+        code::{STORAGE_BUSY, WRITER_LOCKED},
+        shared,
+    };
     loop {
         match shared::at_with_prewarm(state_root, prewarm) {
             Ok(store) => return Ok(store),
-            Err(e) if e.code == WRITER_LOCKED => {
+            Err(e) if e.code == WRITER_LOCKED || e.code == STORAGE_BUSY => {
                 if let Some(left) = until.map(|deadline| deadline.saturating_duration_since(Instant::now())) {
                     if !left.is_zero() {
                         std::thread::sleep(poll.min(left));
@@ -1742,6 +1807,9 @@ impl Front {
                 let path = this.state_root.join(&s.heap_census_file);
                 let line = crate::heap::pass(&this.heap, &this.registry.duties, this.release.as_deref(), &path, s.heap_census_max_bytes, s.heap_census_budget);
                 this.meter.census_fault(crate::heap::write_error(&line));
+                if let Err(e) = fleetd_infra::hand_start::bound_log(s.heap_census_max_bytes) {
+                    eprintln!("fleetd: the start's log keeps growing: {e}");
+                }
             }
             let poll = this.settings.stop_poll;
             drop(this);
@@ -1866,6 +1934,9 @@ impl Front {
         let settled_in = settle_began.map(|at| at.elapsed());
         // Taken AFTER the answer left (see above): the write of the answer itself is part of what serving cost.
         let io = recorder::CallIo::delta(io_before, recorder::call_io_snapshot());
+        if let Some(route) = op.as_deref().and_then(|op| self.routes.get(op)) {
+            self.meter.record_conn_io(&route.op, io);
+        }
         if let (Some(recorder), Some(fields), Some(body)) = (recording, fields, body) {
             // After the answer left: one lock and a push (recorder::Recorder::offer), never a fault into the call.
             let route = op.as_deref().and_then(|op| self.routes.get(op));

@@ -210,7 +210,7 @@ install -m 0644 -- "$repo/docs/fleet/NEW_AGENT_GUIDE.md" "$dest/docs/fleet/NEW_A
 install -m 0644 -- "$repo/docs/fleet/CONSTITUTION.md" "$dest/docs/fleet/CONSTITUTION.md"
 if [ -f "$repo/scripts/land" ]; then
     mkdir -p -- "$dest/lander"
-    for file in land land-lock-adopt land-census land-flow; do
+    for file in land land-lock-adopt land-census land-flow land-revert-live; do
         install -m 0755 -- "$repo/scripts/$file" "$dest/lander/$file"
     done
     install -m 0644 -- "$repo/scripts/land-flow.html" "$dest/lander/land-flow.html"

@@ -50,6 +50,13 @@ pub fn stamp_of(st: &fs::Metadata) -> Stamp {
     (st.dev(), st.ino(), st.size(), mtime_ns, ctime_ns)
 }
 
+/// Checked version of [`stamp_of`]: returns `None` if an out-of-range mtime/ctime would overflow `i64`.
+pub fn checked_stamp_of(st: &fs::Metadata) -> Option<Stamp> {
+    let mtime_ns = st.mtime().checked_mul(1_000_000_000)?.checked_add(st.mtime_nsec())?;
+    let ctime_ns = st.ctime().checked_mul(1_000_000_000)?.checked_add(st.ctime_nsec())?;
+    Some((st.dev(), st.ino(), st.size(), mtime_ns, ctime_ns))
+}
+
 /// Whether `stamp` is older than the racy window (git's racy-clean rule).
 pub fn is_settled(stamp: Stamp) -> bool {
     let Some(now) = fleetd_infra::time::unix_now_ns() else {
@@ -58,27 +65,62 @@ pub fn is_settled(stamp: Stamp) -> bool {
     now - i128::from(stamp.3.max(stamp.4)) > i128::from(RACY_NS)
 }
 
+struct StatCacheInner<T> {
+    tick: u64,
+    map: HashMap<PathBuf, (u64, Stamp, T, bool)>,
+}
+
 pub struct StatCache<T> {
-    inner: Mutex<HashMap<PathBuf, (Stamp, T, bool)>>,
+    cap: usize,
+    inner: Mutex<StatCacheInner<T>>,
 }
 
 impl<T: Clone> StatCache<T> {
     pub fn new() -> Self {
-        Self { inner: Mutex::new(HashMap::new()) }
+        Self::with_cap(CACHE_CAP)
+    }
+
+    pub fn with_cap(cap: usize) -> Self {
+        Self { cap: cap.max(1), inner: Mutex::new(StatCacheInner { tick: 0, map: HashMap::new() }) }
     }
 
     pub fn get(&self, path: &Path, stamp: Stamp, settled: bool) -> Option<T> {
-        let held = self.inner.lock().ok()?;
-        let (at, val, wt) = held.get(path)?;
-        (*at == stamp && (*wt || settled)).then(|| val.clone())
+        let mut held = self.inner.lock().ok()?;
+        let next_tick = held.tick.wrapping_add(1);
+        let (entry_tick, at, val, wt) = held.map.get_mut(path)?;
+        if *at == stamp && (*wt || settled) {
+            *entry_tick = next_tick;
+            let out = val.clone();
+            held.tick = next_tick;
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn insert_locked(held: &mut StatCacheInner<T>, cap: usize, path: PathBuf, stamp: Stamp, val: T, wt: bool) {
+        if !held.map.contains_key(&path) {
+            while held.map.len() >= cap {
+                let Some(oldest) = held.map.iter().min_by_key(|(_, (t, ..))| *t).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                held.map.remove(&oldest);
+            }
+        }
+        held.tick = held.tick.wrapping_add(1);
+        let tick = held.tick;
+        held.map.insert(path, (tick, stamp, val, wt));
     }
 
     pub fn put_settled(&self, path: PathBuf, stamp: Stamp, val: T) {
         if let Ok(mut held) = self.inner.lock() {
-            if held.len() >= CACHE_CAP {
-                held.clear();
-            }
-            held.insert(path, (stamp, val, false));
+            Self::insert_locked(&mut held, self.cap, path, stamp, val, false);
+        }
+    }
+
+    pub fn remove(&self, path: &Path) {
+        if let Ok(mut held) = self.inner.lock() {
+            held.map.remove(path);
         }
     }
 
@@ -86,16 +128,33 @@ impl<T: Clone> StatCache<T> {
         if let Ok(mut held) = self.inner.lock() {
             match fs::symlink_metadata(path) {
                 Ok(m) if m.file_type().is_file() && m.ino() == expected_ino && m.size() == expected_len => {
-                    if held.len() >= CACHE_CAP {
-                        held.clear();
+                    if let Some(stamp) = checked_stamp_of(&m) {
+                        Self::insert_locked(&mut held, self.cap, path.to_path_buf(), stamp, val, true);
+                    } else {
+                        held.map.remove(path);
                     }
-                    held.insert(path.to_path_buf(), (stamp_of(&m), val, true));
                 }
                 _ => {
-                    held.remove(path);
+                    held.map.remove(path);
                 }
             }
         }
+    }
+
+    /// Non-blocking heap-census reading for this cache, using `val_bytes` to measure each held value.
+    pub(crate) fn census_reading(
+        &self,
+        name: &'static str,
+        field: &'static str,
+        bound: &'static str,
+        val_bytes: impl Fn(&T) -> usize,
+    ) -> fleetd_infra::heap::Reading {
+        use fleetd_infra::heap::{sampled, shallow_hash, Reading};
+        Reading::new(name, field, bound).bound(self.cap).read(&self.inner, |r, held| {
+            let vals = sampled(held.map.len(), held.map.values(), |(_, _, v, _)| val_bytes(v));
+            let bytes = shallow_hash(&held.map).saturating_add(vals);
+            r.entries(held.map.len()).bytes(bytes as u64)
+        })
     }
 }
 

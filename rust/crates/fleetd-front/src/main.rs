@@ -52,6 +52,8 @@ fn main() {
                         2
                     }
                 }
+            } else if args.get(1).is_some_and(|sub| sub == "autoland") {
+                fleetd_front::land_autoland::cli(&args[2..])
             } else {
                 fleetd_gates::land::door::cli::run(&args[1..])
             }

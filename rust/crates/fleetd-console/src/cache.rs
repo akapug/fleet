@@ -76,7 +76,7 @@ impl ColdFillGuard<'_> {
     /// marker, and wake every waiter that coalesced onto this cold miss.
     pub(crate) fn commit(mut self, data: PageData) -> u64 {
         let Some(slot) = self.slot.take() else { return 0; };
-        let (approx_bytes, kept) = (estimate_page_bytes(&data).max(64), self.cache.is_kept(&self.key));
+        let (approx_bytes, kept) = (estimate_page_bytes(&self.key, &data).max(64), self.cache.is_kept(&self.key));
         let published = {
             let mut st = lock(&self.cache.state);
             let active = st.cold_flights.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &slot));
@@ -315,7 +315,7 @@ impl PageCache {
 
     /// Commit an off-request background fill if its claim was not superseded by a write invalidation.
     pub fn finish_fill(&self, key: String, claim: u64, data: PageData) -> bool {
-        let (approx_bytes, kept) = (estimate_page_bytes(&data).max(64), self.is_kept(&key));
+        let (approx_bytes, kept) = (estimate_page_bytes(&key, &data).max(64), self.is_kept(&key));
         let mut st = lock(&self.state);
         if st.inflight.get(&key) != Some(&claim) { return false; }
         st.inflight.remove(&key);
@@ -331,7 +331,7 @@ impl PageCache {
 
     /// Insert or replace a cached page read, enforcing entry and byte bounds.
     pub fn put(&self, key: String, data: PageData) -> u64 {
-        let (approx_bytes, kept) = (estimate_page_bytes(&data).max(64), self.is_kept(&key));
+        let (approx_bytes, kept) = (estimate_page_bytes(&key, &data).max(64), self.is_kept(&key));
         let (gen, superseded) = {
             let mut st = lock(&self.state);
             st.inflight.remove(&key);
@@ -516,8 +516,24 @@ impl Drop for FillPool {
     }
 }
 
-fn estimate_page_bytes(data: &PageData) -> usize {
-    serde_json::to_vec(data).map(|v| v.len()).unwrap_or(64)
+fn estimate_page_bytes(key: &str, data: &PageData) -> usize {
+    let sources_bytes = data
+        .sources
+        .capacity()
+        .saturating_mul(std::mem::size_of::<crate::backing::SourceReport>())
+        .saturating_add(data.sources.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(s.name.capacity())
+                .saturating_add(s.path.capacity())
+                .saturating_add(s.state.capacity())
+                .saturating_add(s.why.as_ref().map_or(0, String::capacity))
+        }));
+    let facts_bytes = usize::try_from(fleetd_infra::heap::json_object_bytes_unsampled(&data.facts))
+        .unwrap_or(usize::MAX);
+    std::mem::size_of::<MemoEntry>()
+        .saturating_add(key.len())
+        .saturating_add(data.state.capacity())
+        .saturating_add(sources_bytes)
+        .saturating_add(facts_bytes)
 }
 
 #[derive(Clone, Debug)]
@@ -557,6 +573,16 @@ pub struct PageTiming {
     pub walks: Vec<WalkTiming>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageReads {
+    /// Summed rchar of the builds that could be measured.
+    pub bytes: u64,
+    /// Builds (page draws and stale-fill refreshes) that produced a reading.
+    pub measured: u64,
+    /// Builds whose thread could not read its io counters (non-Linux, a hardened /proc).
+    pub unmeasured: u64,
+}
+
 struct MetricsState {
     started_at_s: f64,
     timings_window: usize,
@@ -565,6 +591,7 @@ struct MetricsState {
     samples: BTreeMap<String, VecDeque<DrawSample>>,
     walks: VecDeque<(f64, String)>,
     overweight: BTreeMap<String, BTreeMap<String, OverBudgetEntry>>,
+    reads: BTreeMap<String, PageReads>,
 }
 
 /// Windowed warm samples for one page, separating cold, start-grace warmup, and expired draws.
@@ -591,6 +618,7 @@ impl PageMetrics {
                 started_at_s: now_unix_s(), timings_window: timings_window.max(1),
                 all_timings: VecDeque::new(), cold_ms: BTreeMap::new(),
                 samples: BTreeMap::new(), walks: VecDeque::new(), overweight: BTreeMap::new(),
+                reads: BTreeMap::new(),
             }),
             listener_refusals: AtomicU64::new(0),
         }
@@ -616,6 +644,22 @@ impl PageMetrics {
             st.cold_ms.insert(key.to_owned(), round1(spent_ms));
             st.samples.entry(key.to_owned()).or_default();
         }
+    }
+
+    pub fn note_page_read(&self, key: &str, read: Option<u64>) {
+        let mut st = lock(&self.state);
+        let row = st.reads.entry(key.to_owned()).or_default();
+        match read {
+            Some(bytes) => {
+                row.bytes = row.bytes.saturating_add(bytes);
+                row.measured += 1;
+            }
+            None => row.unmeasured += 1,
+        }
+    }
+
+    pub fn page_reads(&self) -> BTreeMap<String, PageReads> {
+        lock(&self.state).reads.clone()
     }
 
     pub fn note_walk(&self, name: &str) {
@@ -1026,5 +1070,82 @@ mod heap_census_tests {
         assert!(retry_reader.join().unwrap() > 0);
         let (held, _) = cache.get("seats", 30.0).expect("retry entry committed");
         assert_eq!(held.facts["v"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn page_cache_sizes_memo_by_parsed_tree_heap_bytes_not_json_text_length() {
+        let rows: Vec<serde_json::Value> = (0..50usize)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("r-{i:02}"),
+                    "state": "open",
+                    "seat": "alpha",
+                    "n": i,
+                })
+            })
+            .collect();
+        let make_page = || PageData {
+            state: "ok".into(),
+            sources: Vec::new(),
+            facts: serde_json::Map::from_iter([("rows".into(), serde_json::Value::Array(rows.clone()))]),
+        };
+
+        let sample = make_page();
+        let json_text_len = serde_json::to_vec(&sample).unwrap().len();
+        let tree_bytes = fleetd_infra::heap::json_object_bytes_unsampled(&sample.facts) as usize;
+        assert!(
+            tree_bytes > json_text_len * 3,
+            "fixture must demonstrate >3x Value-tree inflation (json={json_text_len}, tree={tree_bytes})"
+        );
+
+        let memo_reading = |c: &PageCache| {
+            c.census()
+                .into_iter()
+                .find(|r| r.owner == "console.page_cache.memo")
+                .expect("memo reading")
+        };
+
+        // Budget sized for 2 parsed trees (NOT 5): if sized by JSON text length, all 5 fit easily.
+        let budget_two = tree_bytes * 2 + 4096;
+        let cache = PageCache::from_settings(&ConsoleSettings {
+            memo_max_bytes: budget_two,
+            ..ConsoleSettings::default()
+        });
+        cache.put("p0".into(), make_page());
+        let one = memo_reading(&cache);
+        let single_bytes = one.bytes.expect("memo bytes") as usize;
+        assert!(
+            single_bytes >= tree_bytes,
+            "single cached PageData must account for parsed Value-tree heap (>= {tree_bytes} B), not JSON text length ({json_text_len} B); got {single_bytes} B"
+        );
+
+        for i in 1..5 {
+            cache.put(format!("p{i}"), make_page());
+        }
+        let after = memo_reading(&cache);
+        assert!(
+            after.entries <= 2,
+            "budget for 2 parsed trees ({budget_two} B) must evict past 2 entries; held {} entries ({:?} B)",
+            after.entries,
+            after.bytes
+        );
+        assert!(
+            after.bytes.unwrap_or(u64::MAX) <= budget_two as u64,
+            "accounted memo bytes must not exceed budget: {after:?}"
+        );
+
+        // Budget larger than 4x JSON text length, yet smaller than 1 parsed tree: must not retain oversized tree.
+        let tiny_budget = (json_text_len * 4).max(1024);
+        assert!(tiny_budget < tree_bytes, "fixture sanity: tiny_budget={tiny_budget} < tree_bytes={tree_bytes}");
+        let tight = PageCache::from_settings(&ConsoleSettings {
+            memo_max_bytes: tiny_budget,
+            ..ConsoleSettings::default()
+        });
+        tight.put("oversized".into(), make_page());
+        let tight_memo = memo_reading(&tight);
+        assert_eq!(
+            tight_memo.entries, 0,
+            "entry whose parsed Value tree ({tree_bytes} B) exceeds budget ({tiny_budget} B) must not stay cached: {tight_memo:?}"
+        );
     }
 }

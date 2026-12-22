@@ -4,6 +4,11 @@
 //! called in process (crate::fab_eval::eval_stack). The overflow kind is not ported: no unit runs it, and the routing page
 //! it judged is `fleet utilization run` (the fab-utilization timer, crate::utilization).
 //!
+//! A second is the pipeline's: the land-flow scoreboard the progress board draws (scripts/land-flow's JSON, read
+//! through fleetd_console::land_flow::load) showing landed/h under tickets/h at depth over land.admit.backlog_floor
+//! for land.flow_page_s pages land.flow_page_seats (the land pipeline's owner) once per stretch, naming the numbers
+//! and the narrowest stage, and says CLEARED when net flow turns non-negative.
+//!
 //! Exit: 0 clear, 1 a measured alarm (or a page held on churn), 2 UNKNOWN or an undelivered page.
 
 #[path = "fab_alarm_defaults.rs"]
@@ -32,6 +37,15 @@ const TICKET_AGE_PREFIX: &str = "ticket-age:";
 const TICKET_AGE_UNREAD: &str = "ticket-age-unread";
 /// The fab setting the ticket-age leg pages past (the shipped fab catalog holds its default and its doc).
 const TICKET_AGE_SETTING: &str = "land.ticket_age_page_s";
+/// The land queue running net negative (landed/h under tickets/h at depth over the backlog floor) past land.flow_page_s:
+/// one key for the whole pipeline, paged once per stretch (or each land.flow_repeat_s) to land.flow_page_seats.
+const LAND_FLOW_KEY: &str = "land-flow-negative";
+/// The land-flow leg's fab settings: how long the stretch holds before it pages, how often it re-pages (0: once per
+/// stretch), whom it pages, and the depth under which a net-negative queue is no backlog (the door's own brake floor).
+const LAND_FLOW_PAGE_SETTING: &str = "land.flow_page_s";
+const LAND_FLOW_REPEAT_SETTING: &str = "land.flow_repeat_s";
+const LAND_FLOW_SEATS_SETTING: &str = "land.flow_page_seats";
+const BACKLOG_FLOOR_SETTING: &str = "land.admit.backlog_floor";
 const FAST_IDLE_PREFIX: &str = "fast-idle:";
 /// A node whose claimed cores stand claims_idle_gap_cores or more above its busy cores while a job waits.
 const CLAIMS_IDLE_PREFIX: &str = "claims-idle:";
@@ -46,6 +60,9 @@ const KEPT_OFF: [&str; 9] = ["is under the floor", "holds until it has waited th
     "does not hold the required", "is excluded",
     "takes only pinned jobs", "is too small for the ask", "declares no volume", "is the box fabd runs on"];
 const PIN_PHRASE: &str = " is not the pinned host ";
+/// fabd's rule keys for a node's refusal that freed cores do not cure (engine.rs QueueBlocker reasons): the job waits
+/// there on disk, memory, a hold, a booking or reach, so idle claims on that node keep it waiting on nothing.
+const APART_FROM_CORES: [&str; 7] = ["disk_blocked", "land_disk_reserve", "memory_admission", "memory_unread", "node_held", "node_booked", "node_unreachable"];
 
 /// The Python's DEFAULTS, in its order (a settings error names the first bad key in this order).
 fn defaults() -> Vec<(&'static str, Value)> {
@@ -335,12 +352,46 @@ struct Refusal {
     unread: Vec<String>,
     /// host -> its whole refusal (continuations joined back with "; "), in the order the reason names them.
     hosts: Vec<(String, String)>,
+    /// (host, rule key) for each refusal clause fabd led with a rule key (`disk_blocked: host ...`, `host: node_held`).
+    rules: Vec<(String, String)>,
 }
 
 impl Refusal {
     fn host(&self, h: &str) -> Option<&str> {
         self.hosts.iter().find(|(k, _)| k == h).map(|(_, v)| v.as_str())
     }
+
+    /// Whether fabd refused the job on this host for something freed cores do not cure: a rule key in APART_FROM_CORES,
+    /// or a disk or I/O refusal (refusal_kind). A host the reason does not name is not apart: no reading, no silence.
+    fn apart_from_cores(&self, h: &str) -> bool {
+        self.rules.iter().any(|(k, r)| k == h && APART_FROM_CORES.contains(&r.as_str()))
+            || self.host(h).is_some_and(|c| c.split("; ").any(|part| {
+                // PinHold reserves both cores and disk. Only its disk clause rules out help from freed cores.
+                refusal_kind(part).is_some() || pin_disk_hold(part)
+            }))
+    }
+}
+
+/// One clause of a refusal as fabd's every_node_reason writes it, led by its host: `<rule_key>: <host> ...` (disk_blocked,
+/// memory_admission, node_loaded) loses its key, `<host>: <rule_key>` (a reason that does not name its host) keeps its text.
+/// (its host when it leads with one from the census, its rule key, the host-led clause).
+fn host_clause<'a>(clause: &'a str, hosts: &BTreeSet<String>) -> (Option<&'a str>, Option<&'a str>, &'a str) {
+    let (rule, clause) = match crate::fab_share::rule_prefix(clause) {
+        Some((rule, rest)) => (Some(rule), rest),
+        None => (None, clause),
+    };
+    let token = clause.split(' ').next().unwrap_or("");
+    if hosts.contains(token) && clause.contains(' ') {
+        return (Some(token), rule, clause);
+    }
+    if let Some(host) = token.strip_suffix(':').filter(|h| hosts.contains(*h)) {
+        let rest = clause[token.len()..].trim_start();
+        let key = rule.or_else(|| Some(rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("")).filter(|k| k.contains('_')));
+        if !rest.is_empty() {
+            return (Some(host), key, clause);
+        }
+    }
+    (None, rule, clause)
 }
 
 /// fabcap.refusal: None for a reason that is no text.
@@ -357,12 +408,17 @@ fn refusal(reason: Option<&Value>, hosts: &BTreeSet<String>) -> Option<Refusal> 
     }
     text = text.strip_prefix("placement: ").unwrap_or(text);
     let mut last: Option<String> = None;
-    for clause in text.split("; ").map(str::trim) {
-        if clause.is_empty() {
+    for raw in text.split("; ").map(str::trim) {
+        if raw.is_empty() {
             continue;
         }
-        let host = clause.split(' ').next().unwrap_or("");
-        if hosts.contains(host) && clause.contains(' ') {
+        let (named, rule, clause) = host_clause(raw, hosts);
+        // A clause no census host leads is read as it was written.
+        let clause = if named.is_some() { clause } else { raw };
+        if let Some(host) = named {
+            if let Some(r) = rule {
+                out.rules.push((host.to_owned(), r.to_owned()));
+            }
             last = Some(host.to_owned());
             match out.hosts.iter_mut().find(|(k, _)| k == host) {
                 Some((_, v)) => {
@@ -529,6 +585,13 @@ pub trait Host {
     /// when it names none, and then the leg is not run.
     fn land_queue_dir(&self) -> Option<PathBuf> {
         fleetd_gates::watch::queue_metrics::resolve_queue_dir_in(&|k| self.env(k))
+    }
+    /// The land-flow scoreboard the land-flow leg reads, with the words saying where its path came from: the file the
+    /// progress board draws (console.land_flow_file under the fleet global dir this host's environment names, else
+    /// scripts/land-flow's default); None when the environment names no global dir, and then the leg is not run.
+    fn land_flow_file(&self) -> Option<(PathBuf, String)> {
+        let global = crate::listen::global_dir_with(|k| self.env(k).map(PathBuf::from)).ok()?;
+        Some(fleetd_console::console_board::land_flow_file(&global, self.env("HOME").map(PathBuf::from).as_deref()))
     }
 }
 
@@ -1574,7 +1637,8 @@ fn holder_lines(capacity: &Value, jobs: &[Value], s: &Settings, pins: &[String])
 /// its busy cores while a job that may use that node (kept_off) has waited claims_idle_wait_min, naming the oldest such
 /// job and what holds the claims (fabd's claim_by_reason). A node no old waiter may use pages neither leg.
 /// sample_unavailable counts cores without a usable grant-release window, not jobs missing busy readings (busy_unread).
-/// These cores page apart as claims-unread:<host>. A node whose claimed or busy cores are unread is no gap.
+/// These cores page apart as claims-unread:<host>, only while the claims not busy could still reach the gap: a node whose
+/// busy cores leave no room for one pages neither leg. A node whose claimed or busy cores are unread is no gap.
 fn claims_idle_alarms(capacity: &Value, s: &Settings) -> Alarms {
     // The setting is in minutes; capacity's waited_s is in seconds.
     const SECS_PER_MIN: f64 = 60.0;
@@ -1582,8 +1646,8 @@ fn claims_idle_alarms(capacity: &Value, s: &Settings) -> Alarms {
     let gap = s.num("claims_idle_gap_cores");
     let nodes: Vec<Value> = get(capacity, "nodes").and_then(Value::as_array).cloned().unwrap_or_default();
     let hosts = census_hosts(&nodes);
-    let old: Vec<(&Value, BTreeSet<String>)> = get(capacity, "queued").and_then(Value::as_array).into_iter().flatten()
-        .filter(|q| waited(q) >= wait_min * SECS_PER_MIN).map(|q| (q, kept_off(q, &hosts))).collect();
+    let old: Vec<(&Value, BTreeSet<String>, Option<Refusal>)> = get(capacity, "queued").and_then(Value::as_array).into_iter().flatten()
+        .filter(|q| waited(q) >= wait_min * SECS_PER_MIN).map(|q| (q, kept_off(q, &hosts), refusal(get(q, "reason"), &hosts))).collect();
     let mut alarms = Vec::new();
     for n in &nodes {
         if state_of(n) != Some("UP") || truthy(get(n, "excluded")) || truthy(get(n, "held")) {
@@ -1591,30 +1655,54 @@ fn claims_idle_alarms(capacity: &Value, s: &Settings) -> Alarms {
         }
         // Only the waiters that may use this node: idle claims here keep no other waiter waiting.
         let host = host_of(n);
-        let mine: Vec<&Value> = old.iter().filter(|(_, off)| !off.contains(&host)).map(|(q, _)| *q).collect();
-        // Python's max(old, key=(waited_s, job_id)): the longest wait, the greatest job id on a tie.
-        let Some(oldest) = mine.iter().copied().max_by(|a, b| waited(a).total_cmp(&waited(b))
-            .then_with(|| py_opt(get(a, "job_id")).cmp(&py_opt(get(b, "job_id"))))) else { continue };
-        let waiting = format!("{} job(s) waited {}m or more, oldest {} ({}) {}m", mine.len(), gv(s.val("claims_idle_wait_min")),
-            py_opt(get(oldest, "job_id")), py_opt(get(oldest, "project_id")), f0(waited(oldest) / SECS_PER_MIN));
+        let mine: Vec<&Value> = old.iter().filter(|(_, off, _)| !off.contains(&host)).map(|(q, _, _)| *q).collect();
+        // Of those, the waiters freed cores here would seat: fabd refused them here for cores, or named no refusal here.
+        let for_cores: Vec<&Value> = old.iter().filter(|(_, off, r)| !off.contains(&host) && !r.as_ref().is_some_and(|r| r.apart_from_cores(&host)))
+            .map(|(q, _, _)| *q).collect();
+        let waiting_of = |them: &[&Value]| {
+            // Python's max(old, key=(waited_s, job_id)): the longest wait, the greatest job id on a tie.
+            them.iter().copied().max_by(|a, b| waited(a).total_cmp(&waited(b)).then_with(|| py_opt(get(a, "job_id")).cmp(&py_opt(get(b, "job_id")))))
+                .map(|oldest| format!("{} job(s) waited {}m or more, oldest {} ({}) {}m", them.len(), gv(s.val("claims_idle_wait_min")),
+                    py_opt(get(oldest, "job_id")), py_opt(get(oldest, "project_id")), f0(waited(oldest) / SECS_PER_MIN)))
+        };
+        let Some(waiting) = waiting_of(&mine) else { continue };
         let run = sub(n, "running");
         let (Some(held), Some(busy)) = (claimed(n), number(run.and_then(|r| get(r, "busy_cores")))) else { continue };
         let why = run.and_then(|r| sub(r, "claim_by_reason")).and_then(Value::as_object);
         let unread = number(why.and_then(|w| w.get("sample_unavailable"))).unwrap_or(0.0);
-        let idle = held - busy - unread;
+        // A job running less than its window is not judged yet, which is no fault (fabd keeps it apart from
+        // sample_unavailable): its cores page neither leg, and it is not measured idle.
+        let young = number(why.and_then(|w| w.get("young"))).unwrap_or(0.0);
+        let claimed_idle = held - busy - unread - young;
+        // Claims past the node's threads are no idle threads: what may be lent is at most its threads less its reserve
+        // less what is busy. An unread thread count leaves the claimed gap as it was.
+        let (threads, reserve) = (number(get(n, "total_cores")).or_else(|| number(get(n, "online_cpus"))), number(get(n, "reserve_cores")).unwrap_or(0.0));
+        let physical = threads.map(|t| t - reserve - busy);
+        let lendable = |claims: f64| physical.map_or(claims, |p| claims.min(p));
+        let idle = lendable(claimed_idle);
         let mut named: Vec<(&String, f64)> = why.into_iter().flatten()
-            .filter(|(k, _)| k.as_str() != "sample_unavailable")
+            .filter(|(k, _)| !matches!(k.as_str(), "sample_unavailable" | "young"))
             .filter_map(|(k, v)| number(Some(v)).filter(|v| *v > 0.0).map(|v| (k, v))).collect();
         named.sort_by(|a, b| a.0.cmp(b.0));
         let reasons = if named.is_empty() { "none named".to_owned() } else { named.iter().map(|(k, v)| format!("{k} {}", g(*v))).collect::<Vec<_>>().join(", ") };
-        if idle >= gap {
-            let reclaimable = number(run.and_then(|r| get(r, "reclaimable_cores"))).map_or_else(|| "UNKNOWN".to_owned(), g);
+        let reclaim = number(run.and_then(|r| get(r, "reclaimable_cores")));
+        // The idle leg pages what someone can act on: a waiter freed cores here would seat, or claims fabd may reclaim.
+        let idle_waiting = if for_cores.is_empty() { reclaim.filter(|r| *r > 0.0).map(|_| waiting.clone()) } else { waiting_of(&for_cores) };
+        if let Some(idle_waiting) = idle_waiting.filter(|_| idle >= gap) {
+            let reclaimable = reclaim.map_or_else(|| "UNKNOWN".to_owned(), g);
+            let so = match (threads, physical) {
+                (Some(t), Some(p)) if p < claimed_idle => format!("so {} idle of its {} threads less {} reserved ({} claimed but idle, past its threads)",
+                    g(idle), g(t), g(reserve), g(claimed_idle)),
+                _ => format!("so {} claimed but idle", g(idle)),
+            };
             alarms.push((format!("{CLAIMS_IDLE_PREFIX}{host}"), format!(
-                "{host}: {} cores claimed, {} busy, so {} claimed but idle (claims_idle_gap_cores {}) while {waiting}; claims by reason: \
-                 {reasons}; reclaimable {reclaimable}; {} cores without a usable grant-release window excluded from idle",
-                g(held), g(busy), g(idle), gv(s.val("claims_idle_gap_cores")), g(unread))));
+                "{host}: {} cores claimed, {} busy, {so} (claims_idle_gap_cores {}) while {idle_waiting}; claims by reason: \
+                 {reasons}; reclaimable {reclaimable}; {} cores without a usable grant-release window excluded from idle{}",
+                g(held), g(busy), gv(s.val("claims_idle_gap_cores")), g(unread),
+                if young > 0.0 { format!(", and {} young (under their window)", g(young)) } else { String::new() })));
         }
-        if unread >= gap {
+        // Unread claims can hide idle cores only among the claims not busy nor young, lendable as the idle leg reads them.
+        if unread >= gap && lendable(claimed_idle + unread) >= gap {
             alarms.push((format!("{CLAIMS_UNREAD_PREFIX}{host}"), format!(
                 "{host}: {} of {} claimed cores lack a usable grant-release window \
                  (claim_by_reason.sample_unavailable); reclaimability UNKNOWN while {waiting}; check sample span, gaps and freshness",
@@ -1622,6 +1710,133 @@ fn claims_idle_alarms(capacity: &Value, s: &Settings) -> Alarms {
         }
     }
     alarms
+}
+
+/// disk-warm-refused:<host>: a node with free cores (unclaimed plus reclaimable) at or over alarm.disk_warm_free_cores while a
+/// job waiting alarm.disk_warm_wait_s or more is refused there for its hot disk, its repo holding a warm slot there.
+const DISK_WARM_PREFIX: &str = "disk-warm-refused:";
+const DISK_WARM_FREE_SETTING: &str = "alarm.disk_warm_free_cores";
+const DISK_WARM_WAIT_SETTING: &str = "alarm.disk_warm_wait_s";
+/// The jobs one disk-warm line names (display only: discovery is bounded by the pass's job.get budget).
+const DISK_WARM_NAMED: usize = 3;
+
+/// The disk-warm leg's bar: its two fab settings, read each pass. None when either holds no whole number: the leg does not run.
+#[derive(Debug, Clone, Copy)]
+struct DiskWarmBar {
+    free_cores: f64,
+    wait_s: f64,
+}
+
+impl DiskWarmBar {
+    fn of(int: impl Fn(&str) -> Option<i64>) -> Option<Self> {
+        let whole = |k: &str| int(k).filter(|n| *n >= 0).map(|n| n as f64);
+        Some(Self { free_cores: whole(DISK_WARM_FREE_SETTING)?, wait_s: whole(DISK_WARM_WAIT_SETTING)? })
+    }
+}
+
+/// A strict pin's hold of a node's hot disk (engine.rs PinHold, `<host> has N MB free on its hot disk, M MB of it kept for
+/// strict pin ...`): disk freed cores do not give back, and a refusal that keeps no placement_disk record.
+fn pin_disk_hold(part: &str) -> bool {
+    part.contains(" MB free on its hot disk, ") && part.contains(" MB of it kept for strict pin ")
+}
+
+/// How fabd refused the job on `host` for its hot disk: Some(true) for a refusal that keeps its placement_disk record
+/// (rule key disk_blocked or land_disk_reserve, or a disk refusal_kind clause), Some(false) for a strict pin's disk hold,
+/// which keeps none (engine.rs: its record is not attached, so the disk-warm leg reads it as UNKNOWN), None for no disk refusal.
+fn disk_refused(r: &Refusal, host: &str) -> Option<bool> {
+    let parts = || r.host(host).into_iter().flat_map(|c| c.split("; "));
+    if r.rules.iter().any(|(h, k)| h == host && matches!(k.as_str(), "disk_blocked" | "land_disk_reserve"))
+        || parts().any(|part| refusal_kind(part) == Some("disk")) {
+        return Some(true);
+    }
+    parts().any(pin_disk_hold).then_some(false)
+}
+
+// fast-idle names a disk refusal only on a node faster than the one carrying the most claimed cores, so a slow
+// node's free cores beside its own warm slots paged nothing. This leg reports the reading; it judges no cause. The
+// warm slot is placement's own reading: the placement_disk record fabd kept on the waiting job (engine.rs
+// build_disk_refusal's warm_slot, scratch_need_on's WarmNeed).
+/// disk_warm_alarms: disk-warm-refused:<host> per DiskWarmBar, naming the node's free cores and up to DISK_WARM_NAMED of the
+/// waiting jobs found warm there, with their repo, its warm slot's bytes and the scratch need fabd charged them. Discovery
+/// reads every disk-refused waiter's job.get, oldest first, while `budget` reads remain (a warm slot is the waiting job's own
+/// placement reading, never inferred from another job of its repo). A read that failed or was not made is UNKNOWN: a node
+/// that found no warm job but left one unread goes into `uncertain`, which keeps its earlier page. -> (alarms, reads made).
+fn disk_warm_alarms(capacity: &Value, bar: DiskWarmBar, budget: u64, get_job: &mut dyn FnMut(&Value) -> Res<Value>,
+    uncertain: &mut BTreeSet<String>) -> (Alarms, u64) {
+    const MIB: u64 = 1 << 20;
+    let nodes: Vec<Value> = get(capacity, "nodes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let hosts = census_hosts(&nodes);
+    let mut old: Vec<&Value> = get(capacity, "queued").and_then(Value::as_array).into_iter().flatten()
+        .filter(|q| waited(q) >= bar.wait_s).collect();
+    old.sort_by(by_wait);
+    let refused: Vec<(&Value, Refusal)> = old.into_iter().filter_map(|q| refusal(get(q, "reason"), &hosts).map(|r| (q, r))).collect();
+    // One read per job a pass: Some(doc), or None when its read failed.
+    let mut docs: Vec<((String, String), Option<Value>)> = Vec::new();
+    let mut reads = 0u64;
+    let mut alarms = Vec::new();
+    for n in &nodes {
+        if state_of(n) != Some("UP") || truthy(get(n, "excluded")) || truthy(get(n, "held")) {
+            continue;
+        }
+        let host = host_of(n);
+        let unclaimed = free_of(n, "cores").unwrap_or(0.0);
+        let reclaim = number(sub(n, "running").and_then(|r| get(r, "reclaimable_cores"))).unwrap_or(0.0);
+        if unclaimed + reclaim < bar.free_cores {
+            continue;
+        }
+        let record = |d: &Value| get(d, "placement_disk").and_then(Value::as_array)
+            .and_then(|a| a.iter().find(|r| s_of(get(r, "host")) == Some(host.as_str()))).cloned();
+        let warm_of = |rec: &Value| sub(rec, "warm_slot").filter(|w| number(get(w, "held_bytes")).is_some_and(|b| b > 0.0)).cloned();
+        let (mut warm, mut unknown): (Vec<(&Value, Value, Value)>, usize) = (Vec::new(), 0);
+        for (q, r) in &refused {
+            match disk_refused(r, &host) {
+                None => continue,
+                Some(false) => {
+                    unknown += 1;
+                    continue;
+                }
+                Some(true) => {}
+            }
+            let key = ident(q);
+            if !docs.iter().any(|(k, _)| *k == key) {
+                if reads >= budget {
+                    unknown += 1;
+                    continue;
+                }
+                reads += 1;
+                docs.push((key.clone(), get_job(q).ok()));
+            }
+            let doc = docs.iter().find(|(k, _)| *k == key).and_then(|(_, d)| d.as_ref());
+            // No document, or no record for this node on a refusal that keeps one: UNKNOWN, never "no warm slot".
+            match doc.and_then(&record) {
+                None => unknown += 1,
+                Some(rec) => if let Some(w) = warm_of(&rec) {
+                    warm.push((*q, rec, w));
+                },
+            }
+        }
+        let key = format!("{DISK_WARM_PREFIX}{host}");
+        if warm.is_empty() {
+            if unknown > 0 {
+                uncertain.insert(key);
+            }
+            continue;
+        }
+        let mb = |v: Option<&Value>| number(v).map_or_else(|| "UNKNOWN".to_owned(), |b| ((b as u64) / MIB).to_string());
+        let named: Vec<String> = warm.iter().take(DISK_WARM_NAMED).map(|(q, rec, w)| format!(
+            "{} ({}, repo {}, warm slot {} holds {} MB, charged scratch need {} MB, required {} MB of {} MB free, {}m)",
+            py_opt(get(q, "job_id")), py_opt(get(q, "project_id")), py_opt(get(q, "repo_id")), py_opt(get(w, "slot")),
+            mb(get(w, "held_bytes")), mb(get(rec, "need_bytes")), mb(get(rec, "required_bytes")), mb(get(rec, "free_bytes")),
+            f0(waited(q) / 60.0))).collect();
+        let more = warm.len().saturating_sub(DISK_WARM_NAMED);
+        alarms.push((key, format!(
+            "{host}: {} free cores ({} unclaimed, {} reclaimable; {DISK_WARM_FREE_SETTING} {}) while {} job(s) waited {}s or more \
+             refused there for its hot disk, their repo holding a warm slot there: {}{}{}",
+            g(unclaimed + reclaim), g(unclaimed), g(reclaim), g(bar.free_cores), warm.len(), g(bar.wait_s), named.join(", "),
+            if more > 0 { format!("; {more} more") } else { String::new() },
+            if unknown > 0 { format!("; {unknown} more disk-refused here UNKNOWN (job.get failed or past max_job_reads)") } else { String::new() })));
+    }
+    (alarms, reads)
 }
 
 /// The pass's alarms, in the order the Python inserted them (its posts list them in this order).
@@ -1634,10 +1849,41 @@ fn put(alarms: &mut Alarms, key: String, text: String) {
     }
 }
 
+/// `capacity` with `kept` as its queued rows and a `meter.queue` that says the same. The rows taken out leave the
+/// judged queue, count and visible alike; rows a grant scope hid stay hidden, and the oldest wait is re-read from
+/// the kept rows, or unknown while hidden rows remain. A meter fabd sent malformed or self-contradicting stays so,
+/// for the stack door to name.
+fn with_queued(capacity: &Value, kept: Vec<Value>) -> Value {
+    let mut cap = capacity.clone();
+    let Some(m) = cap.as_object_mut() else { return cap };
+    let removed = m.get("queued").and_then(Value::as_array).map_or(0, Vec::len).saturating_sub(kept.len()) as u64;
+    if removed > 0 {
+        use fleetd_bones::stack_pass::{queue_coverage, QueueCoverage};
+        if let Some(q) = m.get_mut("meter").and_then(|v| v.get_mut("queue")).and_then(Value::as_object_mut) {
+            // Subtract from both reported numbers even on a mismatch. Underflow is invalid (null), not a healthy zero.
+            for key in ["count", "visible"] {
+                if let Some(n) = q.get(key).and_then(Value::as_u64) {
+                    q.insert(key.into(), json!(n.checked_sub(removed)));
+                }
+            }
+            match queue_coverage(capacity) {
+                QueueCoverage::Complete(_) => {
+                    let oldest = kept.iter().filter_map(|q| number(get(q, "waited_s"))).fold(0.0, f64::max);
+                    q.insert("oldest_s".into(), json!(oldest));
+                }
+                QueueCoverage::Partial(_) => { q.insert("oldest_s".into(), Value::Null); }
+                QueueCoverage::Invalid(_) | QueueCoverage::Legacy => {} // Do not overwrite a malformed age.
+            }
+        }
+    }
+    m.insert("queued".into(), Value::Array(kept));
+    cap
+}
+
 /// queue_alarms: every queue judgement over the census. `pin_waiting` collects the pin lines as they are found (an
 /// UNKNOWN later in the pass keeps them, as the Python's list does).
 #[allow(clippy::too_many_arguments)]
-fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, now: f64, get_job: &mut dyn FnMut(&Value) -> Res<Value>,
+fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, warm: Option<DiskWarmBar>, now: f64, get_job: &mut dyn FnMut(&Value) -> Res<Value>,
     uncertain_idle: &mut BTreeSet<String>, pin_waiting: &mut Vec<String>) -> Res<Alarms> {
     let mut alarms: Alarms = Vec::new();
     let queued: Vec<Value> = get(capacity, "queued").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1659,10 +1905,7 @@ fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, now: f64, get_jo
     pins.extend(hard.iter().cloned());
     let pinned: BTreeSet<usize> = pins.iter().map(|(i, _)| *i).collect();
     let open: Vec<Value> = queued.iter().enumerate().filter(|(i, _)| !pinned.contains(i)).map(|(_, q)| q.clone()).collect();
-    let mut cap = capacity.clone();
-    if let Some(m) = cap.as_object_mut() {
-        m.insert("queued".into(), Value::Array(open.clone()));
-    }
+    let cap = with_queued(capacity, open.clone());
     pin_waiting.extend(pins.iter().map(|(_, l)| l.clone()));
     let late: Vec<&String> = hard.iter().filter(|(i, _)| waited(&queued[*i]) >= s.num("pinned_wait_min") * 60.0).map(|(_, l)| l).collect();
     if !late.is_empty() {
@@ -1718,8 +1961,26 @@ fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, now: f64, get_jo
             put(&mut alarms, UNPARSED_KEY.into(), lines.join("\n  "));
         }
     }
-    let (fast, mut reads) = if open.is_empty() { (Vec::new(), 0) } else { fast_idle_alarms(&cap, s, get_job) };
-    for (k, t) in fast.into_iter().chain(claims_idle_alarms(&cap, s)) {
+    // max_job_reads bounds every job.get this pass makes (fast-idle's holders, disk-warm's discovery, the long-run reads):
+    // a read past it is refused here, and each leg reads that refusal as UNKNOWN.
+    let max_reads = s.num("max_job_reads").max(0.0) as u64;
+    let made = std::cell::Cell::new(0u64);
+    let mut budgeted = |q: &Value| -> Res<Value> {
+        if made.get() >= max_reads {
+            return Err(unk("job.get read budget (max_job_reads) exhausted"));
+        }
+        made.set(made.get() + 1);
+        get_job(q)
+    };
+    let fast = if open.is_empty() { Vec::new() } else { fast_idle_alarms(&cap, s, &mut budgeted).0 };
+    // The disk-warm leg reads within what max_job_reads leaves after the long-run reads this pass makes below.
+    let long_runs = jobs.iter().filter(|j| number(get(j, "age_s")).is_some_and(|a| a >= s.num("long_run_min") * 60.0)).count() as u64;
+    let budget = max_reads.saturating_sub(made.get() + long_runs);
+    let warm_alarms = match warm {
+        Some(bar) if !open.is_empty() => disk_warm_alarms(&cap, bar, budget, &mut budgeted, uncertain_idle).0,
+        _ => Vec::new(),
+    };
+    for (k, t) in fast.into_iter().chain(claims_idle_alarms(&cap, s)).chain(warm_alarms) {
         put(&mut alarms, k, t);
     }
     for j in jobs {
@@ -1729,11 +1990,10 @@ fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, now: f64, get_jo
         if age < s.num("long_run_min") * 60.0 {
             continue;
         }
-        reads += 1;
-        if reads as f64 > s.num("max_job_reads") {
+        if made.get() >= max_reads {
             return Err(unk("long-job read budget exhausted; prior alarms retained"));
         }
-        let d = get_job(j)?;
+        let d = budgeted(j)?;
         if ident(&d) != ident(j) {
             return Err(unk("job.get identity mismatch"));
         }
@@ -1801,18 +2061,17 @@ fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Val
         let posted: Vec<String> = state.get("posted").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
         let held_on = |k: &str| (c.churn_running && k.starts_with("long-run:"))
             || (c.churn_queue && (["old-queue", "pinned-wait", UNPARSED_KEY].contains(&k)
-                || k.starts_with("idle-capacity:") || k.starts_with(GATE_PREFIX) || k.starts_with(FAST_IDLE_PREFIX)));
+                || k.starts_with("idle-capacity:") || k.starts_with(GATE_PREFIX) || k.starts_with(FAST_IDLE_PREFIX)
+                || k.starts_with(DISK_WARM_PREFIX)));
         let mut retained: BTreeSet<String> = posted.iter().filter(|k| held_on(k)).cloned().collect();
         set(&mut state, "retained", strings(retained.iter().cloned()));
         let common: BTreeSet<(String, String)> = get(&status, "queued").and_then(Value::as_array).into_iter().flatten().map(ident).collect();
-        let mut cap = cap;
-        if let Some(m) = cap.as_object_mut() {
-            let kept: Vec<Value> = m.get("queued").and_then(Value::as_array).into_iter().flatten().filter(|q| common.contains(&ident(q))).cloned().collect();
-            m.insert("queued".into(), Value::Array(kept));
-        }
+        let kept: Vec<Value> = get(&cap, "queued").and_then(Value::as_array).into_iter().flatten().filter(|q| common.contains(&ident(q))).cloned().collect();
+        let cap = with_queued(&cap, kept);
         let mut uncertain = BTreeSet::new();
+        let warm = DiskWarmBar::of(|k| fab_int(&*host, k));
         let mut get_job = |j: &Value| fab.read(s, host, &["job", "get", &py_opt(get(j, "job_id")), "--project", &py_opt(get(j, "project_id"))]);
-        let alarms = queue_alarms(&cap, &c.jobs, s, now, &mut get_job, &mut uncertain, &mut pin_waiting);
+        let alarms = queue_alarms(&cap, &c.jobs, s, warm, now, &mut get_job, &mut uncertain, &mut pin_waiting);
         // pin_waiting is the Python's state list, filled as found: an UNKNOWN after it keeps what was found.
         let alarms = alarms?;
         retained.extend(posted.iter().filter(|k| uncertain.contains(*k)).cloned());
@@ -1898,16 +2157,25 @@ const UNMADE: [&str; 2] = ["fab-read", "fabd-reach"];
 // ---------------------------------------------------------------------------------------------------------------
 // The land queue's ticket age: a land ticket waiting past land.ticket_age_page_s pages its seat.
 
-/// land.ticket_age_page_s from the fab settings product of the fab home the host's environment names (its override,
-/// else the shipped catalog's default); None when neither holds a positive whole number of seconds.
-fn ticket_age_page_s(host: &dyn Host) -> Option<f64> {
-    use fleetd_store::settings::{catalog::Catalog, products::Product, val};
+/// One fab setting from the fab settings product of the fab home the host's environment names (its override, else the
+/// shipped catalog's default); None when neither holds it.
+fn fab_setting(host: &dyn Host, key: &str) -> Option<fleetd_store::settings::val::Value> {
+    use fleetd_store::settings::{catalog::Catalog, products::Product};
     let cat = std::sync::Arc::new(Catalog::shipped_fab());
-    let set = fleetd_infra::fabhome::fab_home_in(&|k| host.env(k))
-        .and_then(|home| Product::fab(&home, None, std::sync::Arc::clone(&cat)).lookup(TICKET_AGE_SETTING, None))
+    fleetd_infra::fabhome::fab_home_in(&|k| host.env(k))
+        .and_then(|home| Product::fab(&home, None, std::sync::Arc::clone(&cat)).lookup(key, None))
         .map(|(v, _)| v)
-        .or_else(|| cat.default_of(TICKET_AGE_SETTING).cloned());
-    set.and_then(|v| val::as_i64(&v)).filter(|n| *n > 0).map(|n| n as f64)
+        .or_else(|| cat.default_of(key).cloned())
+}
+
+/// A whole-number fab setting (fab_setting), None when it holds none.
+fn fab_int(host: &dyn Host, key: &str) -> Option<i64> {
+    fab_setting(host, key).and_then(|v| fleetd_store::settings::val::as_i64(&v))
+}
+
+/// land.ticket_age_page_s; None when it holds no positive whole number of seconds.
+fn ticket_age_page_s(host: &dyn Host) -> Option<f64> {
+    fab_int(host, TICKET_AGE_SETTING).filter(|n| *n > 0).map(|n| n as f64)
 }
 
 /// The most of an `ahead.<pid>.ids` file read: one line of ticket ids, a train's worth.
@@ -2098,6 +2366,110 @@ fn with_tickets(s: &Settings, host: &mut dyn Host, now: f64, mut alarms: Alarms,
     (alarms, seats)
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The land queue's net flow: landed/h under tickets/h, at depth over the backlog floor, past land.flow_page_s
+// pages the land pipeline's owner.
+
+/// The stage holding the most tickets past what it passed out in the last hour (`now` - `out_1h`, the larger `now` on a
+/// tie), among the scoreboard's stages that hold any, a stage that counts its exits first: its label, id and both
+/// numbers. None when no stage holds one.
+fn narrowest_stage(stages: Option<&Value>) -> Option<String> {
+    // A stage whose out_1h is null (the live release, scripts/land-flow cannot count its exits) is judged only when no
+    // stage that counts them holds a ticket: its null is no 0, so it never outranks a measured stage.
+    // Only the stages before the push hold a landing back: keeper, release and live run after main already moved.
+    let (_, _, held, st) = stages?.as_array()?.iter().filter_map(|st| {
+        if matches!(get(st, "id").and_then(Value::as_str), Some("keeper" | "release" | "live")) {
+            return None;
+        }
+        let held = number(get(st, "now")).filter(|n| *n > 0.0)?;
+        let out = number(get(st, "out_1h"));
+        Some((out.is_some(), held - out.unwrap_or(0.0), held, st))
+    }).max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)))?;
+    let out = number(get(st, "out_1h")).map_or_else(|| "UNKNOWN".to_owned(), g);
+    Some(format!("{} ({}) holds {}, {out} out in the last hour", or_text(get(st, "label"), "?"), or_text(get(st, "id"), "?"), g(held)))
+}
+
+/// The land-flow leg's reading: its page once the stretch has held land.flow_page_s, the seats its page and clear wake,
+/// its re-page bound in seconds (0: once per stretch), and when the stretch began (None: flow not negative).
+struct FlowLeg {
+    alarm: Option<(String, String)>,
+    seats: Vec<String>,
+    repeat_s: f64,
+    since: Option<f64>,
+}
+
+/// The land-flow leg over the scoreboard file the host names (None when it names none: not run): net negative is
+/// landed_per_h under tickets_per_h with depth at or over land.admit.backlog_floor, its stretch begun at `since` (or
+/// now). Err when the file, a field it needs, or a setting did not read.
+fn land_flow_leg(host: &dyn Host, now: f64, since: Option<f64>) -> Option<Result<FlowLeg, String>> {
+    let (path, basis) = host.land_flow_file()?;
+    Some((|| {
+        let int = |key: &str| fab_int(host, key).filter(|n| *n >= 0).ok_or_else(|| format!("{key} has no whole-number value"));
+        let (bar, repeat_s, floor) = (int(LAND_FLOW_PAGE_SETTING)?.max(1) as f64, int(LAND_FLOW_REPEAT_SETTING)? as f64, int(BACKLOG_FLOOR_SETTING)? as f64);
+        let seats = fab_setting(host, LAND_FLOW_SEATS_SETTING).map(|v| fleetd_store::settings::val::to_serde(&v))
+            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()))
+            .ok_or_else(|| format!("{LAND_FLOW_SEATS_SETTING} holds no list of seats"))?;
+        let (doc, age, _) = fleetd_console::land_flow::load(&path, &basis, now)?;
+        let sb = &doc["scoreboard"];
+        let field = |k: &str| number(get(sb, k)).ok_or_else(|| format!("the land-flow scoreboard {} leaves {k} null or absent", path.display()));
+        // The last hour's rates (push's out_1h against submit's in_1h) when the board counts both: the 24 h means pages an
+        // hour-long pile-up a day late and clears it a day late. Either one unmeasured, the 24 h means judge, and say so.
+        let stage_n = |id: &str, k: &str| doc.get("stages").and_then(Value::as_array)
+            .and_then(|a| a.iter().find(|st| get(st, "id").and_then(Value::as_str) == Some(id))).and_then(|st| number(get(st, k)));
+        let (landed, tickets, basis_h) = match (stage_n("push", "out_1h"), stage_n("submit", "in_1h")) {
+            (Some(l), Some(t)) => (l, t, "last hour"),
+            _ => (field("landed_per_h")?, field("tickets_per_h")?, "24 h rates"),
+        };
+        let depth = field("depth")?;
+        if landed >= tickets || depth < floor {
+            return Ok(FlowLeg { alarm: None, seats, repeat_s, since: None });
+        }
+        let since = since.filter(|t| *t <= now).unwrap_or(now);
+        let held = now - since;
+        let alarm = (held >= bar).then(|| {
+            let oldest = number(get(sb, "oldest_min")).map_or_else(|| "UNKNOWN".to_owned(), |m| format!("{} min", g(m)));
+            let stage = narrowest_stage(doc.get("stages")).unwrap_or_else(|| "UNKNOWN (no stage holds a ticket)".to_owned());
+            (LAND_FLOW_KEY.to_owned(), format!("land queue net negative for {}, past {LAND_FLOW_PAGE_SETTING} {}: landed {}/h vs in {}/h \
+                ({basis_h}, net {:+.1}/h), depth {} at or over {BACKLOG_FLOOR_SETTING} {}, oldest ticket {oldest}; narrowest stage: {stage}; \
+                scoreboard {}s old", m_s(held), g(bar), g(landed), g(tickets), landed - tickets, g(depth), g(floor), g(age)))
+        });
+        Ok(FlowLeg { alarm, seats, repeat_s, since: Some(since) })
+    })())
+}
+
+/// The land-flow leg folded into the pass: its page after `alarms`, the seats its page and clear wake in `wake` (by
+/// key), the stretch kept in `result`'s land_flow, and its re-page bound (0: once per stretch). A leg that did not read
+/// keeps the stretch, says why in land_flow.unread and retains its posted page, never clearing it.
+fn with_land_flow(host: &dyn Host, now: f64, mut alarms: Alarms, result: &mut Map<String, Value>, wake: &mut BTreeMap<String, Vec<String>>) -> (Alarms, f64) {
+    let since = result.get("land_flow").and_then(|f| number(get(f, "since")));
+    match land_flow_leg(host, now, since) {
+        None => (alarms, 0.0),
+        Some(Ok(leg)) => {
+            match leg.since {
+                Some(t) => set(result, "land_flow", json!({"since": t})),
+                None => {
+                    result.remove("land_flow");
+                }
+            }
+            wake.insert(LAND_FLOW_KEY.to_owned(), leg.seats);
+            if let Some((k, t)) = leg.alarm {
+                put(&mut alarms, k, t);
+            }
+            (alarms, leg.repeat_s)
+        }
+        Some(Err(why)) => {
+            set(result, "land_flow", json!({"since": since, "unread": why}));
+            if result.get("posted").and_then(Value::as_object).is_some_and(|m| m.contains_key(LAND_FLOW_KEY)) {
+                let mut retained: BTreeSet<String> = result.get("retained").and_then(Value::as_array).into_iter().flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                retained.insert(LAND_FLOW_KEY.to_owned());
+                set(result, "retained", strings(retained));
+            }
+            (alarms, 0.0)
+        }
+    }
+}
+
 fn passes_word(n: i64) -> &'static str {
     if n == 1 { "pass" } else { "passes" }
 }
@@ -2190,12 +2562,19 @@ fn load_state(path: &Path) -> Result<Value, String> {
 }
 
 /// destination: a gate's page and clear go to the gate seats in the gate room, and so does a land ticket's, its own seat
-/// (`ticket_seats`, by alarm key) woken first; a claims gap's to the owner and claims_idle_seats; the rest to the owner.
-fn destination(key: &str, s: &Settings, ticket_seats: &BTreeMap<String, String>) -> (String, Vec<String>) {
+/// (`wake`, by alarm key) woken first; the land queue's net-flow page and clear go to its own seats (`wake`, from
+/// land.flow_page_seats; none: the owner) in the gate room; a claims gap's to the owner and claims_idle_seats; the rest to
+/// the owner.
+fn destination(key: &str, s: &Settings, wake: &BTreeMap<String, Vec<String>>) -> (String, Vec<String>) {
+    let gate_room = || if s.text("gate_room").is_empty() { s.text("room") } else { s.text("gate_room") };
+    if key == LAND_FLOW_KEY {
+        let seats = wake.get(key).filter(|w| !w.is_empty()).cloned().unwrap_or_else(|| vec![s.text("owner")]);
+        return (gate_room(), seats);
+    }
     if key.starts_with(GATE_PREFIX) || key.starts_with(TICKET_AGE_PREFIX) || key == TICKET_AGE_UNREAD {
-        let room = if s.text("gate_room").is_empty() { s.text("room") } else { s.text("gate_room") };
+        let room = gate_room();
         let gate = s.words("gate_seats");
-        let mut seats: Vec<String> = ticket_seats.get(key).cloned().into_iter().collect();
+        let mut seats: Vec<String> = wake.get(key).cloned().unwrap_or_default();
         for seat in if gate.is_empty() { vec![s.text("owner")] } else { gate } {
             if !seats.contains(&seat) {
                 seats.push(seat);
@@ -2303,6 +2682,7 @@ fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> 
         let old = get(&state, "queue").cloned().unwrap_or(json!({}));
         let (mut result, alarms, unknown, answered) = pass_once(&s, &old, host);
         let (alarms, _) = with_tickets(&s, host, now, alarms, &mut result);
+        let (alarms, _) = with_land_flow(host, now, alarms, &mut result, &mut BTreeMap::new());
         let field = |k: &str| result.get(k).cloned().unwrap_or(json!([]));
         let out = json!({"kind": "queue", "unknown": unknown, "alarms": alarm_map(&alarms), "dry_run": true,
             "retained": field("retained"), "churn": field("churn"), "pin_waiting": field("pin_waiting"), "down": field("down")});
@@ -2320,6 +2700,8 @@ fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> 
     let old = get(&state, "queue").cloned().unwrap_or(json!({}));
     let (mut result, alarms, unknown, answered) = pass_once(&s, &old, host);
     let (alarms, ticket_seats) = with_tickets(&s, host, now, alarms, &mut result);
+    let mut wake: BTreeMap<String, Vec<String>> = ticket_seats.into_iter().map(|(k, seat)| (k, vec![seat])).collect();
+    let (alarms, flow_repeat_s) = with_land_flow(host, now, alarms, &mut result, &mut wake);
     let mut posted: Map<String, Value> = get(&old, "posted").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut due: Vec<(&String, &String)> = Vec::new();
     for (key, text) in &alarms {
@@ -2329,6 +2711,12 @@ fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> 
         }
         if key.starts_with(GATE_PREFIX) || key.starts_with(TICKET_AGE_PREFIX) {
             if !posted.contains_key(key) {
+                due.push((key, text));
+            }
+            continue;
+        }
+        if key == LAND_FLOW_KEY {
+            if number(posted.get(key)).is_none_or(|at| flow_repeat_s > 0.0 && now - at >= flow_repeat_s) {
                 due.push((key, text));
             }
             continue;
@@ -2361,10 +2749,10 @@ fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> 
     };
     let mut slots = Vec::new();
     for (key, _) in &due {
-        slots.push((group(destination(key, &s, &ticket_seats)), Some(*key), None));
+        slots.push((group(destination(key, &s, &wake)), Some(*key), None));
     }
     for key in &cleared {
-        slots.push((group(destination(key, &s, &ticket_seats)), None, Some(key.clone())));
+        slots.push((group(destination(key, &s, &wake)), None, Some(key.clone())));
     }
     for (i, k, c) in slots {
         if let Some(k) = k {
@@ -2505,6 +2893,19 @@ mod tests {
 
     fn hosts(h: &[&str]) -> BTreeSet<String> {
         h.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn filtering_cannot_make_a_contradictory_site_meter_readable() {
+        use fleetd_bones::stack_pass::{queue_coverage, QueueCoverage};
+        let rows = json!([{"waited_s":10}, {"waited_s":20}]);
+        for (count, visible) in [(1, 2), (1, 1), (0, 0)] {
+            let cap = json!({"queued":rows, "meter":{"queue":{"count":count,"visible":visible}}});
+            for n in 0..=2 {
+                let judged = with_queued(&cap, rows.as_array().unwrap()[..n].to_vec());
+                assert!(matches!(queue_coverage(&judged), QueueCoverage::Invalid(_)), "{cap} became {judged}");
+            }
+        }
     }
 
     #[test]
@@ -2695,6 +3096,192 @@ mod tests {
         q["placement"]["strict"] = json!(false);
         q["placement"]["host"] = json!("fast");
         assert_eq!(kept_off(&q, &census), hosts(&["slow", "small", "a", "b"]));
+    }
+    /// The idle leg reports, and judges against claims_idle_gap_cores, the threads less the reserve less the busy,
+    /// never the claims less the busy.
+    #[test]
+    fn claims_idle_counts_idle_threads_not_claims_past_the_threads() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        let node = |threads: f64, busy: f64| json!({"host": "n1", "state": "UP", "held": false, "total_cores": threads, "reserve_cores": 2,
+            "running": {"claimed_cores": 60.0, "busy_cores": busy, "busy_unread": 0, "reclaimable_cores": 13,
+                "claim_by_reason": {"use_and_margin": 43, "protected_width": 4, "reclaimable": 13}}});
+        let cap = |n: Value| json!({"nodes": [n], "queued": [{"job_id": "job_a", "project_id": "prj_a", "waited_s": 1200.0}]});
+        assert_eq!(claims_idle_alarms(&cap(node(40.0, 29.08)), &s), vec![("claims-idle:n1".to_owned(),
+            "n1: 60 cores claimed, 29.08 busy, so 8.92 idle of its 40 threads less 2 reserved (30.92 claimed but idle, past its threads) \
+             (claims_idle_gap_cores 8) while 1 job(s) waited 10m or more, oldest job_a (prj_a) 20m; claims by reason: protected_width 4, \
+             reclaimable 13, use_and_margin 43; reclaimable 13; 0 cores without a usable grant-release window excluded from idle".to_owned())]);
+        // Two more busy threads leave 6.92 idle, under the gap of 8: no page, though 28.92 are claimed but idle.
+        assert!(claims_idle_alarms(&cap(node(40.0, 31.08)), &s).is_empty());
+        // Threads enough for the claims: the claimed gap is the idle, as before.
+        let wide = claims_idle_alarms(&cap(node(128.0, 29.08)), &s);
+        assert!(wide[0].1.starts_with("n1: 60 cores claimed, 29.08 busy, so 30.92 claimed but idle (claims_idle_gap_cores 8)"), "{wide:?}");
+    }
+    /// A young job's cores are no fault and not measured idle: they page neither the unread leg nor the idle leg.
+    #[test]
+    fn young_claims_page_neither_claims_leg() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        let cap = json!({"nodes": [{"host": "n1", "state": "UP", "held": false,
+            "running": {"claimed_cores": 30, "busy_cores": 0, "busy_unread": 5, "claim_by_reason": {"use_and_margin": 2, "young": 28}}}],
+            "queued": [{"job_id": "job_a", "project_id": "prj_a", "waited_s": 1200.0}]});
+        assert_eq!(claims_idle_alarms(&cap, &s), Vec::<(String, String)>::new());
+    }
+    /// Idle claims there kept no job waiting and nobody could act on the page. The leg pages a waiter freed cores would
+    /// seat there, or claims fabd may reclaim.
+    #[test]
+    fn claims_idle_stays_quiet_when_every_waiter_waits_there_on_disk() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        let node = |host: &str, reclaimable: f64| json!({"host": host, "state": "UP", "held": false,
+            "running": {"claimed_cores": 46, "busy_cores": 18.17, "busy_unread": 0, "reclaimable_cores": reclaimable,
+                "claim_by_reason": {"held_back": 6, "protected_width": 7, "use_and_margin": 23}}});
+        let quiet = |host: &str| json!({"host": host, "state": "UP", "held": true, "running": {"claimed_cores": 0, "busy_cores": 0}});
+        let disk = "disk_blocked: n1 has 84700 MB free on its hot disk, under this job's 23850 MB scratch need (its program family \
+            `cargo test`'s p90 end occupancy, placement.scratch_family_prior) + 16711 MB claimed by 5 starting or running jobs \
+            (placement.disk_claims) + node.min_free_gb 8 + storage.admission_reserve_bytes; claimed on 2 kind end use, 3 warm slot as leased, held now";
+        let cores = "node_loaded: n1 reads 47.5 busy and 0.0 starting of 48 threads: 1.229 free less the 15% floor, \
+            x placement.admit_overcommit_max 1.6 leaves 0, under the min 8 of ask 8";
+        let waiter = |i: usize, here: &str| json!({"job_id": format!("job_{i}"), "project_id": "prj_a", "waited_s": 1200.0 + i as f64,
+            "reason": format!("n4 is 1 cores short of the 8 land gate job_g needs and keeps what it frees for it; n2: node_held; {here}; \
+                memory_admission: n3 has 32871 MB free, under this job's 4.9 GB memory need + the 8 GB free-RAM floor"),
+            "placement": {"host": null, "strict": null, "floor_kept_off": []}});
+        let cap = |reclaimable: f64, heres: &[&str]| json!({"nodes": [node("n1", reclaimable), quiet("n2"), quiet("n3"), quiet("n4")],
+            "queued": heres.iter().enumerate().map(|(i, h)| waiter(i, h)).collect::<Vec<_>>()});
+        // Six waiters, all disk_blocked on n1, reclaimable 0: no page.
+        let pages = claims_idle_alarms(&cap(0.0, &[disk; 6]), &s);
+        assert!(pages.is_empty(), "{pages:?}");
+        // Disk reserved for land or for another job's strict pin is not freed by lending cores either.
+        let land = "land_disk_reserve: n1 has 20 GiB free against 24 required (8 need + 0 claimed + 8 keep + 8 of 8 GiB land reserve remaining after 0 claimed, sized by ceiling)";
+        let pin = "n1 has 900 MB free on its hot disk, 400 MB of it kept for strict pin job_p, waiting 60 s (node.pin_patience_s 30): the rest is under the 600 MB this job needs beside running work";
+        let pages = claims_idle_alarms(&cap(0.0, &[land, pin]), &s);
+        assert!(pages.is_empty(), "{pages:?}");
+        // One of them refused on n1 for cores: n1 pages, naming only that waiter.
+        let pages = claims_idle_alarms(&cap(0.0, &[disk, disk, cores, disk, disk, disk]), &s);
+        assert_eq!(pages, vec![("claims-idle:n1".to_owned(), "n1: 46 cores claimed, 18.17 busy, so 27.83 claimed but idle \
+            (claims_idle_gap_cores 8) while 1 job(s) waited 10m or more, oldest job_2 (prj_a) 20m; claims by reason: held_back 6, \
+            protected_width 7, use_and_margin 23; reclaimable 0; 0 cores without a usable grant-release window excluded from idle".to_owned())]);
+        // All disk_blocked but fabd may reclaim claims there: n1 pages, naming every waiter that may use it.
+        let pages = claims_idle_alarms(&cap(3.0, &[disk; 6]), &s);
+        assert_eq!(pages.len(), 1, "{pages:?}");
+        assert!(pages[0].1.contains("while 6 job(s) waited 10m or more, oldest job_5 (prj_a) 20m;") && pages[0].1.contains("reclaimable 3;"), "{pages:?}");
+    }
+    /// fabd's every_node_reason leads a node's refusal with its rule key (`disk_blocked: host ...`) or, when the refusal
+    /// does not name its host, writes `host: rule`; each still belongs to that host, apart from cores or not.
+    #[test]
+    fn refusal_reads_rule_led_host_clauses() {
+        let r = refusal(Some(&json!("n4 is 1 cores short of the 8 land gate job_g needs; n2: node_held; disk_blocked: n1 has 900 MB \
+            free on its hot disk, under the 1024 MB placement floor; claimed on 2 kind end use; memory_admission: n3 has 3 MB free, under \
+            this job's 4.9 GB; node_loaded: n5 reads 47.5 busy, under the min 8 of ask 8")), &hosts(&["n1", "n2", "n3", "n4", "n5"])).unwrap();
+        assert_eq!(r.hosts, vec![
+            ("n4".to_owned(), "n4 is 1 cores short of the 8 land gate job_g needs".to_owned()),
+            ("n2".to_owned(), "n2: node_held".to_owned()),
+            ("n1".to_owned(), "n1 has 900 MB free on its hot disk, under the 1024 MB placement floor; claimed on 2 kind end use".to_owned()),
+            ("n3".to_owned(), "n3 has 3 MB free, under this job's 4.9 GB".to_owned()),
+            ("n5".to_owned(), "n5 reads 47.5 busy, under the min 8 of ask 8".to_owned()),
+        ]);
+        assert!(r.head.is_empty() && r.unread.is_empty(), "{r:?}");
+        let apart: Vec<bool> = ["n1", "n2", "n3", "n4", "n5", "n6"].iter().map(|h| r.apart_from_cores(h)).collect();
+        assert_eq!(apart, vec![true, true, true, false, false, false]);
+        assert_eq!(refusal_kind(r.host("n1").unwrap()), Some("disk"));
+    }
+    #[test]
+    fn disk_warm_refused_pages_free_cores_beside_a_disk_blocked_repo_with_a_warm_slot() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        const MB: u64 = 1 << 20;
+        let reason = "disk_blocked: n1 has 30000 MB free on its hot disk, under this job's 20000 MB scratch need (its program family \
+            `cargo test`'s p90 end occupancy, placement.scratch_family_prior) + 8000 MB claimed by 2 starting or running jobs \
+            (placement.disk_claims) + node.min_free_gb 8 + storage.admission_reserve_bytes; claimed on 2 warm slot as leased, held now";
+        let cap = json!({"nodes": [{"host": "n1", "state": "UP", "held": false, "free": {"cores": 20},
+                "running": {"claimed_cores": 6, "busy_cores": 2, "busy_unread": 0, "reclaimable_cores": 4, "claim_by_reason": {"use_and_margin": 2, "reclaimable": 4}}}],
+            "queued": (0..4).map(|i| json!({"job_id": format!("job_{i}"), "project_id": "prj_a", "repo_id": "rep_a", "waited_s": 900.0 + f64::from(i),
+                "reason": reason, "placement": {"host": null, "strict": null, "floor_kept_off": []}})).collect::<Vec<_>>()});
+        let doc = |q: &Value, warm: Option<u64>| json!({"job_id": q["job_id"], "project_id": q["project_id"], "repo_id": "rep_a", "state": "ACCEPTED",
+            "placement_disk": [{"host": "n1", "free_bytes": 30000 * MB, "required_bytes": 36000 * MB, "need_bytes": 20000 * MB,
+                "warm_slot": warm.map(|b| json!({"slot": 1, "held_bytes": b}))}]});
+        let run = |warm: Option<u64>| {
+            let mut get_job = |q: &Value| -> Res<Value> { Ok(doc(q, warm)) };
+            let (mut uncertain, mut pins) = (BTreeSet::new(), Vec::new());
+            let bar = DiskWarmBar::of(|k| fleetd_store::settings::catalog::Catalog::shipped_fab().default_of(k).and_then(fleetd_store::settings::val::as_i64));
+            assert!(bar.is_some(), "{DISK_WARM_FREE_SETTING} and {DISK_WARM_WAIT_SETTING} ship whole-number defaults");
+            queue_alarms(&cap, &[], &s, bar, 0.0, &mut get_job, &mut uncertain, &mut pins).unwrap()
+        };
+        let pages = run(Some(60_000 * MB));
+        let page = pages.iter().find(|(k, _)| k == "disk-warm-refused:n1").map(|(_, t)| t.clone());
+        let job = |i: u32| format!("job_{i} (prj_a, repo rep_a, warm slot 1 holds 60000 MB, charged scratch need 20000 MB, required 36000 MB \
+            of 30000 MB free, 15m)");
+        assert_eq!(page, Some(format!("n1: 24 free cores (20 unclaimed, 4 reclaimable; alarm.disk_warm_free_cores 8) while 4 job(s) \
+            waited 600s or more refused there for its hot disk, their repo holding a warm slot there: {}, {}, {}; 1 more", job(3), job(2), job(1))), "{pages:?}");
+        // The same queue with no warm slot of the repo there: quiet.
+        assert!(run(None).iter().all(|(k, _)| !k.starts_with("disk-warm-refused:")), "{:?}", run(None));
+    }
+    #[test]
+    fn disk_warm_discovery_reads_every_waiter_and_keeps_its_page_on_unknown() {
+        const MB: u64 = 1 << 20;
+        let bar = DiskWarmBar { free_cores: 8.0, wait_s: 600.0 };
+        let disk = "disk_blocked: n1 has 30000 MB free on its hot disk, under this job's 20000 MB scratch need + 8000 MB claimed by 2 \
+            starting or running jobs (placement.disk_claims) + node.min_free_gb 8 + storage.admission_reserve_bytes";
+        let land = "land_disk_reserve: n1 has 29 GiB free against 36 required (20 need + 8 claimed + 0 keep + 8 of 8 GiB land reserve \
+            remaining after 0 claimed, sized by ceiling)";
+        let pin = "n1 has 30000 MB free on its hot disk, 12000 MB of it kept for strict pin job_p, waiting 60 s (node.pin_patience_s 30): \
+            the rest is under the 36000 MB this job needs beside running work";
+        // (job, repo, reason, warm bytes or None, read fails), oldest first.
+        let run = |jobs: &[(&str, &str, &str, Option<u64>, bool)]| {
+            let cap = json!({"nodes": [{"host": "n1", "state": "UP", "held": false, "free": {"cores": 24}, "running": {"claimed_cores": 0, "busy_cores": 0}}],
+                "queued": jobs.iter().enumerate().map(|(i, (id, repo, why, _, _))| json!({"job_id": id, "project_id": "prj_a", "repo_id": repo,
+                    "waited_s": 2000.0 - i as f64, "reason": why})).collect::<Vec<_>>()});
+            let mut get_job = |q: &Value| -> Res<Value> {
+                let (_, _, _, warm, fail) = jobs.iter().find(|j| q["job_id"] == j.0).unwrap();
+                if *fail {
+                    return Err(unk("job.get: refused"));
+                }
+                Ok(json!({"job_id": q["job_id"], "placement_disk": [{"host": "n1", "free_bytes": 30000 * MB, "required_bytes": 36000 * MB,
+                    "need_bytes": 20000 * MB, "warm_slot": warm.map(|b| json!({"slot": 0, "held_bytes": b}))}]}))
+            };
+            let mut uncertain = BTreeSet::new();
+            let (alarms, reads) = disk_warm_alarms(&cap, bar, 100, &mut get_job, &mut uncertain);
+            (alarms, reads, uncertain)
+        };
+        let named = |alarms: &Alarms| alarms.iter().find(|(k, _)| k == "disk-warm-refused:n1").map(|(_, t)| t.clone()).unwrap_or_default();
+        // A fourth repo, the youngest and the only warm one (by land_disk_reserve): seen.
+        let (alarms, reads, _) = run(&[("job_a", "rep_a", disk, None, false), ("job_b", "rep_b", disk, None, false),
+            ("job_c", "rep_c", disk, None, false), ("job_d", "rep_d", land, Some(5000 * MB), false)]);
+        assert!(named(&alarms).contains("1 job(s) waited 600s or more") && named(&alarms).contains("job_d (prj_a, repo rep_d, warm slot 0 holds 5000 MB"), "{alarms:?}");
+        assert_eq!(reads, 4);
+        // A warm job of a repo queued behind a cold one of the same repo: seen.
+        let (alarms, _, _) = run(&[("job_a", "rep_a", disk, None, false), ("job_b", "rep_a", disk, Some(5000 * MB), false)]);
+        assert!(named(&alarms).contains("job_b (prj_a, repo rep_a"), "{alarms:?}");
+        // A failed read finds no warm job: no page, and the node's key is uncertain, so its earlier page is kept.
+        let (alarms, _, uncertain) = run(&[("job_a", "rep_a", disk, None, false), ("job_b", "rep_b", disk, None, true)]);
+        assert!(alarms.is_empty() && uncertain.contains("disk-warm-refused:n1"), "{alarms:?} {uncertain:?}");
+        // A strict pin's disk hold keeps no record: UNKNOWN without a read, the page kept the same way.
+        let (alarms, reads, uncertain) = run(&[("job_a", "rep_a", pin, Some(5000 * MB), false)]);
+        assert!(alarms.is_empty() && reads == 0 && uncertain.contains("disk-warm-refused:n1"), "{alarms:?} {uncertain:?}");
+        // Every read answered and no warm slot: quiet, and nothing held.
+        let (alarms, _, uncertain) = run(&[("job_a", "rep_a", disk, None, false)]);
+        assert!(alarms.is_empty() && uncertain.is_empty(), "{alarms:?} {uncertain:?}");
+        // A warm job beside a failed read still pages, and says what it could not read.
+        let (alarms, _, _) = run(&[("job_a", "rep_a", disk, Some(5000 * MB), false), ("job_b", "rep_b", disk, None, true)]);
+        assert!(named(&alarms).contains("; 1 more disk-refused here UNKNOWN (job.get failed or past max_job_reads)"), "{alarms:?}");
+    }
+    /// Unread claims can hide idle cores only among the claims not busy (nor young), capped by the threads less the
+    /// reserve less the busy, as the idle leg reads them: under claims_idle_gap_cores, no reading of them could page
+    /// the idle leg, so the unread leg stays quiet too.
+    #[test]
+    fn claims_unread_stays_quiet_when_busy_leaves_no_room_for_a_gap() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        let node = |busy: f64, threads: Value| json!({"host": "n1", "state": "UP", "held": false, "total_cores": threads, "reserve_cores": 8,
+            "running": {"claimed_cores": 45, "busy_cores": busy, "busy_unread": 0, "reclaimable_cores": 0,
+                "claim_by_reason": {"protected_width": 15, "use_and_margin": 9, "sample_unavailable": 21}}});
+        let waiter = json!({"job_id": "job_a", "project_id": "prj_a", "waited_s": 1320.0, "placement": {"floor_kept_off": []},
+            "queue": {"waiting_on": "excluding n2, n3 (FAB_EXCLUDE_HOSTS)"}});
+        let pages = |n: Value| claims_idle_alarms(&json!({"nodes": [n], "queued": [waiter.clone()]}), &s);
+        // Busier than claimed: no claimed core is idle, read or unread.
+        assert!(pages(node(48.29, json!(48))).is_empty(), "{:?}", pages(node(48.29, json!(48))));
+        // 8 claimed cores not busy, but only 3 threads past the reserve and the busy: no gap can hide there either.
+        assert!(pages(node(37.0, json!(48))).is_empty(), "{:?}", pages(node(37.0, json!(48))));
+        // With no thread count the claims alone bound it: 8 not busy reach the gap of 8 and page; 7.5 do not.
+        assert_eq!(pages(node(37.0, Value::Null)), vec![("claims-unread:n1".to_owned(), "n1: 21 of 45 claimed cores lack a usable \
+            grant-release window (claim_by_reason.sample_unavailable); reclaimability UNKNOWN while 1 job(s) waited 10m or more, \
+            oldest job_a (prj_a) 22m; check sample span, gaps and freshness".to_owned())]);
+        assert!(pages(node(37.5, Value::Null)).is_empty(), "{:?}", pages(node(37.5, Value::Null)));
     }
     /// Each node now counts only the waiters that may use it.
     #[test]

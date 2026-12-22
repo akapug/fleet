@@ -36,34 +36,88 @@ fn settings_stat(path: &Path) -> Option<(SettingsStamp, bool)> {
 /// The settings file as a reader resolves it now: an `--until` dose whose deadline passed reads as the value it
 /// replaced, or absent (fleetd_infra::settings_until::until_view, the read `fleet settings get` applies). The
 /// stat-keyed cache below holds the raw file, since a deadline passing moves no stamp.
-pub(super) fn read_settings_cached(global: &Path) -> Result<std::sync::Arc<Map<String, Value>>, String> {
+pub(crate) fn read_settings_cached(global: &Path) -> Result<std::sync::Arc<Map<String, Value>>, String> {
     let raw = read_settings_file(global)?;
     let now = fleetd_infra::time::UtcTimestamp::now().map_or(f64::NAN, fleetd_infra::time::UtcTimestamp::as_unix_f64);
-    let lapsed = !fleetd_infra::settings_until::lapsed_keys(&raw, now).is_empty();
-    Ok(by_word(if lapsed { std::sync::Arc::new(fleetd_infra::settings_until::until_view(&raw, now)) } else { raw }))
+    Ok(resolve_settings_at(raw, now))
 }
 
-/// `file` with each keyed words key (`"keyed": true` in the shipped catalog) merged over its shipped default by
-/// word, as `fleet settings get` answers it: an override of one CLI's word never takes the others off the list. The
-/// last files merged are held, so a tick that asks again for an unchanged file gets the same map.
-fn by_word(file: std::sync::Arc<Map<String, Value>>) -> std::sync::Arc<Map<String, Value>> {
-    type Held = Vec<(std::sync::Arc<Map<String, Value>>, std::sync::Arc<Map<String, Value>>)>;
-    static MERGED: std::sync::Mutex<Held> = std::sync::Mutex::new(Vec::new());
-    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
-    let mut held = MERGED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, merged)) = held.iter().find(|(from, _)| std::sync::Arc::ptr_eq(from, &file)) {
-        return std::sync::Arc::clone(merged);
+/// The `[valid_from, valid_until)` half-open interval around `now` during which no `_settings_until`
+/// entry in `raw` changes its lapsed status: `valid_from` is the latest deadline `<= now` (or `-inf`)
+/// and `valid_until` is the earliest deadline `> now` (or `+inf`).
+fn until_window(raw: &Map<String, Value>, now: f64) -> (f64, f64) {
+    let mut valid_from = f64::NEG_INFINITY;
+    let mut valid_until = f64::INFINITY;
+    if let Some(Value::Object(records)) = raw.get(fleetd_infra::settings_until::RECORDS) {
+        for rec in records.values() {
+            if let Some(until) = rec.get("until").and_then(fleetd_infra::settings_until::parse_until_value) {
+                if until <= now {
+                    valid_from = valid_from.max(until);
+                } else {
+                    valid_until = valid_until.min(until);
+                }
+            }
+        }
     }
-    let mut map = (*file).clone();
+    (valid_from, valid_until)
+}
+
+/// Merge keyed words keys (`"keyed": true` in the shipped catalog) over their shipped defaults in place, as `fleet
+/// settings get` answers them: an override of one CLI's word never takes the others off the list.
+fn merge_keyed_words(map: &mut Map<String, Value>) {
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
     for key in shipped_keyed() {
         let Some((base, over)) = shipped_defaults().get(key).and_then(words).zip(map.get(key).and_then(words)) else { continue };
         map.insert(key.clone(), fleetd_infra::settings_keyed::merge_words(&base, &over).into());
     }
-    let merged = std::sync::Arc::new(map);
-    while held.len() >= SETTINGS_CACHE_CAP {
-        held.remove(0);
+}
+
+/// Resolve `_settings_until` expiry and keyed-word merges for `raw` at `now`, caching the merged `Arc`
+/// across the whole `[valid_from, valid_until)` window where no timed deadline is crossed. Without this
+/// window cache, a single lapsed `_settings_until` entry caused every call to clone `settings.json` twice
+/// and miss `Arc::ptr_eq`.
+fn resolve_settings_at(raw: std::sync::Arc<Map<String, Value>>, now: f64) -> std::sync::Arc<Map<String, Value>> {
+    struct ResolvedEntry {
+        raw: std::sync::Arc<Map<String, Value>>,
+        valid_from: f64,
+        valid_until: f64,
+        merged: std::sync::Arc<Map<String, Value>>,
     }
-    held.push((file, std::sync::Arc::clone(&merged)));
+    static RESOLVED: std::sync::Mutex<Vec<ResolvedEntry>> = std::sync::Mutex::new(Vec::new());
+
+    if now.is_finite() {
+        let mut held = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|e| {
+            std::sync::Arc::ptr_eq(&e.raw, &raw) && e.valid_from <= now && now < e.valid_until
+        }) {
+            let out = std::sync::Arc::clone(&held[pos].merged);
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            return out;
+        }
+    }
+
+    let mut map = if !fleetd_infra::settings_until::lapsed_keys(&raw, now).is_empty() {
+        fleetd_infra::settings_until::until_view(&raw, now)
+    } else {
+        (*raw).clone()
+    };
+    merge_keyed_words(&mut map);
+    let merged = std::sync::Arc::new(map);
+
+    if now.is_finite() {
+        let (valid_from, valid_until) = until_window(&raw, now);
+        let mut held = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|e| {
+            !(std::sync::Arc::ptr_eq(&e.raw, &raw) && e.valid_from == valid_from && e.valid_until == valid_until)
+        });
+        while held.len() >= SETTINGS_CACHE_CAP {
+            held.remove(0);
+        }
+        held.push(ResolvedEntry { raw, valid_from, valid_until, merged: std::sync::Arc::clone(&merged) });
+    }
     merged
 }
 
@@ -347,6 +401,13 @@ pub fn account_question_off(global_dir: &Path, state_root: &Path, cdir: &Path) -
         QuestionWord::Asked(_) => Some(false),
         QuestionWord::Unread(_) => None,
     }))
+}
+
+/// How far a Claude home has drifted off fleet's harness keys (crate::harnesskeys), read dry, for `fleet seat doctor`: the plan
+/// a start would write. Ok(None): `seatconfig.claude_homes` does not name the home; Ok(Some(said)): what a render would
+/// change, empty when the home already holds fleet's word.
+pub fn harness_drift(global_dir: &Path, state_root: &Path, cdir: &Path) -> Result<Option<Vec<String>>, String> {
+    super::lifecycle::harness_for_home(&super::SeatsDuty::new(global_dir, state_root, None), cdir, false)
 }
 
 pub fn converge_harness_keys(global_dir: &Path, state_root: &Path) -> String {
@@ -711,5 +772,53 @@ mod tests {
             panic!("child hook_settings test failed ({}):\n{detail}", out.status);
         }
         assert!(stdout.contains("test result: ok. 1 passed"), "child selected no test");
+    }
+
+    /// RED-FIRST TOOTH: when `settings.json` carries a lapsed `_settings_until` entry, repeated
+    /// `read_settings_cached` calls must reuse the same resolved `Arc` instead of cloning the full
+    /// settings map twice and re-running `by_word` on every call.
+    #[test]
+    fn read_settings_cached_reuses_arc_across_lapsed_until_window() {
+        let root = std::env::temp_dir().join(format!("settings-lapsed-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        let doc = json!({
+            "seats.idle_assigned.repeat_s": 14400,
+            "_settings_until": {
+                "seats.idle_assigned.repeat_s": {
+                    "value": 14400,
+                    "until": 1_000_000.0,
+                    "prior": null,
+                    "prior_present": false
+                },
+                "seats.future_key": {
+                    "value": 99,
+                    "until": 4_000_000_000.0,
+                    "prior": 10,
+                    "prior_present": true
+                }
+            },
+            "seats.future_key": 99
+        });
+        std::fs::write(root.join("settings.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let first = read_settings_cached(&root).expect("first read");
+        let second = read_settings_cached(&root).expect("second read");
+        let raw = read_settings_file(&root).expect("raw read");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(first.get("seats.idle_assigned.repeat_s").is_none(), "lapsed override must revert");
+        assert_eq!(first.get("seats.future_key"), Some(&json!(99)), "unlapsed override must hold");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "read_settings_cached must reuse the cached resolved Arc while no _settings_until deadline is crossed"
+        );
+        // Crossing the second deadline must invalidate the window and restore the prior value.
+        let before_second = resolve_settings_at(std::sync::Arc::clone(&raw), 3_999_999_999.0);
+        let after_second = resolve_settings_at(std::sync::Arc::clone(&raw), 4_000_000_001.0);
+        let after_second_again = resolve_settings_at(raw, 4_000_000_050.0);
+        assert_eq!(before_second.get("seats.future_key"), Some(&json!(99)));
+        assert_eq!(after_second.get("seats.future_key"), Some(&json!(10)));
+        assert!(!std::sync::Arc::ptr_eq(&before_second, &after_second));
+        assert!(std::sync::Arc::ptr_eq(&after_second, &after_second_again));
     }
 }

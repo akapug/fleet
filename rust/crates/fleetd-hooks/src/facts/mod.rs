@@ -8,6 +8,7 @@ pub mod git;
 mod git_attribution;
 pub mod lane_spawn;
 pub mod lane_stop;
+pub mod mcp_call;
 mod reply_cache;
 pub mod path_log;
 pub(crate) mod memory;
@@ -46,6 +47,7 @@ pub const BUILTIN_FACT_NAMES: &[&str] = &[
     "setting",
     "shell.parse",
     "shell.read",
+    "shell.python",
     "path.realpath",
     "path.stat",
     "path.read",
@@ -110,6 +112,12 @@ impl Scalars {
                 .and_then(Value::as_str)
                 .filter(|p| !p.is_empty())
                 .map(ToOwned::to_owned)
+        } else if tool.as_str().is_some_and(|t| t.starts_with(crate::facts::mcp_call::PREFIX)) {
+            // An MCP tool's arguments are its server's own schema: its file is any one of the keys a server names
+            // (`path`, `file_path`, ...), read once here and reused by the rule.
+            payload
+                .get("tool_input")
+                .and_then(crate::facts::mcp_call::named_path)
         } else {
             payload
                 .get("tool_input")
@@ -218,6 +226,7 @@ impl Default for FactCaps {
             ("pane.composer", 64 << 10), ("pane.present", 4 << 10), ("pane.custody", 64), ("caller.cwd", 4 << 10), ("caller.lineage", 1 << 10), ("disk.held", 4 << 10), ("git.lock_held", 1 << 10),
             ("skill.automatic", 64), ("beacon.stopped", 16 << 10), ("beacon.wake_state", 16 << 10),
             ("hubcost.unit_main_pids", 16 << 10), ("hubcost.release_daemons", 4 << 10), ("hubcost.script_spawns", 4 << 20), ("hubcost.over_bar", 4 << 10),
+            ("shell.python", 4 << 20),
         ];
         Self {
             default_json_bytes: 64 << 10,
@@ -277,6 +286,9 @@ pub struct LiveFactContext {
     pub(crate) fallback_root: Arc<OnceLock<PathBuf>>,
     /// Duty 8's shared resident task fold (`ChainConfig::tasks`), set by `HooksDuty::with_friction_tasks`.
     pub(crate) tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
+    /// The state root the spawn door's lane reservations live under ([`Self::with_reserve_root`]): the census a launch
+    /// judges counts them. None everywhere else, so every other reader counts the disk alone.
+    pub(crate) reserve_root: Option<PathBuf>,
     /// Per-call memo of `beacon.stopped` so `beacon.wake_state` can verify the `beacon-stopped` latch
     /// without re-reading `.stopped.json`.
     pub(crate) beacon_stopped_cache: std::sync::Mutex<Option<(String, Value)>>,
@@ -323,6 +335,7 @@ impl LiveFactContext {
             lane: None,
             fallback_root: Arc::new(OnceLock::new()),
             tasks: Arc::new(OnceLock::new()),
+            reserve_root: None,
             beacon_stopped_cache: std::sync::Mutex::new(None),
             waiter_cache: std::sync::Mutex::new(HashMap::new()),
             shell_cache: OnceLock::new(),
@@ -368,6 +381,11 @@ impl LiveFactContext {
     /// The front's bound state root holder, for the fold fallback's rules file.
     pub(crate) fn with_fallback_root(mut self, root: Arc<OnceLock<PathBuf>>) -> Self {
         self.fallback_root = root;
+        self
+    }
+
+    pub(crate) fn with_reserve_root(mut self, root: &std::path::Path) -> Self {
+        self.reserve_root = Some(root.to_path_buf());
         self
     }
 
@@ -681,6 +699,57 @@ impl LiveSettings {
             guard.stamp = None;
         }
         fresh
+    }
+}
+
+#[cfg(test)]
+mod heap_test {
+    use fleetd_infra::heap::{Reading, Skip};
+    use std::time::Duration;
+
+    pub(super) fn cache_reading(owner: &str) -> Reading {
+        sample(owner, fleetd_infra::heap::registered, Duration::from_secs(1))
+    }
+
+    // Parallel tests share these caches. A nonblocking census that lost the lock
+    // reports unknown, not an empty cache. Never retry a measured zero.
+    fn sample(owner: &str, mut census: impl FnMut() -> Vec<Reading>, timeout: Duration) -> Reading {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let row = census().into_iter().find(|r| r.owner == owner)
+                .unwrap_or_else(|| panic!("missing heap reading {owner}"));
+            if row.skipped.as_deref() != Some(Skip::Busy.said()) || std::time::Instant::now() >= deadline {
+                return row;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn cache_census_retries_only_transient_lock_contention() {
+        let cache = std::sync::Mutex::new(1usize);
+        let mut held = Some(cache.lock().unwrap());
+        let read = || Reading::new("fixture", "cache", "test").read(&cache, |r, n| r.entries(*n));
+        let mut calls = 0;
+        let got = sample("fixture", || {
+            calls += 1;
+            let row = read();
+            drop(held.take());
+            vec![row]
+        }, Duration::from_secs(1));
+        assert_eq!(got.entries, 1, "{got:?}");
+        assert_eq!(calls, 2);
+
+        let _held = cache.lock().unwrap();
+        let stuck = sample("fixture", || vec![read()], Duration::ZERO);
+        assert_eq!(stuck.skipped.as_deref(), Some(Skip::Busy.said()));
+        for row in [Reading::default(), Reading::default().skipped(Skip::OverBudget)] {
+            let expected = row.skipped.clone();
+            let mut once = Some(row);
+            let got = sample("", || vec![once.take().expect("must not retry")], Duration::from_secs(1));
+            assert_eq!(got.skipped, expected);
+            assert_eq!(got.entries, 0);
+        }
     }
 }
 
@@ -1130,6 +1199,28 @@ impl CallFactHost {
                 .map_err(|over| over.to_string())
             }
             "path.realpath" => read_realpath(args),
+            "shell.python" => {
+                // The commands a Python body spawns, read as a shell text would be (`py_spawns.rs`, the scanner
+                // hub-cost already runs): an MCP tool that hands code to a runner is judged by what it runs.
+                let obj = args
+                    .as_object()
+                    .ok_or_else(|| "shell.python wants {code, cwd, home}".to_string())?;
+                let code = obj
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "shell.python.code must be a string".to_string())?;
+                let cwd = obj.get("cwd").and_then(Value::as_str).unwrap_or("/");
+                let home = obj
+                    .get("home")
+                    .and_then(Value::as_str)
+                    .or_else(|| ctx.environ.get("HOME").map(String::as_str))
+                    .unwrap_or("");
+                let cap = ctx.caps.cap_for("shell.python");
+                match shellread::py_spawns::spawned_commands(code, cwd, home, cap) {
+                    Some(commands) => Ok(Value::Array(commands.iter().map(|c| c.to_json()).collect())),
+                    None => Ok(Value::Null),
+                }
+            }
             "path.stat" => read_stat(args),
             "path.read" => read_text_with_settings(args, ctx.caps.path_read_max_bytes, &ctx.settings),
             "path.sha256" => read_sha256(args),
@@ -1852,6 +1943,14 @@ fn read_walk(args: &Value) -> Result<Value, String> {
     };
     let names = fold(obj.get("names"));
     let markers = fold(obj.get("markers"));
+    // `max_bytes` (hub_cost.walk_max_bytes): also sum the sizes of the regular files the walk passes, an lstat each (a
+    // stat through links under `follow`), and overflow past it; the answer then carries `bytes`. Without it no file
+    // is stat'ed and the answer is unchanged.
+    let max_bytes = match obj.get("max_bytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| "path.walk max_bytes wants a non-negative integer".to_string())?),
+    };
+    let mut total_bytes: u64 = 0;
     let filter = obj.get("names").is_some() || obj.get("markers").is_some();
     let fail = |overflow: bool| Ok(serde_json::json!({ "ok": false, "overflow": overflow }));
     let mut visited: HashSet<(u64, u64)> = HashSet::new();
@@ -1868,9 +1967,25 @@ fn read_walk(args: &Value) -> Result<Value, String> {
         let mut entries = Vec::new();
         for entry in listing {
             let Ok(entry) = entry else { return fail(false); };
+            // Bound the measurement itself: don't stat, collect and sort an entire wide directory before refusing.
+            if visits >= cap { return fail(true); }
+            visits += 1;
             let Ok(name) = entry.file_name().into_string() else { return fail(false); };
             let full = entry.path();
-            let is_dir = if follow {
+            let is_dir = if let Some(limit) = max_bytes {
+                let meta = if follow { std::fs::metadata(&full) } else { entry.metadata() };
+                let meta = match meta {
+                    Ok(meta) => meta,
+                    // Already counted the directory entry. A missing target has no bytes; other errors hide its size.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return fail(false),
+                };
+                if meta.is_file() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    if total_bytes > limit { return fail(true); }
+                }
+                meta.is_dir()
+            } else if follow {
                 std::fs::metadata(&full).map(|m| m.is_dir()).unwrap_or(false)
             } else {
                 entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
@@ -1883,8 +1998,6 @@ fn read_walk(args: &Value) -> Result<Value, String> {
             let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             let mut emit = true;
             if filter {
-                visits += 1;
-                if visits > cap { return fail(true); }
                 let base = name.to_ascii_lowercase();
                 let marked = markers.contains(&base) || rel.split('/').any(|part| markers.contains(&part.to_ascii_lowercase()));
                 emit = names.contains(&base) || marked;
@@ -1903,6 +2016,9 @@ fn read_walk(args: &Value) -> Result<Value, String> {
             }
         }
         for sub in subdirs.into_iter().rev() { stack.push(sub); }
+    }
+    if max_bytes.is_some() {
+        return Ok(serde_json::json!({ "ok": true, "rels": rels, "bytes": total_bytes }));
     }
     Ok(serde_json::json!({ "ok": true, "rels": rels }))
 }
@@ -1941,6 +2057,32 @@ pub(crate) fn call_chat_dir(
 mod failopen_wave4_tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn measured_walk_counts_a_dangling_link_but_not_its_absent_target() {
+        let dir = std::env::temp_dir().join(format!("walk-dangling-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        symlink(dir.join("missing"), dir.join("link")).unwrap();
+        std::fs::write(dir.join("file"), b"abc").unwrap();
+        let walk = |cap| read_walk(&serde_json::json!({"path":dir, "follow":true, "names":[], "cap":cap, "max_bytes":3}));
+        let exact = walk(2);
+        let over = walk(1);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(exact.unwrap(), serde_json::json!({"ok":true, "rels":[], "bytes":3}));
+        assert_eq!(over.unwrap(), serde_json::json!({"ok":false, "overflow":true}));
+    }
+
+    #[test]
+    fn measured_walk_stops_before_decoding_the_first_over_budget_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("walk-budget-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        // A single non-UTF8 name distinguishes overflow at read_dir from decoding the whole directory first.
+        std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"\xff")), b"x").unwrap();
+        let result = read_walk(&serde_json::json!({"path":dir, "follow":false, "names":[], "cap":0, "max_bytes":10}));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!({"ok":false, "overflow":true}));
+    }
 
     #[test]
     fn read_json_opt_refuses_symlink_and_dangling_symlink() {

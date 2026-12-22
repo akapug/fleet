@@ -199,7 +199,7 @@
 {"id":"timer:kernel:sub:latch-idle","kind":"kernel-subscription","producer_duty":2,"prior_source":"fleetd/bones/latch.py:155","status":"gap","class":"timer","duty":5}
 {"id":"timer:kernel:sub:mood-obligations","kind":"kernel-subscription","producer_duty":2,"prior_source":"fleetd/bones/mood.py:469","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:outbound-watch","kind":"kernel-subscription","producer_duty":9,"prior_source":"fleetd/bones/outbound.py:449","status":"tested","class":"timer","duty":5}
-{"id":"timer:kernel:sub:placer","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/places.py:507","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:placer","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/places.py:507","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:sub:retro-complete-open","kind":"kernel-subscription","producer_duty":5,"prior_source":"fleetd/bones/retrocomplete.py:528","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:said-done-due","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/saiddone.py:617","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:sub:seat-health-page","kind":"kernel-subscription","producer_duty":2,"prior_source":"fleetd/bones/seathealth.py:571","status":"mapped","class":"timer","duty":5}
@@ -614,3 +614,7 @@
 {"id":"setting:bones.json:bones.threads.land_queue","prior_source":"current-only (task/14096, lane/savant-threads-14096): the loose threads' unfiled source, lanes whose commits name no row; prior had no such source","status":"mapped","class":"setting","duty":5}
 {"id":"state:setting:bones.json:bones.threads.land_queue","prior_source":"current-only (task/14096): the scripts/land queue whose tickets the unfiled source reads","status":"mapped","class":"state","duty":5}
 {"id":"invocation:q:fleet q dissent","producer_duty":9,"prior_source":"current-only (task/13998 piece 3: sig-v2 crates/sig-proto/src/dissent.rs's open-dissent read derived at read time over fleet's meld records; prior has no verb of its own)","status":"tested","class":"invocation","duty":5}
+{"id":"timer:kernel:tick:orca-roll","kind":"kernel-tick","producer_duty":2,"interval_setting":"bones.orca_roll.look_s","prior_source":"current-only pass (prior had no old-Orca-daemon sensor; Half B of the fleet-maintenance Orca upgrade, rolling each seat off the old daemon, was walked by hand)","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:place-a-row","kind":"kernel-remedy","producer_duty":8,"prior_source":"fleetd/bones/places.py:504","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:fire-cure-red-land","kind":"kernel-subscription","producer_duty":14,"prior_source":"fleetd/bones/firered.py:255","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:auto-queue","kind":"kernel-tick","producer_duty":8,"interval_setting":"land.autoqueue_look_s","prior_source":"current-only (dispatch row 53f5729b5ae0, owner 00:44Z: a listed seat's pushed green lane tip is queued for land with no model step)","status":"tested","class":"timer","duty":5}

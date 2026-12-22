@@ -92,6 +92,19 @@ pub fn keep_verdict(
     fab_home: &Path,
     v: &StoredVerdict,
 ) -> Result<PathBuf, String> {
+    keep_verdict_with_parts(root, fleet_home, fab_home, v, None)
+}
+
+/// Write an authenticated v1 NOTARY receipt, optionally attaching a MAC-covered additive `"parts"`
+/// summary map (from `<verdict_store>/trees/<tree>.json`) while preserving full v1 compatibility
+/// with `fleetd_infra::notary_receipt::read`, `check_verdict`, and `sibling_verdicts`.
+pub fn keep_verdict_with_parts(
+    root: &Path,
+    fleet_home: &Path,
+    fab_home: &Path,
+    v: &StoredVerdict,
+    parts: Option<&std::collections::BTreeMap<String, super::tree_verdict::PartVerdict>>,
+) -> Result<PathBuf, String> {
     use fleetd_infra::notary_receipt;
     use fleetd_infra::pyjson::{self, PyJson};
 
@@ -129,6 +142,24 @@ pub fn keep_verdict(
         ("entry".into(), PyJson::str(&v.entry)),
         ("policy".into(), PyJson::str(&v.policy)),
     ];
+    if let Some(parts_map) = parts.filter(|m| !m.is_empty()) {
+        let mut part_pairs = Vec::with_capacity(parts_map.len());
+        for (name, pv) in parts_map {
+            let exit_val = match pv.exit {
+                Some(code) => PyJson::int(code as i64),
+                None => PyJson::Null,
+            };
+            part_pairs.push((
+                name.clone(),
+                PyJson::Object(vec![
+                    ("status".to_owned(), PyJson::str(pv.status.as_str())),
+                    ("exit".to_owned(), exit_val),
+                    ("items".to_owned(), str_array(&pv.items)),
+                ]),
+            ));
+        }
+        pairs.push(("parts".into(), PyJson::Object(part_pairs)));
+    }
     let body = PyJson::Object(pairs.clone());
     let mac = notary_receipt::sign_mac(&key, &body);
     pairs.push(("mac".into(), PyJson::str(&mac)));
@@ -555,8 +586,12 @@ pub(super) fn culprit_clause(root: &Path, base: &str, head: &str, caused: &[&Uni
     Some(clause)
 }
 
-fn lock(path: &Path) -> Option<LockGuard> {
-    LockGuard::exclusive_until(&path.with_extension("lock"), Instant::now() + Duration::from_secs(1), Duration::from_millis(5)).ok()
+/// The partials snapshot's lock poll: short enough that a waiter notices the holder's release inside the 1 s bound
+/// (push.tests_partials_lock_s), long enough not to spin.
+const PARTIALS_LOCK_POLL: Duration = Duration::from_millis(5);
+
+fn lock(path: &Path, wait: Duration) -> Option<LockGuard> {
+    LockGuard::exclusive_until(&path.with_extension("lock"), Instant::now() + wait, PARTIALS_LOCK_POLL).ok()
 }
 
 fn read(path: &Path, home: &Path, scope: &str) -> Option<Vec<Value>> {
@@ -601,7 +636,7 @@ impl Retry {
         std::fs::create_dir_all(&dir).ok()?;
         let nonce = serde_json::to_vec(&random_bytes::<16>().ok()?).ok()?;
         let history = {
-            let _guard = lock(&path)?;
+            let _guard = lock(&path, Duration::from_secs(s.tests_partials_lock_s))?;
             let rows = read(&path, home, &scope).unwrap_or_default();
             replace_atomic(&path, &nonce, PRIVATE).ok()?;
             rows
@@ -713,7 +748,7 @@ impl Retry {
         doc["mac"] = json!(repogate::receipt_mac(&key, doc.as_object()?));
         let bytes = serde_json::to_vec(&doc).ok()?;
         if bytes.len() as u64 > MAX_BYTES { return None; }
-        let _guard = lock(&self.path)?;
+        let _guard = lock(&self.path, Duration::from_secs(s.tests_partials_lock_s))?;
         let (marker, cut) = read_no_follow(&self.path, MAX_BYTES, false).ok()?;
         if cut || marker != self.nonce {
             // Overlap: neither refusal can certify the other's chronology.

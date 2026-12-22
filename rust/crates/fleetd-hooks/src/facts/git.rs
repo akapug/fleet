@@ -44,6 +44,7 @@ fn word_json(w: &ShellWord, with_glob: bool) -> Value {
 #[cfg(test)]
 thread_local! {
     static GIT_CMD_REALPATH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_BOUNDED_GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -712,6 +713,10 @@ struct CachedGitConfig {
     push_lines: Vec<GitCfgLine>,
     has_worktree_config_ext: bool,
     has_hiderefs_or_include: bool,
+    has_url_rewrite: bool,
+    has_excludes_file: bool,
+    remote_push_refspecs: BTreeSet<String>,
+    all_remotes: Vec<String>,
     guard_profile: Option<String>,
     approx_bytes: usize,
 }
@@ -739,11 +744,23 @@ fn git_config_evict(path: &Path) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_CLOCK_SHIFT_NS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+fn git_unix_now_ns() -> Option<i128> {
+    let base = fleetd_infra::time::unix_now_ns()?;
+    #[cfg(test)]
+    let base = base.saturating_add(i128::from(TEST_GIT_CLOCK_SHIFT_NS.with(std::cell::Cell::get)));
+    Some(base)
+}
+
 fn git_config_stamp(meta: &fs::Metadata) -> (GitConfigStamp, bool) {
     use std::os::unix::fs::MetadataExt as _;
     let mtime_ns = meta.mtime().saturating_mul(NS_PER_SEC).saturating_add(meta.mtime_nsec());
     let ctime_ns = meta.ctime().saturating_mul(NS_PER_SEC).saturating_add(meta.ctime_nsec());
-    let now_ns = fleetd_infra::time::unix_now_ns();
+    let now_ns = git_unix_now_ns();
     let settled = now_ns.is_some_and(|now| now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(GIT_CONFIG_RACY_NS));
     ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
 }
@@ -754,9 +771,30 @@ fn parse_cached_git_config(bytes: &[u8]) -> Arc<CachedGitConfig> {
     let has_hiderefs_or_include = low.contains("hiderefs") || low.contains("[include");
     let guard_prof = guard_profile(&text);
     let mut has_worktree_config_ext = false;
+    let mut has_url_rewrite = false;
+    let mut has_excludes_file = false;
+    let mut remote_push_refspecs = BTreeSet::new();
+    let mut all_remotes: Vec<String> = Vec::new();
     let mut push_lines = Vec::new();
-    let mut approx_bytes: usize = 96 + guard_prof.as_ref().map_or(0, String::capacity);
+    let mut approx_bytes: usize = 128 + guard_prof.as_ref().map_or(0, String::capacity);
     for line in git_cfg_lines(&text) {
+        if line.section == "remote" && !line.sub.is_empty() && !all_remotes.contains(&line.sub) {
+            approx_bytes = approx_bytes.saturating_add(24 + line.sub.capacity());
+            all_remotes.push(line.sub.clone());
+        }
+        if line.section == "remote"
+            && !line.sub.is_empty()
+            && line.key == "push"
+            && remote_push_refspecs.insert(line.sub.clone())
+        {
+            approx_bytes = approx_bytes.saturating_add(48 + line.sub.capacity());
+        }
+        if line.section == "url" && matches!(line.key.as_str(), "insteadof" | "pushinsteadof") {
+            has_url_rewrite = true;
+        }
+        if line.section == "core" && line.key == "excludesfile" {
+            has_excludes_file = true;
+        }
         if line.section == "extensions"
             && line.key == "worktreeconfig"
             && !matches!(line.value.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0")
@@ -782,6 +820,10 @@ fn parse_cached_git_config(bytes: &[u8]) -> Arc<CachedGitConfig> {
         push_lines,
         has_worktree_config_ext,
         has_hiderefs_or_include,
+        has_url_rewrite,
+        has_excludes_file,
+        remote_push_refspecs,
+        all_remotes,
         guard_profile: guard_prof,
         approx_bytes,
     })
@@ -862,6 +904,130 @@ pub(super) fn config_needs_ls_remote(cfg_path: &Path) -> bool {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
     }
+}
+
+fn load_settled_simple_configs(at: &str) -> Option<Vec<Arc<CachedGitConfig>>> {
+    for env_key in [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+    ] {
+        if std::env::var_os(env_key).is_some() {
+            return None;
+        }
+    }
+    let (_, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(at))?;
+    let common_cfg = common.join("config");
+    let common_meta = fs::symlink_metadata(&common_cfg).ok()?;
+    if !common_meta.file_type().is_file() || !git_config_stamp(&common_meta).1 {
+        return None;
+    }
+    let mut paths: Vec<PathBuf> = vec![PathBuf::from("/etc/gitconfig")];
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|x| !x.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    if let Some(x) = xdg {
+        paths.push(x.join("git/config"));
+    }
+    if let Some(h) = home {
+        paths.push(h.join(".gitconfig"));
+    }
+    paths.push(common_cfg);
+
+    let mut loaded = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if !meta.file_type().is_file() || !git_config_stamp(&meta).1 {
+            return None;
+        }
+        let cfg = cached_git_config_nofollow(&path).ok()?;
+        if cfg.has_hiderefs_or_include || cfg.has_url_rewrite || cfg.has_worktree_config_ext {
+            return None;
+        }
+        loaded.push(cfg);
+    }
+    Some(loaded)
+}
+
+/// Zero-spawn replacement for `git remote get-url [--push] --all -- <target>` backed by settled `GIT_CONFIG_CACHE`.
+/// Returns `None` on any complex/unsettled/overridden config so callers fall back cleanly to spawning `git`.
+pub(super) fn remote_urls_no_spawn(at: &str, target: &str, push: bool) -> Option<Vec<String>> {
+    if target.is_empty() {
+        return None;
+    }
+    let configs = load_settled_simple_configs(at)?;
+    let (mut urls, mut pushurls) = (Vec::new(), Vec::new());
+    for cfg in &configs {
+        for line in &cfg.push_lines {
+            if line.section == "remote" && line.sub == target {
+                if line.key == "url" {
+                    urls.push(line.value.clone());
+                } else if line.key == "pushurl" {
+                    pushurls.push(line.value.clone());
+                }
+            }
+        }
+    }
+    if push && !pushurls.is_empty() {
+        Some(pushurls)
+    } else {
+        Some(urls)
+    }
+}
+
+/// Zero-spawn replacement for `git config --get-all remote.<name>.push` backed by settled `GIT_CONFIG_CACHE`.
+pub(super) fn remote_has_push_refspec_no_spawn(at: &str, target: &str) -> Option<bool> {
+    if target.is_empty() {
+        return None;
+    }
+    let configs = load_settled_simple_configs(at)?;
+    Some(configs.iter().any(|cfg| cfg.remote_push_refspecs.contains(target)))
+}
+
+/// Zero-spawn replacement for `resolve_default_target` backed by settled `GIT_CONFIG_CACHE`.
+pub(super) fn default_push_target_no_spawn(at: &str, branch: Option<&str>) -> Option<String> {
+    let configs = load_settled_simple_configs(at)?;
+    let (mut push_remote, mut push_default, mut branch_remote) = (None, None, None);
+    for cfg in &configs {
+        for line in &cfg.push_lines {
+            if line.section == "remote" && line.sub.is_empty() && line.key == "pushdefault" {
+                push_default = Some(line.value.clone());
+            } else if let Some(b) = branch {
+                if line.section == "branch" && line.sub == b {
+                    if line.key == "pushremote" {
+                        push_remote = Some(line.value.clone());
+                    } else if line.key == "remote" {
+                        branch_remote = Some(line.value.clone());
+                    }
+                }
+            }
+        }
+    }
+    Some(push_remote.or(push_default).or(branch_remote).unwrap_or_else(|| "origin".to_owned()))
+}
+
+/// Zero-spawn replacement for `git remote` backed by settled `GIT_CONFIG_CACHE`.
+pub(super) fn remote_names_no_spawn(at: &str) -> Option<Vec<String>> {
+    let configs = load_settled_simple_configs(at)?;
+    let mut names = Vec::new();
+    for cfg in &configs {
+        for r in &cfg.all_remotes {
+            if !names.contains(r) {
+                names.push(r.clone());
+            }
+        }
+    }
+    Some(names)
 }
 
 impl GitCfgLine {
@@ -1312,7 +1478,49 @@ pub(crate) fn run_git_bounded_ex(at: &str, args: &[&str], seconds: f64) -> GitRu
     run_git_bounded_ex_with(None, at, args, seconds)
 }
 
-pub(crate) fn run_git_bounded_ex_with(git_bin: Option<&Path>, at: &str, args: &[&str], seconds: f64) -> GitRun {
+fn is_full_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn bounded_git_fastpath(at: &str, args: &[&str], seconds: f64) -> Option<GitRun> {
+    let (no_replace, rest) = match args.first() {
+        Some(&"--no-replace-objects") => (true, &args[1..]),
+        _ => (false, args),
+    };
+    match rest {
+        ["show-ref", "--verify", "--hash", full_ref]
+            if full_ref.starts_with("refs/heads/") || full_ref.starts_with("refs/remotes/") =>
+        {
+            let oid = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(Path::new(at), full_ref)?;
+            Some(GitRun::Exited(0, format!("{oid}\n")))
+        }
+        ["merge-base", "--is-ancestor", anc, tip] if is_full_oid(anc) && is_full_oid(tip) => {
+            let (_, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(at))?;
+            if common.join("shallow").exists() || common.join("info/grafts").exists() {
+                return None;
+            }
+            if !no_replace && fs::read_dir(common.join("refs/replace")).ok().is_some_and(|mut it| it.next().is_some()) {
+                return None;
+            }
+            match fleetd_infra::revlist_cache::is_ancestor(Path::new(at), anc, tip, || {
+                match run_git_bounded_spawn(None, at, args, None, seconds) {
+                    GitRun::Exited(0, _) => Ok(true),
+                    GitRun::Exited(1, _) => Ok(false),
+                    other => Err(other),
+                }
+            }) {
+                Ok(true) => Some(GitRun::Exited(0, String::new())),
+                Ok(false) => Some(GitRun::Exited(1, String::new())),
+                Err(run) => Some(run),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn run_git_bounded_spawn(git_bin: Option<&Path>, at: &str, args: &[&str], stdin: Option<&[u8]>, seconds: f64) -> GitRun {
+    #[cfg(test)]
+    TEST_BOUNDED_GIT_SPAWNS.with(|c| c.set(c.get() + 1));
     let mut cmd = match git_bin {
         Some(bin) => Command::new(bin),
         None => Command::new("git"),
@@ -1323,12 +1531,26 @@ pub(crate) fn run_git_bounded_ex_with(git_bin: Option<&Path>, at: &str, args: &[
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1");
-    match fleetd_infra::child::capped(&mut cmd, None, fleetd_infra::time::safe_duration_secs(seconds.clamp(0.005, 30.0)), GIT_OUTPUT_CAP) {
+    match fleetd_infra::child::capped(&mut cmd, stdin, fleetd_infra::time::safe_duration_secs(seconds.clamp(0.005, 30.0)), GIT_OUTPUT_CAP) {
         // A signal has no exit code. In particular, never invent merge-base's definitive “no” (1).
         Ok(got) if got.finished() => got.code().map_or(GitRun::Failed, |code| GitRun::Exited(code, got.out_text())),
         Ok(_) => GitRun::OutOfTime,
         Err(_) => GitRun::Failed,
     }
+}
+
+pub(crate) fn run_git_bounded_ex_with(git_bin: Option<&Path>, at: &str, args: &[&str], seconds: f64) -> GitRun {
+    if git_bin.is_none() {
+        if let Some(ans) = bounded_git_fastpath(at, args, seconds) {
+            return ans;
+        }
+    }
+    run_git_bounded_spawn(git_bin, at, args, None, seconds)
+}
+
+/// A bounded git call that reads `stdin` (a `--stdin` batch: one process for many items); no fast path.
+pub(crate) fn run_git_bounded_stdin(at: &str, args: &[&str], stdin: &[u8], seconds: f64) -> GitRun {
+    run_git_bounded_spawn(None, at, args, Some(stdin), seconds)
 }
 
 pub(crate) fn run_git_bounded(at: &str, args: &[&str], seconds: f64) -> Option<(i32, String)> {
@@ -1338,12 +1560,124 @@ pub(crate) fn run_git_bounded(at: &str, args: &[&str], seconds: f64) -> Option<(
     }
 }
 
+const GIT_IGNORED_CACHE_MAX_ENTRIES: usize = 512;
+const GIT_IGNORED_MAX_DEPTH: usize = 32;
+
+type IgnoreStampVec = Vec<Option<GitConfigStamp>>;
+
+#[derive(Default)]
+struct GitIgnoredCache {
+    tick: u64,
+    entries: BTreeMap<(PathBuf, String), (u64, IgnoreStampVec, bool)>,
+}
+
+static GIT_IGNORED_CACHE: OnceLock<Mutex<GitIgnoredCache>> = OnceLock::new();
+
+fn git_ignored_cache() -> &'static Mutex<GitIgnoredCache> {
+    GIT_IGNORED_CACHE.get_or_init(Default::default)
+}
+
+fn opt_settled_stamp(path: &Path) -> Option<(Option<GitConfigStamp>, bool)> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => {
+            let (st, settled) = git_config_stamp(&m);
+            Some((Some(st), settled))
+        }
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((None, true)),
+        Err(_) => None,
+    }
+}
+
+fn ignore_cache_key_and_stamps(dir: &str, path: &str) -> Option<((PathBuf, String), IgnoreStampVec)> {
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    let top = fleetd_infra::revlist_cache::show_toplevel_no_spawn(Path::new(dir))?;
+    let (gitdir, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(dir))?;
+    let raw_target = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        Path::new(dir).join(path)
+    };
+    let norm = PathBuf::from(fleetd_infra::shell::normpath(raw_target.to_str()?));
+    let rel = norm.strip_prefix(&top).ok()?;
+    let rel_str = rel.to_str()?;
+    if rel_str.is_empty() || rel.components().count() > GIT_IGNORED_MAX_DEPTH {
+        return None;
+    }
+    // Decline caching if repo or system config declares core.excludesFile or [include*].
+    for cfg_path in [common.join("config"), PathBuf::from("/etc/gitconfig")] {
+        match cached_git_config_nofollow(&cfg_path) {
+            Ok(cfg) if cfg.has_excludes_file || cfg.has_hiderefs_or_include => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    let mut watch_paths = vec![
+        gitdir.join("index"),
+        common.join("info/exclude"),
+        common.join("config"),
+        PathBuf::from("/etc/gitconfig"),
+    ];
+    let mut cur = top.clone();
+    watch_paths.push(cur.join(".gitignore"));
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            cur.push(comp);
+            watch_paths.push(cur.join(".gitignore"));
+        }
+    }
+    let mut stamps = Vec::with_capacity(watch_paths.len());
+    for wp in &watch_paths {
+        let (st, settled) = opt_settled_stamp(wp)?;
+        if !settled {
+            return None;
+        }
+        stamps.push(st);
+    }
+    Some(((common, rel_str.to_owned()), stamps))
+}
+
 fn read_git_ignored(args: &Value) -> Result<Value, String> {
     let arr = args.as_array().ok_or("git.ignored wants [dir, path]")?;
     let (Some(dir), Some(path)) = (arr.first().and_then(Value::as_str), arr.get(1).and_then(Value::as_str)) else { return Ok(Value::Null); };
-    Ok(match run_git_bounded(dir, &["check-ignore", "-q", "--", path], 2.0) {
-        Some((0, _)) => Value::Bool(true), Some((1, _)) => Value::Bool(false), _ => Value::Null,
-    })
+    let cache_handle = git_ignored_cache();
+    let cache_probe = ignore_cache_key_and_stamps(dir, path);
+    if let Some((ref key, ref stamps)) = cache_probe {
+        if let Ok(mut c) = cache_handle.lock() {
+            let hit = c.entries.get(key).and_then(|(_, saved, ignored)| (saved == stamps).then_some(*ignored));
+            if let Some(ignored) = hit {
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                if let Some(entry) = c.entries.get_mut(key) {
+                    entry.0 = tick;
+                }
+                return Ok(Value::Bool(ignored));
+            }
+        }
+    }
+    let ans = match run_git_bounded(dir, &["check-ignore", "-q", "--", path], 2.0) {
+        Some((0, _)) => Some(true),
+        Some((1, _)) => Some(false),
+        _ => None,
+    };
+    if let (Some(ignored), Some((key, stamps))) = (ans, cache_probe) {
+        if ignore_cache_key_and_stamps(dir, path).is_some_and(|(k2, s2)| k2 == key && s2 == stamps) {
+            if let Ok(mut c) = cache_handle.lock() {
+                if !c.entries.contains_key(&key) && c.entries.len() >= GIT_IGNORED_CACHE_MAX_ENTRIES {
+                    if let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) {
+                        c.entries.remove(&oldest);
+                    }
+                }
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                c.entries.insert(key, (tick, stamps, ignored));
+            }
+        }
+    }
+    Ok(ans.map_or(Value::Null, Value::Bool))
 }
 
 fn str_list(obj: &Map<String, Value>, key: &str, lower: bool) -> Vec<String> {
@@ -2093,6 +2427,26 @@ pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
             }),
         );
     }
+    if let Some(c) = GIT_IGNORED_CACHE.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "hooks.git.ignored",
+                "facts/git.rs:GIT_IGNORED_CACHE",
+                "settled-stat-keyed git check-ignore cache",
+            )
+            .bound(GIT_IGNORED_CACHE_MAX_ENTRIES)
+            .read(c, |r, held| {
+                let bytes: u64 = held
+                    .entries
+                    .iter()
+                    .map(|((p, rel), (_, st, _))| {
+                        96 + p.as_os_str().len() as u64 + rel.capacity() as u64 + (st.len() as u64) * 48
+                    })
+                    .sum();
+                r.entries(held.entries.len()).bytes(bytes).estimate()
+            }),
+        );
+    }
     out
 }
 
@@ -2492,6 +2846,123 @@ mod git_facts_security_tests {
             got,
             gitdir.to_str().unwrap(),
             "git_common_dir must not follow symlinked commondir"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave9_git_ignored_and_bounded_fastpaths_avoid_spawns_and_invalidate() {
+        let dir = scratch_dir("w9-git-bounded");
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join(".gitignore"), "*.tmp\n").unwrap();
+        fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+        run(&["add", ".gitignore", "a.rs"]);
+        run(&["commit", "-q", "-m", "c1"]);
+        let c1 = run(&["rev-parse", "HEAD"]);
+        fs::write(dir.join("b.rs"), "fn b() {}\n").unwrap();
+        run(&["add", "b.rs"]);
+        run(&["commit", "-q", "-m", "c2"]);
+        let c2 = run(&["rev-parse", "HEAD"]);
+        run(&["update-ref", "refs/remotes/origin/main", &c1]);
+        let at = dir.to_str().unwrap();
+
+        let count_spawns = |f: &dyn Fn()| -> usize {
+            let before = TEST_BOUNDED_GIT_SPAWNS.with(std::cell::Cell::get);
+            f();
+            TEST_BOUNDED_GIT_SPAWNS.with(std::cell::Cell::get).saturating_sub(before)
+        };
+
+        // 1. show-ref --verify --hash refs/remotes/origin/main spawns 0 git children and tracks ref move immediately.
+        let s1 = count_spawns(&|| {
+            match run_git_bounded_ex(at, &["--no-replace-objects", "show-ref", "--verify", "--hash", "refs/remotes/origin/main"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), c1),
+                other => panic!("unexpected show-ref result: {:?}", std::mem::discriminant(&other)),
+            }
+        });
+        assert_eq!(s1, 0, "show-ref --verify --hash must resolve without spawning git");
+        run(&["update-ref", "refs/remotes/origin/main", &c2]);
+        let s2 = count_spawns(&|| {
+            match run_git_bounded_ex(at, &["show-ref", "--verify", "--hash", "refs/remotes/origin/main"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), c2),
+                _ => panic!("expected updated c2"),
+            }
+        });
+        assert_eq!(s2, 0, "moved ref show-ref must still resolve without spawning git");
+
+        // 2. merge-base --is-ancestor on 40-hex OIDs caches after 1 cold spawn.
+        let m1 = count_spawns(&|| {
+            assert!(matches!(
+                run_git_bounded_ex(at, &["--no-replace-objects", "merge-base", "--is-ancestor", &c1, &c2], 2.0),
+                GitRun::Exited(0, _)
+            ));
+        });
+        let m2 = count_spawns(&|| {
+            assert!(matches!(
+                run_git_bounded_ex(at, &["--no-replace-objects", "merge-base", "--is-ancestor", &c1, &c2], 2.0),
+                GitRun::Exited(0, _)
+            ));
+        });
+        assert_eq!(m1, 1, "cold merge-base spawns once");
+        assert_eq!(m2, 0, "warm merge-base on immutable 40-hex OIDs must spawn 0 git children");
+
+        // 3. read_git_ignored caches across warm settled calls and invalidates immediately on .gitignore edit.
+        struct ClockShiftGuard(i64);
+        impl Drop for ClockShiftGuard {
+            fn drop(&mut self) {
+                TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(self.0));
+            }
+        }
+        let prev_shift = TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.replace(10_000_000_000));
+        let _clock_guard = ClockShiftGuard(prev_shift);
+
+        let ig_cold = count_spawns(&|| {
+            assert_eq!(read_git_ignored(&json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
+            assert_eq!(read_git_ignored(&json!([at, "untracked.rs"])).unwrap(), Value::Bool(false));
+        });
+        assert_eq!(ig_cold, 2, "cold git.ignored spawns once per distinct path");
+
+        let ig_warm = count_spawns(&|| {
+            for _ in 0..10 {
+                assert_eq!(read_git_ignored(&json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
+                assert_eq!(read_git_ignored(&json!([at, "untracked.rs"])).unwrap(), Value::Bool(false));
+            }
+        });
+        assert_eq!(ig_warm, 0, "20 warm settled git.ignored calls must spawn 0 git children");
+
+        // Editing .gitignore must invalidate immediately (returning true for untracked.rs).
+        fs::write(dir.join(".gitignore"), "*.tmp\n*.rs\n").unwrap();
+        assert_eq!(
+            read_git_ignored(&json!([at, "untracked.rs"])).unwrap(),
+            Value::Bool(true),
+            "editing .gitignore must invalidate git.ignored cache immediately"
+        );
+
+        // Force-adding an ignored file into .git/index must invalidate immediately (tracked files are not ignored).
+        fs::write(dir.join("x.tmp"), "tracked\n").unwrap();
+        run(&["add", "-f", "x.tmp"]);
+        assert_eq!(
+            read_git_ignored(&json!([at, "x.tmp"])).unwrap(),
+            Value::Bool(false),
+            "updating .git/index must invalidate git.ignored cache immediately"
+        );
+
+        let census = nodes_census();
+        assert!(
+            census.iter().any(|r| r.owner == "hooks.git.ignored" && r.bound.is_some()),
+            "nodes_census must report bounded hooks.git.ignored: {census:?}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -499,7 +499,7 @@ fn read_chunked_body(s: &mut TcpStream, mut buf: Vec<u8>, target: &str) -> Resul
     }
 }
 
-fn http_request_local(port: u16, method: &str, target: &str) -> Result<(u16, String), String> {
+fn http_request_local_full(port: u16, method: &str, target: &str) -> Result<(u16, Option<String>, String), String> {
     if !is_safe_http_method(method) {
         return Err(format!("invalid HTTP method: {method:?}"));
     }
@@ -541,10 +541,11 @@ fn http_request_local(port: u16, method: &str, target: &str) -> Result<(u16, Str
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| format!("malformed HTTP status on {target}"))?;
     if method == "HEAD" || (100..200).contains(&status) || status == 204 || status == 304 {
-        return Ok((status, String::new()));
+        return Ok((status, None, String::new()));
     }
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut location: Option<String> = None;
     for line in lines {
         let Some((name, val)) = line.split_once(':') else { continue };
         let (name, val) = (name.trim(), val.trim());
@@ -552,6 +553,8 @@ fn http_request_local(port: u16, method: &str, target: &str) -> Result<(u16, Str
             && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
         {
             is_chunked = true;
+        } else if name.eq_ignore_ascii_case("location") {
+            location = Some(val.to_owned());
         } else if name.eq_ignore_ascii_case("content-length") {
             let parsed = val.parse::<usize>().map_err(|_| format!("invalid Content-Length {val:?} on {target}"))?;
             if let Some(prev) = content_length {
@@ -589,11 +592,44 @@ fn http_request_local(port: u16, method: &str, target: &str) -> Result<(u16, Str
     } else {
         body.truncate(MAX_HTTP_BODY);
     }
-    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    Ok((status, location, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn http_request_local(port: u16, method: &str, target: &str) -> Result<(u16, String), String> {
+    http_request_local_full(port, method, target).map(|(st, _loc, body)| (st, body))
 }
 
 fn http_get_local(port: u16, target: &str) -> Result<(u16, String), String> {
-    http_request_local(port, "GET", target)
+    http_get_local_full(port, target).map(|(st, _loc, body)| (st, body))
+}
+
+fn http_get_local_full(port: u16, target: &str) -> Result<(u16, Option<String>, String), String> {
+    http_request_local_full(port, "GET", target)
+}
+
+/// The request target a console redirect points at, or None when the Location is not followable:
+/// loopback paths as-is, absolute loopback URLs reduced to path+query, scheme-relative and
+/// off-origin targets refused. The fetch always goes to 127.0.0.1:{port}, so only the local
+/// console's own redirects are ever followed.
+fn redirect_target(loc: &str) -> Option<String> {
+    let loc = loc.trim();
+    let path = if loc.starts_with('/') {
+        if loc.starts_with("//") { return None; }
+        loc.to_owned()
+    } else if let Some((_, rest)) = loc.split_once("://") {
+        let slash = rest.find('/')?;
+        let authority = &rest[..slash];
+        let host = authority.rsplit('@').next()?.split(':').next()?;
+        let loopback = host == "localhost"
+            || host.ends_with(".localhost")
+            || host.parse::<std::net::Ipv4Addr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+        if !loopback { return None; }
+        rest[slash..].to_owned()
+    } else {
+        return None;
+    };
+    let path = path.split('#').next().unwrap_or("");
+    is_safe_request_target(path).then(|| path.to_owned())
 }
 
 fn extract_internal_links(html: &str, page_path: &str) -> Vec<String> {
@@ -1281,9 +1317,17 @@ pub fn walk_local_with_browser(
     if check_links {
         for (href, from_page) in &links {
             if crate::registry::PAGES.iter().any(|p| p.path == href.as_str()) { continue; }
-            match http_get_local(port, href) {
-                Ok((200, _)) => {}
-                Ok((st, _)) => findings.push(json!({"rule": "dead-link", "severity": "minor", "page": from_page, "href": href, "why": format!("GET {href} returned HTTP {st}")})),
+            match http_get_local_full(port, href) {
+                Ok((200, _, _)) => {}
+                // A deliberate console redirect (e.g. /team?project=* → /seats?…): the link is alive
+                // when its target serves. Follow one hop only — a redirect to a dead page still counts.
+                Ok((302 | 303, loc, _)) => match loc.as_deref().and_then(redirect_target).map(|t| http_get_local(port, &t)) {
+                    Some(Ok((200, _))) => {}
+                    Some(Ok((st, _))) => findings.push(json!({"rule": "dead-link", "severity": "minor", "page": from_page, "href": href, "why": format!("GET {href} redirected to a page that returned HTTP {st}")})),
+                    Some(Err(why)) => findings.push(json!({"rule": "dead-link", "severity": "minor", "page": from_page, "href": href, "why": why})),
+                    None => findings.push(json!({"rule": "dead-link", "severity": "minor", "page": from_page, "href": href, "why": format!("GET {href} returned a redirect with no followable Location")})),
+                },
+                Ok((st, _, _)) => findings.push(json!({"rule": "dead-link", "severity": "minor", "page": from_page, "href": href, "why": format!("GET {href} returned HTTP {st}")})),
                 Err(why) => findings.push(json!({"rule": "dead-link", "severity": "minor", "page": from_page, "href": href, "why": why})),
             }
         }
@@ -1553,6 +1597,18 @@ mod hardening_tests {
             ],
             "unexpected extracted links: {links:?}"
         );
+    }
+
+    #[test]
+    fn redirect_target_accepts_loopback_paths_and_refuses_off_origin() {
+        assert_eq!(redirect_target("/seats?group=project&project=fleet-main"), Some("/seats?group=project&project=fleet-main".into()));
+        assert_eq!(redirect_target("http://127.0.0.1:7433/seats?x=1#frag"), Some("/seats?x=1".into()));
+        assert_eq!(redirect_target("https://console.example.localhost:7433/seats"), Some("/seats".into()));
+        assert_eq!(redirect_target("http://localhost:7433/seats"), Some("/seats".into()));
+        assert_eq!(redirect_target("https://evil.invalid/x"), None);
+        assert_eq!(redirect_target("//evil.invalid/x"), None);
+        assert_eq!(redirect_target("/bare\r\nX-Injected: 1"), None);
+        assert_eq!(redirect_target("relative/path"), None);
     }
 
     #[test]

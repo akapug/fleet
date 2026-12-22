@@ -735,7 +735,7 @@ mod tests {
         std::fs::write(global.join("settings.json"), json!({"ram.work_tmp": "", "carry.plugin_dir": carry,
             "seat.env": [format!("@family-overlay:CLAUDE_CODE_PLUGIN_DIRS={family_only}")]}).to_string()).unwrap();
         std::fs::write(global.join(".state/powercompact/optin-seats.json"),
-            r#"{"plugins":true,"adopted-only":true,"adopted-carry":true,"family-overlay":true}"#).unwrap();
+            r#"{"plugins":true,"plain":false,"adopted-only":true,"adopted-carry":true,"family-overlay":true}"#).unwrap();
         std::fs::write(config.join(".claude.json"), json!({"projects": {work.to_string_lossy().to_string(): {"hasTrustDialogAccepted": true}}}).to_string()).unwrap();
         let cli = root.join("inert-cli");
         std::fs::write(&cli, "#!/bin/sh\nprintf '%s' \"${CLAUDE_CODE_PLUGIN_DIRS-}\"\n").unwrap();

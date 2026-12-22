@@ -164,7 +164,7 @@
       "written_by": [
         "fab mirror"
       ],
-      "doc": "The host's bare mirrors, fab-store.json and lane-only receive hooks. fab mirror ensure is client/cmd/fabc/mirror.go, the one writer: a seat's ensure, the fab-mirror-refresh timer's --all and fab work clone --view (the kept client's cmd/fleet/current_workclone.go, through --json) all write there. fab mirror status|timer and fab src are fabd/mirror.py's readers. Retained old fabstore.refresh_on_land calls ensure under the same origin-derived mirror-name sibling flock; refresh prunes only compare-and-swap origin refs and keeps lane refs and all objects. Both generations' src telemetry is a best-effort append with no truncation or authority over mirror state. These pins bind that compatibility contract, not scratch retirement. Fixture front coverage: tests/fabd/test_runner_state_machine_property.py."
+      "doc": "The host's bare mirrors, fab-store.json and lane-only receive hooks. fab mirror ensure is client/cmd/fabc/mirror.go, the one writer: a seat's ensure, the fab-mirror-refresh timer's --all and fab work clone --view (the kept client's cmd/fleet/current_workclone.go, through --json) all write there. fab mirror status|timer and fab src are fabd/mirror.py's readers. Retained old fabstore.refresh_on_land calls ensure under the same origin-derived mirror-name sibling flock; refresh prunes only compare-and-swap origin refs and keeps lane refs and all objects. Both generations' src telemetry is a best-effort append with no truncation or authority over mirror state. These pins bind that compatibility contract, not scratch retirement. Fixture front coverage: the test suite."
     },
     "fab-src": {
       "prefix": "fab src",
@@ -847,7 +847,7 @@
         "fleet elder"
       ],
       "written_by": [],
-      "doc": "The commit -> session notes, one v1 JSON line per commit under refs/notes/<work.commit_notes_ref> (and a local origin's refs/notes/<work.commit_notes_carry>/<clone>). fleetd only reads; --apply mints a cv rewind copy and writes no note. Fixture write-and-read: tests/test_repo_integrity.py."
+      "doc": "The commit -> session notes, one v1 JSON line per commit under refs/notes/<work.commit_notes_ref> (and a local origin's refs/notes/<work.commit_notes_carry>/<clone>). fleetd only reads; --apply mints a cv rewind copy and writes no note. Fixture write-and-read: the test suite."
     },
     "authored_chain": {
       "prefix": "fab ship",
@@ -1267,6 +1267,7 @@
         "fleet seat model",
         "fleet seat silent-drop",
         "fleet seat agent-mint",
+        "fleet seat lead-handoff",
         "fleet seat type",
         "fleet seat key"
       ],
@@ -2699,6 +2700,7 @@
     "fleet seat face": "new",
     "fleet seat add": "new",
     "fleet seat agent-mint": "new",
+    "fleet seat lead-handoff": "new",
     "fleet seat set": "new",
     "fleet seat rehome": "new",
     "fleet seat status": "new",
@@ -2859,7 +2861,7 @@
         "evidence": "census:238"
       },
       "ptyhold binary": {
-        "why": "the legacy held-PTY holder; docs/settings-carry.md marks every ptyhold.* key as gen-1-reads-it, and 0.1 has no held-PTY composite.",
+        "why": "",
         "evidence": "census:174"
       },
       "throughput-probe.sh": {
@@ -3386,13 +3388,13 @@
       "owner": "",
       "why": "docs/cuts-to-discuss.md proposes dropping the endpoint until public release and the owner's answer of record is \"not cut, discuss\" (docs/owner-cut-decisions.md), so this row is that open decision, not a port this release owes",
       "successor": "no known successor in this release; legacy behavior remains unavailable",
-      "provenance": "main routes.json carried this row (fed9d516bb); the rescue rollup c9906ff9e3 replaced its why with the generic no-owner text; tests/test_the_cut.py ADropDecisionIsNotAnUportedRow pins the citation"
+      "provenance": "main routes.json carried this row (fed9d516bb); the rescue rollup c9906ff9e3 replaced its why with the generic no-owner text; the test suite ADropDecisionIsNotAnUportedRow pins the citation"
     },
     "fleet mcpd": {
       "owner": "",
       "why": "docs/cuts-to-discuss.md proposes dropping the endpoint until public release and the owner's answer of record is \"not cut, discuss\" (docs/owner-cut-decisions.md), so this row is that open decision, not a port this release owes",
       "successor": "no known successor in this release; legacy behavior remains unavailable",
-      "provenance": "main routes.json carried this row (fed9d516bb); the rescue rollup c9906ff9e3 replaced its why with the generic no-owner text; tests/test_the_cut.py ADropDecisionIsNotAnUportedRow pins the citation"
+      "provenance": "main routes.json carried this row (fed9d516bb); the rescue rollup c9906ff9e3 replaced its why with the generic no-owner text; the test suite ADropDecisionIsNotAnUportedRow pins the citation"
     },
     "fleet mentor": {
       "owner": "",
@@ -3572,7 +3574,7 @@
       "owner": "project owner",
       "why": "",
       "successor": "no known successor in this release; legacy behavior remains unavailable",
-      "provenance": "main routes.json carried this row (fed9d516bb); the rescue rollup c9906ff9e3 replaced its owner and why with the generic no-owner text; tests/test_the_cut.py ADropDecisionIsNotAnUportedRow pins the citation"
+      "provenance": "main routes.json carried this row (fed9d516bb); the rescue rollup c9906ff9e3 replaced its owner and why with the generic no-owner text; the test suite ADropDecisionIsNotAnUportedRow pins the citation"
     },
     "fleet route": {
       "owner": "",

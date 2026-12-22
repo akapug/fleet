@@ -1486,6 +1486,7 @@ impl Lander {
                             short(&head)
                         ));
                     }
+                    let landed = say.len();
                     say.push(format!("LANDED {} on {remote}/{branch} (base {})", short(&head), short(&base)));
                     // The push alias has no tracking ref. Only refresh an existing conventional fetch ref when it
                     // names this same destination; never overwrite a concurrent fetch or move its ref backward.
@@ -1519,7 +1520,7 @@ impl Lander {
                         }
                     }
                     let t = Instant::now();
-                    let (_, said) = shared_ff::fast_forward(
+                    let (ff, said) = shared_ff::fast_forward(
                         &root,
                         branch,
                         &head,
@@ -1527,7 +1528,9 @@ impl Lander {
                         s.git_timeout,
                     );
                     Self::phase(row, "shared_ff", t, ());
-                    say.push(format!("shared-ff: {said}"));
+                    // A checkout that followed owes nothing, so the landed line stays last; any other answer is read last.
+                    let at = if ff == shared_ff::Verdict::Moved { landed } else { say.len() };
+                    say.insert(at, format!("shared-ff: {said}"));
                     break Ok(None);
                 }
                 None => {}
@@ -3389,7 +3392,7 @@ pub fn state_dir_path(fab_home: &Path, fleet_home: &Path, root: &Path) -> PathBu
     repo_state_dir(fab_home, &train_root(root, fleet_home)).join(".state").join("landfast")
 }
 
-pub(crate) fn repo_state_dir(fab_home: &Path, root: &Path) -> PathBuf {
+pub fn repo_state_dir(fab_home: &Path, root: &Path) -> PathBuf {
     let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let digest = fleetd_infra::crypto::sha256_hex(project_identity(root).as_bytes());
     let keyed = fab_home.join(format!("{base}-{}", &digest[..8]));
@@ -3825,7 +3828,7 @@ mod unshallow_helper_tests {
         assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    /// fleet-codex 34636224: the push's pre-effect fast-forward guard reads exact ancestry under the pinned object policy.
+    /// demo-codex 34636224: the push's pre-effect fast-forward guard reads exact ancestry under the pinned object policy.
     /// A replace ref or a graft written between the pin and the check can lend the head a parent it does not have; the
     /// guard answers from the real commit graph, so a head that does not descend from the read base never passes it.
     #[test]

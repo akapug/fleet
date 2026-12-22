@@ -641,12 +641,7 @@ func cmdCapacity(argv []string) int {
 			if probe == nil {
 				break
 			}
-			age := ""
-			if fabd.Truthy(probe["stale_s"]) {
-				age = fmt.Sprintf(" age=%ss", pyNum(probe["stale_s"]))
-			}
-			fmt.Printf("  %s probe load=%s mem=%sMB disk=%sMB live=%s%s\n", fabd.PyStr(node["host"]),
-				pyNum(probe["load"]), pyNum(probe["mem_mb"]), pyNum(probe["disk_mb"]), pyNum(probe["live_jobs"]), age)
+			fmt.Printf("  %s probe%s\n", fabd.PyStr(node["host"]), probeFigures(probe))
 		}
 		ceiling := ""
 		if claim := pyNum(node["claim_cores"]); node["claim_cores"] != nil && claim != pyNum(node["budget_cores"]) {
@@ -735,6 +730,35 @@ func meterExit(meter map[string]any, check bool) int {
 const capacityLegend = "(RUNNING jobs/cores: jobs and held cores; FREE-CORES: core headroom, not an admission promise; " +
 	"CPU-SOURCE: CPU sample source @age, ? unknown; " +
 	"QUEUED: jobs waiting for a node)"
+
+// probeFigures is what a node's probe read, each figure by its name, then the ones it did not read in words: a missing or
+// negative figure is no number. live_jobs is a figure only some probes carry, so its absence is not told.
+func probeFigures(probe map[string]any) string {
+	read, unread := "", []string{}
+	for _, f := range []struct{ key, name, unit, words string }{
+		{"load", "load", "", "load"}, {"mem_mb", "mem", "MB", "memory"}, {"disk_mb", "disk", "MB", "disk"},
+		{"live_jobs", "live", "", ""}, {"stale_s", "age", "s", ""},
+	} {
+		said := pyNum(probe[f.key])
+		if age, err := strconv.ParseFloat(said, 64); err == nil && f.key == "stale_s" {
+			said = fmt.Sprintf("%.0f", age)
+		}
+		if !strings.HasPrefix(said, "-") {
+			if f.key != "stale_s" || fabd.Truthy(probe[f.key]) {
+				read += " " + f.name + "=" + said + f.unit
+			}
+		} else if f.words != "" {
+			unread = append(unread, f.words)
+		}
+	}
+	if len(unread) == 0 {
+		return read
+	}
+	if read != "" {
+		read += ";"
+	}
+	return read + " not measured yet: " + strings.Join(unread, ", ")
+}
 
 // pyNum prints a decoded JSON number the way %-style verbs want it:
 // integers bare, fractions shortest-form, an absent probe field "-".

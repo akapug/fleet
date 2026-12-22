@@ -11,15 +11,20 @@ import (
 // drainServer answers node.drain as fabd does for one drained node: the generation it holds, the running jobs left,
 // and the drain settings; job.submit and job.get answer one canary ending canaryState.
 func drainServer(t *testing.T, gen string, running []any, canaryState string) func(string, map[string]any) map[string]any {
+	return drainServerKind(t, gen, "drain", running, canaryState)
+}
+
+// drainServerKind is drainServer for a hold of that kind (drain, maintain or red).
+func drainServerKind(t *testing.T, gen, kind string, running []any, canaryState string) func(string, map[string]any) map[string]any {
 	return func(op string, fields map[string]any) map[string]any {
 		settings := map[string]any{"node.drain_wait_s": 60, "node.drain_poll_s": 1, "node.return_probe": []any{"probe", "{node}"},
 			"node.return_canary_command": []any{"bash", "-c", "true"}, "node.return_canary_cores": 1, "node.return_canary_wait_s": 60}
 		switch op {
 		case "node.drain":
 			switch fields["action"] {
-			case "drain", "maintain", "status":
+			case "drain", "maintain", "status", "red-hold":
 				return map[string]any{"ok": true, "node": fields["node"], "gen": gen, "running": running, "settings": settings,
-					"hold": map[string]any{"holder": "root", "gen": gen, "kind": "drain", "reason": "ram"}}
+					"hold": map[string]any{"holder": "root", "gen": gen, "kind": kind, "reason": "ram"}}
 			case "return":
 				if fields["gen"] != gen {
 					t.Fatalf("return sent generation %v, holding %s", fields["gen"], gen)
@@ -114,6 +119,13 @@ func TestNodeDrainSendsTheHold(t *testing.T) {
 	seen := s.Seen()
 	if len(seen) != 1 || seen[0].Fields["action"] != "maintain" || seen[0].Fields["reason"] != "new RAM" || seen[0].Fields["node"] != "box-a" {
 		t.Fatalf("seen = %+v", seen)
+	}
+	if code := run([]string{"node", "drain", "box-a", "--red-hold", "--reason", "node-red: gate", "--no-wait"}); code != 0 {
+		t.Fatalf("red hold exit %d", code)
+	}
+	seen = s.Seen()
+	if len(seen) != 2 || seen[1].Op != "node.drain" || seen[1].Fields["action"] != "red-hold" || seen[1].Fields["reason"] != "node-red: gate" {
+		t.Fatalf("selective hold must not send an ordinary drain: %+v", seen)
 	}
 }
 
@@ -211,5 +223,36 @@ func TestNodeReturnProbeEnvBindsLikeAPlainShell(t *testing.T) {
 	}
 	if forceCount != 1 || canaryCount != 1 {
 		t.Fatalf("probeEnv emitted FAB_FORCE=%d %s=%d entries, want 1 each", forceCount, drainCanaryEnv, canaryCount)
+	}
+}
+
+// A land row, or a row with no land field (a fabd that names none), still keeps it held, and any other hold waits
+// on every job.
+func TestNodeReturnOfARedHoldWaitsOnlyOnLandWork(t *testing.T) {
+	ordinary := func(job string) map[string]any {
+		return map[string]any{"job": job, "state": "RUNNING", "project": "p", "by": "b", "cores": 2, "land": false}
+	}
+	for _, tc := range []struct {
+		name, kind string
+		running    []any
+		returned   bool
+	}{
+		{"red, ordinary work only", "red", []any{ordinary("job_a"), ordinary("job_b")}, true},
+		{"red, a land row", "red", []any{ordinary("job_a"), map[string]any{"job": "job_g", "state": "RUNNING", "land": true}}, false},
+		{"red, a row with no land field", "red", []any{map[string]any{"job": "job_o", "state": "RUNNING"}}, false},
+		{"drain, ordinary work", "drain", []any{ordinary("job_a"), ordinary("job_b")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setupEnv(t, drainServerKind(t, "d1-aa", tc.kind, tc.running, "SUCCEEDED"))
+			ran := fakeProbe(t, 0)
+			code := run([]string{"node", "return", "box-a"})
+			sent := false
+			for _, one := range s.Seen() {
+				sent = sent || (one.Op == "node.drain" && one.Fields["action"] == "return")
+			}
+			if (code == 0) != tc.returned || sent != tc.returned || (len(*ran) == 1) != tc.returned {
+				t.Fatalf("%s: exit %d, return sent %v, probe ran %v", tc.name, code, sent, *ran)
+			}
+		})
 	}
 }

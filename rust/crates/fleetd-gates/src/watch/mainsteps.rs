@@ -271,7 +271,32 @@ impl TranscriptCache {
 static TRANSCRIPT_CACHE: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
 
 fn transcript_cache() -> &'static Mutex<TranscriptCache> {
-    TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(TranscriptCache::default()))
+    TRANSCRIPT_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "gates.mainsteps.transcript_cache",
+                "watch/mainsteps.rs:TRANSCRIPT_CACHE",
+                "bounded incremental land driver transcript cursor cache",
+            )
+            .bound(TRANSCRIPT_CACHE_MAX_ENTRIES);
+            let Some(cache) = TRANSCRIPT_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(cache, |r, c| {
+                let bytes: u64 = c
+                    .entries
+                    .iter()
+                    .map(|(p, e)| {
+                        160 + p.as_os_str().len() as u64
+                            + e.tail_mark.capacity() as u64
+                            + (e.pushes.capacity() as u64) * 128
+                    })
+                    .sum();
+                r.entries(c.entries.len()).bytes(bytes).estimate()
+            })])
+        });
+        Mutex::new(TranscriptCache::default())
+    })
 }
 
 fn meta_times(m: &fs::Metadata) -> (i128, i128, bool) {
@@ -416,41 +441,49 @@ fn read_transcript_cached(
                 }
             }
         }
-        if let HeaderState::Dest { dest, pos } = entry.header.clone() {
-            let want_start = pos.max(size.saturating_sub(file_bytes));
-            if dests.contains(dest.as_str())
-                && entry.covered_from.is_some_and(|from| from <= want_start)
-                && entry.offset >= want_start
-            {
-                let mark_len = entry.tail_mark.len() as u64;
-                let read_from = entry.offset.saturating_sub(mark_len);
-                let want_len = (entry.offset - read_from).saturating_add(size - entry.offset);
-                let mut buf = Vec::new();
-                if file.seek(SeekFrom::Start(read_from)).is_ok()
-                    && (&mut file).take(want_len).read_to_end(&mut buf).is_ok()
+        // Incremental seek requires strict file growth (`size > last_size`), an exact newline-terminated
+        // boundary offset, and an exact 64B tail-mark match; same-size in-place rewrites fall through to full re-read.
+        if size > entry.last_size {
+            if let HeaderState::Dest { dest, pos } = entry.header.clone() {
+                let want_start = pos.max(size.saturating_sub(file_bytes));
+                let expected_mark_len = (entry.offset as usize).min(TRANSCRIPT_MARK_BYTES);
+                if dests.contains(dest.as_str())
+                    && entry.covered_from.is_some_and(|from| from <= want_start)
+                    && entry.offset > 0
+                    && entry.offset >= want_start
+                    && entry.tail_mark.len() == expected_mark_len
+                    && entry.tail_mark.last() == Some(&b'\n')
                 {
-                    bytes_read += buf.len() as u64;
-                    if buf.len() >= entry.tail_mark.len() && &buf[..entry.tail_mark.len()] == entry.tail_mark.as_slice() {
-                        let delta = &buf[entry.tail_mark.len()..];
-                        let (new_pushes, consumed) = parse_complete_lines(delta, entry.offset, false);
-                        if consumed > 0 {
-                            entry.pushes.extend(new_pushes);
-                            entry.offset += consumed as u64;
-                            let mark_end = entry.tail_mark.len() + consumed;
-                            let mark_start = mark_end.saturating_sub(TRANSCRIPT_MARK_BYTES);
-                            entry.tail_mark = buf[mark_start..mark_end].to_vec();
+                    let mark_len = entry.tail_mark.len() as u64;
+                    let read_from = entry.offset.saturating_sub(mark_len);
+                    let want_len = (entry.offset - read_from).saturating_add(size - entry.offset);
+                    let mut buf = Vec::new();
+                    if file.seek(SeekFrom::Start(read_from)).is_ok()
+                        && (&mut file).take(want_len).read_to_end(&mut buf).is_ok()
+                    {
+                        bytes_read += buf.len() as u64;
+                        if buf.len() >= entry.tail_mark.len() && &buf[..entry.tail_mark.len()] == entry.tail_mark.as_slice() {
+                            let delta = &buf[entry.tail_mark.len()..];
+                            let (new_pushes, consumed) = parse_complete_lines(delta, entry.offset, false);
+                            if consumed > 0 {
+                                entry.pushes.extend(new_pushes);
+                                entry.offset += consumed as u64;
+                                let mark_end = entry.tail_mark.len() + consumed;
+                                let mark_start = mark_end.saturating_sub(TRANSCRIPT_MARK_BYTES);
+                                entry.tail_mark = buf[mark_start..mark_end].to_vec();
+                            }
+                            entry.pushes.retain(|(line_start, _, _)| *line_start >= want_start);
+                            entry.covered_from = Some(want_start);
+                            entry.last_size = size;
+                            entry.mtime_ns = mtime_ns;
+                            entry.ctime_ns = ctime_ns;
+                            let out = filter_pushes(&entry.pushes, want_start);
+                            cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .put(path.to_path_buf(), entry);
+                            return (out, bytes_read);
                         }
-                        entry.pushes.retain(|(line_start, _, _)| *line_start >= want_start);
-                        entry.covered_from = Some(want_start);
-                        entry.last_size = size;
-                        entry.mtime_ns = mtime_ns;
-                        entry.ctime_ns = ctime_ns;
-                        let out = filter_pushes(&entry.pushes, want_start);
-                        cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .put(path.to_path_buf(), entry);
-                        return (out, bytes_read);
                     }
                 }
             }
@@ -641,8 +674,15 @@ pub fn landed_steps(repo: &Path, steps: &[Step], evidence: &BTreeMap<String, BTr
             }
         }
         // A merge would not make this step if main already held the admitted tip.
-        let anc = git(repo, &["merge-base", "--is-ancestor", admitted, &step.main], conf);
-        if anc.code != 1 {
+        let is_anc = fleetd_infra::revlist_cache::is_ancestor(repo, admitted, &step.main, || {
+            let anc = git(repo, &["merge-base", "--is-ancestor", admitted, &step.main], conf);
+            match anc.code {
+                0 => Ok(true),
+                1 => Ok(false),
+                _ => Err(()),
+            }
+        });
+        if is_anc != Ok(false) {
             continue;
         }
         landed.insert(step.commit.clone(), json!({"admitted_tip": admitted, "train_head": head}));
@@ -754,17 +794,36 @@ fn sweep(repo: &Path, steps: &[Step], landed: &BTreeMap<String, Value>, cursor: 
         ("commits", PyJson::Array(rows.to_vec())), ("commits_omitted", val(json!(steps.len() - rows.len()))),
         ("room", val(json!(ROOM))), ("targets", val(json!(woken))), ("pusher_seat", PyJson::Null),
     ]);
-    let mut rows = Vec::new();
-    for (i, s) in steps.iter().take(conf.main_watch_max_details).enumerate() {
-        let info = git(repo, &["show", "-s", "--format=%T%x00%an%x00%ct", &s.commit], conf);
-        let mut fields = info.out.trim_end_matches('\n').split('\0');
-        let (Some(tree), Some(author), Some(at), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+    let detail_steps: Vec<&Step> = steps.iter().take(conf.main_watch_max_details).collect();
+    let mut detail_meta: Vec<(String, String, i64)> = Vec::with_capacity(detail_steps.len());
+    if !detail_steps.is_empty() {
+        let mut show_args = Vec::with_capacity(3 + detail_steps.len());
+        show_args.extend(["show", "-s", "--format=%x1e%H%x00%T%x00%an%x00%ct"]);
+        show_args.extend(detail_steps.iter().map(|s| s.commit.as_str()));
+        let info = git(repo, &show_args, conf);
+        if !info.ok() {
             return Err("main-steps: cannot read commit details; cursor unchanged".into());
-        };
-        if !info.ok() || !is_oid(tree) {
-            return Err("main-steps: cannot read commit tree; cursor unchanged".into());
         }
-        let at = at.parse::<i64>().map_err(|_| "main-steps: invalid committer time")?;
+        let records: Vec<&str> = info.out.split('\x1e').filter(|r| !r.is_empty()).collect();
+        if records.len() != detail_steps.len() {
+            return Err("main-steps: cannot read commit details; cursor unchanged".into());
+        }
+        for (rec, step) in records.into_iter().zip(&detail_steps) {
+            let mut fields = rec.trim_end_matches('\n').split('\0');
+            let (Some(oid), Some(tree), Some(author), Some(at_str), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err("main-steps: cannot read commit details; cursor unchanged".into());
+            };
+            if oid != step.commit || !is_oid(tree) {
+                return Err("main-steps: cannot read commit tree; cursor unchanged".into());
+            }
+            let at = at_str.parse::<i64>().map_err(|_| "main-steps: invalid committer time")?;
+            detail_meta.push((tree.to_owned(), author.to_owned(), at));
+        }
+    }
+    let mut rows = Vec::new();
+    for (i, (s, (tree, author, at))) in detail_steps.iter().zip(detail_meta).enumerate() {
         let paths = &changed[i];
         let files: Vec<String> = paths.iter().take(MAX_PATHS).map(|p| p.chars().take(MAX_TEXT_CHARS).collect()).collect();
         let status = if landed.contains_key(&s.commit) { "LANDED" } else { "UNKNOWN" };
@@ -822,6 +881,7 @@ struct Sub {
     room: Option<Arc<dyn RoomPost>>,
     seen: Option<(String, f64)>,
     idle: Option<VerifiedIdle>,
+    settling: Option<VerifiedIdle>,
 }
 
 impl Sub {
@@ -846,7 +906,21 @@ impl Sub {
         {
             return Ok(Outcome::Unchanged);
         }
+        if let Some((seen_tip, seen_at)) = &self.seen {
+            let due = seen_at + self.conf.main_watch_settle_s;
+            if seen_tip == tip
+                && now < due
+                && self
+                    .settling
+                    .as_ref()
+                    .is_some_and(|cached| Handoff::verify_idle(cached, dir, &source, &w.trunk_ref, tip, uid))
+            {
+                ctx.wake_in(fleetd_infra::time::safe_duration_secs(due - now + 0.001));
+                return Ok(Outcome::Unchanged);
+            }
+        }
         self.idle = None;
+        self.settling = None;
         let commands = Git::new(bound(&self.conf), ctx.job_budget_until);
         let before_origin = Handoff::source_config_stamp(&source);
         let origin = commands.origin(&source, &w.trunk_ref)?;
@@ -873,6 +947,7 @@ impl Sub {
         }
         let due = self.seen.as_ref().map_or(now, |s| s.1) + self.conf.main_watch_settle_s;
         if now < due {
+            self.settling = Handoff::capture_idle(dir, &source, &w.trunk_ref, tip, uid, before_origin);
             ctx.wake_in(fleetd_infra::time::safe_duration_secs(due - now + 0.001));
             return Ok(idle);
         }
@@ -928,7 +1003,7 @@ impl Body for Sub {
 }
 
 pub(super) fn mount(m: &Mounter, land: &Held, conf: &Conf, room: Option<Arc<dyn RoomPost>>) -> Result<(), String> {
-    let body = Sub { land: Arc::clone(land), conf: conf.clone(), room, seen: None, idle: None };
+    let body = Sub { land: Arc::clone(land), conf: conf.clone(), room, seen: None, idle: None, settling: None };
     m.mount(MAIN_STEPS, Mount {
         inputs: vec![Input::Job(SOURCE.into())],
         due_in: None,
@@ -1167,6 +1242,7 @@ mod transcript_cache_tests {
                             room: None,
                             seen: None,
                             idle: None,
+                            settling: None,
                         },
                         replacement: replacement.clone(),
                         calls: observed_c,
@@ -1242,6 +1318,208 @@ mod transcript_cache_tests {
         assert!(
             matches!(ask(), Outcome::Failed(_)),
             "tampered cursor.json must invalidate idle cache and fail closed"
+        );
+
+        bones.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave9_transcript_cache_rejects_same_size_rewrite_and_registers_heap() {
+        let root = std::env::temp_dir().join(format!("g5-mainsteps-w9-rewrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+
+        let origin = "https://github.com/example/fleet-repo.git";
+        let dests = destinations(origin);
+        let log_path = logs.join("driver.9-8-7.42.log");
+        let (t1, h1) = ("1".repeat(40), "a".repeat(40));
+        let (t2, h2) = ("2".repeat(40), "b".repeat(40));
+        let trailer = format!("tail filler line: {}\n", "q".repeat(80));
+
+        let body1 = format!("land: driver 42 for {origin}\nland: RESULT pushed {t1} {h1}\n{trailer}");
+        let body2 = format!("land: driver 42 for {origin}\nland: RESULT pushed {t2} {h2}\n{trailer}");
+        assert_eq!(body1.len(), body2.len(), "test requires exact same-size rewrite");
+        assert_eq!(&body1[body1.len() - 64..], &body2[body2.len() - 64..], "last 64B tail_mark identical");
+
+        fs::write(&log_path, &body1).unwrap();
+        let cache = Mutex::new(TranscriptCache::default());
+        let read_once = |p: &Path| -> (Vec<(String, String)>, u64) {
+            let f = fleetd_infra::fs::open_no_follow(p, OpenOptions::new().read(true), true).unwrap();
+            let m = f.metadata().unwrap();
+            read_transcript_cached(&cache, p, f, &m, 1 << 20, &dests)
+        };
+
+        let (got1, _) = read_once(&log_path);
+        assert_eq!(got1, vec![(t1.clone(), h1.clone())]);
+
+        // Overwrite exact same size on the exact same inode with identical trailing 64 bytes (and new mtime).
+        {
+            let mut f = OpenOptions::new().write(true).open(&log_path).unwrap();
+            f.write_all(body2.as_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        // Force distinct mtime (1s ahead) so stat sees a same-size rewrite.
+        let status = std::process::Command::new("touch")
+            .args(["-d", "+2 seconds"])
+            .arg(&log_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let (got2, _) = read_once(&log_path);
+        assert_eq!(
+            got2,
+            vec![(t2, h2)],
+            "same-size in-place rewrite with matching tail_mark must trigger full re-read, not serve stale cache"
+        );
+
+        // Public global cache must be registered in fleetd_infra::heap with a finite bound.
+        let _ = driver_pushes(std::slice::from_ref(&root), &dests, 0.0, 1 << 20, 1 << 24);
+        let registered = fleetd_infra::heap::registered();
+        assert!(
+            registered.iter().any(|r| r.owner == "gates.mainsteps.transcript_cache" && r.bound.is_some()),
+            "gates.mainsteps.transcript_cache must be registered in fleetd_infra::heap with finite bound"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave9_settling_window_skips_redundant_handoff_git_spawns() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("g5-mainsteps-w9-settle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = root.join("repo");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let origin = "https://github.com/example/fleet-repo.git";
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["remote", "add", "origin", origin]);
+        fs::write(repo.join("README"), "base\n").unwrap();
+        run_git(&repo, &["add", "README"]);
+        run_git(&repo, &["commit", "-q", "-m", "base"]);
+        let base = run_git(&repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join("README"), "step2\n").unwrap();
+        run_git(&repo, &["add", "README"]);
+        run_git(&repo, &["commit", "-q", "-m", "step2"]);
+        let tip2 = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(&repo, &["update-ref", "refs/remotes/origin/main", &tip2]);
+
+        let lock_path = state_dir.join("lock");
+        OpenOptions::new().create_new(true).write(true).mode(0o600).open(&lock_path).unwrap();
+        let scope = fleetd_infra::crypto::sha256_hex(format!(r#"["{origin}", "refs/heads/main"]"#).as_bytes());
+        let cursor_path = state_dir.join("cursor.json");
+        let cursor_body = format!("{}\n", json!({"version": 1, "scope": scope, "commit": base}));
+        OpenOptions::new().create_new(true).write(true).mode(0o600).open(&cursor_path).unwrap().write_all(cursor_body.as_bytes()).unwrap();
+        let cache = state_dir.join("cache.git");
+        run_git(&root, &["clone", "--bare", "-q", repo.to_str().unwrap(), cache.to_str().unwrap()]);
+        run_git(&cache, &["remote", "set-url", "origin", origin]);
+        run_git(&cache, &["update-ref", handoff::FETCHED, &base]);
+
+        let _clock_shift = handoff::shift_idle_clock_ns(10_000_000_000);
+
+        let w = Where {
+            repo: repo.clone(),
+            trunk_ref: "refs/remotes/origin/main".into(),
+            keeper_record: root.join("keeper.json"),
+            land_runs: root.join("land_runs.jsonl"),
+            reflog: repo.join(".git/logs/refs/remotes/origin/main"),
+        };
+        let land = Arc::new(Mutex::new(crate::watch::Land {
+            where_: Some(w),
+            current_tip: Some(tip2.clone()),
+            ..crate::watch::Land::default()
+        }));
+        let mut conf = Conf::read(&|_| None);
+        conf.main_watch_handover_dir = Some(state_dir.display().to_string());
+        conf.main_watch_settle_s = 60.0;
+
+        let observed_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_c = Arc::clone(&observed_calls);
+        let (tx, rx) = std::sync::mpsc::channel::<Outcome>();
+        struct CountedSub {
+            inner: Sub,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            tx: std::sync::mpsc::Sender<Outcome>,
+        }
+        impl Body for CountedSub {
+            fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+                let before = handoff::TEST_HANDOFF_GIT_CALLS.with(std::cell::Cell::get);
+                let out = self.inner.run(ctx);
+                let after = handoff::TEST_HANDOFF_GIT_CALLS.with(std::cell::Cell::get);
+                self.calls
+                    .fetch_add(after.saturating_sub(before), std::sync::atomic::Ordering::SeqCst);
+                let _ = self.tx.send(out.clone());
+                out
+            }
+        }
+
+        let bones = fleetd_bones::Bones::start_in(&root, &|_| None).unwrap();
+        bones
+            .mount(
+                MAIN_STEPS,
+                Mount {
+                    inputs: Vec::new(),
+                    due_in: None,
+                    at_start: false,
+                    doc: "test main-steps settle cache".into(),
+                    body: Box::new(CountedSub {
+                        inner: Sub {
+                            land: Arc::clone(&land),
+                            conf,
+                            room: None,
+                            seen: None,
+                            idle: None,
+                            settling: None,
+                        },
+                        calls: observed_c,
+                        tx,
+                    }),
+                },
+            )
+            .unwrap();
+        let ask = || -> Outcome {
+            bones.ask(MAIN_STEPS).unwrap();
+            rx.recv_timeout(Duration::from_secs(15)).expect("job ran")
+        };
+        let total_calls = || observed_calls.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Wakeup 1 mirrors tip2 into cache.git and enters the 60s settle window.
+        assert_eq!(ask(), Outcome::Changed);
+        let c1 = total_calls();
+        assert!(c1 >= 10, "initial mirror pass must verify and mirror: {c1}");
+
+        // 5 repeated wakeups while still inside the 60s settle window must spawn 0 git children.
+        for _ in 0..5 {
+            assert_eq!(ask(), Outcome::Unchanged);
+        }
+        let c2 = total_calls();
+        assert_eq!(
+            c2, c1,
+            "5 wakeups during 60s settle window must spawn 0 git subprocesses (spawned {})",
+            c2 - c1
         );
 
         bones.stop();

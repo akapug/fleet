@@ -1327,12 +1327,40 @@ fn filter_window_ops(
 /// Scans `transcript`'s trailing `scan_bytes` for non-sidechain withdrawal/restore events using a
 /// bounded incremental LRU cache (stat-validated on unchanged settled files, anchor-validated on
 /// appends/racy writes, and 64 KiB streaming on cold misses). Returns `(events, bytes_read)`.
+#[cfg(test)]
 fn scan_transcript_withdrawals_at(
     transcript: &str,
     scan_bytes: u64,
     now_wall: f64,
 ) -> (Vec<ParsedWithdrawalOp>, u64) {
     scan_transcript_withdrawals_with_tail(transcript, scan_bytes, now_wall, None)
+}
+
+fn lookup_warm_tail(
+    path: &Path,
+    target: Option<&Path>,
+    want: u64,
+    settings: &BTreeMap<String, Value>,
+) -> Option<crate::transcript_tail::TailRead> {
+    if let Some(tail) = crate::transcript_tail::read_tail_if_warm(path, want, settings) {
+        return Some(tail);
+    }
+    target
+        .filter(|t| *t != path)
+        .and_then(|t| crate::transcript_tail::read_tail_if_warm(t, want, settings))
+}
+
+fn lookup_warm_suffix(
+    path: &Path,
+    target: Option<&Path>,
+    settings: &BTreeMap<String, Value>,
+) -> Option<crate::transcript_tail::TailRead> {
+    if let Some(tail) = crate::transcript_tail::read_warm_suffix(path, settings) {
+        return Some(tail);
+    }
+    target
+        .filter(|t| *t != path)
+        .and_then(|t| crate::transcript_tail::read_warm_suffix(t, settings))
 }
 
 fn scan_transcript_withdrawals_with_tail(
@@ -1371,7 +1399,7 @@ fn scan_transcript_withdrawals_with_tail(
         .filter(|s| crate::transcript_tail::hold_bytes(s) > 0)
         .and_then(|_| fleetd_infra::fs::shared_target(&path).ok());
 
-    let mut fh = match super::attach::open_transcript(transcript) {
+    let mut fh = match fleetd_infra::transcript::open(transcript) {
         Ok(f) => f,
         Err(_) => {
             transcript_withdrawal_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
@@ -1408,13 +1436,12 @@ fn scan_transcript_withdrawals_with_tail(
             {
                 // Fast path 3: append-only growth (or trailing partial line refresh) -> prefer
                 // already-warm `transcript_tail` bytes in memory, else stream only the delta.
-                let warm_tail = warm_target.as_deref().and_then(|t| {
-                    let s = settings?;
+                let warm_tail = settings.and_then(|s| {
                     let want = fsize - entry.complete_end;
                     if want == 0 {
                         return None;
                     }
-                    let tail = crate::transcript_tail::read_tail_if_warm(t, want, s)?;
+                    let tail = lookup_warm_tail(&path, warm_target.as_deref(), want, s)?;
                     ((tail.dev, tail.ino) == (fstamp.dev, fstamp.ino)
                         && tail.size == fsize
                         && tail.file_start <= entry.complete_end)
@@ -1467,23 +1494,50 @@ fn scan_transcript_withdrawals_with_tail(
     }
 
     // Cold path / rewrite / truncation / window widen: prefer already-warm `transcript_tail`
-    // covering `[fstart..fsize)` in memory, else stream `[fstart..fsize)` in 64 KiB chunks.
+    // covering `[fstart..fsize)` in memory; if a warm suffix covers `[tail.file_start..fsize)`,
+    // stream only the uncovered prefix `[fstart..boundary)` and scan the warm suffix from memory;
+    // else stream `[fstart..fsize)` in 64 KiB chunks.
     let skip_opt = (fstart > 0).then_some(fstart);
-    let warm_cold_tail = warm_target.as_deref().and_then(|t| {
-        let s = settings?;
+    let warm_cold_tail = settings.and_then(|s| {
         let want = fsize - fstart;
         if want == 0 {
             return None;
         }
-        let tail = crate::transcript_tail::read_tail_if_warm(t, want, s)?;
+        let tail = lookup_warm_tail(&path, warm_target.as_deref(), want, s)?;
         ((tail.dev, tail.ino) == (fstamp.dev, fstamp.ino)
             && tail.size == fsize
             && tail.file_start <= fstart)
             .then_some(tail)
     });
+    let warm_partial_tail = if warm_cold_tail.is_none() {
+        settings.and_then(|s| {
+            let tail = lookup_warm_suffix(&path, warm_target.as_deref(), s)?;
+            ((tail.dev, tail.ino) == (fstamp.dev, fstamp.ino)
+                && tail.size == fsize
+                && tail.file_start > fstart
+                && tail.file_start < fsize)
+                .then_some(tail)
+        })
+    } else {
+        None
+    };
     let Some((events, eof_event, maybe_complete)) = (if let Some(ref tail) = warm_cold_tail {
         let slice_off = (fstart - tail.file_start) as usize;
         Some(scan_slice_withdrawals(&tail.as_slice()[slice_off..], fstart, skip_opt))
+    } else if let Some(ref tail) = warm_partial_tail {
+        if let Some(rel_nl) = tail.as_slice().iter().position(|&b| b == b'\n') {
+            let boundary = tail.file_start.saturating_add(rel_nl as u64).saturating_add(1);
+            stream_scan_withdrawals(&mut fh, fstart, boundary, skip_opt, &mut bytes_read).map(
+                |(mut pref_events, _pref_eof, pref_complete)| {
+                    let (tail_events, tail_eof, tail_complete) =
+                        scan_slice_withdrawals(&tail.as_slice()[rel_nl + 1..], boundary, None);
+                    pref_events.extend(tail_events);
+                    (pref_events, tail_eof, tail_complete.or(pref_complete))
+                },
+            )
+        } else {
+            stream_scan_withdrawals(&mut fh, fstart, fsize, skip_opt, &mut bytes_read)
+        }
     } else {
         stream_scan_withdrawals(&mut fh, fstart, fsize, skip_opt, &mut bytes_read)
     }) else {
@@ -1494,6 +1548,21 @@ fn scan_transcript_withdrawals_with_tail(
     let anchors = warm_cold_tail
         .as_ref()
         .and_then(|t| compute_anchors_from_tail(t, complete_end))
+        .or_else(|| {
+            let tail = warm_partial_tail.as_ref()?;
+            if complete_end <= WITHDRAWAL_ANCHOR_BYTES || complete_end < tail.file_start + WITHDRAWAL_ANCHOR_BYTES {
+                return None;
+            }
+            let tail_off = (complete_end - WITHDRAWAL_ANCHOR_BYTES - tail.file_start) as usize;
+            let tail_end = (complete_end - tail.file_start) as usize;
+            let slice = tail.as_slice();
+            if slice.len() < tail_end {
+                return None;
+            }
+            let head = read_anchor_hash(&mut fh, 0, WITHDRAWAL_ANCHOR_BYTES, &mut bytes_read)?;
+            let tail_hash = sha256_hex(&slice[tail_off..tail_end]);
+            Some((head, tail_hash))
+        })
         .or_else(|| compute_anchors(&mut fh, complete_end, &mut bytes_read));
     if let Some((anchor_head, anchor_tail)) = anchors {
         let entry = TranscriptWithdrawalEntry {
@@ -1528,15 +1597,28 @@ fn read_transcript_withdrawals_tail(
 
 /// Durably mirrors any non-sidechain `"type": "withdrawal"` / `"statement_withdrawal"` events from `transcript`
 /// into `<global>/.state/powercompact/<session>.withdrawn.jsonl`, idempotently (only appending events that change the
-/// current active state in the session log). This preserves withdrawals across later compactions even after the
-/// transcript grows past [`TRANSCRIPT_WITHDRAW_SCAN_BYTES`].
-pub fn sync_transcript_withdrawals(global_dir: &Path, session: &str, transcript: &str) {
-    sync_transcript_withdrawals_bounded(global_dir, session, transcript, TRANSCRIPT_WITHDRAW_SCAN_BYTES);
+/// current active state in the session log). Passes `settings` so the scan reuses an already-warm `transcript_tail`
+/// window instead of re-streaming the transcript from disk. This preserves withdrawals across later compactions even
+/// after the transcript grows past [`TRANSCRIPT_WITHDRAW_SCAN_BYTES`].
+pub fn sync_transcript_withdrawals(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    session: &str,
+    transcript: &str,
+) {
+    sync_transcript_withdrawals_bounded(
+        global_dir,
+        Some(settings),
+        session,
+        transcript,
+        TRANSCRIPT_WITHDRAW_SCAN_BYTES,
+    );
 }
 
 /// Like [`sync_transcript_withdrawals`], bounding the trailing transcript scan to `scan_bytes`.
 pub(super) fn sync_transcript_withdrawals_bounded(
     global_dir: &Path,
+    settings: Option<&BTreeMap<String, Value>>,
     session: &str,
     transcript: &str,
     scan_bytes: u64,
@@ -1544,7 +1626,7 @@ pub(super) fn sync_transcript_withdrawals_bounded(
     if session.is_empty() || transcript.is_empty() || scan_bytes == 0 {
         return;
     }
-    let (ops, _) = scan_transcript_withdrawals_at(transcript, scan_bytes, wall_now_s());
+    let (ops, _) = scan_transcript_withdrawals_with_tail(transcript, scan_bytes, wall_now_s(), settings);
     if ops.is_empty() {
         return;
     }
@@ -2144,7 +2226,7 @@ mod tests {
         let tp_str = tp.to_string_lossy().into_owned();
         let settings = BTreeMap::new();
 
-        sync_transcript_withdrawals_bounded(&dir, "s-share", &tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES);
+        sync_transcript_withdrawals_bounded(&dir, Some(&settings), "s-share", &tp_str, TRANSCRIPT_WITHDRAW_SCAN_BYTES);
         let active = active_withdrawals_bounded(&dir, &settings, "s-share", Some(&tp_str), TRANSCRIPT_WITHDRAW_SCAN_BYTES);
         assert!(active.contains_key("w-sync"));
 

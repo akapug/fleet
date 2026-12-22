@@ -12,10 +12,10 @@
 //! lead seat when births or short-lived cores stay over a multiple of the trailing hour; this sends the text it read
 //! and retries an undelivered page on the same obligation and delivery key.
 
-use super::births::{self, Kill, Mains, SeatBar, SeatRun, Storm};
+use super::births::{self, BirthsSettings, SeatBar, SeatRun, Storm};
 use super::framecard::{for_items, sample, Facts, FrameCardSettings, FrontRead, Sample};
 use super::look::{safe_duration_secs, Held as Hub, LookSettings, LOOK};
-use super::{broken_reading, view, LayerRow, LayerState, LAYERS};
+use super::{broken_reading, layer_index, legs_phrase, view, LayerRow, LayerState, LAYERS};
 use crate::bnw::Tell;
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Answer, Breach, Obligation};
@@ -49,8 +49,13 @@ pub struct WakeSettings {
 
 impl WakeSettings {
     pub fn from_values(values: &Map<String, Value>) -> Self {
+        let now = crate::settings::now_secs();
         let wake_min = values.get("stack.wake_min").and_then(Value::as_f64).filter(|v| (0.0..=10080.0).contains(v));
-        let text = |key: &str| values.get(key).and_then(Value::as_str).map_or(String::new(), |s| s.trim().to_owned());
+        let text = |key: &str| {
+            fleetd_infra::settings_until::over(values, key, now)
+                .and_then(Value::as_str)
+                .map_or(String::new(), |s| s.trim().to_owned())
+        };
         Self {
             wake_min: wake_min.unwrap_or(10.0),
             seats: [text("stack.lead_seat"), text("seats.integrator_seat"), text("tasks.trunk_keeper.escalation_seat")],
@@ -256,7 +261,8 @@ impl Body for Wake {
         let open: Vec<String> = broken.iter().map(|(n, at)| format!("stack/{n}/{at}")).collect();
         ep.threads.retain(|id, _| open.contains(id));
         for (name, at) in broken {
-            let target = if name == "land" { settings.land_owner.as_deref().or(lead) } else { lead };
+            let layer_owner = rows.iter().find(|r| r.layer == name).map(|r| r.owner.as_str()).filter(|o| !o.is_empty());
+            let target = if name == "land" { settings.land_owner.as_deref().or(lead) } else { layer_owner.or(lead) };
             let Some(seat) = target else { continue };
             let id = format!("stack/{name}/{at}");
             if name == "hub" && settings.card.enabled && !ep.threads.contains_key(&id) {
@@ -264,7 +270,7 @@ impl Body for Wake {
                 // reads the second half when sent, so the parts span the breach and no call waits.
                 ep.threads.insert(id.clone(), sample(self.front.pid, &self.front.proc_root, now));
             }
-            let index = LAYERS.iter().position(|(n, _)| *n == name).unwrap_or(0) + 1;
+            let index = layer_index(&name).unwrap_or(0) + 1;
             let (ground, layer) = (Arc::clone(&self.hub), name.clone());
             let due = at as f64 + settings.wake_min * 60.0;
             obs.push(Obligation {
@@ -438,7 +444,7 @@ fn wake(
     }
     if let Some(kind) = b.args["settings_rise"].as_str() {
         let seat = b.owner;
-        let text = format!("@{seat} layer 6 work: {}. Check the census and assign a fix. fleet q stack", b.why);
+        let text = format!("@{seat} layer {} work: {}. Check the census and assign a fix. fleet q stack", LAYERS.len(), b.why);
         if let Err(why) = tell(seat, &text, &format!("bones/{}", b.id)) {
             let look_s = LookSettings::load(state_root).unwrap_or_else(|_| LookSettings::defaults()).look_s;
             return Answer::Retry { why: format!("settings rise wake undelivered: {why}"), after: safe_duration_secs(look_s) };
@@ -479,11 +485,12 @@ fn wake(
         rungs: None,
         births_from: None,
     };
-    let index = LAYERS.iter().position(|(n, _)| *n == layer).unwrap_or(0) + 1;
+    let index = layer_index(layer).unwrap_or(0) + 1;
     let mut text = format!(
-        "@{seat} layer {index} {layer} has been broken {}: {}. Everything above it rests on it: put a fixer on it before new \
-         work starts there (a spawn brief states `LAYER: {layer}` to serve it). fleet q stack",
+        "@{seat} layer {index} {layer} has been broken {}, {}: {}. Everything above it rests on it: put a fixer on it before \
+         new work starts there (a spawn brief states `LAYER: {layer}` to serve it). fleet q stack",
         pk_span(now - at as f64),
+        legs_phrase(row, LayerState::Broken),
         broken_reading(row, Some(now)),
     );
     for line in for_items(&row.items, &facts, &settings.card) {
@@ -515,8 +522,11 @@ fn seat_births_page(
     let s = births::BirthsSettings::read(&values)
         .or_else(|_| births::BirthsSettings::read(&Map::new()))
         .unwrap_or_else(|e| panic!("the named defaults are within their own bounds: {e}"));
-    let text = if step == "ask" {
-        births::ask_text(&s, &run, stop_on)
+    if step == "lead" {
+        return seat_lead_page(state_root, tell, bar, b, &s, &run);
+    }
+    let (text, did) = if step == "ask" {
+        (births::ask_text(&s, &run, stop_on), String::new())
     } else {
         let (stopped, why) = births::stop_tree(
             &s,
@@ -526,12 +536,40 @@ fn seat_births_page(
             bar.mains.as_ref(),
             u64::from(front.pid),
         );
-        births::stop_text(&s, &run, &stopped, why.as_deref())
+        let did = why.as_ref().map_or_else(|| format!(": stopped {}", stopped.len()), |why| format!(": not stopped: {why}"));
+        (births::stop_text(&s, &run, &stopped, why.as_deref()), did)
     };
     let key = format!("bones/stack/seat-births/{step}/{}/{}", run.unit, run.since as i64);
     match tell(seat, &text, &key) {
-        Ok(()) => Answer::Done(format!("{step} @{seat} for {}", run.unit)),
-        Err(e) => Answer::Done(format!("seat births {step} undelivered: {e}")),
+        Ok(()) => Answer::Done(format!("{step} @{seat} for {}{did}", run.unit)),
+        Err(e) => Answer::Done(format!("seat births {step} undelivered: {e}{did}")),
+    }
+}
+
+/// The page of an ask nobody answered, to the first live seat of the seat's paging order that is not the seat itself:
+/// its project's lead, else the stack wake's own seats. It must reach somebody, so one that did not is sent again.
+fn seat_lead_page(state_root: &Path, tell: &Tell, bar: &SeatBar, b: &Breach, s: &BirthsSettings, run: &SeatRun) -> Answer {
+    let seat = run.seat.as_deref().unwrap_or("UNKNOWN");
+    let lead = bar
+        .leads
+        .as_ref()
+        .map_or_else(Vec::new, |leads| leads(seat))
+        .into_iter()
+        .chain(WakeSettings::load(state_root).seats)
+        .find(|name| !name.is_empty() && !name.eq_ignore_ascii_case(seat));
+    let said = &b.args["lead"];
+    let asked = said["asked"].as_f64().unwrap_or(run.since);
+    let commands: Vec<(String, u64)> = serde_json::from_value(said["commands"].clone()).unwrap_or_default();
+    let sent = match &lead {
+        Some(lead) => {
+            let text = births::lead_text(s, run, lead, asked, said["looks"].as_u64().unwrap_or(0), &commands);
+            tell(lead, &text, &format!("bones/{}", b.id))
+        }
+        None => Err("no project lead, stack.lead_seat, integrator or escalation seat but the seat itself".into()),
+    };
+    match sent {
+        Ok(()) => Answer::Done(format!("lead @{} told of {seat} ({})", lead.unwrap_or_default(), run.unit)),
+        Err(why) => Answer::Retry { why: format!("seat births lead undelivered: {why}"), after: safe_duration_secs(s.look_s) },
     }
 }
 
@@ -543,18 +581,10 @@ pub fn mount(bones: &Bones, tell: Tell, hub: &Hub) -> Result<(), String> {
 
 /// The same over a `/proc` and a front pid of the caller's.
 pub fn mount_with(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u32) -> Result<(), String> {
-    mount_kill(bones, tell, hub, proc_root, pid, None, None)
+    mount_bar(bones, tell, hub, proc_root, pid, SeatBar::default())
 }
 
-pub fn mount_kill(
-    bones: &Bones,
-    tell: Tell,
-    hub: &Hub,
-    proc_root: &Path,
-    pid: u32,
-    kill: Option<Kill>,
-    mains: Option<Mains>,
-) -> Result<(), String> {
+pub fn mount_bar(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u32, bar: SeatBar) -> Result<(), String> {
     let state_root = bones.state_root().to_path_buf();
     let mut held = Episodes { onset_path: state_root.join(".state").join(ONSET_FILE), ..Episodes::default() };
     {
@@ -568,7 +598,6 @@ pub fn mount_kill(
     }
     let episodes = Arc::new(Mutex::new(held));
     let front = Front { pid, proc_root: proc_root.to_path_buf() };
-    let bar = SeatBar { kill, mains };
     let (ground, eps, root, wake_front, bar) =
         (Arc::clone(hub), Arc::clone(&episodes), state_root.clone(), front.clone(), bar);
     bones.remedy(REMEDY, true, Box::new(move |b: &Breach| {
@@ -640,7 +669,7 @@ mod rise_tests {
             let ob = restored.settings_rises(Some("lead"), SystemTime::UNIX_EPOCH).pop().unwrap();
             let breach = Breach { id: &ob.id, owner: &ob.owner, args: &ob.args, why: &ob.why };
             let front = Front { pid: 1, proc_root: dir.clone() };
-            let bar = SeatBar { kill: None, mains: None };
+            let bar = SeatBar::default();
             wake(&Hub::default(), &Mutex::new(restored), &dir, &front, &tell, &bar, &breach)
         };
         assert!(matches!(attempt(), Answer::Retry { .. }));

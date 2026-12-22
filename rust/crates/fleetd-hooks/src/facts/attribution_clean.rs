@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::git::{find_git_dir, git_common_dir, read_git_push_words};
-use super::git_attribution::{credit, is_oid, py_casefold, run_attr_git_budget, Budget};
+use super::git::{find_git_dir, git_common_dir, read_git_push_words, remote_has_push_refspec_no_spawn};
+use super::git_attribution::{credit, is_oid, py_casefold, resolve_commit_ref_unambiguous, run_attr_git_budget, Budget};
 use super::LiveFactContext;
 
 /// The word `git.published_tips` adds to a clean answer's exclusions so `git.scan_commits` knows the clean path ran.
@@ -63,16 +63,33 @@ fn state() -> std::sync::MutexGuard<'static, CleanState> {
     S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The heap census reading: (tips held, tips bound, pushes held not clean, not_clean bound, revlist entries, revlist bound).
-pub fn census() -> (usize, usize, usize, usize, usize, usize) {
-    let st = state();
+/// The heap census reading: (tips held, tips bound, pushes held not clean, not_clean bound, revlist entries, revlist bound, bound entries, bound max, bound bytes).
+pub fn census() -> (usize, usize, usize, usize, usize, usize, usize, usize, u64) {
+    let (tips, not_clean, revlist) = {
+        let st = state();
+        (
+            st.tips.values().map(|(_, q)| q.len()).sum(),
+            st.not_clean.len(),
+            st.revlist_counts.len(),
+        )
+    };
+    let (bound_entries, bound_bytes) = BOUND_CACHE.get().map_or((0, 0), |c| {
+        let g = c.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.entries.len(),
+            fleetd_infra::heap::HeapSize::heap_bytes(&g.entries) as u64,
+        )
+    });
     (
-        st.tips.values().map(|(_, q)| q.len()).sum(),
+        tips,
         TIPS_PER_REPO * REPOS_MAX,
-        st.not_clean.len(),
+        not_clean,
         NOT_CLEAN_MAX,
-        st.revlist_counts.len(),
+        revlist,
         REVLIST_CACHE_MAX,
+        bound_entries,
+        BOUND_CACHE_MAX,
+        bound_bytes,
     )
 }
 
@@ -171,6 +188,21 @@ fn push_sources(ctx: &LiveFactContext, at: &str, target: Option<&str>) -> Option
 /// (`r:p`), a missing or ambiguous name, or a non-commit; such a push takes the live read. Fed to `rev-list` as text,
 /// an exclusion or a range would leave commits unread and their descendants held as clean tips over them.
 fn commits(at: &str, srcs: &[String], budget: Budget) -> Option<Vec<String>> {
+    if !srcs.is_empty() {
+        let mut resolved = Vec::with_capacity(srcs.len());
+        let mut all_fast = true;
+        for s in srcs {
+            if let Some(oid) = resolve_commit_ref_unambiguous(at, s) {
+                resolved.push(oid);
+            } else {
+                all_fast = false;
+                break;
+            }
+        }
+        if all_fast {
+            return Some(resolved);
+        }
+    }
     let mut input = String::new();
     for s in srcs {
         input.push_str(s);
@@ -195,15 +227,24 @@ fn mark_not_clean(key: String) {
     st.not_clean.insert(key, Instant::now());
 }
 
+/// The commits the push at `at` to `target` names as its sources; None where [`push_sources`] or [`commits`] reads none.
+pub(super) fn source_commits(ctx: &LiveFactContext, at: &str, target: Option<&str>, budget: Budget) -> Option<Vec<String>> {
+    commits(at, &push_sources(ctx, at, target)?, budget)
+}
+
 /// Clean tips covering every commit the push at `at` to `target` sends, when each source's whole history carries no
 /// credit under the settings' words (read with replace refs off: what a push sends); None sends the push the live way.
 pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str>, budget: Budget) -> Option<Vec<String>> {
     let srcs = push_sources(ctx, at, target)?;
     // remote.<name>.push maps a named refspec's destination: a push under it takes the live read.
     let name = target?;
-    match run_attr_git_budget(at, &["config", "--get-all", &format!("remote.{name}.push")], None, budget) {
-        Ok((1, _)) => {}
-        _ => return None,
+    match remote_has_push_refspec_no_spawn(at, name) {
+        Some(false) => {}
+        Some(true) => return None,
+        None => match run_attr_git_budget(at, &["config", "--get-all", &format!("remote.{name}.push")], None, budget) {
+            Ok((1, _)) => {}
+            _ => return None,
+        },
     }
     let (marks, models) = (setting_words(ctx, "judge.attribution_marks")?, setting_words(ctx, "judge.attribution_models")?);
     let common = git_common_dir(&find_git_dir(at)?);
@@ -266,13 +307,60 @@ pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str
     Some(q.iter().cloned().collect())
 }
 
+const BOUND_CACHE_MAX: usize = 128;
+
+type BoundKey = (String, Vec<String>, String);
+
+#[derive(Default)]
+struct BoundCache {
+    tick: u64,
+    entries: HashMap<BoundKey, (u64, Vec<String>)>,
+}
+
+static BOUND_CACHE: OnceLock<Mutex<BoundCache>> = OnceLock::new();
+
+fn bound_cache() -> &'static Mutex<BoundCache> {
+    BOUND_CACHE.get_or_init(|| Mutex::new(BoundCache::default()))
+}
+
 /// The published commits that bound the push at `at` to `target`: the boundary of `rev-list <sources> --not
 /// <tips>`. Excluding them leaves the push's own walk exactly what excluding every tip leaves (a commit a tip
 /// reaches lies on a path from a source below the first tip-reached commit, which is a boundary), so the answer
 /// grows with the push, not with the destination's ref count. None where the push's sources are not plain words, or
 /// a read fails or overflows; the caller then answers every tip, as before.
 pub(super) fn bound_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str>, tips: &[String], budget: Budget) -> Option<Vec<String>> {
-    let srcs = commits(at, &push_sources(ctx, at, target)?, budget)?;
+    let srcs = source_commits(ctx, at, target, budget)?;
+    let cache_key = find_git_dir(at).and_then(|gd| {
+        let common = git_common_dir(&gd);
+        let cd = Path::new(&common);
+        if cd.join("shallow").exists() || cd.join("info").join("grafts").exists() || !tips.iter().all(|t| is_oid(t)) {
+            return None;
+        }
+        let mut sorted_srcs = srcs.clone();
+        sorted_srcs.sort();
+        sorted_srcs.dedup();
+        let mut sorted_tips: Vec<&str> = tips.iter().map(String::as_str).collect();
+        sorted_tips.sort_unstable();
+        sorted_tips.dedup();
+        let mut buf = String::with_capacity(sorted_tips.len() * 41);
+        for t in sorted_tips {
+            buf.push_str(t);
+            buf.push('\n');
+        }
+        Some((common, sorted_srcs, fleetd_infra::crypto::sha256_hex(buf.as_bytes())))
+    });
+    if let Some(ref key) = cache_key {
+        let mut cache = bound_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.entries.get(key).map(|(_, v)| v.clone());
+        if let Some(ans) = hit {
+            cache.tick = cache.tick.wrapping_add(1);
+            let tick = cache.tick;
+            if let Some(slot) = cache.entries.get_mut(key) {
+                slot.0 = tick;
+            }
+            return Some(ans);
+        }
+    }
     let mut input = String::with_capacity((srcs.len() + tips.len()) * 42);
     for s in &srcs { input.push_str(s); input.push('\n'); }
     for t in tips { input.push('^'); input.push_str(t); input.push('\n'); }
@@ -287,7 +375,19 @@ pub(super) fn bound_for_push(ctx: &LiveFactContext, at: &str, target: Option<&st
     // A source a tip already reaches is not walked at all: it bounds the push itself (a push with nothing new has no
     // boundary line, and an empty answer would read as "nothing is published").
     bound.extend(srcs.into_iter().filter(|s| !walked.contains(s)));
-    Some(bound.into_iter().collect())
+    let result: Vec<String> = bound.into_iter().collect();
+    if let Some(key) = cache_key {
+        let mut cache = bound_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.entries.contains_key(&key) && cache.entries.len() >= BOUND_CACHE_MAX {
+            if let Some(oldest) = cache.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) {
+                cache.entries.remove(&oldest);
+            }
+        }
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        cache.entries.insert(key, (tick, result.clone()));
+    }
+    Some(result)
 }
 
 /// Forget the tips held for the repository at `at` under these words (one failed to read).

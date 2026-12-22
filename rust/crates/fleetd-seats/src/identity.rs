@@ -136,6 +136,84 @@ pub fn role_capabilities(role: &str) -> Result<Vec<&'static str>, Error> {
     Ok(verbs.into_iter().filter(|v| seen.insert(*v)).collect())
 }
 
+/// The setting naming what each seat role adds to its declared base ([`role_capabilities`]: `integrator` for
+/// `seats.integrator_seat`, `seat` for every other seat), one `role=cap,cap` word per role. The seat-key check
+/// (keycheck.rs) reads it at a key's enrolment and on every pass after, so a key whose seat's role changed is granted what
+/// the new role adds; `fleet seat add --role` and `fleet seat set --role` read it to hold a role that gives capabilities to
+/// the promote rule. Readers see it merged by role over the shipped words (the catalog's `keyed`), so `role=` takes one out.
+pub const ROLE_GRANTS: &str = "seats.role_grants";
+
+/// [`ROLE_GRANTS`]' shipped words, which the catalog ships too (`fleetd-store` shipped_fleet.json; the identity
+/// behaviour teeth pin the two to each other). An expert seat owns its layer: it manages the seats it works on
+/// (`seats.manage`: rename, model, key and the other verbs another seat refuses without it) and writes its layer's
+/// settings (`settings.set`). A lead's `settings.scoped_set` is not a role word: it is proved per project by the
+/// authored team and given through identity.grant ([`SCOPED_SET`]).
+pub const ROLE_GRANTS_DEFAULT: &[&str] = &["expert=seats.manage,settings.set"];
+
+/// The capabilities [`ROLE_GRANTS`] adds for `role` (a seat record's `role` word, matched case-blind), read from the
+/// setting's value `words` (absent or null reads [`ROLE_GRANTS_DEFAULT`]). A role with no word adds nothing. A value
+/// that is not a list of `role=cap,cap` words, a role named twice, or a capability promotion cannot give (one outside
+/// the catalogue, `settings.scoped_set`, `autoswitch.run`) refuses, naming it: an unprovable map grants nothing.
+pub fn role_grants(words: Option<&serde_json::Value>, role: &str) -> Result<Vec<&'static str>, Error> {
+    let want = role.trim().to_lowercase();
+    Ok(role_words(words)?.into_iter().find(|(name, _)| *name == want).map(|(_, caps)| caps).unwrap_or_default())
+}
+
+/// The capability a seats lead gives with ([`role_grants_held_by`]): a holder of `seats.manage` may give a seat any
+/// capability a [`ROLE_GRANTS`] word names and that it holds itself. The words are the owner's (their authority.write is
+/// identity.add), so this hands on what the giver already holds, within what the owner named; it never widens a key past
+/// its giver's, and never gives identity.add, owner identity, logins or money unless the owner's own role words name them.
+pub const DELEGATE_BY: &str = "seats.manage";
+
+/// Whether `held` (a caller's capabilities, after the deny policy) may give `gives` without the capability
+/// [`PROMOTE_BY`] names: it holds [`DELEGATE_BY`], and holds each of `gives`, and some [`ROLE_GRANTS`] word (`words`,
+/// absent or null the shipped words) gives each. An empty `gives` asks nothing. An unprovable map gives nothing.
+pub fn role_grants_held_by(words: Option<&serde_json::Value>, held: &BTreeSet<String>, gives: &[&str]) -> bool {
+    let Ok(named) = role_grantable(words) else { return false };
+    held.contains(DELEGATE_BY) && gives.iter().all(|cap| held.contains(*cap) && named.contains(cap))
+}
+
+/// Every capability some [`ROLE_GRANTS`] word gives (`words`, absent or null the shipped words): what a seats lead may hand
+/// on ([`role_grants_held_by`]), and the bound the identity store holds a lead's promotion to (store/promote.rs).
+pub fn role_grantable(words: Option<&serde_json::Value>) -> Result<BTreeSet<&'static str>, Error> {
+    Ok(role_words(words)?.into_iter().flat_map(|(_, caps)| caps).collect())
+}
+
+/// Every [`ROLE_GRANTS`] word (`words`, absent or null the shipped words) as its lowercased role and the capabilities it
+/// gives, in order. A value that is not a list of `role=cap,cap` words, a role named twice, or a capability promotion
+/// cannot give refuses, naming it.
+fn role_words(words: Option<&serde_json::Value>) -> Result<Vec<(String, Vec<&'static str>)>, Error> {
+    let shipped: Vec<serde_json::Value> = ROLE_GRANTS_DEFAULT.iter().map(|w| serde_json::Value::from(*w)).collect();
+    let words = match words {
+        None | Some(serde_json::Value::Null) => shipped.as_slice(),
+        Some(serde_json::Value::Array(items)) => items.as_slice(),
+        Some(other) => return Err(Error::refused(format!("{ROLE_GRANTS} is not a list of role=cap,cap words: {other}"))),
+    };
+    let mut out: Vec<(String, Vec<&'static str>)> = Vec::new();
+    for word in words {
+        let text = word.as_str().ok_or_else(|| Error::refused(format!("{ROLE_GRANTS} holds {word}, which is no role=cap,cap word")))?;
+        let (name, caps) = text.split_once('=').ok_or_else(|| Error::refused(format!("{ROLE_GRANTS} word {text:?} names no role=cap,cap")))?;
+        let name = name.trim().to_lowercase();
+        if !valid_label(&name) {
+            return Err(Error::refused(format!("{ROLE_GRANTS} word {text:?} names no role")));
+        }
+        if out.iter().any(|(seen, _)| *seen == name) {
+            return Err(Error::refused(format!("{ROLE_GRANTS} names role {name} twice")));
+        }
+        let mut gives = Vec::new();
+        for cap in caps.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            let known = CAPABILITIES.iter().find(|c| **c == cap && **c != SCOPED_SET && **c != AUTOSWITCH_RUN).ok_or_else(|| {
+                Error::refused(format!("{ROLE_GRANTS} gives role {name} {cap}, which no role grant can give"))
+            })?;
+            if !gives.contains(known) {
+                gives.push(*known);
+            }
+        }
+        out.push((name, gives));
+    }
+    Ok(out)
+}
+
 
 /// A caller's capability source for [`capability_set`].
 #[derive(Debug, Clone, Copy)]
@@ -360,31 +438,231 @@ pub fn deny_policy(read: DenyRead) -> Deny {
     }
 }
 
+/// Maximum distinct `(global_dir, release_root)` flat deny/enforcement policy readings cached.
+const FLAT_DENY_CACHE_MAX: usize = 32;
+/// Racy-clean window for stat-keyed `settings.json` caching (matches `fleetd.stat_racy_s`, 2 s).
+const FLAT_DENY_RACY_NS: i128 = 2_000_000_000;
+const FLAT_DENY_NS_PER_SEC: i64 = 1_000_000_000;
+const ABSENT_STAMP: FlatFileStamp = (0, 0, 0, 0, 0);
+
+type FlatFileStamp = (u64, u64, u64, i64, i64);
+type FlatPolicyKey = (PathBuf, Option<PathBuf>);
+
+struct FlatPolicyEntry {
+    tick: u64,
+    deps: Vec<(PathBuf, FlatFileStamp)>,
+    dirs: Vec<(PathBuf, bool)>,
+    deny: BTreeSet<String>,
+    enforcement: &'static str,
+}
+
+#[derive(Default)]
+struct FlatDenyCache {
+    tick: u64,
+    entries: BTreeMap<FlatPolicyKey, FlatPolicyEntry>,
+}
+
+static FLAT_DENY_CACHE: std::sync::OnceLock<std::sync::Mutex<FlatDenyCache>> = std::sync::OnceLock::new();
+
+fn flat_deny_cache() -> &'static std::sync::Mutex<FlatDenyCache> {
+    FLAT_DENY_CACHE.get_or_init(Default::default)
+}
+
+/// Heap census reading for the bounded flat deny/enforcement settings cache.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    vec![fleetd_infra::heap::Reading::new(
+        "seats.identity.flat_deny",
+        "identity.rs:FLAT_DENY_CACHE",
+        "FLAT_DENY_CACHE_MAX",
+    )
+    .bound(FLAT_DENY_CACHE_MAX)
+    .read(flat_deny_cache(), |r, cache| {
+        let bytes: usize = cache
+            .entries
+            .iter()
+            .map(|((g, rel), e)| {
+                g.as_os_str().len()
+                    + rel.as_ref().map_or(0, |p| p.as_os_str().len())
+                    + e.deps.iter().map(|(p, _)| p.as_os_str().len() + 64).sum::<usize>()
+                    + e.dirs.iter().map(|(p, _)| p.as_os_str().len() + 32).sum::<usize>()
+                    + e.deny.iter().map(|s| s.capacity() + 24).sum::<usize>()
+            })
+            .sum();
+        r.entries(cache.entries.len()).bytes(bytes as u64)
+    })]
+}
+
+fn settled_regular_or_absent(path: &Path) -> Option<FlatFileStamp> {
+    let st = match std::fs::symlink_metadata(path) {
+        Ok(st) if st.file_type().is_file() => st,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(ABSENT_STAMP),
+        _ => return None,
+    };
+    settled_stamp(&st)
+}
+
+fn settled_stamp(st: &std::fs::Metadata) -> Option<FlatFileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let now = fleetd_infra::time::unix_now_ns()?;
+    let m = st.mtime().checked_mul(FLAT_DENY_NS_PER_SEC)?.checked_add(st.mtime_nsec())?;
+    let c = st.ctime().checked_mul(FLAT_DENY_NS_PER_SEC)?.checked_add(st.ctime_nsec())?;
+    (now - i128::from(m.max(c)) > FLAT_DENY_RACY_NS).then_some((st.dev(), st.ino(), st.size(), m, c))
+}
+
+fn flat_policy_lookup(key: &FlatPolicyKey) -> Option<(BTreeSet<String>, &'static str)> {
+    let (deps, dirs, deny, enforcement) = {
+        let guard = flat_deny_cache().lock().ok()?;
+        let entry = guard.entries.get(key)?;
+        (entry.deps.clone(), entry.dirs.clone(), entry.deny.clone(), entry.enforcement)
+    };
+    let deps_ok = deps.iter().all(|(p, want)| settled_regular_or_absent(p) == Some(*want));
+    let dirs_ok = dirs_ok_check(&dirs);
+    if !deps_ok || !dirs_ok {
+        return None;
+    }
+    if let Ok(mut guard) = flat_deny_cache().lock() {
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        if let Some(entry) = guard.entries.get_mut(key) {
+            entry.tick = tick;
+        }
+    }
+    Some((deny, enforcement))
+}
+
+fn dirs_ok_check(dirs: &[(PathBuf, bool)]) -> bool {
+    dirs.iter().all(|(p, existed)| p.is_dir() == *existed)
+}
+
+fn culture_candidates(
+    global_dir: &Path,
+    flat: &serde_json::Map<String, serde_json::Value>,
+    release_root: Option<&Path>,
+) -> (Option<PathBuf>, Vec<(PathBuf, bool)>) {
+    let culture = flat
+        .get("fleet.culture")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && *s != "." && *s != "..")
+        .unwrap_or("plain");
+    let installed = flat
+        .get("culture.installed_dir")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !Path::new(s).is_absolute() && !s.contains(".."))
+        .unwrap_or("cultures");
+    let mut checked = Vec::new();
+    let mut probe = |p: PathBuf| -> Option<PathBuf> {
+        let is_d = p.is_dir();
+        checked.push((p.clone(), is_d));
+        is_d.then_some(p)
+    };
+    if let Some(r) = release_root {
+        if let Some(found) = probe(r.join("culture").join(culture)) {
+            return (Some(found), checked);
+        }
+    }
+    if let Some(found) = probe(global_dir.join(installed).join(culture)) {
+        return (Some(found), checked);
+    }
+    if culture != "plain" {
+        if let Some(r) = release_root {
+            if let Some(found) = probe(r.join("contrib/cultures").join(culture)) {
+                return (Some(found), checked);
+            }
+        }
+    }
+    (None, checked)
+}
+
 pub fn flat_deny_read(global_dir: &Path) -> DenyRead {
-    let flat = match read_json_object_optional(&global_dir.join("settings.json")) {
+    let release = running_release_root();
+    let key = (global_dir.to_path_buf(), release.clone());
+    if let Some((deny, _)) = flat_policy_lookup(&key) {
+        return DenyRead::Valid(deny);
+    }
+    // Stamp the descriptor supplying the bytes, including a genuine ENOENT. Never pair
+    // a pathname stat with data from a different generation of the settings file.
+    let mut deps = Vec::new();
+    let mut cacheable = true;
+    let mut read = |path: &Path| {
+        let (doc, stamp) = read_stamped_object(path)?;
+        match stamp {
+            Some(st) => deps.push((path.to_owned(), st)),
+            None => cacheable = false,
+        }
+        Ok::<_, String>(doc)
+    };
+    let flat = match read(&global_dir.join("settings.json")) {
         Ok(map) => map.unwrap_or_default(),
         Err(why) => return DenyRead::Unreadable(why),
     };
-    if let Some(val) = flat.get(DENIED_CAPABILITIES) {
-        return match words(Some(val), &catalog(), false) {
-            Some(set) => DenyRead::Valid(set),
-            None => DenyRead::Unreadable(format!("{DENIED_CAPABILITIES}: override refused by catalog law")),
-        };
+    let (cdir, dirs) = culture_candidates(global_dir, &flat, release.as_deref());
+    let culture_doc_res = read_culture_doc(cdir.as_deref(), read);
+    // A flat deny override can still answer when the culture did not read. Its
+    // enforcement fallback is for this call only, not a successful cache fill.
+    cacheable &= culture_doc_res.is_ok();
+    let deny = if let Some(val) = flat.get(DENIED_CAPABILITIES) {
+        match words(Some(val), &catalog(), false) {
+            Some(set) => set,
+            None => return DenyRead::Unreadable(format!("{DENIED_CAPABILITIES}: override refused by catalog law")),
+        }
+    } else {
+        match &culture_doc_res {
+            Ok(Some(doc)) => {
+                let has_adds = doc
+                    .get("adds")
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|adds| adds.contains_key(DENIED_CAPABILITIES));
+                if doc.contains_key(DENIED_CAPABILITIES) || has_adds {
+                    return DenyRead::Unreadable(format!("{DENIED_CAPABILITIES}: a culture answers, not an unscoped default"));
+                }
+                BTreeSet::new()
+            }
+            Ok(None) => BTreeSet::new(),
+            Err(why) => return DenyRead::Unreadable(why.clone()),
+        }
+    };
+    let enforcement = flat
+        .get(ENFORCEMENT)
+        .cloned()
+        .or_else(|| culture_doc_res.ok().flatten().and_then(|d| d.get(ENFORCEMENT).cloned()))
+        .map_or("report", |v| enforcement_mode(&SettingRead::Value(v)));
+    if cacheable {
+        if let Ok(mut guard) = flat_deny_cache().lock() {
+            if !guard.entries.contains_key(&key) {
+                while guard.entries.len() >= FLAT_DENY_CACHE_MAX {
+                    let Some(oldest) = guard.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                        break;
+                    };
+                    guard.entries.remove(&oldest);
+                }
+            }
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            guard.entries.insert(
+                key,
+                FlatPolicyEntry { tick, deps, dirs, deny: deny.clone(), enforcement },
+            );
+        }
     }
-    match reject_culture_deny(global_dir, &flat) {
-        Ok(()) => DenyRead::Valid(BTreeSet::new()),
-        Err(why) => DenyRead::Unreadable(why),
-    }
+    DenyRead::Valid(deny)
 }
 
-fn read_json_object_optional(path: &Path) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
-    let bytes = match fleetd_infra::fs::read_regular(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+type FlatObject = Option<serde_json::Map<String, serde_json::Value>>;
+
+fn read_json_object_optional(path: &Path) -> Result<FlatObject, String> {
+    read_stamped_object(path).map(|(doc, _)| doc)
+}
+
+fn read_stamped_object(path: &Path) -> Result<(FlatObject, Option<FlatFileStamp>), String> {
+    let (bytes, _, meta) = match fleetd_infra::fs::read_no_follow_meta(path, u64::MAX, false) {
+        Ok(read) => read,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, Some(ABSENT_STAMP))),
         Err(err) => return Err(format!("{} will not read: {err}", path.display())),
     };
     match fleetd_infra::json::decode::<serde_json::Value>(&bytes) {
-        Ok(serde_json::Value::Object(map)) => Ok(Some(map)),
+        Ok(serde_json::Value::Object(map)) => Ok((Some(map), settled_stamp(&meta))),
         Ok(_) => Err(format!("{} is not a JSON object", path.display())),
         Err(err) => Err(format!("{} is not JSON: {err}", path.display())),
     }
@@ -412,27 +690,8 @@ pub(crate) fn culture_dir(
     flat: &serde_json::Map<String, serde_json::Value>,
     release_root: Option<&Path>,
 ) -> Option<PathBuf> {
-    let culture = flat.get("fleet.culture").and_then(serde_json::Value::as_str).map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && *s != "." && *s != "..")
-        .unwrap_or("plain");
-    let installed = flat.get("culture.installed_dir").and_then(serde_json::Value::as_str).map(str::trim)
-        .filter(|s| !s.is_empty() && !Path::new(s).is_absolute() && !s.contains(".."))
-        .unwrap_or("cultures");
     let release = release_root.map(Path::to_path_buf).or_else(running_release_root);
-    release
-        .as_ref()
-        .map(|r| r.join("culture").join(culture))
-        .filter(|p| p.is_dir())
-        .or_else(|| {
-            let p = global_dir.join(installed).join(culture);
-            p.is_dir().then_some(p)
-        })
-        .or_else(|| {
-            (culture != "plain")
-                .then(|| release.as_ref().map(|r| r.join("contrib/cultures").join(culture)))
-                .flatten()
-                .filter(|p| p.is_dir())
-        })
+    culture_candidates(global_dir, flat, release.as_deref()).0
 }
 
 fn culture_settings_doc_in_release(
@@ -441,21 +700,22 @@ fn culture_settings_doc_in_release(
     release_root: Option<&Path>,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
     let dir = culture_dir(global_dir, flat, release_root);
+    read_culture_doc(dir.as_deref(), read_json_object_optional)
+}
+
+fn read_culture_doc(dir: Option<&Path>, mut read: impl FnMut(&Path) -> Result<FlatObject, String>) -> Result<FlatObject, String> {
     let Some(dir) = dir else { return Ok(None); };
-    let rel = match read_json_object_optional(&dir.join("culture.json"))? {
+    let rel = match read(&dir.join("culture.json"))? {
         Some(m) => match m.get("carries").and_then(|c| c.get("settings")).and_then(serde_json::Value::as_str) {
             Some(r) if !Path::new(r).is_absolute() && !r.contains("..") => r.to_owned(),
             _ => return Ok(None),
         },
         None => "settings.json".to_owned(),
     };
-    read_json_object_optional(&dir.join(rel))
+    read(&dir.join(rel))
 }
 
-fn reject_culture_deny(global_dir: &Path, flat: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
-    reject_culture_deny_in_release(global_dir, flat, None)
-}
-
+#[cfg(test)]
 fn reject_culture_deny_in_release(
     global_dir: &Path,
     flat: &serde_json::Map<String, serde_json::Value>,
@@ -471,6 +731,10 @@ fn reject_culture_deny_in_release(
 }
 
 pub fn flat_enforcement_mode(global_dir: &Path) -> &'static str {
+    let key = (global_dir.to_path_buf(), running_release_root());
+    if let Some((_, mode)) = flat_policy_lookup(&key) {
+        return mode;
+    }
     let Ok(flat) = read_json_object_optional(&global_dir.join("settings.json")) else { return "report"; };
     let flat = flat.unwrap_or_default();
     let val = flat.get(ENFORCEMENT).cloned()
@@ -1940,6 +2204,33 @@ pub fn store_gated(function: &str) -> Error {
 #[cfg(test)]
 mod culture_deny_tests {
     use super::*;
+
+    #[test]
+    fn flat_policy_never_caches_an_unread_culture_as_report() {
+        let global = std::env::temp_dir().join(format!("g5-policy-unread-{}", std::process::id()));
+        let dir = global.join("cultures/wave7-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(global.join("settings.json"),
+            r#"{"fleet.culture":"wave7-test","seats.denied_capabilities":["seats.manage"]}"#).unwrap();
+        let manifest = dir.join("culture.json");
+        std::fs::write(&manifest, b"{").unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let key = (global.clone(), running_release_root());
+        let denied = DenyRead::Valid(BTreeSet::from(["seats.manage".to_owned()]));
+        assert_eq!(flat_deny_read(&global), denied);
+        assert_eq!(flat_enforcement_mode(&global), "report");
+        // A transient read error takes this same path without changing the file stamp.
+        assert_eq!(flat_policy_lookup(&key), None, "do not pin a failed read as a settled mode");
+        std::fs::write(&manifest, r#"{"carries":{"settings":"policy.json"}}"#).unwrap();
+        let policy = dir.join("policy.json");
+        std::fs::write(&policy, r#"{"fleetd.identity_enforcement":"on"}"#).unwrap();
+        assert_eq!(flat_deny_read(&global), denied);
+        assert_eq!(flat_enforcement_mode(&global), "on");
+        assert_eq!(flat_policy_lookup(&key).unwrap().1, "on");
+        std::fs::remove_file(&policy).unwrap();
+        assert_eq!(flat_enforcement_mode(&global), "report");
+        std::fs::remove_dir_all(&global).unwrap();
+    }
 
     #[test]
     fn reject_culture_deny_reads_contrib_culture_and_installed_override() {

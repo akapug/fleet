@@ -80,6 +80,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
     ("identity", &[
         verb("role", "<seat> <role> [--apply] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "role")))),
         verb("grant", "<seat> <capability>[,...] [--dry-run] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "grant")))),
+        verb("lead-handoff", "(<seat> --until WHEN|--end) [--dry-run]", Answer(|d, c, r| Ok(identity_admin::seat_lead_handoff(d, c, r)))),
         verb("agent-mint", "[--faces] <seat>... [--dry-run]", Answer(|d, c, r| Ok(seat_agent_mint(d, c, r)))),
         verb("account-select", "<account-id>", Answer(|d, c, r| Ok(seat_account_select(d, c, r)))),
     ]),

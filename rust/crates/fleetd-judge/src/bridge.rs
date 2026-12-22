@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Production Duty 4 land/gate coordinator connecting `judge::GateEvaluator::evaluate_snapshot`,
-//! `GitRepoSnapshotSource`, `ManagedProcessRunner`, `CheckCatalog`, `land::Queue`, and
+//! `GitRepoSnapshotSource`, `ManagedProcessRunner`, `CheckCatalog`, `queue::Queue`, and
 //! atomic CAS `git update-ref` on the server-owned destination repository.
 
 pub use crate::bridge_receipts::{
@@ -12,7 +12,7 @@ use crate::judge::{
     GateDecision, GateEvaluator, GateRefusal, GateSnapshotSource, GitRepoSnapshotSource,
     ManagedProcessRunner, ReceiptEvidence, RepoId, RepoSnapshot,
 };
-use crate::land::{Admission, Liveness, Observation, Queue, SubmitError, Terminal, Tip};
+use crate::queue::{Admission, Liveness, Observation, Queue, SubmitError, Terminal, Tip};
 use fleetd_infra::crypto::{ed25519_public_key, hex_encode, random_bytes, valid_public_key};
 use fleetd_infra::time::UtcTimestamp;
 use std::collections::BTreeMap;
@@ -243,7 +243,7 @@ struct CoordinatorState {
 }
 
 /// Production Duty 4 coordinator that owns trunk declarations, trusted Ed25519 signers,
-/// server-approved `CheckCatalog`s, `land::Queue`s, durable transition receipts, invokes
+/// server-approved `CheckCatalog`s, `queue::Queue`s, durable transition receipts, invokes
 /// `GateEvaluator::evaluate_snapshot` with `GitRepoSnapshotSource` + `ManagedProcessRunner`,
 /// and performs atomic CAS `git update-ref` on the server-owned destination repository.
 pub struct GateLandCoordinator {
@@ -323,7 +323,7 @@ impl GateLandCoordinator {
         queue: &mut Queue,
         tip_hex: &str,
         attempt: String,
-    ) -> Result<(crate::land::Ownership, usize, u64, String), CoordinatorError> {
+    ) -> Result<(crate::queue::Ownership, usize, u64, String), CoordinatorError> {
         let tip = Tip::from_str(tip_hex)
             .map_err(|_| CoordinatorError::InvalidArgument(format!("invalid tip oid: {tip_hex}")))?;
         let incumbent = dead_incumbent(queue, &tip);
@@ -566,11 +566,11 @@ impl GateLandCoordinator {
     ///
     /// 1. Serializes with `declare_trunk` under `land_lock` and verifies `(scope, declaration_version)`.
     /// 2. Resolves authoritative destination base OID + candidate tip/tree OIDs; if the ref already
-    ///    advanced to `candidate_tree` for a recorded transition tuple, reconciles `land::Queue` and
+    ///    advanced to `candidate_tree` for a recorded transition tuple, reconciles `queue::Queue` and
     ///    the durable receipt store idempotently without double-recording.
     /// 3. Runs `GateEvaluator::evaluate_snapshot` with `GitRepoSnapshotSource` + `ManagedProcessRunner`.
-    /// 4. Prepares the transition in `land::Queue` + durable receipt store, executes atomic CAS
-    ///    `git update-ref <target_ref> <tip> <old_oid>`, and settles `land::Queue` (`Terminal::Landed`)
+    /// 4. Prepares the transition in `queue::Queue` + durable receipt store, executes atomic CAS
+    ///    `git update-ref <target_ref> <tip> <old_oid>`, and settles `queue::Queue` (`Terminal::Landed`)
     ///    + durable receipt (`TransitionPhase::Landed`) BEFORE returning `Ok`.
     pub fn propose_land(
         &self,
@@ -788,7 +788,7 @@ impl GateLandCoordinator {
                     }
                 }
 
-                // 7. Settle land::Queue (Terminal::Landed) + persist Landed receipt BEFORE acknowledging Ok!
+                // 7. Settle queue::Queue (Terminal::Landed) + persist Landed receipt BEFORE acknowledging Ok!
                 {
                     let mut guard = self.lock_state()?;
                     if let Some(trunk_state) = guard.trunks.get_mut(&req.trunk) {
@@ -1199,11 +1199,11 @@ impl GateLandCoordinator {
 }
 
 /// The owner of `tip`'s unsettled slot, which is dead whenever a land asks: `propose_land` holds `land_lock` for its whole run, so no other attempt runs on this coordinator beside it, and a slot still open was left by an attempt that returned without settling it (a failed receipt write, a poisoned state) or by this coordinator before a restart.
-fn dead_incumbent(queue: &Queue, tip: &Tip) -> Option<crate::land::Ownership> {
+fn dead_incumbent(queue: &Queue, tip: &Tip) -> Option<crate::queue::Ownership> {
     queue.get(tip).filter(|slot| slot.terminal().is_none()).map(|slot| slot.owner().clone())
 }
 
-fn observed_dead(owner: Option<&crate::land::Ownership>) -> Option<Observation<'_>> {
+fn observed_dead(owner: Option<&crate::queue::Ownership>) -> Option<Observation<'_>> {
     owner.map(|owner| Observation { owner, liveness: Liveness::Dead })
 }
 

@@ -298,7 +298,7 @@ pub fn warm_detached(
     for name in git::SELECTION_ENV {
         cmd.env_remove(name);
     }
-    let got = capped(&mut cmd, None, Duration::from_secs(60), 64 * 1024).map_err(|e| format!("{}: {e}", s.fab))?;
+    let got = capped(&mut cmd, None, Duration::from_secs(s.tests_submit_timeout_s), 64 * 1024).map_err(|e| format!("{}: {e}", s.fab))?;
     let text = String::from_utf8_lossy(&got.out);
     if !got.finished() || got.code() != Some(0) {
         return Err(format!("the warm job was refused: {}", text.lines().last().unwrap_or("no answer").trim()));
@@ -372,7 +372,7 @@ pub(super) fn run_with_env(
     let progress = (mode == "each" && s.progress_s > 0).then(|| Progress::new(units, Duration::from_secs(s.progress_s)));
     let hold = hold_deadline(s);
     let unplaced = UnplacedProbe { fab: &s.fab, root, interval_s: s.tests_unplaced_s };
-    let (code, mut out, expired) = watched(cmd, wall, hold, progress, &unplaced, relay);
+    let (code, mut out, expired) = watched(cmd, wall, hold, progress, &unplaced, relay, Duration::from_millis(s.tests_poll_ms));
     if expired {
         out.push_str(&format!("the push-tests job ran past its bound of {} s and was stopped\n", wall.as_secs()));
     }
@@ -437,10 +437,10 @@ pub(super) fn parse_capacity_load(raw: &[u8]) -> Option<Map<String, Value>> {
     doc.get("nodes").and_then(Value::as_object).or_else(|| doc.as_object()).cloned()
 }
 
-pub(super) fn fab_free_slots(fab: &str, root: &Path, cores: u32) -> (Vec<(String, f64)>, BTreeMap<String, f64>) {
+pub(super) fn fab_free_slots(fab: &str, root: &Path, cores: u32, timeout: Duration) -> (Vec<(String, f64)>, BTreeMap<String, f64>) {
     let mut cmd = Command::new(fab);
     cmd.args(["capacity", "--json"]).current_dir(root);
-    let Ok(got) = capped(&mut cmd, None, Duration::from_secs(15), 2 * 1024 * 1024) else {
+    let Ok(got) = capped(&mut cmd, None, timeout, 2 * 1024 * 1024) else {
         return (Vec::new(), BTreeMap::new());
     };
     if !got.finished() || got.code() != Some(0) {
@@ -782,6 +782,7 @@ fn watched(
     mut progress: Option<Progress<'_>>,
     unplaced: &UnplacedProbe<'_>,
     relay: &mut dyn FnMut(&str),
+    poll: Duration,
 ) -> (i32, String, bool) {
     let failed = |why: String| (-1, why, false);
     let (reader, writer) = match std::io::pipe() {
@@ -888,7 +889,7 @@ fn watched(
                     code = status.code().unwrap_or(-1);
                     break;
                 }
-                Ok(None) if Instant::now() < clocks.deadline(wall, hold) => std::thread::sleep(Duration::from_millis(5)),
+                Ok(None) if Instant::now() < clocks.deadline(wall, hold) => std::thread::sleep(poll),
                 _ => {
                     expired = true;
                     break;

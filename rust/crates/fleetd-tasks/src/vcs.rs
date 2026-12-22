@@ -60,7 +60,7 @@ pub struct Verdict {
     pub proof: String,
 }
 
-fn full_sha(s: &str) -> bool {
+pub(crate) fn full_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -93,6 +93,9 @@ fn config_key(name: &str) -> String {
 
 type Declared = (Option<String>, Option<String>, Option<String>);
 
+/// The paths a trunk move touched, shared by every lane that asks; None when the move does not read.
+type Moved = Option<std::rc::Rc<BTreeSet<String>>>;
+
 /// One repository, as the board reads it: its shared checkout and common dir, through the kept answers.
 pub struct Repo<'a> {
     pub kept: &'a mut Kept,
@@ -105,6 +108,11 @@ pub struct Repo<'a> {
     pub watch_max: usize,
     deps: Option<Vec<Dep>>,
     messages: Option<Messages>,
+    /// `trunk_moved`'s answers this board: every lane judged at one trunk asks the same question.
+    moved: Vec<(String, String, Moved)>,
+    /// A question git did not answer (stopped, or an error) since the lane in hand was begun: what is judged past it is
+    /// said, and never kept.
+    unread: bool,
 }
 
 struct Messages {
@@ -115,19 +123,19 @@ struct Messages {
 
 impl<'a> Repo<'a> {
     pub fn new(kept: &'a mut Kept, git: &'a Git, walk_git: &'a Git, root: PathBuf, common: PathBuf, caps: Caps, watch_max: usize) -> Repo<'a> {
-        Repo { kept, git, walk_git, root, common, caps, watch_max, deps: None, messages: None }
+        Repo { kept, git, walk_git, root, common, caps, watch_max, deps: None, messages: None, moved: Vec::new(), unread: false }
     }
 
     /// A repository read in `cwd`, kept on the narrowest exact dependency set for `args` (falling back to `repo_deps`).
     pub fn read(&mut self, cwd: &Path, args: &[&str], how: How) -> Ran {
         let (deps, common, limit, git) = (&mut self.deps, &self.common, self.watch_max, self.git);
-        self.kept.run(
-            git,
-            cwd,
-            args,
-            || scoped_repo_deps(deps, common, cwd, args, limit),
-            How { read: true, ..how },
-        )
+        let ran = if is_immutable_sha_query(args) {
+            self.kept.run_fixed(git, common, cwd, args, How { read: true, ..how })
+        } else {
+            self.kept.run(git, cwd, args, || scoped_repo_deps(deps, common, cwd, args, limit), How { read: true, ..how })
+        };
+        self.unread |= !matches!(ran.code, 0 | 1) || (args.first() == Some(&"merge-tree") && !crate::kept::answered(args, &ran));
+        ran
     }
 
     pub fn text(&mut self, args: &[&str]) -> Ran {
@@ -554,34 +562,50 @@ impl<'a> Repo<'a> {
     }
 
     fn verbatim_ids(&mut self, range: &str) -> Option<BTreeSet<String>> {
-        let diff = self.text_raw(&["log", "--no-merges", "-p", "--end-of-options", range]);
-        if !diff.ok() || diff.out.is_empty() {
-            return None;
-        }
-        let root = self.root.clone();
-        let ids = self.read(&root, &["patch-id", "--verbatim"], How { stdin: Some(diff.out.as_bytes()), ..How::default() });
-        if !ids.ok() {
-            return None;
-        }
-        let set: BTreeSet<String> = ids.out.split('\n').filter_map(|l| {
-            let p: Vec<&str> = l.split_whitespace().collect();
-            (p.len() == 2 && sha_like(p[0])).then(|| p[0].to_owned())
-        }).collect();
+        let listed = self.text(&["rev-list", "--no-merges", "--end-of-options", range]);
+        let commits: Vec<String> = listed.ok().then(|| listed.out.split_whitespace().map(str::to_owned).collect())?;
+        let set: BTreeSet<String> = self.patch_ids(&commits, "--verbatim")?.into_values().collect();
         (!set.is_empty()).then_some(set)
     }
 
-    fn patch_ids(&mut self, revs: &[String], mode: &str) -> Option<HashMap<String, String>> {
-        let mut args: Vec<&str> = vec!["-c", "diff.noprefix=false", "log", "--reverse", "-p", "--no-renames", "--diff-algorithm=myers", "--unified=3", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--pretty=format:commit %H"];
-        args.extend(revs.iter().map(String::as_str));
-        let diff = self.text_raw(&args);
+    fn patch_ids(&mut self, commits: &[String], mode: &str) -> Option<HashMap<String, String>> {
+        let named: BTreeSet<&str> = commits.iter().map(String::as_str).collect();
+        let named: Vec<&str> = named.into_iter().collect();
+        let (generation, held) = self.kept.facts(&self.common, mode, &named);
+        let mut out = HashMap::new();
+        let mut unread = Vec::new();
+        for (commit, id) in named.iter().zip(held) {
+            match id {
+                Some(id) if id.is_empty() => {}
+                Some(id) => {
+                    out.insert((*commit).to_owned(), id);
+                }
+                None => unread.push(*commit),
+            }
+        }
+        if unread.is_empty() {
+            return Some(out);
+        }
+        let read = self.render_patch_ids(&unread, mode)?;
+        let facts = unread.iter().map(|c| ((*c).to_owned(), read.get(*c).cloned().unwrap_or_default())).collect();
+        self.kept.learn(&self.common, mode, generation, facts);
+        out.extend(read);
+        Some(out)
+    }
+
+    fn render_patch_ids(&mut self, commits: &[&str], mode: &str) -> Option<HashMap<String, String>> {
+        let mut args: Vec<&str> = vec!["-c", "diff.noprefix=false", "log", "--no-walk=unsorted", "-p", "--no-renames", "--diff-algorithm=myers", "--unified=3", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--pretty=format:commit %H"];
+        args.extend(commits);
+        self.kept.started += 1;
+        let diff = self.git.call(&self.root, &args, How { raw: true, read: true, ..How::default() });
         if !diff.ok() {
             return None;
         }
         if diff.out.is_empty() {
             return Some(HashMap::new());
         }
-        let root = self.root.clone();
-        let ids = self.read(&root, &["patch-id", mode], How { stdin: Some(diff.out.as_bytes()), ..How::default() });
+        self.kept.started += 1;
+        let ids = self.git.call(&self.root, &["patch-id", mode], How { stdin: Some(diff.out.as_bytes()), read: true, ..How::default() });
         if !ids.ok() {
             return None;
         }
@@ -623,9 +647,7 @@ impl<'a> Repo<'a> {
         if listed.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut revs = vec!["--no-walk=unsorted".to_owned()];
-        revs.extend(listed);
-        self.patch_ids(&revs, "--stable").ok_or_else(|| "the trunk window's patch ids could not be read".into())
+        self.patch_ids(&listed, "--stable").ok_or_else(|| "the trunk window's patch ids could not be read".into())
     }
 
     fn lane_accounting(&mut self, tip: &str, trunk: &str) -> Accounting {
@@ -666,9 +688,7 @@ impl<'a> Repo<'a> {
         let ids = if plain.is_empty() {
             HashMap::new()
         } else {
-            let mut revs = vec!["--no-walk=unsorted".to_owned()];
-            revs.extend(plain.iter().cloned());
-            match self.patch_ids(&revs, "--stable") {
+            match self.patch_ids(&plain, "--stable") {
                 Some(ids) => ids,
                 None => return Accounting::Unknown,
             }
@@ -706,12 +726,8 @@ impl<'a> Repo<'a> {
             }
         }
         if !pairs.is_empty() {
-            let mut revs = vec!["--no-walk=unsorted".to_owned()];
-            for (a, b) in &pairs {
-                revs.push(a.clone());
-                revs.push(b.clone());
-            }
-            let Some(exact) = self.patch_ids(&revs, "--verbatim") else { return Accounting::Unknown };
+            let both: Vec<String> = pairs.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+            let Some(exact) = self.patch_ids(&both, "--verbatim") else { return Accounting::Unknown };
             if pairs.iter().any(|(c, t)| !exact.contains_key(c) || exact.get(c) != exact.get(t)) {
                 bad = true;
             }
@@ -757,8 +773,7 @@ impl<'a> Repo<'a> {
     fn landed_by_content(&mut self, tip: &str, trunk: &str) -> usize {
         let Some(base) = self.fork_point(trunk, tip) else { return 0 };
         let flags = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--end-of-options"];
-        let mine_out = self.text_raw(&[&flags[..], &[base.as_str(), tip]].concat());
-        let mine: BTreeSet<String> = if mine_out.ok() { mine_out.out.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect() } else { BTreeSet::new() };
+        let mine = self.changed_paths(&base, tip).unwrap_or_default();
         if mine.is_empty() {
             return 0;
         }
@@ -788,8 +803,9 @@ impl<'a> Repo<'a> {
             return Some(trunk_sha);
         }
         let (common, git, root) = (&self.common, self.walk_git, self.root.clone());
-        let walked = self.kept.run(git, &root, &["log", "--format=%H%x00%s%x00%B%x1e", "--grep=^land ", "--grep=This reverts commit ", &trunk_sha], || crate::kept::object_deps(common), How { read: true, raw: true, ..How::default() });
+        let walked = self.kept.run_fixed(git, common, &root, &["log", "--format=%H%x00%s%x00%B%x1e", "--grep=^land ", "--grep=This reverts commit ", &trunk_sha], How { read: true, raw: true, ..How::default() });
         if !walked.ok() {
+            self.unread = true;
             return None;
         }
         let mut lands: HashMap<String, Vec<String>> = HashMap::new();
@@ -861,10 +877,7 @@ impl<'a> Repo<'a> {
             tip
         };
         let Some(base) = self.fork_point(trunk, &tip) else { return false };
-        let flags = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--end-of-options"];
-        let changed = self.text_raw(&[&flags[..], &[base.as_str(), tip.as_str()]].concat());
-        let mut mine: Vec<String> = if changed.ok() { changed.out.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect() } else { Vec::new() };
-        mine.sort();
+        let mine: Vec<String> = self.changed_paths(&base, &tip).unwrap_or_default().into_iter().collect();
         if mine.is_empty() {
             return false;
         }
@@ -908,6 +921,100 @@ impl<'a> Repo<'a> {
         None
     }
 
+    /// The kind of an unlanded tip's kept fact: the trunk it was judged at, then each path the lane changed, NUL between. A
+    /// judge under other bounds may find a land this one did not look far enough for, so the bounds are part of it.
+    fn unlanded_at(&self) -> String {
+        format!("unlanded-at {:?}", self.caps)
+    }
+
+    /// Whether a tip judged unlanded at an earlier trunk still is, read from what the trunk gained since: every proof of a
+    /// land (ancestry, a patch twin, the same content, a land commit) needs a trunk commit that touches a path the lane
+    /// changed, or a land message naming the tip. So one read per trunk move answers every lane it left alone, where
+    /// each lane was judged again from nothing. Anything else is false: judge it.
+    fn still_unlanded(&mut self, tip: &str, trunk: &str) -> bool {
+        let kind = self.unlanded_at();
+        let (generation, held) = self.kept.facts(&self.common, &kind, &[tip]);
+        let Some(fact) = held.into_iter().next().flatten() else { return false };
+        let Some((at, paths)) = fact.split_once('\0') else { return false };
+        if at == trunk {
+            return true;
+        }
+        if self.messages(trunk, true).is_none() || self.messages.as_ref().is_none_or(|m| m.lands.contains_key(tip)) {
+            return false;
+        }
+        let Some(moved) = self.trunk_moved(at, trunk) else { return false };
+        if paths.split('\0').any(|p| moved.contains(p)) {
+            return false;
+        }
+        self.kept.learn(&self.common, &kind, generation, vec![(tip.to_owned(), format!("{trunk}\0{paths}"))]);
+        true
+    }
+
+    fn note_unlanded(&mut self, tip: &str, trunk: &str) {
+        let kind = self.unlanded_at();
+        let (generation, _) = self.kept.facts(&self.common, &kind, &[]);
+        let Some(base) = self.fork_point(trunk, tip) else { return };
+        let Some(mine) = self.changed_paths(&base, tip) else { return };
+        let Some(mut touched) = self.touched_paths(trunk, tip) else { return };
+        if !mine.is_empty() {
+            touched.extend(mine);
+            let paths = touched.into_iter().collect::<Vec<_>>().join("\0");
+            self.kept.learn(&self.common, &kind, generation, vec![(tip.to_owned(), format!("{trunk}\0{paths}"))]);
+        }
+    }
+
+    /// Every path the trunk's commits past `from` touched; None when `to` does not descend from it.
+    fn trunk_moved(&mut self, from: &str, to: &str) -> Moved {
+        if let Some((_, _, paths)) = self.moved.iter().find(|(a, b, _)| a == from && b == to) {
+            return paths.clone();
+        }
+        let gained = if self.ancestry(from, to) == ANCESTOR { self.touched_paths(from, to) } else { None };
+        let paths = gained.and_then(|mut paths| {
+            paths.extend(self.changed_paths(from, to)?);
+            Some(std::rc::Rc::new(paths))
+        });
+        self.moved.push((from.to_owned(), to.to_owned(), paths.clone()));
+        paths
+    }
+
+    /// The commit each tip's own work starts from, for the tips it is one question away: `merge-base TIP trunk` for all of
+    /// them out of one walk. A tip's commits outside the trunk end at a few commits inside it, and the newest of those is
+    /// the merge base. Those few stay the same when the trunk moves beside the tip, so which is newest is asked once.
+    pub fn bases(&mut self, tips: &BTreeSet<String>, trunk: &str) -> HashMap<String, String> {
+        let not = format!("^{trunk}");
+        let words = ["rev-list", "--parents", "--end-of-options"].into_iter().chain(tips.iter().map(String::as_str)).chain([not.as_str()]);
+        let walked = self.text(&words.collect::<Vec<_>>());
+        if !walked.ok() {
+            return HashMap::new();
+        }
+        let mut bases = HashMap::new();
+        for (tip, edge) in edges(&walked.out, tips) {
+            let found = if edge.len() > 1 {
+                let words: Vec<&str> = ["merge-base", "--independent", "--end-of-options"].into_iter().chain(edge.iter().map(String::as_str)).collect();
+                let newest = self.text(&words);
+                newest.out.lines().next().filter(|l| newest.ok() && full_sha(l)).map(str::to_owned)
+            } else {
+                edge.into_iter().next()
+            };
+            if let Some(base) = found {
+                bases.insert(tip, base);
+            }
+        }
+        bases
+    }
+
+    /// Every path a commit of `from..to` touched, one it undid later included; of a merge, what it took from no parent whole.
+    fn touched_paths(&mut self, from: &str, to: &str) -> Option<BTreeSet<String>> {
+        let got = self.text_raw(&["log", "-c", "--name-only", "-z", "--no-renames", "--format=", "--end-of-options", &format!("{from}..{to}")]);
+        got.ok().then(|| got.out.split('\0').map(|p| p.trim_matches('\n')).filter(|p| !p.is_empty()).map(str::to_owned).collect())
+    }
+
+    /// The paths that differ between two commits, a rename as its two; None when git does not say.
+    fn changed_paths(&mut self, from: &str, to: &str) -> Option<BTreeSet<String>> {
+        let got = self.text_raw(&["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--end-of-options", from, to]);
+        got.ok().then(|| got.out.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
+    }
+
     fn landed_by_row(&mut self, rows: &[(String, String)], tip: &str, trunk_sha: &str) -> bool {
         for (row_tip, sha) in rows.iter().rev() {
             if row_tip == tip && sha.len() == 40 && full_sha(sha) && self.ancestry(sha, trunk_sha) == ANCESTOR {
@@ -932,14 +1039,20 @@ impl<'a> Repo<'a> {
         let Some(tip) = tip else {
             return Verdict { state: LANE_GONE, proof: "no lane branch and no retired tip — there is nothing under this lease to ask the trunk about".into() };
         };
-        let mut state = self.landed_state_hinted(tip, trunk_sha, ahead_hint);
-        if state == NOT_ANCESTOR || state == UNKNOWN {
+        let named = tip_commit && trunk_commit && ahead_hint.is_some_and(|n| n > 0) && !rows.iter().any(|(t, _)| t == tip);
+        self.unread = false;
+        let carried = named && self.still_unlanded(tip, trunk_sha);
+        let mut state = if carried { NOT_ANCESTOR } else { self.landed_state_hinted(tip, trunk_sha, ahead_hint) };
+        if !carried && (state == NOT_ANCESTOR || state == UNKNOWN) {
             if self.landed_by_row(rows, tip, trunk_sha) {
                 state = LANDED_BY_ROW;
             } else if self.landed_by_commit(tip, trunk_sha, tip_commit, trunk_commit) {
                 state = LANDED_BY_COMMIT;
             } else if self.landed_by_content(tip, trunk_sha) > 0 {
                 state = LANDED_BY_CONTENT;
+            }
+            if named && state == NOT_ANCESTOR && !self.unread {
+                self.note_unlanded(tip, trunk_sha);
             }
         }
         let mut word = proof_word(state).to_owned();
@@ -979,20 +1092,26 @@ impl<'a> Repo<'a> {
     }
 
     pub fn lanes_landed(&mut self, lanes: &BTreeSet<String>, land_rows: &dyn LandRows) -> BTreeMap<String, Verdict> {
-        let unknown = |proof: String| Verdict { state: LANE_UNKNOWN, proof };
         if lanes.is_empty() {
             return BTreeMap::new();
         }
+        let mut at = self.landing(lanes, land_rows);
+        lanes.iter().map(|lane| (lane.clone(), self.lane_landed(&mut at, lane))).collect()
+    }
+
+    /// What every one of `lanes` is judged from, read once for them all: the trunk, each lane's tip and the land rows.
+    /// The board judges a lane at a time, letting other readers in between, and asks this once before the first.
+    pub fn landing(&mut self, lanes: &BTreeSet<String>, land_rows: &dyn LandRows) -> Landing {
+        self.landing_read(lanes, land_rows).unwrap_or_else(|why| Landing { why: Some(why), ..Landing::default() })
+    }
+
+    fn landing_read(&mut self, lanes: &BTreeSet<String>, land_rows: &dyn LandRows) -> Result<Landing, String> {
         if !self.root.join(".git").exists() {
-            let why = format!("no git checkout at {}", self.root.display());
-            return lanes.iter().map(|l| (l.clone(), unknown(why.clone()))).collect();
+            return Err(format!("no git checkout at {}", self.root.display()));
         }
-        let (trunk, blind) = match self.trunk_read(true) {
-            Ok(t) => t,
-            Err(e) => return lanes.iter().map(|l| (l.clone(), unknown(e.clone()))).collect(),
-        };
+        let (trunk, blind) = self.trunk_read(true)?;
         if let Some((what, next)) = blind {
-            return lanes.iter().map(|l| (l.clone(), unknown(format!("{what} — next: {next}")))).collect();
+            return Err(format!("{what} — next: {next}"));
         }
         let full = trunk_ref_full(&trunk).unwrap_or_else(|| trunk.clone());
         let trunk_commit_sha = {
@@ -1003,11 +1122,6 @@ impl<'a> Repo<'a> {
         ref_patterns.extend(lanes.iter().map(|l| format!("refs/heads/lane/{l}")));
         for prefix in RETIRED {
             ref_patterns.extend(lanes.iter().map(|l| format!("{prefix}lane/{l}")));
-        }
-        struct RefInfo {
-            sha: String,
-            is_commit: bool,
-            ahead: Option<u64>,
         }
         let mut refs: HashMap<String, RefInfo> = HashMap::new();
         let mut batched = false;
@@ -1038,8 +1152,7 @@ impl<'a> Repo<'a> {
             arg_refs.extend(ref_patterns.iter().map(String::as_str));
             let listed = self.text(&arg_refs);
             if !listed.ok() {
-                let why = format!("the refs could not be read (git for-each-ref rc {})", listed.code);
-                return lanes.iter().map(|l| (l.clone(), unknown(why.clone()))).collect();
+                return Err(format!("the refs could not be read (git for-each-ref rc {})", listed.code));
             }
             for line in listed.out.lines() {
                 if let Some((s, n)) = line.split_once(' ') {
@@ -1049,31 +1162,79 @@ impl<'a> Repo<'a> {
                 }
             }
         }
-        let Some(trunk_info) = refs.get(&full) else {
-            let why = format!("the trunk {trunk} does not resolve here");
-            return lanes.iter().map(|l| (l.clone(), unknown(why.clone()))).collect();
-        };
+        let trunk_info = refs.get(&full).ok_or_else(|| format!("the trunk {trunk} does not resolve here"))?;
         let trunk_sha = trunk_info.sha.clone();
         let trunk_is_commit = trunk_info.is_commit && trunk_commit_sha.as_deref() == Some(trunk_sha.as_str());
-        let rows = land_rows.rows(&self.root);
-        let mut out = BTreeMap::new();
-        for lane in lanes {
-            let branch = format!("lane/{lane}");
-            let tip_info = refs.get(&format!("refs/heads/{branch}"));
-            let retired_info = if tip_info.is_some() {
-                None
-            } else {
-                refs.get(&format!("{}{branch}", RETIRED[0])).or_else(|| refs.get(&format!("{}{branch}", RETIRED[1])))
-            };
-            let chosen = tip_info.or(retired_info);
-            let tip = chosen.map(|i| i.sha.as_str());
-            let tip_commit = chosen.is_some_and(|i| i.is_commit);
-            let ahead_hint = if trunk_is_commit && tip_commit { chosen.and_then(|i| i.ahead) } else { None };
-            let verdict = self.lane_judged(lane, tip, retired_info.is_some(), &trunk_sha, trunk_is_commit, tip_commit, ahead_hint, &rows);
-            out.insert(lane.clone(), verdict);
-        }
-        out
+        Ok(Landing { why: None, trunk_sha, trunk_is_commit, refs, rows: land_rows.rows(&self.root), messages: None, moved: Vec::new() })
     }
+
+    /// One lane's verdict from what `landing` read for it, sharing what the lanes before it learned of the trunk.
+    pub fn lane_landed(&mut self, at: &mut Landing, lane: &str) -> Verdict {
+        if let Some(why) = &at.why {
+            return Verdict { state: LANE_UNKNOWN, proof: why.clone() };
+        }
+        let branch = format!("lane/{lane}");
+        let tip_info = at.refs.get(&format!("refs/heads/{branch}"));
+        let retired_info = if tip_info.is_some() {
+            None
+        } else {
+            at.refs.get(&format!("{}{branch}", RETIRED[0])).or_else(|| at.refs.get(&format!("{}{branch}", RETIRED[1])))
+        };
+        let chosen = tip_info.or(retired_info);
+        let tip = chosen.map(|i| i.sha.as_str());
+        let tip_commit = chosen.is_some_and(|i| i.is_commit);
+        let ahead_hint = if at.trunk_is_commit && tip_commit { chosen.and_then(|i| i.ahead) } else { None };
+        std::mem::swap(&mut self.messages, &mut at.messages);
+        std::mem::swap(&mut self.moved, &mut at.moved);
+        let verdict = self.lane_judged(lane, tip, retired_info.is_some(), &at.trunk_sha, at.trunk_is_commit, tip_commit, ahead_hint, &at.rows);
+        std::mem::swap(&mut self.messages, &mut at.messages);
+        std::mem::swap(&mut self.moved, &mut at.moved);
+        verdict
+    }
+}
+
+struct RefInfo {
+    sha: String,
+    is_commit: bool,
+    ahead: Option<u64>,
+}
+
+/// `Repo::landing`'s reading: `why` when nothing can be judged, else the trunk, the tips and the land rows, and what the
+/// lanes judged so far read of the trunk.
+#[derive(Default)]
+pub struct Landing {
+    why: Option<String>,
+    trunk_sha: String,
+    trunk_is_commit: bool,
+    refs: HashMap<String, RefInfo>,
+    rows: Vec<(String, String)>,
+    messages: Option<Messages>,
+    moved: Vec<(String, String, Moved)>,
+}
+
+/// Out of `rev-list --parents TIPS ^trunk`, the trunk commits each tip's own commits stand on: a tip with none is itself one.
+fn edges(walked: &str, tips: &BTreeSet<String>) -> Vec<(String, BTreeSet<String>)> {
+    let parents: HashMap<&str, Vec<&str>> = walked
+        .lines()
+        .filter_map(|l| {
+            let mut words = l.split(' ');
+            Some((words.next()?, words.collect()))
+        })
+        .collect();
+    tips.iter()
+        .map(|tip| {
+            let (mut edge, mut seen, mut next) = (BTreeSet::new(), std::collections::HashSet::new(), vec![tip.as_str()]);
+            while let Some(at) = next.pop() {
+                match parents.get(at) {
+                    None => {
+                        edge.insert(at.to_owned());
+                    }
+                    Some(up) => next.extend(up.iter().copied().filter(|p| seen.insert(*p))),
+                }
+            }
+            (tip.clone(), edge)
+        })
+        .collect()
 }
 
 /// The repository's watched part, walked once per board and only when a read misses.
@@ -1106,7 +1267,6 @@ fn is_immutable_sha_query(args: &[&str]) -> bool {
         return false;
     };
     match cmd {
-        "patch-id" => true,
         "cat-file" => matches!(
             tail,
             ["-e", spec]
@@ -1150,9 +1310,6 @@ fn is_immutable_sha_query(args: &[&str]) -> bool {
 
 /// Pick the narrowest exact dependency set for a repository git read, falling back to `repo_deps`.
 fn scoped_repo_deps(cache: &mut Option<Vec<Dep>>, common: &Path, cwd: &Path, args: &[&str], limit: usize) -> Vec<Dep> {
-    if is_immutable_sha_query(args) {
-        return crate::kept::object_deps(common);
-    }
     match args {
         ["config", "--local", ..] | ["remote"] => {
             let gitdir = gitdir_of(cwd);
@@ -1475,5 +1632,195 @@ mod hardening_w2_tests {
         );
 
         let _ = std::fs::remove_dir_all(&top);
+    }
+
+    struct Board {
+        top: PathBuf,
+        dir: PathBuf,
+        lanes: BTreeSet<String>,
+    }
+
+    impl Board {
+        fn git(&self, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "gc.auto=0", "-C"])
+                .arg(&self.dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        /// Eight blocks of one file, the first `done` of them rewritten: each rewrite is a diff of about 240 KB.
+        fn big(&self, done: usize) {
+            let mut text = String::from("head\n");
+            text.extend((0..40).map(|i| format!("fixed {i}\n")));
+            for block in 0..8 {
+                let version = usize::from(block < done);
+                text.extend((0..2000).map(|i| format!("block {block} line {i} version {version} {:x<30}\n", "")));
+            }
+            std::fs::write(self.dir.join("big.txt"), text).unwrap();
+        }
+
+        fn new(tag: &str, count: usize) -> Board {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let top = std::env::temp_dir().join(format!("g5-vcs-board-{tag}-{}-{nanos}", std::process::id()));
+            let dir = top.join("repo");
+            std::fs::create_dir_all(&dir).unwrap();
+            let board = Board { top, dir, lanes: (0..count).map(|i| format!("l{i}")).collect() };
+            board.git(&["init", "-q", "-b", "main"]);
+            board.big(0);
+            board.git(&["add", "big.txt"]);
+            board.git(&["commit", "-q", "-m", "base"]);
+            for lane in &board.lanes {
+                board.git(&["checkout", "-q", "-b", &format!("lane/{lane}"), "main"]);
+                let text = std::fs::read_to_string(board.dir.join("big.txt")).unwrap();
+                std::fs::write(board.dir.join("big.txt"), text.replacen("head", &format!("head {lane}"), 1)).unwrap();
+                std::fs::write(board.dir.join(format!("{lane}.txt")), lane).unwrap();
+                board.git(&["add", "-A"]);
+                board.git(&["commit", "-q", "-m", lane]);
+            }
+            board.git(&["checkout", "-q", "main"]);
+            for done in 1..=8 {
+                board.big(done);
+                board.git(&["commit", "-q", "-am", &format!("block {done}")]);
+            }
+            for lane in &board.lanes {
+                board.git(&["checkout", "-q", &format!("lane/{lane}")]);
+                board.git(&["merge", "-q", "--no-edit", "main"]);
+            }
+            board.git(&["checkout", "-q", "main"]);
+            board
+        }
+
+        /// One board's verdicts, each lane in a hold of its own as the board walks them, and the git processes it started.
+        fn judge(&self, kept: &mut Kept) -> (BTreeMap<String, (&'static str, String)>, u64) {
+            let git = Git { timeout: Duration::from_secs(60) };
+            let before = kept.started;
+            let caps = Caps { sequence: 64, twin_window: 1000, cherry: 1000 };
+            let step = |kept: &mut Kept, f: &mut dyn FnMut(&mut Repo)| {
+                f(&mut Repo::new(kept, &git, &git, self.dir.clone(), self.dir.join(".git"), caps, 10_000));
+            };
+            let (mut at, mut said) = (Landing::default(), BTreeMap::new());
+            step(kept, &mut |repo| at = repo.landing(&self.lanes, &NoLandRows));
+            for lane in &self.lanes {
+                step(kept, &mut |repo| {
+                    let v = repo.lane_landed(&mut at, lane);
+                    said.insert(lane.clone(), (v.state, v.proof));
+                });
+            }
+            (said, kept.started - before)
+        }
+
+        fn kept() -> Kept {
+            Kept::new(crate::kept::Bounds { buffer: 64 << 10, watch_max: 10_000, kept_for: Duration::from_secs(900), kept_bytes: 1 << 20, file_bytes: 64 << 20 })
+        }
+    }
+
+    impl Drop for Board {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.top);
+        }
+    }
+
+    #[test]
+    fn a_board_asks_git_what_the_trunk_gained_and_not_each_lane_again() {
+        let mut after_a_land = Vec::new();
+        for count in [2, 20] {
+            let board = Board::new("replay", count);
+            let mut kept = Board::kept();
+            let (cold, _) = board.judge(&mut kept);
+            assert!(cold.len() == count && cold.values().all(|v| v.0 == LANE_UNLANDED), "{cold:?}");
+            let (again, asked) = board.judge(&mut kept);
+            assert_eq!((again, asked), (cold.clone(), 0), "{count} lanes, nothing moved");
+            std::fs::write(board.dir.join("other.txt"), "other").unwrap();
+            board.git(&["add", "other.txt"]);
+            board.git(&["commit", "-q", "-m", "a land beside every lane"]);
+            let (moved, asked) = board.judge(&mut kept);
+            assert_eq!(moved, cold, "{count} lanes, the trunk moved beside them");
+            println!("{count} lanes: {asked} git processes after one land");
+            after_a_land.push(asked);
+        }
+        assert!(after_a_land[0] > 0 && after_a_land[0] == after_a_land[1], "git processes after one land, at 2 lanes and at 20: {after_a_land:?}");
+    }
+
+    #[test]
+    fn a_kept_unlanded_verdict_ends_with_the_land_that_carries_the_lane() {
+        let board = Board::new("lands", 3);
+        let mut kept = Board::kept();
+        board.judge(&mut kept);
+        // l0's own commit lands under another sha; l1 lands by ancestry; l2 stays out.
+        board.git(&["cherry-pick", "lane/l0^1"]);
+        let (said, _) = board.judge(&mut kept);
+        assert_eq!(said, board.judge(&mut Board::kept()).0);
+        assert_eq!((said["l0"].0, said["l1"].0, said["l2"].0), (LANE_LANDED, LANE_UNLANDED, LANE_UNLANDED), "{said:?}");
+        board.git(&["merge", "-q", "--no-edit", "-X", "ours", "lane/l1"]);
+        let (said, _) = board.judge(&mut kept);
+        assert_eq!(said, board.judge(&mut Board::kept()).0);
+        assert_eq!((said["l1"].0, said["l2"].0), (LANE_LANDED, LANE_UNLANDED), "{said:?}");
+    }
+
+    #[test]
+    fn a_verdict_reached_past_an_unanswered_question_is_not_kept() {
+        let board = Board::new("unread", 2);
+        board.git(&["checkout", "-q", "lane/l0"]);
+        std::fs::write(board.dir.join("l0.txt"), "a second commit").unwrap();
+        board.git(&["commit", "-q", "-am", "l0 again"]);
+        board.git(&["checkout", "-q", "main"]);
+        // A squash: only the content says it landed, and the one question that would say so gets no answer.
+        board.git(&["merge", "-q", "--squash", "lane/l0"]);
+        board.git(&["commit", "-q", "-m", "squash"]);
+        let trunk = board.git(&["rev-parse", "main"]);
+        let shim = board.top.join("git");
+        let body = format!("#!/bin/sh\ncase \"$*\" in *'diff --name-only'*{trunk}) exit 3;; esac\nexec git \"$@\"\n");
+        fleetd_infra::fs::replace_unsynced(&shim, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o755 }).unwrap();
+        let mut kept = Board::kept();
+        let (blind, _) = crate::git::with_bin(Some(&shim), || board.judge(&mut kept));
+        assert_eq!(blind["l0"].0, LANE_UNLANDED, "the shim hid the land: {blind:?}");
+        let (said, _) = board.judge(&mut kept);
+        assert_eq!((said["l0"].0, said["l1"].0), (LANE_LANDED, LANE_UNLANDED), "{said:?}");
+    }
+
+    #[test]
+    fn a_trunk_put_back_is_asked_nothing_past_that_it_does_not_descend() {
+        let board = Board::new("put-back", 1);
+        let (was, now) = (board.git(&["rev-parse", "main"]), board.git(&["rev-parse", "main~1"]));
+        let (git, mut kept) = (Git { timeout: Duration::from_secs(60) }, Board::kept());
+        let caps = Caps { sequence: 64, twin_window: 1000, cherry: 1000 };
+        let mut repo = Repo::new(&mut kept, &git, &git, board.dir.clone(), board.dir.join(".git"), caps, 10_000);
+        assert!(repo.trunk_moved(&was, &now).is_none());
+        assert_eq!(repo.kept.started, 1, "the ancestry question alone");
+    }
+
+    #[test]
+    fn one_walk_names_the_base_git_names_for_each_tip() {
+        let board = Board::new("bases", 4);
+        board.git(&["commit", "-q", "--allow-empty", "-m", "the trunk moves on"]);
+        for lane in ["lane/l1", "lane/l2"] {
+            board.git(&["checkout", "-q", lane]);
+            board.git(&["merge", "-q", "--no-edit", "-X", "ours", "main"]);
+        }
+        board.git(&["checkout", "-q", "main"]);
+        board.git(&["merge", "-q", "--no-edit", "-X", "ours", "lane/l3"]);
+        let (git, mut kept) = (Git { timeout: Duration::from_secs(60) }, Board::kept());
+        let caps = Caps { sequence: 64, twin_window: 1000, cherry: 1000 };
+        let mut repo = Repo::new(&mut kept, &git, &git, board.dir.clone(), board.dir.join(".git"), caps, 10_000);
+        let tips: BTreeSet<String> = board.lanes.iter().map(|l| board.git(&["rev-parse", &format!("lane/{l}")])).collect();
+        for beside in [false, true] {
+            if beside {
+                board.git(&["commit", "-q", "--allow-empty", "-m", "a land beside the tips"]);
+            }
+            let trunk = board.git(&["rev-parse", "main"]);
+            let want: HashMap<String, String> = tips.iter().map(|t| (t.clone(), board.git(&["merge-base", t, &trunk]))).collect();
+            assert!(want.iter().any(|(tip, base)| tip == base) && want.iter().any(|(tip, base)| tip != base), "{want:?}");
+            let before = repo.kept.started;
+            assert_eq!(repo.bases(&tips, &trunk), want);
+            if beside {
+                assert_eq!(repo.kept.started - before, 1, "one walk, for any number of tips");
+            }
+        }
     }
 }

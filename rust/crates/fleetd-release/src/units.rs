@@ -343,13 +343,21 @@ pub const LAND_RESIDENT_DEFAULT_IO_CLASS: &str = "idle";
 pub const LAND_RESIDENT_DEFAULT_DRAIN_SECS: u64 = 1800;
 pub const LAND_RESIDENT_DEFAULT_RESTART_SEC: u32 = 5;
 const LAND_RESIDENT_WIDTH_VARS: [&str; 2] = ["LAND_PREGATE_MAX_CONCURRENT", "LAND_PROBE_MAX"];
-pub const LAND_RESIDENT_SCRIPT_DEFAULTS: [(&str, &str); 5] = [
+/// `scripts/land`'s own defaults. The unit names none of them, and an install drops each from an older unit at that
+/// value: a copy in the unit only outlives a changed default. LAND_DOOR_ENGINE's default reads
+/// land.door.engine_enabled, absent, so on.
+pub const LAND_RESIDENT_SCRIPT_DEFAULTS: [(&str, &str); 9] = [
     ("LAND_TRAIN_MAX", "12"),
     ("LAND_TRAIN_GATHER_S", "240"),
     ("LAND_GATE_CORES", "12:12"),
     ("LAND_BATCH", "on"),
     ("LAND_BATCH_P0", "on"),
+    ("LAND_DOOR_ENGINE", "on"),
+    ("LAND_GATE_PRIORITY", "p0"),
+    ("LAND_TIMEOUT_S", "2400"),
+    ("LAND_INPUT", ""),
 ];
+const LAND_RESIDENT_RETIRED: [&str; 2] = ["LAND_EARLY_CONFLICT", "LAND_WAITER_REEXEC"];
 
 pub fn land_resident_unit_name(dest_key: &str) -> Result<String, ReleaseError> {
     if dest_key.trim().is_empty() {
@@ -358,16 +366,6 @@ pub fn land_resident_unit_name(dest_key: &str) -> Result<String, ReleaseError> {
     reject_unit_control("dest_key", dest_key)?;
     let digest = sha256_hex(dest_key.as_bytes());
     Ok(format!("current-land-{}.service", &digest[..16]))
-}
-
-pub fn default_land_resident_env() -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("LAND_DOOR_ENGINE".to_owned(), "on".to_owned()),
-        ("LAND_EARLY_CONFLICT".to_owned(), "on".to_owned()),
-        ("LAND_GATE_PRIORITY".to_owned(), "p0".to_owned()),
-        ("LAND_INPUT".to_owned(), String::new()),
-        ("LAND_TIMEOUT_S".to_owned(), "2400".to_owned()),
-    ])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +383,8 @@ pub struct LandResidentUnitSpec {
     pub io_scheduling_class: String,
     pub drain_timeout_secs: u64,
     pub restart_sec: u32,
+    /// `LAND_*` values an install keeps from the unit on disk; empty in a fresh spec, which names only its queue, its
+    /// lock and LAND_DRIVER (`scripts/land` ships every default, and `live_dials` reads the two widths from fab settings).
     pub land_env: BTreeMap<String, String>,
     pub extra_env: BTreeMap<String, String>,
 }
@@ -410,7 +410,7 @@ impl LandResidentUnitSpec {
             io_scheduling_class: LAND_RESIDENT_DEFAULT_IO_CLASS.to_owned(),
             drain_timeout_secs: LAND_RESIDENT_DEFAULT_DRAIN_SECS,
             restart_sec: LAND_RESIDENT_DEFAULT_RESTART_SEC,
-            land_env: default_land_resident_env(),
+            land_env: BTreeMap::new(),
             extra_env: BTreeMap::new(),
         }
     }
@@ -428,7 +428,8 @@ pub struct InstalledLandResidentUnit {
     pub unit_path: PathBuf,
     pub wants_link: Option<PathBuf>,
     pub body: String,
-    /// One line per `LAND_*` value the unit on disk and this install disagree on: kept, or changed with old and new.
+    /// One line per `LAND_*` value the unit on disk and this install disagree on: kept, or changed with old and new;
+    /// and one per retired switch the caller named, ignored.
     #[serde(default)]
     pub switches: Vec<String>,
 }
@@ -438,8 +439,8 @@ const LAND_RESIDENT_INSTALL_OWNS: [&str; 6] =
     ["LAND_DRIVER", "LAND_QUEUE_DIR", "LAND_LOCK", "LAND_REPO_ID", LAND_RESIDENT_WIDTH_VARS[0], LAND_RESIDENT_WIDTH_VARS[1]];
 
 /// Keep every `LAND_*` value the unit on disk holds unless the caller names that key (`extra_env`), it is owned by
-/// the installer (identity and the two widths), or it equals one of `scripts/land`'s own defaults; say each
-/// disagreement, gone or kept, in one line.
+/// the installer (identity and the two widths), it is retired, or it equals one of `scripts/land`'s own defaults;
+/// say each disagreement, gone or kept, in one line.
 fn keep_land_switches(spec: &mut LandResidentUnitSpec, on_disk: &str, fresh: &str) -> Vec<String> {
     let values = |body: &str| -> BTreeMap<String, String> {
         body.lines()
@@ -456,6 +457,7 @@ fn keep_land_switches(spec: &mut LandResidentUnitSpec, on_disk: &str, fresh: &st
             continue;
         }
         if LAND_RESIDENT_INSTALL_OWNS.contains(&key.as_str())
+            || LAND_RESIDENT_RETIRED.contains(&key.as_str())
             || spec.extra_env.contains_key(&key)
             || (new.is_none() && LAND_RESIDENT_SCRIPT_DEFAULTS.contains(&(key.as_str(), old.as_str())))
         {
@@ -533,6 +535,9 @@ pub fn render_land_resident_service(
         env.insert(k.clone(), v.clone());
     }
     env.remove("PATH");
+    for key in LAND_RESIDENT_RETIRED {
+        env.remove(key);
+    }
     validate_land_resident_widths(&env)?;
     for (k, v) in &env {
         validate_env_pair(k, v)?;
@@ -581,12 +586,16 @@ pub fn install_land_resident_unit(
     let mut rendered = render_land_resident_service(spec, settings)?;
     fs::create_dir_all(unit_dir)?;
     let unit_path = unit_dir.join(&rendered.unit_name);
-    let mut switches = Vec::new();
+    let mut switches: Vec<String> = LAND_RESIDENT_RETIRED
+        .iter()
+        .filter(|key| spec.extra_env.contains_key(**key))
+        .map(|key| format!("{key} is retired and ignored: not written into the unit"))
+        .collect();
     match read_regular(&unit_path) {
         Ok(bytes) => {
             let on_disk = String::from_utf8(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
             let mut kept = spec.clone();
-            switches = keep_land_switches(&mut kept, &on_disk, &rendered.body);
+            switches.extend(keep_land_switches(&mut kept, &on_disk, &rendered.body));
             rendered = render_land_resident_service(&kept, settings)?;
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {}

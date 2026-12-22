@@ -834,6 +834,18 @@ pub fn write_land_receipt(
     fab_home: &Path,
     receipt: &LandReceipt<'_>,
 ) -> Result<std::path::PathBuf, String> {
+    write_land_receipt_with_parts(work_repo, fleet_home, fab_home, receipt, None)
+}
+
+/// Same as [`write_land_receipt`], optionally including verified part outcomes from
+/// `<verdict_store>/trees/<tree>.json` in the MAC-signed v1 NOTARY receipt.
+pub fn write_land_receipt_with_parts(
+    work_repo: &Path,
+    fleet_home: &Path,
+    fab_home: &Path,
+    receipt: &LandReceipt<'_>,
+    parts: Option<&BTreeMap<String, super::super::pushtests::tree_verdict::PartVerdict>>,
+) -> Result<std::path::PathBuf, String> {
     if !is_git_oid(receipt.base) {
         return Err(format!("invalid base OID: {:?}", receipt.base));
     }
@@ -872,7 +884,9 @@ pub fn write_land_receipt(
         entry: receipt.entry.to_owned(),
         policy: receipt.policy.to_owned(),
     };
-    super::super::pushtests::retry::keep_verdict(work_repo, fleet_home, fab_home, &stored)
+    super::super::pushtests::retry::keep_verdict_with_parts(
+        work_repo, fleet_home, fab_home, &stored, parts,
+    )
 }
 
 /// Publish `composed_commit` onto `target_ref` using strict fast-forward expected-old CAS.

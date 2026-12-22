@@ -3,16 +3,14 @@ use super::super::ports::LandedStamp;
 use super::cureproof;
 use super::{checkout_root, common_gitdir, current_branch, now, over, project_identity, realpath, refusal, repo_state_dir, round, short, train_root, Lander, Stop};
 use crate::keeper::{escalation::seat_ok, mainstate, Conf as KeeperConf};
+use crate::land::lanetask::{lane_task, LaneTask};
 use crate::watch::views::spans;
-use fleetd_infra::child::{capped, QUIET_GIT};
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::lines::Lines;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
 
 /// Fallback seat addressed by red-cap asks when no active project roster lead resolves; empty by default.
 pub(crate) const LEAD_KEY: &str = "land.red_cap.lead";
@@ -386,7 +384,7 @@ fn cap_stop(why: &str, owned: &[Value], proof_why: Option<&str>) -> Stop {
 
 fn open_red_episodes(state: &Map<String, Value>) -> Vec<Value> {
     let book: Vec<Value> = state.get("converge").and_then(|c| c.get("episodes")).and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut open: Vec<Value> = book.iter().filter(|e| e.get("state").and_then(Value::as_str) == Some("OPEN")).cloned().collect();
+    let mut open: Vec<Value> = book.iter().filter(|e| super::redread::holds_red(e.get("state").and_then(Value::as_str))).cloned().collect();
     open.extend(super::redread::owed_episode(state.get("judged").and_then(Value::as_object), &book));
     open
 }
@@ -417,7 +415,7 @@ pub(crate) fn ledger_charge(row: &Value, colour: &str) -> Option<(u64, u64)> {
 }
 
 /// `None` means the authoritative ledger is absent, the only case that permits a legacy cap answer.
-fn keeper_cap(path: &Path, mine: &str, judged: Option<&Value>, at: f64, fab_home: &Path) -> Result<Option<(bool, String)>, String> {
+fn keeper_cap(path: &Path, mine: &str, judged: Option<&Value>, at: f64, fleet_home: &Path, fab_home: &Path) -> Result<Option<(bool, String)>, String> {
     let file = match open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -479,7 +477,7 @@ fn keeper_cap(path: &Path, mine: &str, judged: Option<&Value>, at: f64, fab_home
         return Err("no measured keeper verdict in the last 24 h (only UNKNOWN coverage)".into());
     }
     let mins = round(red_s / 60.0, 1);
-    let limit = super::meter::MeterSettings::read(fab_home, at).red_min_per_day;
+    let limit = super::meter::MeterSettings::read(fleet_home, fab_home, at).red_min_per_day;
     let over_cap = mins > limit as f64;
     let mut current = colour.as_str();
     if over_cap && current == "GREEN" {
@@ -523,7 +521,7 @@ impl Lander {
         let verdict = (|| {
             let judged = keeper.as_ref().map_err(Clone::clone)?.as_ref().and_then(|s| s.get("judged"));
             let ledger = dir.join(".state/trunk-keeper.verdicts.jsonl");
-            if let Some((breached, why)) = keeper_cap(&ledger, &mine, judged, at, &self.fab_home).map_err(|e| format!("{}: {e}", ledger.display()))? {
+            if let Some((breached, why)) = keeper_cap(&ledger, &mine, judged, at, &self.fleet_home, &self.fab_home).map_err(|e| format!("{}: {e}", ledger.display()))? {
                 return Ok((Some(breached), why));
             }
             self.compatible_cap(&mine, judged, at)
@@ -751,7 +749,19 @@ impl Lander {
             None if why.is_empty() => Ok(()),
             None => {
                 row.insert("red_cap".into(), json!("UNKNOWN"));
-                say.push(format!("red cap: UNKNOWN ({why}); it halts nothing"));
+                // Where no keeper ever wrote and the land meter measured nothing, nobody watches this main and nothing is
+                // owed: the record says so, the person landing is not told.
+                let absent = |path: &Path| std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+                let kept = !absent(&keeper_path) || !absent(&keeper_path.with_file_name("trunk-keeper.verdicts.jsonl"));
+                let metered = match read_json_optional(&self.fleet_home.join("_global/.state").join(RED_CAP_FILE)) {
+                    Ok(None) => false,
+                    // The meter writes on every pass, a null where it had no verdict to judge.
+                    Ok(Some(answer)) => answer.get("breached") != Some(&Value::Null),
+                    Err(_) => true,
+                };
+                if kept || metered {
+                    say.push(format!("red cap: UNKNOWN ({why}); it halts nothing"));
+                }
                 self.ask_red_cap_lead(root, &format!("the red cap is UNKNOWN ({why}), so no land halts on it; the keeper or the land meter is blind"));
                 Ok(())
             }
@@ -889,10 +899,14 @@ impl Lander {
     ) -> Option<Value> {
         let door = self.tasks.as_ref()?;
         let lane = row.get("lane").and_then(Value::as_str).unwrap_or("");
-        let (tid, task_why) = task_of_lane(where_, lane);
+        let serves = lane_task(where_, lane);
+        let (tid, task_why) = serves.resolve(lane);
         let Some(tid) = tid else {
             let why = task_why.unwrap_or_else(|| "lane names no task".to_owned());
-            say.push(format!("landed: no task: {why}"));
+            // A lane that names no task owes none. One whose record and name disagree is owed a look, and is told.
+            if serves != LaneTask::default() {
+                say.push(format!("landed: no task: {why}"));
+            }
             return Some(json!({"task": Value::Null, "wrote": false, "noticed": false, "why": why}));
         };
         let head = row.get("head").and_then(Value::as_str).unwrap_or("");
@@ -981,62 +995,25 @@ impl Lander {
     }
 }
 
-fn literal_task_from_lane(lane: &str) -> Option<String> {
-    if let Some(pos) = lane.find("task/") {
-        let rest = &lane[pos + 5..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            return Some(format!("task/{digits}"));
-        }
-    }
-    let tail = lane.strip_prefix("lane/").unwrap_or(lane);
-    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if (5..=6).contains(&digits.len())
-        && tail[digits.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
-    {
-        return Some(format!("task/{digits}"));
-    }
-    None
-}
-
-fn task_of_lane(where_: &Path, lane: &str) -> (Option<String>, Option<String>) {
-    let mut cmd = Command::new("git");
-    cmd.args(QUIET_GIT)
-        .arg("-C")
-        .arg(where_)
-        .args(["config", "--get", &format!("branch.{lane}.fabTask")]);
-    let stored = match capped(&mut cmd, None, Duration::from_secs(10), 4096) {
-        Ok(out) if out.ok() => out.out_text().trim().to_owned(),
-        _ => String::new(),
-    };
-    let literal = literal_task_from_lane(lane);
-    if !stored.is_empty() {
-        if let Some(ref lit) = literal {
-            if lit != &stored {
-                return (
-                    None,
-                    Some(format!(
-                        "lane {lane} records {stored} and its name cites {lit}, so which task it serves is contradictory"
-                    )),
-                );
-            }
-        }
-        return (Some(stored), None);
-    }
-    if let Some(lit) = literal {
-        return (Some(lit), None);
-    }
-    (
-        None,
-        Some(format!(
-            "lane {lane} records no task and its name cites none (a name cites one as a literal `task/N`, or by leading with its 5-6 digit number: `lane/12023-preview-retire`); a land attaches to its row when the lane records one (fab work claim LANE --task task/N, or git config branch.LANE.fabTask task/N) or its name cites one"
-        )),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_revert_still_holds_main_red_for_the_cap() {
+        let ep = |state: &str, seat: &str| json!({"state": state, "seat": seat, "culprit": seat, "tests": ["tests.sample::red_a"]});
+        let state = json!({
+            "judged": {"sha": "f044f7a2e25f7939e013eb0b88cab1df982aa1b2", "green": false, "red": ["tests.sample::red_a"], "new": ["tests.sample::red_a"]},
+            "converge": {"episodes": [ep("CONFLICT", "a"), ep("NO_CURE", "b"), ep("FIXED", "c"), ep("GONE", "d")]},
+        });
+        let open = open_red_episodes(state.as_object().unwrap());
+        let seats: Vec<&str> = open.iter().filter_map(|e| e.get("seat").and_then(Value::as_str)).collect();
+        assert_eq!(seats, ["a", "b"], "{open:?}");
+        assert_eq!(open.len(), 2, "no owed episode beside the ones that cover the red: {open:?}");
+        let refs: Vec<&Value> = open.iter().collect();
+        let door = red_cap_door(Some(true), &refs, None, true, None);
+        assert_eq!((door.halts, door.word), (Some(true), "BREACHED"));
+    }
 
     #[test]
     fn clock_day_hm_formats_utc_month_day_hm() {

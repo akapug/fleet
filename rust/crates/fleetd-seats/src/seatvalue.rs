@@ -1,10 +1,3 @@
-//!   source `seat-value-prices`        `<global>/accounts.json`, the declared inventory: one `seat.value_prices` event each
-//!   time what it declares (or why it does not read) changes. Prices are declared monthly
-//!   prices, never measured spend or quota.
-//!   tail `seat-value-attribution`     `<global>/.state/seat-value-attribution.jsonl`: an explicitly inferred attribution per
-//!   sha (`inferred: true` with its evidence), one `seat.value_attribution` per row.
-//!   tail `seat-value-mood`            `<global>/.state/seat-mood.jsonl`, the mood history: each check-in row naming a seat,
-//!   one `seat.value_mood` (a kudos row names a seat but no word; the fold skips it).
 
 use crate::bodies::epoch;
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -20,6 +13,16 @@ pub const PRICES: &str = "timer:kernel:source:seat-value-prices";
 pub const ATTRIBUTION: &str = "timer:kernel:tail:seat-value-attribution";
 pub const MOOD: &str = "timer:kernel:tail:seat-value-mood";
 pub const BACKFILL: &str = ".state/seat-value-attribution.jsonl";
+/// The land door's record, as the release follower and the land meter read it (shipped_fleet.json).
+pub const LAND_RUNS_KEY: &str = "release.follow.land_runs";
+pub const LAND_RUNS_DEFAULT: &str = "~/.local/state/current-land/land_runs.jsonl";
+
+/// `release.follow.land_runs` as a path: `{global}` is the global dir and `~` the home; unset or empty is the default.
+pub fn land_runs_path(configured: Option<&str>, global: &Path) -> PathBuf {
+    let raw = configured.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(LAND_RUNS_DEFAULT);
+    let text = raw.replace("{global}", &global.to_string_lossy());
+    fleetd_infra::fs::configwrite::expand_path(&text, None)
+}
 
 type State = Arc<Mutex<SeatValueState>>;
 
@@ -93,8 +96,20 @@ fn row_at(row: &Map<String, Value>, now: f64) -> f64 {
     }
 }
 
+fn land(row: &Map<String, Value>, now: f64) -> DecodeAction {
+    let tip = row.get("tip").and_then(Value::as_str).filter(|t| !t.is_empty());
+    let (Some(tip), Some("pushed")) = (tip, row.get("outcome").and_then(Value::as_str)) else { return DecodeAction::Events(Vec::new()) };
+    let seat = row.get("seat").and_then(Value::as_str)
+        .filter(|s| *s != "unknown" && fleetd_infra::seat_name::valid_name(s));
+    let data = json!({"sha": tip, "by": seat});
+    DecodeAction::Events(vec![RawEvent { etype: "land.cost".into(), at: row_at(row, now), key: tip.to_owned(), data }])
+}
+
 pub fn decode(kind: &str, line: &str, now: f64) -> DecodeAction {
     let Ok(Value::Object(row)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { return DecodeAction::Events(Vec::new()) };
+    if kind == "land.cost" {
+        return land(&row, now);
+    }
     let truthy = |v: Option<&Value>| match v {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
         Some(Value::String(s)) => !s.is_empty(),
@@ -149,15 +164,49 @@ impl Body for Tail {
     }
 }
 
-fn query(state: &SeatValueState, args: &[String], now: f64) -> Vec<String> {
-    let seat = args.iter().position(|a| a == "--seat").and_then(|i| args.get(i + 1)).map(String::as_str);
-    state.query(seat, now)
+/// Fold the land door's record past `lands`'s cursor into `state` (an unmoved record reads no byte). While it does not
+/// read, the projection names a `lands` gap, so its zero reads UNKNOWN, never a measured zero.
+pub fn fold_lands(lands: &mut FileTail, state: &mut SeatValueState, now: f64) {
+    for e in lands.poll(now, |line, now| decode("land.cost", line, now)) {
+        state.apply(&e.etype, e.at, &e.data);
+    }
+    let why = match lands.read_state {
+        fleetd_bones::loops::ReadState::Read => None,
+        fleetd_bones::loops::ReadState::Absent => Some(format!("{} is absent", lands.path.display())),
+        _ => Some(lands.why.clone().unwrap_or_else(|| format!("{} is not read", lands.path.display()))),
+    };
+    match why {
+        None => state.gaps.remove("lands"),
+        Some(why) => state.gaps.insert("lands".into(), format!("{why}; lands are UNKNOWN, not zero")),
+    };
 }
 
-pub fn mount(bones: &Bones, global: &Path) -> Result<(), String> {
+/// `fleet q seat-value [--seat S]`: the land door's record is read when asked, so the answer holds every land it lists.
+struct SeatValue {
+    state: State,
+    lands: Mutex<FileTail>,
+}
+
+impl Body for SeatValue {
+    fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
+        Outcome::Unchanged
+    }
+
+    fn query(&self, args: &[String]) -> Option<Vec<String>> {
+        let now = crate::bodies::now_epoch();
+        let mut state = hold(&self.state);
+        fold_lands(&mut hold(&self.lands), &mut state, now);
+        let seat = args.iter().position(|a| a == "--seat").and_then(|i| args.get(i + 1)).map(String::as_str);
+        Some(state.query(seat, now))
+    }
+}
+
+pub fn mount(bones: &Bones, global: &Path, land_runs: &Path) -> Result<(), String> {
     let state: State = Arc::new(Mutex::new(SeatValueState::default()));
-    crate::bodies::project(bones, "seat-value", "lands, native task closes, keeper charges, walls, mood and declared prices [--seat S]",
-                           Arc::clone(&state), query)?;
+    let lands = Mutex::new(FileTail::new("seat-value-lands", land_runs));
+    bones.project("seat-value", 2, Mount { inputs: Vec::new(), due_in: None, at_start: false,
+                                           doc: "lands, native task closes, keeper charges, walls, mood and declared prices [--seat S]".into(),
+                                           body: Box::new(SeatValue { state: Arc::clone(&state), lands }) })?;
     let path = global.join("accounts.json");
     bones.mount(PRICES, Mount { inputs: vec![Input::File(path.clone())], due_in: None, at_start: true,
                                 doc: "the declared inventory's monthly prices, as seat.value_prices".into(),

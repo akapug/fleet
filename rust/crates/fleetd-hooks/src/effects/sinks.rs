@@ -1074,6 +1074,25 @@ impl FleetEffectSink {
         Ok(())
     }
 
+    fn apply_mood_blocker_write(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
+        let at = self.estate("mood_blocker_write")?;
+        let seat = req_str(&effect.args, "seat")?;
+        let blocker = req_str(&effect.args, "blocker")?;
+        if !fleetd_seats::record::valid_name(seat) {
+            return Err(SinkError::Conflict(format!("mood_blocker_write: invalid seat {seat:?}")));
+        }
+        let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+        let live = self.live_settings.as_ref().map(|l| l.current());
+        let src = live.as_deref().unwrap_or(&at.settings);
+        let mut settings = serde_json::Map::new();
+        for (k, v) in src {
+            settings.insert(k.clone(), v.clone());
+        }
+        let knobs = fleetd_seats::mood::Knobs::read(&settings);
+        fleetd_seats::mood::record_blocker(&at.global_dir.join(".state"), seat, blocker, &knobs, now)
+            .map_err(SinkError::Transient)
+    }
+
     fn apply_keeper_nag_mark(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
         let at = self.estate("keeper_nag_mark")?;
         let seat = req_str(&effect.args, "seat")?;
@@ -1146,6 +1165,7 @@ impl FleetEffectSink {
                 );
             }
             "commit_skill_receipt" => self.apply_commit_skill_receipt(effect)?,
+            "mood_blocker_write" => self.apply_mood_blocker_write(effect)?,
             "mood_ask_mark" => crate::facts::mood::mark_asked(
                 Path::new(req_str(&effect.args, "state_dir")?),
                 req_str(&effect.args, "seat")?,
@@ -1157,6 +1177,9 @@ impl FleetEffectSink {
                 let at = self.estate("turn_door")?;
                 crate::settle::turn_door::apply(&at.global_dir, &at.settings, effect).map_err(SinkError::Transient)?
             }
+            // The spawn door's lane reservation, dropped once its answer has left (crate::spawnreserve).
+            "spawn_reservation" => crate::spawnreserve::release(&self.state_root, req_str(&effect.args, "id")?)
+                .map_err(SinkError::Transient)?,
             // An op no sink performs is refused, never filed as done: a stand-in row with a receipt would read as an effect
             // that ran.
             op => return Err(SinkError::Conflict(format!("no sink performs {op}"))),

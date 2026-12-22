@@ -20,6 +20,14 @@ pub type Rows = crate::board::TaskReader;
 /// places, cap and duty 2's liveness word — what the seats really run, at `now`.
 pub type Seats = Arc<dyn Fn(f64) -> Value + Send + Sync>;
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cited {
+    pub at: String,
+    pub present: BTreeSet<String>,
+}
+/// One read of the measured checkout's trunk for every path this fire's offered rows cite, or why it did not read.
+pub type Trunk = Arc<dyn Fn(&[String]) -> Result<Cited, String> + Send + Sync>;
+
 /// The other duties' reads and the delivery the row uses.
 #[derive(Clone, Default)]
 pub struct Reads {
@@ -29,6 +37,8 @@ pub struct Reads {
     pub tell: Option<crate::agentcost::Tell>,
     pub rows: Option<Rows>,
     pub seats: Option<Seats>,
+    /// The measured checkout's trunk, read for the paths offered rows cite; unbound, no row is judged stale.
+    pub trunk: Option<Trunk>,
 }
 
 /// One seat's room row as `seats_room.seats` carries it (crate::reading `seat_row`): the fresh free-slots memo's own
@@ -76,6 +86,8 @@ pub struct Pair {
     pub id: String,
     pub title: String,
     pub why: String,
+    /// The repo paths the row cites ([`cited_paths`]), empty when it cites none or `runnext.stale_target_check` is off.
+    pub cites: Vec<String>,
 }
 
 /// What one fire pairs: the (seat, row) picks up to the bound and the overloaded holders the row names for hand-off —
@@ -101,8 +113,10 @@ fn owner(row: &Value) -> Option<&str> {
     })
 }
 
-fn status(row: &Value) -> Option<&str> {
-    row.as_object().and_then(fleetd_tasks::record::status_word)
+/// The status a row is offered by: `record::work_status`, as the board's ready test and the placement door read it.
+/// A native record's clock (`active`, `late`) folds to `in_progress` but is no seat at work.
+fn work_status(row: &Value) -> Option<&str> {
+    row.as_object().and_then(fleetd_tasks::record::work_status)
 }
 
 fn row_id(row: &Value) -> &str {
@@ -110,7 +124,12 @@ fn row_id(row: &Value) -> &str {
 }
 
 fn row_title(row: &Value) -> String {
-    row["title"].as_str().unwrap_or_default().chars().take(60).collect()
+    let prefix = match row["intent"].as_str() {
+        Some("work") | Some("scale") => format!("[{}] ", row["intent"].as_str().unwrap_or("")),
+        _ => String::new(),
+    };
+    let title = row["title"].as_str().unwrap_or_default().chars().take(60).collect::<String>();
+    format!("{prefix}{title}")
 }
 
 fn num(v: Option<i64>) -> String {
@@ -146,6 +165,12 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
                    recent: &BTreeSet<String>) -> Match {
     let th = crate::board::thresholds(s);
     let priorities = s.words("tasks.priorities");
+    let cite_suffixes = s.words("runnext.stale_target_suffixes");
+    let cite_max = if s.flag("runnext.stale_target_check") {
+        s.number("runnext.stale_target_max_paths").unwrap_or_default().max(0.0) as usize
+    } else {
+        0
+    };
     let lift_s = s.number("tasks.standdown.principal_lift_max_h").unwrap_or_default() * SECS_PER_HOUR;
     let offerable = |row: &Value| !row_id(row).is_empty()
         && !recent.contains(row_id(row))
@@ -158,7 +183,7 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
         let Some(who) = owner(row) else { continue };
         *held_count.entry(who).or_default() += 1;
         owned_ids.insert(row_id(row));
-        if status(row) == Some("open") && offerable(row) && !fleetd_tasks::resident::idleassigned::answered(row, &who.to_lowercase()) {
+        if work_status(row) == Some("open") && offerable(row) && !fleetd_tasks::resident::idleassigned::answered(row, &who.to_lowercase()) {
             waiting.push(row);
         }
     }
@@ -166,36 +191,43 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
     // A pull and the held fold are separate reads. Never re-offer a held id as unclaimed.
     let task_statuses = s.words("runnext.task_statuses");
     let projects = s.words("runnext.projects");
-    let in_scope = |row: &Value| status(row).is_some_and(|st| task_statuses.iter().any(|t| t == st))
+    let in_scope = |row: &Value| work_status(row).is_some_and(|st| task_statuses.iter().any(|t| t == st))
         && (projects.is_empty() || row["project"].as_str().is_some_and(|p| projects.iter().any(|w| w == p)));
     let mut offers: Vec<&Value> = queued.unwrap_or_default().iter().filter(|r| {
         owner(r).is_none() && !owned_ids.contains(row_id(r)) && in_scope(r) && offerable(r)
     }).collect();
     offers.sort_by_cached_key(|r| offer_key(r, &priorities));
-    // Each seat's verdict over the board's own thresholds: the same words `fleet capacity board` prints.
+    // The board can say both "start" and "hand off". Its headline alone loses the latter.
+    const PER_SEAT: usize = 2;
+    let skip = s.words("runnext.pair_skip_seats");
     let mut out = Match::default();
-    let mut overloaded = BTreeMap::new();
+    let mut donors = BTreeMap::new();
     let mut spare = BTreeMap::new();
+    let mut free = Vec::new();
     for seat in seats {
+        let places = if seat.live == Some(true) && !skip.contains(&seat.name) {
+            seat.room.unwrap_or_default().clamp(0, PER_SEAT as i64)
+        } else { 0 };
+        if places > 0 { free.push(seat); }
         let held_n = held.map(|_| held_count.get(seat.name.as_str()).copied().unwrap_or(0));
-        let (word, _, more) = crate::board::load_verdict(seat.running, seat.room, held_n, &th, seat.cap.is_none(), seat.cap);
-        if word == "OVERLOADED" {
-            overloaded.insert(seat.name.as_str(), seat);
-        } else if let Some(room) = more {
+        let excess = crate::board::handoff_rows(seat.running, seat.room, held_n, &th, seat.cap.is_none());
+        if excess > 0 {
+            donors.insert(seat.name.as_str(), (seat, places, excess));
+        } else if let (_, _, Some(room)) = crate::board::load_verdict(seat.running, seat.room, held_n, &th, seat.cap.is_none(), seat.cap) {
             spare.insert(seat.name.as_str(), room);
         }
     }
-    // A move requires a known, shared project and room for another row, not just a free helper.
+    // Reserve each donor's own ranked picks before a wider peer gets first choice. Offer no
+    // more than the excess, even if several peers have room. Only same-project rows can move.
     let transfers: Vec<_> = waiting.iter().copied().filter(|row| {
-        owner(row).and_then(|who| overloaded.get(who)).and_then(|seat| seat.project.as_deref())
-            .is_some_and(|project| row["project"] == project && in_scope(row))
+        let Some((seat, keep, left)) = owner(row).and_then(|who| donors.get_mut(who)) else { return false };
+        let Some(project) = seat.project.as_deref() else { return false };
+        if row["project"] != project { return false; }
+        if *keep > 0 { *keep -= 1; return false; }
+        if *left == 0 || !in_scope(row) { return false; }
+        *left -= 1;
+        true
     }).collect();
-    // The pairs: live seats with a proven free place, fullest first, but never a seat runnext.pair_skip_seats names.
-    let skip = s.words("runnext.pair_skip_seats");
-    let mut free: Vec<&SeatRoom> = seats.iter()
-        .filter(|seat| seat.live == Some(true) && seat.room.is_some_and(|r| r > 0))
-        .filter(|seat| !skip.contains(&seat.name))
-        .collect();
     // Work moves down the tier list: with `runnext.tier_fill` on, a free always-on seat (a family of
     // `capacity.teammate_families`) is paired before a frontier seat, whatever their rooms.
     let tier: Vec<String> = s.words("capacity.teammate_families").iter().map(|f| f.to_lowercase()).collect();
@@ -215,7 +247,7 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
                 break;
             }
             let got = per_seat.entry(seat.name.as_str()).or_default();
-            if *got >= 2 || *got as i64 >= seat.room.unwrap_or(0).max(0) {
+            if *got >= PER_SEAT || *got as i64 >= seat.room.unwrap_or(0).max(0) {
                 continue;
             }
             let h = held_count.get(seat.name.as_str()).copied().unwrap_or(0);
@@ -232,7 +264,7 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
                 } else if *room > 0 {
                     let Some(row) = transfers.iter().copied().find(fits) else { continue };
                     let Some(from) = owner(row) else { continue };
-                    let donor = overloaded[from];
+                    let (donor, _, _) = donors[from];
                     if named.insert(from) {
                         out.handoffs.push((donor.project.clone(), format!("{from} holds {} rows ({} running, {} free)",
                             held_count[from], num(donor.running), num(donor.room))));
@@ -247,7 +279,8 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
             };
             let id = row_id(row).to_owned();
             used_rows.insert(id.clone());
-            out.pairs.push(Pair { seat: seat.name.clone(), project: seat.project.clone(), id, title: row_title(row), why });
+            let cites = cited_paths(row, &cite_suffixes, cite_max);
+            out.pairs.push(Pair { seat: seat.name.clone(), project: seat.project.clone(), id, title: row_title(row), why, cites });
             *got += 1;
             left -= 1;
             any = true;
@@ -257,6 +290,89 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
         }
     }
     out
+}
+
+/// The row fields whose text can cite the code its work targets.
+const CITE_FIELDS: [&str; 5] = ["title", "next", "criteria", "refs", "touched"];
+/// How deep a cited field's arrays and objects are walked for their strings.
+const CITE_DEPTH: usize = 4;
+
+/// The repo paths a row cites, in field order, each once, at most `max`: each token of its title, next, criteria, refs and
+/// touched (split at whitespace, quotes, brackets and list punctuation) that is a repo path once trailing sentence
+/// punctuation, a `:line` or `:a-b` and a leading `./` are dropped — the ledger's own path rule
+/// ([`fleetd_tasks::commitproof::path_ref`]: a slash, no scheme, no leading `/` or `~`, a final segment with an
+/// extension), no `.` or `..` step, and ending in one of `suffixes`.
+pub fn cited_paths(row: &Value, suffixes: &[String], max: usize) -> Vec<String> {
+    let mut texts: Vec<&str> = Vec::new();
+    for field in CITE_FIELDS {
+        strings_of(&row[field], &mut texts, 0);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for token in texts.iter().flat_map(|t| t.split(|c: char| c.is_whitespace() || "`'\"()[]{}<>,;|*".contains(c))) {
+        if out.len() >= max {
+            break;
+        }
+        if let Some(path) = cited_path(token, suffixes).filter(|p| !out.contains(p)) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn strings_of<'a>(v: &'a Value, out: &mut Vec<&'a str>, depth: usize) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(items) if depth < CITE_DEPTH => items.iter().for_each(|x| strings_of(x, out, depth + 1)),
+        Value::Object(m) if depth < CITE_DEPTH => m.values().for_each(|x| strings_of(x, out, depth + 1)),
+        _ => {}
+    }
+}
+
+fn cited_path(token: &str, suffixes: &[String]) -> Option<String> {
+    let mut t = token.trim_end_matches(['.', ':', '!', '?']);
+    if let Some((path, at)) = t.rsplit_once(':') {
+        if !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',') {
+            t = path;
+        }
+    }
+    let t = t.strip_prefix("./").unwrap_or(t);
+    (fleetd_tasks::commitproof::path_ref(t)
+        && !t.split('/').any(|seg| seg == "." || seg == "..")
+        && suffixes.iter().any(|s| !s.is_empty() && t.ends_with(s.as_str())))
+        .then(|| t.to_owned())
+}
+
+/// Which of `paths` a trunk listing (`git ls-tree -r --name-only -z`, NUL or newline separated) holds: a file at that
+/// path, or at that path under a directory (a row may cite a path from inside its crate, `fleetd-front/src/x.rs`).
+pub fn present_in(listing: &str, paths: &[String]) -> BTreeSet<String> {
+    let tails: Vec<(String, &String)> = paths.iter().map(|p| (format!("/{p}"), p)).collect();
+    let mut found = BTreeSet::new();
+    for name in listing.split(['\0', '\n']).filter(|n| !n.is_empty()) {
+        for (tail, path) in &tails {
+            if name == path.as_str() || name.ends_with(tail.as_str()) {
+                found.insert((*path).clone());
+            }
+        }
+    }
+    found
+}
+
+/// One trunk read for every cited path: `trunk_ref`'s commit, then its whole tree's file list, through `git` (argv
+/// after `git`, -> stdout, or why it failed). A trunk that names no commit or lists no file is an error (UNKNOWN), never
+/// a tree where every cited path is absent.
+pub fn read_trunk(git: &dyn Fn(&[&str]) -> Result<String, String>, trunk_ref: &str, paths: &[String]) -> Result<Cited, String> {
+    let spec = format!("{trunk_ref}^{{commit}}");
+    let sha = git(&["rev-parse", "--verify", "--quiet", &spec])?;
+    let sha = sha.trim();
+    if sha.len() < 12 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{trunk_ref} names no commit"));
+    }
+    let listing = git(&["ls-tree", "-r", "--name-only", "-z", sha])?;
+    if listing.trim_matches(['\0', '\n']).is_empty() {
+        return Err(format!("{trunk_ref} at {} lists no file", &sha[..12]));
+    }
+    let name = trunk_ref.strip_prefix("refs/remotes/").or_else(|| trunk_ref.strip_prefix("refs/heads/")).unwrap_or(trunk_ref);
+    Ok(Cited { at: format!("{name} {}", &sha[..12]), present: present_in(&listing, paths) })
 }
 
 /// The helpers line one group of seats proves: free places and running helpers across the group's live seats, as
@@ -464,10 +580,15 @@ impl Tick {
         let key = |project: Option<&str>| -> Option<String> {
             project.map(str::trim).filter(|p| !p.is_empty() && *p != plan_project.trim()).map(str::to_owned)
         };
+        let stale = self.stale_targets(s, &m.pairs);
         let mut groups: BTreeMap<Option<String>, GroupLines> = BTreeMap::new();
         for p in &m.pairs {
             let group = groups.entry(key(p.project.as_deref())).or_default();
-            group.pairs.push(format!("{} <- {} {} ({})", p.seat, p.id, p.title, p.why));
+            let flag = match stale.get(&p.id) {
+                Some(Ok(f)) => format!(" - {f}"),
+                _ => String::new(),
+            };
+            group.pairs.push(format!("{} <- {} {} ({}){flag}", p.seat, p.id, p.title, p.why));
             group.ids.push(p.id.clone());
         }
         for (project, line) in &m.handoffs {
@@ -476,9 +597,12 @@ impl Tick {
         let group_seats = |project: &Option<String>| -> Vec<&SeatRoom> {
             seats.iter().filter(|seat| key(seat.project.as_deref()).as_deref() == project.as_deref()).collect()
         };
-        let unknown = if unread.is_empty() { String::new() } else { format!(" Unread: {}.", unread.join("; ")) };
         let pool_tail = tail(&rooms, &digest);
         Ok(groups.into_iter().map(|(project, GroupLines { pairs, hands, ids })| {
+            // A single trunk read can fail for several offers. Only their leads need the reason, once per DM.
+            let trunk_error = ids.iter().find_map(|id| stale.get(id)?.as_ref().err());
+            let reasons: Vec<_> = unread.iter().chain(trunk_error).map(String::as_str).collect();
+            let unknown = if reasons.is_empty() { String::new() } else { format!(" Unread: {}.", reasons.join("; ")) };
             let helpers = helpers_line(&group_seats(&project)).unwrap_or_else(|| "helper places unread".to_owned());
             let pairs = if pairs.is_empty() { String::new() } else { format!(" {}.", pairs.join("; ")) };
             let hand = if hands.is_empty() { String::new() } else { format!(" Hand off: {}.", hands.join("; ")) };
@@ -488,6 +612,29 @@ impl Tick {
                 ids,
             }
         }).collect())
+    }
+
+    /// Row id to stale flag or read error, only for citations in `runnext.plan_project` and
+    /// `runnext.stale_target_projects`. Other projects name paths in their own repositories.
+    fn stale_targets(&self, s: &Settings, pairs: &[Pair]) -> BTreeMap<String, Result<String, String>> {
+        let plan = s.text("runnext.plan_project");
+        let projects = s.words("runnext.stale_target_projects");
+        let read: Vec<&Pair> = pairs.iter().filter(|p| !p.cites.is_empty() && p.project.as_deref().is_some_and(|project| {
+            (!plan.trim().is_empty() && project == plan.trim()) || projects.iter().any(|w| w == project)
+        })).collect();
+        if read.is_empty() {
+            return BTreeMap::new();
+        }
+        let paths: Vec<String> = read.iter().flat_map(|p| p.cites.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
+        let cited = match self.reads.trunk.as_ref().map_or_else(|| Err("no trunk read is bound".to_owned()), |t| t(&paths)) {
+            Ok(cited) => cited,
+            Err(why) => return read.into_iter().map(|p| (p.id.clone(), Err(format!("cited paths UNKNOWN ({why})")))).collect(),
+        };
+        read.into_iter().filter_map(|p| {
+            let absent = p.cites.iter().filter(|c| !cited.present.contains(*c)).count();
+            let noun = if p.cites.len() == 1 { "cited path" } else { "cited paths" };
+            (absent > 0).then(|| (p.id.clone(), Ok(format!("stale target: {absent} of {} {noun} absent at {}", p.cites.len(), cited.at))))
+        }).collect()
     }
 
     fn send(&self, s: &Settings, groups: &[Group], at: f64) -> (Vec<String>, (bool, String)) {

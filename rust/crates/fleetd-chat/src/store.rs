@@ -138,6 +138,11 @@ pub fn is_machine(name: &str) -> bool {
     sender_class(name).is_some()
 }
 
+pub fn is_service_name(settings: &crate::settings::Settings, name: &str) -> bool {
+    let name = name.trim();
+    is_machine(name) || settings.words("chat.wait.service_senders").iter().any(|s| s.trim().eq_ignore_ascii_case(name))
+}
+
 pub fn is_verify_sender(name: &str) -> bool {
     sender_class(name) == Some(SenderClass::Verify)
 }
@@ -2238,7 +2243,8 @@ impl RoomVerifyCursor {
 }
 
 /// Atomic file write via temp file in same directory + rename.
-pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_ino(path: &Path, data: &[u8]) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -2246,13 +2252,18 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
         .map(|b| crypto::hex_encode(&b))
         .unwrap_or_else(|_| "tmp".into());
     let tmp = path.with_extension(format!("tmp.{rand}"));
-    {
+    let ino = {
         let mut f = File::create(&tmp)?;
         f.write_all(data)?;
         f.flush()?;
-    }
+        f.metadata()?.ino()
+    };
     fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(ino)
+}
+
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_ino(path, data).map(|_| ())
 }
 
 const KEYRING_CACHE_MAX: usize = 64;

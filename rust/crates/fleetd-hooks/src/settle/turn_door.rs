@@ -670,10 +670,22 @@ fn tail_read(
     };
 
     // Fast path: offset-only PromptIndexCache avoids pinning or thrashing 8 MiB TailCache buffers
-    // across 21+ active transcripts on new turns. Falls through to full `read_tail` whenever
-    // `punt.tail_hold_bytes == 0` or any corrupt/non-UTF-8 line sits in the window.
+    // across 21+ active transcripts on new turns. Populate PROMPT_MEMO on hits so subsequent
+    // PreToolUse/Stop calls in the same turn verify only the single prompt line (~500 B) instead
+    // of re-reading and strict-parsing every appended tool-output line.
     match crate::transcript_tail::find_prompt_in_tail(path, limit, prompt_id, settings) {
-        crate::transcript_tail::PromptLookup::Found { doc, dev, ino, line_end, .. } => {
+        crate::transcript_tail::PromptLookup::Found {
+            doc,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+            ctime_ns,
+            line_start,
+            line_end,
+            line_bytes,
+            ..
+        } => {
             if doc.get("sessionId").and_then(Value::as_str) != Some(session) {
                 return None;
             }
@@ -683,9 +695,56 @@ fn tail_read(
                 .filter(|u| !u.is_empty())
                 .map(str::to_string)?;
             let cursor = (dev, ino, line_end, uuid);
+            if let Some(key) = memo_key {
+                if line_bytes.len() <= PROMPT_MEMO_LINE_CAP && line_end > line_start {
+                    prompt_memo().lock().unwrap_or_else(|e| e.into_inner()).put(
+                        key,
+                        PromptMemoVal::Found {
+                            dev,
+                            ino,
+                            size,
+                            mtime_ns,
+                            ctime_ns,
+                            line_lo: line_start,
+                            line_hi: line_end - 1,
+                            line_bytes,
+                            doc: doc.clone(),
+                            cursor: cursor.clone(),
+                        },
+                    );
+                }
+            }
             return Some((doc, cursor));
         }
-        crate::transcript_tail::PromptLookup::NotFound { .. } => {
+        crate::transcript_tail::PromptLookup::NotFound {
+            dev,
+            ino,
+            size,
+            mtime_ns,
+            ctime_ns,
+            scanned_end,
+            tail_overlap,
+        } => {
+            if scanned_end == size && (size == 0 || tail_overlap.ends_with(b"\n")) {
+                if let Some(key) = memo_key {
+                    let keep = verify_len
+                        .clamp(NOT_FOUND_VERIFY_MIN, NOT_FOUND_VERIFY_MAX)
+                        .min(tail_overlap.len());
+                    let tail_bytes = tail_overlap[tail_overlap.len() - keep..].to_vec();
+                    prompt_memo().lock().unwrap_or_else(|e| e.into_inner()).put(
+                        key,
+                        PromptMemoVal::NotFound {
+                            dev,
+                            ino,
+                            size,
+                            mtime_ns,
+                            ctime_ns,
+                            limit,
+                            tail_bytes,
+                        },
+                    );
+                }
+            }
             return None;
         }
         crate::transcript_tail::PromptLookup::Fallback => {}

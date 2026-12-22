@@ -5,16 +5,12 @@ use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub type LocalOp = Arc<dyn Fn(&str, Map<String, Value>) -> Result<Value, String> + Send + Sync>;
 
 pub type SettingsRead = Arc<dyn Fn(&str, &str, usize) -> Result<Value, String> + Send + Sync>;
-
-/// Maximum staleness multiple of `ttl` before a held capacity board expires and the foreground
-/// draw performs a synchronous read instead of serving stale data.
-const BOARD_STALE_MULTIPLIER: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub(crate) struct BoardRead {
@@ -23,18 +19,48 @@ pub(crate) struct BoardRead {
     pub(crate) held_age: Option<Duration>,
 }
 
+struct BoardColdFlight {
+    result: Mutex<Option<Result<Value, String>>>,
+    cond: Condvar,
+}
+
+impl BoardColdFlight {
+    fn new() -> Self {
+        Self { result: Mutex::new(None), cond: Condvar::new() }
+    }
+
+    fn finish(&self, outcome: Result<Value, String>) {
+        let mut res = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        if res.is_none() {
+            *res = Some(outcome);
+            self.cond.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Result<Value, String> {
+        let mut res = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        while res.is_none() {
+            res = self.cond.wait(res).unwrap_or_else(|p| p.into_inner());
+        }
+        res.clone().unwrap_or_else(|| Err("capacity board read aborted".into()))
+    }
+}
+
 #[derive(Default)]
 struct BoardCacheState {
     cached: Option<(Instant, Value)>,
     filling: bool,
+    cold_flight: Option<Arc<BoardColdFlight>>,
 }
 
 /// Bounded 1-entry stale-while-revalidate cache for `fleet capacity board --json --all`, scoped to
 /// one `LiveSources` / `Console` instance so isolated tests never share state.
 ///
-/// Past `BOARD_STALE_MULTIPLIER * ttl` (or when a background refresh fails), the held entry is
-/// discarded and the foreground draw reads synchronously, surfacing `Err(why)` -> `UNKNOWN` rather
-/// than clinging to an arbitrarily old board.
+/// Matches `PageCache` SWR semantics: once a board is held, warm draws past `ttl` immediately serve
+/// the held board (with its exact `held_age`) and trigger at most one off-request refresh so warm
+/// `/pulse`, `/quota`, and `/plan` draws never block synchronously on `fleet capacity board`.
+/// Concurrent cold misses coalesce onto one in-flight read; a failed background refresh drops the
+/// held board so the next draw reads synchronously and surfaces `UNKNOWN` with the exact reason.
 #[derive(Clone)]
 pub struct BoardCache {
     state: Arc<Mutex<BoardCacheState>>,
@@ -60,73 +86,92 @@ impl BoardCache {
         if ttl.is_zero() {
             return capacity_board_doc(op).map(|doc| BoardRead { doc, held_age: None });
         }
-        let max_age = ttl.saturating_mul(BOARD_STALE_MULTIPLIER);
-        let mut need_bg = false;
-        if let Ok(mut guard) = self.state.lock() {
+        let flight = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some((at, doc)) = &guard.cached {
                 let age = (self.now)().saturating_duration_since(*at);
-                if age < max_age {
-                    let stale = age >= ttl;
-                    let out = doc.clone();
-                    if stale && !guard.filling {
-                        guard.filling = true;
-                        need_bg = true;
-                    }
-                    drop(guard);
-                    if need_bg {
-                        let cache = self.clone();
-                        let op = Arc::clone(op);
-                        let spawned = std::thread::Builder::new()
-                            .name("console-cap-board".into())
-                            .spawn(move || {
-                                struct FillGuard(BoardCache);
-                                impl Drop for FillGuard {
-                                    fn drop(&mut self) {
-                                        if let Ok(mut g) = self.0.state.lock() {
-                                            g.filling = false;
-                                        }
-                                    }
+                let stale = age >= ttl;
+                let out = doc.clone();
+                let need_bg = stale && !guard.filling;
+                if need_bg {
+                    guard.filling = true;
+                }
+                drop(guard);
+                if need_bg {
+                    let cache = self.clone();
+                    let op = Arc::clone(op);
+                    let spawned = std::thread::Builder::new()
+                        .name("console-cap-board".into())
+                        .spawn(move || {
+                            struct FillGuard(BoardCache);
+                            impl Drop for FillGuard {
+                                fn drop(&mut self) {
+                                    let mut g = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    g.filling = false;
                                 }
-                                let _guard = FillGuard(cache.clone());
-                                match capacity_board_doc(&op) {
-                                    Ok(fresh) => {
-                                        if let Ok(mut g) = cache.state.lock() {
-                                            g.cached = Some(((cache.now)(), fresh));
-                                        }
-                                    }
-                                    Err(_) => {
-                                        // Drop the stale board when refresh fails so the next draw
-                                        // reads synchronously and surfaces UNKNOWN with the reason.
-                                        if let Ok(mut g) = cache.state.lock() {
-                                            g.cached = None;
-                                        }
-                                    }
-                                }
-                            });
-                        if spawned.is_err() {
-                            if let Ok(mut g) = self.state.lock() {
-                                g.filling = false;
                             }
-                        }
+                            let _guard = FillGuard(cache.clone());
+                            match capacity_board_doc(&op) {
+                                Ok(fresh) => {
+                                    let mut g = cache.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    g.cached = Some(((cache.now)(), fresh));
+                                }
+                                Err(_) => {
+                                    // Drop the stale board when refresh fails so the next draw
+                                    // reads synchronously and surfaces UNKNOWN with the reason.
+                                    let mut g = cache.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    g.cached = None;
+                                }
+                            }
+                        });
+                    if spawned.is_err() {
+                        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        g.filling = false;
                     }
-                    return Ok(BoardRead { doc: out, held_age: Some(age) });
+                }
+                return Ok(BoardRead { doc: out, held_age: Some(age) });
+            }
+            if let Some(existing) = guard.cold_flight.clone() {
+                drop(guard);
+                return existing.wait().map(|doc| BoardRead { doc, held_age: None });
+            }
+            let created = Arc::new(BoardColdFlight::new());
+            guard.cold_flight = Some(Arc::clone(&created));
+            created
+        };
+
+        struct ColdFlightGuard {
+            cache: BoardCache,
+            flight: Arc<BoardColdFlight>,
+            done: bool,
+        }
+        impl Drop for ColdFlightGuard {
+            fn drop(&mut self) {
+                if !self.done {
+                    let mut g = self.cache.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.cold_flight.as_ref().is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+                        g.cold_flight = None;
+                    }
+                    drop(g);
+                    self.flight.finish(Err("capacity board read aborted".into()));
                 }
             }
         }
-        match capacity_board_doc(op) {
-            Ok(fresh) => {
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.cached = Some(((self.now)(), fresh.clone()));
-                }
-                Ok(BoardRead { doc: fresh, held_age: None })
+        let mut cold_guard = ColdFlightGuard { cache: self.clone(), flight: Arc::clone(&flight), done: false };
+        let res = capacity_board_doc(op);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            match &res {
+                Ok(fresh) => guard.cached = Some(((self.now)(), fresh.clone())),
+                Err(_) => guard.cached = None,
             }
-            Err(why) => {
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.cached = None;
-                }
-                Err(why)
+            if guard.cold_flight.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+                guard.cold_flight = None;
             }
         }
+        cold_guard.done = true;
+        flight.finish(res.clone());
+        res.map(|doc| BoardRead { doc, held_age: None })
     }
 }
 

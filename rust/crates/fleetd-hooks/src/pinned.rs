@@ -1,4 +1,9 @@
 //! Pinned always-on rule lane admission and rendering.
+//!
+//! A delivered rule's text is a compression (gloss, else statement), so the first delivered rule
+//! also prints the record's own `--source` quote, shortened, under it: a reader can then tell a
+//! paraphrase from the owner's record. Its cost is charged to the same budget; a rule with no
+//! recorded source says so instead of staying silent.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -21,6 +26,10 @@ pub const DEFAULT_SLUG_CAP: usize = 60;
 pub const DEFAULT_FOOTER: &str = "[fleet] full text: fleet store get <type>:<id>";
 /// Default reason label for dropped gate riders.
 pub const DEFAULT_DROP_WHY: &str = "pinned budget";
+/// Default character cap on a rule's printed source quote.
+pub const DEFAULT_SOURCE_CAP: usize = 120;
+/// Said under the first delivered rule when the record carries no source at all.
+pub const NO_OWNER_SOURCE: &str = "no owner source";
 
 /// Canonical store type resolution order (`load._TYPE_ORDER`).
 pub const TYPE_ORDER: &[&str] = &["prior", "lexicon", "heuristic", "reference"];
@@ -35,6 +44,9 @@ pub struct PinnedConfig {
     pub slug_cap: usize,
     pub footer: String,
     pub drop_why: String,
+    /// Character cap on the source quote printed under the first delivered rule.
+    #[serde(default = "default_source_cap")]
+    pub source_cap: usize,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -49,9 +61,14 @@ impl Default for PinnedConfig {
             slug_cap: DEFAULT_SLUG_CAP,
             footer: DEFAULT_FOOTER.to_string(),
             drop_why: DEFAULT_DROP_WHY.to_string(),
+            source_cap: DEFAULT_SOURCE_CAP,
             extra: BTreeMap::new(),
         }
     }
+}
+
+fn default_source_cap() -> usize {
+    DEFAULT_SOURCE_CAP
 }
 
 /// One store entry participating in the pinned lane or its gate corpus.
@@ -64,6 +81,9 @@ pub struct PinnedEntry {
     pub statement: String,
     #[serde(default)]
     pub gloss: String,
+    /// The record's own `source` (the owner's words, or where the rule was adopted from), never invented.
+    #[serde(default)]
+    pub source: String,
     #[serde(default)]
     pub confidence: f64,
     #[serde(default)]
@@ -239,7 +259,11 @@ pub(crate) fn order_by_prompt(entries: &mut [PinnedEntry], prompt: &str) {
 
 /// Compute `type:slug` for a store entry (`pinnedlane.rs:typed_id`).
 pub fn typed_id(entry: &PinnedEntry, slug_cap: usize) -> String {
-    let raw = entry.id.as_str();
+    typed_id_of(&entry.etype, &entry.id, slug_cap)
+}
+
+/// [`typed_id`] of a store row's type and id, the key the whisper fire log names a delivered entry by.
+pub(crate) fn typed_id_of(etype: &str, raw: &str, slug_cap: usize) -> String {
     let mut key = slug_cap_str(raw, slug_cap);
     if key.ends_with('-') {
         let full: Vec<char> = slug_cap_str(raw, clen(raw)).chars().collect();
@@ -249,7 +273,7 @@ pub fn typed_id(entry: &PinnedEntry, slug_cap: usize) -> String {
         }
         key = full[..n.min(full.len())].iter().collect();
     }
-    format!("{}:{}", entry.etype, key)
+    format!("{etype}:{key}")
 }
 
 fn format_entry_text(entry: &PinnedEntry, text: &str) -> String {
@@ -269,6 +293,32 @@ pub fn entry_line_statement(entry: &PinnedEntry) -> String {
 
 fn gate_line_whole(rule_id: &str, gate: &PinnedEntry) -> String {
     format!("GATE of {rule_id}: {}", entry_line_whole(gate))
+}
+
+/// The record's own source, shortened to `cap` characters on a word boundary: the owner's words
+/// travel with the rule they compress, so a reader can tell a paraphrase from his record.
+pub fn source_line(entry: &PinnedEntry, cap: usize) -> String {
+    let src = entry.source.split_whitespace().collect::<Vec<_>>().join(" ");
+    // No recorded source, or only one placeholder word ("human", "agent-inferred"): no owner record.
+    if src.is_empty()
+        || (!src.contains(' ')
+            && matches!(
+                src.to_ascii_lowercase().as_str(),
+                "human" | "agent-inferred" | "agent" | "inferred" | "define" | "harvest"
+            ))
+    {
+        return format!("  ({NO_OWNER_SOURCE})");
+    }
+    // Shortening drops the quote's tail on a word boundary, never its start.
+    let cap = cap.max(8);
+    let cut: String = if src.chars().count() <= cap {
+        src
+    } else {
+        let head: String = src.chars().take(cap).collect();
+        let at = head.rfind(' ').filter(|i| *i > cap / 2).unwrap_or(head.len());
+        format!("{}…", head[..at].trim_end_matches([' ', ',', ';', ':', '-']))
+    };
+    format!("  (owner source, fleet store get {}: {cut})", entry.id)
 }
 
 /// Rules-first whole-or-nothing pinned lane admission (`_entries.py:pinned_admission` + 3:15am ruling).
@@ -410,19 +460,32 @@ pub fn pinned_admission<'a>(
     let mut dropped_ids: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
+    // The first delivered rule carries one source line (its record's own quote, shortened) under it,
+    // charged to the same budget so the lane stays whole-or-nothing.
+    let mut source_owed = true;
 
     for (kind, entry, rule_id) in &base {
         let line = match kind {
             PlanKind::Entry => entry_line_whole(entry),
             _ => gate_line_whole(rule_id.as_deref().unwrap_or(""), entry),
         };
-        let line_len = clen(&line);
+        let with_source = if *kind == PlanKind::Entry && source_owed {
+            Some(source_line(entry, config.source_cap))
+        } else {
+            None
+        };
+        let source_len = with_source.as_ref().map_or(0, |s| clen(s) + 1);
+        let line_len = clen(&line) + source_len;
         let tid = typed_id(entry, config.slug_cap);
         let delivered = used.saturating_add(line_len) <= config.pinned_budget;
         if delivered {
             used += line_len;
             rendered_keys.insert(gate_key(entry, config.slug_cap));
             lines.push(line.clone());
+            if let Some(src) = with_source {
+                source_owed = false;
+                lines.push(src);
+            }
             ids.push(entry.id.clone());
             delivered_rows.push((*kind, *entry, line.clone()));
         } else {
@@ -717,4 +780,4 @@ fn py_strip(s: &str) -> &str {
     s.trim_matches(py_space)
 }
 
-fleetd_infra::heap_size!(PinnedEntry; id, etype, statement, gloss, status, load_class, stamp, gates, valid_until, extra);
+fleetd_infra::heap_size!(PinnedEntry; id, etype, statement, gloss, source, status, load_class, stamp, gates, valid_until, extra);

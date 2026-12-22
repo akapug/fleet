@@ -677,8 +677,9 @@ mod tests {
     #[test]
     fn the_fixture_card_renders_byte_exact() {
         let Some((dir, settings, sc)) = scenario(0) else { return };
-        let want = sc["steps"][0]["renders"]["fleet-codex"]["card"].as_str().unwrap();
-        let got = card(&dir, &settings, Some("fleet-codex"));
+        let (seat, render) = sc["steps"][0]["renders"].as_object().unwrap().iter().next().unwrap();
+        let want = render["card"].as_str().unwrap();
+        let got = card(&dir, &settings, Some(seat.as_str()));
         assert_eq!(got, want, "\nGOT {got:?}\nWANT {want:?}");
         assert_eq!(card(&dir, &settings, Some("other-seat")), "");
         let _ = std::fs::remove_dir_all(&dir);

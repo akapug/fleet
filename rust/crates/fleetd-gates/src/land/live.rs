@@ -24,6 +24,12 @@ const SYSTEMCTL_KEY: &str = "land.run.systemctl";
 const FRONT: &str = "front";
 const DELETED: &str = " (deleted)";
 const CLK_TCK_HZ: f64 = 100.0;
+/// One git read's bound inside the after-land drift report: the report is advisory — a land stands
+/// whatever it says — so a slow object store fails the read, never holds the door.
+const DRIFT_GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The ceiling on one probe attempt: above `land.run.probe_wait_s`'s law maximum (1800 s), so it only
+/// ever bounds a caller that skipped the law — a defensive cap on the attempt, never a knob.
+const PROBE_ATTEMPT_CAP: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug)]
 pub struct LiveSettings {
@@ -404,7 +410,7 @@ pub(crate) fn probe(url: &str, wait: Duration, retry: Duration, answered: bool) 
     let max_dur = Duration::from_secs(crate::MAX_SAFE_SECS);
     let wait = wait.min(max_dur);
     let retry = retry.clamp(Duration::from_millis(1), max_dur);
-    let cap = Duration::from_secs(3600);
+    let cap = PROBE_ATTEMPT_CAP;
     let floor = retry.min(wait.max(Duration::from_millis(1))).min(cap);
     let deadline = Instant::now().checked_add(wait);
     loop {
@@ -448,11 +454,11 @@ pub(crate) fn drift(root: &Path, head: &str, legacy_release_root: Option<&str>, 
     }
     let mut anc = Command::new("git");
     anc.args(QUIET_GIT).arg("-C").arg(root).args(["merge-base", "--is-ancestor", "--end-of-options", running, head]);
-    match bounded(&mut anc, None, Duration::from_secs(10)).ok().and_then(|d| d.code()) {
+    match bounded(&mut anc, None, DRIFT_GIT_TIMEOUT).ok().and_then(|d| d.code()) {
         Some(0) => {
             let mut rev = Command::new("git");
             rev.args(QUIET_GIT).arg("-C").arg(root).args(["rev-list", "--count", "--end-of-options", &format!("{running}..{head}")]);
-            let count = bounded(&mut rev, None, Duration::from_secs(10)).ok().filter(|d| d.ok())
+            let count = bounded(&mut rev, None, DRIFT_GIT_TIMEOUT).ok().filter(|d| d.ok())
                 .map(|d| d.out_text().trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "?".into());
             parts.push(format!("this land's {} is {count} commit(s) past it, live at the next release flip", super::git::short(head)));
         }

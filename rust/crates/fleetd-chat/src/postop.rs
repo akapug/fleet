@@ -10,7 +10,7 @@ use crate::render::{fmt, launder, Index, Row, Verifier};
 use crate::roster;
 use crate::rows::read_checked;
 use crate::settings::Settings;
-use crate::store::{canonical_row_bytes, commit_stamp, dm_room, is_machine, now_ts, slug, ChatStore, DM_PREFIX};
+use crate::store::{canonical_row_bytes, commit_stamp, dm_room, is_machine, is_service_name, now_ts, slug, ChatStore, DM_PREFIX};
 use crate::wait::WakePlane;
 use fleetd_infra::crypto;
 use serde_json::{json, Map, Value};
@@ -153,6 +153,11 @@ impl<'a> Poster<'a> {
     pub fn with_seats(mut self, seats: Option<&'a dyn crate::beaconcensus::SeatSide>) -> Self {
         self.seats = seats;
         self
+    }
+
+    /// The role `seat`'s registry record names; None for no record, no role, or a door with no registry bound.
+    pub(crate) fn seat_role(&self, seat: &str) -> Option<String> {
+        self.seats?.record(seat).get("role").and_then(Value::as_str).filter(|r| !r.is_empty()).map(str::to_string)
     }
 
     /// Whether duty 2's census is bound to this door.
@@ -574,6 +579,17 @@ impl Poster<'_> {
         })
     }
 
+    fn owner_lane_open(&self, seat: &str) -> bool {
+        let names = self.owner_names();
+        let lane = dm_room(seat);
+        let target = self.store.resolve_dm_target(&lane).unwrap_or(lane);
+        read_checked(self.store, &target).rows.iter().any(|row| {
+            row.get("from")
+                .and_then(Value::as_str)
+                .is_some_and(|from| names.contains(&from.trim().trim_start_matches('@').to_lowercase()))
+        })
+    }
+
     fn foreign_refusal(&self, seat: &str, foreign: Option<&Value>) -> Option<String> {
         foreign?;
         let allowed: Vec<String> =
@@ -692,7 +708,7 @@ impl Poster<'_> {
         let canon = canonical(name)?;
         let display = name.trim().trim_start_matches('@').to_string();
         let known = roster::registered_names(rows, self.now());
-        if known.iter().any(|n| n.to_lowercase() == canon) || self.owner_names().contains(&canon) || is_machine(&canon) {
+        if known.iter().any(|n| n.to_lowercase() == canon) || self.owner_names().contains(&canon) || is_service_name(self.settings, &canon) {
             return None;
         }
         let shown = format!("@{}", launder(&display));
@@ -828,9 +844,26 @@ impl Poster<'_> {
             let aliases = roster::aliases_for(self.store, seat);
             let my_lanes: std::collections::BTreeSet<String> = aliases.iter().map(|n| dm_room(n)).collect();
             let is_sender = parent.as_ref().is_some_and(|row| crate::readop::is_dm_sender(&aliases, row));
-            let is_party = is_sender || crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &where_);
+            let own_lane = crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &where_);
+            let is_party = is_sender || own_lane;
             if !is_party {
                 return Err(no(format!("fleet chat reply: row {rid} is a DM in a private lane, so a room reply would put it before readers it was never for. Nothing was sent.")));
+            }
+            if own_lane {
+                if let Some(row) = parent.as_ref() {
+                    let owner = row.get("from").and_then(Value::as_str).and_then(|from| {
+                        let n = from.trim().trim_start_matches('@').to_lowercase();
+                        self.owner_names().contains(&n).then(|| (n, from.trim().trim_start_matches('@').to_string()))
+                    });
+                    if let Some((owner, display)) = owner {
+                        let mut fields = Self::fields_of(row);
+                        fields.insert("dm".into(), json!(owner));
+                        fields.insert("dm_display".into(), json!(display));
+                        let shown = fields.get("reply_to").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(reference).to_string();
+                        let note = format!("fleet chat reply: row {shown} is in {where_}, so the reply goes there");
+                        return Ok((where_, fields, vec![note]));
+                    }
+                }
             }
             let other = parent
                 .as_ref()
@@ -1066,8 +1099,14 @@ impl Poster<'_> {
         if let Some(basis) = &got.basis {
             text = format!("[{}] {text}", basis.to_uppercase());
         }
-        if let Some(refusal) = self.owner_route_refusal(to.as_deref()) {
-            return Err(no(refusal));
+        let owner_reply = to.as_deref().is_some_and(|t| {
+            let n = t.trim().trim_start_matches('@').to_lowercase();
+            self.owner_names().contains(&n) && self.owner_lane_open(&seat)
+        });
+        if !owner_reply {
+            if let Some(refusal) = self.owner_route_refusal(to.as_deref()) {
+                return Err(no(refusal));
+            }
         }
         if got.integrator {
             return Err(no("fleet chat: --to-integrator names the live integrator seat, which duty 2's seat register resolves (setting seats.integrator_seat); this resident does not serve it yet, so nothing was sent. Address the seat by name."));
@@ -1118,7 +1157,7 @@ impl Poster<'_> {
             if let Some(lead) = self.rest_route(&canon, epoch_now()) {
                 row.insert(crate::restroute::ROUTED_TO.into(), json!(lead));
             }
-            room = dm_room(&canon);
+            room = if owner_reply { dm_room(&seat) } else { dm_room(&canon) };
             to = Some(canon);
         } else {
             let refusal = if notice_recipients(&text) { None } else { self.lead_addressee_refusal(&text, &rows, failed) };
@@ -1357,8 +1396,13 @@ impl Poster<'_> {
             }
         }
         let dm = row.get("dm").filter(|v| crate::render::truthy(Some(v))).map(crate::render::py_str);
+        let owner_reply = dm.as_deref().is_some_and(|d| {
+            self.owner_names().contains(&d.trim().trim_start_matches('@').to_lowercase())
+                && room == dm_room(&self.me.name)
+                && self.owner_lane_open(&self.me.name)
+        });
         if let Some(dm) = &dm {
-            if room != dm_room(dm) {
+            if room != dm_room(dm) && !owner_reply {
                 return Some("chat.post: a DM goes to its recipient's lane".into());
             }
         } else {
@@ -1369,8 +1413,10 @@ impl Poster<'_> {
                 return Some("chat.post: a lane takes only a DM".into());
             }
         }
-        if let Some(refusal) = self.owner_route_refusal(dm.as_deref()) {
-            return Some(refusal);
+        if !owner_reply {
+            if let Some(refusal) = self.owner_route_refusal(dm.as_deref()) {
+                return Some(refusal);
+            }
         }
         if let Some(hold) = row.get("hold_why").filter(|v| !v.is_null()) {
             if !hold.as_str().is_some_and(|h| HOLD_REASONS.contains(&h)) {
@@ -1520,7 +1566,7 @@ impl Poster<'_> {
                 file.write_all(b"\n").map_err(|e| no(format!("chat.post: {e}")))?;
             }
         }
-        if let Some(prior) = crate::span_index::find_first_obj_by_id_path(&path, &id).ok().flatten() {
+        if let Some(prior) = crate::span_index::find_first_obj_by_id_fast(self.store, &target, &id).ok().flatten() {
             if recipient_matches(prior.get("from").and_then(Value::as_str).unwrap_or(""), &self.me.name) {
                 if durable {
                     let mut bare = prior.clone();
@@ -1577,6 +1623,9 @@ impl Poster<'_> {
             if !seen.insert(name.clone()) {
                 continue;
             }
+            if self.owner_names().contains(&name.trim().trim_start_matches('@').to_lowercase()) {
+                continue;
+            }
             if !is_joined && !matches!(self.pane_woken(&name), crate::beacons::Reading::Known(true)) {
                 continue;
             }
@@ -1598,17 +1647,23 @@ impl Poster<'_> {
                 Some((verdict, why)) if verdict == crate::beacons::DEAF => {
                     let diagnosis = why.strip_prefix("no live beacon").map(|s| s.trim_start_matches([':', ' '])).unwrap_or("");
                     let lead = if diagnosis.is_empty() { "has no live beacon".to_string() } else { format!("has no live beacon ({})", launder(diagnosis)) };
-                    out.push(format!("fleet chat: {} {}; no wake typed: no eligible pane wake confirmed", launder(&name), lead));
+                    let lead = format!("fleet chat: {} {}", launder(&name), lead);
+                    if self.down_claim(&name, room, now).is_some() {
+                        out.push(format!("{lead}; no wake typed: no eligible pane wake confirmed"));
+                    } else {
+                        out.push(self.pane_wake_note(lead, &name, row, room));
+                    }
                 }
-                Some((verdict, _)) if verdict == crate::beacons::PANE => out.push(self.pane_wake_note(&name, row, room)),
+                Some((verdict, _)) if verdict == crate::beacons::PANE => {
+                    out.push(self.pane_wake_note(format!("fleet chat: {} wakes through its pane", launder(&name)), &name, row, room))
+                }
                 _ => {}
             }
         }
         out
     }
 
-    fn pane_wake_note(&self, name: &str, row: &Map<String, Value>, room: Option<&str>) -> String {
-        let lead = format!("fleet chat: {} wakes through its pane", launder(name));
+    fn pane_wake_note(&self, lead: String, name: &str, row: &Map<String, Value>, room: Option<&str>) -> String {
         let id = row.get("id").and_then(Value::as_str).unwrap_or("");
         let woke = match self.pane {
             Some((beacons, side)) if !id.is_empty() => {
@@ -2001,16 +2056,34 @@ pub fn disclosure(row: &Map<String, Value>) -> Vec<String> {
 /// tags.LiveChecks: the records a tagged row's check reads.
 impl crate::tags::Checks for Poster<'_> {
     fn task(&self, _reference: &str) -> (crate::tags::Answer, String) {
-        (crate::tags::Answer::Unknown, crate::tags::NO_WORK_SOURCE.into())
+        (crate::tags::Answer::Unknown, crate::tags::NO_TASK_BOARD.into())
     }
     fn task_closed(&self, reference: &str) -> (crate::tags::Answer, String) {
         self.task(reference)
     }
-    fn lane(&self, reference: &str) -> (crate::tags::Answer, String) {
-        self.task(reference)
+    fn lane(&self, name: &str) -> (crate::tags::Answer, String) {
+        use crate::tags::Answer;
+        let named = (1..=200).contains(&name.len()) && !name.contains("..")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
+        if !named {
+            return (Answer::No, format!("{} is not a lane name", crate::render::py_repr(&json!(name))));
+        }
+        match crate::landing::holds_lane(&self.store.global_dir, self.settings, name) {
+            Ok(true) => (Answer::Yes, format!("lane/{name}")),
+            Ok(false) => (Answer::No, format!("no lane/{name} in the registered projects' clones here")),
+            Err(why) => (Answer::Unknown, why),
+        }
     }
-    fn landed(&self, reference: &str) -> (crate::tags::Answer, String) {
-        self.task(reference)
+    fn landed(&self, sha: &str) -> (crate::tags::Answer, String) {
+        use crate::{landing::Landing, tags::Answer};
+        if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return (Answer::No, format!("{} is not a commit", crate::render::py_repr(&json!(sha))));
+        }
+        match crate::landing::of_tip(&self.store.global_dir, self.settings, sha) {
+            Landing::Landed(by) => (Answer::Yes, by),
+            Landing::Unlanded => (Answer::No, format!("no registered project's trunk reaches {sha}")),
+            Landing::Unknown(why) => (Answer::Unknown, why),
+        }
     }
     fn seat(&self, name: &str) -> (crate::tags::Answer, String) {
         use crate::tags::Answer;
@@ -2058,17 +2131,9 @@ const DUP_SEND_WINDOW: &str = "chat.dup_send_window_s";
 /// `seat`'s rows in the room file `path`, newest first, each with its time, read from the file's last `bytes`.
 /// An unreadable file reads as no rows. A cut first line (start > 0) is no row; serde refuses it and the scan moves on.
 fn rows_from(path: &std::path::Path, seat: &str, bytes: u64) -> Vec<(Value, f64)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let tail = (|| {
-        // fail-open-allow: an unreadable room reads as no rows (a DOWN claim stands, a resend is not refused).
-        let mut fh = std::fs::File::open(path).ok()?;
-        let len = fh.metadata().ok()?.len();
-        fh.seek(SeekFrom::Start(len.saturating_sub(bytes))).ok()?;
-        let mut buf = Vec::new();
-        fh.take(bytes).read_to_end(&mut buf).ok()?;
-        Some(String::from_utf8_lossy(&buf).into_owned())
-    })()
-    .unwrap_or_default();
+    let tail = crate::delivery::read_last_bytes_cached(path, bytes)
+        .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+        .unwrap_or_default();
     tail.lines()
         .rev()
         .filter(|line| line.contains(seat))

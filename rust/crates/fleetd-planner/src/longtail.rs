@@ -49,6 +49,85 @@ pub fn serve(call: &Verb, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines(&doc))
 }
 
+pub(crate) fn serve_budgeted(
+    call: &Verb,
+    rest: &[String],
+    usage_slot: Option<board::UsageSlot>,
+    pace: Option<Value>,
+    go_slot: Option<board::GoSlot>,
+    budget: &board::Budget,
+) -> CliAnswer {
+    let flags = match crate::capverbs::guard("longtail", rest, &["--json"], &[]) {
+        Ok(f) => f,
+        Err(refused) => return refused,
+    };
+    let json_out = flags.contains_key("--json");
+    let s_caller = match Settings::load(call.state_root) {
+        Ok(s) => s,
+        Err(why) => {
+            return crate::capverbs::refuse(
+                1,
+                "settings_unread",
+                format!("fleet capacity longtail: UNKNOWN: settings unread ({why}); nothing read"),
+                json_out,
+            )
+        }
+    };
+    let budget_s = board::board_budget_s(&s_caller);
+    let shape = board::Shape { verb: "longtail", project: None, all: true };
+    let (root, caller, now, deadline) = (call.state_root.to_path_buf(), call.caller.clone(), call.now, call.deadline);
+    let sources = call.sources.clone();
+    let compute = move |stage: board::Stage<'_>| -> Result<Value, String> {
+        stage("the estate reads (Inputs::load)");
+        let (inputs, shared) = Inputs::load_with_shared(&root, now);
+        let s = match &inputs.settings {
+            Ok(s) => s,
+            Err(why) => return Err(format!("settings unread ({why})")),
+        };
+        let verb = Verb { state_root: &root, caller, stdin: None, now, sources: &sources, deadline };
+        stage("the board (the task fold and the seat reads)");
+        let got = match board::doc_staged(&verb, &inputs, shared, s, true, usage_slot.as_deref(), pace.as_ref(), go_slot.as_deref(), Some(stage)) {
+            Ok(got) => got,
+            Err(why) => json!({"at": now, "projects": {}, "unread": [why], "seats_read": false}),
+        };
+        Ok(longtail(&root, &inputs, s, &got))
+    };
+    match budget.run(shape, budget_s, now, compute) {
+        board::Bounded::Done(Ok(doc)) => emit_longtail(&doc, None, json_out),
+        board::Bounded::Done(Err(why)) => {
+            crate::capverbs::refuse(1, "roster_unread", format!("fleet capacity longtail: UNKNOWN: {why}"), json_out)
+        }
+        board::Bounded::Stale { mut got, stale } => {
+            got["stale"] = stale.clone();
+            emit_longtail(&got, Some(&stale), json_out)
+        }
+        board::Bounded::Warming { cause, .. } => crate::capverbs::refuse(
+            1,
+            "board_warming",
+            format!("fleet capacity longtail: UNKNOWN: the board is warming: {cause}"),
+            json_out,
+        ),
+    }
+}
+
+fn emit_longtail(doc: &Value, stale: Option<&Value>, json_out: bool) -> CliAnswer {
+    if json_out {
+        return CliAnswer::out(0, vec![
+            String::from_utf8_lossy(&fleetd_infra::json::encode(doc).unwrap_or_default()).into(),
+        ]);
+    }
+    let mut said = lines(doc);
+    if let Some(st) = stale {
+        let note = format!(
+            "  UNKNOWN NOW: this is the board completed {}s ago; {}",
+            st["age_s"],
+            st["why"].as_str().unwrap_or_default()
+        );
+        if said.is_empty() { said.push(note); } else { said.insert(1, note); }
+    }
+    CliAnswer::out(0, said)
+}
+
 fn longtail(root: &Path, inputs: &Inputs, s: &Settings, got: &Value) -> Value {
     let base: Vec<String> = s.words("capacity.baseload_families").iter().map(|f| family_word(f, s)).collect();
     let mut rows: Vec<Value> = Vec::new();

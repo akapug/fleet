@@ -105,17 +105,14 @@ pub fn fresh_id() -> Result<String, StoreError> {
 
 pub fn check_id(value: &str, limits: &Limits) -> Result<(), StoreError> {
     let bytes = value.as_bytes();
-    let Some((first, rest)) = bytes.split_first() else {
-        return Err(StoreError::bare(code::INVALID_INPUT));
+    let Some(first) = bytes.first() else {
+        return Err(StoreError::new(code::INVALID_INPUT, "an identifier is empty"));
     };
     if !first.is_ascii_alphanumeric() {
-        return Err(StoreError::bare(code::INVALID_INPUT));
+        return Err(StoreError::new(code::INVALID_INPUT, "an identifier starts with a letter or a digit"));
     }
-    if rest
-        .iter()
-        .any(|b| !(b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'/' | b'-')))
-    {
-        return Err(StoreError::bare(code::INVALID_INPUT));
+    if let Some(bad) = value.chars().skip(1).find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '@' | '-'))) {
+        return Err(StoreError::new(code::INVALID_INPUT, format!("an identifier holds {bad:?}: only letters, digits and _ . : / @ -")));
     }
     if bytes.len() > limits.max_identifier_bytes {
         return Err(StoreError::new(
@@ -281,6 +278,8 @@ mod tests {
         let l = limits();
         assert!(check_id("identity.add", &l).is_ok());
         assert!(check_id("fleetd.identity/1", &l).is_ok());
+        assert!(check_id("unit:probe-gate@node-2.service:0123456789abcdef", &l).is_ok());
+        assert!(check_id("has space", &l).unwrap_err().detail.is_some_and(|d| d.contains("' '")));
         assert!(check_id("", &l).is_err());
         assert!(check_id("-lead", &l).is_err());
         assert!(check_id("has space", &l).is_err());

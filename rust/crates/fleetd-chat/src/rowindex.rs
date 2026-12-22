@@ -497,7 +497,7 @@ fn append_idx(path: &Path, dev: u64, ino: u64, cov: u64, fault: Option<&str>, en
         let _ = std::fs::create_dir_all(dir);
     }
     // fail-open-allow: a cache append that fails leaves the index behind; the next read catches up again
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().create(true).append(true), true) {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -575,6 +575,83 @@ pub fn build(store: &ChatStore, room: &str, checked: &Checked) {
 /// Whether a row id answers an asked id exactly or by one of the asked prefixes.
 fn wanted(rid: &str, tids: &BTreeSet<String>, prefixes: &[String]) -> bool {
     tids.contains(rid) || prefixes.iter().any(|t| rid != t && rid.starts_with(t.as_str()))
+}
+
+/// Look up all `(off, end)` byte spans of `id` in `room` using its persistent `.idx` file when
+/// the index cleanly covers `(dev, ino)` up to `mcov <= size` with no scan fault (`mfault.is_empty()`),
+/// scanning only the uncovered tail `[mcov..size)` if `mcov < size` (and bounded to 4 MiB).
+/// Returns `None` whenever the index is absent, stale, faulted, or cannot prove boundary parity so
+/// callers fail closed to their full-room fallback.
+pub(crate) fn lookup_id_spans_if_clean(
+    store: &ChatStore,
+    room: &str,
+    file: &std::fs::File,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    id: &str,
+) -> Option<Vec<(u64, u64)>> {
+    const MAX_TAIL_BYTES: u64 = 4 << 20;
+    if id.is_empty() {
+        return None;
+    }
+    let ip = idx_path(store, room);
+    let wanted_set = BTreeSet::from([id.to_owned()]);
+    let (mcov, mut spans) = with_idx_held(store, &ip, |h, tail_e, tail_m| {
+        let (_, _, mcov, mfault) = tail_m
+            .iter()
+            .rev()
+            .chain(h.marks.iter().rev())
+            .find(|m| m.0 == dev && m.1 == ino)
+            .filter(|m| m.2 <= size)?;
+        if !mfault.is_empty() {
+            return None;
+        }
+        let mut out: Vec<(u64, u64)> = h
+            .lookup_hits(dev, ino, &wanted_set, &[])
+            .into_iter()
+            .filter(|(rid, off, end)| rid == id && *off < *end && *end <= *mcov)
+            .map(|(_, off, end)| (off, end))
+            .collect();
+        for e in tail_e {
+            if e.0 == id && e.1 == dev && e.2 == ino && e.3 < e.4 && e.4 <= *mcov {
+                out.push((e.3, e.4));
+            }
+        }
+        Some((*mcov, out))
+    })??;
+    if mcov > 0 {
+        let mut nl = [0u8; 1];
+        if file.read_exact_at(&mut nl, mcov - 1).is_err() || nl[0] != b'\n' {
+            return None;
+        }
+    }
+    if mcov < size {
+        let tail_len = size - mcov;
+        if tail_len > MAX_TAIL_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; tail_len as usize];
+        file.read_exact_at(&mut buf, mcov).ok()?;
+        let scan = scan_span(&buf, mcov);
+        if scan.suspect || scan.fault.is_some() {
+            return None;
+        }
+        // Like catch_up, advance coverage after paying for a clean tail. Without this,
+        // every post rescans all growth since the last locate. Never persist a partial row.
+        if scan.cov > mcov {
+            let complete = scan.entries.partition_point(|(_, _, end)| *end <= scan.cov);
+            append_idx(&ip, dev, ino, scan.cov, None, &scan.entries[..complete]);
+        }
+        for (rid, off, end) in scan.entries {
+            if rid == id && off < end && end <= size {
+                spans.push((off, end));
+            }
+        }
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    Some(spans)
 }
 
 /// The lane's rows matching `tids` (exact) and `prefixes`, from its index when it covers the file and

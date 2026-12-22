@@ -41,6 +41,7 @@ pub mod familylanes;
 mod keyspend;
 pub mod keybudget;
 pub mod lanes;
+pub mod localmeter;
 pub mod longtail;
 pub mod meters;
 pub mod modes;
@@ -65,6 +66,7 @@ pub mod reading;
 pub mod resident;
 pub mod rooms;
 pub mod seatlive;
+pub(crate) mod settingends;
 pub mod settings;
 pub mod stated;
 pub mod proxy429;
@@ -75,8 +77,10 @@ pub mod usageread;
 pub mod width;
 pub mod vendorread;
 pub mod golimits;
+pub mod goallowance;
 pub mod words;
 pub mod runnext;
+pub mod standby;
 
 use fleetd_infra::duty::{Call, Duty, Refusal, Writes, WORDS_OP};
 use fleetd_infra::time::UtcTimestamp;
@@ -136,6 +140,8 @@ pub struct Seams {
     /// Duty 8's read for the lead's hourly row: a project's authored lead (the queued rows and the custody receipts it
     /// also reads are the board's sources, `board::Sources::pull` and `digest`, which `fleet plan` reads too).
     pub lead_of: Option<planlead::LeadOf>,
+    /// The measured checkout's trunk, read for the paths the lead's hourly row's offered rows cite.
+    pub trunk: Option<planlead::Trunk>,
 }
 
 /// Duty 10 on the front's seam, serving one state root, with its resident reading.
@@ -155,6 +161,8 @@ pub struct Planner {
     /// The width sensor, once kept on duty 5's clock (`keep_width`): its `width.notes` fact reads through it.
     width: std::sync::OnceLock<Arc<width::Width>>,
     usage_fold: Arc<std::sync::Mutex<Option<(fleetd_infra::ledger_resume::LedgerCursor, usagefold::MinutesFold)>>>,
+    go_fold: Arc<goallowance::FoldSlot>,
+    board_budget: board::Budget,
     burn_fold: std::sync::Mutex<burn::NativeFold>,
     /// Dedicated off-clock Codex budget/runway/seat-burn worker configuration and handle.
     codex_budget_live: bool,
@@ -192,6 +200,8 @@ impl Planner {
             costplan: costplan::Reading::new(state_root),
             width: std::sync::OnceLock::new(),
             usage_fold: Arc::new(std::sync::Mutex::new(None)),
+            go_fold: Arc::new(std::sync::Mutex::new(None)),
+            board_budget: board::Budget::default(),
             burn_fold: std::sync::Mutex::new(burn::NativeFold::default()),
             codex_budget_live: false,
             codex_budget_home: None,
@@ -264,10 +274,10 @@ impl Planner {
                 due_in: Some(probe::Pass::every(root)),
                 at_start: false,
                 doc: probe::PASS_DOC.to_owned(),
-                body: Box::new(probe::Pass::new(root, burnreset::Doors { tell: seams.tell.clone(), push: seams.push.clone(), lead: seams.lead.clone() }, self.sources.rows.clone())),
+                body: Box::new(probe::Pass::new(root, burnreset::Doors { tell: seams.tell.clone(), push: seams.push.clone(), lead: seams.lead.clone(), fab: Some(fleetd_infra::fabhome::for_global(root)) }, self.sources.rows.clone())),
             }),
             (modetell::PASS_ID, Mount {
-                inputs: Vec::new(),
+                inputs: vec![fleetd_bones::clock::Input::File(root.join(crate::settings::OVERRIDES))],
                 due_in: None,
                 at_start: true,
                 doc: modetell::PASS_DOC.to_owned(),
@@ -285,6 +295,7 @@ impl Planner {
                     tell: seams.tell.clone(),
                     rows: self.sources.tasks.clone(),
                     seats: Some(seats_read),
+                    trunk: seams.trunk.clone(),
                 })),
             }),
             (key429::alarm::PASS_ID, Mount {
@@ -314,7 +325,7 @@ impl Planner {
                 due_in: Some(usagefold::FactsPass::first(root)),
                 at_start: false,
                 doc: usagefold::FACTS_PASS_DOC.to_owned(),
-                body: Box::new(usagefold::FactsPass::new(root, self.sources.clone(), Arc::clone(&self.usage_fold), Arc::clone(&self.resident))),
+                body: Box::new(usagefold::FactsPass::new(root, self.sources.clone(), Arc::clone(&self.usage_fold), Arc::clone(&self.go_fold), Arc::clone(&self.resident))),
             }),
         ];
         // The family rest acts through duty 2's rest door, which the live front binds; with no door there is no rest job.
@@ -370,9 +381,11 @@ impl Planner {
                             return Ok(Value::from(reading::line_with_wall(args, wall.as_str())));
                         }
                     }
-                    let answer = r.fact(name, args, payload)
-                        .unwrap_or_else(|| Err(format!("{name}: no such duty 10 fact")));
-                    if name == facts::READ { answer.map(facts::capacity_note_read) } else { answer }
+                    if name == facts::READ {
+                        return r.fact_for_capacity_note(args, payload);
+                    }
+                    r.fact(name, args, payload)
+                        .unwrap_or_else(|| Err(format!("{name}: no such duty 10 fact")))
                 });
                 (name.to_string(), reader)
             })
@@ -442,7 +455,25 @@ impl Duty for Planner {
             Some("burn") => burn::serve(&verb, &words[1..], &self.burn_fold),
             Some("capacity") if words.len() == 1 || words.get(1).map(String::as_str) == Some("board") => {
                 let held = self.resident.held();
-                board::serve_in(&verb, if words.len() > 2 { &words[2..] } else { &[] }, Some(&*self.usage_fold), Some(&held.pace.held))
+                board::serve_held(
+                    &verb,
+                    if words.len() > 2 { &words[2..] } else { &[] },
+                    Some(Arc::clone(&self.usage_fold)),
+                    Some(held.pace.held.clone()),
+                    Some(Arc::clone(&self.go_fold)),
+                    Some(&self.board_budget),
+                )
+            }
+            Some("capacity") if words.get(1).map(String::as_str) == Some("longtail") => {
+                let held = self.resident.held();
+                longtail::serve_budgeted(
+                    &verb,
+                    if words.len() > 2 { &words[2..] } else { &[] },
+                    Some(Arc::clone(&self.usage_fold)),
+                    Some(held.pace.held.clone()),
+                    Some(Arc::clone(&self.go_fold)),
+                    &self.board_budget,
+                )
             }
             Some("capacity") => capverbs::serve_in(&verb, &words[1..], self.settings.as_deref().map(|s| (s, call))),
             Some("codex") => codexverbs::serve(&verb, &words[1..]),

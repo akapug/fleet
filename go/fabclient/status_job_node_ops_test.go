@@ -256,7 +256,7 @@ func TestFormatBookLineAndMaintLineMatchParsers(t *testing.T) {
 
 	book := map[string]any{
 		"state":   "ACTIVE",
-		"holder":  "local-ai-claude",
+		"holder":  "demo-local-claude",
 		"prio":    json.Number("0"),
 		"id":      "b1796800000-12ab34",
 		"cores":   json.Number("2"),
@@ -270,7 +270,7 @@ func TestFormatBookLineAndMaintLineMatchParsers(t *testing.T) {
 	if m == nil {
 		t.Fatalf("FormatBookLine(%q) did not match the fabbook.py BOOK_LINE regex", bLine)
 	}
-	if m[1] != "n001" || m[2] != "ACTIVE" || m[3] != "local-ai-claude" || m[4] != "3" || m[5] != "33" ||
+	if m[1] != "n001" || m[2] != "ACTIVE" || m[3] != "demo-local-claude" || m[4] != "3" || m[5] != "33" ||
 		m[6] != "b1796800000-12ab34" || m[7] != " cores=2" || m[8] != " mem=16GB" ||
 		m[9] != " started" || m[10] != " yielded" || m[11] != "cards=b70-0,b70-1 inkling eval" {
 		t.Fatalf("FormatBookLine groups mismatch: %q -> %#v", bLine, m)

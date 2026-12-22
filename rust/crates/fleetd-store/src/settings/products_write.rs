@@ -13,7 +13,9 @@ use super::timed;
 use super::val::{self, Value};
 use super::wordgrammar;
 
+mod lead_handoff;
 mod rename;
+pub use lead_handoff::{LeadHandoffEntry, LeadHandoffOpts, LeadHandoffReport, KEYS_SETTING as LEAD_HANDOFF_KEYS_SETTING};
 pub use rename::{Grant, GrantAnswer, SeatSetting};
 
 enum Expected<'a> {
@@ -693,10 +695,23 @@ impl Product {
         // Remove legacy `was` aliases when writing canonical key
         strip_legacy_aliases(&mut pairs, entry);
 
-        // Capture the old raw override for expiry; the ledger still records the old effective value.
+        // Capture the old raw override for expiry; for readback-tracked dials, `--until` restores
+        // the last CREDITED value rather than an uncredited intermediate or stale chained prior.
+        let credited_prior = if until_iso.is_some() && opts.project.is_none() {
+            self.credited_prior_for_until(canon, entry, &pairs, now)?
+        } else {
+            None
+        };
         let previous_raw = val::map_remove(&mut pairs, canon);
         pairs.push((canon.to_string(), new_val.clone()));
-        timed::record(&mut pairs, canon, &new_val, previous_raw.as_ref(), until_iso.as_deref());
+        timed::record_with_prior(
+            &mut pairs,
+            canon,
+            &new_val,
+            previous_raw.as_ref(),
+            until_iso.as_deref(),
+            credited_prior,
+        );
 
         // Step 1: Append intent row to `settings-changes.jsonl` BEFORE atomic rename
         self.record_ledger_row("set", canon, [old_val.clone(), new_val.clone()], (who, opts.because, opts.project), Some(until_iso.as_deref()))?;
@@ -724,6 +739,107 @@ impl Product {
             out.extend(self.exemption_note(canon, &old_val, &new_val));
         }
         Ok(WriteResult::Wrote { rc: 0, out, err: vec![], version, old_value: old_val, new_value: new_val, until: until_iso })
+    }
+
+    /// Resolve the `--until` restore baseline for `canon` from dial `readback` rows in the
+    /// settings ledger(s). Returns `Ok(None)` when `canon` has no `readback` history (so callers
+    /// keep `timed::record`'s existing carry-forward behavior), `Ok(Some(None))` when the last
+    /// credited value is the shipped default, and `Ok(Some(Some(v)))` for a credited override `v`.
+    fn credited_prior_for_until(
+        &self,
+        canon: &str,
+        entry: &Value,
+        pairs: &[(String, Value)],
+        now: f64,
+    ) -> Result<Option<Option<Value>>, WriteErr> {
+        let mut rows = read_readback_rows(&self.changes_path(), canon, true)?;
+        if let Some(other) = self.other_changes_path() {
+            rows.extend(read_readback_rows(&other, canon, false)?);
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        rows.sort_by(|a, b| a.ts.cmp(&b.ts));
+        let shipped = self.shipped(canon, entry, now);
+        let matches_shipped = |v: &Value| shipped.as_ref().is_some_and(|s| val::py_eq(s, v));
+        if let Some(credited) = rows
+            .iter()
+            .rev()
+            .filter(|r| r.credited)
+            .find_map(|r| self.parse_readback_value(canon, entry, &r.new))
+        {
+            let restored = match credited {
+                ParsedReadback::Default => None,
+                ParsedReadback::Value(v) => (!matches_shipped(&v)).then_some(v),
+            };
+            return Ok(Some(restored));
+        }
+        let previous_raw = pairs.iter().find(|(k, _)| k == canon).map(|(_, v)| v);
+        let previous_record = pairs
+            .iter()
+            .find(|(k, _)| k == timed::RECORDS)
+            .and_then(|(_, v)| v.get(canon));
+        let mut cursor = timed::standing_prior(previous_raw, previous_record).or_else(|| shipped.clone());
+        let as_effective = |p: &ParsedReadback| -> Option<Value> {
+            match p {
+                ParsedReadback::Default => shipped.clone(),
+                ParsedReadback::Value(v) => Some(v.clone()),
+            }
+        };
+        for row in rows.iter().rev() {
+            if !matches!(row.phase.as_str(), "before" | "superseded" | "after") {
+                continue;
+            }
+            let (Some(was), Some(new)) = (
+                self.parse_readback_value(canon, entry, &row.was),
+                self.parse_readback_value(canon, entry, &row.new),
+            ) else {
+                continue;
+            };
+            let new_eff = as_effective(&new);
+            let same = match (&cursor, &new_eff) {
+                (Some(c), Some(n)) => val::py_eq(c, n),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                // A trial read back (`after`, credited or not) whose value still stands is settled: the walk unwinds only trials
+                // cut short or still open, never past a read-back value, so a week of overlapped readbacks cannot unwind a
+                // standing dial to whatever stood before they began.
+                if row.phase == "after" {
+                    break;
+                }
+                cursor = as_effective(&was);
+            }
+        }
+        Ok(Some(cursor.filter(|v| !matches_shipped(v))))
+    }
+
+    fn parse_readback_value(&self, canon: &str, entry: &Value, raw: &Value) -> Option<ParsedReadback> {
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("text");
+        let root = Some(self.state_root.as_path());
+        match raw {
+            Value::Null => None,
+            Value::Str(s) => {
+                let trimmed = s.trim();
+                if matches!(trimmed, "default" | "unset")
+                    && catalog::value_error(canon, raw, entry, root).is_some()
+                {
+                    return Some(ParsedReadback::Default);
+                }
+                let parsed = if matches!(kind, "text" | "choice") {
+                    Value::Str(trimmed.to_string())
+                } else {
+                    super::cli::parse_cli_value(kind, trimmed, false)
+                };
+                catalog::value_error(canon, &parsed, entry, root)
+                    .is_none()
+                    .then_some(ParsedReadback::Value(parsed))
+            }
+            other => catalog::value_error(canon, other, entry, root)
+                .is_none()
+                .then(|| ParsedReadback::Value(other.clone())),
+        }
     }
 
     fn at_default(&self, canon: &str, entry: &Value, value: &Value, opts: &SetOpts<'_>) -> bool {
@@ -1034,6 +1150,88 @@ fn lapses(pairs: &[(String, Value)], now: f64) -> Vec<Lapse> {
         .collect()
 }
 
+#[derive(Clone, Debug)]
+enum ParsedReadback {
+    Default,
+    Value(Value),
+}
+
+struct ReadbackRow {
+    ts: String,
+    phase: String,
+    was: Value,
+    new: Value,
+    credited: bool,
+}
+
+fn read_readback_rows(path: &Path, key: &str, own_ledger: bool) -> Result<Vec<ReadbackRow>, WriteErr> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let file = match fleetd_infra::fs::open_no_follow(path, &mut opts, true) {
+        Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => f,
+        Ok(_) if own_ledger => {
+            return Err(WriteErr::Refused("settings changes ledger is not a regular file".to_string()));
+        }
+        Ok(_) => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if own_ledger => {
+            return Err(WriteErr::Refused(format!("settings changes ledger did not read: {e}")));
+        }
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut out = Vec::new();
+    for line in fleetd_infra::lines::Lines::new(file, 0).text() {
+        let Ok(line) = line else {
+            if own_ledger {
+                return Err(WriteErr::Refused("settings changes ledger did not read".to_string()));
+            }
+            return Ok(Vec::new());
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.contains(key) || !trimmed.contains("readback") {
+            continue;
+        }
+        let Ok(obj) = val::loads_strict(trimmed) else {
+            continue;
+        };
+        if obj.get("key").and_then(Value::as_str) != Some(key) {
+            continue;
+        }
+        let op = obj
+            .get("op")
+            .or_else(|| obj.get("action"))
+            .and_then(Value::as_str);
+        if op != Some("readback") {
+            continue;
+        }
+        let Some(phase) = obj.get("phase").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some([was, new]) = obj.get("change").and_then(val::as_list) else {
+            continue;
+        };
+        let overlap_empty = match obj.get("overlap") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(items)) => items.is_empty(),
+            _ => false,
+        };
+        let in_force_ok = matches!(
+            obj.get("in_force"),
+            None | Some(Value::Null) | Some(Value::Bool(true))
+        );
+        let credited = phase == "after" && overlap_empty && in_force_ok;
+        let ts = obj.get("ts").and_then(Value::as_str).unwrap_or("").to_string();
+        out.push(ReadbackRow {
+            ts,
+            phase: phase.to_string(),
+            was: was.clone(),
+            new: new.clone(),
+            credited,
+        });
+    }
+    Ok(out)
+}
+
 fn read_override_pairs(target: &Path) -> Result<Vec<(String, Value)>, WriteErr> {
     let (existing_doc, read_why) = products::read_file_fresh(target);
     if let Some(w) = read_why {
@@ -1116,7 +1314,7 @@ mod lapse_tests {
 
     const NOW: f64 = 1_800_000_000.0;
 
-    /// `settings get` read its prior; the raw file still said fleet-codex. The lapse writes the clock's revert into the
+    /// `settings get` read its prior; the raw file still said demo-codex. The lapse writes the clock's revert into the
     /// file, one ledger row a key, and leaves a live dose and every plain key as they were.
     #[test]
     fn lapse_writes_each_expired_dose_back_to_its_prior_and_keeps_live_ones() {
@@ -1126,13 +1324,13 @@ mod lapse_tests {
         fs::create_dir_all(&global).unwrap();
         let file = global.join(products::CONFIG);
         fs::write(&file, r#"{
- "seats.integrator_seat": "fleet-codex",
- "console.gauge_every_s": 300,
+ "seats.integrator_seat": "demo-codex",
+ "console.refresh_s": 300,
  "land.meter.seat": "lead-2",
  "gcloop.enabled": true,
  "_settings_until": {
-  "seats.integrator_seat": {"value": "fleet-codex", "until": "2026-11-29T17:00:00Z", "prior": "cred-steward-seat-next", "prior_present": true},
-  "console.gauge_every_s": {"value": 300, "until": 1795000000.0, "prior": null, "prior_present": false},
+  "seats.integrator_seat": {"value": "demo-codex", "until": "2026-11-29T17:00:00Z", "prior": "cred-steward-seat-next", "prior_present": true},
+  "console.refresh_s": {"value": 300, "until": 1795000000.0, "prior": null, "prior_present": false},
   "land.meter.seat": {"value": "lead-2", "until": 1900000000.0, "prior": "lead-1", "prior_present": true}
  }
 }
@@ -1143,8 +1341,8 @@ mod lapse_tests {
         let would = product.lapse_expired(NOW, false).unwrap();
         let mut keys: Vec<&str> = would.iter().map(|l| l.key.as_str()).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["console.gauge_every_s", "seats.integrator_seat"]);
-        assert!(fs::read_to_string(&file).unwrap().contains("fleet-codex"), "a report-only lapse writes nothing");
+        assert_eq!(keys, ["console.refresh_s", "seats.integrator_seat"]);
+        assert!(fs::read_to_string(&file).unwrap().contains("demo-codex"), "a report-only lapse writes nothing");
 
         let done = product.lapse_expired(NOW, true).unwrap();
         assert_eq!(done.len(), 2);
@@ -1152,19 +1350,19 @@ mod lapse_tests {
         assert!(why.is_none());
         let doc = doc.unwrap();
         assert_eq!(doc.get("seats.integrator_seat"), Some(&Value::Str("cred-steward-seat-next".into())));
-        assert!(doc.get("console.gauge_every_s").is_none(), "a dose that replaced nothing leaves the file");
+        assert!(doc.get("console.refresh_s").is_none(), "a dose that replaced nothing leaves the file");
         assert_eq!(doc.get("land.meter.seat"), Some(&Value::Str("lead-2".into())), "a live dose stands");
         assert_eq!(doc.get("gcloop.enabled"), Some(&Value::Bool(true)));
         let records = doc.get(timed::RECORDS).unwrap();
         assert!(records.get("land.meter.seat").is_some() && records.get("seats.integrator_seat").is_none()
-            && records.get("console.gauge_every_s").is_none());
+            && records.get("console.refresh_s").is_none());
         assert_eq!(product.lookup_at("seats.integrator_seat", None, NOW).map(|(v, _)| v), read_before,
             "the lapse changes no value the store's read answers");
 
         let ledger = fs::read_to_string(product.changes_path()).unwrap();
         let rows: Vec<&str> = ledger.lines().filter(|l| l.contains("\"lapse\"")).collect();
         assert_eq!(rows.len(), 2, "{ledger}");
-        assert!(rows.iter().any(|r| r.contains("seats.integrator_seat") && r.contains("fleet-codex") && r.contains("cred-steward-seat-next")));
+        assert!(rows.iter().any(|r| r.contains("seats.integrator_seat") && r.contains("demo-codex") && r.contains("cred-steward-seat-next")));
 
         assert!(product.lapse_expired(NOW, true).unwrap().is_empty(), "a second pass finds nothing");
         let _ = fs::remove_dir_all(&d);

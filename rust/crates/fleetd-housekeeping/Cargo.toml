@@ -6,6 +6,7 @@ license.workspace = true
 autotests = false
 description = "Current Duty 13: GC, health, diagnostics, watchers, and operational housekeeping."
 
+# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-chat = { path = "../fleetd-chat" }

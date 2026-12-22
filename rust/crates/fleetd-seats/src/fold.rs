@@ -1206,6 +1206,9 @@ pub struct FoldKnobs {
     pub collapse_after_s: Option<i64>,
     pub beacon_patterns: Option<Vec<String>>,
     pub journal_dir: Option<String>,
+    /// `compaction.fold_source_tail_bytes`: when set and positive, a source longer than this folds from its last this
+    /// many bytes, cut at a line boundary, instead of the whole file (an over-bound fold's window; `None` folds whole).
+    pub source_tail_bytes: Option<u64>,
 }
 
 impl FoldKnobs {
@@ -1234,6 +1237,11 @@ impl FoldKnobs {
             ),
             Some(v) => return Err(format!("the job's knobs.beacon_patterns is not a list: {v}")),
         };
+        let source_tail_bytes = match whole("source_tail_bytes")? {
+            Some(n) if n >= 0 => u64::try_from(n).ok(),
+            Some(n) => return Err(format!("the job's knobs.source_tail_bytes is negative: {n}")),
+            None => None,
+        };
         let journal_dir = match job.pointer("/knobs/journal_dir") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
@@ -1246,6 +1254,7 @@ impl FoldKnobs {
             collapse_after_s: whole("collapse_after_s")?,
             beacon_patterns,
             journal_dir,
+            source_tail_bytes,
         })
     }
 
@@ -1889,6 +1898,19 @@ pub fn source_session(recs: &[(i64, Value)]) -> Option<String> {
         }
         Some(sid.to_owned())
     })
+}
+
+/// Whether a transcript record speaks for a session other than `source`: its own `sessionId` decides.
+pub fn foreign_session(d: &Value, source: &str) -> bool {
+    let claim = match d.get("sessionId") {
+        None | Some(Value::Null) => d.get("session_id"),
+        own => own,
+    };
+    match claim {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => s != source,
+        Some(_) => true,
+    }
 }
 
 /// The added-record counters `history` reports.
@@ -3402,6 +3424,103 @@ fn scheduled_job_id(text: &str) -> Option<String> {
     None
 }
 
+/// One session timer a Claude Code session holds armed: the CronCreate input that arms it again (`cron`, `prompt` and
+/// `recurring`, verbatim) and its job id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmedTimer {
+    pub id: String,
+    pub cron: String,
+    pub prompt: String,
+    pub recurring: bool,
+}
+
+/// The session timers (CronCreate jobs) still armed at the end of `hist`, a Claude Code transcript's records in order, for a relaunch to name (crate::duty::relaunch `stopped_timers`).
+///
+/// Claude Code's own `session_cron_carry` attachment, written at every compaction, after a CronCreate and at the exit,
+/// lists the jobs live when it was written (`{id, cron, prompt, recurring, createdAt, maxAgeMs}`). The newest one is the
+/// base; after it a CronCreate's result arms a job (its `toolUseResult.id`, else the id in its text), a CronDelete ends
+/// it, and a fire (`scheduled_task_fire`, a `turnOrigin: scheduled` turn) spends a one-shot (`recurring: false`). With
+/// no carry the whole of `hist` is walked. A durable job (`durable: true`) lives in the project's
+/// .claude/scheduled_tasks.json and survives a restart, so it is never named; a recurring job past its `maxAgeMs` from
+/// its `createdAt` (`now_ms`; 0 = never) has ended by Claude Code's own age bound and is not named either.
+pub fn armed_timers(hist: &[(i64, Value)], now_ms: i64) -> Vec<ArmedTimer> {
+    let number = |v: Option<&Value>| v.and_then(Value::as_f64).map_or(0, |n| n as i64);
+    let carried = |d: &Value| -> Option<Vec<Value>> {
+        let a = get(d, "attachment").filter(|_| get_str(d, "type") == Some("attachment"))?;
+        match (get_str(a, "type"), get(a, "tasks")) {
+            (Some("session_cron_carry"), Some(Value::Array(tasks))) => Some(tasks.clone()),
+            _ => None,
+        }
+    };
+    // (the timer, its createdAt ms, its maxAgeMs)
+    let mut jobs: Vec<(ArmedTimer, i64, i64)> = Vec::new();
+    let base = hist.iter().rposition(|(_, d)| carried(d).is_some());
+    for t in base.and_then(|at| carried(&hist[at].1)).unwrap_or_default() {
+        let (Some(id), Some(cron)) = (get_str(&t, "id"), get_str(&t, "cron")) else { continue };
+        if get(&t, "durable") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        let timer = ArmedTimer {
+            id: id.to_owned(),
+            cron: cron.to_owned(),
+            prompt: get_str(&t, "prompt").unwrap_or("").to_owned(),
+            recurring: get(&t, "recurring") != Some(&Value::Bool(false)),
+        };
+        jobs.push((timer, number(get(&t, "createdAt")), number(get(&t, "maxAgeMs"))));
+    }
+    let mut creates: HashMap<String, Value> = HashMap::new();
+    for (_, d) in &hist[base.map_or(0, |at| at + 1)..] {
+        if let Some(Value::Array(c)) = content(d) {
+            for b in c {
+                match (get_str(b, "type"), get_str(b, "name")) {
+                    (Some("tool_use"), Some("CronCreate")) => {
+                        if let Some(id) = get_str(b, "id") {
+                            creates.insert(id.to_owned(), get(b, "input").cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                    (Some("tool_use"), Some("CronDelete")) => {
+                        if let Some(jid) = get(b, "input").and_then(|i| get_str(i, "id")) {
+                            jobs.retain(|(j, _, _)| j.id != jid);
+                        }
+                    }
+                    (Some("tool_result"), _) => {
+                        let Some(inp) = get_str(b, "tool_use_id").and_then(|t| creates.remove(t)) else { continue };
+                        let tur = get(d, "toolUseResult").filter(|t| is_obj(t));
+                        let field = |k: &str| tur.and_then(|t| get(t, k)).or_else(|| get(&inp, k));
+                        if field("durable") == Some(&Value::Bool(true)) {
+                            continue;
+                        }
+                        let job = tur.and_then(|t| get_str(t, "id")).map(str::to_owned)
+                            .or_else(|| scheduled_job_id(&text_of(get(b, "content").unwrap_or(&Value::Null))));
+                        let (Some(id), Some(cron)) = (job, get_str(&inp, "cron")) else { continue };
+                        jobs.retain(|(j, _, _)| j.id != id);
+                        let timer = ArmedTimer {
+                            id,
+                            cron: cron.to_owned(),
+                            prompt: get_str(&inp, "prompt").unwrap_or("").to_owned(),
+                            recurring: field("recurring") != Some(&Value::Bool(false)),
+                        };
+                        jobs.push((timer, epoch_ms(get_str(d, "timestamp")), number(tur.and_then(|t| get(t, "maxAgeMs")))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let fired = match (get_str(d, "type"), get_str(d, "subtype")) {
+            (Some("system"), Some("scheduled_task_fire")) => get_str(d, "taskId"),
+            (Some("user"), _) if get_str(d, "turnOrigin") == Some("scheduled") => get_str(d, "scheduledTaskId"),
+            _ => None,
+        };
+        if let Some(fired) = fired {
+            jobs.retain(|(j, _, _)| j.recurring || j.id != fired);
+        }
+    }
+    jobs.into_iter()
+        .filter(|(_, born, max_age)| *max_age <= 0 || *born <= 0 || born.saturating_add(*max_age) > now_ms)
+        .map(|(t, _, _)| t)
+        .collect()
+}
+
 
 /// One fold rung: the knobs a targeted fold tries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4853,13 +4972,8 @@ impl Fold {
         let (mut hist, walk) =
             if rereads { history(&self.recs, Some(&self.src))? } else { history_take(&mut self.recs, Some(&self.src))? };
         if !self.src.is_empty() {
-            let foreign = |d: &Value, key: &str| match d.get(key) {
-                None | Some(Value::Null) => false,
-                Some(Value::String(s)) => s != &self.src,
-                Some(_) => true,
-            };
             for (line, d) in &hist {
-                if foreign(d, "sessionId") || foreign(d, "session_id") {
+                if foreign_session(d, &self.src) {
                     return Err(refused(format!(
                         "fold source has a different session ID at source line {line}"
                     )));

@@ -635,3 +635,548 @@ fn file_write_dedups_per_call_ffi_facts_on_multipath_bash_and_edit() {
         "file_write 6-target Bash made too many duplicate FFI fact calls: total={total_reads} realpath={rp_reads} stat={st_reads}"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn thread_rchar() -> u64 {
+    fleetd_infra::proc::thread_read_bytes().expect("read /proc/thread-self/io rchar")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hook_policy_pretool_repeat_turn_door_bounded_rchar() {
+    use crate::chains::ChainConfig;
+    use crate::duty::{HooksDuty, HooksDutyConfig};
+    use fleetd_infra::duty::{Call as DutyCall, Duty, Roster};
+    use std::io::Write as _;
+    use std::time::Instant;
+
+    struct NoRoster;
+    impl Roster for NoRoster {
+        fn known(&self, _name: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    let root = scratch("hookpolicy-turndoor-rchar");
+    let rules_dir = root.join("rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+    let sid = "sess-td-rchar-1";
+    let tpath = root.join(format!("{sid}.jsonl"));
+
+    // Build a ~600 KiB clean Claude transcript with promptId "pid-td-1" near the start.
+    let mut f = File::create(&tpath).unwrap();
+    let prompt_row = json!({
+        "type": "user",
+        "sessionId": sid,
+        "promptId": "pid-td-1",
+        "uuid": "uuid-prompt-1",
+        "turnOrigin": "human",
+        "promptSource": "typed",
+        "message": { "role": "user", "content": "just a normal coding question" }
+    });
+    writeln!(f, "{prompt_row}").unwrap();
+    let filler = "x".repeat(4000);
+    for i in 0..140 {
+        let row = json!({
+            "type": "assistant",
+            "sessionId": sid,
+            "uuid": format!("u-init-{i}"),
+            "content": filler
+        });
+        writeln!(f, "{row}").unwrap();
+    }
+    f.flush().unwrap();
+
+    let mut chain = ChainConfig::for_global(&root);
+    fs::write(
+        rules_dir.join("noop.ts"),
+        "export const descriptor = { id: \"noop\", events: [\"PreToolUse\"], phase: \"judge\", cost: \"cheap\", facts: [], effects: [] };\nexport function judge(_call: any, _host: any) { return { kind: \"abstain\" }; }\n",
+    )
+    .unwrap();
+    chain.rules_dir = Some(rules_dir);
+    chain.rungs = vec!["noop".into()];
+    let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).expect("open HooksDuty");
+
+    let make_req = |tool_id: &str| -> Map<String, Value> {
+        let mut req = Map::new();
+        req.insert("event".into(), json!("PreToolUse"));
+        req.insert("env".into(), json!({"FLEET_CHAT_NAME": "seat-td"}));
+        req.insert(
+            "payload".into(),
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": sid,
+                "prompt_id": "pid-td-1",
+                "transcript_path": tpath.to_string_lossy(),
+                "tool_name": "Bash",
+                "tool_use_id": tool_id,
+                "tool_input": { "command": "echo hi" },
+                "cwd": root.to_string_lossy(),
+            }),
+        );
+        req
+    };
+
+    // Cold call #1 warms the prompt lookup for pid-td-1.
+    let req0 = make_req("tool-0");
+    let call0 = DutyCall {
+        op: "hook.policy",
+        request: &req0,
+        caller: None,
+        roster: &NoRoster,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    let ans0 = duty.call(&call0).expect("warm PreToolUse");
+    assert!(ans0.get("action").is_some());
+
+    // Now simulate 4 subsequent guarded PreToolUse calls in the SAME turn, each after ~250 KiB
+    // of tool output was appended to the transcript (~1 MiB appended total).
+    let mut total_rchar = 0u64;
+    let big_pad = "y".repeat(25_000);
+    for step in 1..=4 {
+        {
+            let mut af = File::options().append(true).open(&tpath).unwrap();
+            for j in 0..10 {
+                let row = json!({
+                    "type": "tool_result",
+                    "sessionId": sid,
+                    "uuid": format!("u-app-{step}-{j}"),
+                    "output": big_pad
+                });
+                writeln!(af, "{row}").unwrap();
+            }
+            af.flush().unwrap();
+        }
+        let req = make_req(&format!("tool-{step}"));
+        let call = DutyCall {
+            op: "hook.policy",
+            request: &req,
+            caller: None,
+            roster: &NoRoster,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let r0 = thread_rchar();
+        let ans = duty.call(&call).expect("repeat PreToolUse");
+        total_rchar += thread_rchar().saturating_sub(r0);
+        assert!(ans.get("action").is_some());
+    }
+
+    eprintln!("MEASURE hook_policy_pretool_repeat_turn_door_rchar={total_rchar} B (appended ~1 MiB across 4 calls)");
+    assert!(
+        total_rchar < 64 * 1024,
+        "4 repeat PreToolUse calls in the same turn must verify only the prompt line via PROMPT_MEMO (< 64 KiB rchar), got {total_rchar} B"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hook_policy_agy_preinvocation_checkpoint_bounded_rchar() {
+    use crate::chains::ChainConfig;
+    use crate::duty::{HooksDuty, HooksDutyConfig};
+    use fleetd_infra::duty::{Call as DutyCall, Duty, Roster};
+    use std::io::Write as _;
+    use std::time::Instant;
+
+    struct NoRoster;
+    impl Roster for NoRoster {
+        fn known(&self, _name: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    let root = scratch("hookpolicy-agy-cp-rchar");
+    let rules_dir = root.join("rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+
+    // Main AGY transcript > 4 MiB (5 MiB) with a CHECKPOINT near the tail.
+    let main_conv = "conv-main-agy-1";
+    let main_logs = root.join("brain").join(main_conv).join(".system_generated").join("logs");
+    fs::create_dir_all(&main_logs).unwrap();
+    let main_tpath = main_logs.join("transcript.jsonl");
+    {
+        let mut f = File::create(&main_tpath).unwrap();
+        let pad = "a".repeat(16_000);
+        for i in 0..310 {
+            let row = json!({
+                "step_index": i,
+                "type": "MODEL_OUTPUT",
+                "content": pad
+            });
+            writeln!(f, "{row}").unwrap();
+        }
+        let cp = json!({
+            "step_index": 310,
+            "type": "CHECKPOINT",
+            "content": "compacted"
+        });
+        writeln!(f, "{cp}").unwrap();
+        let last = json!({
+            "step_index": 311,
+            "type": "MODEL_OUTPUT",
+            "content": "continuing work"
+        });
+        writeln!(f, "{last}").unwrap();
+        f.flush().unwrap();
+    }
+
+    // Subagent AGY transcript > 4 MiB (5 MiB) — must NEVER be read by agy_wake_checkpoint_carry.
+    let sub_conv = "conv-sub-agy-1";
+    let sub_logs = root.join("brain").join(sub_conv).join(".system_generated").join("logs");
+    fs::create_dir_all(&sub_logs).unwrap();
+    let sub_tpath = sub_logs.join("transcript.jsonl");
+    {
+        let mut f = File::create(&sub_tpath).unwrap();
+        let pad = "b".repeat(16_000);
+        for i in 0..310 {
+            let row = json!({
+                "step_index": i,
+                "type": "MODEL_OUTPUT",
+                "content": pad
+            });
+            writeln!(f, "{row}").unwrap();
+        }
+        f.flush().unwrap();
+    }
+
+    // Mark checkpoint agy:310 already consumed so agy_checkpoint_carry does not run owners::capture.
+    let pc_dir = root.join(".state").join("powercompact");
+    fs::create_dir_all(&pc_dir).unwrap();
+    fs::write(
+        pc_dir.join(format!("{main_conv}.consumed.json")),
+        json!({"seen": ["agy:310"], "last_at": 1000.0}).to_string(),
+    )
+    .unwrap();
+
+    let mut chain = ChainConfig::for_global(&root);
+    chain.rules_dir = None;
+    chain.config_state = crate::chains::ConfigState::Configured;
+    chain.settings.insert("hooks.agy_wake_pinned".into(), json!(false));
+    let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).expect("open HooksDuty");
+
+    // 1. Subagent agy:PreInvocation must skip checkpoint scan altogether (< 32 KiB, NOT 4 MiB!).
+    let mut sub_req = Map::new();
+    sub_req.insert("event".into(), json!("agy:PreInvocation"));
+    sub_req.insert("env".into(), json!({"FLEET_CHAT_NAME": "seat-agy", "FLEET_POWER_COMPACT": "1"}));
+    sub_req.insert(
+        "payload".into(),
+        json!({
+            "conversationId": sub_conv,
+            "invocationNum": 1,
+            "agent_id": "sub-worker-1",
+            "transcriptPath": sub_tpath.to_string_lossy(),
+        }),
+    );
+    let sub_call = DutyCall {
+        op: "hook.policy",
+        request: &sub_req,
+        caller: None,
+        roster: &NoRoster,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    let r0 = thread_rchar();
+    let sub_ans = duty.call(&sub_call).expect("subagent agy:PreInvocation");
+    let sub_rchar = thread_rchar().saturating_sub(r0);
+    assert!(sub_ans.get("action").is_some());
+    eprintln!("MEASURE agy_subagent_preinvocation_rchar={sub_rchar} B");
+    assert!(
+        sub_rchar < 32 * 1024,
+        "subagent agy:PreInvocation must not scan 4 MiB transcript for carry (< 32 KiB rchar), got {sub_rchar} B"
+    );
+
+    // 2. Main opening agy:PreInvocation (invocationNum: 0, unrouted because last row is MODEL_OUTPUT)
+    //    with CHECKPOINT in the last 64 KiB: progressive scan must avoid a cold 4 MiB read!
+    let mut open_req = Map::new();
+    open_req.insert("event".into(), json!("agy:PreInvocation"));
+    open_req.insert("env".into(), json!({"FLEET_CHAT_NAME": "seat-agy", "FLEET_POWER_COMPACT": "1"}));
+    open_req.insert(
+        "payload".into(),
+        json!({
+            "conversationId": main_conv,
+            "invocationNum": 0,
+            "transcriptPath": main_tpath.to_string_lossy(),
+        }),
+    );
+    let open_call = DutyCall {
+        op: "hook.policy",
+        request: &open_req,
+        caller: None,
+        roster: &NoRoster,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    let r1 = thread_rchar();
+    let open_ans = duty.call(&open_call).expect("opening agy:PreInvocation");
+    let open_rchar = thread_rchar().saturating_sub(r1);
+    assert!(open_ans.get("action").is_some());
+    eprintln!("MEASURE agy_opening_preinvocation_rchar={open_rchar} B");
+    assert!(
+        open_rchar < 256 * 1024,
+        "opening agy:PreInvocation with CHECKPOINT in last 64 KiB must not read 4 MiB (< 256 KiB rchar), got {open_rchar} B"
+    );
+
+    // 3. Repeat unchanged + small-append agy:PreInvocation calls must stay bounded.
+    let mut repeat_rchar = 0u64;
+    for inv in 1..=5 {
+        if inv > 2 {
+            let mut af = File::options().append(true).open(&main_tpath).unwrap();
+            let row = json!({
+                "step_index": 311 + inv,
+                "type": "MODEL_OUTPUT",
+                "content": "step output"
+            });
+            writeln!(af, "{row}").unwrap();
+            af.flush().unwrap();
+        }
+        let mut req = Map::new();
+        req.insert("event".into(), json!("agy:PreInvocation"));
+        req.insert("env".into(), json!({"FLEET_CHAT_NAME": "seat-agy", "FLEET_POWER_COMPACT": "1"}));
+        req.insert(
+            "payload".into(),
+            json!({
+                "conversationId": main_conv,
+                "invocationNum": inv,
+                "transcriptPath": main_tpath.to_string_lossy(),
+            }),
+        );
+        let call = DutyCall {
+            op: "hook.policy",
+            request: &req,
+            caller: None,
+            roster: &NoRoster,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let rb = thread_rchar();
+        let ans = duty.call(&call).expect("repeat agy:PreInvocation");
+        repeat_rchar += thread_rchar().saturating_sub(rb);
+        assert!(ans.get("action").is_some());
+    }
+    eprintln!("MEASURE agy_repeat_5_preinvocations_rchar={repeat_rchar} B");
+    assert!(
+        repeat_rchar < 64 * 1024,
+        "5 repeat agy:PreInvocation calls must stay bounded (< 64 KiB rchar), got {repeat_rchar} B"
+    );
+
+    // 4. Verify live invalidation: appending a newer CHECKPOINT step is detected immediately!
+    {
+        let mut af = File::options().append(true).open(&main_tpath).unwrap();
+        let new_cp = json!({
+            "step_index": 320,
+            "type": "CHECKPOINT",
+            "content": "compacted again"
+        });
+        writeln!(af, "{new_cp}").unwrap();
+        af.flush().unwrap();
+    }
+    let mut cp_payload = Map::new();
+    cp_payload.insert("transcriptPath".into(), json!(main_tpath.to_string_lossy()));
+    let obs = crate::adapters::agy_transcript_checkpoint(&cp_payload);
+    assert!(
+        matches!(
+            obs,
+            Some(crate::adapters::AgyTranscriptCheckpoint::Read {
+                latest_checkpoint: Some(320),
+                latest_step: Some(320),
+                truncated: true,
+                ..
+            })
+        ),
+        "appended CHECKPOINT 320 must be detected immediately by incremental cache, got {obs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn chatdelivery_discharge_large_room_avoids_offset_zero_thrash() {
+    use crate::chatdelivery::{answer, Boundary, BoundaryOutcome, BoundaryPass, ChatBoundary, ChatSeam, RULE};
+    use crate::host::{Fault, RuleAnswer, RuleVerdict};
+    use fleetd_chat::store::ChatStore;
+    use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    struct TailWindowStub {
+        chat_dir: PathBuf,
+        global_dir: PathBuf,
+        room: String,
+    }
+    impl ChatBoundary for TailWindowStub {
+        fn chat_dir(&self) -> &Path {
+            &self.chat_dir
+        }
+        fn state_root(&self) -> Option<&Path> {
+            Some(&self.global_dir)
+        }
+        fn seen(&self, seat: &str) -> PathBuf {
+            self.chat_dir.join(format!("{seat}.seen"))
+        }
+        fn pass(&self, ask: &crate::chatdelivery::BoundaryAsk<'_>) -> BoundaryPass {
+            let store = ChatStore::new(&self.chat_dir, &self.global_dir);
+            let cur = fleetd_chat::cursor::checked(&store, &self.room, ask.seat, ask.session, false)
+                .0
+                .unwrap_or_else(|| json!({"off": 0}));
+            let _ = fleetd_chat::delivery::window(&store, &self.room, &cur, None);
+            BoundaryPass {
+                outcome: BoundaryOutcome::Quiet,
+                seen: self.seen(ask.seat),
+                moves: Vec::new(),
+                quiet_until: None,
+            }
+        }
+        fn spend(&self, _: &[Value]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let root = scratch("chatdelivery-discharge-thrash");
+    let chat_dir = root.join("chat");
+    fs::create_dir_all(&chat_dir).unwrap();
+    let room = "bus";
+    let room_path = chat_dir.join(format!("{room}.jsonl"));
+    {
+        let mut f = File::create(&room_path).unwrap();
+        let pad = "m".repeat(1200);
+        for i in 0..1300 {
+            let row = json!({
+                "id": format!("row{i:05}abcdef12"),
+                "ts": "2026-12-20T12:00:00Z",
+                "from": "peer",
+                "text": format!("msg {i} {pad}")
+            });
+            writeln!(f, "{row}").unwrap();
+        }
+        f.flush().unwrap();
+    }
+    let meta = fs::metadata(&room_path).unwrap();
+    let file_size = meta.len();
+    assert!(file_size > 1_500_000, "fixture room must exceed 1.5 MiB, got {file_size}");
+
+    // Place both delivery and wake cursors at EOF (settled state right after fleet chat read).
+    let store = ChatStore::new(&chat_dir, &root);
+    let eof_cur = fleetd_chat::cursor::state(
+        meta.dev(),
+        meta.ino(),
+        file_size,
+        Some("row01299abcdef12"),
+        None,
+        true,
+        file_size,
+        fleetd_chat::cursor::Anchor::Key("row01299abcdef12"),
+    );
+    let eof_val = Value::Object(eof_cur);
+    let deliv_path = fleetd_chat::cursor::cursor_path(&store, room, "seat-a", Some("sess-1"), false);
+    let wake_path = fleetd_chat::cursor::cursor_path(&store, room, "seat-a", Some("sess-1"), true);
+    fs::create_dir_all(deliv_path.parent().unwrap()).unwrap();
+    fleetd_chat::cursor::write_image(&deliv_path, &eof_val).unwrap();
+    fleetd_chat::cursor::write_image(&wake_path, &eof_val).unwrap();
+
+    // Also test 1 row behind EOF (unread tail): discharge must read from delivery_cur, not offset 0.
+    let tail_off = file_size;
+    {
+        let mut f = File::options().append(true).open(&room_path).unwrap();
+        let last_row = json!({
+            "id": "deadbeef12345678",
+            "ts": "2026-12-20T12:00:05Z",
+            "from": "peer",
+            "text": "final ask"
+        });
+        writeln!(f, "{last_row}").unwrap();
+        f.flush().unwrap();
+    }
+    assert!(tail_off > 1_500_000);
+
+    let seam = ChatSeam(Arc::new(TailWindowStub {
+        chat_dir: chat_dir.clone(),
+        global_dir: root.clone(),
+        room: room.to_string(),
+    }));
+
+    let mut payload = Map::new();
+    payload.insert("tool_name".into(), json!("Bash"));
+    payload.insert("session_id".into(), json!("sess-1"));
+    payload.insert("tool_input".into(), json!({"command": format!("fleet chat read --room {room}")}));
+    payload.insert(
+        "tool_response".into(),
+        json!({"stdout": "[1] cafebabe 2026-12-20 12:00 peer: other row\n", "stderr": ""}),
+    );
+    let boundary = Boundary {
+        seat: Some("seat-a"),
+        harness: Some("sess-1"),
+        session: Some("sess-1"),
+        cwd: None,
+        sidechain: false,
+        key_file: None,
+        rest: Ok(None),
+        held: false,
+        global_dir: &root,
+        now: 1000.0,
+        payload: Some(&payload),
+        tool_use_id: Some("tu-1"),
+    };
+
+    // Warm once.
+    let mut ans0 = RuleAnswer {
+        id: RULE.into(),
+        verdict: RuleVerdict::CannotDecide {
+            why: "not_moved:chat-delivery.owed".into(),
+            fault: Fault::Rule,
+        },
+        effects: Vec::new(),
+    };
+    answer(&seam, &boundary, &mut ans0);
+
+    // 5 repeat PostToolUse calls with fleet chat read output must NOT re-read 512 KiB from offset 0.
+    let r0 = thread_rchar();
+    for _ in 0..5 {
+        let mut ans = RuleAnswer {
+            id: RULE.into(),
+            verdict: RuleVerdict::CannotDecide {
+                why: "not_moved:chat-delivery.owed".into(),
+                fault: Fault::Rule,
+            },
+            effects: Vec::new(),
+        };
+        answer(&seam, &boundary, &mut ans);
+    }
+    let delta = thread_rchar().saturating_sub(r0);
+    eprintln!("MEASURE chatdelivery_discharge_5_repeat_rchar={delta} B (room_len={file_size} B)");
+    assert!(
+        delta < 128 * 1024,
+        "5 repeat chatdelivery::answer discharge calls on a 1.5 MiB room must not thrash offset-0 512 KiB reads (< 128 KiB rchar), got {delta} B"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn editcheck_deliver_skips_findings_read_when_cursor_caught_up() {
+    let root = scratch("editcheck-deliver-rchar");
+    let sid = "sess-ec-1";
+    let sd = crate::settle::session_dir(&root, sid);
+    fs::create_dir_all(&sd).unwrap();
+    let findings = sd.join("editcheck-findings.jsonl");
+    let body = "{\"file\":\"/tmp/a.rs\",\"line\":1,\"msg\":\"err\"}\n".repeat(12_000);
+    fs::write(&findings, &body).unwrap();
+    fs::write(sd.join("editcheck-delivered"), body.len().to_string()).unwrap();
+
+    let mut payload = Map::new();
+    payload.insert("session_id".into(), json!(sid));
+
+    let r0 = thread_rchar();
+    for _ in 0..10 {
+        let mut notes = Vec::new();
+        let mut after = Vec::new();
+        crate::editcheck::deliver(&root, &payload, &mut notes, &mut after);
+        assert!(notes.is_empty());
+        assert!(after.is_empty());
+    }
+    let delta = thread_rchar().saturating_sub(r0);
+    eprintln!("MEASURE editcheck_deliver_10_caught_up_rchar={delta} B (findings_len={} B)", body.len());
+    assert!(
+        delta < 32 * 1024,
+        "10 caught-up editcheck::deliver calls must not re-read findings.jsonl (< 32 KiB rchar), got {delta} B"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

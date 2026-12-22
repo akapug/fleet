@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::release_follow_rehearse::{self, RevertRehearsal, RevertRehearsalSettings};
 use crate::release_follow_repin::{self, LandRepin, LandRepinSettings};
-use crate::release_follow_watch::{self, Baseline, Sample, Verdict, Watch, WatchSettings};
+use crate::release_follow_watch::{self, Baseline, Sample, Verdict, Watch, WatchOutcome, WatchSettings};
 use crate::releaselag::FollowFact;
 pub use crate::route_unit_install::{
     pinned_release_units, stale_resident_daemons_in, PinnedReleaseUnit, StaleResidentDaemon,
@@ -94,6 +95,9 @@ pub struct ReleaseFollowerSettings {
     /// The land driver's step (`release.follow.land_repin*`, crate::release_follow_repin); off when absent.
     #[serde(default = "LandRepinSettings::off")]
     pub land_repin: LandRepinSettings,
+    /// The revert rehearsal of the live release (`release.follow.revert_rehearsal`, crate::release_follow_rehearse); off when absent.
+    #[serde(default = "RevertRehearsalSettings::off")]
+    pub revert_rehearsal: RevertRehearsalSettings,
     #[serde(default)]
     pub fab_home: Option<PathBuf>,
 }
@@ -184,7 +188,7 @@ pub fn build_min_core_speed(fab_home: Option<&Path>, global: &Path) -> f64 {
 const RENDER_TIMEOUT_KEY: &str = "deploy.render_timeout_s";
 
 /// One fleet setting folded over the shipped catalog in `global`.
-fn fleet_setting(global: &Path, key: &str) -> Option<serde_json::Value> {
+pub(crate) fn fleet_setting(global: &Path, key: &str) -> Option<serde_json::Value> {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
     Product::fleet(global, None, Catalog::shipped_fleet_arc())
         .lookup(key, None)
@@ -237,7 +241,10 @@ pub fn install(s: &ReleaseFollowerSettings, host: &mut dyn Host, release: &Path)
     write_units(s, &want)?;
     let timer_unit = format!("{UNIT_BASE}.timer");
     let lag_timer = format!("{LAG_UNIT_BASE}.timer");
-    for words in [vec!["systemctl", "--user", "daemon-reload"], vec!["systemctl", "--user", "enable", "--now", timer_unit.as_str(), lag_timer.as_str()]] {
+    let (follow_service, lag_service) = (format!("{UNIT_BASE}.service"), format!("{LAG_UNIT_BASE}.service"));
+    // The services are enabled without --now: that links their alias names and starts no tick.
+    for words in [vec!["systemctl", "--user", "daemon-reload"], vec!["systemctl", "--user", "enable", "--now", timer_unit.as_str(), lag_timer.as_str()],
+        vec!["systemctl", "--user", "enable", follow_service.as_str(), lag_service.as_str()]] {
         ok(host, &words, &s.unit_dir).map_err(|e| format!("{}: {e}", words.join(" ")))?;
     }
     point_live(&s.estate_root, &sha)?;
@@ -545,52 +552,42 @@ pub trait Host {
         None
     }
 
+    // The front's process, which only a real host reads from /proc: no default bodies. A default here answered a fixture's
+    // made-up pid from whatever process of the box held it (land gate job_a25a8b4627b265eaf9703a8f). A host with no front
+    // process says so with [`front_process!`](crate::front_process).
     /// Prove the ready record and running image belong to the same process incarnation.
-    fn front_ready(&mut self, phase: &Path, pid: u32, exe: &Path) -> Result<(i64, String), String> {
-        use std::os::unix::fs::MetadataExt;
-        #[derive(Deserialize)]
-        struct Ready { pid: u32, start_ticks: i64, boot_id: String, phase: String }
-        let start = fleetd_infra::proc::process_starttime(pid).ok_or_else(|| format!("pid {pid} has no readable start tick"))?;
-        let boot = boot_id()?;
-        let record: Ready = serde_json::from_slice(&fleetd_infra::fs::read_regular(phase).map_err(|e| format!("{}: {e}", phase.display()))?)
-            .map_err(|e| format!("{}: {e}", phase.display()))?;
-        let running = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(|e| format!("pid {pid} executable: {e}"))?;
-        let wanted = std::fs::metadata(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-        if record.pid != pid || record.start_ticks != start || record.boot_id != boot || record.phase != "ready"
-            || (running.dev(), running.ino()) != (wanted.dev(), wanted.ino())
-            || fleetd_infra::proc::process_starttime(pid) != Some(start)
-        {
-            return Err(format!("pid {pid} is not a ready instance of {}", exe.display()));
-        }
-        Ok((start, boot))
-    }
-
+    fn front_ready(&mut self, phase: &Path, pid: u32, exe: &Path) -> Result<(i64, String), String>;
     /// A PID reuse or reboot is not the old process. An unread live PID is not proof of drain.
-    fn front_gone(&mut self, pid: u32, start_ticks: i64, boot: &str) -> Result<bool, String> {
-        if boot_id()? != boot { return Ok(true); }
-        match fleetd_infra::proc::process_starttime(pid) {
-            Some(start) => Ok(start != start_ticks),
-            None => match std::fs::symlink_metadata(format!("/proc/{pid}")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-                _ => Err(format!("cannot establish whether pid {pid} drained")),
-            },
-        }
-    }
-
-    fn running_image(&mut self, pid: u32) -> Result<String, String> {
-        fleetd_infra::crypto::sha256_file(Path::new(&format!("/proc/{pid}/exe"))).map_err(|e| format!("pid {pid} image: {e}"))
-    }
-
-    /// The executable process `pid` runs (`/proc/<pid>/exe`), or None when it does not read.
-    fn exe_of(&mut self, pid: u32) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
-    }
+    fn front_gone(&mut self, pid: u32, start_ticks: i64, boot: &str) -> Result<bool, String>;
+    /// The sha256 of the image process `pid` runs.
+    fn running_image(&mut self, pid: u32) -> Result<String, String>;
+    /// The executable process `pid` runs, or None when it does not read.
+    fn exe_of(&mut self, pid: u32) -> Option<PathBuf>;
 
     /// Schedule a best-effort one-shot wake of the follower `delay_s` seconds from now.
     /// Returns `Ok(true)` when scheduled, `Ok(false)` when this host does not schedule wakes, or `Err` on failure.
     fn schedule_wake(&mut self, _delay_s: u64, _unit: &str) -> Result<bool, String> {
         Ok(false)
     }
+}
+
+/// A [`Host`]'s four readings of the front's process, for a host that is not the box: `none` answers that no such process
+/// reads, a field name answers as that inner host does.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! front_process {
+    (none) => {
+        fn front_ready(&mut self, _: &std::path::Path, pid: u32, _: &std::path::Path) -> Result<(i64, String), String> { Err(format!("this host runs no pid {pid}")) }
+        fn front_gone(&mut self, pid: u32, _: i64, _: &str) -> Result<bool, String> { Err(format!("this host runs no pid {pid}")) }
+        fn running_image(&mut self, pid: u32) -> Result<String, String> { Err(format!("this host runs no pid {pid}")) }
+        fn exe_of(&mut self, _: u32) -> Option<std::path::PathBuf> { None }
+    };
+    ($inner:ident) => {
+        fn front_ready(&mut self, phase: &std::path::Path, pid: u32, exe: &std::path::Path) -> Result<(i64, String), String> { self.$inner.front_ready(phase, pid, exe) }
+        fn front_gone(&mut self, pid: u32, start: i64, boot: &str) -> Result<bool, String> { self.$inner.front_gone(pid, start, boot) }
+        fn running_image(&mut self, pid: u32) -> Result<String, String> { self.$inner.running_image(pid) }
+        fn exe_of(&mut self, pid: u32) -> Option<std::path::PathBuf> { self.$inner.exe_of(pid) }
+    };
 }
 
 /// The executable the front unit's main process runs: the process proof of which release serves (a drop-in's text is
@@ -645,6 +642,43 @@ impl Host for RealHost<'_> {
     }
     fn sleep(&mut self, secs: u64) { std::thread::sleep(std::time::Duration::from_secs(secs)); }
     fn front_stats(&mut self, sock: &Path) -> Result<serde_json::Value, String> { release_follow_watch::dial_stats(sock, 10) }
+    fn front_ready(&mut self, phase: &Path, pid: u32, exe: &Path) -> Result<(i64, String), String> {
+        use std::os::unix::fs::MetadataExt;
+        #[derive(Deserialize)]
+        struct Ready { pid: u32, start_ticks: i64, boot_id: String, phase: String }
+        let start = fleetd_infra::proc::process_starttime(pid).ok_or_else(|| format!("pid {pid} has no readable start tick"))?;
+        let boot = boot_id()?;
+        let record: Ready = serde_json::from_slice(&fleetd_infra::fs::read_regular(phase).map_err(|e| format!("{}: {e}", phase.display()))?)
+            .map_err(|e| format!("{}: {e}", phase.display()))?;
+        let running = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(|e| format!("pid {pid} executable: {e}"))?;
+        let wanted = std::fs::metadata(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        if record.pid != pid || record.start_ticks != start || record.boot_id != boot || record.phase != "ready"
+            || (running.dev(), running.ino()) != (wanted.dev(), wanted.ino())
+            || fleetd_infra::proc::process_starttime(pid) != Some(start)
+        {
+            return Err(format!("pid {pid} is not a ready instance of {}", exe.display()));
+        }
+        Ok((start, boot))
+    }
+
+    fn front_gone(&mut self, pid: u32, start_ticks: i64, boot: &str) -> Result<bool, String> {
+        if boot_id()? != boot { return Ok(true); }
+        match fleetd_infra::proc::process_starttime(pid) {
+            Some(start) => Ok(start != start_ticks),
+            None => match std::fs::symlink_metadata(format!("/proc/{pid}")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                _ => Err(format!("cannot establish whether pid {pid} drained")),
+            },
+        }
+    }
+
+    fn running_image(&mut self, pid: u32) -> Result<String, String> {
+        fleetd_infra::crypto::sha256_file(Path::new(&format!("/proc/{pid}/exe"))).map_err(|e| format!("pid {pid} image: {e}"))
+    }
+
+    fn exe_of(&mut self, pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
     fn schedule_wake(&mut self, delay_s: u64, unit: &str) -> Result<bool, String> {
         let argv = wake_argv(delay_s, unit);
         let cwd = std::env::temp_dir();
@@ -706,9 +740,14 @@ pub struct FollowState {
     /// The post-flip watch on the release the last green flip served, while it is armed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<Watch>,
-    /// A watch that actually passed, bound to the serving release and the original arm time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub passed_watch: Option<(String, u64)>,
+    /// How each recent post-flip watch ended (release_follow_watch::WatchEnd, oldest first). A later flip keeps it: the
+    /// export follow takes the newest release whose watch passed from it, and the lag page reads the live release's pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_ends: Vec<release_follow_watch::WatchEnd>,
+    /// The record before `watch_ends` (the live release's passed watch, cleared at every flip): read once and folded into
+    /// `watch_ends` by load_state, never written.
+    #[serde(default, rename = "passed_watch", skip_serializing)]
+    pub legacy_passed_watch: Option<(String, u64)>,
     /// Recent successful non-replayed Fab build waits, for a bounded lag allowance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_wait_s: Vec<u64>,
@@ -729,6 +768,9 @@ pub struct FollowState {
     /// The land driver's step: its tries for the live release and the lander it last saw settled.
     #[serde(default)]
     pub land_repin: LandRepin,
+    /// The revert rehearsal's last start on the live release (release_follow_rehearse.rs).
+    #[serde(default)]
+    pub revert_rehearsal: RevertRehearsal,
     /// Unix timestamp of the currently scheduled one-shot wake timer, so repeated holds never double-arm it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_at: Option<u64>,
@@ -954,7 +996,7 @@ pub fn record_break_glass(s: &ReleaseFollowerSettings, req: &crate::follow::Brea
     let entry = BreakGlassLedgerEntry {
         ts: now, phase: BreakGlassPhase::Intent, sha: req.sha.clone(), actor: req.actor.clone(), reason: req.reason.clone(),
         ttl_secs: ttl, expires_at: now.saturating_add(ttl), succeeded: None, detail: Some("recorded for the release follow channel".to_owned()),
-        extra: Default::default(),
+        extra: req.proof_extra(),
     };
     crate::append_jsonl_line(&breakglass_ledger(s), &entry).map_err(|e| format!("break-glass ledger: {e}"))?;
     Ok(entry)
@@ -984,7 +1026,7 @@ pub fn open_intent(s: &ReleaseFollowerSettings, now: u64) -> Result<Option<crate
 fn close_intent(s: &ReleaseFollowerSettings, intent: &crate::follow::BreakGlassLedgerEntry, now: u64, said: &Result<String, String>) -> Result<(), String> {
     let row = crate::follow::BreakGlassLedgerEntry {
         ts: now, phase: crate::follow::BreakGlassPhase::Outcome, succeeded: Some(said.is_ok()),
-        detail: Some(match said { Ok(l) | Err(l) => l.clone() }), extra: Default::default(), ..intent.clone()
+        detail: Some(match said { Ok(l) | Err(l) => l.clone() }), ..intent.clone()
     };
     crate::append_jsonl_line(&breakglass_ledger(s), &row).map_err(|e| format!("; break-glass outcome not recorded: {e}"))
 }
@@ -1129,22 +1171,36 @@ pub fn rerender_units(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64
     Ok(format!("units rendered from {}{route}", short(&live)))
 }
 
-/// The follower's service and timer, run from the release at `release_dir` (rendered again after each flip).
+/// The follower's service and timer for a caller without a fleet global directory.
 pub fn render_units(release_dir: &Path) -> (String, String) {
     tick_units(release_dir, UNIT_BASE, "run", 7200)
 }
 
 const LAG_UNIT_BASE: &str = "fleet-release-lag";
 
+/// The names the follower and lag units also answer to:
+/// `Alias=` in the unit's [Install], made a link by `systemctl enable`, which starts nothing. The file keeps its old
+/// name, so every reader of the old name is unchanged. Down path: drop the Alias lines, daemon-reload, `reenable` the
+/// timers and `disable` the services; that removes the alias links and leaves the timers active.
+pub const UNIT_ALIAS: &str = "fleet-release-follow";
+const LAG_UNIT_ALIAS: &str = "fleet-release-lag";
+
 fn tick_units(release_dir: &Path, base: &str, verb: &str, timeout: u64) -> (String, String) {
     let rel = release_dir.display();
-    let service = format!("[Unit]\nDescription={base} for {rel}\n\n[Service]\nType=oneshot\nWorkingDirectory={rel}\nEnvironment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\nNice=19\nIOSchedulingClass=idle\nCPUQuota=50%\nSlice=fleet.slice\nMemoryMax=2G\nMemorySwapMax=0\nTimeoutStartSec={timeout}\nExecStart={rel}/bin/fleetd tick release follow {verb} --channel current --timer\n");
-    let timer = format!("[Unit]\nDescription={base} every {TICK_S}s\n\n[Timer]\nOnBootSec=15min\nRandomizedDelaySec=0\nOnUnitActiveSec={TICK_S}s\nUnit={base}.service\n\n[Install]\nWantedBy=timers.target\n");
+    let alias = if base == LAG_UNIT_BASE { LAG_UNIT_ALIAS } else { UNIT_ALIAS };
+    let service = format!("[Unit]\nDescription={base} for {rel}\n\n[Service]\nType=oneshot\nWorkingDirectory={rel}\nEnvironment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\nNice=19\nIOSchedulingClass=idle\nCPUQuota=50%\nSlice=fleet.slice\nMemoryMax=2G\nMemorySwapMax=0\nTimeoutStartSec={timeout}\nExecStart={rel}/bin/fleetd tick release follow {verb} --channel current --timer\n\n[Install]\nAlias={alias}.service\n");
+    let timer = format!("[Unit]\nDescription={base} every {TICK_S}s\n\n[Timer]\nOnBootSec=15min\nRandomizedDelaySec=0\nOnUnitActiveSec={TICK_S}s\nUnit={base}.service\n\n[Install]\nWantedBy=timers.target\nAlias={alias}.timer\n");
     (service, timer)
 }
 
 fn write_units(s: &ReleaseFollowerSettings, rel: &Path) -> Result<(), String> {
-    for (base, (service, timer)) in [(UNIT_BASE, render_units(rel)), (LAG_UNIT_BASE, tick_units(rel, LAG_UNIT_BASE, "lag", TICK_S))] {
+    // The tick always passes the fleet global in hook_homes, even when route timer ownership is off.
+    // Only the follower gets the build/deploy budget; lag must still page during a long build.
+    let follow = s.hook_homes.as_deref()
+        .and_then(|global| fleet_setting(global, "releasefollow.timeout_s"))
+        .and_then(|value| value.as_u64().filter(|seconds| *seconds > 0))
+        .map_or_else(|| render_units(rel), |seconds| tick_units(rel, UNIT_BASE, "run", seconds));
+    for (base, (service, timer)) in [(UNIT_BASE, follow), (LAG_UNIT_BASE, tick_units(rel, LAG_UNIT_BASE, "lag", TICK_S))] {
         for (name, body) in [(format!("{base}.service"), service), (format!("{base}.timer"), timer)] {
             fleetd_infra::fs::replace_atomic(&s.unit_dir.join(&name), body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o644 }).map_err(|e| format!("{name}: {e}"))?;
         }
@@ -1200,9 +1256,22 @@ fn unit_prop(host: &mut dyn Host, unit: &str, prop: &str, cwd: &Path) -> String 
     match ok(host, &["systemctl", "--user", "show", "--value", "-p", prop, unit], cwd) { Ok(v) => v.trim().to_owned(), Err(e) => format!("unread: {e}") }
 }
 
+impl FollowState {
+    /// When the watch that passed on `live` since its last flip was armed: None when no watch on it has passed since.
+    fn passed_watch_on(&self, live: &str) -> Option<u64> {
+        self.watch_ends.last()
+            .filter(|e| e.sha == live && e.outcome == release_follow_watch::WatchOutcome::Passed && self.last_flip_at.is_none_or(|f| e.ended_at >= f))
+            .map(|e| e.armed_at)
+    }
+}
+
 fn load_state(path: &Path) -> Result<FollowState, String> {
     match fleetd_infra::fs::read_regular(path) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("parse {}: {e}", path.display())),
+        Ok(b) => {
+            let mut state: FollowState = serde_json::from_slice(&b).map_err(|e| format!("parse {}: {e}", path.display()))?;
+            release_follow_watch::fold_legacy_pass(&mut state.watch_ends, state.legacy_passed_watch.take(), state.last_flip_at);
+            Ok(state)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FollowState::default()),
         Err(e) => Err(format!("read {}: {e}", path.display())),
     }
@@ -1351,18 +1420,27 @@ pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> R
     };
     // Only this invocation can earn a repin hold. Two ticks can start in the same wall second;
     // the persisted last forward pick is historical evidence, not this tick's decision.
-    let mut ordinary_pick = None;
-    let line = tick(s, host, &lock, &mut state, &state_path, &tick_clock, &mut fact, &mut ordinary_pick);
+    // A cure this tick saw (a p0 land in the range, a break-glass intent) drops a repin wait that stands from earlier ticks.
+    let (mut ordinary_pick, mut urgent_seen) = (None, false);
+    let line = tick(s, host, &lock, &mut state, &state_path, &tick_clock, &mut fact, &mut ordinary_pick, &mut urgent_seen);
     let mut note = release_lag(s, host, &mut state, fact, now);
     // Last, on the release live now: the front is judged before its lander drives a land. A rollback still owed goes first.
     if let (Ok(None), Ok(live)) = (pending_activation(s), front_live_sha(s)) {
         let mut repin = std::mem::take(&mut state.land_repin);
         let ordinary_at = ordinary_pick.filter(|(sha, _)| sha == &live).map(|(_, at)| at);
-        note.push_str(&release_follow_repin::converge(s, host, &mut repin, &live, ordinary_at, &mut |r| {
+        let word = release_follow_repin::RepinTick { now: ordinary_at.unwrap_or_else(|| tick_clock.now()), ordinary: ordinary_at.is_some(), urgent: urgent_seen };
+        note.push_str(&release_follow_repin::converge(s, host, &mut repin, &live, word, &mut |r| {
             state.land_repin = r.clone();
             save_state(&state_path, &state)
         }));
         state.land_repin = repin;
+        // Then the live release's revert rehearsal: started, never waited on; its row is the live revert proof.
+        let mut rehearsal = std::mem::take(&mut state.revert_rehearsal);
+        note.push_str(&release_follow_rehearse::converge(s, host, &mut rehearsal, &live, tick_clock.now(), &mut |r| {
+            state.revert_rehearsal = r.clone();
+            save_state(&state_path, &state)
+        }));
+        state.revert_rehearsal = rehearsal;
     }
     let saved = save_state(&state_path, &state);
     drop(lock);
@@ -1395,7 +1473,7 @@ impl TickClock {
 /// The tick under the lock, with no pending activation. `fact` is what it ended on, in the release-lag page's words.
 #[allow(clippy::too_many_arguments)]
 fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, state_path: &Path,
-    tick_clock: &TickClock, fact: &mut FollowFact, ordinary_pick: &mut Option<(String, u64)>) -> Result<String, String> {
+    tick_clock: &TickClock, fact: &mut FollowFact, ordinary_pick: &mut Option<(String, u64)>, urgent_seen: &mut bool) -> Result<String, String> {
     let live = front_live_sha(s)?;
     // One reading of the serving front per tick: the watch on the last green flip judges it first (a release that made the
     // hub unusable goes back before anything else moves), and it opens the next flip's pre-flip baseline.
@@ -1427,6 +1505,7 @@ fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, 
     let settled = if settled.is_empty() { tip.clone() } else { settled };
     // A cure moves the candidate past the quiet pick: an open break-glass intent, or the newest pushed p0 land.
     let (main, urgent, intent, urgency_note) = urgency(host, s, state, &live, &settled, &tip, now)?;
+    *urgent_seen = urgent.is_some();
     // A prebuild is a cache, not release authority. An ancestor can have been reverted on the first-parent
     // path. Even ancestry alone cannot prove its contents survived. Recheck the actual tip against quiet_s.
     let prior_prebuild = state.prebuild.clone();
@@ -1494,8 +1573,9 @@ fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, 
             let (waiting, settles_in) = quiet_wait(host, s, &main, &tip, now)?;
             let left = match clock { HoldClock::Unbounded => None, HoldClock::Next => settles_in, HoldClock::Left(l) => Some(l) };
             let wake_note = schedule_hold_wake(s, host, state, &live, &tip, left, now);
-            // choose() checks live == main before urgency: even a settled hold may carry break glass.
-            if main == live && urgent.is_none() {
+            // Any non-urgent hold (settled, quiet_s, min_interval_s, watch_s, quiet window) is ordinary for the live
+            // release; choose() checks live == main before urgency, so urgent.is_none() still gates break glass.
+            if urgent.is_none() {
                 *ordinary_pick = Some((live.clone(), now));
             }
             state.last = Some(serde_json::json!({"at": now, "action": "hold", "live": live, "main": main, "tip": tip, "behind": behind, "why": why}));
@@ -1810,7 +1890,7 @@ fn build_wait_left(s: &ReleaseFollowerSettings, state: &FollowState, live: &str,
     let armed = match &state.watch {
         Some(w) if w.sha == live => w.armed_at,
         Some(_) => return None,
-        None => state.passed_watch.as_ref().filter(|(sha, _)| sha == live)?.1,
+        None => state.passed_watch_on(live)?,
     };
     if armed > began || began > now { return None; }
     let mut waits: Vec<_> = state.build_wait_s.iter().rev().take(BUILD_HISTORY).copied().collect();
@@ -1849,7 +1929,7 @@ fn allowed_after_watch(s: &ReleaseFollowerSettings, state: &FollowState, live: &
     let armed = match &state.watch {
         Some(w) if w.sha == live => w.armed_at,
         Some(_) => return None,
-        None => state.passed_watch.as_ref().filter(|(sha, _)| sha == live).map(|(_, at)| *at)?,
+        None => state.passed_watch_on(live)?,
     };
     if armed > now { return None; }
     i64::try_from(armed.checked_add(s.watch.window_s)?.checked_add(TICK_S)?).ok()
@@ -1955,7 +2035,7 @@ pub fn status(s: &ReleaseFollowerSettings) -> Result<serde_json::Value, String> 
     Ok(serde_json::json!({
         "channel": "current", "estate": s.estate_root, "live": live,
         "last_follow_decision": state.last_follow_decision,
-        "last": state.last, "last_flip_at": state.last_flip_at, "build_job": state.build_job, "prebuild": state.prebuild, "wake_at": state.wake_at, "release_lag": state.lag, "land_repin": state.land_repin,
+        "last": state.last, "last_flip_at": state.last_flip_at, "build_job": state.build_job, "prebuild": state.prebuild, "wake_at": state.wake_at, "release_lag": state.lag, "land_repin": state.land_repin, "revert_rehearsal": state.revert_rehearsal,
         "lag_page": crate::releaselag::read_page_memory(&s.estate_root.join(crate::releaselag::LAG_PAGE_NAME)),
         "lag_settings": s.lag,
         "pinned_release_units": pinned_units,
@@ -2029,11 +2109,15 @@ fn armed_watch_note(s: &WatchSettings, watch: Option<&Watch>) -> String {
 #[allow(clippy::too_many_arguments)]
 fn watch_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, reading: Option<Result<Sample, String>>, units: Option<&std::collections::BTreeMap<String, Option<release_follow_watch::UnitReading>>>, clock: &TickClock) -> (String, Option<Result<String, String>>) {
     let Some(mut w) = state.watch.take() else { return (String::new(), None) };
+    let now = clock.now();
     if w.sha != live {
+        release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Cut);
         return (format!("; the watch on {} closed: the front runs {} (a later flip or a hand mint)", short(&w.sha), short(live)), None);
     }
-    let Some(read) = reading else { return (format!("; the watch on {} closed: release.follow.watch_s is 0", short(&w.sha)), None) };
-    let now = clock.now();
+    let Some(read) = reading else {
+        release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Cut);
+        return (format!("; the watch on {} closed: release.follow.watch_s is 0", short(&w.sha)), None)
+    };
     let (unit_breach, unit_note) = release_follow_watch::judge_units(&mut w, units, now, &s.watch);
     let (answer_breach, answer_note) = match &read { Ok(r) => release_follow_watch::judge_answers(&mut w, r, &s.watch), Err(_) => (None, None) };
     let verdict = release_follow_watch::keep_open(release_follow_watch::judge(&mut w, read, now, &s.watch), &w, units, now, &s.watch);
@@ -2053,7 +2137,7 @@ fn watch_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inherited
             (note, None)
         }
         Verdict::Passed(line) => {
-            state.passed_watch = Some((w.sha.clone(), w.armed_at));
+            release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Passed);
             let extra = answer_note.map(|n| format!("; {n}")).unwrap_or_default() + &unit_note.map(|n| format!("; {n}")).unwrap_or_default();
             (format!("; watch on {} passed: {line}{extra}", short(&w.sha)), None)
         }
@@ -2069,16 +2153,22 @@ fn watch_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inherited
 fn revert(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, w: Watch, why: &str, now: u64, clock: &TickClock) -> Result<String, String> {
     let (cur, prev) = (short(&w.sha).to_owned(), short(&w.previous).to_owned());
     let line = if !s.watch.revert {
+        release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Breached);
         Ok(format!("watch breach on {cur}, not reverted (release.follow.watch_revert off): {why}"))
     } else {
         state.tried.insert(w.sha.clone());
-        match follow(s, host, lock, state, &w.sha, &w.previous, 0, now, clock, Flip::Revert) {
-            // A break-glass intent recorded meanwhile goes first; the watch stays armed and judges again next tick.
-            Ok(l) if l.starts_with("yield:") => {
+        let flipped = follow(s, host, lock, state, &w.sha, &w.previous, 0, now, clock, Flip::Revert);
+        // A break-glass intent recorded meanwhile goes first; the watch stays armed and judges again next tick.
+        if let Ok(l) = flipped.as_ref() {
+            if l.starts_with("yield:") {
                 state.tried.remove(&w.sha);
+                let l = format!("{l}; the watch on {cur} breached ({why}) and judges again next tick");
                 state.watch = Some(w);
-                return Ok(format!("{l}; the watch on {cur} breached ({why}) and judges again next tick"));
+                return Ok(l);
             }
+        }
+        release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Breached);
+        match flipped {
             Ok(l) => Ok(format!("reverted: {cur} -> {prev}: {why}; {l}")),
             Err(e) => Err(format!("reverted: REVERT FAILED, read the front: {cur} {why}; the flip back to {prev} said: {e}")),
         }
@@ -2436,6 +2526,16 @@ fn converge_units(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global:
     }
 }
 
+/// A green flip arms its own watch (or none). A watch still open here was cut short by this flip (a cure inside it, or
+/// the recovery of a revert it began), and is recorded so: its release was never live for a whole window.
+fn arm_watch(state: &mut FollowState, next: Option<Watch>, now: u64) {
+    // A recovery that replays this flip after its state was saved finds its own watch already armed: that is no cut.
+    if let Some(open) = state.watch.take().filter(|o| next.as_ref().is_none_or(|n| n.sha != o.sha || n.armed_at != o.armed_at)) {
+        release_follow_watch::record_end(&mut state.watch_ends, &open, now, WatchOutcome::Cut);
+    }
+    state.watch = next;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn complete_green(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
     point_live(&s.estate_root, &a.to)?;
@@ -2468,8 +2568,7 @@ fn complete_green(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inher
     state.prebuild = None;
     state.wake_at = None;
     if a.reverts_breached_release { state.tried.insert(a.from.clone()); }
-    state.passed_watch = None;
-    state.watch = a.watch.clone().filter(|_| s.watch.window_s > 0);
+    arm_watch(state, a.watch.clone().filter(|_| s.watch.window_s > 0), now);
     save_state(&s.estate_root.join("follow-state.json"), state)?;
     save_json(&activation_path(s), &Option::<Activation>::None)?;
     let watch = armed_watch_note(&s.watch, state.watch.as_ref());
@@ -2525,6 +2624,7 @@ mod tests {
             (1, format!("unexpected {argv:?}"))
         }
         fn sleep(&mut self, _secs: u64) {}
+        front_process!(none);
     }
 
     fn test_dir() -> PathBuf {
@@ -2621,6 +2721,7 @@ mod tests {
             lag: LagPage::default(),
             hook_homes: None,
             land_repin: LandRepinSettings::off(),
+            revert_rehearsal: RevertRehearsalSettings::off(),
             fab_home: None,
         }
     }
@@ -2642,6 +2743,7 @@ mod tests {
                 self.real.run_fenced_within(argv, cwd, lock, limit_s.min(1))
             }
             fn sleep(&mut self, _secs: u64) {}
+            front_process!(none);
         }
         let mut host = Bounded { real: RealHost { timeout_s: 600, lag_page: &|_, _, _| Ok(()) }, asked: Vec::new() };
         let said = converge_homes(&mut host, &lock, &rel, &global);
@@ -2669,6 +2771,7 @@ mod tests {
                 self.real.run_fenced_within(argv, cwd, lock, limit_s.min(1))
             }
             fn sleep(&mut self, _secs: u64) {}
+            front_process!(none);
         }
         let mut host = Bounded { real: RealHost { timeout_s: 600, lag_page: &|_, _, _| Ok(()) }, asked: Vec::new() };
         let why = converge_units(&mut host, &lock, &rel, &global).expect_err("a killed child is a failure the flip line names");
@@ -2703,6 +2806,7 @@ mod tests {
                 }
             }
             fn sleep(&mut self, _secs: u64) {}
+            front_process!(none);
         }
         let mut host = PutBack;
         let mut state = FollowState::default();
@@ -2929,6 +3033,7 @@ mod tests {
             (1, format!("unexpected {argv:?}"))
         }
         fn sleep(&mut self, _secs: u64) {}
+        front_process!(none);
     }
 
     #[test]
@@ -2964,6 +3069,7 @@ mod tests {
                 self.range.run(args, cwd)
             }
             fn sleep(&mut self, _: u64) {}
+            front_process!(range);
         }
         for (prebuilt, tip_result) in [(false, 0), (true, 0), (true, 1), (false, 128)] {
             let root = test_dir();
@@ -3035,7 +3141,7 @@ mod tests {
     fn a_recorded_break_glass_intent_is_deployed_by_the_next_tick_and_closed() {
         let root = test_dir();
         let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
-        let req = crate::follow::BreakGlassRequest { sha: TIP.to_owned(), actor: "meta".to_owned(), reason: "crash cure".to_owned(), ttl_secs: None };
+        let req = crate::follow::BreakGlassRequest { sha: TIP.to_owned(), actor: "meta".to_owned(), reason: "crash cure".to_owned(), ttl_secs: None, proof: None };
         record_break_glass(&s, &req, NOW - 30).expect("intent");
         assert!(record_break_glass(&s, &crate::follow::BreakGlassRequest { actor: String::new(), ..req.clone() }, NOW).is_err());
         assert_eq!(open_intent(&s, NOW).expect("ledger").map(|i| i.sha), Some(TIP.to_owned()));
@@ -3065,6 +3171,55 @@ mod tests {
         assert!(host.added.is_empty(), "{:?}", host.added);
         let state = load_state(&s.estate_root.join("follow-state.json")).expect("state");
         assert_eq!(state.watch.map(|w| w.sha), Some(LIVE.to_owned()), "an unread front keeps the watch armed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn watch_on(sha: &str, previous: &str, armed_at: u64) -> Watch {
+        Watch { sha: sha.to_owned(), previous: previous.to_owned(), armed_at, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0 }
+    }
+
+    /// The record of ended watches outlives the flips after them (the export follow reads it), while the live release's
+    /// pass, as the lag page reads it, still ends at the next flip. A flip inside an open watch records that watch cut.
+    #[test]
+    fn a_passed_watch_outlives_the_next_flip_and_a_flip_inside_an_open_watch_cuts_it() {
+        let mut state = FollowState { last_flip_at: Some(NOW - 2000), ..FollowState::default() };
+        let w = watch_on(OLD, MISSING, NOW - 1900);
+        release_follow_watch::record_end(&mut state.watch_ends, &w, NOW - 600, WatchOutcome::Passed);
+        assert_eq!(state.passed_watch_on(OLD), Some(NOW - 1900), "the live release's own pass");
+        // An ordinary flip OLD -> LIVE: no watch was open, so nothing is cut, and OLD's pass stays recorded.
+        state.last_flip_at = Some(NOW - 500);
+        arm_watch(&mut state, Some(watch_on(LIVE, OLD, NOW - 400)), NOW - 400);
+        assert_eq!(state.watch_ends.len(), 1, "{:?}", state.watch_ends);
+        assert_eq!(state.passed_watch_on(OLD), None, "a pass before the last flip covers no lag");
+        assert_eq!(state.passed_watch_on(LIVE), None);
+        // A cure flips LIVE -> TIP inside LIVE's open watch: LIVE was never live for its whole window.
+        state.last_flip_at = Some(NOW - 100);
+        arm_watch(&mut state, Some(watch_on(TIP, LIVE, NOW - 50)), NOW - 50);
+        let ends: Vec<_> = state.watch_ends.iter().map(|e| (e.sha.as_str(), e.outcome)).collect();
+        assert_eq!(ends, vec![(OLD, WatchOutcome::Passed), (LIVE, WatchOutcome::Cut)]);
+        assert_eq!(release_follow_watch::passed_newest_first(&state.watch_ends).map(|e| e.sha.as_str()).collect::<Vec<_>>(), vec![OLD]);
+        assert_eq!(state.watch.as_ref().map(|w| w.sha.as_str()), Some(TIP));
+        // A recovery replaying that flip re-arms the same watch: nothing is cut.
+        arm_watch(&mut state, Some(watch_on(TIP, LIVE, NOW - 50)), NOW);
+        assert_eq!(state.watch_ends.len(), 2, "{:?}", state.watch_ends);
+        // The record is bounded.
+        for i in 0..(release_follow_watch::WATCH_ENDS_KEPT as u64 + 5) {
+            release_follow_watch::record_end(&mut state.watch_ends, &w, NOW + i, WatchOutcome::Cut);
+        }
+        assert_eq!(state.watch_ends.len(), release_follow_watch::WATCH_ENDS_KEPT);
+        assert_eq!(state.watch_ends.last().map(|e| e.ended_at), Some(NOW + release_follow_watch::WATCH_ENDS_KEPT as u64 + 4));
+    }
+
+    /// The one-slot record before `watch_ends` is read as the live release's pass, and never written again.
+    #[test]
+    fn a_legacy_passed_watch_reads_as_the_live_releases_pass() {
+        let root = test_dir();
+        let path = root.join("follow-state.json");
+        write_file(&path, &serde_json::json!({"last_flip_at": NOW - 900, "passed_watch": [LIVE, NOW - 800]}).to_string());
+        let state = load_state(&path).expect("state");
+        assert_eq!(state.passed_watch_on(LIVE), Some(NOW - 800));
+        let written = serde_json::to_value(&state).expect("json");
+        assert!(written.get("passed_watch").is_none() && written["watch_ends"][0]["outcome"] == "passed", "{written}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3129,6 +3284,7 @@ mod tests {
             (1, format!("unexpected {argv:?}"))
         }
         fn sleep(&mut self, _secs: u64) {}
+        front_process!(none);
     }
 
     /// An open watch on live (armed 100 s ago, window 1200 s, ops.stats unjudged), its flip 400 s ago: inside min_interval_s.
@@ -3319,6 +3475,7 @@ mod tests {
                 self.inner.run(argv, cwd)
             }
             fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+            front_process!(inner);
         }
         let root = test_dir();
         let s = ReleaseFollowerSettings { quiet_s: 120, ..watched(&root) };
@@ -3357,6 +3514,7 @@ mod tests {
                 self.inner.run(argv, cwd)
             }
             fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+            front_process!(inner);
         }
         let root = test_dir();
         // watched() arms at NOW - 100 with window_s = 1200 => watch ends at NOW + 1100.
@@ -3414,6 +3572,7 @@ mod tests {
                 self.inner.run(argv, cwd)
             }
             fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+            front_process!(inner);
         }
         let root = test_dir();
         let s = ReleaseFollowerSettings { quiet_s: 300, ..watched(&root) };
@@ -3479,6 +3638,7 @@ mod tests {
                 self.inner.run(argv, cwd)
             }
             fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+            front_process!(inner);
         }
 
         // 1. Tip in state.tried must NEVER be pre-built.
@@ -3577,6 +3737,7 @@ mod tests {
             self.inner.run(argv, cwd)
         }
         fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+        front_process!(inner);
     }
 
     /// When a p0 land cure arrives for commit C while a watch pre-build for another commit B (B != C) is recorded,
@@ -3626,7 +3787,7 @@ mod tests {
             sha: TIP.to_owned(),
             actor: "meta".to_owned(),
             reason: "cure while prebuild runs".to_owned(),
-            ttl_secs: None,
+            ttl_secs: None, proof: None,
         };
         record_break_glass(&s, &req, NOW + 250).expect("intent");
 
@@ -3661,7 +3822,7 @@ mod tests {
                     sha: SETTLED.to_owned(),
                     actor: "meta".to_owned(),
                     reason: "cure matches prebuild".to_owned(),
-                    ttl_secs: None,
+                    ttl_secs: None, proof: None,
                 };
                 record_break_glass(&s, &req, NOW + 250).expect("intent");
             } else {
@@ -3714,6 +3875,7 @@ mod tests {
                 self.wakes.push((delay_s, unit.to_owned()));
                 Ok(true)
             }
+            front_process!(inner);
         }
 
         let root = test_dir();

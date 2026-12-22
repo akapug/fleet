@@ -307,13 +307,31 @@ fn menu(screen: &str, prompt: &Prompt, option: &str) -> Result<Menu, String> {
     the_cursor(&cursors).map(|cursor| Menu { cursor, option })
 }
 
+/// Whether `prompt`'s question on `screen` draws `option` among the rows under it, wherever the cursor is: a reader that acts
+/// on one page alone (the relaunch's exit dialog, crate::relaunchstop::exit_dialog) knows that page by an option it draws, as
+/// [`menu`] finds the option it walks to.
+pub fn draws_option(screen: &str, prompt: &Prompt, option: &str) -> bool {
+    let seen = window(screen);
+    let Some(end) = asked_at(&seen, prompt) else { return false };
+    let want = option.to_lowercase();
+    !want.is_empty() && seen[end + 1..].iter().any(|row| option_words(row).strip_prefix(&want).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)))
+}
+
 /// Type `prompt`'s answer: an option by its name ([`choose`]), or its keys as written. Keys that are Enter alone are not pressed
 /// while the page draws a menu, since they take whatever option the cursor starts on (2.1.347's trust page: "No, exit").
+/// Keys carrying Escape re-read the screen right before sending so a question that left the screen never sends a stray Escape
+/// into a live turn.
 pub fn answer(prompt: &Prompt, step_s: f64, read: &dyn Fn() -> Result<String, String>, send: &dyn Fn(&str) -> Result<(), String>, sleep: &mut dyn FnMut(f64)) -> Result<(), String> {
     match &prompt.answer {
         None => Err("the row carries no answer".to_owned()),
         Some(Answer::Option(option)) => choose(prompt, option, step_s, read, send, sleep),
         Some(Answer::Keys(keys)) => {
+            if keys.contains('\u{1b}') {
+                let screen = read()?;
+                if asking(&screen, std::slice::from_ref(prompt)).is_none() {
+                    return Err("its question left the screen; no key was pressed".to_owned());
+                }
+            }
             if keys == ENTER {
                 let seen = window(&read()?);
                 let under = asked_at(&seen, prompt).map_or(seen.len(), |end| end + 1);
@@ -391,19 +409,29 @@ pub fn blocked(prompt: &Prompt) -> String {
     format!("blocked at a CLI prompt: {:?}; {next}", prompt.text)
 }
 
+pub struct AccountWatch {
+    pub pages: crate::accountpage::Pages,
+    pub last_rows: usize,
+    pub may_copy: crate::accountpage::MayCopy,
+}
+
 /// A START ANSWERS ITS CLI'S QUESTION ONCE. On a thread, until `deadline`, looking every `poll`: while `bound` (the record
 /// still names the new pane), it reads the pane (`tail`); the first time a row's question shows, it sends that row's
 /// answer once (`send`) and ends, or ends naming a question no row answers. Nothing is sent past the window, after a
-/// rebind, or twice. An option is walked to, one `poll` at most a key ([`answer`]). `done` gets the outcome. None: no row carries an answer, or the window is zero (nothing to watch).
+/// rebind, or twice. An option is walked to, one `poll` at most a key ([`answer`]). With `account`, Claude Code's account
+/// question is read first, row for row, and walked to its copy and "Continue" ([`crate::accountpage::answer`]) when the start
+/// may choose it; otherwise nothing is pressed there and the outcome says why, the autoswitch pass and the pane sensor
+/// telling the seat's lead as they do of every such page. `done` gets the outcome. None: no row carries an answer and
+/// there is no account question to answer, or the window is zero (nothing to watch).
 #[allow(clippy::too_many_arguments)]
-pub fn answer_watch<T, S, B, D>(seat: &str, rows: Vec<Prompt>, deadline: Duration, poll: Duration, tail: T, send: S, bound: B, done: D) -> Option<JoinHandle<()>>
+pub fn answer_watch<T, S, B, D>(seat: &str, rows: Vec<Prompt>, account: Option<AccountWatch>, deadline: Duration, poll: Duration, tail: T, send: S, bound: B, done: D) -> Option<JoinHandle<()>>
 where
     T: Fn() -> Result<String, String> + Send + 'static,
     S: Fn(&str) -> Result<(), String> + Send + 'static,
     B: Fn() -> bool + Send + 'static,
     D: FnOnce(String) + Send + 'static,
 {
-    if deadline.is_zero() || !rows.iter().any(|r| r.answer.is_some()) {
+    if deadline.is_zero() || (account.is_none() && !rows.iter().any(|r| r.answer.is_some())) {
         return None;
     }
     let step = poll.max(Duration::from_millis(5));
@@ -413,7 +441,19 @@ where
             if !bound() {
                 break "no CLI prompt answered: its record names another pane".to_owned();
             }
-            if let Some(prompt) = tail().ok().as_deref().and_then(|t| asking(t, &rows)) {
+            let screen = tail().ok();
+            if let Some((acct, question)) = account.as_ref().and_then(|a| Some((a, crate::accountpage::read(screen.as_deref()?, a.last_rows, &a.pages)?))) {
+                let chosen = format!("\"{}\", then \"Continue\"", question.options[question.target]);
+                break match (acct.may_copy)(&question) {
+                    Err(why) => format!("its pane asks Claude Code's account question, which this start does not answer: {why}; pressed nothing (the autoswitch pass and the pane sensor tell its lead)"),
+                    Ok(()) => match crate::accountpage::answer(question, &acct.pages, acct.last_rows, crate::host::KEY_SETTLE_S.min(step.as_secs_f64()), step.as_secs_f64(),
+                        &tail, &send, &mut |s| thread::sleep(fleetd_infra::time::safe_duration_secs(s))) {
+                        Ok(()) => format!("its pane asked Claude Code's account question after its rehome; chose {chosen}, and the page left its screen"),
+                        Err(why) => format!("its pane asked Claude Code's account question after its rehome; the walk to {chosen} stopped: {why} (the autoswitch pass and the pane sensor tell its lead)"),
+                    },
+                };
+            }
+            if let Some(prompt) = screen.as_deref().and_then(|t| asking(t, &rows)) {
                 let sent = prompt.answer.as_ref().map(|_| answer(prompt, step.as_secs_f64(), &tail, &send, &mut |s| thread::sleep(fleetd_infra::time::safe_duration_secs(s))));
                 break match sent {
                     Some(sent) => match sent {
@@ -708,6 +748,7 @@ pub(crate) mod tests {
             ("Select login method", None),
             ("Detected a custom API key in your environment", None),
             ("Go Back", None),
+            ("Background work is running", None),
             ("Choose the text style that looks best with your terminal", Some("Dark mode")),
             ("Use Claude Code's terminal setup?", Some("No, maybe later with /terminal-setup")),
         ] {
@@ -719,6 +760,43 @@ pub(crate) mod tests {
         let old_boxed = "\u{2502} Do you trust the files in this folder? \u{2502}\n";
         assert_eq!(asking(old_boxed, &rows).map(|p| p.text.as_str()), Some("Do you trust the files in this folder?"),
             "the older wording is read too");
+    }
+
+    /// TOOTH: the shipped table names it, NAMED ONLY, so a pane at it reads asking (every typed line refused, the seat
+    /// read blocked) and a start's watch sends no key; the relaunch knows that page by the option its menu draws, and
+    /// no other question's page, nor a dialog already answered above the box, is taken for it.
+    #[test]
+    fn the_shipped_table_names_claude_codes_exit_dialog_and_answers_nothing() {
+        let rows = shipped();
+        let row = asking(CLAUDE_EXIT_DIALOG, &rows).expect("the exit dialog reads as its CLI's question");
+        assert_eq!((row.text.as_str(), &row.answer), ("Background work is running", &None));
+        let read = |screen: &str| crate::relaunchstop::exit_dialog(screen, &rows, "Exit and stop tasks").map(|(p, is)| (p.text.clone(), is));
+        assert_eq!(read(CLAUDE_EXIT_DIALOG), Some(("Background work is running".to_owned(), true)));
+        assert_eq!(read(CLAUDE_ACCOUNT), Some(("This session belongs to another account".to_owned(), false)), "another question is not the exit dialog");
+        assert_eq!(read(CLAUDE_BOX), None, "a seat at its box shows no dialog");
+        assert_eq!(read(&format!("{CLAUDE_EXIT_DIALOG}{CLAUDE_BOX}")), None, "a dialog answered above the box is gone");
+        assert_eq!(crate::relaunchstop::exit_dialog(CLAUDE_EXIT_DIALOG, &rows, ""), Some((row, false)), "no option set: no page is the exit dialog");
+        let (menu, said) = watched(Menu { text: "Background work is running\n\n The following will stop when you exit:".into(), options: vec!["Exit and stop tasks", "Move to background and exit"], ..Menu::default() });
+        assert!(menu.keys.is_empty() && menu.chose.is_none(), "no key is sent: {said} ({:?})", menu.keys);
+    }
+
+    /// Review tooth: an Escape answer must re-read the screen right before sending so a dialog that left the screen
+    /// (dismissed by a person or replaced by a live turn during presence settle) never receives a stray Escape.
+    #[test]
+    fn an_escape_answer_never_sends_when_the_question_left_the_screen() {
+        let rows = shipped();
+        let row = asking(CLAUDE_EXIT_DIALOG, &rows).expect("exit dialog row");
+        let esc = crate::relaunchstop::exit_dialog_answer(row, Answer::Keys(crate::relaunchstop::ESCAPE.to_owned()));
+        let sent = std::cell::RefCell::new(Vec::<String>::new());
+        let send = |k: &str| { sent.borrow_mut().push(k.to_owned()); Ok(()) };
+        let err = answer(&esc, 0.05, &|| Ok(CLAUDE_BOX.to_owned()), &send, &mut |_| {}).unwrap_err();
+        assert!(err.contains("left the screen"), "{err}");
+        assert!(sent.borrow().is_empty(), "no stray Escape sent when dialog left: {:?}", sent.borrow());
+        let err = answer(&esc, 0.05, &|| Err("pane unreadable".to_owned()), &send, &mut |_| {}).unwrap_err();
+        assert!(err.contains("pane unreadable"), "{err}");
+        assert!(sent.borrow().is_empty(), "no stray Escape sent when screen is unreadable: {:?}", sent.borrow());
+        answer(&esc, 0.05, &|| Ok(CLAUDE_EXIT_DIALOG.to_owned()), &send, &mut |_| {}).expect("sends while dialog still shows");
+        assert_eq!(*sent.borrow(), vec!["\u{1b}".to_owned()]);
     }
 
     /// TOOTH (the SHIPPED table, not a hand-built one): a pane at either folder-trust wording or the bypass-permissions warning
@@ -765,12 +843,12 @@ pub(crate) mod tests {
             let said = Arc::new(Mutex::new(String::new()));
             let (s, d) = (Arc::clone(&sent), Arc::clone(&said));
             let screen = screen.to_owned();
-            let w = answer_watch("dv", rows(), Duration::from_millis(200), Duration::from_millis(10), move || Ok(screen.clone()),
+            let w = answer_watch("dv", rows(), None, Duration::from_millis(200), Duration::from_millis(10), move || Ok(screen.clone()),
                 move |k| { s.lock().unwrap().push(k.to_owned()); Ok(()) }, || true, move |out| *d.lock().unwrap() = out).expect("armed");
             w.join().unwrap();
             assert_eq!(*sent.lock().unwrap(), want, "{}", said.lock().unwrap());
         }
-        assert!(answer_watch("dv", vec![Prompt::parse("Q?").unwrap()], Duration::from_secs(1), Duration::from_millis(10),
+        assert!(answer_watch("dv", vec![Prompt::parse("Q?").unwrap()], None, Duration::from_secs(1), Duration::from_millis(10),
             || Ok(String::new()), |_| Ok(()), || true, |_| {}).is_none(), "no answerable row: nothing is watched");
     }
 
@@ -834,6 +912,21 @@ pub(crate) mod tests {
         \x20 opus | ~/dev\n\
         \x20 \u{23f5}\u{23f5} bypass permissions on\n";
 
+    /// Claude Code's exit dialog, the page a typed `/exit` opens while background work runs: its words are 2.1.353's
+    /// own strings (read out of its binary: "Background work is running", "The following will stop when you exit:",
+    /// "Exit and stop tasks", "Move to background and exit"), drawn as the captured 2.1.347 pages above are. Not a
+    /// capture: the live page was gone before it was read.
+    pub(crate) const CLAUDE_EXIT_DIALOG: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
+        \x20Background work is running\n\
+        \n\
+        \x20The following will stop when you exit:\n\
+        \x20  \u{b7} 1 shell: fleet chat wait --seat me\n\
+        \n\
+        \x20\u{276f} Exit and stop tasks\n\
+        \x20  Move to background and exit\n\
+        \n\
+        \x20enter to confirm \u{b7} esc to cancel\n";
+
     fn shipped() -> Vec<Prompt> {
         crate::duty::shipped_defaults()[KEY].as_array().expect("a words default").iter()
             .filter_map(|row| row.as_str()).filter_map(Prompt::parse).collect()
@@ -874,7 +967,7 @@ pub(crate) mod tests {
         let pane = Arc::new(Mutex::new(menu));
         let said = Arc::new(Mutex::new(String::new()));
         let (t, s, d) = (Arc::clone(&pane), Arc::clone(&pane), Arc::clone(&said));
-        answer_watch("seat-x", rows, Duration::from_millis(300), Duration::from_millis(20), move || Ok(t.lock().unwrap().draw()),
+        answer_watch("seat-x", rows, None, Duration::from_millis(300), Duration::from_millis(20), move || Ok(t.lock().unwrap().draw()),
             move |k| { s.lock().unwrap().press(k); Ok(()) }, || true, move |out| *d.lock().unwrap() = out).expect("armed").join().unwrap();
         let menu = std::mem::take(&mut *pane.lock().unwrap());
         let said = said.lock().unwrap().clone();

@@ -49,7 +49,7 @@ const helpText = `fab: run a test or any command on a node, in a git checkout's 
                           claim capacity from every new fab job (running ones finish) until withdrawn or it lapses
                           node.demand_ttl_s (600 s) after its last send (send it again to keep it; fab book for hours);
                           fabd wakes a sleeping auto-wake node for it
-  fab land --tip SHA|--ref REF [--modules M,M]    test a tip and fast-forward main; refuses, never forces
+  fab land --tip SHA|--ref REF                    test a tip and fast-forward main; refuses, never forces
   fab land log [--limit N]                        past lands, from one ledger
   fab agreement publish --file FILE               the signed record a land reads
   fab gate|ci|derive --help                          native execution and history; no legacy receipt upgrades
@@ -63,20 +63,19 @@ const jobFlags = `job flags:
   --repo DIR --ref REF --tree SHA     the snapshot, and a check that it is this tree
   --patch FILE|-                      REF (else HEAD) plus this diff, one commit made with no checkout; --tree checks it
   --again JOB [-- COMMAND]            JOB's commit, tree and command again, held to the node that ran it
-  --steps FILE [--only NAME]...       FILE's step plan, every step run fresh and compared (shadow); one line a step
   --key K | --job-id K                a rerun with the same key is the same job
   --cores N|MIN:MAX|auto|all [--exact WHY] --cores-max N --cores-exact N --memory-gb G --scratch-gb G --wall-min M
                                       N is the useful most: fabd starts it on what is free, from a least it sets per job
                                       class (fab.cores_min_share); MIN:MAX names the least; --exact WHY: exactly N, WHY recorded
-  --role ROLE --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host
-  --volume NAME                       a node data volume the inventory declares, bound at its path; repeatable;
-                                      FAB_VOLUME_<NAME> names it; a read-write one needs the job.volumes_rw grant
+  --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host
   --host NODE [--strict WHY]          a PREFERENCE, NOT A PIN: past node.pin_patience_s (60 s) on a full node it runs
                                       on the best node that fits, and the job's placement_note says "ran on X, not
                                       NODE" (FAB_EXCLUDE_HOSTS the same); a recipe that needs NODE (a node cache,
                                       timing, hardware A/B) says --strict WHY or fab NODE VERB, the hard pin, WHY
                                       recorded; fab NODE VERB --fallback is this preference
-  --compiler-use none|rust --isolated-home --open-home --isolated-toolchain POLICY
+  --compiler-use none|rust --isolated-home --open-home
+  --docker                            the node's docker socket for this job; needs the grant job.docker on the repo;
+                                      under the project setting fab.docker_requires_ask it is the only way a job gets it
   --isolated-network none             no network of its own (private network and pid namespaces), whatever the
                                       node's job.sandbox_network; the job reads FAB_JOB_NETWORK and FAB_JOB_PID
   --isolated-limits BYTES TASKS CPU_PERCENT   finite native job-unit limits
@@ -87,7 +86,6 @@ const jobFlags = `job flags:
       gate dispatch requires --detach; its returned generation fences cancellation
   --fab-source | --fab-source-repo DIR --fab-source-commit SHA --fab-source-tree TREE
       independent source checkout, verified by the native supervisor before argv
-  --secret NAME                      repeatable, names only; explicit job.secrets grant, default-unbound provider
   --input PATH --artifact SELECTOR    data for the job, and result files back; a link inside PATH stays a link
   --input-follow-outside              a link that leaves PATH goes as the file it names (refused otherwise)
   --detach --json --quiet --project P --fabd-repo R --client-root DIR
@@ -95,14 +93,13 @@ const jobFlags = `job flags:
       otherwise client loss keeps the job; fab job wait JOB re-follows, fab job cancel JOB explicitly cancels
       client.keep_on_loss defaults on; client.kept_wall_ms bounds an otherwise unbounded retained job (24h default)
   --priority CLASS | --p0 | --research   one priority option; fabd's configured class order
-  --control main                        observe the configured trunk, not the snapshot
-  --cache-results --rerun-since REF       record native observations; absent a complete runtime witness all modules rerun
-  --focus --plan                         native impact selection; --plan previews without admitting a job
   --serves NAME=VALUE                   repeatable: what the job serves (seat session lane pass sha land_base land_head);
       seat, session and lane default from FLEET_CHAT_NAME, CLAUDE_CODE_SESSION_ID and the checkout's branch
   --quiet-node                          a timing job: start only on a node whose load per thread is within
       placement.timing_max_load_per_thread, waiting up to placement.timing_patience_s for one
 Accepted so a command line moves over: --slots --independent-of-key.
+Not served, and refused by name before anything runs: --secret --state --volume --role --isolated-toolchain --steps
+  --only --control --cache-results --rerun-since --focus --plan --push-qualification-json.
 `
 
 // jobTree is what every job verb needs, said where its help starts: a job is a command at a commit, so a folder that is no git
@@ -641,7 +638,12 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 	if gb > 0 {
 		fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)
 	}
-	if cores > 0 || gb > 0 {
+	booking, _ := reply["booking"].(map[string]any)
+	cardsOnly, _ := booking["cards_only"].(bool)
+	if cardsOnly {
+		fmt.Println("  cards only: no CPU or memory reserved; Fab can still place jobs here")
+	}
+	if cores > 0 || gb > 0 || cardsOnly {
 		if cores > 0 {
 			fmt.Printf("  running jobs stay, and the cores they free are not given out again past the booking\n")
 		} else {

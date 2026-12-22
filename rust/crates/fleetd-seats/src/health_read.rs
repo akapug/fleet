@@ -443,11 +443,11 @@ impl ApiFold {
 }
 
 pub fn seat_hold(global: &Path, seat: &str, record: &Map<String, Value>, freeze_dir: &str, now: f64) -> Result<Option<String>, String> {
-    use crate::wake::{read::rest_record, rest, Reader};
-    match rest_record(global, seat) {
-        Reader::Unknown(why) => return Err(format!("its rest record does not read: {why}")),
-        Reader::Read(r) if !rest::over(&r, now) => return Ok(Some(format!("it is {}", rest::phrase(&r)))),
-        _ => {}
+    use crate::wake::rest;
+    let records = crate::wallstate::Records { record: Some(record), freeze_dir: Some(freeze_dir), ..crate::wallstate::Records::global(global) };
+    let (rested, walled) = wall_hold(&records, seat, now)?;
+    if rested {
+        return Ok(walled);
     }
     match archive_live(global, seat) {
         Ok((Some(rec), None)) => return Ok(Some(format!("it is {}", archive_phrase(&rec)))),
@@ -457,20 +457,26 @@ pub fn seat_hold(global: &Path, seat: &str, record: &Map<String, Value>, freeze_
     if let Some(down) = rest::down_of(record) {
         return Ok(Some(format!("it is wanted down: {}", rest::describe_down(&down))));
     }
-    if record.contains_key(crate::lifecycle::PARK_FIELD) {
-        let doc = Value::Object(record.clone());
-        if let Some(why) = crate::lifecycle::admission_reason(&doc)? {
-            return Ok(Some(format!("it is walled: {why}")));
+    Ok(walled)
+}
+
+/// The one wall reader's hold ([`crate::wallstate::wall_state`]) in the words [`seat_hold`] and the Tick's cached read
+/// ([`HealthReadCache::seat_hold_cached`]) both say: `(true, why)` for a rest, which answers before the archive and
+/// desired-down; `(false, why)` for a wall park or a freeze, which answer after them; `Err` names a record that does not read.
+fn wall_hold(records: &crate::wallstate::Records<'_>, seat: &str, now: f64) -> Result<(bool, Option<String>), String> {
+    use crate::wake::rest;
+    use crate::wallstate::{wall_state, Hold, WallState};
+    Ok(match wall_state(records, seat, now)? {
+        WallState::Open { hold: Hold::Rest(r), .. } => (true, Some(format!("it is {}", rest::phrase(&r)))),
+        WallState::Open { hold: Hold::Park(e), .. } => {
+            (false, Some(format!("it is walled: seat wall park {} is {}; unpark releases only this machine hold", e.id, e.phase)))
         }
-    }
-    match crate::lifecycle::read_freeze(global, freeze_dir, seat) {
-        (_, Some(why)) => Err(format!("its freeze record does not read: {why}")),
-        (Some(f), None) if !f.until.is_some_and(|u| u <= now) => Ok(Some(format!(
+        WallState::Open { hold: Hold::Freeze(f), .. } => (false, Some(format!(
             "it is frozen: a freeze record stands, until {} (actor not recorded)",
-            f.until.map_or_else(|| "thawed".to_owned(), crate::wake::rest::epoch_ts)
+            f.until.map_or_else(|| "thawed".to_owned(), rest::epoch_ts)
         ))),
-        _ => Ok(None),
-    }
+        WallState::Due { .. } | WallState::Closed => (false, None),
+    })
 }
 
 pub fn fold_receipt(global: &Path, seat: &str, session: &str) -> Result<Option<(FoldReceipt, Value)>, String> {
@@ -793,12 +799,11 @@ impl ApiFold {
 }
 
 /// Instance-owned stat-keyed cache for `healthtick::Tick`'s per-seat JSON state files (seat records,
-/// rest records, archive records, reflex-state counters, fold-transition receipts). Strictly pruned
+/// archive records, reflex-state counters, fold-transition receipts). Strictly pruned
 /// to the active seat/session set at the end of every pass.
 #[derive(Debug, Default)]
 pub(crate) struct HealthReadCache {
     seats: StatCache<Arc<Map<String, Value>>>,
-    rests: StatCache<crate::wake::rest::RestRecord>,
     archives: StatCache<Option<String>>,
     counters: StatCache<Arc<Map<String, Value>>>,
     folds: StatCache<(FoldReceipt, Value)>,
@@ -813,10 +818,6 @@ impl HealthReadCache {
         cached_seat_record(&mut self.seats, register, seat)
     }
 
-    /// Cached equivalent of `seat_hold`, using a pre-resolved `rest_dir` so `settings.json` is not
-    /// re-read per seat, and stat-caching settled rest & archive records. Returns `(hold_result,
-    /// archive_known_absent)` so the api sensor can skip a duplicate archive lookup when `seat_hold`
-    /// already proved no live archive stands.
     pub(crate) fn seat_hold_cached(
         &mut self,
         global: &Path,
@@ -826,38 +827,13 @@ impl HealthReadCache {
         freeze_dir: &str,
         now: f64,
     ) -> (Result<Option<String>, String>, bool) {
-        use crate::wake::{read::rest_record_in, rest, Reader};
-
-        let rest_path = crate::lifecycle::rest_path_in(rest_dir, seat);
-        let (rest_hit, rest_before) = self.rests.get_if_fresh(seat, &rest_path);
-        if let Some(r) = rest_hit {
-            if !rest::over(&r, now) {
-                return (Ok(Some(format!("it is {}", rest::phrase(&r)))), false);
-            }
-        } else {
-            match std::fs::symlink_metadata(&rest_path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.rests.remove(seat);
-                }
-                _ => match rest_record_in(rest_dir, seat) {
-                    Reader::Unknown(why) => {
-                        self.rests.remove(seat);
-                        return (Err(format!("its rest record does not read: {why}")), false);
-                    }
-                    Reader::Read(r) => {
-                        let active = !rest::over(&r, now);
-                        let phrase = active.then(|| format!("it is {}", rest::phrase(&r)));
-                        self.rests.store_if_settled(seat, &rest_path, rest_before, r);
-                        if let Some(msg) = phrase {
-                            return (Ok(Some(msg)), false);
-                        }
-                    }
-                    Reader::Absent => {
-                        self.rests.remove(seat);
-                    }
-                },
-            }
-        }
+        use crate::wake::rest;
+        let records = crate::wallstate::Records { record: Some(record), freeze_dir: Some(freeze_dir), rest_dir: Some(rest_dir), ..crate::wallstate::Records::global(global) };
+        let walled = match wall_hold(&records, seat, now) {
+            Ok((true, why)) => return (Ok(why), false),
+            Ok((false, why)) => why,
+            Err(why) => return (Err(why), false),
+        };
 
         let arch_path = crate::record::archive_path(global, seat);
         let (arch_hit, arch_before) = self.archives.get_if_fresh(seat, &arch_path);
@@ -890,23 +866,7 @@ impl HealthReadCache {
         if let Some(down) = rest::down_of(record) {
             return (Ok(Some(format!("it is wanted down: {}", rest::describe_down(&down)))), true);
         }
-        if record.contains_key(crate::lifecycle::PARK_FIELD) {
-            let doc = Value::Object(record.clone());
-            match crate::lifecycle::admission_reason(&doc) {
-                Ok(Some(why)) => return (Ok(Some(format!("it is walled: {why}"))), true),
-                Ok(None) => {}
-                Err(e) => return (Err(e), true),
-            }
-        }
-        let freeze_res = match crate::lifecycle::read_freeze(global, freeze_dir, seat) {
-            (_, Some(why)) => Err(format!("its freeze record does not read: {why}")),
-            (Some(f), None) if !f.until.is_some_and(|u| u <= now) => Ok(Some(format!(
-                "it is frozen: a freeze record stands, until {} (actor not recorded)",
-                f.until.map_or_else(|| "thawed".to_owned(), crate::wake::rest::epoch_ts)
-            ))),
-            _ => Ok(None),
-        };
-        (freeze_res, true)
+        (Ok(walled), true)
     }
 
     pub(crate) fn recorded_failure_cached(&mut self, global: &Path, session: &str, now: f64) -> Option<Value> {
@@ -973,7 +933,6 @@ impl HealthReadCache {
         active_fold_keys: &BTreeSet<String>,
     ) {
         self.seats.retain_keys(active_seats);
-        self.rests.retain_keys(active_seats);
         self.archives.retain_keys(active_seats);
         self.counters.retain_keys(active_counter_keys);
         self.folds.retain_keys(active_fold_keys);
@@ -989,7 +948,7 @@ impl HealthReadCache {
 
     pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
         use fleetd_infra::heap::{bytes_of, sampled, HeapSize};
-        let total = self.seats.len() + self.rests.len() + self.archives.len() + self.counters.len() + self.folds.len();
+        let total = self.seats.len() + self.archives.len() + self.counters.len() + self.folds.len();
         let seats_b = sampled(self.seats.entries.len(), self.seats.entries.iter(), |(k, (p, _, v))| {
             k.heap_bytes() + p.heap_bytes() + bytes_of(v.as_ref()) as usize
         });
@@ -999,17 +958,14 @@ impl HealthReadCache {
         let archives_b = sampled(self.archives.entries.len(), self.archives.entries.iter(), |(k, (p, _, v))| {
             k.heap_bytes() + p.heap_bytes() + v.heap_bytes()
         });
-        let rests_b = sampled(self.rests.entries.len(), self.rests.entries.iter(), |(k, (p, _, _))| {
-            k.heap_bytes() + p.heap_bytes() + std::mem::size_of::<crate::wake::rest::RestRecord>()
-        });
         let folds_b = sampled(self.folds.entries.len(), self.folds.entries.iter(), |(k, (p, _, (r, v)))| {
             k.heap_bytes() + p.heap_bytes() + r.new_session.heap_bytes() + bytes_of(v) as usize
         });
-        let bytes = (seats_b + counters_b + archives_b + rests_b + folds_b) as u64;
+        let bytes = (seats_b + counters_b + archives_b + folds_b) as u64;
         fleetd_infra::heap::Reading::new(
             "seats.health.read_cache",
             "health_read.rs:HealthReadCache",
-            "stat-keyed seat/rest/archive/counters/fold records bounded by registered seats",
+            "stat-keyed seat/archive/counters/fold records bounded by registered seats",
         )
         .entries(total)
         .bytes(bytes)

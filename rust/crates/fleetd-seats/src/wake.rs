@@ -763,7 +763,7 @@ pub mod rest {
         }
         let was = match super::read::rest_record(global_dir, seat) {
             Reader::Absent => return Ok(None),
-            Reader::Read(r) if over(&r, now) => return Ok(None),
+            Reader::Read(r) if r.ended.is_some() => return Ok(None),
             Reader::Read(r) => r,
             Reader::Unknown(why) if role == "derived" => return Err(format!("{seat}'s rest record does not read ({why}); a derived rest never ends UNKNOWN intent. The owner ends it: fleet seat rest {seat} --end")),
             Reader::Unknown(why) => RestRecord {
@@ -786,7 +786,36 @@ pub mod rest {
             ..was.clone()
         };
         write(global_dir, seat, &ended)?;
-        Ok(Some(was))
+        Ok((!over(&was, now)).then_some(was))
+    }
+
+    /// Why a guarded write ([`mark_over`], [`end_over`]) wrote nothing: the record is no longer the one its caller read (a
+    /// hand replaced or ended it meanwhile), or the read or write failed.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Unwritten { Replaced(String), Failed(String) }
+
+    /// `expected` still stands as its caller read it: the same writer, start and end, not ended.
+    fn still(global_dir: &std::path::Path, seat: &str, expected: &RestRecord) -> Result<(), Unwritten> {
+        match super::read::rest_record(global_dir, seat) {
+            Reader::Read(r) if r.at == expected.at && r.by == expected.by && r.until == expected.until && r.ended.is_none() => Ok(()),
+            Reader::Unknown(why) => Err(Unwritten::Failed(format!("{seat}'s rest record does not read ({why})"))),
+            _ => Err(Unwritten::Replaced("a hand replaced or ended the rest".to_owned())),
+        }
+    }
+
+    /// [`mark`] over the rest `expected` only, read again just before the write: a writer that looked elsewhere between its
+    /// read and its write (the wall door reading a pool's meter) never writes over a rest a hand set meanwhile. Rest writers
+    /// share no lock, so this narrows the window to the read and the rename.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_over(global_dir: &std::path::Path, seat: &str, expected: &RestRecord, because: &str, by: &str, role: &str, until: Option<f64>, now: f64) -> Result<RestRecord, Unwritten> {
+        still(global_dir, seat, expected)?;
+        mark(global_dir, seat, because, by, role, until, now).map_err(Unwritten::Failed)
+    }
+
+    /// [`end`] of the rest `expected` only, read again just before the write (as [`mark_over`]).
+    pub fn end_over(global_dir: &std::path::Path, seat: &str, expected: &RestRecord, by: &str, role: &str, because: Option<&str>, now: f64) -> Result<(), Unwritten> {
+        still(global_dir, seat, expected)?;
+        end(global_dir, seat, by, role, because, now).map(|_| ()).map_err(Unwritten::Failed)
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1605,6 +1634,35 @@ pub mod rebind {
     /// THE RECORD FOLLOWS THE PROCESS, not only the start that made it.
     pub fn refresh_process(register: &Register, seat: &str, census: &Census, proc_root: &Path) -> Result<Refreshed, String> {
         let Some(record) = register.get_map(seat).map_err(|e| e.to_string())? else { return Ok(Refreshed::Unchanged) };
+        let (fields, outcome) = match process_fields(&record, seat, census, proc_root) {
+            Ok(moved) => moved,
+            Err(stands) => return Ok(stands),
+        };
+        // Fenced on the pair this pass read: a start that published its own process meanwhile is never overwritten.
+        let (was_pid, was_ident) = (record.get("session_pid").cloned(), record.get("session_pid_identity").cloned());
+        let written = register.update_map(seat, |current| {
+            if current.get("session_pid").cloned() != was_pid || current.get("session_pid_identity").cloned() != was_ident { return false; }
+            current.extend(fields.clone());
+            true
+        }).map_err(|e| e.to_string())?;
+        Ok(if written { outcome } else { Refreshed::Unchanged })
+    }
+
+    /// The session `seat`'s one live main process is in NOW, where it is not the one `record` names: the session
+    /// [`refresh_process`] would write. A /clear or a fold's /resume switches a Claude Code process's session in place,
+    /// its hook files the new one at once (`<state>/harness-sessions/<pid>.json`, the census's `session`), and the
+    /// record followed only at the next live-set pass, so a relaunch asked between them resumed the conversation the
+    /// seat had left. None when the record already names it, or no one live process proves one.
+    pub fn moved_session(record: &Map<String, Value>, seat: &str, census: &Census, proc_root: &Path) -> Option<String> {
+        match process_fields(record, seat, census, proc_root) {
+            Ok((fields, Refreshed::Bound(_))) => fields.get("session").and_then(Value::as_str)
+                .filter(|s| record.get("session").and_then(Value::as_str) != Some(*s)).map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    /// What one [`refresh_process`] of `record` writes, and what it did; Err with the outcome when it writes nothing.
+    fn process_fields(record: &Map<String, Value>, seat: &str, census: &Census, proc_root: &Path) -> Result<(Map<String, Value>, Refreshed), Refreshed> {
         let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
         let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
         let mains = |pick: &dyn Fn(&Row) -> bool| census.rows.iter().filter(|r| !r.child && !r.headless && pick(r)).collect::<Vec<_>>();
@@ -1622,11 +1680,11 @@ pub mod rebind {
         let outcome = match found.as_slice() {
             [row] => {
                 let identity = format!("proc:{}", row.starttime);
-                if proc_birth_identity(proc_root, row.pid).as_deref() != Some(identity.as_str()) { return Ok(Refreshed::Unchanged); }
+                if proc_birth_identity(proc_root, row.pid).as_deref() != Some(identity.as_str()) { return Err(Refreshed::Unchanged); }
                 let session = row.session.clone().or_else(|| (record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI))
-                    .then(|| boot::held_sessions(&record, proc_root, row.pid)).flatten().filter(|held| held.len() == 1).and_then(|mut held| held.pop()));
+                    .then(|| boot::held_sessions(record, proc_root, row.pid)).flatten().filter(|held| held.len() == 1).and_then(|mut held| held.pop()));
                 let same_session = session.is_none() || session.as_deref() == text("session");
-                if alive && pid == Some(row.pid) && same_session { return Ok(Refreshed::Unchanged); }
+                if alive && pid == Some(row.pid) && same_session { return Err(Refreshed::Unchanged); }
                 fields.insert("session_pid".into(), Value::from(row.pid));
                 fields.insert("session_pid_identity".into(), Value::String(identity));
                 if let Some(s) = &session { fields.insert("session".into(), Value::String(s.clone())); }
@@ -1635,22 +1693,15 @@ pub mod rebind {
             [] if pid.is_some() && !alive && census.complete() => {
                 fields.insert("session_pid".into(), Value::Null);
                 fields.insert("session_pid_identity".into(), Value::Null);
-                if pid_gone(proc_root, &record).is_some() {
+                if pid_gone(proc_root, record).is_some() {
                     fields.insert(ENDED.into(), serde_json::json!({"pid": pid, "identity": ident, "seen": crate::record::now_epoch()}));
                 }
                 Refreshed::Cleared(pid.unwrap_or_default())
             }
-            [] => return Ok(Refreshed::Unchanged),
-            many => return Ok(Refreshed::Ambiguous(many.len())),
+            [] => return Err(Refreshed::Unchanged),
+            many => return Err(Refreshed::Ambiguous(many.len())),
         };
-        // Fenced on the pair this pass read: a start that published its own process meanwhile is never overwritten.
-        let (was_pid, was_ident) = (record.get("session_pid").cloned(), record.get("session_pid_identity").cloned());
-        let written = register.update_map(seat, |current| {
-            if current.get("session_pid").cloned() != was_pid || current.get("session_pid_identity").cloned() != was_ident { return false; }
-            current.extend(fields.clone());
-            true
-        }).map_err(|e| e.to_string())?;
-        Ok(if written { outcome } else { Refreshed::Unchanged })
+        Ok((fields, outcome))
     }
 
     /// THE RECORD FOLLOWS THE PANE'S PLACE: a tab its owner moved or split names another pane key, and the seat's next start
@@ -2087,7 +2138,20 @@ pub mod read {
             return Reader::Absent;
         }
         let path = crate::lifecycle::rest_path_in(dir, seat);
-        rest::parse(&path.display().to_string(), read_regular(&path), seat)
+        rest::parse(&path.display().to_string(), read_regular_cached(&path, REST_RECORD_MAX), seat)
+    }
+
+    /// Size bound of a rest record read through the stat cache: past it the record is unreadable (fail-closed).
+    const REST_RECORD_MAX: u64 = 4 << 20;
+
+    /// [`read_regular`] through `fleetd_infra::filecache::read_bounded` (stat-keyed, racy-clean, symlink-refusing): the
+    /// same answers (absent None, an unreadable or symlinked record Err), zero read bytes while the settled stamp holds.
+    fn read_regular_cached(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+        match fleetd_infra::filecache::read_bounded(path, max) {
+            Ok(bytes) => Ok(Some(bytes.to_vec())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("{} unreadable ({err})", path.display())),
+        }
     }
 
     pub fn reboot_plan(global_dir: &Path) -> Reader<rebootplan::Plan> {
@@ -2132,7 +2196,7 @@ pub mod relaunch {
 
     pub const PENDING: &str = ".relaunch.pending";
     const VALUED: [&str; 8] = ["--session", "--cwd", "--why", "--first-turn", "--expect-pid", "--node", "--node-session", "--node-cwd"];
-    const FLAGS: [&str; 9] = ["--now", "--no-drain", "--force", "--keep-rest", "--no-first-turn", "--dry-run", "--json", "--wait", "--node-local"];
+    const FLAGS: [&str; 10] = ["--now", "--no-drain", "--force", "--keep-rest", "--no-first-turn", "--dry-run", "--json", "--wait", "--node-local", "--fresh"];
 
     /// `fleet seat relaunch`'s words as (positionals, valued flags, bare flags).
     pub type Args<'a> = (Vec<&'a str>, BTreeMap<&'a str, &'a str>, BTreeSet<&'a str>);

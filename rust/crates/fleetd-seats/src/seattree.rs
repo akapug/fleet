@@ -108,6 +108,233 @@ fn git(path: &Path, args: &[&str], read: bool) -> Ran {
     Ran { code: ran.code().unwrap_or(-1), out: ran.out_text(), err: ran.err_text() }
 }
 
+/// A seat room's move through the repository that owns it (`fleet seat set <seat> --cwd NEW --move`): `git worktree
+/// move` in that repository's main checkout, then `git worktree repair` for every worktree registered below the room,
+/// which rides along inside the folder and would otherwise read prunable. Planned whole before anything moves.
+#[derive(Debug, Clone)]
+pub(crate) struct RoomMove {
+    /// The owning repository's main checkout, where git is asked.
+    pub main: PathBuf,
+    /// The room's folder now.
+    pub old: String,
+    /// Where it goes: a path that is not there yet.
+    pub new: String,
+    /// Each live worktree registered below `old`, as its path under the room (`.scratch-r11`).
+    pub nested: Vec<String>,
+}
+
+/// One `git worktree list --porcelain` read: each entry's path and whether git calls it prunable.
+fn worktrees(main: &Path) -> Result<Vec<(String, bool)>, String> {
+    let ran = git(main, &["worktree", "list", "--porcelain"], true);
+    if !ran.ok() { return Err(format!("git worktree list did not read ({})", ran.err.trim())); }
+    Ok(ran.out.split("\n\n").filter_map(|block| {
+        let path = block.lines().find_map(|l| l.strip_prefix("worktree "))?;
+        Some((path.to_owned(), block.lines().any(|l| l.starts_with("prunable"))))
+    }).collect())
+}
+
+/// Resolves `path` for comparison against worktrees and pending destinations: canonicalizes each existing
+/// ancestor (following symlinks on ancestors, and on the final component only when `follow_leaf` is true)
+/// and lexically normalizes `.` and `..` on any tail that does not exist yet.
+pub(crate) fn resolve_room_path(path: &str, follow_leaf: bool) -> PathBuf {
+    let mut out = PathBuf::new();
+    let comps: Vec<std::path::Component<'_>> = Path::new(path).components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx + 1 == comps.len();
+        match comp {
+            std::path::Component::RootDir => { out.push("/"); }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&out) { out = canon; }
+                out.pop();
+            }
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                if !is_last || follow_leaf {
+                    if let Ok(canon) = fs::canonicalize(&out) { out = canon; }
+                }
+            }
+            std::path::Component::Prefix(p) => { out.push(p.as_os_str()); }
+        }
+    }
+    out
+}
+
+/// Plans the move of the worktree at `old` to `new`, or says why it cannot be moved, with nothing touched: `old` must be
+/// a linked worktree's own top folder (never a symlink, a folder inside a checkout, or a repository's main checkout), and
+/// `new` must not be there yet, and lie outside `old`. A `new` that is another repository's checkout is named as such.
+pub(crate) fn plan_room_move(old: &str, new: &str) -> Result<RoomMove, String> {
+    let at = Path::new(old);
+    match fs::symlink_metadata(at) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("{old} is a symlink, and git moves a worktree's own folder: a plain --cwd binds the folder it points at"));
+        }
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("{old} is no folder")),
+        Err(e) => return Err(format!("{old} does not read ({e})")),
+    }
+    let canon = fs::canonicalize(at).map_err(|e| format!("{old} does not resolve ({e})"))?;
+    let top = git(at, &["rev-parse", "--show-toplevel"], true).word().ok_or_else(|| format!("{old} is no git checkout"))?;
+    if Path::new(&top) != canon {
+        return Err(format!("{old} sits inside the checkout {top}, not at its top, and git moves a worktree whole"));
+    }
+    let dirs = git(at, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], true);
+    let (git_dir, common) = match dirs.word().as_deref().map(|w| w.lines().map(str::to_owned).collect::<Vec<_>>()).as_deref() {
+        Some([d, c]) => (d.clone(), c.clone()),
+        _ => return Err(format!("{old}'s git dirs do not read ({})", dirs.err.trim())),
+    };
+    if git_dir == common {
+        return Err(format!("{old} is its repository's main checkout ({common}), which git does not move"));
+    }
+    let listed = worktrees(at)?;
+    let main = listed.first().map(|(p, _)| PathBuf::from(p)).ok_or_else(|| format!("{old}'s repository lists no worktree"))?;
+    let below: Vec<String> = [old.trim_end_matches('/').to_owned(), canon.to_string_lossy().into_owned()].into_iter().map(|p| format!("{p}/")).collect();
+    let nested: Vec<String> = listed.iter().filter(|(_, prunable)| !prunable)
+        .filter_map(|(p, _)| below.iter().find_map(|b| p.strip_prefix(b.as_str())).map(str::to_owned)).collect();
+    let resolved_new = resolve_room_path(new, false);
+    if below.iter().any(|b| new.starts_with(b.as_str())) || resolved_new.starts_with(&canon) {
+        return Err(format!("{new} lies inside {old}, the room it would move"));
+    }
+    match fs::symlink_metadata(new) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{new} does not read ({e})")),
+        Ok(_) => {
+            let there = Path::new(new);
+            let other = git(there, &["rev-parse", "--path-format=absolute", "--git-common-dir"], true).word();
+            let its_top = git(there, &["rev-parse", "--show-toplevel"], true).word();
+            if let (Some(other), Some(its_top)) = (other, its_top) {
+                if fs::canonicalize(there).is_ok_and(|c| c == Path::new(&its_top)) && other != common {
+                    return Err(format!("{new} is already a checkout of another repository ({other}), and {old} belongs to {common}: name a path that is not there"));
+                }
+            }
+            return Err(format!("{new} is already there, and --move makes it: name a path that is not there (a plain --cwd binds a folder that exists)"));
+        }
+    }
+    Ok(RoomMove { main, old: old.trim_end_matches('/').to_owned(), new: new.trim_end_matches('/').to_owned(), nested })
+}
+
+/// A gone room made fresh: a detached worktree of the repository that owns NEW's room directory, at its trunk.
+#[derive(Debug, Clone)]
+pub(crate) struct RoomMake {
+    /// The owning repository's main checkout, where git is asked.
+    pub main: PathBuf,
+    /// Where the room is made: a path that is not there yet, or an empty folder.
+    pub new: String,
+    /// The trunk ref it is made at (`origin/main`), and that ref's commit.
+    pub base: String,
+    pub sha: String,
+    /// git still lists NEW as a worktree whose folder is gone, so the add needs `--force` past that stale entry.
+    pub stale: bool,
+}
+
+/// The main checkout `<root>` whose room directory `<root>-wt` holds `path` (the layout `fab work claim` makes,
+/// fleetd-tasks work.rs `room_of`: `<root>-wt/<lane>` and a seat's `<root>-wt/seats/<name>`), nearest first.
+fn repo_of_room(path: &Path) -> Option<PathBuf> {
+    path.ancestors().skip(1).find_map(|dir| {
+        let root = dir.file_name()?.to_str()?.strip_suffix("-wt").filter(|r| !r.is_empty())?;
+        let main = dir.parent()?.join(root);
+        let dirs = git(&main, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], true).word()?;
+        let mut lines = dirs.lines();
+        let top = git(&main, &["rev-parse", "--show-toplevel"], true).word()?;
+        (lines.next()? == lines.next()? && fs::canonicalize(&main).is_ok_and(|c| c == Path::new(&top))).then_some(main)
+    })
+}
+
+/// Plans a fresh room at `new`, or says why none can be made, with nothing touched: NEW lies under a `<root>-wt` room
+/// directory whose `<root>` is a repository's main checkout with a trunk ref, and is not there yet (or an empty folder).
+pub(crate) fn plan_room_make(new: &str) -> Result<RoomMake, String> {
+    let new = new.trim_end_matches('/');
+    match fs::symlink_metadata(new) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{new} does not read ({e})")),
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() && fs::read_dir(new).is_ok_and(|mut d| d.next().is_none()) => {}
+        Ok(_) => return Err(format!("{new} is already there and not an empty folder, and --move makes the room fresh: name a path that is not there (a plain --cwd binds a folder that exists)")),
+    }
+    let resolved = resolve_room_path(new, false);
+    let main = repo_of_room(&resolved).or_else(|| repo_of_room(Path::new(new))).ok_or_else(|| format!("{new} lies under no <repo>-wt room directory of a repository's main checkout, so no repository owns a room there: name NEW as <repo>-wt/seats/<name>"))?;
+    let (base, sha) = BASES.iter().find_map(|r| {
+        let sha = git(&main, &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")], true).word()?;
+        Some((r.trim_start_matches("refs/remotes/").to_owned(), sha))
+    }).ok_or_else(|| format!("{} names no origin/main to make the room at", main.display()))?;
+    let canon_new = resolved.to_string_lossy().into_owned();
+    let stale = worktrees(&main)?.iter().any(|(p, prunable)| *prunable && (p == new || *p == canon_new));
+    Ok(RoomMake { main, new: new.to_owned(), base, sha, stale })
+}
+
+/// Makes the planned room: its parent folders, then `git worktree add --detach NEW <sha>` in the owning repository,
+/// which must then list NEW as a live worktree.
+pub(crate) fn make_room(m: &RoomMake) -> Result<(), String> {
+    if let Some(parent) = Path::new(&m.new).parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{} could not be made ({e}); nothing was made", parent.display()))?;
+    }
+    let mut args = vec!["worktree", "add", "--detach", "-q"];
+    if m.stale { args.push("--force"); }
+    args.extend([m.new.as_str(), m.sha.as_str()]);
+    let ran = git(&m.main, &args, false);
+    if !ran.ok() { return Err(format!("git worktree add refused ({}); nothing was made", ran.err.trim())); }
+    made_or_left(m, worktrees(&m.main))
+}
+
+/// After `git worktree add` ran: Ok when the owning repository lists NEW as a live worktree.
+fn made_or_left(m: &RoomMake, listed: Result<Vec<(String, bool)>, String>) -> Result<(), String> {
+    let canon = fs::canonicalize(&m.new).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+    let why = match listed {
+        Ok(l) if l.iter().any(|(p, prunable)| !prunable && (*p == m.new || *p == canon)) => return Ok(()),
+        Ok(_) => format!("{} lists no live worktree at {}", m.main.display(), m.new),
+        Err(e) => e,
+    };
+    let main = m.main.display();
+    Err(format!("git worktree add ran, but {why}, so whatever it left at {new} is unverified and was not removed: read \
+`git -C {main} worktree list`, then take it away (`git -C {main} worktree remove {new}`) or bind it before asking again", new = m.new))
+}
+
+/// The fresh room taken away again (it holds nothing but the trunk's checkout).
+pub(crate) fn unmake_room(m: &RoomMake) -> Result<(), String> {
+    let ran = git(&m.main, &["worktree", "remove", "--force", &m.new], false);
+    if ran.ok() { Ok(()) } else { Err(format!("git worktree remove refused ({})", ran.err.trim())) }
+}
+
+/// `git worktree repair` for each nested worktree now at `at`, then a fresh list that must show every one of them at
+/// `at` and not prunable.
+fn repair_nested(main: &Path, at: &str, nested: &[String]) -> Result<(), String> {
+    if nested.is_empty() { return Ok(()); }
+    let paths: Vec<String> = nested.iter().map(|n| format!("{at}/{n}")).collect();
+    let mut args = vec!["worktree", "repair"];
+    args.extend(paths.iter().map(String::as_str));
+    let ran = git(main, &args, false);
+    if !ran.ok() { return Err(format!("git worktree repair failed ({})", ran.err.trim())); }
+    let listed = worktrees(main)?;
+    let registered = |p: &str| {
+        let canon = fs::canonicalize(p).ok().map(|c| c.to_string_lossy().into_owned());
+        listed.iter().any(|(q, prunable)| !prunable && (q == p || canon.as_deref() == Some(q.as_str())))
+    };
+    match paths.iter().find(|p| !registered(p)) {
+        Some(lost) => Err(format!("the nested worktree {lost} did not register after the repair")),
+        None => Ok(()),
+    }
+}
+
+/// Moves the room and repairs its nested worktrees. A repair that fails moves it back, so the room stands at `old`
+/// whenever this answers Err, unless the Err says moving it back failed too.
+pub(crate) fn move_room(m: &RoomMove) -> Result<(), String> {
+    if let Some(parent) = Path::new(&m.new).parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{} could not be made ({e}); nothing moved", parent.display()))?;
+    }
+    let ran = git(&m.main, &["worktree", "move", &m.old, &m.new], false);
+    if !ran.ok() { return Err(format!("git worktree move refused ({}); nothing moved", ran.err.trim())); }
+    repair_nested(&m.main, &m.new, &m.nested).map_err(|why| match move_back(m) {
+        Ok(()) => format!("{why}; the room was moved back to {}", m.old),
+        Err(back) => format!("{why}; moving it back failed too ({back}), so the room stands at {}", m.new),
+    })
+}
+
+/// The move undone: the room back at `old` and its nested worktrees repaired there.
+pub(crate) fn move_back(m: &RoomMove) -> Result<(), String> {
+    let ran = git(&m.main, &["worktree", "move", &m.new, &m.old], false);
+    if !ran.ok() { return Err(format!("git worktree move back refused ({})", ran.err.trim())); }
+    repair_nested(&m.main, &m.old, &m.nested)
+}
+
 /// The tree at `path` against its trunk, or `None` when it is no git checkout or names no trunk
 /// ref. A tree at most `limit` behind is read no further (the start's cost stays two rev-parses
 /// and one count). Local refs only: no fetch.
@@ -451,5 +678,33 @@ mod hardening_w2_tests {
         assert_eq!(g1 - g0, 0, "HEAD == origin/main must need 0 git spawns (no rev-parse --show-toplevel)");
         assert_eq!(g2 - g1, 0, "warm read within limit must spawn 0 git processes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod room_make_tests {
+    use super::*;
+
+    /// A fresh room whose `git worktree add` ran, with a file in it standing for what the add left there.
+    fn left(tag: &str) -> RoomMake {
+        let root = std::env::temp_dir().join(format!("seattree-left-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let new = root.join("repo-wt/seats/s1");
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("left"), b"x").unwrap();
+        RoomMake { main: root.join("repo"), new: new.to_string_lossy().into_owned(), base: "origin/main".into(), sha: "0".repeat(40), stale: false }
+    }
+
+    #[test]
+    fn a_list_that_fails_after_add_names_the_leftover_and_removes_nothing() {
+        let m = left("list-fails");
+        let err = made_or_left(&m, Err("git worktree list did not read (boom)".into())).unwrap_err();
+        assert!(err.contains("boom") && err.contains(&m.new) && err.contains("not removed") && err.contains("worktree remove"), "{err}");
+        assert!(Path::new(&m.new).join("left").is_file(), "nothing at NEW was removed");
+        let err = made_or_left(&m, Ok(vec![(m.new.clone(), true)])).unwrap_err();
+        assert!(err.contains("lists no live worktree") && err.contains(&m.new) && err.contains("not removed"), "{err}");
+        assert!(Path::new(&m.new).join("left").is_file(), "nothing at NEW was removed");
+        assert_eq!(made_or_left(&m, Ok(vec![(m.new.clone(), false)])), Ok(()));
+        let _ = fs::remove_dir_all(Path::new(&m.new).ancestors().nth(3).unwrap());
     }
 }
