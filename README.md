@@ -321,13 +321,13 @@ You have Fleet already? Run `fleet-upgrade`, then restart the server and Fab. [U
 
 ## Status
 
-This is version 0.1.3. The server, console, agents, chat, tasks, lanes, hook rules, saved facts, reviews, landing and Fab jobs on one machine work today. Releases come regularly from a private development repository.
+This is version 0.1.4. The server, console, agents, chat, tasks, lanes, hook rules, saved facts, reviews, landing and Fab jobs on one machine work today. Releases come regularly from a private development repository.
 
 Not there yet:
 
 - **Landing** needs [its own set-up](docs/landing.md) and works for one project per server. An agent can change the very test that judges its work, and Fleet does not stop it yet. Have a person or another agent read every change to a test.
 - **Secrets** (`fleet secrets`) pass their tests, but we haven't used them in daily work yet.
-- **macOS limitations.** Prebuilt releases run on Apple silicon (`arm64`) Macs; an Intel (`x86_64`) Mac builds from source. On both, the server, console, agents, chat, tasks, lanes, hook rules, melds, landing, the list of running agents and local Fab jobs work. To start an agent on a Mac, install Orca, tmux or herdr first; we have tested one there so far, OpenCode in tmux. Everything else works without one. The following limitations apply on macOS:
+- **macOS limitations.** Prebuilt releases run on Apple silicon (`arm64`) Macs; an Intel (`x86_64`) Mac builds from source. We ran this release on one Mac (Apple silicon, macOS 27.0.1): the installer, the server, the console, chat and one local Fab job. We didn't run it on an Intel Mac or in a Fab network with a Mac in it. The rest is the same program as on Linux: agents, tasks, lanes, hook rules, melds, landing and the list of running agents. To start an agent on a Mac, install Orca, tmux or herdr first; we have tested one there so far, OpenCode in tmux. The following limitations apply on macOS:
   - The login service (`--service`) and Fleet's own proxy service are systemd user units, so they need Linux. For the quickstart, leave `fleetd` running in terminal 1. `fab init-local` starts `fabd` in the background, so you don't need a third terminal. Run any proxies manually.
   - Fab jobs on a Mac run without memory or CPU limits and without a sandbox. A command that needs one of these Linux features answers `Unsupported` and names it.
   - Fleet can't read how loaded a Mac is. `fleet seat list`, `status`, `where` and `relaunch` still work there.

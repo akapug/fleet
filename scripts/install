@@ -356,8 +356,9 @@ if have ps; then
             fi
         fi ;;
     esac
+    # Both parentheses of the pattern: the sh of macOS (bash 3.2) takes a lone ) for the end of $( ).
     line=$(ps -ax -o pid= -o args= 2>/dev/null | while read -r pid args; do
-        case "$args" in *"/bin/fabd --state-root $home/.fab/fabd serve"*) printf '%s %s\n' "$pid" "$args"; break ;; esac
+        case "$args" in (*"/bin/fabd --state-root $home/.fab/fabd serve"*) printf '%s %s\n' "$pid" "$args"; break ;; esac
     done) || line=''
     pid=${line%% *}
     if [ -n "$pid" ] && runs_older "$pid" "${line#* }"; then

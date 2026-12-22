@@ -33,7 +33,7 @@ Your chat, tasks, settings, seats and projects stay. The installer of 0.1.3 and 
 
 **If the update stops,** you keep the release you had, and you can run `fleet-upgrade` again. Nothing is changed when there is no network or the disk is full. A download needs about 100 MB in `/tmp` (`TMPDIR=FOLDER fleet-upgrade` uses another folder) and an installed release about 220 MB in `~/.fleet`, plus the download while it unpacks.
 
-**To go back,** run `fleet-upgrade TAG`, for example `fleet-upgrade v0.1.2`, then restart as in steps 2 and 3. We tested going back from 0.1.3 to 0.1.2 and forward again: chat, settings and projects stayed. If you go back to a version without `fleet-upgrade`, download the later release's `install` and run `sh install` in its folder to return.
+**To go back,** run `fleet-upgrade TAG`, for example `fleet-upgrade v0.1.2`, then restart as in steps 2 and 3. We tested going back from 0.1.4 to 0.1.3 on Linux and forward again: chat, settings and projects stayed. On a Mac, skip 0.1.3: its installer stops with a syntax error and changes nothing. If you go back to a version without `fleet-upgrade`, download the later release's `install` and run `sh install` in its folder to return.
 
 Old releases stay in `~/.fleet/_global/artifacts/fleet/runtime/releases`, so going back to one downloads only its small files. To free the space, delete a folder there that `live` does not point to and that nothing runs from.
 
@@ -61,7 +61,7 @@ Run `cv index` again every 15 to 30 minutes (a systemd user timer or cron entry)
 
 ### macOS notes
 
-On Apple silicon (`arm64`) and Intel (`x86_64`) Macs, the server, console, chat, tasks, lanes, hook rules, melds, landing, the list of running agents and local Fab jobs work. To start an agent, install Orca, tmux or herdr first: macOS comes with none of them, and the only agent setup tested on a Mac so far is OpenCode in tmux. Everything else works without one. The installer uses macOS's built-in `shasum -a 256` when `sha256sum` is absent.
+We ran 0.1.4 on one Mac (Apple silicon, macOS 27.0.1): the installer, the server, the console, chat and one local Fab job. We didn't run it on an Intel (`x86_64`) Mac or in a Fab network with a Mac in it. The rest is the same program as on Linux: tasks, lanes, hook rules, melds, landing and the list of running agents. To start an agent, install Orca, tmux or herdr first: macOS comes with none of them, and the only agent setup tested on a Mac so far is OpenCode in tmux. The installer uses macOS's built-in `shasum -a 256` when `sha256sum` is absent.
 
 These limitations apply on macOS:
 
